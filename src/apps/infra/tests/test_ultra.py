@@ -35,6 +35,22 @@ class Ultra(TestCase):
             with self.assertRaises(ValueError):
                 run.scope("ultra", "cloud")
 
+            # Unrelated unreadable directories must not change release discovery.
+            unrelated = Path(tmp) / "unrelated"
+            unrelated.mkdir()
+            scan = os.scandir
+
+            def deny_unrelated(path):
+                if Path(path) == unrelated:
+                    raise PermissionError
+                return scan(path)
+
+            with patch("os.scandir", deny_unrelated), patch("infra.run.cli") as cli:
+                cli.return_value = json.dumps(ultra_outputs("network"))
+                self.assertEqual(run.scope("ultra", "network"), "test/cp-network/ultra")
+                self.assertEqual(run.outputs("ultra"), {"network": ultra_outputs("network")})
+                cli.assert_called_once_with("ultra", "network", ["stack", "output", "--json"])
+
     @patch("infra.run.subprocess.run")
     def test_reject_project_identity_or_stage_before_cli(self, invoke):
         for key, value in (("CP_GCP_PROJECT", "other-project"),

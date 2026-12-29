@@ -261,9 +261,16 @@ macro_rules! waiter_slice {
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         #[ignore = "requires isolated PostgreSQL and Envoy"]
         async fn $name() -> Test {
-            api_waiter($slice, Departure::Promotion).await?;
-            api_waiter($slice, Departure::Cancellation).await?;
-            api_waiter($slice, Departure::Expiry).await
+            for departure in [
+                Departure::Promotion,
+                Departure::Cancellation,
+                Departure::Expiry,
+            ] {
+                api_waiter($slice, departure)
+                    .await
+                    .map_err(|err| format!("slice {} {departure:?}: {err}", $slice))?;
+            }
+            Ok(())
         }
     };
 }
@@ -285,11 +292,42 @@ waiter_slice!(autoscaler_waiter_slice_13, "13");
 waiter_slice!(autoscaler_waiter_slice_14, "14");
 waiter_slice!(autoscaler_waiter_slice_15, "15");
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Departure {
     Promotion,
     Cancellation,
     Expiry,
+}
+
+// Keep forwarding through API shutdown. Drop the proxy before closing the
+// cache so a normal client EOF cannot hide an earlier forwarding failure.
+async fn proxied_owner(
+    rig: &Rig,
+    pod: Uuid,
+    url: &str,
+    proxy: impl Future<Output = Test>,
+    exercise: impl AsyncFnOnce(String) -> Test,
+) -> Test {
+    let owner = async {
+        let (cache, api, http) = queue::api_via_pod(rig, url, pod).await?;
+        let result = exercise(format!("http://{}/v1/boxes", http.addr())).await;
+        let shutdown = http.shutdown().await;
+        api.shutdown().await;
+        Test::Ok((cache, result, shutdown))
+    };
+    let (cache, result, shutdown) = tokio::select! {
+        biased;
+        result = proxy => {
+            result?;
+            return Err("queue proxy exited early".into());
+        }
+        result = owner => result?,
+    };
+    let closed = cache.close().await;
+    result?;
+    shutdown?;
+    closed?;
+    Ok(())
 }
 
 async fn api_waiter(slice: &str, departure: Departure) -> Test {
@@ -301,7 +339,8 @@ async fn api_waiter(slice: &str, departure: Departure) -> Test {
         },
         Duration::from_secs(8),
     )
-    .await?;
+    .await
+    .map_err(|err| format!("starting Runner and API: {err}"))?;
     assert!(
         cp_api::Boxes::new(
             rig.cfg.clone(),
@@ -320,83 +359,105 @@ async fn api_waiter(slice: &str, departure: Departure) -> Test {
         let pod = Uuid::new_v4();
         let listener = tokio::net::TcpListener::bind(support::LOCAL).await?;
         let url = format!("redis://{}", listener.local_addr()?);
-        let mut witnessed = false;
-        let cache = {
-            let proxy = queue::intercept_writes(listener, async |write: Value| {
-                if !witnessed && write["action"] == "Create" {
-                    match departure {
-                        Departure::Expiry if write["phase"] == "Cancelling" => {
-                            let id = write["id"].as_str().unwrap();
-                            let deadline = write["queue_deadline"].as_u64().unwrap();
-                            assert!(now() >= deadline);
-                            let record = Key::Operation(slice, id).name(&rig.cfg.environment)?;
-                            queue::wait_for_shard_deadline(
-                                &mut rig.redis.clone(),
-                                &record,
-                                deadline,
-                            )
-                            .await?;
-                            assert_expired_waiter(&rig, id, &pod.to_string(), deadline).await?;
-                            witnessed = true;
-                        }
-                        Departure::Cancellation
-                            if write["phase"] == "Done" && write["status"] == 429 =>
-                        {
-                            await_peer_completion(&rig, slice, &write).await?;
-                            witnessed = true;
-                        }
-                        _ => {}
+        let mut expired = false;
+        let mut owner_done = None;
+        let mut peer_done = None;
+        {
+            // The proxy forwards one command at a time. Gate the next command
+            // after Cancelling, including a poll by the owner's reconciler.
+            // Such a poll could otherwise defer the peer's work by 1500 ms.
+            let cancelling = std::cell::Cell::new(None::<Value>);
+            let proxy = queue::intercept_commands(
+                listener,
+                async |_| {
+                    if let Some(write) = cancelling.take() {
+                        peer_done = Some(await_peer_completion(&rig, slice, &write).await?);
                     }
-                }
-                Ok(true)
-            });
-            let owner = async {
-                let (cache, api, http) = queue::api_via_pod(&rig, &url, pod).await?;
-                let boxes = format!("http://{}/v1/boxes", http.addr());
-                let result = observe_waiter(&rig, slice, departure, pod, boxes).await;
-                http.shutdown().await?;
-                api.shutdown().await;
-                result?;
-                Test::Ok(cache)
-            };
-            tokio::select! {
-                biased;
-                result = proxy => {
-                    result?;
-                    return Err("queue proxy exited early".into());
-                }
-                result = owner => result?,
-            }
-        };
-        cache.close().await?;
-        assert!(witnessed);
+                    Ok(())
+                },
+                async |write: Value| {
+                    if !expired && write["action"] == "Create" {
+                        match departure {
+                            Departure::Cancellation
+                                if write["phase"] == "Cancelling" && write["status"] == 429 =>
+                            {
+                                cancelling.set(Some(write));
+                            }
+                            Departure::Expiry if write["phase"] == "Cancelling" => {
+                                let id = write["id"].as_str().unwrap();
+                                let deadline = write["queue_deadline"].as_u64().unwrap();
+                                assert!(now() >= deadline);
+                                let record =
+                                    Key::Operation(slice, id).name(&rig.cfg.environment)?;
+                                queue::wait_for_shard_deadline(
+                                    &mut rig.redis.clone(),
+                                    &record,
+                                    deadline,
+                                )
+                                .await?;
+                                assert_expired_waiter(&rig, id, &pod.to_string(), deadline).await?;
+                                expired = true;
+                            }
+                            Departure::Cancellation
+                                if write["phase"] == "Done" && write["status"] == 429 =>
+                            {
+                                assert!(owner_done.replace(write).is_none());
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(true)
+                },
+            );
+            proxied_owner(&rig, pod, &url, proxy, async |boxes| {
+                observe_waiter(&rig, slice, departure, pod, boxes).await
+            })
+            .await?;
+        }
+        if matches!(departure, Departure::Expiry) {
+            assert!(expired);
+        } else {
+            assert_eq!(
+                owner_done.expect("owner attempted Done"),
+                peer_done.expect("peer committed Done")
+            );
+        }
         Ok(())
     };
-    let result = tokio::time::timeout(Duration::from_secs(20), exercise).await;
+    let result = tokio::time::timeout(Duration::from_secs(20), exercise)
+        .await
+        .map_err(|_| "20s waiting for the sample, departure, replay and owner shutdown");
     rig.shutdown().await?;
     result?
 }
 
-// Hold the owner's final write until the other API commits the cancellation.
-async fn await_peer_completion(rig: &Rig, slice: &str, write: &Value) -> Test {
+async fn await_peer_completion(rig: &Rig, slice: &str, write: &Value) -> Test<Value> {
     let id = write["id"].as_str().unwrap();
+    let rev = write["rev"].as_u64().unwrap();
     tokio::time::timeout(Duration::from_millis(1500), async {
         loop {
             let fields = rig.fields(Key::Operation(slice, id)).await?;
             let saved: Value = serde_json::from_str(&fields["data"])?;
             if saved["phase"] == "Done" {
-                assert_eq!(&saved, write);
+                assert_eq!(saved["rev"], rev + 1);
                 let limit = rig
                     .fields(Key::QueueLimit(slice, &rig.inventory.org))
                     .await?;
                 assert_eq!(limit["queued_count"], "0");
-                return Test::Ok(());
+                return Test::Ok(saved);
             }
-            assert_eq!(saved["phase"], "Cancelling");
+            // A pipelined command can arrive before the cancellation is visible.
+            if saved["phase"] == "Waiting" {
+                assert_eq!(saved["rev"], rev - 1);
+            } else {
+                assert_eq!(saved["phase"], "Cancelling");
+                assert_eq!(&saved, write);
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await?
+    .await
+    .map_err(|_| "1500ms waiting for the peer's Done after the queue slot was released")?
 }
 
 async fn observe_waiter(
@@ -408,6 +469,7 @@ async fn observe_waiter(
 ) -> Test {
     use cp_autoscaler::effective;
     use cp_contracts::{redis::HashRecord, scheduling::CreateOperation};
+    use futures::FutureExt;
     use redis::AsyncCommands;
 
     let spec = json!({"image":"alpine","cpus":1,"memory_mib":1024,"disk_size_gb":10});
@@ -432,10 +494,17 @@ async fn observe_waiter(
         Departure::Cancellation => (429, 1),
         Departure::Expiry => (503, 1),
     };
-    let mut waiting = tokio::task::JoinSet::new();
-    waiting.spawn(response(request().json(&spec), status));
+    let waiting = response(request().json(&spec), status);
+    tokio::pin!(waiting);
     let mut db = rig.redis.clone();
-    wait_for_queued(rig, &limit).await?;
+    tokio::select! {
+        biased;
+        result = &mut waiting => {
+            result?;
+            return Err("Create completed before queue admission was observed".into());
+        }
+        result = wait_for_queued(rig, &limit) => result?,
+    }
     let record = rig.fields(Key::Operation(slice, &id)).await?;
     assert_eq!(
         response(request().json(&spec), 409).await?["code"],
@@ -447,8 +516,8 @@ async fn observe_waiter(
         "idempotency_request_mismatch"
     );
     assert_eq!(rig.fields(Key::Operation(slice, &id)).await?, record);
-    if let Some(result) = waiting.try_join_next() {
-        result??;
+    if let Some(result) = waiting.as_mut().now_or_never() {
+        result?;
         return Err("Create finished before its queue sample".into());
     }
     let mut pods = vec![pod.to_string()];
@@ -523,9 +592,10 @@ async fn observe_waiter(
         let box_id = first["box_id"].as_str().unwrap();
         response(rig.post(&format!("/{box_id}/stop")), 200).await?;
     }
-    let reply = tokio::time::timeout(Duration::from_secs(12), waiting.join_next())
-        .await?
-        .expect("one waiting Create")??;
+    let reply = tokio::time::timeout(Duration::from_secs(12), waiting)
+        .await
+        .map_err(|_| format!("12s waiting for the queued Create to return HTTP {status}"))?
+        .map_err(|err| format!("queued Create expected HTTP {status}: {err}"))?;
     let replay = response(request().json(&spec), status).await?;
     match departure {
         Departure::Promotion => {
@@ -768,11 +838,18 @@ async fn interrupted_queue_sample(rig: &Rig, slice: &str, pods: &[String]) -> Te
         Test::Ok(())
     };
     tokio::time::timeout(Duration::from_secs(3), async {
-        let (fault, result) = tokio::join!(proxy, read);
-        assert_eq!(fault.unwrap_err().to_string(), "interrupted queue read");
-        result
+        let fault = async {
+            let error = proxy.await.expect_err("proxy must interrupt ZRANGE");
+            if error.to_string() != "interrupted queue read" {
+                return Err(error);
+            }
+            Test::Ok(())
+        };
+        tokio::try_join!(fault, read)?;
+        Test::Ok(())
     })
-    .await?
+    .await
+    .map_err(|_| "3s waiting for ZRANGE interruption and RetryRead")?
 }
 
 pub(super) async fn assert_expired_waiter(rig: &Rig, id: &str, pod: &str, deadline: u64) -> Test {
@@ -803,14 +880,13 @@ async fn wait_for_queued(rig: &Rig, limit: &str) -> Test {
         }
         Test::Ok(())
     })
-    .await?
+    .await
+    .map_err(|_| "3s waiting for queued_count to become positive")?
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn autoscaler_counts_a_requeued_create_after_a_lost_reservation() -> Test {
-    use cp_autoscaler::effective;
-    use redis::AsyncCommands;
     use tokio::{net::TcpListener, sync::oneshot};
 
     let rig = Rig::start(
@@ -824,17 +900,13 @@ async fn autoscaler_counts_a_requeued_create_after_a_lost_reservation() -> Test 
     .await?;
     let key = Uuid::new_v4().to_string();
     let id = operation_id(&rig.inventory.org, "owner", Some(&key))?;
-    let slice = &operation_slice(&id);
-    let limit = queue::grant(&rig, slice, 0).await?;
-    super::commerce::plan(&rig, slice, 2).await?;
     let listener = TcpListener::bind(support::LOCAL).await?;
     let proxy = format!("redis://{}", listener.local_addr()?);
     let (ranked, selected) = oneshot::channel();
     let (resume, paused) = oneshot::channel();
     let mut pause = Some((ranked, paused));
-    let intercepted = id.clone();
-    let task = tokio::spawn(queue::intercept_writes(listener, async move |op: Value| {
-        if op["id"] == intercepted
+    let intercept = queue::intercept_writes(listener, async |op: Value| {
+        if op["id"] == id
             && op["phase"] == "Binding"
             && let Some((ranked, paused)) = pause.take()
         {
@@ -847,21 +919,48 @@ async fn autoscaler_counts_a_requeued_create_after_a_lost_reservation() -> Test 
             paused.await?;
         }
         Ok(true)
-    }));
-    let (cache, api, http) = queue::api_via(&rig, &proxy).await?;
+    });
+    let owner = proxied_owner(&rig, Uuid::new_v4(), &proxy, intercept, async |boxes| {
+        observe_requeue(&rig, boxes, &key, &id, selected, resume).await
+    });
+    let result = tokio::time::timeout(Duration::from_secs(20), owner).await;
+    rig.shutdown().await?;
+    result.map_err(|_| "20s waiting for requeue, promotion and owner shutdown")?
+}
+
+async fn observe_requeue(
+    rig: &Rig,
+    boxes: String,
+    key: &str,
+    id: &str,
+    selected: tokio::sync::oneshot::Receiver<(String, u64)>,
+    resume: tokio::sync::oneshot::Sender<()>,
+) -> Test {
+    use cp_autoscaler::effective;
+    use redis::AsyncCommands;
+
+    let slice = &operation_slice(id);
+    let limit = queue::grant(rig, slice, 0).await?;
+    commerce::plan(rig, slice, 2).await?;
     let spec = json!({"image":"alpine","cpus":1,"memory_mib":1024});
     let request = rig
         .client
-        .post(format!("http://{}/v1/boxes", http.addr()))
+        .post(boxes)
         .bearer_auth("owner")
-        .header("Idempotency-Key", &key)
+        .header("Idempotency-Key", key)
         .json(&spec);
-    let original = tokio::spawn(response(request, 201));
-    let (pod, deadline) = tokio::time::timeout(Duration::from_secs(3), selected).await??;
+    let original = response(request, 201);
+    tokio::pin!(original);
+    let (pod, deadline) = tokio::select! {
+        result = &mut original => {
+            result?;
+            return Err("Create completed before the reservation was paused".into());
+        }
+        result = tokio::time::timeout(Duration::from_secs(3), selected) =>
+            result.map_err(|_| "3s waiting for the first Binding write")??,
+    };
     // The other API consumes the last slot after ranking, before reservation.
-    let seed = super::commerce::keys(&rig, slice)
-        .find(|k| k != &key)
-        .unwrap();
+    let seed = commerce::keys(rig, slice).find(|k| k != key).unwrap();
     let winner = response(
         rig.post("").header("Idempotency-Key", seed).json(&spec),
         201,
@@ -869,10 +968,10 @@ async fn autoscaler_counts_a_requeued_create_after_a_lost_reservation() -> Test 
     .await?;
     resume.send(()).unwrap();
     let mut db = rig.redis.clone();
-    wait_for_queued(&rig, &limit).await?;
+    wait_for_queued(rig, &limit).await?;
 
     let at = now();
-    let source = source(&rig);
+    let source = source(rig);
     let slices = queue_slices();
     let pods = [pod];
     let reading = source
@@ -898,7 +997,7 @@ async fn autoscaler_counts_a_requeued_create_after_a_lost_reservation() -> Test 
 
     let box_id = winner["box_id"].as_str().unwrap();
     response(rig.post(&format!("/{box_id}/stop")), 200).await?;
-    original.await??;
+    original.await?;
     assert!(
         source
             .sample(&pods, &slices, now())
@@ -907,9 +1006,5 @@ async fn autoscaler_counts_a_requeued_create_after_a_lost_reservation() -> Test 
             .is_empty()
     );
     assert_eq!(db.hget::<_, _, u64>(&limit, "queued_count").await?, 0);
-    http.shutdown().await?;
-    api.shutdown().await;
-    cache.close().await?;
-    task.abort();
-    rig.shutdown().await
+    Ok(())
 }

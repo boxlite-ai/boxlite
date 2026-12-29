@@ -108,7 +108,7 @@ class Report:
         scope = self.root["scope"]
         selected = set(scope["modules"])
         try:
-            declared = set(run.discover())
+            declared = set(run.discover(strict=True))
         except ValueError:
             self.emit(2, "scope", "UNVERIFIED")
             return
@@ -141,7 +141,14 @@ class Report:
     def inventory(self):
         expected = self.root["expected"]
         sources, checks = self.evidence(expected["pool"], expected["source"])
-        checks.extend([expected["batch"] == self.batch, expected["phase"] == self.phase,
+        # The proof key has no role field. The inventory needs its own proof
+        # before any of the pool rows or slice lists can be evaluated.
+        pool = self.root["pool"]
+        source = expected["source"]
+        checks.extend([all(source not in (row["approved"], row["observed"])
+                           for row in pool["rows"] if row["object"] == expected["pool"]),
+                       all(source != pool[link]["source"] for link in schema.POOL_LISTS),
+                       expected["batch"] == self.batch, expected["phase"] == self.phase,
                        bool(expected["api"]), len(expected["scalers"]) == 2])
         if self.phase in ("bootstrap", "bound"):
             checks.append(not expected["runners"])

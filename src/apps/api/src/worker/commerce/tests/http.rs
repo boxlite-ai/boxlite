@@ -17,7 +17,7 @@ async fn lost_reply_retries_all_three_lifecycle_periods() -> Test {
     use crate::{Action, store::lifecycle::LifecycleStore};
     let f = Fixture::start().await?;
     f.boxes(1..=1, 1000).await?;
-    let store = LifecycleStore::new(f.db.clone(), "east".into(), 8)?;
+    let store = LifecycleStore::primary(f.db.clone(), "east".into(), 8)?;
     for action in [Action::Stop, Action::Start, Action::Delete] {
         let (op, result) = lifecycle::transition_at(&f, action, 1).await?;
         store.intend(&op).await?;

@@ -305,4 +305,4 @@ impl Accounts {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

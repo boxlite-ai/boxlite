@@ -1,6 +1,6 @@
 use super::*;
 use cp_valkey::Valkey;
-use std::{env, sync::Arc};
+use std::{env, fs, io, path::PathBuf, sync::Arc};
 use tokio::time::{Duration, sleep};
 
 type Test = Result<(), Box<dyn std::error::Error + Send + Sync>>;
@@ -13,6 +13,24 @@ async fn evict(cache: &Cache, key: Key<'_>) -> Test {
 }
 
 mod schema;
+
+const MIGRATIONS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../migrations");
+
+// The empty-schema control and the full account fixture must exercise the
+// same candidate, including migrations with a shared numeric prefix.
+pub(crate) fn candidate_migrations() -> io::Result<Vec<PathBuf>> {
+    let mut files = fs::read_dir(MIGRATIONS)?
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    files.retain(|path| path.extension().is_some_and(|ext| ext == "sql"));
+    files.sort();
+    assert!(
+        files
+            .iter()
+            .any(|path| path.ends_with("0005_runner_certificate.sql"))
+    );
+    Ok(files)
+}
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL and Envoy"]

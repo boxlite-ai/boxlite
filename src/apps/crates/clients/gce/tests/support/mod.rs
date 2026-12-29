@@ -72,6 +72,11 @@ pub fn sign(key: &EncodingKey, claims: &Value) -> Vec<u8> {
 }
 
 pub async fn google(id: &str) -> (recorder::Server, Cloud, EncodingKey, Value) {
+    let (server, port, key, claims) = google_server(id).await;
+    (server, Cloud::loopback(port).unwrap(), key, claims)
+}
+
+pub async fn google_server(id: &str) -> (recorder::Server, u16, EncodingKey, Value) {
     let private = RsaPrivateKey::new(&mut OsRng, 2048).unwrap();
     let keys = json!({"keys":[{"kid":"fixture","alg":"RS256","use":"sig","kty":"RSA",
         "n":URL_SAFE_NO_PAD.encode(private.n().to_bytes_be()),"e":URL_SAFE_NO_PAD.encode(private.e().to_bytes_be())}]});
@@ -111,6 +116,5 @@ pub async fn google(id: &str) -> (recorder::Server, Cloud, EncodingKey, Value) {
     .await;
     let address: std::net::SocketAddrV4 =
         server.url.strip_prefix("http://").unwrap().parse().unwrap();
-    let cloud = Cloud::loopback(address.port()).unwrap();
-    (server, cloud, key, claims)
+    (server, address.port(), key, claims)
 }

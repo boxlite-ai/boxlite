@@ -76,10 +76,15 @@ without network access.
 | --- | --- | --- |
 | [Release inputs](../deploy/tests/test_readiness.py) | Missing and conflicting observations, API setting references and slice differences on both replicas | Actual mounted files, process settings and source mappings |
 | [Runner startup](../deploy/tests/test_native_boot.py) | Certificate checks precede disk mounting. A failed capacity check leaves a fresh disk unbound. | VM identity, storage, registration and current capacity |
-| [Database schema](../api/src/store/accounts/tests/schema.rs) | An empty schema gains the Runner certificate table from migration 0005. The account query still needs its own tables. | Tables and permissions on the selected primary |
+| [Database schema](../api/src/store/accounts/tests/schema.rs) | The historical four files and the full candidate both lack account tables. Only the candidate contains `0005_runner_certificate.sql`. | Tables and permissions on the selected primary |
 | [HTTPS access](../api/src/service/tests/accounts.rs) | Synthetic accounts, organisation isolation, permissions, connection reuse and cache expiry | Actual account access and upstream availability |
 | [Box limits](../tests/tests/box_lifecycle.rs) | CPU, memory and disk boundaries, two API instances competing for one grant and release after Delete | Approved limits and current usage |
 | [Waiting requests](../tests/tests/box_lifecycle/native.rs) | HTTP Create, Pod queue entries and Autoscaler demand through Envoy | Actual Pod discovery, grants and scaling actions |
+
+Both the empty-schema check and the account fixture apply every candidate
+SQL file in filename order. The HTTPS tests use a protected operation to
+check authentication and cache expiry. A successful configuration read
+alone cannot establish the caller's identity.
 
 Look for `native::autoscaler_waiter_slice_00` through
 `native::autoscaler_waiter_slice_15` in `tests.log`. Each case exercises
@@ -90,6 +95,22 @@ three independent exits from a one-slot queue.
 | Stop frees capacity | 201 with the same Box | 0 |
 | A peer lowers the grant before Stop | 429 `resource_exhausted` | 0 |
 | The queue deadline passes | 503 `no_capacity` | 0 |
+
+The [cancellation test](../tests/tests/box_lifecycle/native.rs) pauses the
+owner's next command, including a poll, so the peer can finish first.
+The [queue write](../api/src/store/operation.lua) releases the slot when
+the request leaves `Waiting`.
+
+```text
+Owner API and test proxy              Queue shard                 Peer API
+Forward Cancelling ─────────────────► revision r
+                                      slots in use 1 → 0
+Hold the next owner command           Done, revision r+1 ◄──────── commit
+Check Done and zero slots in use ◄─── within 1.5 seconds
+Resume and send the same Done ──────► no second release
+```
+
+Timeouts identify the slice, exit path and expected condition.
 
 The tests supply Pod identities and use an in-memory runtime. They check
 the [queue contract](../api/README.md#how-the-autoscaler-reads-waiting-requests)

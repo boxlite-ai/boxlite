@@ -1,5 +1,6 @@
 """Explicitly scoped Pulumi invocation. The release entry point owns the environment lock."""
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack, contextmanager
 from contextvars import copy_context
 from graphlib import TopologicalSorter
 import hashlib
@@ -15,6 +16,7 @@ from infra import isolation
 from infra.isolation import namespace as namespace
 
 ROOT = Path(__file__).resolve().parent
+REPOSITORY = Path(__file__).absolute().parents[3].resolve()
 DEPENDENCIES = {
     "network": (),
     "gke": ("network",),
@@ -25,38 +27,54 @@ DEPENDENCIES = {
 }
 
 
-def _stack_files(path):
+@contextmanager
+def _directory(name, *children, parent=None):
+    # Pin each directory before reading its children. A path replacement
+    # during enumeration cannot redirect later operations.
+    with ExitStack() as opened:
+        for part in (name, *children):
+            parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            opened.callback(os.close, parent)
+        yield parent
+
+
+def _regular_stack_files(folder, name):
+    stack = os.stat(name, dir_fd=folder, follow_symlinks=False)
     try:
-        project = stat.S_ISREG(path.with_name("Pulumi.yaml").stat().st_mode)
+        project = os.stat("Pulumi.yaml", dir_fd=folder, follow_symlinks=False)
     except FileNotFoundError:
-        project = False
-    return path, project, stat.S_ISLNK(path.lstat().st_mode)
+        return False
+    return stat.S_ISREG(stack.st_mode) and stat.S_ISREG(project.st_mode)
 
 
-def _read_catalog():
+def _strict_catalog():
     # Path.glob skips unreadable directories. Read all metadata before
     # validating any declaration so an invalid project cannot mask an I/O error.
     stacks = []
-    with os.scandir(ROOT) as modules:
+    with _directory(REPOSITORY, *ROOT.relative_to(REPOSITORY).parts) as root, os.scandir(root) as modules:
         for module in modules:
-            if not module.is_dir():
+            if not module.is_dir(follow_symlinks=False):
                 continue
-            with os.scandir(module.path) as files:
+            with _directory(module.name, parent=root) as folder, os.scandir(folder) as files:
                 for entry in files:
-                    path = Path(entry.path)
+                    path = Path(module.name) / entry.name
                     if path.match("Pulumi.*.yaml"):
-                        stacks.append(_stack_files(path))
+                        stacks.append((path, _regular_stack_files(folder, entry.name)))
     return stacks
 
 
-def discover():
+def discover(*, strict=False):
     """Read the project catalog. An absent Stack is never provisioned implicitly."""
+    # Only the offline report distinguishes I/O errors from missing declarations.
+    stacks = _strict_catalog() if strict else (
+        (path, path.with_name("Pulumi.yaml").is_file() and not path.is_symlink())
+        for path in ROOT.glob("*/Pulumi.*.yaml")
+    )
     declared = set()
-    for path, project, symlink in _read_catalog():
+    for path, valid in stacks:
         module = path.parent.name
         env = path.name.removeprefix("Pulumi.").removesuffix(".yaml")
-        if (not re.fullmatch(r"[a-z][a-z0-9-]*", env) or module not in DEPENDENCIES
-                or not project or symlink):
+        if not re.fullmatch(r"[a-z][a-z0-9-]*", env) or module not in DEPENDENCIES or not valid:
             raise ValueError(f"invalid or unregistered Stack declaration: {path.name}")
         declared.add((env, module))
     if not declared or set(DEPENDENCIES) != {m for _, m in declared}:

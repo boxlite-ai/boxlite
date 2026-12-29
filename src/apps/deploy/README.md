@@ -736,8 +736,9 @@ and `null` for unknown checks.
 | `updated` | Add the configuration transition and `runners` observations for each expected Runner. |
 | `trial` | Include Runners and organisations. Supply `queues` for each organisation, approved version and [slice](../api/README.md#how-the-autoscaler-reads-waiting-requests). |
 
-Keep the approved inventory independent of the observations. For full
-input shapes, see the [synthetic examples](tests/test_readiness.py).
+Give the [inventory](tests/test_readiness.py) its own approval record.
+Reusing a source from a row or slice list on that pool causes `MISMATCH`
+and stops comparisons that depend on the inventory.
 
 Supply one queue record per organisation and slice at that organisation's
 approved version. A second version for the same slice causes a `MISMATCH`
@@ -762,9 +763,12 @@ a matching `batch` and `rows` equal to the number of preceding records.
 | Final `code` 1 | Resolve discrepancies or missing evidence using the affected object's reason and owner. |
 | `INPUT_INVALID` or absent final record | Reject the report. Correct the input or retry after resolving the I/O failure. |
 
-Only codes 0 and 1 produce a completed report. If the local module catalogue
-is readable but its declarations fail validation, the scope is `UNVERIFIED`
-and the report ends with code 1.
+Only codes 0 and 1 produce a completed report. The offline reader checks
+each module inside the repository without following symbolic links.
+
+Each module directory must contain regular files for `Pulumi.yaml` and
+the Stack declaration. A missing entry, a link or a directory in place
+of a file leaves the scope `UNVERIFIED` with code 1.
 
 The reader exits 2 for invalid input such as `{}` or an I/O error while
 reading the catalogue. A read error takes precedence even when another

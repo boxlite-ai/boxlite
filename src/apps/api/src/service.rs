@@ -32,7 +32,11 @@ struct Clients {
 
 impl Clients {
     async fn connect(cfg: &Config) -> io::Result<Self> {
-        let cloud = Arc::new(gce::Cloud::new(cfg.settings.rpc.timeout)?);
+        let cloud = Arc::new(cfg.cloud()?);
+        #[cfg(test)]
+        if let Some(probe) = &cfg.cloud_probe {
+            probe.created.send(Arc::downgrade(&cloud)).unwrap();
+        }
         let token = cfg.token.clone();
         let commerce = Commerce::new(
             &cfg.public,
@@ -97,6 +101,8 @@ struct Authority {
     accounts: Accounts,
     pool: gce::Pool,
     cloud: Arc<gce::Cloud>,
+    #[cfg(test)]
+    cloud_probe: Option<tests::CloudProbe>,
 }
 
 #[async_trait::async_trait]
@@ -121,6 +127,10 @@ impl Access for Authority {
         &self,
         registration: &RegisterRunnerRequest,
     ) -> ResultOf<VerifiedRunner> {
+        #[cfg(test)]
+        if let Some(probe) = &self.cloud_probe {
+            probe.inspected.send(Arc::downgrade(&self.cloud)).unwrap();
+        }
         let result = async {
             let vm = self
                 .cloud

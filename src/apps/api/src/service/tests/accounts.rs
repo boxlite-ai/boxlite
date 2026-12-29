@@ -112,15 +112,12 @@ pub(in crate::service) async fn isolated_schema(cfg: &mut Config) -> Test<Schema
             .await?,
         name
     );
-    sqlx::raw_sql(concat!(
-        include_str!("../../../../migrations/0001_control_plane.sql"),
-        include_str!("../../../../migrations/0002_scaler.sql"),
-        include_str!("../../../../migrations/0003_box_operations.sql"),
-        include_str!("../../../../migrations/0004_commerce.sql"),
-        include_str!("../../../../migrations/0005_runner_certificate.sql"),
-    ))
-    .execute(db.pool())
-    .await?;
+    // Run only the repository migrations selected by the test fixture.
+    for path in crate::store::accounts::tests::candidate_migrations()? {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(fs::read_to_string(path)?))
+            .execute(db.pool())
+            .await?;
+    }
     sqlx::raw_sql(ACCOUNT_SCHEMA).execute(db.pool()).await?;
     sqlx::query(r#"INSERT INTO "user"(id,name,"publicKeys") VALUES ('member','Member','[]')"#)
         .execute(db.pool())
@@ -174,7 +171,11 @@ async fn account(
     Ok(())
 }
 
-async fn expect_error(request: RequestBuilder, status: u16, code: &str) -> Test {
+pub(in crate::service) async fn expect_error(
+    request: RequestBuilder,
+    status: u16,
+    code: &str,
+) -> Test {
     let response = request.send().await?;
     let actual = response.status();
     let body = response.json::<Value>().await?;
@@ -223,8 +224,8 @@ async fn deadline(cache: &Valkey, key: &str) -> Test<Deadline> {
     assert!((1..=30_000).contains(&expiry.saturating_sub(crate::now())));
     let (now, remaining) = cache_time_and_ttl(cache, key).await?;
     assert!((1..=30_000).contains(&remaining));
-    // The API stores an absolute deadline but sends a relative PX duration
-    // to the shard. Keep the two wall clocks independent.
+    // Compare the embedded deadline on the API clock and physical expiry
+    // on the shard clock. A cache entry can outlive its usable value.
     Ok(Deadline {
         embedded: expiry,
         physical: now + remaining as u64,
@@ -236,6 +237,22 @@ async fn check_expired(cache: &Valkey, key: &str, expiry: Deadline) -> Test {
     assert!(crate::now() >= expiry.embedded);
     assert!(now >= expiry.physical);
     assert_eq!(remaining, -2);
+    Ok(())
+}
+
+// For a new credential without a key expiry, fill.lua derives PX from the
+// API's absolute deadline and the shard clock. Verify that deadline before
+// comparing relative TTLs on a shard that may still be behind the API.
+async fn check_credential_fill(cache: &Valkey, key: &str, start: u64, end: u64) -> Test {
+    let (shard, remaining) = cache_time_and_ttl(cache, key).await?;
+    assert!(remaining > 0);
+    let expires = shard + remaining as u64;
+    assert!((start + 30_000..=end + 30_000).contains(&expires));
+    if shard < end {
+        timeout(Wait::from_secs(1), sleep(Wait::from_millis(end - shard))).await?;
+    }
+    let entry = deadline(cache, key).await?;
+    assert_eq!(entry.embedded, expires);
     Ok(())
 }
 
@@ -343,6 +360,7 @@ async fn account_reader_requires_key_and_limit_column_access() -> Test {
     let schema = isolated_schema(&mut cfg).await?;
     let owner = Database::connect(&schema.url, &Default::default()).await?;
     let name = &schema.name;
+    // Both identifiers come from the local UUID of the isolated schema.
     let role = format!("reader_{name}");
     let mut url = url::Url::parse(&schema.url)?;
     assert_eq!(url.path(), "/cp");
@@ -351,14 +369,14 @@ async fn account_reader_requires_key_and_limit_column_access() -> Test {
     let env = Uuid::new_v4().simple().to_string();
     cfg.pool.env = env.clone();
     cfg.settings.environment = env.clone();
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         r#"CREATE ROLE {role} NOLOGIN;
            GRANT USAGE ON SCHEMA {name} TO {role};
            GRANT SELECT (id,role) ON {name}."user" TO {role};
            GRANT SELECT ("organizationId","userId") ON {name}.organization_user TO {role};
            GRANT SELECT (id, suspended, max_cpu_per_box, max_memory_per_box)
              ON {name}.organization TO {role};"#
-    ))
+    )))
     .execute(owner.pool())
     .await?;
     // Remove the isolated grants and role even when an assertion fails.
@@ -368,30 +386,41 @@ async fn account_reader_requires_key_and_limit_column_access() -> Test {
             .fetch_one(clients.db.pool())
             .await?;
         assert_eq!(scope, (role.clone(), name.clone()));
-        let accounts = Accounts {
-            db: clients.db.clone(),
-            cache: crate::store::Cache::new(
+        let accounts = Accounts::new(
+            clients.db.clone(),
+            crate::store::Cache::new(
                 clients.cache.clone(),
                 env.clone(),
                 cfg.pool.region.clone(),
                 cfg.settings.ledger_epoch,
             )?,
-        };
+        );
         let (boxes, ingress) = cfg.boxes(&clients)?;
         let servers = Listeners::bind(&boxes, ingress).await?;
         let http = ca.http(servers.https_addr())?;
-        let url = format!("https://{API}:{}/v1/config", servers.https_addr().port());
-        let config = || http.get(&url).bearer_auth(&schema.writer);
-        expect_error(config(), 503, "scheduler_unavailable").await?;
+        let api = format!("https://{API}:{}/v1", servers.https_addr().port());
+        let probe = || {
+            http.delete(format!("{api}/boxes/000000000001"))
+                .bearer_auth(&schema.writer)
+        };
+        expect_error(probe(), 503, "scheduler_unavailable").await?;
         let credential = credential_key(&env, &schema.writer)?;
         assert_eq!(ttl(&clients.cache, &credential).await?, -2);
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"GRANT SELECT ("organizationId","userId","keyHash",permissions,"expiresAt")
                ON {name}.api_key TO {role}"#
-        ))
+        )))
         .execute(owner.pool())
         .await?;
-        assert_eq!(config().send().await?.status(), 200);
+        expect_error(probe(), 403, "forbidden").await?;
+        assert_eq!(
+            http.get(format!("{api}/config"))
+                .bearer_auth(&schema.writer)
+                .send()
+                .await?
+                .status(),
+            200
+        );
         let identity = accounts.authenticate(&schema.writer).await?;
         assert_eq!(identity.org_id, schema.org);
         assert_eq!(identity.caller_id, "member");
@@ -399,9 +428,9 @@ async fn account_reader_requires_key_and_limit_column_access() -> Test {
         let limits = Key::BoxLimits(&schema.org).name(&env)?;
         assert_eq!(accounts.limits(&schema.org).await.unwrap_err().status, 503);
         assert_eq!(ttl(&clients.cache, &limits).await?, -2);
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "GRANT SELECT (max_disk_per_box) ON {name}.organization TO {role}"
-        ))
+        )))
         .execute(owner.pool())
         .await?;
         assert_eq!(
@@ -420,7 +449,7 @@ async fn account_reader_requires_key_and_limit_column_access() -> Test {
     .catch_unwind()
     .await;
     schema.cleanup().await?;
-    sqlx::query(&format!("DROP ROLE {role}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP ROLE {role}")))
         .execute(owner.pool())
         .await?;
     owner.close().await?;
@@ -578,14 +607,17 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
             .header("Idempotency-Key", &stop_id)
     };
     let delete = |key: &str| http.delete(&url).bearer_auth(key);
-    expect_error(http.get(&url), 401, "unauthorized").await?;
+    assert_eq!(http.get(&url).send().await?.status(), 401);
+    expect_error(http.delete(&url), 401, "unauthorized").await?;
     for key in ["unknown", "expired", "suspended", "nonmember"] {
         expect_error(create(key), 401, "unauthorized").await?;
         let credential = credential_key(&namespace, key)?;
         assert_eq!(ttl(&clients.cache, &credential).await?, -2);
     }
     assert_eq!(config(writer).send().await?.status(), 200);
+    let started = crate::now();
     let read = http.get(&url).bearer_auth("reader").send().await?;
+    let finished = crate::now();
     assert_eq!(read.status(), 200);
     assert_eq!(read.json::<Value>().await?["status"], "stopped");
     expect_error(http.get(&url).bearer_auth("peer"), 404, "not_found").await?;
@@ -654,6 +686,7 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
 
     let digest = format!("{:x}", Sha256::digest(b"reader"));
     let credential = Key::Credential(&digest).name(&namespace)?;
+    check_credential_fill(&clients.cache, &credential, started, finished).await?;
     let key_ttl = ttl(&clients.cache, &credential).await?;
     let limit_ttl = ttl(&clients.cache, &limits).await?;
     let reader_expiry = deadline(&clients.cache, &credential).await?;
@@ -672,6 +705,9 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
         .await?;
     // A delayed cache write can leave bytes on the shard past the embedded expiry.
     account(db, "delayed", org, "member", "{}", Some(3000)).await?;
+    // Config can be public. A key without delete permission must authenticate
+    // before the protected operation returns forbidden, without scheduling.
+    expect_error(delete("delayed"), 403, "forbidden").await?;
     assert_eq!(config("delayed").send().await?.status(), 200);
     let delayed = credential_key(&namespace, "delayed")?;
     let delayed_expiry = deadline(&clients.cache, &delayed).await?;
@@ -679,6 +715,7 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     let extended = clients.cache.pipeline(vec![extend], Effect::Write).await?;
     assert_eq!(redis::from_redis_value::<i64>(&extended[0])?, 1);
     account(db, "short", org, "member", "{}", Some(3000)).await?;
+    expect_error(delete("short"), 403, "forbidden").await?;
     assert_eq!(config("short").send().await?.status(), 200);
     let short_hash = format!("{:x}", Sha256::digest(b"short"));
     let short = Key::Credential(&short_hash).name(&namespace)?;
@@ -695,8 +732,10 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     let expires = Instant::now() + Wait::from_millis(short_ttl as u64 + 25);
     // Hits must preserve both deadlines, even after the primary has changed.
     sleep(Wait::from_secs(1)).await;
-    assert_eq!(config("reader").send().await?.status(), 200);
-    assert_eq!(config("short").send().await?.status(), 200);
+    for key in ["reader", "short"] {
+        expect_error(delete(key), 403, "forbidden").await?;
+        assert_eq!(config(key).send().await?.status(), 200);
+    }
     assert_eq!(
         deadline(&clients.cache, &short).await?.embedded,
         short_expiry.embedded
@@ -718,12 +757,12 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     assert!((1..limit_ttl).contains(&limit_left));
     sleep_until(expires).await;
     check_expired(&clients.cache, &short, short_expiry).await?;
-    expect_error(config("short"), 401, "unauthorized").await?;
+    expect_error(delete("short"), 401, "unauthorized").await?;
     assert_eq!(ttl(&clients.cache, &short).await?, -2);
     let (now, remaining) = cache_time_and_ttl(&clients.cache, &delayed).await?;
     assert!(crate::now() >= delayed_expiry.embedded);
     assert!(now >= delayed_expiry.physical && remaining > 0);
-    expect_error(config("delayed"), 401, "unauthorized").await?;
+    expect_error(delete("delayed"), 401, "unauthorized").await?;
 
     // Exercise the cached one-CPU policy while the primary already allows two.
     for (cpus, milli, memory, disk) in [
@@ -780,8 +819,8 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     sleep_until(original_expiry).await;
     check_expired(&clients.cache, &credential, reader_expiry).await?;
     check_expired(&clients.cache, &limits, limit_expiry).await?;
-    expect_error(config("reader"), 401, "unauthorized").await?;
-    expect_error(config("short"), 401, "unauthorized").await?;
+    expect_error(delete("reader"), 401, "unauthorized").await?;
+    expect_error(delete("short"), 401, "unauthorized").await?;
     // A fresh account limit admits the original two-CPU request.
     let admin = Queue::new(&namespace, org, "operator", &create_id, &pod)?;
     for (grant, key) in [(&queue, writer), (&admin, "admin")] {
@@ -798,6 +837,7 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     let cold = credential_key(&namespace, "cold")?;
     assert_eq!(ttl(&clients.cache, &cold).await?, -2);
     clients.db.close().await?;
+    expect_error(delete(writer), 403, "forbidden").await?;
     assert_eq!(config(writer).send().await?.status(), 200);
     expect_error(create("cold"), 503, "scheduler_unavailable").await?;
     assert_eq!(ttl(&clients.cache, &cold).await?, -2);
@@ -806,7 +846,7 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     assert_eq!(calls.hold.load(Ordering::Relaxed), 0);
     assert_eq!(calls.submit.load(Ordering::Relaxed), 0);
     clients.cache.close().await?;
-    expect_error(config(writer), 503, "scheduler_unavailable").await?;
+    expect_error(delete(writer), 503, "scheduler_unavailable").await?;
     drop(servers);
     boxes.shutdown().await;
     // Each outbound handle shares its own shutdown state with the process owner.
@@ -831,13 +871,27 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     let (boxes, ingress) = restored.boxes(&clients)?;
     let servers = Listeners::bind(&boxes, ingress).await?;
     let http = ca.http(servers.https_addr())?;
-    let url = format!("https://{API}:{}/v1/config", servers.https_addr().port());
+    let api = format!("https://{API}:{}/v1", servers.https_addr().port());
     let fresh = Uuid::new_v4().to_string();
     account(clients.db.pool(), &fresh, org, "member", "{}", None).await?;
     for key in ["cold", &fresh] {
         let credential = credential_key(&namespace, key)?;
         assert_eq!(ttl(&clients.cache, &credential).await?, -2);
-        assert_eq!(http.get(&url).bearer_auth(key).send().await?.status(), 200);
+        let request = http
+            .delete(format!("{api}/boxes/000000000001"))
+            .bearer_auth(key);
+        let started = crate::now();
+        expect_error(request, 403, "forbidden").await?;
+        let finished = crate::now();
+        assert_eq!(
+            http.get(format!("{api}/config"))
+                .bearer_auth(key)
+                .send()
+                .await?
+                .status(),
+            200
+        );
+        check_credential_fill(&clients.cache, &credential, started, finished).await?;
         assert!((1..=30_000).contains(&ttl(&clients.cache, &credential).await?));
     }
     drop(servers);

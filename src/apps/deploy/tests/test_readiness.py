@@ -358,36 +358,82 @@ class Readiness(TestCase):
         scan = os.scandir
 
         def deny_network(path):
-            if Path(path) == run.ROOT / "network":
+            if os.path.samestat(os.stat(path), (run.ROOT / "network").stat()):
                 raise PermissionError(SENTINEL)
             return scan(path)
 
         with self.subTest(read="module"), patch("os.scandir", deny_network):
             self.check(raw, 2)
 
-        stat = Path.stat
+        stat = os.stat
 
         def project_stat(path, **kwargs):
-            if path == denied:
+            if path == denied.name and os.path.samestat(os.fstat(kwargs["dir_fd"]), stat(denied.parent)):
                 raise PermissionError(SENTINEL)
             return stat(path, **kwargs)
 
-        with TemporaryDirectory() as tmp, patch.object(run, "ROOT", Path(tmp)):
+        with (TemporaryDirectory() as tmp, patch.object(run, "REPOSITORY", Path(tmp)),
+              patch.object(run, "ROOT", Path(tmp) / "infra")):
+            run.ROOT.mkdir()
             for name in run.DEPENDENCIES:
                 folder = run.ROOT / name
                 folder.mkdir()
                 (folder / "Pulumi.yaml").touch()
                 (folder / "Pulumi.ultra.yaml").touch()
             self.check(raw, 0)
+            stack = run.ROOT / "network" / "Pulumi.ultra.yaml"
+            stack.unlink()
+            self.find(self.check(raw, 1), "scope", "UNVERIFIED")
+            with self.subTest(declaration="directory"):
+                stack.mkdir()
+                self.find(self.check(raw, 1), "scope", "UNVERIFIED")
+            stack.rmdir()
+            with self.subTest(declaration="symlink"):
+                stack.symlink_to("Pulumi.yaml")
+                self.find(self.check(raw, 1), "scope", "UNVERIFIED")
+            stack.unlink()
+            stack.touch()
             # Exchange faults so the outcome is independent of directory order.
             for missing, peer in [("network", "gke"), ("gke", "network")]:
                 manifest = run.ROOT / missing / "Pulumi.yaml"
                 manifest.unlink()
                 self.find(self.check(raw, 1), "scope", "UNVERIFIED")
                 denied = run.ROOT / peer / "Pulumi.yaml"
-                with self.subTest(missing=missing), patch.object(Path, "stat", project_stat):
+                with self.subTest(missing=missing), patch("os.stat", project_stat):
                     self.check(raw, 2)
                 manifest.touch()
+            self.check(raw, 0)
+            module = run.ROOT / "network"
+            with TemporaryDirectory() as outside:
+                for target in (module, module / "Pulumi.yaml", module / "Pulumi.ultra.yaml"):
+                    with self.subTest(link=target.name):
+                        moved = target.rename(Path(outside) / target.name)
+                        target.symlink_to(moved, target_is_directory=moved.is_dir())
+                        try:
+                            self.find(self.check(raw, 1), "scope", "UNVERIFIED")
+                        finally:
+                            target.unlink()
+                            moved.rename(target)
+
+                # Replace the path as enumeration begins. The active scan
+                # must still see the original directory. A fresh scan must fail.
+                identity = module.stat()
+                saved = Path(outside) / "saved"
+                replacement = Path(outside) / "empty"
+                replacement.mkdir()
+
+                def replace_at_scan(directory):
+                    if os.path.samestat(os.stat(directory), identity):
+                        module.rename(saved)
+                        module.symlink_to(replacement, target_is_directory=True)
+                    return scan(directory)
+
+                with patch("os.scandir", replace_at_scan):
+                    self.check(raw, 0)
+                self.assertTrue(module.is_symlink())
+                self.find(self.check(raw, 1), "scope", "UNVERIFIED")
+                module.unlink()
+                saved.rename(module)
             self.check(raw, 0)
 
     def test_malformed_requests_fail_without_echo(self):
@@ -455,6 +501,25 @@ class Readiness(TestCase):
                 self.check(subset, 2)
 
         base = request()
+        without_inventory = deepcopy(base)
+        without_inventory["evidence"].remove(proof(without_inventory, "Pool", "Inventory"))
+        self.find(self.check(without_inventory, 1), "expected", "UNVERIFIED")
+        pool = without_inventory["pool"]
+        inventory = row(pool["rows"], "inventory")
+        lists = [pool[link]["source"] for link in ("approved", "compiled", "immutable", "active")]
+        for source in (inventory["observed"], inventory["approved"], *lists):
+            with self.subTest(inventory=source):
+                without_inventory["expected"]["source"] = source
+                records = self.check(without_inventory, 1)
+                self.find(records, "expected", "MISMATCH")
+                self.assertFalse(any(r["object"] == "expected" and r["reason"] == "MATCH" for r in records))
+                self.assertEqual({r["ac"] for r in records if r["layer"] == "离线"}, {"AC1", "AC2"})
+                self.assertFalse(any(r["reason"].startswith("SLICES_") for r in records))
+        # An identical label on another object has its own proof.
+        independent = deepcopy(base)
+        proof(independent, "Pool", "Inventory")["source"] = "Map"
+        independent["expected"]["source"] = "Map"
+        self.find(self.check(independent, 0), "expected", "MATCH")
         for name, value in [("batch", "B2"), ("phase", "scope"), ("object", "S1"),
                             ("at", "2026-01-01T00:00:01Z"), ("until", base["asOf"]), ("mapped", None)]:
             root = deepcopy(base)

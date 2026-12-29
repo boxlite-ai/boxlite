@@ -11,6 +11,12 @@ pub(crate) mod accounts;
 pub(super) type Test<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub(super) const API: &str = "api.ultra.internal";
 
+pub(super) struct CloudProbe {
+    pub port: u16,
+    pub created: tokio::sync::mpsc::UnboundedSender<std::sync::Weak<gce::Cloud>>,
+    pub inspected: tokio::sync::mpsc::UnboundedSender<std::sync::Weak<gce::Cloud>>,
+}
+
 pub(super) struct Issuer(Certificate, KeyPair);
 
 impl Issuer {
