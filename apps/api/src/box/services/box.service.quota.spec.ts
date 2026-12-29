@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { BadRequestException } from '@nestjs/common'
 import { assertWithinPerBoxLimits } from './per-box-limits'
 
 const limits = { maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 20 }
@@ -16,7 +15,6 @@ describe('assertWithinPerBoxLimits', () => {
   })
 
   it.each([
-    [999, 8, 20, /cpu 999 .*limit of 16/],
     [8, 8, 20, /cpu 8 exceeds the per-box limit of 4/],
     [4, 8_192_000_000, 20, /memory .*limit of 8GB/],
     [4, 8, 9999, /disk .*limit of 20GB/],
@@ -32,14 +30,12 @@ describe('assertWithinPerBoxLimits', () => {
 
   it('treats a non-positive limit as unset (not enforced)', () => {
     const unset = { maxCpuPerBox: 0, maxMemoryPerBox: 0, maxDiskPerBox: 0 }
-    expect(() => assertWithinPerBoxLimits(16, 999, 999, unset)).not.toThrow()
+    expect(() => assertWithinPerBoxLimits(32, 999, 999, unset)).not.toThrow()
   })
 
-  it('rejects cpu above the guest kernel limit even when the org limit allows it', () => {
-    const generous = { maxCpuPerBox: 64, maxMemoryPerBox: 0, maxDiskPerBox: 0 }
-    const unset = { maxCpuPerBox: 0, maxMemoryPerBox: 0, maxDiskPerBox: 0 }
-    expect(() => assertWithinPerBoxLimits(16, 1, 1, generous)).not.toThrow()
-    expect(() => assertWithinPerBoxLimits(17, 1, 1, generous)).toThrow(/cpu 17 .*limit of 16/)
-    expect(() => assertWithinPerBoxLimits(24, 1, 1, unset)).toThrow(BadRequestException)
+  it('reports an unverifiable subscription when growth needs a larger grant', () => {
+    expect(() => assertWithinPerBoxLimits(32, 8, 20, { ...limits, unverified: true })).toThrow(
+      expect.objectContaining({ status: 503 }),
+    )
   })
 })

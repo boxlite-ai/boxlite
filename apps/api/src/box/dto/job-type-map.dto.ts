@@ -7,6 +7,7 @@
 import { JobType } from '../enums/job-type.enum'
 import { ResourceType } from '../enums/resource-type.enum'
 import { CheckpointArchive, CheckpointKind } from '../entities/checkpoint.entity'
+import type { BoxVolume } from './box.dto'
 
 /**
  * Type-safe mapping between JobType and its corresponding ResourceType(s) + Payload
@@ -69,6 +70,25 @@ export interface JobTypeMap {
   }
   [JobType.DISCARD_EXPORTED_BOX]: {
     resourceType: [ResourceType.BACKUP]
+  }
+  [JobType.RESIZE_BOX]: {
+    resourceType: [ResourceType.BOX]
+    payload?: {
+      cpus?: number
+      memoryMib?: number
+      diskSizeGb?: number
+    }
+  }
+  [JobType.MOUNT_VOLUME]: {
+    resourceType: [ResourceType.BOX]
+    payload?: BoxVolume
+  }
+  [JobType.UNMOUNT_VOLUME]: {
+    resourceType: [ResourceType.BOX]
+    payload?: {
+      mountPath: string
+      volumeId?: string
+    }
   }
 }
 

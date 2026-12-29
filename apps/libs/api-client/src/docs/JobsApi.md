@@ -80,13 +80,15 @@ let limit: number; //Maximum number of jobs to return (default: 100, max: 500) (
 let status: JobStatus; //Filter jobs by status (optional) (default to undefined)
 let offset: number; //Number of jobs to skip for pagination (default: 0) (optional) (default to undefined)
 let afterId: string; //List jobs in ascending ID order after this UUID. Start with the nil UUID. (optional) (default to undefined)
+let capabilities: string; //Comma-separated Runner capabilities for startup recovery. (optional) (default to undefined)
 
 const { status, data } = await apiInstance.listJobs(
     page,
     limit,
     status,
     offset,
-    afterId
+    afterId,
+    capabilities
 );
 ```
 
@@ -99,6 +101,7 @@ const { status, data } = await apiInstance.listJobs(
 | **status** | **JobStatus** | Filter jobs by status | (optional) defaults to undefined|
 | **offset** | [**number**] | Number of jobs to skip for pagination (default: 0) | (optional) defaults to undefined|
 | **afterId** | [**string**] | List jobs in ascending ID order after this UUID. Start with the nil UUID. | (optional) defaults to undefined|
+| **capabilities** | [**string**] | Comma-separated Runner capabilities for startup recovery. | (optional) defaults to undefined|
 
 
 ### Return type

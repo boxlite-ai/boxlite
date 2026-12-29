@@ -21,6 +21,13 @@ import {
 import { JobService } from '../services/job.service'
 import { JobAccessGuard } from '../guards/job-access.guard'
 
+function declaredRunnerCapabilities(value: string): string[] {
+  return value
+    .split(',')
+    .map((capability) => capability.trim())
+    .filter(Boolean)
+}
+
 @ApiTags('jobs')
 @Controller('jobs')
 @UseGuards(RunnerAuthGuard)
@@ -36,6 +43,12 @@ export class JobController {
     summary: 'List jobs for the runner',
     operationId: 'listJobs',
     description: 'Returns a paginated list of jobs for the runner, optionally filtered by status.',
+  })
+  @ApiQuery({
+    name: 'capabilities',
+    required: false,
+    type: String,
+    description: 'Comma-separated Runner capabilities for startup recovery.',
   })
   @ApiQuery({
     name: 'afterId',
@@ -78,6 +91,7 @@ export class JobController {
       query.page,
       query.limit,
       query.afterId,
+      query.capabilities === undefined ? undefined : declaredRunnerCapabilities(query.capabilities),
     )
   }
 
@@ -124,10 +138,7 @@ export class JobController {
 
     const timeoutSeconds = timeout ? Math.min(Number(timeout), 60) : 30
     const limitNumber = limit ? Math.min(Number(limit), 100) : 10
-    const declaredCapabilities = (capabilities ?? '')
-      .split(',')
-      .map((capability) => capability.trim())
-      .filter(Boolean)
+    const declaredCapabilities = declaredRunnerCapabilities(capabilities ?? '')
 
     // Create AbortSignal from request's 'close' event
     const abortController = new AbortController()
