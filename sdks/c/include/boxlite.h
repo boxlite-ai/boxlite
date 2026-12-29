@@ -671,6 +671,8 @@ typedef struct CBoxInfo {
   int pid;
   double cpus;
   int memory_mib;
+  // Configured or resized virtual root disk size in GiB (`0` when absent/unknown).
+  uint64_t disk_size_gb;
   uint32_t auto_stop;
   uint32_t auto_delete;
   int auto_resume;
@@ -763,6 +765,10 @@ typedef void (*CRuntimeMetricsCb)(struct CRuntimeMetrics*, CBoxliteError*, void*
 // Mount completion on the drain thread. Both pointers are borrowed for the
 // duration of the callback. Copy the JSON to keep it beyond that call.
 typedef void (*CBoxMountCb)(const char*, const CBoxliteError*, void*);
+
+// Resize completion on the drain thread. Both pointers are borrowed for the
+// duration of the callback. Copy the JSON to keep it beyond that call.
+typedef void (*CBoxResizeCb)(const char*, const CBoxliteError*, void*);
 
 typedef struct BoxNetworkHandle CBoxNetworkHandle;
 
@@ -1839,6 +1845,27 @@ enum BoxliteErrorCode boxlite_box_mount_add(CBoxHandle *handle,
                                             void *user_data,
                                             CBoxliteError *out_error);
 
+// Deliver a host directory (optionally a safe relative `sub_path` beneath it)
+// to a Box. When `sub_path` is NULL, behaves identically to
+// `boxlite_box_mount_add`.
+enum BoxliteErrorCode boxlite_box_mount_add_with_subpath(CBoxHandle *handle,
+                                                         const char *source,
+                                                         const char *sub_path,
+                                                         const char *target,
+                                                         bool read_only,
+                                                         CBoxMountCb cb,
+                                                         void *user_data,
+                                                         CBoxliteError *out_error);
+
+// Resize CPU, memory, and/or root disk of a Box (or query current resources
+// when `options_json` is NULL or `"{}"`). The callback receives the resulting
+// `BoxResources` JSON on the drain thread.
+enum BoxliteErrorCode boxlite_box_resize(CBoxHandle *handle,
+                                         const char *options_json,
+                                         CBoxResizeCb cb,
+                                         void *user_data,
+                                         CBoxliteError *out_error);
+
 // Deliver a local managed volume, selected by id or name, to a Box. The
 // callback receives JSON with source (empty), target, read_only, state,
 // managed_volume (the volume id), and sub_path (when the mount delivers one
@@ -2539,6 +2566,16 @@ enum BoxliteErrorCode boxlite_volume_create(CBoxliteVolumeHandle *handle,
                                             CBoxVolumeCreateCb cb,
                                             void *user_data,
                                             CBoxliteError *out_error);
+
+// Queue asynchronous volume creation with an optional `storage_backend`
+// (`"standard"` or `"performance"`). Passing NULL for `storage_backend`
+// behaves identically to `boxlite_volume_create`.
+enum BoxliteErrorCode boxlite_volume_create_with_backend(CBoxliteVolumeHandle *handle,
+                                                         const char *name,
+                                                         const char *storage_backend,
+                                                         CBoxVolumeCreateCb cb,
+                                                         void *user_data,
+                                                         CBoxliteError *out_error);
 
 // Queue asynchronous volume listing with the same dispatch, concurrency, and
 // `user_data` contract as [`boxlite_volume_create`].

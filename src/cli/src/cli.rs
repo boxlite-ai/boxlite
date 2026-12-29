@@ -421,6 +421,11 @@ const COMMAND_SCOPES: &[CommandScope] = &[
         children: &[],
     },
     CommandScope {
+        name: "resize",
+        globals: BOX_GLOBALS,
+        children: &[],
+    },
+    CommandScope {
         name: "restart",
         globals: BOX_GLOBALS,
         children: &[],
@@ -901,6 +906,9 @@ pub enum Commands {
 
     /// Stop one or more running boxes
     Stop(crate::commands::stop::StopArgs),
+
+    /// Resize CPU, memory, and/or root disk of a box
+    Resize(crate::commands::resize::ResizeArgs),
 
     /// Restart one or more boxes
     Restart(crate::commands::restart::RestartArgs),
@@ -1449,7 +1457,7 @@ impl CapabilityFlags {
 
 #[derive(Args, Debug, Clone)]
 pub struct ResourceFlags {
-    /// CPU allocation (0.125-16); fractional values require a Linux execution host
+    /// CPU allocation (minimum 0.125). Fractional values require a Linux execution host
     #[arg(long, value_parser = clap::value_parser!(f64))]
     pub cpus: Option<f64>,
 

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
+	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel"
@@ -219,8 +220,8 @@ func TestJobStatusRejectsUnserializableMetadataBeforeReporting(t *testing.T) {
 	}
 }
 
-func (b *startErrorBackend) Start(_ context.Context, _ string, _ *string, metadata map[string]string) (string, error) {
-	b.metadata = metadata
+func (b *startErrorBackend) Start(_ context.Context, _ string, opts dto.StartBoxOptions) (string, error) {
+	b.metadata = opts.Metadata
 	return "", b.err
 }
 
@@ -318,7 +319,7 @@ func TestStartBoxJobReportsFilestorePreparationFailure(t *testing.T) {
 	metadata := map[string]string{
 		"volumes": `[{"volumeId":"vol-a","mountPath":"/data","filestore":{"instance":"ml-scratch","server":"10.0.0.8","export":"/vol2"}}]`,
 	}
-	payload, err := json.Marshal(StartBoxPayload{Metadata: metadata})
+	payload, err := json.Marshal(dto.StartBoxOptions{Metadata: metadata})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -351,4 +352,88 @@ func TestStartBoxJobReportsFilestorePreparationFailure(t *testing.T) {
 			}
 		}
 	}
+}
+
+type resizeBackend struct {
+	*fakeBackend
+	resizeErr error
+	actual    boxlite.BoxResources
+	queryErr  error
+	calls     []boxlite.ResizeOptions
+}
+
+func (b *resizeBackend) Resize(_ context.Context, _ string, opts boxlite.ResizeOptions) (boxlite.BoxResources, error) {
+	b.calls = append(b.calls, opts)
+	if opts.CPUs == nil && opts.MemoryMiB == nil && opts.DiskSizeGB == nil {
+		if b.queryErr != nil {
+			return boxlite.BoxResources{}, b.queryErr
+		}
+		return b.actual, nil
+	}
+	if b.resizeErr != nil {
+		return boxlite.BoxResources{}, b.resizeErr
+	}
+	return b.actual, nil
+}
+
+func TestResizeBoxFailureReportsActualResourcesInMetadata(t *testing.T) {
+	actualCPUs := 4.0
+	actualMem := uint32(2048)
+
+	t.Run("partial failure returns actual resources metadata", func(t *testing.T) {
+		h := newHarness(t, nil)
+		rb := &resizeBackend{
+			fakeBackend: h.backend,
+			resizeErr:   errors.New("disk grow failed"),
+			actual: boxlite.BoxResources{
+				CPUs:       &actualCPUs,
+				MemoryMiB:  &actualMem,
+				DiskSizeGB: 10,
+			},
+		}
+		h.executor.backend = rb
+
+		job := apiclient.NewJob(uuid.NewString(), apiclient.JOBTYPE_RESIZE_BOX, apiclient.JOBSTATUS_IN_PROGRESS, "BOX", testBoxId, "2026-11-06T00:00:00Z")
+		job.SetPayload(`{"cpus":4,"memoryMib":2048,"diskSizeGb":20}`)
+		h.executor.Execute(context.Background(), job)
+
+		if len(rb.calls) != 2 {
+			t.Fatalf("Resize call count = %d, want 2 (mutation + empty fallback query)", len(rb.calls))
+		}
+		if rb.calls[1].CPUs != nil || rb.calls[1].MemoryMiB != nil || rb.calls[1].DiskSizeGB != nil {
+			t.Fatalf("second Resize call must be empty query, got %+v", rb.calls[1])
+		}
+		report := h.lastReport(t)
+		assertFailedWith(t, report, "disk grow failed")
+		if report.body.ResultMetadata == nil {
+			t.Fatal("expected ResultMetadata with actual resources on partial resize failure")
+		}
+		var meta map[string]any
+		if err := json.Unmarshal([]byte(*report.body.ResultMetadata), &meta); err != nil {
+			t.Fatalf("unmarshal ResultMetadata: %v", err)
+		}
+		if meta["cpus"] != float64(4) || meta["memory_mib"] != float64(2048) || meta["disk_size_gb"] != float64(10) {
+			t.Fatalf("unexpected failure ResultMetadata: %#v", meta)
+		}
+	})
+
+	t.Run("fallback query failure preserves original resize error", func(t *testing.T) {
+		h := newHarness(t, nil)
+		rb := &resizeBackend{
+			fakeBackend: h.backend,
+			resizeErr:   errors.New("disk grow failed"),
+			queryErr:    errors.New("query unavailable"),
+		}
+		h.executor.backend = rb
+
+		job := apiclient.NewJob(uuid.NewString(), apiclient.JOBTYPE_RESIZE_BOX, apiclient.JOBSTATUS_IN_PROGRESS, "BOX", testBoxId, "2026-11-06T00:00:00Z")
+		job.SetPayload(`{"diskSizeGb":20}`)
+		h.executor.Execute(context.Background(), job)
+
+		report := h.lastReport(t)
+		assertFailedWith(t, report, "disk grow failed")
+		if report.body.ResultMetadata != nil {
+			t.Fatalf("expected nil ResultMetadata when fallback query fails, got %s", *report.body.ResultMetadata)
+		}
+	})
 }

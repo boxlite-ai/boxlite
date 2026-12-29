@@ -249,24 +249,37 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
       lease,
       async (signal) => {
         signal.throwIfAborted()
-        const expected = expectedOpenPeriod(event.box)
-        if (expected === null) return
-
-        const open = await this.boxUsagePeriodRepository.findOne({ where: { boxId: event.box.id, endAt: IsNull() } })
-        signal.throwIfAborted()
-        if (open && sameShape(open, expected)) return
-
-        const now = new Date()
-        const effectiveAt =
-          event.effectiveAt && !Number.isNaN(event.effectiveAt.getTime()) && event.effectiveAt <= now
-            ? event.effectiveAt
-            : now
-        const transitionAt = open && effectiveAt < open.startAt ? now : effectiveAt
-
         await this.boxUsagePeriodRepository.manager.transaction(async (em) => {
+          // A stop or destroy can overtake the event. Lock in the same order as rollover.
+          const currentBox = await em.findOne(Box, {
+            where: { id: event.box.id },
+            lock: { mode: 'pessimistic_write' },
+            loadEagerRelations: false,
+          })
           signal.throwIfAborted()
-          if (open) await this.closeUsagePeriod(event.box.id, em, transitionAt)
-          await this.createUsagePeriod(event.box, expected, em, transitionAt)
+          const expected = expectedOpenPeriod(currentBox)
+          if (!currentBox || expected === null) return
+
+          const open = await em.findOne(BoxUsagePeriod, {
+            where: { boxId: currentBox.id, endAt: IsNull() },
+            lock: { mode: 'pessimistic_write' },
+          })
+          signal.throwIfAborted()
+          if (open && sameShape(open, expected)) return
+
+          const now = new Date()
+          const effectiveAt =
+            event.effectiveAt && !Number.isNaN(event.effectiveAt.getTime()) && event.effectiveAt <= now
+              ? event.effectiveAt
+              : now
+          const transitionAt = open && effectiveAt < open.startAt ? now : effectiveAt
+
+          if (open) {
+            await this.closeUsagePeriod(currentBox.id, em, transitionAt)
+            signal.throwIfAborted()
+          }
+          await this.createUsagePeriod(currentBox, expected, em, transitionAt)
+          signal.throwIfAborted()
         })
       },
       `box ${event.box.id}`,

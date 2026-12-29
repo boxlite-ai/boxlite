@@ -1430,7 +1430,10 @@ capacity pressure. A running duplicate does not execute again. A completed dupli
 callback was confirmed does nothing; if confirmation failed, it retries only the saved
 status/result/error callback. Entries do not retain the job or its secret payload. A full
 cache with no evictable completed entry rejects new direct work with 503. This is
-process-local duplicate suppression, not persistent execution storage: after a restart the
+process-local duplicate suppression, not persistent execution storage. On restart the
+Runner declares its capabilities on each `GET /jobs` page. The API omits resize and
+mount jobs unless this binary declares `box-resize` or `runtime-mounts`, respectively.
+This keeps a downgraded Runner from failing jobs it cannot replay. The
 existing `IN_PROGRESS` ListJobs replay and runtime GetOrCreate remain the recovery
 mechanism, and the PENDING poller still enters through the ordinary Executor path. The
 startup replay registers through the same cache, and the HTTP listener binds before the
@@ -1974,7 +1977,7 @@ scripts/build/fix-go-symbols.sh target/debug/libboxlite.a
 
 ## CPU allocations
 
-Create and recovery requests accept `cpuQuota` as a number of cores from `0.125` to `16`, in increments of `0.001`.
+Create and recovery requests accept `cpuQuota` as a number of cores of at least `0.125`, in increments of `0.001`. The Runner sets no upper bound; the organization quota and the runtime's technical ceiling apply.
 Omission retains the one-core default; explicit zero, non-finite values, and excess precision are rejected.
 The HTTP and v2 job paths preserve the number through the Go SDK; recovery validates it before destroying the old Box.
 On Linux the runtime attempts to cap total host CPU time on each launch, including the one-core default. Fractional allocations round up the guest vCPU count.

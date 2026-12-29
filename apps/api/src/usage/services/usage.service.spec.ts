@@ -11,6 +11,7 @@ import { BoxDesiredState } from '../../box/enums/box-desired-state.enum'
 import { BoxState } from '../../box/enums/box-state.enum'
 import { BoxCreatedEvent } from '../../box/events/box-create.event'
 import { BoxDesiredStateUpdatedEvent } from '../../box/events/box-desired-state-updated.event'
+import { BoxResourcesUpdatedEvent } from '../../box/events/box-resources-updated.event'
 import { BoxStateUpdatedEvent } from '../../box/events/box-state-updated.event'
 import { BoxUsagePeriod } from '../entities/box-usage-period.entity'
 import { UsageService } from './usage.service'
@@ -381,6 +382,57 @@ describe('UsageService.handleBoxStateUpdate', () => {
     expect(usagePeriodRepository.save).toHaveBeenCalledTimes(1)
     expect(usagePeriodRepository.save).toHaveBeenCalledWith(open)
     expect(lease.release).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('UsageService.handleBoxResourcesUpdate', () => {
+  const started = { ...box, state: BoxState.STARTED, cpu: 4 } as Box
+
+  it('keeps disk-only billing when a STARTED resource event arrives after stop', async () => {
+    const diskOnly = Object.assign(openPeriod(0), { gpu: 0, mem: 0, disk: box.disk })
+    const { service, transactionalEntityManager, usagePeriodRepository } = makeService([diskOnly])
+    transactionalEntityManager.findOne.mockResolvedValueOnce({ ...box, state: BoxState.STOPPED })
+
+    await service.handleBoxResourcesUpdate(new BoxResourcesUpdatedEvent(started))
+
+    expect(diskOnly.endAt).toBeNull()
+    expect(usagePeriodRepository.save).not.toHaveBeenCalled()
+  })
+
+  it.each([BoxState.DESTROYED, null])('does not reopen billing when the current box state is %s', async (state) => {
+    const { service, transactionalEntityManager, usagePeriodRepository } = makeService()
+    transactionalEntityManager.findOne.mockResolvedValueOnce(state === null ? null : { ...box, state })
+
+    await service.handleBoxResourcesUpdate(new BoxResourcesUpdatedEvent(started))
+
+    expect(usagePeriodRepository.save).not.toHaveBeenCalled()
+  })
+
+  it('switches to the current allocation and owner at the resource change timestamp', async () => {
+    const previous = Object.assign(openPeriod(), {
+      startAt: new Date('2026-11-27T00:00:00Z'),
+      gpu: box.gpu,
+      mem: box.mem,
+      disk: box.disk,
+    })
+    const effectiveAt = new Date('2026-11-27T00:01:00Z')
+    const { service, transactionalEntityManager } = makeService([previous])
+    const current = { ...started, cpu: 6, organizationId: 'org-2', region: 'eu' }
+    transactionalEntityManager.findOne.mockResolvedValueOnce(current)
+
+    await service.handleBoxResourcesUpdate(new BoxResourcesUpdatedEvent(started, effectiveAt))
+
+    expect(previous.endAt).toEqual(effectiveAt)
+    expect(transactionalEntityManager.save).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        boxId: box.id,
+        cpu: 6,
+        organizationId: 'org-2',
+        region: 'eu',
+        startAt: effectiveAt,
+        endAt: null,
+      }),
+    )
   })
 })
 

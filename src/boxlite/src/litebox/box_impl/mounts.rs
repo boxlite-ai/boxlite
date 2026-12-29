@@ -505,21 +505,29 @@ fn require_disjoint_source(
                 request.name()
             )));
         }
+        let local;
         let resolved = if let Some(volume) = on_record.managed_volume.as_deref() {
             let payload = volumes.payload_dir(volume);
-            payload.canonicalize().unwrap_or(payload)
+            local = payload.canonicalize().unwrap_or(payload);
+            &local
+        } else if mounts.is_cloud_target(other) {
+            // The guest selects the subdirectory. Compare the whole export root
+            // lexically so a stalled backend cannot hold the lifecycle lock.
+            &on_record.source
         } else {
-            let candidate = match on_record.sub_path.as_deref() {
-                Some(sub_path) => on_record.source.join(sub_path),
-                None => on_record.source.clone(),
-            };
+            let subdir = on_record
+                .sub_path
+                .as_ref()
+                .map(|sub| on_record.source.join(sub));
+            let candidate = subdir.as_ref().unwrap_or(&on_record.source);
             // A host directory that cannot be resolved is named by the next start.
-            let Ok(resolved) = candidate.canonicalize() else {
+            let Ok(path) = candidate.canonicalize() else {
                 continue;
             };
-            resolved
+            local = path;
+            &local
         };
-        if resolved.starts_with(root) || root.starts_with(&resolved) {
+        if resolved.starts_with(root) || root.starts_with(resolved) {
             return Err(BoxliteError::InvalidState(format!(
                 "{} overlaps the directory mounted at {other}; a start could not deliver both",
                 request.name()
@@ -572,7 +580,15 @@ impl BoxImpl {
                 .map_err(|error| BoxliteError::Internal(format!("open source task: {error}")))??;
         self.mount_change(
             |lifecycle| self.add_while_stopped(lifecycle, &request, &root),
-            |run| Self::add_while_running(run, request.clone(), directory, root.clone()),
+            |run| {
+                Self::add_while_running(
+                    run,
+                    request.clone(),
+                    directory,
+                    root.clone(),
+                    !self.config.options.mounts.is_empty(),
+                )
+            },
         )
         .await
     }
@@ -704,6 +720,7 @@ impl BoxImpl {
     ) -> BoxliteResult<MountInfo> {
         let (request, root) = (request.clone(), root.to_owned());
         let (stored, info) = (request.request(), request.info(MountState::Configured));
+        let typed_creation = !self.config.options.mounts.is_empty();
         // The overlap check reads the store before the transaction: two stopped
         // adds that pass it together are named by the next start.
         let volumes = self.runtime.local_volume_store.clone();
@@ -718,6 +735,7 @@ impl BoxImpl {
                     require_disjoint_source(&volumes, &store.mounts(id)?, &request, &root)?;
                     store.update_mounts(id, |mounts| {
                         require_free(mounts, &request.target)?;
+                        mounts.check_add(typed_creation, &stored)?;
                         mounts.declare(stored);
                         Ok(())
                     })
@@ -787,6 +805,7 @@ impl BoxImpl {
         request: CheckedRequest,
         directory: File,
         root: PathBuf,
+        typed_creation: bool,
     ) -> BoxliteResult<MountInfo> {
         let target = request.target.clone();
         let stored = request.request();
@@ -800,10 +819,12 @@ impl BoxImpl {
                 store.update_mounts(id, |mounts| {
                     mounts.ensure_run(admitted.pid, admitted.started_at)?;
                     require_free(mounts, &checked.target)?;
+                    let pending = checked.request();
+                    mounts.check_add(typed_creation, &pending)?;
                     mounts.progress.insert(
                         checked.target.clone(),
                         MountProgress {
-                            request: checked.request(),
+                            request: pending,
                             state: MountState::Preparing,
                             request_id,
                             export: None,
@@ -963,6 +984,30 @@ mod tests {
             .await,
         };
         (run, ChildGuard(child))
+    }
+
+    #[tokio::test]
+    async fn incompatible_sub_path_is_refused_before_running_mount_registration() {
+        let data = tempfile::tempdir_in("/tmp").unwrap();
+        let fx = Fixture::with_mounts(
+            BoxStatus::Running,
+            vec![crate::runtime::options::MountSpec::bind_mount(
+                data.path().to_str().unwrap(),
+                "/data",
+            )],
+        );
+        let state = fx.runtime.box_manager.update_box(&fx.id).unwrap();
+        let (run, _shim) = running(&fx, &state).await;
+        let (request, directory, root) = checked_request(&MountOptions {
+            sub_path: Some("team".into()),
+            ..fx.request()
+        })
+        .unwrap()
+        .open(&run.volumes)
+        .unwrap();
+        let result = BoxImpl::add_while_running(run, request, directory, root, true).await;
+        assert!(matches!(result, Err(BoxliteError::InvalidState(_))));
+        assert_eq!(fx.handle().mount_get(Path::new(WORK)).await.unwrap(), None);
     }
 
     #[tokio::test]

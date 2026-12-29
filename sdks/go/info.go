@@ -80,6 +80,7 @@ type BoxInfo struct {
 	PID        int
 	CPUs       float64
 	MemoryMiB  int
+	DiskSizeGB uint64
 	Network    *NetworkInfo
 	AutoStop   uint32
 	AutoDelete uint32
@@ -243,6 +244,7 @@ func cBoxInfoToGo(info *C.CBoxInfo) BoxInfo {
 		PID:        pid,
 		CPUs:       float64(info.cpus),
 		MemoryMiB:  int(info.memory_mib),
+		DiskSizeGB: uint64(info.disk_size_gb),
 		Network:    cNetworkInfoToGo(info.network),
 		AutoStop:   uint32(info.auto_stop),
 		AutoDelete: uint32(info.auto_delete),
