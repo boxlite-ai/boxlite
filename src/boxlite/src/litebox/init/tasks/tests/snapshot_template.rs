@@ -1,7 +1,9 @@
 use super::*;
 use crate::rootfs::guest::{GuestRootfs, Strategy};
 use crate::runtime::app_snapshot::AppSnapshotProfile;
-use crate::runtime::options::{MountSpec, OutboundNetworkConfig, PortSpec, Secret, VolumeSpec};
+use crate::runtime::options::{
+    MountSpec, NetworkSpec, OutboundNetworkConfig, PortSpec, Secret, VolumeSpec,
+};
 use crate::vmm::{BlockDevice, CheckpointFiles, PreparedKernel};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -582,7 +584,7 @@ fn eligibility_core_rejects_all_disallowed_conditions() {
         );
     }
 
-    // volumes / mounts / ports / secrets
+    // volumes / outbound_policy / inbound_network / env are allowed (injected post-restore).
     let mut with_volume = eligible_options();
     with_volume.volumes.push(VolumeSpec {
         host_path: "/tmp/h".into(),
@@ -596,6 +598,100 @@ fn eligibility_core_rejects_all_disallowed_conditions() {
             &[],
             &spec,
             &with_volume,
+            None,
+            &rootfs,
+            false,
+            true,
+            true,
+        )
+        .is_some()
+    );
+
+    let outbound = OutboundNetworkConfig::default();
+    assert!(
+        match_eligible_app_snapshot_profile_core(
+            &cfg,
+            &[],
+            &spec,
+            &options,
+            Some(&outbound),
+            &rootfs,
+            false,
+            true,
+            true,
+        )
+        .is_some()
+    );
+
+    let mut with_inbound = eligible_options();
+    with_inbound.inbound_network = NetworkSpec::Enabled { allow_net: vec![] };
+    assert!(
+        match_eligible_app_snapshot_profile_core(
+            &cfg,
+            &[],
+            &spec,
+            &with_inbound,
+            None,
+            &rootfs,
+            false,
+            true,
+            true,
+        )
+        .is_some()
+    );
+
+    let mut with_env = eligible_options();
+    with_env.env = vec![("FOO".into(), "BAR".into())];
+    assert!(
+        match_eligible_app_snapshot_profile_core(
+            &cfg,
+            &[],
+            &spec,
+            &with_env,
+            None,
+            &rootfs,
+            false,
+            true,
+            true,
+        )
+        .is_some()
+    );
+
+    // volumes with managed_volume or sub_path / mounts / ports / secrets remain rejected.
+    let mut with_managed_vol = eligible_options();
+    with_managed_vol.volumes.push(VolumeSpec {
+        managed_volume: Some("vol-1".into()),
+        guest_path: "/g".into(),
+        ..Default::default()
+    });
+    assert!(
+        match_eligible_app_snapshot_profile_core(
+            &cfg,
+            &[],
+            &spec,
+            &with_managed_vol,
+            None,
+            &rootfs,
+            false,
+            true,
+            true,
+        )
+        .is_none()
+    );
+
+    let mut with_sub_path_vol = eligible_options();
+    with_sub_path_vol.volumes.push(VolumeSpec {
+        host_path: "/tmp/h".into(),
+        guest_path: "/g".into(),
+        sub_path: Some("sub".into()),
+        ..Default::default()
+    });
+    assert!(
+        match_eligible_app_snapshot_profile_core(
+            &cfg,
+            &[],
+            &spec,
+            &with_sub_path_vol,
             None,
             &rootfs,
             false,
@@ -667,41 +763,7 @@ fn eligibility_core_rejects_all_disallowed_conditions() {
         .is_none()
     );
 
-    // outbound_policy & inbound_network
-    let outbound = OutboundNetworkConfig::default();
-    assert!(
-        match_eligible_app_snapshot_profile_core(
-            &cfg,
-            &[],
-            &spec,
-            &options,
-            Some(&outbound),
-            &rootfs,
-            false,
-            true,
-            true,
-        )
-        .is_none()
-    );
-
-    let mut with_inbound = eligible_options();
-    with_inbound.inbound_network = NetworkSpec::Enabled { allow_net: vec![] };
-    assert!(
-        match_eligible_app_snapshot_profile_core(
-            &cfg,
-            &[],
-            &spec,
-            &with_inbound,
-            None,
-            &rootfs,
-            false,
-            true,
-            true,
-        )
-        .is_none()
-    );
-
-    // All 8 container override categories must be rejected.
+    // All 7 remaining container override categories must be rejected.
     let override_cases: Vec<(&str, BoxOptions)> = vec![
         ("cmd non-empty", {
             let mut o = eligible_options();
@@ -721,11 +783,6 @@ fn eligibility_core_rejects_all_disallowed_conditions() {
         ("entrypoint empty vec", {
             let mut o = eligible_options();
             o.entrypoint = Some(vec![]);
-            o
-        }),
-        ("env", {
-            let mut o = eligible_options();
-            o.env = vec![("FOO".into(), "BAR".into())];
             o
         }),
         ("working_dir", {

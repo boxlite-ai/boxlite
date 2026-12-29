@@ -1365,8 +1365,21 @@ and the shim controller:
   `unsupported_requests()` drops the `advanced.kernel` requirement while keeping
   the disk rootfs and non-datagram network checks. `build_restore_config()`
   forwards `nested_virtualization: spec.nested_virtualization` and sets
-  `RestoreConfig::rebind_fs_roots = true` whenever `fs_shares` is non-empty;
-  only an empty share list keeps `rebind_fs_roots = false`.
+  `RestoreConfig::rebind_fs_roots = true` whenever `fs_shares` is non-empty (an
+  empty share list keeps `rebind_fs_roots = false` so strict `(dev, ino)`
+  verification remains active). When `rebind_root == true`,
+  `AggregateFs::restore` accepts a superset of saved exports and appends
+  additional `fs_shares` directories (such as `uservol0..N`) in ascending name
+  order after restoring saved allocators, while still strictly validating
+  presence and `read_only` consistency for every saved export; when
+  `rebind_root == false`, exact export-count matching remains enforced. For
+  app-snapshot restores carrying dynamic `options.volumes` or `options.env`,
+  `VmmSpawnTask` invokes `Container.PostRestore` after `wait_for_guest_ready`
+  to bind-mount directory and single-file volumes inside the container mount
+  namespace (reusing `open_tree` + `mount_setattr(MOUNT_ATTR_RDONLY)` +
+  `clone3`/`setns`/`move_mount`) and merge `options.env` into `Container.env`
+  for subsequent `exec` calls (falling back to cold boot via
+  `RestoreFailure::CanFallback` on failure).
 
 ## References
 

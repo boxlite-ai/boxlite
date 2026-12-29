@@ -14,7 +14,7 @@ mod common;
 
 use boxlite::experimental::custom_kernel::{self, KernelFormat, KernelOptions};
 use boxlite::experimental::{ExperimentalFeature, RuntimeBuilder};
-use boxlite::runtime::options::{BoxOptions, BoxliteOptions, NetworkSpec};
+use boxlite::runtime::options::{BoxOptions, BoxliteOptions, NetworkSpec, VolumeSpec};
 use boxlite::{
     AppSnapshotConfig, AppSnapshotProfile, BoxCommand, BoxStatus, BoxliteError, BoxliteRuntime,
     LiteBox, PrepareAppSnapshotsOptions, SecurityOptions, VmmKind,
@@ -68,6 +68,7 @@ const TEST_CPUS: f64 = 1.0;
 const TEST_MEMORY_MIB: u32 = 512;
 const WARMUP_MARKER_PATH: &str = "/var/tmp/warmup-marker";
 const WARMUP_MARKER_VALUE: &str = "warmed-v1";
+const POST_RESTORE_FAIL_SYMLINK: &str = "/var/tmp/post-restore-symlink";
 
 fn build_runtime(
     home: &PerTestBoxHome,
@@ -107,7 +108,10 @@ fn default_warmup_config() -> AppSnapshotConfig {
         vec![
             "sh".into(),
             "-c".into(),
-            format!("printf '{WARMUP_MARKER_VALUE}' > {WARMUP_MARKER_PATH} && sync"),
+            format!(
+                "printf '{WARMUP_MARKER_VALUE}' > {WARMUP_MARKER_PATH} && \
+                 ln -sfn /var/tmp {POST_RESTORE_FAIL_SYMLINK} && sync"
+            ),
         ],
         30,
     )
@@ -512,30 +516,89 @@ fn thp_restore_expected() -> bool {
     matches!(active, Some("always" | "madvise"))
 }
 
+fn read_proc_comm(pid: u32) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+}
+
+fn read_proc_children(pid: u32) -> Vec<u32> {
+    let mut children = Vec::new();
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return children;
+    };
+    for entry in tasks.flatten() {
+        let Ok(text) = std::fs::read_to_string(entry.path().join("children")) else {
+            continue;
+        };
+        for tok in text.split_whitespace() {
+            if let Ok(child) = tok.parse::<u32>() {
+                children.push(child);
+            }
+        }
+    }
+    children
+}
+
+/// Resolve the real `boxlite-shim` PID whose `smaps` holds guest RAM.
+///
+/// When `jailer_enabled = true`, `shim.pid` points to the outer `bwrap`
+/// wrapper process (`Rss ~2 MiB`). Walk `/proc/<p>/task/*/children` to find
+/// the inner `boxlite-shim` descendant instead of checking `bwrap`.
+fn resolve_smaps_target_pid(outer_pid: u32) -> u32 {
+    if read_proc_comm(outer_pid).as_deref() != Some("bwrap") {
+        return outer_pid;
+    }
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![outer_pid];
+    while let Some(pid) = stack.pop() {
+        if !visited.insert(pid) {
+            continue;
+        }
+        if pid != outer_pid
+            && let Some(comm) = read_proc_comm(pid)
+            && comm.contains("boxlite-shim")
+        {
+            return pid;
+        }
+        stack.extend(read_proc_children(pid));
+    }
+    panic!(
+        "outer pid {outer_pid} is bwrap, but no boxlite-shim descendant found (visited={visited:?})"
+    );
+}
+
 fn verify_private_no_thp_and_print_smaps(
     home: &PerTestBoxHome,
     box_id: &str,
     label: &str,
     template_dir: &Path,
 ) {
-    let pid = read_shim_pid(home, box_id);
+    let outer_pid = read_shim_pid(home, box_id);
+    let pid = resolve_smaps_target_pid(outer_pid);
     let memory_path = template_dir.join("memory");
     let vmas = parse_smaps_memory_vmas(pid, &memory_path);
     if thp_restore_expected() {
         assert!(
             vmas.is_empty(),
-            "expected no file-backed VMA for {} when BOXLITE_VMM_USE_THP=1 and host THP is active (shim pid {pid})",
+            "expected no file-backed VMA for {} when BOXLITE_VMM_USE_THP=1 and host THP is active (outer pid {outer_pid}, shim pid {pid})",
             memory_path.display()
         );
     } else {
         assert!(
             !vmas.is_empty(),
-            "expected at least one VMA mapping {} for {label} (shim pid {pid})",
+            "expected at least one VMA mapping {} for {label} (outer pid {outer_pid}, shim pid {pid})",
             memory_path.display()
         );
     }
 
-    println!("[app_snapshot_e2e] smaps for {label} (box={box_id}, shim_pid={pid}):");
+    if pid != outer_pid {
+        println!(
+            "[app_snapshot_e2e] smaps for {label} (box={box_id}, outer_pid={outer_pid}, shim_pid={pid}):"
+        );
+    } else {
+        println!("[app_snapshot_e2e] smaps for {label} (box={box_id}, shim_pid={pid}):");
+    }
     for vma in &vmas {
         let perms = vma
             .header
@@ -943,25 +1006,25 @@ async fn app_snapshot_fast_create_e2e() {
     stop_and_remove(&snap_runtime, "hit-3", box3).await;
 
     // Stage 5: Container-level overrides must miss the prepared snapshot and cold-boot.
-    let mut env_override_opts = native_box_opts(kernel_ref);
-    env_override_opts.env = vec![("OVERRIDE".into(), "1".into())];
-    let (env_box, eo_create, eo_start, eo_exec, eo_total) = create_and_echo_with_opts(
+    let mut user_override_opts = native_box_opts(kernel_ref);
+    user_override_opts.user = Some("root".into());
+    let (user_box, uo_create, uo_start, uo_exec, uo_total) = create_and_echo_with_opts(
         &snap_runtime,
         &home,
-        env_override_opts,
-        "app-snap-override-env",
-        "override-env-ok",
+        user_override_opts,
+        "app-snap-override-user",
+        "override-user-ok",
     )
     .await;
-    assert_warmup_marker_absent(&home, &env_box, "stage-5 env override").await;
+    assert_warmup_marker_absent(&home, &user_box, "stage-5 user override").await;
     println!(
-        "[app_snapshot_e2e] STAGE 5 ENV_OVR  create={}ms start={}ms exec={}ms total={}ms",
-        eo_create.as_millis(),
-        eo_start.as_millis(),
-        eo_exec.as_millis(),
-        eo_total.as_millis()
+        "[app_snapshot_e2e] STAGE 5 USER_OVR create={}ms start={}ms exec={}ms total={}ms",
+        uo_create.as_millis(),
+        uo_start.as_millis(),
+        uo_exec.as_millis(),
+        uo_total.as_millis()
     );
-    stop_and_remove(&snap_runtime, "override-env", env_box).await;
+    stop_and_remove(&snap_runtime, "override-user", user_box).await;
 
     let mut wd_override_opts = native_box_opts(kernel_ref);
     wd_override_opts.working_dir = Some("/var/tmp".into());
@@ -1042,7 +1105,269 @@ async fn app_snapshot_fast_create_e2e() {
         .expect("shutdown timeout runtime");
     drop(timeout_rt);
 
-    // Stage 7: Same-length corrupted `state` triggers transparent cold-boot fallback and preserves roots/.
+    // Stage 7: Post-restore dynamic volumes (RO/RW dir + RO/RW single file),
+    // dynamic env injection, and relaxed inbound_network hit the 0-vol/0-env
+    // template under KVM + Jailer.
+    let vol_root = home.path.join("e2e-vols");
+    let ro_dir = vol_root.join("agents");
+    let rw_dir = vol_root.join("workspace");
+    let ro_file = vol_root.join("readonly.conf");
+    let rw_file = vol_root.join("writable.conf");
+    std::fs::create_dir_all(&ro_dir).expect("create ro_dir");
+    std::fs::create_dir_all(&rw_dir).expect("create rw_dir");
+    std::fs::write(ro_dir.join("agent.txt"), "agent-ro-v1").expect("seed ro_dir");
+    std::fs::write(rw_dir.join("host.txt"), "host-rw-v1").expect("seed rw_dir");
+    std::fs::write(&ro_file, "ro-file-v1").expect("seed ro_file");
+    std::fs::write(&rw_file, "rw-file-v1").expect("seed rw_file");
+
+    let mut post_restore_opts = native_box_opts(kernel_ref);
+    post_restore_opts.advanced.security.jailer_enabled = true;
+    post_restore_opts.inbound_network = NetworkSpec::Enabled { allow_net: vec![] };
+    post_restore_opts.volumes = vec![
+        VolumeSpec {
+            host_path: ro_dir.to_string_lossy().into_owned(),
+            guest_path: "/opt/boxlite/agents".into(),
+            read_only: true,
+            ..Default::default()
+        },
+        VolumeSpec {
+            host_path: rw_dir.to_string_lossy().into_owned(),
+            guest_path: "/workspace".into(),
+            read_only: false,
+            ..Default::default()
+        },
+        VolumeSpec {
+            host_path: ro_file.to_string_lossy().into_owned(),
+            guest_path: "/etc/boxlite-ro.conf".into(),
+            read_only: true,
+            ..Default::default()
+        },
+        VolumeSpec {
+            host_path: rw_file.to_string_lossy().into_owned(),
+            guest_path: "/etc/boxlite-rw.conf".into(),
+            read_only: false,
+            ..Default::default()
+        },
+    ];
+    post_restore_opts.env = vec![
+        ("BOXLITE_BOX_ID".into(), "e2e-box-42".into()),
+        ("BOXLITE_ORGANIZATION_ID".into(), "org-77".into()),
+        ("BOXLITE_REGION_ID".into(), "us-west-2".into()),
+    ];
+    let (pr_box, pr_create, pr_start, pr_exec, pr_total) = create_and_echo_with_opts(
+        &snap_runtime,
+        &home,
+        post_restore_opts,
+        "app-snap-post-restore",
+        "post-restore-ok",
+    )
+    .await;
+    assert_warmup_marker_value(&home, &pr_box, "stage-7 post-restore hit").await;
+    verify_private_no_thp_and_print_smaps(
+        &home,
+        pr_box.id().as_str(),
+        "post-restore",
+        &template_dir,
+    );
+
+    // 1. RO directory volume: readable, write fails with read-only error.
+    assert_eq!(
+        shell_output(&home, &pr_box, "cat /opt/boxlite/agents/agent.txt").await,
+        "agent-ro-v1"
+    );
+    let ro_dir_write = shell_output(
+        &home,
+        &pr_box,
+        "if touch /opt/boxlite/agents/nope 2>/dev/null; then printf 'wrote'; else printf 'ro-blocked'; fi",
+    )
+    .await;
+    assert_eq!(
+        ro_dir_write, "ro-blocked",
+        "RO dir volume must reject writes"
+    );
+    assert!(!ro_dir.join("nope").exists());
+
+    // 2. RW directory volume: readable and writable, persisted on host.
+    assert_eq!(
+        shell_output(&home, &pr_box, "cat /workspace/host.txt").await,
+        "host-rw-v1"
+    );
+    shell_output(
+        &home,
+        &pr_box,
+        "printf 'guest-rw-ok' > /workspace/from-guest.txt && sync",
+    )
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(rw_dir.join("from-guest.txt")).expect("read host rw_dir file"),
+        "guest-rw-ok"
+    );
+
+    // 3. Single-file volumes (RO + RW): readable; RO rejects writes; RW writes back to host.
+    assert_eq!(
+        shell_output(&home, &pr_box, "cat /etc/boxlite-ro.conf").await,
+        "ro-file-v1"
+    );
+    let ro_file_write = shell_output(
+        &home,
+        &pr_box,
+        "if sh -c \"printf 'bad' > /etc/boxlite-ro.conf\" 2>/dev/null; then printf 'wrote'; else printf 'ro-blocked'; fi",
+    )
+    .await;
+    assert_eq!(
+        ro_file_write, "ro-blocked",
+        "RO single-file volume must reject writes"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&ro_file).expect("read host ro_file"),
+        "ro-file-v1"
+    );
+
+    assert_eq!(
+        shell_output(&home, &pr_box, "cat /etc/boxlite-rw.conf").await,
+        "rw-file-v1"
+    );
+    shell_output(
+        &home,
+        &pr_box,
+        "printf 'rw-file-from-guest' > /etc/boxlite-rw.conf && sync",
+    )
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(&rw_file).expect("read host rw_file"),
+        "rw-file-from-guest"
+    );
+
+    // 4. Dynamic env injection preserves untouched image default PATH (not synthesized HOME).
+    let env_check = shell_output(
+        &home,
+        &pr_box,
+        "printf '%s|%s|%s|%s' \"$BOXLITE_BOX_ID\" \"$BOXLITE_ORGANIZATION_ID\" \"$BOXLITE_REGION_ID\" \"$PATH\"",
+    )
+    .await;
+    let parts: Vec<&str> = env_check.split('|').collect();
+    assert_eq!(parts.len(), 4, "unexpected env check output: {env_check:?}");
+    assert_eq!(parts[0], "e2e-box-42");
+    assert_eq!(parts[1], "org-77");
+    assert_eq!(parts[2], "us-west-2");
+    assert_eq!(
+        parts[3], "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "untouched image default PATH must be preserved after PostRestore merge"
+    );
+    println!(
+        "[app_snapshot_e2e] STAGE 7 POST_RESTORE ok (jailed + inbound + ro/rw dir + ro/rw file + env) create={}ms start={}ms exec={}ms total={}ms",
+        pr_create.as_millis(),
+        pr_start.as_millis(),
+        pr_exec.as_millis(),
+        pr_total.as_millis()
+    );
+    stop_and_remove(&snap_runtime, "post-restore", pr_box).await;
+
+    // 4b. Overriding image default PATH on another restored box hits the same
+    // 0-vol/0-env template and applies the custom prefix.
+    let mut path_override_opts = native_box_opts(kernel_ref);
+    path_override_opts.advanced.security.jailer_enabled = true;
+    path_override_opts.env = vec![
+        ("BOXLITE_BOX_ID".into(), "e2e-box-43".into()),
+        (
+            "PATH".into(),
+            "/opt/custom/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
+        ),
+    ];
+    let (po_box, po_create, po_start, po_exec, po_total) = create_and_echo_with_opts(
+        &snap_runtime,
+        &home,
+        path_override_opts,
+        "app-snap-post-restore-path-override",
+        "path-override-ok",
+    )
+    .await;
+    assert_warmup_marker_value(&home, &po_box, "stage-7b post-restore path override").await;
+    let po_env = shell_output(
+        &home,
+        &po_box,
+        "printf '%s|%s' \"$BOXLITE_BOX_ID\" \"$PATH\"",
+    )
+    .await;
+    let po_parts: Vec<&str> = po_env.split('|').collect();
+    assert_eq!(
+        po_parts.len(),
+        2,
+        "unexpected path override env: {po_env:?}"
+    );
+    assert_eq!(po_parts[0], "e2e-box-43");
+    assert!(
+        po_parts[1].starts_with("/opt/custom/bin:"),
+        "overridden PATH must start with custom prefix, got {:?}",
+        po_parts[1]
+    );
+    println!(
+        "[app_snapshot_e2e] STAGE 7B PATH_OVERRIDE ok create={}ms start={}ms exec={}ms total={}ms",
+        po_create.as_millis(),
+        po_start.as_millis(),
+        po_exec.as_millis(),
+        po_total.as_millis()
+    );
+    stop_and_remove(&snap_runtime, "post-restore-path-override", po_box).await;
+
+    // Stage 8: PostRestore failure (template has symlink at destination;
+    // O_NOFOLLOW rejects it) cleanly stops the restored VM and falls back to cold boot.
+    let fb_vol_dir = vol_root.join("post-restore-fb");
+    std::fs::create_dir_all(&fb_vol_dir).expect("create fb_vol_dir");
+    let mut pr_fail_opts = native_box_opts(kernel_ref);
+    pr_fail_opts.volumes = vec![VolumeSpec {
+        host_path: fb_vol_dir.to_string_lossy().into_owned(),
+        guest_path: POST_RESTORE_FAIL_SYMLINK.into(),
+        read_only: false,
+        ..Default::default()
+    }];
+    let pr_fail_log_offset = captured_logs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len();
+    let (pr_fb_box, prfb_create, prfb_start, prfb_exec, prfb_total) = create_and_echo_with_opts(
+        &snap_runtime,
+        &home,
+        pr_fail_opts,
+        "app-snap-post-restore-fallback",
+        "pr-fallback-ok",
+    )
+    .await;
+    assert_warmup_marker_absent(&home, &pr_fb_box, "stage-8 post-restore fallback").await;
+    shell_output(
+        &home,
+        &pr_fb_box,
+        &format!("printf 'fb-ok' > {POST_RESTORE_FAIL_SYMLINK}/fb.txt && sync"),
+    )
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(fb_vol_dir.join("fb.txt")).expect("read fb host file"),
+        "fb-ok"
+    );
+    let pr_fail_logs = {
+        let bytes = captured_logs.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&bytes[pr_fail_log_offset..]).into_owned()
+    };
+    let pr_fb_id = pr_fb_box.id().as_str();
+    assert!(
+        pr_fail_logs
+            .contains("Container.PostRestore failed; stopping restored VM for cold-boot fallback"),
+        "expected PostRestore failure log for box {pr_fb_id}:\n{pr_fail_logs}"
+    );
+    assert!(
+        pr_fail_logs.contains("App-level snapshot restore failed; falling back to cold boot"),
+        "expected cold-boot fallback log for box {pr_fb_id}:\n{pr_fail_logs}"
+    );
+    println!(
+        "[app_snapshot_e2e] STAGE 8 POST_RESTORE_FALLBACK ok create={}ms start={}ms exec={}ms total={}ms",
+        prfb_create.as_millis(),
+        prfb_start.as_millis(),
+        prfb_exec.as_millis(),
+        prfb_total.as_millis()
+    );
+    stop_and_remove(&snap_runtime, "post-restore-fallback", pr_fb_box).await;
+
+    // Stage 9: Same-length corrupted `state` triggers transparent cold-boot fallback and preserves roots/.
     let template_key = template_dir
         .file_name()
         .and_then(|n| n.to_str())
@@ -1061,9 +1386,9 @@ async fn app_snapshot_fast_create_e2e() {
         "fallback-ok",
     )
     .await;
-    assert_warmup_marker_absent(&home, &fallback, "stage-7 corrupted-template fallback").await;
+    assert_warmup_marker_absent(&home, &fallback, "stage-9 corrupted-template fallback").await;
     println!(
-        "[app_snapshot_e2e] STAGE 7 FALLBACK (same-length corrupted state={}B) create={}ms start={}ms exec={}ms total={}ms",
+        "[app_snapshot_e2e] STAGE 9 FALLBACK (same-length corrupted state={}B) create={}ms start={}ms exec={}ms total={}ms",
         corrupted_len,
         fb_create.as_millis(),
         fb_start.as_millis(),
@@ -1076,7 +1401,7 @@ async fn app_snapshot_fast_create_e2e() {
         root_qcow2_path.display()
     );
     println!(
-        "[app_snapshot_e2e] STAGE 7 ROOTS PRESERVED ok ({})",
+        "[app_snapshot_e2e] STAGE 9 ROOTS PRESERVED ok ({})",
         root_qcow2_path.display()
     );
 
@@ -1131,7 +1456,7 @@ async fn app_snapshot_fast_create_e2e() {
         "expected crash report for box {fallback_id} to contain VMM snapshot header error \
          ('unknown snapshot magic or version'), got:\n{crash_block}"
     );
-    println!("[app_snapshot_e2e] STAGE 7 FALLBACK_LOG_VERIFIED: {fallback_line}");
+    println!("[app_snapshot_e2e] STAGE 9 FALLBACK_LOG_VERIFIED: {fallback_line}");
 
     stop_and_remove(&snap_runtime, "fallback", fallback).await;
     snap_runtime

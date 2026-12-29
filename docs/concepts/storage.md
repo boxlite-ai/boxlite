@@ -81,13 +81,13 @@ boxes/{box-id}/disks/disk.qcow2                    # Per-box writable COW layer
 - The immutable intermediate layer `app-snapshots/roots/{key}-{gen_uuid}.qcow2`
   is captured and published only by explicit template preparation
   (`prepare_app_snapshots*()`). After a temporary builder box completes cold
-  boot and any configured `warmup_cmd` succeeds, BoxLite runs
-  `quiesce -> thaw -> pause` (verifying `thawed >= frozen`), saves VMM state
-  and memory, copies the builder box's `disk.qcow2` to a temporary staging file
-  in the builder's temp directory, resumes the VM, and only after a successful
-  resume publishes the layer atomically into `roots/` before tearing the builder
-  box down. The published layer therefore captures both container startup and
-  `warmup_cmd` writes.
+  boot and any configured `warmup_cmd` succeeds, BoxLite resets the guest
+  session (20 ms drain) and runs `pause -> save -> copy disk.qcow2 -> resume`
+  (copying the builder's `disk.qcow2` to a staging file in the builder's temp
+  directory while paused), publishing the layer atomically into `roots/` only
+  after a successful resume and then stopping and removing the temporary builder
+  box (torn down on both success and failure paths). The published layer
+  therefore captures both container startup and `warmup_cmd` writes.
 - Each restored box writes only to its own `disks/disk.qcow2`; the immutable
   generation disk referenced by `meta.json`'s `root_qcow2_file` and the base
   ext4 image stay read-only and shared across instances.

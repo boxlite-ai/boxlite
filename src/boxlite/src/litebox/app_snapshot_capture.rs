@@ -48,24 +48,6 @@ mod inner {
     use crate::runtime::id::BoxID;
     use crate::vmm::vmm_socket;
 
-    #[derive(Debug)]
-    pub(super) enum QuiesceThawFailure {
-        /// Provably unfrozen error from quiesce with zero filesystems thawed.
-        Unfrozen(BoxliteError),
-        /// Guest filesystem thaw failed, was uncertain, or thawed fewer filesystems than quiesce froze.
-        ThawFailed(BoxliteError),
-    }
-
-    impl From<QuiesceThawFailure> for AppSnapshotCaptureError {
-        fn from(err: QuiesceThawFailure) -> Self {
-            match err {
-                QuiesceThawFailure::Unfrozen(e) | QuiesceThawFailure::ThawFailed(e) => {
-                    Self::Failed(e)
-                }
-            }
-        }
-    }
-
     pub(super) enum PauseOutcome {
         Paused,
         NotPaused(BoxliteError),
@@ -148,156 +130,15 @@ mod inner {
         }
     }
 
-    pub(super) fn is_provably_unfrozen_quiesce_error(err: &BoxliteError) -> bool {
-        match err {
-            BoxliteError::Unsupported(_)
-            | BoxliteError::UnsupportedEngine
-            | BoxliteError::InvalidArgument(_)
-            | BoxliteError::Config(_) => true,
-            BoxliteError::Rpc(msg) => [
-                "status: Unimplemented",
-                "status: InvalidArgument",
-                "status: FailedPrecondition",
-                "status: PermissionDenied",
-                "status: Unauthenticated",
-            ]
-            .iter()
-            .any(|prefix| msg.starts_with(prefix)),
-            _ => false,
-        }
-    }
-
-    pub(super) fn check_quiesce_thaw_counts(
-        quiesce_result: BoxliteResult<u32>,
-        thaw_result: BoxliteResult<u32>,
-    ) -> Result<(), QuiesceThawFailure> {
-        match quiesce_result {
-            Ok(frozen) => match thaw_result {
-                Ok(thawed) if thawed >= frozen => Ok(()),
-                Ok(thawed) => Err(QuiesceThawFailure::ThawFailed(BoxliteError::Engine(
-                    format!(
-                        "app snapshot thaw incomplete: thawed {thawed} of {frozen} frozen filesystems"
-                    ),
-                ))),
-                Err(err) => Err(QuiesceThawFailure::ThawFailed(BoxliteError::Engine(
-                    format!("app snapshot thaw failed after freezing {frozen} filesystems: {err}"),
-                ))),
-            },
-            Err(quiesce_err) => match thaw_result {
-                Ok(0) if is_provably_unfrozen_quiesce_error(&quiesce_err) => {
-                    Err(QuiesceThawFailure::Unfrozen(quiesce_err))
-                }
-                Ok(0) => Err(QuiesceThawFailure::ThawFailed(BoxliteError::Engine(
-                    format!(
-                        "app snapshot quiesce failed with uncertain freeze state ({quiesce_err}) and thaw reported 0 filesystems thawed"
-                    ),
-                ))),
-                Ok(thawed) => Err(QuiesceThawFailure::ThawFailed(BoxliteError::Engine(
-                    format!(
-                        "app snapshot quiesce failed ({quiesce_err}) and thaw reported {thawed} filesystems thawed; count cannot be verified"
-                    ),
-                ))),
-                Err(thaw_err) => Err(QuiesceThawFailure::ThawFailed(BoxliteError::Engine(
-                    format!(
-                        "app snapshot quiesce failed ({quiesce_err}) and thaw failed ({thaw_err})"
-                    ),
-                ))),
-            },
-        }
-    }
-
-    pub(super) const GUEST_QUIESCE_TIMEOUT: Duration = Duration::from_secs(5);
-    pub(super) const GUEST_THAW_TIMEOUT: Duration = Duration::from_secs(5);
-
-    pub(super) trait GuestFreezeOps {
-        fn quiesce(&mut self) -> impl std::future::Future<Output = BoxliteResult<u32>> + Send;
-        fn thaw(&mut self) -> impl std::future::Future<Output = BoxliteResult<u32>> + Send;
-    }
-
-    impl GuestFreezeOps for crate::portal::interfaces::GuestInterface {
-        async fn quiesce(&mut self) -> BoxliteResult<u32> {
-            Self::quiesce(self).await
-        }
-
-        async fn thaw(&mut self) -> BoxliteResult<u32> {
-            Self::thaw(self).await
-        }
-    }
-
-    pub(super) async fn quiesce_and_thaw_with_timeouts<G, AcquireFut>(
-        box_id: &BoxID,
-        acquire_guest: AcquireFut,
-        quiesce_timeout: Duration,
-        thaw_timeout: Duration,
-    ) -> Result<(), QuiesceThawFailure>
-    where
-        G: GuestFreezeOps,
-        AcquireFut: std::future::Future<Output = BoxliteResult<G>>,
-    {
-        let mut guest_interface = match tokio::time::timeout(quiesce_timeout, acquire_guest).await {
-            Ok(Ok(guest)) => guest,
-            Ok(Err(err)) => {
-                tracing::warn!(
-                    box_id = %box_id,
-                    error = %err,
-                    "App snapshot could not acquire guest handle for quiesce/thaw"
-                );
-                return Err(QuiesceThawFailure::Unfrozen(err));
-            }
-            Err(_) => {
-                let err = BoxliteError::Engine(format!(
-                    "app snapshot timed out after {}ms acquiring guest handle for quiesce/thaw",
-                    quiesce_timeout.as_millis()
-                ));
-                tracing::warn!(
-                    box_id = %box_id,
-                    error = %err,
-                    "App snapshot timed out acquiring guest handle for quiesce/thaw"
-                );
-                return Err(QuiesceThawFailure::Unfrozen(err));
-            }
-        };
-
-        let quiesce_result =
-            match tokio::time::timeout(quiesce_timeout, guest_interface.quiesce()).await {
-                Ok(result) => result,
-                Err(_) => Err(BoxliteError::Engine(format!(
-                    "app snapshot guest quiesce RPC timed out after {}ms",
-                    quiesce_timeout.as_millis()
-                ))),
-            };
-        let thaw_result = match tokio::time::timeout(thaw_timeout, guest_interface.thaw()).await {
-            Ok(result) => result,
-            Err(_) => Err(BoxliteError::Engine(format!(
-                "app snapshot guest thaw RPC timed out after {}ms",
-                thaw_timeout.as_millis()
-            ))),
-        };
-        check_quiesce_thaw_counts(quiesce_result, thaw_result)
-    }
-
-    pub(super) async fn quiesce_and_thaw_guest(
-        box_id: &BoxID,
-        guest_session: &GuestSession,
-    ) -> Result<(), QuiesceThawFailure> {
-        quiesce_and_thaw_with_timeouts(
-            box_id,
-            guest_session.guest(),
-            GUEST_QUIESCE_TIMEOUT,
-            GUEST_THAW_TIMEOUT,
-        )
-        .await
-    }
-
     pub(super) fn cleanup_app_capture_artifacts(box_tmp_dir: &Path, root_qcow2_staging: &Path) {
         let capture_dir = crate::vmm::checkpoint::checkpoint_capture_dir(box_tmp_dir);
         let _ = crate::vmm::checkpoint::remove_capture_dir_ignore_not_found(&capture_dir);
         let _ = std::fs::remove_file(root_qcow2_staging);
     }
 
-    /// Quiesce/thaw the guest, pause the builder VM, capture checkpoint state,
-    /// memory, and a paused-state `disk.qcow2` copy, resume the VM, and
-    /// atomically publish the template while holding `target.lock`.
+    /// Pause the builder VM, capture checkpoint state, memory, and a paused-state
+    /// `disk.qcow2` copy, resume the VM, and atomically publish the template
+    /// while holding `target.lock`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn capture_and_publish_app_snapshot(
         box_id: &BoxID,
@@ -314,12 +155,6 @@ mod inner {
         const MAX_APP_CAPTURE_ATTEMPTS: usize = 6;
         const RETRY_DELAY: Duration = Duration::from_millis(50);
         const POST_RESET_DRAIN_DELAY: Duration = Duration::from_millis(20);
-
-        // Flush ext4 dirty pages and journal into vda, then immediately thaw and
-        // verify thawed >= frozen so the snapshot never captures a frozen filesystem.
-        quiesce_and_thaw_guest(box_id, &guest_session)
-            .await
-            .map_err(AppSnapshotCaptureError::from)?;
 
         guest_session.reset().await;
         tokio::time::sleep(POST_RESET_DRAIN_DELAY).await;
@@ -498,12 +333,8 @@ pub(crate) use inner::capture_and_publish_app_snapshot;
 
 #[cfg(test)]
 mod tests {
-    use super::AppSnapshotCaptureError;
-    use super::inner::{
-        PauseOutcome, QuiesceThawFailure, check_quiesce_thaw_counts, classify_pause_exchange,
-    };
+    use super::inner::{PauseOutcome, classify_pause_exchange};
     use crate::vmm::vmm_socket::{ControlError, ControlReply, VmReply};
-    use boxlite_shared::errors::BoxliteError;
 
     #[test]
     fn classify_pause_exchange_separates_paused_not_paused_and_unknown() {
@@ -559,187 +390,5 @@ mod tests {
             classify_pause_exchange(Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof))),
             PauseOutcome::Unknown(_)
         ));
-    }
-
-    #[test]
-    fn check_quiesce_thaw_counts_rejects_incomplete_or_failed_thaw() {
-        assert!(check_quiesce_thaw_counts(Ok(2), Ok(2)).is_ok());
-        assert!(check_quiesce_thaw_counts(Ok(1), Ok(2)).is_ok());
-        assert!(matches!(
-            check_quiesce_thaw_counts(Ok(2), Ok(1)),
-            Err(QuiesceThawFailure::ThawFailed(_))
-        ));
-        assert!(matches!(
-            check_quiesce_thaw_counts(Ok(2), Err(BoxliteError::Engine("rpc fail".into()))),
-            Err(QuiesceThawFailure::ThawFailed(_))
-        ));
-        // Provably unfrozen errors + thaw=0 remain classified as Unfrozen.
-        assert!(matches!(
-            check_quiesce_thaw_counts(Err(BoxliteError::Unsupported("no freeze".into())), Ok(0)),
-            Err(QuiesceThawFailure::Unfrozen(_))
-        ));
-        assert!(matches!(
-            check_quiesce_thaw_counts(
-                Err(BoxliteError::InvalidArgument("bad request".into())),
-                Ok(0)
-            ),
-            Err(QuiesceThawFailure::Unfrozen(_))
-        ));
-        assert!(matches!(
-            check_quiesce_thaw_counts(
-                Err(BoxliteError::from(tonic::Status::unimplemented(
-                    "not implemented"
-                ))),
-                Ok(0)
-            ),
-            Err(QuiesceThawFailure::Unfrozen(_))
-        ));
-        // Uncertain quiesce outcomes (timeout, transport, generic engine error) + thaw=0 must fail closed.
-        assert!(matches!(
-            check_quiesce_thaw_counts(Err(BoxliteError::Engine("q fail".into())), Ok(0)),
-            Err(QuiesceThawFailure::ThawFailed(_))
-        ));
-        assert!(matches!(
-            check_quiesce_thaw_counts(Err(BoxliteError::RpcTransport("timeout".into())), Ok(0)),
-            Err(QuiesceThawFailure::ThawFailed(_))
-        ));
-        assert!(matches!(
-            check_quiesce_thaw_counts(
-                Err(BoxliteError::from(tonic::Status::deadline_exceeded(
-                    "timed out"
-                ))),
-                Ok(0)
-            ),
-            Err(QuiesceThawFailure::ThawFailed(_))
-        ));
-        assert!(matches!(
-            check_quiesce_thaw_counts(Err(BoxliteError::Engine("q fail".into())), Ok(1)),
-            Err(QuiesceThawFailure::ThawFailed(_))
-        ));
-        assert!(matches!(
-            check_quiesce_thaw_counts(
-                Err(BoxliteError::Engine("q fail".into())),
-                Err(BoxliteError::Engine("t fail".into()))
-            ),
-            Err(QuiesceThawFailure::ThawFailed(_))
-        ));
-    }
-
-    #[test]
-    fn quiesce_thaw_failures_map_to_failed_capture_error_not_resume_failed() {
-        let unfrozen = AppSnapshotCaptureError::from(QuiesceThawFailure::Unfrozen(
-            BoxliteError::Unsupported("no freeze".into()),
-        ));
-        assert!(matches!(unfrozen, AppSnapshotCaptureError::Failed(_)));
-
-        let thaw_failed = AppSnapshotCaptureError::from(QuiesceThawFailure::ThawFailed(
-            BoxliteError::Engine("incomplete thaw".into()),
-        ));
-        assert!(matches!(thaw_failed, AppSnapshotCaptureError::Failed(_)));
-    }
-
-    #[tokio::test]
-    async fn quiesce_and_thaw_times_out_on_hung_guest_acquire() {
-        use std::time::Duration;
-
-        struct UnusedGuest;
-        impl super::inner::GuestFreezeOps for UnusedGuest {
-            async fn quiesce(&mut self) -> boxlite_shared::errors::BoxliteResult<u32> {
-                unreachable!("quiesce must not be called when guest acquire times out");
-            }
-            async fn thaw(&mut self) -> boxlite_shared::errors::BoxliteResult<u32> {
-                unreachable!("thaw must not be called when guest acquire times out");
-            }
-        }
-
-        let box_id = crate::BoxIDMint::mint();
-        let timeout = Duration::from_millis(25);
-        let result = tokio::time::timeout(
-            Duration::from_secs(1),
-            super::inner::quiesce_and_thaw_with_timeouts(
-                &box_id,
-                std::future::pending::<boxlite_shared::errors::BoxliteResult<UnusedGuest>>(),
-                timeout,
-                timeout,
-            ),
-        )
-        .await
-        .expect("guest acquire timeout must bound wait");
-
-        assert!(matches!(result, Err(QuiesceThawFailure::Unfrozen(_))));
-    }
-
-    #[tokio::test]
-    async fn quiesce_and_thaw_attempts_thaw_and_fails_closed_on_hung_quiesce() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::Duration;
-
-        struct HungQuiesceGuest {
-            thaw_called: Arc<AtomicBool>,
-        }
-        impl super::inner::GuestFreezeOps for HungQuiesceGuest {
-            async fn quiesce(&mut self) -> boxlite_shared::errors::BoxliteResult<u32> {
-                std::future::pending().await
-            }
-            async fn thaw(&mut self) -> boxlite_shared::errors::BoxliteResult<u32> {
-                self.thaw_called.store(true, Ordering::SeqCst);
-                Ok(0)
-            }
-        }
-
-        let thaw_called = Arc::new(AtomicBool::new(false));
-        let box_id = crate::BoxIDMint::mint();
-        let timeout = Duration::from_millis(25);
-        let result = tokio::time::timeout(
-            Duration::from_secs(1),
-            super::inner::quiesce_and_thaw_with_timeouts(
-                &box_id,
-                std::future::ready(Ok(HungQuiesceGuest {
-                    thaw_called: Arc::clone(&thaw_called),
-                })),
-                timeout,
-                timeout,
-            ),
-        )
-        .await
-        .expect("quiesce timeout must bound wait");
-
-        assert!(
-            thaw_called.load(Ordering::SeqCst),
-            "thaw must still be attempted after quiesce times out"
-        );
-        assert!(matches!(result, Err(QuiesceThawFailure::ThawFailed(_))));
-    }
-
-    #[tokio::test]
-    async fn quiesce_and_thaw_fails_closed_on_hung_thaw() {
-        use std::time::Duration;
-
-        struct HungThawGuest;
-        impl super::inner::GuestFreezeOps for HungThawGuest {
-            async fn quiesce(&mut self) -> boxlite_shared::errors::BoxliteResult<u32> {
-                Ok(1)
-            }
-            async fn thaw(&mut self) -> boxlite_shared::errors::BoxliteResult<u32> {
-                std::future::pending().await
-            }
-        }
-
-        let box_id = crate::BoxIDMint::mint();
-        let timeout = Duration::from_millis(25);
-        let result = tokio::time::timeout(
-            Duration::from_secs(1),
-            super::inner::quiesce_and_thaw_with_timeouts(
-                &box_id,
-                std::future::ready(Ok(HungThawGuest)),
-                timeout,
-                timeout,
-            ),
-        )
-        .await
-        .expect("thaw timeout must bound wait");
-
-        assert!(matches!(result, Err(QuiesceThawFailure::ThawFailed(_))));
     }
 }

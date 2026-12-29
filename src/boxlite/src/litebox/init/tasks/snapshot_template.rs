@@ -31,7 +31,7 @@ use crate::litebox::archive::{MEMORY_FILENAME, STATE_FILENAME, sha256_file};
 use crate::portal::interfaces::ContainerRootfsInitConfig;
 use crate::runtime::app_snapshot::{AppSnapshotConfig, AppSnapshotProfile};
 use crate::runtime::id::BoxID;
-use crate::runtime::options::{BoxOptions, NetworkSpec, OutboundNetworkConfig, RootfsSpec};
+use crate::runtime::options::{BoxOptions, OutboundNetworkConfig, RootfsSpec};
 use crate::util::find_binary;
 use crate::vmm::checkpoint::{checkpoint_capture_dir, remove_capture_dir_ignore_not_found};
 use crate::vmm::{DiskFormat, InstanceSpec, PreparedKernel, VmmKind};
@@ -48,6 +48,15 @@ pub(crate) const TEMPLATE_ROOTS_DIR: &str = "roots";
 /// Metadata filename written alongside `state` and `memory`.
 pub(crate) const TEMPLATE_META_FILE: &str = "meta.json";
 
+/// Returns `true` when every entry in `options.volumes` is a plain host
+/// directory or single-file bind (no managed volume, `sub_path`, or cloud
+/// compatibility marker).
+fn plain_volumes_only(volumes: &[crate::runtime::options::VolumeSpec]) -> bool {
+    volumes.iter().all(|vol| {
+        vol.managed_volume.is_none() && vol.sub_path.is_none() && !vol.has_cloud_compat_marker()
+    })
+}
+
 /// Returns the matching [`AppSnapshotProfile`] when a box satisfies all
 /// platform-independent eligibility rules for an application-level snapshot template.
 #[allow(clippy::too_many_arguments)]
@@ -56,11 +65,11 @@ pub(crate) fn match_eligible_app_snapshot_profile_core<'a>(
     search_registries: &[String],
     spec: &InstanceSpec,
     options: &BoxOptions,
-    outbound_policy: Option<&OutboundNetworkConfig>,
+    _outbound_policy: Option<&OutboundNetworkConfig>,
     rootfs_init: &ContainerRootfsInitConfig,
     reuse_rootfs: bool,
     auto_start: bool,
-    declared_mounts_empty: bool,
+    declared_mounts_eligible: bool,
 ) -> Option<&'a AppSnapshotProfile> {
     if options.max_cpus.is_some() || AppSnapshotConfig::has_container_overrides(options) {
         return None;
@@ -69,7 +78,7 @@ pub(crate) fn match_eligible_app_snapshot_profile_core<'a>(
     if spec.engine != VmmKind::Native {
         return None;
     }
-    if reuse_rootfs || !auto_start || !declared_mounts_empty {
+    if reuse_rootfs || !auto_start || !declared_mounts_eligible {
         return None;
     }
     if spec.checkpoint_restore.is_some() || spec.nested_virtualization {
@@ -98,14 +107,11 @@ pub(crate) fn match_eligible_app_snapshot_profile_core<'a>(
     if !valid_devices {
         return None;
     }
-    if !options.volumes.is_empty()
+    if !plain_volumes_only(&options.volumes)
         || !options.mounts.is_empty()
         || !options.ports.is_empty()
         || !options.secrets.is_empty()
     {
-        return None;
-    }
-    if outbound_policy.is_some() || !matches!(options.inbound_network, NetworkSpec::Disabled) {
         return None;
     }
     Some(profile)
@@ -133,13 +139,11 @@ pub(crate) fn app_snapshot_preflight_eligible_core(
         && ctx
             .declared
             .as_ref()
-            .is_none_or(|mounts| mounts.declarations.is_empty())
-        && ctx.config.options.volumes.is_empty()
+            .is_none_or(|mounts| mounts.has_only_plain_creation_volumes())
+        && plain_volumes_only(&ctx.config.options.volumes)
         && ctx.config.options.mounts.is_empty()
         && ctx.config.options.ports.is_empty()
         && ctx.config.options.secrets.is_empty()
-        && ctx.outbound_policy.is_none()
-        && matches!(ctx.config.options.inbound_network, NetworkSpec::Disabled)
 }
 
 /// Checks host platform and shared preconditions for Stage 2 app-snapshot
@@ -168,7 +172,7 @@ pub(crate) fn find_eligible_app_snapshot_profile<'a>(
     rootfs_init: &ContainerRootfsInitConfig,
     reuse_rootfs: bool,
     auto_start: bool,
-    declared_mounts_empty: bool,
+    declared_mounts_eligible: bool,
 ) -> Option<&'a AppSnapshotProfile> {
     if !cfg!(all(
         feature = "native",
@@ -191,7 +195,7 @@ pub(crate) fn find_eligible_app_snapshot_profile<'a>(
         rootfs_init,
         reuse_rootfs,
         auto_start,
-        declared_mounts_empty,
+        declared_mounts_eligible,
     )
 }
 

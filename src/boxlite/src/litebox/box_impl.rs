@@ -3298,6 +3298,13 @@ mod tests {
         ) -> Result<Response<boxlite_shared::ContainerDetachResponse>, Status> {
             Err(Status::unimplemented("not used by these tests"))
         }
+
+        async fn post_restore(
+            &self,
+            _: Request<boxlite_shared::ContainerPostRestoreRequest>,
+        ) -> Result<Response<boxlite_shared::ContainerPostRestoreResponse>, Status> {
+            Err(Status::unimplemented("not used by these tests"))
+        }
     }
 
     #[derive(Default)]

@@ -1359,6 +1359,10 @@ pub struct ContainerBaseDisk {
     pub disk_virtual_size: u64,
     pub image_manifest_digest: String,
     pub resolved_image: Option<crate::images::ResolvedImage>,
+    /// Unmerged OCI image config (before per-box `options.env` and container
+    /// overrides) used to compute the app snapshot template key matching
+    /// `app_snapshot_prepare`.
+    pub template_image_config: ContainerImageConfig,
 }
 
 /// Initialization pipeline context.

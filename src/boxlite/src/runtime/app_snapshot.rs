@@ -257,10 +257,12 @@ impl AppSnapshotConfig {
 
     /// Return `true` when `options` specifies any container-level override
     /// incompatible with reusing a pre-warmed application snapshot template.
+    ///
+    /// Environment overrides (`options.env`) are injected after restore via
+    /// `Container.PostRestore` and therefore do not disqualify template reuse.
     pub(crate) fn has_container_overrides(options: &BoxOptions) -> bool {
         options.cmd.is_some()
             || options.entrypoint.is_some()
-            || !options.env.is_empty()
             || options.working_dir.is_some()
             || options.user.is_some()
             || options.tty
@@ -930,7 +932,7 @@ mod tests {
     }
 
     #[test]
-    fn has_container_overrides_rejects_all_eight_override_categories() {
+    fn has_container_overrides_rejects_all_seven_override_categories_and_allows_env() {
         let cfg = enabled_config(vec![default_profile("alpine:latest")]);
         let base = image_box("alpine:latest");
         assert!(!AppSnapshotConfig::has_container_overrides(&base));
@@ -944,6 +946,12 @@ mod tests {
             .unwrap();
         assert!(!AppSnapshotConfig::has_container_overrides(&empty_caps));
         assert!(cfg.matches_box(&empty_caps, &[]));
+
+        // Per-box env is injected post-restore and must not disqualify matching.
+        let mut with_env = base.clone();
+        with_env.env = vec![("K".into(), "V".into())];
+        assert!(!AppSnapshotConfig::has_container_overrides(&with_env));
+        assert!(cfg.matches_box(&with_env, &[]));
 
         let cases: Vec<(&str, BoxOptions)> = vec![
             ("cmd non-empty", {
@@ -964,11 +972,6 @@ mod tests {
             ("entrypoint empty vec", {
                 let mut o = base.clone();
                 o.entrypoint = Some(vec![]);
-                o
-            }),
-            ("env", {
-                let mut o = base.clone();
-                o.env = vec![("K".into(), "V".into())];
                 o
             }),
             ("working_dir", {

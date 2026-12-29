@@ -153,7 +153,7 @@ On Linux x86_64 with the Native VMM, BoxLite supports an explicit-prepare,
 read-only-hit fast-create model. Callers explicitly pre-warm templates via
 `runtime.prepare_app_snapshots()` (or `runtime.prepare_app_snapshots_with_options(...)`
 to pass custom `SecurityOptions` or an optional `CustomKernel` ELF override).
-Subsequent matching regular boxes (`start()`) read the published template and
+Subsequent matching boxes (`start()`) read the published template and
 fast-restore instead of running a full cold boot. Creating a box (`create()`)
 only persists it in `Configured` state; template lookup and restore happen
 during startup.
@@ -179,12 +179,26 @@ when all of the following hold:
 - `RootfsSpec::Image(_)` started through the standard managed-container path
   (internal auto-start bootstrap mode), without rootfs reuse, checkpoint
   restore, or nested virtualization.
-- No container-level overrides: `cmd` (`is_some()`), `entrypoint` (`is_some()`),
-  non-empty `env`, `working_dir` (`is_some()`), `user` (`is_some()`),
+- No container-level overrides (7 fields): `cmd` (`is_some()`), `entrypoint`
+  (`is_some()`), `working_dir` (`is_some()`), `user` (`is_some()`),
   `tty: true`, `advanced.privileged: true`, or non-empty
   `advanced.capabilities`.
-- No `volumes`, `mounts`, declared mounts, `ports`, `secrets`, outbound
-  policy, or enabled `inbound_network`.
+- No `options.mounts`, `ports`, or `secrets`, and mount declarations must
+  contain only plain creation-time host directory or single-file volumes
+  (`Mounts::has_only_plain_creation_volumes()`); managed volumes
+  (`managed_volume`), `sub_path` (`ManagedSubDirectory`), cloud volumes, and
+  runtime mount changes are rejected at preflight and profile matching via
+  `plain_volumes_only`.
+- `options.env`, plain host `options.volumes` (read-only or read-write,
+  directory or single-file), `outbound_policy` (a fresh host-side gvproxy is
+  created per restore), and `inbound_network` (metadata field) are allowed on
+  matching boxes and are excluded from the template key; dynamic volumes and
+  `env` are applied after restore via `Container.PostRestore` (see below).
+  `build_post_restore_mounts` keeps the `ManagedSubDirectory` rejection as
+  defense in depth, and dynamic `PostRestore` mounts do not currently run
+  cold-boot auto-idmap. On warm restore hits, `ctx.confirmed` is cleared so
+  creation-time volumes cannot be removed online with `mount().remove()` and
+  require stopping the box first.
 - For jailed boxes (`jailer_enabled = true`), cgroup v2 must be available and
   ready for restore; otherwise the box skips application snapshots.
 
@@ -278,12 +292,14 @@ omitting `with_kernel(...)` uses the built-in embedded kernel and initramfs
      BoxLite runs `warmup_cmd` (if configured) under `warmup_timeout_secs`
      (default `DEFAULT_WARMUP_TIMEOUT_SECS = 60`), making a best-effort kill on
      timeout and failing preparation on timeout or non-zero exit.
-   - BoxLite quiesces and thaws the guest (verifying `thawed >= frozen`), resets
-     the guest session, runs `pause -> save -> copy disk.qcow2 -> resume`
-     (retrying transient save errors and checking resume on ambiguous pause
-     outcomes), and atomically publishes `roots/{key}-{gen_uuid}.qcow2` (mode
-     `0400`) and `{key}/{state,memory,meta.json}` (directory mode `0700`, file
-     mode `0400`) before releasing the lock.
+   - Matching the full-memory checkpoint sequence, BoxLite resets the guest
+     session (waiting `20 ms` to drain vsock) and runs
+     `pause -> save -> copy disk.qcow2 -> resume` (10 s pause/resume timeouts,
+     up to 6 attempts with `50 ms` delay on retryable errors, checking resume
+     on ambiguous pause outcomes), and atomically publishes
+     `roots/{key}-{gen_uuid}.qcow2` (mode `0400`) and
+     `{key}/{state,memory,meta.json}` (directory mode `0700`, file mode
+     `0400`) before releasing the lock.
    - A `BuilderBoxCleanupGuard` stays armed across the entire builder lifecycle
      and teardown so the temporary builder box is stopped and force-removed
      (both its SQLite row and `boxes/{id}` directory) on success or error, and
@@ -297,7 +313,12 @@ omitting `with_kernel(...)` uses the built-in embedded kernel and initramfs
    - It prepares the per-box `shared/containers/{restored_cid}` directory,
      creates a private `disks/disk.qcow2` backed by
      `roots/{root_qcow2_file}`, preopens `vda`, and opens the
-     template `memory` file read-only. By default it maps the file
+     template `memory` file read-only. When `options.volumes` are configured,
+     the host appends them as extra `fs_shares` exports (`uservol0..N`); with
+     `rebind_root == true`, `AggregateFs::restore` accepts that superset while
+     still strictly verifying presence and `read_only` consistency for every
+     saved export (`rebind_root == false` keeps exact export-count matching).
+     By default it maps the file
      `PROT_READ | PROT_WRITE` with `MAP_PRIVATE` (copy-on-write private
      isolation). On Linux, when `BOXLITE_VMM_USE_THP=1` and host THP is active
      (`[always]` or `[madvise]` in
@@ -306,8 +327,26 @@ omitting `with_kernel(...)` uses the built-in embedded kernel and initramfs
      extents in 2 MiB chunks. When `bwrap` forwards `BOXLITE_VMM_USE_THP=1`, it
      also read-only bind-mounts that single status file into the sandbox; the
      VMM fails closed to `MAP_PRIVATE` if it is unreadable or `[never]`.
-   - Once the restored shim signals `ready.sock`, BoxLite skips redundant
-     guest bootstrap and connects the guest session directly.
+   - Once the restored shim signals `ready.sock` (10 s timeout), BoxLite skips
+     redundant guest bootstrap and connects the guest session directly. When the
+     box carries dynamic `options.volumes` or `options.env`, `VmmSpawnTask`
+     calls the lightweight `Container.PostRestore` RPC (15 s timeout) right
+     after `wait_for_guest_ready` (omitted when neither is present). Inside the
+     container mount namespace, `boxlite-guest` applies directory and
+     single-file bind mounts (reusing `open_tree` +
+     `mount_setattr(MOUNT_ATTR_RDONLY)` + `clone3`/`setns`/`move_mount`;
+     cold-boot auto-idmap is not currently applied) and merges `options.env` into
+     the container's default `Container.env` (overriding matching keys and
+     preserving the remaining image defaults). If `Container.PostRestore` fails
+     or times out, BoxLite stops and cleans up the restored VM and falls back
+     cleanly to cold boot (`RestoreFailure::CanFallback`), never leaving
+     half-mounted state.
+   - **Post-bootstrap boundary:** `app_post_bootstrap` templates capture a
+     container whose PID 1 already started during preparation. Merged
+     `options.env` therefore applies to all subsequent `exec` invocations
+     (including SSH workloads) and does not modify the already-running PID 1
+     startup environment. Dynamic volumes are mounted before restore returns,
+     so subsequent `exec` calls and runtime file access see them immediately.
 3. **Matching box miss (plain cold boot):**
    - If no valid template exists for the computed key (or key computation
      fails), the matching box proceeds straight to a standard cold boot without
@@ -319,13 +358,17 @@ for the directory layout.
 ### Hit restore fallback
 
 A validation miss skips restore and proceeds straight to a standard cold boot
-without calling `vm.stop()`. A pre-launch failure (such as COW child disk
-creation or socket setup before the shim starts) cleans up temporary restore
-artifacts and falls back to cold boot without calling `vm.stop()`. Only a
-readiness failure after launching the restore shim (exit or timeout before
-signaling ready) calls `vm.stop()` first; only after `vm.stop()` succeeds does
-BoxLite remove the temporary template-backed `disk.qcow2` and stale exit/PID
-files before falling back to cold boot using the base image disk.
+without calling `vm.stop()`. Pre-launch failures—such as defense-in-depth
+rejection in `build_post_restore_mounts`, `SharedGuestLayout::prepare`,
+COW child disk creation, or socket setup before the shim starts—clean up
+temporary restore artifacts and fall back to cold boot without calling
+`vm.stop()`. Post-launch failures—a `start_restore` error after the
+`before_write` callback has run, a `wait_for_guest_ready` exit or timeout
+(10 s), or a `Container.PostRestore` failure or timeout (15 s)—call
+`vm.stop()` first (and wait up to 2 s for jailed cgroup drain); only after
+`vm.stop()` and cgroup verification succeed does BoxLite remove the temporary
+template-backed `disk.qcow2` and stale exit/PID files before falling back to
+cold boot using the base image disk.
 
 If `vm.stop()` fails after a readiness failure, BoxLite leaves the persistent
 disk intact and returns an error without attempting a cold-boot fallback

@@ -1040,13 +1040,16 @@ read-only policy as boot. The builder opens share roots with the boot flags
 into `Fs::restoring`; restoration installs the FUSE session and both queues
 before activation. An inactive saved fs transport is refused.
 `RestoreConfig.rebind_fs_roots` defaults to `false`; setting it to `true`
+requires every saved export to remain present with the same `read_only` flag,
 rebinds export roots and live children to the supplied directories' current
-host `(dev, ino)` identities while keeping guest inode numbers, skipping
-source-box identity pre-population, syncing stale nodes that share a rebound
-live node's guest identity, and degrading missing, `Invalid`, or
-symlink-escape children to `ESTALE`. Serialized `.`/`..` path components are
-rejected by `state::decode`; direct `open_beneath` callers also reject them and
-degrade the node to `ESTALE`.
+host `(dev, ino)` identities while keeping guest inode numbers, skips
+source-box identity pre-population, syncs stale nodes that share a rebound
+live node's guest identity, degrades missing, `Invalid`, or symlink-escape
+children to `ESTALE`, and appends any additional directories (for example
+`uservol0..N`) as new exports allocated from the restored counters in ascending
+name order. When `rebind_fs_roots` is `false`, exact export-count matching is
+enforced. Serialized `.`/`..` path components are rejected by `state::decode`;
+direct `open_beneath` callers also reject them and degrade the node to `ESTALE`.
 
 During `vm.run()`, the driver calls `restore_before_vcpus` before starting
 the vCPU threads. Each vCPU calls `restore_state` and `notify_guest_stopped`

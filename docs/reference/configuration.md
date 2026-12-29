@@ -539,7 +539,7 @@ Both `AppSnapshotConfig` and `AppSnapshotProfile` use `#[serde(deny_unknown_fiel
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `enabled` | `bool` | `false` | Enables explicit preparation via `prepare_app_snapshots*()` and read-only restore for matching regular boxes |
+| `enabled` | `bool` | `false` | Enables explicit preparation via `prepare_app_snapshots*()` and read-only restore for matching boxes |
 | `dir` | `PathBuf \| null` | `null` | Optional absolute directory for published templates; defaults to `{BOXLITE_HOME}/app-snapshots` (`FilesystemLayout::app_snapshots_dir()`) |
 | `profiles` | `AppSnapshotProfile[]` | `[]` | Allowlist of fixed image and resource profiles; must be non-empty when `enabled` is `true` |
 
@@ -559,15 +559,15 @@ Both `AppSnapshotConfig` and `AppSnapshotProfile` use `#[serde(deny_unknown_fiel
 - `enabled` must be `true` and the box must use `RootfsSpec::Image(_)`; `RootfsSpec::RootfsPath(_)` never matches.
 - Each profile represents one fixed specification (no omitted-field matching). `image` matches first by trimmed exact string, then by normalized OCI reference candidates produced from the runtime's configured search registries (`ImageRegistry.search = true`, deduplicated from `BoxliteOptions.image_registries`). With no custom search registries, `"alpine"`, `"alpine:latest"`, and `"docker.io/library/alpine:latest"` match each other; when custom search registries are configured, unqualified names resolve strictly against those hosts.
 - `AppSnapshotConfig::validate_unique_profiles` runs during `RuntimeImpl::initialize` (before `layout.prepare()`) and rejects duplicate profiles sharing the same normalized `(image, CpuCount(cpus), memory_mib, disk_size_gb, network_enabled)` tuple so each matching box maps 1:1 to a single profile and `warmup_cmd`.
-- Container-level overrides never match a pre-warmed template. Both `AppSnapshotConfig::find_matching_profile` / `matches_box` and `match_eligible_app_snapshot_profile_core` reject any box setting any of the following 8 fields:
+- Container-level overrides never match a pre-warmed template. Both `AppSnapshotConfig::find_matching_profile` / `matches_box` and `match_eligible_app_snapshot_profile_core` reject any box setting any of the following 7 fields:
   1. `options.cmd` (`is_some()`, including `Some(vec![])`)
   2. `options.entrypoint` (`is_some()`, including `Some(vec![])`)
-  3. `options.env` (non-empty)
-  4. `options.working_dir` (`is_some()`)
-  5. `options.user` (`is_some()`)
-  6. `options.tty` (`true`)
-  7. `options.advanced.privileged` (`true`)
-  8. `options.advanced.capabilities` (non-empty)
+  3. `options.working_dir` (`is_some()`)
+  4. `options.user` (`is_some()`)
+  5. `options.tty` (`true`)
+  6. `options.advanced.privileged` (`true`)
+  7. `options.advanced.capabilities` (non-empty)
+- `options.env`, plain host `options.volumes` (read-only or read-write, directory or single-file), `outbound_policy` (fresh host-side gvproxy created per restore), and `inbound_network` (metadata field) do not disqualify a box and are excluded from the template key. Dynamic volumes and `env` are applied after restore via `Container.PostRestore` (with merged `env` affecting all subsequent `exec` calls, not the already-running PID 1 from `app_post_bootstrap` preparation). Mount declarations may contain only plain creation-time host directory or single-file volumes (`Mounts::has_only_plain_creation_volumes()`); managed volumes (`managed_volume`), `sub_path` (`ManagedSubDirectory`), cloud volumes, and runtime mount changes are rejected at preflight and profile matching via `plain_volumes_only` (with `build_post_restore_mounts` keeping `ManagedSubDirectory` rejection as defense in depth). Dynamic `PostRestore` mounts do not currently run cold-boot auto-idmap, and warm restore hits clear `ctx.confirmed` so creation-time volumes cannot be removed online with `mount().remove()` (stop the box first). `options.mounts`, `ports`, and `secrets` remain gated.
 - Validation failures (relative `dir`, `dir` overlapping `{BOXLITE_HOME}/tmp` or `{BOXLITE_HOME}/boxes`, empty `profiles` when `enabled = true`, empty `image`, invalid `cpus`, zero `memory_mib` / `disk_size_gb` / `warmup_timeout_secs`, empty or blank `warmup_cmd`, or duplicate profiles) return `BoxliteError::Config` before the runtime creates directories under `home_dir`.
 - `app_snapshots.dir` overlap checks normalize `..` segments and canonicalize existing ancestor symlinks so that neither `layout.temp_dir()` (`{BOXLITE_HOME}/tmp`) nor `layout.boxes_dir()` (`{BOXLITE_HOME}/boxes`) contains or is contained by `dir`.
 - Newly created `app_snapshots.dir` directories are initialized with mode `0700`; an existing custom directory must already have private `0700` permissions (no group or other access), as its permissions are rejected rather than rewritten.

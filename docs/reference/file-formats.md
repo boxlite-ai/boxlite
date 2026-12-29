@@ -100,9 +100,14 @@ read-only and never acquires `.{key}.lock` or writes to this directory.
 Each template directory is named `app-v1-<sha256[..32]>` and created with mode
 `0700`. The key hashes the effective boot, image, resource, environment
 (`RUST_LOG`, `RUST_BACKTRACE`, `isolate_mounts`), and `warmup_cmd` inputs;
-`warmup_timeout_secs` is excluded from the key. Changing `warmup_cmd` produces
-a new key directory while leaving existing templates and `roots/` generation
-files intact.
+`warmup_timeout_secs`, `options.volumes`, `options.env`, and `outbound_policy`
+are excluded from the key. Dynamic volumes are appended as extra `fs_shares`
+exports (`uservol0..N`) during `AggregateFs::restore` (`rebind_root == true`),
+and dynamic volumes and `env` are applied after restore via
+`Container.PostRestore` (merged `env` applies to post-restore `exec` calls and
+does not alter the already-running PID 1 environment). Changing `warmup_cmd`
+produces a new key directory while leaving existing templates and `roots/`
+generation files intact.
 
 Concurrent preparation calls for the same key serialize on `.{key}.lock` (an
 in-process mutex plus cross-process `flock`) and double-check template validity

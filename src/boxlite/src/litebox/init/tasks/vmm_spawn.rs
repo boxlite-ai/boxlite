@@ -140,9 +140,9 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
             let mut ctx = ctx.lock().await;
             (VmmSpawnInputs::from_context(&ctx)?, ctx.declared.take())
         };
-        let declared_mounts_empty = declared
+        let declared_mounts_eligible = declared
             .as_ref()
-            .is_none_or(|mounts| mounts.declarations.is_empty());
+            .is_none_or(|mounts| mounts.has_only_plain_creation_volumes());
 
         if inputs.checkpoint_restore && !inputs.container_disk_path.exists() {
             let err = BoxliteError::Storage(format!(
@@ -245,7 +245,7 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
                         &rootfs_init,
                         inputs.reuse_rootfs,
                         inputs.auto_start,
-                        declared_mounts_empty,
+                        declared_mounts_eligible,
                     )
                 })
                 .flatten();
@@ -257,6 +257,7 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
                     base_disk,
                     &mut instance_spec,
                     &inputs,
+                    &container_mounts,
                     matched_profile.warmup_cmd.clone(),
                 )
                 .await?
@@ -333,8 +334,14 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
         ctx.volume_mgr = Some(volume_mgr);
         ctx.rootfs_init = Some(rootfs_init);
         ctx.container_mounts = Some(container_mounts);
-        // What the guest records for the declared directories, published once the box is up.
-        ctx.confirmed = confirmed;
+        // App-snapshot post-restore mounts are attached unrecorded in the guest,
+        // so clear host `confirmed` entries (mirroring `GuestInitTask`) so online
+        // removal never references a mount identity the guest does not hold.
+        ctx.confirmed = if ctx.app_snapshot_container_id.is_some() {
+            std::collections::BTreeMap::new()
+        } else {
+            confirmed
+        };
         // Hand the box's one network backend to LiveState assembly (init/mod.rs).
         ctx.network_backend = network_backend;
         // Store CA cert PEM for Container.Init gRPC (passed as CACert proto field)
@@ -576,6 +583,19 @@ async fn build_config(
 
     // Build VMM config from volume manager
     let vmm_config = volume_mgr.build_vmm_config();
+    if aggregate {
+        // Validate aggregate export keys and canonical host-root disjointness
+        // before launching either a restored VM (which skips `GuestInitTask`)
+        // or a cold-booted VM.
+        crate::volumes::validate_aggregate_exports(
+            boxlite_shared::constants::mount_tags::AGGREGATE,
+            vmm_config
+                .fs_shares
+                .shares()
+                .iter()
+                .map(|share| (share.tag.as_str(), share.host_path.as_path())),
+        )?;
+    }
 
     // Guest entrypoint
     let guest_entrypoint =
@@ -892,6 +912,51 @@ pub(crate) fn build_guest_env(
     builder.build().env
 }
 
+/// Build the base guest environment without per-box `options.env`, matching the
+/// template builder box so boxes with different `options.env` share one key.
+fn build_base_guest_env(guest_rootfs: Option<&GuestRootfs>) -> Vec<(String, String)> {
+    let base_options = crate::runtime::options::BoxOptions::default();
+    build_guest_env(guest_rootfs, &base_options)
+}
+
+fn build_post_restore_mounts(
+    container_mounts: &[ContainerMount],
+) -> BoxliteResult<Vec<boxlite_shared::ContainerPostRestoreMount>> {
+    let device_tag = boxlite_shared::constants::mount_tags::AGGREGATE.to_string();
+    let mut out = Vec::with_capacity(container_mounts.len());
+    for mount in container_mounts {
+        let (is_file, source_subpath) = match &mount.payload {
+            crate::volumes::ContainerMountPayload::WholeDirectory => (false, String::new()),
+            crate::volumes::ContainerMountPayload::SingleFile { file_name } => {
+                (true, file_name.clone())
+            }
+            crate::volumes::ContainerMountPayload::ManagedSubDirectory { .. } => {
+                return Err(BoxliteError::Unsupported(format!(
+                    "app snapshot post-restore does not support managed subdirectory mount at {}",
+                    mount.destination
+                )));
+            }
+        };
+        out.push(boxlite_shared::ContainerPostRestoreMount {
+            device_tag: device_tag.clone(),
+            export_key: mount.volume_name.clone(),
+            source_subpath,
+            destination: mount.destination.clone(),
+            read_only: mount.read_only,
+            is_file,
+        });
+    }
+    Ok(out)
+}
+
+fn build_post_restore_env(env: &[(String, String)]) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::with_capacity(env.len());
+    for (key, value) in env {
+        map.insert(key.clone(), value.clone());
+    }
+    map
+}
+
 fn build_guest_entrypoint(
     transport: &BoxTransport,
     ready_transport: &BoxTransport,
@@ -1043,6 +1108,7 @@ fn build_controller(box_id: &BoxID, inputs: &VmmSpawnInputs) -> BoxliteResult<Sh
 }
 
 const APP_RESTORE_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const APP_RESTORE_POST_RESTORE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const APP_RESTORE_REAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 async fn reap_jailed_app_restore(box_id: BoxID, timeout: std::time::Duration) -> BoxliteResult<()> {
@@ -1614,6 +1680,7 @@ async fn compute_app_template_key(
     instance_spec: &InstanceSpec,
     inputs: &VmmSpawnInputs,
     warmup_cmd: Option<Vec<String>>,
+    #[cfg(test)] shim_path_override: Option<PathBuf>,
 ) -> BoxliteResult<String> {
     use crate::runtime::constants::vm_defaults::{DEFAULT_CPUS, DEFAULT_MEMORY_MIB};
 
@@ -1629,34 +1696,53 @@ async fn compute_app_template_key(
         },
         None => None,
     };
-    let image_config = inputs
-        .container_image_config
-        .clone()
-        .ok_or_else(|| BoxliteError::Internal("rootfs task must run first".into()))?;
+    // Use the unmerged OCI image config captured before `ContainerRootfsTask`
+    // merged per-box `options.env`, keeping `inputs.container_image_config`
+    // intact for cold-boot fallback.
+    let image_config = base_disk.template_image_config.clone();
 
     let has_custom_kernel = kernel.is_some();
-    super::snapshot_template::compute_app_template_key_from_parts(
-        super::snapshot_template::AppTemplateKeyParts {
-            cpus: instance_spec.cpus.unwrap_or(DEFAULT_CPUS),
-            memory_mib: instance_spec.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB),
-            hotplug_mib: instance_spec.hotplug_mib,
-            network_enabled: !instance_spec.disable_network,
-            isolate_mounts: inputs.options.advanced.isolate_mounts,
-            kernel,
-            boot_dir: (has_custom_kernel && !inputs.boot_assets_deferred)
-                .then(|| inputs.layout.boot_dir()),
-            guest_rootfs_path,
-            guest_env: instance_spec.guest_entrypoint.env.clone(),
-            image_manifest_digest: base_disk.image_manifest_digest.clone(),
-            base_disk_path: base_disk.base_disk_path.clone(),
-            disk_virtual_size: base_disk.disk_virtual_size,
-            image_config,
-            options: inputs.options.clone(),
-            auto_start: inputs.auto_start,
-            warmup_cmd,
-        },
-    )
-    .await
+    // Exclude per-box `options.env` (injected via `Container.PostRestore`) so
+    // the template key matches the builder box byte-for-byte, while keeping
+    // `instance_spec.guest_entrypoint.env` intact for cold-boot fallback.
+    let guest_env = build_base_guest_env(instance_spec.guest_rootfs.as_ref());
+    let hotplug_mib = resolve_native_hotplug_mib(
+        &inputs.options,
+        kernel.as_ref().and_then(|k| k.command_line.as_deref()),
+        &guest_env,
+        !instance_spec.disable_network,
+    );
+    let parts = super::snapshot_template::AppTemplateKeyParts {
+        cpus: instance_spec.cpus.unwrap_or(DEFAULT_CPUS),
+        memory_mib: instance_spec.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB),
+        hotplug_mib,
+        network_enabled: !instance_spec.disable_network,
+        isolate_mounts: inputs.options.advanced.isolate_mounts,
+        kernel,
+        boot_dir: (has_custom_kernel && !inputs.boot_assets_deferred)
+            .then(|| inputs.layout.boot_dir()),
+        guest_rootfs_path,
+        guest_env,
+        image_manifest_digest: base_disk.image_manifest_digest.clone(),
+        base_disk_path: base_disk.base_disk_path.clone(),
+        disk_virtual_size: base_disk.disk_virtual_size,
+        image_config,
+        options: inputs.options.clone(),
+        auto_start: inputs.auto_start,
+        warmup_cmd,
+    };
+    #[cfg(test)]
+    {
+        super::snapshot_template::compute_app_template_key_from_parts_with_shim(
+            parts,
+            shim_path_override,
+        )
+        .await
+    }
+    #[cfg(not(test))]
+    {
+        super::snapshot_template::compute_app_template_key_from_parts(parts).await
+    }
 }
 
 struct AppSpawnContext<'a> {
@@ -1666,12 +1752,49 @@ struct AppSpawnContext<'a> {
     inputs: &'a VmmSpawnInputs,
 }
 
+async fn stop_and_fail_app_restore(
+    spawn: &AppSpawnContext<'_>,
+    disk_path: &std::path::Path,
+    vm: &VmHandle,
+    jailer_enabled: bool,
+    err: BoxliteError,
+) -> RestoreFailure {
+    if jailer_enabled {
+        // Reclaim the launcher handle before awaiting vm.stop() so
+        // cancelling while the blocking stop completes cannot leave
+        // CleanupGuard holding an exited launcher handle prior to jailed
+        // cgroup drain verification.
+        let mut ctx_guard = spawn.ctx.lock().await;
+        let _ = ctx_guard.guard.take_vm();
+        ctx_guard.guard.mark_preserve_unstopped_vm_on_stop_failure();
+        ctx_guard.guard.mark_require_cgroup_empty_on_stop();
+        ctx_guard.guard.record_unstopped_restore_pid(vm.pid());
+    }
+    let stop_result = vm.stop().await.map_err(BoxliteError::from);
+    if jailer_enabled && stop_result.is_err() {
+        spawn.ctx.lock().await.guard.set_vm(vm.clone());
+    }
+    finish_app_restore_ready_failure_with_reap(
+        &spawn.inputs.runtime.box_manager,
+        spawn.box_id,
+        disk_path,
+        spawn.ctx,
+        err,
+        stop_result,
+        vm.pid(),
+        jailer_enabled,
+        reap_jailed_app_restore,
+    )
+    .await
+}
+
 async fn try_restore_from_app_template(
     spawn: &AppSpawnContext<'_>,
     template_root: &std::path::Path,
     template_dir: &std::path::Path,
     meta: &super::snapshot_template::AppTemplateMeta,
     instance_spec: &mut InstanceSpec,
+    container_mounts: &[ContainerMount],
 ) -> Result<AppSpawnOutcome, RestoreFailure> {
     let restore_start = std::time::Instant::now();
     let restored_cid = ContainerID::parse(&meta.container_id).ok_or_else(|| {
@@ -1681,6 +1804,20 @@ async fn try_restore_from_app_template(
             template_dir.display()
         )))
     })?;
+    let post_restore_mounts =
+        build_post_restore_mounts(container_mounts).map_err(RestoreFailure::CanFallback)?;
+    let post_restore_env = build_post_restore_env(&spawn.inputs.options.env);
+    // Reject overlapping or invalid aggregate export roots before creating the
+    // COW disk or starting a restored VM (mirrors `GuestInitTask` on cold boot).
+    crate::volumes::validate_aggregate_exports(
+        boxlite_shared::constants::mount_tags::AGGREGATE,
+        instance_spec
+            .fs_shares
+            .shares()
+            .iter()
+            .map(|share| (share.tag.as_str(), share.host_path.as_path())),
+    )
+    .map_err(RestoreFailure::CanFallback)?;
 
     // Match the baseline `rebind_fs_roots` directory layout for the restored container.
     boxlite_shared::layout::SharedGuestLayout::new(spawn.inputs.layout.mounts_dir())
@@ -1768,37 +1905,42 @@ async fn try_restore_from_app_template(
     )
     .await
     {
-        if jailer_enabled {
-            // Reclaim the launcher handle before awaiting vm.stop() so
-            // cancelling while the blocking stop completes cannot leave
-            // CleanupGuard holding an exited launcher handle prior to jailed
-            // cgroup drain verification.
-            let mut ctx_guard = spawn.ctx.lock().await;
-            let _ = ctx_guard.guard.take_vm();
-            ctx_guard.guard.mark_preserve_unstopped_vm_on_stop_failure();
-            ctx_guard.guard.mark_require_cgroup_empty_on_stop();
-            ctx_guard.guard.record_unstopped_restore_pid(vm.pid());
-        }
-        let stop_result = vm.stop().await.map_err(BoxliteError::from);
-        if jailer_enabled && stop_result.is_err() {
-            spawn.ctx.lock().await.guard.set_vm(vm.clone());
-        }
-        let failure = finish_app_restore_ready_failure_with_reap(
-            &spawn.inputs.runtime.box_manager,
-            spawn.box_id,
-            &disk_path,
-            spawn.ctx,
-            err,
-            stop_result,
-            vm.pid(),
-            jailer_enabled,
-            reap_jailed_app_restore,
-        )
-        .await;
+        let failure = stop_and_fail_app_restore(spawn, &disk_path, &vm, jailer_enabled, err).await;
         drop(persistent_disk);
         return Err(failure);
     }
     let ready_wait_ms = ready_wait_start.elapsed().as_millis();
+
+    let post_restore_start = std::time::Instant::now();
+    if !post_restore_mounts.is_empty() || !post_restore_env.is_empty() {
+        let session = crate::portal::GuestSession::new(instance_spec.transport.clone());
+        let post_restore_result = tokio::time::timeout(APP_RESTORE_POST_RESTORE_TIMEOUT, async {
+            let mut container = session.container().await?;
+            container
+                .post_restore(restored_cid.as_str(), post_restore_mounts, post_restore_env)
+                .await
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(BoxliteError::Engine(format!(
+                "app snapshot Container.PostRestore timed out after {}s",
+                APP_RESTORE_POST_RESTORE_TIMEOUT.as_secs()
+            )))
+        });
+        if let Err(err) = post_restore_result {
+            tracing::warn!(
+                box_id = %spawn.box_id,
+                key = %meta.key,
+                error = %err,
+                "App snapshot Container.PostRestore failed; stopping restored VM for cold-boot fallback"
+            );
+            let failure =
+                stop_and_fail_app_restore(spawn, &disk_path, &vm, jailer_enabled, err).await;
+            drop(persistent_disk);
+            return Err(failure);
+        }
+    }
+    let post_restore_ms = post_restore_start.elapsed().as_millis();
 
     tracing::debug!(
         box_id = %spawn.box_id,
@@ -1806,6 +1948,7 @@ async fn try_restore_from_app_template(
         cow_disk_ms,
         start_restore_ms,
         ready_wait_ms,
+        post_restore_ms,
         total_ms = restore_start.elapsed().as_millis(),
         "App snapshot template restore completed"
     );
@@ -1853,6 +1996,7 @@ async fn fallback_from_failed_restore(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn spawn_with_app_snapshot(
     ctx: &InitCtx,
     box_id: &BoxID,
@@ -1860,6 +2004,7 @@ async fn spawn_with_app_snapshot(
     base_disk: &crate::litebox::init::types::ContainerBaseDisk,
     instance_spec: &mut InstanceSpec,
     inputs: &VmmSpawnInputs,
+    container_mounts: &[ContainerMount],
     warmup_cmd: Option<Vec<String>>,
 ) -> BoxliteResult<AppSpawnOutcome> {
     let template_root = inputs
@@ -1867,7 +2012,16 @@ async fn spawn_with_app_snapshot(
         .app_snapshots()
         .template_root(&inputs.runtime.layout);
 
-    let key = match compute_app_template_key(base_disk, instance_spec, inputs, warmup_cmd).await {
+    let key = match compute_app_template_key(
+        base_disk,
+        instance_spec,
+        inputs,
+        warmup_cmd,
+        #[cfg(test)]
+        None,
+    )
+    .await
+    {
         Ok(key) => key,
         Err(err) => {
             tracing::warn!(
@@ -1906,6 +2060,7 @@ async fn spawn_with_app_snapshot(
             &template_dir,
             &meta,
             instance_spec,
+            container_mounts,
         )
         .await
         {
@@ -3582,5 +3737,480 @@ mod tests {
             "app restore must not re-persist rootfs_initialized after pre-save rollback"
         );
         assert_eq!(after.resolved_image, None);
+    }
+
+    #[test]
+    fn build_post_restore_mounts_maps_dir_and_file_and_rejects_managed_subdir() {
+        use crate::volumes::ContainerMountPayload;
+
+        let mounts = vec![
+            ContainerMount {
+                volume_name: "uservol0".into(),
+                destination: "/opt/agents".into(),
+                read_only: true,
+                owner_uid: 0,
+                owner_gid: 0,
+                payload: ContainerMountPayload::WholeDirectory,
+                record: None,
+            },
+            ContainerMount {
+                volume_name: "uservol1".into(),
+                destination: "/workspace".into(),
+                read_only: false,
+                owner_uid: 1000,
+                owner_gid: 1000,
+                payload: ContainerMountPayload::WholeDirectory,
+                record: None,
+            },
+            ContainerMount {
+                volume_name: "uservol2".into(),
+                destination: "/etc/readonly.conf".into(),
+                read_only: true,
+                owner_uid: 0,
+                owner_gid: 0,
+                payload: ContainerMountPayload::SingleFile {
+                    file_name: "readonly.conf".into(),
+                },
+                record: None,
+            },
+            ContainerMount {
+                volume_name: "uservol3".into(),
+                destination: "/etc/writable.conf".into(),
+                read_only: false,
+                owner_uid: 0,
+                owner_gid: 0,
+                payload: ContainerMountPayload::SingleFile {
+                    file_name: "writable.conf".into(),
+                },
+                record: None,
+            },
+        ];
+
+        let built = build_post_restore_mounts(&mounts).unwrap();
+        assert_eq!(built.len(), 4);
+        let tag = boxlite_shared::constants::mount_tags::AGGREGATE;
+        assert_eq!(
+            built[0],
+            boxlite_shared::ContainerPostRestoreMount {
+                device_tag: tag.into(),
+                export_key: "uservol0".into(),
+                source_subpath: String::new(),
+                destination: "/opt/agents".into(),
+                read_only: true,
+                is_file: false,
+            }
+        );
+        assert_eq!(
+            built[1],
+            boxlite_shared::ContainerPostRestoreMount {
+                device_tag: tag.into(),
+                export_key: "uservol1".into(),
+                source_subpath: String::new(),
+                destination: "/workspace".into(),
+                read_only: false,
+                is_file: false,
+            }
+        );
+        assert_eq!(
+            built[2],
+            boxlite_shared::ContainerPostRestoreMount {
+                device_tag: tag.into(),
+                export_key: "uservol2".into(),
+                source_subpath: "readonly.conf".into(),
+                destination: "/etc/readonly.conf".into(),
+                read_only: true,
+                is_file: true,
+            }
+        );
+        assert_eq!(
+            built[3],
+            boxlite_shared::ContainerPostRestoreMount {
+                device_tag: tag.into(),
+                export_key: "uservol3".into(),
+                source_subpath: "writable.conf".into(),
+                destination: "/etc/writable.conf".into(),
+                read_only: false,
+                is_file: true,
+            }
+        );
+
+        let managed = vec![ContainerMount {
+            volume_name: "uservol0".into(),
+            destination: "/data".into(),
+            read_only: false,
+            owner_uid: 0,
+            owner_gid: 0,
+            payload: ContainerMountPayload::ManagedSubDirectory {
+                sub_path: "sub".into(),
+                create_missing: false,
+            },
+            record: None,
+        }];
+        assert!(matches!(
+            build_post_restore_mounts(&managed),
+            Err(BoxliteError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn build_post_restore_env_uses_last_value_for_duplicate_keys() {
+        let env = vec![
+            ("PATH".into(), "/usr/bin".into()),
+            ("BOXLITE_BOX_ID".into(), "box-1".into()),
+            ("PATH".into(), "/opt/bin:/usr/bin".into()),
+        ];
+        let built = build_post_restore_env(&env);
+        assert_eq!(built.len(), 2);
+        assert_eq!(
+            built.get("PATH").map(String::as_str),
+            Some("/opt/bin:/usr/bin")
+        );
+        assert_eq!(
+            built.get("BOXLITE_BOX_ID").map(String::as_str),
+            Some("box-1")
+        );
+    }
+
+    #[tokio::test]
+    async fn app_template_key_ignores_box_env_and_volumes_and_matches_builder() {
+        use crate::litebox::init::types::ContainerBaseDisk;
+        use crate::runtime::layout::FsLayoutConfig;
+        use crate::runtime::options::{BoxliteOptions, VolumeSpec};
+        use crate::runtime::rt_impl::RuntimeImpl;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let shim_override =
+            super::super::snapshot_template::fake_shim_override_for_test(dir.path());
+        let base_disk_path = dir.path().join("base.ext4");
+        std::fs::write(&base_disk_path, b"base-disk-bytes").unwrap();
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: dir.path().join("home"),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let make_inputs = |name: &str,
+                           options: BoxOptions,
+                           oci_image_config: ContainerImageConfig|
+         -> (VmmSpawnInputs, InstanceSpec) {
+            let layout = BoxFilesystemLayout::new(
+                dir.path().join(name),
+                FsLayoutConfig::without_bind_mount(),
+                false,
+            );
+            // Simulate `ContainerRootfsTask`: merge per-box `options.env` into
+            // `container_image_config` before `VmmSpawnTask` runs.
+            let mut merged_image_config = oci_image_config;
+            if !options.env.is_empty() {
+                merged_image_config.merge_env(options.env.clone());
+            }
+            let mut spec = crate::vmm::tests::instance_spec();
+            spec.engine = VmmKind::Native;
+            spec.cpus = Some(1);
+            spec.memory_mib = Some(512);
+            spec.hotplug_mib = 0;
+            spec.disable_network = true;
+            spec.guest_rootfs = None;
+            spec.guest_entrypoint.env = build_guest_env(None, &options);
+            let inputs = VmmSpawnInputs {
+                outbound_policy: None,
+                options,
+                layout,
+                container_image_config: Some(merged_image_config),
+                prepared_kernel: None,
+                boot_assets_deferred: false,
+                container_disk_path: dir.path().join(format!("{name}.qcow2")),
+                container_base_disk: None,
+                container_id: ContainerID::new(),
+                engine_kind: VmmKind::Native,
+                runtime: runtime.clone(),
+                reuse_rootfs: false,
+                checkpoint_restore: false,
+                checkpoint_restore_guest_rootfs: None,
+                never_started: false,
+                auto_start: true,
+                skip_app_snapshot: false,
+            };
+            (inputs, spec)
+        };
+
+        let oci_image_config = ContainerImageConfig {
+            env: vec![
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
+                "LANG=C.UTF-8".into(),
+            ],
+            ..Default::default()
+        };
+        let base_disk = ContainerBaseDisk {
+            base_disk_path,
+            disk_virtual_size: 4096,
+            image_manifest_digest: "sha256:abc".into(),
+            resolved_image: None,
+            template_image_config: oci_image_config.clone(),
+        };
+
+        let builder_opts = BoxOptions {
+            cpus: Some(1.0),
+            memory_mib: Some(512),
+            network: NetworkSpec::Disabled,
+            ..Default::default()
+        };
+        let (builder_inputs, builder_spec) =
+            make_inputs("builder", builder_opts, oci_image_config.clone());
+        let builder_key = compute_app_template_key(
+            &base_disk,
+            &builder_spec,
+            &builder_inputs,
+            None,
+            shim_override.clone(),
+        )
+        .await
+        .unwrap();
+
+        let mut box_a_opts = builder_inputs.options.clone();
+        box_a_opts.env = vec![
+            ("PATH".into(), "/custom/a/bin:/usr/bin".into()),
+            ("BOXLITE_BOX_ID".into(), "box-a".into()),
+        ];
+        box_a_opts.volumes = vec![VolumeSpec {
+            host_path: "/tmp/a".into(),
+            guest_path: "/mnt/a".into(),
+            read_only: true,
+            ..Default::default()
+        }];
+        let (box_a_inputs, box_a_spec) = make_inputs("box-a", box_a_opts, oci_image_config.clone());
+        let key_a = compute_app_template_key(
+            &base_disk,
+            &box_a_spec,
+            &box_a_inputs,
+            None,
+            shim_override.clone(),
+        )
+        .await
+        .unwrap();
+
+        let mut box_b_opts = builder_inputs.options.clone();
+        box_b_opts.env = vec![
+            ("PATH".into(), "/custom/b/bin:/usr/bin".into()),
+            ("BOXLITE_BOX_ID".into(), "box-b".into()),
+            ("EXTRA".into(), "value-b".into()),
+        ];
+        box_b_opts.volumes = vec![
+            VolumeSpec {
+                host_path: "/tmp/b1".into(),
+                guest_path: "/mnt/b1".into(),
+                read_only: false,
+                ..Default::default()
+            },
+            VolumeSpec {
+                host_path: "/tmp/b2".into(),
+                guest_path: "/etc/b2.conf".into(),
+                read_only: true,
+                ..Default::default()
+            },
+        ];
+        let (box_b_inputs, box_b_spec) = make_inputs("box-b", box_b_opts, oci_image_config);
+        let key_b =
+            compute_app_template_key(&base_disk, &box_b_spec, &box_b_inputs, None, shim_override)
+                .await
+                .unwrap();
+
+        // Cold-boot fallback configs must still carry each box's merged `options.env`.
+        assert!(
+            box_a_inputs
+                .container_image_config
+                .as_ref()
+                .unwrap()
+                .env
+                .iter()
+                .any(|entry| entry == "BOXLITE_BOX_ID=box-a")
+        );
+        assert!(
+            box_a_inputs
+                .container_image_config
+                .as_ref()
+                .unwrap()
+                .env
+                .iter()
+                .any(|entry| entry == "PATH=/custom/a/bin:/usr/bin")
+        );
+        assert!(
+            box_a_spec
+                .guest_entrypoint
+                .env
+                .iter()
+                .any(|(k, v)| k == "BOXLITE_BOX_ID" && v == "box-a")
+        );
+        assert!(
+            box_b_spec
+                .guest_entrypoint
+                .env
+                .iter()
+                .any(|(k, v)| k == "BOXLITE_BOX_ID" && v == "box-b")
+        );
+        assert_eq!(key_a, builder_key);
+        assert_eq!(key_b, builder_key);
+    }
+
+    #[tokio::test]
+    async fn try_restore_from_app_template_rejects_overlapping_aggregate_exports_before_vm_start() {
+        use crate::litebox::init::tasks::snapshot_template::AppTemplateMeta;
+        use crate::litebox::init::types::{ContainerBaseDisk, InitPipelineContext};
+        use crate::runtime::layout::FsLayoutConfig;
+        use crate::runtime::options::BoxliteOptions;
+        use crate::runtime::rt_impl::RuntimeImpl;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let parent_dir = dir.path().join("shared-parent");
+        let child_dir = parent_dir.join("ro-child");
+        let disjoint_dir = dir.path().join("disjoint");
+        std::fs::create_dir_all(&child_dir).unwrap();
+        std::fs::create_dir_all(&disjoint_dir).unwrap();
+
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: dir.path().join("home"),
+            ..Default::default()
+        })
+        .unwrap();
+        let box_id = crate::runtime::id::BoxIDMint::mint();
+        let layout = BoxFilesystemLayout::new(
+            dir.path().join("box"),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        layout.prepare().unwrap();
+        let config = crate::litebox::config::BoxConfig {
+            id: box_id.clone(),
+            name: None,
+            created_at: chrono::Utc::now(),
+            container: crate::litebox::config::ContainerRuntimeConfig {
+                id: ContainerID::new(),
+            },
+            options: BoxOptions::default(),
+            engine_kind: VmmKind::Native,
+            box_home: layout.root().to_path_buf(),
+        };
+        let mut init_ctx = InitPipelineContext::new(config, runtime.clone(), false, false, None);
+        init_ctx.guard.disarm();
+        let ctx = std::sync::Arc::new(tokio::sync::Mutex::new(init_ctx));
+        let disk_path = dir.path().join("disk.qcow2");
+        let inputs = VmmSpawnInputs {
+            outbound_policy: None,
+            options: BoxOptions::default(),
+            layout: layout.clone(),
+            container_image_config: Some(ContainerImageConfig::default()),
+            prepared_kernel: None,
+            boot_assets_deferred: false,
+            container_disk_path: disk_path.clone(),
+            container_base_disk: None,
+            container_id: ContainerID::new(),
+            engine_kind: VmmKind::Native,
+            runtime,
+            reuse_rootfs: false,
+            checkpoint_restore: false,
+            checkpoint_restore_guest_rootfs: None,
+            never_started: false,
+            auto_start: true,
+            skip_app_snapshot: false,
+        };
+        let base_disk = ContainerBaseDisk {
+            base_disk_path: dir.path().join("base.ext4"),
+            disk_virtual_size: 4096,
+            image_manifest_digest: "sha256:abc".into(),
+            resolved_image: None,
+            template_image_config: ContainerImageConfig::default(),
+        };
+        let spawn = AppSpawnContext {
+            ctx: &ctx,
+            box_id: &box_id,
+            base_disk: &base_disk,
+            inputs: &inputs,
+        };
+        let meta = AppTemplateMeta {
+            schema_version: 1,
+            template_kind: "app_post_bootstrap".into(),
+            key: "app-v1-00000000000000000000000000000000".into(),
+            container_id: ContainerID::new().as_str().to_owned(),
+            state_bytes: 1,
+            memory_bytes: 1,
+            root_qcow2_file: "app-v1-00000000000000000000000000000000-1.qcow2".into(),
+            root_qcow2_bytes: 1,
+            guest_rootfs_path: None,
+            guest_rootfs_bytes: None,
+        };
+
+        let run_case = |shares: Vec<(&str, &std::path::Path, bool)>| {
+            let mut spec = crate::vmm::tests::instance_spec();
+            let mut fs_shares = crate::vmm::FsShares::new();
+            for (tag, path, read_only) in shares {
+                fs_shares.add(tag, path.to_path_buf(), read_only);
+            }
+            spec.fs_shares = fs_shares;
+            spec
+        };
+
+        // 1. Parent-child overlap (RW parent + RO child) must fail before COW disk / VM start.
+        let mut parent_child_spec = run_case(vec![
+            ("uservol0", &parent_dir, false),
+            ("uservol1", &child_dir, true),
+        ]);
+        let err = try_restore_from_app_template(
+            &spawn,
+            dir.path(),
+            dir.path(),
+            &meta,
+            &mut parent_child_spec,
+            &[],
+        )
+        .await;
+        match err {
+            Err(RestoreFailure::CanFallback(e)) => {
+                assert!(
+                    e.to_string().contains("Overlapping aggregate exports"),
+                    "expected overlapping export error, got {e}"
+                );
+            }
+            Ok(_) => panic!("parent-child overlap must be rejected"),
+            Err(RestoreFailure::StopFailed(e)) => panic!("unexpected StopFailed: {e}"),
+        }
+        assert!(!disk_path.exists(), "must not create COW disk on overlap");
+
+        // 2. Identical host directory overlap (RW + RO) must also fail before COW disk / VM start.
+        let mut same_dir_spec = run_case(vec![
+            ("uservol0", &parent_dir, false),
+            ("uservol1", &parent_dir, true),
+        ]);
+        let err = try_restore_from_app_template(
+            &spawn,
+            dir.path(),
+            dir.path(),
+            &meta,
+            &mut same_dir_spec,
+            &[],
+        )
+        .await;
+        match err {
+            Err(RestoreFailure::CanFallback(e)) => {
+                assert!(
+                    e.to_string().contains("Overlapping aggregate exports"),
+                    "expected overlapping export error, got {e}"
+                );
+            }
+            Ok(_) => panic!("identical dir overlap must be rejected"),
+            Err(RestoreFailure::StopFailed(e)) => panic!("unexpected StopFailed: {e}"),
+        }
+        assert!(!disk_path.exists(), "must not create COW disk on overlap");
+
+        // 3. Disjoint directories pass `validate_aggregate_exports`.
+        assert!(
+            crate::volumes::validate_aggregate_exports(
+                boxlite_shared::constants::mount_tags::AGGREGATE,
+                [
+                    ("uservol0", parent_dir.as_path()),
+                    ("uservol1", disjoint_dir.as_path()),
+                ],
+            )
+            .is_ok()
+        );
     }
 }

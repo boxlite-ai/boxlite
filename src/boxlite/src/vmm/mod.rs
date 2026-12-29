@@ -20,17 +20,6 @@ pub mod controller;
 pub mod engine;
 pub mod exit_info;
 pub mod factory;
-#[cfg_attr(
-    not(any(
-        test,
-        feature = "krun",
-        all(target_os = "linux", target_arch = "x86_64")
-    )),
-    expect(
-        dead_code,
-        reason = "only the engines and native command-line budgeting rewrite the guest arguments"
-    )
-)]
 pub(crate) mod guest_args;
 pub(crate) mod guest_artifacts;
 pub mod guest_binary;

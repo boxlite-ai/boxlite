@@ -257,7 +257,8 @@ async fn run_container_rootfs(
     };
 
     let image_config = image.load_config_shared().await?;
-    let mut container_image_config = ContainerImageConfig::from_oci_config(&image_config)?;
+    let template_image_config = ContainerImageConfig::from_oci_config(&image_config)?;
+    let mut container_image_config = template_image_config.clone();
 
     if !env.is_empty() {
         container_image_config.merge_env(env.to_vec());
@@ -286,6 +287,7 @@ async fn run_container_rootfs(
                 disk_virtual_size,
                 image_manifest_digest: image.manifest_digest().to_string(),
                 resolved_image: resolved_image.clone(),
+                template_image_config,
             }),
             resolved_image,
         ));
@@ -891,12 +893,16 @@ mod tests {
         let mut with_outbound = base_ctx();
         with_outbound.outbound_policy =
             Some(crate::runtime::options::OutboundNetworkConfig::default());
-        assert!(!app_snapshot_preflight_eligible_core(&with_outbound));
+        assert!(app_snapshot_preflight_eligible_core(&with_outbound));
 
         let mut with_inbound = base_ctx();
         with_inbound.config.options.inbound_network =
             crate::runtime::options::NetworkSpec::Enabled { allow_net: vec![] };
-        assert!(!app_snapshot_preflight_eligible_core(&with_inbound));
+        assert!(app_snapshot_preflight_eligible_core(&with_inbound));
+
+        let mut with_env = base_ctx();
+        with_env.config.options.env = vec![("BOXLITE_BOX_ID".into(), "box-123".into())];
+        assert!(app_snapshot_preflight_eligible_core(&with_env));
 
         let mut with_port = base_ctx();
         with_port
@@ -911,20 +917,32 @@ mod tests {
             });
         assert!(!app_snapshot_preflight_eligible_core(&with_port));
 
+        let mut with_secret = base_ctx();
+        with_secret
+            .config
+            .options
+            .secrets
+            .push(crate::runtime::options::Secret {
+                name: "TOKEN".into(),
+                hosts: vec!["example.com".into()],
+                placeholder: "<BOXLITE_SECRET:TOKEN>".into(),
+                value: "secret".into(),
+                headers: None,
+            });
+        assert!(!app_snapshot_preflight_eligible_core(&with_secret));
+
         let mut with_volume = base_ctx();
         with_volume
             .config
             .options
             .volumes
             .push(crate::runtime::options::VolumeSpec {
-                managed_volume: Some("vol-static".into()),
-                host_path: String::new(),
+                host_path: "/tmp".into(),
                 guest_path: "/data".into(),
                 read_only: false,
-                sub_path: None,
-                cloud_volume: false,
+                ..Default::default()
             });
-        assert!(!app_snapshot_preflight_eligible_core(&with_volume));
+        assert!(app_snapshot_preflight_eligible_core(&with_volume));
 
         let mut with_mount = base_ctx();
         with_mount
@@ -936,6 +954,7 @@ mod tests {
             ));
         assert!(!app_snapshot_preflight_eligible_core(&with_mount));
 
+        // Managed volume declaration stays rejected.
         let mut with_declared = base_ctx();
         let mut declared_cfg = with_declared.config.clone();
         declared_cfg
@@ -962,6 +981,66 @@ mod tests {
         assert!(!declared.declarations.is_empty());
         with_declared.declared = Some(declared);
         assert!(!app_snapshot_preflight_eligible_core(&with_declared));
+
+        // Creation-time plain host directory volume declaration (written to
+        // `declarations` by `db/boxes/mounts.rs`) IS eligible.
+        let plain_host_dir = home.path().join("plain-host-vol");
+        std::fs::create_dir_all(&plain_host_dir).unwrap();
+        let mut with_plain_declared = base_ctx();
+        let plain_vol = crate::runtime::options::VolumeSpec {
+            host_path: plain_host_dir.to_string_lossy().into_owned(),
+            guest_path: "/workspace".into(),
+            read_only: false,
+            ..Default::default()
+        };
+        with_plain_declared.config.options.volumes.push(plain_vol);
+        let plain_state = crate::runtime::types::BoxState::new();
+        runtime
+            .box_manager
+            .add_box(&with_plain_declared.config, &plain_state)
+            .unwrap();
+        let plain_declared = runtime
+            .box_manager
+            .store()
+            .mounts(with_plain_declared.config.id.as_str())
+            .unwrap();
+        assert!(plain_declared.declarations.contains_key("/workspace"));
+        assert!(plain_declared.has_only_plain_creation_volumes());
+        with_plain_declared.declared = Some(plain_declared);
+        assert!(app_snapshot_preflight_eligible_core(&with_plain_declared));
+
+        // Runtime-added mount change on top of plain volume is rejected.
+        let mut with_runtime_change = base_ctx();
+        let mut runtime_declared = runtime
+            .box_manager
+            .store()
+            .mounts(with_plain_declared.config.id.as_str())
+            .unwrap();
+        runtime_declared.declare(crate::MountOptions {
+            source: plain_host_dir.clone(),
+            target: std::path::PathBuf::from("/extra"),
+            read_only: true,
+            managed_volume: None,
+            sub_path: None,
+        });
+        assert!(!runtime_declared.has_only_plain_creation_volumes());
+        with_runtime_change.declared = Some(runtime_declared);
+        assert!(!app_snapshot_preflight_eligible_core(&with_runtime_change));
+
+        // `sub_path` volume is rejected.
+        let mut with_sub_path = base_ctx();
+        with_sub_path
+            .config
+            .options
+            .volumes
+            .push(crate::runtime::options::VolumeSpec {
+                host_path: plain_host_dir.to_string_lossy().into_owned(),
+                guest_path: "/sub".into(),
+                read_only: false,
+                sub_path: Some("child".into()),
+                ..Default::default()
+            });
+        assert!(!app_snapshot_preflight_eligible_core(&with_sub_path));
     }
 
     #[tokio::test]
@@ -1262,6 +1341,7 @@ mod tests {
                 disk_virtual_size: 4096,
                 image_manifest_digest: NEWER.to_string(),
                 resolved_image: Some(recorded(NEWER)),
+                template_image_config: ContainerImageConfig::default(),
             }),
             Some(recorded(NEWER)),
             false,

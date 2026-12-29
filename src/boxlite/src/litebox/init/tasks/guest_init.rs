@@ -784,6 +784,14 @@ mod tests {
         {
             Err(tonic::Status::unimplemented("not used by these tests"))
         }
+
+        async fn post_restore(
+            &self,
+            _: tonic::Request<boxlite_shared::ContainerPostRestoreRequest>,
+        ) -> Result<tonic::Response<boxlite_shared::ContainerPostRestoreResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("not used by these tests"))
+        }
     }
 
     pub(super) fn bootstrap_for_version_gate() -> GuestBootstrapConfig {
