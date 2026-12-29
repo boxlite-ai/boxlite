@@ -77,7 +77,7 @@ func (s *Service) canRecover(kind apiclient.JobType) bool {
 	case apiclient.JOBTYPE_EXPORT_BOX, apiclient.JOBTYPE_IMPORT_BOX,
 		apiclient.JOBTYPE_ROLLBACK_EXPORT_BOX, apiclient.JOBTYPE_ROLLBACK_IMPORT_BOX,
 		apiclient.JOBTYPE_DISCARD_EXPORTED_BOX:
-		return slices.Contains(s.capabilities, "checkpoint-migration")
+		return slices.Contains(s.capabilities, dto.MigrationCapability)
 	default:
 		return true
 	}

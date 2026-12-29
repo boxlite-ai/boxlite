@@ -71,6 +71,12 @@ func TestPollDeclaresCompiledCapabilities(t *testing.T) {
 	}
 	declared := make(chan string, 2)
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/jobs" {
+			declared <- r.URL.Query().Get("capabilities")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}, "total": 0, "page": 1, "totalPages": 0})
+			return
+		}
 		if r.URL.Path == "/jobs/active" {
 			declared <- r.Header.Get("X-BoxLite-Runner-Capabilities")
 			w.WriteHeader(http.StatusNotFound)
@@ -155,5 +161,22 @@ func TestPollWithoutCapabilitiesOmitsTheParameter(t *testing.T) {
 	req := <-requested
 	if got := req.URL.Query().Get("capabilities"); got != "" {
 		t.Fatalf("capabilities = %q, want the parameter omitted", got)
+	}
+}
+
+func TestMigrationStartupUsesAdvertisedCapabilities(t *testing.T) {
+	current := &Service{capabilities: dto.CompiledCapabilities()}
+	older := &Service{capabilities: []string{"checkpoint-migration"}}
+	for _, kind := range []apiclient.JobType{
+		apiclient.JOBTYPE_EXPORT_BOX, apiclient.JOBTYPE_IMPORT_BOX,
+		apiclient.JOBTYPE_ROLLBACK_EXPORT_BOX, apiclient.JOBTYPE_ROLLBACK_IMPORT_BOX,
+		apiclient.JOBTYPE_DISCARD_EXPORTED_BOX,
+	} {
+		if !current.canRecover(kind) {
+			t.Errorf("current runner skipped %s on startup", kind)
+		}
+		if older.canRecover(kind) {
+			t.Errorf("old protocol accepted %s on startup", kind)
+		}
 	}
 }

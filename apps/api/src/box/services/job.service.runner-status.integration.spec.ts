@@ -11,6 +11,8 @@ import { JobStatus, JobType, ResourceType } from '../dto/job.dto'
 import { Job } from '../entities/job.entity'
 import { BoxConflictError } from '../errors/box-conflict.error'
 import { JobService } from './job.service'
+import { JobController } from '../controllers/job.controller'
+import { RunnerContext } from '../../common/interfaces/runner-context.interface'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
 const schemaName = `job_runner_status_${process.pid}_${randomUUID().replaceAll('-', '')}`
@@ -232,6 +234,23 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
     expect((await page(['runtime-mounts', 'box-resize'])).total).toBe(4)
   })
 
+  it('uses the polling binary capabilities when replaying an extended migration', async () => {
+    const job = await insertJob(JobStatus.IN_PROGRESS, extended, undefined, JobType.IMPORT_BOX)
+    const controller = new JobController(service)
+    const runner = { runnerId } as RunnerContext
+    const query = { status: JobStatus.IN_PROGRESS, page: 1, limit: 1 }
+    const capable = 'checkpoint-migration-v2,extended-outbound'
+    await expect(controller.listJobs(runner, { ...query, capabilities: capable })).resolves.toMatchObject({
+      total: 1,
+      items: [{ id: job.id }],
+    })
+    await expect(controller.getJob(runner, job.id, capable)).resolves.toMatchObject({ id: job.id })
+    for (const missing of ['checkpoint-migration-v2', 'extended-outbound']) {
+      await expect(controller.listJobs(runner, { ...query, capabilities: missing })).resolves.toMatchObject({ total: 0 })
+      await expect(controller.getJob(runner, job.id, missing)).rejects.toThrow(/not found/)
+    }
+  })
+
   it('filters recovery by live capabilities before counting or paging', async () => {
     const native = JSON.stringify({ outbound: { deny_net: ['[2001:db8::1]:443'] } })
     const mapped = JSON.stringify({ outbound: { allow_net: ['::ffff:192.0.2.1'] } })
@@ -242,8 +261,9 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
     const page = (...caps: string[]) =>
       service.findJobsForRunner(runnerId, JobStatus.IN_PROGRESS, 1, 1, undefined, caps)
     expect(await page('extended-outbound')).toMatchObject({ total: 1, items: [{ id: eligible.id }] })
-    expect((await page('extended-outbound', 'checkpoint-migration')).total).toBe(3)
-    expect((await page('extended-outbound', 'extended_dual_stack', 'checkpoint-migration')).total).toBe(4)
+    expect((await page('extended-outbound', 'checkpoint-migration')).total).toBe(1)
+    expect((await page('extended-outbound', 'checkpoint-migration-v2')).total).toBe(3)
+    expect((await page('extended-outbound', 'extended_dual_stack', 'checkpoint-migration-v2')).total).toBe(4)
     expect((await page()).total).toBe(0)
     expect((await service.findJobsForRunner(runnerId, JobStatus.IN_PROGRESS)).total).toBe(1)
   })

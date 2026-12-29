@@ -344,7 +344,7 @@ describe('JobService.findJobsForRunner', () => {
     const controller = new JobController(service)
     await controller.listJobs({ runnerId, role: 'runner' } as RunnerContext, {
       afterId: cursor,
-      capabilities: 'checkpoint-migration, box-resize',
+      capabilities: 'checkpoint-migration-v2, box-resize',
       page: 1,
       limit: 100,
       status,
