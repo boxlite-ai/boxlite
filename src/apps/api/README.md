@@ -120,13 +120,48 @@ over names. For GET or command dispatch, a name like `build.test` must
 identify exactly one Box. GET reports the actual `auto_stop` in seconds,
 including zero.
 
-The API checks the key, membership, access and current assignment in one
-primary database query. System administrators can select another active
-organisation. A pending deletion blocks GET and command dispatch. To run a
-command, the API checks the committed allocation for this run and the
-organisation's balance. It consumes no additional Box grant. A stopped Box
-requires `auto_resume`; otherwise exec returns 409. After Start the API
-checks access and the new run again.
+For an ordinary member's API key, an unkeyed exec by exact ID can use
+[shared access records](src/store/lifecycle/lookup.rs). With warm local
+hints, the API sends one read-only Valkey pipeline: `GET` the credential
+and `HMGET` the Box route, Runner registration and ledger. Each API keeps
+up to 16,384 organisation hints and 16,384 Runner hints in its environment
+and region. They only select keys to read. The returned organisation,
+region, Box and Runner must agree before dispatch.
+
+On a credential or Box miss, one primary query checks the key, membership,
+permissions and assignment together. A cold API can also read a shared
+credential first, then the route, then the Runner. A missing or short lease
+requires a full Runner lookup including the heartbeat. The lease must cover
+the remaining acceptance window. If the API cannot confirm the Runner, it
+returns 503. Concurrent requests on one API can share a matching lookup;
+each command keeps its own deadline and submission.
+
+If both records are missing and the API has no organisation hint, it can
+only fill the credential on the first request. It learns the route key too
+late to compare generations safely. The next request reads that generation
+before querying the primary and can fill the route.
+
+Names, administrators, cross-organisation requests and requests with an
+`Idempotency-Key` use the primary. System administrators can select another
+active organisation. GET can reuse the credential but reads the full Box
+response from the primary. A stopped Box requires `auto_resume`; otherwise
+exec returns 409. After Start, the API rechecks access, the original Box and
+the new run on the primary.
+
+The [route](src/store/lifecycle/route.rs) is valid for at most ten seconds
+from the primary read. Only a running Box with no pending transition or
+deletion and a committed allocation for that run qualifies. The API still
+checks the organisation's balance. Exec consumes no additional Box grant.
+Create can warm the route after confirming the committed assignment.
+Lifecycle changes invalidate it asynchronously after intent, cancellation,
+completion and state correction. A late fill must match the generation
+observed before the primary read.
+
+Between a Stop or Delete intent committing and the Runner accepting it,
+an exec can still succeed if invalidation has not reached Valkey. The
+Runner blocks new commands when it accepts the change and checks the
+instance, owner, Box version and run epoch on each command. The API never
+resubmits a command to repair a stale route.
 
 The Runner must accept the command within five seconds of the API receiving
 the headers. Reading the body, authorising the caller and waking the Box
@@ -342,10 +377,18 @@ The API hashes the bearer with SHA-256. The primary must confirm an
 unexpired key, membership and an active organisation. Members may read
 their organisation's Boxes. Create, Start, Stop and exec require `write:boxes`.
 Delete requires `delete:boxes`. Administrators retain both permissions.
-Credential and per-Box limit entries live for at most 30 seconds. A key's
-expiry shortens that interval. Revocation and limit changes can take one
-cache lifetime to take effect on cached routes. Box GET and exec check the
-primary directly. An unavailable primary on a miss fails closed.
+Credential and per-Box limit entries are valid for at most 30 seconds
+from the start of the primary query. A key's expiry shortens that interval.
+GET and exec share the member's actual permissions with the lifecycle API.
+An unavailable primary on a miss fails closed.
+
+This API reads the account tables. The service that changes a key, role,
+membership or organisation must call `Boxes::invalidate_api_key` after
+commit for each affected SHA-256 digest. Capture the digests before deleting
+the keys. The call replaces the shared value with a version marker so a
+delayed query cannot restore access. External account writers that do not
+deliver this notification leave a revocation window of up to 30 seconds.
+The API checks the embedded deadline even if the physical key lives longer.
 
 At registration the API matches the certificate identity to the Runner ID
 and [verifies the signed GCE identity](src/service/gce.rs). It checks the

@@ -23,15 +23,15 @@ async fn key_scope_expiry_and_organization_are_checked_against_the_primary() -> 
     )
     .await?;
     let valkey = Arc::new(Valkey::connect(&kv, &Default::default()).await?);
-    let accounts = Accounts {
-        db: db.clone(),
-        cache: Cache::new(
+    let accounts = Accounts::new(
+        db.clone(),
+        Cache::new(
             valkey.clone(),
             Uuid::new_v4().simple().to_string(),
             "local".into(),
             1,
         )?,
-    };
+    );
     for ddl in [
         r#"CREATE TEMP TABLE "user"(id text PRIMARY KEY, role text)"#,
         r#"CREATE TEMP TABLE organization(id uuid PRIMARY KEY, suspended bool,
@@ -99,7 +99,8 @@ async fn key_scope_expiry_and_organization_are_checked_against_the_primary() -> 
         );
     }
     Accounts::authorize(&reader, Action::Get)?;
-    let store = crate::store::lifecycle::LifecycleStore::new(db.clone(), "local".into(), 8)?;
+    let store =
+        crate::store::lifecycle::LifecycleStore::new(db.clone(), accounts.cache.clone(), 8)?;
     let credential = |key: &str| {
         crate::BoxCredential::ApiKeyDigest(format!("{:x}", Sha256::digest(key.as_bytes())))
     };
@@ -170,15 +171,15 @@ async fn key_scope_expiry_and_organization_are_checked_against_the_primary() -> 
     sqlx::query("DELETE FROM organization_user")
         .execute(db.pool())
         .await?;
-    let other = Accounts {
-        db: db.clone(),
-        cache: Cache::new(
+    let other = Accounts::new(
+        db.clone(),
+        Cache::new(
             valkey.clone(),
             Uuid::new_v4().simple().to_string(),
             "local".into(),
             1,
         )?,
-    };
+    );
     assert!(other.authenticate("mutate").await.is_err());
     assert!(accounts.authenticate("mutate").await?.permissions.write);
     assert_eq!(

@@ -191,6 +191,10 @@ impl LifecycleStore {
         .fetch_one(self.db.pool())
         .await
         .map_err(|_| UNKNOWN)?;
-        recorded.then_some(()).ok_or(UNKNOWN)
+        recorded.then_some(()).ok_or(UNKNOWN)?;
+        if let Some(cache) = &self.cache {
+            cache.invalidate_route(run.org, run.id);
+        }
+        Ok(())
     }
 }

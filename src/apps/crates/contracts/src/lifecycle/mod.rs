@@ -29,5 +29,9 @@ pub struct BoxRoute {
     pub instance_id: Option<String>,
     pub run_epoch: u64,
     pub state: String,
+    /// Present only for a committed allocation with a non-null start time.
+    pub usage_epoch: u64,
+    pub expires_ms: u64,
+    pub generation: String,
 }
 pub use crate::rpc::RunnerResult;

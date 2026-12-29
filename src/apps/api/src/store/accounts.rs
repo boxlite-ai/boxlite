@@ -1,7 +1,7 @@
 //! API key resolution. The key hash is unique in the primary. Its cache
 //! entry binds one (organization, caller, permissions) tuple to that key.
 //! Only the verified caller ID, never the credential, scopes idempotency.
-use super::Cache;
+use super::{Cache, flights::Flights};
 use crate::{
     Action, ApiError, BoxPermissions, Identity, ResultOf, UNAVAILABLE, commerce::PerBoxLimits, now,
 };
@@ -10,6 +10,7 @@ use cp_database::Database;
 use cp_valkey::Effect;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
+use sqlx::{Row, postgres::PgRow};
 use uuid::Uuid;
 
 const UNAUTHORIZED: ApiError = ApiError::new(401, "unauthorized");
@@ -17,6 +18,121 @@ const UNAUTHORIZED: ApiError = ApiError::new(401, "unauthorized");
 pub(crate) struct Accounts {
     pub db: Database,
     pub cache: Cache,
+    pending: Flights<(String, String), Principal>,
+}
+
+// The target organisation is selectable by system administrators only.
+// A read must return the key's actual permissions too: GET can prime exec.
+pub(super) const PRINCIPAL: &str = r#"
+principal AS (
+    SELECT o.id AS org, k."userId" AS caller, (o.id=k."organizationId") IS TRUE AS home,
+        coalesce(u.role='admin', false) AS admin, NOT o.suspended AS active,
+        EXISTS(SELECT FROM organization_user m WHERE m."organizationId"=o.id AND m."userId"=u.id) AS member,
+        'write:boxes'=ANY(k.permissions) AS can_write,
+        'delete:boxes'=ANY(k.permissions) AS can_delete,
+        floor(extract(epoch FROM k."expiresAt") * 1000)::bigint AS key_expiry
+    FROM api_key k JOIN "user" u ON u.id=k."userId"
+    JOIN organization o ON o.id=coalesce((SELECT org FROM requested), k."organizationId")
+    WHERE k."keyHash"=$1 AND (k."expiresAt" IS NULL OR k."expiresAt" > (now() AT TIME ZONE 'UTC'))
+)
+"#;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Principal {
+    pub who: Identity,
+    pub admin: bool,
+    pub home: bool,
+    pub active: bool,
+    pub member: bool,
+    pub expires: u64,
+}
+
+impl Principal {
+    pub fn from_row(row: &PgRow, deadline: u64) -> Self {
+        let admin = row.get("admin");
+        let expires = row
+            .get::<Option<i64>, _>("key_expiry")
+            .map_or(deadline, |end| deadline.min(end.max(0) as u64));
+        Self {
+            who: Identity {
+                org_id: row.get("account_org"),
+                caller_id: row.get("caller"),
+                permissions: BoxPermissions {
+                    write: admin || row.get::<Option<bool>, _>("can_write") == Some(true),
+                    delete: admin || row.get::<Option<bool>, _>("can_delete") == Some(true),
+                },
+            },
+            admin,
+            home: row.get("home"),
+            active: row.get::<Option<bool>, _>("active") == Some(true),
+            member: row.get("member"),
+            expires,
+        }
+    }
+
+    pub fn ordinary(&self) -> bool {
+        self.home
+            && self.active
+            && self.member
+            && !self.admin
+            && !self.who.caller_id.is_empty()
+            && self.expires > now()
+    }
+}
+
+/// The exact bytes previously observed act as the credential version.
+/// Absence is a version; a failed read is not.
+pub(super) struct Credential {
+    key: String,
+    pub version: String,
+    pub principal: Option<Principal>,
+}
+
+impl Credential {
+    pub fn read(key: String, value: Option<String>) -> Self {
+        let version = value.unwrap_or_default();
+        let principal = serde_json::from_str::<Cached<Principal>>(&version)
+            .ok()
+            .filter(|v| {
+                v.key == key
+                    && v.expires == v.value.expires
+                    && v.expires <= Accounts::deadline()
+                    && v.value.ordinary()
+                    && Uuid::parse_str(&v.value.who.org_id)
+                        .is_ok_and(|org| org.to_string() == v.value.who.org_id)
+            })
+            .map(|v| v.value);
+        Self {
+            key,
+            version,
+            principal,
+        }
+    }
+
+    pub async fn fill(&self, cache: &Cache, value: &Principal) -> ResultOf<()> {
+        if self.principal.is_some() || !value.ordinary() {
+            return Ok(());
+        }
+        let data = serde_json::to_string(&Cached {
+            key: self.key.clone(),
+            expires: value.expires,
+            value,
+        })
+        .map_err(|_| UNAVAILABLE)?;
+        cache
+            .eval::<i64>(
+                include_str!("fill.lua"),
+                std::slice::from_ref(&self.key),
+                &[
+                    "credential",
+                    &self.version,
+                    &value.expires.to_string(),
+                    &data,
+                ],
+            )
+            .await?;
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -27,6 +143,42 @@ struct Cached<T> {
 }
 
 impl Accounts {
+    pub fn new(db: Database, cache: Cache) -> Self {
+        Self {
+            db,
+            cache,
+            pending: Flights::default(),
+        }
+    }
+
+    pub(super) fn deadline() -> u64 {
+        now() + Key::Credential("").ttl_ms(false).expect("credential TTL")
+    }
+
+    pub(crate) async fn invalidate(cache: &Cache, digest: &str) -> ResultOf<()> {
+        if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(crate::INVALID);
+        }
+        let digest = digest.to_ascii_lowercase();
+        let key = Key::Credential(&digest);
+        let cmd = redis::cmd("SET")
+            .arg(cache.key(key)?)
+            .arg(Uuid::new_v4().to_string())
+            .arg("PX")
+            .arg(key.ttl_ms(false).ok_or(UNAVAILABLE)?)
+            .clone();
+        cache
+            .db
+            .pipeline(vec![cmd], Effect::Write)
+            .await
+            .map_err(|_| UNAVAILABLE)?
+            .pop()
+            .ok_or(UNAVAILABLE)?
+            .extract_error()
+            .map_err(|_| UNAVAILABLE)?;
+        Ok(())
+    }
+
     async fn get<T: DeserializeOwned>(&self, key: Key<'_>) -> ResultOf<Option<T>> {
         let name = self.cache.key(key)?;
         let data: Option<Vec<u8>> = self.cache.read(redis::cmd("GET").arg(&name)).await?;
@@ -77,37 +229,40 @@ impl Accounts {
             return Err(UNAUTHORIZED);
         }
         let hash = format!("{:x}", Sha256::digest(bearer.as_bytes()));
-        let key = Key::Credential(&hash);
-        if let Some(who) = self.get(key).await? {
-            return Ok(who);
+        let key = self.cache.key(Key::Credential(&hash))?;
+        let raw = self.cache.read(redis::cmd("GET").arg(&key)).await?;
+        let entry = Credential::read(key, raw);
+        if let Some(principal) = entry.principal {
+            return Ok(principal.who);
         }
-        let deadline = now() + key.ttl_ms(false).ok_or(UNAVAILABLE)?;
-        let row: Option<(String, String, bool, bool, Option<i64>)> = sqlx::query_as(r#"
-            SELECT k."organizationId"::text, k."userId",
-                u.role = 'admin' OR 'write:boxes' = ANY(k.permissions),
-                u.role = 'admin' OR 'delete:boxes' = ANY(k.permissions),
-                floor(extract(epoch FROM k."expiresAt") * 1000)::bigint
-            FROM api_key k
-            JOIN "user" u ON u.id = k."userId"
-            JOIN organization_user m ON m."organizationId" = k."organizationId" AND m."userId" = k."userId"
-            JOIN organization o ON o.id = k."organizationId" AND NOT o.suspended
-            WHERE k."keyHash" = $1 AND (k."expiresAt" IS NULL OR k."expiresAt" > (now() AT TIME ZONE 'UTC'))
-        "#).bind(&hash).fetch_optional(self.db.pool()).await.map_err(|_| UNAVAILABLE)?;
-        let (org_id, caller_id, write, delete, expiration) = row.ok_or(UNAUTHORIZED)?;
-        let expires = expiration.map_or(deadline, |end| deadline.min(end.max(0) as u64));
-        if expires <= now() || caller_id.is_empty() {
+        let principal = self
+            .pending
+            .run((hash.clone(), entry.version.clone()), async {
+                let deadline = Self::deadline();
+                let row = sqlx::query(&format!(
+                    "WITH requested AS (SELECT NULL::uuid AS org), {PRINCIPAL}
+                SELECT p.*, p.org::text AS account_org FROM principal p"
+                ))
+                .bind(&hash)
+                .fetch_optional(self.db.pool())
+                .await
+                .map_err(|_| UNAVAILABLE)?
+                .ok_or(UNAUTHORIZED)?;
+                let principal = Principal::from_row(&row, deadline);
+                if !principal.member || !principal.active || principal.who.caller_id.is_empty() {
+                    return Err(UNAUTHORIZED);
+                }
+                entry
+                    .fill(&self.cache, &principal)
+                    .await
+                    .map_err(|_| UNAVAILABLE)?;
+                Ok(principal)
+            })
+            .await?;
+        if principal.expires <= now() {
             return Err(UNAUTHORIZED);
         }
-        let who = Identity {
-            org_id,
-            caller_id,
-            permissions: BoxPermissions { write, delete },
-        };
-        self.put(key, &who, expires).await?;
-        if expires <= now() {
-            return Err(UNAUTHORIZED);
-        }
-        Ok(who)
+        Ok(principal.who)
     }
 
     pub fn authorize(who: &Identity, action: Action) -> ResultOf<()> {

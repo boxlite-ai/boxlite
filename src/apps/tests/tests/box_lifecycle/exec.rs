@@ -1,6 +1,9 @@
 use super::*;
 use boxlite_rest::{BoxCommand, BoxliteRestOptions, BoxliteRuntime};
 
+#[path = "exec_cache.rs"]
+mod cache;
+
 async fn setup() -> Test<(Rig, String)> {
     let rig = Rig::start(
         Resources {

@@ -51,7 +51,7 @@ pub enum Key<'a> {
     Quota(&'a str, &'a str),
     QueueLimit(&'a str, &'a str),
     Queue(&'a str, &'a str),
-    Route(&'a str, &'a str),
+    Route(&'a str, &'a str, &'a str),
     Plans,
     Entitlements(&'a str),
     Credential(&'a str),
@@ -85,7 +85,7 @@ impl Key<'_> {
             Self::Plans | Self::Entitlements(_) | Self::Credential(_) | Self::BoxLimits(_) => {
                 Some(30_000)
             }
-            Self::Route(..) => Some(300_000),
+            Self::Route(..) => Some(10_000),
             _ => None,
         }
     }
@@ -107,7 +107,9 @@ impl Key<'_> {
             Queue(b, p) => format!("{}:q:{}", bucket(b)?, part(p)?),
             Quota(b, o) => format!("{}:quota:{}:{b}", bucket(b)?, part(o)?),
             QueueLimit(b, o) => format!("{}:queue_limit:{}:{b}", bucket(b)?, part(o)?),
-            Route(o, b) => format!("{{b:{}:{}}}:route", part(o)?, part(b)?),
+            Route(o, region, b) => {
+                format!("{{b:{}:{}:{}}}:route", part(o)?, part(region)?, part(b)?)
+            }
             Plans => "commerce:plans".into(),
             Entitlements(o) => format!("commerce:entitlements:{}", part(o)?),
             Credential(digest) => format!("access:key:{}", part(digest)?),
@@ -310,7 +312,10 @@ hash_record!(BoxRoute {
     box_version,
     instance_id,
     run_epoch,
-    state
+    state,
+    usage_epoch,
+    expires_ms,
+    generation
 });
 
 /// Read the Commerce snapshot and two counters separately. An absent limit never implies infinity.

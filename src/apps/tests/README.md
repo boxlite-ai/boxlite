@@ -40,6 +40,14 @@ the replacement listener starts.
   replay after cache expiry and the actual number of launches.
 - [Queue](tests/box_lifecycle/queue.rs) waits for the owning shard's
   clock to pass the deadline before delivering a delayed command.
+- [Exec cache](tests/box_lifecycle/exec_cache.rs) runs two HTTP APIs with
+  separate local hints, shared Valkey and PostgreSQL, and a native Runner.
+  Session-local account tables exercise the API key lookup. PostgreSQL's
+  prepared statement counters measure authorisation and Box queries. A
+  separate TCP relay withholds the credential read until all three hash
+  reads arrive, then forwards the batch to Envoy. The latency test runs
+  without this relay. Its timings include loopback HTTP and an in-memory
+  runtime; they do not measure guest or cloud latency.
 
 #### When a peer finishes a queue rejection
 

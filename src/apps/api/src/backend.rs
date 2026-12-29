@@ -215,7 +215,18 @@ impl Dispatch {
             return Err(UNKNOWN);
         }
         match (method, event.status.as_str()) {
-            (Method::Stop, "STOPPED") => lifecycle::stopped(&self.db, &route).await?,
+            (Method::Stop, "STOPPED") => {
+                lifecycle::stopped(&self.db, &route).await?;
+                // The prototype admission path always uses the local namespace.
+                if let Ok(cache) = crate::store::Cache::new(
+                    self.cache.clone(),
+                    "local".into(),
+                    self.host.region_id.clone(),
+                    1,
+                ) {
+                    cache.invalidate_route(&route.org_id, &route.box_id);
+                }
+            }
             (Method::Exec, "EXECUTED") => {}
             _ => return Err(UNKNOWN),
         }

@@ -35,7 +35,7 @@ async fn origin(f: &Fixture, op: &Operation) -> Test<Host> {
 #[ignore = "requires isolated CP_DATABASE_URL"]
 async fn exit_competing_with_rollover_closes_only_the_remainder() -> Test {
     let f = Fixture::start().await?;
-    let store = LifecycleStore::new(f.db.clone(), "east".into(), 8)?;
+    let store = LifecycleStore::primary(f.db.clone(), "east".into(), 8)?;
     f.boxes(1..=1, 86_500_000).await?;
     let (op, _) = transition_at(&f, Action::Stop, 1).await?;
     let host = origin(&f, &op).await?;
@@ -83,7 +83,7 @@ async fn exit_competing_with_rollover_closes_only_the_remainder() -> Test {
 #[ignore = "requires isolated CP_DATABASE_URL"]
 async fn a_failed_start_verified_running_reopens_compute_and_the_snapshot() -> Test {
     let f = Fixture::start().await?;
-    let store = LifecycleStore::new(f.db.clone(), "west".into(), 8)?;
+    let store = LifecycleStore::primary(f.db.clone(), "west".into(), 8)?;
     f.boxes(2..=2, 86_500_000).await?;
     let (op, mut failure) = transition_at(&f, Action::Start, 2).await?;
     let host = origin(&f, &op).await?;

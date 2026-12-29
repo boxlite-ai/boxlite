@@ -99,7 +99,7 @@ async fn cleanup_of_a_stopped_box_closes_only_retained_disk() -> Test {
 
 async fn cleanup(id: i64, region: &str, cpu: i64, mem: i64) -> Test {
     let f = Fixture::start().await?;
-    let store = LifecycleStore::new(f.db.clone(), region.into(), 8)?;
+    let store = LifecycleStore::primary(f.db.clone(), region.into(), 8)?;
     f.boxes(id..=id, 86_500_000).await?;
     f.boxes(3..=3, 1_000).await?;
     assert_eq!(f.usage.snapshot().await?.open.len(), 2);
@@ -205,7 +205,7 @@ pub(super) async fn daily_in_progress(
 
 async fn overlap(action: Action, id: i64, region: &str, state: &str) -> Test {
     let f = Fixture::start().await?;
-    let lifecycle = LifecycleStore::new(f.db.clone(), region.into(), 8)?;
+    let lifecycle = LifecycleStore::primary(f.db.clone(), region.into(), 8)?;
     f.boxes(id..=id, 86_500_000).await?;
     let (op, result) = transition_at(&f, action, id).await?;
     let roll = daily_in_progress(&f).await?;
@@ -250,7 +250,7 @@ async fn overlap(action: Action, id: i64, region: &str, state: &str) -> Test {
 #[ignore = "requires isolated CP_DATABASE_URL"]
 async fn an_outbox_rejection_rolls_back_the_transition_and_a_gap_blocks_retirement() -> Test {
     let f = Fixture::start().await?;
-    let lifecycle = LifecycleStore::new(f.db.clone(), "east".into(), 8)?;
+    let lifecycle = LifecycleStore::primary(f.db.clone(), "east".into(), 8)?;
     f.boxes(1..=1, 86_500_000).await?;
     let (stop, result) = transition_at(&f, Action::Stop, 1).await?;
     lifecycle.intend(&stop).await?;
@@ -291,7 +291,7 @@ async fn an_outbox_rejection_rolls_back_the_transition_and_a_gap_blocks_retireme
 #[ignore = "requires isolated CP_DATABASE_URL"]
 async fn lifecycle_latency_alongside_due_batches() -> Test {
     let f = Fixture::start().await?;
-    let lifecycle = LifecycleStore::new(f.db.clone(), "east".into(), 8)?;
+    let lifecycle = LifecycleStore::primary(f.db.clone(), "east".into(), 8)?;
     let mut timings = [Vec::new(), Vec::new()];
     let mut daily_first = 0;
     let rounds = std::env::var("CP_COMMERCE_STOP_ROUNDS").map_or(Ok(120), |s| s.parse::<i64>())?;

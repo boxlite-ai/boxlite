@@ -3,6 +3,7 @@
 pub(crate) mod accounts;
 pub(crate) mod capacity;
 pub(crate) mod catalog;
+mod flights;
 mod inventory;
 pub(crate) mod lifecycle;
 pub(crate) mod operation;
@@ -17,9 +18,25 @@ use cp_valkey::{Effect, Valkey};
 use redis::{Cmd, FromRedisValue};
 use std::sync::Arc;
 
+fn projection(key: String, names: &[&str]) -> Cmd {
+    redis::cmd("HMGET").arg(key).arg(names).clone()
+}
+
+fn fields(value: redis::Value, names: &[&str]) -> Option<cp_contracts::redis::Fields> {
+    let values = Vec::<Option<String>>::from_owned_redis_value(value).ok()?;
+    (names.len() == values.len()).then(|| {
+        names
+            .iter()
+            .zip(values)
+            .filter_map(|(name, v)| Some((name.to_string(), v?)))
+            .collect()
+    })
+}
+
 #[derive(Clone)]
 pub(crate) struct Cache {
     db: Arc<Valkey>,
+    invalidations: tokio_util::task::TaskTracker,
     pub env: String,
     pub region: String,
     pub epoch: u64,
@@ -30,6 +47,7 @@ impl Cache {
         Key::Directory(&region).name(&env).map_err(|_| INVALID)?;
         Ok(Self {
             db,
+            invalidations: tokio_util::task::TaskTracker::new(),
             env,
             region,
             epoch,
