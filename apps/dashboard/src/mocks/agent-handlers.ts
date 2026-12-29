@@ -42,6 +42,11 @@ export function itemsOf({ turns, queue }: Conversation, query: URLSearchParams):
   }
 }
 
+const configOf = (agent: MockAgent) => ({
+  model: agent.model ?? mockAgentModels(agent)[0]?.id,
+  reasoning: agent.reasoning ?? 'default',
+})
+
 /** Each call starts from the untouched samples. */
 export function createAgentHandlers() {
   const agents = mockAgents()
@@ -215,6 +220,7 @@ export function createAgentHandlers() {
           turns: [],
           queue: [],
           requests: [],
+          model: start.model || undefined,
         }
         if (agentId !== TERMINAL) begin(started, id, task)
         agents.unshift(started)
@@ -234,10 +240,7 @@ export function createAgentHandlers() {
     ),
     http.get(
       `${base}/:agentId`,
-      forAgent(({ agent }) => {
-        const { model = mockAgentModels(agent)[0]?.id, reasoning = 'default' } = agent
-        return HttpResponse.json({ id: agent.id, config: { model, reasoning } })
-      }),
+      forAgent(({ agent }) => HttpResponse.json({ id: agent.id, config: configOf(agent) })),
     ),
     http.get(
       `${base}/:agentId/state`,
@@ -257,11 +260,12 @@ export function createAgentHandlers() {
       forAgent(({ agent, body }) => {
         const id = `msg_mock${nextId++}`
         const waits = agent.turns.at(-1)?.status === 'running'
-        const { model, reasoning } = body.options ?? {}
-        if (waits && (model || reasoning))
+        const now = configOf(agent)
+        const { model = now.model, reasoning = model === now.model ? now.reasoning : 'default' } = body.options ?? {}
+        const changes = model !== now.model || reasoning !== now.reasoning
+        if (changes && (waits || agent.queue.length))
           return HttpResponse.json({ message: 'The agent is working.' }, { status: 409 })
-        if (model !== undefined && model !== agent.model) Object.assign(agent, { model, reasoning })
-        else if (reasoning) agent.reasoning = reasoning
+        Object.assign(agent, { model, reasoning })
         if (waits) agent.queue.push({ id, text: body.text ?? '' })
         else begin(agent, id, body.text)
         return HttpResponse.json({ id, status: waits ? 'queued' : 'running' }, { status: 201 })

@@ -56,8 +56,8 @@ pub(super) use history::list;
 struct Session {
     agent: String,
     thread: String,
-    /// The thread's current settings; a send that changes them updates it.
-    config: Mutex<AgentConfig>,
+    /// As created; the client holds the current model and effort.
+    config: AgentConfig,
     client: Client,
     live: OnceCell<()>,
     admissions: Semaphore,
@@ -208,16 +208,15 @@ impl Session {
         client: Client,
         response: Value,
         expected: Option<&str>,
-        mut config: AgentConfig,
+        config: AgentConfig,
     ) -> BoxliteResult<Self> {
         let thread = protocol::field(&response["thread"], "id")?.to_owned();
         let agent = format!("codex_{thread}");
         if protocol::thread_id(&agent).is_none() || expected.is_some_and(|id| id != agent) {
             return Err(invalid("invalid or mismatched thread ID"));
         }
-        let (model, reasoning) = models::reported(&response);
-        config.model = model.or(config.model);
-        config.reasoning = reasoning.or(config.reasoning);
+        client.configure((config.model.clone(), config.reasoning.clone()));
+        client.configure(models::reported(&response));
         let live = OnceCell::new();
         client.bind(&thread);
         if expected.is_none() {
@@ -226,7 +225,7 @@ impl Session {
         Ok(Self {
             agent,
             thread,
-            config: Mutex::new(config),
+            config,
             client,
             live,
             admissions: Semaphore::new(MAX_ADMISSIONS),
@@ -247,7 +246,7 @@ impl Session {
                 if result["thread"]["id"] != self.thread {
                     return Err(invalid("resume returned a different thread"));
                 }
-                self.configure(models::reported(&result));
+                self.client.configure(models::reported(&result));
                 let turns = result["thread"]["turns"]
                     .as_array()
                     .ok_or_else(|| invalid("missing turn history"))?;
@@ -258,16 +257,6 @@ impl Session {
             })
             .await
             .copied()
-    }
-
-    fn configure(&self, (model, reasoning): (Option<String>, Option<String>)) {
-        let mut config = self.config.lock();
-        if model.is_some() {
-            config.model = model;
-        }
-        if reasoning.is_some() {
-            config.reasoning = reasoning;
-        }
     }
 
     /// Wait until no turn runs, or fail with `refusal` when one does.
@@ -304,7 +293,12 @@ impl AgentBackend for Session {
         &self.agent
     }
     fn config(&self) -> AgentConfig {
-        self.config.lock().clone()
+        let (model, reasoning) = self.client.settings();
+        AgentConfig {
+            model,
+            reasoning,
+            ..self.config.clone()
+        }
     }
     fn capabilities(&self) -> AgentCapabilities {
         AgentCapabilities {
@@ -367,7 +361,6 @@ impl AgentBackend for Session {
             params["effort"] = json!(effort);
         }
         let result = self.client.call("turn/start", params).await?;
-        self.configure(selection);
         protocol::turn_state(&self.agent, &result["turn"])
     }
 

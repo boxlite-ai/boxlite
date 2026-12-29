@@ -73,7 +73,8 @@ pub enum CAgentSendMode {
 }
 
 /// Optional JSON accompanies positional message text. model and reasoning
-/// apply to this turn and later ones; null keeps the current value.
+/// apply to this turn and later ones; null keeps the current value, except
+/// that another model without a reasoning starts at its own default if known.
 /// Zero-initialize this struct: later versions append fields.
 #[repr(C)]
 #[derive(Debug)]

@@ -103,6 +103,43 @@ async fn an_idle_thread_takes_the_new_model_with_its_default_effort() {
     }
 }
 
+/// The caller can go away while Codex starts the turn. The thread then still
+/// runs on the new model.
+#[tokio::test]
+async fn a_switch_counts_after_its_caller_has_gone_only_when_codex_took_it() {
+    for (reply, now) in [
+        (
+            json!({ "result": started("turn-1").unwrap() }),
+            pair_of("two", "medium"),
+        ),
+        (
+            json!({ "error": { "code": -32600, "message": "no" } }),
+            pair_of("one", "low"),
+        ),
+    ] {
+        let (client, mut socket) = pair().await;
+        let agent = on(client, "one", Some("low"));
+        let mut sent = Box::pin(agent.send("hello", asking(Some("two"), None)));
+        let start = async {
+            answer(&mut socket, vec![("model/list", list())], &mut Vec::new()).await;
+            receive(&mut socket, "turn/start").await
+        };
+        let start = tokio::select! {
+            _ = &mut sent => panic!("Codex has not replied"),
+            request = start => request,
+        };
+        drop(sent);
+        let mut reply = reply;
+        reply["id"] = start["id"].clone();
+        write(&mut socket, reply).await;
+        // An answered read shows that the reply before it was handled.
+        let (listed, _) = tokio::join!(agent.models(), serve(socket, vec![("model/list", list())]));
+        listed.unwrap();
+
+        assert_eq!(settings(&agent), now);
+    }
+}
+
 #[tokio::test]
 async fn an_effort_the_model_lacks_never_reaches_a_turn() {
     let (client, socket) = pair().await;

@@ -90,7 +90,12 @@ it('switches the model of an idle agent, and refuses that while it works', async
   await expect(api.send(...ids, 'And back', { model: models[0].id })).rejects.toMatchObject({
     response: { status: 409 },
   })
+  // A message that names the model in use waits like any other, also after a stop.
+  await api.send(...ids, 'Same model', { model: other })
   await api.interrupt(...ids, id)
+  await expect(api.send(...ids, 'And back', { model: models[0].id })).rejects.toMatchObject({
+    response: { status: 409 },
+  })
 })
 
 it('offers models once an account is connected', async () => {
@@ -123,7 +128,7 @@ it('pages through a conversation', async () => {
 })
 
 it('starts an agent phase by phase, then lists it', async () => {
-  const input = { task: 'Add docs', agent: 'opencode', account: 'chatgpt', model: 'openai/gpt-6.2' }
+  const input = { task: 'Add docs', agent: 'opencode', account: 'chatgpt', model: 'openai/gpt-6.2-mini' }
   const { id } = await api.start({ ...input, repository: 'octocat/Hello-World' }, crypto.randomUUID())
   const phases: string[] = []
   let start = await api.starting(id)
@@ -135,6 +140,8 @@ it('starts an agent phase by phase, then lists it', async () => {
     title: 'Add docs',
     repository: 'octocat/Hello-World',
   })
+  const { current } = await api.models(start.box_id ?? '', start.agent_id ?? '')
+  expect(current).toMatchObject({ model: 'openai/gpt-6.2-mini' })
   await expect(api.starting('unknown')).rejects.toMatchObject({ response: { status: 404 } })
 })
 

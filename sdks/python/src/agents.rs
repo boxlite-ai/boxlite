@@ -154,7 +154,10 @@ impl PyAgent {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The Python package passes each send option on its own."
+    )]
     fn send<'py>(
         &self,
         py: Python<'py>,

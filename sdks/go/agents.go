@@ -40,7 +40,9 @@ const (
 )
 
 // AgentSendOptions.Mode defaults to queue when empty. Model and Reasoning
-// apply to this turn and later ones; an empty string keeps the current value.
+// apply to this turn and later ones; an empty string keeps the current value,
+// except that another Model without a Reasoning starts at its own
+// default if known.
 type AgentSendOptions struct {
 	Mode           AgentSendMode
 	Data           json.RawMessage

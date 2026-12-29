@@ -613,7 +613,7 @@ The agent page can switch the model between turns. [`BoxModels`](src/agent-model
 - **Reading the list:** the API asks the account and the agent, and offers what both know. Codex also runs models that it does not list; those come without effort levels.
 - **Named keys:** a message that names another model than the key's gets `409`, and the Runner never sees it. Neither does it see a message that is not sent as `application/json`, which gets `400`.
 - **Account unreadable:** the read fails, and the page then shows no picker.
-- **Agents started earlier** know only their first model, so their page shows no picker.
+- **OpenCode agents started earlier** have only their first model in their settings. When the account's other models are missing there, the page shows no picker.
 
 #### Failed and repeated starts
 
