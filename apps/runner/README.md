@@ -1660,9 +1660,19 @@ API diagnosis. A missing disk blocks the move. A live guest stays up.
   incomplete marker. If the marker is absent, check the recorded start
   time or resolved image.
 - If all three are absent, match the local image cache to the direct
-  ext4 backing and compare the original overlay byte for byte with a
-  temporary empty overlay of the expected capacity. Keep the source
-  if the evidence differs. Never replace its disk to make it portable.
+  ext4 backing. Recreate an empty overlay of the expected capacity in
+  temporary storage. An unwritten disk must match it byte for byte.
+- For a larger overlay, verify the BoxLite qcow2 v3 header, mapping and
+  reference counts read-only. This check supports 64 KiB clusters, one
+  L1 cluster and one 16-bit refcount block. Cluster zero of the guest
+  must map to the overlay. Require valid ext4 superblock checksums,
+  matching nonzero UUIDs, a later mount time, a higher mount count
+  and growth from the backing size to the expected capacity.
+
+Keep the source when evidence is missing, the layout is unsupported or
+the checks fail. Never boot or repair a disk to establish eligibility.
+These checks establish prior initialization. They cannot certify every
+guest file or predict whether the application will start.
 
 The runtime refreshes local state before reading the disk. It saves the
 migration and export job IDs in that native Box's state before releasing
@@ -1814,6 +1824,9 @@ records Alpine on first use.
 The tests boot guests in separate Runner homes.
 They use temporary directories and mount probes in place of live cloud storage
 to check subpath isolation, read-only access and persistent writes.
+`TestMigrationWrittenLegacy` needs the `sqlite3` CLI with `json_remove`.
+It clears initialization history in a closed test runtime, checks damaged
+overlays for refusal and migrates the original twice without registry access.
 
 Checkpoint downloads stay under the fixed
 `<BOXLITE_HOME_DIR>/work/checkpoints/<checkpoint-id>/` root, in a private

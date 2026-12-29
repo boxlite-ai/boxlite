@@ -1,5 +1,7 @@
-//! An unmarked Failed disk has no trusted start history. A pristine COW
-//! overlay over the cached image is independently reproducible offline.
+//! Bind an unmarked Failed disk to its cached image. A pristine overlay is
+//! reproducible offline. A written one needs evidence from the guest itself.
+
+mod written;
 
 use super::{BoxImpl, DiskRestart, RootfsSpec};
 use crate::disk::{BackingFormat, Qcow2Helper, constants::ext4};
@@ -47,13 +49,25 @@ impl BoxImpl {
                 .checked_mul(1 << 30)
                 .ok_or_else(unverified)?;
             let temp = tempfile::tempdir_in(runtime.layout.temp_dir())?;
+            let base_size = base.metadata()?.len();
+            let original = Superblock::read(&base, 0, base_size)?;
+            let capacity = size.max(base_size);
             let expected = Qcow2Helper::create_cow_child_disk_unsynced(
                 &path,
                 BackingFormat::Raw,
                 &temp.path().join("expected.qcow2"),
-                size.max(image_size(&base)?),
+                capacity,
             )?;
-            compare_overlay(&overlay, File::open(expected.path())?)
+            let template = File::open(expected.path())?;
+            if overlay.metadata()?.len() <= template.metadata()?.len() {
+                return compare_overlay(&overlay, template);
+            }
+            if capacity <= base_size {
+                return Err(unverified());
+            }
+            let first = written::verify_mapping(&overlay, &template, capacity)?;
+            let guest = Superblock::read(&overlay, first, capacity)?;
+            guest.verify_mount(&original)
         })
         .await
         .map_err(|e| BoxliteError::Internal(format!("verify image disk: {e}")))??;
@@ -61,22 +75,56 @@ impl BoxImpl {
     }
 }
 
-fn image_size(base: &File) -> BoxliteResult<u64> {
-    // The image builder formats 4 KiB blocks. Check the ext4 superblock's
-    // signature, log block size and block count against the pinned file.
-    let mut sb = [0; 0x154];
-    base.read_exact_at(&mut sb, 1024)?;
-    let field = |offset: usize| u32::from_le_bytes(sb[offset..offset + 4].try_into().unwrap());
-    let blocks = u64::from(field(0x04)) | (u64::from(field(0x150)) << 32);
-    let bytes = base.metadata()?.len();
-    if sb[0x38..0x3a] != 0xef53u16.to_le_bytes()
-        || field(0x18) != 2
-        || bytes < ext4::MIN_DISK_SIZE_BYTES
-        || blocks.checked_mul(ext4::BLOCK_SIZE) != Some(bytes)
-    {
-        return Err(unverified());
+struct Superblock([u8; 1024]);
+
+impl Superblock {
+    fn read(file: &File, first: u64, size: u64) -> BoxliteResult<Self> {
+        let mut sb = Self([0; 1024]);
+        file.read_exact_at(&mut sb.0, first + 1024)?;
+        let blocks = u64::from(sb.field(0x04)) | (u64::from(sb.field(0x150)) << 32);
+        if sb.0[0x38..0x3a] != 0xef53u16.to_le_bytes()
+            || sb.field(0x18) != 2
+            || size < ext4::MIN_DISK_SIZE_BYTES
+            || blocks.checked_mul(ext4::BLOCK_SIZE) != Some(size)
+        {
+            return Err(unverified());
+        }
+        Ok(sb)
     }
-    Ok(bytes)
+
+    fn field(&self, offset: usize) -> u32 {
+        u32::from_le_bytes(self.0[offset..offset + 4].try_into().unwrap())
+    }
+
+    fn verify_mount(&self, base: &Self) -> BoxliteResult<()> {
+        let mounted = |sb: &Self| u64::from(sb.field(0x2c)) | (u64::from(sb.0[0x275]) << 32);
+        let count = |sb: &Self| u16::from_le_bytes([sb.0[0x34], sb.0[0x35]]);
+        if !base.valid_checksum()
+            || !self.valid_checksum()
+            || self.0[104..120] == [0; 16]
+            || self.0[104..120] != base.0[104..120]
+            || mounted(self) <= mounted(base)
+            || count(self) <= count(base)
+        {
+            return Err(unverified());
+        }
+        Ok(())
+    }
+
+    fn valid_checksum(&self) -> bool {
+        // ext4 metadata_csum uses CRC32C without a final complement.
+        if self.field(0x64) & 0x400 == 0 || self.0[0x175] != 1 {
+            return false;
+        }
+        let mut crc = u32::MAX;
+        for &byte in &self.0[..1020] {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ if crc & 1 == 0 { 0 } else { 0x82f6_3b78 };
+            }
+        }
+        crc == self.field(1020)
+    }
 }
 
 // Older writers could leave a valid header followed by incomplete refcounts.
@@ -109,7 +157,7 @@ mod tests {
     use crate::runtime::rt_impl::RuntimeImpl;
 
     #[tokio::test]
-    async fn legacy_migration_disk_requires_the_cached_base_and_a_complete_empty_overlay() {
+    async fn legacy_migration_verifies_the_cached_base_and_initial_overlay() {
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let registry = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         registry.set_nonblocking(true).unwrap();
@@ -179,7 +227,7 @@ mod tests {
             "size",
             "partial",
             "corrupt refcounts",
-            "written",
+            "trailing garbage",
             "bad base",
         ] {
             let backing = match case {
@@ -205,7 +253,7 @@ mod tests {
                 file.set_len(file.metadata().unwrap().len() - 1).unwrap();
             } else if case == "corrupt refcounts" {
                 file.write_all_at(&[0, 0], 3 << 16).unwrap();
-            } else if case == "written" {
+            } else if case == "trailing garbage" {
                 file.write_all_at(b"data", file.metadata().unwrap().len())
                     .unwrap();
             }

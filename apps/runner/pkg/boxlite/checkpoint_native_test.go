@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"log/slog"
 	"net/http"
@@ -1589,11 +1590,15 @@ func TestCheckpointNativePlatformEnvironment(t *testing.T) {
 // the image defaults to start it. Neither destination trusts the source's
 // HTTP registry and each opens an empty image store.
 func TestMigrationOfflineRestart(t *testing.T) {
-	testMigrationOfflineRestart(t, false)
+	testMigrationOfflineRestart(t, sdk.StateStopped, false)
 }
 
 func TestMigrationFailedSource(t *testing.T) {
-	testMigrationOfflineRestart(t, true)
+	testMigrationOfflineRestart(t, sdk.StateFailed, false)
+}
+
+func TestMigrationWrittenLegacy(t *testing.T) {
+	testMigrationOfflineRestart(t, sdk.StateFailed, true)
 }
 
 func TestMigrationSourceRestartProtection(t *testing.T) {
@@ -1656,16 +1661,21 @@ func TestMigrationSourceRestartProtection(t *testing.T) {
 	}
 }
 
-func testMigrationOfflineRestart(t *testing.T, failed bool) {
+func testMigrationOfflineRestart(t *testing.T, state sdk.State, unmarked bool) {
 	t.Helper()
+	failed := state == sdk.StateFailed
 	if os.Getenv("BOXLITE_TEST_MIGRATION_VM") != "1" || os.Getenv("BOXLITE_TEST_REGISTRY") == "" {
 		t.Skip("requires the migration VM and local registry")
 	}
 	ctx := t.Context()
 	id := uuid.NewString()
 	a := migrationRunner(t)
-	bx, err := a.runtime.Create(ctx, migrationGuestImage(), sdk.WithName(id), sdk.WithAutoRemove(false),
-		sdk.WithCmd("sleep", "240"), sdk.WithEnv("APP", "kept"))
+	opts := []sdk.BoxOption{sdk.WithName(id), sdk.WithAutoRemove(false),
+		sdk.WithCmd("sleep", "240"), sdk.WithEnv("APP", "kept")}
+	if unmarked {
+		opts = append(opts, sdk.WithDiskSize(2))
+	}
+	bx, err := a.runtime.Create(ctx, migrationGuestImage(), opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1695,6 +1705,15 @@ func testMigrationOfflineRestart(t *testing.T, failed bool) {
 		}
 		// Exercise the runtime's crash recovery with an actual guest disk.
 		home := filepath.Join(a.homeDir, "boxes", native)
+		if unmarked {
+			// This closed, isolated runtime contains just the test Box.
+			const clearHistory = `UPDATE box_state SET json=json_remove(json,
+				'$.rootfs_initialized', '$.resolved_image', '$.started_at'); SELECT changes();`
+			db := filepath.Join(a.homeDir, "db", "boxlite.db")
+			if out, err := exec.CommandContext(ctx, "sqlite3", "-bail", db, clearHistory).CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "1" {
+				t.Fatalf("clear initialization history: %s, %v", out, err)
+			}
+		}
 		exit := []byte(`{"type":"signal","exit_code":134,"signal":"SIGABRT"}`)
 		if err := os.WriteFile(filepath.Join(home, "exit"), exit, 0600); err != nil {
 			t.Fatal(err)
@@ -1717,6 +1736,9 @@ func testMigrationOfflineRestart(t *testing.T, failed bool) {
 		}
 		if err := os.Remove(pid); err != nil {
 			t.Fatal(err)
+		}
+		if unmarked {
+			checkDamagedMigrationDisks(t, a, id, filepath.Join(home, "disks", "disk.qcow2"))
 		}
 	}
 
@@ -1794,6 +1816,99 @@ func testMigrationOfflineRestart(t *testing.T, failed bool) {
 			t.Fatal(err)
 		}
 		a = b
+	}
+}
+
+// Mutate the stopped guest's real overlay in its private test directory.
+// Each rejected export must leave the bytes untouched and allow a retry.
+func checkDamagedMigrationDisks(t *testing.T, a *Client, id, path string) {
+	t.Helper()
+	disk, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const cluster = 1 << 16
+	const copied = 1 << 63
+	l2 := int(binary.BigEndian.Uint64(disk[cluster:]) ^ copied)
+	data := int(binary.BigEndian.Uint64(disk[l2:]) ^ copied)
+	free := l2 + 8
+	for free < l2+cluster && binary.BigEndian.Uint64(disk[free:]) != 0 {
+		free += 8
+	}
+	if free == l2+cluster {
+		t.Fatal("test guest has no free L2 entry")
+	}
+	padding := cluster + 8*int(binary.BigEndian.Uint32(disk[36:]))
+	sb := data + 1024
+	for _, tc := range []struct {
+		name   string
+		offset int
+		value  uint64
+	}{
+		{"metadata alias", cluster, copied | 2*cluster},
+		{"duplicate data", free, copied | uint64(data)},
+		{"past end", l2, copied | uint64(len(disk))},
+		{"reserved bit", l2, copied | uint64(data) | 2},
+		{"zero root", l2, 1},
+		{"past capacity", padding, copied | uint64(len(disk))},
+		{"unreferenced tail", len(disk), 0},
+		{"missing refcounts", 3 * cluster, 0},
+		{"extra refcounts", 4*cluster - 8, 1},
+		{"changed header", 256, 1},
+		{"changed reference table", 2*cluster + 8, 1},
+		{"bad checksum", sb + 1016, 0},
+		{"wrong UUID", sb + 104, 0},
+		{"no mount", sb + 52, 0},
+		{"no mount time", sb + 44, 0},
+		{"wrong capacity", sb + 4, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			damaged := bytes.Clone(disk)
+			if tc.offset == len(disk) || tc.offset == padding {
+				damaged = append(damaged, make([]byte, cluster)...)
+			}
+			if tc.offset == padding {
+				// Point at a new, correctly referenced L2 outside the virtual disk.
+				damaged[3*cluster+2*(len(disk)/cluster)+1] = 1
+			}
+			if tc.offset == l2 && tc.value == 1 {
+				// Keep the data cluster reachable despite the zero at guest offset 0.
+				copy(damaged[free:free+8], disk[l2:l2+8])
+			}
+			switch tc.offset {
+			case sb + 4, sb + 104:
+				damaged[tc.offset] ^= 1
+			case sb + 52:
+				clear(damaged[sb+52 : sb+54])
+			case sb + 44:
+				clear(damaged[sb+44 : sb+48])
+				damaged[sb+0x275] = 0
+			case sb + 1016:
+				damaged[sb+1023] ^= 1
+			default:
+				binary.BigEndian.PutUint64(damaged[tc.offset:], tc.value)
+			}
+			if tc.offset >= sb && tc.offset < sb+1016 {
+				sum := ^crc32.Checksum(damaged[sb:sb+1020], crc32.MakeTable(crc32.Castagnoli))
+				binary.LittleEndian.PutUint32(damaged[sb+1020:], sum)
+			}
+			if bytes.Equal(disk, damaged) {
+				t.Fatal("damage did not alter the disk")
+			}
+			if err := os.WriteFile(path, damaged, 0600); err != nil {
+				t.Fatal(err)
+			}
+			result, err := a.ExportMigration(t.Context(), migrationRef(id), t.TempDir(), nil)
+			if err == nil || !strings.Contains(err.Error(), "cannot verify initial image disk") || result.ArchivePath != "" {
+				t.Fatalf("expected disk refusal, got %+v, %v", result, err)
+			}
+			if current, err := os.ReadFile(path); err != nil || !bytes.Equal(current, damaged) {
+				t.Fatalf("source disk changed on refusal: %v", err)
+			}
+		})
+	}
+	if err := os.WriteFile(path, disk, 0600); err != nil {
+		t.Fatal(err)
 	}
 }
 
