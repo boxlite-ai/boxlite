@@ -24,6 +24,11 @@ step returns nonzero. Each invocation creates a private run under `target/cp-loc
 Inspect `tests.log`, `containers.log`, the cluster creation logs and, on failure, `failure.log`.
 The check tears down its project on success and on ordinary failures.
 
+To download missing images ahead of time, run `make cp-local-pull` with the same
+`CP_GROUP` as the check. This command does not start containers or change the active project.
+The full suite selects each Redis test by target within the workspace so Cargo can reuse
+the compiled binaries. It runs the business tests against both Redis and Valkey.
+
 For iterative debugging, keep the services running and rerun a subset.
 
 ```sh

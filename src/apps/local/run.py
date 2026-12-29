@@ -262,10 +262,10 @@ class Project:
                 })
         if GROUP == "all":
             print("Business scripts through Envoy → Redis", flush=True)
-            for test in ("admission", "alignment", "commerce"):
-                integration_test("api", test, {"CP_VALKEY_URL": env["CP_REDIS_URL"]})
-            for test in ("sdk_runner_flow", "box_lifecycle"):
-                integration_test("integration-tests", test, {"CP_VALKEY_URL": env["CP_REDIS_URL"]})
+            # Keep the workspace feature set so Cargo can reuse the test binaries.
+            for test in ("admission", "alignment", "commerce", "sdk_runner_flow", "box_lifecycle"):
+                run("cp-test", f"CP_TEST_ARGS=--test {test} -- --ignored",
+                    variables={"CP_VALKEY_URL": env["CP_REDIS_URL"]}, need_test=True)
         # The API and full groups already execute this target through cp-api.
         if GROUP == "autoscaler":
             integration_test("integration-tests", "mocks")
@@ -318,11 +318,15 @@ class Project:
 def main(action):
     if GROUP not in GROUPS:
         raise RuntimeError(f"Unknown CP_GROUP. Select one of {sorted(GROUPS)}")
-    if action == "cp-local-config":
+    if action in ("cp-local-config", "cp-local-pull"):
         spec = compose_spec(GROUP, "example", 12345, {})
-        execute([*COMPOSE, "-f", "-", "--project-name", "cp-validation", "config", "--quiet"],
-                stdin=json.dumps(spec))
-        print("Validated Compose services:", ", ".join(spec["services"]))
+        command = [*COMPOSE, "-f", "-", "--project-name", "cp-validation"]
+        if action == "cp-local-pull":
+            local_daemon()
+            execute([*command, "pull", "--policy", "missing", "--quiet"], stdin=json.dumps(spec))
+        else:
+            execute([*command, "config", "--quiet"], stdin=json.dumps(spec))
+            print("Validated Compose services:", ", ".join(spec["services"]))
         return
     RUN.mkdir(parents=True, exist_ok=True)
     with (RUN / "lock").open("a") as lock:
@@ -360,7 +364,7 @@ if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["cp-local-up", "cp-local-down", "cp-local-check",
-                                          "cp-integration", "cp-local-config"])
+                                          "cp-integration", "cp-local-config", "cp-local-pull"])
     try:
         main(parser.parse_args().action)
     except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
