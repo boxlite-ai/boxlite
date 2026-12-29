@@ -17,7 +17,7 @@ export function ModelSettings({
   data: AgentModels
   /** What the person picked since the last message. */
   choice?: SendOptions
-  choose: (choice?: SendOptions) => void
+  choose: (choice: SendOptions) => void
   /** Why the agent cannot change its model now. */
   busy?: string
   onOpen: () => void
@@ -36,7 +36,7 @@ export function ModelSettings({
           agent={agent}
           model={model ?? ''}
           models={models.map(({ id }) => id)}
-          pick={(id) => choose(id === current.model ? undefined : { model: id })}
+          pick={(id) => choose(id === current.model ? current : { model: id })}
         />
       )}
       {levels.length > 1 && (

@@ -1833,7 +1833,7 @@ it('does not go back to the old model when a read from before the message ends a
   expect(button('Model: small')).toBeTruthy()
 })
 
-it('keeps the picked model when its message was refused, and forgets it when the person goes back', async () => {
+it('keeps the picked model when its message was refused, and names the old one when the person goes back', async () => {
   const sent = serveModels()
   server.use(http.post(url('/boxes/b/agents/a/turns'), () => new HttpResponse(null, { status: 400 }), { once: true }))
   await open(AGENT)
@@ -1852,7 +1852,9 @@ it('keeps the picked model when its message was refused, and forgets it when the
     document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
   )
   await click('Send')
-  await until(() => expect(sent).toEqual([{ text: 'Go on' }]))
+  // The refused message may have switched the agent, so the old model is sent too.
+  const options = { model: 'openai/big', reasoning: 'default' }
+  await until(() => expect(sent).toEqual([{ text: 'Go on', options }]))
 })
 
 it('still sends a picked model after a refused message whose follow-up read failed too', async () => {
