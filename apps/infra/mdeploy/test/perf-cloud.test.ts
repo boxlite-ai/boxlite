@@ -30,7 +30,6 @@ const node22: Reply = [200, { exit_code: 0, stdout: 'v22', stderr: '' }]
 const runCase = async (
   boxes: number,
   { create = () => [201, {}], exec = () => node22 }: Partial<Record<'create' | 'exec', (n: number) => Reply>> = {},
-  sweepIds?: string,
 ) => {
   const calls: Call[] = []
   const live = new Set<string>()
@@ -76,7 +75,6 @@ const runCase = async (
         BOXLITE_API_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}/`,
         BOXLITE_API_KEY: 'stage-key',
         STAGE: 'prod',
-        BOXLITE_SWEEP_IDS: sweepIds,
         DEPLOYED_SHA: 'a'.repeat(40),
         GITHUB_STEP_SUMMARY: page,
       },
@@ -100,6 +98,15 @@ test('the benchmark refuses redirects on authenticated requests', async () => {
     calls.map(({ path }) => path),
     ['/v1/me', '/v1/org/boxes'],
   )
+})
+
+test('a create response without a box ID fails before exec or delete', async () => {
+  const { status, calls, result } = await runCase(3, {
+    create: (n) => [200, [{}, { box_id: ' ' }, { box_id: 123 }][n - 1]],
+  })
+  assert.equal(status, 1)
+  assert.equal(calls.length, 4)
+  for (const box of result.boxes) assert.match(box.error, /box_id/)
 })
 
 test('the case creates every box at once, times it through node -v and deletes it', async () => {
@@ -203,60 +210,6 @@ test('the health step rejects insecure overrides before any step receives a key'
   }
   assert.ok(steps.at(-1).if.includes(`steps.${probe.id}.outcome == 'success'`))
 })
-
-for (const source of ['benchmark', 'sweep']) {
-  test(`a failed asynchronous ${source} deletion stays pending across empty inventories`, async (t) => {
-    const directory = mkdtempSync(join(tmpdir(), 'perf-settle-'))
-    t.after(() => rmSync(directory, { recursive: true, force: true }))
-    const ids = join(directory, 'ids')
-    if (source === 'benchmark') await runCase(1, {}, ids)
-    const pass = (listed: boolean, lookup: number) => {
-      const result = spawnSync(
-        'python3',
-        [
-          '-c',
-          `
-import sweep
-clock = iter(range(0, 500, 61))
-sweep.time.monotonic = lambda: next(clock)
-sweep.time.sleep = lambda _: None
-def request(method, path, **kwargs):
-    if path == '/v1/org/boxes':
-        box = dict(name='perf-cloud-old', box_id='box1', created_at='2020-01-01T00:00:00Z')
-        return 200, dict(boxes=[box] if ${listed ? 'True' : 'False'} else [])
-    assert path == '/v1/org/boxes/box1'
-    if method == 'DELETE':
-        assert ${listed ? 'True' : 'False'}, 'only inventory matches authorize deletion'
-        return 204, None
-    return ${lookup}, None
-sweep.request_json = request
-raise SystemExit(sweep.sweep(1, True, 'perf-cloud-'))
-`,
-        ],
-        {
-          cwd: new URL('apps/e2e/', root),
-          encoding: 'utf8',
-          env: {
-            PATH: process.env.PATH,
-            BOXLITE_SWEEP_IDS: ids,
-            BOXLITE_E2E_PREFIX: 'org',
-            BOXLITE_E2E_API_URL: 'https://api.example.test',
-            BOXLITE_E2E_API_KEY: 'test',
-          },
-        },
-      )
-      assert.equal(result.stderr, '')
-      return result.status
-    }
-    if (source === 'sweep') assert.equal(pass(true, 409), 1)
-    assert.equal(pass(false, 500), 1)
-    assert.equal(pass(false, 404), 0)
-    const journal = sweep.env.BOXLITE_SWEEP_IDS
-    assert.ok(journal)
-    assert.equal(step('Run the TTI case').env.BOXLITE_SWEEP_IDS, journal)
-    assert.equal(steps.at(-1).env.BOXLITE_SWEEP_IDS, journal)
-  })
-}
 
 /** Evaluate one `${{ }}` expression the way Actions does. */
 const evaluate = (

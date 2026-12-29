@@ -74,7 +74,6 @@ jobs:
       # the concurrency group allows no other benchmark run.
       - name: Remove boxes an earlier run left
         env: &sweep-env
-          BOXLITE_SWEEP_IDS: &sweep-ids ${{ runner.temp }}/perf-cloud-ids.jsonl
           BOXLITE_E2E_API_URL: ${{ env.API_URL }}
           # Only the selected stage's key reaches the run.
           BOXLITE_E2E_API_KEY: &stage-key >-
@@ -94,7 +93,6 @@ jobs:
       - name: Run the TTI case
         id: benchmark
         env:
-          BOXLITE_SWEEP_IDS: *sweep-ids
           BOXLITE_API_URL: ${{ env.API_URL }}
           BOXLITE_API_KEY: *stage-key
           DEPLOYED_SHA: ${{ inputs.deployed_sha }}

@@ -55,14 +55,13 @@ async function runNode(box) {
 async function timeBox(boxesPath, createLimit) {
   const started = performance.now()
   let box
-  let id
   try {
     const root = await boxesPath()
     // The prefix is how sweep.py finds a box that outlived its run.
     const body = { ...BOX, name: `perf-cloud-${randomUUID()}` }
     const { data } = await call('POST', root, { body, signal: createLimit })
-    id = data.box_id
-    box = `${root}/${encodeURIComponent(id)}`
+    if (typeof data?.box_id !== 'string' || !data.box_id.trim()) throw new Error('Invalid box_id in create response')
+    box = `${root}/${encodeURIComponent(data.box_id)}`
     await runNode(box)
     return { ttiMs: performance.now() - started }
   } catch (error) {
@@ -70,8 +69,6 @@ async function timeBox(boxesPath, createLimit) {
     return { error: [error.message, error.cause?.code].filter(Boolean).join(': ') }
   } finally {
     if (box) {
-      // Record the ID outside the timed interval, before DELETE can hide it from inventory.
-      if (process.env.BOXLITE_SWEEP_IDS) appendFileSync(process.env.BOXLITE_SWEEP_IDS, JSON.stringify(id) + '\n')
       await call('DELETE', `${box}?force=true`, { signal: AbortSignal.timeout(LIMITS.destroy) }).catch((error) =>
         console.warn(`Could not delete a box: ${error.message}`),
       )

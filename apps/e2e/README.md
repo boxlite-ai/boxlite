@@ -1072,6 +1072,7 @@ The summary shows the ready count, median, p95, p99 and slowest box. The raw JSO
 kept as an artifact.
 **Logs and results are public**, because this repository is public.
 
+As specified in the [benchmark design update](https://github.com/boxlite-ai/boxlite/issues/3900#issuecomment-8090201315),
 `computesdk/tti.mjs` reproduces the
 [ComputeSDK case](https://github.com/computesdk/benchmarks/blob/f011b92f914a71e3c7b048484b92b164d6fcc434/benchmarks/sandbox/tti.bench.ts)
 with Node alone, so no third-party package runs with the stage's key. It keeps:
@@ -1103,15 +1104,16 @@ and no sweep. Its burst competes with customers for capacity.
 Prefer a prod key from an organization that holds only benchmark boxes, because the sweep
 deletes every box there whose name starts with `perf-cloud-`.
 
-Boxes are named `perf-cloud-<uuid>`. The workflow sweeps that prefix before each run
-and afterwards until two passes in a row succeed, with four attempts at most.
+Boxes are named `perf-cloud-<uuid>`. The workflow sweeps that prefix before each run.
+After the benchmark, cleanup fails unless two consecutive passes succeed within
+four attempts.
 
-The benchmark and sweeps record IDs before requesting deletion. A failed destroy
-can vanish from the list, so each sweep checks outstanding IDs directly until
-the API returns HTTP 404. Only a fresh inventory match authorizes a delete.
+The benchmark requests deletion after each measurement. Each sweep checks
+visible boxes idle for at least one minute and waits for HTTP 404 on the
+deletions it submitted. A new pass starts from the current list.
 
-**A leftover box may keep running and incur charges.** The ID file lasts only
-for the job.
+**A leftover box may keep running and incur charges.** A failed deletion
+can disappear from the list before a later sweep sees it.
 
 If cleanup fails, check the unconfirmed IDs in the log directly
 with `GET /v1/<prefix>/boxes/<id>` using the same organization. Escalate persistent
