@@ -190,6 +190,16 @@ describe('hosted Agent proxy', () => {
       expect(calls).toBe(1)
       expect(activity).toHaveBeenCalledWith('real-box', expect.any(Date))
     })
+    it('takes a queued turn back on the resolved Box, also when billing is restricted', async () => {
+      billingAdmission.replace(['org'])
+      const result = await fetch(base + '/ses_1/turns/msg_a/remove', { method: 'POST' })
+      expect(result.status).toBe(200)
+      expect(await result.json()).toMatchObject({
+        method: 'POST',
+        url: '/v1/boxes/real-box/agents/ses_1/turns/msg_a/remove',
+      })
+      expect(calls).toBe(1)
+    })
     it('blocks promotion before contacting the Runner when billing is restricted', async () => {
       billingAdmission.replace(['org'])
       const result = await fetch(base + '/ses_1/turns/msg_a/promote', { method: 'POST' })
@@ -199,6 +209,7 @@ describe('hosted Agent proxy', () => {
     it.each([
       ['PATCH', '/ses_1'],
       ['POST', '/ses_1/turns/msg_a/promote'],
+      ['POST', '/ses_1/turns/msg_a/remove'],
     ])('refuses read-only access to %s %s', async (method, suffix) => {
       const result = await fetch(base + suffix, { method, headers: { 'x-read-only': 'true' } })
       expect(result.status).toBe(403)
@@ -214,7 +225,8 @@ describe('hosted Agent proxy', () => {
       delete process.env.AGENTS_CONSOLE_ENABLED
       const rename = { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: '{"title":"demo"}' }
       expect((await fetch(base + '/ses_1', rename)).status).toBe(404)
-      expect((await fetch(base + '/ses_1/turns/msg_a/promote', { method: 'POST' })).status).toBe(404)
+      for (const action of ['promote', 'remove'])
+        expect((await fetch(base + '/ses_1/turns/msg_a/' + action, { method: 'POST' })).status).toBe(404)
       expect(calls).toBe(0)
     })
   })

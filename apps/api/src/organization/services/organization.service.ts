@@ -68,6 +68,8 @@ import {
 } from '../../common/utils/api-key'
 
 type BoxCreationPolicy = Pick<Organization, 'nestedVirtualizationEnabled' | 'nativeVmmEnabled'>
+type BoxDispatchPolicy = BoxCreationPolicy &
+  Pick<Organization, 'id' | 'boxMetadata' | 'maxCpuPerBox' | 'maxMemoryPerBox' | 'maxDiskPerBox'>
 
 @Injectable()
 export class OrganizationService implements OnModuleInit, TrackableJobExecutions, OnApplicationShutdown {
@@ -193,6 +195,8 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     await invalidateOrganizationAccessCache(this.redis, organizationId)
   }
 
+  readBoxCreationPolicy(organizationId: string, stage: 'dispatch'): Promise<BoxDispatchPolicy>
+  readBoxCreationPolicy(organizationId: string, stage: 'admission' | 'dispatch'): Promise<BoxCreationPolicy>
   @WithInstrumentation('organization.box_creation_policy')
   readBoxCreationPolicy(organizationId: string, stage: 'admission' | 'dispatch'): Promise<BoxCreationPolicy> {
     const id = canonicalOrganizationId(organizationId)
@@ -204,7 +208,18 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     return this.boxPolicyReads.run(`${stage}:${generation}:${id}`, async () => {
       const organization = await this.organizationRepository.findOne({
         where: { id: organizationId },
-        select: { id: true, nestedVirtualizationEnabled: true, nativeVmmEnabled: true },
+        select: {
+          id: true,
+          nestedVirtualizationEnabled: true,
+          nativeVmmEnabled: true,
+          ...(stage === 'dispatch' && {
+            name: true,
+            boxLimitedNetworkEgress: true,
+            maxCpuPerBox: true,
+            maxMemoryPerBox: true,
+            maxDiskPerBox: true,
+          }),
+        },
         cache: false,
       })
       if (!organization) {
@@ -213,6 +228,7 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
           code: 'internal',
         })
       }
+      if (stage === 'dispatch') return organization
       const policy = {
         nestedVirtualizationEnabled: organization.nestedVirtualizationEnabled === true,
         nativeVmmEnabled: organization.nativeVmmEnabled === true,

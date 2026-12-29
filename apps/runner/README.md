@@ -104,6 +104,12 @@ interrupt also resolves its turn under that agent. They return 204 only when
 the SDK confirms the operation; an unsupported control remains an error. Steer
 returns the adapter's receipt, which does not itself prove the model applied it.
 
+The Dashboard uses two more routes for a message that waits in OpenCode's queue.
+Both answer 409 for a message that no longer waits.
+
+- `POST /turns/:turnId/promote` sends it to the running turn.
+- `POST /turns/:turnId/remove` takes it back. Unlike interrupt, it never stops a turn.
+
 ## Memory quotas
 
 Create and recovery `memoryQuota` values are GiB numbers, including exact fractions:

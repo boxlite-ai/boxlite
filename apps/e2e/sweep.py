@@ -43,15 +43,19 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 import sys
 import time
 import urllib.error
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
 
-from e2e_auth import auth_context, request_json  # noqa: E402
+from e2e_auth import auth_context, request_json as _request_json  # noqa: E402
+
+# Never forward the sweep credential to a redirect target.
+request_json = partial(_request_json, follow_redirects=False)
 
 
 DEFAULT_IDLE_MINUTES = 24 * 60
@@ -99,7 +103,7 @@ def _list_boxes() -> list[dict]:
 
 
 def _delete(box_id: str) -> tuple[int, dict | None]:
-    return request_json("DELETE", auth_context().v1(f"boxes/{box_id}"))
+    return request_json("DELETE", auth_context().v1(f"boxes/{quote(box_id, safe='')}"))
 
 
 def _is_gone(box_id: str) -> bool:
@@ -114,7 +118,7 @@ def _is_gone(box_id: str) -> bool:
     that happens.
     """
     try:
-        status, _ = request_json("GET", auth_context().v1(f"boxes/{box_id}"))
+        status, _ = request_json("GET", auth_context().v1(f"boxes/{quote(box_id, safe='')}"))
     except urllib.error.URLError:
         return False
     return status == 404

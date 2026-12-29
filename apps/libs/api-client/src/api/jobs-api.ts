@@ -84,10 +84,15 @@ export const JobsApiAxiosParamCreator = function (configuration?: Configuration)
          * @param {JobStatus} [status] Filter jobs by status
          * @param {number} [offset] Number of jobs to skip for pagination (default: 0)
          * @param {string | RawAxiosRequestConfig} [afterId] Legacy Axios options, or: List jobs in ascending ID order after this UUID. Start with the nil UUID.
+         * @param {string} [capabilities] Comma-separated Runner capabilities for startup recovery.
          * @param {*} [options] Override http request option.
          * @throws {RequiredError}
          */
-        listJobs: async (page?: number, limit?: number, status?: JobStatus, offset?: number, afterId?: string | RawAxiosRequestConfig, options: RawAxiosRequestConfig = {}): Promise<RequestArgs> => {
+        listJobs: async (page?: number, limit?: number, status?: JobStatus, offset?: number, afterId?: string | RawAxiosRequestConfig, capabilities?: string | RawAxiosRequestConfig, options: RawAxiosRequestConfig = {}): Promise<RequestArgs> => {
+            if (typeof capabilities === 'object' && capabilities !== null) {
+                options = capabilities;
+                capabilities = undefined;
+            }
             if (typeof afterId === 'object' && afterId !== null) {
                 options = afterId;
                 afterId = undefined;
@@ -128,6 +133,10 @@ export const JobsApiAxiosParamCreator = function (configuration?: Configuration)
 
             if (afterId !== undefined) {
                 localVarQueryParameter['afterId'] = afterId;
+            }
+
+            if (capabilities !== undefined) {
+                localVarQueryParameter['capabilities'] = capabilities;
             }
 
             localVarHeaderParameter['Accept'] = 'application/json';
@@ -267,11 +276,12 @@ export const JobsApiFp = function(configuration?: Configuration) {
          * @param {JobStatus} [status] Filter jobs by status
          * @param {number} [offset] Number of jobs to skip for pagination (default: 0)
          * @param {string | RawAxiosRequestConfig} [afterId] Legacy Axios options, or: List jobs in ascending ID order after this UUID. Start with the nil UUID.
+         * @param {string} [capabilities] Comma-separated Runner capabilities for startup recovery.
          * @param {*} [options] Override http request option.
          * @throws {RequiredError}
          */
-        async listJobs(page?: number, limit?: number, status?: JobStatus, offset?: number, afterId?: string | RawAxiosRequestConfig, options?: RawAxiosRequestConfig): Promise<(axios?: AxiosInstance, basePath?: string) => AxiosPromise<PaginatedJobs>> {
-            const localVarAxiosArgs = await localVarAxiosParamCreator.listJobs(page, limit, status, offset, afterId, options);
+        async listJobs(page?: number, limit?: number, status?: JobStatus, offset?: number, afterId?: string | RawAxiosRequestConfig, capabilities?: string | RawAxiosRequestConfig, options?: RawAxiosRequestConfig): Promise<(axios?: AxiosInstance, basePath?: string) => AxiosPromise<PaginatedJobs>> {
+            const localVarAxiosArgs = await localVarAxiosParamCreator.listJobs(page, limit, status, offset, afterId, capabilities, options);
             const localVarOperationServerIndex = configuration?.serverIndex ?? 0;
             const localVarOperationServerBasePath = operationServerMap['JobsApi.listJobs']?.[localVarOperationServerIndex]?.url;
             return (axios, basePath) => createRequestFunction(localVarAxiosArgs, globalAxios, BASE_PATH, configuration)(axios, localVarOperationServerBasePath || basePath);
@@ -332,11 +342,12 @@ export const JobsApiFactory = function (configuration?: Configuration, basePath?
          * @param {JobStatus} [status] Filter jobs by status
          * @param {number} [offset] Number of jobs to skip for pagination (default: 0)
          * @param {string | RawAxiosRequestConfig} [afterId] Legacy Axios options, or: List jobs in ascending ID order after this UUID. Start with the nil UUID.
+         * @param {string} [capabilities] Comma-separated Runner capabilities for startup recovery.
          * @param {*} [options] Override http request option.
          * @throws {RequiredError}
          */
-        listJobs(page?: number, limit?: number, status?: JobStatus, offset?: number, afterId?: string | RawAxiosRequestConfig, options?: RawAxiosRequestConfig): AxiosPromise<PaginatedJobs> {
-            return localVarFp.listJobs(page, limit, status, offset, afterId, options).then((request) => request(axios, basePath));
+        listJobs(page?: number, limit?: number, status?: JobStatus, offset?: number, afterId?: string | RawAxiosRequestConfig, capabilities?: string | RawAxiosRequestConfig, options?: RawAxiosRequestConfig): AxiosPromise<PaginatedJobs> {
+            return localVarFp.listJobs(page, limit, status, offset, afterId, capabilities, options).then((request) => request(axios, basePath));
         },
         /**
          * Long poll endpoint for runners to fetch pending jobs. Returns immediately if jobs are available, otherwise waits up to timeout seconds.
@@ -387,11 +398,12 @@ export class JobsApi extends BaseAPI {
      * @param {JobStatus} [status] Filter jobs by status
      * @param {number} [offset] Number of jobs to skip for pagination (default: 0)
      * @param {string | RawAxiosRequestConfig} [afterId] Legacy Axios options, or: List jobs in ascending ID order after this UUID. Start with the nil UUID.
+     * @param {string} [capabilities] Comma-separated Runner capabilities for startup recovery.
      * @param {*} [options] Override http request option.
      * @throws {RequiredError}
      */
-    public listJobs(page?: number, limit?: number, status?: JobStatus, offset?: number, afterId?: string | RawAxiosRequestConfig, options?: RawAxiosRequestConfig) {
-        return JobsApiFp(this.configuration).listJobs(page, limit, status, offset, afterId, options).then((request) => request(this.axios, this.basePath));
+    public listJobs(page?: number, limit?: number, status?: JobStatus, offset?: number, afterId?: string | RawAxiosRequestConfig, capabilities?: string | RawAxiosRequestConfig, options?: RawAxiosRequestConfig) {
+        return JobsApiFp(this.configuration).listJobs(page, limit, status, offset, afterId, capabilities, options).then((request) => request(this.axios, this.basePath));
     }
 
     /**

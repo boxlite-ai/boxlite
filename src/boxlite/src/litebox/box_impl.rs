@@ -131,6 +131,13 @@ pub(crate) struct LiveState {
     )]
     agent_installs: tokio::sync::Mutex<()>,
     agents_mounted: OnceCell<()>,
+    /// Effective boot configuration for this live VM generation (including
+    /// offline CPU/memory overrides applied when the VM started).
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "x86_64")),
+        allow(dead_code)
+    )]
+    pub(super) boot_config: Option<BoxConfig>,
 }
 
 impl LiveState {
@@ -159,6 +166,7 @@ impl LiveState {
             bind_mount,
             agent_installs: tokio::sync::Mutex::new(()),
             agents_mounted: OnceCell::new(),
+            boot_config: None,
         }
     }
 }
@@ -412,15 +420,27 @@ impl BoxImpl {
             && !self.shutdown_token.is_cancelled()
     }
 
+    pub(super) fn is_pending_memory_restore(&self) -> bool {
+        self.state.read().pending_memory_restore
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn start(&self) -> BoxliteResult<()> {
+        self.start_with_limits(None).await
+    }
+
     /// Start the box (initialize VM).
     ///
     /// For Configured boxes: full pipeline (filesystem, rootfs, spawn, connect, init)
     /// For Stopped boxes: restart pipeline (reuse rootfs, spawn, connect, init)
     ///
     /// A Running VM may still have an unstarted container; this starts its main command once.
-    pub(crate) async fn start(&self) -> BoxliteResult<()> {
+    pub(super) async fn start_with_limits(
+        &self,
+        limits: Option<super::state::BootLimits>,
+    ) -> BoxliteResult<()> {
         let t0 = Instant::now();
-        match self.start_inner(t0).await {
+        match self.start_inner(t0, limits).await {
             Ok(bootstrapped) => {
                 if bootstrapped {
                     for listener in &self.event_listeners {
@@ -445,7 +465,11 @@ impl BoxImpl {
     }
 
     /// Returns true if this call started init as part of Bootstrap.
-    async fn start_inner(&self, t0: Instant) -> BoxliteResult<bool> {
+    async fn start_inner(
+        &self,
+        t0: Instant,
+        limits: Option<super::state::BootLimits>,
+    ) -> BoxliteResult<bool> {
         let op_lock = self.enter_operation().await?;
         // Check if already shutdown (via stop() or runtime shutdown)
         if self.shutdown_token.is_cancelled() {
@@ -465,6 +489,13 @@ impl BoxImpl {
                 "Cannot start box in {} state",
                 status
             )));
+        }
+
+        if status != BoxStatus::Running && self.config.engine_kind == crate::vmm::VmmKind::Native {
+            let mut state = self.state.write();
+            if !state.pending_memory_restore {
+                state.boot_limits = limits;
+            }
         }
 
         // A fresh default-command boot can start init inside Bootstrap. User
@@ -1131,6 +1162,10 @@ impl BoxImpl {
             }
         };
 
+        // Drop any unsubscribed pending receiver before any early return so callers
+        // blocked on `recv()` observe an error instead of waiting forever on a stopped handle.
+        self.pending_logs.lock().take();
+
         // Early exit if already stopped (idempotent, prevents double-counting)
         // Note: We check status, not shutdown_token, because the token may be cancelled
         // by runtime.shutdown() before stop() is called on each box.
@@ -1150,9 +1185,6 @@ impl BoxImpl {
         }
         self.shutdown_token.cancel();
         self.exec_shutdown_token.cancel();
-        // Drop any unsubscribed pending receiver so callers blocked on `recv()`
-        // observe an error instead of waiting forever on a stopped handle.
-        self.pending_logs.lock().take();
 
         // Only attempt graceful shutdown for boxes that should have a live
         // shim. Calling live_state() on Configured/Failed would route
@@ -1972,10 +2004,19 @@ impl BoxImpl {
         // Running adoption disarms cleanup before reconnecting to the live VM.
         let persisted = self.runtime.box_manager.update_box(self.id())?;
         state.outbound_policy = persisted.outbound_policy;
+        state.memory_resize = persisted.memory_resize;
         state.cpu_allocation = persisted.cpu_allocation;
+        state.memory_mib = persisted.memory_mib;
+        state.disk_size_gb = persisted.disk_size_gb;
         let mut config = self.config.clone();
-        state.apply_cpu_allocation(&mut config.options)?;
+        state.apply_cpu_allocation(&mut config.options, self.config.engine_kind)?;
+        state.apply_memory_override(&mut config.options);
+        if let Some(limits) = state.boot_limits {
+            let current_mib = state.effective_memory_mib(config.options.memory_mib);
+            limits.apply(&mut config.options, current_mib)?;
+        }
         config.options.disk_size_gb = persisted.disk_size_gb.or(config.options.disk_size_gb);
+        let boot_config = config.clone();
         let mut builder = BoxBuilder::new(
             Arc::clone(&self.runtime),
             config,
@@ -1990,8 +2031,11 @@ impl BoxImpl {
         let built = builder
             .build(auto_start, self.bootstrap_shutdown_token())
             .await?;
-        self.commit_built_box(built, adopting_running, is_first_start)
-            .await
+        let (mut live_state, container_started, op_lock) = self
+            .commit_built_box(built, adopting_running, is_first_start)
+            .await?;
+        live_state.boot_config = Some(boot_config);
+        Ok((live_state, container_started, op_lock))
     }
 
     /// Persist a built box's PID and Running state, arm its watcher, and only
@@ -2369,7 +2413,7 @@ impl BoxImpl {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         crate::litebox::memory_resize::ensure_checkpoint_ready(
             &self.runtime.box_manager,
-            &self.config,
+            live.boot_config.as_ref().unwrap_or(&self.config),
             &live.vm,
         )
         .await?;
@@ -2669,8 +2713,8 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
         Ok(BoxImpl::info(self))
     }
 
-    async fn start(&self) -> BoxliteResult<()> {
-        self.start().await
+    async fn start(&self, limits: Option<super::state::BootLimits>) -> BoxliteResult<()> {
+        self.start_with_limits(limits).await
     }
 
     async fn resize(&self, options: crate::ResizeOptions) -> BoxliteResult<crate::BoxResources> {

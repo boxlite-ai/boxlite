@@ -73,9 +73,9 @@ fn exit_frame(id: &str, code: i32) -> LogEvent {
 async fn drop_oldest_queue_preserves_tail_and_terminal_events_without_blocking() {
     let (tx, mut rx) = channel();
     for i in 0..100u64 {
-        assert!(tx.push(Ok(stdout_chunk(i, (i % 251) as u8))));
+        assert!(tx.push(stdout_chunk(i, (i % 251) as u8)));
     }
-    assert!(tx.push(Ok(LogEvent {
+    assert!(tx.push(LogEvent {
         execution_id: "exec-1".into(),
         main: true,
         event: Some(LogRecord::Output(ExecOutput {
@@ -85,8 +85,8 @@ async fn drop_oldest_queue_preserves_tail_and_terminal_events_without_blocking()
                 total_bytes: Some(100),
             })),
         })),
-    })));
-    assert!(tx.push(Ok(LogEvent {
+    }));
+    assert!(tx.push(LogEvent {
         execution_id: "exec-1".into(),
         main: true,
         event: Some(LogRecord::Exit(LogExit {
@@ -94,9 +94,8 @@ async fn drop_oldest_queue_preserves_tail_and_terminal_events_without_blocking()
             duration_ms: 5,
             output_failed: false,
         })),
-    })));
-    tx.mark_clean_close();
-    drop(tx);
+    }));
+    tx.finish();
 
     let mut first_offset = None;
     let mut last_offset = None;
@@ -132,31 +131,34 @@ async fn drop_oldest_queue_preserves_tail_and_terminal_events_without_blocking()
 }
 
 #[tokio::test]
-async fn drop_oldest_queue_reports_control_overflow_and_keeps_errors() {
+async fn drop_oldest_queue_reports_control_overflow_and_keeps_terminal_error() {
     let (tx, mut rx) = channel();
-    assert!(tx.push(Err(BoxliteError::Internal("sticky error".into()))));
     for i in 0..260u64 {
-        assert!(tx.push(Ok(exit_frame(&format!("exec-{i}"), i as i32))));
+        assert!(tx.push(exit_frame(&format!("exec-{i}"), i as i32)));
     }
-    tx.mark_clean_close();
-    drop(tx);
+    tx.fail(BoxliteError::Internal("sticky error".into()));
 
     // First recv reports the number of evicted control frames.
     let overflow = rx.recv().await.unwrap().unwrap_err();
     assert!(
-        overflow.to_string().contains("dropped 5 control frames"),
+        overflow.to_string().contains("dropped 4 control frames"),
         "unexpected overflow message: {overflow}"
     );
-    // The earlier Err item must never be evicted by Ok control frames.
-    let sticky = rx.recv().await.unwrap().unwrap_err();
-    assert!(sticky.to_string().contains("sticky error"));
 
     let mut remaining = Vec::new();
+    let mut saw_sticky = false;
     while let Some(item) = rx.recv().await {
-        remaining.push(item.unwrap().execution_id);
+        match item {
+            Ok(frame) => remaining.push(frame.execution_id),
+            Err(err) => {
+                assert!(err.to_string().contains("sticky error"));
+                saw_sticky = true;
+            }
+        }
     }
-    assert_eq!(remaining.len(), 255);
-    assert_eq!(remaining.first().map(String::as_str), Some("exec-5"));
+    assert!(saw_sticky);
+    assert_eq!(remaining.len(), 256);
+    assert_eq!(remaining.first().map(String::as_str), Some("exec-4"));
     assert_eq!(remaining.last().map(String::as_str), Some("exec-259"));
 }
 
@@ -169,9 +171,29 @@ async fn unexpected_sender_drop_emits_error_while_clean_close_returns_none() {
     assert!(rx.recv().await.is_none());
 
     let (tx, mut rx) = channel();
-    tx.mark_clean_close();
-    drop(tx);
+    tx.finish();
     assert!(rx.recv().await.is_none());
+}
+
+#[tokio::test]
+async fn fail_never_emits_duplicate_error_under_concurrent_recv() {
+    for _ in 0..32 {
+        let (tx, mut rx) = channel();
+        let reader = tokio::spawn(async move {
+            let mut errs = Vec::new();
+            while let Some(item) = rx.recv().await {
+                if let Err(err) = item {
+                    errs.push(err.to_string());
+                }
+            }
+            errs
+        });
+        tokio::task::yield_now().await;
+        tx.fail(BoxliteError::Unsupported("guest lacks runtime logs".into()));
+        let errs = reader.await.unwrap();
+        assert_eq!(errs.len(), 1, "expected exactly one error, got: {errs:?}");
+        assert!(errs[0].contains("guest lacks runtime logs"));
+    }
 }
 
 #[tokio::test]
@@ -179,7 +201,7 @@ async fn drop_oldest_queue_notifies_sender_when_receiver_drops() {
     let (tx, rx) = channel();
     let closed = tokio::spawn(async move {
         tx.closed().await;
-        assert!(!tx.push(Ok(stdout_chunk(0, b'x'))));
+        assert!(!tx.push(stdout_chunk(0, b'x')));
     });
     drop(rx);
     tokio::time::timeout(Duration::from_secs(1), closed)
@@ -195,6 +217,9 @@ enum FakeMode {
     Unimplemented,
     FailedPrecondition,
     HangOpen,
+    MalformedEndWithData,
+    NonTerminalDrainedFalse,
+    OversizedFrame,
 }
 
 struct FakeLogService {
@@ -293,6 +318,38 @@ impl ExecutionService for FakeLogService {
             FakeMode::StreamError => Box::pin(futures::stream::iter(vec![Err(Status::internal(
                 "transport boom",
             ))])),
+            FakeMode::MalformedEndWithData => Box::pin(async_stream::try_stream! {
+                yield LogEvent {
+                    execution_id: "exec-1".into(),
+                    main: true,
+                    event: Some(LogRecord::Output(ExecOutput {
+                        event: Some(LogOutput::Stdout(Stdout {
+                            data: vec![b'x'; 16],
+                            offset: Some(0),
+                            total_bytes: Some(0),
+                        })),
+                    })),
+                };
+            }),
+            FakeMode::NonTerminalDrainedFalse => Box::pin(async_stream::try_stream! {
+                yield LogEvent {
+                    event: Some(LogRecord::Drained(false)),
+                    ..Default::default()
+                };
+            }),
+            FakeMode::OversizedFrame => Box::pin(async_stream::try_stream! {
+                yield LogEvent {
+                    execution_id: "exec-1".into(),
+                    main: true,
+                    event: Some(LogRecord::Output(ExecOutput {
+                        event: Some(LogOutput::Stdout(Stdout {
+                            data: vec![b'a'; HOST_MAX_FRAME_BYTES + 1024],
+                            offset: Some(0),
+                            total_bytes: None,
+                        })),
+                    })),
+                };
+            }),
             FakeMode::Unimplemented | FakeMode::FailedPrecondition | FakeMode::HangOpen => {
                 unreachable!()
             }
@@ -366,15 +423,14 @@ async fn subscribe_reports_early_guest_close_and_stream_errors() {
 }
 
 #[tokio::test]
-async fn drop_oldest_queue_drops_incoming_stderr_when_full_of_control_frames_and_bounds_errors() {
+async fn drop_oldest_queue_drops_incoming_stderr_when_full_of_control_frames_and_bounds_bytes() {
     let (tx, mut rx) = channel();
     for i in 0..HOST_QUEUE_CAPACITY {
-        assert!(tx.push(Ok(exit_frame(&format!("ctrl-{i}"), i as i32))));
+        assert!(tx.push(exit_frame(&format!("ctrl-{i}"), i as i32)));
     }
     // Queue holds only non-droppable control frames: incoming droppable stderr is dropped.
-    assert!(tx.push(Ok(stderr_chunk(0, b'e'))));
-    tx.mark_clean_close();
-    drop(tx);
+    assert!(tx.push(stderr_chunk(0, b'e')));
+    tx.finish();
 
     let mut count = 0;
     while let Some(item) = rx.recv().await {
@@ -383,25 +439,48 @@ async fn drop_oldest_queue_drops_incoming_stderr_when_full_of_control_frames_and
     }
     assert_eq!(count, HOST_QUEUE_CAPACITY);
 
-    // Fill queue to the hard cap with sticky errors: an Ok control frame records loss,
-    // and an additional Err frame is ignored without growing past the hard cap.
+    // Control frames with large IDs are bounded by HOST_QUEUE_MAX_BYTES even below hard count cap.
     let (tx, mut rx) = channel();
-    for i in 0..HOST_QUEUE_HARD_LIMIT {
-        assert!(tx.push(Err(BoxliteError::Internal(format!("err-{i}")))));
+    let big_id = "x".repeat(32 * 1024);
+    for i in 0..80 {
+        assert!(tx.push(exit_frame(&format!("{big_id}-{i}"), i)));
     }
-    assert!(tx.push(Ok(exit_frame("overflow-ctrl", 1))));
-    assert!(tx.push(Err(BoxliteError::Internal("overflow-err".into()))));
-    tx.mark_clean_close();
-    drop(tx);
+    let buffered_bytes = tx.inner.state.lock().buffered_bytes;
+    assert!(
+        buffered_bytes <= HOST_QUEUE_MAX_BYTES,
+        "buffered_bytes {buffered_bytes} exceeded {HOST_QUEUE_MAX_BYTES}"
+    );
+    tx.finish();
 
     let dropped_err = rx.recv().await.unwrap().unwrap_err();
-    assert!(dropped_err.to_string().contains("dropped 1 control frames"));
-    let mut err_count = 0;
-    while let Some(item) = rx.recv().await {
-        assert!(item.is_err());
-        err_count += 1;
+    assert!(dropped_err.to_string().contains("control frames"));
+}
+
+#[tokio::test]
+async fn subscribe_rejects_malformed_and_oversized_guest_frames() {
+    for (mode, expected) in [
+        (
+            FakeMode::MalformedEndWithData,
+            "stdout end frame carried non-empty data",
+        ),
+        (
+            FakeMode::NonTerminalDrainedFalse,
+            "unexpected non-terminal drained frame",
+        ),
+        (FakeMode::OversizedFrame, "message length too large"),
+    ] {
+        let (port, server) = start_fake_server(mode).await;
+        let session = GuestSession::new(BoxTransport::Tcp { port });
+        let (tx, mut logs) = channel();
+        subscribe(&session, tx).await;
+        let err = logs.recv().await.unwrap().unwrap_err();
+        assert!(
+            err.to_string().to_lowercase().contains(expected),
+            "expected {expected:?}, got: {err}"
+        );
+        assert!(logs.recv().await.is_none());
+        server.abort();
     }
-    assert_eq!(err_count, HOST_QUEUE_HARD_LIMIT);
 }
 
 #[tokio::test]
@@ -447,7 +526,7 @@ impl BoxBackend for NonLocalBox {
     async fn info(&self) -> BoxliteResult<BoxInfo> {
         unreachable!()
     }
-    async fn start(&self) -> BoxliteResult<()> {
+    async fn start(&self, _: Option<crate::litebox::state::BootLimits>) -> BoxliteResult<()> {
         unreachable!()
     }
     async fn exec(&self, _: BoxCommand) -> BoxliteResult<Execution> {
@@ -584,20 +663,90 @@ async fn configure_runtime_logs_enforces_local_fresh_handle_lifecycle() {
         .unwrap()
         .expect("re-arming after disable succeeds");
     drop(rx2);
-    let _rx3 = bx
+    let rx3 = bx
         .configure_runtime_logs(true)
         .await
         .unwrap()
         .expect("re-arming after receiver drop succeeds");
+    drop(rx3);
 
-    // Once the handle is invalidated, configure_runtime_logs rejects further changes.
     let local = bx
         .box_backend
         .clone()
         .as_any_arc()
         .downcast::<BoxImpl>()
         .unwrap();
+
+    // Memory checkpoint restore is explicitly rejected with Unsupported.
+    {
+        let mut state = local.runtime.box_manager.update_box(local.id()).unwrap();
+        state.pending_memory_restore = true;
+        local
+            .runtime
+            .box_manager
+            .save_box(local.id(), &state)
+            .unwrap();
+    }
+    let mem_restore_err = bx.configure_runtime_logs(true).await.err().unwrap();
+    assert!(
+        matches!(mem_restore_err, BoxliteError::Unsupported(_)),
+        "expected Unsupported, got {mem_restore_err:?}"
+    );
+    {
+        let mut state = local.runtime.box_manager.update_box(local.id()).unwrap();
+        state.pending_memory_restore = false;
+        local
+            .runtime
+            .box_manager
+            .save_box(local.id(), &state)
+            .unwrap();
+    }
+
+    // Once the handle is invalidated, configure_runtime_logs rejects further changes.
     local.shutdown_token.cancel();
     let stale = bx.configure_runtime_logs(true).await.err().unwrap();
     assert!(matches!(stale, BoxliteError::InvalidState(_)));
+
+    // Stopping an already-Stopped persistent handle with armed pending_logs drops the sender promptly.
+    let persistent = runtime
+        .create(
+            BoxOptions {
+                auto_delete: Some(0),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let persistent_local = persistent
+        .box_backend
+        .clone()
+        .as_any_arc()
+        .downcast::<BoxImpl>()
+        .unwrap();
+    {
+        let mut state = persistent_local
+            .runtime
+            .box_manager
+            .update_box(persistent_local.id())
+            .unwrap();
+        state.status = crate::runtime::types::BoxStatus::Stopped;
+        persistent_local
+            .runtime
+            .box_manager
+            .save_box(persistent_local.id(), &state)
+            .unwrap();
+    }
+    let mut rx_stopped = persistent
+        .configure_runtime_logs(true)
+        .await
+        .unwrap()
+        .expect("re-arming on stopped handle succeeds");
+    persistent.stop().await.unwrap();
+    let stop_err = tokio::time::timeout(Duration::from_secs(1), rx_stopped.recv())
+        .await
+        .expect("stop() on Stopped handle must release pending_logs")
+        .unwrap()
+        .unwrap_err();
+    assert!(stop_err.to_string().contains("ended before drain"));
 }
