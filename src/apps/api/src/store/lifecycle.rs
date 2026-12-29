@@ -19,7 +19,9 @@ pub(crate) use cleanup::{CleanupProgress, VerifiedRemoval};
 mod creation;
 pub(crate) use creation::Creation;
 pub(crate) mod access;
+mod lookup;
 mod observation;
+mod route;
 #[cfg(test)]
 mod tests;
 
@@ -27,6 +29,9 @@ pub(crate) struct LifecycleStore {
     db: Database,
     region: String,
     writer: Writer,
+    // Commerce's database-only fixtures exercise the same transaction code.
+    cache: Option<super::Cache>,
+    reads: lookup::Reads,
 }
 
 pub(crate) struct Owner {
@@ -80,13 +85,37 @@ fn desired(action: Action) -> ResultOf<&'static str> {
 }
 
 impl LifecycleStore {
-    pub fn new(db: Database, region: String, bound: usize) -> ResultOf<Self> {
+    pub fn new(db: Database, cache: super::Cache, bound: usize) -> ResultOf<Self> {
+        Self::build(db, cache.region.clone(), Some(cache), bound)
+    }
+
+    #[cfg(test)]
+    pub fn primary(db: Database, region: String, bound: usize) -> ResultOf<Self> {
+        Self::build(db, region, None, bound)
+    }
+
+    fn build(
+        db: Database,
+        region: String,
+        cache: Option<super::Cache>,
+        bound: usize,
+    ) -> ResultOf<Self> {
         let writer = Writer::new(db.clone(), BatchPolicy::default(), bound)?;
-        Ok(Self { db, region, writer })
+        Ok(Self {
+            db,
+            region,
+            writer,
+            cache,
+            reads: Default::default(),
+        })
     }
 
     pub async fn close(&self) {
         self.writer.close().await;
+        if let Some(cache) = &self.cache {
+            cache.invalidations.close();
+            cache.invalidations.wait().await;
+        }
     }
 
     /// A pending intent, retained disk, or gap in durable usage prevents
@@ -237,6 +266,8 @@ impl LifecycleStore {
         if inserted.rows_affected() != 1 {
             return Err(CONFLICT);
         }
+        drop(connection);
+        self.invalidate(op);
         Ok(())
     }
 
@@ -266,6 +297,7 @@ impl LifecycleStore {
             if cancelled.rows_affected() != 1 {
                 return Err(UNKNOWN);
             }
+            self.invalidate(op);
         }
         Ok(())
     }
@@ -325,6 +357,7 @@ impl LifecycleStore {
         .execute(self.db.pool())
         .await;
         if changed.is_ok_and(|r| r.rows_affected() == 1) {
+            self.invalidate(op);
             return Ok(());
         }
         sqlx::query_scalar::<_, bool>(
@@ -344,7 +377,9 @@ impl LifecycleStore {
         .await
         .map_err(|_| UNAVAILABLE)?
         .then_some(())
-        .ok_or(UNKNOWN)
+        .ok_or(UNKNOWN)?;
+        self.invalidate(op);
+        Ok(())
     }
 
     pub async fn committed(&self, op: &Operation) -> ResultOf<Option<Committed>> {

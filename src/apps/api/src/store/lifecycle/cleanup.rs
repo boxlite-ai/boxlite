@@ -46,6 +46,7 @@ impl LifecycleStore {
         if inserted.rows_affected() == 0 {
             self.cleanup_progress(failed, cleanup).await?;
         }
+        self.invalidate(cleanup);
         Ok(())
     }
 

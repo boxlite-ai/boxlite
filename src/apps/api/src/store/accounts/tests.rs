@@ -5,6 +5,13 @@ use tokio::time::{Duration, sleep};
 
 type Test = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
+async fn evict(cache: &Cache, key: Key<'_>) -> Test {
+    let cmd = redis::cmd("DEL").arg(cache.key(key)?).clone();
+    let replies = cache.db.pipeline(vec![cmd], Effect::Write).await?;
+    assert_eq!(redis::from_redis_value::<i64>(&replies[0])?, 1);
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn key_scope_expiry_and_organization_are_checked_against_the_primary() -> Test {
@@ -23,15 +30,15 @@ async fn key_scope_expiry_and_organization_are_checked_against_the_primary() -> 
     )
     .await?;
     let valkey = Arc::new(Valkey::connect(&kv, &Default::default()).await?);
-    let accounts = Accounts {
-        db: db.clone(),
-        cache: Cache::new(
+    let accounts = Accounts::new(
+        db.clone(),
+        Cache::new(
             valkey.clone(),
             Uuid::new_v4().simple().to_string(),
             "local".into(),
             1,
         )?,
-    };
+    );
     for ddl in [
         r#"CREATE TEMP TABLE "user"(id text PRIMARY KEY, role text)"#,
         r#"CREATE TEMP TABLE organization(id uuid PRIMARY KEY, suspended bool,
@@ -82,6 +89,13 @@ async fn key_scope_expiry_and_organization_are_checked_against_the_primary() -> 
         assert_eq!(accounts.authenticate(key).await.unwrap_err().status, 401);
     }
     assert_eq!(accounts.limits(&org).await?.max_cpu_per_box, 8);
+    sqlx::query("UPDATE organization SET max_cpu_per_box=9 WHERE id=$1::text::uuid")
+        .bind(&org)
+        .execute(db.pool())
+        .await?;
+    assert_eq!(accounts.limits(&org).await?.max_cpu_per_box, 8);
+    evict(&accounts.cache, Key::BoxLimits(&org)).await?;
+    assert_eq!(accounts.limits(&org).await?.max_cpu_per_box, 9);
     assert!(accounts.limits(&suspended).await.is_err());
     let owner = accounts.authenticate("mutate").await?;
     let reader = accounts.authenticate("read").await?;
@@ -99,7 +113,8 @@ async fn key_scope_expiry_and_organization_are_checked_against_the_primary() -> 
         );
     }
     Accounts::authorize(&reader, Action::Get)?;
-    let store = crate::store::lifecycle::LifecycleStore::new(db.clone(), "local".into(), 8)?;
+    let store =
+        crate::store::lifecycle::LifecycleStore::new(db.clone(), accounts.cache.clone(), 8)?;
     let credential = |key: &str| {
         crate::BoxCredential::ApiKeyDigest(format!("{:x}", Sha256::digest(key.as_bytes())))
     };
@@ -170,15 +185,15 @@ async fn key_scope_expiry_and_organization_are_checked_against_the_primary() -> 
     sqlx::query("DELETE FROM organization_user")
         .execute(db.pool())
         .await?;
-    let other = Accounts {
-        db: db.clone(),
-        cache: Cache::new(
+    let other = Accounts::new(
+        db.clone(),
+        Cache::new(
             valkey.clone(),
             Uuid::new_v4().simple().to_string(),
             "local".into(),
             1,
         )?,
-    };
+    );
     assert!(other.authenticate("mutate").await.is_err());
     assert!(accounts.authenticate("mutate").await?.permissions.write);
     assert_eq!(
@@ -191,17 +206,8 @@ async fn key_scope_expiry_and_organization_are_checked_against_the_primary() -> 
         accounts.authenticate("short").await.unwrap_err().status,
         401
     );
-    let key = accounts
-        .cache
-        .key(Key::Credential(&format!("{:x}", Sha256::digest(b"mutate"))))?;
-    let _: i64 = accounts
-        .cache
-        .db
-        .pipeline(vec![redis::cmd("DEL").arg(key).clone()], Effect::Write)
-        .await?
-        .first()
-        .map(redis::from_redis_value)
-        .unwrap()?;
+    let hash = format!("{:x}", Sha256::digest(b"mutate"));
+    evict(&accounts.cache, Key::Credential(&hash)).await?;
     assert_eq!(
         accounts.authenticate("mutate").await.unwrap_err().status,
         401
@@ -212,6 +218,7 @@ async fn key_scope_expiry_and_organization_are_checked_against_the_primary() -> 
         503
     );
     assert!(!accounts.authenticate("read").await?.permissions.write);
+    assert_eq!(accounts.limits(&org).await?.max_cpu_per_box, 9);
     valkey.close().await?;
     Ok(())
 }

@@ -44,6 +44,13 @@ pub enum BoxCredential {
     Verified(Identity),
 }
 
+impl BoxCredential {
+    pub fn api_key(bearer: &str) -> Self {
+        use sha2::{Digest, Sha256};
+        Self::ApiKeyDigest(format!("{:x}", Sha256::digest(bearer.as_bytes())))
+    }
+}
+
 /// Cloud identity and current plan decision established by the API's verifier.
 /// The disk reference identifies the attachment. It must not contain credentials.
 #[derive(Clone, Debug)]
@@ -214,7 +221,7 @@ impl Boxes {
             cfg.region.clone(),
             cfg.ledger_epoch,
         )?;
-        let lifecycle = LifecycleStore::new(db.clone(), cfg.region.clone(), cfg.rpc.pending_items)?;
+        let lifecycle = LifecycleStore::new(db.clone(), cache.clone(), cfg.rpc.pending_items)?;
         let (exits, pending_exits) = tokio::sync::mpsc::channel(cfg.rpc.pending_items);
         let runners = RunnerStore {
             private_port: cfg.links.port(),
@@ -266,6 +273,12 @@ impl Boxes {
 
     pub fn config_version(&self) -> Option<u64> {
         self.core.runners.catalog.config_version()
+    }
+
+    /// Call after committing a key, role, membership or organisation change,
+    /// once per affected SHA-256 key digest. Never pass a bearer token.
+    pub async fn invalidate_api_key(&self, digest: &str) -> ResultOf<()> {
+        crate::store::accounts::Accounts::invalidate(&self.core.runners.cache, digest).await
     }
 
     /// The returned revision identifies the decision. Only a matching heartbeat

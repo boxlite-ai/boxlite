@@ -39,6 +39,19 @@ pub struct Inventory {
 // TODO(api-runner-kvm): authenticate callers and verify Runner identity with real credentials.
 #[async_trait::async_trait]
 impl Access for Inventory {
+    async fn box_credential(
+        &self,
+        token: &str,
+        write: bool,
+    ) -> Result<cp_api::BoxCredential, ApiError> {
+        if token.starts_with("native-") {
+            return Ok(cp_api::BoxCredential::api_key(token));
+        }
+        let who = self.authenticate(token).await?;
+        self.authorize(&who, if write { Action::Start } else { Action::Get })?;
+        Ok(cp_api::BoxCredential::Verified(who))
+    }
+
     async fn authenticate(&self, token: &str) -> Result<Identity, ApiError> {
         let org = match token {
             "owner" | "reader" => &self.org,

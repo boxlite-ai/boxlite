@@ -151,16 +151,16 @@ impl Config {
     }
 
     pub fn boxes(self, clients: &Clients) -> io::Result<(Boxes, Ingress)> {
-        let accounts = Accounts {
-            db: clients.db.clone(),
-            cache: Cache::new(
+        let accounts = Accounts::new(
+            clients.db.clone(),
+            Cache::new(
                 clients.cache.clone(),
                 self.pool.env.clone(),
                 self.pool.region.clone(),
                 self.settings.ledger_epoch,
             )
             .map_err(io::Error::other)?,
-        };
+        );
         let access = Arc::new(Authority {
             accounts,
             pool: self.pool,

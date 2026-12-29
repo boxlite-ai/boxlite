@@ -1,22 +1,32 @@
 use super::*;
-use crate::{BoxCredential, BoxPermissions, Identity};
+use crate::{
+    BoxCredential, Identity,
+    store::{
+        accounts::{Accounts, PRINCIPAL, Principal},
+        runner::Lease,
+    },
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cp_contracts::dispatch::{ExecRequest, ExecutionOutcome, ExecutionResult};
 use prost::Message;
 use uuid::Uuid;
 
-const DENIED: ApiError = ApiError::new(403, "permission_denied");
-const UNAUTHENTICATED: ApiError = ApiError::new(401, "unauthenticated");
+pub(super) const DENIED: ApiError = ApiError::new(403, "permission_denied");
+pub(super) const UNAUTHENTICATED: ApiError = ApiError::new(401, "unauthenticated");
 const DATABASE: ApiError = ApiError::new(503, "database_error");
 pub(crate) const STATE: ApiError = ApiError::new(409, "invalid_state");
 
+#[derive(Clone)]
 pub(crate) struct Authorization {
     pub who: Identity,
     pub target: ResultOf<Target>,
+    pub(super) principal: Option<Principal>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Target {
     pub binding: ExecRequest,
+    pub lease: Option<Lease>,
     pub state: String,
     pub pending: bool,
     pub body: Option<Value>,
@@ -40,7 +50,7 @@ const LOOKUP: &str = r#"
       AND b.state <> 'DESTROYED' AND NOT EXISTS (SELECT FROM exact)
     LIMIT 2
 )
-SELECT p.org::text AS org, p.caller, p.allowed, b.box_id, b.state,
+SELECT p.*, p.org::text AS account_org, b.box_id, b.state,
        b.runner_id::text, b.instance_id, b.owner_version, b.box_version, b.run_epoch,
        (b.usage_start_ms IS NOT NULL AND b.usage_epoch=b.run_epoch) IS TRUE AS admitted,
        EXISTS(SELECT FROM box_lifecycle_intent i WHERE i.org_id=p.org
@@ -52,20 +62,7 @@ LEFT JOIN box_lifecycle b ON b.box_id=m.box_id AND b.org_id=p.org AND b.region_i
     AND NOT b.delete_requested AND b.state <> 'DESTROYED'
 "#;
 
-const KEY: &str = r#"
-WITH principal AS (
-    SELECT o.id AS org, k."userId" AS caller,
-           NOT o.suspended AND (u.role='admin' OR
-               (o.id=k."organizationId" AND (NOT $4 OR 'write:boxes'=ANY(k.permissions))
-                AND EXISTS(SELECT FROM organization_user m WHERE m."organizationId"=o.id
-                           AND m."userId"=u.id))) AS allowed
-    FROM api_key k JOIN "user" u ON u.id=k."userId"
-    JOIN organization o ON o.id=coalesce($5::text::uuid,k."organizationId")
-    WHERE k."keyHash"=$1 AND (k."expiresAt" IS NULL OR k."expiresAt" > (now() AT TIME ZONE 'UTC'))
-)
-"#;
-const VERIFIED: &str =
-    "WITH principal AS (SELECT $5::text::uuid AS org, $1::text AS caller, true AS allowed)";
+const VERIFIED: &str = "WITH principal AS (SELECT $5::text::uuid AS org, $1::text AS caller)";
 
 impl LifecycleStore {
     pub(crate) async fn authorize(
@@ -75,16 +72,28 @@ impl LifecycleStore {
         id: &str,
         write: bool,
     ) -> ResultOf<Authorization> {
-        let (principal, key, org) = match credential {
-            BoxCredential::ApiKeyDigest(hash) => (KEY, hash, org),
-            BoxCredential::Verified(who) => {
+        let (principal, key, org, verified) = match credential {
+            BoxCredential::ApiKeyDigest(hash) => (
+                format!("WITH requested AS (SELECT $5::text::uuid AS org), {PRINCIPAL}"),
+                hash,
+                org,
+                None,
+            ),
+            BoxCredential::Verified(mut who) => {
                 let current = Uuid::parse_str(&who.org_id).map_err(|_| UNAUTHENTICATED)?;
                 if org.is_some_and(|id| id != current) {
                     return Err(DENIED);
                 }
-                (VERIFIED, who.caller_id, Some(current))
+                who.org_id = current.to_string();
+                (
+                    VERIFIED.to_owned(),
+                    who.caller_id.clone(),
+                    Some(current),
+                    Some(who),
+                )
             }
         };
+        let deadline = Accounts::deadline();
         let rows = sqlx::query(&format!("{principal}{LOOKUP}"))
             .bind(key)
             .bind(id)
@@ -95,16 +104,19 @@ impl LifecycleStore {
             .await
             .map_err(|_| DATABASE)?;
         let row = rows.first().ok_or(UNAUTHENTICATED)?;
-        if row.get::<Option<bool>, _>("allowed") != Some(true) {
-            return Err(DENIED);
-        }
-        let who = Identity {
-            org_id: row.get("org"),
-            caller_id: row.get("caller"),
-            permissions: BoxPermissions {
-                write,
-                delete: false,
-            },
+        let (who, principal) = if let Some(who) = verified {
+            (who, None)
+        } else {
+            let p = Principal::from_row(row, deadline);
+            if p.expires <= crate::now() {
+                return Err(UNAUTHENTICATED);
+            }
+            if !p.active
+                || (!p.admin && (!p.home || !p.member || (write && !p.who.permissions.write)))
+            {
+                return Err(DENIED);
+            }
+            (p.who.clone(), Some(p))
         };
         if who.caller_id.is_empty() {
             return Err(UNAUTHENTICATED);
@@ -114,7 +126,11 @@ impl LifecycleStore {
         } else {
             target(row, &who, write)
         };
-        Ok(Authorization { who, target })
+        Ok(Authorization {
+            who,
+            target,
+            principal,
+        })
     }
 }
 
@@ -170,6 +186,7 @@ fn target(row: &PgRow, who: &Identity, write: bool) -> ResultOf<Target> {
         }
     }
     Ok(Target {
+        lease: None,
         state,
         body,
         resume,

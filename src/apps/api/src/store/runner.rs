@@ -20,6 +20,46 @@ pub(crate) struct Host {
     pub control: ControlState,
 }
 
+const REGISTRATION: &[&str] = &[
+    "runner_id",
+    "region_id",
+    "runner_process_id",
+    "stream_epoch",
+    "rpc_addr",
+    "control_rev",
+    "draining",
+    "retiring",
+    "route_until_ms",
+];
+const LEDGER: &[&str] = &[
+    "runner_id",
+    "region_id",
+    "runner_process_id",
+    "stream_epoch",
+    "ledger_epoch",
+    "applied_through",
+];
+
+#[derive(Clone)]
+pub(crate) struct Lease {
+    pub host: Host,
+    until: u64,
+}
+
+impl Lease {
+    pub fn covers(&self, runner: &str, accept_until: u64) -> bool {
+        let now = crate::now();
+        self.host.id == runner
+            && !self.host.control.retiring
+            && uuid::Uuid::parse_str(&self.host.process)
+                .is_ok_and(|v| !v.is_nil() && v.to_string() == self.host.process)
+            && (1..=MAX_LUA).contains(&self.host.position.stream_epoch)
+            && self.until > now
+            && self.until >= accept_until
+            && self.until <= now + 60_000
+    }
+}
+
 pub(crate) struct Snapshot {
     pub host: Host,
     pub registration: Fields,
@@ -72,6 +112,10 @@ impl RunnerStore {
     }
 
     pub async fn host(&self, id: &str) -> ResultOf<Host> {
+        self.lease(id).await.map(|v| v.host)
+    }
+
+    pub async fn lease(&self, id: &str) -> ResultOf<Lease> {
         let snapshot = self
             .snapshots(&[id.to_owned()])
             .await?
@@ -84,8 +128,31 @@ impl RunnerStore {
             .ok_or(UNAVAILABLE)?;
         let now = crate::now();
         (deadline > now && deadline <= now + 60_000)
-            .then_some(snapshot.host)
+            .then_some(Lease {
+                host: snapshot.host,
+                until: deadline,
+            })
             .ok_or(UNAVAILABLE)
+    }
+
+    pub fn projections(&self, id: &str) -> ResultOf<[redis::Cmd; 2]> {
+        Ok([
+            super::projection(self.cache.key(Key::Registration(id))?, REGISTRATION),
+            super::projection(self.cache.key(Key::Ledger(id))?, LEDGER),
+        ])
+    }
+
+    pub fn projected_lease(
+        &self,
+        id: &str,
+        replies: &mut impl Iterator<Item = redis::Value>,
+    ) -> Option<Lease> {
+        let reg = super::fields(replies.next()?, REGISTRATION)?;
+        let ledger = super::fields(replies.next()?, LEDGER)?;
+        Some(Lease {
+            host: self.parse_host(id, &reg, &ledger)?,
+            until: reg.get("route_until_ms")?.parse().ok()?,
+        })
     }
 
     pub async fn versions(&self, ids: &[String]) -> ResultOf<Vec<HostVersion>> {

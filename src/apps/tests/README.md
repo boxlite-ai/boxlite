@@ -40,6 +40,28 @@ the replacement listener starts.
   replay after cache expiry and the actual number of launches.
 - [Queue](tests/box_lifecycle/queue.rs) waits for the owning shard's
   clock to pass the deadline before delivering a delayed command.
+- [Exec cache](tests/box_lifecycle/exec_cache.rs) runs two HTTP APIs with
+  separate local hints, shared Valkey and PostgreSQL, and a native Runner.
+  Session-local account tables exercise the API key lookup. PostgreSQL's
+  prepared statement counters distinguish key lookups from Box-only reads.
+  The latency test includes loopback HTTP and an in-memory runtime.
+
+#### Exec cache hits and misses
+
+The wire tests wait for Create confirmation and the capacity report. They
+remove the Runner from the isolated scheduling directory before starting
+the measured API. This keeps background reads out of the trace while exec
+still looks up the assigned Runner by ID. A TCP relay holds the credential
+read until the expected hash reads arrive, then forwards the batch to Envoy.
+
+| Starting state | Expected behaviour for an unkeyed exec by Box ID |
+| --- | --- |
+| Both hints and shared records present, lease valid | One batch of four reads, zero primary queries, one execution. |
+| Credential, route or both absent, hints present | One primary query, refill only the missing records, then hit on the next request. |
+| Both shared records and the organisation hint absent | The first request fills the credential. The second checks the route generation and fills the route. |
+| Shared records present, either local hint missing | Resolve the remaining keys from shared data without a primary query. The next request uses the four-read batch. |
+| Valid lease but no heartbeat | Use the four-read batch and execute once. |
+| Registration or ledger missing, or renewal needs a missing heartbeat | Read the full lease and return 503 without executing. After restoration, verify execution and the next four-read hit. |
 
 #### When a peer finishes a queue rejection
 

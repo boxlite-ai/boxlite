@@ -259,15 +259,32 @@ fn parse(body: Value) -> Result<Command, Failure> {
     }))
 }
 
+enum Lookup {
+    Get,
+    Exec,
+    // Idempotency and automatic wake both require a new primary snapshot.
+    Recheck,
+}
+
 impl Boxes {
     async fn access(
         &self,
         token: &str,
         org: Option<Uuid>,
         name: &str,
-        write: bool,
+        lookup: Lookup,
     ) -> ResultOf<Authorization> {
+        let write = !matches!(lookup, Lookup::Get);
         let credential = self.core.access.box_credential(token, write).await?;
+        if !matches!(lookup, Lookup::Recheck)
+            && let BoxCredential::ApiKeyDigest(digest) = credential
+        {
+            return self
+                .core
+                .lifecycle
+                .cached_access(&self.core.runners, digest, org, name, write)
+                .await;
+        }
         self.core
             .lifecycle
             .authorize(credential, org, name, write)
@@ -308,7 +325,7 @@ impl Boxes {
             .await
             .map_err(|e| Failure::wake(e, &before.box_id))?;
         // A name or credential can change while Start waits on a Runner.
-        let refreshed = self.access(token, Some(org), name, true).await?;
+        let refreshed = self.access(token, Some(org), name, Lookup::Recheck).await?;
         let current = refreshed.target?;
         let after = &current.binding;
         if refreshed.who.caller_id != caller
@@ -332,7 +349,7 @@ impl Boxes {
         name: &str,
         audit: &mut RequestAudit,
     ) -> ResultOf<Value> {
-        let auth = self.access(token, org, name, false).await?;
+        let auth = self.access(token, org, name, Lookup::Get).await?;
         audit.org_id = Some(auth.who.org_id);
         let target = auth.target?;
         audit.box_id = Some(target.binding.box_id);
@@ -353,7 +370,12 @@ impl Boxes {
             .clone()
             .try_acquire_owned()
             .map_err(|_| BUSY)?;
-        let auth = timeout_at(send_by, self.access(&req.token, req.org, &req.name, true))
+        let lookup = if matches!(req.key, Ok(None)) {
+            Lookup::Exec
+        } else {
+            Lookup::Recheck
+        };
+        let auth = timeout_at(send_by, self.access(&req.token, req.org, &req.name, lookup))
             .await
             .map_err(|_| ApiError::new(503, "database_error"))??;
         audit.org_id = Some(auth.who.org_id.clone());
@@ -572,11 +594,28 @@ impl Core {
         {
             return Err(STATE.into());
         }
-        let host = timeout_at(send_by, self.runners.host(&request.runner_id))
+        let accept_until = now()
+            + send_by
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64;
+        let lease = match target
+            .lease
+            .filter(|l| l.covers(&request.runner_id, accept_until))
+        {
+            Some(lease) => lease,
+            None => timeout_at(
+                send_by,
+                self.lifecycle.exec_lease(&self.runners, &request.runner_id),
+            )
             .await
             .map_err(|_| UPSTREAM)?
-            .map_err(|_| UPSTREAM)?;
-        if host.control.retiring || host.position.ledger_epoch != self.cfg.ledger_epoch {
+            .map_err(|_| UPSTREAM)?,
+        };
+        if !lease.covers(&request.runner_id, accept_until) {
+            return Err(UPSTREAM.into());
+        }
+        let host = lease.host;
+        if host.position.ledger_epoch != self.cfg.ledger_epoch {
             return Err(UPSTREAM.into());
         }
         let limit = command.max_output_bytes as usize;
@@ -584,10 +623,7 @@ impl Core {
         request.runner_process_id = host.process.clone();
         request.command = Some(command);
         request.request_id = id.clone();
-        request.accept_until_ms = now()
-            + send_by
-                .saturating_duration_since(Instant::now())
-                .as_millis() as u64;
+        request.accept_until_ms = accept_until;
         let epoch = request.run_epoch;
         let (route, mut conn) = timeout_at(send_by, self.exec.checkout(&self.cfg, &host))
             .await

@@ -102,11 +102,7 @@ struct Authority {
 #[async_trait::async_trait]
 impl Access for Authority {
     async fn box_credential(&self, bearer: &str, _: bool) -> ResultOf<crate::BoxCredential> {
-        use sha2::{Digest, Sha256};
-        Ok(crate::BoxCredential::ApiKeyDigest(format!(
-            "{:x}",
-            Sha256::digest(bearer.as_bytes())
-        )))
+        Ok(crate::BoxCredential::api_key(bearer))
     }
 
     async fn authenticate(&self, bearer: &str) -> ResultOf<Identity> {

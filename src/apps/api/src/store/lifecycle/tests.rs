@@ -12,7 +12,7 @@ async fn cancelling_before_or_after_intent_insert_releases_only_that_version()
     assert_eq!(url.host_str(), Some("127.0.0.1"));
     assert!(url.query().is_none() && url.port().is_some());
     let db = Database::connect(url.as_str(), &Default::default()).await?;
-    let store = LifecycleStore::new(db.clone(), "local".into(), 8)?;
+    let store = LifecycleStore::primary(db.clone(), "local".into(), 8)?;
     let org = Uuid::new_v4().to_string();
     let id = Uuid::new_v4().simple().to_string()[..12].to_string();
     let mut op = Operation {
