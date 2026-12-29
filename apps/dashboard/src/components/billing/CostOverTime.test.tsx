@@ -5,143 +5,95 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { act, createElement, type ReactNode } from 'react'
+import { getByRole } from '@testing-library/dom'
+import { act, cloneElement, type ReactElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-
 import { CostOverTime } from './CostOverTime'
 
-const mocks = vi.hoisted(() => ({
-  usageSeriesQuery: vi.fn(),
+const usageSeries = vi.hoisted(() => vi.fn())
+vi.mock('@/hooks/queries/billingQueries', () => ({ useOwnerUsageSeriesQuery: usageSeries }))
+
+// jsdom has no layout. Give the real chart a fixed viewport.
+vi.mock('recharts', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('recharts')>()),
+  ResponsiveContainer: ({ children }: { children: ReactElement<{ width: number; height: number }> }) =>
+    cloneElement(children, { width: 640, height: 180 }),
 }))
 
-vi.mock('@/hooks/queries/billingQueries', () => ({
-  useOwnerUsageSeriesQuery: mocks.usageSeriesQuery,
-}))
-
-vi.mock('@/components/ui/chart', () => ({
-  ChartContainer: ({ children }: { children: ReactNode }) => createElement('div', {}, children),
-  ChartTooltip: ({ payloadUniqBy }: { payloadUniqBy?: boolean }) =>
-    createElement('g', { 'data-testid': 'tooltip', 'data-payload-uniq-by': payloadUniqBy }),
-  ChartTooltipContent: () => null,
-}))
-
-vi.mock('recharts', () => ({
-  Area: ({
-    activeDot,
-    dataKey,
-    fill,
-    stackId,
-    stroke,
-    tooltipType,
-  }: {
-    activeDot?: boolean | Record<string, string>
-    dataKey: string
-    fill?: string
-    stackId?: string
-    stroke?: string
-    tooltipType?: string
-  }) =>
-    createElement('g', {
-      'data-testid': 'area',
-      'data-active-dot': activeDot === undefined ? 'default' : JSON.stringify(activeDot),
-      'data-fill': fill,
-      'data-key': dataKey,
-      'data-stack-id': stackId,
-      'data-stroke': stroke,
-      'data-tooltip-type': tooltipType,
-    }),
-  AreaChart: ({ data, children }: { data: unknown; children: ReactNode }) =>
-    createElement('svg', { 'data-testid': 'area-chart', 'data-points': JSON.stringify(data) }, children),
-  CartesianGrid: () => null,
-  XAxis: () => null,
-  YAxis: () => null,
-}))
+const day = {
+  from: new Date('2026-08-29T12:00:00Z'),
+  to: new Date('2026-08-30T12:00:00Z'),
+  creditFromSubscription: 5,
+  creditFromGrant: 0,
+  creditFromPurchase: 0,
+}
+const nextDay = {
+  from: day.to,
+  to: new Date('2026-08-31T12:00:00Z'),
+  creditFromSubscription: 100,
+  creditFromGrant: 60,
+  creditFromPurchase: 150,
+}
 
 describe('CostOverTime', () => {
-  let root: Root | null = null
+  let root: Root
 
   beforeEach(() => {
     globalThis.IS_REACT_ACT_ENVIRONMENT = true
-    mocks.usageSeriesQuery.mockReset().mockImplementation((granularity: 'day' | 'hour') => ({
-      data:
-        granularity === 'day'
-          ? [
-              {
-                from: new Date('2026-08-29T00:00:00.000Z'),
-                to: new Date('2026-08-30T00:00:00.000Z'),
-                quotaCoveredCents: 526,
-                fromWalletCents: 36,
-              },
-            ]
-          : undefined,
-      isError: false,
-      isLoading: false,
-      refetch: vi.fn(),
+    root = createRoot(document.body.appendChild(document.createElement('div')))
+    usageSeries.mockImplementation((granularity: string) => ({
+      data: granularity === 'day' ? [day, nextDay] : [nextDay],
     }))
   })
 
   afterEach(() => {
-    act(() => root?.unmount())
-    root = null
+    act(() => root.unmount())
     document.body.innerHTML = ''
-    vi.clearAllMocks()
   })
 
-  it('keeps the total stacked while plotting the wallet marker from its raw value', () => {
-    const host = document.createElement('div')
-    document.body.appendChild(host)
-
+  it('plots three daily lines with period totals and formats zero credit in the keyboard tooltip', () => {
+    act(() => root.render(<CostOverTime />))
+    expect(document.body.textContent).toContain('$3.15 · Last 30 days')
+    expect(document.body.textContent).toContain('Plan$1.05Grant$0.60Purchase$1.50')
+    const chart = getByRole(document.body, 'application')
+    expect(chart.querySelectorAll('.recharts-line-curve')).toHaveLength(3)
+    act(() => chart.focus())
+    expect(document.body.textContent).toContain('Plan$0.05Grant$0.00Purchase$0.00')
     act(() => {
-      root = createRoot(host)
-      root.render(createElement(CostOverTime))
+      chart.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))
     })
+    expect(document.body.textContent).toContain('$3.10Plan$1.00Grant$0.60Purchase$1.50')
+  })
 
-    const chart = document.querySelector<HTMLElement>('[data-testid="area-chart"]')
-    expect(JSON.parse(chart?.dataset.points ?? '[]')).toEqual([
-      {
-        time: '2026-08-29T00:00:00.000Z',
-        quota: 5.26,
-        wallet: 0.36,
-        total: 5.62,
-      },
+  it('shows hourly credit in source order and totals only the selected window', () => {
+    act(() => root.render(<CostOverTime />))
+    act(() => getByRole(document.body, 'button', { name: 'List' }).click())
+    expect(document.body.textContent).toContain('$3.10 · Last 24 hours')
+    const table = getByRole<HTMLTableElement>(document.body, 'table', { name: /Hourly settled cost/ })
+    expect([...table.rows[0].cells].map((cell) => cell.textContent)).toEqual([
+      'Hour',
+      'Plan',
+      'Grant',
+      'Purchase',
+      'Total',
     ])
-
-    const areas = Array.from(document.querySelectorAll<HTMLElement>('[data-testid="area"]')).map((area) => ({
-      activeDot: area.dataset.activeDot,
-      dataKey: area.dataset.key,
-      fill: area.dataset.fill,
-      stackId: area.getAttribute('data-stack-id'),
-      stroke: area.dataset.stroke,
-      tooltipType: area.getAttribute('data-tooltip-type'),
-    }))
-    expect(areas).toEqual([
-      {
-        activeDot: 'default',
-        dataKey: 'quota',
-        fill: 'url(#cost-quota)',
-        stackId: 'a',
-        stroke: 'var(--color-quota)',
-        tooltipType: null,
-      },
-      {
-        activeDot: 'false',
-        dataKey: 'wallet',
-        fill: 'url(#cost-wallet)',
-        stackId: 'a',
-        stroke: 'var(--color-wallet)',
-        tooltipType: null,
-      },
-      {
-        activeDot: '{"fill":"var(--color-wallet)"}',
-        dataKey: 'wallet',
-        fill: 'transparent',
-        stackId: null,
-        stroke: 'transparent',
-        tooltipType: 'none',
-      },
+    expect([...table.rows[1].cells].slice(1).map((cell) => cell.textContent)).toEqual([
+      '$1.000',
+      '$0.600',
+      '$1.500',
+      '$3.100',
     ])
+  })
 
-    expect(document.querySelector<HTMLElement>('[data-testid="tooltip"]')?.dataset.payloadUniqBy).toBe('true')
+  it('distinguishes a period of zero credit use from an empty series', () => {
+    usageSeries.mockReturnValue({ data: [{ ...day, creditFromSubscription: 0 }] })
+    act(() => root.render(<CostOverTime />))
+    expect(document.body.textContent).toContain('$0.00 · Last 30 days')
+    expect(document.body.textContent).toContain('No credit used')
+    usageSeries.mockReturnValue({ data: [] })
+    act(() => root.render(<CostOverTime />))
+    expect(document.body.textContent).toContain('No cost yet')
+    expect(document.body.textContent).not.toContain('$0.00')
   })
 })

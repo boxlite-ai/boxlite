@@ -10,35 +10,22 @@ import { Panel, SectionTitle } from '@/components/ascii'
 import { ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from '@/components/ui/chart'
 import { BarChart3 } from '@/components/ui/icon'
 import { useOwnerUsageSeriesQuery } from '@/hooks/queries/billingQueries'
-import { UsageFundingBucket } from '@/billing-api'
-import { formatMoney } from '@/lib/utils'
+import type { UsageFundingBucket } from '@/billing-api'
+import { formatAmount, formatMoney } from '@/lib/utils'
 import { subDays, subHours } from 'date-fns'
-import { useMemo, useState } from 'react'
-import { Area, AreaChart, CartesianGrid, XAxis, YAxis } from 'recharts'
-
-/**
- * Cost over time, split by who funded it: the plan's quota first, the wallet
- * after — the billing service's own settlement record, so a bucket here is
- * money that actually moved (or an honest zero), never an estimate. Chart is
- * the last 30 days by day; list is the last 24 hours by hour, fetched only
- * when opened.
- */
+import { useState } from 'react'
+import { CartesianGrid, Line, LineChart, XAxis, YAxis } from 'recharts'
 
 const chartConfig = {
-  quota: { label: 'Quota-covered', color: 'hsl(var(--brand))' },
-  // Drawing on the wallet is ordinary paid usage, not a caution: the warning
-  // hue is what a volume being reclaimed or a plan alert uses.
-  wallet: { label: 'From wallet', color: 'hsl(var(--chart-4))' },
+  creditFromSubscription: { label: 'Plan', color: 'hsl(var(--brand))' },
+  creditFromGrant: { label: 'Grant', color: 'hsl(var(--success))' },
+  creditFromPurchase: { label: 'Purchase', color: 'hsl(var(--warning-foreground))' },
 } satisfies ChartConfig
 
-type Point = { time: string; quota: number; wallet: number; total: number }
+const sources = Object.keys(chartConfig) as (keyof typeof chartConfig)[]
 
-function toPoints(buckets: UsageFundingBucket[] | undefined): Point[] {
-  return (buckets ?? []).map((bucket) => {
-    const quota = bucket.quotaCoveredCents / 100
-    const wallet = bucket.fromWalletCents / 100
-    return { time: bucket.from.toISOString(), quota, wallet, total: quota + wallet }
-  })
+function totalCredit(bucket: UsageFundingBucket) {
+  return sources.reduce((sum, source) => sum + bucket[source], 0)
 }
 
 const shortDay = (value: string) => {
@@ -46,14 +33,10 @@ const shortDay = (value: string) => {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
 }
 
-const shortHour = (value: string) => {
-  const date = new Date(value)
-  return Number.isNaN(date.getTime())
-    ? value
-    : date.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
-}
+const shortHour = (date: Date) =>
+  date.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
 
-const hourlyAmount = (amount: number) => formatMoney(amount, { minimumFractionDigits: 3, maximumFractionDigits: 3 })
+const hourlyAmount = (cents: number) => formatMoney(cents / 100, { minimumFractionDigits: 3, maximumFractionDigits: 3 })
 
 /** Displays daily or hourly usage costs, with totals calculated for the active time window. */
 export function CostOverTime() {
@@ -69,20 +52,16 @@ export function CostOverTime() {
   const daily = useOwnerUsageSeriesQuery('day', windows.chartFrom, windows.to)
   const hourly = useOwnerUsageSeriesQuery('hour', windows.listFrom, windows.to, view === 'list')
 
-  const points = useMemo(() => toPoints(daily.data), [daily.data])
-  const hours = useMemo(() => toPoints(hourly.data), [hourly.data])
   const active = view === 'chart' ? daily : hourly
-  // The header total describes what is on screen: 30 days in chart view, the
-  // last 24 hours in list view.
-  const activePoints = view === 'chart' ? points : hours
-  const total = activePoints.reduce((sum, point) => sum + point.total, 0)
+  const buckets = active.data ?? []
+  const total = buckets.reduce((sum, bucket) => sum + totalCredit(bucket), 0)
   const period = view === 'chart' ? 'Last 30 days' : 'Last 24 hours'
 
   return (
     <section>
       <SectionTitle
         title="Settled cost"
-        count={total > 0 && !active.isError ? `${formatMoney(total)} · ${period}` : period}
+        count={buckets.length > 0 && !active.isError ? `${formatAmount(total)} · ${period}` : period}
         right={
           <div role="group" aria-label="Cost view" className={SEGMENTED_LIST}>
             {(['chart', 'list'] as const).map((mode) => (
@@ -108,21 +87,26 @@ export function CostOverTime() {
           <div className="flex h-[180px] items-center justify-center">
             <ResourceLoadingState title="Loading cost history…" />
           </div>
-        ) : !activePoints.length || (view === 'chart' && total === 0) ? (
+        ) : !buckets.length ? (
           <ResourceEmptyState
             title="No cost yet"
             icon={<BarChart3 className="size-6" />}
             description="No settled usage in this period."
           />
+        ) : view === 'chart' && total === 0 ? (
+          <ResourceEmptyState title="No credit used" icon={<BarChart3 className="size-6" />} />
         ) : view === 'chart' ? (
           <div className="px-[22px] py-5">
-            <div className="mb-3 flex flex-wrap items-center gap-x-6 gap-y-2">
-              {(['quota', 'wallet'] as const).map((key) => (
-                <span key={key} className="inline-flex items-center gap-1.5 font-sans text-meta">
+            <div className="mb-3 flex flex-wrap justify-between gap-x-3 gap-y-2 sm:justify-start sm:gap-x-6">
+              {sources.map((key) => (
+                <span
+                  key={key}
+                  className="grid grid-cols-[auto_1fr] items-center gap-x-1.5 gap-y-1 font-sans text-meta sm:flex"
+                >
                   <span className="size-2.5 shrink-0 rounded-sm" style={{ background: chartConfig[key].color }} />
                   <span className="text-muted-foreground">{chartConfig[key].label}</span>
-                  <span className="font-mono tabular-nums">
-                    {formatMoney(points.reduce((sum, p) => sum + p[key], 0))}
+                  <span className="col-start-2 font-mono tabular-nums">
+                    {formatAmount(buckets.reduce((sum, bucket) => sum + bucket[key], 0))}
                   </span>
                 </span>
               ))}
@@ -131,18 +115,10 @@ export function CostOverTime() {
               config={chartConfig}
               className="aspect-auto h-[180px] w-full rounded-inset focus-within:ring-2 focus-within:ring-ring"
             >
-              <AreaChart data={points} accessibilityLayer title="Daily settled cost by funding source">
-                <defs>
-                  {Object.keys(chartConfig).map((key) => (
-                    <linearGradient key={key} id={`cost-${key}`} x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor={`var(--color-${key})`} stopOpacity={0.7} />
-                      <stop offset="95%" stopColor={`var(--color-${key})`} stopOpacity={0.05} />
-                    </linearGradient>
-                  ))}
-                </defs>
-                <CartesianGrid vertical={false} />
+              <LineChart data={buckets} accessibilityLayer title="Daily settled cost by credit source">
+                <CartesianGrid vertical={false} strokeDasharray="3 3" />
                 <XAxis
-                  dataKey="time"
+                  dataKey={(bucket: UsageFundingBucket) => bucket.from.toISOString()}
                   tickLine={false}
                   axisLine={false}
                   tickMargin={8}
@@ -156,53 +132,34 @@ export function CostOverTime() {
                   tickMargin={4}
                   tickCount={4}
                   width={52}
-                  tickFormatter={(value) => formatMoney(value)}
+                  allowDecimals={false}
+                  tickFormatter={formatAmount}
                   tick={{ fontSize: 10 }}
                 />
                 <ChartTooltip
-                  cursor={false}
-                  payloadUniqBy={true}
+                  cursor={{ stroke: 'hsl(var(--border))', strokeDasharray: '3 3' }}
                   content={
                     <ChartTooltipContent
                       indicator="dot"
-                      valueFormatter={(amount) => formatMoney(Number(amount))}
+                      valueFormatter={(cents) => formatAmount(Number(cents))}
                       labelFormatter={(label, payload) =>
-                        `${shortDay(String(label))}: ${formatMoney(
-                          payload.reduce((acc, curr) => acc + (curr.value as number), 0),
-                        )}`
+                        `${shortDay(String(label))}: ${formatAmount(totalCredit(payload[0].payload))}`
                       }
                     />
                   }
                 />
-                <Area
-                  dataKey="quota"
-                  type="monotoneX"
-                  isAnimationActive={false}
-                  stackId="a"
-                  stroke="var(--color-quota)"
-                  fill="url(#cost-quota)"
-                />
-                <Area
-                  dataKey="wallet"
-                  type="monotoneX"
-                  isAnimationActive={false}
-                  stackId="a"
-                  activeDot={false}
-                  stroke="var(--color-wallet)"
-                  fill="url(#cost-wallet)"
-                />
-                {/* Preserve the stacked total while drawing the wallet's active
-                    dot at its raw value instead of the cumulative stack value. */}
-                <Area
-                  dataKey="wallet"
-                  type="monotoneX"
-                  isAnimationActive={false}
-                  stroke="transparent"
-                  fill="transparent"
-                  tooltipType="none"
-                  activeDot={{ fill: 'var(--color-wallet)' }}
-                />
-              </AreaChart>
+                {sources.map((key) => (
+                  <Line
+                    key={key}
+                    dataKey={key}
+                    type="monotoneX"
+                    stroke={`var(--color-${key})`}
+                    strokeWidth={2}
+                    dot={buckets.length === 1}
+                    isAnimationActive={false}
+                  />
+                ))}
+              </LineChart>
             </ChartContainer>
           </div>
         ) : (
@@ -212,27 +169,31 @@ export function CostOverTime() {
             aria-label="Hourly costs"
             tabIndex={0}
           >
-            <table className="w-full whitespace-nowrap text-right text-meta">
+            <table className="w-full whitespace-nowrap text-right text-meta [&_tr>*]:px-1.5 sm:[&_tr>*]:px-4">
               <caption className="sr-only">Hourly settled cost for the last 24 hours</caption>
               <thead className="sticky top-0 bg-card text-muted-foreground">
-                <tr className="[&>th]:px-4 [&>th]:py-3 [&>th]:font-medium">
+                <tr className="[&>th]:py-3 [&>th]:font-medium">
                   <th scope="col" className="text-left">
                     Hour
                   </th>
-                  <th scope="col">Quota</th>
-                  <th scope="col">Wallet</th>
+                  {sources.map((key) => (
+                    <th key={key} scope="col">
+                      {chartConfig[key].label}
+                    </th>
+                  ))}
                   <th scope="col">Total</th>
                 </tr>
               </thead>
               <tbody className="font-mono tabular-nums">
-                {hours.map((p) => (
-                  <tr key={p.time} className="border-t border-border hover:bg-muted/30 [&>*]:px-4 [&>*]:py-2.5">
+                {buckets.map((bucket) => (
+                  <tr key={bucket.from.getTime()} className="border-t border-border hover:bg-muted/30 [&>*]:py-2.5">
                     <th scope="row" className="text-left font-normal">
-                      {shortHour(p.time)}
+                      {shortHour(bucket.from)}
                     </th>
-                    <td>{p.quota > 0 ? hourlyAmount(p.quota) : '—'}</td>
-                    <td>{p.wallet > 0 ? hourlyAmount(p.wallet) : '—'}</td>
-                    <td className="font-semibold">{hourlyAmount(p.total)}</td>
+                    {sources.map((key) => (
+                      <td key={key}>{hourlyAmount(bucket[key])}</td>
+                    ))}
+                    <td className="font-semibold">{hourlyAmount(totalCredit(bucket))}</td>
                   </tr>
                 ))}
               </tbody>

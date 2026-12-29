@@ -33,8 +33,8 @@ const analyticsQuickRanges: QuickRangesConfig = {
 
 /**
  * The Usage tab, on the billing service's own numbers (Subscription.md v2):
- * the current cycle's quota meter, list-price usage per Box from archived
- * usage periods, and cost split by who funded it — then the analytics-backed
+ * the subscription's credit meter, list-price usage per Box from archived
+ * usage periods, and settled credit by source — then the analytics-backed
  * resource sections when an analytics deployment exists.
  * Everything shown is served state; sections whose data has no API stay absent
  * rather than invented.

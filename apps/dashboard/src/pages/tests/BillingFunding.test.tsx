@@ -46,7 +46,9 @@ vi.mock('@/components/ui/chart', () => ({
 describe('Billing funding', () => {
   let client: QueryClient
   let root: Root
-  const buckets = [{ from: new Date(), to: new Date(), quotaCoveredCents: 528, fromWalletCents: 172 }]
+  const buckets = [
+    { from: new Date(), to: new Date(), creditFromSubscription: 428, creditFromGrant: 100, creditFromPurchase: 172 },
+  ]
   const render = (page: ReactNode) =>
     act(async () =>
       root.render(
@@ -323,7 +325,7 @@ describe('Billing funding', () => {
     await render(<CostOverTime />)
     expect(document.body.textContent).not.toContain('$7.00')
     await act(async () => {
-      finish([{ ...buckets[0], fromWalletCents: 272 }])
+      finish([{ ...buckets[0], creditFromPurchase: 272 }])
       await pending
     })
     expect(document.body.textContent).not.toContain('$8.00')
