@@ -535,7 +535,6 @@ mod tests {
                 version: self.version.to_string(),
                 safe_managed_volume_sub_path: self.safe_managed_volume_sub_path,
                 records_boot_mounts: self.records_boot_mounts,
-                bounded_sync_exec: false,
             }))
         }
 

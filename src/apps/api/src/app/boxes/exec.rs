@@ -9,16 +9,16 @@ use crate::{
     },
 };
 use bytes::Bytes;
-use cp_contracts::dispatch::{Command, CommandOutput, EXEC_FORMAT, ExecStage};
+use cp_contracts::dispatch::{Command, CommandOutput, ExecStage};
 use cp_rpc::ExecLink;
-use std::{
-    collections::{BTreeMap, HashMap},
-    sync::Mutex,
-};
+use std::{collections::HashMap, sync::Mutex};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
     time::{Instant, timeout_at},
 };
+
+mod failure;
+pub(crate) use failure::{Failure, Origin};
 
 const BUSY: ApiError = ApiError::new(429, "resource_exhausted");
 const UPSTREAM: ApiError = ApiError::new(503, "upstream_unavailable");
@@ -68,6 +68,7 @@ pub(crate) struct Request {
     pub key: ResultOf<Option<String>>,
     pub body: Value,
     pub query: String,
+    pub traceparent: String,
     pub start: Instant,
 }
 
@@ -81,48 +82,121 @@ pub(crate) struct Response {
     pub permits: [OwnedSemaphorePermit; 2],
 }
 
-#[derive(serde::Deserialize)]
-struct Input {
-    command: String,
-    #[serde(default)]
-    args: Vec<String>,
-    #[serde(default)]
-    env: BTreeMap<String, String>,
-    working_dir: Option<String>,
-    user: Option<String>,
-    max_output_bytes: Option<u32>,
-    timeout_seconds: Option<f64>,
-    #[serde(default)]
-    tty: bool,
+fn text(field: &str, value: Value) -> Result<String, Failure> {
+    match value {
+        Value::Null => Ok(String::new()),
+        Value::String(s) => Ok(s),
+        _ => Err(Failure::field(field, &value, "string")),
+    }
 }
 
-fn parse(body: Value) -> ResultOf<Command> {
-    match body.get("sync") {
-        Some(Value::Bool(true)) => {}
-        Some(Value::Bool(false)) | None => return Err(UNSUPPORTED),
-        _ => return Err(INVALID),
-    }
-    if body.get("stdin").is_some() {
-        return Err(INVALID);
-    }
-    let mut input: Input = serde_json::from_value(body).map_err(|_| INVALID)?;
-    let seconds = input.timeout_seconds.unwrap_or(30.0);
-    if input.tty || !(0.1..=300.).contains(&seconds) {
-        return Err(INVALID);
-    }
-    // Only the caller's JSON participates in the fingerprint. The runtime
-    // supplies the actual container selector at the guest boundary.
-    input.env.remove("BOXLITE_EXECUTOR");
-    let command = Command {
-        program: input.command,
-        args: input.args,
-        env: input.env,
-        working_dir: input.working_dir,
-        user: input.user,
-        timeout_us: (seconds * 1e6).round() as u64,
-        max_output_bytes: input.max_output_bytes.unwrap_or(1 << 20),
+fn parse(body: Value) -> Result<Command, Failure> {
+    let invalid = |message: &'static str| Failure::runner(INVALID, message);
+    let Value::Object(fields) = body else {
+        return Err(UNSUPPORTED.into());
     };
-    command.valid().then_some(command).ok_or(INVALID)
+    match fields.get("sync") {
+        Some(Value::Bool(true)) => {}
+        Some(Value::Bool(false) | Value::Null) | None => return Err(UNSUPPORTED.into()),
+        Some(other) => return Err(Failure::field("sync", other, "bool")),
+    }
+    // Decode all fields before applying command validation. Preserve the Go
+    // wire defaults for null elements, empty users and empty directories.
+    let mut command = Command::default();
+    let (mut seconds, mut bytes) = (30., 1_048_576.);
+    let (mut tty, mut stdin) = (false, false);
+    for (key, value) in fields {
+        let field = key.as_str();
+        match (field, value) {
+            (_, Value::Null) => {}
+            ("command", v) => command.program = text(field, v)?,
+            ("user", v) => command.user = Some(text(field, v)?).filter(|s| !s.is_empty()),
+            ("working_dir", v) => {
+                command.working_dir = Some(text(field, v)?).filter(|s| !s.is_empty())
+            }
+            ("args", Value::Array(items)) => {
+                command.args = items
+                    .into_iter()
+                    .map(|v| text(field, v))
+                    .collect::<Result<_, _>>()?;
+            }
+            ("args", v) => return Err(Failure::field(field, &v, "[]string")),
+            ("env", Value::Object(entries)) => {
+                for (name, value) in entries {
+                    let value = text(field, value)?;
+                    // The original JSON is fingerprinted before dispatch.
+                    if name != "BOXLITE_EXECUTOR" {
+                        command.env.insert(name, value);
+                    }
+                }
+            }
+            ("env", v) => return Err(Failure::field(field, &v, "map[string]string")),
+            ("tty", v) => {
+                tty = v
+                    .as_bool()
+                    .ok_or_else(|| Failure::field(field, &v, "bool"))?
+            }
+            ("stdin", Value::String(_)) => stdin = true,
+            ("stdin", v) => return Err(Failure::field(field, &v, "string")),
+            ("timeout_seconds", v) => {
+                seconds = v
+                    .as_f64()
+                    .ok_or_else(|| Failure::field(field, &v, "float64"))?;
+            }
+            ("max_output_bytes", v) => {
+                bytes = v
+                    .as_f64()
+                    .filter(|n| {
+                        n.fract() == 0. && (i64::MIN as f64..-(i64::MIN as f64)).contains(n)
+                    })
+                    .ok_or_else(|| Failure::field(field, &v, "int"))?;
+            }
+            _ => {}
+        }
+    }
+    if command.program.is_empty() {
+        return Err(invalid("command must not be empty"));
+    }
+    if tty {
+        return Err(invalid("exec_sync does not support tty"));
+    }
+    if stdin {
+        return Err(invalid("stdin is not supported for synchronous exec"));
+    }
+    if !(0.1..=300.).contains(&seconds) {
+        return Err(invalid("timeout_seconds must be between 0.1 and 300.0"));
+    }
+    if !(1024.0..=10_485_760.0).contains(&bytes) {
+        return Err(invalid(
+            "max_output_bytes must be between 1024 and 10485760",
+        ));
+    }
+    command.timeout_us = (seconds * 1e6).round() as u64;
+    command.max_output_bytes = bytes as u32;
+    if command.valid() {
+        return Ok(command);
+    }
+    Err(invalid(if command.program.contains('\0') {
+        "boxlite: command must be nonempty and NUL-free (code=5)"
+    } else if command.args.iter().any(|s| s.contains('\0')) {
+        "boxlite: args must not contain NUL bytes (code=5)"
+    } else if command
+        .env
+        .iter()
+        .any(|(k, v)| k.contains('\0') || v.contains('\0'))
+    {
+        "boxlite: env keys and values must not contain NUL bytes (code=5)"
+    } else if command.working_dir.is_some_and(|s| s.contains('\0')) {
+        "boxlite: working_dir must not contain NUL bytes (code=5)"
+    } else if command.user.is_some_and(|s| s.contains('\0')) {
+        "boxlite: user must not contain NUL bytes (code=5)"
+    } else if command.env.keys().any(|k| k.is_empty() || k.contains('=')) {
+        // Preserve the guest spawn failure and its keyed retry class, even
+        // when the API catches the invalid name before dispatch.
+        return Err(Failure::from_runner("internal", None));
+    } else {
+        "invalid request: command too large"
+    }))
 }
 
 impl Boxes {
@@ -147,7 +221,8 @@ impl Boxes {
         token: &str,
         name: &str,
         id: &str,
-    ) -> ResultOf<Target> {
+        traceparent: String,
+    ) -> Result<Target, Failure> {
         let before = target.binding;
         let operation_id = Uuid::new_v4().to_string();
         let org = Uuid::parse_str(&who.org_id).map_err(|_| STATE)?;
@@ -166,11 +241,12 @@ impl Boxes {
                     action: Action::Start,
                     operation_id,
                     request_hash: id.into(),
-                    traceparent: String::new(),
+                    traceparent,
                     force: false,
                 },
             )
-            .await?;
+            .await
+            .map_err(|e| Failure::wake(e, &before.box_id))?;
         // A name or credential can change while Start waits on a Runner.
         let refreshed = self.access(token, Some(org), name, true).await?;
         let current = refreshed.target?;
@@ -184,7 +260,7 @@ impl Boxes {
             || before.run_epoch.checked_add(1) != Some(after.run_epoch)
             || before.box_version.checked_add(1) != Some(after.box_version)
         {
-            return Err(STATE);
+            return Err(STATE.into());
         }
         Ok(current)
     }
@@ -207,7 +283,7 @@ impl Boxes {
         &self,
         req: Request,
         audit: &mut RequestAudit,
-    ) -> ResultOf<Response> {
+    ) -> Result<Response, Failure> {
         let start = req.start;
         let send_by = start + Duration::from_secs(5);
         let core = self.core.clone();
@@ -225,8 +301,12 @@ impl Boxes {
         audit.box_id = target.as_ref().ok().cloned();
         core.balance(&auth.who.org_id, send_by).await?;
         let id = audit.id.to_string();
-        let replay = if let Some(key) = req.key? {
+        let replay = if let Some(key) = req
+            .key
+            .map_err(|err| Failure::api(err, "Idempotency-Key must be a single UUID"))?
+        {
             let digest = replay::operation_id(&auth.who, "startExecution", Some(&key))?;
+            audit.operation_id = Some(digest.clone());
             let hash = replay::hash(Some(&req.name), &req.query, &req.body)?;
             let bound = target.unwrap_or_else(|e| {
                 if e.status == 409 {
@@ -264,11 +344,9 @@ impl Boxes {
             match result {
                 Decision::Replay(body, bytes) => {
                     core.balance(&auth.who.org_id, send_by).await?;
-                    audit.execution = Some(crate::audit::ExecutionAudit {
-                        stage: "replay",
-                        elapsed_ms: 0,
-                        bytes,
-                    });
+                    let details = audit.execution.get_or_insert_default();
+                    details.stage = "replay";
+                    details.bytes = bytes;
                     return Ok(Response {
                         payload: Payload::Replay(body),
                         deadline,
@@ -286,35 +364,55 @@ impl Boxes {
             let mut retryable = false;
             let result = {
                 let run = async {
-                    let mut target = auth.target?;
+                    let mut target = auth.target.map_err(|error| match error.status {
+                        404 => Failure::api(error, format!("Box {} not found", req.name)),
+                        _ => error.into(),
+                    })?;
                     if let Some(failure) = target.failure {
-                        return Err(failure);
+                        return Err(Failure::readiness(failure));
                     }
                     // A committed allocation for this run proves Create obtained
                     // its grant. An exec never consumes a second Box grant.
                     if !target.admitted {
                         retryable = true;
-                        return Err(STATE);
+                        return Err(Failure::api(
+                            STATE,
+                            format!("Box {} has not completed commercial admission", req.name),
+                        ));
                     }
                     if let Err(error) = core.balance(&auth.who.org_id, send_by).await {
                         retryable = true;
-                        return Err(error);
+                        return Err(error.into());
                     }
                     if !explicit {
-                        return Err(command.err().unwrap_or(UNSUPPORTED));
+                        return Err(command.err().unwrap_or_else(|| UNSUPPORTED.into()));
                     }
                     if target.pending {
-                        return Err(STATE);
+                        return Err(Failure::pending(&target.binding.box_id));
                     }
                     if target.state == "STOPPED" {
                         if !target.resume {
                             retryable = true;
-                            return Err(STATE);
+                            return Err(Failure::api(
+                                STATE,
+                                format!(
+                                    "Box {} is not running and auto-resume is disabled; start it first",
+                                    req.name
+                                ),
+                            ));
                         }
                         target = backend
-                            .resume_target(auth.who, target, &req.token, &req.name, &id)
+                            .resume_target(
+                                auth.who,
+                                target,
+                                &req.token,
+                                &req.name,
+                                &id,
+                                req.traceparent.clone(),
+                            )
                             .await?;
                     }
+                    target.binding.traceparent = req.traceparent;
                     core.dispatch_exec(
                         target,
                         command?,
@@ -329,7 +427,7 @@ impl Boxes {
                     tokio::select! {
                         result = run => result,
                         _ = claim.heartbeat() => unreachable!(),
-                        _ = core.stop.cancelled() => return Err(UPSTREAM),
+                        _ = core.stop.cancelled() => return Err(UPSTREAM.into()),
                     }
                 } else {
                     run.await
@@ -339,9 +437,7 @@ impl Boxes {
                 match &result {
                     Ok(output) => claim.complete(output).await,
                     Err(_) if retryable => claim.update("retryable", "").await,
-                    Err(e) if e.status >= 500 && e.status != 501 => {
-                        claim.update("platform", "").await
-                    }
+                    Err(e) if e.status >= 500 => claim.update("platform", "").await,
                     Err(_) => claim.update("unknown", "").await,
                 }
             }
@@ -357,7 +453,7 @@ impl Boxes {
             let mut stage = "admission";
             let result = timeout_at(deadline, task(&mut stage))
                 .await
-                .unwrap_or(Err(GATEWAY_TIMEOUT));
+                .unwrap_or_else(|_| Err(Failure::transport(io::ErrorKind::TimedOut)));
             (stage, result)
         };
         let (stage, result) = if keyed {
@@ -369,11 +465,9 @@ impl Boxes {
             Ok(Payload::Output(o)) => o.stdout.len() + o.stderr.len(),
             _ => 0,
         };
-        audit.execution = Some(crate::audit::ExecutionAudit {
-            stage,
-            elapsed_ms: 0,
-            bytes,
-        });
+        let details = audit.execution.get_or_insert_default();
+        details.stage = stage;
+        details.bytes = bytes;
         result
     }
 }
@@ -394,39 +488,31 @@ impl Core {
         send_by: Instant,
         until: Instant,
         stage: &mut &'static str,
-    ) -> ResultOf<CommandOutput> {
+    ) -> Result<CommandOutput, Failure> {
         let mut request = target.binding;
         if !target.admitted {
-            return Err(STATE);
+            return Err(STATE.into());
         }
-        if target.pending
-            || target.state != "STARTED"
+        if target.pending {
+            return Err(Failure::pending(&request.box_id));
+        }
+        if target.state != "STARTED"
             || request.instance_id.is_empty()
             || request.run_epoch == 0
             || request.owner_version == 0
             || request.box_version == 0
         {
-            return Err(STATE);
+            return Err(STATE.into());
         }
-        let snapshot = timeout_at(send_by, self.runners.route(&request.runner_id))
+        let host = timeout_at(send_by, self.runners.host(&request.runner_id))
             .await
             .map_err(|_| UPSTREAM)?
             .map_err(|_| UPSTREAM)?;
-        let formats: Vec<String> = serde_json::from_str(
-            snapshot
-                .registration
-                .get("supported_wire_formats")
-                .ok_or(UPSTREAM)?,
-        )
-        .map_err(|_| UPSTREAM)?;
-        if !formats.iter().any(|s| s == EXEC_FORMAT) {
-            return Err(UNSUPPORTED);
-        }
-        let host = snapshot.host;
         if host.control.retiring || host.position.ledger_epoch != self.cfg.ledger_epoch {
-            return Err(UPSTREAM);
+            return Err(UPSTREAM.into());
         }
         let limit = command.max_output_bytes as usize;
+        let user = command.user.clone();
         request.runner_process_id = host.process.clone();
         request.command = Some(command);
         request.request_id = id.clone();
@@ -444,21 +530,18 @@ impl Core {
         );
         let mut link = timeout_at(send_by, self.exec_link(&host, &route))
             .await
-            .map_err(|_| UPSTREAM)??;
+            .map_err(|_| Failure::transport(io::ErrorKind::TimedOut))??;
         self.balance(&request.org_id, send_by).await?;
         *stage = "dispatch";
-        let reply = link.execute(request, send_by, until).await.map_err(|e| {
-            if e.kind() == io::ErrorKind::TimedOut {
-                GATEWAY_TIMEOUT
-            } else {
-                LOST
-            }
-        })?;
+        let reply = link
+            .execute(request, send_by, until)
+            .await
+            .map_err(|e| Failure::transport(e.kind()))?;
         if reply.request_id != id
             || reply.runner_process_id != host.process
             || reply.run_epoch != epoch
         {
-            return Err(LOST);
+            return Err(Failure::runner(LOST, "Bad Gateway"));
         }
         {
             let mut pool = self.exec.idle.lock().unwrap();
@@ -481,32 +564,13 @@ impl Core {
         {
             return reply
                 .output
-                .filter(|out| {
-                    out.stdout.len() <= limit + 2
-                        && out.stderr.len() <= limit + 2
-                        && out.error_message.as_ref().is_none_or(|m| m.len() <= 65536)
-                })
-                .ok_or(LOST);
+                .filter(|out| out.fits(limit))
+                .ok_or_else(|| Failure::runner(LOST, "Bad Gateway"));
         }
-        Err(match reply.error.as_str() {
-            "timeout" => ApiError::new(408, "timeout"),
-            "unsupported" => UNSUPPORTED,
-            "invalid_state" => STATE,
-            "stopped" => ApiError::new(409, "stopped"),
-            "invalid_argument" => INVALID,
-            "resource_exhausted" => BUSY,
-            "upstream_unavailable" => UPSTREAM,
-            "instance_missing" => LOST,
-            "execution_failed" => ApiError::new(422, "execution_failed"),
-            "database_error" => ApiError::new(503, "database_error"),
-            "engine_unavailable" => ApiError::new(503, "engine_unavailable"),
-            "network_unavailable" => ApiError::new(503, "network_unavailable"),
-            "internal" => ApiError::new(500, "internal"),
-            _ => LOST,
-        })
+        Err(Failure::from_runner(&reply.error, user.as_deref()))
     }
 
-    async fn exec_link(&self, host: &Host, key: &Route) -> ResultOf<ExecLink> {
+    async fn exec_link(&self, host: &Host, key: &Route) -> Result<ExecLink, Failure> {
         if let Some(links) = self.exec.idle.lock().unwrap().get_mut(key) {
             while let Some((at, link, _)) = links.pop() {
                 if link.valid() && at.elapsed() < self.cfg.rpc.idle {
@@ -520,12 +584,59 @@ impl Core {
             .map_err(|_| UPSTREAM)?
             .connect_exec()
             .await
-            .map_err(|e| {
-                if e.kind() == io::ErrorKind::PermissionDenied {
-                    LOST
-                } else {
-                    UPSTREAM
-                }
-            })
+            .map_err(|e| Failure::transport(e.kind()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn sync_exec_inherits_the_box_directory_and_user_for_empty_strings() {
+        let default = parse(json!({"sync":true,"command":"pwd"})).unwrap();
+        let empty = parse(json!({"sync":true,"command":"pwd","working_dir":"","user":""})).unwrap();
+        assert_eq!(empty, default);
+        let explicit =
+            parse(json!({"sync":true,"command":"pwd","working_dir":"/tmp","user":"42"})).unwrap();
+        assert_eq!(explicit.working_dir.as_deref(), Some("/tmp"));
+        assert_eq!(explicit.user.as_deref(), Some("42"));
+    }
+
+    #[test]
+    fn sync_exec_preserves_nullable_fields_and_validates_the_remaining_input() {
+        let default = parse(json!({"sync":true,"command":"pwd"})).unwrap();
+        let nulls = json!({"sync":true,"command":"pwd","working_dir":null,"user":null,
+            "args":null,"env":null,"tty":null,"stdin":null,"timeout_seconds":null,"max_output_bytes":null});
+        assert_eq!(parse(nulls).unwrap(), default);
+        let command = parse(json!({"sync":true,"command":"pwd","args":[null,"arg"],
+            "env":{"EMPTY":null,"BOXLITE_EXECUTOR":"guest"},"max_output_bytes":1024.0}))
+        .unwrap();
+        assert_eq!(command.args, ["", "arg"]);
+        assert_eq!(command.env, [("EMPTY".into(), String::new())].into());
+        assert_eq!(command.max_output_bytes, 1024);
+        for bad in [
+            json!({"command":null}),
+            json!({"tty":true}),
+            json!({"stdin":""}),
+            json!({"args":[false]}),
+            json!({"env":{"key":42}}),
+            json!({"max_output_bytes":1024.1}),
+            json!({"timeout_seconds":0.09}),
+            json!({"sync":"true"}),
+        ] {
+            let mut body = json!({"sync":true,"command":"pwd"});
+            body.as_object_mut()
+                .unwrap()
+                .extend(bad.as_object().unwrap().clone());
+            assert_eq!(parse(body).unwrap_err().status, 400);
+        }
+        assert_eq!(
+            parse(json!({"sync":null,"command":"pwd"}))
+                .unwrap_err()
+                .status,
+            501
+        );
     }
 }

@@ -69,7 +69,7 @@ impl Runner {
         r.boot_seq = stats.boot_seq;
         r.binary_digest =
             tokio::task::spawn_blocking(crate::registration::executable_digest).await??;
-        r.supported_wire_formats = vec!["prost-v1".into(), EXEC_FORMAT.into()];
+        r.supported_wire_formats = vec!["prost-v1".into()];
         r.recovered = false;
         r.event_seq = stats.event_seq;
         r.acked_seq = stats.acked_seq;

@@ -22,28 +22,22 @@ pub struct RunExecution {
 impl LiteBox {
     async fn pinned_guest(&self, epoch: u64) -> BoxliteResult<Arc<Pinned>> {
         let bx = self.local_box()?;
-        let link = bx
-            .with_operation(async {
-                let (info, launch) = self.local_launch_info()?;
-                if epoch == 0
-                    || launch != Some(RunnerLaunch::Started(epoch))
-                    || info.status != BoxStatus::Running
-                    || bx.exec_shutdown_token.is_cancelled()
-                {
-                    return Err(BoxliteError::InvalidState("stale VM launch".into()));
-                }
-                bx.existing_live_state_locked()
-                    .await?
-                    .guest_session
-                    .pinned()
-                    .await
-            })
-            .await?;
-        if let Err(error) = link.verify().await {
-            link.broken.store(true, Ordering::Release);
-            return Err(error);
-        }
-        Ok(link)
+        bx.with_operation(async {
+            let (info, launch) = self.local_launch_info()?;
+            if epoch == 0
+                || launch != Some(RunnerLaunch::Started(epoch))
+                || info.status != BoxStatus::Running
+                || bx.exec_shutdown_token.is_cancelled()
+            {
+                return Err(BoxliteError::InvalidState("stale VM launch".into()));
+            }
+            bx.existing_live_state_locked()
+                .await?
+                .guest_session
+                .pinned()
+                .await
+        })
+        .await
     }
 
     /// Recovery needs both the live process list and creates that have no PID yet.
@@ -71,9 +65,16 @@ impl LiteBox {
         let mut id = None;
         let mut link = None;
         let mut exited = None;
+        let mut starting = None;
         let result = timeout_at(deadline, async {
             let (budget, _) = command.sync_exec_limits(Some(limit))?;
             let bx = self.local_box()?;
+            // Runtime shutdown closes the guest connection for every Box.
+            // A stop of just this Box remains a distinct execution error.
+            let closed = || BoxliteError::Portal("runtime closed".into());
+            if bx.runtime.shutdown_token.is_cancelled() {
+                return Err(closed());
+            }
             let pinned = link.insert(self.pinned_guest(epoch).await?);
             let mut client = ExecutionClient::new(pinned.channel.clone());
             let mut req = ExecRequest {
@@ -90,6 +91,8 @@ impl LiteBox {
             }
             req.sync_start_ms = Some(remaining.as_millis() as u64);
             let run = async {
+                bx.notify_exec_started(&req.program, &req.args);
+                starting = Some(bx.clone());
                 submitted = true;
                 let mut stream = client.exec_stream(req).await.map_err(|err| {
                     use tonic::Code;
@@ -112,7 +115,7 @@ impl LiteBox {
                 if let Some(error) = first.error {
                     submitted = error.reason == "outcome_unknown";
                     return Err(match error.reason.as_str() {
-                        "invalid_argument" => BoxliteError::InvalidArgument("invalid command or user".into()),
+                        "invalid_argument" => BoxliteError::InvalidArgument(error.detail),
                         "outcome_unknown" => BoxliteError::Rpc("unconfirmed launch".into()),
                         _ => BoxliteError::Internal("guest failed to spawn".into()),
                     });
@@ -121,6 +124,8 @@ impl LiteBox {
                     return Err(BoxliteError::Rpc("invalid execution ID".into()));
                 }
                 id = Some(first.execution_id);
+                bx.record_exec_start(false);
+                starting = None;
                 let (mut out, mut err) = (Prefix::default(), Prefix::default());
                 while let Ok(Some(message)) = stream.message().await {
                     match message.event {
@@ -148,11 +153,15 @@ impl LiteBox {
             };
             tokio::select! {
                 biased;
+                _ = bx.runtime.shutdown_token.cancelled() => Err(closed()),
                 _ = bx.exec_shutdown_token.cancelled() => Err(BoxliteError::Stopped("VM stopped".into())),
                 _ = bx.shutdown_token.cancelled() => Err(BoxliteError::Stopped("VM stopped".into())),
                 result = run => result,
             }
         }).await;
+        if let Some(bx) = starting {
+            bx.record_exec_start(true);
+        }
         let timed_out = result.is_err();
         let result =
             result.unwrap_or_else(|_| Err(BoxliteError::Execution("execution timed out".into())));

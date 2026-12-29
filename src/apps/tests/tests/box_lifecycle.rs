@@ -596,10 +596,7 @@ async fn registration_and_capacity_reports_are_fenced_and_ordered() -> Test {
     assert_eq!(reg["image_digest"], registration.image_digest);
     assert_eq!(reg["binary_digest"], registration.binary_digest);
     assert_eq!(reg["boot_seq"], "1");
-    assert_eq!(
-        reg["supported_wire_formats"],
-        r#"["prost-v1","sync-exec-v1"]"#
-    );
+    assert_eq!(reg["supported_wire_formats"], r#"["prost-v1"]"#);
     let ledger = rig.ledger().await?;
     assert_eq!(ledger["runner_id"], registration.runner_id);
     assert_eq!(ledger["runner_process_id"], registration.runner_process_id);
@@ -789,6 +786,15 @@ async fn failed_creation_replays_failure_after_the_release_is_accounted() -> Tes
     )
     .await?;
     assert_eq!(rejected["code"], "engine_unavailable");
+    assert_eq!(rejected["boxId"], id);
+    assert_eq!(rejected["recoverable"], false);
+    assert!(
+        rejected["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Box state transition failed: ")
+    );
+    assert!(rejected.get("progress").is_none() && rejected.get("jobStatus").is_none());
     assert_eq!(rig.runtime.executions.load(Ordering::SeqCst), 0);
     let ledger = rig.ledger().await?;
     assert_eq!(ledger["applied_through"], "2");

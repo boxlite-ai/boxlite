@@ -31,6 +31,7 @@ impl ApiMock {
             run_epoch: bx.run_epoch,
             accept_until_ms: now() + 5000,
             command: Some(cmd),
+            traceparent: String::new(),
         }
     }
 
@@ -138,6 +139,7 @@ async fn cancellation_before_and_after_runner_handoff() {
         run_epoch: bx.run_epoch,
         accept_until_ms: now() + 5000,
         command: Some(command("true")),
+        traceparent: String::new(),
     };
     let slots = runner.0.executions.available_permits();
     let memory = runner.0.output.available_permits();
@@ -199,6 +201,7 @@ async fn recovered_exec_uses_current_binding_and_probes_guest_before_idle_stop()
         box_version: bx.box_version,
         accept_until_ms: now() + 5000,
         command: Some(command("true")),
+        traceparent: String::new(),
     };
     assert_eq!(runner.0.exec(request.clone()).await.error, "invalid_state");
     request.box_version = stop.box_version;

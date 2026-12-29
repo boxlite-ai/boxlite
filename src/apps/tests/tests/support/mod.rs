@@ -525,10 +525,7 @@ impl<R: InstanceRuntime + 'static> Rig<R> {
             event_seq: stats.event_seq,
             acked_seq: stats.acked_seq,
             binary_digest: self.inventory.verified.binary_digest.clone(),
-            supported_wire_formats: vec![
-                "prost-v1".into(),
-                cp_contracts::dispatch::EXEC_FORMAT.into(),
-            ],
+            supported_wire_formats: vec!["prost-v1".into()],
             ..self.inventory.runner.clone()
         }
     }

@@ -35,28 +35,7 @@ struct Channels {
 
 pub(crate) struct Pinned {
     pub channel: Channel,
-    supported: tokio::sync::OnceCell<bool>,
     pub broken: std::sync::atomic::AtomicBool,
-}
-
-impl Pinned {
-    pub async fn verify(&self) -> BoxliteResult<()> {
-        let supported = self
-            .supported
-            .get_or_try_init(|| async {
-                boxlite_shared::GuestClient::new(self.channel.clone())
-                    .ping(boxlite_shared::PingRequest {})
-                    .await
-                    .map(|reply| reply.into_inner().bounded_sync_exec)
-            })
-            .await?;
-        if !supported {
-            return Err(BoxliteError::Unsupported(
-                "guest lacks bounded sync exec".into(),
-            ));
-        }
-        Ok(())
-    }
 }
 
 impl Connection {
@@ -117,7 +96,6 @@ impl Connection {
         );
         let link = Arc::new(Pinned {
             channel,
-            supported: Default::default(),
             broken: false.into(),
         });
         channels.pinned = Some(link.clone());

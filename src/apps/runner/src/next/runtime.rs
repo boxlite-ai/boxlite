@@ -36,6 +36,8 @@ pub enum RuntimeError {
     Missing,
     InvalidInput,
     Unknown,
+    /// An execution lookup keeps its SDK error class without forwarding diagnostics.
+    Exec(&'static str),
 }
 type Response<'a, T> = BoxFuture<'a, Result<T, RuntimeError>>;
 pub trait Instance: Send + Sync {
@@ -346,7 +348,11 @@ impl InstanceRuntime for LocalRuntime {
             let bx = self
                 .inventory
                 .instance(&id)
-                .await?
+                .await
+                .map_err(|error| match error {
+                    BoxliteError::NotFound(_) => RuntimeError::Missing,
+                    _ => RuntimeError::Exec(error.http().2),
+                })?
                 .ok_or(RuntimeError::Missing)?;
             Ok(Box::new(bx) as Box<dyn Instance>)
         })

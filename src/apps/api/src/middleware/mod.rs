@@ -77,7 +77,9 @@ pub(crate) async fn serve<B: Backend>(
             };
             let id = HeaderValue::from_str(&audit.id.to_string()).expect("UUID header");
             output.headers_mut().insert("x-request-id", id);
-            if !probe {
+            if let http_body_util::Either::Right(body) = output.body_mut() {
+                body.audit_on_write(state.audit, audit);
+            } else if !probe {
                 state.audit.record(audit, output.status().as_u16());
             }
             Ok(output)

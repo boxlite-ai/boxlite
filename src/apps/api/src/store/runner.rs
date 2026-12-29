@@ -72,10 +72,6 @@ impl RunnerStore {
     }
 
     pub async fn host(&self, id: &str) -> ResultOf<Host> {
-        Ok(self.route(id).await?.host)
-    }
-
-    pub async fn route(&self, id: &str) -> ResultOf<Snapshot> {
         let snapshot = self
             .snapshots(&[id.to_owned()])
             .await?
@@ -88,7 +84,7 @@ impl RunnerStore {
             .ok_or(UNAVAILABLE)?;
         let now = crate::now();
         (deadline > now && deadline <= now + 60_000)
-            .then_some(snapshot)
+            .then_some(snapshot.host)
             .ok_or(UNAVAILABLE)
     }
 

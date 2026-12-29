@@ -2,6 +2,14 @@
 -- another submitter ownership, even if the original response arrives late.
 local key = KEYS[1]
 local action, token = ARGV[1], ARGV[2]
+if action == 'claim' then
+    -- Envoy routes this script to the primary for this key. Checking a
+    -- separate connection could inspect a different shard.
+    local memory = redis.call('INFO', 'memory')
+    if not string.find(memory, '\nmaxmemory_policy:noeviction\r?\n') then
+        return 'unavailable'
+    end
+end
 local state, owner, hash, target, heartbeat = unpack(redis.call(
     'HMGET', key, 'state', 'owner', 'hash', 'target', 'heartbeat'))
 local time = redis.call('TIME')

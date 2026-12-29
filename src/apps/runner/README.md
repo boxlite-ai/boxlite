@@ -85,8 +85,7 @@ disabling it in the runtime spec produces `INVALID_INPUT`.
 
 ### Synchronous execution
 
-Runner advertises `sync-exec-v1` in `supported_wire_formats`. The
-[API](../api/README.md#synchronous-execution) sends one command at a time
+The [API](../api/README.md#synchronous-execution) sends one command at a time
 on each dedicated execution connection over the existing private listener.
 Only execution replies have a 24 MiB frame limit. The default request and
 lifecycle reply limit stays 8 MiB.
@@ -100,8 +99,21 @@ Output reservations can reduce these limits.
 For example, Stop and Start may reuse the instance ID while advancing
 `run_epoch` from 1 to 2. A request for run 1 fails even if its socket path
 exists again. [Runtime](../../boxlite/src/litebox/runner_exec.rs) checks
-the launch and connects under the lifecycle lock. It verifies guest support
-on that connection. A broken connection cannot redial for the same command.
+the launch and connects under the lifecycle lock. It sends `ExecStream`
+directly over that connection with the remaining start budget in
+`sync_start_ms`. A broken connection cannot redial for the same command.
+
+Runtime calls `on_exec_started` before submitting to the guest. Box and
+Runtime counters count attempts at the start acknowledgement. Failed starts
+increment the error counters. A nonzero exit or timeout after the guest
+acknowledges a start leaves those counters unchanged. Runner reports error
+categories to the API without forwarding raw guest or host error strings.
+Exhausted guest execution slots return 503 `upstream_unavailable`. Runner
+admission limits and general SDK resource limits return 429 `resource_exhausted`.
+The Runner checks each stream against the requested limit. The protobuf
+result, including `error_message`, and its encoded copy share the reserved
+output memory. A result that exceeds this budget has an unknown outcome;
+Runner never returns a partial diagnostic as a complete result.
 
 Once Runner accepts responsibility, disconnecting the RPC only stops the
 waiter. The [guest worker](../../guest/src/service/exec/sync.rs) owns
@@ -109,6 +121,12 @@ process creation, timeout and output cleanup. Manual Stop can interrupt a
 command. Automatic Stop checks activity and, after recovery or an uncertain
 exit, requires the guest to confirm that no command or launch is outstanding.
 An unreachable guest can therefore delay automatic Stop.
+
+The guest has 32 slots for synchronous commands. If the guest submits a
+process creation and loses the reply before learning the PID, it cannot
+confirm that the process exited. It holds that slot until VM shutdown.
+One such loss can prevent automatic Stop. Restarting the Runner alone
+does not release the slot.
 
 #### Local VM execution tests
 

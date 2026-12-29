@@ -1,6 +1,5 @@
 use prost::Message;
 
-pub const EXEC_FORMAT: &str = "sync-exec-v1";
 pub const EXEC_REPLY_BYTES: usize = 24 << 20;
 
 #[derive(Clone, PartialEq, Eq, Message)]
@@ -27,6 +26,8 @@ pub struct ExecRequest {
     pub accept_until_ms: u64,
     #[prost(message, optional, tag = "11")]
     pub command: Option<Command>,
+    #[prost(string, tag = "12")]
+    pub traceparent: String,
 }
 
 #[derive(Clone, PartialEq, Eq, Message)]
@@ -110,4 +111,14 @@ pub struct CommandOutput {
     #[prost(string, optional, tag = "6")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
+}
+
+impl CommandOutput {
+    /// Keep the decoded result and its protobuf copy within the execution
+    /// connection's reservation. A split UTF-8 character can add two bytes.
+    pub fn fits(&self, limit: usize) -> bool {
+        self.stdout.len() <= limit + 2
+            && self.stderr.len() <= limit + 2
+            && self.encoded_len() * 2 <= 6 * limit + (256 << 10)
+    }
 }

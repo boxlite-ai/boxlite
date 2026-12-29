@@ -1389,10 +1389,7 @@ async fn replay_journal_from_another_process() {
     assert_eq!(r.progress().boot_seq, 2);
     let registration = p.registrations.lock().unwrap()[0].clone();
     assert_eq!(registration.boot_seq, 2);
-    assert_eq!(
-        registration.supported_wire_formats,
-        ["prost-v1", EXEC_FORMAT]
-    );
+    assert_eq!(registration.supported_wire_formats, ["prost-v1"]);
     assert_eq!(
         registration.image_digest,
         cfg(&dir).registration.image_digest

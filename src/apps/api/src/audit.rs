@@ -23,10 +23,14 @@ pub struct RequestAudit {
     pub execution: Option<ExecutionAudit>,
 }
 
+#[derive(Default)]
 pub struct ExecutionAudit {
     pub(crate) stage: &'static str,
     pub(crate) elapsed_ms: u64,
     pub(crate) bytes: usize,
+    pub(crate) trace_id: Option<String>,
+    pub(crate) error_code: Option<&'static str>,
+    pub(crate) response_write: Option<&'static str>,
 }
 
 impl RequestAudit {
@@ -59,6 +63,15 @@ impl RequestAudit {
             fields["exec_stage"] = exec.stage.into();
             fields["elapsed_ms"] = exec.elapsed_ms.into();
             fields["output_bytes"] = exec.bytes.into();
+            if let Some(id) = &exec.trace_id {
+                fields["trace_id"] = id.as_str().into();
+            }
+            if let Some(code) = exec.error_code {
+                fields["error_code"] = code.into();
+            }
+            if let Some(write) = exec.response_write {
+                fields["response_write"] = write.into();
+            }
         }
         fields
     }

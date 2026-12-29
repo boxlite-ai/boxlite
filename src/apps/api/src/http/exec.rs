@@ -1,8 +1,8 @@
 use super::*;
 use crate::{
     Boxes,
-    app::boxes::exec::{self, Payload},
-    audit::RequestAudit,
+    app::boxes::exec::{self, Failure, Origin, Payload},
+    audit::{Audit, RequestAudit},
 };
 use http::{HeaderMap, header::AUTHORIZATION};
 use http_body_util::Either;
@@ -151,9 +151,20 @@ pub(crate) async fn serve<B: Backend>(
     let start = Instant::now();
     let path = request.uri().path().to_string();
     audit.action = if target.exec { "exec" } else { "get" };
+    let mut traceparent = String::new();
+    if target.exec {
+        let details = audit.execution.get_or_insert_default();
+        details.stage = "admission";
+        if let Ok(Some(header)) = single(request.headers(), "traceparent")
+            && let Some(id) = cp_common::telemetry::trace_id(header)
+        {
+            details.trace_id = Some(id);
+            traceparent = header.to_owned();
+        }
+    }
     let work = async {
         if state.stop.is_cancelled() {
-            return Err(ApiError::new(503, "upstream_unavailable"));
+            return Err(Failure::from(ApiError::new(503, "upstream_unavailable")));
         }
         let _slot = state.slots.try_acquire().map_err(|_| BUSY)?;
         let permit = if target.exec {
@@ -178,7 +189,7 @@ pub(crate) async fn serve<B: Backend>(
             .map_err(|_| TIMEOUT)??
         } else {
             if parts.uri.query().is_some_and(|q| !q.is_empty()) {
-                return Err(BAD_REQUEST);
+                return Err(BAD_REQUEST.into());
             }
             body(
                 Request::from_parts(parts.clone(), incoming),
@@ -211,7 +222,7 @@ pub(crate) async fn serve<B: Backend>(
         let Some(permit) = permit else {
             key?;
             if payload != json!({}) {
-                return Err(BAD_REQUEST);
+                return Err(BAD_REQUEST.into());
             }
             let result = boxes.get_target(token, org, &name, audit).await?;
             return Ok(json_response(200, result));
@@ -223,6 +234,7 @@ pub(crate) async fn serve<B: Backend>(
             body: payload,
             key,
             start,
+            traceparent,
             query: parts.uri.query().unwrap_or_default().into(),
         };
         let response = boxes.sync_exec(req, audit).await?;
@@ -241,49 +253,52 @@ pub(crate) async fn serve<B: Backend>(
         work,
     )
     .await;
-    if target.exec {
-        let details = audit.execution.get_or_insert(crate::audit::ExecutionAudit {
-            stage: "admission",
-            elapsed_ms: 0,
-            bytes: 0,
-        });
+    if let Some(details) = &mut audit.execution {
         details.elapsed_ms = start.elapsed().as_millis() as u64;
     }
     match result {
         Ok(Ok(output)) => output,
         Ok(Err(error)) => failure(error, &path, audit),
-        Err(_) => failure(TIMEOUT, &path, audit),
+        Err(_) => failure(TIMEOUT.into(), &path, audit),
     }
 }
 
-fn failure(mut err: ApiError, path: &str, audit: &RequestAudit) -> Output {
+fn failure(mut err: Failure, path: &str, audit: &mut RequestAudit) -> Output {
     if err.status == 401 {
-        err = UNAUTHORIZED;
+        err = UNAUTHORIZED.into();
     }
     if err.status == 403 && err.code == "forbidden" {
         err.code = "permission_denied";
+    }
+    let get = audit.execution.is_none();
+    if let Some(details) = &mut audit.execution {
+        details.error_code = Some(err.code);
+    } else if err.code != "invalid_state" {
+        err.message = err.code.into();
     }
     let title = http::StatusCode::from_u16(err.status)
         .ok()
         .and_then(|s| s.canonical_reason())
         .unwrap_or("Error");
-    let message = match (err.status, err.code) {
-        (408, _) => "execution timed out",
-        (409, "invalid_state") => "Box unavailable or ambiguous; use the full Box ID",
-        _ => err.code,
-    };
-    let mut value = json!({"error":title,"message":message,"code":err.code});
-    if let Some(id) = &audit.box_id {
+    let mut value = json!({"error":title,"message":err.message,"code":err.code});
+    if (get || matches!(err.origin, Origin::Readiness | Origin::Transition))
+        && let Some(id) = &audit.box_id
+    {
         value["boxId"] = id.clone().into();
     }
-    if !audit
-        .execution
-        .as_ref()
-        .is_some_and(|e| matches!(e.stage, "rejected" | "timed_out" | "unknown"))
-    {
+    if err.origin == Origin::Readiness {
+        value["recoverable"] = false.into();
+    }
+    if err.origin != Origin::Runner {
         value["path"] = path.into();
         value["statusCode"] = err.status.into();
-        value["timestamp"] = chrono::Utc::now().to_rfc3339().into();
+        let now = chrono::Utc::now();
+        value["timestamp"] = if get {
+            now.to_rfc3339()
+        } else {
+            now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        }
+        .into();
     }
     let mut response = json_response(err.status, value);
     if err.status == 401 {
@@ -291,7 +306,16 @@ fn failure(mut err: ApiError, path: &str, audit: &RequestAudit) -> Output {
             .headers_mut()
             .insert("www-authenticate", "Bearer".parse().unwrap());
     }
-    if err.status == 503 && err.code != "idempotency_outcome_unknown" {
+    if err.status == 503
+        && (get
+            || matches!(
+                err.code,
+                "upstream_unavailable"
+                    | "engine_unavailable"
+                    | "database_error"
+                    | "idempotency_storage_unavailable"
+            ))
+    {
         response
             .headers_mut()
             .insert("retry-after", "5".parse().unwrap());
@@ -302,6 +326,25 @@ fn failure(mut err: ApiError, path: &str, audit: &RequestAudit) -> Output {
 struct Window {
     timer: Pin<Box<Sleep>>,
     _permits: [OwnedSemaphorePermit; 3],
+    audit: Option<(Audit, RequestAudit)>,
+}
+
+impl Window {
+    fn record(&mut self, write: &'static str) {
+        if let Some((sink, mut request)) = self.audit.take() {
+            if let Some(exec) = &mut request.execution {
+                exec.response_write = Some(write);
+            }
+            // A partial response can already have sent its 200 header.
+            sink.record(request, 200);
+        }
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        self.record("incomplete");
+    }
 }
 
 /// HTTP/1 serializes replies. Retain the budget through the final socket
@@ -359,8 +402,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Socket<S> {
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let result = Pin::new(&mut self.0).poll_flush(cx);
         if result.is_ready() && self.1.last.swap(false, Ordering::AcqRel) {
-            self.1.window.lock().unwrap().take();
+            let window = self.1.window.lock().unwrap().take();
             self.1.active.store(false, Ordering::Release);
+            if let Some(mut window) = window
+                && matches!(result, Poll::Ready(Ok(())))
+            {
+                window.record("flushed");
+            }
         }
         result
     }
@@ -379,6 +427,7 @@ impl Body {
         let window = Window {
             timer: Box::pin(tokio::time::sleep_until(response.deadline)),
             _permits: [slot, connection, memory],
+            audit: None,
         };
         Self {
             payload: response.payload,
@@ -388,6 +437,10 @@ impl Body {
             state: None,
         }
     }
+    pub(crate) fn audit_on_write(&mut self, sink: Audit, request: RequestAudit) {
+        self.window.as_mut().expect("body not armed").audit = Some((sink, request));
+    }
+
     pub(super) fn arm(&mut self, state: Arc<WriteState>) {
         *state.window.lock().unwrap() = self.window.take();
         state.last.store(false, Ordering::Release);
@@ -409,10 +462,10 @@ impl Body {
             self.phase = 1;
             return Some(format!("{{\"exit_code\":{},\"stdout\":\"", out.exit_code).into());
         }
-        let text = if self.phase == 1 {
-            &out.stdout
-        } else {
-            &out.stderr
+        let text = match self.phase {
+            1 => out.stdout.as_str(),
+            2 => out.stderr.as_str(),
+            _ => out.error_message.as_deref().unwrap_or_default(),
         };
         if self.offset < text.len() {
             let mut end = (self.offset + 8192).min(text.len());
@@ -428,16 +481,22 @@ impl Body {
             self.offset = 0;
             return Some(Bytes::from_static(b"\",\"stderr\":\""));
         }
-        self.phase = 4;
+        if self.phase == 3 {
+            self.phase = 4;
+            return Some(Bytes::from_static(b"\"}"));
+        }
         let mut tail = format!(
             "\",\"stdout_truncated\":{},\"stderr_truncated\":{}",
             out.stdout_truncated, out.stderr_truncated
         );
-        if let Some(message) = &out.error_message {
-            tail.push_str(",\"error_message\":");
-            tail.push_str(&serde_json::to_string(message).unwrap());
+        if out.error_message.is_some() {
+            self.phase = 3;
+            self.offset = 0;
+            tail.push_str(",\"error_message\":\"");
+        } else {
+            self.phase = 4;
+            tail.push('}');
         }
-        tail.push('}');
         Some(tail.into())
     }
 }

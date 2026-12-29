@@ -98,8 +98,8 @@ A later Stop keeps the original 201.
 
 Apply [the Box name migration](../migrations/0005_box_names.sql) before
 serving traffic. `GET /v1/config` is public and advertises `sync_exec_enabled`
-and `exec_user_enabled`. The assigned Runner and guest must also support
-[synchronous execution](../runner/README.md#synchronous-execution).
+and `exec_user_enabled` to SDKs. The API sends each command directly to
+the [assigned Runner](../runner/README.md#synchronous-execution).
 
 For a running Alpine Box, set `API` to the HTTPS origin, `KEY` to an API key
 with `write:boxes` and `BOX` to its ID:
@@ -126,19 +126,45 @@ allocation for this run and checks the organisation's balance. It consumes
 no additional Box grant. A stopped Box requires `auto_resume`; otherwise
 exec returns 409. After Start the API checks access and the new run again.
 
+The Runner must accept the command within five seconds of the API receiving
+the headers. Reading the body, authorising the caller and waking the Box
+share that time. A slow wake can start the Box without running the command.
+The command timeout starts at the Runner. From receipt of the headers, the
+RPC deadline is the command timeout plus 15 seconds. The HTTP write deadline
+allows another 10 seconds.
+
 | Input | Behaviour |
 | --- | --- |
-| `command`, `args`, `env`, `working_dir`, `user` | Run the executable directly with stdin closed. Supply `sh` and `["-c", "..."]` for shell syntax. |
+| `command`, `args`, `env` | Run the executable directly with stdin closed. Supply `sh` and `["-c", "..."]` for shell syntax. A `null` argument or environment value becomes an empty string. |
+| `working_dir`, `user` | Empty strings inherit the Box defaults. An unknown user or group returns 400. |
 | `env.BOXLITE_EXECUTOR` | Ignored for dispatch. Even an invalid selector runs in this Box's container. Its original value still affects the request fingerprint. |
 | `timeout_seconds` | 0.1–300 seconds, default 30. A command timeout returns 408. Side effects may have occurred. |
 | `max_output_bytes` | 1,024–10,485,760 bytes per stream, default 1,048,576. Check each truncation flag. |
-| Omitted or false `sync` | 501 `unsupported` before wake or execution. No attach or asynchronous handle. |
-| `tty:true` or `stdin` | 400 `invalid_argument` on a synchronous command. |
+| Omitted, `null` or false `sync` | 501 `unsupported` before wake or execution. No attach or asynchronous handle. |
+| `tty:true` or non-null `stdin` (including `""`) | 400 `invalid_argument` on a synchronous command. Optional fields set to `null` use their defaults. |
 
 HTTP 200 includes nonzero exits, signals (negative numbers) and shell-style
 126/127 results. The API sends one JSON object, which can span HTTP chunks.
+The optional `error_message` is part of the result and shares its memory
+budget. The API streams it in chunks like stdout and stderr.
 A partial reply, 502 or 504 can leave the outcome unknown. Never automatically
 repeat a command after losing the response.
+
+Command validation and Runner errors return `error`, `message` and `code`.
+Field type errors identify the field and expected type without quoting
+arguments or environment values. An empty environment name or a name
+containing `=` retains the guest's 500 `internal` spawn error. The API
+rejects it before dispatch. A NUL in a name or value returns 400.
+API errors also include `path`, `statusCode`
+and a UTC `timestamp`. A pending transition returns 409 `invalid_state` with
+the resolved `boxId`. A failed creation or wake adds `recoverable` when the
+failure is known. Use `code` to distinguish failures; the API withholds
+internal paths, credentials and raw guest errors.
+An instance lookup deadline returns 504 `timeout`; a command timeout returns
+408 `timeout`. A connection failure returns 502 `upstream_unavailable`.
+Only 503 responses for `upstream_unavailable`, `engine_unavailable`,
+`database_error` and `idempotency_storage_unavailable` include `Retry-After: 5`.
+This header describes the outage and cannot establish whether the command ran.
 
 For replay, send a UUID in `Idempotency-Key` **on the first request**.
 The [replay store](src/store/replay.lua) retains the original target and
@@ -147,11 +173,32 @@ organisation, path identifier, query and JSON. A changed input returns
 409. A retry must pass access and balance checks again.
 
 Only complete 200 replies up to 783,360 encoded JSON bytes can be replayed.
-Larger results still reach the first caller. An expired heartbeat cannot
+Results above that size still reach the first caller if they fit the
+Runner's output budget and RPC frame limit. An expired heartbeat cannot
 transfer execution rights. An unknown result returns 422, or 503 for a
-platform failure or corrupt record. A lost or expired record ends this
-protection. Use non-evicting storage and keep callers on one implementation
-throughout the replay window.
+platform failure or corrupt record. For example, after a 501 the same key
+and input return 503 `idempotency_outcome_unknown` without `Retry-After`
+or a second dispatch. A lost or expired record ends this protection.
+
+Set `maxmemory-policy` to `noeviction` on all replay storage nodes.
+On each keyed request the existing claim script checks `INFO memory` on
+the primary serving that key. This adds work on that node without another
+network round trip. If the policy differs or cannot be read, the API
+returns 503 `idempotency_storage_unavailable` before wake or dispatch.
+Unkeyed requests skip replay storage. The check cannot recover records
+lost during failover or a policy change.
+
+[Memorystore for Valkey](https://docs.cloud.google.com/memorystore/docs/valkey/supported-instance-configurations)
+defaults to `volatile-lru`. The [instance definition](../infra/valkey/__main__.py)
+leaves this setting to the service. With that default, keyed exec requests
+return 503. A policy change on a shared instance affects every writer.
+
+The [request audit](AUDIT.md) includes the execution stage, elapsed time,
+output byte count, response write result and any error code.
+A valid `traceparent` supplies the trace ID for
+the audit and follows a wake and execution to the Runner. The operation ID
+for a keyed request is a digest. The audit excludes the key, command, arguments,
+environment, output and diagnostic text.
 
 See the [cross-service tests](../tests/tests/box_lifecycle/exec.rs) and
 [real VM commands](../runner/README.md#local-vm-execution-tests).

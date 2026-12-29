@@ -136,6 +136,7 @@ struct Record<'a> {
 
 fn decode(reply: &str) -> ResultOf<(Bytes, usize)> {
     Err(match reply {
+        "unavailable" => STORAGE,
         "mismatch" => ApiError::new(409, "idempotency_request_mismatch"),
         "busy" => ApiError::new(409, "idempotency_in_progress"),
         "changed" => lifecycle::access::STATE,
@@ -191,20 +192,63 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    #[ignore = "requires isolated Envoy"]
-    async fn exec_claim_cancellation_expiry_and_late_completion()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn isolated_cache() -> Result<Cache, Box<dyn std::error::Error>> {
         use uuid::Uuid;
         let url = std::env::var("CP_VALKEY_URL")?;
         assert_eq!(url::Url::parse(&url)?.host_str(), Some("127.0.0.1"));
         let db = Arc::new(Valkey::connect(&url, &Default::default()).await?);
-        let cache = Cache::new(
-            db.clone(),
+        Ok(Cache::new(
+            db,
             Uuid::new_v4().simple().to_string(),
             "local".into(),
             1,
-        )?;
+        )?)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Envoy"]
+    async fn exec_claim_refuses_unverified_storage_before_writing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cache = isolated_cache().await?;
+        let key = cache.key(Key::Execution("test"))?;
+        // Substitute only the node's INFO response. Mutating a shared test
+        // primary's eviction policy would affect other concurrent tests.
+        let script = concat!(
+            "local call = redis.call
+             local redis = {call = function(cmd, ...)
+                 if cmd == 'INFO' then return ARGV[5] end
+                 return call(cmd, ...)
+             end}\n",
+            include_str!("replay.lua")
+        );
+        for memory in [
+            "# Memory\r\nmaxmemory_policy:volatile-lru\r\n",
+            "# Memory\r\n",
+            "# Memory\r\nmaxmemory_policy:noeviction-other\r\n",
+        ] {
+            let reply: String = cache
+                .eval(
+                    script,
+                    std::slice::from_ref(&key),
+                    &["claim", "owner", "input", "box", memory],
+                )
+                .await?;
+            assert_eq!(reply, "unavailable");
+            assert_eq!(
+                decode(&reply).unwrap_err().code,
+                "idempotency_storage_unavailable"
+            );
+            assert_eq!(cache.read::<i64>(redis::cmd("EXISTS").arg(&key)).await?, 0);
+        }
+        cache.db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Envoy"]
+    async fn exec_claim_cancellation_expiry_and_late_completion()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cache = isolated_cache().await?;
         let acquire = || Claim::acquire(cache.clone(), "test", "input".into(), "box".into());
         let Decision::Submit(first) = acquire().await? else {
             panic!()
@@ -271,7 +315,7 @@ mod tests {
         };
         assert_ne!(new.token, second.token);
         new.update("release", "").await;
-        db.close().await?;
+        cache.db.close().await?;
         Ok(())
     }
 }

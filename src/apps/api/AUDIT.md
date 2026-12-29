@@ -23,10 +23,15 @@ own event ID. The allowlist contains the action, outcome, HTTP status, timestamp
 and available organization, operation and Box identifiers. Tokens, headers,
 command arguments and raw request and response bodies are excluded.
 
-Synchronous exec records `exec_stage`, `elapsed_ms` and `output_bytes`.
-The byte count covers the returned stdout and stderr before JSON escaping,
-including on replay. Elapsed time ends when the API prepares the response.
-The event cannot confirm that the client received every byte.
+Synchronous exec records `exec_stage`, `elapsed_ms`, `output_bytes`, a valid
+incoming `trace_id` and any `error_code`. The byte count covers stdout and
+stderr before JSON escaping, including on replay. Elapsed time ends when
+the API prepares the response.
+
+For an HTTP 200 result the API queues the event when the write finishes.
+`response_write` is `flushed` after the final socket flush or `incomplete`
+if the connection closes first. A client can receive a 200 header and a
+partial body. A successful flush cannot confirm receipt by the client.
 
 An accepted request does not establish a final execution outcome. Timeouts and
 server errors are recorded as unknown. Verified execution follow-ups still need

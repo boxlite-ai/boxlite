@@ -126,7 +126,10 @@ async fn exercise(rig: &Rig<Local>) -> Test {
     let response = rig
         .post("")
         .timeout(Duration::from_secs(65))
-        .json(&json!({"image":"alpine:latest","name":"vm.test","network":{"mode":"disabled"}}))
+        .json(
+            &json!({"image":"alpine:latest","name":"vm.test","working_dir":"/tmp",
+            "network":{"mode":"disabled"}}),
+        )
         .send()
         .await?;
     assert_eq!(response.status(), 201, "{}", response.text().await?);
@@ -150,6 +153,24 @@ async fn exercise(rig: &Rig<Local>) -> Test {
         run().send().await?.error_for_status()?.bytes().await?,
         first
     );
+    // A non-root default makes an accidental fallback to "/" visible.
+    for input in [
+        json!({"sync":true,"command":"pwd","working_dir":"","user":""}),
+        json!({"sync":true,"command":"pwd","working_dir":null,"args":null,
+            "env":null,"tty":null,"stdin":null,"timeout_seconds":null,"max_output_bytes":null}),
+    ] {
+        let pwd = https
+            .post(&url)
+            .bearer_auth("owner")
+            .json(&input)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        assert_eq!(pwd["exit_code"], 0);
+        assert_eq!(pwd["stdout"], "/tmp\n");
+    }
     drop(listeners);
     // /tmp is tmpfs; check the same marker on the writable disk after restart.
     let marker = bx
@@ -159,6 +180,7 @@ async fn exercise(rig: &Rig<Local>) -> Test {
     assert_eq!(marker.stdout, "once\n");
     for (extra, status, code) in [
         (json!({}), 501, "unsupported"),
+        (json!({"sync":null}), 501, "unsupported"),
         (json!({"sync":false}), 501, "unsupported"),
         (
             json!({"sync":true,"user":"no-such-user"}),

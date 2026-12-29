@@ -292,8 +292,6 @@ async fn runner_exec_channels_cannot_reconnect_to_a_new_guest_at_the_same_path()
     let fresh = connection.pinned().await.unwrap();
     call(fresh.channel.clone()).await.unwrap();
     assert_eq!(second.load(Ordering::SeqCst), 1);
-    // A guest with no Ping implementation cannot authorize bounded execution.
-    assert!(fresh.verify().await.is_err());
     shutdown.send(()).unwrap();
     server.await.unwrap();
 }
