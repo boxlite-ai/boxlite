@@ -467,6 +467,19 @@ fn fractional_cpus_setter_preserves_input() {
 }
 
 #[test]
+fn auto_stop_is_optional_and_preserves_explicit_seconds() {
+    unsafe {
+        let opts = new_test_options();
+        assert_eq!((*opts).options.auto_stop, None);
+        for seconds in [900, 0] {
+            boxlite_options_set_auto_stop_interval(opts, seconds);
+            assert_eq!((*opts).options.auto_stop, Some(seconds));
+        }
+        boxlite_options_free(opts);
+    }
+}
+
+#[test]
 #[allow(deprecated)]
 fn auto_remove_and_auto_delete_use_last_call_wins() {
     let opts = unsafe { new_test_options() };

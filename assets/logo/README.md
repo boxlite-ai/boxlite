@@ -51,7 +51,7 @@ A 32 px symbol needs 8 px around the artwork. Tabs, app tiles and navigation use
 | --- | --- |
 | Browser tabs and 16–23 px controls | The [frameless face](boxlite-favicon.svg) keeps the inner outline and eyes. Opaque panels separate the eyes from the tab strip. |
 | App tiles | Place the [frameless face on dark indigo](sources/tile.svg) (`#282B42`). The touch icon is opaque to the edges. The plugin tile has transparent corners. |
-| Navigation from 24 px | Use the flat symbol or lockup. Allow for padding when sizing the canvas. The dashboard uses a 28 px canvas and crops the name in compact mode. |
+| Navigation from 24 px | Use the flat symbol or lockup. Allow for padding when sizing the canvas. The Console displays Scout at 32 px beside the wordmark and organization. |
 | Display from 72 px | Glass is optional. Fading rear edges and a faint reflection give the cube depth. The rear shading switches sides between themes to balance the light and dark faces. |
 
 Use deep cyan `#003A53` for eyes and lettering on light surfaces and cyan `#00B0F2` on dark surfaces. Use gray `#657F90` for the light theme’s frame.
@@ -59,8 +59,9 @@ Use deep cyan `#003A53` for eyes and lettering on light surfaces and cyan `#00B0
 On framed drawings, keep the host frame at 1 CSS pixel and Scout’s outline at 1.5 CSS pixels.
 The lighter frame keeps the focus on Scout as the logo grows. A 24 px symbol leaves each eye 1.53 px wide.
 
-The [sidebar version](../../apps/dashboard/src/assets/boxlite-on-light.svg) includes padding for the compact crop.
-Use the flat horizontal lockup for other placements with the name.
+[Console navigation](../../apps/dashboard/README.md#console-navigation) places the organization below the name.
+The exporter copies both wordmark SVGs into the dashboard so the header can align the name independently of Scout.
+For a centered name beside Scout, use the flat horizontal lockup, as in [account setup](../../apps/dashboard/src/components/SetupLayout.tsx).
 
 ## Updating exports
 

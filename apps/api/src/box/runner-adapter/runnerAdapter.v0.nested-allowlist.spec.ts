@@ -4,9 +4,15 @@ import { RunnerAdapterV0 } from './runnerAdapter.v0'
 import { Runner } from '../entities/runner.entity'
 import { Box } from '../entities/box.entity'
 
-describe('Runner V0 internal nesting wire contract', () => {
+describe('Runner V0 internal creation policy wire contract', () => {
   it('reads live capability, forwards this attempt and preserves ordinary create requests', async () => {
-    const requests: Array<{ method: string; path: string; body: unknown }> = []
+    const requests: Array<{
+      method: string
+      path: string
+      authorization?: string
+      contentType?: string
+      body: unknown
+    }> = []
     let capability: unknown = true
     const server = createServer(async (request, response) => {
       const chunks: Buffer[] = []
@@ -14,6 +20,8 @@ describe('Runner V0 internal nesting wire contract', () => {
       requests.push({
         method: request.method,
         path: request.url,
+        authorization: request.headers.authorization,
+        contentType: request.headers['content-type'],
         body: chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : null,
       })
       response.setHeader('Content-Type', 'application/json')
@@ -49,20 +57,31 @@ describe('Runner V0 internal nesting wire contract', () => {
         errorReason: 'recover',
       })
       for (const nestedVirtualization of [undefined, false, true]) {
-        await adapter.createBox(box, 'alpine:latest', undefined, nestedVirtualization)
+        await adapter.createBox(box, 'alpine:latest', undefined, { nestedVirtualization })
       }
+      await adapter.createBox(box, 'alpine:latest')
+      await adapter.createBox(box, 'alpine:latest', undefined, { nativeVmm: false })
+      await adapter.createBox(box, 'alpine:latest', undefined, { nativeVmm: true })
       const writes = requests.filter((request) => request.method === 'POST')
+      expect(writes[3]).toMatchObject({
+        path: '/boxes',
+        authorization: 'Bearer synthetic-key',
+        contentType: expect.stringContaining('application/json'),
+      })
+      expect(writes[3]).toEqual(writes[4])
+      expect(writes[3].body).not.toHaveProperty('nativeVmm')
+      expect(writes[5]).toEqual({ ...writes[3], body: { ...(writes[3].body as object), nativeVmm: true } })
       expect(writes[0]).toEqual(writes[1])
       for (const request of writes.slice(0, 2)) expect(request.body).not.toHaveProperty('nestedVirtualization')
       expect(writes[2].body).toHaveProperty('nestedVirtualization', true)
       for (const enabled of [false, true]) {
         box.privileged = true
-        await adapter.createBox(box, 'alpine:latest', undefined, enabled)
+        await adapter.createBox(box, 'alpine:latest', undefined, { nestedVirtualization: enabled, nativeVmm: true })
       }
       const privileged = requests.filter((request) => request.method === 'POST').slice(-2)
       for (const request of privileged) expect(request.body).toHaveProperty('privileged', true)
       expect(privileged[0].body).not.toHaveProperty('nestedVirtualization')
-      expect(privileged[1].body).toHaveProperty('nestedVirtualization', true)
+      expect(privileged[1].body).toMatchObject({ nestedVirtualization: true, nativeVmm: true })
     } finally {
       server.closeAllConnections()
       await new Promise<void>((resolve) => server.close(() => resolve()))

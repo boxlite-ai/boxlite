@@ -1,0 +1,111 @@
+// Copyright 2026 BoxLite AI
+// SPDX-License-Identifier: AGPL-3.0
+
+import {
+  Body,
+  Controller,
+  ForbiddenException,
+  Get,
+  HttpCode,
+  Param,
+  ParseUUIDPipe,
+  Post,
+  UseGuards,
+} from '@nestjs/common'
+import { ApiExcludeController } from '@nestjs/swagger'
+import {
+  ArrayMaxSize,
+  ArrayUnique,
+  IsArray,
+  IsIn,
+  IsOptional,
+  IsString,
+  IsUUID,
+  Matches,
+  MaxLength,
+} from 'class-validator'
+import { type Provider, PROVIDERS } from '../agent-accounts/agent-accounts.service'
+import { CombinedAuthGuard } from '../auth/combined-auth.guard'
+import { requireConsole } from '../boxlite-rest/agent-console'
+import { AuthContext } from '../common/decorators/auth-context.decorator'
+import { AuthenticatedRateLimitGuard } from '../common/guards/authenticated-rate-limit.guard'
+import type { OrganizationAuthContext } from '../common/interfaces/auth-context.interface'
+import { RequiredOrganizationResourcePermissions } from '../organization/decorators/required-organization-resource-permissions.decorator'
+import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
+import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
+import { type AgentKind, AGENTS } from './agent-settings'
+import { AgentStartsService } from './agent-starts.service'
+import { NATIVE_AGENTS, type NativeAgent } from './native-programs'
+import { TERMINAL_AGENTS, type TerminalAgent } from './terminal-programs'
+
+class RepositoryInput {
+  @IsOptional()
+  @IsString()
+  // Neither part may be `.` or `..`, because the second one names a folder.
+  @Matches(/^(?!\.{1,2}\/)[\w.-]{1,100}\/(?!\.{1,2}$)[\w.-]{1,100}$/, { message: 'Use owner/name for the repository.' })
+  repository?: string
+}
+
+export class StartAgentInput extends RepositoryInput {
+  @IsString()
+  @MaxLength(20_000)
+  @Matches(/\S/, { message: 'Describe the task first.' })
+  task: string
+  @IsIn([...AGENTS, ...NATIVE_AGENTS], { message: 'This agent is not available yet.' })
+  agent: AgentKind | NativeAgent
+  @IsIn(PROVIDERS, { message: 'This account is not available yet.' })
+  account: Provider
+  @IsString()
+  @MaxLength(200)
+  model: string
+  @IsOptional()
+  @IsUUID()
+  credential_id?: string
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(4)
+  @ArrayUnique()
+  @IsUUID('all', { each: true })
+  fallback_ids?: string[]
+}
+
+export class OpenTerminalInput extends RepositoryInput {
+  @IsIn(TERMINAL_AGENTS, { message: 'This agent is not available yet.' })
+  agent: TerminalAgent
+  @IsOptional()
+  @IsString()
+  @MaxLength(20_000)
+  @Matches(/\S/)
+  task?: string
+}
+
+@ApiExcludeController()
+@Controller('v1/:prefix/agent-starts')
+@UseGuards(CombinedAuthGuard, AuthenticatedRateLimitGuard, OrganizationResourceActionGuard)
+@RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
+export class AgentStartsController {
+  constructor(private readonly starts: AgentStartsService) {}
+
+  @Post()
+  @HttpCode(202)
+  start(@AuthContext() who: OrganizationAuthContext, @Body() input: StartAgentInput) {
+    requireConsole()
+    // An API key may sit in a Box or a script. With it, nobody may spend a person's connected account.
+    if (who.apiKey) throw new ForbiddenException('Sign in to the Dashboard to start an agent.')
+    return this.starts.start(who, input)
+  }
+
+  @Post('terminal')
+  @HttpCode(202)
+  open(@AuthContext() who: OrganizationAuthContext, @Body() { agent, task, repository }: OpenTerminalInput) {
+    requireConsole()
+    if (who.apiKey) throw new ForbiddenException('Sign in to the Dashboard to open an agent.')
+    return this.starts.open(who, agent, { task, repository })
+  }
+
+  @Get(':id')
+  get(@AuthContext() who: OrganizationAuthContext, @Param('id', ParseUUIDPipe) id: string) {
+    requireConsole()
+    return this.starts.get(who, id)
+  }
+}

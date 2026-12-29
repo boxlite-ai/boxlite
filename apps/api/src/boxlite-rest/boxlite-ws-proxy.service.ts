@@ -65,6 +65,7 @@ import {
 } from '../common/decorators/otel.decorator'
 import { startRunnerConnectionInstrumentation } from './runner-connection-telemetry'
 
+const TERMINAL_ACTIVITY_MS = 50_000
 const CANONICAL_ATTACH_ROUTE = '/api/v1/boxes/:boxId/executions/:execId/attach'
 
 type RunnerUpgradeRequest = IncomingMessage & {
@@ -650,6 +651,7 @@ export class BoxliteWsProxyService {
         const { error } = attachRefusal(err)
         this.logger.warn(`attach activity update failed route=${route} stage=activity code=${error.code}`)
       })
+      void this.keepAwake(socket, box.id, box.organizationId)
       const runner = await context.with(lookup.ctx, () => this.runnerService.findOne(box.runnerId))
       if (socket.destroyed) return
       if (!runner) throw new HttpException(internalError, 500)
@@ -703,6 +705,32 @@ export class BoxliteWsProxyService {
       if (status >= 500) this.logger.warn(failure.message)
       respondAndClose(socket, status, error, retryAfter)
     }
+  }
+
+  /**
+   * A person can watch a terminal agent work for hours without typing, so the open terminal is the activity.
+   * Runs beside the handshake: other Boxes don't wait for the lookup, and its failure refuses nobody.
+   */
+  private async keepAwake(socket: Socket, boxId: string, organizationId: string): Promise<void> {
+    try {
+      if (!(await this.boxService.isTerminalAgent(boxId))) return
+    } catch {
+      this.logger.warn(`terminal agent lookup failed box=${boxId}`)
+      return
+    }
+    if (socket.destroyed) return
+    const seen = () => {
+      if (billingAdmission.isBlocked(organizationId)) return
+      this.boxService
+        .updateLastActivityAt(boxId, new Date())
+        .catch(() => this.logger.warn(`terminal activity update failed box=${boxId}`))
+    }
+    const timer = setInterval(seen, TERMINAL_ACTIVITY_MS)
+    timer.unref()
+    socket.once('close', () => {
+      clearInterval(timer)
+      seen()
+    })
   }
 
   /**

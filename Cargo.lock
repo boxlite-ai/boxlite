@@ -520,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "boxlite"
-version = "0.17.4"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -550,6 +550,7 @@ dependencies = [
  "hyper",
  "hyper-rustls",
  "hyper-util",
+ "iana-time-zone",
  "inventory",
  "landlock",
  "libc",
@@ -579,7 +580,6 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "signal-hook",
- "sysinfo",
  "tar",
  "tempfile",
  "term_size",
@@ -607,7 +607,7 @@ dependencies = [
 
 [[package]]
 name = "boxlite-c"
-version = "0.17.4"
+version = "0.18.0"
 dependencies = [
  "boxlite",
  "boxlite-test-utils",
@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "boxlite-cli"
-version = "0.17.4"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -689,7 +689,7 @@ dependencies = [
 
 [[package]]
 name = "boxlite-guest"
-version = "0.17.4"
+version = "0.18.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -721,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "boxlite-hypervisor"
-version = "0.17.4"
+version = "0.18.0"
 dependencies = [
  "kvm-bindings",
  "kvm-ioctls",
@@ -732,7 +732,7 @@ dependencies = [
 
 [[package]]
 name = "boxlite-node"
-version = "0.17.4"
+version = "0.18.0"
 dependencies = [
  "boxlite",
  "boxlite-shared",
@@ -748,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "boxlite-python"
-version = "0.17.4"
+version = "0.18.0"
 dependencies = [
  "boxlite",
  "futures",
@@ -761,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "boxlite-shared"
-version = "0.17.4"
+version = "0.18.0"
 dependencies = [
  "futures",
  "nix 0.29.0",
@@ -780,7 +780,7 @@ dependencies = [
 
 [[package]]
 name = "boxlite-shim"
-version = "0.17.4"
+version = "0.18.0"
 dependencies = [
  "boxlite",
  "boxlite-shared",
@@ -816,7 +816,7 @@ dependencies = [
 
 [[package]]
 name = "boxlite-vmm"
-version = "0.17.4"
+version = "0.18.0"
 dependencies = [
  "bitflags 2.11.1",
  "boxlite-hypervisor",
@@ -857,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "bubblewrap-sys"
-version = "0.17.4"
+version = "0.18.0"
 dependencies = [
  "num_cpus",
 ]
@@ -1689,7 +1689,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "e2fsprogs-sys"
-version = "0.17.4"
+version = "0.18.0"
 dependencies = [
  "num_cpus",
 ]
@@ -2626,7 +2626,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.62.2",
+ "windows-core",
 ]
 
 [[package]]
@@ -3107,14 +3107,14 @@ checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
 
 [[package]]
 name = "libgvproxy-sys"
-version = "0.17.4"
+version = "0.18.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "libkrun-sys"
-version = "0.17.4"
+version = "0.18.0"
 dependencies = [
  "libc",
  "num_cpus",
@@ -3548,15 +3548,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ntapi"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3b335231dfd352ffb0f8017f3b6027a4917f7df785ea2143d8af2adc66980ae"
-dependencies = [
- "winapi",
-]
-
-[[package]]
 name = "nu-ansi-term"
 version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3908,7 +3899,7 @@ dependencies = [
  "sha2 0.11.0",
  "thiserror 2.0.18",
  "tokio",
- "windows 0.62.2",
+ "windows",
  "windows-strings",
 ]
 
@@ -5953,21 +5944,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sysinfo"
-version = "0.30.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a5b4ddaee55fb2bea2bf0e5000747e5f5c0de765e5a5ff87f4cd106439f4bb3"
-dependencies = [
- "cfg-if",
- "core-foundation-sys",
- "libc",
- "ntapi",
- "once_cell",
- "rayon",
- "windows 0.52.0",
-]
-
-[[package]]
 name = "tabled"
 version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6789,6 +6765,7 @@ checksum = "ddd74a9687298c6858e9b88ec8935ec45d22e8fd5e6394fa1bd4e99a87789c76"
 dependencies = [
  "getrandom 0.4.2",
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 
@@ -7135,22 +7112,12 @@ checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
 
 [[package]]
 name = "windows"
-version = "0.52.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e48a53791691ab099e5e2ad123536d0fff50652600abaf43bbf952894110d0be"
-dependencies = [
- "windows-core 0.52.0",
- "windows-targets 0.52.6",
-]
-
-[[package]]
-name = "windows"
 version = "0.62.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "527fadee13e0c05939a6a05d5bd6eec6cd2e3dbd648b9f8e447c6518133d8580"
 dependencies = [
  "windows-collections",
- "windows-core 0.62.2",
+ "windows-core",
  "windows-future",
  "windows-numerics",
 ]
@@ -7161,16 +7128,7 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23b2d95af1a8a14a3c7367e1ed4fc9c20e0a26e79551b1454d72583c97cc6610"
 dependencies = [
- "windows-core 0.62.2",
-]
-
-[[package]]
-name = "windows-core"
-version = "0.52.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33ab640c8d7e35bf8ba19b884ba838ceb4fba93a4e8c65a9059d08afcfc683d9"
-dependencies = [
- "windows-targets 0.52.6",
+ "windows-core",
 ]
 
 [[package]]
@@ -7192,7 +7150,7 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1d6f90251fe18a279739e78025bd6ddc52a7e22f921070ccdc67dde84c605cb"
 dependencies = [
- "windows-core 0.62.2",
+ "windows-core",
  "windows-link",
  "windows-threading",
 ]
@@ -7231,7 +7189,7 @@ version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e2e40844ac143cdb44aead537bbf727de9b044e107a0f1220392177d15b0f26"
 dependencies = [
- "windows-core 0.62.2",
+ "windows-core",
  "windows-link",
 ]
 

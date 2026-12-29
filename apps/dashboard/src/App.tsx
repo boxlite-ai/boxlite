@@ -14,6 +14,7 @@ import { useAuth } from 'react-oidc-context'
 import { Navigate, Outlet, Route, Routes, useLocation } from 'react-router-dom'
 import { BannerProvider } from './components/Banner'
 import LoadingFallback from './components/LoadingFallback'
+import { ProductAnalyticsSettings } from '@/components/ProductAnalyticsPreferences'
 import { RegistrationGate } from './components/RegistrationGate'
 import { BOXLITE_DOCS_URL, BOXLITE_SLACK_URL } from './constants/ExternalLinks'
 import { RoutePath, getRouteSubPath } from './enums/RoutePath'
@@ -87,6 +88,7 @@ function App() {
   const location = useLocation()
   const { error: authError, isAuthenticated, user } = useAuth()
   const boxesRedirect = `${RoutePath.BOXES}${location.search}`
+  const privacyBookmark = new URLSearchParams(location.search).get('tab') === 'settings'
 
   useEffect(() => {
     if (import.meta.env.PROD && config.pylonAppId && isAuthenticated && user) {
@@ -192,7 +194,10 @@ function App() {
           path={getRouteSubPath(RoutePath.BILLING_SPENDING)}
           element={<Navigate to={RoutePath.BILLING} replace />}
         />
-        <Route path={getRouteSubPath(RoutePath.BILLING_WALLET)} element={<Navigate to={RoutePath.BILLING} replace />} />
+        <Route
+          path={getRouteSubPath(RoutePath.BILLING_WALLET)}
+          element={<Navigate to={`${RoutePath.BILLING}?tab=wallet`} replace />}
+        />
         <Route path={getRouteSubPath(RoutePath.LIMITS)} element={<Navigate to={RoutePath.BILLING} replace />} />
         <Route path={getRouteSubPath(RoutePath.PRICING)} element={<Navigate to={RoutePath.BILLING} replace />} />
         {/* Keep the same BoxDetails component and box-scoped activation state across both views.
@@ -205,6 +210,7 @@ function App() {
           }
         >
           <Route path={getRouteSubPath(RoutePath.BOX_TERMINAL)} element={<BoxDetails page="terminal" />} />
+          <Route path={getRouteSubPath(RoutePath.BOX_METRICS)} element={<BoxDetails page="metrics" />} />
           <Route path={getRouteSubPath(RoutePath.BOX_AUDIT)} element={<BoxDetails page="audit" />} />
           <Route path={getRouteSubPath(RoutePath.BOX_DETAILS)} element={<BoxDetails />} />
         </Route>
@@ -212,7 +218,11 @@ function App() {
           <Route key={path} path={getRouteSubPath(path)} element={<Navigate to={boxesRedirect} replace />} />
         ))}
         <Route path={getRouteSubPath(RoutePath.EMAIL_VERIFY)} element={<EmailVerify />} />
-        <Route path={getRouteSubPath(RoutePath.SETTINGS)} element={<OrganizationSettings />} />
+        <Route path={getRouteSubPath(RoutePath.PRIVACY)} element={<ProductAnalyticsSettings />} />
+        <Route
+          path={getRouteSubPath(RoutePath.SETTINGS)}
+          element={privacyBookmark ? <Navigate to={RoutePath.PRIVACY} replace /> : <OrganizationSettings />}
+        />
         <Route
           path={getRouteSubPath(RoutePath.MEMBERS)}
           element={<Navigate to={`${RoutePath.SETTINGS}?tab=member`} replace />}

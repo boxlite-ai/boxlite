@@ -11,6 +11,10 @@ import (
 	"time"
 )
 
+func newEgressDialer(filter *AllowNetFilter, subnet string) (*egressDialer, error) {
+	return (egressTransport{}).newDialer(filter, subnet)
+}
+
 // dialRecorder is the socket seam for egressDialer tests: it records every
 // address the dialer tries and answers from a script, so no packet leaves the
 // process.

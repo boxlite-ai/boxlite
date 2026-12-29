@@ -249,7 +249,7 @@ async fn verify(scenario: &str) {
         }
     };
     let response = GuestClient::new(channel)
-        .ping(PingRequest {})
+        .ping(PingRequest::default())
         .await
         .unwrap()
         .into_inner();

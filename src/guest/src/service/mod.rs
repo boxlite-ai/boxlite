@@ -10,5 +10,6 @@ mod container;
 pub(crate) mod exec;
 pub(crate) mod files;
 mod guest;
+mod metrics;
 pub(crate) mod server;
 pub(crate) mod ssh;

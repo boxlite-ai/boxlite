@@ -325,8 +325,8 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4">
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-        <div className="flex flex-wrap gap-2 items-center">
+      <div className="flex items-end gap-2 sm:items-center">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
           <DateRangePicker
             className="h-auto min-h-10 w-[300px] max-w-full shrink-0 whitespace-normal"
             value={dateRange}
@@ -338,7 +338,7 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
           />
           {!target && (
             <Select value={chosenType} onValueChange={handleTargetTypeChange}>
-              <SelectTrigger aria-label="Resource type" className="w-[160px] shrink-0">
+              <SelectTrigger aria-label="Resource type" className="w-full sm:w-[160px]">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -353,7 +353,7 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
           )}
           {actions && (
             <Select value={action} onValueChange={handleActionChange}>
-              <SelectTrigger aria-label="Action" className="w-[160px] shrink-0">
+              <SelectTrigger aria-label="Action" className="w-full sm:w-[160px]">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -372,7 +372,7 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
               placeholder={targetFilterInput.placeholder}
               value={targetIdInput}
               onChange={(event) => setTargetIdInput(event.target.value)}
-              className="w-[200px] shrink-0 font-mono"
+              className="w-full font-mono sm:w-[200px]"
             />
           )}
         </div>
@@ -405,6 +405,7 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
           pageSize: pagination.pageSize,
         }}
         showTarget={!target}
+        timestampLocale={target?.type === 'box' ? 'en-US' : undefined}
         resetScrollKey={JSON.stringify(queryParams)}
         filterScopeKey={filterScopeKey}
         canGoLast={canGoLast}

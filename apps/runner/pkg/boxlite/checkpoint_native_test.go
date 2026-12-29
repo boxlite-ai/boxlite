@@ -150,7 +150,7 @@ func TestCheckpointNativeCandidateOwnership(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, scenario := range []string{"occupied", "replaced", "restart", "destroy", "retire", "wrong-sequence", "reused-id", "reuse-recover", "reuse-public", "reuse-import", "reuse-unavailable", "reuse-same", "reuse-predecessor", "reuse-conflict", "create-alias", "create-failed-return", "create-replace", "create-lost-return", "create-lost-delete", "create-lost-native", "create-lost-native-delete", "create-failed-create", "create-conflict"} {
+	for _, scenario := range []string{"occupied", "replaced", "restart", "destroy", "retire", "wrong-sequence", "reused-id", "reuse-recover", "reuse-public", "reuse-import", "reuse-unavailable", "reuse-same", "reuse-predecessor", "reuse-conflict", "create-alias", "create-failed-return", "create-replace", "create-lost-return", "create-lost-delete", "create-lost-native", "create-lost-native-vmm", "create-lost-native-delete", "create-failed-create", "create-conflict"} {
 		t.Run(scenario, func(t *testing.T) {
 			home := t.TempDir()
 			previous := volumeMountBasePathOverride
@@ -376,6 +376,7 @@ func TestCheckpointNativeCandidateOwnership(t *testing.T) {
 				skipStart, outbound := true, true
 				create := dto.CreateBoxDTO{Id: target, Image: image, OutboundEnabled: &outbound, SkipStart: &skipStart}
 				if nativeCreate {
+					create.NativeVmm = scenario == "create-lost-native-vmm"
 					if _, _, err := c.Create(ctx, create); err != nil {
 						t.Fatal(err)
 					}
@@ -387,6 +388,9 @@ func TestCheckpointNativeCandidateOwnership(t *testing.T) {
 					t.Fatal(err)
 				}
 				if strings.HasPrefix(scenario, "create-lost-") {
+					if create.NativeVmm && returned.Vmm != sdk.VmmNative {
+						t.Fatalf("expected a Native replacement, got %s", returned.Vmm)
+					}
 					// The native disk survived, but the Runner never published the ID.
 					if err := c.Close(); err != nil {
 						t.Fatal(err)
@@ -407,8 +411,12 @@ func TestCheckpointNativeCandidateOwnership(t *testing.T) {
 						return
 					}
 					if nativeCreate {
+						create.NativeVmm = !create.NativeVmm
 						if id, _, err := c.Create(ctx, create); err != nil || id != returned.ID {
 							t.Fatalf("cannot reconcile committed create %s: %q %v", returned.ID, id, err)
+						}
+						if info, err := c.nativeBoxInfo(ctx, target); err != nil || info.Vmm != returned.Vmm {
+							t.Fatalf("expected saved VMM %s after replay, got %+v: %v", returned.Vmm, info, err)
 						}
 					} else if err := c.ImportBox(ctx, target, fixture.Path); err != nil {
 						t.Fatalf("cannot reconcile committed import: %v", err)

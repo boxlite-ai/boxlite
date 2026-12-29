@@ -69,30 +69,32 @@ function ServiceRow({
   return (
     <div className="border-b border-border/60" data-testid={`service-${service.name}`}>
       <div
-        role="button"
-        tabIndex={0}
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-        onKeyDown={(e) => e.key === 'Enter' && e.target === e.currentTarget && setOpen((v) => !v)}
-        className={`group grid ${GRID} min-h-[48px] cursor-pointer items-center px-4 font-mono text-body outline-none transition-colors hover:bg-card/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand/35`}
+        className={`record-row relative grid ${GRID} min-h-[48px] items-center px-4 font-mono text-body transition-colors hover:bg-card/50 focus-within:bg-card/50`}
       >
-        <span className="flex min-w-0 items-center gap-2">
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+          className="flex min-h-8 min-w-0 items-center gap-2 text-left after:absolute after:inset-0"
+        >
           <ChevronRight
             className={cn('size-3.5 shrink-0 text-muted-foreground transition-transform', open && 'rotate-90')}
           />
-          <span className="font-semibold text-foreground">{service.name}</span>
+          <span className="min-w-0 font-semibold text-foreground [overflow-wrap:anywhere]">{service.name}</span>
+        </button>
+        <span data-field="State">
+          <StatusBadge label={state.label} color={state.color} caps />
         </span>
-        <StatusBadge label={state.label} color={state.color} caps />
-        <span className={cn('truncate', health.bad ? 'text-destructive' : 'text-muted-foreground')}>{health.text}</span>
-        <span onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
-          <HoverActions>
-            {service.state !== 'asleep' && started && (
-              <ToolButton requiresWrite onClick={onRestart} loading={restarting}>
-                Restart
-              </ToolButton>
-            )}
+        <span data-field="Health" className={health.bad ? 'text-destructive-foreground' : 'text-muted-foreground'}>
+          {health.text}
+        </span>
+        {service.state !== 'asleep' && started && (
+          <HoverActions className="record-actions relative">
+            <ToolButton requiresWrite onClick={onRestart} loading={restarting}>
+              Restart
+            </ToolButton>
           </HoverActions>
-        </span>
+        )}
       </div>
       {open && (
         <div className="flex flex-col gap-2 px-3 pb-3 pl-9">
@@ -129,7 +131,7 @@ export function ServicesTable({
 }) {
   return (
     <div>
-      <GridHeader grid={GRID} columns={['Service', 'State', 'Health', '']} />
+      <GridHeader className="record-head" grid={GRID} columns={['Service', 'State', 'Health', '']} />
       {services.map((service) => (
         <ServiceRow
           key={service.name}

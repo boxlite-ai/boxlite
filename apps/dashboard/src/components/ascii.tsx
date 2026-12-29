@@ -160,11 +160,9 @@ export function SegmentedBar({ used, limit, segments = 40 }: { used: number; lim
 /** Label / big value / caption triple used in card headers. */
 export function Metric({ label, value, sub }: { label: string; value: ReactNode; sub?: ReactNode }) {
   return (
-    <div className="flex flex-col gap-1">
-      <span className="font-sans text-label uppercase tracking-[1.5px] text-muted-foreground">
-        <span style={{ color: BRAND }}>▸</span> {label}
-      </span>
-      <span className="font-mono text-page font-semibold leading-none tracking-tight tabular-nums text-foreground">
+    <div className="flex min-w-0 flex-col gap-1">
+      <span className="text-meta font-medium text-muted-foreground">{label}</span>
+      <span className="font-mono text-page font-semibold tracking-tight tabular-nums text-foreground [overflow-wrap:anywhere]">
         {value}
       </span>
       {sub && <span className="font-sans text-meta text-muted-foreground">{sub}</span>}

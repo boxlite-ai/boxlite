@@ -42,7 +42,7 @@ jobs:
     name: Prepare build configuration and commit
     runs-on: >-
       ${{ github.workflow_ref == format('{0}/.github/workflows/mbuild-release.yml@refs/heads/main', github.repository)
-      && 'boxlite' || 'ubuntu-latest' }}
+      && vars.BOXLITE_CI_DISABLE != 'true' && 'boxlite' || 'ubuntu-latest' }}
     outputs:
       sha: ${{ steps.ref.outputs.sha }}
       platforms: ${{ steps.config.outputs.platforms }}
@@ -98,7 +98,7 @@ jobs:
     needs: resolve-ref
     runs-on: >-
       ${{ matrix.os == 'ubuntu-latest' && !inputs.linux_x64_only && (inputs.full_release || !inputs.ref)
-      && 'boxlite-4vcpu-16gbmem-64gbdisk' || matrix.os }}
+      && vars.BOXLITE_CI_DISABLE != 'true' && 'boxlite-4vcpu-16gbmem-64gbdisk' || matrix.os }}
     strategy:
       fail-fast: false
       matrix:

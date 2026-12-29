@@ -28,7 +28,9 @@ describe('subscription Box resource limits', () => {
       getValidatedOrDefaultClass: jest.fn().mockReturnValue('small'),
       organizationService: {
         assertOrganizationIsNotSuspended: jest.fn(),
-        isNestedVirtualizationEnabled: jest.fn().mockResolvedValue(false),
+        readBoxCreationPolicy: jest
+          .fn()
+          .mockResolvedValue({ nestedVirtualizationEnabled: false, nativeVmmEnabled: false }),
       },
       organizationBoxLimits: { resolve },
       logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },

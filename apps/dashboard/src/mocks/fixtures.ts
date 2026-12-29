@@ -165,6 +165,10 @@ export const MOCK_BOXES: Box[] = [
   buildBox({
     id: 'mock-box-running',
     name: 'web-api',
+    lastActivityAt: hoursAgo(0.25),
+    privileged: false,
+    labels: { service: 'web' },
+    env: { PORT: '3000' },
     autoStop: 900,
     autoDelete: 4500,
     autoResume: true,
@@ -176,7 +180,7 @@ export const MOCK_BOXES: Box[] = [
     createdAt: hoursAgo(2),
     volumes: [
       { volumeId: 'subtitle-models', mountPath: '/models' },
-      { volumeId: 'customer-data', mountPath: '/data', subpath: 'acme' },
+      { volumeId: 'customer-data', mountPath: '/data', subpath: 'acme', readOnly: true },
     ],
   } as Partial<Box> & Pick<Box, 'id' | 'name' | 'state'>),
   buildBox({

@@ -32,7 +32,7 @@ use crate::litebox::{
     BoxConnection, BoxTunnel, SshConfig, SshStatus, SshUsageBatch, TunnelOptions,
 };
 use crate::lock::{LockGuard, Locker, OwnedLockGuard};
-use crate::metrics::{BoxMetrics, BoxMetricsStorage};
+use crate::metrics::{BoxMetrics, BoxMetricsStorage, LiveMetricsSample};
 use crate::net::NetworkBackend;
 use crate::portal::GuestSession;
 use crate::runtime::layout::BoxFilesystemLayout;
@@ -43,6 +43,7 @@ use crate::{BoxID, BoxInfo};
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod cpu;
+mod host_cpu;
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 pub(super) mod mounts;
 mod operations;
@@ -80,6 +81,9 @@ impl Drop for ChildGuard {
 // LIVE STATE
 // ============================================================================
 
+/// Timeout applied independently to guest `GetMetrics` and host `gvproxy /stats`.
+const METRICS_SOURCE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Live state - lazily initialized when VM is started.
 ///
 /// Contains all resources related to a running VM instance.
@@ -96,9 +100,6 @@ pub(crate) struct LiveState {
 
     /// Host-side network control backend (gvproxy ServicesMux client), owned
     /// beside `guest_session`. `None` when the box was created network-disabled.
-    /// Read via [`BoxImpl::network`]; the first caller lands with the outer
-    /// (SDK/CLI) layer — held now so the box owns the abstraction from birth.
-    #[allow(dead_code)]
     network: Option<Arc<dyn NetworkBackend>>,
 
     /// Port bindings confirmed while constructing this live VM. Retaining them
@@ -107,6 +108,7 @@ pub(crate) struct LiveState {
 
     // Metrics
     metrics: BoxMetricsStorage,
+    cpu: Mutex<host_cpu::CpuSampler>,
 
     // Disk resources (kept for lifecycle management)
     _container_rootfs_disk: Disk,
@@ -150,6 +152,7 @@ impl LiveState {
             network: network.map(Arc::from),
             published_ports,
             metrics,
+            cpu: Mutex::default(),
             _container_rootfs_disk: container_rootfs_disk,
             guest_rootfs_disk,
             #[cfg(target_os = "linux")]
@@ -920,6 +923,25 @@ impl BoxImpl {
             .await
     }
 
+    /// Invalidate in-flight host samples before resuming the VM.
+    pub(super) fn reset_cpu_window(&self) {
+        if let Some(live) = self.live.get() {
+            live.cpu.lock().reset();
+        }
+    }
+
+    /// CPU budget for host CPU percentages, following live CPU resizes.
+    fn cpu_budget_cores(&self) -> f64 {
+        self.state
+            .read()
+            .cpu_allocation
+            .map(|cpu| cpu.cores())
+            .or(self.config.options.cpus)
+            .unwrap_or(f64::from(
+                crate::runtime::constants::vm_defaults::DEFAULT_CPUS,
+            ))
+    }
+
     pub(crate) async fn metrics(&self) -> BoxliteResult<BoxMetrics> {
         // Check if box is stopped before proceeding (via stop() or runtime shutdown)
         if self.shutdown_token.is_cancelled() {
@@ -927,20 +949,70 @@ impl BoxImpl {
                 "Handle invalidated after stop(). Use runtime.get() to get a new handle.".into(),
             ));
         }
-        self.ensure_usable_without_rerunning_main("metrics")?;
 
-        let live = self.live_state().await?;
-        let raw = live.vm.metrics().await?;
+        // Never wake a Configured/Stopped/Paused box to read metrics.
+        let live = self.existing_live_state().await?;
 
-        Ok(BoxMetrics::from_storage(
-            &live.metrics,
-            raw.cpu_percent,
-            raw.memory_bytes,
-            None,
-            None,
-            None,
-            None,
-        ))
+        let guest_session = live.guest_session.clone();
+        let container_id = self.config.container.id.as_str().to_string();
+        let cpu_window = live.cpu.lock().window;
+        let cpu_fut = host_cpu::sample(&live.vm, self.id(), self.cpu_budget_cores());
+        let guest_fut = async move {
+            match tokio::time::timeout(METRICS_SOURCE_TIMEOUT, async {
+                let mut guest = guest_session.guest().await?;
+                guest.get_metrics(Some(container_id)).await
+            })
+            .await
+            {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(error)) => {
+                    tracing::debug!(%error, "guest GetMetrics failed; degrading guest metrics to None");
+                    None
+                }
+                Err(_) => {
+                    tracing::debug!("guest GetMetrics timed out; degrading guest metrics to None");
+                    None
+                }
+            }
+        };
+
+        let network = live.network.clone();
+        let net_fut = async move {
+            let net = network?;
+            match tokio::time::timeout(METRICS_SOURCE_TIMEOUT, net.stats()).await {
+                Ok(Ok(stats)) => Some(stats),
+                Ok(Err(error)) => {
+                    tracing::debug!(%error, "gvproxy /stats failed; degrading network metrics to None");
+                    None
+                }
+                Err(_) => {
+                    tracing::debug!("gvproxy /stats timed out; degrading network metrics to None");
+                    None
+                }
+            }
+        };
+
+        let (guest_metrics, net_stats, cpu) = tokio::join!(guest_fut, net_fut, cpu_fut);
+
+        let mut sample = LiveMetricsSample {
+            cpu_percent: cpu.and_then(|reading| live.cpu.lock().observe(cpu_window, reading)),
+            ..Default::default()
+        };
+        if let Some(gm) = guest_metrics {
+            sample.memory_bytes = gm.memory_used_bytes;
+            sample.memory_total_bytes = gm.memory_total_bytes;
+            sample.disk_used_bytes = gm.disk_used_bytes;
+            sample.disk_total_bytes = gm.disk_total_bytes;
+        }
+        if let Some(net) = net_stats {
+            // gvproxy BytesSent = host -> guest (Box RX); BytesReceived = guest -> host (Box TX).
+            sample.network_bytes_sent = Some(net.bytes_sent());
+            sample.network_bytes_received = Some(net.bytes_received());
+            sample.network_tcp_connections = Some(net.tcp_established());
+            sample.network_tcp_errors = Some(net.tcp_failed_connections());
+        }
+
+        Ok(BoxMetrics::from_storage(&live.metrics, sample))
     }
 
     pub(crate) async fn stop(&self) -> BoxliteResult<()> {
@@ -2467,6 +2539,8 @@ impl BoxImpl {
         let operation_ms = t_op.elapsed().as_millis() as u64;
 
         // Phase 4: SIGCONT — resume vCPUs (always, even if f() failed)
+        // Invalidate pending reads before the guest can respond or accept new samples.
+        self.reset_cpu_window();
         // SAFETY: Always send SIGCONT — harmless ESRCH if process already dead.
         unsafe {
             libc::kill(pid, libc::SIGCONT);
@@ -4087,6 +4161,10 @@ mod bootstrap_shutdown_tests;
 #[cfg(test)]
 #[path = "ssh_tests.rs"]
 mod ssh_tests;
+
+#[cfg(test)]
+#[path = "box_impl/tests/metrics.rs"]
+mod metrics_tests;
 
 #[cfg(test)]
 #[path = "tests/checkpoint_box_impl.rs"]

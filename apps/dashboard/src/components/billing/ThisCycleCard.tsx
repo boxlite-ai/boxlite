@@ -15,6 +15,9 @@ import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { formatAmount } from '@/lib/utils'
 import { differenceInCalendarDays, format } from 'date-fns'
 
+const METER_ROW =
+  'grid grid-cols-[1fr_auto] items-center gap-x-4 gap-y-2 font-mono text-meta max-sm:[&>:last-child]:col-span-2 sm:grid-cols-[120px_110px_1fr]'
+
 /**
  * What the card states about a cycle, as plain values — pure in
  * (plan, now) so the unlimited/canceled/downgrade branching is
@@ -93,14 +96,14 @@ export function ThisCycleCard() {
   const { unlimited, trialActive, daysLeft, ended, rollDay, window, note } = cycleFacts(plan, new Date(), plans ?? [])
 
   return (
-    <section>
+    <section className="[overflow-wrap:anywhere]">
       <SectionTitle title="This Cycle" count={`${plan.planName} · ${window}`} />
       <Panel>
-        <div className="flex flex-col gap-6 px-[22px] py-6 sm:flex-row sm:gap-14">
+        <div className="grid gap-5 p-5 sm:grid-cols-2 lg:grid-cols-3">
           <Metric
             label="Quota Remaining"
-            value={formatAmount(plan.quotaRemainingCents ?? 0)}
-            sub={unlimited ? 'unlimited quota' : `of ${formatAmount(plan.includedQuotaCents ?? 0)} included`}
+            value={plan.quotaRemainingCents === null ? 'Unlimited' : formatAmount(plan.quotaRemainingCents)}
+            sub={!unlimited && `of ${formatAmount(plan.includedQuotaCents ?? 0)} included`}
           />
           {ended ? (
             <Metric
@@ -117,21 +120,21 @@ export function ThisCycleCard() {
           )}
         </div>
 
-        {!unlimited && (
+        {plan.includedQuotaCents !== null && plan.includedQuotaCents > 0 && (
           <div className="border-t border-border px-[22px] py-4">
-            <div className="grid grid-cols-[1fr_auto] items-center gap-x-4 gap-y-2 font-mono text-meta max-sm:[&>:last-child]:col-span-2 sm:grid-cols-[100px_140px_1fr]">
-              <span className="font-sans uppercase tracking-[0.5px] text-muted-foreground">Quota used</span>
-              <span className="tabular-nums text-foreground">{formatAmount(plan.quotaConsumedCents)} used</span>
-              <SegmentedBar used={plan.quotaConsumedCents} limit={plan.includedQuotaCents ?? 0} />
+            <div className={METER_ROW}>
+              <span className="font-sans text-muted-foreground">Quota used</span>
+              <span className="tabular-nums">{formatAmount(plan.quotaConsumedCents)}</span>
+              <SegmentedBar used={plan.quotaConsumedCents} limit={plan.includedQuotaCents} />
             </div>
-            <PanelNote>Included in plan · resets each cycle · unused quota does not carry over</PanelNote>
+            <PanelNote>Unused quota expires at the end of each cycle.</PanelNote>
           </div>
         )}
 
         {concurrencyLimit != null && runningBoxes != null && (
           <div className="border-t border-border px-[22px] py-4">
-            <div className="grid grid-cols-[1fr_auto] items-center gap-x-4 gap-y-2 font-mono text-meta max-sm:[&>:last-child]:col-span-2 sm:grid-cols-[100px_140px_1fr]">
-              <span className="font-sans uppercase tracking-[0.5px] text-muted-foreground">Concurrent boxes</span>
+            <div className={METER_ROW}>
+              <span className="font-sans text-muted-foreground">Concurrent boxes</span>
               <span className="tabular-nums text-foreground">
                 {runningBoxes} / {concurrencyLimit}
               </span>

@@ -25,17 +25,18 @@ const buttonVariants = cva(
       variant: {
         default:
           'bg-primary text-primary-foreground hover:[&:not(:disabled)]:bg-primary/90 active:[&:not(:disabled)]:bg-primary/80',
-        destructive: 'bg-destructive-solid text-white hover:[&:not(:disabled)]:opacity-85',
+        destructive:
+          'bg-destructive-solid text-white hover:[&:not(:disabled)]:bg-[color-mix(in_srgb,hsl(var(--destructive-solid)),black_12%)]',
         outline: ['border-border bg-transparent text-foreground', NEUTRAL_FEEDBACK],
         secondary: [
           NEUTRAL_FEEDBACK,
           'border-border bg-secondary text-secondary-foreground hover:[&:not(:disabled)]:bg-accent',
         ],
         danger:
-          'border-border bg-transparent text-destructive hover:[&:not(:disabled)]:border-destructive hover:[&:not(:disabled)]:bg-destructive/10',
+          'border-border bg-transparent text-destructive-foreground hover:[&:not(:disabled)]:border-destructive hover:[&:not(:disabled)]:bg-destructive/10',
         quiet: ['text-muted-foreground', NEUTRAL_FEEDBACK],
         'quiet-danger':
-          'text-destructive hover:[&:not(:disabled)]:bg-destructive/10 aria-expanded:[&:not(:disabled)]:bg-destructive/10',
+          'text-destructive-foreground hover:[&:not(:disabled)]:bg-destructive/10 aria-expanded:[&:not(:disabled)]:bg-destructive/10',
         ghost: ['border-transparent', NEUTRAL_FEEDBACK],
         link: 'text-primary underline-offset-4 hover:[&:not(:disabled)]:underline',
       },

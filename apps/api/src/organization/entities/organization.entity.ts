@@ -179,6 +179,9 @@ export class Organization {
   @Column({ type: 'boolean', default: false })
   nestedVirtualizationEnabled = false
 
+  @Column({ type: 'boolean', default: false })
+  nativeVmmEnabled = false
+
   @Column({ name: 'app_hosting_permissions', type: 'text', array: true, default: () => "'{}'::text[]" })
   appHostingPermissions: OrganizationResourcePermission[]
 

@@ -1,0 +1,23 @@
+namespace consumer
+
+@tag("vm")
+test "local Box retains files and owns bounded command output" {
+    provide { boxlite.Native } {
+        let b = boxlite.SimpleBox.create("alpine:3.19")?
+        defer boxlite.SimpleBox.close(move b)?
+        assert !b.id().is_empty()
+        let created = b.exec("touch", ["/tmp/a b"])?
+        assert created.exit_code == 0
+        let result = b.exec("sh", ["-c", "test -f '/tmp/a b' || exit 1; printf 'λ\\000ok'; printf warn >&2; exit 7"])?
+        assert result.exit_code == 7
+        assert result.stdout == "λ\0ok"
+        assert result.stderr == "warn"
+
+        let opts = boxlite.ExecOptions { max_output_bytes: 1024 }
+        let prefix = std.text.repeat("a", 1023)
+        let clipped = b.exec("printf", ["%s", "${prefix}é"], opts)?
+        assert clipped.stdout_truncated && !clipped.stderr_truncated
+        assert clipped.stdout == "$prefix�"
+        assert result.stdout == "λ\0ok"
+    }
+}

@@ -41,6 +41,68 @@ fn attach_test_vm(bx: &BoxImpl, original: &BoxImpl, backend: &GvproxyBackend) {
 
 #[cfg(feature = "gvproxy")]
 #[tokio::test]
+async fn outbound_recovered_ipv4_with_unconfirmed_local_link() {
+    use crate::net::gvproxy::link;
+
+    // Keep the pending shim launch and local opt-in private to this test.
+    if std::env::var_os("BOXLITE_TEST_PENDING_LINK").is_none() {
+        let module = module_path!().split_once("::").unwrap().1;
+        let test = format!("{module}::outbound_recovered_ipv4_with_unconfirmed_local_link");
+        let launch = serde_json::json!({"ipv6_link": {
+            "challenge": "a".repeat(32),
+            "plan": {"interface":"eth0","guest":"fd12:3456:789a:1::2","gateway":"fd12:3456:789a:1::1"}
+        }});
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env("BOXLITE_TEST_PENDING_LINK", "1")
+            .env_remove("BOXLITE_GCP_NETWORK")
+            .env("BOXLITE_GUEST_DUAL_STACK", "1")
+            .env(link::SHIM_LINK, launch.to_string())
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
+    let original = &fixture.box_impl;
+    let _child = install_shim(original);
+    let socket = original.layout.net_backend_socket_path();
+    let backend = GvproxyBackend::from_config(&NetworkBackendConfig {
+        socket_path: socket.clone(),
+        outbound_disabled: false,
+        allow_net: vec![],
+        secrets: vec![],
+        ca_dir: original.layout.ca_dir(),
+        rate_limit: Default::default(),
+    });
+    let (_instance, _) = GvproxyInstance::from_config(&backend.spec()).unwrap();
+    let bx = reacquire(original);
+    let ipv4 = OutboundNetworkConfig {
+        allow_net: vec!["192.0.2.1".into()],
+        ..Default::default()
+    };
+    for policy in [ipv4.clone(), disabled(), ipv4] {
+        bx.update_outbound(policy.clone()).await.unwrap();
+        assert_eq!(backend.outbound().await.unwrap(), policy);
+        check_details(&bx, &policy).await;
+    }
+    assert!(!bx.live.initialized());
+    assert!(
+        link::inspect(&socket, bx.id().as_str())
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[cfg(feature = "gvproxy")]
+#[tokio::test]
 async fn outbound_recovery_replaces_legacy_rules_installed_at_boot() {
     let rules = [
         "api.example.com.:443",
@@ -108,6 +170,7 @@ struct ProxyState {
     writes: Vec<OutboundNetworkConfig>,
     read_error: Option<&'static str>,
     reject: Option<OutboundNetworkConfig>,
+    rejection: Option<&'static str>,
     applied: Option<Arc<tokio::sync::Barrier>>,
 }
 
@@ -138,7 +201,9 @@ impl NetworkBackend for Recorder {
             let mut proxy = self.0.lock().unwrap();
             proxy.writes.push(value.clone());
             if proxy.reject.as_ref() == Some(value) {
-                return Err(BoxliteError::Network("restore failed".into()));
+                return Err(BoxliteError::Network(
+                    proxy.rejection.unwrap_or("restore failed").into(),
+                ));
             }
             proxy.live = value.clone();
             proxy.applied.take()
@@ -1146,4 +1211,38 @@ async fn outbound_rejects_persisted_paused_box() {
     );
     assert_eq!(bx.state.read().status, BoxStatus::Paused);
     assert!(backend.0.lock().unwrap().writes.is_empty());
+}
+
+#[tokio::test]
+async fn outbound_native_replay_rejection_closes_live_network_only() {
+    for (reason, close) in [
+        ("native link unavailable before apply", true),
+        ("too many open files", false),
+    ] {
+        let (fixture, backend) = recording_box().await;
+        let bx = fixture.box_impl.as_ref();
+        let saved = OutboundNetworkConfig::default();
+        bx.update_outbound(saved.clone()).await.unwrap();
+        {
+            let mut proxy = backend.0.lock().unwrap();
+            proxy.reject = Some(saved.clone());
+            proxy.rejection = Some(reason);
+        }
+        reject_save(bx);
+        let candidate = OutboundNetworkConfig {
+            allow_net: vec!["test.example".into()],
+            ..Default::default()
+        };
+        let error = bx.update_outbound(candidate.clone()).await.unwrap_err();
+        check_details(bx, &saved).await;
+        let mut writes = vec![saved.clone(), candidate.clone(), saved];
+        if close {
+            writes.push(disabled());
+            assert_eq!(backend.outbound().await.unwrap(), disabled());
+        } else {
+            assert!(error.to_string().contains("live policy is uncertain"));
+            assert_eq!(backend.outbound().await.unwrap(), candidate);
+        }
+        assert_eq!(backend.0.lock().unwrap().writes, writes);
+    }
 }

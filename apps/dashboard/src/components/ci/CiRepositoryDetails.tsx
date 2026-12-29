@@ -133,7 +133,10 @@ export function CiRepositoryDetails({
         <ul className="divide-y divide-border/60 border-y border-border/60">
           {query.data.repositories.map((repo) => (
             <li key={repo.id} className="flex min-w-0 items-center justify-between gap-3 py-2.5">
-              <span className="min-w-0 truncate font-mono" title={`${repo.owner.login}/${repo.name}`}>
+              <span
+                className="min-w-0 whitespace-normal font-mono [overflow-wrap:anywhere]"
+                title={`${repo.owner.login}/${repo.name}`}
+              >
                 {repo.owner.login}/{repo.name}
               </span>
               <span className="shrink-0 text-muted-foreground">{repo.private ? 'Private' : 'Public'}</span>

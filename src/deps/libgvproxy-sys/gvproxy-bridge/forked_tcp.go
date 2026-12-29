@@ -3,9 +3,10 @@ package main
 // forked_tcp.go — TCP forwarder with AllowNet filtering + SNI/Host inspection.
 //
 // Fork of gvisor-tap-vsock@v0.8.7/pkg/services/forwarder/tcp.go.
-// Two paths:
-//   - Standard: IP/CIDR match or no filter → Dial (bounded by dialSem) → Accept → relay
-//   - Inspect: Accept → bounded TLS SNI or HTTP Host inspection → decide → Dial (bounded by dialSem) → relay
+// Address grants can use the standard path unless a hostname denial or
+// secret requires inspection. Bare hostname grants use HTTP on 80 and TLS
+// on 443. Port-qualified rules can require inspection on other ports.
+// Both paths bound upstream dials with dialSem.
 //
 // What the inspect path dials depends on what authorized the connection. An
 // IP/CIDR match dials the address the guest chose (NAT applied, as upstream
@@ -90,8 +91,7 @@ func resolveTCPDestination(localAddress tcpip.Address, nat map[tcpip.Address]tcp
 	}
 	natLock.Unlock()
 
-	addr4 := policyAddress.As4()
-	return net.IP(addr4[:]), dialAddress
+	return net.IP(policyAddress.AsSlice()), dialAddress
 }
 
 // tcpInspectRoute is the post-peek decision: what to do once the guest's
@@ -193,7 +193,7 @@ func TCPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 
 	return tcp.NewForwarder(s, 0, tcpForwarderMaxInFlight, func(r *tcp.ForwarderRequest) {
 		current := snapshot()
-		if current.policy.Mode == "disabled" {
+		if current.ingressClosed() || (current.recoveryGate != nil && current.state != "confirmed") {
 			r.Complete(true)
 			return
 		}
@@ -209,16 +209,28 @@ func TCPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 		// while the actual outbound dial uses any NAT-translated address (for example 127.0.0.1).
 		destIP, dialAddress := resolveTCPDestination(localAddress, nat, natLock)
 		destPort := r.ID().LocalPort
+		original, _ := netip.AddrFromSlice(destIP)
+		translated, _ := netip.AddrFromSlice(dialAddress.AsSlice())
+		if dialer.guard.denies(original) || dialer.guard.denies(translated) ||
+			(original.Unmap().Is6() && !dialer.nativeEligible(original)) {
+			r.Complete(true)
+			return
+		}
 		target := egressTarget{
-			PolicyIP:     netip.AddrFrom4(localAddress.As4()),
-			ConnectionIP: netip.AddrFrom4(dialAddress.As4()),
+			PolicyIP:     original.Unmap(),
+			ConnectionIP: translated.Unmap(),
 			Port:         destPort,
 			Protocol:     "tcp",
 		}
 
+		// Check NAT before SNI inspection can replace the original address.
+		if current.proxyDNS != nil && target.ConnectionIP.IsLoopback() {
+			r.Complete(true)
+			return
+		}
 		switch decideTCPRoute(destIP, destPort, filter, secretMatcher) {
 		case tcpRouteStandardForward:
-			standardForward(r, dialer.byAddress(target), dialSem)
+			standardForward(r, dialer.byAddress(target), dialer.setup, dialSem)
 			return
 		case tcpRouteInspect:
 			inspectAndForward(r, target, filter, dialer, ca, secretMatcher, dialSem)
@@ -238,7 +250,7 @@ func TCPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 // failures return a real RST (ECONNREFUSED) to the guest. The dialSem slot is
 // acquired non-blockingly before dialing and released immediately once dial
 // returns, before endpoint creation or relay begins.
-func standardForward(r *tcp.ForwarderRequest, dial upstreamDial, dialSem chan struct{}) {
+func standardForward(r *tcp.ForwarderRequest, dial upstreamDial, setup *routeWork, dialSem chan struct{}) {
 	releaseDialSlot, ok := acquireDialSlot(dialSem, r.ID().LocalAddress, r.ID().LocalPort, "")
 	if !ok {
 		r.Complete(true)
@@ -270,12 +282,22 @@ func standardForward(r *tcp.ForwarderRequest, dial upstreamDial, dialSem chan st
 	}
 	r.Complete(false)
 
+	// CreateEndpoint waits for the guest ACK. Never hold up a switch on
+	// that ACK, or hand a retired tunnel to a newly connected guest.
+	if setup != nil && !setup.acceptStream() {
+		ep.Abort()
+		outbound.Close()
+		return
+	}
+
 	remote := tcpproxy.DialProxy{
 		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
 			return outbound, nil
 		},
 	}
-	remote.HandleConn(gonet.NewTCPConn(&wq, ep))
+	guest := gonet.NewTCPConn(&wq, ep)
+	bindCloudPeer(outbound, guest)
+	remote.HandleConn(guest)
 }
 
 // inspectAndForward: Accept → Peek SNI/Host → decide → Dial → relay.
@@ -380,6 +402,7 @@ func inspectAndForward(r *tcp.ForwarderRequest, target egressTarget,
 		return
 	}
 
+	bindCloudPeer(outbound, guestConn)
 	// Step 5: Relay using tcpproxy.DialProxy (same as standardForward). The
 	// bufio.Reader wrapper replays the peeked bytes as DialProxy copies
 	// guest→server.

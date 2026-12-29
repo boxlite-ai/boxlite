@@ -27,7 +27,9 @@ export default function LoadingFallback() {
     <div className="workspace min-h-svh" data-sidebar={readSidebarExpanded() ? 'open' : 'closed'}>
       <div className="workspace-navigation" aria-hidden="true">
         <div className="workspace-identity max-lg:ml-10">
-          <ConsoleBrand />
+          <div className="console-identity">
+            <ConsoleBrand />
+          </div>
         </div>
       </div>
       <div className="workspace-content box-workspace flex-1">

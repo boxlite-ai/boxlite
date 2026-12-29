@@ -40,7 +40,11 @@ func mitmAndForward(guestConn net.Conn, hostname string, dial upstreamDial, ca *
 		ForceAttemptHTTP2: true,
 		TLSClientConfig:   resolveUpstreamTLS(hostname, upstreamTLSConfig...),
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return dial(ctx)
+			conn, err := dial(ctx)
+			if err == nil {
+				bindCloudPeer(conn, guestConn)
+			}
+			return conn, err
 		},
 	}
 

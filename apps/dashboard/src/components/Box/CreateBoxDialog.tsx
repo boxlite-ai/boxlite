@@ -15,7 +15,7 @@ import { Dialog, DialogDescription, DialogTitle, DialogTrigger } from '@/compone
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Switch } from '@/components/ui/switch'
 import { BoxPriceSummary } from './BoxPriceSummary'
-import { BoxSecrets, useBoxSecrets } from './BoxSecrets'
+import { BoxSecrets, useBoxSecrets, type Choice as BoxSecretChoice } from './BoxSecrets'
 import { RoutePath } from '@/enums/RoutePath'
 import { useCreateBoxMutation } from '@/hooks/mutations/useCreateBoxMutation'
 import { useConfig } from '@/hooks/useConfig'
@@ -44,7 +44,7 @@ const DEFAULTS = {
   cpu: 1,
   memory: 1,
   disk: 10,
-  autoStopIntervalSeconds: 900,
+  autoStopIntervalSeconds: 0,
 }
 
 const SUPPORT_EMAIL = 'support@boxlite.ai'
@@ -289,26 +289,6 @@ const SIZE_PRESETS = [
 type SizePresetId = (typeof SIZE_PRESETS)[number]['id']
 
 // ── Lifecycle ───────────────────────────────────────────────────────────────
-// Auto-stop and auto-delete are not two independent settings: the backend
-// measures both from the same `lastActivityAt` baseline (auto-stop-check /
-// auto-delete-check in box.manager.ts) and `validateLifecyclePolicy` rejects a
-// policy whose auto-delete is not strictly later than its auto-stop.
-//
-// So the UI models the delete as a *delay after the stop* and derives the
-// absolute value the API wants. That makes the constraint impossible to
-// violate by construction — the dialog never has to disable submission on a
-// cross-field error.
-//
-// This used to be four named preset chips ("Stop & delete" / "Stop & keep" /
-// "Always on" / "Custom") plus a hidden "Custom" panel with the real controls.
-// User feedback after two rounds: still confusing — the chips bundle two
-// independent questions (how long idle before stopping, whether to eventually
-// delete) into combo names you have to learn, and the real controls stay
-// invisible until you think to open "Custom". Two direct selects, always
-// visible, remove both problems: nothing to learn, nothing hidden. `0` is a
-// legitimate value here (not the "old field goes to 0 on empty input" bug
-// this replaced) because a dropdown can't be typed into — the failure mode
-// that made 0 dangerous in a free-text field doesn't exist for a fixed list.
 const STOP_OPTIONS = [
   { seconds: 0, label: 'Never' },
   { seconds: 300, label: '5 min' },
@@ -359,19 +339,13 @@ function splitDuration(seconds: number): { amount: number; unit: DurationUnitId 
 // the right. Picking "Custom…" swaps the dropdown for a small amount+unit
 // entry, scoped to this one field — not a second bundled-preset system, just
 // an escape hatch for a value the fixed list doesn't happen to cover.
-// `ariaLabel` stays constant across both the dropdown and the custom input,
-// and even as the visible `label` changes (Delete reads "…after stopping" vs
-// "…when idle" depending on Stop) — anything targeting the control needs one
-// stable handle regardless of which mode it's in.
 function SelectField({
   label,
-  ariaLabel,
   value,
   options,
   onChange,
 }: {
   label: string
-  ariaLabel: string
   value: number
   options: readonly { seconds: number; label: string }[]
   onChange: (seconds: number) => void
@@ -408,7 +382,7 @@ function SelectField({
             data-replay-field="duration"
             value={customText}
             inputMode="numeric"
-            aria-label={ariaLabel}
+            aria-label={label}
             onChange={(e) => setCustomText(e.target.value.replace(/[^0-9]/g, ''))}
             onBlur={(e) => commitCustom(e.target.value, customUnit)}
             onKeyDown={(e) => {
@@ -418,7 +392,7 @@ function SelectField({
           />
           <DropdownMenu>
             <DropdownMenuTrigger
-              aria-label={`${ariaLabel} unit`}
+              aria-label={`${label} unit`}
               className="flex min-w-[64px] items-center justify-between gap-1 border border-l-0 border-border bg-card px-[9px] py-[7px] font-mono text-meta text-muted-foreground outline-none data-[state=open]:border-brand"
             >
               <span data-replay-label={unitLabel}>{unitLabel}</span>
@@ -452,7 +426,7 @@ function SelectField({
       </span>
       <DropdownMenu>
         <DropdownMenuTrigger
-          aria-label={ariaLabel}
+          aria-label={label}
           className="flex min-w-[104px] items-center justify-between gap-2 border border-border bg-card px-[11px] py-[7px] font-mono text-meta text-foreground outline-none data-[state=open]:border-brand"
         >
           <span data-replay-label={current?.label}>{current?.label ?? formatLifecycleSeconds(value)}</span>
@@ -559,9 +533,11 @@ export const CreateBoxDialog = ({
   children,
   open: controlledOpen,
   onOpenChange,
+  onCloseAutoFocus,
   onCreated,
   prefillVolume,
   prefillImage,
+  prefillSecret,
 }: {
   className?: string
   /**
@@ -572,6 +548,7 @@ export const CreateBoxDialog = ({
   children?: ReactNode
   open?: boolean
   onOpenChange?: (open: boolean) => void
+  onCloseAutoFocus?: () => void
   onCreated?: (box: Box) => void
   /**
    * Volume id to pre-mount at /data. The API takes a name too and resolves
@@ -582,6 +559,8 @@ export const CreateBoxDialog = ({
   prefillVolume?: string
   /** Image reference to start from, as the Images page hands it over from a row. */
   prefillImage?: string
+  /** The Secrets page mounts a fresh open dialog for each selected row. */
+  prefillSecret?: BoxSecretChoice
 }) => {
   const navigate = useNavigate()
   const [internalOpen, setInternalOpen] = useState(false)
@@ -599,7 +578,8 @@ export const CreateBoxDialog = ({
     if (open && selectedOrganization?.id) void refreshLimits({ cancelRefetch: false })
   }, [open, selectedOrganization?.id, refreshLimits])
   const createBoxMutation = useCreateBoxMutation()
-  const secrets = useBoxSecrets(open)
+  const secrets = useBoxSecrets(open, prefillSecret)
+  const secretPicker = <BoxSecrets key={JSON.stringify([secrets.org, secrets.write])} selection={secrets} />
   const { data: availableVolumes = [] } = useVolumesQuery()
   const { data: catalogImages = [] } = useImagesQuery()
 
@@ -845,7 +825,7 @@ export const CreateBoxDialog = ({
     <Dialog open={open} onOpenChange={setOpen}>
       {children && <DialogTrigger asChild>{children}</DialogTrigger>}
 
-      <DialogContent className={cn('sm:max-w-[760px]', className)}>
+      <DialogContent className={cn('sm:max-w-[760px]', className)} onCloseAutoFocus={onCloseAutoFocus}>
         <DialogHeader>
           <DialogTitle data-replay-label="New Box">New Box</DialogTitle>
           <DialogDescription className="sr-only">Create a Box for your agent.</DialogDescription>
@@ -937,6 +917,8 @@ export const CreateBoxDialog = ({
               </div>
             </div>
           </div>
+
+          {prefillSecret && secretPicker}
 
           {/* size — pulled out of a collapsed "Advanced Options" whose only
               content was ever these three numbers. What a box can do and what
@@ -1091,7 +1073,7 @@ export const CreateBoxDialog = ({
             )}
           </fieldset>
 
-          <BoxSecrets key={JSON.stringify([secrets.org, secrets.write])} selection={secrets} />
+          {!prefillSecret && secretPicker}
 
           {/* volumes — the only moment a box and a volume can be connected:
               there is no attach/detach endpoint, so a running box can never
@@ -1148,7 +1130,6 @@ export const CreateBoxDialog = ({
             <div className="flex flex-col gap-[9px]">
               <SelectField
                 label="Stop when idle"
-                ariaLabel="Stop when idle"
                 value={stopSeconds}
                 options={STOP_OPTIONS}
                 onChange={setStopSeconds}
@@ -1158,11 +1139,13 @@ export const CreateBoxDialog = ({
                   activity (the REST proxy, the WS attach and the preview
                   proxy's last-activity ping). Nothing running *inside* the box
                   touches it, so a long job is not self-protecting. */}
-              {stopSeconds > 0 && (
+              {stopSeconds > 0 ? (
                 <PanelNote>
                   Idle means no SDK, terminal or preview traffic. Work running inside the box does not count — a long
                   job can be stopped mid-run.
                 </PanelNote>
+              ) : (
+                <PanelNote>Idle boxes keep running and may incur charges until you stop or delete them.</PanelNote>
               )}
 
               {/* Not indented under Stop: a manually-stopped box still needs
@@ -1172,20 +1155,15 @@ export const CreateBoxDialog = ({
                 <span className="font-sans text-meta font-medium">Wake on access</span>
                 <Switch aria-label="Wake on access" checked={autoResume} onCheckedChange={setAutoResumeEnabled} />
               </div>
-              {/* Wake is served by the API's own REST/WS proxy
-                  (box-auto-resume.service). The preview proxy only pings
-                  last-activity, so preview traffic keeps a *running* box alive
-                  but cannot bring a stopped one back. */}
               <PanelNote>
-                SDK exec, file operations and terminal attach wake a stopped box. Preview URL traffic keeps a running
-                box alive but cannot wake a stopped one.
+                When enabled, SDK commands, file operations, terminal sessions and preview requests can wake a stopped
+                box.
               </PanelNote>
 
               {/* Expressed relative to the stop it follows, not as its own
                   absolute threshold — see the `autoDelete` derivation above. */}
               <SelectField
-                label={stopSeconds > 0 ? 'Delete after stopping' : 'Delete when idle'}
-                ariaLabel="Delete after stopping"
+                label="Delete after stopping"
                 value={deleteDelaySeconds}
                 options={DELETE_DELAY_OPTIONS}
                 onChange={setDeleteDelaySeconds}

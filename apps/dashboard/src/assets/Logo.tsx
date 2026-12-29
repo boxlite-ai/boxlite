@@ -8,6 +8,8 @@ import boxliteIconOnLight from './boxlite-icon-on-light.svg'
 import boxliteIconOnDark from './boxlite-icon-on-dark.svg'
 import boxliteLogoOnLight from './boxlite-on-light.svg'
 import boxliteLogoOnDark from './boxlite-on-dark.svg'
+import wordmarkOnLight from './boxlite-word-on-light.svg'
+import wordmarkOnDark from './boxlite-word-on-dark.svg'
 
 type LogoProps = {
   className?: string
@@ -45,7 +47,8 @@ export function ConsoleBrand() {
   return (
     <span className="console-brand">
       <Logo decorative className="size-full" />
-      <span>BoxLite</span>
+      <img src={wordmarkOnLight} alt="BoxLite" className="h-4 w-auto dark:hidden" />
+      <img src={wordmarkOnDark} alt="BoxLite" className="hidden h-4 w-auto dark:block" />
     </span>
   )
 }

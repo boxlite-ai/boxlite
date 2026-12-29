@@ -347,6 +347,7 @@ rm -rf /tmp/awscliv2.zip /tmp/aws`,
             apiUrl: apiUrl as string,
             otlpUrl: otlpUrl as string,
             runnerEnv: runnerEnv as string,
+            boxMetricsEnabled: !!request.environment.BOX_METRICS_ENDPOINT,
           }),
       )
       previousUpgrade = new command.local.Command(

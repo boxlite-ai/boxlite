@@ -175,8 +175,18 @@ class AgentItem(TypedDict):
     truncated: bool
 
 
+class AgentTurnSummary(TypedDict):
+    """Whether one turn waits, runs, or how it ended."""
+
+    id: str
+    status: AgentTurnStatus
+    text: str | None
+    error: str | None
+
+
 class AgentItemPage(TypedDict):
     items: list[AgentItem]
+    turns: list[AgentTurnSummary]
     next_page_token: str | None
 
 

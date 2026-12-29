@@ -292,6 +292,13 @@ mod tests {
         {
             Err(tonic::Status::unimplemented("test fake"))
         }
+
+        async fn get_metrics(
+            &self,
+            _: tonic::Request<boxlite_shared::GetMetricsRequest>,
+        ) -> Result<tonic::Response<boxlite_shared::GetMetricsResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("test fake"))
+        }
     }
 
     async fn serve_fake(

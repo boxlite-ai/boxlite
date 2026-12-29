@@ -171,7 +171,7 @@ describe('BoxLite lifecycle policy mapper', () => {
     expect(response.auto_resume).toBe(false)
   })
 
-  it('defaults auto_resume to true when missing', () => {
+  it('defaults missing lifecycle fields to no idle shutdown and wake on access', () => {
     const response = boxToBoxResponse({
       id: 'box-1',
       name: 'demo',
@@ -179,6 +179,7 @@ describe('BoxLite lifecycle policy mapper', () => {
       labels: {},
     } as any)
 
+    expect(response.auto_stop).toBe(0)
     expect(response.auto_resume).toBe(true)
   })
 })

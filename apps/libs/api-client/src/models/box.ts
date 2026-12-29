@@ -67,6 +67,14 @@ export interface Box {
      */
     'image'?: string;
     /**
+     * Saved ENTRYPOINT override on organization Box detail reads. Empty means no override.
+     */
+    'entrypoint'?: Array<string>;
+    /**
+     * Saved CMD override on organization Box detail reads. Empty means no override.
+     */
+    'cmd'?: Array<string>;
+    /**
      * The CPU quota for the box
      */
     'cpu': number;

@@ -40,8 +40,7 @@ import { generatePath, Link, useNavigate, useParams } from 'react-router-dom'
 import { toast } from 'sonner'
 
 const TAG_GRID = 'grid grid-cols-[minmax(0,0.8fr)_minmax(0,1.6fr)_minmax(0,1fr)_80px] items-center gap-6'
-const VERSION_GRID =
-  'grid min-w-[700px] grid-cols-[minmax(300px,1.8fr)_minmax(100px,0.8fr)_90px_110px] items-center gap-4'
+const VERSION_GRID = 'grid grid-cols-[minmax(300px,1.8fr)_minmax(100px,0.8fr)_90px_110px] items-center gap-4'
 const BOX_GRID = 'grid grid-cols-3 items-center gap-6'
 const HISTORY_GRID =
   'grid grid-cols-[minmax(0,0.7fr)_minmax(0,1.4fr)_minmax(0,0.9fr)_minmax(0,0.6fr)] items-center gap-6'
@@ -74,7 +73,7 @@ function DetailSection({ title, count, right }: { title: string; count?: React.R
 }
 
 function HeaderRow({ grid, children }: { grid: string; children: React.ReactNode }) {
-  return <div className={cn(grid, 'resource-list-head')}>{children}</div>
+  return <div className={cn(grid, 'resource-list-head record-head')}>{children}</div>
 }
 
 function EmptyRow({ children }: { children: React.ReactNode }) {
@@ -170,7 +169,10 @@ const ImageDetails: React.FC = () => {
       {image && (
         <>
           <header className="resource-page-header">
-            <h1 className="resource-title min-w-0 flex-auto truncate" title={image.name}>
+            <h1
+              className="resource-title min-w-0 flex-auto [overflow-wrap:anywhere] [&_[data-part=name]]:inline-block [&_[data-part=name]]:max-w-full"
+              title={image.name}
+            >
               <TechnicalText value={image.name} />
             </h1>
             <AsciiButton onClick={() => setCodeRef(imageStartRef(image))}>View SDK example</AsciiButton>
@@ -243,17 +245,19 @@ const ImageDetails: React.FC = () => {
                       <span>Created</span>
                     </HeaderRow>
                     {boxes.map((box) => (
-                      <div key={box.id} className={cn(BOX_GRID, 'resource-list-row')}>
+                      <div key={box.id} className={cn(BOX_GRID, 'resource-list-row record-row')}>
                         <Link
                           to={generatePath(RoutePath.BOX_DETAILS, { boxId: box.id })}
                           className="truncate font-mono text-meta font-medium text-foreground hover:underline"
                         >
                           {box.name}
                         </Link>
-                        <span title={box.errorReason}>
+                        <span data-field="State" title={box.errorReason}>
                           <BoxStatusIndicator box={box} />
                         </span>
-                        <span className="font-mono text-meta text-muted-foreground">{timeAgo(box.createdAt)}</span>
+                        <span data-field="Created" className="font-mono text-meta text-muted-foreground">
+                          {timeAgo(box.createdAt)}
+                        </span>
                       </div>
                     ))}
                   </>
@@ -278,20 +282,27 @@ const ImageDetails: React.FC = () => {
                   image.history.map((event) => (
                     <div
                       key={`${event.aliasName}-${event.createdAt}-${event.toVersionId}`}
-                      className={cn(HISTORY_GRID, 'resource-list-row')}
+                      className={cn(HISTORY_GRID, 'resource-list-row record-row')}
                     >
                       <span className="truncate font-mono text-meta text-foreground">{event.aliasName}</span>
-                      <span className="truncate font-mono text-meta text-muted-foreground" title={event.toDigest}>
+                      <span
+                        data-field="Pinned to"
+                        className="truncate font-mono text-meta text-muted-foreground"
+                        title={event.toDigest}
+                      >
                         {shortDigest(event.toDigest)}
                       </span>
                       {/* No actor: the first pull of that tag pinned it. */}
                       <span
+                        data-field="By"
                         title={event.actorId ?? undefined}
                         className="truncate font-mono text-meta text-muted-foreground"
                       >
                         {event.actorId ? (membersById.get(event.actorId) ?? 'a member') : 'first pull'}
                       </span>
-                      <span className="font-mono text-meta text-muted-foreground">{timeAgo(event.createdAt)}</span>
+                      <span data-field="When" className="font-mono text-meta text-muted-foreground">
+                        {timeAgo(event.createdAt)}
+                      </span>
                     </div>
                   ))
                 )}
@@ -430,20 +441,25 @@ function TagsSection({
           const version = versionOf(alias)
           const event = pinnedAt(alias)
           return (
-            <div key={alias} className={cn(TAG_GRID, 'resource-list-row')}>
+            <div key={alias} className={cn(TAG_GRID, 'resource-list-row record-row')}>
               <span className="truncate font-mono text-meta font-medium text-foreground">{alias}</span>
-              <span className="truncate font-mono text-meta text-muted-foreground" title={version?.digest}>
+              <span
+                data-field="Pinned to"
+                className="truncate font-mono text-meta text-muted-foreground"
+                title={version?.digest}
+              >
                 {version ? shortDigest(version.digest) : '—'}
               </span>
-              <span className="font-mono text-meta text-muted-foreground">
+              <span data-field="Since" className="font-mono text-meta text-muted-foreground">
                 {event ? `${timeAgo(event.createdAt)}${event.actorId ? '' : ' on first pull'}` : '—'}
               </span>
-              <div className="flex justify-end">
+              <div className="record-actions flex justify-end">
                 {canWrite && (
                   <AsciiButton
                     variant="quiet-danger"
                     size="sm"
                     type="button"
+                    aria-label={`Unpin ${alias}`}
                     onClick={() => onUnpin(alias)}
                     title="Release this tag; running Boxes keep their version"
                     disabled={busy}
@@ -467,13 +483,13 @@ function VersionRow({ image, version }: { image: ImageDetail; version: ImageVers
     : null
 
   return (
-    <div className={cn(VERSION_GRID, 'resource-list-row')}>
+    <div className={cn(VERSION_GRID, 'resource-list-row record-row')}>
       <div className="flex min-w-0 items-center gap-3">
         <Dialog>
           <DialogTrigger asChild>
             <button
               type="button"
-              aria-label={`View version ${version.digest}`}
+              aria-label={`View version ${shortDigest(version.digest)}`}
               title={version.digest}
               className="min-w-0 truncate text-left font-mono text-meta text-foreground underline-offset-4 hover:underline"
             >
@@ -523,14 +539,18 @@ function VersionRow({ image, version }: { image: ImageDetail; version: ImageVers
           </Tooltip>
         )}
       </div>
-      <span className="truncate font-mono text-meta text-muted-foreground" title={version.aliases.join(', ')}>
+      <span
+        data-field="Tags"
+        className="truncate font-mono text-meta text-muted-foreground"
+        title={version.aliases.join(', ')}
+      >
         {version.aliases.length > 0 ? version.aliases.join(', ') : '—'}
       </span>
-      <span className="font-mono text-meta tabular-nums text-muted-foreground">
+      <span data-field="Size" className="font-mono text-meta tabular-nums text-muted-foreground">
         <FormattedBytes bytes={version.sizeBytes} />
       </span>
       {/* Older records have unknown last-start times, not a confirmed "never". */}
-      <span className="font-mono text-meta text-muted-foreground">
+      <span data-field="Last started" className="font-mono text-meta text-muted-foreground">
         {version.lastUsedAt ? timeAgo(version.lastUsedAt) : '—'}
       </span>
     </div>

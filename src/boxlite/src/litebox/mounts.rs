@@ -146,6 +146,7 @@ pub(crate) fn target_key(target: &Path) -> BoxliteResult<String> {
 /// Persistent directory mounts of a box, reached through [`LiteBox::mount`](super::LiteBox::mount).
 #[derive(Clone)]
 pub struct MountHandle {
+    usage: crate::telemetry::usage::Usage,
     backend: Arc<dyn BoxBackend>,
 }
 
@@ -159,21 +160,34 @@ impl fmt::Debug for MountHandle {
 
 impl MountHandle {
     /// Retain the backend without starting it; the backend decides support.
-    pub(super) fn new(backend: Arc<dyn BoxBackend>) -> Self {
-        Self { backend }
+    pub(super) fn new(
+        backend: Arc<dyn BoxBackend>,
+        usage: &crate::telemetry::usage::Usage,
+    ) -> Self {
+        Self {
+            usage: usage.clone(),
+            backend,
+        }
     }
 
     /// Save a declaration, of a host directory or a managed volume. A stopped box
     /// returns [`MountState::Configured`]. A running box returns [`MountState::Mounted`]
     /// after guest confirmation and commit.
     pub async fn add(&self, options: MountOptions) -> BoxliteResult<MountInfo> {
-        self.backend.mount_add(options).await
+        let keys = crate::telemetry::usage::options::mount(&options);
+        self.backend
+            .mount_add(options)
+            .await
+            .inspect(|_| self.usage.count(&keys))
     }
 
     /// Remove the declaration at `target`. On a running box the guest detaches the
     /// mount lazily, preserving open descriptors. A missing target returns `NotFound`.
     pub async fn remove(&self, target: impl AsRef<Path>) -> BoxliteResult<()> {
-        self.backend.mount_remove(target.as_ref()).await
+        self.backend
+            .mount_remove(target.as_ref())
+            .await
+            .inspect(|_| self.usage.count(&["mount.remove"]))
     }
 
     /// Return only the two mount fields that a local disk export would write.
@@ -194,11 +208,17 @@ impl MountHandle {
 
     /// Read effective declarations and current delivery progress from the store.
     pub async fn list(&self) -> BoxliteResult<Vec<MountInfo>> {
-        self.backend.mount_list().await
+        self.backend
+            .mount_list()
+            .await
+            .inspect(|_| self.usage.count(&["mount.list"]))
     }
 
     /// Read the latest committed entry at `target`, or `None` if it is absent.
     pub async fn get(&self, target: impl AsRef<Path>) -> BoxliteResult<Option<MountInfo>> {
-        self.backend.mount_get(target.as_ref()).await
+        self.backend
+            .mount_get(target.as_ref())
+            .await
+            .inspect(|_| self.usage.count(&["mount.get"]))
     }
 }

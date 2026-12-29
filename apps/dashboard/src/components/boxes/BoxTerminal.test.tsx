@@ -8,6 +8,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BoxliteError } from '@/api/errors'
+import type { IBuffer, ILink, ILinkProvider } from '@xterm/xterm'
 import { BoxTerminal } from './BoxTerminal'
 
 const mocks = vi.hoisted(() => ({
@@ -25,6 +26,9 @@ const mocks = vi.hoisted(() => ({
   options: { fontSize: 13, disableStdin: false, fontFamily: '' },
   input: undefined as ((data: string) => void) | undefined,
   resized: undefined as (() => void) | undefined,
+  buffer: undefined as IBuffer | undefined,
+  osc: undefined as ((data: string) => boolean) | undefined,
+  links: undefined as ILinkProvider | undefined,
 }))
 
 vi.mock('@/hooks/useApi', () => ({ useApi: () => mocks.api }))
@@ -69,6 +73,17 @@ vi.mock('@xterm/xterm', () => ({
     }
     dispose() {
       mocks.dispose()
+    }
+    parser = {
+      registerOscHandler(id: number, handler: (data: string) => boolean) {
+        if (id === 52) mocks.osc = handler
+      },
+    }
+    registerLinkProvider(provider: ILinkProvider) {
+      mocks.links = provider
+    }
+    get buffer() {
+      return { active: mocks.buffer }
     }
     onResize(callback: () => void) {
       mocks.resized = callback
@@ -115,12 +130,12 @@ describe('BoxTerminal', () => {
 
   beforeAll(() => {
     ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
-    vi.stubGlobal('WebSocket', Object.assign(FakeSocket, { OPEN: 1 }))
     Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() })
   })
 
   beforeEach(() => {
     vi.clearAllMocks()
+    vi.stubGlobal('WebSocket', Object.assign(FakeSocket, { OPEN: 1 }))
     Object.defineProperty(document, 'fonts', { configurable: true, value: { ready: Promise.resolve() } })
     frames = new Map()
     let nextFrame = 0
@@ -160,6 +175,7 @@ describe('BoxTerminal', () => {
     act(() => root.unmount())
     container.remove()
     vi.useRealTimers()
+    vi.unstubAllGlobals()
     vi.restoreAllMocks()
     document.documentElement.style.removeProperty('--font-mono')
     document.body.style.overflow = ''
@@ -186,6 +202,75 @@ describe('BoxTerminal', () => {
   function reconnect() {
     act(() => [...container.querySelectorAll('button')].find((button) => button.textContent === 'Reconnect')!.click())
   }
+
+  describe('running a program in place of a shell', () => {
+    beforeEach(async () => {
+      Object.assign(mocks, { osc: undefined, links: undefined, line: '' })
+      act(() => root.render(<BoxTerminal boxId="box-1" command="exec sh open" />))
+      await settle()
+    })
+
+    it('runs the program, and offers to open it again once it ends', async () => {
+      expect(mocks.api.startTerminalExec).toHaveBeenCalledWith('org-1', 'box-1', 'exec sh open')
+      const socket = open()
+      act(() => socket.onmessage?.({ data: JSON.stringify({ type: 'exit', exit_code: 0 }) }))
+      const again = [...container.querySelectorAll('button')].find((button) => button.textContent === 'Open again')
+      act(() => again?.click())
+      await settle()
+      expect(mocks.api.startTerminalExec).toHaveBeenCalledTimes(2)
+      expect(mocks.api.startTerminalExec).toHaveBeenLastCalledWith('org-1', 'box-1', 'exec sh open')
+    })
+
+    it('copies what the program asks to, and never tells it what the clipboard holds', () => {
+      const clipboard = { writeText: vi.fn().mockResolvedValue(undefined), readText: vi.fn() }
+      vi.stubGlobal('navigator', Object.assign(Object.create(navigator), { clipboard }))
+      expect(mocks.osc?.('c;aHR0cHM6Ly9leGFtcGxlLmNvbS/DqQ==')).toBe(true)
+      expect(clipboard.writeText.mock.calls).toEqual([['https://example.com/é']])
+      expect(mocks.osc?.('c;?')).toBe(true)
+      expect(clipboard.writeText).toHaveBeenCalledTimes(1)
+      expect(clipboard.readText).not.toHaveBeenCalled()
+    })
+
+    // The columns that a real terminal gives each character.
+    const show = async (text: string) => {
+      const { Terminal } = await vi.importActual<typeof import('@xterm/xterm')>('@xterm/xterm')
+      const terminal = new Terminal({ cols: 80, rows: 5 })
+      await new Promise<void>((written) => terminal.write(text, written))
+      mocks.buffer = terminal.buffer.active
+    }
+
+    it.each([
+      ['wide characters', '中'.repeat(12) + ' https://example.com now', 26, 44],
+      ['combining characters', 'e\u0301'.repeat(12) + ' https://example.com now', 14, 32],
+      ['nothing, up to the edge', ' '.repeat(61) + 'https://example.com', 62, 80],
+    ])('finds an address after %s', async (_, text, start, end) => {
+      await show(text)
+      const found = vi.fn()
+      mocks.links?.provideLinks(1, found)
+      expect(found.mock.calls[0][0]).toMatchObject([
+        { text: 'https://example.com', range: { start: { x: start, y: 1 }, end: { x: end, y: 1 } } },
+      ])
+    })
+
+    it('opens an address in a new tab that cannot reach this page', async () => {
+      const openTab = vi.spyOn(window, 'open').mockReturnValue(null)
+      await show('\r\n\r\nGo to https://example.com/a?b=c now')
+      let links: ILink[] | undefined
+      mocks.links?.provideLinks(3, (found) => (links = found))
+      expect(links).toMatchObject([
+        { text: 'https://example.com/a?b=c', range: { start: { x: 7, y: 3 }, end: { x: 31, y: 3 } } },
+      ])
+      links?.[0].activate({} as MouseEvent, links[0].text)
+      expect(openTab).toHaveBeenCalledWith('https://example.com/a?b=c', '_blank', 'noopener,noreferrer')
+    })
+  })
+
+  it('leaves the clipboard to the person in a shell', async () => {
+    Object.assign(mocks, { osc: undefined, links: undefined })
+    render()
+    await settle()
+    expect([mocks.osc, mocks.links]).toEqual([undefined, undefined])
+  })
 
   it('loads the configured font without replacing the active shell', async () => {
     let loaded!: (faces: FontFace[]) => void
@@ -589,6 +674,39 @@ describe('BoxTerminal', () => {
     expect(mocks.api.killTerminalExec).not.toHaveBeenCalled()
     expect(mocks.clear).not.toHaveBeenCalled()
     expect(mocks.dispose).not.toHaveBeenCalled()
+  })
+
+  it('fits the maximized shell above the mobile keyboard and releases the viewport on restore', async () => {
+    const viewport = Object.assign(new EventTarget(), { height: 370, offsetTop: 0, scale: 1 })
+    vi.stubGlobal('visualViewport', viewport)
+    render()
+    await settle()
+    open()
+    const region = container.querySelector<HTMLElement>('[aria-label="Box terminal"]')
+    if (!region) throw new Error('Missing terminal region')
+    const screen = region.querySelector('[data-testid="terminal-screen"]')
+    await act(async () => region.querySelector<HTMLButtonElement>('[aria-label="Maximize terminal"]')?.click())
+    expect(region.style.height).toBe('370px')
+    expect(region.querySelector('[role="status"]')?.textContent).toBe('Connected')
+    viewport.offsetTop = 24
+    viewport.dispatchEvent(new Event('scroll'))
+    expect(region.style.top).toBe('24px')
+    viewport.scale = 2
+    viewport.dispatchEvent(new Event('resize'))
+    expect(region.style.height).toBe('')
+    expect(region.style.top).toBe('')
+    viewport.scale = 1
+    viewport.height = 210
+    viewport.dispatchEvent(new Event('resize'))
+    expect(region.style.height).toBe('210px')
+    await act(async () => region.querySelector<HTMLButtonElement>('[aria-label="Restore terminal"]')?.click())
+    viewport.dispatchEvent(new Event('resize'))
+    viewport.dispatchEvent(new Event('scroll'))
+    expect(region.style.height).toBe('')
+    expect(region.style.top).toBe('')
+    expect(region.querySelector('[data-testid="terminal-screen"]')).toBe(screen)
+    expect(FakeSocket.instances).toHaveLength(1)
+    expect(mocks.api.startTerminalExec).toHaveBeenCalledTimes(1)
   })
 
   it('returns keyboard focus from maximized xterm to Restore without consuming Escape or Tab', async () => {

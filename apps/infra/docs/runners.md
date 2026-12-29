@@ -117,7 +117,7 @@ the private tunnel without publishing port 47098.
 Run `make test:apps:infra:mdeploy` with GNU coreutils and
 `BOXLITE_TEST_CODEX_ARCHIVE` set to the pinned archive to test publication
 and offline reuse. Run `make test:integration:codex` with
-`BOXLITE_TEST_CODEX_BINARY` pointing at the corresponding Linux executable
+`BOXLITE_TEST_CODEX_BINARY` pointing at `bin/codex` in the unpacked package
 for the local VM architecture to test the protocol without model charges.
 With Codex CLI 0.177.4 on PATH, run `make test:unit:codex-schema` to
 check captured adapter requests against the CLI's generated v2 schemas.
@@ -139,7 +139,7 @@ Investigate corrupt objects before restoring verified bytes. Never replace a liv
 
 1. Record the infrastructure SHA, Runner identity, image and both agent versions. Check the stage deployer can list, create and read the pinned objects.
 2. Check each zone’s current OS Config revision and both agent compliance reports on existing and newly provisioned hosts. Verify the Runner service account can read the objects under `runner/`.
-3. Check `codex-package.json`, `bin/`, `codex-path/rg` and `codex-resources/bwrap` under `codex/`. A successful version check alone cannot prove sandboxed commands work.
+3. Check `codex-package.json`, `bin/`, `codex-path/rg` and `codex-resources/bwrap` under `codex/`. A successful version check alone cannot prove that Codex can run commands.
 4. Verify the read-only mount and both adapters on a fresh Box and after a restart. Boxes with the fixed bind pick up the local files on the next boot. Recreate only Boxes that lack the bind and need managed agents.
 
 With the cloud E2E environment configured, set `BOXLITE_E2E_AGENT_SECRET` to an organization secret that supplies `OPENAI_API_KEY` for api.openai.com.
@@ -231,18 +231,91 @@ Runner environment convergence retains the target stage settings once their rewr
 is verified. A restart failure reports failure and requires service-log diagnosis;
 it does not restore previous endpoints that may no longer serve the stage.
 
-New Boxes inherit this kernel, including ordinary unprivileged Boxes. Docker still
-requires the separate guest privilege option. Each Box retains its prepared kernel
-across stop/start; changing the runner setting affects subsequently created Boxes.
-Runtime construction validates that the configured kernel is an absolute readable file.
+New Boxes using the Runner default inherit this kernel, including unprivileged
+Boxes. [Organization-selected Native Boxes](../../runner/README.md#native-vmm-selection)
+boot the kernel and initramfs embedded in the shim. Docker requires the separate
+guest privilege option.
+
+Each Box retains its prepared kernel across stops and starts. Changing the runner
+setting affects subsequent creations using the Runner default. Runtime
+construction validates that the configured kernel is an absolute readable file.
 
 For a self-hosted runner, set `BOXLITE_KERNEL_PATH` to an installed compatible kernel
-before starting the service. Leaving it unset keeps the bundled firmware default.
+before starting the service. Leaving it unset keeps the bundled libkrun firmware default.
 Keep it configured while managing existing custom-kernel Boxes so their runtime
 retains the feature opt-in required to restart them.
 Custom-kernel selection is a local runtime capability; REST clients cannot supply
 host kernel paths. See the [custom-kernel guide](../../../docs/guides/custom-kernel.md)
 for SDK opt-in and kernel persistence.
+
+## Runner networking
+
+GCP Runners default to private IPv4 and Cloud NAT. The deployment generates
+`BOXLITE_GCP_NETWORK` from the stage and Runner subnet prefixes for both
+new hosts and OS Config upgrades.
+
+Do not set it through Runner overrides.
+Use this scope for managed v2 Runners even for IPv4-only operation.
+
+Keep `deploy.runners.externalIpv6` off until the stage permits public IPv6
+and the pinned kernel and Guest have passed dev validation. For a dev trial,
+enable it on an isolated fleet.
+
+Check the preview for unexpected replacements,
+disk changes and effects on other workloads.
+
+The opt-in adds a deny-all IPv6 ingress rule at priority 65534 before
+enabling the subnet and Premium IPv6 on Runner interfaces. Check higher
+priority exceptions, unsolicited inbound traffic, return traffic and path
+MTU.
+
+Verify both allowed and denied TCP and UDP traffic on the pinned kernel.
+
+The host probe checks the expected kernel, an assigned source in the managed
+/64 and a live route on the Runner interface. A retained Box kernel is checked
+separately. Rebuild incompatible
+warm Boxes before returning hosts to service.
+
+For existing hosts, verify that both service startup and upgrades supply
+the generated network scope. An old startup script can drop the settings
+on reboot even when the current service is healthy. Check the scope after
+a restart before admitting that host.
+
+On fleets that require the full set of service subnets, run `runner:update`
+with unchanged IPv4 settings first. Verify that every batch accepts both
+formats before applying compact settings or adding `runner_ipv6`.
+
+Reacquire a running IPv4 Box after opt-in. Verify that an IPv4 update,
+disable and stop still work, and that a native IPv6 rule fails without
+changing the live or saved policy. Repeat disable after route loss.
+
+Before downgrading, pause launches and restore full settings. Keep the
+compatible readers until all running shims match the older reader's
+format and Runner prefixes. Drain incompatible shims first.
+
+The network scope selects the native IPv6 uplink. It does not isolate
+destinations on the Runner or other deployment subnets. Review firewall
+rules and Box policies before enabling connectivity.
+
+Both address families use UDPProxy with a 90-second idle timeout. Monitor
+host socket counts and memory under sustained traffic. Active flows can
+consume host resources outside the Guest memory limit.
+
+On a Linux test host with iproute2 and permission to create network
+namespaces and veth pairs, run `make test:integration:gvproxy`. It checks
+TCP and UDP peer addresses, device binding, loss of the source or route,
+and reconnection in isolated namespaces. Repeat the traffic checks on dev
+before enabling IPv6 elsewhere.
+
+For an incompatible upgrade or rollback, isolate the hosts from placement,
+direct work, background restarts and pool replenishment. Check pending jobs,
+startup receipts, saved Boxes and running shims before proceeding. Keep hosts
+isolated through health checks and verify the binary and configuration
+together after any rollback.
+
+Existing hosts retain the startup script from their creation. After a reboot
+it can run an older binary or restore stale settings before OS Config
+converges. This rollout does not close that window.
 
 ## Host THP
 

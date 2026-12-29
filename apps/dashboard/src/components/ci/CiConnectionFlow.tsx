@@ -302,7 +302,7 @@ export function CiConnectionFlow({
           <DialogFooter>
             <AsciiButton onClick={close}>
               <ArrowLeft className="size-4" />
-              Back to Connects
+              Back to GitHub connections
             </AsciiButton>
           </DialogFooter>
         </DialogContent>

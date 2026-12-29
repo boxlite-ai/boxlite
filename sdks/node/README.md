@@ -67,6 +67,9 @@ with an unsupported-operation error.
 
 ## Installation
 
+Usage reporting is on by default across backends. Set `BOXLITE_TELEMETRY=off`
+before using BoxLite to disable it. See [what is sent and how to opt out](../../docs/concepts/telemetry.md).
+
 ```bash
 npm install @boxlite-ai/boxlite
 ```
@@ -233,6 +236,37 @@ deployments such as the local `boxlite serve` reference server.
 The CLI captures `Principal.path_prefix` at login and caches it
 under the active profile, so subsequent `boxlite` commands route
 correctly without an extra flag.
+
+### Organization secrets
+
+Use `rt.secrets` on an authenticated hosted runtime over HTTPS.
+The credential selects the organization independently of `pathPrefix`.
+Creating and removing secrets require `write:secrets`. Listing requires `read:secrets`.
+
+```typescript
+const saved = await rt.secrets.create({
+  name: 'bot',
+  value: process.env.BOT_TOKEN!,
+  hosts: ['api.example.com'],
+  headers: { Authorization: 'Bearer {value}' },
+});
+const policies = await rt.secrets.list();
+const options = { image: 'alpine:latest', secrets: [{ secret: saved.name }] };
+```
+
+Pass `options` to `rt.create()` to bind by name. Names such as `api-key` and `API_KEY` select the same secret.
+Supply bare hostnames or single-level wildcards such as `*.example.org`. With networking enabled, binding grants HTTPS access on port 443 even outside `allowNet`.
+The proxy replaces a configured header only when the guest sends it. Choose trusted hosts because a server can echo injected headers back to the guest.
+
+Create returns a `SecretIdentity` with the name and ID. List collects every page of `SecretMetadata` with hosts, header templates and placeholders.
+Neither result contains the secret value.
+
+Use `error.code` or `errorCode(error)` for runtime failures. Invalid input returns `invalid_argument`, a duplicate name returns `already_exists`, and denied access returns `config_error`.
+If the create response is lost, check metadata before retrying. Listing needs read permission and cannot verify the value.
+
+Call `await rt.secrets.remove(saved.id)` after destroying every Box that references the secret. Stopped Boxes retain their references.
+On `invalid_state`, wait for destruction to finish, then retry with the same UUID.
+See [organization secrets](../../docs/reference/configuration.md#organization-secrets) for address restrictions and recovery steps.
 
 ### Runtime Registry Options
 
@@ -822,13 +856,15 @@ Apache 2.0 - See [../../LICENSE](../../LICENSE)
 
 ## Testing secret headers
 
-Run `make coverage:node` from the repository root for the JavaScript unit suite.
-Secret-header boundary tests require the native addon and skip when it is absent,
-so they import the native SDK inside each test rather than during discovery.
-To exercise those checks, first run `make dev:node`, then
-`make test:unit:node FILTER=headers`. All three missing/null/empty-header cases
-must execute and reject creation in this native run; an import failure is not a
-successful validation result.
+From the repository root, run
+`make test:integration:node FILTER='secret headers native boundary'`.
+This builds the native addon and tests organization secret operations against
+a loopback HTTP server. Missing, null, empty and malformed headers must fail
+before Box creation. The suite requires the addon and runs without starting a VM.
+
+`make coverage:node` measures TypeScript unit tests. Use
+`make coverage:bindings:external` to measure the Rust binding through the
+Node integration suite and the other SDKs.
 
 ## Support
 

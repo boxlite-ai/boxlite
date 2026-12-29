@@ -20,7 +20,7 @@ describe('RunnerAdapterV2 createBox', () => {
     await adapter.init({ id: 'runner-1' } as any)
     const box = { id: 'box-snapshot', state: 'unknown', desiredState: 'started', pending: true }
 
-    await adapter.createBox(box as any, 'base', undefined, false, true)
+    await adapter.createBox(box as any, 'base', undefined, { fenceCommittedSnapshot: true })
 
     expect(jobService.createJob).toHaveBeenCalledWith(
       null,

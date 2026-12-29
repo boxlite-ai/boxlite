@@ -53,6 +53,7 @@ from ._images import SyncImageHandle
 from ._mounts import SyncMountHandle
 from ._network import SyncNetworkHandle, SyncTunnelForwarder
 from ._registries import SyncRegistryHandle
+from ._secrets import SyncSecretHandle
 from ._simplebox import SyncSimpleBox
 from ._skillbox import SyncSkillBox
 from ._ssh import SyncSshHandle
@@ -77,6 +78,7 @@ __all__ = [  # noqa: RUF022 - grouped by API area, not alphabetical
     "SyncNetworkHandle",
     "SyncSshHandle",
     "SyncRegistryHandle",
+    "SyncSecretHandle",
     "SyncTunnelForwarder",
     "SyncExecution",
     "SyncExecStdout",

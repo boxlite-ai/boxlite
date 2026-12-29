@@ -178,6 +178,7 @@ describe('runner proxy telemetry', () => {
       findOneByIdOrName:
         disconnectBeforeLookup || deferLookup ? jest.fn(() => pendingLookup) : jest.fn().mockResolvedValue(box),
       updateLastActivityAt: jest.fn().mockResolvedValue(undefined),
+      isTerminalAgent: async () => false,
     }
     const controller = new BoxliteProxyController(
       boxService as any,
@@ -526,6 +527,7 @@ describe('runner proxy telemetry', () => {
       {
         findOneByIdOrName: findBox,
         updateLastActivityAt: jest.fn().mockResolvedValue(undefined),
+        isTerminalAgent: async () => false,
       } as never,
       { findOne: findRunner } as never,
       { ensureReady: jest.fn() } as any,
@@ -896,6 +898,7 @@ describe('runner proxy telemetry', () => {
           desiredState: 'stopped',
         }),
         updateLastActivityAt: jest.fn().mockResolvedValue(undefined),
+        isTerminalAgent: async () => false,
       } as any,
       {
         findOne: jest.fn().mockResolvedValue({

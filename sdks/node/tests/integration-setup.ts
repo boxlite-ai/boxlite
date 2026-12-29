@@ -15,6 +15,7 @@ import { testRegistries } from "./test-registries.js";
 // 104-char SUN_LEN limit. Same pattern as test-utils/PerTestBoxHome.
 const testHome = mkdtempSync("/tmp/boxlite-test-node-");
 
+process.env.BOXLITE_TELEMETRY = "off";
 const Boxlite = getJsBoxlite();
 Boxlite.initDefault({ homeDir: testHome, imageRegistries: testRegistries() });
 

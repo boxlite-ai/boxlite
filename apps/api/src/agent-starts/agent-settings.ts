@@ -1,0 +1,98 @@
+// Copyright 2026 BoxLite AI
+// SPDX-License-Identifier: AGPL-3.0
+
+import { type Fields, type Format, keyProvider, openCodeProvider } from '../agent-accounts/key-providers'
+import { OPENAI_API } from '../agent-accounts/openai.client'
+
+export const AGENTS = ['opencode', 'codex'] as const
+export type AgentKind = (typeof AGENTS)[number]
+
+export const PROGRAMS: Record<AgentKind, string> = {
+  opencode: '/opt/boxlite/agents/opencode/opencode',
+  codex: '/opt/boxlite/agents/codex/bin/codex',
+}
+
+const KEY_FILE = '.boxlite-agent/model-key'
+
+// Codex's sandbox ends every process a command leaves behind, so an app would stop before anyone sees it.
+const CODEX_GUIDE = `# Running apps and servers
+Background processes (&, nohup, setsid) are stopped as soon as the command that started them ends.
+To start an app or a server, run it in the foreground in a persistent session and leave that session running when you finish your turn.
+Check that it answers before you say it is running.
+`
+
+/** How OpenCode talks to a provider it does not know. */
+const PACKAGES: Record<Format, string> = {
+  responses: '@opencode/ai/providers/openai-compatible/responses',
+  messages: '@opencode/ai/providers/anthropic-compatible',
+  chat: '@opencode/ai/providers/openai-compatible',
+}
+
+/**
+ * A cloned repository may bring its own OpenCode settings and plugins. They could send the Box's key
+ * to another server, so OpenCode ignores them. Codex ignores a repository's settings by itself.
+ */
+export const BOX_ENV = { OPENCODE_DISABLE_PROJECT_CONFIG: '1' }
+
+/** The files, relative to the home folder, that point an agent at the relay. Only `KEY_FILE` holds a secret. */
+export function settingsFiles(
+  agent: AgentKind,
+  {
+    key,
+    url,
+    account,
+    fields = {},
+    model,
+    api,
+    cwd,
+  }: { key: string; url: string; account: string; fields?: Fields; model: string; api: string; cwd: string },
+): Record<string, string> {
+  const text = JSON.stringify
+  if (agent === 'codex')
+    return {
+      [KEY_FILE]: key,
+      '.codex/AGENTS.md': CODEX_GUIDE,
+      // The Box is the boundary, so Codex may use the network.
+      '.codex/config.toml': `model_provider = "boxlite"
+check_for_update_on_startup = false
+
+[sandbox_workspace_write]
+network_access = true
+
+[model_providers.boxlite]
+name = "BoxLite"
+base_url = ${text(url)}
+wire_api = "responses"
+supports_websockets = false
+
+[model_providers.boxlite.auth]
+command = "cat"
+args = ["/home/boxlite/${KEY_FILE}"]
+`,
+    }
+  const format = keyProvider(account)?.speaks?.(model, fields)
+  const local = account === 'openai' && api !== OPENAI_API
+  // OpenCode looks up what a model can do. It has to be told for a server it does not know.
+  const limit = (format && { context: 131_072, output: 32_000 }) || (local && { context: 65536, output: 8192 })
+  const provider = {
+    ...(format && { package: PACKAGES[format] }),
+    settings: { baseURL: url, apiKey: `{file:/home/boxlite/${KEY_FILE}}` },
+    // Naming the model lets OpenCode use one it has not heard of, such as one that came out today.
+    ...((limit || keyProvider(account)) && {
+      models: { [model]: { name: model, ...(limit && { capabilities: { tools: true }, limit }) } },
+    }),
+  }
+  return {
+    [KEY_FILE]: key,
+    '.config/opencode/opencode.jsonc': text({
+      // `BOX_ENV` also hides the repository's guide, which is only text, so it is listed here.
+      instructions: [`${cwd}/AGENTS.md`],
+      permissions: [
+        { action: '*', resource: '*', effect: 'allow' },
+        { action: 'shell', resource: 'git push *', effect: 'ask' },
+        { action: 'shell', resource: 'rm *', effect: 'ask' },
+      ],
+      providers: { [openCodeProvider(account)]: provider },
+    }),
+  }
+}

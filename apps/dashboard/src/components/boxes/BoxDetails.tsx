@@ -50,13 +50,14 @@ import {
 } from '@/components/ui/icon'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useAuth } from 'react-oidc-context'
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { Link, useLocation, useNavigate, useNavigationType, useParams, useSearchParams } from 'react-router-dom'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { copyToClipboard } from '@/lib/copy-text'
 import { toast } from 'sonner'
 import { BoxOverview } from './BoxOverview'
 import { BoxTerminalSession } from './BoxTerminalSession'
 import { cn } from '@/lib/utils'
+import { BoxMetricsTab } from './BoxMetricsTab'
 import { BoxPageNavigation, type BoxView } from './BoxPageNavigation'
 import { AuditLogsView } from '@/pages/AuditLogs'
 import { BoxSshTab } from './BoxSshTab'
@@ -64,7 +65,12 @@ import { BoxStatusIndicator } from './box-presentation'
 import { ResourceLoadingState } from '@/components/ResourceLayout'
 import { BoxResourceIcon } from '@/components/ResourceStateIcon'
 
-const PAGE_TITLE_SUFFIX: Record<BoxView, string> = { overview: '', terminal: ' · Terminal', audit: ' · Audit' }
+const PAGE_TITLE_SUFFIX: Record<BoxView, string> = {
+  overview: '',
+  terminal: ' · Terminal',
+  metrics: ' · Metrics',
+  audit: ' · Audit',
+}
 
 /** Keep one Box's header and SSH controls mounted across its views. */
 export default function BoxDetails({ page = 'overview' }: { page?: BoxView }) {
@@ -76,6 +82,15 @@ export default function BoxDetails({ page = 'overview' }: { page?: BoxView }) {
 function BoxDetailsPage({ page }: { page: BoxView }) {
   const { boxId } = useParams<{ boxId: string }>()
   const navigate = useNavigate()
+  const { state } = useLocation()
+  const navigation = useNavigationType()
+  const fromInspector = navigation === 'PUSH' && state?.fromInspector && page === 'overview'
+  const focusTitle = useCallback(
+    (title: HTMLHeadingElement | null) => {
+      if (fromInspector && document.activeElement === document.body) title?.focus()
+    },
+    [fromInspector],
+  )
   const [searchParams] = useSearchParams()
   const config = useConfig()
   const { user } = useAuth()
@@ -227,6 +242,9 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
     <div
       className={cn(
         'page-container flex min-w-0 flex-col gap-3 pb-6 pt-4 font-sans text-body',
+        fromInspector &&
+          box &&
+          'motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-right-2 duration-150',
         page === 'terminal' && box && isStoppable(box)
           ? 'h-[var(--app-content-height,calc(100svh_-_60px))] min-h-[640px]'
           : page === 'audit'
@@ -276,7 +294,12 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
             <div className="flex min-w-0 flex-1 flex-col gap-3 sm:flex-row sm:items-center sm:gap-[14px]">
               <div className="flex min-w-0 items-center gap-3">
                 <BoxResourceIcon box={box} className="size-7 shrink-0" />
-                <h1 className="min-w-0 break-all font-mono text-page font-semibold" title={getBoxDisplayName(box)}>
+                <h1
+                  ref={focusTitle}
+                  tabIndex={-1}
+                  className="min-w-0 break-all font-mono text-page font-semibold"
+                  title={getBoxDisplayName(box)}
+                >
                   {getBoxDisplayName(box)}
                 </h1>
                 <button
@@ -294,7 +317,7 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
               </span>
             </div>
 
-            <div className="flex flex-none flex-wrap items-center gap-2 sm:gap-[10px]">
+            <div className="flex flex-none flex-wrap items-center gap-2 max-[360px]:gap-1 max-[360px]:[&>button]:px-2 sm:gap-[10px]">
               {/* SSH comes first in every state, then the state action, then the menu and refresh. */}
               <BoxSshTab box={box} refreshSignal={refreshSignal} statusContainer={sshStatusContainer} />
               {writePermitted && isRecoverable(box) && (
@@ -330,7 +353,8 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end" className="min-w-[12rem]">
                     <DropdownMenuItem
-                      className="cursor-pointer text-destructive focus:text-destructive"
+                      variant="destructive"
+                      className="cursor-pointer"
                       onClick={() => setDeleteDialogOpen(true)}
                     >
                       <Trash2 className="size-4" /> Delete
@@ -374,12 +398,7 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
           />
 
           {page === 'terminal' ? (
-            <div
-              className={cn(
-                'flex min-w-0 flex-col',
-                isStoppable(box) && 'min-h-[360px] flex-1 overflow-hidden border border-border/60',
-              )}
-            >
+            <div className={cn('flex min-w-0 flex-col', isStoppable(box) && 'min-h-[360px] flex-1')}>
               <BoxTerminalSession
                 box={box}
                 onStart={handleStart}
@@ -388,10 +407,17 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
                 startFailed={startFailed}
               />
             </div>
+          ) : page === 'metrics' ? (
+            <BoxMetricsTab boxId={box.id} />
           ) : page === 'audit' ? (
             <AuditLogsView target={auditTarget} refreshSignal={refreshSignal} />
           ) : (
-            <BoxOverview box={box} canManage={writePermitted} sshStatusRef={setSshStatusContainer} />
+            <BoxOverview
+              box={box}
+              refreshSignal={refreshSignal}
+              canManage={writePermitted}
+              sshStatusRef={setSshStatusContainer}
+            />
           )}
         </>
       )}

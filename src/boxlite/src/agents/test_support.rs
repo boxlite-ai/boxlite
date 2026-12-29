@@ -113,6 +113,12 @@ impl AgentBackend for TestBackend {
         );
         Ok(AgentItemPage {
             items: vec![call, message],
+            turns: vec![AgentTurnSummary {
+                id: "turn-1".into(),
+                status: AgentTurnStatus::Running,
+                text: None,
+                error: None,
+            }],
             next_page_token: options.page_size.map(|size| format!("after-{size}")),
         })
     }

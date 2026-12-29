@@ -10,7 +10,7 @@ import axiosRetry from 'axios-retry'
 
 import { Inject, Injectable, Logger } from '@nestjs/common'
 import { TypedConfigService } from '../../config/typed-config.service'
-import { RunnerAdapter, RunnerInfo, RunnerBoxInfo, StartBoxResponse } from './runnerAdapter'
+import { RunnerAdapter, RunnerCreateOptions, RunnerInfo, RunnerBoxInfo, StartBoxResponse } from './runnerAdapter'
 import { Runner } from '../entities/runner.entity'
 import {
   Configuration,
@@ -281,7 +281,7 @@ export class RunnerAdapterV0 implements RunnerAdapter {
     box: Box,
     image: string,
     metadata?: { [key: string]: string },
-    nestedVirtualization = false,
+    { nestedVirtualization, nativeVmm }: RunnerCreateOptions = {},
   ): Promise<StartBoxResponse | undefined> {
     if (extendedRequest(box)) throw new Error('Cannot create extended outbound policy on v0')
     this.rejectSecretReferences(box)
@@ -291,6 +291,7 @@ export class RunnerAdapterV0 implements RunnerAdapter {
     }
     const response = await this.boxApiClient.create({
       id: box.id,
+      ...(nativeVmm ? { nativeVmm: true } : {}),
       ...(nestedVirtualization ? { nestedVirtualization: true } : {}),
       image,
       osUser: box.osUser,

@@ -32,7 +32,7 @@ bubblewrap = ["dep:bubblewrap-sys"]                          # Bundled bwrap for
 krunfw = ["dep:libkrun-sys", "libkrun-sys/krunfw"]           # Download libkrunfw firmware for runtime bundling
 krun = ["krunfw", "libkrun-sys/krun"]                        # Build + statically link libkrun.a (only for boxlite-shim)
 native = ["dep:boxlite-vmm"]                                 # BoxLite's own VMM as a box engine (only for boxlite-shim)
-rest = ["dep:hyper-rustls", "dep:reqwest", "dep:rustls", "tokio-tungstenite/connect", "tokio-tungstenite/rustls-tls-webpki-roots"]  # REST API client backend
+rest = ["dep:hyper-rustls", "dep:rustls", "tokio-tungstenite/connect", "tokio-tungstenite/rustls-tls-webpki-roots"]  # REST API client backend
 embedded-runtime = []                                        # Embed runtime binaries via include_bytes!
 test-support = []                                            # Expose internal constructors for cross-crate tests
 runner-internal = []                                         # Private Runner bridge in boxlite-c
@@ -64,7 +64,8 @@ hyper-rustls = { version = "0.27", features = ["http1", "rustls-native-certs"], 
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"], optional = true }
 http-body-util = "0.1"
 bytes = "1"
-uuid = { version = "1.10", features = ["v4"] }
+uuid = { version = "1.10", features = ["v4", "serde"] }
+iana-time-zone = "0.1"
 ulid = "1.1"
 chrono = { version = "0.4", features = ["serde"] }
 anyhow = "1.0"
@@ -72,7 +73,6 @@ base64 = "0.22"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter", "ansi"] }
 tracing-appender = "0.2"
-sysinfo = "0.30"
 libc = "0.2"
 rayon = "1.10"
 rusqlite = { version = "0.39", features = ["bundled"] }
@@ -109,8 +109,8 @@ rcgen = "0.13"
 time = "0.3"
 x509-cert = "0.2.5"
 
+reqwest = { version = "0.12.24", features = ["json", "rustls-tls", "stream"], default-features = false }
 # REST backend (optional)
-reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream"], optional = true, default-features = false }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
 
 # Linux-specific dependencies for bind mount support

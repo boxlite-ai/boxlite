@@ -14,18 +14,21 @@ use std::time::Duration;
 fn agents_binary_help_works_and_malformed_input_is_a_usage_error() {
     Command::new(assert_cmd::cargo::cargo_bin!("boxlite"))
         .env_clear()
+        .env("BOXLITE_TELEMETRY", "off")
         .args(["agent", "steer", "--help"])
         .assert()
         .success()
         .stdout(contains("Steer this turn without creating another turn"));
     Command::new(assert_cmd::cargo::cargo_bin!("boxlite"))
         .env_clear()
+        .env("BOXLITE_TELEMETRY", "off")
         .args(["agent", "create", "--help"])
         .assert()
         .success()
         .stdout(contains("--agent <IMPLEMENTATION>"));
     Command::new(assert_cmd::cargo::cargo_bin!("boxlite"))
         .env_clear()
+        .env("BOXLITE_TELEMETRY", "off")
         .args([
             "agent",
             "create",
@@ -64,6 +67,7 @@ fn agents_invalid_target_combinations_are_usage_errors() {
     for args in cases {
         Command::new(assert_cmd::cargo::cargo_bin!("boxlite"))
             .env_clear()
+            .env("BOXLITE_TELEMETRY", "off")
             .arg("agent")
             .args(*args)
             .assert()
@@ -86,6 +90,7 @@ fn agents_fish_completion_uses_command_paths_not_message_words() {
     let script = directory.path().join("boxlite.fish");
     let completion = Command::new(assert_cmd::cargo::cargo_bin!("boxlite"))
         .env_clear()
+        .env("BOXLITE_TELEMETRY", "off")
         .args(["completion", "fish"])
         .assert()
         .success();

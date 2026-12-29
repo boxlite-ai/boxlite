@@ -102,7 +102,7 @@ export function completeCiRedirect(
         pending.expires <= Date.now() ||
         (received !== undefined && !received.state.startsWith(pending.attempt + '.'))
       )
-        throw Error('Restart connect from CI settings.')
+        throw Error('Invalid GitHub callback')
       valid = true
       const result =
         !received && api.getCiConnect
@@ -120,7 +120,7 @@ export function completeCiRedirect(
       return { organization: pending.organization as string, result }
     } catch {
       if (!valid) clearPending()
-      throw new Error('GitHub authorization could not be completed. Restart connect from CI settings.')
+      throw new Error('GitHub authorization could not be completed. Try again from GitHub connections.')
     }
   })()
   const current = completion

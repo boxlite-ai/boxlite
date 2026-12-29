@@ -115,7 +115,7 @@ export async function buildClickHouseStorage(input: {
   const adminSecret: ManagedSecret = createClickHouseSecret('ClickHouseAdminSecret', 'clickhouse-admin')
   const writerSecret: ManagedSecret = createClickHouseSecret('ClickHouseWriterSecret', 'clickhouse-writer')
   const readerSecret: ManagedSecret = createClickHouseSecret('ClickHouseReaderSecret', 'clickhouse-reader')
-  const { encodeClickHouseUserData, CLICKHOUSE_IMAGE, renderClickHouseSchema } = await import(
+  const { encodeClickHouseUserData, CLICKHOUSE_IMAGE, renderClickHouseSchema, boxMetricSchema } = await import(
     'mdeploy/clickhouse-host'
   )
 
@@ -231,7 +231,7 @@ export async function buildClickHouseStorage(input: {
       CLICKHOUSE_SCHEMA_BASE64: Buffer.from(renderClickHouseSchema(config.retentionHours)).toString('base64'),
       CLICKHOUSE_RETENTION_HOURS: String(config.retentionHours),
     },
-    triggers: [config.retentionHours, instance.id, volume.id, userData, adminSecret.version.id, writerSecret.version.id, readerSecret.version.id],
+    triggers: [config.retentionHours, boxMetricSchema, instance.id, volume.id, userData, adminSecret.version.id, writerSecret.version.id, readerSecret.version.id],
   }, { dependsOn: [attachment] })
   return {
     mode: config.mode,

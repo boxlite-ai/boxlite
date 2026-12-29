@@ -6,7 +6,7 @@
 
 import React, { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { MemoryRouter, Outlet, useLocation, useParams } from 'react-router-dom'
+import { createPath, MemoryRouter, Outlet, useLocation, useParams } from 'react-router-dom'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import App from './App'
 
@@ -69,6 +69,16 @@ vi.mock('./pages/Agents', () => ({ default: () => <p>agents page</p> }))
 vi.mock('./pages/Agent', () => ({ default: () => <p>agent page</p> }))
 vi.mock('./pages/AgentAccounts', () => ({ default: () => <p>agent accounts page</p> }))
 vi.mock('./pages/Domains', () => ({ default: () => <p>domains page</p> }))
+vi.mock('./pages/Billing', () => ({
+  default: function BillingMarker() {
+    return <p>{createPath(useLocation())}</p>
+  },
+}))
+vi.mock('@/components/ProductAnalyticsPreferences', () => ({
+  ProductAnalyticsSettings: function PrivacyMarker() {
+    return <p>privacy at {createPath(useLocation())}</p>
+  },
+}))
 vi.mock('./pages/ImageDetails', () => ({
   default: function ImageDetailsMarker() {
     return <p>image details page for {useParams().idOrRef}</p>
@@ -184,10 +194,22 @@ describe('App routes', () => {
     expect(await renderAt('/dashboard/roles')).toBe('boxes page at /dashboard/boxes')
   })
 
-  it('opens the privacy settings through the organization Settings tab', async () => {
-    expect(await renderAt('/dashboard/settings?tab=settings')).toBe(
-      'organization page at /dashboard/settings?tab=settings',
-    )
+  it.each(['/dashboard/user/privacy', '/dashboard/settings?tab=settings'])(
+    'opens account privacy from %s',
+    async (path) => {
+      expect(await renderAt(path)).toBe('privacy at /dashboard/user/privacy')
+    },
+  )
+
+  it.each(['/dashboard/billing/wallet', '/dashboard/billing/wallet?tab=plans&code=unused#history'])(
+    'selects Wallet without forwarding a claim from %s',
+    async (path) => {
+      expect(await renderAt(path)).toBe('/dashboard/billing?tab=wallet')
+    },
+  )
+
+  it.each(['/dashboard/billing', '/dashboard/billing?tab=wallet&code=SAVE'])('preserves canonical %s', async (path) => {
+    expect(await renderAt(path)).toBe(path)
   })
 
   it('treats the retired account settings path as unknown', async () => {

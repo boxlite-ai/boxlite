@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   volumes: [] as { id: string; name: string }[],
   images: [] as { id: string | null; name: string; curated: boolean; curatedRef: string | null }[],
   boxRefetch: vi.fn(),
+  metrics: vi.fn((): object => ({})),
   queryError: false,
   terminalMounts: vi.fn(),
   navigate: vi.fn(),
@@ -43,6 +44,8 @@ vi.mock('react-router-dom', () => ({
   generatePath: (path: string, params: Record<string, string>) =>
     path.replace(/:(\w+)/g, (_match, key: string) => params[key] ?? ''),
   useNavigate: () => mocks.navigate,
+  useLocation: () => ({ state: null }),
+  useNavigationType: () => 'POP',
   useParams: () => ({ boxId: 'box-1' }),
   useSearchParams: () => [new URLSearchParams(), mocks.setSearchParams],
 }))
@@ -126,6 +129,7 @@ vi.mock('@/hooks/queries/useBoxQuery', () => ({
   }),
 }))
 
+vi.mock('@/hooks/useBoxMetrics', () => ({ useBoxMetrics: mocks.metrics }))
 vi.mock('@/hooks/queries/useVolumesQuery', () => ({
   useVolumesQuery: () => ({ data: mocks.volumes }),
 }))
@@ -190,6 +194,7 @@ describe('BoxDetails overview', () => {
 
   beforeEach(() => {
     mocks.queryError = false
+    mocks.metrics.mockReturnValue({})
     mocks.box = makeRunningBox()
     mocks.volumes = []
     mocks.images = []
@@ -216,6 +221,80 @@ describe('BoxDetails overview', () => {
 
     await flushReactWork()
   }
+
+  function configurationValue(label: string) {
+    return [...document.querySelectorAll('[aria-label="Box configuration"] dt')].find(
+      (term) => term.textContent === label,
+    )?.nextElementSibling
+  }
+
+  it('shows recorded activity and exit zero alongside protected configuration without environment values', async () => {
+    const lastActivityAt = '2026-06-01T00:00:30.000Z'
+    mocks.box = {
+      ...makeRunningBox(),
+      state: BoxState.STOPPED,
+      labels: { tier: 'worker' },
+      env: { API_TOKEN: 'never-render-this-value' },
+      lastActivityAt,
+      exitCode: 0,
+      privileged: false,
+      gpu: 1,
+    }
+    await renderBoxDetails()
+    expect(configurationValue('Exit code')?.textContent).toBe('0')
+    expect(configurationValue('Privileged')?.textContent).toBe('Disabled')
+    expect(configurationValue('GPU')?.textContent).toBe('1')
+    expect(configurationValue('Labels')?.textContent).toContain('tier=worker')
+    expect(configurationValue('Environment')?.textContent).toContain('API_TOKEN')
+    expect(document.body.innerHTML).not.toContain('never-render-this-value')
+    expect(document.querySelector('[aria-label="Activity"] [title="' + lastActivityAt + '"]')).not.toBeNull()
+    expect(document.querySelector('[data-chart="box-usage"]')).toBeNull()
+  })
+
+  it('shows the last hour of usage alongside capacity when both metrics are present', async () => {
+    const series = ['cpu', 'memory'].map((metric, index) => ({
+      metricName: `boxlite.box.${metric}.utilization`,
+      dataPoints: [{ timestamp: '2026-06-01T00:00:00Z', value: index ? 61 : 24 }],
+    }))
+    mocks.metrics.mockReturnValue({ data: { series } })
+    await renderBoxDetails()
+    const usage = document.querySelector('[data-chart="box-usage"]')
+    expect(usage?.textContent).toContain('24%')
+    expect(usage?.textContent).toContain('61%')
+    expect(configurationValue('Exit code')).toBeUndefined()
+    expect(configurationValue('Environment')).toBeUndefined()
+  })
+
+  it('shows saved startup arguments as protected text on a stopped Box', async () => {
+    mocks.box = {
+      ...makeRunningBox(),
+      state: BoxState.STOPPED,
+      entrypoint: ['/bin/sh', '-c'],
+      cmd: ['echo  "hello world"\n<em>literal</em>', ''],
+    }
+    await renderBoxDetails()
+    const entrypoint = configurationValue('Entrypoint')
+    const command = configurationValue('Command')
+    expect(entrypoint?.textContent).toBe('["/bin/sh", "-c"]')
+    expect(command?.textContent).toBe(String.raw`["echo  \"hello world\"\n<em>literal</em>", ""]`)
+    expect(command?.querySelector('em')).toBeNull()
+    for (const value of [entrypoint, command]) {
+      expect(value?.classList.contains('ph-no-capture')).toBe(true)
+    }
+    expect(mocks.mutateAsync).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    [{ entrypoint: [], cmd: ['sleep', 'infinity'] }, 'No override', '["sleep", "infinity"]'],
+    [{ entrypoint: ['/init'], cmd: [] }, '["/init"]', 'No override'],
+    [{}, 'Not available', 'Not available'],
+    [{ entrypoint: [42], cmd: null }, 'Not available', 'Not available'],
+  ])('distinguishes missing and empty startup settings for %j', async (startup, entrypoint, command) => {
+    mocks.box = { ...makeRunningBox(), ...startup }
+    await renderBoxDetails()
+    expect(configurationValue('Entrypoint')?.textContent).toBe(entrypoint)
+    expect(configurationValue('Command')?.textContent).toBe(command)
+  })
 
   it('shows lifecycle values from the Box response, including mixed units', async () => {
     mocks.box = { ...makeRunningBox(), autoStop: 900, autoDelete: 4500, autoResume: true }
@@ -324,6 +403,7 @@ describe('BoxDetails overview', () => {
     ).toEqual([
       ['Overview', '/dashboard/boxes/box-1', 'page'],
       ['Terminal', '/dashboard/boxes/box-1/terminal', null],
+      ['Metrics', '/dashboard/boxes/box-1/metrics', null],
       ['Audit', '/dashboard/boxes/box-1/audit', null],
     ])
     expect(document.querySelector('[aria-label="Box configuration"]')).not.toBeNull()
@@ -375,24 +455,22 @@ describe('BoxDetails overview', () => {
     mocks.box = {
       ...(makeRunningBox() as object),
       volumes: [
-        { volumeId: 'vol-a1b2c3d4', mountPath: '/models' },
+        { volumeId: 'vol-a1b2c3d4', mountPath: '/models', readOnly: true },
         { volumeId: 'vol-deleted', mountPath: '/data', subpath: 'acme' },
       ],
     }
 
     await renderBoxDetails()
 
-    const text = document.body.textContent ?? ''
     const links = document.querySelectorAll('[aria-label="Box volumes"] a[href="/dashboard/volumes"]')
     expect(links).toHaveLength(1)
     expect(links[0].textContent).toBe('All volumes')
-    expect(text).toContain('subtitle-models')
-    expect(text).toContain('/models')
-    // Unresolvable handle degrades to the handle itself, not a blank label.
-    expect(text).toContain('vol-deleted')
-    expect(text).toContain('/data (acme)')
-    const headers = [...document.querySelectorAll('table th')].map((header) => header.textContent)
-    expect(headers).toEqual(['Volume', 'Mount path'])
+    const rows = [...document.querySelectorAll('[aria-label="Box volumes"] tr')]
+    expect(rows.map((row) => [...row.children].map((cell) => cell.textContent))).toEqual([
+      ['Volume', 'Mount path', 'Access'],
+      ['subtitle-models', '/models', 'Read-only'],
+      ['vol-deleted/acme', '/data', 'Read/write'],
+    ])
   })
   // A box stores the reference it was created with. Once a start has put that
   // image in the catalog, the reference is how a reader gets to its versions.

@@ -39,6 +39,10 @@ type Box struct {
 	Target string `json:"target"`
 	// The image used for the box
 	Image *string `json:"image,omitempty"`
+	// Saved ENTRYPOINT override on organization Box detail reads. Empty means no override.
+	Entrypoint []string `json:"entrypoint,omitempty"`
+	// Saved CMD override on organization Box detail reads. Empty means no override.
+	Cmd []string `json:"cmd,omitempty"`
 	// The CPU quota for the box
 	Cpu float32 `json:"cpu"`
 	// The GPU quota for the box
@@ -345,6 +349,70 @@ func (o *Box) HasImage() bool {
 // SetImage gets a reference to the given string and assigns it to the Image field.
 func (o *Box) SetImage(v string) {
 	o.Image = &v
+}
+
+// GetEntrypoint returns the Entrypoint field value if set, zero value otherwise.
+func (o *Box) GetEntrypoint() []string {
+	if o == nil || IsNil(o.Entrypoint) {
+		var ret []string
+		return ret
+	}
+	return o.Entrypoint
+}
+
+// GetEntrypointOk returns a tuple with the Entrypoint field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *Box) GetEntrypointOk() ([]string, bool) {
+	if o == nil || IsNil(o.Entrypoint) {
+		return nil, false
+	}
+	return o.Entrypoint, true
+}
+
+// HasEntrypoint returns a boolean if a field has been set.
+func (o *Box) HasEntrypoint() bool {
+	if o != nil && !IsNil(o.Entrypoint) {
+		return true
+	}
+
+	return false
+}
+
+// SetEntrypoint gets a reference to the given []string and assigns it to the Entrypoint field.
+func (o *Box) SetEntrypoint(v []string) {
+	o.Entrypoint = v
+}
+
+// GetCmd returns the Cmd field value if set, zero value otherwise.
+func (o *Box) GetCmd() []string {
+	if o == nil || IsNil(o.Cmd) {
+		var ret []string
+		return ret
+	}
+	return o.Cmd
+}
+
+// GetCmdOk returns a tuple with the Cmd field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *Box) GetCmdOk() ([]string, bool) {
+	if o == nil || IsNil(o.Cmd) {
+		return nil, false
+	}
+	return o.Cmd, true
+}
+
+// HasCmd returns a boolean if a field has been set.
+func (o *Box) HasCmd() bool {
+	if o != nil && !IsNil(o.Cmd) {
+		return true
+	}
+
+	return false
+}
+
+// SetCmd gets a reference to the given []string and assigns it to the Cmd field.
+func (o *Box) SetCmd(v []string) {
+	o.Cmd = v
 }
 
 // GetCpu returns the Cpu field value
@@ -1013,6 +1081,12 @@ func (o Box) ToMap() (map[string]interface{}, error) {
 	if !IsNil(o.Image) {
 		toSerialize["image"] = o.Image
 	}
+	if !IsNil(o.Entrypoint) {
+		toSerialize["entrypoint"] = o.Entrypoint
+	}
+	if !IsNil(o.Cmd) {
+		toSerialize["cmd"] = o.Cmd
+	}
 	toSerialize["cpu"] = o.Cpu
 	toSerialize["gpu"] = o.Gpu
 	toSerialize["memory"] = o.Memory
@@ -1130,6 +1204,8 @@ func (o *Box) UnmarshalJSON(data []byte) (err error) {
 		delete(additionalProperties, "network")
 		delete(additionalProperties, "target")
 		delete(additionalProperties, "image")
+		delete(additionalProperties, "entrypoint")
+		delete(additionalProperties, "cmd")
 		delete(additionalProperties, "cpu")
 		delete(additionalProperties, "gpu")
 		delete(additionalProperties, "memory")

@@ -44,6 +44,8 @@ import { setTimeout } from 'timers/promises'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { LogExecution } from '../../common/decorators/log-execution.decorator'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { Singleflight } from '../../common/utils/singleflight.util'
+import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 import { RegionService } from '../../region/services/region.service'
 import { Region } from '../../region/entities/region.entity'
 import { RegionType } from '../../region/enums/region-type.enum'
@@ -64,8 +66,8 @@ import {
   apiKeyValidationCacheKey,
   apiKeyValidationCacheKeyLegacy,
 } from '../../common/utils/api-key'
-import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
-import { Singleflight } from '../../common/utils/singleflight.util'
+
+type BoxCreationPolicy = Pick<Organization, 'nestedVirtualizationEnabled' | 'nativeVmmEnabled'>
 
 @Injectable()
 export class OrganizationService implements OnModuleInit, TrackableJobExecutions, OnApplicationShutdown {
@@ -76,8 +78,9 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
   private readonly logger = new Logger(OrganizationService.name)
   @InjectRedis() private readonly redis: Redis
   private defaultBoxLimitedNetworkEgress: boolean
-  private readonly nestedVirtualizationCache = new TtlLruCache<string, boolean>(1_000, 60_000)
-  private readonly nestedVirtualizationSingleflight = new Singleflight()
+  private readonly boxAdmissionCache = new TtlLruCache<string, BoxCreationPolicy>(1_000, 60_000)
+  private readonly boxPolicyReads = new Singleflight()
+  private boxPolicyGeneration = 0
   private organizationAccessCache?: OrganizationAccessCache
 
   constructor(
@@ -171,56 +174,52 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     return { before, after }
   }
 
-  async setNestedVirtualizationEnabled(organizationId: string, enabled: boolean): Promise<void> {
-    const result = await this.organizationRepository.update(organizationId, { nestedVirtualizationEnabled: enabled })
+  setNestedVirtualizationEnabled(organizationId: string, enabled: boolean): Promise<void> {
+    return this.updateBoxCreationPolicy(organizationId, { nestedVirtualizationEnabled: enabled })
+  }
+
+  setNativeVmmEnabled(organizationId: string, enabled: boolean): Promise<void> {
+    return this.updateBoxCreationPolicy(organizationId, { nativeVmmEnabled: enabled })
+  }
+
+  private async updateBoxCreationPolicy(organizationId: string, change: Partial<BoxCreationPolicy>): Promise<void> {
+    const result = await this.organizationRepository.update(organizationId, change)
     if (!result.affected) {
       throw new NotFoundException(`Organization with ID ${organizationId} not found`)
     }
-    this.nestedVirtualizationCache.delete(canonicalOrganizationId(organizationId))
+    // Reads started before this write must neither serve new callers nor refill the cache.
+    this.boxPolicyGeneration++
+    this.boxAdmissionCache.delete(canonicalOrganizationId(organizationId))
     await invalidateOrganizationAccessCache(this.redis, organizationId)
   }
 
-  /** Admission-time read: bounded by the 60-second cache, shared across concurrent creates. */
-  @WithInstrumentation('organization.nested_virtualization')
-  async isNestedVirtualizationEnabled(organizationId: string): Promise<boolean> {
-    const cacheEnabled = this.configService.get('apiModuleCache.enabled') === true
-    const cached = cacheEnabled
-      ? this.nestedVirtualizationCache.get(canonicalOrganizationId(organizationId))
-      : undefined
-    if (cached !== undefined) return cached
+  @WithInstrumentation('organization.box_creation_policy')
+  readBoxCreationPolicy(organizationId: string, stage: 'admission' | 'dispatch'): Promise<BoxCreationPolicy> {
+    const id = canonicalOrganizationId(organizationId)
+    const cacheEnabled = stage === 'admission' && this.configService.get('apiModuleCache.enabled') === true
+    const cached = cacheEnabled ? this.boxAdmissionCache.get(id) : undefined
+    if (cached) return Promise.resolve(cached)
 
-    return this.nestedVirtualizationSingleflight.run(organizationId, () =>
-      this.readNestedVirtualization(organizationId, cacheEnabled),
-    )
-  }
-
-  /**
-   * Dispatch-time read: always the current row, never the process cache. Disabling
-   * an organization must take effect on the next create dispatch on every replica,
-   * because a nested Box is never downgraded afterwards. Concurrent dispatches for
-   * one organization still share a single query.
-   */
-  readNestedVirtualizationPolicy(organizationId: string): Promise<boolean> {
-    return this.nestedVirtualizationSingleflight.run(`${organizationId}:policy`, () =>
-      this.readNestedVirtualization(organizationId, false),
-    )
-  }
-
-  private async readNestedVirtualization(organizationId: string, cacheEnabled: boolean): Promise<boolean> {
-    const organization = await this.organizationRepository.findOne({
-      where: { id: organizationId },
-      select: { id: true, nestedVirtualizationEnabled: true },
-      cache: false,
-    })
-    if (!organization) {
-      throw new InternalServerErrorException({
-        message: `Organization with ID ${organizationId} not found`,
-        code: 'internal',
+    const generation = this.boxPolicyGeneration
+    return this.boxPolicyReads.run(`${stage}:${generation}:${id}`, async () => {
+      const organization = await this.organizationRepository.findOne({
+        where: { id: organizationId },
+        select: { id: true, nestedVirtualizationEnabled: true, nativeVmmEnabled: true },
+        cache: false,
       })
-    }
-    const enabled = organization.nestedVirtualizationEnabled === true
-    if (cacheEnabled) this.nestedVirtualizationCache.set(canonicalOrganizationId(organizationId), enabled)
-    return enabled
+      if (!organization) {
+        throw new InternalServerErrorException({
+          message: `Organization with ID ${organizationId} not found`,
+          code: 'internal',
+        })
+      }
+      const policy = {
+        nestedVirtualizationEnabled: organization.nestedVirtualizationEnabled === true,
+        nativeVmmEnabled: organization.nativeVmmEnabled === true,
+      }
+      if (cacheEnabled && generation === this.boxPolicyGeneration) this.boxAdmissionCache.set(id, policy)
+      return policy
+    })
   }
 
   async findByIds(organizationIds: string[]): Promise<Organization[]> {

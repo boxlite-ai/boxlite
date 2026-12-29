@@ -33,6 +33,6 @@ describe('BoxService auto-stop floor', () => {
   })
 
   it('applies the default when auto-stop is omitted', () => {
-    expect(resolveLifecyclePolicy({})).toMatchObject({ autoStop: 900 })
+    expect(resolveLifecyclePolicy({})).toEqual({ autoStop: 0, autoDelete: 0, autoResume: true })
   })
 })

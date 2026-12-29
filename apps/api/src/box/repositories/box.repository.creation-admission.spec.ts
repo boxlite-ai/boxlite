@@ -18,6 +18,7 @@ import { DropBoxNetworkFlags1791000000000 } from '../../migrations/post-deploy/1
 import { AddGuestPrivileged1792540800000 } from '../../migrations/pre-deploy/1792540800000-add-guest-privileged-migration'
 import { AddCloudAppPlatform1793780100000 } from '../../migrations/pre-deploy/1793780100000-add-cloud-app-platform-migration'
 import { AddNestedVirtualizationAllowlist1793870400000 } from '../../migrations/pre-deploy/1793870400000-add-nested-virtualization-allowlist-migration'
+import { AddCheckpoints1793923200000 } from '../../migrations/pre-deploy/1793923200000-add-checkpoints-migration'
 import { FractionalBoxCpus1794405600000 } from '../../migrations/pre-deploy/1794405600000-fractional-box-cpus-migration'
 import { AddBoxMemoryMib1794484800000 } from '../../migrations/pre-deploy/1794484800000-add-box-memory-mib-migration'
 import { AddAppBoxOwnership1794500000000 } from '../../migrations/pre-deploy/1794500000000-add-app-box-ownership-migration'
@@ -25,6 +26,7 @@ import { AddBoxCreationAdmission1796083200000 } from '../../migrations/pre-deplo
 import { AddBoxRunnerReported1796688000000 } from '../../migrations/pre-deploy/1796688000000-add-box-runner-reported-migration'
 import { AddBoxFailureCode1796860800000 } from '../../migrations/pre-deploy/1796860800000-add-box-failure-code-migration'
 import { AddBoxExtendedOutbound1797426000000 } from '../../migrations/pre-deploy/1797426000000-add-box-extended-outbound-migration'
+import { CreateOrganizationProxies1798416000000 } from '../../migrations/pre-deploy/1798416000000-create-organization-proxies-migration'
 
 describe('BoxRepository creation admission', () => {
   function makeRepository(rows: Record<string, unknown>[]) {
@@ -269,6 +271,7 @@ describeIfDatabase('BoxRepository findRejectedForCompensation (real PostgreSQL)'
       entities: [Box, BoxLastActivity],
       namingStrategy: new CustomNamingStrategy(),
       synchronize: false,
+      migrations: [AddCheckpoints1793923200000, CreateOrganizationProxies1798416000000],
     }).initialize()
     await dataSource.query(`DROP SCHEMA public CASCADE`)
     await dataSource.query(`CREATE SCHEMA public`)
@@ -308,6 +311,8 @@ describeIfDatabase('BoxRepository findRejectedForCompensation (real PostgreSQL)'
     } finally {
       await queryRunner.release()
     }
+    // The proxy migration checks both checkpoint data and TypeORM's migration history.
+    await dataSource.runMigrations()
   }, 30_000)
 
   afterAll(async () => {

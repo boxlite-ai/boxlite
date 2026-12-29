@@ -5,6 +5,7 @@
 
 import { analyticsConsentCacheKey } from '../analytics/services/analytics-consent.service'
 import { Injectable, Logger } from '@nestjs/common'
+import { EventEmitter2 } from '@nestjs/event-emitter'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import Redis from 'ioredis'
 import { DataSource, EntityManager, In } from 'typeorm'
@@ -19,6 +20,8 @@ import {
 import { ApiKey } from '../api-key/api-key.entity'
 import { OrganizationMemberRole } from '../organization/enums/organization-member-role.enum'
 import { invalidateMembershipAccessCaches } from '../organization/services/organization-access-cache.service'
+import { UserEvents } from './constants/user-events.constant'
+import { UserLinkedEvent } from './events/user-linked.event'
 import { User } from './user.entity'
 
 // A moved key's reseeded entry carries no owner, so reads resolve the user
@@ -52,7 +55,10 @@ interface Membership {
  * rows still name the old id. This moves them to the primary account.
  *
  * Boxes, volumes and usage belong to organizations, not users, so none of them
- * move. The old user row stays: nothing reads it once its memberships and keys
+ * move. A connected agent account is encrypted for one user id, so it is
+ * deleted by a listener of `UserEvents.LINKED`, and the person connects again.
+ *
+ * The old user row stays: nothing reads it once its memberships and keys
  * are gone, and deleting it would buy nothing but a failure mode.
  */
 @Injectable()
@@ -62,6 +68,7 @@ export class LinkedIdentityService {
   constructor(
     private readonly dataSource: DataSource,
     @InjectRedis() private readonly redis: Redis,
+    private readonly eventEmitter: EventEmitter2,
   ) {}
 
   /**
@@ -94,13 +101,20 @@ export class LinkedIdentityService {
         'UPDATE organization SET "createdBy" = $1 WHERE "createdBy" = $2 RETURNING id',
         [primaryUserId, secondaryUserId],
       )
+      const linked = new UserLinkedEvent(em, secondaryUserId)
+      await this.eventEmitter.emitAsync(UserEvents.LINKED, linked)
 
       this.logger.log(
         `Moved ${memberships.length} membership(s) and ${movedKeys.length} API key(s) from ${secondaryUserId} to ${primaryUserId}`,
       )
       const otherCacheKeys = organizations.map(({ id }) => analyticsConsentCacheKey('creator', id))
-      return { memberships, movedKeys, otherCacheKeys }
+      return { memberships, movedKeys, otherCacheKeys, linked }
     })
+    // Not awaited, because a person's login waits for this call. Started before the
+    // cache work, because a repeated call finds nothing left to finish.
+    moved.linked
+      ?.runAfterCommitTasks()
+      .catch((error) => this.logger.error(`Finishing the link of ${secondaryUserId} failed`, error))
     // The tombstone precedes the reseeds: issued first on this connection, so
     // no reseed can be undone by an in-flight stale fill (see
     // writeUserChangedTombstone). Only a move with keys has cache entries to

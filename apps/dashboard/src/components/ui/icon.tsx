@@ -23,6 +23,7 @@ import {
   AlignRightIcon as LucideAlignRightIcon,
   ArrowDown as LucideArrowDown,
   ArrowDownIcon as LucideArrowDownIcon,
+  ArrowDownToLine as LucideArrowDownToLine,
   ArrowLeft as LucideArrowLeft,
   ArrowRightIcon as LucideArrowRightIcon,
   ArrowUp as LucideArrowUp,
@@ -73,6 +74,7 @@ import {
   CreditCardIcon as LucideCreditCardIcon,
   Database as LucideDatabase,
   DollarSign as LucideDollarSign,
+  Eraser as LucideEraser,
   ExternalLink as LucideExternalLink,
   ExternalLinkIcon as LucideExternalLinkIcon,
   Eye as LucideEye,
@@ -185,6 +187,7 @@ export const AlignLeftIcon = thinIcon(LucideAlignLeftIcon)
 export const AlignRightIcon = thinIcon(LucideAlignRightIcon)
 export const ArrowDown = thinIcon(LucideArrowDown)
 export const ArrowDownIcon = thinIcon(LucideArrowDownIcon)
+export const ArrowDownToLine = thinIcon(LucideArrowDownToLine)
 export const ArrowLeft = thinIcon(LucideArrowLeft)
 export const ArrowRightIcon = thinIcon(LucideArrowRightIcon)
 export const ArrowUp = thinIcon(LucideArrowUp)
@@ -233,6 +236,7 @@ export const CpuIcon = thinIcon(LucideCpuIcon)
 export const CreditCardIcon = thinIcon(LucideCreditCardIcon)
 export const Database = thinIcon(LucideDatabase)
 export const DollarSign = thinIcon(LucideDollarSign)
+export const Eraser = thinIcon(LucideEraser)
 export const ExternalLink = thinIcon(LucideExternalLink)
 export const ExternalLinkIcon = thinIcon(LucideExternalLinkIcon)
 export const Eye = thinIcon(LucideEye)

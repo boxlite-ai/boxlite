@@ -420,6 +420,28 @@ pub struct JsSecret {
     pub headers: serde_json::Value,
 }
 
+pub(crate) fn inline_secret(entry: serde_json::Value) -> boxlite::BoxliteResult<Secret> {
+    use boxlite::BoxliteError::InvalidArgument;
+    if entry.get("secret").is_some() {
+        return Err(InvalidArgument("create requires an inline secret".into()));
+    }
+    let secret: JsSecret = serde_json::from_value(entry)
+        .map_err(|_| InvalidArgument("invalid inline secret".into()))?;
+    // N-API's map conversion also accepts arrays as numeric header names.
+    let headers = serde_json::from_value(secret.headers).map_err(|_| {
+        InvalidArgument("Secret.headers must map header names to string templates".into())
+    })?;
+    Ok(Secret {
+        placeholder: secret
+            .placeholder
+            .unwrap_or_else(|| format!("<BOXLITE_SECRET:{}>", secret.name)),
+        name: secret.name,
+        value: secret.value,
+        hosts: secret.hosts.unwrap_or_default(),
+        headers: Some(headers),
+    })
+}
+
 /// Structured network configuration.
 #[napi(object)]
 #[derive(Clone, Debug)]
@@ -677,27 +699,7 @@ impl TryFrom<JsBoxOptions> for CreateBoxOptions {
                     "a named secret takes only a string secret key".into(),
                 ));
             }
-            let secret: JsSecret = serde_json::from_value(entry)
-                .map_err(|_| Self::Error::InvalidArgument("invalid inline secret".into()))?;
-            // Deserialize the map shape explicitly: N-API's HashMap conversion
-            // also accepts arrays as numeric header names.
-            let headers = serde_json::from_value::<std::collections::BTreeMap<String, String>>(
-                secret.headers,
-            )
-            .map_err(|_| {
-                Self::Error::InvalidArgument(
-                    "Secret.headers must map header names to string templates".into(),
-                )
-            })?;
-            secrets.push(Secret {
-                placeholder: secret
-                    .placeholder
-                    .unwrap_or_else(|| format!("<BOXLITE_SECRET:{}>", secret.name)),
-                name: secret.name,
-                value: secret.value,
-                hosts: secret.hosts.unwrap_or_default(),
-                headers: Some(headers),
-            });
+            secrets.push(inline_secret(entry)?);
         }
 
         let mut advanced = AdvancedBoxOptions::default();
@@ -1067,6 +1069,16 @@ mod tests {
             security: None,
             health_check: None,
             secrets: None,
+        }
+    }
+
+    #[test]
+    fn auto_stop_preserves_omission_and_explicit_seconds() {
+        for seconds in [None, Some(0), Some(900)] {
+            let mut options = empty_js_box_options();
+            options.auto_stop = seconds;
+            let core = CreateBoxOptions::try_from(options).unwrap();
+            assert_eq!(core.auto_stop, seconds);
         }
     }
 

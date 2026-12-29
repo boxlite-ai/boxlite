@@ -6,6 +6,8 @@
 
 export const OrganizationEvents = {
   INVITATION_CREATED: 'invitation.created',
+  /** Sent first, inside the same transaction. A listener that throws keeps the person out. */
+  MEMBER_JOINING: 'organization.member.joining',
   INVITATION_ACCEPTED: 'invitation.accepted',
   INVITATION_DECLINED: 'invitation.declined',
   INVITATION_CANCELLED: 'invitation.cancelled',

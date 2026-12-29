@@ -118,6 +118,53 @@ contain exactly one `{value}`; empty strings are rejected at box creation.
 The existing `boxlite_options_add_secret()` remains ABI-compatible, but its
 headerless secret is rejected at creation. Use the plural function above.
 
+### Organization secrets
+
+Use an authenticated hosted REST runtime. `boxlite_runtime_secrets` returns a
+handle for the credential's organization. Calls block until completion.
+Create and remove require `write:secrets`. Listing requires `read:secrets`.
+
+```c
+// Borrow a REST runtime and a UTF-8 JSON string prepared by your JSON encoder.
+BoxliteErrorCode save_secret(CBoxliteRuntime *runtime, const char *spec,
+                             char **identity, CBoxliteError *error) {
+  CBoxliteSecretHandle *store = NULL;
+  *identity = NULL;
+  BoxliteErrorCode code = boxlite_runtime_secrets(runtime, &store, error);
+  if (code == Ok) {
+    code = boxlite_secret_create(store, spec, identity, error);
+    boxlite_free_secret_handle(store);
+  }
+  return code;
+}
+```
+
+Encode `name`, `value`, a nonempty `hosts` array and a `headers` object such as
+`{"Authorization":"Bearer {value}"}`. Omitting `placeholder` selects
+`<BOXLITE_SECRET:{name}>`.
+
+Use a bare hostname such as `api.example.org` or a single-level wildcard such
+as `*.example.org`. Choose trusted services that keep injected headers private.
+With outbound networking enabled, binding can grant HTTPS access on port 443
+even when `allow_net` omits the host.
+
+- Creation returns JSON with `id` and `name`. Pass the name to
+  `boxlite_options_add_secret_reference(opts, name)` when creating a Box.
+  Names such as `api-key` and `API_KEY`
+  [normalize to the same key](../../docs/reference/configuration.md#organization-secrets).
+  Creating the second returns `AlreadyExists`.
+- `boxlite_secret_list(store, &json, &error)` collects all pages into an array
+  of IDs, names, hosts, header templates and placeholders. Values stay private.
+  If a create reply is lost, check the list before retrying. A matching name
+  cannot confirm which value was saved.
+- On success, the library allocates the JSON result. The caller owns it
+  even after releasing the handle and must call `boxlite_free_string` once.
+  On failure, the result pointer is null. Release the library's error
+  message with `boxlite_error_free(&error)` before reusing the error struct.
+- `boxlite_secret_remove(store, id, &error)` accepts the UUID. Destroy all
+  referencing Boxes first, including stopped Boxes. If removal returns
+  `InvalidState` while destruction is pending, wait and retry the same UUID.
+
 ### Core Features
 
 - **C-compatible FFI bindings** (`cdylib`, `staticlib`)
@@ -138,6 +185,9 @@ headerless secret is rejected at creation. Use the plural function above.
 ---
 
 ## Installation
+
+Usage reporting is on by default across backends. Set `BOXLITE_TELEMETRY=off`
+before using BoxLite to disable it. See [what is sent and how to opt out](../../docs/concepts/telemetry.md).
 
 ### Prerequisites
 

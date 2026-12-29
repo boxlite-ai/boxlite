@@ -287,6 +287,10 @@ test("maps items, state and list to camel case and keeps free JSON", async () =>
         truncated: true,
       },
     ],
+    turns: [
+      { id: "q", status: "queued", text: "next", error: null },
+      { id: "t", status: "failed", text: null, error: "quota" },
+    ],
     next_page_token: "n",
   }));
   const list = vi.fn(async () => ({
@@ -327,6 +331,10 @@ test("maps items, state and list to camel case and keeps free JSON", async () =>
         error: { message: "m" },
         truncated: true,
       },
+    ],
+    turns: [
+      { id: "q", status: "queued", text: "next" },
+      { id: "t", status: "failed", error: "quota" },
     ],
     nextPageToken: "n",
   });

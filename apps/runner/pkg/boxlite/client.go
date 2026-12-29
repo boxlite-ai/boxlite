@@ -48,6 +48,7 @@ type Client struct {
 	logger                 *slog.Logger
 	homeDir                string
 	kernelPath             string
+	nativeKernelPath       string
 	mu                     sync.RWMutex
 	boxes                  map[string]*boxlite.Box
 	uploadCancels          map[string]*uploadCancel
@@ -74,7 +75,12 @@ type Client struct {
 	// it to fail one specific record write without touching the filesystem.
 	// nil means the real write runs — every production path lands there
 	// because NewClient sets none of the seams.
-	writeRecordSeam      func(ctx context.Context, boxID string, record boxVolumeMountRecord) error
+	writeRecordSeam func(ctx context.Context, boxID string, record boxVolumeMountRecord) error
+	// testLocalBoxes replaces the runtime listing RecoverVolumeMounts consults;
+	// the box-directory union in localVolumeBoxIDs always applies. nil means
+	// the runtime answers — every production path lands there because
+	// NewClient sets none of the seams.
+	testLocalBoxes       func(ctx context.Context) (map[string]bool, error)
 	prepareRunner        func(dataDir string) error
 	clearPublishedRunner func() error
 	volumeMutexes        map[string]*sync.Mutex
@@ -102,6 +108,7 @@ type ClientConfig struct {
 	HomeDir                      string
 	VMM                          string
 	KernelPath                   string
+	NativeKernelPath             string
 	ExperimentalFeatures         string
 	InsecureRegistries           []string
 	RegistryProxy                RegistryProxy
@@ -348,51 +355,98 @@ func parseVmm(raw string) (boxlite.Vmm, error) {
 	}
 }
 
+func validateKernelPath(envName, path string) error {
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("%s must be absolute", envName)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", envName, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s must be a readable regular file", envName)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", envName, err)
+	}
+	file.Close()
+	return nil
+}
+
+func (c *Client) kernelPathForVmm(vmm boxlite.Vmm) string {
+	if vmm == boxlite.VmmNative {
+		return c.nativeKernelPath
+	}
+	return c.kernelPath
+}
+
+func buildRuntimeFeatures(raw, kernelPath, nativeKernelPath string) []string {
+	var features []string
+	if trimmed := strings.TrimSpace(raw); trimmed != "" {
+		features = strings.Split(trimmed, ",")
+		for i := range features {
+			features[i] = strings.TrimSpace(features[i])
+		}
+	}
+	if (strings.TrimSpace(kernelPath) != "" || strings.TrimSpace(nativeKernelPath) != "") && !slices.Contains(features, "custom-kernel") {
+		features = append(features, "custom-kernel")
+	}
+	return features
+}
+
+func memoryCheckpointEnabled(goos, goarch string, vmm boxlite.Vmm, kernelPath string, hostCPU HostCPUIdentity) bool {
+	if vmm != boxlite.VmmNative && strings.TrimSpace(kernelPath) == "" {
+		return false
+	}
+	return memoryCheckpointAvailable(goos, goarch, hostCPU)
+}
+
 // NewClient creates a new BoxLite client backed by the BoxLite VM runtime.
 func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
+	logger := config.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
 	vmm, err := parseVmm(config.VMM)
 	if err != nil {
 		return nil, err
 	}
-	if vmm == boxlite.VmmNative && strings.TrimSpace(config.KernelPath) == "" {
-		return nil, fmt.Errorf("BOXLITE_VMM=native requires BOXLITE_KERNEL_PATH")
+	var kernelPath, nativeKernelPath string
+	if vmm == boxlite.VmmLibkrun && config.KernelPath != "" {
+		if err := validateKernelPath("BOXLITE_KERNEL_PATH", config.KernelPath); err != nil {
+			return nil, err
+		}
+		kernelPath = config.KernelPath
 	}
-	if config.KernelPath != "" {
-		if !filepath.IsAbs(config.KernelPath) {
-			return nil, fmt.Errorf("BOXLITE_KERNEL_PATH must be absolute")
+	if config.NativeKernelPath != "" {
+		if err := validateKernelPath("BOXLITE_NATIVE_KERNEL_PATH", config.NativeKernelPath); err != nil {
+			return nil, err
 		}
-		info, err := os.Stat(config.KernelPath)
-		if err != nil {
-			return nil, fmt.Errorf("stat BOXLITE_KERNEL_PATH: %w", err)
-		}
-		if !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("BOXLITE_KERNEL_PATH must be a readable regular file")
-		}
-		file, err := os.Open(config.KernelPath)
-		if err != nil {
-			return nil, fmt.Errorf("open BOXLITE_KERNEL_PATH: %w", err)
-		}
-		file.Close()
+		nativeKernelPath = config.NativeKernelPath
 	}
 	homeDir, err := resolveHomeDir(config.HomeDir)
 	if err != nil {
 		return nil, err
 	}
-	var features []string
-	if raw := strings.TrimSpace(config.ExperimentalFeatures); raw != "" {
-		features = strings.Split(raw, ",")
-		for i := range features {
-			features[i] = strings.TrimSpace(features[i])
+	if vmm == boxlite.VmmNative && strings.TrimSpace(config.KernelPath) != "" {
+		if strings.TrimSpace(config.NativeKernelPath) != "" {
+			logger.Info(
+				"Ignoring legacy BOXLITE_KERNEL_PATH for new native boxes; using BOXLITE_NATIVE_KERNEL_PATH instead (keeping custom-kernel runtime support enabled)",
+				"vmm", vmm,
+				"ignoredKernelPath", config.KernelPath,
+				"nativeKernelPath", config.NativeKernelPath,
+			)
+		} else {
+			logger.Info(
+				"Ignoring legacy BOXLITE_KERNEL_PATH for new native boxes; using embedded kernel (keeping custom-kernel runtime support enabled)",
+				"vmm", vmm,
+				"ignoredKernelPath", config.KernelPath,
+			)
 		}
 	}
-	if config.KernelPath != "" && !slices.Contains(features, "custom-kernel") {
-		features = append(features, "custom-kernel")
-	}
+	features := buildRuntimeFeatures(config.ExperimentalFeatures, config.KernelPath, config.NativeKernelPath)
 	opts := []boxlite.RuntimeOption{boxlite.WithHomeDir(homeDir), boxlite.WithExperimentalFeatures(features...)}
-	logger := config.Logger
-	if logger == nil {
-		logger = slog.Default()
-	}
 	warnOnPartialRegistryProxy(logger, config.RegistryProxy)
 
 	insecureRegistries := normalizeRegistryHosts(config.InsecureRegistries)
@@ -414,7 +468,8 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		runtime:             rt,
 		logger:              logger,
 		homeDir:             homeDir,
-		kernelPath:          config.KernelPath,
+		kernelPath:          kernelPath,
+		nativeKernelPath:    nativeKernelPath,
 		boxes:               make(map[string]*boxlite.Box),
 		pendingImageReports: make(map[string]PulledImage),
 		awsRegion:           config.AWSRegion,
@@ -504,11 +559,11 @@ func (c *Client) HostCPUIdentity() HostCPUIdentity {
 
 // MemoryCheckpointEnabled reports whether this runner supports cloud full memory
 // checkpoints: host OS/arch is linux/amd64, host CPU identity is valid, and
-// BOXLITE_KERNEL_PATH is configured (enabling custom-kernel runtime support and
-// providing the kernel file prerequisite), independent of BOXLITE_VMM.
+// either BOXLITE_VMM=native (which uses the embedded kernel or an optional
+// BOXLITE_NATIVE_KERNEL_PATH) or a libkrun runner has BOXLITE_KERNEL_PATH
+// configured.
 func (c *Client) MemoryCheckpointEnabled() bool {
-	return strings.TrimSpace(c.kernelPath) != "" &&
-		memoryCheckpointAvailable(runtime.GOOS, runtime.GOARCH, c.hostCPU)
+	return memoryCheckpointEnabled(runtime.GOOS, runtime.GOARCH, c.vmm, c.kernelPath, c.hostCPU)
 }
 
 // Create creates a new box (VM) from the given image and configuration.
@@ -641,40 +696,6 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		opts = append(opts, boxlite.WithUser(boxDto.RunAsUser))
 	}
 
-	nested := boxDto.NestedVirtualization && c.NestedVirtualizationEnabled()
-	if nested {
-		// Replay must adopt the saved choice rather than request an upgrade.
-		if _, lookupErr := c.runtime.GetInfo(ctx, boxDto.Id); lookupErr == nil {
-			nested = false
-		} else if !boxlite.IsNotFound(lookupErr) {
-			return "", "", lookupErr
-		}
-	}
-	if nested || boxDto.Privileged || c.kernelPath != "" || c.vmm == boxlite.VmmNative {
-		advanced, advancedErr := boxlite.NewAdvancedBoxOptions()
-		if advancedErr != nil {
-			return "", "", advancedErr
-		}
-		defer advanced.Close()
-		if advancedErr = advanced.SetNestedVirtualization(nested); advancedErr != nil {
-			return "", "", advancedErr
-		}
-		if advancedErr = advanced.SetPrivileged(boxDto.Privileged); advancedErr != nil {
-			return "", "", advancedErr
-		}
-		if c.vmm == boxlite.VmmNative {
-			if advancedErr = advanced.SetVmm(c.vmm); advancedErr != nil {
-				return "", "", advancedErr
-			}
-		}
-		if c.kernelPath != "" {
-			if advancedErr = advanced.SetKernelPath(c.kernelPath); advancedErr != nil {
-				return "", "", advancedErr
-			}
-		}
-		opts = append(opts, boxlite.WithAdvancedOptions(advanced))
-	}
-
 	var priorVolumeRecord *boxVolumeMountRecord
 	if hasFilestoreRef(boxDto.Volumes) {
 		priorVolumeRecord, err = c.readBoxVolumeMountRecord(boxDto.Id)
@@ -770,12 +791,7 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		ctx, getOrCreateSpan := otel.Tracer("runner").Start(ctx, "box.get_or_create")
 		getOrCreateSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
 		var created bool
-		if replacementKey == "" {
-			bx, created, err = c.runtime.GetOrCreate(ctx, boxDto.Image, opts...)
-		} else {
-			bx, err = c.runtime.RunnerCreate(ctx, boxDto.Image, replacementKey, opts...)
-			created = err == nil
-		}
+		bx, created, err = c.getOrCreateBox(ctx, boxDto, replacementKey, opts)
 		if err == nil && created {
 			if recordErr := operation.PublishReplacement(bx.ID()); recordErr != nil {
 				err = fmt.Errorf("record created Box %s: %w", bx.ID(), recordErr)
@@ -844,6 +860,67 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	return bx.ID(), "boxlite", nil
 }
 
+// The caller holds the target lease and has resolved any checkpoint binding.
+// GetOrCreate checks privileges and treats an omitted VMM as libkrun, so a
+// replay must pass the saved engine even if organization policy has changed.
+func (c *Client) getOrCreateBox(ctx context.Context, boxDto dto.CreateBoxDTO, replacementKey string, opts []boxlite.BoxOption) (*boxlite.Box, bool, error) {
+	vmm := c.vmm
+	if boxDto.NativeVmm {
+		vmm = boxlite.VmmNative
+	}
+	kernelPath := c.kernelPathForVmm(vmm)
+	nested := boxDto.NestedVirtualization
+	if replacementKey == "" {
+		info, err := c.runtime.GetInfo(ctx, boxDto.Id)
+		switch {
+		case err == nil:
+			// GetInfo also matches IDs and prefixes. GetOrCreate only reuses an exact name.
+			if info.Name != boxDto.Id {
+				return nil, false, fmt.Errorf("box name %s resolves to a different Box", boxDto.Id)
+			}
+			if info.Vmm != boxlite.VmmNative && info.Vmm != boxlite.VmmLibkrun {
+				return nil, false, fmt.Errorf("unknown saved VMM %q for box %s", info.Vmm, boxDto.Id)
+			}
+			vmm, kernelPath = info.Vmm, ""
+			nested = false
+		case !boxlite.IsNotFound(err):
+			return nil, false, fmt.Errorf("lookup saved VMM for box %s: %w", boxDto.Id, err)
+		}
+	}
+
+	nested = nested && c.NestedVirtualizationEnabled()
+	if vmm == boxlite.VmmNative || nested || boxDto.Privileged || kernelPath != "" {
+		advanced, err := boxlite.NewAdvancedBoxOptions()
+		if err != nil {
+			return nil, false, err
+		}
+		defer advanced.Close()
+		if err := advanced.SetNestedVirtualization(nested); err != nil {
+			return nil, false, err
+		}
+		if err := advanced.SetPrivileged(boxDto.Privileged); err != nil {
+			return nil, false, err
+		}
+		if vmm == boxlite.VmmNative {
+			if err := advanced.SetVmm(vmm); err != nil {
+				return nil, false, err
+			}
+		}
+		if kernelPath != "" {
+			if err := advanced.SetKernelPath(kernelPath); err != nil {
+				return nil, false, err
+			}
+		}
+		opts = append(opts, boxlite.WithAdvancedOptions(advanced))
+	}
+	if replacementKey == "" {
+		return c.runtime.GetOrCreate(ctx, boxDto.Image, opts...)
+	}
+	// A keyed checkpoint replacement always allocates a new Box.
+	bx, err := c.runtime.RunnerCreate(ctx, boxDto.Image, replacementKey, opts...)
+	return bx, err == nil, err
+}
+
 // boxInfoReader is the one thing recordPulledImage needs from a box. A
 // *boxlite.Box satisfies it; a test stubs it, since a real box's Info crosses
 // the FFI.
@@ -870,6 +947,7 @@ func (c *Client) recordPulledImage(ctx context.Context, boxId string, bx boxInfo
 			"box", boxId, "error", err)
 		return
 	}
+	c.logger.InfoContext(ctx, "started box", "boxId", boxId, "vmm", info.Vmm)
 	if info.ResolvedImage == nil {
 		return
 	}
@@ -1198,9 +1276,9 @@ func (c *Client) Metrics(ctx context.Context) (*boxlite.RuntimeMetrics, error) {
 	return c.runtime.Metrics(ctx)
 }
 
-// BoxMetrics returns metrics for a specific box.
+// BoxMetrics returns metrics for a running box without waking or leaking handles for inactive boxes.
 func (c *Client) BoxMetrics(ctx context.Context, boxId string) (*boxlite.BoxMetrics, error) {
-	bx, err := c.getOrFetchBox(ctx, boxId)
+	bx, err := c.runningBox(ctx, boxId)
 	if err != nil {
 		return nil, err
 	}

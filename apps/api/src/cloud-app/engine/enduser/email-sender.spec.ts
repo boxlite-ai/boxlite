@@ -56,6 +56,14 @@ describe('App SMTP delivery', () => {
     })
     expect(close).toHaveBeenCalled()
   })
+  it('sends through a public IPv4 server, and through no internal one', async () => {
+    const { dnsLookup, create } = transport()
+    dnsLookup.mockResolvedValueOnce([{ address: '93.184.216.34', family: 4 }] as never)
+    await sendMail(ctx, sender, msg)
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({ host: '93.184.216.34' }))
+    dnsLookup.mockResolvedValueOnce([{ address: '10.0.0.5', family: 4 }] as never)
+    await expect(sendMail(ctx, sender, msg)).rejects.toThrow('not a public address')
+  })
   it('reports a missing DNS record and declines an internal mail destination', async () => {
     const { dnsLookup, create } = transport()
     dnsLookup.mockRejectedValueOnce(new Error('not found'))

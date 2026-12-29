@@ -43,7 +43,7 @@ import axios, { AxiosError, AxiosInstance, type AxiosRequestConfig } from 'axios
 import { BoxliteError, isInsufficientBalance } from './errors'
 import { couponClaimReceipt, CouponClaimUnconfirmedError, type CouponClaimReceipt } from './coupon-claim'
 import type { DomainList, HeldDomain, CustomDomain, CustomDomainList } from './domain-types'
-import type { SecretPage, SecretSpec } from './secret-types'
+import { boxSecretBindings, type SecretPage, type SecretSpec } from './secret-types'
 import type { Checkpoint, CheckpointPage } from './checkpoint-types'
 import { readTunnelDescriptor, tunnelOperationError, TunnelRequestError, type TunnelDescriptor } from './tunnel'
 
@@ -579,6 +579,16 @@ export class ApiClient {
     return { ...config, headers: { ...config.headers, 'X-BoxLite-Organization-ID': organizationId }, timeout: 30_000 }
   }
 
+  public async getBoxSecretBindings(organizationId: string, boxId: string, signal: AbortSignal) {
+    const { data } = await this.http.get<unknown>(`/box/${encodeURIComponent(boxId)}/secret-bindings`, {
+      ...this.secretRequest(organizationId),
+      signal,
+    })
+    const result = boxSecretBindings.safeParse(data)
+    if (!result.success) throw new BoxliteError('Invalid secret bindings')
+    return result.data
+  }
+
   public async listOrganizationSecrets(organizationId: string, pageToken?: string, signal?: AbortSignal) {
     return (
       await this.http.get<SecretPage>('/v1/secrets', {
@@ -739,10 +749,10 @@ export class ApiClient {
   }
 
   /** Starts a login shell on a pseudo-terminal; returns its execution id. */
-  public async startTerminalExec(organizationId: string, boxId: string): Promise<string> {
+  public async startTerminalExec(organizationId: string, boxId: string, command = LOGIN_SHELL): Promise<string> {
     const response = await this.http.post<{ execution_id: string }>(
       this.v1BoxPath(organizationId, boxId, '/exec'),
-      { command: '/bin/sh', args: ['-c', LOGIN_SHELL], tty: true, env: { TERM: 'xterm-256color' } },
+      { command: '/bin/sh', args: ['-c', command], tty: true, env: { TERM: 'xterm-256color' } },
       this.v1Config(),
     )
     return response.data.execution_id

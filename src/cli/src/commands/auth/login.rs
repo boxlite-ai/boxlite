@@ -170,7 +170,7 @@ async fn persist_oidc(
 async fn verify_principal(profile: &Profile) -> Result<boxlite::Principal> {
     use boxlite::BoxliteRuntime;
     let opts = credentials::into_rest_options(profile.clone());
-    let runtime = BoxliteRuntime::rest(opts)
+    let runtime = BoxliteRuntime::rest_for(opts, boxlite::telemetry::Sdk::Cli)
         .map_err(|e| anyhow!("failed to construct REST runtime: {}", e))?;
     let auth = runtime
         .auth()

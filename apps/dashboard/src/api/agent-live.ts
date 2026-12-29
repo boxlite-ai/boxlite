@@ -18,6 +18,9 @@ const openCodeText = z.object({
   }),
 })
 
+/** The first event of an OpenCode run. A subagent has its own, on the same stream. */
+const openCodeRun = z.object({ data: z.object({ sessionID: z.string() }) })
+
 function readText({ kind, data }: AgentEvent, agentId: string): (LiveText & { begins?: boolean }) | undefined {
   if (kind === 'item/agentMessage/delta') {
     const item = codexDelta.safeParse(data).data
@@ -37,6 +40,8 @@ function readText({ kind, data }: AgentEvent, agentId: string): (LiveText & { be
 
 /** Returns `live` itself when the event carries no text, so the caller can tell the two apart. */
 export function followText(live: Live, event: AgentEvent, agentId: string): Live {
+  const run = event.kind === 'session.execution.started' && openCodeRun.safeParse(event.data).data?.data
+  if (run && run.sessionID !== agentId) return live
   if (event.kind === 'turn/started' || event.kind === 'session.execution.started') return { whole: true, texts: [] }
   const next = readText(event, agentId)
   if (!next) return live

@@ -1,30 +1,50 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
-import type { SecretMetadata } from '@/api/secret-types'
+import { useState } from 'react'
 import { useSearchShortcut } from '@/contexts/BoxSearchShortcut'
-import { ResourceFilter, ResourceFilterEmptyState } from './ResourceLayout'
-import { secretPresets } from './secretPresets'
+import type { SecretMetadata } from '@/api/secret-types'
+import { secretVariable } from '@/lib/secret-variable'
+import { AsciiButton } from './ascii'
+import { CopyButton } from './CopyButton'
+import { ResourceIdentity, ResourceFilter, ResourceFilterEmptyState } from './ResourceLayout'
+import { SavedSecretIcon } from './SecretTemplates'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from './ui/dropdown-menu'
-import { LockKeyhole, MoreHorizontal, X } from './ui/icon'
+import { MoreHorizontal, Trash2, X } from './ui/icon'
 import { Sheet, SheetContent, SheetDescription, SheetTitle, SheetTrigger } from './ui/sheet'
 
 function SecretDetails({ secret }: { secret: SecretMetadata }) {
-  const preset = secret.hosts.length === 1 && secretPresets.find((item) => item.host === secret.hosts[0])
+  const icon = <SavedSecretIcon hosts={secret.hosts} />
+  const variable = secretVariable(secret.name)
   return (
     <Sheet>
-      <SheetTrigger className="flex items-center gap-3 text-left font-semibold after:absolute after:inset-0 focus-visible:underline">
-        {preset ? (
-          <img src={`/providers/${preset.name}.svg`} alt="" className="size-5 shrink-0 dark:invert" />
-        ) : (
-          <LockKeyhole aria-hidden className="size-5 shrink-0 text-muted-foreground" />
-        )}
-        {secret.name}
+      <SheetTrigger className="min-h-8 max-w-full text-left after:absolute after:inset-0 focus-visible:underline">
+        <ResourceIdentity icon={icon}>
+          <span className="break-all font-mono text-body font-semibold">{secret.name}</span>
+        </ResourceIdentity>
       </SheetTrigger>
-      <SheetContent className="w-full max-w-md overflow-y-auto">
-        <SheetTitle className="break-all pr-8">{secret.name}</SheetTitle>
-        <SheetDescription>How Boxes use this credential</SheetDescription>
-        <dl className="mt-6 grid gap-2 break-all text-body [&_dd]:mb-3 [&_dd]:font-mono [&_dt]:text-muted-foreground">
-          <dt>ID</dt>
-          <dd>{secret.id}</dd>
+      <SheetContent
+        className="w-full max-w-md overflow-y-auto [overflow-wrap:anywhere]"
+        onOpenAutoFocus={(event) => {
+          event.preventDefault()
+          if (event.target instanceof HTMLElement) event.target.focus()
+        }}
+      >
+        <SheetTitle className="flex items-center gap-3 pr-8">
+          {icon}
+          {secret.name}
+        </SheetTitle>
+        <SheetDescription className="mt-2">Attach this secret when you create a Box.</SheetDescription>
+        <section className="my-6 border-y py-5">
+          <h3 className="text-body font-semibold">Environment variable</h3>
+          <div className="my-2 flex items-center justify-between gap-2 rounded-control border bg-muted/40 py-1 pl-3 pr-1">
+            <code className="select-all text-meta">{variable}</code>
+            <CopyButton value={variable} tooltipText="Copy variable name" size="icon" />
+          </div>
+          <p className="text-body leading-relaxed text-muted-foreground">
+            This variable holds a placeholder. Include the configured header in HTTPS requests to an allowed host.
+            BoxLite replaces only existing headers.
+          </p>
+        </section>
+        <dl className="grid gap-2 text-body [&_dd]:mb-3 [&_dd]:font-mono [&_dd]:text-meta [&_dt]:font-semibold">
           <dt>Allowed hosts</dt>
           <dd>
             {secret.hosts.map((host, index) => (
@@ -41,21 +61,16 @@ function SecretDetails({ secret }: { secret: SecretMetadata }) {
           </dd>
           <dt>Guest placeholder</dt>
           <dd>{secret.placeholder}</dd>
+          <dt>ID</dt>
+          <dd>{secret.id}</dd>
         </dl>
       </SheetContent>
     </Sheet>
   )
 }
 
-interface Props {
-  secrets: SecretMetadata[]
-  search: string
-  onSearch: (value: string) => void
-  busy: boolean
-  onDelete?: (secret: SecretMetadata) => void
-}
-
-export function SecretTable({ secrets, search, onSearch, busy, onDelete }: Props) {
+export function useSecretSearch(secrets: SecretMetadata[], paginated: boolean) {
+  const [search, onSearch] = useState('')
   const { tools, shortcutEnabled } = useSearchShortcut()
   const query = search.trim().toLowerCase()
   const matches = secrets.filter(({ name, hosts }) =>
@@ -65,50 +80,72 @@ export function SecretTable({ secrets, search, onSearch, busy, onDelete }: Props
     onSearch('')
     tools.current?.querySelector('input')?.focus()
   }
+  return {
+    matches,
+    clear,
+    tools,
+    reset: () => onSearch(''),
+    filter: secrets.length > 0 && (
+      <ResourceFilter
+        label="Search secrets"
+        placeholder={paginated ? 'Search this page' : 'Search by name or host'}
+        value={search}
+        onChange={onSearch}
+        count={
+          search ? (
+            <button aria-label="Clear search" onClick={clear} className="app-icon-action size-6">
+              <X className="size-4" />
+            </button>
+          ) : (
+            shortcutEnabled && <kbd className="rounded bg-muted px-2 py-1">/</kbd>
+          )
+        }
+      />
+    ),
+  }
+}
+
+interface Props {
+  matches: SecretMetadata[]
+  clear: () => void
+  onNewBox?: (id: string, trigger: HTMLButtonElement) => void
+  busy: boolean
+  onDelete?: (secret: SecretMetadata) => void
+}
+
+export function SecretTable({ matches, clear, onNewBox, busy, onDelete }: Props) {
+  const actions = onNewBox || onDelete
   return (
-    <>
-      <div ref={tools}>
-        <ResourceFilter
-          label="Search secrets"
-          placeholder="Search this page by name or host"
-          className="md:w-[360px]"
-          value={search}
-          onChange={onSearch}
-          count={
-            search ? (
-              <button aria-label="Clear search" onClick={clear} className="grid size-6 place-items-center">
-                <X className="size-4" />
-              </button>
-            ) : (
-              shortcutEnabled && <kbd className="rounded bg-muted px-2 py-1">/</kbd>
-            )
-          }
-        />
-      </div>
+    <div className="resource-content scroll-edge">
       {!matches.length ? (
         <ResourceFilterEmptyState title="No matching secrets on this page" onClear={clear} />
       ) : (
-        <div className="overflow-hidden rounded-control border">
-          <table aria-label="Secrets" className="block w-full table-fixed text-left text-body md:table">
-            <thead className="sr-only bg-muted/40 text-muted-foreground md:not-sr-only">
-              <tr className="[&_th]:px-4 [&_th]:py-3 [&_th]:font-medium">
-                <th scope="col">Secret</th>
-                <th scope="col">Allowed hosts</th>
+        <div className="min-w-0">
+          <table
+            aria-label="Secrets"
+            className="block w-full table-fixed text-left text-meta md:resource-table md:table"
+          >
+            <thead className="sr-only border-y md:not-sr-only">
+              <tr>
+                <th scope="col">Name</th>
+                <th scope="col" className="w-[35%]">
+                  Allowed hosts
+                </th>
                 <th scope="col">Request headers</th>
-                {onDelete && (
-                  <th scope="col" className="w-16">
-                    <span className="sr-only">Actions</span>
+                {actions && (
+                  <th scope="col" className="w-40 text-right">
+                    Actions
                   </th>
                 )}
               </tr>
             </thead>
-            <tbody className="block divide-y md:table-row-group md:border-t">
+            <tbody className="block md:table-row-group">
               {matches.map((secret) => (
                 <tr
                   key={secret.id}
-                  className="relative block cursor-pointer break-all px-4 py-3 hover:bg-muted/40 focus-within:bg-muted/40 md:table-row md:[&_td]:px-4 md:[&_td]:py-2"
+                  className="relative block cursor-pointer break-all border-b border-border/60 py-3 hover:bg-accent/40 focus-within:bg-accent/40 max-md:[&_td+td]:mt-1 md:table-row"
                 >
-                  <td className="block py-2 pr-10 md:table-cell">
+                  <td className="block max-md:pr-32 md:table-cell">
                     <SecretDetails secret={secret} />
                   </td>
                   <td className="block text-muted-foreground md:table-cell">
@@ -124,22 +161,39 @@ export function SecretTable({ secrets, search, onSearch, busy, onDelete }: Props
                     <span className="mr-2 md:hidden">Request headers</span>
                     <span className="font-mono">{Object.keys(secret.headers).join(', ')}</span>
                   </td>
-                  {onDelete && (
-                    <td className="absolute right-2 top-2 md:static md:table-cell">
-                      <DropdownMenu>
-                        <DropdownMenuTrigger
-                          aria-label={`Actions for ${secret.name}`}
-                          disabled={busy}
-                          className="relative z-10 grid size-9 place-items-center rounded-control hover:bg-muted"
-                        >
-                          <MoreHorizontal className="size-5" />
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end">
-                          <DropdownMenuItem className="text-destructive" onSelect={() => onDelete(secret)}>
-                            Delete
-                          </DropdownMenuItem>
-                        </DropdownMenuContent>
-                      </DropdownMenu>
+                  {actions && (
+                    <td className="absolute right-0 top-2 md:static md:table-cell">
+                      <div className="relative flex items-center justify-end gap-1">
+                        {onNewBox && (
+                          <AsciiButton
+                            variant="quiet"
+                            size="sm"
+                            className="max-md:h-10"
+                            aria-label={`New Box with ${secret.name}`}
+                            data-console-action="new_box"
+                            disabled={busy}
+                            onClick={(event) => onNewBox(secret.id, event.currentTarget)}
+                          >
+                            New Box
+                          </AsciiButton>
+                        )}
+                        {onDelete && (
+                          <DropdownMenu>
+                            <DropdownMenuTrigger
+                              aria-label={`Actions for ${secret.name}`}
+                              disabled={busy}
+                              className="app-icon-action max-md:size-10"
+                            >
+                              <MoreHorizontal className="size-5" />
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end">
+                              <DropdownMenuItem className="text-destructive" onSelect={() => onDelete(secret)}>
+                                <Trash2 aria-hidden className="size-4" /> Delete
+                              </DropdownMenuItem>
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+                        )}
+                      </div>
                     </td>
                   )}
                 </tr>
@@ -148,6 +202,6 @@ export function SecretTable({ secrets, search, onSearch, busy, onDelete }: Props
           </table>
         </div>
       )}
-    </>
+    </div>
   )
 }

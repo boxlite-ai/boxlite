@@ -4,10 +4,11 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { ProductAnalyticsSettings } from '@/components/ProductAnalyticsPreferences'
 import { TabIcon } from '@/components/ui/TabIcon'
-import { AsciiButton } from '@/components/ascii'
 import { ResourceSectionHeading } from '@/components/ResourceLayout'
+import { Button } from '@/components/ui/button'
+import { Building2, Check, Copy } from '@/components/ui/icon'
+import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { useApi } from '@/hooks/useApi'
@@ -30,20 +31,19 @@ import {
 } from '@phosphor-icons/react'
 import { useQuery } from '@tanstack/react-query'
 import { isAxiosError } from 'axios'
-import { Check, Copy } from '@/components/ui/icon'
-import { Button } from '@/components/ui/button'
 import React, { useEffect, useState } from 'react'
 import { useAuth } from 'react-oidc-context'
 import { toast } from 'sonner'
 import { useCopyToClipboard } from 'usehooks-ts'
-import { useLocation, useSearchParams } from 'react-router-dom'
+import { Navigate, useLocation, useSearchParams } from 'react-router-dom'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import OrganizationMembers from './OrganizationMembers'
-import { Navigate } from 'react-router-dom'
 import { RoutePath } from '@/enums/RoutePath'
 import { usePageTitle } from '@/hooks/usePageTitle'
 
 const DEFAULT_ORGANIZATION_DISPLAY_NAME = 'Default Organization'
+const FIELD_ROW = 'grid min-w-0 items-center gap-3 p-4 sm:grid-cols-[2fr_3fr] sm:gap-6 sm:p-5'
+const SECTION_HEADING = 'mb-0 px-4 py-4 sm:px-5'
 
 const AMBASSADOR_TAG = 'ambassador'
 const DEFAULT_REFERRAL_CHANNEL = 'boxlite'
@@ -69,26 +69,28 @@ function CopyableOrganizationValue({ label, value }: { label: string; value: str
   const [copied, copyToClipboard] = useCopyToClipboard()
 
   return (
-    <div className="flex min-w-0 items-center rounded-control border border-border bg-card pr-1">
+    <div className="flex min-w-0 items-center rounded-control border border-input bg-card">
       <input
         aria-label={label}
         title={value}
         value={value}
         readOnly
-        className="min-w-0 w-full truncate bg-transparent px-[14px] py-[11px] font-mono text-body text-foreground outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+        className="h-11 min-w-0 flex-1 truncate rounded-control bg-transparent px-3 font-mono text-body text-foreground outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:h-9"
       />
-      <button
+      <Button
         type="button"
+        variant="quiet"
+        size="icon"
         title="Copy"
         aria-label={`Copy ${label}`}
         onClick={async () => {
           if (await copyToClipboard(value)) toast.success('Copied to clipboard')
           else toast.error('Could not copy to clipboard')
         }}
-        className="flex-none px-2 text-muted-foreground hover:text-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring"
+        className="size-11 sm:size-9"
       >
         {copied === value ? <Check className="size-4" /> : <Copy className="size-4" />}
-      </button>
+      </Button>
     </div>
   )
 }
@@ -131,7 +133,7 @@ function ReferralChannelSelector({
         className="hidden [@container(min-width:21rem)]:flex"
       >
         {REFERRAL_CHANNELS.map(({ value, label, Icon }) => (
-          <ToggleGroupItem key={value} value={value} aria-label={label} className="size-9 p-0">
+          <ToggleGroupItem key={value} value={value} aria-label={label} title={label} className="size-9 p-0">
             {Icon ? (
               <Icon className="size-4" weight="fill" aria-hidden />
             ) : (
@@ -141,7 +143,7 @@ function ReferralChannelSelector({
         ))}
       </ToggleGroup>
       <Select value={channel} onValueChange={selectChannel}>
-        <SelectTrigger aria-label="Referral channel" size="sm" className="[@container(min-width:21rem)]:hidden">
+        <SelectTrigger aria-label="Referral channel" className="h-11 sm:h-9 [@container(min-width:21rem)]:hidden">
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
@@ -169,7 +171,10 @@ function ReferralLoadError({ error, retry }: { error: Error; retry: () => void }
   }
 
   return (
-    <div role="alert" className="flex items-center justify-between gap-2 border-t border-border px-5 py-5 text-body">
+    <div
+      role="alert"
+      className="flex flex-wrap items-center justify-between gap-2 rounded-surface border border-border p-4 text-body sm:p-5"
+    >
       Could not load referral link.
       <Button type="button" variant="ghost" size="sm" onClick={status === 401 ? signInAgain : retry}>
         {status === 401 ? 'Sign in again' : 'Retry'}
@@ -201,7 +206,7 @@ function OrganizationReferralLink({ organizationId }: { organizationId: string }
     placeholderData: undefined,
     retry: false,
   })
-  const invites = useQuery({
+  const count = useQuery({
     queryKey: queryKeys.organization.referralCount(organizationId, subject),
     queryFn: ({ signal }) => api.getOrganizationReferralCount(organizationId, signal),
     enabled: isAmbassador,
@@ -221,46 +226,47 @@ function OrganizationReferralLink({ organizationId }: { organizationId: string }
   const name = profile && typeof profile === 'object' && 'name' in profile ? profile.name : undefined
 
   return (
-    <div className="grid items-center gap-4 border-t border-border px-5 py-5 sm:grid-cols-2">
-      <div>
-        <div className="text-body font-semibold">Referral Link</div>
-        <p className="mt-1 text-meta leading-relaxed text-muted-foreground">
-          Share your organization's referral link to invite others to BoxLite.
-        </p>
+    <section aria-label="Referrals" className="divide-y divide-border rounded-surface border border-border">
+      <ResourceSectionHeading title="Referrals" className={SECTION_HEADING} />
+      <div className={FIELD_ROW}>
+        <div className="space-y-1">
+          <div className="text-body font-semibold">Referral link</div>
+          <p className="text-meta leading-relaxed text-muted-foreground">Choose a channel and copy your link.</p>
+          {count.isSuccess && (
+            <p className="pt-2 text-meta leading-relaxed text-muted-foreground">
+              <strong className="font-semibold text-foreground">
+                {count.data} {count.data === 1 ? 'organization' : 'organizations'}
+              </strong>{' '}
+              referred across all channels.
+            </p>
+          )}
+          {count.isError && (
+            <div role="alert" className="flex flex-wrap items-center gap-2 text-meta text-muted-foreground">
+              Could not load referral count.
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                aria-label="Retry referral count"
+                onClick={() => void count.refetch()}
+              >
+                Retry
+              </Button>
+            </div>
+          )}
+        </div>
+        {referral.data ? (
+          <div className="min-w-0 space-y-3 [container-type:inline-size]">
+            <ReferralChannelSelector channel={channel} onChannelChange={setChannel} />
+            <CopyableOrganizationValue label="Referral Link" value={buildReferralLink(referral.data, channel, name)} />
+          </div>
+        ) : (
+          <div role="status" className="text-body text-muted-foreground">
+            Loading referral link…
+          </div>
+        )}
       </div>
-      {referral.data ? (
-        <div className="min-w-0 space-y-2 [container-type:inline-size]">
-          <CopyableOrganizationValue label="Referral Link" value={buildReferralLink(referral.data, channel, name)} />
-          <ReferralChannelSelector channel={channel} onChannelChange={setChannel} />
-        </div>
-      ) : (
-        <div
-          role="status"
-          className="rounded-control border border-border bg-card px-[14px] py-[11px] text-body text-muted-foreground"
-        >
-          Loading referral link…
-        </div>
-      )}
-      {invites.isSuccess && (
-        <p className="text-balance text-meta tracking-tight text-muted-foreground sm:col-span-2 sm:text-body sm:tracking-normal">
-          You&apos;ve successfully invited <strong className="text-foreground">{invites.data}</strong> users to Boxlite.
-        </p>
-      )}
-      {invites.isError && (
-        <div role="alert" className="flex items-center gap-2 text-body text-muted-foreground sm:col-span-2">
-          Could not load invite count.
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            aria-label="Retry invite count"
-            onClick={() => void invites.refetch()}
-          >
-            Retry
-          </Button>
-        </div>
-      )}
-    </div>
+    </section>
   )
 }
 
@@ -305,57 +311,56 @@ const OrganizationGeneral: React.FC = () => {
     }
   }
 
-  const inputClass =
-    'w-full rounded-control border border-border bg-card px-[14px] py-[11px] font-sans text-body text-foreground outline-none focus:border-brand disabled:opacity-60'
-
-  return (
-    <div className="rounded-surface border border-border">
-      <ResourceSectionHeading title="Organization details" className="mb-0 border-b border-border px-5 py-4" />
-
-      {/* name */}
-      <div className="grid items-center gap-4 border-b border-border px-5 py-5 sm:grid-cols-2">
+  const details = (
+    <section aria-label="Organization details" className="divide-y divide-border rounded-surface border border-border">
+      <ResourceSectionHeading title="Organization details" className={SECTION_HEADING} />
+      <div className={FIELD_ROW}>
         <div>
           <label htmlFor="organization-name" className="text-body font-semibold">
             Organization name
           </label>
-          <p className="mt-1 text-meta text-muted-foreground">The public name of your organization.</p>
+          <p className="mt-1 text-meta leading-relaxed text-muted-foreground">Your organization’s public name.</p>
         </div>
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-          <input
+        <div className="flex min-w-0 items-center gap-2">
+          <Input
             id="organization-name"
             value={organizationName}
             onChange={(e) => setOrganizationName(e.target.value)}
             readOnly={!isOwner}
             disabled={renamingOrganization}
-            className={inputClass}
+            className="h-11 flex-1 bg-card sm:h-[38px]"
           />
           {isOwner && (
-            <AsciiButton
-              variant="primary"
+            <Button
+              className="h-11 sm:h-[38px]"
               type="button"
               onClick={handleRenameOrganization}
               disabled={!organizationNameChanged || renamingOrganization}
             >
-              Save
-            </AsciiButton>
+              {renamingOrganization ? 'Saving…' : 'Save'}
+            </Button>
           )}
         </div>
       </div>
 
-      {/* id */}
-      <div className="grid items-center gap-4 px-5 py-5 sm:grid-cols-2">
+      <div className={FIELD_ROW}>
         <div>
           <div className="text-body font-semibold">Organization ID</div>
           <p className="mt-1 text-meta leading-relaxed text-muted-foreground">
-            The unique identifier of your organization. Used in CLI and API calls.
+            Use this ID in CLI commands and API requests.
           </p>
         </div>
         <CopyableOrganizationValue label="Organization ID" value={selectedOrganization.id} />
       </div>
+    </section>
+  )
+  return (
+    <>
+      {details}
       {organizationMembersStatus === 'ready' && isOwner && billingApiUrl && (
         <OrganizationReferralLink organizationId={selectedOrganization.id} />
       )}
-    </div>
+    </>
   )
 }
 
@@ -364,18 +369,21 @@ const OrganizationSettings: React.FC = () => {
   const { selectedOrganization } = useSelectedOrganization()
   const [searchParams, setSearchParams] = useSearchParams()
   const selectedTab = searchParams.get('tab')
-  const tab = selectedTab === 'member' || selectedTab === 'settings' ? selectedTab : 'general'
+  const tab = selectedTab === 'member' ? 'member' : 'general'
 
-  if (searchParams.get('tab') === 'ci') return <Navigate to={RoutePath.CI_CONNECTS} replace />
+  if (selectedTab === 'ci') return <Navigate to={RoutePath.CI_CONNECTS} replace />
 
   if (!selectedOrganization) return null
 
   return (
-    <div className="page-container pb-6 pt-4 md:pt-[23px]">
+    <main className="page-container pb-6 pt-4 md:pt-[23px]">
       <header className="resource-page-header">
         <h1 className="resource-title">Organization</h1>
-        <p className="min-w-0 break-words text-body text-muted-foreground">
-          Manage settings and members for <span>{getOrganizationDisplayName(selectedOrganization.name)}</span>.
+        <p className="flex min-w-0 items-center gap-2 text-body text-muted-foreground">
+          <Building2 aria-hidden="true" className="size-4 shrink-0" />
+          <span className="min-w-0 [overflow-wrap:anywhere]">
+            {getOrganizationDisplayName(selectedOrganization.name)}
+          </span>
         </p>
       </header>
       <Tabs
@@ -397,19 +405,15 @@ const OrganizationSettings: React.FC = () => {
             <TabIcon name="members" />
             Members
           </TabsTrigger>
-          <TabsTrigger value="settings">Settings</TabsTrigger>
         </TabsList>
-        <TabsContent value="general" className="pt-6">
+        <TabsContent value="general" className="space-y-5 pt-6">
           <OrganizationGeneral key={selectedOrganization.id} />
-        </TabsContent>
-        <TabsContent value="settings" className="space-y-5 pt-6">
-          <ProductAnalyticsSettings />
         </TabsContent>
         <TabsContent value="member" className="pt-6">
           <OrganizationMembers key={selectedOrganization.id} />
         </TabsContent>
       </Tabs>
-    </div>
+    </main>
   )
 }
 

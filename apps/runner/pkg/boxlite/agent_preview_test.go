@@ -2,129 +2,72 @@
 package boxlite
 
 import (
+	"context"
 	"errors"
-	"fmt"
-	"slices"
-	"strconv"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
-func TestAgentPreviewHistory(t *testing.T) {
-	// 61 turns, with one reply on the opposite side of each native boundary.
-	var rows []map[string]any
-	for n := 61; n > 0; n-- {
-		rows = append(rows, map[string]any{"type": "assistant", "text": strconv.Itoa(n)}, map[string]any{"type": "user", "id": fmt.Sprintf("msg_%d", n)})
-	}
-	read := func(cursor string) (*nativePage, error) {
-		start, _ := strconv.Atoi(cursor)
-		end := min(start+49, len(rows))
-		p := &nativePage{Data: rows[start:end]}
-		if end < len(rows) {
-			p.Cursor.Next = strconv.Itoa(end)
+func TestAgentPreviewRejectsInvalidNativeIdentifiers(t *testing.T) {
+	ctx, client := context.Background(), new(Client)
+	for _, session := range []string{"ses_../other", "ses_" + strings.Repeat("x", 101), "codex_12345678-1234-4123-8123-123456789abc"} {
+		if err := client.RenameSession(ctx, "box", session, "title"); !errors.Is(err, ErrInvalidSession) {
+			t.Errorf("rename %s: %v", session, err)
 		}
-		return p, nil
-	}
-	token := ""
-	want := 61
-	for {
-		v, err := openCodeHistory(HistoryQuery{Before: token, Limit: 25}, nil, read)
-		if err != nil {
-			t.Fatal(err)
-		}
-		p := v.(HistoryPage)
-		for _, turn := range p.Turns {
-			if turn.ID != fmt.Sprintf("msg_%d", want) || len(turn.Items) != 2 || turn.Items[1]["text"] != strconv.Itoa(want) {
-				t.Fatalf("bad turn %d: %v", want, turn)
-			}
-			want--
-		}
-		if p.Next == "" {
-			break
-		}
-		token = p.Next
-	}
-	if want != 0 {
-		t.Fatal(want)
-	}
-	items, err := openCodeHistory(HistoryQuery{Turn: "msg_37", Limit: 25}, nil, read)
-	if err != nil || items.(map[string]any)["items"].([]map[string]any)[1]["data"].(map[string]any)["text"] != "37" {
-		t.Fatal(items, err)
-	}
-	slices.Reverse(rows)
-	token = ""
-	want = 1
-	for {
-		v, err := openCodeHistory(HistoryQuery{Before: token, Limit: 25, Ascending: true}, nil, read)
-		if err != nil {
-			t.Fatal(err)
-		}
-		p := v.(HistoryPage)
-		for _, turn := range p.Turns {
-			if turn.ID != fmt.Sprintf("msg_%d", want) || len(turn.Items) != 2 || turn.Items[1]["text"] != strconv.Itoa(want) {
-				t.Fatal(turn)
-			}
-			want++
-		}
-		if p.Next == "" {
-			break
-		}
-		token = p.Next
-	}
-	if want != 62 {
-		t.Fatal(want)
-	}
-	slices.Reverse(rows)
-	for _, q := range []HistoryQuery{{Turn: "msg_missing", Limit: 1}, {Before: "msg_missing", Limit: 1}} {
-		if _, err := openCodeHistory(q, nil, read); !errors.Is(err, ErrMissingTurn) {
-			t.Fatal(err)
+		if err := client.PromoteTurn(ctx, "box", session, "msg_a"); !errors.Is(err, ErrInvalidSession) {
+			t.Errorf("promote in %s: %v", session, err)
 		}
 	}
-}
-func TestAgentPreviewRepeatedCursor(t *testing.T) {
-	p := &nativePage{}
-	p.Cursor.Next = "loop"
-	if _, err := openCodeHistory(HistoryQuery{Limit: 1}, nil, func(string) (*nativePage, error) { return p, nil }); err == nil {
-		t.Fatal("accepted repeated cursor")
-	}
-}
-func TestAgentPreviewCodex(t *testing.T) {
-	raw := []byte(`{"thread":{"id":"abc","turns":[{"id":"a","status":"completed","items":[]},{"id":"b","status":"inProgress","items":[{"type":"userMessage","content":[{"type":"text","text":"hi"}]},{"type":"commandExecution","command":"pwd"},{"type":"agentMessage","text":"ok"}]}]}}`)
-	result, err := codexPage(raw, "abc", HistoryQuery{Limit: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := result.(HistoryPage)
-	if p.Next != "b" || p.Turns[0].Status != "running" || p.Turns[0].Items[0]["type"] != "user" || p.Turns[0].Items[1]["command"] != "pwd" {
-		t.Fatal(p)
-	}
-	if _, err = codexPage(raw, "other", HistoryQuery{Limit: 1}); err == nil {
-		t.Fatal("cross-thread response")
+	for _, message := range []string{"msg_a?other", "ses_other"} {
+		if err := client.PromoteTurn(ctx, "box", "ses_valid", message); !errors.Is(err, ErrInvalidSession) {
+			t.Errorf("promote %s: %v", message, err)
+		}
 	}
 }
 
-func TestAgentPreviewItemPages(t *testing.T) {
-	page := &nativePage{Data: []map[string]any{
-		{"type": "idle", "outcome": "succeeded"},
-		{"type": "assistant", "content": []any{map[string]any{"type": "tool"}, map[string]any{"type": "text", "text": "done"}}},
-		{"id": "msg_1", "type": "user", "text": "pwd"},
-	}}
-	read := func(string) (*nativePage, error) { return page, nil }
-	value, err := openCodeHistory(HistoryQuery{Limit: 1}, nil, read)
-	if err != nil {
+func TestAgentPreviewChangesOnlyTheNamedSession(t *testing.T) {
+	inbox := `{"data":[{"id":"msg_a","type":"user"},{"id":"msg_b"}]}`
+	var changes []string
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if user, password, ok := r.BasicAuth(); !ok || user != "opencode" || password != "secret" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/session/ses_1/inbox" {
+			_, _ = io.WriteString(w, inbox)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		changes = append(changes, r.Method+" "+r.URL.Path+" "+string(body))
+	}))
+	defer service.Close()
+	session := &openCodeSession{transport: &http.Transport{}, base: service.URL + "/api/session/ses_1", password: "secret"}
+	defer session.close()
+	ctx := context.Background()
+
+	if err := session.patch(ctx, "", map[string]string{"title": "demo"}); err != nil {
 		t.Fatal(err)
 	}
-	turn := value.(HistoryPage).Turns[0]
-	if turn.Status != "completed" || turn.Input["text"] != "pwd" {
-		t.Fatal(turn)
+	if err := session.promote(ctx, "msg_b"); err != nil {
+		t.Fatal(err)
 	}
-	for i, want := range []string{"user", "tool", "text", "idle"} {
-		v, err := openCodeHistory(HistoryQuery{Turn: "msg_1", Limit: 1, Offset: i}, nil, read)
-		if err != nil {
-			t.Fatal(err)
-		}
-		p := v.(map[string]any)
-		if p["items"].([]map[string]any)[0]["kind"] != want || (i < 3 && p["next_page_token"] != strconv.Itoa(i+1)) {
-			t.Fatal(p)
-		}
+	if err := session.promote(ctx, "msg_c"); !errors.Is(err, ErrNotQueued) {
+		t.Fatalf("promoted a message that is not queued: %v", err)
+	}
+	want := `PATCH /api/session/ses_1 {"title":"demo"}` + "\n" + `PATCH /api/session/ses_1/inbox/msg_b {"delivery":"steer"}`
+	if got := strings.Join(changes, "\n"); got != want {
+		t.Fatalf("got %s, want %s", got, want)
+	}
+
+	inbox = `{}`
+	if err := session.promote(ctx, "msg_b"); err == nil || errors.Is(err, ErrNotQueued) {
+		t.Fatalf("read a malformed inbox: %v", err)
+	}
+	session.password = "wrong"
+	if err := session.patch(ctx, "", map[string]string{"title": "demo"}); err == nil {
+		t.Fatal("reported a refused change as done")
 	}
 }

@@ -61,6 +61,7 @@ export enum RoutePath {
   EXPERIMENTAL = '/dashboard/experimental',
 
   // User routes
+  PRIVACY = '/dashboard/user/privacy',
   USER_INVITATIONS = '/dashboard/user/invitations',
 
   // Webhooks
@@ -73,6 +74,7 @@ export enum RoutePath {
   // Boxes
   BOX_DETAILS = '/dashboard/boxes/:boxId',
   BOX_TERMINAL = '/dashboard/boxes/:boxId/terminal',
+  BOX_METRICS = '/dashboard/boxes/:boxId/metrics',
   BOX_AUDIT = '/dashboard/boxes/:boxId/audit',
 
   // Email verification
