@@ -1106,9 +1106,12 @@ deletes every box there whose name starts with `perf-cloud-`.
 Boxes are named `perf-cloud-<uuid>`. The workflow sweeps that prefix before each run
 and afterwards until two passes in a row succeed, with four attempts at most.
 
-The benchmark and sweeps record IDs before requesting deletion. A failed destroy
-can vanish from the list, so each sweep checks outstanding IDs directly until
-the API returns HTTP 404. Only a fresh inventory match authorizes a delete.
+The benchmark records each ID before deletion. Each sweep saves its entire
+batch before the first delete, so an interruption leaves the IDs for the
+next attempt. Only a fresh inventory match authorizes a delete.
+
+A failed destroy can vanish from the list. The sweep checks saved IDs directly
+until the API returns HTTP 404.
 
 **A leftover box may keep running and incur charges.** The ID file lasts only
 for the job.

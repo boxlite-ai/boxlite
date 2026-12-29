@@ -104,23 +104,23 @@ def _list_boxes() -> list[dict]:
         path = auth_context().v1("boxes") + "?" + urlencode({"pageToken": token})
 
 
-def _delete(box_id: str) -> tuple[int, dict | None]:
-    return request_json("DELETE", auth_context().v1(f"boxes/{quote(box_id, safe='')}"))
+def _box_path(box_id: str) -> str:
+    return auth_context().v1(f"boxes/{quote(box_id, safe='')}")
+
+
+def _delete(box_id: str) -> bool:
+    status, body = request_json("DELETE", _box_path(box_id))
+    if status in (200, 202, 204, 404):
+        print(f"  delete accepted for {box_id} (HTTP {status})")
+        return True
+    print(f"  FAILED to delete {box_id}: HTTP {status}: {body}")
+    return False
 
 
 def _is_gone(box_id: str) -> bool:
-    """True only on a 404.
-
-    Every other status — 401, 429, a 5xx from a stage mid-deploy — says
-    nothing about whether the box is gone, and reading it as "gone" would let
-    one transient error produce exactly the premature "quota is free" claim
-    this polling exists to prevent. A transport error is inconclusive in the
-    same way and must not end the loop either: `request_json` raises URLError
-    rather than returning a status, and a stage mid-deploy is exactly when
-    that happens.
-    """
+    """Only a direct 404 confirms teardown. A transport failure is inconclusive."""
     try:
-        status, _ = request_json("GET", auth_context().v1(f"boxes/{quote(box_id, safe='')}"))
+        status, _ = request_json("GET", _box_path(box_id))
     except urllib.error.URLError:
         return False
     return status == 404
@@ -166,6 +166,16 @@ def select_stale(
     return stale, skipped_by_name
 
 
+def _record_batch(path: str, targets: list[str]) -> set[str]:
+    """Remember the batch before DELETE can hide any box from later inventories."""
+    with open(path, "a+") as journal:
+        journal.seek(0)
+        recorded = {json.loads(line) for line in journal}
+        for box_id in set(targets) - recorded:
+            print(json.dumps(box_id), file=journal)
+    return recorded.union(targets)
+
+
 def sweep(idle_minutes: int, apply: bool, name_prefix: str | None) -> int:
     """Report — and with `apply`, delete — this suite's stale boxes.
 
@@ -193,42 +203,27 @@ def sweep(idle_minutes: int, apply: bool, name_prefix: str | None) -> int:
             print("report only — pass --apply to delete the boxes listed above")
         return 0
 
-    failures = 0
-    # A failed destroy can disappear from inventory. Remember IDs across passes
-    # for GET verification only. DELETE still requires a fresh stale-box match.
-    journal = Path(os.environ["BOXLITE_SWEEP_IDS"]) if os.environ.get("BOXLITE_SWEEP_IDS") else None
-    tracked: set[str] = set()
-    if journal and journal.exists():
-        tracked.update(json.loads(line) for line in journal.read_text().splitlines())
-    for box, _ in stale:
-        box_id = str(box.get("box_id"))
-        if journal and box_id not in tracked:
-            with journal.open("a") as output:
-                print(json.dumps(box_id), file=output)
+    # Only fresh inventory matches authorize DELETE. Saved IDs are for GET only.
+    targets = [str(box.get("box_id")) for box, _ in stale]
+    journal = os.getenv("BOXLITE_SWEEP_IDS")
+    tracked = _record_batch(journal, targets) if journal else set()
+    failed = False
+    for box_id in targets:
+        if _delete(box_id):
             tracked.add(box_id)
-        status, body = _delete(box_id)
-        # 404 means someone (or auto-delete) got there first — the desired end
-        # state either way.
-        if status in (200, 202, 204, 404):
-            print(f"  delete accepted for {box_id} (HTTP {status})")
-            tracked.add(box_id)
-            continue
-        failures += 1
-        print(f"  FAILED to delete {box_id}: HTTP {status}: {body}")
+        else:
+            failed = True
 
-    # 204 only means the destroy was enqueued. Quota is freed when the runner
-    # has actually torn the box down, so the sweep is not done until the
-    # control plane stops serving it.
     pending = _wait_until_gone(sorted(tracked))
     if pending:
         print(
             f"{len(pending)} box deletion(s) unconfirmed after {DELETE_SETTLE_SECONDS}s: "
             f"{pending} — their disk may still count against the org quota"
         )
-    if failures or pending:
+    if failed or pending:
         return 1
     if journal:
-        journal.unlink(missing_ok=True)
+        Path(journal).unlink(missing_ok=True)
     print(f"{len(tracked)} box(es) gone")
     return 0
 
