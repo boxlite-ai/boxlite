@@ -188,7 +188,7 @@ pub(crate) fn detect_host_cpu_identity() -> Option<HostCpuIdentity> {
         (0, 0)
     };
 
-    let mut brand_raw = if max_ext >= 0x8000_0004 {
+    let brand_raw = if max_ext >= 0x8000_0004 {
         let mut bytes = Vec::with_capacity(48);
         for leaf in 0x8000_0002..=0x8000_0004 {
             let res = cpuid_count(leaf, 0);
@@ -203,11 +203,11 @@ pub(crate) fn detect_host_cpu_identity() -> Option<HostCpuIdentity> {
     };
 
     #[cfg(target_os = "linux")]
-    if normalize_cpu_model(&brand_raw).is_none()
-        && let Some(model) = read_linux_cpuinfo_model_name()
-    {
-        brand_raw = model;
-    }
+    let brand_raw = if normalize_cpu_model(&brand_raw).is_none() {
+        read_linux_cpuinfo_model_name().unwrap_or(brand_raw)
+    } else {
+        brand_raw
+    };
 
     build_x86_64_cpu_identity(&X86RawCpuid {
         vendor_ebx: leaf0.ebx,
