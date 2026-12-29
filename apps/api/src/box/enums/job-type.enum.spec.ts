@@ -21,6 +21,9 @@ describe('JobType', () => {
       'EXPORT_CHECKPOINT',
       'UPLOAD_CHECKPOINT',
       'IMPORT_CHECKPOINT',
+      'RESIZE_BOX',
+      'MOUNT_VOLUME',
+      'UNMOUNT_VOLUME',
     ])
   })
 })

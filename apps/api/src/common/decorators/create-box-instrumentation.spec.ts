@@ -204,19 +204,20 @@ describe('create box instrumentation contracts', () => {
       resourceType: ResourceType.BOX,
       resourceId: 'box-1',
     })
+    const runnerJobId = '6f5e9c1a-3b3d-4c5e-8f7a-9b1c2d3e4f5a'
     const manager = {
       findOne: jest.fn().mockResolvedValue(pending),
       save: jest.fn(async (_entity, value) => value),
+      query: jest
+        .fn()
+        .mockResolvedValue([
+          [{ id: runnerJobId, status: JobStatus.COMPLETED, runnerId: 'runner-1', type: JobType.CREATE_BOX }],
+          1,
+        ]),
     }
-    const runnerJobId = '6f5e9c1a-3b3d-4c5e-8f7a-9b1c2d3e4f5a'
     const jobs = new JobService(
       {
         insert: jest.fn().mockResolvedValue(undefined),
-        query: jest
-          .fn()
-          .mockResolvedValue([
-            [{ id: runnerJobId, status: JobStatus.COMPLETED, runnerId: 'runner-1', type: JobType.CREATE_BOX }],
-          ]),
         manager: { transaction: jest.fn(async (operation) => operation(manager)) },
       } as any,
       {} as any,

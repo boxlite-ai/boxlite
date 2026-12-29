@@ -13,10 +13,13 @@ import { Box } from '../entities/box.entity'
 import { BoxState } from '../enums/box-state.enum'
 import { RunnerServiceInfo } from '../common/runner-service-info'
 
+export type BootLimits = { cpus?: number; memoryMib?: number }
+
 export interface RunnerCreateOptions {
   nestedVirtualization?: boolean
   nativeVmm?: boolean
   fenceCommittedSnapshot?: boolean
+  bootLimits?: BootLimits
 }
 
 export interface RunnerBoxInfo {
@@ -73,6 +76,7 @@ export interface RunnerAdapter {
     authToken: string,
     metadata: Record<string, string>,
     boxSnapshot: Box,
+    bootLimits?: BootLimits,
   ): Promise<StartBoxResponse | undefined>
   stopBox(boxId: string, force?: boolean): Promise<void>
   destroyBox(boxId: string, boxSnapshot?: Box): Promise<void>

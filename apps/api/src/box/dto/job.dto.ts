@@ -165,6 +165,11 @@ export class ListJobsQueryDto {
   @Matches(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i)
   afterId?: string
 
+  @ApiHideProperty()
+  @IsOptional()
+  @IsString()
+  capabilities?: string
+
   @PageNumber(1)
   page = 1
 

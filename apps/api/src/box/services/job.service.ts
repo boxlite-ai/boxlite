@@ -36,6 +36,7 @@ import { Redis } from 'ioredis'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { JobStateHandlerService } from './job-state-handler.service'
 import { requiresVolumeMountOptions, VOLUME_MOUNT_OPTIONS_CAPABILITY } from '../utils/runner-volume-mount-options'
+import { isBoxOperationJobType, requiredBoxOperationCapability } from '../utils/runner-box-operations'
 import { propagation, context as otelContext, ROOT_CONTEXT } from '@opentelemetry/api'
 import { PaginatedList } from '../../common/interfaces/paginated-list.interface'
 import { DEFAULT_STALE_TIMEOUT_MINUTES, STALE_JOB_ERROR_REASON } from '../constants/box.constants'
@@ -45,10 +46,18 @@ import { jobStatusFlushConfig } from '../../config/configuration'
 import { isUUID } from 'class-validator'
 
 const REDIS_BLOCKING_COMMAND_TIMEOUT_BUFFER_MS = 3_000
+const BOX_OPERATION_JOB_TYPES = Object.values(JobType).filter(isBoxOperationJobType)
+
+function isTerminal(status: JobStatus): boolean {
+  return status === JobStatus.COMPLETED || status === JobStatus.FAILED
+}
 
 function canExpire(job: Job, threshold: Date): boolean {
   if (job.updatedAt >= threshold) return false
-  return job.status === JobStatus.IN_PROGRESS || (job.status === JobStatus.PENDING && hasExtendedOutbound(job))
+  return (
+    job.status === JobStatus.IN_PROGRESS ||
+    (job.status === JobStatus.PENDING && (isBoxOperationJobType(job.type) || hasExtendedOutbound(job)))
+  )
 }
 
 function extendedStart(job: Job): boolean {
@@ -500,6 +509,7 @@ export class JobService implements OnModuleDestroy {
     // Captured inside the transaction for the dispatch decision after it
     // commits: a callback repeating the locked status is a redelivery.
     let previousStatus: JobStatus | undefined
+    let afterCommit: (() => void) | undefined
     const updatedJob = await this.jobRepository.manager.transaction(async (manager) => {
       const job = await manager.findOne(Job, {
         where: { id: jobId },
@@ -526,7 +536,7 @@ export class JobService implements OnModuleDestroy {
         job.startedAt = new Date()
       }
 
-      if ((status === JobStatus.COMPLETED || status === JobStatus.FAILED) && !job.completedAt) {
+      if (isTerminal(status) && !job.completedAt) {
         job.completedAt = new Date()
         if (job.type === JobType.CREATE_BOX) {
           const payload = job.getPayload()
@@ -541,9 +551,17 @@ export class JobService implements OnModuleDestroy {
         job.resultMetadata = resultMetadata
       }
 
-      return manager.save(Job, job)
+      const saved = await manager.save(Job, job)
+      if (previousStatus !== status && isTerminal(status) && isBoxOperationJobType(saved.type)) {
+        afterCommit = await this.jobStateHandlerService.settleBoxOperation(manager, saved)
+      }
+      return saved
     })
     this.logger.debug(`Updated job ${jobId} status to ${status}`)
+    if (isBoxOperationJobType(updatedJob.type)) {
+      afterCommit?.()
+      return updatedJob
+    }
 
     // Handle job completion for v2 runners - update box, artifact, or backup state.
     // A callback repeating the status the job already carries is a redelivery,
@@ -559,7 +577,7 @@ export class JobService implements OnModuleDestroy {
     const createBoxFailureRedelivery =
       status === JobStatus.FAILED && updatedJob.type === JobType.CREATE_BOX && previousStatus === status
     if (
-      (status === JobStatus.COMPLETED || status === JobStatus.FAILED) &&
+      isTerminal(status) &&
       previousStatus !== undefined &&
       (previousStatus !== status || createBoxFailureRedelivery)
     ) {
@@ -791,9 +809,12 @@ export class JobService implements OnModuleDestroy {
     // equals the retried status — which is how the dispatch gate below tells
     // the retry from the transition. The row still updates for the retry, so
     // the runner's callback still succeeds.
-    let updatedRows: Array<Job & { previousStatus: JobStatus }>
-    try {
-      ;[updatedRows] = (await this.jobRepository.query(
+    type UpdatedJob = Job & { reportedImageDigest?: string | null }
+    const updatedById = new Map<string, UpdatedJob>()
+    const completions: UpdatedJob[] = []
+    const afterCommit: Array<() => void> = []
+    const persist = async (manager: EntityManager) => {
+      const [updatedRows] = await manager.query<[Array<UpdatedJob & { previousStatus: JobStatus }>, number]>(
         `WITH input AS (
            SELECT * FROM jsonb_to_recordset($1::jsonb)
              AS v("jobId" uuid, "runnerId" text, status job_status_enum, "errorMessage" text, "resultMetadata" text, "reportedImageDigest" text, now timestamptz)
@@ -857,7 +878,26 @@ export class JobService implements OnModuleDestroy {
            )
          RETURNING j.*, p.status AS "previousStatus", v."reportedImageDigest" AS "reportedImageDigest"`,
         [JSON.stringify(input.sort((a, b) => (a.jobId < b.jobId ? -1 : 1)))],
-      )) as [Array<Job & { previousStatus: JobStatus; reportedImageDigest?: string | null }>, number]
+      )
+      for (const { previousStatus, ...row } of updatedRows) {
+        const job = Object.assign(Object.create(Job.prototype) as Job, row)
+        updatedById.set(job.id, job)
+        if (!isTerminal(job.status)) continue
+        // Only conditional create and checkpoint handlers can safely retry.
+        const exemptFromSameStatusGate = job.type === JobType.CREATE_BOX || job.type === JobType.EXPORT_CHECKPOINT
+        if (previousStatus === job.status && !exemptFromSameStatusGate) continue
+        if (isBoxOperationJobType(job.type)) {
+          const notify = await this.jobStateHandlerService.settleBoxOperation(manager, job)
+          if (notify) afterCommit.push(notify)
+        } else {
+          completions.push(job)
+        }
+      }
+    }
+    try {
+      // The job type is known only after RETURNING. Claim-only batches need no Box writes.
+      if (rows.some((row) => isTerminal(row.status))) await this.jobRepository.manager.transaction(persist)
+      else await persist(this.jobRepository.manager)
     } catch (error) {
       // A batch whose statement failed is invisible otherwise: the runner
       // callback still answered success, so without this line the lost updates
@@ -869,16 +909,7 @@ export class JobService implements OnModuleDestroy {
       return
     }
 
-    const updatedById = new Map(
-      updatedRows.map(({ previousStatus: _previousStatus, ...row }) => {
-        const job = Object.assign(Object.create(Job.prototype) as Job, row) as Job & {
-          reportedImageDigest?: string | null
-        }
-        return [job.id, job] as const
-      }),
-    )
-    const previousStatusById = new Map(updatedRows.map((row) => [row.id, row.previousStatus]))
-    const leadStatusById = new Map(rows.map((row) => [row.jobId, row.status]))
+    for (const notify of afterCommit) notify()
     const authorized = new Set<string>()
     for (const waiter of waiters) {
       const updatedJob = updatedById.get(waiter.jobId)
@@ -899,38 +930,7 @@ export class JobService implements OnModuleDestroy {
       }
     }
 
-    // A terminal callback dispatches once per transition. The exceptions are
-    // the types delivered at-least-once: a CREATE_BOX terminal callback,
-    // COMPLETED or FAILED, whose handlers write their Box effects through
-    // conditional statements — completeCreateBox for the STARTED/recovery
-    // write, failCreateBox for the ERROR write — and an EXPORT_CHECKPOINT
-    // terminal callback, whose receiver runs inside a transaction guarded by
-    // the checkpoint's pessimistic lock plus its activeJobId/runnerId checks,
-    // so a redelivery after an effect landed is a harmless no-op, while a
-    // redelivery after a failed effect write is the retry that un-sticks the
-    // box or the checkpoint — swallowing it turned a transient write failure
-    // permanent (the job row was already terminal, the box stayed mid-create
-    // or the checkpoint stayed in its creating state, and nothing retried the
-    // write until the fifteen-minute activity timeout landed a generic
-    // timeout ERROR that buried the runner's real failure reason).
-    //
-    // Design history: an earlier revision gated every type to stop two
-    // CONCURRENT callbacks from double-dispatching. That concurrency concern
-    // is covered by `previous`'s FOR UPDATE — racing callbacks serialize and
-    // the loser re-reads the committed status — but the gate also swallowed
-    // the CREATE_BOX retries, so it was lifted for that type once both of its
-    // terminal handlers became conditional writes. Widen the at-least-once
-    // case only to a handler whose writes are conditional, and do not gate
-    // CREATE_BOX terminal callbacks again.
-    for (const [jobId, updatedJob] of updatedById) {
-      const status = leadStatusById.get(jobId)
-      if (status !== JobStatus.COMPLETED && status !== JobStatus.FAILED) continue
-      const previousStatus = previousStatusById.get(jobId)
-      const exemptFromSameStatusGate =
-        updatedJob.type === JobType.CREATE_BOX || updatedJob.type === JobType.EXPORT_CHECKPOINT
-      if (previousStatus === status && !exemptFromSameStatusGate) {
-        continue
-      }
+    for (const updatedJob of completions) {
       const jobContext = propagation.extract(ROOT_CONTEXT, updatedJob.traceContext ?? {})
       otelContext.with(jobContext, () => {
         // Fire and forget - don't block the response. A callback without a
@@ -940,7 +940,7 @@ export class JobService implements OnModuleDestroy {
           ? this.jobStateHandlerService.handleJobCompletion(updatedJob, updatedJob.reportedImageDigest)
           : this.jobStateHandlerService.handleJobCompletion(updatedJob)
         handled.catch((error) => {
-          this.logger.error(`Error handling job completion for job ${jobId}:`, error)
+          this.logger.error(`Error handling job completion for job ${updatedJob.id}:`, error)
         })
       })
     }
@@ -1093,16 +1093,20 @@ export class JobService implements OnModuleDestroy {
     // An unconfirmed dispatch converges through the stale-job sweep.
     const recoveryListing = status === JobStatus.IN_PROGRESS
     const extended = capabilities?.includes(EXTENDED_OUTBOUND)
+    // A replacement binary can inherit jobs it cannot execute. Filter before pagination.
+    const excludedTypes = recoveryListing
+      ? Object.values(JobType).filter((type) => {
+          const required = requiredBoxOperationCapability(type)
+          if (required) return !capabilities?.includes(required)
+          return capabilities !== undefined && migrationJobs.has(type) && !capabilities.includes(MIGRATION_CAPABILITY)
+        })
+      : []
     const where = {
       runnerId,
       ...(status && { status }),
       ...(afterId && { id: MoreThan(afterId) }),
       ...(recoveryListing && { directDispatching: false }),
-      ...(recoveryListing &&
-        capabilities &&
-        !capabilities.includes(MIGRATION_CAPABILITY) && {
-          type: Not(In([...migrationJobs])),
-        }),
+      ...(excludedTypes.length > 0 && { type: Not(In(excludedTypes)) }),
       ...(!extended && {
         payload: Raw(() => `NOT ${extendedOutboundSql('"payload"')}`),
       }),
@@ -1157,9 +1161,7 @@ export class JobService implements OnModuleDestroy {
         return null
       }
 
-      if (job.status === JobStatus.COMPLETED || job.status === JobStatus.FAILED) {
-        return job
-      }
+      if (isTerminal(job.status)) return job
 
       await new Promise((resolve) => setTimeout(resolve, 100))
     }
@@ -1253,7 +1255,7 @@ export class JobService implements OnModuleDestroy {
 
   /**
    * Cron job to check for stale jobs and mark them as failed
-   * Runs every minute to find jobs that have been IN_PROGRESS for too long
+   * Includes unclaimed extended startups and Box operations that hold pending.
    */
   @Cron(CronExpression.EVERY_MINUTE)
   async handleStaleJobs(): Promise<void> {
@@ -1268,11 +1270,18 @@ export class JobService implements OnModuleDestroy {
         take: 500,
       })
       const pending = await this.jobRepository.find({
-        where: {
-          status: JobStatus.PENDING,
-          payload: Raw(() => extendedOutboundSql('"payload"')),
-          updatedAt: LessThan(threshold),
-        },
+        where: [
+          {
+            status: JobStatus.PENDING,
+            payload: Raw(() => extendedOutboundSql('"payload"')),
+            updatedAt: LessThan(threshold),
+          },
+          {
+            status: JobStatus.PENDING,
+            type: In(BOX_OPERATION_JOB_TYPES),
+            updatedAt: LessThan(threshold),
+          },
+        ],
         order: { updatedAt: 'ASC', id: 'ASC' },
         take: 500,
       })
@@ -1339,12 +1348,19 @@ export class JobService implements OnModuleDestroy {
     // that can honor them.
     const gatedBoxIds = await this.boxIdsRequiringVolumeMountOptions(pending)
     const declaresMountOptions = declaredCapabilities.includes(VOLUME_MOUNT_OPTIONS_CAPABILITY)
-    const eligibleJobs = pending.filter(
-      (job) =>
-        (!migrationJobs.has(job.type) || declaredCapabilities.includes(MIGRATION_CAPABILITY)) &&
-        (job.resourceType !== ResourceType.BOX || !gatedBoxIds.has(job.resourceId) || declaresMountOptions) &&
-        claimableOutbound(job, declaredCapabilities),
-    )
+    const eligibleJobs = pending.filter((job) => {
+      if (migrationJobs.has(job.type) && !declaredCapabilities.includes(MIGRATION_CAPABILITY)) {
+        return false
+      }
+      const requiredOpCap = requiredBoxOperationCapability(job.type)
+      if (requiredOpCap && !declaredCapabilities.includes(requiredOpCap)) {
+        return false
+      }
+      if (job.resourceType === ResourceType.BOX && gatedBoxIds.has(job.resourceId) && !declaresMountOptions) {
+        return false
+      }
+      return claimableOutbound(job, declaredCapabilities)
+    })
     if (eligibleJobs.length < pending.length) {
       this.logger.warn(
         `Runner ${runnerId} polled without a required capability; ${

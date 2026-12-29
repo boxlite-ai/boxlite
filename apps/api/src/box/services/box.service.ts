@@ -7,6 +7,7 @@
 import { billingAdmission } from './billing-admission'
 import { assertCpuAllocation } from '../utils/cpu-allocation'
 import { requestedMemoryMib } from '../utils/memory-allocation'
+import { resourceChanges } from '../utils/runner-box-operations'
 import {
   BadGatewayException,
   BadRequestException,
@@ -73,6 +74,7 @@ import { Runner } from '../entities/runner.entity'
 import { Organization } from '../../organization/entities/organization.entity'
 import { BoxEvents } from '../constants/box-events.constants'
 import { BoxStateRequest, BoxStateUpdatedEvent } from '../events/box-state-updated.event'
+import { BoxResourcesUpdatedEvent } from '../events/box-resources-updated.event'
 import { BoxDestroyedEvent } from '../events/box-destroyed.event'
 import { BoxStartedEvent } from '../events/box-started.event'
 import { BoxDesiredStateUpdatedEvent } from '../events/box-desired-state-updated.event'
@@ -132,7 +134,7 @@ import { copyEntity } from '../../common/utils/entity-copy.util'
 import { Region } from '../../region/entities/region.entity'
 import { BoxActivityService } from './box-activity.service'
 import { BoxCreationQuotaService } from './box-creation-quota.service'
-import { assertWithinKernelLimits, assertWithinPerBoxLimits, PerBoxLimits } from './per-box-limits'
+import { assertWithinPerBoxLimits, PerBoxLimits } from './per-box-limits'
 import { OrganizationBoxLimitsService } from '../../organization/services/organization-box-limits.service'
 import { requiresFreshBox } from '../utils/warm-pool-eligibility.util'
 import { reserveBoxSecretTransfer } from './box-secret-cleanup.service'
@@ -470,9 +472,9 @@ export class BoxService {
       : Promise.resolve(options.maxCreatedBoxesPromise ?? options.maxCreatedBoxes)
     const policyPromise = this.organizationService.readBoxCreationPolicy(organization.id, 'admission')
     const regionPromise = this.getValidatedOrDefaultRegion(organization, createBoxDto.target)
-    const limitsPromise = speculative
-      ? Promise.resolve(null)
-      : this.organizationBoxLimits.resolve(organization, { forCreation: true })
+    const limitsPromise =
+      options.speculativeAdmission?.resourceLimits ??
+      this.organizationBoxLimits.resolve(organization, { forCreation: true })
     const [admission, policy, regionResult, limitsResult] = await Promise.allSettled([
       admissionPromise,
       policyPromise,
@@ -503,17 +505,9 @@ export class BoxService {
       const memoryMib = requestedMemoryMib(mem)
       const disk = createBoxDto.disk ?? DEFAULT_BOX_DISK
       const gpu = createBoxDto.gpu ?? DEFAULT_BOX_GPU
-      // Reject over-limit requests at the boundary (the "security option"
-      // per-box ceilings) rather than persisting out-of-range values. The
-      // speculative path enforces the kernel and platform ceilings here —
-      // constants, no Commerce read — and leaves the org ceilings to the
-      // admission finalization, which runs after dispatch by design.
-      if (!speculative) {
-        if (limitsResult.status === 'rejected') throw limitsResult.reason
-        assertWithinPerBoxLimits(cpu, mem, disk, limitsResult.value as PerBoxLimits)
-      } else {
-        assertWithinKernelLimits(cpu, mem, disk)
-      }
+      // Check size before dispatch. Only the Box count can wait until startup.
+      if (limitsResult.status === 'rejected') throw limitsResult.reason
+      assertWithinPerBoxLimits(cpu, mem, disk, limitsResult.value)
       this.organizationService.assertOrganizationIsNotSuspended(organization)
 
       const entries = createBoxDto.secrets ?? []
@@ -2169,6 +2163,7 @@ export class BoxService {
     errorReason?: string,
     reportedImage?: ReportedImage,
     snapshot?: Box,
+    reportedResources?: { cpu?: number; memoryMib?: number; disk?: number },
   ): Promise<void> {
     if (snapshot && snapshot.id !== boxId) throw new NotFoundException(`Box with ID ${boxId} not found`)
     const box =
@@ -2209,6 +2204,20 @@ export class BoxService {
     }
 
     if (box.state === newState) {
+      if ((newState === BoxState.STARTED || newState === BoxState.STOPPED) && !box.pending && reportedResources) {
+        const specUpdate = resourceChanges(box, reportedResources)
+        if (Object.keys(specUpdate).length > 0) {
+          try {
+            const updated = await this.boxRepository.updateWhere(box.id, {
+              updateData: specUpdate,
+              whereCondition: { pending: false, state: newState, runnerId: box.runnerId },
+            })
+            this.eventEmitter.emit(BoxEvents.RESOURCES_UPDATED, new BoxResourcesUpdatedEvent(updated))
+          } catch (error) {
+            if (!(error instanceof BoxConflictError)) throw error
+          }
+        }
+      }
       this.logger.debug(`Box ${boxId} is already in state ${newState}`)
       return
     }
