@@ -7,7 +7,7 @@
 //! Each table has queryable columns for efficient filtering + JSON blob for full data.
 
 /// Current schema version.
-pub const SCHEMA_VERSION: i32 = 11;
+pub const SCHEMA_VERSION: i32 = 12;
 
 /// Schema version tracking table.
 pub const SCHEMA_VERSION_TABLE: &str = r#"
@@ -150,6 +150,27 @@ CREATE TABLE IF NOT EXISTS snapshot (
 CREATE INDEX IF NOT EXISTS idx_snapshot_box ON snapshot(box_id);
 "#;
 
+/// Direct QCOW2 backing edges. Intent rows protect a backing file while a
+/// child disk is being created; committed rows describe published disks.
+pub const BACKING_DEPENDENCY_TABLE: &str = r#"
+CREATE TABLE IF NOT EXISTS backing_dependency (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    child_path TEXT NOT NULL,
+    backing_path TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('intent', 'committed'))
+);
+CREATE INDEX IF NOT EXISTS idx_backing_dependency_backing
+    ON backing_dependency(backing_path, state);
+CREATE INDEX IF NOT EXISTS idx_backing_dependency_child
+    ON backing_dependency(child_path, state);
+
+CREATE TABLE IF NOT EXISTS backing_dependency_state (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    initialized INTEGER NOT NULL CHECK(initialized IN (0, 1))
+);
+INSERT OR IGNORE INTO backing_dependency_state (id, initialized) VALUES (1, 0);
+"#;
+
 /// Get all schema creation statements.
 pub fn all_schemas() -> Vec<&'static str> {
     vec![
@@ -161,5 +182,6 @@ pub fn all_schemas() -> Vec<&'static str> {
         BASE_DISK_TABLE,
         BASE_DISK_REF_TABLE,
         SNAPSHOT_TABLE,
+        BACKING_DEPENDENCY_TABLE,
     ]
 }

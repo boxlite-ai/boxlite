@@ -792,6 +792,12 @@ mod tests {
         GuestRootfsManager::new(base_disk_mgr, temp_dir)
     }
 
+    fn initialize_test_backing_index(mgr: &GuestRootfsManager, boxes_dir: &Path) {
+        mgr.base_disk_mgr
+            .initialize_backing_dependencies(boxes_dir)
+            .unwrap();
+    }
+
     /// Insert a rootfs record directly for test setup.
     fn insert_rootfs_record(store: &BaseDiskStore, rootfs_id: &str, version_key: &str, path: &str) {
         store
@@ -1035,6 +1041,7 @@ mod tests {
 
         let base_disk_mgr = BaseDiskManager::new(bases_dir, store);
         let mgr = GuestRootfsManager::new(base_disk_mgr, dir.path().to_path_buf());
+        initialize_test_backing_index(&mgr, &boxes_dir);
 
         // No boxes reference anything and neither matches the current minimal
         // key → both removed.
@@ -1076,6 +1083,7 @@ mod tests {
 
         let base_disk_mgr = BaseDiskManager::new(bases_dir, store);
         let mgr = GuestRootfsManager::new(base_disk_mgr, dir.path().to_path_buf());
+        initialize_test_backing_index(&mgr, &boxes_dir);
 
         let removed = mgr.gc_inner(&boxes_dir, Some("minimal-current")).unwrap();
         assert_eq!(removed, 1);
@@ -1098,11 +1106,12 @@ mod tests {
         // Old-version entry referenced by a box (should survive)
         let referenced_file = bases_dir.join("eee55555.ext4");
         std::fs::write(&referenced_file, "keep me").unwrap();
+        let referenced_path = referenced_file.canonicalize().unwrap();
         insert_rootfs_record(
             &store,
             "eee55555",
             "img123-oldguest",
-            referenced_file.to_str().unwrap(),
+            referenced_path.to_str().unwrap(),
         );
 
         // Old-version entry not referenced (should be deleted)
@@ -1134,6 +1143,7 @@ mod tests {
 
         let base_disk_mgr = BaseDiskManager::new(bases_dir, store);
         let mgr = GuestRootfsManager::new(base_disk_mgr, dir.path().to_path_buf());
+        initialize_test_backing_index(&mgr, &boxes_dir);
 
         let removed = mgr.gc_inner(&boxes_dir, None).unwrap();
         assert_eq!(removed, 1);
@@ -1168,6 +1178,9 @@ mod tests {
 
         let base_disk_mgr = BaseDiskManager::new(bases_dir, store);
         let mgr = GuestRootfsManager::new(base_disk_mgr, dir.path().to_path_buf());
+        let existing_boxes_dir = dir.path().join("boxes");
+        std::fs::create_dir_all(&existing_boxes_dir).unwrap();
+        initialize_test_backing_index(&mgr, &existing_boxes_dir);
 
         let removed = mgr
             .gc_inner(&dir.path().join("nonexistent-boxes"), None)

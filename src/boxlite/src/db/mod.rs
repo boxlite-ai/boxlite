@@ -6,6 +6,7 @@
 //!
 //! Uses JSON blob pattern for flexibility with queryable columns for performance.
 
+pub(crate) mod backing_dependency;
 pub(crate) mod base_disk;
 mod boxes;
 mod images;
@@ -23,6 +24,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
+pub(crate) use backing_dependency::{BackingDependencyStore, BackingIntent};
 pub(crate) use base_disk::BaseDiskStore;
 pub(crate) use boxes::BoxOrigin;
 pub use boxes::BoxStore;
@@ -64,7 +66,8 @@ impl Database {
 
         // SQLite configuration (matches Podman patterns)
         // - WAL mode: Better concurrent read performance
-        // - NORMAL sync: Avoids syncing the WAL on every commit
+        // - NORMAL sync: Avoids syncing the WAL on every metadata commit
+        //   (backing dependency intent lifecycle writes temporarily use FULL)
         // - Foreign keys: Referential integrity
         // - Busy timeout: 100s to handle long operations (Podman uses 100s)
         db_err!(conn.execute_batch(

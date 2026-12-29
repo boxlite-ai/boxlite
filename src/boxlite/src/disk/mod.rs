@@ -5,7 +5,7 @@
 //! - `DiskFormat` - Disk format types (Ext4, Qcow2)
 //! - `create_ext4_from_dir` - Create ext4 filesystem from directory
 //! - `Qcow2Helper` - QCOW2 copy-on-write disk creation
-//! - `fork_qcow2` - Atomic fork: rename + COW child creation
+//! - `fork_qcow2` - Atomic fork: durable base publish + COW child replacement
 
 use std::path::{Path, PathBuf};
 
@@ -134,6 +134,7 @@ pub(crate) mod qcow2;
 
 pub(crate) use base_disk::{BaseDisk, BaseDiskKind, BaseDiskManager};
 pub use ext4::{create_ext4_from_dir, inject_file_into_ext4};
+#[allow(unused_imports)]
 pub use qcow2::{
     BackingFormat, Qcow2Helper, is_backing_dependency, read_backing_chain, read_backing_file_path,
 };
@@ -224,55 +225,126 @@ pub(crate) fn copy_qcow2(source: &Path, dest: &Path) -> BoxliteResult<DiskInfo> 
     })
 }
 
-/// Fork a qcow2 disk: move original to a new location, create COW child at the original path.
+/// Fork a qcow2 disk while keeping the original path available across crashes.
 ///
-/// This is the atomic "make immutable base + keep running" operation:
-/// 1. Read qcow2 virtual size from `source`
-/// 2. Rename `source` → `dest` (makes it immutable)
-/// 3. Create COW child at `source` path (so the original path stays usable)
-/// 4. Measure on-disk size of the file at `dest`
-///
-/// Returns a persistent `Disk` at `dest` carrying size metadata.
-pub(crate) fn fork_qcow2(source: &Path, dest: &Path) -> BoxliteResult<Disk> {
-    // Read virtual size BEFORE moving (file won't exist at old path after rename)
-    let virtual_size = Qcow2Helper::qcow2_virtual_size(source)?;
+/// First publish a durable copy or hard link at `dest`, then create a COW child
+/// beside `source` and atomically replace `source` with it. A crash before the
+/// final rename leaves the original source disk intact.
+pub(crate) enum DiskMutationError {
+    /// The staged operation failed before its destination rename.
+    Failed(BoxliteError),
+    /// Rename succeeded, but its parent directory could not be durably synced.
+    PersistenceUncertain(BoxliteError),
+}
 
-    // Move disk → destination (makes it immutable). Fall back to copy+remove
-    // on EXDEV: the box home and the base store can sit on different
-    // filesystems (e.g. a /tmp tmpfs home vs the on-disk data dir), where a
-    // plain rename() fails with "Invalid cross-device link".
-    if let Err(e) = std::fs::rename(source, dest) {
-        if e.raw_os_error() == Some(libc::EXDEV) {
-            std::fs::copy(source, dest).map_err(|e| {
+impl From<BoxliteError> for DiskMutationError {
+    fn from(error: BoxliteError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<std::io::Error> for DiskMutationError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Failed(BoxliteError::from(error))
+    }
+}
+
+pub(crate) fn fork_qcow2(source: &Path, dest: &Path) -> Result<Disk, DiskMutationError> {
+    let virtual_size = Qcow2Helper::qcow2_virtual_size(source)?;
+    let dest_parent = dest.parent().ok_or_else(|| {
+        BoxliteError::Storage(format!("Base disk path has no parent: {}", dest.display()))
+    })?;
+    let source_parent = source.parent().ok_or_else(|| {
+        BoxliteError::Storage(format!(
+            "Source disk path has no parent: {}",
+            source.display()
+        ))
+    })?;
+
+    // Keep the final destination absent until its complete contents are ready,
+    // so startup intent recovery never publishes an incomplete copied header.
+    let base_staging = reserve_temp_path(dest_parent, ".boxlite-fork-base-")?;
+    match std::fs::hard_link(source, &base_staging) {
+        Ok(()) => {}
+        Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
+            std::fs::copy(source, &base_staging).map_err(|copy_error| {
                 BoxliteError::Storage(format!(
                     "Failed to copy disk {} to {}: {}",
                     source.display(),
-                    dest.display(),
-                    e
+                    base_staging.display(),
+                    copy_error
                 ))
             })?;
-            std::fs::remove_file(source).map_err(|e| {
-                BoxliteError::Storage(format!(
-                    "Failed to remove source disk after cross-fs copy {}: {}",
-                    source.display(),
-                    e
-                ))
-            })?;
-        } else {
-            return Err(BoxliteError::Storage(format!(
-                "Failed to move disk {} to {}: {}",
+        }
+        Err(error) => {
+            return Err(DiskMutationError::Failed(BoxliteError::Storage(format!(
+                "Failed to stage disk {} at {}: {}",
                 source.display(),
-                dest.display(),
-                e
-            )));
+                base_staging.display(),
+                error
+            ))));
         }
     }
+    std::fs::File::open(&base_staging)?.sync_all()?;
+    std::fs::rename(&base_staging, dest).map_err(|error| {
+        BoxliteError::Storage(format!(
+            "Failed to publish base disk {}: {}",
+            dest.display(),
+            error
+        ))
+    })?;
+    if let Err(sync_error) = std::fs::File::open(dest_parent).and_then(|dir| dir.sync_all()) {
+        return Err(cleanup_unpublished_base(
+            dest,
+            dest_parent,
+            BoxliteError::Storage(format!(
+                "Failed to sync published base disk {}: {}",
+                dest.display(),
+                sync_error
+            )),
+        ));
+    }
 
-    // Create COW child at original path (keeps the original path usable).
-    // leak() prevents the Disk RAII guard from deleting the file on drop.
-    Qcow2Helper::create_cow_child_disk(dest, BackingFormat::Qcow2, source, virtual_size)?.leak();
+    // Build the replacement next to source so the final rename is atomic and
+    // works even when the base store is on another filesystem.
+    let child_staging = match reserve_temp_path(source_parent, ".boxlite-fork-child-") {
+        Ok(staging) => staging,
+        Err(error) => {
+            return Err(cleanup_unpublished_base(dest, dest_parent, error));
+        }
+    };
+    let staged_child = match Qcow2Helper::create_cow_child_disk(
+        dest,
+        BackingFormat::Qcow2,
+        &child_staging,
+        virtual_size,
+    ) {
+        Ok(disk) => disk.leak(),
+        Err(error) => return Err(cleanup_unpublished_base(dest, dest_parent, error)),
+    };
+    if let Err(error) = sync_staged_disk(&staged_child) {
+        return Err(cleanup_unpublished_base(dest, dest_parent, error));
+    }
+    if let Err(error) = rename_staged_disk(
+        &staged_child,
+        source,
+        &format!(
+            "Failed to atomically replace source disk {}",
+            source.display()
+        ),
+    ) {
+        return Err(cleanup_unpublished_base(dest, dest_parent, error));
+    }
+    if let Err(error) = std::fs::File::open(source_parent).and_then(|dir| dir.sync_all()) {
+        return Err(DiskMutationError::PersistenceUncertain(
+            BoxliteError::Storage(format!(
+                "Source disk {} was replaced, but its parent directory could not be synced: {}",
+                source.display(),
+                error
+            )),
+        ));
+    }
 
-    // Measure on-disk size of the base file
     let on_disk_size = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
 
     Ok(Disk::with_sizes(
@@ -282,4 +354,229 @@ pub(crate) fn fork_qcow2(source: &Path, dest: &Path) -> BoxliteResult<Disk> {
         virtual_size,
         on_disk_size,
     ))
+}
+
+fn cleanup_unpublished_base(
+    dest: &Path,
+    dest_parent: &Path,
+    operation_error: BoxliteError,
+) -> DiskMutationError {
+    let cleanup = match std::fs::remove_file(dest) {
+        Ok(()) => std::fs::File::open(dest_parent).and_then(|dir| dir.sync_all()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::File::open(dest_parent).and_then(|dir| dir.sync_all())
+        }
+        Err(error) => Err(error),
+    };
+    match cleanup {
+        Ok(()) => DiskMutationError::Failed(operation_error),
+        Err(cleanup_error) => {
+            DiskMutationError::PersistenceUncertain(BoxliteError::Storage(format!(
+                "QCOW2 fork failed ({operation_error}); cleanup of unpublished base {} could not be made durable ({cleanup_error})",
+                dest.display()
+            )))
+        }
+    }
+}
+
+/// Reserve a unique path while leaving it absent for APIs that create files.
+fn reserve_temp_path(parent: &Path, prefix: &str) -> BoxliteResult<tempfile::TempPath> {
+    let file = tempfile::Builder::new()
+        .prefix(prefix)
+        .suffix(".tmp")
+        .tempfile_in(parent)
+        .map_err(|error| {
+            BoxliteError::Storage(format!(
+                "Failed to reserve temporary disk path in {}: {}",
+                parent.display(),
+                error
+            ))
+        })?;
+    let path = file.into_temp_path();
+    std::fs::remove_file(&path).map_err(|error| {
+        BoxliteError::Storage(format!(
+            "Failed to prepare temporary disk path {}: {}",
+            path.display(),
+            error
+        ))
+    })?;
+    Ok(path)
+}
+
+fn sync_staged_disk(path: &Path) -> BoxliteResult<()> {
+    if let Err(error) = std::fs::File::open(path).and_then(|file| file.sync_all()) {
+        remove_failed_staging_file(path);
+        return Err(BoxliteError::Storage(format!(
+            "Failed to sync staged disk {}: {}",
+            path.display(),
+            error
+        )));
+    }
+    Ok(())
+}
+
+fn rename_staged_disk(staged: &Path, destination: &Path, operation: &str) -> BoxliteResult<()> {
+    if let Err(error) = std::fs::rename(staged, destination) {
+        remove_failed_staging_file(staged);
+        return Err(BoxliteError::Storage(format!("{}: {}", operation, error)));
+    }
+    Ok(())
+}
+
+fn remove_failed_staging_file(path: &Path) {
+    if let Err(error) = std::fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(path = %path.display(), %error, "Could not remove failed staged QCOW2 file");
+    }
+}
+
+/// Replace a QCOW2 child atomically with a new child of `base`.
+pub(crate) fn replace_qcow2_with_cow_child(
+    base: &Path,
+    destination: &Path,
+    virtual_size: u64,
+) -> Result<(), DiskMutationError> {
+    let parent = destination.parent().ok_or_else(|| {
+        BoxliteError::Storage(format!(
+            "Destination disk path has no parent: {}",
+            destination.display()
+        ))
+    })?;
+    let staging = reserve_temp_path(parent, ".boxlite-restore-child-")?;
+    let staged_child =
+        Qcow2Helper::create_cow_child_disk(base, BackingFormat::Qcow2, &staging, virtual_size)?
+            .leak();
+    sync_staged_disk(&staged_child)?;
+    rename_staged_disk(
+        &staged_child,
+        destination,
+        &format!(
+            "Failed to atomically replace disk {}",
+            destination.display()
+        ),
+    )?;
+    if let Err(error) = std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+        return Err(DiskMutationError::PersistenceUncertain(
+            BoxliteError::Storage(format!(
+                "Disk {} was replaced, but its parent directory could not be synced: {}",
+                destination.display(),
+                error
+            )),
+        ));
+    }
+    Ok(())
+}
+
+/// Fork a disk while durably recording both resulting backing edges.
+pub(crate) fn fork_qcow2_tracked(
+    dependencies: &crate::db::BackingDependencyStore,
+    source: &Path,
+    dest: &Path,
+) -> BoxliteResult<Disk> {
+    let moved_edge = dependencies.begin_from_disk(dest, source)?;
+    let child_edge = dependencies.begin(source, dest)?;
+    let disk = match fork_qcow2(source, dest) {
+        Ok(disk) => disk,
+        Err(DiskMutationError::PersistenceUncertain(error)) => {
+            if let Err(invalidate_error) = dependencies.invalidate() {
+                return Err(BoxliteError::Storage(format!(
+                    "QCOW2 fork persistence is uncertain ({error}); could not invalidate backing index: {invalidate_error}"
+                )));
+            }
+            return Err(error);
+        }
+        Err(DiskMutationError::Failed(error)) => {
+            for intent in [moved_edge, Some(child_edge)].into_iter().flatten() {
+                if let Err(reconcile_error) = dependencies.reconcile_intent(intent) {
+                    tracing::warn!(%reconcile_error, "Keeping unresolved backing intent after failed QCOW2 fork");
+                }
+            }
+            return Err(error);
+        }
+    };
+    if let Some(intent) = moved_edge {
+        dependencies.commit(intent)?;
+    }
+    dependencies.commit(child_edge)?;
+    Ok(disk)
+}
+
+/// Copy a disk while recording the source's direct backing edge on the copy.
+pub(crate) fn copy_qcow2_tracked(
+    dependencies: &crate::db::BackingDependencyStore,
+    source: &Path,
+    dest: &Path,
+) -> BoxliteResult<DiskInfo> {
+    let intent = dependencies.begin_from_disk(dest, source)?;
+    let info = match copy_qcow2(source, dest) {
+        Ok(info) => info,
+        Err(error) => {
+            match std::fs::remove_file(dest) {
+                Ok(()) => {
+                    if let Some(intent) = intent {
+                        let _ = dependencies.cancel(intent);
+                    }
+                }
+                Err(cleanup_error) if cleanup_error.kind() == std::io::ErrorKind::NotFound => {
+                    if let Some(intent) = intent {
+                        let _ = dependencies.cancel(intent);
+                    }
+                }
+                Err(cleanup_error) => tracing::warn!(
+                    path = %dest.display(),
+                    %cleanup_error,
+                    "Keeping backing intent after failed QCOW2 copy cleanup"
+                ),
+            }
+            return Err(error);
+        }
+    };
+    if let Some(intent) = intent {
+        dependencies.commit(intent)?;
+    }
+    Ok(info)
+}
+
+#[cfg(test)]
+mod staged_disk_tests {
+    use super::*;
+
+    #[test]
+    fn failed_fork_cleanup_removes_unpublished_base() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path().join("unpublished-base.qcow2");
+        std::fs::write(&base, b"staged base").unwrap();
+
+        let error = cleanup_unpublished_base(
+            &base,
+            directory.path(),
+            BoxliteError::Storage("simulated child publication failure".into()),
+        );
+
+        assert!(matches!(error, DiskMutationError::Failed(_)));
+        assert!(!base.exists());
+    }
+
+    #[test]
+    fn failed_restore_rename_removes_staged_child_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let base_path = directory.path().join("base.qcow2");
+        let base = Qcow2Helper::create_disk(&base_path, true).unwrap();
+        let virtual_size = base.virtual_size();
+        base.leak();
+
+        let destination = directory.path().join("destination-dir");
+        std::fs::create_dir(&destination).unwrap();
+
+        assert!(replace_qcow2_with_cow_child(&base_path, &destination, virtual_size).is_err());
+        assert!(destination.is_dir());
+        assert!(std::fs::read_dir(directory.path()).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".boxlite-restore-child-")
+        }));
+    }
 }
