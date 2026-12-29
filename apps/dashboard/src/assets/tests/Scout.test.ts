@@ -31,7 +31,7 @@ describe('BoxLite artwork across placements', () => {
     ...list(kit, /^boxlite-(?!word).*\.svg$/),
     ...list(join(kit, 'sources'), /\.svg$/),
     ...list(join(kit, 'one-ink'), /\.svg$/),
-    ...list(dashboard, /^boxlite-.*\.svg$/),
+    ...list(dashboard, /^boxlite-(?!word-).*\.svg$/),
     'src/cli/web/logo.svg',
     'src/cli/web/favicon.svg',
     'apps/dashboard/public/icon.svg',

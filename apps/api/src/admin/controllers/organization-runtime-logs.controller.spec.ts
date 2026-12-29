@@ -12,7 +12,6 @@ describe('Admin organization runtime logs HTTP boundary', () => {
   const organization = { id, runtimeLogsEnabled: false }
   const service = {
     findOne: jest.fn(async (value) => (value === id ? organization : null)),
-    readRuntimeLogsEnabled: jest.fn(async (value) => (value === id ? organization.runtimeLogsEnabled : false)),
     setRuntimeLogsEnabled: jest.fn(async (_id, enabled: boolean) => {
       const before = { runtimeLogsEnabled: organization.runtimeLogsEnabled }
       organization.runtimeLogsEnabled = enabled

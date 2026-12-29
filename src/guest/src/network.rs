@@ -2,6 +2,8 @@
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use nix::libc;
+
+pub(crate) mod ipv6;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::net::Ipv4Addr;

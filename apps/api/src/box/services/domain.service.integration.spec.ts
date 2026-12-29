@@ -338,6 +338,8 @@ describeIfDatabase('DomainService (integration, real Postgres)', () => {
     box.organizationId = organizationId
     box.osUser = 'boxlite'
     box.inboundEnabled = true
+    // An idle timer makes preview activity extend the Box lifetime.
+    box.autoStop = 900
     await boxes.insert(box)
     return box
   }

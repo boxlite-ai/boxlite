@@ -10,6 +10,7 @@ fn cli() -> Command {
 fn project_link_error(dir: &std::path::Path) -> Value {
     let result = cli()
         .env_clear()
+        .env("BOXLITE_TELEMETRY", "off")
         .env("HOME", dir)
         .current_dir(dir)
         .args(["app", "status", "--json"])

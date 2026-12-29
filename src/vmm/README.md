@@ -955,6 +955,10 @@ offset zero in guest physical address order (skipping the `[3 GiB, 4 GiB)` PCI
 hole), followed for virtio-mem by the plugged 2 MiB hotplug blocks in ascending
 `(slot, block)` order (empty slots and retained empty slots write zero bytes,
 and unplugged blocks in partially filled slots stay untouched zero pages).
+Snapshot export writes `memory` as a sparse file (4 KiB blocks, skipping
+all-zero blocks and setting the final file length with `set_len`) while
+preserving the exact logical size, remaining compatible with `MAP_PRIVATE` and
+sequential-read restore.
 Machine state targets the same host and KVM environment.
 
 ### Restoring a snapshot

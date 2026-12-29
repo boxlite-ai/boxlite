@@ -31,7 +31,12 @@ const assemble = (environment: Record<string, string | undefined>, declaration =
   apiEnvironmentFrom({ environment, declaration, region: 'ap-southeast-1', stage: 'dev', home: 'aws' })
 
 for (const home of ['aws', 'gcp'] as const) {
-  for (const key of ['CHECKPOINTS_ENABLED', 'MEMORY_CHECKPOINTS_ENABLED', 'AGENTS_CONSOLE_ENABLED'] as const) {
+  for (const key of [
+    'CHECKPOINTS_ENABLED',
+    'MEMORY_CHECKPOINTS_ENABLED',
+    'AGENTS_CONSOLE_ENABLED',
+    'RUNNER_DISK_EXPANSION_DRY_RUN',
+  ] as const) {
     for (const enabled of [undefined, 'false', 'true']) {
       test(`${home} delivers ${key}=${enabled ?? '(unset)'} through the stage API group`, () => {
         const path = new URL('../../mstage.env.json', import.meta.url)
@@ -1007,12 +1012,6 @@ test('identity OAuth uses a distinct optional client and a secret reference with
   assert.equal(catalog.envSelectGroup.secret.includes(identity), false)
 })
 
-/*
- * The expansion switch and its cap are the API's to interpret; the deploy's
- * whole job is to carry them or not carry them. An absent key is the API's
- * own default — switch off, cap unset — which is what keeps a stage that
- * never heard of the feature behaving exactly as it did before it existed.
- */
 test('the disk-expansion switch travels only where the stage set it', () => {
   const { environment } = assemble(base)
   assert.equal('RUNNER_DISK_EXPANSION_ENABLED' in environment, false)
@@ -1028,10 +1027,8 @@ test('the disk-expansion switch travels only where the stage set it', () => {
 })
 
 test('a disk-expansion switch that is neither true nor false is refused at the deploy', () => {
-  // 'True' would pass through and be read as off forever: the API compares
-  // strict equality, so a typo'd switch stays closed with nothing saying why.
-  // Refused here, where the stage can still be told.
   assert.throws(() => assemble({ ...base, RUNNER_DISK_EXPANSION_ENABLED: 'True' }), /must be true or false/)
+  assert.throws(() => assemble({ ...base, RUNNER_DISK_EXPANSION_DRY_RUN: 'treu' }), /must be true or false/)
 })
 
 /*

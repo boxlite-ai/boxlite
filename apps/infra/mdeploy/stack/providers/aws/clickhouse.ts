@@ -27,6 +27,8 @@ import {
   OPENAPI_READER_USERNAME,
   encodeClickHouseUserData,
   renderClickHouseSchema,
+  boxMetricSchema,
+  boxLogSchema,
   renderClickHouseLogReaderSql,
 } from '../../clickhouse-host.ts'
 import type { ClickHouse, ClickHouseProvider, ClickHouseRequest } from '../../clickhouse.ts'
@@ -260,6 +262,8 @@ export const awsClickHouseProvider =
         // rather than locking the collector out until someone notices.
         triggers: [
           retentionHours,
+          boxMetricSchema,
+          boxLogSchema,
           instance.id,
           volume.id,
           userData,

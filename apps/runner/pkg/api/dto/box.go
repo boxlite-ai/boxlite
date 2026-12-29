@@ -40,6 +40,9 @@ type CreateBoxDTO struct {
 	// Requires explicit authorization on the Runner process; omitted means off.
 	NestedVirtualization bool `json:"nestedVirtualization,omitempty"`
 
+	// Selects Native for a new Box. Replays keep the saved VMM.
+	NativeVmm bool `json:"nativeVmm,omitempty"`
+
 	// Control-plane authorized runtime logs flag for this boot.
 	RuntimeLogsEnabled bool `json:"runtimeLogsEnabled,omitempty"`
 

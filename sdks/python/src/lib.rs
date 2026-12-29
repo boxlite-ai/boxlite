@@ -15,6 +15,7 @@ mod network;
 mod options;
 mod registries;
 mod runtime;
+mod secrets;
 mod snapshot_options;
 mod snapshots;
 mod ssh;
@@ -50,6 +51,7 @@ use crate::options::{
 };
 use crate::registries::{PyRegistryCredential, PyRegistryHandle};
 use crate::runtime::PyBoxlite;
+use crate::secrets::{PySecretHandle, PySecretIdentity, PySecretMetadata};
 use crate::snapshot_options::{PyCloneOptions, PyExportOptions, PySnapshotOptions};
 use crate::snapshots::{PySnapshotHandle, PySnapshotInfo};
 use crate::ssh::{PySshAccount, PySshCaConfig, PySshConfig, PySshHandle, PySshStatus};
@@ -121,6 +123,9 @@ fn boxlite_python(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyApiKeyCredential>()?;
     m.add_class::<PyAccessToken>()?;
     m.add_class::<PySecret>()?;
+    m.add_class::<PySecretHandle>()?;
+    m.add_class::<PySecretIdentity>()?;
+    m.add_class::<PySecretMetadata>()?;
     m.add_class::<PyDomainTarget>()?;
     m.add_class::<PyDomain>()?;
     m.add_class::<PyDomainList>()?;

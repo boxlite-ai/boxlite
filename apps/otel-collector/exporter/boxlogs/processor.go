@@ -91,7 +91,12 @@ func createWithClient(_ context.Context, set processor.Settings, raw component.C
 		logger = zap.NewNop()
 	}
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 15 * time.Second}
+		httpClient = &http.Client{
+			Timeout: 5 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 	h := &handler{cfg: cfg, logger: logger, client: httpClient}
 	route, err := consumer.NewLogs(func(ctx context.Context, ld plog.Logs) error {

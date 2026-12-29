@@ -36,11 +36,17 @@ impl GuestInterface {
     /// This must be called first after connection, before Container.Init.
     /// Sets up volumes (virtiofs + block devices) and network.
     pub async fn init(&mut self, request: GuestInitRequest) -> BoxliteResult<()> {
+        let expected = request.ipv6.clone();
         tracing::debug!("Sending GuestInit request");
         let response = self.client.init(request).await?.into_inner();
 
         match response.result {
-            Some(guest_init_response::Result::Success(_)) => {
+            Some(guest_init_response::Result::Success(success)) => {
+                if success.ipv6 != expected {
+                    return Err(BoxliteError::Network(
+                        "Guest did not confirm this IPv6 link".into(),
+                    ));
+                }
                 tracing::debug!("Guest initialized");
                 Ok(())
             }
@@ -106,13 +112,27 @@ impl GuestInterface {
     /// Ping the guest (health check).
     #[allow(dead_code)] // API method for future health checks
     pub async fn ping(&mut self) -> BoxliteResult<()> {
-        let _response = self.client.ping(PingRequest {}).await?;
+        let _response = self.client.ping(PingRequest::default()).await?;
         Ok(())
+    }
+
+    pub(crate) async fn verify_restored_link(
+        &mut self,
+        plan: boxlite_shared::GuestIpv6,
+    ) -> BoxliteResult<bool> {
+        let response = self
+            .client
+            .ping(PingRequest {
+                ipv6: Some(plan.clone()),
+            })
+            .await?
+            .into_inner();
+        Ok(response.ipv6.as_ref() == Some(&plan))
     }
 
     async fn bootstrap_info(&mut self) -> BoxliteResult<&BootstrapInfo> {
         if self.bootstrap_info.is_none() {
-            let response = self.client.ping(PingRequest {}).await?.into_inner();
+            let response = self.client.ping(PingRequest::default()).await?.into_inner();
             self.bootstrap_info = Some(BootstrapInfo {
                 version: response.version,
                 safe_managed_volume_sub_path: response.safe_managed_volume_sub_path,
@@ -157,7 +177,7 @@ impl GuestInterface {
         {
             Some(records) => records,
             None => {
-                let response = self.client.ping(PingRequest {}).await?.into_inner();
+                let response = self.client.ping(PingRequest::default()).await?.into_inner();
                 let records = response.records_boot_mounts;
                 self.bootstrap_info = Some(BootstrapInfo {
                     version: response.version,
@@ -316,11 +336,32 @@ impl GuestInterface {
             })?;
         Ok(())
     }
+
+    /// Sample guest resource metrics.
+    ///
+    /// Returns `Ok(None)` when the guest predates `GetMetrics` (`UNIMPLEMENTED`).
+    pub async fn get_metrics(
+        &mut self,
+        container_id: Option<String>,
+    ) -> BoxliteResult<Option<boxlite_shared::GetMetricsResponse>> {
+        match self
+            .client
+            .get_metrics(boxlite_shared::GetMetricsRequest { container_id })
+            .await
+        {
+            Ok(response) => Ok(Some(response.into_inner())),
+            Err(status) if status.code() == tonic::Code::Unimplemented => Ok(None),
+            Err(status) => Err(BoxliteError::Engine(format!(
+                "guest GetMetrics RPC failed: {status}"
+            ))),
+        }
+    }
 }
 
 impl From<GuestInitConfig> for GuestInitRequest {
     fn from(config: GuestInitConfig) -> Self {
         Self {
+            ipv6: None,
             volumes: config.volumes.into_iter().map(|v| v.into_proto()).collect(),
             network: config.network.map(|n| NetworkInit {
                 interface: n.interface,
@@ -642,6 +683,12 @@ mod tests {
             ) -> Result<Response<boxlite_shared::ResizeFilesystemResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
+            async fn get_metrics(
+                &self,
+                _: Request<boxlite_shared::GetMetricsRequest>,
+            ) -> Result<Response<boxlite_shared::GetMetricsResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
         }
 
         let reply = Arc::new(Mutex::new(Ok(boxlite_shared::MemoryObservationResponse {
@@ -802,6 +849,12 @@ mod tests {
             ) -> Result<Response<boxlite_shared::ResizeFilesystemResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
+            async fn get_metrics(
+                &self,
+                _: Request<boxlite_shared::GetMetricsRequest>,
+            ) -> Result<Response<boxlite_shared::GetMetricsResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
         }
 
         let reply = Arc::new(Mutex::new(Ok(
@@ -871,3 +924,7 @@ mod tests {
         server.abort();
     }
 }
+
+#[cfg(test)]
+#[path = "guest_tests.rs"]
+mod metrics_tests;

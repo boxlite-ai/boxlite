@@ -2,13 +2,9 @@
 import { http, HttpResponse } from 'msw'
 import type { SecretMetadata, SecretSpec } from '@/api/secret-types'
 
-function normalizeSecretName(name: string) {
-  return name.replaceAll(/[^a-zA-Z0-9_]/gu, '_').toUpperCase()
-}
+import { secretVariable } from '@/lib/secret-variable'
 
-export function secretHandlers() {
-  const records = new Map<string, SecretMetadata[]>()
-
+export function secretHandlers(records = new Map<string, SecretMetadata[]>()) {
   function organization(request: Request) {
     return request.headers.get('X-BoxLite-Organization-ID')
   }
@@ -38,8 +34,8 @@ export function secretHandlers() {
 
       const { name, hosts, headers, placeholder = `<BOXLITE_SECRET:${name}>` } = spec
       const secrets = records.get(org) ?? []
-      const normalizedName = normalizeSecretName(name)
-      if (secrets.some((secret) => normalizeSecretName(secret.name) === normalizedName))
+      const variable = secretVariable(name)
+      if (secrets.some((secret) => secretVariable(secret.name) === variable))
         return HttpResponse.json({}, { status: 409 })
 
       const id = crypto.randomUUID()

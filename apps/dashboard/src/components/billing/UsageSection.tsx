@@ -39,7 +39,7 @@ const analyticsQuickRanges: QuickRangesConfig = {
  * Everything shown is served state; sections whose data has no API stay absent
  * rather than invented.
  */
-export function UsageSection() {
+export function UsageSection({ isOwner }: { isOwner: boolean }) {
   const { selectedOrganization } = useSelectedOrganization()
   const config = useConfig()
   const spendingEnabled = useFeatureFlagEnabled(FeatureFlags.BOX_SPENDING)
@@ -82,10 +82,16 @@ export function UsageSection() {
 
   return (
     <div className="flex flex-col gap-8">
-      <ThisCycleCard />
-      <UsageCostCard />
-      <CostOverTime />
-      <ConcurrencyTimeline />
+      {isOwner ? (
+        <>
+          <ThisCycleCard />
+          <UsageCostCard />
+          <CostOverTime />
+          <ConcurrencyTimeline />
+        </>
+      ) : (
+        <p className="text-body text-muted-foreground">Only an organization owner can view billing costs.</p>
+      )}
 
       {analyticsAvailable && (
         <>

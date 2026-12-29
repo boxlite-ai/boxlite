@@ -41,12 +41,13 @@ export function requiresFreshBox(
   organization: {
     boxLimitedNetworkEgress?: boolean
     nestedVirtualizationEnabled?: boolean
+    nativeVmmEnabled?: boolean
     runtimeLogsEnabled?: boolean
   },
   resolvedImage: Pick<ResolvedImage, 'isOrgOwned'>,
 ): boolean {
-  // A pre-created ordinary VM cannot receive the organization's nesting default.
-  if (organization.nestedVirtualizationEnabled === true) return true
+  // Both the VMM and nesting are fixed when the Runner creates the Box.
+  if (organization.nestedVirtualizationEnabled === true || organization.nativeVmmEnabled === true) return true
 
   // Runtime log subscriptions must be registered before VM boot; warm-pool boxes are already started.
   if (organization.runtimeLogsEnabled === true) return true

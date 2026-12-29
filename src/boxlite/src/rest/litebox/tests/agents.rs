@@ -9,7 +9,7 @@ async fn remote_agent_get_reports_server_not_found() {
         "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     );
     let rest_box = Arc::new(rest_box_for(port, "remote-box"));
-    let agents = crate::Agents::new(rest_box.clone(), rest_box);
+    let agents = crate::Agents::new(rest_box.clone(), rest_box, &Default::default());
 
     let error = agents.get("ses_test").await.unwrap_err();
     assert!(matches!(error, BoxliteError::NotFound(_)), "{error:?}");
@@ -32,7 +32,7 @@ async fn remote_agent_get_reads_snapshot_without_state() {
         String::from_utf8(head).unwrap()
     });
     let rest_box = Arc::new(rest_box_for(port, "remote-box"));
-    let agents = crate::Agents::new(rest_box.clone(), rest_box);
+    let agents = crate::Agents::new(rest_box.clone(), rest_box, &Default::default());
     let agent = agents.get("ses_test").await.unwrap();
     assert_eq!(agent.id(), "ses_test");
     assert_eq!(
@@ -80,7 +80,7 @@ async fn remote_agent_create_send_and_get_turn() {
         }
     });
     let rest_box = Arc::new(rest_box_for(port, "remote-box"));
-    let agents = crate::Agents::new(rest_box.clone(), rest_box);
+    let agents = crate::Agents::new(rest_box.clone(), rest_box, &Default::default());
     let agent = agents
         .create("opencode", crate::agents::AgentCreateOptions::default())
         .await
@@ -135,7 +135,7 @@ async fn remote_agent_send_preserves_optional_request_values() {
         requests
     });
     let rest_box = Arc::new(rest_box_for(port, "remote-box"));
-    let agent = crate::Agents::new(rest_box.clone(), rest_box)
+    let agent = crate::Agents::new(rest_box.clone(), rest_box, &Default::default())
         .create("opencode", Default::default())
         .await
         .unwrap();
@@ -296,7 +296,7 @@ async fn remote_controls_forward_typed_responses_and_confirm_shutdown() {
             .await;
         }
     });
-    let agent = crate::Agents::new(sandbox.clone(), sandbox)
+    let agent = crate::Agents::new(sandbox.clone(), sandbox, &Default::default())
         .get("ses_test")
         .await
         .unwrap();
@@ -364,7 +364,7 @@ async fn remote_turn_events_reject_wrong_parent_and_report_disconnect() {
         )
         .await;
     });
-    let agent = crate::Agents::new(sandbox.clone(), sandbox)
+    let agent = crate::Agents::new(sandbox.clone(), sandbox, &Default::default())
         .get("ses_test")
         .await
         .unwrap();
@@ -404,7 +404,7 @@ async fn remote_handles_reject_responses_for_other_resources() {
             .await;
         }
     });
-    let agents = crate::Agents::new(sandbox.clone(), sandbox);
+    let agents = crate::Agents::new(sandbox.clone(), sandbox, &Default::default());
     assert!(matches!(
         agents.get("..").await,
         Err(BoxliteError::InvalidArgument(_))
@@ -458,7 +458,7 @@ async fn wait_requires_matching_terminal_status() {
             )
             .await;
         });
-        let agent = crate::Agents::new(sandbox.clone(), sandbox)
+        let agent = crate::Agents::new(sandbox.clone(), sandbox, &Default::default())
             .get("ses_test")
             .await
             .unwrap();
@@ -511,7 +511,7 @@ async fn remote_create_forwards_config_cwd_and_retry_key() {
         },
         idempotency_key: Some("create-42".into()),
     };
-    let agent = crate::Agents::new(sandbox.clone(), sandbox)
+    let agent = crate::Agents::new(sandbox.clone(), sandbox, &Default::default())
         .create("opencode", options)
         .await
         .unwrap();
@@ -563,7 +563,7 @@ async fn remote_agent_reads_state_items_and_list() {
         }
     });
     let rest_box = Arc::new(rest_box_for(port, "remote-box"));
-    let agents = crate::Agents::new(rest_box.clone(), rest_box);
+    let agents = crate::Agents::new(rest_box.clone(), rest_box, &Default::default());
     let agent = agents.get("ses_test").await.unwrap();
 
     let state = agent.get_state().await.unwrap();

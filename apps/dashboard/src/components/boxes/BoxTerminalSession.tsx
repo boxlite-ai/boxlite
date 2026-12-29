@@ -31,13 +31,13 @@ export function BoxTerminalSession({
   if (!running) {
     const waitingForStart = starting || box.state === BoxState.STARTING
     return (
-      <Empty className="flex-none border border-solid border-border/60 bg-background py-12">
+      <Empty className="flex-none border border-solid border-border py-8 sm:py-12">
         <EmptyHeader>
-          <EmptyMedia>
+          <EmptyMedia variant="icon">
             {waitingForStart ? (
-              <RefreshCw className="size-9 animate-spin text-muted-foreground" />
+              <RefreshCw className="size-4 motion-safe:animate-spin" />
             ) : (
-              <TerminalSquare className="size-9 text-muted-foreground" />
+              <TerminalSquare className="size-4" />
             )}
           </EmptyMedia>
           <EmptyTitle role="status">{waitingForStart ? 'Starting Box…' : 'Box is not running'}</EmptyTitle>
@@ -52,7 +52,7 @@ export function BoxTerminalSession({
           </EmptyDescription>
         </EmptyHeader>
         {writePermitted && isStartable(box) && (
-          <Button onClick={onStart} disabled={startDisabled}>
+          <Button onClick={onStart} disabled={startDisabled} className="[@media(pointer:coarse)]:min-h-11">
             <Play className="size-4" /> Start Box
           </Button>
         )}

@@ -45,6 +45,7 @@ docs/AdminOrganizationImpact.md
 docs/AdminOrganizationImpactEvidence.md
 docs/AdminOrganizationMember.md
 docs/AdminOrganizationMemberPage.md
+docs/AdminOrganizationNativeVmm.md
 docs/AdminOrganizationNestedVirtualization.md
 docs/AdminOrganizationOverview.md
 docs/AdminOrganizationOverviewPage.md
@@ -54,6 +55,7 @@ docs/AdminOrganizationVerifiedCreator.md
 docs/AdminRegionOverview.md
 docs/AdminRegionOverviewPage.md
 docs/AdminRunner.md
+docs/AdminSetOrganizationNativeVmmRequest.md
 docs/AdminSetOrganizationNestedVirtualizationRequest.md
 docs/AdminSetOrganizationRuntimeLogsRequest.md
 docs/AdminUsageCoverage.md
@@ -213,6 +215,7 @@ models/admin-organization-impact-evidence.ts
 models/admin-organization-impact.ts
 models/admin-organization-member-page.ts
 models/admin-organization-member.ts
+models/admin-organization-native-vmm.ts
 models/admin-organization-nested-virtualization.ts
 models/admin-organization-overview-page.ts
 models/admin-organization-overview.ts
@@ -222,6 +225,7 @@ models/admin-organization-verified-creator.ts
 models/admin-region-overview-page.ts
 models/admin-region-overview.ts
 models/admin-runner.ts
+models/admin-set-organization-native-vmm-request.ts
 models/admin-set-organization-nested-virtualization-request.ts
 models/admin-set-organization-runtime-logs-request.ts
 models/admin-usage-coverage.ts

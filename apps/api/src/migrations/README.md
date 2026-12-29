@@ -290,6 +290,42 @@ suite needs permission to create temporary databases. Run
 `make coverage:api FILTER='AddTenantScopes1792497600000|Admin organization storage'`.
 The suites clean their temporary databases or schemas and run in API CI.
 
+### Organization proxies
+
+`CreateOrganizationProxies1798416000000` adds the registry, writer metadata, Box binding and two permission labels in one transaction.
+Use the new labels only after commit.
+An existing Box starts with a null proxy ID and proxy UDP disabled.
+
+Back up the database before upgrading a preview installation.
+If the migration detects preview history, objects, permission labels or checkpoint bindings, stop and inspect the records with the matching application.
+Preserve encrypted credentials and their reader keys during recovery.
+
+An empty installation can revert before key initialization.
+Rollback refuses to discard registrations, key metadata, Box bindings, retained checkpoint references or granted proxy permissions.
+Keep compatible readers available and follow the [rotation procedure](../../../../docs/contributing/architecture/outbound-contract.md#credential-rotation).
+
+Run `NX_SKIP_NX_CACHE=true make test:apps:api TEST_FILES=registry-startup.integration.spec.ts` on a loopback PostgreSQL server.
+This checks competing API starts, preview detection and rollback protection.
+
+Integration tests that build a Box schema manually must include the proxy columns for full entity reads.
+Finish concurrent index creation outside a transaction and release the setup query runner.
+Run `AddCheckpoints` then `CreateOrganizationProxies` through TypeORM's `runMigrations()` so the proxy checks see checkpoint data and migration history.
+
+### Concurrent index tests
+
+Run `NX_SKIP_NX_CACHE=true make test:apps:api TEST_FILES=1795737600000-add-api-hot-path-indexes-migration.integration.spec.ts`
+with the PostgreSQL settings above to exercise concurrent index creation and reversal.
+The quota and Admin usage suites also require a test Redis server.
+
+An older snapshot in another schema can delay a concurrent index build. Each
+affected suite creates a temporary database and runs its migrations, intentional
+blockers and competing connections there. The admission test checks the database
+and backend PID so another suite's lock cannot satisfy its wait.
+
+The suite closes its pools before dropping the database it created. If teardown
+fails, check the reported database and its sessions before manual cleanup.
+Do not increase the test timeout to mask a shared snapshot.
+
 ## Reverting Migrations
 
 CLI and application startup run pending migrations in `each` mode: each ordinary

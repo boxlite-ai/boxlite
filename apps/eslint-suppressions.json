@@ -1143,7 +1143,7 @@
   },
   "dashboard/src/components/billing/BillingSurfaces.render.test.tsx": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 9
+      "count": 8
     }
   },
   "dashboard/src/components/billing/PlansSection.test.tsx": {
@@ -1334,11 +1334,6 @@
       "count": 2
     }
   },
-  "dashboard/src/hooks/useBoxMetrics.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 1
-    }
-  },
   "dashboard/src/hooks/usePromptDraft.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 1
@@ -1437,7 +1432,7 @@
   },
   "dashboard/src/pages/CiConnectCallback.test.tsx": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 5
+      "count": 4
     },
     "no-restricted-globals": {
       "count": 1
@@ -1744,11 +1739,6 @@
     },
     "@typescript-eslint/no-unused-vars": {
       "count": 1
-    }
-  },
-  "infra/mdeploy/test/gcp-account-names.test.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 2
     }
   },
   "infra/mdeploy/test/gcp-backend-shapes.test.ts": {

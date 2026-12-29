@@ -32,7 +32,7 @@ import {
   VOLUME_MOUNT_OPTIONS_CAPABILITY,
   VOLUME_MOUNT_OPTIONS_UNSUPPORTED_MESSAGE,
 } from '../../utils/runner-volume-mount-options'
-import { BOX_CREATE_TIMEOUT_ERROR_REASON } from '../../constants/box.constants'
+import { BOX_CREATE_TIMEOUT_ERROR_REASON, BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../../constants/box.constants'
 
 import { resolveNestedVirtualization } from '../../runner-adapter/nested-virtualization-policy'
 
@@ -138,26 +138,20 @@ export class BoxStartAction extends BoxAction {
     }
 
     const dispatchBox = this.withVolumes(box, volumes)
-    const nestedVirtualization = await resolveNestedVirtualization(
-      box.organizationId,
-      this.organizationService,
-      runnerAdapter,
-      this.configService.getOrThrow('runnerHealthTimeout') * 1000,
-    )
+    const policy = await this.organizationService.readBoxCreationPolicy(box.organizationId, 'dispatch')
+    const nestedVirtualization =
+      policy.nestedVirtualizationEnabled &&
+      (await resolveNestedVirtualization(runnerAdapter, this.configService.getOrThrow('runnerHealthTimeout') * 1000))
     if (!(await ownsBoxLock(this.redisLockProvider, box.id, context))) return DONT_SYNC_AGAIN
     if (!this.outboundReady(runner, dispatchBox)) return DONT_SYNC_AGAIN
-    const runtimeLogsEnabled = await this.resolveRuntimeLogsEnabled(box.organizationId)
-    if (fenceCommittedSnapshot) {
-      if (runtimeLogsEnabled) {
-        await runnerAdapter.createBox(dispatchBox, image, metadata, nestedVirtualization, true, true)
-      } else {
-        await runnerAdapter.createBox(dispatchBox, image, metadata, nestedVirtualization, true)
-      }
-    } else if (runtimeLogsEnabled) {
-      await runnerAdapter.createBox(dispatchBox, image, metadata, nestedVirtualization, false, true)
-    } else {
-      await runnerAdapter.createBox(dispatchBox, image, metadata, nestedVirtualization)
-    }
+    const runtimeLogsEnabled =
+      box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION && policy.runtimeLogsEnabled === true
+    await runnerAdapter.createBox(dispatchBox, image, metadata, {
+      nestedVirtualization,
+      nativeVmm: box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION && policy.nativeVmmEnabled,
+      fenceCommittedSnapshot,
+      ...(runtimeLogsEnabled ? { runtimeLogsEnabled: true } : {}),
+    })
 
     await this.updateBoxState(box, BoxState.CREATING, context)
     return SYNC_AGAIN
@@ -223,7 +217,8 @@ export class BoxStartAction extends BoxAction {
     }
     if (!(await ownsBoxLock(this.redisLockProvider, box.id, context))) return DONT_SYNC_AGAIN
     if (!this.outboundReady(runner, dispatchBox)) return DONT_SYNC_AGAIN
-    const runtimeLogsEnabled = await this.resolveRuntimeLogsEnabled(box.organizationId)
+    const runtimeLogsEnabled =
+      box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION && organization?.runtimeLogsEnabled === true
     if (runtimeLogsEnabled) {
       await runnerAdapter.startBox(dispatchBox.id, dispatchBox.authToken, metadata, box, true)
     } else {
@@ -232,18 +227,6 @@ export class BoxStartAction extends BoxAction {
 
     await this.updateBoxState(box, BoxState.STARTING, context)
     return SYNC_AGAIN
-  }
-
-  private async resolveRuntimeLogsEnabled(organizationId: string): Promise<boolean> {
-    if (typeof this.organizationService.readRuntimeLogsEnabled !== 'function') {
-      return false
-    }
-    try {
-      return await this.organizationService.readRuntimeLogsEnabled(organizationId)
-    } catch (error) {
-      this.logger.warn(`Failed to read runtime logs flag for org ${organizationId}; defaulting to false: ${error}`)
-      return false
-    }
   }
 
   private async resolveBoxVolumes(box: Box): Promise<Box['volumes']> {

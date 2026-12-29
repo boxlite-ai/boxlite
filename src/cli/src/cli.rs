@@ -64,7 +64,13 @@ where
 // ============================================================================
 
 #[derive(Parser, Debug)]
-#[command(name = "boxlite", author, version, about = "BoxLite CLI")]
+#[command(
+    name = "boxlite",
+    author,
+    version,
+    about = "BoxLite CLI",
+    after_help = "Usage reporting is on by default. Set BOXLITE_TELEMETRY=off or DO_NOT_TRACK=1 to opt out."
+)]
 pub struct Cli {
     #[command(flatten, next_help_heading = "Global options")]
     pub global: GlobalFlags,
@@ -308,6 +314,27 @@ const VOLUME_SCOPES: &[CommandScope] = &[
     },
 ];
 const COMMAND_SCOPES: &[CommandScope] = &[
+    CommandScope {
+        name: "secret",
+        globals: VOLUME_GLOBALS,
+        children: &[
+            CommandScope {
+                name: "create",
+                globals: VOLUME_GLOBALS,
+                children: &[],
+            },
+            CommandScope {
+                name: "ls",
+                globals: VOLUME_GLOBALS,
+                children: &[],
+            },
+            CommandScope {
+                name: "rm",
+                globals: VOLUME_GLOBALS,
+                children: &[],
+            },
+        ],
+    },
     CommandScope {
         name: "api",
         globals: VOLUME_GLOBALS,
@@ -570,16 +597,40 @@ pub fn parse() -> Cli {
     let args: Vec<_> = std::env::args_os().collect();
     try_parse_from(&args).unwrap_or_else(|error| {
         if error.use_stderr()
-            && command()
-                .ignore_errors(true)
-                .try_get_matches_from(&args)
-                .is_ok_and(|m| m.subcommand_name() == Some("app"))
+            && let Ok(matches) = command().ignore_errors(true).try_get_matches_from(&args)
         {
-            crate::commands::app::report_usage(
-                &error.to_string(),
-                args.iter().any(|arg| arg == "--json"),
-            );
-            std::process::exit(1);
+            match (matches.subcommand_name(), error.kind()) {
+                (Some("app"), _) => {
+                    crate::commands::app::report_usage(
+                        &error.to_string(),
+                        args.iter().any(|arg| arg == "--json"),
+                    );
+                    std::process::exit(1);
+                }
+                // Clap quotes unexpected positional and option values.
+                (Some("secret"), ErrorKind::InvalidValue)
+                    if matches
+                        .subcommand_matches("secret")
+                        .and_then(ArgMatches::subcommand_name)
+                        == Some("ls") =>
+                {
+                    eprintln!("Use --format json or omit --format for UUIDs and names.");
+                    std::process::exit(2);
+                }
+                (
+                    Some("secret"),
+                    ErrorKind::UnknownArgument
+                    | ErrorKind::InvalidSubcommand
+                    | ErrorKind::TooManyValues,
+                ) => {
+                    eprintln!(
+                        "Unexpected secret argument. Pipe values on stdin or use --from-env VAR. \
+                         See boxlite secret --help."
+                    );
+                    std::process::exit(2);
+                }
+                _ => {}
+            }
         }
         error.exit()
     })
@@ -905,6 +956,10 @@ pub enum Commands {
     /// Bind, list or unbind the organization's domains on a REST server
     Domain(crate::commands::domain::DomainArgs),
 
+    /// Manage named secrets in the authenticated organization.
+    #[command(subcommand, name = "secret")]
+    OrganizationStore(crate::commands::secret::SecretCommand),
+
     /// Generate shell completion script (hidden from help)
     #[command(hide = true)]
     Completion(CompletionArgs),
@@ -1104,15 +1159,9 @@ pub struct GlobalFlags {
     #[arg(skip)]
     pub(crate) selected_context: Option<crate::contexts::SelectedContext>,
 
-    /// Routing-slot value for the URL path (`/v1/<prefix>/...`).
-    /// Opaque — the server decides what this means (org id, workspace,
-    /// catalog, …); the value typically comes from the `auth login`
-    /// flow capturing `Principal.path_prefix`. This flag overrides
-    /// the stored context's path_prefix for users whose credential
-    /// has scope over multiple routing values (e.g. multiple orgs on
-    /// the same account). Unset → uses the stored context's
-    /// path_prefix, then empty (URL skips the segment —
-    /// `/v1/boxes/...`). An explicit empty value clears the stored prefix.
+    /// Override the selected context's routing slot in /v1/<prefix>/... (e.g. a workspace).
+    /// An empty value clears the stored prefix. For hosted secrets, --path-prefix routes
+    /// Box requests only. The credential selects the organization.
     #[arg(long = "path-prefix", global = true, env = "BOXLITE_REST_PATH_PREFIX")]
     pub path_prefix: Option<String>,
 
@@ -1170,10 +1219,14 @@ impl GlobalFlags {
         &self,
         options: BoxliteOptions,
     ) -> anyhow::Result<BoxliteRuntime> {
-        RuntimeBuilder::new(options)
-            .with_features(self.experimental_features.clone())
+        self.runtime_builder(options)
+            .with_sdk(boxlite::telemetry::Sdk::Cli)
             .build()
             .map_err(Into::into)
+    }
+
+    pub(crate) fn runtime_builder(&self, options: BoxliteOptions) -> RuntimeBuilder {
+        RuntimeBuilder::new(options).with_features(self.experimental_features.clone())
     }
 
     /// Whether this invocation talks to a server rather than the embedded
@@ -1195,7 +1248,9 @@ impl GlobalFlags {
 
     pub fn create_runtime(&self) -> anyhow::Result<BoxliteRuntime> {
         match self.rest_options()? {
-            Some(opts) => BoxliteRuntime::rest(opts).map_err(Into::into),
+            Some(opts) => {
+                BoxliteRuntime::rest_for(opts, boxlite::telemetry::Sdk::Cli).map_err(Into::into)
+            }
             None => {
                 // No URL anywhere → local runtime, unchanged behavior.
                 let options = self.resolve_runtime_options()?;
@@ -1545,8 +1600,8 @@ pub struct NetworkFlags {
     #[arg(long = "network", value_name = "MODE")]
     pub network: Option<String>,
 
-    /// Restrict TCP and UDP egress to the listed hosts/IPs (repeatable);
-    /// everything else is refused at connect time. Implies network=enabled.
+    /// Restrict TCP and UDP egress to the listed hosts/IPs (repeatable).
+    /// Bound secrets also allow HTTPS to their hosts on port 443. Implies network=enabled.
     /// Patterns: exact host, "*.example.com", IPv4, or IPv4 CIDR. Hostname
     /// rules need TLS SNI / HTTP Host inspection, so a hostname-only list
     /// denies all UDP; add the IP or CIDR to keep UDP open. Incompatible with
@@ -1825,7 +1880,7 @@ pub struct ManagementFlags {
     #[arg(long)]
     pub name: Option<String>,
 
-    /// Stop the box after this much inactivity; `0` disables.
+    /// Stop the box after this much inactivity. Off by default in Cloud (`0`).
     ///
     /// Seconds when bare, or a suffixed duration: `30s`, `15m`, `2h`, `7d`.
     /// Requires a server (`--url`, or a configured context): the deadline is
@@ -2115,6 +2170,8 @@ mod tests {
         ),
         (&["boxlite", "domain", "ls"], 2, VOLUME),
         (&["boxlite", "domain", "unbind", "demo"], 2, VOLUME),
+        (&["boxlite", "secret", "ls"], 2, VOLUME),
+        (&["boxlite", "secret", "rm", "id"], 2, VOLUME),
         (&["boxlite", "completion", "bash"], 1, ALL_GLOBALS),
     ];
 

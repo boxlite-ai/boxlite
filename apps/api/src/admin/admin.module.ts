@@ -27,6 +27,7 @@ import { AdminOrganizationActivationService } from './services/organization-acti
 import { AdminUsageController } from './controllers/usage.controller'
 import { AdminUsageService } from './services/usage.service'
 import { AdminOrganizationNestedVirtualizationController } from './controllers/organization-nested-virtualization.controller'
+import { AdminOrganizationNativeVmmController } from './controllers/organization-native-vmm.controller'
 import { AdminOrganizationAppHostingPermissionsController } from './controllers/organization-app-hosting-permissions.controller'
 import { AdminOrganizationRuntimeLogsController } from './controllers/organization-runtime-logs.controller'
 
@@ -58,6 +59,7 @@ import { AdminOrganizationRuntimeLogsController } from './controllers/organizati
     AdminProviderController,
     AdminUsageController,
     AdminOrganizationNestedVirtualizationController,
+    AdminOrganizationNativeVmmController,
     AdminOrganizationAppHostingPermissionsController,
     AdminOrganizationRuntimeLogsController,
   ],

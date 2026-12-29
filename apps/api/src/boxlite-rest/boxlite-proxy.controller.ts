@@ -528,24 +528,6 @@ export class BoxliteProxyController {
     return this.proxyAgent(req, res, next)
   }
 
-  @AgentRoute(Get, '/:agentId/status')
-  sessionStatus(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
-    requireConsole()
-    return this.proxyAgent(req, res, next, { policy: OBSERVATION_ONLY })
-  }
-
-  @AgentRoute(Get, '/:agentId/turns')
-  listAgentTurns(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
-    requireConsole()
-    return this.proxyAgent(req, res, next, { policy: OBSERVATION_ONLY })
-  }
-
-  @AgentRoute(Get, '/:agentId/turns/:turnId/items')
-  listAgentTurnItems(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
-    requireConsole()
-    return this.proxyAgent(req, res, next, { policy: OBSERVATION_ONLY })
-  }
-
   @AgentRoute(Patch, '/:agentId')
   renameAgent(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
     requireConsole()

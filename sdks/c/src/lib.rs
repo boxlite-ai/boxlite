@@ -27,6 +27,7 @@ mod registries;
 mod rest;
 mod runner_logs;
 mod runtime;
+mod secrets;
 mod ssh;
 #[cfg(test)]
 mod tests;
@@ -108,6 +109,7 @@ pub use registries::*;
 pub use rest::*;
 pub use runner_logs::*;
 pub use runtime::*;
+pub use secrets::*;
 pub use ssh::*;
 pub use util::*;
 pub use volumes::*;

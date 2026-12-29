@@ -19,7 +19,7 @@ jobs:
   audit:
     name: Release dependency audit
     if: github.event_name == 'pull_request'
-    runs-on: boxlite
+    runs-on: ${{ vars.BOXLITE_CI_DISABLE == 'true' && 'ubuntu-latest' || 'boxlite' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5

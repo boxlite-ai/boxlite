@@ -64,15 +64,8 @@ import { usePageTitle } from '@/hooks/usePageTitle'
 // server rejects it and a `*` here would only turn that into a late 400.
 const NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]+$/
 
-// One definition shared by the header and every row. The header and the rows
-// are separate grid containers, so a content-sized (`auto`) last column made
-// each of them solve for a different width — "ACTIONS" is narrower than the
-// buttons under it — and every `fr` column drifted further apart the further
-// right it sat. The last column is therefore fixed, and this string exists
-// once so the two can no longer diverge.
-// `min-w` keeps every column readable on a phone: the list scrolls sideways inside its own
-// box instead of squeezing names down to a letter.
-const ROW_GRID = 'grid min-w-[840px] grid-cols-[1.6fr_1.2fr_1fr_1fr_0.8fr_0.85fr_104px] items-center gap-3'
+// The fixed action width keeps the independent header and row grids aligned on wider screens.
+const ROW_GRID = 'grid grid-cols-[1.6fr_1.2fr_1fr_1fr_0.8fr_0.85fr_104px] items-center gap-3'
 
 // Transitional states read as `warn` rather than blending in with the healthy
 // ones: a volume stuck in `pending_delete` is exactly the leak this page exists
@@ -258,7 +251,7 @@ const Volumes: React.FC = () => {
             onRetry={() => void refetch()}
           />
         )}
-        <div className={cn(ROW_GRID, 'resource-list-head', rows.length === 0 && 'hidden')}>
+        <div className={cn(ROW_GRID, 'resource-list-head record-head', rows.length === 0 && 'hidden')}>
           <span>Name</span>
           <span>Volume ID</span>
           <span>Status</span>
@@ -287,7 +280,7 @@ const Volumes: React.FC = () => {
               : undefined)
           return (
             <div key={volume.id}>
-              <div className={cn(ROW_GRID, 'resource-list-row')}>
+              <div className={cn(ROW_GRID, 'resource-list-row record-row')}>
                 <ResourceIdentity icon={<VolumeResourceIcon state={volume.state} />}>
                   <span className="resource-name" title={volume.name}>
                     {volume.name}
@@ -299,6 +292,7 @@ const Volumes: React.FC = () => {
                     if (await copyToClipboard(volume.id)) toast.success('Volume ID copied')
                     else toast.error('Could not copy to clipboard')
                   }}
+                  data-field="Volume ID"
                   title="Copy volume ID"
                   aria-label={`Copy volume ID ${volume.id}`}
                   className="min-w-0 text-left font-mono text-meta text-muted-foreground transition-colors hover:text-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-foreground"
@@ -307,22 +301,31 @@ const Volumes: React.FC = () => {
                     {volume.id}
                   </span>
                 </button>
-                <span title={statusDetail} className={statusDetail ? 'cursor-help' : undefined}>
-                  <StatusMark tone={STATE_TONE[volume.state] ?? 'idle'}>{volume.state}</StatusMark>
+                <span data-field="Status" title={statusDetail} className={statusDetail ? 'cursor-help' : undefined}>
+                  <span>
+                    <StatusMark tone={STATE_TONE[volume.state] ?? 'idle'}>{volume.state}</StatusMark>
+                    {statusDetail && (
+                      <span className="block text-meta text-muted-foreground md:sr-only">{statusDetail}</span>
+                    )}
+                  </span>
                 </span>
-                <span className="font-mono text-meta text-muted-foreground">
+                <span data-field="Storage" className="font-mono text-meta text-muted-foreground">
                   {volume.storageBackend === VolumeDtoStorageBackendEnum.PERFORMANCE
                     ? 'Performance'
                     : volume.storageBackend === VolumeDtoStorageBackendEnum.STANDARD
                       ? 'Standard'
                       : 'Unknown'}
                 </span>
-                <span className="font-mono text-meta text-muted-foreground">{timeAgo(volume.createdAt)}</span>
-                <span className="font-mono text-meta text-muted-foreground">{timeAgo(volume.lastUsedAt)}</span>
+                <span data-field="Created" className="font-mono text-meta text-muted-foreground">
+                  {timeAgo(volume.createdAt)}
+                </span>
+                <span data-field="Latest mount" className="font-mono text-meta text-muted-foreground">
+                  {timeAgo(volume.lastUsedAt)}
+                </span>
                 {/* Space is tight, so only the promoted action keeps a
                         label; destroy is the app's established icon treatment
                         (and a little harder to hit by accident that way). */}
-                <div className="flex items-center justify-end gap-[6px]">
+                <div className="record-actions flex items-center justify-end gap-[6px]">
                   {canCreateBox && volume.state === VolumeState.READY && (
                     <AsciiButton
                       variant="quiet"
@@ -332,6 +335,7 @@ const Volumes: React.FC = () => {
                       // CreateBoxDialog.
                       data-console-action="new_box"
                       onClick={() => setBoxVolumeId(volume.id)}
+                      aria-label={`New Box with ${volume.name} mounted`}
                       title={`Create a box with ${volume.name} mounted`}
                     >
                       New Box

@@ -405,21 +405,13 @@ export function SubscriptionCancellationAction({
       </div>
     ) : null
   return (
-    <div
-      className={
-        compact
-          ? 'text-body'
-          : 'flex flex-wrap items-center justify-between gap-3 border-t border-border px-[22px] py-4'
-      }
+    <Button
+      variant="quiet"
+      size={compact ? 'default' : 'sm'}
+      className={compact ? 'h-auto min-h-7 px-0' : undefined}
+      onClick={() => start(plan)}
     >
-      {!compact && (
-        <p className="text-body text-muted-foreground">
-          {trial ? 'Trial ends' : 'Renews'} {ends}. Manage automatic renewal here.
-        </p>
-      )}
-      <Button variant="quiet" className={compact ? 'h-auto min-h-7 px-0' : undefined} onClick={() => start(plan)}>
-        Cancel subscription
-      </Button>
-    </div>
+      Cancel subscription
+    </Button>
   )
 }

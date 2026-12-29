@@ -14,6 +14,8 @@ import { AuthenticatedRateLimitGuard } from '../../common/guards/authenticated-r
 import { OrganizationService } from '../../organization/services/organization.service'
 import { OrganizationUserService } from '../../organization/services/organization-user.service'
 import { BoxAccessGuard } from '../guards/box-access.guard'
+import { BoxDto } from '../dto/box.dto'
+import { Box } from '../entities/box.entity'
 import { ProxyGuard } from '../guards/proxy.guard'
 import { RegionBoxAccessGuard } from '../guards/region-box-access.guard'
 import { RunnerService } from '../services/runner.service'
@@ -27,7 +29,7 @@ import { getOpenApiConfig } from '../../openapi.config'
 // guard the activity renewal has to get past, so overriding it would test
 // nothing. Only the authentication step is stubbed, to mint the context
 // ApiKeyStrategy builds for PROXY_API_KEY.
-describe('BoxController reached by the preview proxy', () => {
+describe('BoxController access to details and activity', () => {
   let app: INestApplication | undefined
   let boxService: {
     updateLastActivityAt: jest.Mock
@@ -35,6 +37,7 @@ describe('BoxController reached by the preview proxy', () => {
     getRegionId: jest.Mock
     getOrganizationId: jest.Mock
     toBoxDto: jest.Mock
+    toBoxDtoWithExitCode: jest.Mock
   }
 
   async function startApp(user: Record<string, unknown>): Promise<void> {
@@ -48,6 +51,7 @@ describe('BoxController reached by the preview proxy', () => {
       getRegionId: jest.fn().mockResolvedValue('region-1'),
       getOrganizationId: jest.fn().mockResolvedValue('org-1'),
       toBoxDto: jest.fn().mockResolvedValue({ id: 'box-1' }),
+      toBoxDtoWithExitCode: jest.fn(async (box: Box) => BoxDto.fromBox(box, { exitCode: 0 })),
     }
 
     const moduleRef = await Test.createTestingModule({
@@ -105,6 +109,69 @@ describe('BoxController reached by the preview proxy', () => {
     const address = app!.getHttpServer().address() as AddressInfo
     return fetch(`http://127.0.0.1:${address.port}/api${path}`, { method, headers })
   }
+
+  it.each([undefined, { organizationId: 'org-1', userId: 'user-1', permissions: [] }])(
+    'scopes saved startup arguments to the owning organization with apiKey %j',
+    async (apiKey) => {
+      const user = { role: 'user', userId: 'user-1', organizationId: 'org-1', apiKey }
+      await startApp(user)
+      const box = Object.assign(new Box('us', 'worker'), {
+        id: 'box-1',
+        organizationId: 'org-1',
+        runnerId: 'runner-1',
+        entrypoint: ['/bin/sh'],
+        cmd: ['-c', 'exec ./start.sh', ''],
+      })
+      boxService.findOneByIdOrName.mockResolvedValue(box)
+      const detail = await request('/box/box-1', 'GET')
+      expect(detail.status).toBe(200)
+      expect(await detail.json()).toMatchObject({
+        entrypoint: ['/bin/sh'],
+        cmd: ['-c', 'exec ./start.sh', ''],
+        exitCode: 0,
+      })
+
+      const shared = BoxDto.fromBox(box)
+      expect(shared).not.toHaveProperty('entrypoint')
+      expect(shared).not.toHaveProperty('cmd')
+      boxService.getOrganizationId.mockResolvedValue('org-2')
+      expect((await request('/box/box-1', 'GET')).status).toBe(404)
+    },
+  )
+
+  it.each([undefined, 'org-1'])('omits startup arguments for a runner with organization %s', async (organizationId) => {
+    await startApp({ role: 'runner', runnerId: 'runner-1', organizationId })
+    boxService.findOneByIdOrName.mockResolvedValue(
+      Object.assign(new Box('us'), {
+        runnerId: 'runner-1',
+        organizationId: 'org-1',
+        entrypoint: ['node'],
+        cmd: ['server.js'],
+      }),
+    )
+    const response = await request('/box/box-1', 'GET')
+    expect(response.status).toBe(200)
+    const detail = await response.json()
+    expect(detail).not.toHaveProperty('entrypoint')
+    expect(detail).not.toHaveProperty('cmd')
+  })
+
+  it.each([
+    [{ entrypoint: null }, { entrypoint: [], cmd: [] }],
+    [
+      { entrypoint: [], cmd: ['echo', 'hello world'] },
+      { entrypoint: [], cmd: ['echo', 'hello world'] },
+    ],
+    [{ entrypoint: ['node'], cmd: [false] }, { entrypoint: ['node'] }],
+    [{ entrypoint: 'bad', cmd: [] }, { cmd: [] }],
+  ])('reports each startup override independently for %j', async (stored, expected) => {
+    await startApp({ role: 'user', userId: 'user-1', organizationId: 'org-1' })
+    boxService.findOneByIdOrName.mockResolvedValue(Object.assign(new Box('us'), { organizationId: 'org-1' }, stored))
+    const response = await request('/box/box-1', 'GET')
+    expect(response.status).toBe(200)
+    const { entrypoint, cmd } = await response.json()
+    expect({ entrypoint, cmd }).toEqual(expected)
+  })
 
   it('checks a tenant heartbeat against the resolved owner and its idle policy', async () => {
     await startApp({ role: 'user', userId: 'user-1', organizationId: 'org-1' })

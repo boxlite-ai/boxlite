@@ -6,7 +6,7 @@ Thank you for your interest in contributing to BoxLite!
 
 ### Prerequisites
 
-- Rust 1.88+ (stable)
+- Rust 1.89+ (stable)
 - macOS (Apple Silicon) or Linux (x86_64/ARM64) with KVM
 - Python 3.10+ (for Python SDK development)
 

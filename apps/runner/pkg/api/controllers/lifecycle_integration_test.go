@@ -83,7 +83,7 @@ func TestIntegrationBoxLifecycleHTTP(t *testing.T) {
 		t.Fatalf("cancelled metrics request: %d %s", w.Code, w.Body)
 	}
 	request("GET", path, "", 200, `"state":"unknown"`)
-	request("GET", "/v1/boxes/lifecycle/metrics", "", 404, "metrics failed")
+	request("GET", "/v1/boxes/lifecycle/metrics", "", 404, "not_found")
 	request("POST", path+"/start", `{"bad":123}`, 400, "invalid_argument")
 	request("POST", path+"/start", `{}`, 404, "not_found")
 	request("POST", path+"/stop", `{"force":true}`, 404, "not_found")
@@ -93,6 +93,7 @@ func TestIntegrationBoxLifecycleHTTP(t *testing.T) {
 
 	defer c.Destroy(context.Background(), "lifecycle")
 	request("POST", "/boxes", `{"id":"lifecycle","image":"alpine:latest","osUser":"root","memoryQuota":1,"storageQuota":2,"outboundEnabled":false,"skipStart":true}`, 201, `"daemonVersion":"boxlite"`)
+	request("GET", "/v1/boxes/lifecycle/metrics", "", 409, "invalid_state")
 	request("POST", path+"/start?token=test", `{"label":"demo"}`, 200, `"daemonVersion":"boxlite"`)
 	request("POST", path+"/network-settings", `{"outboundEnabled":false}`, 501, "legacy network patches")
 	// A rejected recovery must not destroy the running box.

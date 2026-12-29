@@ -133,10 +133,17 @@ async fn receive<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     socket: &mut WebSocketStream<S>,
     method: &str,
 ) -> Value {
+    let request = receive_any(socket).await;
+    assert_eq!(request["method"], method);
+    request
+}
+
+async fn receive_any<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+) -> Value {
     let msg = socket.next().await.unwrap().unwrap();
     let request: Value = serde_json::from_slice(&msg.into_data()).unwrap();
-    assert_eq!(request["method"], method);
-    capture_params(method, &request["params"]);
+    capture_params(request["method"].as_str().unwrap(), &request["params"]);
     request
 }
 

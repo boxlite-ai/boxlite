@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-export const DEFAULT_AUTO_STOP_SECONDS = 900
 export const AUTO_STOP_DISABLED = 0
+export const DEFAULT_AUTO_STOP_SECONDS = AUTO_STOP_DISABLED
 
 // The preview proxy refreshes a running box's idle timer on a fixed 50s poll
 // (apps/proxy/pkg/proxy/get_box_target.go), so an idle window shorter than one

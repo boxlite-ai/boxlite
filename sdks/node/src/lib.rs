@@ -21,6 +21,7 @@ mod network;
 mod options;
 mod registries;
 mod runtime;
+mod secrets;
 mod snapshot_options;
 mod snapshots;
 mod ssh;
@@ -55,6 +56,7 @@ pub use options::{
 };
 pub use registries::{JsNewRegistryCredential, JsRegistryCredential, JsRegistryHandle};
 pub use runtime::JsBoxlite; // re-export for dist bundling
+pub use secrets::{JsSecretHandle, JsSecretIdentity, JsSecretMetadata};
 pub use snapshot_options::{JsCloneOptions, JsExportOptions, JsSnapshotOptions};
 pub use snapshots::{JsSnapshotHandle, JsSnapshotInfo};
 pub use ssh::{JsSshAccount, JsSshCaConfig, JsSshConfig, JsSshHandle, JsSshStatus};

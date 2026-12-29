@@ -7,8 +7,13 @@ import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright-core'
 import { preview } from 'vite'
 import { auditDevice, fleetUrl } from './lighthouse.mjs'
+import { checkBillingPlans } from './tests/billing-plans.mjs'
+import { checkConsoleLayout } from './tests/console-layout.mjs'
+import { checkBoxOpening, checkBoxOverview, checkBoxSelection, checkInlineTerminal } from './tests/box-open.mjs'
 import { checkInspectorFocus } from './tests/box-focus.mjs'
 import { checkPanelRetry } from './tests/box-retry.mjs'
+import { checkSettings } from './tests/settings.mjs'
+import { checkTerminal } from './tests/terminal.mjs'
 
 const require = createRequire(import.meta.url)
 const root = fileURLToPath(new URL('../../dist/dashboard-quality/', import.meta.url))
@@ -58,6 +63,8 @@ const mobileRoutes = [
   ['settings?tab=member', 'jordan@'],
   ['user/invitations', 'jordan@'],
   ['audit', 'Succeeded', 320],
+  ['boxes/mock-box-running', 'BOXLITE_SECRET_OPENAI', 320],
+  ['boxes/mock-box-running/metrics', '30s samples', 320],
   ['boxes/mock-box-running/audit', 'Succeeded', 320],
   ['apps/demo-shop', 'Deploy the storefront', 320],
   ['apps/demo-shop?tab=deployments', 'Live', 320],
@@ -182,8 +189,27 @@ async function checkSidebar(browser) {
     }
     const show = page.getByRole('button', { name: 'Show sidebar' })
     const hide = page.getByRole('button', { name: 'Hide sidebar' })
+    const checkIdentity = async () => {
+      const home = await page.getByRole('link', { name: 'BoxLite home' }).boundingBox()
+      const organization = await page.getByText('Mock Org', { exact: true }).boundingBox()
+      assert.ok(home && organization && home.y + home.height <= organization.y, 'Home overlaps the organization row')
+    }
     assert.ok(await navigation.isVisible(), 'Short desktop windows must keep the sidebar')
     await checkManagement()
+    const failures = []
+    const current = navigation.locator('a[aria-current="page"]')
+    const selection = await current.evaluate((el) => getComputedStyle(el).backgroundColor)
+    const last = navigation.getByRole('link').last()
+    await last.scrollIntoViewIfNeeded()
+    await hide.click()
+    await checkIdentity()
+    await show.click()
+    const visible = await last.evaluate((link) => {
+      const bounds = link.closest('nav').getBoundingClientRect()
+      const row = link.getBoundingClientRect()
+      return row.top >= bounds.top && row.bottom <= bounds.bottom
+    })
+    if (!visible) failures.push('Reopening the sidebar lost the last link')
     await page.getByRole('button', { name: /Open profile menu/ }).scrollIntoViewIfNeeded()
     assert.ok(await hide.evaluate((button) => button.getBoundingClientRect().top >= 0), 'Sidebar button scrolled away')
     await hide.click()
@@ -193,14 +219,39 @@ async function checkSidebar(browser) {
     const drawer = page.getByRole('dialog', { name: 'Navigation' })
     for (const width of [1023, 375]) {
       await page.setViewportSize({ width, height: 360 })
+      await checkIdentity()
       await show.click()
       await checkManagement()
+      await page.keyboard.press('Tab')
+      const first = navigation.getByRole('link').first()
+      await first.focus()
+      const focusFits = await first.evaluate((link) => {
+        const style = getComputedStyle(link)
+        const edge = link.getBoundingClientRect().top - parseFloat(style.outlineWidth) - parseFloat(style.outlineOffset)
+        return (
+          link.matches(':focus-visible') &&
+          style.outlineStyle !== 'none' &&
+          edge >= link.closest('nav').getBoundingClientRect().top
+        )
+      })
+      if (!focusFits) failures.push(`Clipped drawer focus at ${width}px`)
+      const other = navigation.getByRole('link', { name: 'Checkpoints' })
+      await other.hover()
+      const hover = await other.evaluate((el) => {
+        for (const animation of el.getAnimations()) animation.finish()
+        return getComputedStyle(el).backgroundColor
+      })
+      const selected = await current.evaluate((el) => getComputedStyle(el).backgroundColor)
+      if (selected !== selection || selected === hover) failures.push(`Inconsistent drawer selection at ${width}px`)
+      const close = await drawer.getByRole('button', { name: 'Close', exact: true }).boundingBox()
+      if (close.width < 44 || close.height < 44) failures.push(`Small drawer close button at ${width}px`)
       await drawer.getByRole('link', { name: /^Billing,/ }).scrollIntoViewIfNeeded()
       await checkAccessibility(page, 'sidebar-' + width)
       await page.keyboard.press('Escape')
       await drawer.waitFor({ state: 'hidden' })
       await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Show sidebar')
     }
+    assert.deepEqual(failures, [])
     await show.click()
     await drawer.waitFor()
     await page.setViewportSize({ width: 1024, height: 360 })
@@ -230,6 +281,24 @@ async function checkMobileRoutes(browser) {
       if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth))
         failures.push(route + ' overflow')
       await checkAccessibility(page, route.replace(/[^a-z-]/g, '-')).catch((error) => failures.push(error.message))
+      if (route === 'boxes/mock-box-running') await checkBoxOverview(page)
+      if (route === 'boxes/mock-box-running/metrics') {
+        await page.setViewportSize({ width: 640, height: 320 })
+        const plot = page.locator('[data-chart]').last()
+        await plot.locator('.recharts-area-curve').first().waitFor()
+        await plot.evaluate((node) => node.scrollIntoView({ block: 'center' }))
+        const visible = await plot.evaluate((node) => {
+          const rect = node.getBoundingClientRect()
+          return node.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2))
+        })
+        if (!visible) failures.push('Box metrics chart unreachable on a short screen')
+        const units = page.getByRole('radio', { name: '%', exact: true })
+        assert.equal(await units.count(), 2)
+        for (const control of await units.all()) {
+          const bounds = await control.boundingBox()
+          if (!bounds || bounds.width < 24 || bounds.height < 24) failures.push('Undersized Box unit control')
+        }
+      }
       if (route === 'apps/demo-shop?tab=database') {
         const bounds = await page.getByRole('heading', { name: 'No tables yet' }).boundingBox()
         if (!bounds || bounds.x < 0 || bounds.x + bounds.width > width)
@@ -252,7 +321,7 @@ async function checkMobileRoutes(browser) {
       }
       if (route === 'billing?tab=wallet') {
         await page.getByRole('tab', { name: /Credit activity/ }).click()
-        await page.locator('[data-transaction-header]').first().waitFor()
+        await page.locator('[data-transaction-amount]').first().waitFor()
         await checkAccessibility(page, 'credit-activity').catch((error) => failures.push(error.message))
       }
     }
@@ -344,30 +413,17 @@ async function checkView(browser, width, theme) {
     if (width < 665) {
       assert.equal(await panel.count(), 0)
       await table.getByRole('link', { name: 'web-api', exact: true }).click()
-      await table.waitFor({ state: 'hidden' })
     }
-    await panel.getByText('Usage', { exact: true }).waitFor()
-    assert.equal(await panel.locator('.box-metric svg').count(), 2)
+    await checkBoxSelection(page)
     await checkAccessibility(page, name + '-details')
     await page.screenshot({ path: join(output, name + '-details.png') })
-    if (width >= 665) {
-      await panel.getByRole('button', { name: 'Expand details' }).click()
-      await table.waitFor({ state: 'hidden' })
-      await panel.getByRole('button', { name: 'Restore panel' }).click()
-      await table.waitFor()
-    }
-    await panel.getByRole('button', { name: 'Audit', exact: true }).click()
-    await panel
-      .getByText(/alice@acme.dev/)
-      .first()
-      .waitFor()
-    await panel.getByRole('button', { name: 'Terminal', exact: true }).click()
-    const terminal = panel.getByRole('region', { name: 'Box terminal' })
-    await terminal.getByRole('button', { name: 'Maximize terminal' }).click()
-    assert.deepEqual(await terminal.boundingBox(), { x: 0, y: 0, width, height: 900 })
-    await terminal.getByRole('button', { name: 'Restore terminal' }).click()
-    await panel.getByRole('button', { name: 'Overview' }).click()
+    const fullPage = panel.getByRole('link', { name: 'Open full page' })
+    assert.ok(await fullPage.isVisible())
+    assert.equal(await fullPage.getAttribute('href'), '/dashboard/boxes/mock-box-running')
+    const terminal = await checkInlineTerminal(page)
     await panel.getByRole('button', { name: 'Next Box' }).click()
+    await panel.getByRole('heading', { name: 'batch-worker' }).waitFor()
+    assert.equal(await fullPage.getAttribute('href'), '/dashboard/boxes/mock-box-stopped')
     await panel.getByRole('button', { name: 'Previous Box' }).click()
     await panel.getByRole('heading', { name: 'web-api' }).waitFor()
     await panel.getByRole('button', { name: 'Close details' }).click()
@@ -397,7 +453,7 @@ async function checkView(browser, width, theme) {
     await page.waitForURL((url) => url.searchParams.get('box') === 'mock-fleet-1')
     await page.reload()
     await panel.getByRole('heading', { name: 'worker-1' }).waitFor()
-    assert.equal(await terminal.count(), 0, name + ' reload must open the overview without a shell')
+    assert.equal(await terminal.count(), 0, name + ' reload must restore the selection without a shell')
     assert.equal(await search.inputValue(), 'work')
     assert.equal(await page.locator('.boxes-table tbody tr').count(), 4)
     await panel.getByRole('button', { name: 'Next Box' }).click()
@@ -439,8 +495,13 @@ try {
   try {
     await checkCallbackBootstrap(browser)
     await checkAccountEntry(browser)
+    await checkTerminal(browser, fleetUrl)
     await checkSidebar(browser)
+    await checkBoxOpening(browser, fleetUrl)
+    await checkBillingPlans(browser, fleetUrl)
+    await checkConsoleLayout(browser, fleetUrl)
     await checkMobileRoutes(browser)
+    await checkSettings(browser, fleetUrl)
     await checkInspectorFocus(browser, fleetUrl)
     for (const width of [1280, 375]) {
       for (const theme of ['light', 'dark']) await checkView(browser, width, theme)

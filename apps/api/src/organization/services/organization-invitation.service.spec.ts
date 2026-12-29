@@ -6,6 +6,7 @@
 import { OrganizationInvitationService } from './organization-invitation.service'
 import { OrganizationInvitationStatus } from '../enums/organization-invitation-status.enum'
 import { ConfigService } from '@nestjs/config'
+import { EventEmitter2 } from '@nestjs/event-emitter'
 import { OrganizationInvitation } from '../entities/organization-invitation.entity'
 import { OrganizationEvents } from '../constants/organization-events.constant'
 import { OrganizationInvitationController } from '../controllers/organization-invitation.controller'
@@ -63,6 +64,39 @@ describe('OrganizationInvitationService state errors', () => {
       status: 409,
     })
     expect(repository.save).not.toHaveBeenCalled()
+  })
+})
+
+describe('accepting an invitation', () => {
+  it('asks whether the person may join before it changes anything', async () => {
+    const invitation = {
+      organizationId: 'org-1',
+      status: OrganizationInvitationStatus.PENDING,
+      expiresAt: new Date(Date.now() + 60_000),
+    }
+    const events = new EventEmitter2()
+    const save = jest.fn()
+    const service = new OrganizationInvitationService(
+      { findOne: jest.fn(async () => invitation) } as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      events,
+      { transaction: (work: (manager: object) => unknown) => work({ save }) } as never,
+      {} as never,
+    )
+    const added = jest.fn()
+    events.on(OrganizationEvents.INVITATION_ACCEPTED, added)
+    const mayJoin = jest.fn().mockRejectedValueOnce(new Error('not yet'))
+    events.on(OrganizationEvents.MEMBER_JOINING, mayJoin)
+
+    await expect(service.accept('inv-1', 'user-1')).rejects.toThrow('not yet')
+    expect([save.mock.calls, added.mock.calls]).toEqual([[], []])
+    invitation.status = OrganizationInvitationStatus.PENDING
+    await service.accept('inv-1', 'user-1')
+    expect(mayJoin).toHaveBeenLastCalledWith(expect.objectContaining({ organizationId: 'org-1' }))
+    expect(added).toHaveBeenCalledTimes(1)
   })
 })
 

@@ -117,7 +117,7 @@ async fn agent_client_rejects_oversized_and_malformed_json() {
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         for body in [
-            vec![b'x'; AGENT_RESPONSE_MAX_BYTES + 1],
+            vec![b'x'; JSON_RESPONSE_MAX_BYTES + 1],
             b"{invalid".to_vec(),
         ] {
             let (mut socket, _) = listener.accept().await.unwrap();

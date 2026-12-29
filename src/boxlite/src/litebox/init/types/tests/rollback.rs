@@ -732,9 +732,6 @@ async fn cleanup_async_cancelled_during_spawn_blocking_finish_stop_retains_op_lo
             self.finish_done.store(true, Ordering::SeqCst);
             Ok(())
         }
-        fn metrics(&self) -> BoxliteResult<crate::vmm::controller::VmmMetrics> {
-            Ok(crate::vmm::controller::VmmMetrics::default())
-        }
         fn is_running(&self) -> bool {
             !self.finish_done.load(Ordering::SeqCst)
         }
@@ -898,9 +895,6 @@ async fn cancelled_start_blocks_concurrent_remove_until_cleanup_finishes_reap_an
             let res = self.inner.finish_stop();
             self.finish_stop_completed.store(true, Ordering::SeqCst);
             res
-        }
-        fn metrics(&self) -> BoxliteResult<crate::vmm::controller::VmmMetrics> {
-            self.inner.metrics()
         }
         fn is_running(&self) -> bool {
             self.inner.is_running()
@@ -1294,9 +1288,6 @@ fn cleanup_guard_drop_in_current_thread_block_on_completes_while_runtime_stays_a
             self.stopped.store(true, Ordering::SeqCst);
             Ok(())
         }
-        fn metrics(&self) -> BoxliteResult<crate::vmm::controller::VmmMetrics> {
-            Ok(crate::vmm::controller::VmmMetrics::default())
-        }
         fn is_running(&self) -> bool {
             !self.stopped.load(Ordering::SeqCst)
         }
@@ -1534,9 +1525,6 @@ async fn cleanup_guard_drop_drops_post_stop_resources_after_stop_and_before_op_l
             self.stopped.store(true, Ordering::SeqCst);
             Ok(())
         }
-        fn metrics(&self) -> BoxliteResult<crate::vmm::controller::VmmMetrics> {
-            Ok(crate::vmm::controller::VmmMetrics::default())
-        }
         fn is_running(&self) -> bool {
             !self.stopped.load(Ordering::SeqCst)
         }
@@ -1694,9 +1682,6 @@ async fn shutdown_waits_for_pending_background_rollback_before_returning() {
             self.finish_done.store(true, Ordering::SeqCst);
             Ok(())
         }
-        fn metrics(&self) -> BoxliteResult<crate::vmm::controller::VmmMetrics> {
-            Ok(crate::vmm::controller::VmmMetrics::default())
-        }
         fn is_running(&self) -> bool {
             !self.finish_done.load(Ordering::SeqCst)
         }
@@ -1801,9 +1786,6 @@ async fn shutdown_returns_error_when_pending_rollback_exceeds_timeout() {
             self.finish_done.store(true, Ordering::SeqCst);
             Ok(())
         }
-        fn metrics(&self) -> BoxliteResult<crate::vmm::controller::VmmMetrics> {
-            Ok(crate::vmm::controller::VmmMetrics::default())
-        }
         fn is_running(&self) -> bool {
             !self.finish_done.load(Ordering::SeqCst)
         }
@@ -1898,9 +1880,6 @@ async fn shutdown_releases_cleanup_runtime_refs_for_immediate_reopen() {
             }
             self.finish_done.store(true, Ordering::SeqCst);
             Ok(())
-        }
-        fn metrics(&self) -> BoxliteResult<crate::vmm::controller::VmmMetrics> {
-            Ok(crate::vmm::controller::VmmMetrics::default())
         }
         fn is_running(&self) -> bool {
             !self.finish_done.load(Ordering::SeqCst)
@@ -2007,9 +1986,6 @@ async fn cleanup_payload_holding_last_runtime_ref_does_not_self_deadlock() {
             }
             self.finish_done.store(true, Ordering::SeqCst);
             Ok(())
-        }
-        fn metrics(&self) -> BoxliteResult<crate::vmm::controller::VmmMetrics> {
-            Ok(crate::vmm::controller::VmmMetrics::default())
         }
         fn is_running(&self) -> bool {
             !self.finish_done.load(Ordering::SeqCst)
@@ -2138,9 +2114,6 @@ async fn drain_pending_rollbacks_waits_for_dropped_non_default_runtime_and_prune
             }
             self.finish_done.store(true, Ordering::SeqCst);
             Ok(())
-        }
-        fn metrics(&self) -> BoxliteResult<crate::vmm::controller::VmmMetrics> {
-            Ok(crate::vmm::controller::VmmMetrics::default())
         }
         fn is_running(&self) -> bool {
             !self.finish_done.load(Ordering::SeqCst)
@@ -2298,9 +2271,6 @@ async fn drain_pending_rollbacks_times_out_when_blocked_then_succeeds_after_rele
             }
             self.finish_done.store(true, Ordering::SeqCst);
             Ok(())
-        }
-        fn metrics(&self) -> BoxliteResult<crate::vmm::controller::VmmMetrics> {
-            Ok(crate::vmm::controller::VmmMetrics::default())
         }
         fn is_running(&self) -> bool {
             !self.finish_done.load(Ordering::SeqCst)

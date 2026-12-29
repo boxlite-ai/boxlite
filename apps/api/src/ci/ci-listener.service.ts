@@ -6,6 +6,7 @@ import { CiNativeState } from './ci-native-state'
 import { CiNativeHost } from './ci-native-host'
 import { CiGitHubService } from './ci-github.service'
 import { CiSettingsService } from './ci-settings.service'
+import { withoutSpans } from '../common/utils/span-suppression.util'
 
 /** Every API replica may receive; the PostgreSQL lease selects one scheduler. */
 @Injectable()
@@ -45,7 +46,9 @@ export class CiListenerService implements OnModuleInit, OnModuleDestroy {
     return (this.starting ??= (async () => {
       if (!this.controller || this.stop!.signal.aborted) return
       if (!(await this.store.state.activate()) || this.stop!.signal.aborted) return
-      this.task = this.controller.run(this.stop!.signal).catch((error) => {
+      const controller = this.controller
+      const run = () => controller.run(this.stop!.signal)
+      this.task = (this.config.get('otel.spanCiListenerEnabled') ? run() : withoutSpans(run)).catch((error) => {
         this.failure = error
         this.host.report(error, 'hosted-listener-stopped')
       })

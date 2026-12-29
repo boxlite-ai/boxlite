@@ -19,6 +19,7 @@ import { IORedisInstrumentation } from '@opentelemetry/instrumentation-ioredis'
 import { PgInstrumentation } from '@opentelemetry/instrumentation-pg'
 import { KafkaJsInstrumentation } from '@opentelemetry/instrumentation-kafkajs'
 import { getServiceType } from './common/utils/app-mode'
+import { SpanSuppressingSampler } from './common/utils/span-suppression.util'
 import { diag, DiagConsoleLogger, DiagLogLevel } from '@opentelemetry/api'
 import { hostname } from 'os'
 import { OTLPMetricExporter } from '@opentelemetry/exporter-metrics-otlp-http'
@@ -50,7 +51,7 @@ function redisOperationCategory(cmdName: string, cmdArgs: unknown[]): string {
 }
 
 const otelSdk = new NodeSDK({
-  sampler: new AlwaysOnSampler(),
+  sampler: new SpanSuppressingSampler(new AlwaysOnSampler()),
   textMapPropagator: new CompositePropagator({
     propagators: [new GcpTraceContextExtractor(), new W3CTraceContextPropagator(), new W3CBaggagePropagator()],
   }),

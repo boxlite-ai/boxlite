@@ -33,6 +33,7 @@ pub struct JailerBuilder {
     layout: Option<BoxFilesystemLayout>,
     shim_cache_dir: Option<PathBuf>,
     staged_shim: StagedShim,
+    network_launch: Option<String>,
     preserved_fds: Vec<(RawFd, i32)>,
     detach: bool,
     additional_path_access: Vec<PathAccess>,
@@ -56,6 +57,7 @@ impl JailerBuilder {
             layout: None,
             shim_cache_dir: None,
             staged_shim: StagedShim::Unstaged,
+            network_launch: None,
             preserved_fds: Vec::new(),
             detach: false,
             additional_path_access: Vec::new(),
@@ -313,6 +315,11 @@ impl JailerBuilder {
         self
     }
 
+    pub(crate) fn with_network_launch(mut self, launch: Option<String>) -> Self {
+        self.network_launch = launch;
+        self
+    }
+
     /// Add caller-defined filesystem permissions required by the confined shim.
     pub(crate) fn with_additional_path_access(mut self, paths: Vec<PathAccess>) -> Self {
         self.additional_path_access = paths;
@@ -372,6 +379,7 @@ impl JailerBuilder {
             layout,
             shim_cache_dir: self.shim_cache_dir,
             staged_shim: self.staged_shim,
+            network_launch: self.network_launch,
             preserved_fds: self.preserved_fds,
             detach: self.detach,
             additional_path_access: self.additional_path_access,

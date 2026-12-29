@@ -6,6 +6,9 @@
 // Re-export shared constants from boxlite-core
 pub use boxlite_shared::constants::{container, mount_tags, network};
 
+/// Official BoxLite Cloud API origin, shared by CLI defaults and backend classification.
+pub const CLOUD_API_ORIGIN: &str = "https://api.boxlite.ai";
+
 /// Guest mount points (paths inside the guest).
 ///
 /// Note: Host only knows BIN_DIR (for guest entrypoint).

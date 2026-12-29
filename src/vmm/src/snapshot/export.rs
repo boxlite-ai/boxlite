@@ -53,7 +53,7 @@ pub(crate) fn drive<H: X86Vm>(
         }
         let mut state_file = image::create_new_file(&request.state_path)?;
         let mut memory_file = image::create_new_file(&request.memory_path)?;
-        image::write_to(
+        image::write_to_file(
             &mut state_file,
             &mut memory_file,
             u32::from(vcpus.max_vcpus),

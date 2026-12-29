@@ -8,4 +8,5 @@ export const UserEvents = {
   CREATED: 'user.created',
   DELETED: 'user.deleted',
   EMAIL_VERIFIED: 'user.email-verified',
+  LINKED: 'user.linked',
 } as const

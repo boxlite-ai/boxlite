@@ -1,4 +1,4 @@
-import { subscriptionCancellationHandlers } from './subscription-cancellation-handlers'
+import { cancellationScenario, subscriptionCancellationHandlers } from './subscription-cancellation-handlers'
 /*
  * Copyright 2025 Daytona Platforms Inc.
  * Modified by BoxLite AI, 2025-2026
@@ -18,6 +18,7 @@ import { ciHandlers } from './ci-handlers'
 import { resourceStateHandlers } from './resource-state-handlers'
 import { cloudAppHandlers } from './cloud-app-handlers'
 import { usageHandlers } from './usage-handlers'
+import type { BoxSecretBinding, SecretMetadata } from '@/api/secret-types'
 import {
   OrganizationEmail,
   OrganizationPlan,
@@ -26,6 +27,7 @@ import {
   PaginatedWalletTransactions,
   PaymentMethod,
   UsagePrices,
+  WalletCreditDetail,
   WalletTransaction,
 } from '@/billing-api'
 import { Invoice, PaginatedInvoices } from '@/billing-api/types/Invoice'
@@ -33,6 +35,7 @@ import { PaymentUrl } from '@/billing-api/types/OrganizationWallet'
 import { Plan } from '@/billing-api/types/Plan'
 import { isLegacyStarter } from '@/components/billing/planBenefits'
 import {
+  type Box,
   BoxProgressPhase,
   BoxState,
   NetworkMode,
@@ -40,6 +43,7 @@ import {
   type UsageConcurrencySeriesDto,
 } from '@boxlite-ai/api-client'
 import { catalogNameOf } from '@/lib/image-ref'
+import { DEFAULT_PAGE_SIZE } from '@/constants/Pagination'
 import { http, HttpResponse } from 'msw'
 import {
   MOCK_BOXES,
@@ -62,6 +66,16 @@ import {
 
 const BILLING_API_URL = `${window.location.origin}/api/billing`
 const API_URL = import.meta.env.VITE_API_URL
+// Keep startup arguments on detail reads, outside the shared list fixtures.
+const startupByBox = new Map<string, Pick<Box, 'entrypoint' | 'cmd' | 'exitCode'>>([
+  ['mock-box-running', { entrypoint: ['python'], cmd: ['server.py', '--port', '3000'] }],
+  ['mock-box-stopped', { entrypoint: [], cmd: [], exitCode: 0 }],
+])
+const secretsByOrg = new Map<string, SecretMetadata[]>()
+const bindingsByBox = new Map<string, BoxSecretBinding[]>([
+  ['mock-box-running', [{ name: 'openai', hosts: ['api.openai.com'], headerNames: ['Authorization'] }]],
+  ['mock-box-stopped', [{ name: 'github', hosts: ['api.github.com'], headerNames: ['Authorization'] }]],
+])
 // Keep the selected billing fixture through client-side navigation and refreshes in this tab;
 // open a URL with another `?preview=` value to switch fixtures.
 const previewKey = 'boxlite:mock-billing-preview'
@@ -165,7 +179,7 @@ function planCatalogHandlers(catalog: () => Plan[]) {
 }
 
 export const handlers = [
-  ...secretHandlers(),
+  ...secretHandlers(secretsByOrg),
   ...agentHandlers,
   ...subscriptionCancellationHandlers(API_URL, BILLING_API_URL),
   ...auditHandlers(API_URL),
@@ -230,25 +244,38 @@ export const handlers = [
   ),
   // Latest-main Members also loads outgoing invitations; keep desktop preview offline.
   http.get(`${API_URL}/organizations/:organizationId/invitations`, () => HttpResponse.json([])),
-  http.get('*/api/analytics/organization/:organizationId/box/:boxId/telemetry/metrics', ({ request }) => {
-    const end = Date.parse(new URL(request.url).searchParams.get('to') ?? '')
-    if (!Number.isFinite(end)) return HttpResponse.json([], { status: 400 })
-    const samples = (metricName: string, values: number[]) =>
-      values.map((value, i) => ({
-        metricName,
-        value,
-        timestamp: new Date(end - ((values.length - 1 - i) * 3600000) / (values.length - 1)).toISOString(),
-      }))
-    return HttpResponse.json([
-      ...samples(
-        'boxlite.box.cpu.utilization',
-        [22, 30, 27, 31, 63, 35, 33, 29, 38, 74, 51, 53, 36, 26, 27, 46, 37, 87, 54, 58, 33, 32, 34],
-      ),
-      ...samples(
-        'boxlite.box.memory.utilization',
-        [28, 31, 33, 44, 45, 42, 47, 48, 50, 51, 56, 54, 58, 59, 60, 63, 57, 56],
-      ),
-    ])
+  http.get(`${API_URL}/box/:boxId/secret-bindings`, ({ params, request }) => {
+    const headers = { 'Cache-Control': 'private, no-store' }
+    const org = request.headers.get('X-BoxLite-Organization-ID')
+    const box = MOCK_BOXES.find((item) => item.id === params.boxId) ?? quickstartHandoffDemoBox()
+    if (!box || box.id !== params.boxId || box.organizationId !== org)
+      return new HttpResponse(null, { status: 404, headers })
+    return HttpResponse.json(bindingsByBox.get(box.id) ?? [], { headers })
+  }),
+  http.get(`${API_URL}/box/:boxId/metrics/history`, ({ request }) => {
+    const params = new URL(request.url).searchParams
+    const start = Number(params.get('from'))
+    const end = Number(params.get('to'))
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return HttpResponse.json([], { status: 400 })
+    const cpu = [22, 30, 27, 31, 63, 35, 33, 29, 38, 74, 51, 53, 36, 26, 27, 46, 37, 87, 54, 58, 33, 32, 34]
+    const mem = [28, 31, 33, 44, 45, 42, 47, 48, 50, 51, 56, 54, 58, 59, 60, 63, 57, 56, 55, 58, 54, 53, 56]
+    const gib = 1024 ** 3
+    const memTotal = 4 * gib
+    const diskTotal = 20 * gib
+    return HttpResponse.json(
+      cpu.map((v, i) => ({
+        timestamp_ms: Math.round(start + (i * (end - start)) / (cpu.length - 1)),
+        cpu_percent: v,
+        peak_cpu_percent: Math.min(100, v + 12),
+        memory_bytes: Math.round((mem[i] / 100) * memTotal),
+        peak_memory_bytes: Math.min(memTotal, Math.round(((mem[i] + 4) / 100) * memTotal)),
+        memory_total_bytes: memTotal,
+        disk_used_bytes: Math.round((4.2 + i * 0.04) * gib),
+        disk_total_bytes: diskTotal,
+        rx_bytes_per_second: 120_000 + (i % 5) * 45_000,
+        tx_bytes_per_second: 65_000 + (i % 4) * 30_000,
+      })),
+    )
   }),
   http.get(`${API_URL}/box/paginated`, ({ request }) => {
     const searchParams = new URL(request.url).searchParams
@@ -274,7 +301,11 @@ export const handlers = [
     if (field === 'name' || field === 'state' || field === 'updatedAt') {
       items.sort((a, b) => order * (a[field] ?? '').localeCompare(b[field] ?? ''))
     }
-    return HttpResponse.json({ ...MOCK_PAGINATED_BOXES, items, total: items.length })
+    const page = Math.max(1, Number(searchParams.get('page')) || 1)
+    const limit = Math.max(1, Number(searchParams.get('limit')) || DEFAULT_PAGE_SIZE)
+    const total = items.length
+    const totalPages = Math.ceil(total / limit)
+    return HttpResponse.json({ page, total, totalPages, items: items.slice((page - 1) * limit, page * limit) })
   }),
   // The Box API's create, which the New Box dialog calls on the page's own
   // origin. The box pulls for a moment, then starts; reaching STARTED is what
@@ -286,16 +317,27 @@ export const handlers = [
       image?: string
       cpus?: number
       memory_mib?: number
+      entrypoint?: string[]
+      cmd?: string[]
+      secrets?: { secret: string }[]
     }
     if (body.checkpoint_id !== undefined) {
       if (!body.checkpoint_id || Object.keys(body).some((key) => key !== 'checkpoint_id' && key !== 'name'))
         return HttpResponse.json({ message: 'Expected a checkpoint selector and optional name' }, { status: 400 })
       return createMockCheckpointBox(String(params.organizationId), body.checkpoint_id, body.name)
     }
+    const organizationId = String(params.organizationId)
+    const bindings: BoxSecretBinding[] = []
+    for (const { secret } of body.secrets ?? []) {
+      const record = secretsByOrg.get(organizationId)?.find(({ name }) => name === secret)
+      if (!record) return HttpResponse.json({ message: 'Secret not found' }, { status: 404 })
+      bindings.push({ name: record.name, hosts: record.hosts, headerNames: Object.keys(record.headers) })
+    }
     const image = body.image || 'ghcr.io/boxlite-ai/boxlite-agent-base:mock'
     const id = `mock-box-${Math.abs(Date.now() % 100000000)}`
     const box = buildBox({
       id,
+      organizationId,
       name: body.name || `box-${id.slice(-5)}`,
       state: BoxState.CREATING,
       image,
@@ -303,6 +345,8 @@ export const handlers = [
       memory: body.memory_mib ? body.memory_mib / 1024 : 1,
       progress: { phase: BoxProgressPhase.PREPARING_IMAGE, retryAfterMs: 5000 },
     })
+    startupByBox.set(id, { entrypoint: body.entrypoint ?? [], cmd: body.cmd ?? [] })
+    bindingsByBox.set(id, bindings)
     MOCK_BOXES.unshift(box)
     MOCK_PAGINATED_BOXES.items = MOCK_BOXES
     MOCK_PAGINATED_BOXES.total = MOCK_BOXES.length
@@ -335,7 +379,8 @@ export const handlers = [
       (demo && demo.id === params.boxIdOrName ? demo : undefined) ??
       MOCK_BOXES.find((b) => b.id === params.boxIdOrName) ??
       MOCK_BOXES[0]
-    return box ? HttpResponse.json(box) : new HttpResponse(null, { status: 404 })
+    if (!box) return new HttpResponse(null, { status: 404 })
+    return HttpResponse.json({ ...box, ...(startupByBox.get(box.id) ?? { entrypoint: [], cmd: [] }) })
   }),
 
   // Network / preview surface. `network.inbound` is mutated in place so the
@@ -705,10 +750,41 @@ export const handlers = [
   http.get(`${BILLING_API_URL}/organization/:organizationId/wallet`, async () => {
     const preview = billingPreview
     if (preview === 'balance-error') return new HttpResponse(null, { status: 503 })
+    const empty = newUserPreview || preview === 'balance-empty'
+    const walletOnly =
+      preview === 'balance-wallet' ||
+      preview === 'balance-wallet-fallback' ||
+      preview === 'trial-eligible' ||
+      (preview === 'subscription-cancel' && cancellationScenario === 'none')
+    const grantedAt = Math.floor(Date.now() / 1000) - 7 * 86_400
+    const credit = (
+      type: WalletCreditDetail['type'],
+      includeCreditCents: number,
+      remainingCreditCents: number,
+    ): WalletCreditDetail => ({
+      type,
+      includeCreditCents,
+      remainingCreditCents,
+      consumedCreditCents: includeCreditCents - remainingCreditCents,
+      grantedAt,
+      ...(type !== 'purchased' && { expiresAt: grantedAt + 30 * 86_400 }),
+    })
+    const creditDetails: WalletCreditDetail[] = []
+    if (!empty && !walletOnly) {
+      const included = starterPreview ? 10000 : 25000
+      creditDetails.push(credit('planIncluded', included, included * 0.75))
+      if (preview !== 'balance-subscription') {
+        creditDetails.push(credit('granted', 3000, 2000), credit('granted', 5000, 4000))
+      }
+    }
+    if (!empty && preview !== 'balance-subscription') {
+      creditDetails.push(credit('purchased', 1000, 1000))
+    }
+    const balanceCents = creditDetails.reduce((sum, detail) => sum + detail.remainingCreditCents, 0)
     return HttpResponse.json<OrganizationWallet>({
-      balanceCents: newUserPreview ? 0 : 1000,
-      ongoingBalanceCents:
-        newUserPreview || ['balance-empty', 'balance-subscription'].includes(preview ?? '') ? 0 : 1000,
+      balanceCents,
+      ongoingBalanceCents: preview === 'subscription-cards' ? balanceCents - 100 : balanceCents,
+      creditDetails,
       name: 'Wallet',
       creditCardConnected: !newUserPreview,
       automaticTopUp: undefined,

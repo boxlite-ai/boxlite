@@ -43,6 +43,7 @@ import { isFilestoreVolume } from '../entities/volume.entity'
 import { CreateBoxDto } from '../dto/create-box.dto'
 import { appForEnvironment } from './app-environment'
 import { BoxState } from '../enums/box-state.enum'
+import { isTerminalAgent, requireMayRun } from '../utils/terminal-agent'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
 import { BoxConflictError } from '../errors/box-conflict.error'
@@ -82,7 +83,7 @@ import { OrganizationSuspendedBoxStoppedEvent } from '../../organization/events/
 import { TypedConfigService } from '../../config/typed-config.service'
 import { WarmPool } from '../entities/warm-pool.entity'
 import { BoxDto, BoxDtoReads, BoxSecret, BoxVolume } from '../dto/box.dto'
-import { RunnerAdapterFactory } from '../runner-adapter/runnerAdapter'
+import { type RunnerAdapter, RunnerAdapterFactory } from '../runner-adapter/runnerAdapter'
 import {
   DISABLED_OUTBOUND_RULES_ERROR,
   hasDisabledOutboundRules,
@@ -467,31 +468,21 @@ export class BoxService {
     const admissionPromise = speculative
       ? Promise.resolve(undefined)
       : Promise.resolve(options.maxCreatedBoxesPromise ?? options.maxCreatedBoxes)
-    const nestedPromise = this.organizationService.isNestedVirtualizationEnabled(organization.id)
-    const runtimeLogsPromise =
-      typeof this.organizationService.isRuntimeLogsEnabled === 'function'
-        ? this.organizationService.isRuntimeLogsEnabled(organization.id).catch(() => false)
-        : Promise.resolve(false)
+    const policyPromise = this.organizationService.readBoxCreationPolicy(organization.id, 'admission')
     const regionPromise = this.getValidatedOrDefaultRegion(organization, createBoxDto.target)
     const limitsPromise = speculative
       ? Promise.resolve(null)
       : this.organizationBoxLimits.resolve(organization, { forCreation: true })
-    const [admission, nested, runtimeLogs, regionResult, limitsResult] = await Promise.allSettled([
+    const [admission, policy, regionResult, limitsResult] = await Promise.allSettled([
       admissionPromise,
-      nestedPromise,
-      runtimeLogsPromise,
+      policyPromise,
       regionPromise,
       limitsPromise,
     ])
 
     if (admission.status === 'rejected') throw admission.reason
     const maxCreatedBoxes = admission.value
-    if (nested.status === 'rejected') throw nested.reason
-    const runtimeLogsEnabled = runtimeLogs.status === 'fulfilled' ? runtimeLogs.value : false
-    organization = Object.assign(Object.create(Object.getPrototypeOf(organization)) as Organization, organization, {
-      nestedVirtualizationEnabled: nested.value,
-      runtimeLogsEnabled,
-    })
+    if (policy.status === 'rejected') throw policy.reason
     const outboundEnabled = createBoxDto.outboundEnabled ?? !organization.boxLimitedNetworkEgress
     const extended = extendedRequest(createBoxDto)
     const denies = this.resolveOutboundAllowNet(createBoxDto.outboundDenyNet ?? [])
@@ -555,7 +546,7 @@ export class BoxService {
           extended && outboundEnabled
             ? { ...createBoxDto, outboundEnabled: undefined, outboundAllowNet: undefined }
             : createBoxDto,
-          organization,
+          { ...policy.value, boxLimitedNetworkEgress: organization.boxLimitedNetworkEgress },
           resolvedImage,
         )
 
@@ -1772,6 +1763,8 @@ export class BoxService {
     if (box.state !== BoxState.ERROR) {
       throw new BadRequestError('Box must be in error state to recover')
     }
+    // Recovery starts the Box on its Runner first. Nobody can join while the Box is in error.
+    await requireMayRun(this.boxRepository.manager, box)
 
     if (box.pending) {
       throw new BoxError('Box state change in progress')
@@ -1838,7 +1831,22 @@ export class BoxService {
 
     // Now that box is in STOPPED state, use the normal start flow
     // This handles state validation and event emission.
-    return await this.start(box.id, organization, ctx)
+    try {
+      return await this.start(box.id, organization, ctx)
+    } catch (error) {
+      await this.stopRefusedRecovery(box, runnerAdapter)
+      throw error
+    }
+  }
+
+  /** The Runner has the recovered Box running already, so a refused start would leave it running as a stopped one. */
+  private async stopRefusedRecovery({ id, organizationId }: Box, runnerAdapter: RunnerAdapter): Promise<void> {
+    try {
+      const { desiredState } = await this.findOneByIdOrName(id, organizationId)
+      if (desiredState === BoxDesiredState.STOPPED) await runnerAdapter.stopBox(id)
+    } catch (error) {
+      this.logger.warn(`Recovered box ${id} may still run on its runner: ${error.message}`)
+    }
   }
 
   async updateInboundEnabled(boxIdOrName: string, inboundEnabled: boolean, organizationId?: string): Promise<Box> {
@@ -1853,6 +1861,10 @@ export class BoxService {
       updateData,
       entity: box,
     })
+  }
+
+  isTerminalAgent(boxId: string): Promise<boolean> {
+    return isTerminalAgent(this.boxRepository.manager, boxId)
   }
 
   async updateLastActivityAt(boxId: string, lastActivityAt: Date, previewOpen = false): Promise<void> {
@@ -2137,7 +2149,11 @@ export class BoxService {
         throw new ConflictException('Extended outbound policy requires a capable v2 runner')
       }
       const fields = { outboundAllowNet: next.allow_net, outboundDenyNet: next.deny_net }
-      if ((needsIPv6(locked) || needsIPv6(fields)) && !runner.capabilities?.includes(DUAL_STACK)) {
+      if (
+        next.mode !== 'disabled' &&
+        (needsIPv6(fields) || (locked.outboundEnabled !== false && needsIPv6(locked))) &&
+        !runner.capabilities?.includes(DUAL_STACK)
+      ) {
         throw new ConflictException('Native IPv6 requires a dual-stack v2 runner')
       }
       await setRunnerOutbound(runner, locked.id, next)

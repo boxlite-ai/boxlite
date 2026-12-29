@@ -5,6 +5,7 @@
  */
 
 import { act, type ReactNode } from 'react'
+import { MemoryRouter } from 'react-router-dom'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { Box, BoxDesiredState, BoxProgressPhase, BoxState } from '@boxlite-ai/api-client'
@@ -14,8 +15,6 @@ import { type BoxTableProps } from './types'
 import { toast } from 'sonner'
 
 vi.mock('sonner', () => ({ toast: { error: vi.fn() } }))
-vi.mock('@/hooks/useRegions', () => ({ useRegions: () => ({ getRegionName: () => 'US West' }) }))
-vi.mock('@/hooks/useBoxMetrics', () => ({ useBoxMetrics: () => ({}) }))
 
 const access = vi.hoisted(() => ({ canMutate: true }))
 
@@ -254,7 +253,7 @@ describe('BoxTable pagination controls', () => {
   function renderInspector(overrides: Partial<BoxTableProps> = {}) {
     root ??= createRoot(document.body.appendChild(document.createElement('div')))
     act(() => {
-      root?.render(
+      const browser = (
         <BoxBrowser
           {...baseProps}
           data={running}
@@ -263,10 +262,38 @@ describe('BoxTable pagination controls', () => {
           listFallback={null}
           onSelectionChange={vi.fn()}
           {...overrides}
-        />,
+        />
       )
+      root?.render(<MemoryRouter>{browser}</MemoryRouter>)
     })
   }
+
+  it('links visibly to the selected full page, including for a read-only viewer', () => {
+    access.canMutate = false
+    const data = [running[0], { ...running[1], id: 'team/a' }]
+    for (const [selectedId, path] of [
+      ['a', 'a'],
+      ['team/a', 'team%2Fa'],
+    ]) {
+      renderInspector({ data, selectedId })
+      const open = [...document.querySelectorAll('aside a')].find((a) => a.textContent === 'Open full page')
+      expect(open?.getAttribute('href')).toBe(`/dashboard/boxes/${path}`)
+      expect(document.querySelector('aside h2 a')?.getAttribute('href')).toBe(open?.getAttribute('href'))
+    }
+    renderInspector({ selectedId: 'none' })
+    expect(document.querySelector('aside')).toBeNull()
+  })
+
+  it('keeps the inspector toolbar focused on Box selection and closing', () => {
+    renderInspector()
+    const toolbar = getRequiredElement('aside .box-panel-bar')
+    expect([...toolbar.querySelectorAll('button')].map((button) => button.getAttribute('aria-label'))).toEqual([
+      'Previous Box',
+      'Next Box',
+      'Close details',
+    ])
+    expect(toolbar.textContent).toContain('1 of 3')
+  })
 
   function interruptFocus(button: HTMLButtonElement, overrides: Partial<BoxTableProps> = { isPageLocked: true }) {
     button.focus()

@@ -1,10 +1,14 @@
+import { IndexDatabase } from '../../../test/index-database'
 import { randomUUID } from 'node:crypto'
 import { DataSource } from 'typeorm'
 import { AuditLog } from '../../audit/entities/audit-log.entity'
 import { AddPendingAuditIndex1794196800000 } from './1794196800000-add-pending-audit-index-migration'
 
 const databaseSuite = process.env.DB_HOST ? describe : describe.skip
+const indexDb = new IndexDatabase()
 databaseSuite('audit refinement migrations', () => {
+  beforeAll(() => indexDb.create())
+
   let db: DataSource
   let schema: string
   const migration = new AddPendingAuditIndex1794196800000()
@@ -16,7 +20,7 @@ databaseSuite('audit refinement migrations', () => {
       port: Number(process.env.DB_PORT || 5432),
       username: process.env.DB_USERNAME,
       password: process.env.DB_PASSWORD,
-      database: process.env.DB_DATABASE,
+      database: indexDb.name,
       schema,
       entities: [AuditLog],
       entitySkipConstructor: true,
@@ -30,8 +34,11 @@ databaseSuite('audit refinement migrations', () => {
   })
   afterEach(async () => {
     if (db?.isInitialized) {
-      await db.query(`DROP SCHEMA "${schema}" CASCADE`)
-      await db.destroy()
+      try {
+        await db.query(`DROP SCHEMA "${schema}" CASCADE`)
+      } finally {
+        await db.destroy()
+      }
     }
   })
 
@@ -115,4 +122,6 @@ databaseSuite('audit refinement migrations', () => {
       await runner.release()
     }
   }, 15000)
+
+  afterAll(() => indexDb.drop())
 })

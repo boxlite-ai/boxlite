@@ -47,6 +47,13 @@ import { RunnerProxyAgents } from './runner-proxy-agents'
 import { SpeculativeCreateAdmissionService } from './speculative-create-admission.service'
 
 import { AgentConsoleController, AgentIndex } from './agent-console'
+import { AgentAccountCallbackController, AgentAccountsController } from '../agent-accounts/agent-accounts.controller'
+import { AgentKeysController } from '../agent-accounts/agent-keys.controller'
+import { AgentKeysService } from '../agent-accounts/agent-keys.service'
+import { AgentModelController } from '../agent-model/agent-model.controller'
+import { AgentModelService } from '../agent-model/agent-model.service'
+import { AgentAccountsService } from '../agent-accounts/agent-accounts.service'
+import { OpenAiClient } from '../agent-accounts/openai.client'
 
 @Module({
   imports: [
@@ -63,6 +70,10 @@ import { AgentConsoleController, AgentIndex } from './agent-console'
   ],
   controllers: [
     AgentConsoleController,
+    AgentAccountsController,
+    AgentKeysController,
+    AgentAccountCallbackController,
+    AgentModelController,
     BoxliteCheckpointController,
     // Canonical domain paths must precede legacy /v1/:prefix resource routes.
     BoxliteDomainController,
@@ -83,6 +94,10 @@ import { AgentConsoleController, AgentIndex } from './agent-console'
   ],
   providers: [
     AgentIndex,
+    AgentAccountsService,
+    AgentKeysService,
+    OpenAiClient,
+    AgentModelService,
     RunnerProxyAgents,
     BoxReadinessInterceptor,
     BoxliteWsProxyService,
@@ -98,6 +113,6 @@ import { AgentConsoleController, AgentIndex } from './agent-console'
     CiSecretsService,
     CiWebhookService,
   ],
-  exports: [BoxliteWsProxyService, CommerceBoxLimitService],
+  exports: [AgentAccountsService, AgentKeysService, AgentModelService, BoxliteWsProxyService, CommerceBoxLimitService],
 })
 export class BoxliteRestModule {}

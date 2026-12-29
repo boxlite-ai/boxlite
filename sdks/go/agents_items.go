@@ -76,8 +76,23 @@ type AgentItemError struct {
 // AgentItemPage holds items newest first. A page may be short, or empty, and
 // still have a next page; a nil NextPageToken ends the conversation.
 type AgentItemPage struct {
-	Items         []AgentItem `json:"items"`
-	NextPageToken *string     `json:"next_page_token"`
+	Items []AgentItem `json:"items"`
+	// Turns are those of Items, newest first, without one that an earlier page
+	// listed. The newest page starts with the turns that still wait.
+	Turns         []AgentTurnSummary `json:"turns"`
+	NextPageToken *string            `json:"next_page_token"`
+}
+
+// AgentTurnSummary tells whether one turn waits, runs, or how it ended.
+type AgentTurnSummary struct {
+	// ID is the TurnID of its items.
+	ID string `json:"id"`
+	// Status is unknown when the page cannot tell.
+	Status AgentTurnStatus `json:"status"`
+	// Text is the message of a queued turn, which is not an item yet.
+	Text *string `json:"text"`
+	// Error tells why a failed turn failed.
+	Error *string `json:"error"`
 }
 
 // AgentSummary is one conversation; pass ID to Agents.Get.
@@ -98,6 +113,10 @@ func parseAgentItemPage(data []byte) (*AgentItemPage, error) {
 		return nil, err
 	}
 	page.Items = agentSlice(page.Items)
+	page.Turns = agentSlice(page.Turns)
+	for i := range page.Turns {
+		page.Turns[i].Status = agentTurnStatus(string(page.Turns[i].Status))
+	}
 	return page, nil
 }
 

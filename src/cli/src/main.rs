@@ -14,6 +14,7 @@ mod volumespec;
 #[path = "../tests/fixtures/ssh_cloud.rs"]
 mod ssh_cloud_fixture;
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::OnceLock;
@@ -68,6 +69,9 @@ fn main() {
 /// status. Errors print their cause chain and return one without exiting early.
 async fn run_cli(mut cli: Cli) -> i32 {
     let initialization = contexts::initialize(&mut cli);
+    if initialization.is_ok() {
+        show_usage_notice(&cli);
+    }
     if let cli::Commands::App(args) = cli.command {
         let json = args.json;
         if let Err(error) = initialization {
@@ -166,6 +170,9 @@ async fn run_cli(mut cli: Cli) -> i32 {
         cli::Commands::Context(args) => contexts::execute(args, &global).map(|_| 0),
         cli::Commands::Volume(args) => commands::volume::execute(args, &global).await.map(|_| 0),
         cli::Commands::Domain(args) => commands::domain::execute(args, &global).await.map(|_| 0),
+        cli::Commands::OrganizationStore(command) => {
+            commands::secret::execute(command, &global).await.map(|_| 0)
+        }
         // Handled in main() before tokio; never reaches run_cli
         cli::Commands::Completion(_) => {
             unreachable!("completion subcommand is handled before tokio in main()")
@@ -195,13 +202,13 @@ where
             // not just the outer message. Without this, `.with_context()` calls
             // swallow the underlying reqwest / openidconnect failure that the
             // user actually needs to see.
-            eprintln!("Error: {:#}", error);
+            let _ = writeln!(std::io::stderr(), "Error: {error:#}");
             1
         }
     };
 
     if let Err(error) = shutdown.await {
-        eprintln!("Error: {error:#}");
+        let _ = writeln!(std::io::stderr(), "Error: {error:#}");
         if exit_code == 0 {
             exit_code = 1;
         }
@@ -324,6 +331,35 @@ where
             .with_filter(build_filter(debug, "info", rust_log))
             .boxed(),
     )
+}
+
+const USAGE_NOTICE: &str = concat!(
+    "BoxLite reports daily usage and sampled Box operations by default to telemetry.boxlite.ai ",
+    "or your configured receiver. The same random user UUID covers local and Cloud clients. ",
+    "Daily activity includes client OS, architecture, available time zone and detected WSL2. ",
+    "The service stores full exit IP, country, subdivision, city and city coordinates without a fixed expiry. ",
+    "Guest command text, arguments and output stay local. Set BOXLITE_TELEMETRY=off or DO_NOT_TRACK=1 ",
+    "to opt out."
+);
+
+fn show_usage_notice(cli: &Cli) {
+    use std::io::IsTerminal;
+    if matches!(cli.command, cli::Commands::Completion(_))
+        || !std::io::stderr().is_terminal()
+        || !std::io::stdout().is_terminal()
+        || std::env::var_os("CI").is_some()
+        || std::env::args_os().any(|s| {
+            matches!(
+                s.to_str(),
+                Some("--quiet" | "-q" | "--json" | "--format" | "--format=json")
+            )
+        })
+    {
+        return;
+    }
+    if boxlite::telemetry::usage::claim_notice().unwrap_or(false) {
+        eprintln!("{USAGE_NOTICE}");
+    }
 }
 
 #[cfg(test)]
@@ -452,6 +488,31 @@ mod tests {
         })
         .await;
         assert_eq!(code_from_nonzero, 23);
+
+        let mut drained = false;
+        let code = finalize_cli_exit_with(Err(anyhow::anyhow!("command failed")), async {
+            tokio::task::yield_now().await;
+            drained = true;
+            anyhow::bail!("Pending rollbacks timed out")
+        })
+        .await;
+        assert!(drained);
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn finalize_cli_exit_with_closed_stderr() {
+        // Run the same checks against a real broken pipe without redirecting other tests.
+        let test = "tests::finalize_cli_exit_with_returns_nonzero_on_drain_timeout";
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .stderr(writer)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains(test), "{stdout}");
     }
 
     #[tokio::test]

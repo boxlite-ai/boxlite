@@ -12,6 +12,7 @@ import { OrganizationRolePermissionsEnum as Permission } from '@boxlite-ai/api-c
 import { BoxliteError } from '@/api/errors'
 import { DEFAULT_BOX_SORTING, getBoxesQueryKey } from '@/hooks/useBoxes'
 import Boxes from '../Boxes'
+import { MemoryRouter } from 'react-router-dom'
 
 const session = vi.hoisted(() => ({ org: 'alpha', write: true, remove: true }))
 const api = vi.hoisted(() => ({
@@ -62,7 +63,9 @@ function render() {
     root.render(
       <QueryClientProvider client={client}>
         <NuqsTestingAdapter hasMemory>
-          <Boxes />
+          <MemoryRouter>
+            <Boxes />
+          </MemoryRouter>
         </NuqsTestingAdapter>
       </QueryClientProvider>,
     ),

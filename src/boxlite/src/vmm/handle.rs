@@ -3,7 +3,7 @@ use crate::{
     BoxID,
     runtime::layout::BoxFilesystemLayout,
     util::{PidFileReader, PidRecord, ProcessMonitor},
-    vmm::controller::{ShimHandler, VmmHandler, VmmMetrics},
+    vmm::controller::{ShimHandler, VmmHandler},
 };
 use boxlite_shared::BoxliteError;
 use std::sync::Mutex;
@@ -80,12 +80,6 @@ impl VmmHandler for VmHandle {
         VmHandle::is_running(self)
     }
 
-    fn metrics(&self) -> boxlite_shared::BoxliteResult<VmmMetrics> {
-        let handler = self.handler()?;
-        self.run.identity.verify()?;
-        handler.metrics()
-    }
-
     fn stop(&mut self) -> boxlite_shared::BoxliteResult<()> {
         self.stop_with_timeout(Duration::from_secs(2))
     }
@@ -146,11 +140,6 @@ impl VmHandle {
             .handler
             .lock()
             .map_err(|_| io::Error::other("shim lock poisoned").into())
-    }
-
-    pub async fn metrics(&self) -> VmmResult<VmmMetrics> {
-        let vm = self.clone();
-        Ok(spawn_blocking(move || VmmHandler::metrics(&vm)).await??)
     }
 
     /// Observing exit leaves the child's wait status for the stop owner.

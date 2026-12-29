@@ -25,6 +25,7 @@ fmt\:all:
 	@$(MAKE) fmt:python
 	@$(MAKE) fmt:node
 	@$(MAKE) fmt:c
+	@$(MAKE) fmt:blood
 	@$(MAKE) fmt:go
 	@$(MAKE) fmt:apps
 	@echo "✅ Formatting complete"
@@ -46,6 +47,7 @@ fmt\:check\:all:
 	@$(MAKE) fmt:check:python
 	@$(MAKE) fmt:check:node
 	@$(MAKE) fmt:check:c
+	@$(MAKE) fmt:check:blood
 	@$(MAKE) fmt:check:go
 	@$(MAKE) fmt:check:apps
 	@echo "✅ Formatting checks passed"
@@ -73,6 +75,16 @@ fmt\:node: _ensure-node-deps
 fmt\:check\:node: _ensure-node-deps
 	@echo "🔍 Checking Node SDK formatting..."
 	@cd sdks/node && npm run format:check
+
+fmt\:blood:
+	@clang-format -i sdks/blood/bridge.c sdks/blood/tests/*.c
+
+fmt\:check\:blood:
+	@clang-format --dry-run --Werror sdks/blood/bridge.c sdks/blood/tests/*.c
+
+lint\:blood:
+	@$(CC) -std=c11 -Wall -Wextra -Werror -Isdks/c/include -fsyntax-only sdks/blood/bridge.c
+	@cd sdks/blood && blood check && blood lint
 
 fmt\:c:
 	@echo "🔧 Formatting C SDK..."
@@ -251,7 +263,7 @@ fmt\:check\:go:
 lint\:go:
 	@echo "🔍 Linting Go code (vet)..."
 	@cd sdks/go && go vet -tags boxlite_dev ./...
-	@cd src/deps/libgvproxy-sys/gvproxy-bridge && go vet ./...
+	@cd src/deps/libgvproxy-sys/gvproxy-bridge && bash go-with-gvproxy-patch.sh vet ./...
 	@cd apps/image-service && go vet ./...
 	@$(MAKE) lint:apps:secret-server
 

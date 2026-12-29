@@ -42,9 +42,11 @@ export function ApiKeyTable({ data, isLoadingKey, onRevoke, onClearFilter, appHo
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="resource-content scroll-edge">
-        <div className={data.length > 0 ? 'min-w-[720px]' : 'flex flex-1 flex-col'}>
+        <div className={data.length > 0 ? undefined : 'flex flex-1 flex-col'}>
           {/* header */}
-          <div className={`${data.length === 0 ? 'hidden' : 'grid'} ${GRID} resource-list-head flex-none items-center`}>
+          <div
+            className={`${data.length === 0 ? 'hidden' : 'grid'} ${GRID} resource-list-head record-head flex-none items-center`}
+          >
             <span>Name</span>
             <span>Key</span>
             <span>Permissions</span>
@@ -70,7 +72,7 @@ export function ApiKeyTable({ data, isLoadingKey, onRevoke, onClearFilter, appHo
                 return (
                   <div
                     key={`${key.userId}-${key.name}`}
-                    className={`grid ${GRID} resource-list-row items-center ${
+                    className={`grid ${GRID} resource-list-row record-row items-center ${
                       busy ? 'pointer-events-none opacity-50' : ''
                     }`}
                   >
@@ -79,22 +81,26 @@ export function ApiKeyTable({ data, isLoadingKey, onRevoke, onClearFilter, appHo
                         {key.name}
                       </span>
                     </ResourceIdentity>
-                    <span className="truncate font-mono text-meta text-muted-foreground" title={key.value}>
+                    <span
+                      data-field="Key"
+                      className="truncate font-mono text-meta text-muted-foreground"
+                      title={key.value}
+                    >
                       {key.value}
                     </span>
-                    <span>
+                    <span data-field="Permissions">
                       <ApiKeyPermissionsSummary
                         permissions={key.permissions}
                         appHostingPermissions={appHostingPermissions}
                       />
                     </span>
-                    <span className="font-mono text-meta text-muted-foreground">
+                    <span data-field="Created" className="font-mono text-meta text-muted-foreground">
                       {getRelativeTimeString(key.createdAt).relativeTimeString}
                     </span>
-                    <span className="font-mono text-meta text-muted-foreground">
+                    <span data-field="Last used" className="font-mono text-meta text-muted-foreground">
                       {key.lastUsedAt ? getRelativeTimeString(key.lastUsedAt).relativeTimeString : 'Never'}
                     </span>
-                    <span className="font-mono text-meta text-muted-foreground">
+                    <span data-field="Expires" className="font-mono text-meta text-muted-foreground">
                       {key.expiresAt ? (
                         <Popover>
                           <PopoverTrigger className="text-left underline decoration-dotted underline-offset-4 focus-visible:outline focus-visible:outline-2">
@@ -106,15 +112,15 @@ export function ApiKeyTable({ data, isLoadingKey, onRevoke, onClearFilter, appHo
                         'No expiration'
                       )}
                     </span>
-                    <span className="flex justify-end">
+                    <span className="record-actions flex justify-end">
                       <Dialog>
                         <DialogTrigger asChild>
                           <AsciiButton
                             variant="quiet-danger"
                             size="icon"
-                            aria-label="Revoke key"
+                            aria-label={`Revoke key ${key.name}`}
                             type="button"
-                            title="Revoke key"
+                            title={`Revoke key ${key.name}`}
                             disabled={busy}
                           >
                             {busy ? <Loader2 className="size-3.5 animate-spin" /> : <Trash2 className="size-3.5" />}
@@ -122,16 +128,16 @@ export function ApiKeyTable({ data, isLoadingKey, onRevoke, onClearFilter, appHo
                         </DialogTrigger>
                         <DialogContent>
                           <DialogHeader>
-                            <DialogTitle>Confirm Key Revocation</DialogTitle>
+                            <DialogTitle>Revoke API key?</DialogTitle>
                             <DialogDescription>
-                              Are you absolutely sure? This action cannot be undone and will permanently delete this API
-                              key.
+                              Requests using <strong className="[overflow-wrap:anywhere]">{key.name}</strong> will stop
+                              working. You can’t undo this action.
                             </DialogDescription>
                           </DialogHeader>
                           <DialogFooter>
                             <DialogClose asChild>
                               <Button type="button" variant="secondary">
-                                Close
+                                Cancel
                               </Button>
                             </DialogClose>
                             <DialogClose asChild>

@@ -12,6 +12,7 @@ import { AddSecretScope1795996800000 } from './1795996800000-add-secret-scope-mi
 import { AddSecretReadScope1796169600001 } from './1796169600001-add-secret-read-scope-migration'
 import { AddTenantScopes1792497600000 } from './1792497600000-add-tenant-scopes-migration'
 import { AddWebhookScope1797200000000 } from './1797200000000-add-webhook-scope-migration'
+import { CreateOrganizationProxies1798416000000 } from './1798416000000-create-organization-proxies-migration'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
 const tables = ['api_key', 'organization_role'] as const
@@ -165,6 +166,67 @@ describeIfDatabase('AddTenantScopes1792497600000 (integration, real Postgres)', 
         { name: 'tenant', permissions: ['write:tenant'] },
         { name: 'unscoped', permissions: [] },
       ])
+    }
+  })
+
+  it('adds and reverts proxy grants on an upgraded database without changing other scopes', async () => {
+    await migrate('up')
+    await new RenameMemberScopes1792728000000().up(queryRunner)
+    await new AddCloudAppScopes1793780000000().up(queryRunner)
+    await new AddSecretScope1795996800000().up(queryRunner)
+    await new AddSecretReadScope1796169600001().up(queryRunner)
+    await new AddWebhookScope1797200000000().up(queryRunner)
+    await new RetireRegionRunnerScopes1796601600000().up(queryRunner)
+    const before = await Promise.all(tables.map(scopes))
+    const previous = await Promise.all(tables.map(grants))
+    await queryRunner.query('CREATE TABLE checkpoint (environment jsonb)')
+    const proxies = new CreateOrganizationProxies1798416000000()
+    await queryRunner.startTransaction()
+    await proxies.up(queryRunner)
+    await queryRunner.commitTransaction()
+    expect(await Promise.all(tables.map(grants))).toEqual(previous)
+    for (const [i, table] of tables.entries()) {
+      expect(await scopes(table)).toEqual([...before[i], 'read:proxies', 'write:proxies'])
+    }
+    await seed('proxy', ['read:secrets', 'write:proxies', 'read:proxies'])
+    await queryRunner.startTransaction()
+    await expect(proxies.down(queryRunner)).rejects.toThrow('Cannot revert retained')
+    await queryRunner.rollbackTransaction()
+    for (const table of tables) {
+      expect(await grants(table)).toContainEqual({
+        name: 'proxy',
+        permissions: ['read:secrets', 'write:proxies', 'read:proxies'],
+      })
+      await queryRunner.query(`UPDATE "${table}" SET permissions = '{read:secrets}' WHERE name = 'proxy'`)
+    }
+    await queryRunner.startTransaction()
+    await proxies.down(queryRunner)
+    await queryRunner.commitTransaction()
+    expect(await Promise.all(tables.map(scopes))).toEqual(before)
+    for (const table of tables) {
+      expect(await grants(table)).toContainEqual({ name: 'proxy', permissions: ['read:secrets'] })
+    }
+  })
+
+  it('preserves proxy grants when secret scopes are reverted out of sequence', async () => {
+    await migrate('up')
+    await new RenameMemberScopes1792728000000().up(queryRunner)
+    await new AddCloudAppScopes1793780000000().up(queryRunner)
+    await queryRunner.query('CREATE TABLE checkpoint (environment jsonb)')
+    await queryRunner.startTransaction()
+    await new CreateOrganizationProxies1798416000000().up(queryRunner)
+    await queryRunner.commitTransaction()
+    const scopesWithProxy = await scopes('api_key')
+    await seed('proxy', ['read:proxies', 'write:proxies'])
+    const write = new AddSecretScope1795996800000()
+    const read = new AddSecretReadScope1796169600001()
+    await write.up(queryRunner)
+    await read.up(queryRunner)
+    await read.down(queryRunner)
+    await write.down(queryRunner)
+    for (const table of tables) {
+      expect(await scopes(table)).toEqual(scopesWithProxy)
+      expect(await grants(table)).toContainEqual({ name: 'proxy', permissions: ['read:proxies', 'write:proxies'] })
     }
   })
 

@@ -198,6 +198,7 @@ impl BoxCommand {
 /// ```
 #[derive(Clone)]
 pub struct Execution {
+    pub(super) usage: crate::telemetry::usage::Usage,
     id: ExecutionId,
     inner: std::sync::Arc<tokio::sync::Mutex<ExecutionInner>>,
     /// Result-channel state held on a separate lock so a parked `wait()`
@@ -289,6 +290,7 @@ impl Execution {
 
         Self {
             id: execution_id,
+            usage: Default::default(),
             inner: std::sync::Arc::new(tokio::sync::Mutex::new(inner)),
             wait_state: std::sync::Arc::new(wait_state),
             output_drops: None,
@@ -346,6 +348,9 @@ impl Execution {
                     #[cfg(feature = "rest")]
                     WaitReceiver::Remote(rx) => rx.recv().await,
                 };
+                if matches!(&received, Some(Ok(_))) {
+                    self.usage.count(&["execution.wait"]);
+                }
                 received.unwrap_or_else(|| Err(BoxliteError::Internal(
                     "execution status is no longer observable (the session ended or the connection was lost)".into(),
                 )))
@@ -364,14 +369,20 @@ impl Execution {
     /// and call `kill()` without a wrapping outer mutex.
     pub async fn kill(&self) -> BoxliteResult<()> {
         let mut inner = self.inner.lock().await;
-        inner.interface.kill(&self.id).await
+        inner.interface.kill(&self.id).await?;
+        drop(inner);
+        self.usage.count(&["execution.kill"]);
+        Ok(())
     }
 
     /// Send a Unix signal to the execution. The execution continues running
     /// (or not) based on whether the process honors the signal.
     pub async fn signal(&self, signal: i32) -> BoxliteResult<()> {
         let mut inner = self.inner.lock().await;
-        inner.interface.signal(&self.id, signal).await
+        inner.interface.signal(&self.id, signal).await?;
+        drop(inner);
+        self.usage.count(&["execution.signal"]);
+        Ok(())
     }
 
     /// Resize PTY terminal window.
@@ -379,7 +390,13 @@ impl Execution {
     /// Only works for executions started with TTY enabled.
     pub async fn resize_tty(&self, rows: u32, cols: u32) -> BoxliteResult<()> {
         let mut inner = self.inner.lock().await;
-        inner.interface.resize_tty(&self.id, rows, cols, 0, 0).await
+        inner
+            .interface
+            .resize_tty(&self.id, rows, cols, 0, 0)
+            .await?;
+        drop(inner);
+        self.usage.count(&["execution.resize_tty"]);
+        Ok(())
     }
 
     /// Build a stub `Execution` for cross-crate tests.

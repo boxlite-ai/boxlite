@@ -5,7 +5,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, Link } from 'react-router-dom'
-import { getByRole, queryByRole } from '@testing-library/dom'
+import { getAllByRole, getByRole, getByText, queryByRole } from '@testing-library/dom'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { ProductAnalyticsProvider, ProductAnalyticsSettings } from '../ProductAnalyticsPreferences'
 import { captureSignupEntry, clearSignupSource } from '@/lib/signup-attribution'
@@ -28,13 +28,14 @@ vi.mock('react-oidc-context', () => ({
   useAuth: () => ({ isAuthenticated: true, user: { profile: { sub: 'person' } } }),
 }))
 vi.mock('@/hooks/useConfig', () => ({
-  useConfig: () => ({ posthog: { host: 'https://example.invalid', apiKey: 'phc_test' } }),
+  useConfig: () => ({ posthog: { host: 'https://example.invalid', apiKey: posthogApiKey } }),
 }))
 
 let root: Root
 let host: HTMLDivElement
 let client: QueryClient
 let organizationId: string
+let posthogApiKey: string | undefined
 let allowed: boolean | null
 let recording: boolean
 let shareReports: boolean
@@ -102,6 +103,7 @@ beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
   vi.resetAllMocks()
   organizationId = 'organization'
+  posthogApiKey = 'phc_test'
   allowed = null
   recording = true
   shareReports = true
@@ -150,6 +152,16 @@ afterEach(async () => {
   clearSignupSource()
   takeWebsiteHubspotVisitor('person', false)
 })
+it('explains disabled switches once when analytics is unconfigured', async () => {
+  posthogApiKey = undefined
+  await mount('/dashboard/user/privacy')
+  getByText(host, 'Unavailable in this environment')
+  const switches = getAllByRole(host, 'switch')
+  expect(switches).toHaveLength(4)
+  for (const control of switches) expect(control.hasAttribute('disabled')).toBe(true)
+  expect(http.get).not.toHaveBeenCalled()
+})
+
 it('shows all four switches on by default, ignores the old browser choice, and sends sanitized activity', async () => {
   localStorage.setItem('privacy_consent_person', JSON.stringify({ analytics: false }))
   await mount()

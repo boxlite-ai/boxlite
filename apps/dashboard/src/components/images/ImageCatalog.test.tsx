@@ -6,6 +6,7 @@
 
 import { BoxliteError } from '@/api/errors'
 import { OrganizationRolePermissionsEnum } from '@boxlite-ai/api-client'
+import { screen } from '@testing-library/dom'
 import React, { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
@@ -30,6 +31,7 @@ const state = vi.hoisted(() => ({
   deniedPermissions: [] as string[],
   byImage: new Map<string, unknown[]>(),
   byId: new Map<string, unknown>(),
+  truncated: false,
   newBoxImage: undefined as string | undefined,
   newBoxOpen: false,
 }))
@@ -46,7 +48,7 @@ vi.mock('@/hooks/queries/useImagesQuery', () => ({
   useImageUsageQuery: () => ({ data: state.usage, error: state.usageError }),
 }))
 vi.mock('@/hooks/queries/useBoxesByImageQuery', () => ({
-  useBoxesByImageQuery: () => ({ byImage: state.byImage, byId: state.byId, truncated: false }),
+  useBoxesByImageQuery: () => ({ byImage: state.byImage, byId: state.byId, truncated: state.truncated }),
 }))
 vi.mock('@/hooks/mutations/useDeleteImageMutation', () => ({
   useDeleteImageMutation: () => ({ mutateAsync: mocks.deleteImage, isPending: state.deleteInFlight }),
@@ -109,6 +111,7 @@ beforeEach(() => {
   state.deniedPermissions = []
   state.byImage = new Map()
   state.byId = new Map()
+  state.truncated = false
   state.newBoxImage = undefined
   state.newBoxOpen = false
   vi.resetAllMocks()
@@ -259,12 +262,23 @@ describe('the image list', () => {
 
   // The boxes that still reference an image are what block its removal, so
   // the count is on the row before anyone tries.
-  it('counts the boxes that reference each image', async () => {
-    state.byImage = new Map([['quay.io/acme/app', [{ id: 'b1' }, { id: 'b2' }]]])
+  it.each([false, true])('ImageCatalog marks partial Box counts after filtering (truncated: %s)', async (truncated) => {
+    const boxes = [{ id: 'b1' }, { id: 'b2' }, { id: 'b3' }]
+    state.images = [ORG_IMAGE, BUILT_IN_IMAGE]
+    state.byId = new Map(boxes.map((box) => [box.id, box]))
+    state.byImage = new Map([[ORG_IMAGE.name, boxes.slice(0, 2)]])
+    state.truncated = truncated
     await renderCatalog()
 
-    const row = document.querySelector('button[aria-label="quay.io/acme/app"]')?.parentElement
-    expect(row?.textContent).toContain('2')
+    const search = screen.getByRole<HTMLInputElement>('textbox', { name: 'Filter images' })
+    await act(async () => typeInto(search, 'acme'))
+
+    const label = truncated ? 'Boxes*' : 'Boxes'
+    const hint = truncated ? 'Counted over the first 3 boxes' : ''
+    expect(screen.getByText(label).title).toBe(hint)
+    const count = screen.getByText('2')
+    expect(count.getAttribute('data-field')).toBe(label)
+    expect(count.title).toBe(hint)
   })
 
   it('identifies cached rows as stale when an image refresh fails', async () => {

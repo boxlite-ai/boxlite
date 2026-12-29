@@ -250,6 +250,7 @@ impl TestGuest {
             .unwrap();
         self.client
             .init(GuestInitRequest {
+                ipv6: None,
                 volumes: vec![],
                 network: None,
             })
@@ -836,6 +837,7 @@ async fn grpc_ssh_failure_does_not_hide_mount_or_network_errors() {
         let response = fixture
             .client
             .init(GuestInitRequest {
+                ipv6: None,
                 volumes: if network_failure {
                     vec![]
                 } else {
@@ -1271,6 +1273,7 @@ async fn ssh_requires_rootfs_and_full_configuration_repairs_corrupt_state() {
     fixture
         .client
         .init(GuestInitRequest {
+            ipv6: None,
             volumes: vec![],
             network: None,
         })

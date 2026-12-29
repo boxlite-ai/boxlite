@@ -135,9 +135,7 @@ export type BoxliteErrorCode =
   | "config_error"
   | "internal";
 
-// The binding throws a failure with its Display text as the message. An async
-// rejection from napi cannot carry a code of its own, so the code is read back
-// off the prefix each variant's Display starts with.
+// Native methods without an explicit error code use the Rust Display prefix.
 const DISPLAY_PREFIXES: ReadonlyArray<readonly [string, BoxliteErrorCode]> = [
   ["unsupported engine kind", "unsupported"],
   ["unsupported: ", "unsupported"],
@@ -180,6 +178,10 @@ const DISPLAY_PREFIXES: ReadonlyArray<readonly [string, BoxliteErrorCode]> = [
 export function errorCode(err: unknown): BoxliteErrorCode | undefined {
   if (!(err instanceof Error)) {
     return undefined;
+  }
+  if ("code" in err) {
+    const known = DISPLAY_PREFIXES.find(([, code]) => code === err.code);
+    if (known) return known[1];
   }
   return DISPLAY_PREFIXES.find(([prefix]) =>
     err.message.startsWith(prefix),
