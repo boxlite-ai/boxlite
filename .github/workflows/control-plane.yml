@@ -80,6 +80,8 @@ jobs:
       - &rust
         uses: ./.github/actions/setup-rust
         with:
+          # Read rust-toolchain.toml without updating the runner's stable channel.
+          toolchain: ''
           components: clippy, rustfmt
           cache: 'false'
         # Keep the workspace's own debug profile, diagnostics and warning policy.
