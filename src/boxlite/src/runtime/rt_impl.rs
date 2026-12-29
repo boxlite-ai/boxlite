@@ -3413,9 +3413,12 @@ impl RuntimeImpl {
         box_name: Option<&str>,
         cancel: bool,
     ) {
-        let token = {
+        let (removed_box, token) = {
             let mut sync = self.sync_state.write().unwrap();
-            sync.active_boxes_by_id.remove(box_id);
+            let removed_box = sync
+                .active_boxes_by_id
+                .remove(box_id)
+                .and_then(|weak| weak.upgrade());
             if let Some(name) = box_name {
                 sync.active_boxes_by_name.remove(name);
             }
@@ -3426,9 +3429,12 @@ impl RuntimeImpl {
             }
             sync.recent_removals
                 .push_back((removal_epoch, box_id.clone()));
-            sync.box_exec_tokens.remove(box_id)
+            (removed_box, sync.box_exec_tokens.remove(box_id))
         };
         tracing::trace!(box_id = %box_id, name = ?box_name, "Invalidated BoxImpl cache");
+        if let Some(box_impl) = removed_box {
+            box_impl.close_pending_logs();
+        }
         if cancel && let Some(token) = token {
             token.cancel();
         }

@@ -750,3 +750,70 @@ async fn configure_runtime_logs_enforces_local_fresh_handle_lifecycle() {
         .unwrap_err();
     assert!(stop_err.to_string().contains("ended before drain"));
 }
+
+#[tokio::test]
+async fn start_failure_before_builder_handoff_closes_pending_runtime_logs() {
+    let temp = TempDir::new_in("/tmp").unwrap();
+    let runtime = BoxliteRuntime::new_for_test(BoxliteOptions {
+        home_dir: temp.path().to_path_buf(),
+        image_registries: vec![],
+        ..Default::default()
+    })
+    .unwrap();
+    let bx = runtime.create(BoxOptions::default(), None).await.unwrap();
+    let mut rx = bx
+        .configure_runtime_logs(true)
+        .await
+        .unwrap()
+        .expect("enabling returns receiver");
+
+    // Force build_live_state to fail on box_manager.update_box() before the
+    // pending_logs handoff to BoxBuilder.
+    let local = bx
+        .box_backend
+        .clone()
+        .as_any_arc()
+        .downcast::<BoxImpl>()
+        .unwrap();
+    local.runtime.box_manager.remove_box(local.id()).unwrap();
+
+    assert!(bx.start().await.is_err());
+
+    let err = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("start() failure before handoff must release pending_logs")
+        .expect("unexpected clean EOF on failed start")
+        .unwrap_err();
+    assert!(err.to_string().contains("ended before drain"));
+    assert!(rx.recv().await.is_none());
+    drop(bx);
+}
+
+#[tokio::test]
+async fn removing_configured_box_releases_pending_runtime_logs_while_handle_retained() {
+    let temp = TempDir::new_in("/tmp").unwrap();
+    let runtime = BoxliteRuntime::new_for_test(BoxliteOptions {
+        home_dir: temp.path().to_path_buf(),
+        image_registries: vec![],
+        ..Default::default()
+    })
+    .unwrap();
+    let bx = runtime.create(BoxOptions::default(), None).await.unwrap();
+    let mut rx = bx
+        .configure_runtime_logs(true)
+        .await
+        .unwrap()
+        .expect("enabling returns receiver");
+
+    runtime.remove(bx.id().as_str(), false).await.unwrap();
+
+    let first = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("removing a Configured box must release pending_logs even if LiteBox is retained");
+    if let Some(item) = first {
+        let err = item.unwrap_err();
+        assert!(err.to_string().contains("ended before drain"));
+        assert!(rx.recv().await.is_none());
+    }
+    drop(bx);
+}

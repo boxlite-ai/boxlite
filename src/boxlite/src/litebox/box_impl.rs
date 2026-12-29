@@ -455,12 +455,16 @@ impl BoxImpl {
                 Ok(())
             }
             Err(BoxliteError::NotFound(_)) if self.shutdown_token.is_cancelled() => {
+                self.close_pending_logs();
                 Err(BoxliteError::Stopped(
                     "Handle invalidated after stop(). Use runtime.get() to get a new handle."
                         .into(),
                 ))
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                self.close_pending_logs();
+                Err(error)
+            }
         }
     }
 
@@ -1951,6 +1955,11 @@ impl BoxImpl {
         }
     }
 
+    /// Release any unsubscribed runtime-log sender so awaiting receivers observe closure.
+    pub(crate) fn close_pending_logs(&self) {
+        self.pending_logs.lock().take();
+    }
+
     /// Initialize LiveState via BoxBuilder.
     ///
     /// BoxBuilder handles all status types with different execution plans:
@@ -1978,6 +1987,9 @@ impl BoxImpl {
             .build_live_state(state, adopting_running, start_container, operation_lock)
             .await;
         if result.is_err() {
+            // Release any unconsumed runtime-log sender if build_live_state failed
+            // before handing it off to BoxBuilder, matching post-handoff failure behavior.
+            self.close_pending_logs();
             // Spawn or cleanup may have persisted a newer state (for example,
             // clearing pending_memory_restore or fencing as Paused/Failed).
             let mut state = self.state.write();
