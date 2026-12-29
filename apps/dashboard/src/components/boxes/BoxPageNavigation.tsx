@@ -7,6 +7,7 @@ import { RoutePath } from '@/enums/RoutePath'
 import { TabsNav, TabsNavLink } from '@/components/ui/tabs'
 import { TabIcon } from '@/components/ui/TabIcon'
 import { cn } from '@/lib/utils'
+import { useEffect, useRef } from 'react'
 import { generatePath, Link } from 'react-router-dom'
 
 export type BoxView = 'overview' | 'terminal' | 'metrics' | 'logs' | 'audit'
@@ -23,11 +24,30 @@ export function BoxPageNavigation({
   showAuditLogs: boolean
   className?: string
 }) {
+  const navRef = useRef<HTMLElement>(null)
+
+  useEffect(() => {
+    const nav = navRef.current
+    if (!nav) return
+    const keepCurrentVisible = () => {
+      const active = nav.querySelector<HTMLElement>('a[aria-current="page"]')
+      if (active && typeof active.scrollIntoView === 'function') {
+        active.scrollIntoView({ inline: 'nearest', block: 'nearest' })
+      }
+    }
+    keepCurrentVisible()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(keepCurrentVisible)
+    observer.observe(nav)
+    return () => observer.disconnect()
+  }, [current, showAuditLogs])
+
   return (
     <TabsNav
+      ref={navRef}
       aria-label="Box pages"
       className={cn(
-        'max-w-full overflow-x-auto overflow-y-hidden max-[460px]:justify-between max-[460px]:gap-2 max-[460px]:[&_.tab-icon]:hidden',
+        'max-w-full overflow-x-auto overflow-y-hidden max-[460px]:justify-between max-[460px]:gap-1 max-[460px]:[&_a]:px-1 max-[460px]:[&_a]:text-meta max-[460px]:[&_.tab-icon]:hidden',
         className,
       )}
     >

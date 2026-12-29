@@ -271,7 +271,7 @@ describe('BoxLogController', () => {
             } else if (kind === 'outsider') {
               req.user = { userId: 'outsider-1', role: SystemRole.USER, organizationId: orgId }
             } else if (kind === 'runner') {
-              req.user = { runnerId: 'runner-1', role: SystemRole.RUNNER }
+              req.user = { runnerId: 'runner-1', role: 'runner' }
             } else {
               throw new UnauthorizedException()
             }

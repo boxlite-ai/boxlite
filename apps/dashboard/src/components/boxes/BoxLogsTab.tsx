@@ -10,11 +10,12 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
+import { BoxliteError } from '@/api/errors'
 import { type BoxLogEntry, type BoxLogSource, type BoxLogStream, useBoxLogs } from '@/hooks/useBoxLogs'
 import { cn } from '@/lib/utils'
 import { type Box } from '@boxlite-ai/api-client'
 import { isAxiosError } from 'axios'
-import { subDays, subHours, subMinutes } from 'date-fns'
+import { subHours, subMinutes } from 'date-fns'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BoxLogDetailsSheet } from './BoxLogDetailsSheet'
 
@@ -27,7 +28,7 @@ const PRESETS: readonly { key: RangeKey; label: string; computeFrom: (now: Date)
   { key: '1h', label: '1h', computeFrom: (n) => subHours(n, 1) },
   { key: '6h', label: '6h', computeFrom: (n) => subHours(n, 6) },
   { key: '24h', label: '24h', computeFrom: (n) => subHours(n, 24) },
-  { key: '3d', label: '3d', computeFrom: (n) => subDays(n, 3) },
+  { key: '3d', label: '3d', computeFrom: (n) => subHours(n, 72) },
 ]
 
 const CHOICES = 'rounded-control border border-border bg-background p-0.5'
@@ -57,6 +58,14 @@ function shortExecLabel(executionId: string) {
 
 export function isRateLimitNotice(entry: BoxLogEntry) {
   return entry.body.startsWith('[boxlite] logs rate-limited')
+}
+
+function getHttpStatus(error: unknown): number | undefined {
+  if (error instanceof BoxliteError) {
+    if (typeof error.statusCode === 'number') return error.statusCode
+    if (isAxiosError(error.cause)) return error.cause.response?.status
+  }
+  return isAxiosError(error) ? error.response?.status : undefined
 }
 
 function nextRefreshDate(prev: Date) {
@@ -163,7 +172,7 @@ export function BoxLogsTab({ box, refreshSignal }: { box: Box; refreshSignal?: n
     window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
-  const errorStatus = isError && isAxiosError(error) ? error.response?.status : undefined
+  const errorStatus = isError ? getHttpStatus(error) : undefined
   const isDisabledByOrg = errorStatus === 403
   const isUnavailable = errorStatus === 503
   const hasFilters = Boolean(executionId || source !== 'all' || stream !== 'all')

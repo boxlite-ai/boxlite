@@ -10,6 +10,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { AxiosError, AxiosHeaders } from 'axios'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BoxState, type Box } from '@boxlite-ai/api-client'
+import { BoxliteError } from '@/api/errors'
 import { BoxLogsTab } from './BoxLogsTab'
 import type { BoxLogsResponse } from '@/hooks/useBoxLogs'
 
@@ -190,15 +191,15 @@ describe('BoxLogsTab', () => {
     expect(mocks.get).toHaveBeenCalledTimes(2)
   })
 
-  it('shows the disabled state when the organization returns 403', async () => {
-    const err = new AxiosError('Forbidden', 'ERR_BAD_REQUEST', undefined, undefined, {
+  it('shows the disabled state when the organization returns 403 via BoxliteError', async () => {
+    const axiosErr = new AxiosError('Forbidden', 'ERR_BAD_REQUEST', undefined, undefined, {
       status: 403,
       statusText: 'Forbidden',
       headers: new AxiosHeaders(),
       config: { headers: new AxiosHeaders() },
       data: {},
     })
-    mocks.get.mockRejectedValue(err)
+    mocks.get.mockRejectedValue(BoxliteError.fromString('Forbidden', { statusCode: 403, cause: axiosErr }))
 
     await renderTab()
 
@@ -206,20 +207,58 @@ describe('BoxLogsTab', () => {
     expect(container.textContent).toContain('Contact BoxLite support')
   })
 
-  it('shows the unavailable state without retry when the server returns 503', async () => {
-    const err = new AxiosError('Service Unavailable', 'ERR_BAD_RESPONSE', undefined, undefined, {
+  it('shows the unavailable state without retry when the server returns 503 via BoxliteError', async () => {
+    const axiosErr = new AxiosError('Service Unavailable', 'ERR_BAD_RESPONSE', undefined, undefined, {
       status: 503,
       statusText: 'Service Unavailable',
       headers: new AxiosHeaders(),
       config: { headers: new AxiosHeaders() },
       data: {},
     })
-    mocks.get.mockRejectedValue(err)
+    mocks.get.mockRejectedValue(BoxliteError.fromString('Service Unavailable', { statusCode: 503, cause: axiosErr }))
 
     await renderTab()
 
     expect(container.textContent).toContain('Runtime logs are unavailable')
     expect(container.textContent).not.toContain('Retry')
+  })
+
+  it('requests exactly 72 elapsed hours for the 3d preset and downloads logs', async () => {
+    mocks.get.mockResolvedValue({ data: SAMPLE_RESPONSE })
+    const createObjectURL = vi.fn(() => 'blob:mock')
+    const revokeObjectURL = vi.fn()
+    const origCreate = URL.createObjectURL
+    const origRevoke = URL.revokeObjectURL
+    URL.createObjectURL = createObjectURL
+    URL.revokeObjectURL = revokeObjectURL
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    try {
+      await renderTab()
+
+      const threeDayBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === '3d')
+      expect(threeDayBtn).toBeDefined()
+      await act(async () => {
+        threeDayBtn?.click()
+      })
+      await flush()
+
+      const lastCall = mocks.get.mock.calls.at(-1)?.[1] as { params: { from: string; to: string } }
+      expect(new Date(lastCall.params.to).getTime() - new Date(lastCall.params.from).getTime()).toBe(
+        72 * 60 * 60 * 1000,
+      )
+
+      const downloadBtn = container.querySelector('button[aria-label="Download logs"]') as HTMLButtonElement | null
+      expect(downloadBtn?.disabled).toBe(false)
+      await act(async () => {
+        downloadBtn?.click()
+      })
+      expect(createObjectURL).toHaveBeenCalledTimes(1)
+      expect(clickSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      clickSpy.mockRestore()
+      URL.createObjectURL = origCreate
+      URL.revokeObjectURL = origRevoke
+    }
   })
 
   it('shows the empty state when no logs are returned', async () => {
