@@ -103,7 +103,7 @@ async fn create_trace_crosses_native_dispatch() -> Test {
         spans
             .iter()
             .find(|s| {
-                s["traceId"] == &sampled[3..35] && s["service"] == service && s["name"] == name
+                s["traceId"] == sampled[3..35] && s["service"] == service && s["name"] == name
             })
             .unwrap_or_else(|| panic!("missing {service}/{name}"))
     };
