@@ -1,6 +1,7 @@
 //! Runtime-owned disk generations for checkpoint restore and capture.
 
 use super::archive::{GUEST_ROOTFS_FILENAME, MEMORY_FILENAME, STATE_FILENAME};
+use super::init::tasks::snapshot_template::{TEMPLATE_ROOT_QCOW2_FILE, TEMPLATE_ROOTS_DIR};
 use crate::disk::{Qcow2Helper, constants::filenames::CONTAINER_DISK, qcow2};
 use crate::runtime::layout::{BoxFilesystemLayout, ImageFilesystemLayout, dirs};
 use crate::util::{PidFileReader, PidRecord};
@@ -14,7 +15,7 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Seek;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 use tokio_util::sync::CancellationToken;
@@ -45,6 +46,83 @@ fn directory(path: &Path) -> BoxliteResult<()> {
     Ok(())
 }
 
+fn private_directory(path: &Path) -> BoxliteResult<File> {
+    let dir = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = dir.metadata()?;
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if !meta.is_dir() || meta.uid() != euid || (meta.mode() & 0o077) != 0 {
+        return Err(invalid());
+    }
+    Ok(dir)
+}
+
+fn private_readonly_regular(path: &Path) -> BoxliteResult<File> {
+    let file = regular(path)?;
+    let meta = file.metadata()?;
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid || (meta.mode() & 0o777) != 0o400 {
+        return Err(invalid());
+    }
+    Ok(file)
+}
+
+#[derive(Clone, Copy)]
+struct AllowedAppTemplateGen<'a> {
+    template_root: &'a Path,
+    gen_dir: &'a Path,
+}
+
+fn validate_allowed_app_template_gen(
+    allowed: AllowedAppTemplateGen<'_>,
+) -> BoxliteResult<(PathBuf, File)> {
+    if !allowed.template_root.is_absolute()
+        || !allowed.gen_dir.is_absolute()
+        || !matches!(
+            allowed.gen_dir.components().next_back(),
+            Some(Component::Normal(_))
+        )
+    {
+        return Err(invalid());
+    }
+    let roots_dir = allowed.template_root.join(TEMPLATE_ROOTS_DIR);
+    private_directory(allowed.template_root)?;
+    private_directory(&roots_dir)?;
+    private_directory(allowed.gen_dir)?;
+    let gen_parent = allowed.gen_dir.parent().ok_or_else(invalid)?;
+    if gen_parent != roots_dir.as_path()
+        || gen_parent.canonicalize()? != roots_dir.canonicalize()?
+    {
+        return Err(invalid());
+    }
+    let root_qcow2_file =
+        private_readonly_regular(&allowed.gen_dir.join(TEMPLATE_ROOT_QCOW2_FILE))?;
+    Ok((allowed.gen_dir.canonicalize()?, root_qcow2_file))
+}
+
+fn is_allowed_template_root_qcow2(path: &Path, canonical_gen_dir: &Path) -> BoxliteResult<bool> {
+    if !path.is_absolute()
+        || path.file_name() != Some(std::ffi::OsStr::new(TEMPLATE_ROOT_QCOW2_FILE))
+    {
+        return Ok(false);
+    }
+    let parent = path.parent().ok_or_else(invalid)?;
+    private_directory(parent)?;
+    Ok(parent.canonicalize()? == canonical_gen_dir)
+}
+
+struct PinnedCheckpoint {
+    files: CheckpointFiles,
+    dir: PathBuf,
+    is_app_template: bool,
+    state_file: File,
+    memory_file: File,
+}
+
 // Accept aliases of the runtime home, not aliases below its managed roots.
 fn box_paths(layout: &BoxFilesystemLayout) -> BoxliteResult<()> {
     directory(layout.root().parent().ok_or_else(invalid)?)?;
@@ -64,7 +142,7 @@ pub(crate) struct LaunchDisks {
     vda: File,
     bases: Vec<(PathBuf, File)>,
     guest_rootfs: Option<(PathBuf, File)>,
-    checkpoint: Option<(CheckpointFiles, File, File)>,
+    checkpoint: Option<PinnedCheckpoint>,
     stamps: Vec<(u64, SystemTime)>,
 }
 
@@ -74,31 +152,69 @@ impl LaunchDisks {
         layout: &BoxFilesystemLayout,
         bases: &Path,
     ) -> BoxliteResult<Self> {
+        Self::pin_inner(spec, layout, bases, None)
+    }
+
+    pub(crate) fn pin_for_app_template_restore(
+        spec: &InstanceSpec,
+        layout: &BoxFilesystemLayout,
+        bases: &Path,
+        template_root: &Path,
+        allowed_gen_dir: &Path,
+    ) -> BoxliteResult<Self> {
+        Self::pin_inner(
+            spec,
+            layout,
+            bases,
+            Some(AllowedAppTemplateGen {
+                template_root,
+                gen_dir: allowed_gen_dir,
+            }),
+        )
+    }
+
+    fn pin_inner(
+        spec: &InstanceSpec,
+        layout: &BoxFilesystemLayout,
+        bases: &Path,
+        allowed_gen: Option<AllowedAppTemplateGen<'_>>,
+    ) -> BoxliteResult<Self> {
         let paths = crate::vmm::checkpoint::resolve_vmm_paths(spec)?;
-        let expected_checkpoint = CheckpointFiles::in_dir(layout.checkpoint_dir());
         if paths.box_tmp_dir != layout.tmp_dir()
             || paths.vmm_socket_path != layout.sockets().vmm_sock()
         {
             return Err(invalid());
         }
+        let validated_gen = match allowed_gen {
+            Some(allowed) => Some((allowed, validate_allowed_app_template_gen(allowed)?)),
+            None => None,
+        };
+        let expected_checkpoint = match &validated_gen {
+            Some((allowed, _)) => CheckpointFiles::in_dir(allowed.gen_dir),
+            None => CheckpointFiles::in_dir(layout.checkpoint_dir()),
+        };
         let guest_root_path = match spec.block_devices.devices() {
             [vda] => {
+                let checkpoint_ok = if validated_gen.is_some() {
+                    spec.checkpoint_restore.as_ref() == Some(&expected_checkpoint)
+                } else {
+                    spec.checkpoint_restore
+                        .as_ref()
+                        .is_none_or(|files| files == &expected_checkpoint)
+                };
                 if spec.engine != VmmKind::Native
                     || spec.guest_rootfs.is_some()
                     || vda.block_id != "vda"
                     || vda.read_only
                     || vda.format != DiskFormat::Qcow2
                     || vda.disk_path != layout.disk_path()
-                    || spec
-                        .checkpoint_restore
-                        .as_ref()
-                        .is_some_and(|files| files != &expected_checkpoint)
+                    || !checkpoint_ok
                 {
                     return Err(invalid());
                 }
                 None
             }
-            [vda, vdb] => {
+            [vda, vdb] if validated_gen.is_none() => {
                 if vda.block_id != "vda"
                     || vda.read_only
                     || vda.format != DiskFormat::Qcow2
@@ -121,11 +237,29 @@ impl LaunchDisks {
             }
             _ => return Err(invalid()),
         };
-        let mut disks = Self::open_inner(layout, bases, guest_root_path)?;
+        let allowed_root = validated_gen
+            .as_ref()
+            .map(|(_, (canonical_gen_dir, root_file))| (canonical_gen_dir.as_path(), root_file));
+        let mut disks = Self::open_inner(layout, bases, guest_root_path, allowed_root)?;
         if let Some(files) = spec.checkpoint_restore.as_ref() {
-            directory(&layout.checkpoint_dir())?;
-            let state_file = regular(&files.state_path)?;
-            let memory_file = regular(&files.memory_path)?;
+            let (dir, is_app_template, state_file, memory_file) =
+                if let Some((allowed, _)) = &validated_gen {
+                    private_directory(allowed.gen_dir)?;
+                    (
+                        allowed.gen_dir.to_owned(),
+                        true,
+                        private_readonly_regular(&files.state_path)?,
+                        private_readonly_regular(&files.memory_path)?,
+                    )
+                } else {
+                    directory(&layout.checkpoint_dir())?;
+                    (
+                        layout.checkpoint_dir(),
+                        false,
+                        regular(&files.state_path)?,
+                        regular(&files.memory_path)?,
+                    )
+                };
             let mut seen = HashSet::from([identity(&disks.vda)?]);
             if let Some((_, vdb)) = &disks.guest_rootfs {
                 seen.insert(identity(vdb)?);
@@ -136,7 +270,13 @@ impl LaunchDisks {
             if !seen.insert(identity(&state_file)?) || !seen.insert(identity(&memory_file)?) {
                 return Err(invalid());
             }
-            disks.checkpoint = Some((files.clone(), state_file, memory_file));
+            disks.checkpoint = Some(PinnedCheckpoint {
+                files: files.clone(),
+                dir,
+                is_app_template,
+                state_file,
+                memory_file,
+            });
         }
         Ok(disks)
     }
@@ -147,13 +287,14 @@ impl LaunchDisks {
         bases: &Path,
         root: &Path,
     ) -> BoxliteResult<Self> {
-        Self::open_inner(layout, bases, Some(root))
+        Self::open_inner(layout, bases, Some(root), None)
     }
 
     fn open_inner(
         layout: &BoxFilesystemLayout,
         bases: &Path,
         root: Option<&Path>,
+        allowed_root: Option<(&Path, &File)>,
     ) -> BoxliteResult<Self> {
         box_paths(layout)?;
         directory(bases)?;
@@ -185,6 +326,9 @@ impl LaunchDisks {
         };
         let mut layers = Vec::new();
         let mut next = qcow2::read_backing_file_path(&layout.disk_path())?;
+        if allowed_root.is_some() && next.is_none() {
+            return Err(invalid());
+        }
         while let Some(name) = next {
             let path = PathBuf::from(name);
             // Only runtime-managed immutable bases. Another box's snapshots
@@ -192,14 +336,27 @@ impl LaunchDisks {
             if layers.len() >= 64 {
                 return Err(invalid());
             }
-            if !managed(&path, bases)? {
-                directory(&images)?;
-                directory(&cache)?;
-                if !managed(&path, &cache)? {
+            let file = if layers.is_empty()
+                && let Some((canonical_gen_dir, expected_root_file)) = allowed_root
+            {
+                if !is_allowed_template_root_qcow2(&path, canonical_gen_dir)? {
                     return Err(invalid());
                 }
-            }
-            let file = regular(&path)?;
+                let candidate = private_readonly_regular(&path)?;
+                if identity(&candidate)? != identity(expected_root_file)? {
+                    return Err(invalid());
+                }
+                candidate
+            } else {
+                if !managed(&path, bases)? {
+                    directory(&images)?;
+                    directory(&cache)?;
+                    if !managed(&path, &cache)? {
+                        return Err(invalid());
+                    }
+                }
+                regular(&path)?
+            };
             if !seen.insert(identity(&file)?) {
                 return Err(invalid());
             }
@@ -266,12 +423,23 @@ impl LaunchDisks {
             return Err(invalid());
         }
         self.verify_disk_identities(layout)?;
-        if let Some((files, state_file, memory_file)) = &self.checkpoint {
-            directory(&layout.checkpoint_dir())?;
-            if identity(&regular(&files.state_path)?)? != identity(state_file)?
-                || identity(&regular(&files.memory_path)?)? != identity(memory_file)?
-            {
-                return Err(invalid());
+        if let Some(ckpt) = &self.checkpoint {
+            if ckpt.is_app_template {
+                private_directory(&ckpt.dir)?;
+                if identity(&private_readonly_regular(&ckpt.files.state_path)?)?
+                    != identity(&ckpt.state_file)?
+                    || identity(&private_readonly_regular(&ckpt.files.memory_path)?)?
+                        != identity(&ckpt.memory_file)?
+                {
+                    return Err(invalid());
+                }
+            } else {
+                directory(&layout.checkpoint_dir())?;
+                if identity(&regular(&ckpt.files.state_path)?)? != identity(&ckpt.state_file)?
+                    || identity(&regular(&ckpt.files.memory_path)?)? != identity(&ckpt.memory_file)?
+                {
+                    return Err(invalid());
+                }
             }
         }
         Ok(RunningDisks {
@@ -510,6 +678,442 @@ impl Drop for ResumeGuard<'_> {
                 path = %self.slot_dir.display(),
                 "failed to clean up checkpoint capture directory"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::BackingFormat;
+    use crate::runtime::layout::FsLayoutConfig;
+    use crate::util::{PidFileWriter, ShimPidRecord};
+    use boxlite_shared::BoxTransport;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    struct AppTemplateFixture {
+        _dir: tempfile::TempDir,
+        bases_dir: PathBuf,
+        template_root: PathBuf,
+        roots_dir: PathBuf,
+        gen_dir: PathBuf,
+        layout: BoxFilesystemLayout,
+        spec: InstanceSpec,
+        base_path: PathBuf,
+        root_qcow2_path: PathBuf,
+    }
+
+    impl AppTemplateFixture {
+        fn new(use_image_store: bool) -> Self {
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
+            let home = dir.path();
+            let bases_dir = home.join("bases");
+            let images_dir = home.join(dirs::IMAGES_DIR);
+            let images_disk_dir = ImageFilesystemLayout::new(images_dir).disk_images_dir();
+            fs::create_dir_all(&bases_dir).unwrap();
+            fs::create_dir_all(&images_disk_dir).unwrap();
+
+            let base_dir = if use_image_store {
+                &images_disk_dir
+            } else {
+                &bases_dir
+            };
+            let base_path = base_dir.join("base.ext4");
+            let mut base_bytes = vec![0u8; 256 * 1024];
+            base_bytes[..4].copy_from_slice(b"BASE");
+            fs::write(&base_path, &base_bytes).unwrap();
+
+            let template_root = home.join("app-snapshots");
+            let roots_dir = template_root.join(TEMPLATE_ROOTS_DIR);
+            let gen_dir = roots_dir.join("app-v1-testkey-0123456789abcdef");
+            fs::create_dir_all(&gen_dir).unwrap();
+            fs::set_permissions(&template_root, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&roots_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&gen_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let root_qcow2_path = gen_dir.join(TEMPLATE_ROOT_QCOW2_FILE);
+            let root_disk = Qcow2Helper::create_cow_child_disk(
+                &base_path,
+                BackingFormat::Raw,
+                &root_qcow2_path,
+                256 * 1024,
+            )
+            .unwrap();
+            let _ = root_disk.leak();
+            write_cluster_bytes(&root_qcow2_path, 65536, b"TMPL");
+            fs::set_permissions(&root_qcow2_path, fs::Permissions::from_mode(0o400)).unwrap();
+
+            let state_path = gen_dir.join(STATE_FILENAME);
+            let memory_path = gen_dir.join(MEMORY_FILENAME);
+            fs::write(&state_path, b"state-bytes").unwrap();
+            fs::write(&memory_path, b"memory-bytes").unwrap();
+            fs::set_permissions(&state_path, fs::Permissions::from_mode(0o400)).unwrap();
+            fs::set_permissions(&memory_path, fs::Permissions::from_mode(0o400)).unwrap();
+
+            let box_id = crate::runtime::id::BoxIDMint::mint();
+            let boxes_dir = home.join("boxes");
+            fs::create_dir_all(&boxes_dir).unwrap();
+            let layout = BoxFilesystemLayout::new(
+                boxes_dir.join(box_id.as_str()),
+                FsLayoutConfig::without_bind_mount(),
+                false,
+            );
+            layout.prepare().unwrap();
+            let cow_disk = Qcow2Helper::create_cow_child_disk(
+                &root_qcow2_path,
+                BackingFormat::Qcow2,
+                &layout.disk_path(),
+                256 * 1024,
+            )
+            .unwrap();
+            let _ = cow_disk.leak();
+            write_cluster_bytes(&layout.disk_path(), 131072, b"TOPP");
+
+            let mut spec = crate::vmm::tests::instance_spec();
+            spec.engine = VmmKind::Native;
+            spec.box_id = box_id.to_string();
+            spec.exit_file = layout.exit_file_path();
+            spec.guest_rootfs = None;
+            spec.transport = BoxTransport::unix(layout.sockets().box_sock());
+            spec.ready_transport = BoxTransport::unix(layout.sockets().ready_sock());
+            spec.block_devices = crate::vmm::BlockDevices::new();
+            spec.block_devices.add(crate::vmm::BlockDevice {
+                block_id: "vda".into(),
+                disk_path: layout.disk_path(),
+                read_only: false,
+                format: DiskFormat::Qcow2,
+            });
+            spec.checkpoint_restore = Some(CheckpointFiles::in_dir(&gen_dir));
+
+            Self {
+                _dir: dir,
+                bases_dir,
+                template_root,
+                roots_dir,
+                gen_dir,
+                layout,
+                spec,
+                base_path,
+                root_qcow2_path,
+            }
+        }
+    }
+
+    fn write_cluster_bytes(qcow2_path: &Path, virtual_offset: u64, data: &[u8]) {
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        let mut f = File::options()
+            .read(true)
+            .write(true)
+            .open(qcow2_path)
+            .unwrap();
+        let mut hdr = [0u8; 104];
+        f.read_exact(&mut hdr).unwrap();
+        let cluster_bits = u32::from_be_bytes(hdr[20..24].try_into().unwrap());
+        let l1_offset = u64::from_be_bytes(hdr[40..48].try_into().unwrap());
+        let cluster_size = 1u64 << cluster_bits;
+        let l2_entries = cluster_size / 8;
+        let vc = virtual_offset / cluster_size;
+        let l1_idx = vc / l2_entries;
+        let l2_idx = vc % l2_entries;
+        let file_len = f.metadata().unwrap().len();
+        let data_offset = file_len.div_ceil(cluster_size) * cluster_size;
+
+        f.seek(SeekFrom::Start(l1_offset + l1_idx * 8)).unwrap();
+        let mut l1_buf = [0u8; 8];
+        f.read_exact(&mut l1_buf).unwrap();
+        let mut l2_offset = u64::from_be_bytes(l1_buf) & 0x00ff_ffff_ffff_fe00;
+        let mut next_offset = data_offset;
+        if l2_offset == 0 {
+            l2_offset = next_offset;
+            next_offset += cluster_size;
+            f.seek(SeekFrom::Start(l2_offset)).unwrap();
+            f.write_all(&vec![0u8; cluster_size as usize]).unwrap();
+            f.seek(SeekFrom::Start(l1_offset + l1_idx * 8)).unwrap();
+            f.write_all(&(l2_offset | (1u64 << 63)).to_be_bytes())
+                .unwrap();
+        }
+        let mut cluster = vec![0u8; cluster_size as usize];
+        cluster[..data.len()].copy_from_slice(data);
+        f.seek(SeekFrom::Start(next_offset)).unwrap();
+        f.write_all(&cluster).unwrap();
+        f.seek(SeekFrom::Start(l2_offset + l2_idx * 8)).unwrap();
+        f.write_all(&(next_offset | (1u64 << 63)).to_be_bytes())
+            .unwrap();
+        f.sync_all().unwrap();
+    }
+
+    #[test]
+    fn regular_pin_rejects_app_template_backing_while_app_template_pin_accepts_and_flattens() {
+        for use_image_store in [false, true] {
+            let fx = AppTemplateFixture::new(use_image_store);
+
+            // Regular LaunchDisks::pin must stay strict and reject app-template backing.
+            assert!(
+                LaunchDisks::pin(&fx.spec, &fx.layout, &fx.bases_dir).is_err(),
+                "LaunchDisks::pin must reject template_root/roots/<gen>/root.qcow2"
+            );
+
+            let pinned = LaunchDisks::pin_for_app_template_restore(
+                &fx.spec,
+                &fx.layout,
+                &fx.bases_dir,
+                &fx.template_root,
+                &fx.gen_dir,
+            )
+            .expect("pin_for_app_template_restore must accept valid 0700/0400 template gen");
+
+            // Exact top -> root.qcow2 -> base_disk backing order.
+            assert_eq!(pinned.bases.len(), 2);
+            assert_eq!(
+                pinned.bases[0].0.canonicalize().unwrap(),
+                fx.root_qcow2_path.canonicalize().unwrap()
+            );
+            assert_eq!(
+                pinned.bases[1].0.canonicalize().unwrap(),
+                fx.base_path.canonicalize().unwrap()
+            );
+
+            // bind() must succeed without layout.checkpoint_dir() existing.
+            assert!(!fx.layout.checkpoint_dir().exists());
+            PidFileWriter::at(&fx.layout.pid_file_path())
+                .unwrap()
+                .write_shim(&ShimPidRecord::current())
+                .unwrap();
+            let running = pinned
+                .bind(&fx.layout, std::process::id())
+                .expect("bind must succeed for app-template restore");
+
+            // Flatten using pinned handles and confirm output is standalone and merges all 3 layers.
+            let top = fx._dir.path().join("top.qcow2");
+            let flattened = fx._dir.path().join("container.qcow2");
+            copy(&running.disks.vda, &top).unwrap();
+            Qcow2Helper::flatten_pinned(&top, &running.disks.bases, &flattened)
+                .expect("flatten_pinned must flatten [root.qcow2, base_disk]");
+            assert!(qcow2::read_backing_file_path(&flattened).unwrap().is_none());
+
+            // Delete template_root before reading the flattened file to prove independence.
+            fs::remove_dir_all(&fx.template_root).unwrap();
+            assert_eq!(&read_standalone_qcow2_prefix(&flattened, 0, 4), b"BASE");
+            assert_eq!(&read_standalone_qcow2_prefix(&flattened, 65536, 4), b"TMPL");
+            assert_eq!(
+                &read_standalone_qcow2_prefix(&flattened, 131072, 4),
+                b"TOPP"
+            );
+            fx.layout.sockets().remove();
+        }
+    }
+
+    fn read_standalone_qcow2_prefix(qcow2_path: &Path, virtual_offset: u64, len: usize) -> Vec<u8> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let mut f = File::open(qcow2_path).unwrap();
+        let mut hdr = [0u8; 104];
+        f.read_exact(&mut hdr).unwrap();
+        let cluster_bits = u32::from_be_bytes(hdr[20..24].try_into().unwrap());
+        let l1_offset = u64::from_be_bytes(hdr[40..48].try_into().unwrap());
+        let cluster_size = 1u64 << cluster_bits;
+        let l2_entries = cluster_size / 8;
+        let vc = virtual_offset / cluster_size;
+        let l1_idx = vc / l2_entries;
+        let l2_idx = vc % l2_entries;
+        let in_cluster = virtual_offset % cluster_size;
+
+        f.seek(SeekFrom::Start(l1_offset + l1_idx * 8)).unwrap();
+        let mut l1_buf = [0u8; 8];
+        f.read_exact(&mut l1_buf).unwrap();
+        let l2_offset = u64::from_be_bytes(l1_buf) & 0x00ff_ffff_ffff_fe00;
+        assert_ne!(l2_offset, 0, "missing L2 table for offset {virtual_offset}");
+
+        f.seek(SeekFrom::Start(l2_offset + l2_idx * 8)).unwrap();
+        let mut l2_buf = [0u8; 8];
+        f.read_exact(&mut l2_buf).unwrap();
+        let data_offset = u64::from_be_bytes(l2_buf) & 0x00ff_ffff_ffff_fe00;
+        assert_ne!(
+            data_offset, 0,
+            "missing data cluster for offset {virtual_offset}"
+        );
+
+        let mut out = vec![0u8; len];
+        f.seek(SeekFrom::Start(data_offset + in_cluster)).unwrap();
+        f.read_exact(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn app_template_pin_rejects_bad_perms_symlinks_wrong_dir_and_unmanaged_backing() {
+        // Bad directory modes (0755).
+        for pick in 0..3 {
+            let fx = AppTemplateFixture::new(false);
+            let dir = match pick {
+                0 => &fx.template_root,
+                1 => &fx.roots_dir,
+                _ => &fx.gen_dir,
+            };
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                LaunchDisks::pin_for_app_template_restore(
+                    &fx.spec,
+                    &fx.layout,
+                    &fx.bases_dir,
+                    &fx.template_root,
+                    &fx.gen_dir,
+                )
+                .is_err(),
+                "must reject 0755 dir pick={pick}"
+            );
+            fx.layout.sockets().remove();
+        }
+
+        // Bad file modes (0644) on root.qcow2, state, memory.
+        for filename in [TEMPLATE_ROOT_QCOW2_FILE, STATE_FILENAME, MEMORY_FILENAME] {
+            let fx = AppTemplateFixture::new(false);
+            fs::set_permissions(fx.gen_dir.join(filename), fs::Permissions::from_mode(0o644))
+                .unwrap();
+            assert!(
+                LaunchDisks::pin_for_app_template_restore(
+                    &fx.spec,
+                    &fx.layout,
+                    &fx.bases_dir,
+                    &fx.template_root,
+                    &fx.gen_dir,
+                )
+                .is_err(),
+                "must reject 0644 on {filename}"
+            );
+            fx.layout.sockets().remove();
+        }
+
+        // Symlinked gen_dir and symlinked root.qcow2.
+        {
+            let fx = AppTemplateFixture::new(false);
+            let real_gen = fx._dir.path().join("real-gen");
+            fs::rename(&fx.gen_dir, &real_gen).unwrap();
+            symlink(&real_gen, &fx.gen_dir).unwrap();
+            assert!(
+                LaunchDisks::pin_for_app_template_restore(
+                    &fx.spec,
+                    &fx.layout,
+                    &fx.bases_dir,
+                    &fx.template_root,
+                    &fx.gen_dir,
+                )
+                .is_err(),
+                "must reject symlinked gen_dir"
+            );
+            fx.layout.sockets().remove();
+        }
+        {
+            let fx = AppTemplateFixture::new(false);
+            let real_root = fx._dir.path().join("real-root.qcow2");
+            fs::rename(&fx.root_qcow2_path, &real_root).unwrap();
+            symlink(&real_root, &fx.root_qcow2_path).unwrap();
+            assert!(
+                LaunchDisks::pin_for_app_template_restore(
+                    &fx.spec,
+                    &fx.layout,
+                    &fx.bases_dir,
+                    &fx.template_root,
+                    &fx.gen_dir,
+                )
+                .is_err(),
+                "must reject symlinked root.qcow2"
+            );
+            fx.layout.sockets().remove();
+        }
+
+        // allowed_gen_dir not a direct child of template_root/roots.
+        {
+            let fx = AppTemplateFixture::new(false);
+            let nested = fx.roots_dir.join("nested").join("child");
+            fs::create_dir_all(&nested).unwrap();
+            fs::set_permissions(nested.parent().unwrap(), fs::Permissions::from_mode(0o700))
+                .unwrap();
+            fs::set_permissions(&nested, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                LaunchDisks::pin_for_app_template_restore(
+                    &fx.spec,
+                    &fx.layout,
+                    &fx.bases_dir,
+                    &fx.template_root,
+                    &nested,
+                )
+                .is_err(),
+                "must reject non-direct-child gen_dir"
+            );
+            fx.layout.sockets().remove();
+        }
+
+        // Unauthorized checkpoint_restore path or None.
+        {
+            let mut fx = AppTemplateFixture::new(false);
+            let other = fx._dir.path().join("other-ckpt");
+            fs::create_dir_all(&other).unwrap();
+            fx.spec.checkpoint_restore = Some(CheckpointFiles::in_dir(&other));
+            assert!(
+                LaunchDisks::pin_for_app_template_restore(
+                    &fx.spec,
+                    &fx.layout,
+                    &fx.bases_dir,
+                    &fx.template_root,
+                    &fx.gen_dir,
+                )
+                .is_err(),
+                "must reject checkpoint_restore pointing outside allowed_gen_dir"
+            );
+            fx.spec.checkpoint_restore = None;
+            assert!(
+                LaunchDisks::pin_for_app_template_restore(
+                    &fx.spec,
+                    &fx.layout,
+                    &fx.bases_dir,
+                    &fx.template_root,
+                    &fx.gen_dir,
+                )
+                .is_err(),
+                "must reject missing checkpoint_restore"
+            );
+            fx.layout.sockets().remove();
+        }
+
+        // Unmanaged backing below root.qcow2.
+        {
+            let fx = AppTemplateFixture::new(false);
+            let evil_base = fx._dir.path().join("evil.raw");
+            fs::write(&evil_base, vec![0u8; 256 * 1024]).unwrap();
+            let evil_root = fx.gen_dir.join("root-evil.qcow2");
+            let _ = Qcow2Helper::create_cow_child_disk(
+                &evil_base,
+                BackingFormat::Raw,
+                &evil_root,
+                256 * 1024,
+            )
+            .unwrap()
+            .leak();
+            fs::set_permissions(&fx.root_qcow2_path, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::rename(&evil_root, &fx.root_qcow2_path).unwrap();
+            fs::set_permissions(&fx.root_qcow2_path, fs::Permissions::from_mode(0o400)).unwrap();
+            fs::remove_file(fx.layout.disk_path()).unwrap();
+            let _ = Qcow2Helper::create_cow_child_disk(
+                &fx.root_qcow2_path,
+                BackingFormat::Qcow2,
+                &fx.layout.disk_path(),
+                256 * 1024,
+            )
+            .unwrap()
+            .leak();
+            assert!(
+                LaunchDisks::pin_for_app_template_restore(
+                    &fx.spec,
+                    &fx.layout,
+                    &fx.bases_dir,
+                    &fx.template_root,
+                    &fx.gen_dir,
+                )
+                .is_err(),
+                "must reject unmanaged backing below root.qcow2"
+            );
+            fx.layout.sockets().remove();
         }
     }
 }

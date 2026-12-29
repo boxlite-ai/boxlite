@@ -21,7 +21,7 @@ use boxlite::experimental::{ExperimentalFeature, RuntimeBuilder};
 use boxlite::runtime::options::{BoxOptions, BoxliteOptions, NetworkSpec, VolumeSpec};
 use boxlite::{
     AppSnapshotConfig, AppSnapshotProfile, BoxCommand, BoxStatus, BoxliteError, BoxliteRuntime,
-    LiteBox, PrepareAppSnapshotsOptions, SecurityOptions, VmmKind,
+    ExportOptions, LiteBox, PrepareAppSnapshotsOptions, SecurityOptions, VmmKind,
 };
 use boxlite_test_utils::home::PerTestBoxHome;
 use futures::StreamExt;
@@ -1698,4 +1698,185 @@ async fn app_snapshot_nested_virtualization_e2e() {
         .shutdown(None)
         .await
         .expect("shutdown nested runtime");
+}
+
+#[tokio::test]
+#[ignore = "requires Linux x86_64 with /dev/kvm, cgroup v2, user namespaces, and a boxlite-shim built with native (optional VMM_KERNEL override)"]
+async fn app_snapshot_restore_full_checkpoint_export_e2e() {
+    let kernel = std::env::var_os("VMM_KERNEL").map(PathBuf::from);
+    if let Some(path) = kernel.as_deref() {
+        assert!(
+            path.is_file(),
+            "VMM_KERNEL does not exist or is not a file: {}",
+            path.display()
+        );
+    }
+    let enable_custom_kernel = kernel.is_some();
+    let kernel_ref = kernel.as_deref();
+
+    let home = PerTestBoxHome::isolated();
+    let runtime = build_runtime(&home, Some(default_warmup_config()), enable_custom_kernel);
+
+    // 1. Explicitly prepare the app-snapshot template.
+    let prepared = runtime
+        .prepare_app_snapshots_with_options(prepare_opts(kernel_ref))
+        .await
+        .expect("prepare app snapshot template");
+    assert_eq!(prepared.len(), 1);
+    assert!(!prepared[0].reused, "first prepare must build template");
+
+    let template_dir = find_single_template_dir(&home);
+    verify_template_artifacts(&home, &template_dir);
+
+    // 2. Hit the template with jailer enabled and establish disk + /dev/shm + live process state.
+    let mut box_a_opts = native_box_opts(kernel_ref);
+    box_a_opts.advanced.security.jailer_enabled = true;
+    let box_a = runtime
+        .create(box_a_opts, Some("app-snap-ckpt-src".to_string()))
+        .await
+        .expect("create box A");
+    if let Err(err) = box_a.start().await {
+        panic!(
+            "start box A failed: {err}\nconsole:\n{}",
+            read_console_tail(&home, box_a.id().as_str())
+        );
+    }
+    assert_eq!(
+        box_a.info().await.expect("box A info").status,
+        BoxStatus::Running
+    );
+    assert_warmup_marker_value(&home, &box_a, "app-snap-ckpt-src").await;
+
+    const DISK_SENTINEL_PATH: &str = "/var/tmp/app_snap_ckpt_disk";
+    const DISK_SENTINEL_VALUE: &str = "app-snap-disk-v1";
+    const RAM_SENTINEL_PATH: &str = "/dev/shm/app_snap_ckpt_ram";
+    const RAM_SENTINEL_VALUE: &str = "app-snap-ram-v1";
+    const PID_FILE: &str = "/tmp/app_snap_ckpt_pid";
+    const TICK_FILE: &str = "/tmp/app_snap_ckpt_tick";
+
+    shell_output(
+        &home,
+        &box_a,
+        &format!(
+            "printf '%s' '{DISK_SENTINEL_VALUE}' > {DISK_SENTINEL_PATH} && sync && \
+             printf '%s' '{RAM_SENTINEL_VALUE}' > {RAM_SENTINEL_PATH} && \
+             sh -c 'echo $$ > {PID_FILE}; i=0; while true; do i=$((i+1)); echo \"$i\" > {TICK_FILE}.tmp && mv {TICK_FILE}.tmp {TICK_FILE}; sleep 0.2; done' \
+             </dev/null >/dev/null 2>&1 &"
+        ),
+    )
+    .await;
+
+    let snapshot_state = shell_output(
+        &home,
+        &box_a,
+        &format!(
+            "i=0; while [ \"$i\" -lt 50 ]; do \
+               if [ -s {PID_FILE} ] && [ -s {TICK_FILE} ]; then \
+                 pid=$(cat {PID_FILE}); tick=$(cat {TICK_FILE}); \
+                 if [ -d \"/proc/$pid\" ] && [ \"$tick\" -ge 2 ]; then \
+                   printf '%s %s' \"$pid\" \"$tick\"; exit 0; \
+                 fi; \
+               fi; \
+               i=$((i+1)); sleep 0.1; \
+             done; \
+             exit 1"
+        ),
+    )
+    .await;
+    let mut parts = snapshot_state.split_whitespace();
+    let src_pid: u64 = parts
+        .next()
+        .expect("source pid")
+        .parse()
+        .expect("parse source pid");
+    let tick_before_export: u64 = parts
+        .next()
+        .expect("source tick")
+        .parse()
+        .expect("parse source tick");
+    assert!(tick_before_export >= 2);
+
+    // 3. Export a full memory checkpoint from the app-template-restored Box A.
+    let export_dir = tempfile::TempDir::new_in("/tmp").expect("create export dir");
+    let archive = box_a
+        .export(ExportOptions::full(), export_dir.path())
+        .await
+        .expect("export full checkpoint from app-template-restored box");
+    assert!(archive.path().is_file(), "exported archive must exist");
+    assert_eq!(
+        box_a.info().await.expect("box A info after export").status,
+        BoxStatus::Running
+    );
+
+    // 4. Stop/remove Box A and delete the entire template_root to prove archive independence.
+    stop_and_remove(&runtime, "app-snap-ckpt-src", box_a).await;
+    let template_root = home.path.join("app-snapshots");
+    std::fs::remove_dir_all(&template_root).expect("remove entire template_root");
+    assert!(!template_root.exists(), "template_root must be deleted");
+
+    // 5. Import and restore Box B from the exported archive and verify disk, /dev/shm, live pid, and exec.
+    let box_b = runtime
+        .import_box(archive, Some("app-snap-ckpt-restored".to_string()))
+        .await
+        .expect("import full checkpoint archive");
+    if let Err(err) = box_b.start().await {
+        panic!(
+            "start box B failed: {err}\nconsole:\n{}",
+            read_console_tail(&home, box_b.id().as_str())
+        );
+    }
+    assert_eq!(
+        box_b.info().await.expect("box B info").status,
+        BoxStatus::Running
+    );
+
+    assert_warmup_marker_value(&home, &box_b, "app-snap-ckpt-restored").await;
+    assert_eq!(
+        shell_output(&home, &box_b, &format!("cat {DISK_SENTINEL_PATH}")).await,
+        DISK_SENTINEL_VALUE
+    );
+    assert_eq!(
+        shell_output(&home, &box_b, &format!("cat {RAM_SENTINEL_PATH}")).await,
+        RAM_SENTINEL_VALUE
+    );
+    let restored_pid: u64 = shell_output(&home, &box_b, &format!("cat {PID_FILE}"))
+        .await
+        .trim()
+        .parse()
+        .expect("parse restored pid");
+    assert_eq!(restored_pid, src_pid);
+
+    let tick_base: u64 = shell_output(&home, &box_b, &format!("cat {TICK_FILE}"))
+        .await
+        .trim()
+        .parse()
+        .expect("parse restored tick baseline");
+    assert!(tick_base >= tick_before_export);
+    let tick_after: u64 = shell_output(
+        &home,
+        &box_b,
+        &format!(
+            "i=0; while [ \"$i\" -lt 50 ]; do \
+               tick=$(cat {TICK_FILE}); \
+               if [ \"$tick\" -gt {tick_base} ]; then \
+                 printf '%s' \"$tick\"; exit 0; \
+               fi; \
+               i=$((i+1)); sleep 0.1; \
+             done; \
+             exit 1"
+        ),
+    )
+    .await
+    .trim()
+    .parse()
+    .expect("parse advancing restored tick");
+    assert!(tick_after > tick_base);
+
+    assert_eq!(
+        shell_output(&home, &box_b, "printf 'post-restore-exec-ok'").await,
+        "post-restore-exec-ok"
+    );
+
+    stop_and_remove(&runtime, "app-snap-ckpt-restored", box_b).await;
+    runtime.shutdown(None).await.expect("shutdown runtime");
 }

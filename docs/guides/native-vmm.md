@@ -359,9 +359,12 @@ omitting `with_kernel(...)` uses the built-in embedded kernel and initramfs
      cold-boot auto-idmap is not currently applied) and merges `options.env` into
      the container's default `Container.env` (overriding matching keys and
      preserving the remaining image defaults). If `Container.PostRestore` fails
-     or times out, BoxLite stops and cleans up the restored VM and falls back
-     cleanly to cold boot (`RestoreFailure::CanFallback`), never leaving
-     half-mounted state.
+     or times out, BoxLite stops and cleans up the restored VM. When no writable
+     host volume is attached, it falls back cleanly to cold boot
+     (`RestoreFailure::CanFallback`). When at least one writable host volume is
+     attached, BoxLite fails closed (`RestoreFailure::PostRestoreFailed`)
+     without falling back to cold boot so irreversible host writes are never
+     re-executed.
    - **Post-bootstrap boundary:** `app_post_bootstrap` templates capture a
      container whose PID 1 already started during preparation. Merged
      `options.env` therefore applies to all subsequent `exec` invocations
@@ -383,13 +386,16 @@ without calling `vm.stop()`. Pre-launch failures—such as defense-in-depth
 rejection in `build_post_restore_mounts`, `SharedGuestLayout::prepare`,
 COW child disk creation, or socket setup before the shim starts—clean up
 temporary restore artifacts and fall back to cold boot without calling
-`vm.stop()`. Post-launch failures—a `start_restore` error after the
-`before_write` callback has run, a `wait_for_guest_ready` exit or timeout
-(10 s), or a `Container.PostRestore` failure or timeout (15 s)—call
-`vm.stop()` first (and wait up to 2 s for jailed cgroup drain); only after
-`vm.stop()` and cgroup verification succeed does BoxLite remove the temporary
-template-backed `disk.qcow2` and stale exit/PID files before falling back to
-cold boot using the base image disk.
+`vm.stop()`. Post-launch failures—a `start_restore` error after the `before_write` callback
+has run, a `wait_for_guest_ready` exit or timeout (10 s), or a
+`Container.PostRestore` failure or timeout (15 s)—call `vm.stop()` first (and
+wait up to 2 s for jailed cgroup drain); only after `vm.stop()` and cgroup
+verification succeed does BoxLite remove the temporary template-backed
+`disk.qcow2` and stale exit/PID files. For `Container.PostRestore` failures
+with at least one writable host volume attached, BoxLite returns
+`RestoreFailure::PostRestoreFailed` and does not fall back to cold boot
+(fail-closed to avoid re-executing irreversible host writes); otherwise it falls
+back to cold boot using the base image disk.
 
 If `vm.stop()` fails after a readiness failure, BoxLite leaves the persistent
 disk intact and returns an error without attempting a cold-boot fallback

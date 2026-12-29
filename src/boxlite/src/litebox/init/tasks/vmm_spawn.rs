@@ -1154,12 +1154,13 @@ fn build_app_restore_outcome(
     vm: VmHandle,
     persistent_disk: crate::disk::Disk,
     restored_cid: ContainerID,
+    pinned_disks: Option<crate::litebox::checkpoint::LaunchDisks>,
 ) -> AppSpawnOutcome {
     AppSpawnOutcome {
         vm,
         ready_listener: None,
         disk: Some(persistent_disk),
-        pinned_disks: None,
+        pinned_disks,
         // `record_app_restore_launch` already atomically persisted
         // `container_id`, `rootfs_initialized`, and `resolved_image` before
         // launching the restore shim; re-persisting after Ready could race
@@ -1935,6 +1936,16 @@ async fn try_restore_from_app_template(
     instance_spec.checkpoint_restore = Some(checkpoint_files.clone());
     instance_spec.signal_ready_on_restore = true;
 
+    let template_gen_dir = meta.generation_path(template_root);
+    let pinned_disks = crate::litebox::checkpoint::LaunchDisks::pin_for_app_template_restore(
+        instance_spec,
+        &spawn.inputs.layout,
+        &spawn.inputs.runtime.layout.bases_dir(),
+        template_root,
+        &template_gen_dir,
+    )
+    .map_err(RestoreFailure::CanFallback)?;
+
     // Flip `disk` to persistent BEFORE entering `start_restore` so cancelling
     // `start_restore`, `wait_for_guest_ready`, or `vm.stop` never deletes the
     // disk underneath a potentially running restore VM. Only confirmed-stopped
@@ -2062,7 +2073,12 @@ async fn try_restore_from_app_template(
         "App snapshot template restore completed"
     );
 
-    Ok(build_app_restore_outcome(vm, persistent_disk, restored_cid))
+    Ok(build_app_restore_outcome(
+        vm,
+        persistent_disk,
+        restored_cid,
+        Some(pinned_disks),
+    ))
 }
 
 async fn fallback_from_failed_restore(
@@ -3831,7 +3847,7 @@ mod tests {
                     .to_string(),
             total_layer_size: 4096,
         };
-        let outcome = build_app_restore_outcome(vm, disk, ContainerID::new());
+        let outcome = build_app_restore_outcome(vm, disk, ContainerID::new(), None);
         persist_deferred_rootfs_if_needed(
             &runtime,
             &box_id,
@@ -3850,6 +3866,113 @@ mod tests {
             "app restore must not re-persist rootfs_initialized after pre-save rollback"
         );
         assert_eq!(after.resolved_image, None);
+    }
+
+    #[test]
+    fn build_app_restore_outcome_preserves_pinned_disks() {
+        use crate::disk::BackingFormat;
+        use crate::runtime::layout::FsLayoutConfig;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let home = dir.path();
+        let bases_dir = home.join("bases");
+        std::fs::create_dir_all(&bases_dir).unwrap();
+        let base_path = bases_dir.join("base.ext4");
+        std::fs::write(&base_path, vec![0u8; 65536]).unwrap();
+
+        let template_root = home.join("app-snapshots");
+        let roots_dir = template_root.join(super::super::snapshot_template::TEMPLATE_ROOTS_DIR);
+        let gen_dir = roots_dir.join("app-v1-testkey-abcdef");
+        std::fs::create_dir_all(&gen_dir).unwrap();
+        std::fs::set_permissions(&template_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&roots_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&gen_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let root_qcow2 = gen_dir.join(super::super::snapshot_template::TEMPLATE_ROOT_QCOW2_FILE);
+        let _ = crate::disk::Qcow2Helper::create_cow_child_disk(
+            &base_path,
+            BackingFormat::Raw,
+            &root_qcow2,
+            65536,
+        )
+        .unwrap()
+        .leak();
+        std::fs::set_permissions(&root_qcow2, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let ckpt_files = crate::vmm::CheckpointFiles::in_dir(&gen_dir);
+        std::fs::write(&ckpt_files.state_path, b"state").unwrap();
+        std::fs::write(&ckpt_files.memory_path, b"memory").unwrap();
+        std::fs::set_permissions(
+            &ckpt_files.state_path,
+            std::fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &ckpt_files.memory_path,
+            std::fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+
+        let box_id = crate::runtime::id::BoxIDMint::mint();
+        let boxes_dir = home.join("boxes");
+        std::fs::create_dir_all(&boxes_dir).unwrap();
+        let layout = BoxFilesystemLayout::new(
+            boxes_dir.join(box_id.as_str()),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        layout.prepare().unwrap();
+        let _ = crate::disk::Qcow2Helper::create_cow_child_disk(
+            &root_qcow2,
+            BackingFormat::Qcow2,
+            &layout.disk_path(),
+            65536,
+        )
+        .unwrap()
+        .leak();
+
+        let mut spec = crate::vmm::tests::instance_spec();
+        spec.engine = VmmKind::Native;
+        spec.box_id = box_id.to_string();
+        spec.exit_file = layout.exit_file_path();
+        spec.guest_rootfs = None;
+        spec.transport = BoxTransport::unix(layout.sockets().box_sock());
+        spec.ready_transport = BoxTransport::unix(layout.sockets().ready_sock());
+        spec.block_devices = crate::vmm::BlockDevices::new();
+        spec.block_devices.add(crate::vmm::BlockDevice {
+            block_id: "vda".into(),
+            disk_path: layout.disk_path(),
+            read_only: false,
+            format: crate::vmm::DiskFormat::Qcow2,
+        });
+        spec.checkpoint_restore = Some(ckpt_files);
+
+        let pinned = crate::litebox::checkpoint::LaunchDisks::pin_for_app_template_restore(
+            &spec,
+            &layout,
+            &bases_dir,
+            &template_root,
+            &gen_dir,
+        )
+        .expect("pin app template disks");
+
+        let (mut child, vm) =
+            crate::vmm::controller::stand_in_shim(&layout, &box_id, VmmKind::Native);
+        let pid = child.id();
+        let disk = crate::disk::Disk::new(layout.disk_path(), crate::disk::DiskFormat::Qcow2, true);
+        let outcome = build_app_restore_outcome(vm, disk, ContainerID::new(), Some(pinned));
+        let bound = outcome
+            .pinned_disks
+            .expect("build_app_restore_outcome must retain pinned_disks")
+            .bind(&layout, pid);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            bound.is_ok(),
+            "pinned disks retained by outcome must bind to running shim: {:?}",
+            bound.err()
+        );
+        layout.sockets().remove();
     }
 
     #[test]

@@ -1379,7 +1379,10 @@ and the shim controller:
   namespace (reusing `open_tree` + `mount_setattr(MOUNT_ATTR_RDONLY)` +
   `clone3`/`setns`/`move_mount`) and merge `options.env` into `Container.env`
   for subsequent `exec` calls (falling back to cold boot via
-  `RestoreFailure::CanFallback` on failure).
+  `RestoreFailure::CanFallback` on failure when only read-only mounts or env
+  overrides are present, or failing closed via
+  `RestoreFailure::PostRestoreFailed` without cold-boot fallback when a writable
+  host volume is attached).
 
 ## References
 

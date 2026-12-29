@@ -1034,12 +1034,32 @@ impl Drop for StagingDirCleanup {
 }
 
 fn copy_file_create_new(src: &Path, dst: &Path) -> io::Result<u64> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    const CHUNK_SIZE: usize = 64 * 1024;
     let mut src_file = File::open(src)?;
     let mut dst_file = OpenOptions::new().write(true).create_new(true).open(dst)?;
     let result = (|| -> io::Result<u64> {
-        let bytes = io::copy(&mut src_file, &mut dst_file)?;
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        let mut total_bytes = 0u64;
+        loop {
+            let n = match src_file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
+            let chunk = &buf[..n];
+            if chunk.iter().all(|&b| b == 0) {
+                dst_file.seek(SeekFrom::Current(n as i64))?;
+            } else {
+                dst_file.write_all(chunk)?;
+            }
+            total_bytes += n as u64;
+        }
+        dst_file.set_len(total_bytes)?;
         dst_file.sync_all()?;
-        Ok(bytes)
+        Ok(total_bytes)
     })();
     if result.is_err() {
         drop(dst_file);

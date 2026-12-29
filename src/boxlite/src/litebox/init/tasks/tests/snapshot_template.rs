@@ -2162,3 +2162,35 @@ fn concurrent_repair_preserves_gen1_immutable_artifacts_while_exposing_gen2() {
         b"memory-gen2-payload-bytes"
     );
 }
+
+#[test]
+fn copy_file_create_new_preserves_sparse_holes_and_trailing_zeros_exact_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.bin");
+    let dst = dir.path().join("dst.bin");
+
+    // Layout: 64 KiB data, 128 KiB all-zero hole, 64 KiB partial data, 64 KiB trailing zeros,
+    // plus a trailing unaligned 17-byte all-zero chunk.
+    let mut payload = vec![0u8; 64 * 1024 * 5 + 17];
+    payload[0..8].copy_from_slice(b"HEAD-BLK");
+    payload[64 * 1024 - 4..64 * 1024].copy_from_slice(b"TAIL");
+    let mid = 64 * 1024 * 3;
+    payload[mid..mid + 8].copy_from_slice(b"MID-DATA");
+    payload[mid + 4096] = 0xAB;
+    fs::write(&src, &payload).unwrap();
+
+    let copied = copy_file_create_new(&src, &dst).unwrap();
+    assert_eq!(copied, payload.len() as u64);
+    assert_eq!(fs::metadata(&dst).unwrap().len(), payload.len() as u64);
+    assert_eq!(fs::read(&dst).unwrap(), payload);
+
+    // Must reject overwriting an existing destination (`create_new(true)`).
+    let err = copy_file_create_new(&src, &dst).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+
+    // Missing source must not leave a partial destination file behind.
+    let missing_src = dir.path().join("missing.bin");
+    let clean_dst = dir.path().join("clean-dst.bin");
+    assert!(copy_file_create_new(&missing_src, &clean_dst).is_err());
+    assert!(!clean_dst.exists());
+}
