@@ -1,7 +1,7 @@
 //! Read the immutable Create result separately from mutable lifecycle state.
 //! A retry can have a different Box ID, reservation and even a different host.
 use super::{LifecycleStore, Operation, ResultOf, UNAVAILABLE, UNKNOWN, route::Route};
-use crate::store::operation::Recovery;
+use crate::{middleware::trace_create_io, store::operation::Recovery};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cp_contracts::{
     dispatch::{ExecutionOutcome, ExecutionResult},
@@ -147,7 +147,7 @@ impl LifecycleStore {
     ) -> ResultOf<Creation> {
         // Overlap the generation read with persistence. A slow cache must
         // never delay the write, the recheck or the lifecycle reply.
-        let record = self.writer.record(op, result, &self.region);
+        let record = trace_create_io("api.pg_write", self.writer.record(op, result, &self.region));
         tokio::pin!(record);
         let (written, observed) = if let Some(cache) = &self.cache
             && result.outcome() == ExecutionOutcome::Succeeded
@@ -167,7 +167,9 @@ impl LifecycleStore {
         // Recheck even a successful RETURNING. A later intent may have committed
         // before the writer delivered its reply.
         let started = crate::now();
-        let saved = self.creation(op).await?.ok_or(UNKNOWN)?;
+        let saved = trace_create_io("api.pg_recheck", self.creation(op))
+            .await?
+            .ok_or(UNKNOWN)?;
         if saved.matches(op)? && (saved.result != *result || saved.response() != &op.body) {
             return Err(UNKNOWN);
         }

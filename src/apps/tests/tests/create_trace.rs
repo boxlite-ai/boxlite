@@ -117,9 +117,37 @@ async fn create_trace_crosses_native_dispatch() -> Test {
     };
     let root = find("cp-api", "api.create");
     assert_eq!(root["parentSpanId"], &sampled[36..52]);
-    for name in ["api.schedule", "api.runner_rpc", "api.commit_result"] {
-        assert_eq!(find("cp-api", name)["parentSpanId"], root["spanId"]);
+    for (parent, name) in [
+        ("api.create", "api.authenticate"),
+        ("api.create", "api.schedule"),
+        ("api.create", "api.runner_rpc"),
+        ("api.create", "api.commit_result"),
+        ("api.schedule", "api.quota"),
+        ("api.schedule", "api.bind_runner"),
+        ("api.commit_result", "api.sync_capacity"),
+        ("api.commit_result", "api.pg_write"),
+        ("api.commit_result", "api.pg_recheck"),
+        ("api.commit_result", "api.save_reply"),
+    ] {
+        let child = find("cp-api", name);
+        assert_eq!(
+            child["parentSpanId"],
+            find("cp-api", parent)["spanId"],
+            "{name}"
+        );
+        assert_eq!(child["outcome"], "Ok", "{name}");
     }
+    let rejected = invalid.headers()["x-trace-id"].to_str()?;
+    let auth = spans
+        .iter()
+        .find(|s| s["traceId"] == rejected && s["name"] == "api.authenticate")
+        .unwrap();
+    assert_eq!(auth["outcome"], "Rejected");
+    assert!(
+        !spans
+            .iter()
+            .any(|s| s["traceId"] == rejected && s["name"] == "api.schedule")
+    );
     let rpc = find("cp-api", "api.runner_rpc");
     for name in ["runner.op_permission", "runner.operation"] {
         assert_eq!(find("cp-runner", name)["parentSpanId"], rpc["spanId"]);

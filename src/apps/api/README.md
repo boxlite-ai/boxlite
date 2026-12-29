@@ -103,17 +103,29 @@ version 00 `traceparent` supplies the trace ID and sampling bit. A missing,
 malformed or repeated header starts a fresh trace with 100% sampling.
 
 `api.create` covers HTTP admission through response preparation. Compare
-its three sequential stages on a successful dispatch:
+its four direct children on a successful dispatch:
 
 | Span | Time included |
 | --- | --- |
+| `api.authenticate` | Look up the credential in Redis and fall back to PostgreSQL on a miss |
 | `api.schedule` | Select a Runner, check quota, wait for capacity and save the reservation |
 | `api.runner_rpc` | Submit through the shared session and poll for the result, including [Runner admission and execution](../runner/README.md#reading-a-create-trace) |
 | `api.commit_result` | Reconcile capacity, commit the creation in PostgreSQL and save the reply in Redis |
 
-The remaining time includes authentication and HTTP body processing.
-Runner spans are children of `api.runner_rpc`; adding them to the RPC
-duration would count that time twice. Replays can skip dispatch entirely.
+If a stage is slow, inspect its children. Their durations are already
+included in the parent, including Runner time under `api.runner_rpc`.
+
+| Parent | Child | Time included |
+| --- | --- | --- |
+| `api.schedule` | `api.quota` | Check quota and persist the operation or resolve a replay in Redis |
+| | `api.bind_runner` | Reserve Runner capacity, read the lease and save dispatch state in Redis |
+| `api.commit_result` | `api.sync_capacity` | Apply capacity events and wait for Redis to confirm them, including poll delays |
+| | `api.pg_write` | Wait for the batched PostgreSQL writer, including queue time |
+| | `api.pg_recheck` | Read back the creation and check for a later lifecycle operation |
+| | `api.save_reply` | Save the reply and settle quota in Redis |
+
+Scheduling can repeat for another candidate. Time waiting for candidates
+stays in `api.schedule`. Replays can skip dispatch entirely.
 
 For a short local session without ClickHouse, start the loopback receiver
 from the repository root with a new file name:
