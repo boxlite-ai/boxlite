@@ -100,7 +100,7 @@ Native Create returns `x-trace-id` even on rejection. Find the same ID in
 the [request audit](AUDIT.md). For sampled requests, filter `cp-api` and
 `cp-runner` spans by `TraceId` in `otel.otel_traces`. A single valid W3C
 version 00 `traceparent` supplies the trace ID and sampling bit. A missing,
-malformed or repeated header starts a fresh trace with 1% sampling.
+malformed or repeated header starts a fresh trace with 100% sampling.
 
 `api.create` covers HTTP admission through response preparation. Compare
 its three sequential stages on a successful dispatch:

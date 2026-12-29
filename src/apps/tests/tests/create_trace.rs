@@ -99,6 +99,14 @@ async fn create_trace_crosses_native_dispatch() -> Test {
         .lines()
         .map(serde_json::from_str::<Value>)
         .collect::<Result<Vec<_>, _>>()?;
+    for name in ["api.create", "runner.operation"] {
+        assert!(
+            spans
+                .iter()
+                .any(|s| s["traceId"] == id && s["name"] == name),
+            "missing {name} for a request without traceparent"
+        );
+    }
     let find = |service: &str, name: &str| {
         spans
             .iter()

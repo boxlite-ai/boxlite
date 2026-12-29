@@ -104,7 +104,7 @@ impl HttpServer {
         let stop = CancellationToken::new();
         let (audit, drained) = start()?;
         let (telemetry, traces) = endpoint
-            .map(|url| Telemetry::init(Service::Api, url, 10, 1024))
+            .map(|url| Telemetry::init(Service::Api, url, 1000, 1024))
             .transpose()
             .map_err(io::Error::other)?
             .unzip();
