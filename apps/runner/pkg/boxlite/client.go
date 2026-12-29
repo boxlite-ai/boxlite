@@ -558,11 +558,14 @@ func (c *Client) HostCPUIdentity() HostCPUIdentity {
 	return c.hostCPU
 }
 
-// MemoryCheckpointEnabled reports whether this runner supports cloud full memory
-// checkpoints: host OS/arch is linux/amd64, host CPU identity is valid, and
-// either BOXLITE_VMM=native (which uses the embedded kernel or an optional
+// MemoryCheckpointEnabled reports the runner-level memory_checkpoint capability:
+// host OS/arch is linux/amd64, host CPU identity is valid, and either
+// BOXLITE_VMM=native (using the embedded kernel or an optional
 // BOXLITE_NATIVE_KERNEL_PATH) or a libkrun runner has BOXLITE_KERNEL_PATH
-// configured.
+// configured. A default libkrun runner with BOXLITE_KERNEL_PATH advertises this
+// capability so hybrid runners can serve per-box native VMM boxes; whether a
+// specific box supports a full memory checkpoint is enforced authoritatively by
+// the runtime engine (Rust core) on export.
 func (c *Client) MemoryCheckpointEnabled() bool {
 	return memoryCheckpointEnabled(runtime.GOOS, runtime.GOARCH, c.vmm, c.kernelPath, c.hostCPU)
 }
