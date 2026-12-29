@@ -10,7 +10,9 @@ from unittest.mock import Mock, patch
 from infra import run
 from jobs import readiness, readiness_input, regions
 from kubernetes import manifests
+from release.entry import bind
 from test_components import candidate
+import test_entry
 from test_ultra import EXAMPLE, stacks
 
 SHARDS = [f"{n:02d}" for n in range(16)]
@@ -30,14 +32,76 @@ def pod(component, issuer=False):
 
 
 def binding(obj, container):
+    def allowed(name):
+        return name if name in manifests.API_SETTINGS else "OTHER"
+
     entries = []
     for item in container["env"]:
-        ref = item.get("valueFrom", {}).get("secretKeyRef")
-        if ref is not None:
-            entries.append(dict(name=item["name"], kind="secretKeyRef", secret=ref["name"],
-                                key=ref["key"], required=not ref.get("optional", False)))
+        source = item.get("valueFrom", {})
+        name = allowed(item["name"])
+        if name == "OTHER" and "secretKeyRef" not in source:
+            continue
+        if ("value" in item and "valueFrom" in item) or len(source) > 1:
+            kind = "conflict"
+        elif "secretKeyRef" in source:
+            ref = source["secretKeyRef"]
+            entries.append(dict(name=name, kind="secretKeyRef", key=allowed(ref["key"]),
+                                secret="ultra-api" if ref["name"] == "ultra-api" else "OTHER",
+                                required=not ref.get("optional", False)))
+            continue
+        else:
+            kind = "literal" if "value" in item else "other"
+        entries.append(dict(name=name, kind=kind, secret=None, key=None, required=None))
     return dict(object=obj, source="Map", coverage="complete", entries=entries,
                 hasEnvFrom="envFrom" in container)
+
+
+def scaler_projection(checks, spec, issuer):
+    [container] = spec["containers"]
+    env = container["env"]
+    configs = [e for e in env if e["name"] in ("CP_RELEASE_CHANNEL", "CP_API_CA_FILE", "CP_RUNNER_ISSUER")]
+    expected = [dict(name="CP_RELEASE_CHANNEL", value="release"),
+                dict(name="CP_API_CA_FILE", value="/etc/boxlite/ultra/ca.crt")]
+    ports = [dict(containerPort=8081)]
+    volumes = [dict(name="config", configMap=dict(name="ultra-pool")),
+               dict(name="api-ca", secret=dict(secretName="ultra-api-ca", items=[dict(key="ca.crt", path="ca.crt")]))]
+    mounts = [dict(name="config", mountPath="/etc/boxlite", readOnly=True),
+              dict(name="api-ca", mountPath="/etc/boxlite/ultra", readOnly=True)]
+    if issuer:
+        expected.append(dict(name="CP_RUNNER_ISSUER", value="1"))
+        ports.append(dict(name="issuer", containerPort=8443))
+        for name, source, files in [("issuer", "ultra-runner-issuer", ("issuer.crt", "issuer.key", "rpc-ca.crt")),
+                                    ("issuer-tls", "ultra-autoscaler-tls", ("tls.crt", "tls.key"))]:
+            volumes.append(dict(name=name, secret=dict(secretName=source, defaultMode=0o440,
+                                                       items=[dict(key=f, path=f) for f in files])))
+            mounts.append(dict(name=name, mountPath=f"/etc/boxlite/{name}", readOnly=True))
+    row(checks, "identity")["same"] = spec["serviceAccountName"] == "autoscaler-next"
+    row(checks, "config")["same"] = configs == expected
+    row(checks, "role")["same"] = container["envFrom"] == [{"secretRef": {"name": "ultra-autoscaler"}}]
+    row(checks, "ports")["same"] = container["ports"] == ports
+    row(checks, "tls")["valid"] = spec["volumes"] == volumes
+    row(checks, "mount")["valid"] = container["volumeMounts"] == mounts
+
+
+def queue_projection(obj, version, approved, receipts, granted, counts, indexes, limit, end_version):
+    """Reconcile synthetic per-shard observations before redacting the quantities."""
+    def valid(value):
+        try:
+            regions.integer(value)
+        except ValueError:
+            return False
+        return True
+
+    def total(values):
+        return all(map(valid, values)) and valid(sum(values)) and sum(values) <= limit
+
+    within = valid(limit) and all(total(v) for v in (approved, receipts, granted, counts))
+    for shard, plan, ack, actual, count, ids in zip(SHARDS, approved, receipts, granted, counts, indexes, strict=True):
+        yield dict(object=obj, version=version, shard=shard, approved="A", observed="O",
+                   grant=valid(plan) and valid(actual) and plan == actual,
+                   receipt=valid(ack) and ack == plan,
+                   physical=valid(count) and valid(actual) and count <= actual and count == len(ids) == len(set(ids)),
+                   total=within, stable=version == end_version)
 
 
 def request(phase="bootstrap", *, machines=(), issuer=False):
@@ -99,12 +163,8 @@ def request(phase="bootstrap", *, machines=(), issuer=False):
         api["bindings"].append(binding(obj, pod("api")["containers"][0]))
     root.update(expected=expected, pool=pool, api=api, scalers=[])
     for obj in expected["scalers"]:
-        spec = pod("autoscaler", issuer)
-        [container] = spec["containers"]
         checks = rows(obj, "identity config role primary cache tls ports mount loaded observe")
-        row(checks, "config")["same"] = (dict(name="CP_RUNNER_ISSUER", value="1") in container["env"]) == issuer
-        row(checks, "role")["same"] = container["envFrom"] == [{"secretRef": {"name": "ultra-autoscaler"}}]
-        row(checks, "mount")["valid"] = all(item["readOnly"] for item in container["volumeMounts"])
+        scaler_projection(checks, pod("autoscaler", issuer), issuer)
         root["scalers"].append(dict(object=obj, rows=checks, mounted=slices(obj, "mounted", active),
                                     loaded=slices(obj, "loaded", active)))
     if phase in ("updated", "trial"):
@@ -117,9 +177,9 @@ def request(phase="bootstrap", *, machines=(), issuer=False):
         for obj, version in (("Q1", "V1"), ("Q2", "V2")):
             expected["orgs"].append(dict(object=obj, version=version))
             prove(obj, "A", "O")
-            root["queues"].extend(dict(object=obj, version=version, shard=s, approved="A", observed="O",
-                                       grant=True, receipt=True, physical=True, total=True, stable=True)
-                                  for s in SHARDS)
+            amounts = [1, 0] * 8 if obj == "Q1" else [0, 1] * 8
+            root["queues"].extend(queue_projection(obj, version, amounts, amounts, amounts,
+                                                    [0]*16, [()]*16, 8, version))
     return root
 
 
@@ -192,8 +252,9 @@ class Readiness(TestCase):
         for mapped, code in [(True, 0), (False, 1), (None, 1), (SENTINEL, 2)]:
             root["evidence"][1]["mapped"] = mapped
             expected = self.check(root, code)
-            proc = subprocess.run(["make", "cp-pool-readiness"], cwd=Path(__file__).resolve().parents[4],
-                                  input=encode(root), capture_output=True, timeout=15)
+            proc = subprocess.run(["make", "--no-print-directory", "cp-pool-readiness"],
+                                  cwd=Path(__file__).resolve().parents[4], input=encode(root),
+                                  capture_output=True, timeout=15)
             self.assertEqual(proc.returncode == 0, code == 0)
             self.assertNotIn(SENTINEL.encode(), proc.stdout + proc.stderr)
             output = list(map(json.loads, proc.stdout.splitlines()))
@@ -302,10 +363,21 @@ class Readiness(TestCase):
         root["evidence"].remove(proof(root, "gke", "A"))
         records = self.check(root, 1)
         self.find(records, "gke", "UNVERIFIED")
+        self.find(records, "observability", "UNVERIFIED")
+        self.find(records, "valkey", "SCOPE_MATCH")
+        self.assertFalse(any(r["reason"] == "SCOPE_MATCH" and r["object"] == "observability" for r in records))
         self.find(records, "expected", "UNVERIFIED")
         self.assertFalse(any(r["object"] == "S1.loaded" for r in records))
         proof(root, "network", "O")["mapped"] = False
-        self.find(self.check(root, 1), "network", "MISMATCH")
+        records = self.check(root, 1)
+        self.find(records, "network", "MISMATCH")
+        self.find(records, "valkey", "UNVERIFIED")
+        next(item for item in root["observed"] if item["module"] == "observability")["region"] = "R2"
+        records = self.check(root, 1)
+        for reason in ("MISMATCH", "UNVERIFIED"):
+            self.find(records, "observability", reason)
+        with patch.object(run, "DEPENDENCIES", dict(reversed(run.DEPENDENCIES.items()))):
+            self.check(base, 0)
         with patch.object(run, "discover", return_value=[("ultra", "network")]):
             self.find(self.check(base, 1), "gke", "MISMATCH")
         with patch.object(run, "discover", side_effect=ValueError(SENTINEL)):
@@ -330,6 +402,30 @@ class Readiness(TestCase):
         self.find(records, "runners", "MISMATCH")
 
     def test_first_binding_history_and_migration_proofs(self):
+        for plans, reason in [([], "MATCH"), (["floor"], "MISMATCH"), (["takeover"], "MISMATCH"),
+                              (None, "UNVERIFIED")]:
+            root = request()
+            row(root["pool"]["rows"], "plans")["valid"] = None if plans is None else not plans
+            self.find(self.check(root, int(reason != "MATCH")), "Pool.plans", reason)
+
+        op = test_entry.request(component="runner", action="bind")
+        before = test_entry.status(mode="observe", stable_candidate_tag=None, stable_manifest_sha256=None,
+                                   instances=0, unresolved=False, verified=True, revision=11)
+        after = dict(before, revision=12, stable_candidate_tag=op["tag"], stable_manifest_sha256=op["sha256"])
+        client = Mock()
+        client.scaler.side_effect = [before, {}, after]
+        observed = bind(client, op)
+        write = client.scaler.call_args_list[1].kwargs
+        expected = dict(request_id=write["request_id"], release_id=write["release_id"],
+                        revision=write["expected_revision"] + 1)
+        receipt = dict(request_id=op["request_id"], release_id=op["release_id"],
+                       revision=observed["after"]["revision"])
+        for change in ({}, {"request_id": "different"}, {"release_id": "different"}, {"revision": 11},
+                       {"revision": 13}):
+            root = request("bound")
+            row(root["pool"]["rows"], "binding")["same"] = dict(receipt, **change) == expected
+            self.find(self.check(root, int(bool(change))), "Pool.binding", "MISMATCH" if change else "MATCH")
+
         for phase, key, field in [("bootstrap", "plans", "valid"), ("bootstrap", "inventory", "same"),
                                   ("bound", "binding", "same"), ("updated", "binding", "valid"),
                                   ("updated", "transition", "same"), ("updated", "inventory", "present"),
@@ -355,24 +451,52 @@ class Readiness(TestCase):
         base = request()
         self.check(base, 0)
         for pos, obj in enumerate(["template", "P1"]):
-            for i in range(9):
+            container = pod("api")["containers"][0]
+            refs = [v for v in container["env"] if "secretKeyRef" in v.get("valueFrom", {})]
+            self.assertEqual(len(refs), 9)
+            for i, ref in enumerate(refs):
                 root = deepcopy(base)
-                entries = root["api"]["bindings"][pos]["entries"]
-                original = entries.pop(i)
+                name = ref["name"]
+                plain = dict(name=name, value=SENTINEL)
+                raw = container["env"].copy()
+                at = raw.index(ref)
+                raw.pop(at)
+                root["api"]["bindings"][pos] = binding(obj, dict(container, env=raw))
                 missing = self.find(self.check(root, 1), obj, "API_BINDING_MISSING")
-                self.assertEqual((missing["key"], missing["index"]), (original["name"], None))
-                entries.insert(i, original)
-                for change in [dict(required=False), dict(secret="OTHER"), dict(key=entries[i-1]["key"]),
-                               *(dict(kind=kind, secret=None, key=None, required=None)
-                                 for kind in ("literal", "other", "conflict"))]:
-                    entries[i] = dict(original, **change)
+                self.assertEqual((missing["key"], missing["index"]), (name, None))
+                source = ref["valueFrom"]["secretKeyRef"]
+                changes = [dict(ref, valueFrom=dict(secretKeyRef=dict(source, **fields)))
+                           for fields in (dict(optional=True), dict(name=SENTINEL), dict(key=refs[i-1]["name"]))]
+                for item, kind in [(plain, "literal"), (dict(ref, value=SENTINEL), "conflict"),
+                                   (dict(name=name, valueFrom=dict(fieldRef={})), "other"),
+                                   *((changed, "secretKeyRef") for changed in changes)]:
+                    env = raw.copy()
+                    env.insert(at, item)
+                    projected = binding(obj, dict(container, env=env))
+                    self.assertNotIn(SENTINEL.encode(), encode(projected))
+                    self.assertEqual(projected["entries"][i]["kind"], kind)
+                    root["api"]["bindings"][pos] = projected
                     bad = self.find(self.check(root, 1), obj, "API_BINDING_MISMATCH")
-                    self.assertEqual((bad["key"], bad["index"], bad["owner"]), (original["name"], i, "API 与平台"))
+                    self.assertEqual((bad["key"], bad["index"], bad["owner"]), (name, i, "API 与平台"))
+                for offset in (0, 1):
+                    env = container["env"].copy()
+                    env.insert(at + offset, plain)
+                    projected = binding(obj, dict(container, env=env))
+                    self.assertNotIn(SENTINEL.encode(), encode(projected))
+                    root["api"]["bindings"][pos] = projected
+                    result = self.check(root, 1)
+                    for reason, index in [("API_BINDING_DUPLICATE", i+1), ("API_BINDING_MISMATCH", i+offset)]:
+                        bad = self.find(result, obj, reason)
+                        self.assertEqual((bad["key"], bad["index"]), (ref["name"], index))
             root = deepcopy(base)
-            item = root["api"]["bindings"][pos]
+            unknown = dict(name=SENTINEL, valueFrom=dict(secretKeyRef=dict(name=SENTINEL, key=SENTINEL)))
+            extra = deepcopy(refs[0])
+            extra["valueFrom"]["secretKeyRef"]["optional"] = True
+            container["env"].extend([extra, refs[0], unknown])
+            item = binding(obj, dict(container, envFrom=[]))
+            self.assertNotIn(SENTINEL.encode(), encode(item))
+            root["api"]["bindings"][pos] = item
             entries = item["entries"]
-            entries.extend([dict(entries[0], required=False), entries[0], dict(entries[0], name="OTHER")])
-            item["hasEnvFrom"] = True
             records = self.check(root, 1)
             self.find(records, obj, "API_ENVFROM_FORBIDDEN")
             self.assertEqual([r["index"] for r in records if r["reason"] == "API_BINDING_DUPLICATE"], [9, 10])
@@ -402,6 +526,28 @@ class Readiness(TestCase):
         for issuer in [False, True]:
             base = request("updated", machines=["M1", "M2"], issuer=issuer)
             self.check(base, 0)
+            for i in (0, 1):
+                spec = pod("autoscaler", issuer)
+                [container] = spec["containers"]
+                channel = next(entry for entry in container["env"] if entry["name"] == "CP_RELEASE_CHANNEL")
+                errors = [("config", channel, "value", "mock"),
+                          ("role", container["envFrom"][0]["secretRef"], "name", "ultra-api"),
+                          ("tls", spec["volumes"][1]["secret"], "secretName", "OTHER"),
+                          ("ports", container["ports"][-1], "containerPort", 8080)]
+                for volume in spec["volumes"][2:]:
+                    errors.append(("tls", volume["secret"], "defaultMode", 0o444))
+                    for item in volume["secret"]["items"]:
+                        errors.append(("tls", item, "path", SENTINEL))
+                for mount in container["volumeMounts"]:
+                    errors.append(("mount", mount, "readOnly", False))
+                for key, item, field, wrong in errors:
+                    root = deepcopy(base)
+                    saved, item[field] = item[field], wrong
+                    scaler_projection(root["scalers"][i]["rows"], spec, issuer)
+                    item[field] = saved
+                    records = self.check(root, 1)
+                    self.find(records, f"S{i+1}.{key}", "MISMATCH")
+                    self.find(records, f"S{2-i}.{key}", "MATCH")
             for key, field in [("config", "same"), ("mount", "present"), ("tls", "valid"), ("role", "valid"),
                                ("primary", "valid"), ("ports", "same"), ("loaded", "same"), ("observe", "valid")]:
                 root = deepcopy(base)
@@ -491,6 +637,39 @@ class Readiness(TestCase):
         base["scalers"][0]["loaded"]["slices"] = ["07"]
         self.find(self.check(base, 1), "Q2.15", "MATCH")
 
+    def test_organization_totals_cannot_mask_wrong_shards_or_physical_counts(self):
+        base = request("trial", machines=["M1"])
+        one = [1, 0] + [0]*14
+        swapped = [0, 1] + [0]*14
+        waiting = [("W1",)] + [()]*15
+
+        def reconcile(code, *, approved=one, receipts=one, granted=one, counts=one, indexes=waiting,
+                      limit=1, end_version="V1"):
+            queues = list(queue_projection("Q1", "V1", approved, receipts, granted, counts, indexes,
+                                           limit, end_version))
+            result = self.check(dict(base, queues=queues + base["queues"][16:]), code)
+            self.find(result, "Q2.00", "MATCH")
+            self.find(result, "S2.loaded", "SLICES_MATCH")
+            return {r["object"] for r in result if r["ac"] == "AC13" and r["reason"] == "MISMATCH"}
+
+        reconcile(0)
+        reconcile(0, limit=2)
+        reconcile(0, approved=[0]*16, receipts=[0]*16, granted=[0]*16, counts=[0]*16, indexes=[()]*16, limit=0)
+        for source in ("approved", "receipts", "granted"):
+            self.assertEqual(reconcile(1, **{source: swapped}), {"Q1.00", "Q1.01"})
+        self.assertEqual(reconcile(1, indexes=[()]*16), {"Q1.00"})
+        self.assertEqual(reconcile(1, counts=[0]*16), {"Q1.00"})
+        self.assertEqual(reconcile(1, counts=swapped, indexes=[(), ("W1",)] + [()]*14), {"Q1.01"})
+        all_shards = {f"Q1.{s}" for s in SHARDS}
+        self.assertEqual(reconcile(1, limit=0), all_shards)
+        self.assertEqual(reconcile(1, end_version="V2"), all_shards)
+        for value in (-1, 0.5, "01", 2**53):
+            invalid = [value] + [0]*15
+            self.assertEqual(reconcile(1, approved=invalid, receipts=invalid, granted=invalid), all_shards)
+        for extra, code in [(0, 0), (1, 1)]:
+            amounts = [2**53-1, extra] + [0]*14
+            reconcile(code, approved=amounts, receipts=amounts, granted=amounts, limit=2**53-1)
+
     def test_all_eight_lists_are_compared_separately(self):
         root = request()
         deploy = json.loads(EXAMPLE.read_bytes())["stages"]["ultra"]["deploy"]
@@ -527,15 +706,34 @@ class Readiness(TestCase):
         for link in ("mounted", "loaded"):
             self.find(result, "S2." + link, "SLICES_UNKNOWN")
 
+    def test_same_version_conflict_is_independent_of_slice_coverage(self):
+        deploy = json.loads(EXAMPLE.read_bytes())["stages"]["ultra"]["deploy"]
+        deploy["autoscaler"]["pools"]["next"]["slices"] = SHARDS.copy()
+        approved = regions.compile_pool("ultra", deploy, stacks(), 1)
+        for i in (0, 1):
+            root = request()
+            replica = root["scalers"][i]
+            changed = deepcopy(approved)
+            changed["slices"].reverse()
+            replica["loaded"]["slices"] = changed["slices"]
+            row(replica["rows"], "loaded")["same"] = regions.canonical(changed) == regions.canonical(approved)
+            records = self.check(root, 1)
+            self.assertEqual(sum(r["reason"] == "SLICES_MATCH" for r in records), 8)
+            self.find(records, f"S{i+1}.loaded", "MISMATCH")
+            self.find(records, f"S{2-i}.loaded", "MATCH")
+
     def test_slice_shapes_and_exact_differences(self):
         base = request()
         for obj, key in [(base["pool"], "active"), (base["scalers"][1], "loaded")]:
             saved = obj.pop(key)
             self.check(base, 2)
             obj[key] = saved
-        item = base["scalers"][1]["loaded"]
-        item["slices"].reverse()
+        for obj, keys in [(base["pool"], ("approved", "compiled", "immutable", "active")),
+                          *((s, ("mounted", "loaded")) for s in base["scalers"])]:
+            for key in keys:
+                obj[key]["slices"].reverse()
         self.check(base, 0)
+        item = base["scalers"][1]["loaded"]
         item["slices"] = []
         self.assertEqual(self.find(self.check(base, 1), "S2.loaded", "SLICES_INCOMPLETE")["missingSlices"], SHARDS)
         item["slices"] = SHARDS.copy()

@@ -3,10 +3,12 @@ use super::*;
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn runner_certificate_proof_plan_and_reports_must_all_agree() -> crate::service::tests::Test {
+    use crate::recorder::{Server, reply};
     use crate::service::{
         Clients, Listeners,
         tests::{self, API, Issuer},
     };
+    use cp_common::error::Kind;
     use cp_contracts::dispatch::{
         CapacityEvent, CapacityEventKind, ControlPlaneRequest, ReportCapacityEventsRequest,
         ReportImageDigestRequest, control_plane_request::Msg as Q,
@@ -18,6 +20,14 @@ async fn runner_certificate_proof_plan_and_reports_must_all_agree() -> crate::se
     let dir = ca.api(120, 120)?;
     let mut config = tests::local(dir.path())?;
     let schema = tests::accounts::isolated_schema(&mut config).await?;
+    let commerce = Server::start(|req| match req.uri().path() {
+        "/plan" => reply(200, r#"[{"id":"basic","concurrencyLimit":32}]"#),
+        "/internal/billing-states" => reply(200, "[]"),
+        _ => reply(404, "{}"),
+    })
+    .await;
+    config.public = commerce.url.clone();
+    config.internal = commerce.url.clone();
     let id = Uuid::new_v4().as_u64_pair().0.to_string();
     let (mut google, cloud, key, claims) = google(&id).await;
     let mut r = registration();
@@ -36,6 +46,8 @@ async fn runner_certificate_proof_plan_and_reports_must_all_agree() -> crate::se
     let mut peer = tests::local(dir.path())?;
     peer.pod = config.pod;
     peer.db = config.db.clone();
+    peer.public = config.public.clone();
+    peer.internal = config.internal.clone();
     assert_eq!(Arc::strong_count(&clients.cloud), 1);
     let (mut boxes, ingress) = config.boxes(&clients)?;
     assert_eq!(Arc::strong_count(&clients.cloud), 2);
@@ -48,7 +60,7 @@ async fn runner_certificate_proof_plan_and_reports_must_all_agree() -> crate::se
     assert_eq!(response.status(), 200);
     let https = seen.try_recv()?;
     assert!(Arc::ptr_eq(&https, boxes.test_core()));
-    let (primary, cache, _) = https.ops.test_quota().test_clients();
+    let (primary, cache, transport) = https.ops.test_quota().test_clients();
     assert!(Arc::ptr_eq(
         &primary.pool().connect_options(),
         &db.connect_options()
@@ -135,7 +147,21 @@ async fn runner_certificate_proof_plan_and_reports_must_all_agree() -> crate::se
         &duplicate.db.pool().connect_options(),
         &db.connect_options()
     ));
+    // Identical endpoints and responses must not couple the two owners' shutdown.
+    let independent = duplicate.commerce.client.clone();
+    assert_eq!(independent.plans().await?[0].id, "basic");
+    assert!(independent.billing_states().await?.is_empty());
     duplicate.shutdown().await?;
+    assert_eq!(
+        independent.plans().await.unwrap_err().kind(),
+        Kind::Rejected
+    );
+    assert_eq!(
+        independent.billing_states().await.unwrap_err().kind(),
+        Kind::Rejected
+    );
+    assert_eq!(transport.plans().await?[0].id, "basic");
+    assert!(transport.billing_states().await?.is_empty());
     let (second, _) = peer.boxes(&clients)?;
     assert!(!Arc::ptr_eq(&https, second.test_core()));
     assert!(!std::ptr::eq(

@@ -302,6 +302,93 @@ pub(super) async fn grant_each_slice(rig: &Rig, occupied: u64) -> Test {
     Ok(())
 }
 
+pub(super) fn assert_no_submission(rig: &Rig, id: &str) -> Test {
+    let submissions: u64 = rig.sqlite()?.query_row(
+        "SELECT count(*) FROM operation WHERE operation_id=?",
+        [id],
+        |r| r.get(0),
+    )?;
+    assert_eq!(submissions, 0);
+    Ok(())
+}
+
+pub(super) async fn assert_not_admitted(rig: &Rig, key: &str, pod: Uuid, occupied: u64) -> Test {
+    let org = &rig.inventory.org;
+    let id = operation_id(org, "owner", Some(key))?;
+    let slice = operation_slice(&id);
+    assert!(rig.fields(Key::Operation(&slice, &id)).await?.is_empty());
+    let limit = rig.fields(Key::QueueLimit(&slice, org)).await?;
+    assert_eq!(limit["queued_count"], occupied.to_string());
+    let queue = Key::Queue(&slice, &pod.to_string()).name(&rig.cfg.environment)?;
+    let mut db = rig.redis.clone();
+    assert_eq!(db.zcard::<_, u64>(&queue).await?, occupied);
+    assert_eq!(db.zscore::<_, _, Option<u64>>(&queue, &id).await?, None);
+    assert_no_submission(rig, &id)?;
+    assert_eq!(rig.ledger().await?["holds"], "0");
+    assert_eq!(rig.runner.progress().event_seq, 0);
+    assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn zero_or_reduced_queue_grants_reject_new_waiters_without_side_effects() -> Test {
+    let rig = Rig::start(
+        Resources {
+            cpu_milli: 1500,
+            mem_mib: 1536,
+            disk_bytes: 8 << 30,
+        },
+        Duration::from_secs(8),
+    )
+    .await?;
+    let slice = "07";
+    commerce::plan(&rig, slice, 3).await?;
+    let limit = grant(&rig, slice, 0).await?;
+    let mut db = rig.redis.clone();
+    let mut keys = commerce::keys(&rig, slice);
+    let rejected = keys.next().unwrap();
+    let submit = |key: &str| {
+        rig.post("")
+            .header("Idempotency-Key", key)
+            .json(&json!({"image":"alpine","cpus":2}))
+    };
+    let assert_full = async |granted: u64, occupied: u64| -> Test {
+        rig.redis
+            .clone()
+            .hset::<_, _, _, ()>(&limit, "queue_granted", granted)
+            .await?;
+        let quota = Key::Quota(slice, &rig.inventory.org);
+        let before = rig.fields(quota).await?;
+        assert_eq!(
+            response(submit(&rejected), 429).await?["code"],
+            "queue_full"
+        );
+        assert_not_admitted(&rig, &rejected, rig.pod_uid, occupied).await?;
+        assert_eq!(rig.fields(quota).await?, before);
+        commerce::check_counts(&rig, slice, 0, 0).await
+    };
+    assert_full(0, 0).await?;
+    // Admit both requests before lowering the grant below real occupancy.
+    db.hset::<_, _, _, ()>(&limit, "queue_granted", 2).await?;
+    let waiters = [keys.next().unwrap(), keys.next().unwrap()]
+        .map(|key| tokio::spawn(response(submit(&key), 503)));
+    drop(keys);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while db.hget::<_, _, u64>(&limit, "queued_count").await? != 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Test::Ok(())
+    })
+    .await??;
+    assert_full(1, 2).await?;
+    for waiter in waiters {
+        assert_eq!(waiter.await??["code"], "no_capacity");
+    }
+    assert_eq!(db.hget::<_, _, u64>(&limit, "queued_count").await?, 0);
+    rig.shutdown().await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn a_peer_expiring_the_waiter_first_preserves_no_capacity() -> Test {
@@ -694,12 +781,13 @@ async fn delayed_queue_write(delay: Delay) -> Test {
         _ => "Binding",
     };
     let (hit, paused) = tokio::sync::oneshot::channel();
-    let mut hit = Some(hit);
+    let (resume, checked) = tokio::sync::oneshot::channel();
+    let mut hit = Some((hit, checked));
     let mut observer = rig.redis.clone();
     let watched = record.clone();
     let task = tokio::spawn(intercept_writes(listener, async move |write: Value| {
         if write["phase"] == delayed
-            && let Some(hit) = hit.take()
+            && let Some((hit, checked)) = hit.take()
         {
             let due = write["queue_deadline"].as_i64().unwrap();
             let remaining = due - chrono::Utc::now().timestamp_millis();
@@ -723,6 +811,9 @@ async fn delayed_queue_write(delay: Delay) -> Test {
                 }
             }
             let _ = hit.send(write);
+            if matches!(delay, Delay::Promotion) {
+                checked.await?;
+            }
         }
         Ok(true)
     }));
@@ -751,7 +842,16 @@ async fn delayed_queue_write(delay: Delay) -> Test {
         }
     }
     let write = tokio::time::timeout(Duration::from_secs(3), paused).await??;
-    let queue = Key::Queue(bucket, write["pod"].as_str().unwrap()).name(&rig.cfg.environment)?;
+    let pod = write["pod"].as_str().unwrap();
+    let queue = Key::Queue(bucket, pod).name(&rig.cfg.environment)?;
+    if matches!(delay, Delay::Promotion) {
+        // The shard clock passed the deadline. The exit write is still paused.
+        let deadline = write["queue_deadline"].as_u64().unwrap();
+        assert_eq!(db.zscore::<_, _, u64>(&queue, &op).await?, deadline);
+        assert_eq!(db.hget::<_, _, u64>(&limit, "queued_count").await?, 1);
+        native::assert_expired_waiter(&rig, &op, pod, deadline).await?;
+        resume.send(()).unwrap();
+    }
     let reply = waiter.await??;
     assert_eq!(reply.status().as_u16(), 503);
     let body = reply.json::<Value>().await?;

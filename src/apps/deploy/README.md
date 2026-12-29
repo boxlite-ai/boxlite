@@ -716,6 +716,11 @@ Expect `SCOPE_MATCH` for `network` and `OUT_OF_SCOPE` for the five other
 modules. Only `scope` permits a subset. Include all dependencies of each
 selected module and supply distinct approval and observation sources.
 
+A module can report `SCOPE_MATCH` only after every dependency passes.
+For example, missing approval for `gke` also leaves `observability`
+`UNVERIFIED`. A region conflict on that dependent module still appears
+as a separate `MISMATCH`.
+
 The [input schema](jobs/readiness_input.py) accepts UTF-8 up to 8 MiB and
 eight nesting levels. Use unique keys, exact fields and no JSON numbers.
 Labels start with an ASCII letter and contain up to 64 ASCII letters or digits.
@@ -733,6 +738,10 @@ and `null` for unknown checks.
 
 Keep the approved inventory independent of the observations. For full
 input shapes, see the [synthetic examples](tests/test_readiness.py).
+
+Allow memory for the expanded report as well as the input. A small
+inventory with many missing observations can generate one result for
+every required check on each missing object.
 
 Use `complete`, `partial` or `unknown` for binding and slice coverage.
 Only complete observations establish which entries are missing.

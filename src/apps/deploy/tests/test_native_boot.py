@@ -19,6 +19,9 @@ import uuid
 
 from certificates import material
 from release import native_image
+from release.discovery import Blocked
+from release.rollout import ready
+from test_rollout import Platform
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -158,17 +161,17 @@ class NativeBoot(TestCase):
             return f"test.issuance.{len(self.queries)}"
         return self.attrs[key]
 
-    def sign(self, request, san=None):
+    def sign(self, request, san=None, serial=12):
         issuer = self.work / "ultra-runner-issuer"
         ext = self.work / "leaf.ext"
         name = san or "ca7a3981-7e62-822a-ad1c-2402a311ab26.runner.ultra.internal"
         ext.write_text(f"subjectAltName=DNS:{name}\nextendedKeyUsage=clientAuth,serverAuth\n"
                        "basicConstraints=critical,CA:FALSE\nkeyUsage=digitalSignature\n")
         leaf = material.openssl("x509", "-req", "-CA", issuer / "issuer.crt", "-CAkey", issuer / "issuer.key",
-                                "-set_serial", "12", "-extfile", ext, data=request["csr"].encode())
+                                "-set_serial", str(serial), "-extfile", ext, data=request["csr"].encode())
         expiry = material.openssl("x509", "-noout", "-enddate", data=leaf).decode().strip().split("=", 1)[1]
         chain = (issuer / "issuer.crt").read_text()
-        return dict(certificate=leaf.decode(), certificate_chain=chain, serial_number="c",
+        return dict(certificate=leaf.decode(), certificate_chain=chain, serial_number=format(serial, "x"),
                     issuer_id=material.sha(ssl.PEM_cert_to_DER_cert(chain)),
                     expires_at=ssl.cert_time_to_seconds(expiry))
 
@@ -251,6 +254,76 @@ class NativeBoot(TestCase):
         boot.mount_data.assert_not_called()
         self.resize.assert_not_called()
         self.assertFalse((boot.TLS / "rpc.crt").exists())
+
+    def test_second_machine_waits_for_its_own_key_and_certificate_before_mount(self):
+        self.prepare_issuer()
+        submit = self.enterContext(patch.object(boot, "submit_issue", side_effect=lambda _, req: self.sign(req)))
+        boot.configure(self.issuer_metadata)
+        first = json.loads((boot.RUN / "runner.json").read_bytes())
+        first_key = boot.TLS / "rpc.key"
+        self.assertEqual(self.startup, [("staged", first["runner_id"], "ultra"),
+                                        ("installed", first["runner_id"], "ultra"), "mount"])
+        self.startup.clear()
+        boot.mount_data.reset_mock()
+        self.resize.reset_mock()
+        peer = self.work / "peer"
+        (peer / "data").mkdir(parents=True)
+        self.attrs.update({"instance/id": "124", "instance/name": "ultra-next-test-0002",
+                           "instance/network-interfaces/0/ip": "10.0.0.10", self.identity: "test.peer.proof"})
+        self.enterContext(patch.multiple(boot, DATA=peer / "data", RUN=peer / "run", BOOT_BINDING=peer / "binding"))
+        # Even a matching key and certificate belong to the original VM's SAN.
+        with self.assertRaisesRegex(ValueError, "wrong Runner RPC identity"):
+            boot.configure(self.issuer_metadata)
+        submit.assert_called_once()
+        self.enterContext(patch.object(boot, "TLS", peer / "tls"))
+        submit.reset_mock()
+        submit.side_effect = TimeoutError
+        with self.assertRaisesRegex(ConnectionError, "certificate issuer unavailable"):
+            boot.configure(self.issuer_metadata)
+        self.assertEqual(submit.call_count, 3)
+        pending = submit.call_args.args[1]
+        self.assertFalse((boot.TLS / "rpc.crt").exists())
+        key = boot.TLS / "rpc.key"
+        local = key.read_bytes()
+        self.assertNotEqual(material.sha(local), material.sha(first_key.read_bytes()))
+        key.write_bytes(first_key.read_bytes())
+        with self.assertRaisesRegex(ValueError, "certificate request key mismatch"):
+            boot.configure(self.issuer_metadata)
+        self.assertEqual(submit.call_count, 3)
+        boot.mount_data.assert_not_called()
+        self.resize.assert_not_called()
+        self.assertFalse(boot.BOOT_BINDING.exists())
+        self.assertFalse((boot.DATA / ".native-binding").exists())
+        self.assertFalse(boot.RUN.exists())
+
+        key.write_bytes(local)
+        owner = boot.runner_id("ultra", "example-ultra", "us-east5-a", "124")
+        submit.side_effect = None
+        submit.return_value = self.sign(pending, f"{owner}.runner.ultra.internal", serial=13)
+        boot.configure(self.issuer_metadata)
+        self.assertEqual(submit.call_count, 4)
+        self.assertEqual(submit.call_args.args[1]["request_id"], pending["request_id"])
+        self.assertEqual(submit.call_args.args[1]["csr"], pending["csr"])
+        self.assertEqual(self.startup, [("staged", owner, "ultra"), ("installed", owner, "ultra"), "mount"])
+        second = json.loads((boot.RUN / "runner.json").read_bytes())
+        self.assertEqual(second["runner_id"], owner)
+        self.assertNotEqual(first["runner_id"], second["runner_id"])
+        self.assertNotEqual(first["disk_identity"], second["disk_identity"])
+        self.assertEqual(bytes(second["identity_proof"]), b"test.peer.proof")
+
+    def test_readiness_rejects_a_valid_process_from_another_machine_in_any_record(self):
+        clients = Platform()
+        clients.machines["11"]["epoch"] = 2
+        records = clients.registry()
+        clients.registry = lambda: records
+        ids = ["11", "100"]
+        verified = ready(clients, 2, 0, ids=ids, clock=clients)
+        other = verified["100"]["runner_process_id"]
+        self.assertNotEqual(verified["11"]["runner_process_id"], other)
+        for name, record in zip(("registration", "snapshot", "ledger"), records["11"], strict=True):
+            with self.subTest(record=name), patch.dict(record, runner_process_id=other):
+                with self.assertRaisesRegex(Blocked, "Inconsistent Runner registration or ledger"):
+                    ready(clients, 2, 0, ids=ids, clock=clients)
 
     def test_late_failures_leave_disk_unbound_and_reuse_installed_certificate(self):
         self.prepare_issuer()

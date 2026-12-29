@@ -3,13 +3,22 @@ use super::*;
 #[tokio::test]
 #[ignore = "requires isolated CP_DATABASE_URL"]
 async fn complete_http_body_then_lost_reply_is_retried_with_the_original_key() -> Test {
+    use crate::{Action, store::lifecycle::LifecycleStore};
     use tokio::{
         io::{AsyncBufReadExt, AsyncReadExt, BufReader},
         net::TcpListener,
     };
     let f = Fixture::start().await?;
-    f.boxes(1..=1, 86_500_000).await?;
-    assert_eq!(f.usage.rollover().await?, 1);
+    f.boxes(1..=1, 1000).await?;
+    let store = LifecycleStore::new(f.db.clone(), "east".into(), 8)?;
+    for action in [Action::Stop, Action::Start, Action::Delete] {
+        let (op, result) = lifecycle::transition_at(&f, action, 1).await?;
+        store.intend(&op).await?;
+        // Keep successive transitions in distinct billing milliseconds.
+        sleep(Duration::from_millis(2)).await;
+        store.commit_change(&op, &result).await?;
+    }
+    store.close().await;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let sender = f.worker(&format!("http://{}", listener.local_addr()?))?;
     let receive = async {
@@ -34,8 +43,28 @@ async fn complete_http_body_then_lost_reply_is_retried_with_the_original_key() -
     let (send, seen) = tokio::join!(sender.deliver(), timeout(Duration::from_secs(3), receive));
     let first = seen??;
     assert!(send?);
-    assert!(first["events"][0]["eventKey"].is_string());
-    assert_eq!(f.usage.backlog().await?.0, 1);
+    let events = |body: &Value| {
+        let mut events = body["events"].as_array().unwrap().clone();
+        events.sort_by_key(|event| event["startAt"].as_str().unwrap().to_owned());
+        events
+    };
+    let first = events(&first);
+    assert_eq!(first.len(), 3);
+    let mut unique = std::collections::HashSet::new();
+    let mut previous = None;
+    for (i, event) in first.iter().enumerate() {
+        assert!(unique.insert(event["eventKey"].as_str().unwrap()));
+        assert_eq!(event["boxId"], "000000000001");
+        assert_eq!(event["cpu"], if i == 1 { "0" } else { "1.125" });
+        assert_eq!(event["mem"], if i == 1 { "0" } else { "1.000977" });
+        assert_eq!(event["disk"], "11");
+        let start = event["startAt"].as_str().unwrap();
+        let end = event["endAt"].as_str().unwrap();
+        assert!(start < end);
+        assert_eq!(start, previous.unwrap_or(start));
+        previous = Some(end);
+    }
+    assert_eq!(f.usage.backlog().await?.0, 3);
     assert!(!sender.deliver().await?);
     sender.client.close().await?;
     sqlx::query("UPDATE usage_outbox SET available_at=now() WHERE delivered_at IS NULL")
@@ -45,7 +74,21 @@ async fn complete_http_body_then_lost_reply_is_retried_with_the_original_key() -
     let peer = f.worker(&server.url)?;
     assert!(peer.deliver().await?);
     let (_, request) = server.next().await;
-    assert_eq!(serde_json::from_slice::<Value>(request.body())?, first);
+    assert_eq!(events(&serde_json::from_slice(request.body())?), first);
+    let rows: Vec<(i64, i64, bool, bool)> = sqlx::query_as(
+        "SELECT start_ms,end_ms,delivered_at IS NOT NULL,available_at IS NULL
+         FROM usage_outbox ORDER BY start_ms",
+    )
+    .fetch_all(f.db.pool())
+    .await?;
+    assert_eq!(rows.len(), 3);
+    for (event, (start, end, delivered, cleared)) in first.iter().zip(rows) {
+        assert!(delivered && cleared);
+        for (field, expected) in [("startAt", start), ("endAt", end)] {
+            let time = chrono::DateTime::parse_from_rfc3339(event[field].as_str().unwrap())?;
+            assert_eq!(time.timestamp_millis(), expected);
+        }
+    }
     assert_eq!(f.usage.backlog().await?.0, 0);
     assert!(!peer.deliver().await?);
     peer.client.close().await?;

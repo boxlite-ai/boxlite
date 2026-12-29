@@ -1,5 +1,6 @@
 """Compare one phase of redacted evidence. Nothing here authorizes live operations."""
 from collections import Counter
+from graphlib import TopologicalSorter
 import json
 import re
 import sys
@@ -113,7 +114,8 @@ class Report:
             return
         if self.observed.keys() - selected:
             self.emit(2, "scope", "MISMATCH")
-        for module, upstream in run.DEPENDENCIES.items():
+        verified = set()
+        for module in TopologicalSorter(run.DEPENDENCIES).static_order():
             if module not in selected:
                 if self.phase == "scope":
                     self.emit(2, module, "OUT_OF_SCOPE", self.authority, layer="实地")
@@ -122,15 +124,19 @@ class Report:
                 continue
             item = self.observed.get(module)
             refs = [scope["source"]]
-            checks = [("ultra", module) in declared, set(upstream) <= selected]
+            upstream = set(run.DEPENDENCIES[module])
+            checks = [("ultra", module) in declared, upstream <= selected]
+            if not upstream <= verified:
+                checks.append(None)
             if item is None:
                 checks.append(None)
             else:
                 refs.append(item["source"])
                 checks.extend([item["project"] == scope["project"], item["region"] == scope["region"],
-                               set(item["upstream"]) == set(upstream)])
+                               set(item["upstream"]) == upstream])
             sources, mapped = self.evidence(module, *refs)
-            self.compare(2, module, sources, checks + mapped, "SCOPE_MATCH")
+            if self.compare(2, module, sources, checks + mapped, "SCOPE_MATCH"):
+                verified.add(module)
 
     def inventory(self):
         expected = self.root["expected"]

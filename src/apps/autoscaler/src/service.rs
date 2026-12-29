@@ -327,6 +327,15 @@ mod tests {
         s.gcp.config_version += 1;
         s.validate().unwrap();
         s.successor(&old).unwrap();
+        s.slices = (0..16).map(|n| format!("{n:02}")).collect();
+        let current = s.clone();
+        s.successor(&current).unwrap();
+        s.slices.reverse();
+        s.validate().unwrap();
+        assert!(s.successor(&current).is_err());
+        s.pool.config_version += 1;
+        s.gcp.config_version += 1;
+        s.successor(&current).unwrap();
         s.gcp.environment = "stage".into();
         assert!(s.validate().is_err());
     }

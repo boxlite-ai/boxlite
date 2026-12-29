@@ -434,7 +434,24 @@ async fn api_waiter(slice: &str, departure: Departure) -> Test {
     assert_eq!(demand(at, &settled).count, 0);
     let after = rig.fields(Key::Operation(slice, &id)).await?;
     let op = CreateOperation::read(&after)?;
-    assert_ne!(op.phase, "queued");
+    if matches!(departure, Departure::Promotion) {
+        assert!(matches!(op.phase.as_str(), "confirming" | "done"));
+    } else {
+        assert_eq!(op.phase, "done");
+        assert_eq!(op.attempt_no, item.operation.attempt_no);
+        assert!(op.target_region_id.is_none() && op.runner_id.is_none());
+        assert!(op.hold_id.is_none() && op.quota_hold_id.is_none());
+        let saved: Value = serde_json::from_str(&after["data"])?;
+        assert_eq!(saved["phase"], "Done");
+        assert_eq!(saved["status"], status);
+        assert_eq!(saved["rev"], op.op_rev);
+        if matches!(departure, Departure::Cancellation) {
+            assert_eq!(saved["denial"], "Exhausted");
+        } else {
+            assert!(saved["denial"].is_null());
+        }
+        queue::assert_no_submission(&rig, &id)?;
+    }
     assert!(op.pod_uid.is_none() && op.enqueued_ms.is_none() && op.deadline_ms.is_none());
     assert!(op.op_rev > item.operation.op_rev);
     assert_eq!(op.op_rev.to_string(), after["rev"]);
@@ -471,6 +488,12 @@ async fn invalid_queue_samples(rig: &Rig, op: &cp_contracts::scheduling::CreateO
     let slices = queue_slices();
     let source = source(rig);
     let mut db = rig.redis.clone();
+    if slice == "13" {
+        interrupted_queue_sample(rig, slice, &pods).await?;
+        let retry = source.sample(&pods, &slices, now()).await?;
+        assert_eq!(retry.waiting.len(), 1);
+        assert_eq!(&retry.waiting[0].operation, op);
+    }
     // An unverified slice cannot establish demand, even with a valid waiter.
     let quota = Key::Quota(slice, &op.org_id).name(&rig.cfg.environment)?;
     let version: u64 = db.hget(&quota, "quota_version").await?;
@@ -494,6 +517,57 @@ async fn invalid_queue_samples(rig: &Rig, op: &cp_contracts::scheduling::CreateO
             .is_err()
     );
     db.zrem::<_, _, ()>(&extra, id).await?;
+    Ok(())
+}
+
+async fn interrupted_queue_sample(rig: &Rig, slice: &str, pods: &[String]) -> Test {
+    let listener = tokio::net::TcpListener::bind(support::LOCAL).await?;
+    let url = format!("redis://{}", listener.local_addr()?);
+    let queue = Key::Queue(slice, &pods[0]).name(&rig.cfg.environment)?;
+    let (hit, interrupted) = tokio::sync::oneshot::channel();
+    let mut hit = Some(hit);
+    let proxy = tokio::spawn(queue::intercept_commands(
+        listener,
+        async move |args: &[Vec<u8>]| {
+            // Disconnect after the reader counted the live waiter, before it reads the page.
+            if args.len() >= 2 && args[0] == b"ZRANGE" && args[1] == queue.as_bytes() {
+                hit.take().unwrap().send(()).unwrap();
+                return Err("interrupted queue read".into());
+            }
+            Ok(())
+        },
+        async |_| Ok(true),
+    ));
+    let cache = cp_valkey::Valkey::connect(&url, &Default::default()).await?;
+    let reader = Source {
+        cache: &cache,
+        ..source(rig)
+    };
+    let result = reader.sample(pods, &queue_slices(), now()).await;
+    tokio::time::timeout(Duration::from_secs(1), interrupted).await??;
+    assert!(matches!(
+        result.err().as_deref().and_then(|e| e.downcast_ref()),
+        Some(cp_valkey::Error::RetryRead(_))
+    ));
+    assert!(proxy.await?.is_err());
+    cache.close().await?;
+    Ok(())
+}
+
+pub(super) async fn assert_expired_waiter(rig: &Rig, id: &str, pod: &str, deadline: u64) -> Test {
+    let reading = source(rig)
+        .sample(&[pod.to_owned()], &queue_slices(), deadline)
+        .await?;
+    assert_eq!(reading.waiting.len(), 1);
+    assert_eq!(reading.waiting[0].operation.operation_id, id);
+    assert_eq!(reading.waiting[0].deadline_ms, deadline);
+    assert_eq!(reading.grants[0].queued_count, 1);
+    assert!(reading.grants[0].available() > 0);
+    let demand =
+        cp_autoscaler::effective(deadline, &rig.cfg.region, &reading.waiting, &reading.grants)
+            .expect("expired waiter still occupies its queue position");
+    assert_eq!(demand.count, 0);
+    assert_eq!(demand.resources, Default::default());
     Ok(())
 }
 

@@ -73,7 +73,7 @@ pub(in crate::service) async fn isolated_schema(cfg: &mut Config) -> Test<Schema
     .await?;
     let org = Uuid::new_v4().to_string();
     let writer = Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO organization VALUES ($1::text::uuid,false,1,8,10)")
+    sqlx::query("INSERT INTO organization VALUES ($1::text::uuid,false,1,6,12)")
         .bind(&org)
         .execute(db.pool())
         .await?;
@@ -132,13 +132,40 @@ async fn ttl(cache: &Valkey, key: &str) -> Test<i64> {
     read(cache, redis::cmd("PTTL").arg(key)).await
 }
 
+// Sample the clock and physical expiry on the shard that owns this entry.
+async fn cache_time_and_ttl(cache: &Valkey, key: &str) -> Test<(u64, i64)> {
+    let sample = cache
+        .eval(
+            "local t = redis.call('TIME')
+             return {t[1] * 1000 + math.floor(t[2] / 1000), redis.call('PTTL', KEYS[1])}",
+            &[key],
+            &[],
+        )
+        .await?;
+    Ok(redis::from_redis_value(&sample)?)
+}
+
+fn credential_key(env: &str, bearer: &str) -> Test<String> {
+    let digest = format!("{:x}", Sha256::digest(bearer.as_bytes()));
+    Ok(Key::Credential(&digest).name(env)?)
+}
+
 async fn deadline(cache: &Valkey, key: &str) -> Test<u64> {
     let bytes: Vec<u8> = read(cache, redis::cmd("GET").arg(key)).await?;
     let expiry = serde_json::from_slice::<Value>(&bytes)?["expires"]
         .as_u64()
         .unwrap();
     assert!((1..=30_000).contains(&expiry.saturating_sub(crate::now())));
+    let (now, remaining) = cache_time_and_ttl(cache, key).await?;
+    assert!(now < expiry && (1..=30_000).contains(&remaining));
     Ok(expiry)
+}
+
+async fn check_expired(cache: &Valkey, key: &str, expiry: u64) -> Test {
+    let (now, remaining) = cache_time_and_ttl(cache, key).await?;
+    assert!(now >= expiry);
+    assert_eq!(remaining, -2);
+    Ok(())
 }
 
 struct Queue {
@@ -160,6 +187,17 @@ impl Queue {
             index: Key::Queue(&slice, pod).name(env)?,
             id,
         })
+    }
+
+    async fn check_absent(&self, cache: &Valkey) -> Test {
+        for key in [&self.operation, &self.limit, &self.quota, &self.index] {
+            assert_eq!(
+                ttl(cache, key).await?,
+                -2,
+                "unexpected admission state for {key}"
+            );
+        }
+        Ok(())
     }
 
     async fn count(&self, cache: &Valkey) -> Test<u64> {
@@ -221,6 +259,92 @@ impl Queue {
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn account_reader_requires_key_and_limit_column_access() -> Test {
+    use futures::FutureExt;
+    let ca = Issuer::new()?;
+    let dir = ca.api(120, 120)?;
+    let mut cfg = local(dir.path())?;
+    let schema = isolated_schema(&mut cfg).await?;
+    let owner = Database::connect(&schema.url, &Default::default()).await?;
+    let name = &schema.name;
+    let role = format!("reader_{name}");
+    let mut url = url::Url::parse(&schema.url)?;
+    assert_eq!(url.path(), "/cp");
+    url.query_pairs_mut().append_pair("options[role]", &role);
+    cfg.db = url.to_string();
+    let env = Uuid::new_v4().simple().to_string();
+    cfg.pool.env = env.clone();
+    cfg.settings.environment = env.clone();
+    sqlx::raw_sql(&format!(
+        r#"CREATE ROLE {role} NOLOGIN;
+           GRANT USAGE ON SCHEMA {name} TO {role};
+           GRANT SELECT ON {name}."user", {name}.organization_user TO {role};
+           GRANT SELECT (id, suspended, max_cpu_per_box, max_memory_per_box)
+             ON {name}.organization TO {role};"#
+    ))
+    .execute(owner.pool())
+    .await?;
+    // Remove the isolated grants and role even when an assertion fails.
+    let result = std::panic::AssertUnwindSafe(async {
+        let clients = Clients::connect(&cfg).await?;
+        let scope: (String, String) = sqlx::query_as("SELECT current_user, current_schema()")
+            .fetch_one(clients.db.pool())
+            .await?;
+        assert_eq!(scope, (role.clone(), name.clone()));
+        let accounts = Accounts {
+            db: clients.db.clone(),
+            cache: crate::store::Cache::new(
+                clients.cache.clone(),
+                env.clone(),
+                cfg.pool.region.clone(),
+                cfg.settings.ledger_epoch,
+            )?,
+        };
+        let (boxes, ingress) = cfg.boxes(&clients)?;
+        let servers = Listeners::bind(&boxes, ingress).await?;
+        let http = ca.http(servers.https_addr())?;
+        let url = format!("https://{API}:{}/v1/config", servers.https_addr().port());
+        let config = || http.get(&url).bearer_auth(&schema.writer);
+        expect_error(config(), 503, "scheduler_unavailable").await?;
+        let credential = credential_key(&env, &schema.writer)?;
+        assert_eq!(ttl(&clients.cache, &credential).await?, -2);
+        sqlx::query(&format!("GRANT SELECT ON {name}.api_key TO {role}"))
+            .execute(owner.pool())
+            .await?;
+        assert_eq!(config().send().await?.status(), 200);
+        let limits = Key::BoxLimits(&schema.org).name(&env)?;
+        assert_eq!(accounts.limits(&schema.org).await.unwrap_err().status, 503);
+        assert_eq!(ttl(&clients.cache, &limits).await?, -2);
+        sqlx::query(&format!(
+            "GRANT SELECT (max_disk_per_box) ON {name}.organization TO {role}"
+        ))
+        .execute(owner.pool())
+        .await?;
+        assert_eq!(
+            accounts.limits(&schema.org).await?,
+            PerBoxLimits {
+                max_cpu_per_box: 1,
+                max_memory_per_box: 6,
+                max_disk_per_box: 12,
+            }
+        );
+        drop(servers);
+        boxes.shutdown().await;
+        clients.shutdown().await?;
+        Test::Ok(())
+    })
+    .catch_unwind()
+    .await;
+    schema.cleanup().await?;
+    sqlx::query(&format!("DROP ROLE {role}"))
+        .execute(owner.pool())
+        .await?;
+    owner.close().await?;
+    result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     let ca = Issuer::new()?;
     let dir = ca.api(120, 120)?;
@@ -238,11 +362,16 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     let paused = Uuid::new_v4().to_string();
     let subscription = format!("/organization/{org}/plan");
     let plan = subscription.clone();
+    let unverified = format!("/organization/{other}/plan");
     let mut commerce = Server::start(move |req| match req.uri().path() {
         "/plan" => reply(200, r#"[{"id":"basic","concurrencyLimit":32}]"#),
         path if path == plan => reply(
             200,
             r#"{"plan":{"planId":"basic","entitlements":"active"}}"#,
+        ),
+        path if path == unverified => reply(
+            200,
+            r#"{"plan":{"planId":"basic","entitlements":"unknown"}}"#,
         ),
         _ => reply(404, "{}"),
     })
@@ -297,6 +426,7 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
         ("remover", org, "member", "{delete:boxes}"),
         ("admin", org, "operator", "{}"),
         ("peer", &other, "member", "{}"),
+        ("unverified", &other, "member", "{write:boxes}"),
         ("cold", org, "member", "{write:boxes}"),
         ("suspended", &paused, "member", "{write:boxes}"),
         ("nonmember", org, "outsider", "{write:boxes}"),
@@ -344,12 +474,13 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     let url = format!("{api}/boxes/000000000001");
     let config = |key: &str| http.get(format!("{api}/config")).bearer_auth(key);
     let create_id = Uuid::new_v4().to_string();
-    let create = |key: &str| {
+    let build_create = |key: &str, id: &str, cpus: u32, memory: u32, disk: u32| {
         http.post(format!("{api}/boxes"))
             .bearer_auth(key)
-            .header("Idempotency-Key", &create_id)
-            .json(&json!({"image":"alpine","cpus":2}))
+            .header("Idempotency-Key", id)
+            .json(&json!({"image":"alpine","cpus":cpus,"memory_mib":memory,"disk_size_gb":disk}))
     };
+    let create = |key: &str| build_create(key, &create_id, 2, 6144, 12);
     let stop_id = Uuid::new_v4().to_string();
     let stop = |key: &str| {
         http.post(format!("{url}/stop"))
@@ -360,8 +491,7 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     expect_error(http.get(&url), 401, "unauthorized").await?;
     for key in ["unknown", "expired", "suspended", "nonmember"] {
         expect_error(create(key), 401, "unauthorized").await?;
-        let digest = format!("{:x}", Sha256::digest(key.as_bytes()));
-        let credential = Key::Credential(&digest).name(&namespace)?;
+        let credential = credential_key(&namespace, key)?;
         assert_eq!(ttl(&clients.cache, &credential).await?, -2);
     }
     assert_eq!(config(writer).send().await?.status(), 200);
@@ -381,9 +511,7 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     let limits = Key::BoxLimits(org).name(&namespace)?;
     assert_eq!(ttl(&clients.cache, &limits).await?, -2);
     let queue = Queue::new(&namespace, org, "member", &create_id, &pod)?;
-    for key in [&queue.operation, &queue.limit, &queue.quota, &queue.index] {
-        assert_eq!(ttl(&clients.cache, key).await?, -2);
-    }
+    queue.check_absent(&clients.cache).await?;
     let intents: i64 = sqlx::query_scalar("SELECT count(*) FROM box_lifecycle_intent")
         .fetch_one(db)
         .await?;
@@ -403,11 +531,34 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     let (connection, request) = commerce.next().await;
     assert_eq!(request.uri().path(), subscription);
     expect_error(create(writer), 429, "resource_exhausted").await?;
+    queue.check_absent(&clients.cache).await?;
     for expected in ["/plan", &subscription] {
         let (id, request) = commerce.next().await;
         assert_eq!(request.uri().path(), expected);
         assert_eq!(id, connection);
     }
+    // Cross one configured limit at a time. The others are exactly at the boundary.
+    for (memory, disk) in [(6145, 12), (6144, 13)] {
+        let id = Uuid::new_v4().to_string();
+        let request = build_create(writer, &id, 1, memory, disk);
+        expect_error(request, 429, "resource_exhausted").await?;
+        Queue::new(&namespace, org, "member", &id, &pod)?
+            .check_absent(&clients.cache)
+            .await?;
+    }
+    let request = build_create("unverified", &create_id, 1, 1024, 10);
+    expect_error(request, 503, "commerce_unavailable").await?;
+    assert_eq!(
+        commerce.next().await.1.uri().path(),
+        format!("/organization/{other}/plan")
+    );
+    let entitlement = Key::Entitlements(&other).name(&namespace)?;
+    assert_eq!(ttl(&clients.cache, &entitlement).await?, -2);
+    Queue::new(&namespace, &other, "member", &create_id, &pod)?
+        .check_absent(&clients.cache)
+        .await?;
+    assert_eq!(calls.hold.load(Ordering::Relaxed), 0);
+    assert_eq!(calls.submit.load(Ordering::Relaxed), 0);
 
     let digest = format!("{:x}", Sha256::digest(b"reader"));
     let credential = Key::Credential(&digest).name(&namespace)?;
@@ -427,10 +578,26 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
         .bind(org)
         .execute(db)
         .await?;
+    // A delayed cache write can leave bytes on the shard past the embedded expiry.
+    account(db, "delayed", org, "member", "{}", Some(3000)).await?;
+    assert_eq!(config("delayed").send().await?.status(), 200);
+    let delayed = credential_key(&namespace, "delayed")?;
+    let delayed_expiry = deadline(&clients.cache, &delayed).await?;
+    let extend = redis::cmd("PEXPIRE").arg(&delayed).arg(15_000).clone();
+    let extended = clients.cache.pipeline(vec![extend], Effect::Write).await?;
+    assert_eq!(redis::from_redis_value::<i64>(&extended[0])?, 1);
     account(db, "short", org, "member", "{}", Some(3000)).await?;
     assert_eq!(config("short").send().await?.status(), 200);
     let short_hash = format!("{:x}", Sha256::digest(b"short"));
     let short = Key::Credential(&short_hash).name(&namespace)?;
+    let primary_expiry: i64 = sqlx::query_scalar(
+        r#"SELECT floor(extract(epoch FROM "expiresAt") * 1000)::bigint FROM api_key WHERE "keyHash"=$1"#,
+    )
+    .bind(&short_hash)
+    .fetch_one(db)
+    .await?;
+    let short_expiry = deadline(&clients.cache, &short).await?;
+    assert_eq!(short_expiry, u64::try_from(primary_expiry)?);
     let short_ttl = ttl(&clients.cache, &short).await?;
     assert!((1..=3000).contains(&short_ttl));
     let expires = Instant::now() + Wait::from_millis(short_ttl as u64 + 25);
@@ -438,8 +605,10 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     sleep(Wait::from_secs(1)).await;
     assert_eq!(config("reader").send().await?.status(), 200);
     assert_eq!(config("short").send().await?.status(), 200);
+    assert_eq!(deadline(&clients.cache, &short).await?, short_expiry);
     assert!((1..short_ttl).contains(&ttl(&clients.cache, &short).await?));
     expect_error(create(writer), 429, "resource_exhausted").await?;
+    queue.check_absent(&clients.cache).await?;
     let key_left = ttl(&clients.cache, &credential).await?;
     let limit_left = ttl(&clients.cache, &limits).await?;
     assert_eq!(deadline(&clients.cache, &credential).await?, reader_expiry);
@@ -447,8 +616,12 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     assert!((1..key_ttl).contains(&key_left));
     assert!((1..limit_ttl).contains(&limit_left));
     sleep_until(expires).await;
+    check_expired(&clients.cache, &short, short_expiry).await?;
     expect_error(config("short"), 401, "unauthorized").await?;
     assert_eq!(ttl(&clients.cache, &short).await?, -2);
+    let (now, remaining) = cache_time_and_ttl(&clients.cache, &delayed).await?;
+    assert!(now >= delayed_expiry && remaining > 0);
+    expect_error(config("delayed"), 401, "unauthorized").await?;
 
     // Each request must reach the scheduler and record its own lifecycle intent.
     // There is no Runner to start a Box or accept a Stop or Delete.
@@ -480,8 +653,8 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
         assert_eq!(intent, desired);
     }
     sleep_until(original_expiry).await;
-    assert_eq!(ttl(&clients.cache, &credential).await?, -2);
-    assert_eq!(ttl(&clients.cache, &limits).await?, -2);
+    check_expired(&clients.cache, &credential, reader_expiry).await?;
+    check_expired(&clients.cache, &limits, limit_expiry).await?;
     expect_error(config("reader"), 401, "unauthorized").await?;
     expect_error(config("short"), 401, "unauthorized").await?;
     // A fresh account limit admits the original two-CPU request.
@@ -497,9 +670,12 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
 
     let before = calls.bind.load(Ordering::Relaxed);
     let scheduled = calls.schedule.load(Ordering::Relaxed);
+    let cold = credential_key(&namespace, "cold")?;
+    assert_eq!(ttl(&clients.cache, &cold).await?, -2);
     clients.db.close().await?;
     assert_eq!(config(writer).send().await?.status(), 200);
     expect_error(create("cold"), 503, "scheduler_unavailable").await?;
+    assert_eq!(ttl(&clients.cache, &cold).await?, -2);
     assert_eq!(calls.bind.load(Ordering::Relaxed), before);
     assert_eq!(calls.schedule.load(Ordering::Relaxed), scheduled);
     assert_eq!(calls.hold.load(Ordering::Relaxed), 0);
@@ -523,7 +699,7 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     let mut restored = local(dir.path())?;
     restored.db = schema.url.clone();
     restored.pool.env = namespace.clone();
-    restored.settings.environment = namespace;
+    restored.settings.environment = namespace.clone();
     restored.public = commerce.url.clone();
     restored.internal = balances.url.clone();
     let clients = Clients::connect(&restored).await?;
@@ -531,10 +707,14 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     let servers = Listeners::bind(&boxes, ingress).await?;
     let http = ca.http(servers.https_addr())?;
     let url = format!("https://{API}:{}/v1/config", servers.https_addr().port());
-    assert_eq!(
-        http.get(url).bearer_auth("cold").send().await?.status(),
-        200
-    );
+    let fresh = Uuid::new_v4().to_string();
+    account(clients.db.pool(), &fresh, org, "member", "{}", None).await?;
+    for key in ["cold", &fresh] {
+        let credential = credential_key(&namespace, key)?;
+        assert_eq!(ttl(&clients.cache, &credential).await?, -2);
+        assert_eq!(http.get(&url).bearer_auth(key).send().await?.status(), 200);
+        assert!((1..=30_000).contains(&ttl(&clients.cache, &credential).await?));
+    }
     drop(servers);
     boxes.shutdown().await;
     clients.shutdown().await?;

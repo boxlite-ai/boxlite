@@ -249,10 +249,21 @@ mod tests {
                 && !Role::Ops.allows("set-stable")
                 && !Role::Release.allows("scale")
         );
-        assert_eq!(
-            decide("scale", &cmd, &state, Some(&i), 0)?.result["target"],
-            100
-        );
+        for (action, kind) in [("reserve", "floor"), ("scale", "takeover")] {
+            let change = decide(action, &cmd, &state, Some(&i), 0)?;
+            assert_eq!(change.result["target"], 100);
+            let mut snapshot = state.clone();
+            snapshot.plans.push(crate::plan_store::Plan {
+                spec: change.plan.unwrap(),
+                status: "active".into(),
+                summary: change.result,
+                revision: 1,
+            });
+            assert!(!snapshot.has_inflight());
+            assert_eq!(snapshot.manual(kind, 49), Some(100));
+            assert_eq!(snapshot.manual(kind, 50), None);
+            assert!(!snapshot.plans.is_empty());
+        }
         i.instances = 1;
         assert!(decide("set-stable", &cmd, &state, Some(&i), 0).is_err());
         i.instances = 0;

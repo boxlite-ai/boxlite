@@ -39,6 +39,50 @@ fn credentials() -> Result<Vec<(Role, [u8; 32])>> {
 
 type Reply = (u16, Value);
 
+#[test]
+fn distinct_credentials_require_24_utf8_bytes_per_role() {
+    use std::{env, process::Command};
+
+    // Exercise the startup reader without changing the parent test process's environment.
+    if let Ok(expected) = env::var("CP_TEST_CREDENTIALS_VALID") {
+        assert_eq!(credentials().is_ok(), expected == "true");
+        return;
+    }
+    let names = ["READ", "OPS", "RELEASE"];
+    let tokens = ["a".repeat(24), "b".repeat(24), "é".repeat(12)];
+    let check = |index: usize, value: Option<&str>, valid: bool| {
+        let mut child = Command::new(env::current_exe().unwrap());
+        child
+            .env_clear()
+            .args([
+                "--exact",
+                "admin::http::distinct_credentials_require_24_utf8_bytes_per_role",
+            ])
+            .env("CP_TEST_CREDENTIALS_VALID", valid.to_string());
+        for (i, name) in names.iter().enumerate() {
+            if let Some(token) = if i == index {
+                value
+            } else {
+                Some(tokens[i].as_str())
+            } {
+                child.env(format!("CP_SCALER_{name}_TOKEN"), token);
+            }
+        }
+        let output = child.output().unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed")
+        );
+    };
+    for (i, token) in tokens.iter().enumerate() {
+        check(i, Some(token), true);
+        check(i, None, false);
+        check(i, Some(&tokens[(i + 1) % 3]), false);
+        check(i, Some(&"c".repeat(23)), false);
+        check(i, Some(&format!("{token} ")), false);
+        check(i, Some(&format!(" {token}")), false);
+    }
+}
+
 impl<V: Verifier> Endpoint<V> {
     async fn handle(&self, request: Request<Incoming>) -> Reply {
         let (parts, body) = request.into_parts();
