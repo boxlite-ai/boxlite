@@ -1,4 +1,4 @@
-//! The rig uses an in-memory runtime, fixed host samples and test identities.
+//! In-memory runtime for the ordinary suite and fixed samples for both runtimes.
 //! Registration, TCP, admission, SQLite and capacity reporting use cp-runner.
 use boxlite_rest::BoxOptions;
 use cp_runner::next::{

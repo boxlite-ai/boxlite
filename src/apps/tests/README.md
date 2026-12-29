@@ -9,6 +9,7 @@ service-to-service imports out of production code.
 | [clickhouse](tests/clickhouse.rs) | Disposable tables from the pinned exporter schema, trace filters and metric units |
 | [collector](tests/collector.rs) | OTLP export, log and span correlation, gauges and redaction |
 | [box_lifecycle](tests/box_lifecycle.rs) | Rust SDK and HTTP through the typed Runner, host ledger, SQLite admission and PostgreSQL. Includes lost poll and commit replies |
+| [api_runner_kvm](tests/api_runner_kvm.rs) | HTTP lifecycle through Runner, native KVM boots and QCOW2 persistence. Run separately with `make cp-api-runner-kvm` |
 | [sdk_runner_flow](tests/sdk_runner_flow.rs) | REST SDK, API admission, RPC, simulated Runner, PostgreSQL commit and correlated telemetry |
 
 Run `make cp-test CRATE=cp-integration-tests` from the repository root for
@@ -18,9 +19,9 @@ that require [isolated services](../local/README.md).
 ### Native scheduling checks
 
 The lifecycle harness runs the API and Runner over loopback TCP. It uses
-real SQLite journals and disposable PostgreSQL and cache services. The
-test provides an in-memory runtime, fixed host samples, credentials and
-provisioning inventory.
+real SQLite journals and disposable PostgreSQL and cache services.
+`box_lifecycle` uses an in-memory runtime so it can inject faults and
+control when an operation finishes.
 
 The [test harness](tests/support/mod.rs) binds the RPC port before registration
 and keeps it open so other tests cannot claim it. Each connection
@@ -51,6 +52,36 @@ request open while a second API finishes the cancellation.
 | 2 | The test signals local workers to stop, then releases the write while they drain. | Can claim the cancellation once it appears. |
 | 3 | The queue is full. The proxy holds the final write until it sees the same result. | Saves `Done` for the rejection. |
 | 4 | The original request returns 429 `queue_full`. | Replays 429 `queue_full` for the same key. |
+
+### HTTP lifecycle on Linux KVM
+
+Prepare the [native Runner prerequisites](../runner/README.md#runner-on-linux-kvm),
+including `make cp-native-runtime` and `RUNNER_CGROUP_PARENT`. From the
+repository root, start the [local stack](../local/README.md) with just
+PostgreSQL and Valkey through Envoy:
+
+```sh
+make cp-local-up CP_GROUP=autoscaler
+make cp-api-runner-kvm
+make cp-local-down
+```
+
+If you already have disposable services with the migrations applied, set
+`CP_DATABASE_URL` and `CP_VALKEY_URL` to their `127.0.0.1` endpoints with
+explicit ports and run only the middle command. Use the Envoy port for Valkey.
+
+The test creates an Alpine Box over HTTP and saves its Linux boot ID inside
+the guest. After Stop, the instance cgroup must be empty, CPU and memory
+released, and the QCOW2 v3 disk retained. Start must reuse the instance:
+the saved ID must survive while the current boot ID changes. Forced Delete
+must remove the instance directory and leave no allocated resources or
+unconfirmed results. A subsequent GET must return 404. The guest probe
+only connects to the socket of the instance recorded by the API.
+
+The [harness](tests/support/mod.rs) supplies test identities and inventory,
+fixed host samples and a loopback Commerce service. Search for
+`TODO(api-runner-kvm)` there to replace these inputs. The KVM target requires
+one passing test. Ordinary `cp-test` and `cp-api` runs exclude it.
 
 ## Telemetry
 

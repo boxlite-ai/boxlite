@@ -16,6 +16,7 @@ help:
 	@echo ""
 	@echo "  New control plane:"
 	@echo "    make cp-runner-kvm          - Verify Runner boot, disk persistence and cleanup on Linux KVM"
+	@echo "    make cp-api-runner-kvm      - Run the HTTP Box lifecycle through Runner on Linux KVM"
 	@echo "    make cp-runner-nested-kvm   - Verify Runner authorization and child Linux boots on nested KVM"
 	@echo "    make cp-scaler-ha-test      - Lease and PostgreSQL handoff with fake Compute"
 	@echo "    make cp-scaler-policy-test  - Scaling decisions and isolated Envoy integration"
