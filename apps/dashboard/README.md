@@ -1561,10 +1561,11 @@ shows $187.50 and **Credit used** shows $62.50. Unused credit expires at the
 end of each cycle. Unlimited plans show **Unlimited** and omit the credit meter.
 
 **Settled cost** shows credit consumed by source. **Chart** plots the last 30
-days with Plan in light blue, Grant in gray and Purchase in navy. Shading fades
-toward the zero line. Where the fills overlap, each curve still shows its own
-source's daily amount. Use the left and right arrow keys on the chart to inspect
-a day. **List** loads the last 24 hours and shows each hour's amounts.
+days. Plan uses the theme's primary color, matching the selected plan in
+Billing. Grant stays cyan and Purchase stays gray in both themes. Shading
+fades toward zero. Overlapping fills preserve each source's daily amount.
+Use the left and right arrow keys on the chart to inspect a day. **List** loads
+the last 24 hours and shows each hour's amounts.
 
 | Source | Credit used | Field in `GET /organization/:id/usage/series` (cents) |
 | --- | --- | --- |

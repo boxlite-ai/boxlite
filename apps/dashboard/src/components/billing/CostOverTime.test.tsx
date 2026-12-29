@@ -52,10 +52,10 @@ describe('CostOverTime', () => {
     document.body.innerHTML = ''
   })
 
-  it('shades each daily curve with its own source color fading toward zero', () => {
+  it('uses the theme primary color for Plan and fixed colors for Grant and Purchase curves and fills', () => {
     act(() => root.render(<CostOverTime />))
     const chart = getByRole(document.body, 'application')
-    const colors = ['#98e2fc', '#8c919b', '#081725']
+    const colors = ['hsl(var(--primary))', '#00b0f2', '#8c919b']
     const curves = chart.querySelectorAll('.recharts-area-curve')
     expect(Array.from(curves, (curve) => curve.getAttribute('stroke'))).toEqual(colors)
     const gradients = chart.querySelectorAll('linearGradient')

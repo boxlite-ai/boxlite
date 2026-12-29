@@ -27,9 +27,9 @@ function creditSeries(label: string, color: string) {
 }
 
 const chartConfig = {
-  creditFromSubscription: creditSeries('Plan', '#98e2fc'),
-  creditFromGrant: creditSeries('Grant', '#8c919b'),
-  creditFromPurchase: creditSeries('Purchase', '#081725'),
+  creditFromSubscription: creditSeries('Plan', 'hsl(var(--primary))'),
+  creditFromGrant: creditSeries('Grant', '#00b0f2'),
+  creditFromPurchase: creditSeries('Purchase', '#8c919b'),
 } satisfies ChartConfig
 
 const sources = Object.keys(chartConfig) as (keyof typeof chartConfig)[]
@@ -177,11 +177,6 @@ export function CostOverTime() {
                     type="monotoneX"
                     stroke={chartConfig[key].color}
                     fill={`url(#${gradientId}-${key})`}
-                    className={
-                      key === 'creditFromPurchase'
-                        ? 'dark:[&_.recharts-area-curve]:drop-shadow-[0_-1px_0_hsl(var(--muted-foreground)/0.8)]'
-                        : undefined
-                    }
                     strokeWidth={2}
                     dot={buckets.length === 1}
                     activeDot={{ stroke: 'hsl(var(--muted-foreground))', strokeWidth: 1 }}
