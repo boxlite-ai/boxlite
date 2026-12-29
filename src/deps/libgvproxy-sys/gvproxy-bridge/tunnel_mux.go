@@ -56,6 +56,8 @@ func dialFirstTunnel(dial func(ctx context.Context, addr string) (net.Conn, erro
 			return
 		}
 		defer conn.Close()
+		stop := context.AfterFunc(r.Context(), func() { conn.Close() })
+		defer stop()
 		if err := bufrw.Flush(); err != nil {
 			guest.Close()
 			return
@@ -67,6 +69,6 @@ func dialFirstTunnel(dial func(ctx context.Context, addr string) (net.Conn, erro
 		// Same relay as gvproxy's /tunnel, fed the connection dialed above.
 		(&tcpproxy.DialProxy{
 			DialContext: func(context.Context, string, string) (net.Conn, error) { return guest, nil },
-		}).HandleConn(conn)
+		}).HandleConnContext(r.Context(), conn)
 	}
 }

@@ -399,6 +399,7 @@ func (s *shaperStats) snapshot() shaperSnapshot {
 type shapedConn struct {
 	probes  probeClock
 	writeMu sync.Mutex
+	writers sync.WaitGroup
 	net.Conn
 
 	// Nil in an unlimited direction; that side then passes through untouched.
@@ -459,12 +460,12 @@ func newShapedConn(conn net.Conn, prefixLen int, cfg *RateLimitConfig, now func(
 		queueBytes, queueFrames := queueBounds(cfg.RX)
 		c.maxQueueBytes = queueBytes
 		c.queue = make(chan queuedFrame, queueFrames)
-		go c.pace(c.queue)
+		c.writers.Go(func() { c.pace(c.queue) })
 		// Only a managed native route needs a second pacer. Both share one
 		// frame and byte budget, token bucket and physical writer.
 		c.nativeQueue = sync.OnceValue(func() chan queuedFrame {
 			q := make(chan queuedFrame, queueFrames)
-			go c.pace(q)
+			c.writers.Go(func() { c.pace(q) })
 			return q
 		})
 	}
@@ -871,6 +872,10 @@ func (c *shapedConn) drain(queue <-chan queuedFrame) {
 		}
 	}
 }
+
+// Call after Close and switch disconnect, once no more writes can start
+// the lazy native pacer. Joining inside Close would hold the switch locks.
+func (c *shapedConn) waitWriters() { c.writers.Wait() }
 
 // Close must never wait for the pacer.
 //

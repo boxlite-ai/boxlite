@@ -27,11 +27,15 @@ import (
 
 // UDPWithFilter applies pre-NAT policy, then chooses the snapshot's relay.
 func UDPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
-	natLock *sync.Mutex, snapshot snapshotSource) func(stack.TransportEndpointID, *stack.PacketBuffer) bool {
+	natLock *sync.Mutex, snapshot snapshotSource, flows *networkWork) func(stack.TransportEndpointID, *stack.PacketBuffer) bool {
 
-	upstream := forwarder.UDP(s, nat, natLock)
+	upstream := forwarder.UDPWithWorkers(s, nat, natLock, &flows.workers)
 	blocked := newBlockedDestinationLog()
 	return func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
+		if !flows.enter() {
+			return true
+		}
+		defer flows.workers.Done()
 		current := snapshot()
 		if current.ingressClosed() {
 			return true
@@ -60,24 +64,25 @@ func UDPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 			if dialer.guard.denies(target.PolicyIP) || dialer.guard.denies(target.ConnectionIP) {
 				return true
 			}
-			dialer.nativeUDP.forward(s, id, pkt, target, func(ctx context.Context, destination egressTarget) (net.Conn, error) {
+			dialer.nativeUDP.forward(s, id, pkt, target, &flows.workers, func(ctx context.Context, destination egressTarget) (net.Conn, error) {
 				return dialer.dialTarget(ctx, "udp", destination)
 			})
 			return true
 		}
-		if filter == nil {
-			return upstream.HandlePacket(id, pkt)
-		}
+
 		// Policy sees the pre-NAT destination, matching the TCP path
 		// (resolveTCPDestination, forked_tcp.go:83). Upstream applies NAT
 		// itself once the datagram is allowed through.
-		if !udpDestinationAllowed(id.LocalAddress, id.LocalPort, filter) {
+		if filter != nil && !udpDestinationAllowed(id.LocalAddress, id.LocalPort, filter) {
 			blocked.note(id.LocalAddress, id.LocalPort)
 			// Consumed: a silent drop. Returning false would make gVisor
 			// emit ICMP port-unreachable, handing the guest a probe oracle.
 			return true
 		}
-		return upstream.HandlePacket(id, pkt)
+		// The pinned UDP forwarder retains the request independently of its endpoint.
+		handled := upstream.HandlePacket(id, pkt)
+		pkt.DecRef()
+		return handled
 	}
 }
 

@@ -4,6 +4,8 @@
 
 BoxLite provides isolated networking with optional outbound secret header injection.
 
+## Details
+
 BoxLite supports pluggable network backends for Box connectivity. During network
 setup, the guest leaves the virtual network device's MTU unchanged instead of
 forcing it to 1500 bytes. The guest and its containers use the MTU already set
@@ -18,7 +20,7 @@ User-mode networking based on gVisor's network stack.
 ```text
 Box                    gvproxy                  Internet
 ┌──────┐              ┌───────┐              ┌──────────┐
-│ eth0 │◄────vsock───▶│       │◄────TCP/UDP─▶│          │
+│ eth0 │◄──Unix sock─▶│       │◄────TCP/UDP─▶│          │
 └──────┘              │ NAT   │              │ External │
                       │ DHCP  │              │ Services │
                       │ DNS   │              └──────────┘
@@ -32,6 +34,22 @@ Box                    gvproxy                  Internet
 - Local one-shot service tunnels
 - Built-in DHCP and DNS
 - Network metrics (bytes sent/received)
+
+### Network lifetime
+
+Each Box has its own routing, DNS, policy and host port bindings. When gvproxy
+releases a network, it stops accepting connections, closes its sockets and
+waits for that network's workers.
+
+```text
+Stop B       close listeners and connections ──► join workers ──► release names
+Restart B    ◄────────── ports and paths still in use ─────────► bind again
+Box A        ────────────────── existing connections continue ──────────────►
+```
+
+A restart can reuse its ports once cleanup
+finishes. A socket replaced by another listener stays in place and causes
+the next bind to fail.
 
 ### Secret injection certificates
 

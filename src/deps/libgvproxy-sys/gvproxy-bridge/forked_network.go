@@ -40,17 +40,18 @@ func installOutboundHandlers(
 	snapshot snapshotSource,
 	ca *BoxCA,
 	secretMatcher *SecretHostMatcher,
+	flows *networkWork,
 ) error {
 	// One NAT table and one lock shared by both transports, matching
 	// upstream's addServices (services.go:23-30).
 	nat := natTable(config)
 	var natLock sync.Mutex
 
-	tcpFwd := TCPWithFilter(s, nat, &natLock, ec2MetadataAccess, snapshot, ca, secretMatcher)
+	tcpFwd := TCPWithFilter(s, nat, &natLock, ec2MetadataAccess, snapshot, ca, secretMatcher, flows)
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
 	logrus.Info("allowNet TCP: handler overridden with SNI-inspecting forwarder")
 
-	s.SetTransportProtocolHandler(udp.ProtocolNumber, UDPWithFilter(s, nat, &natLock, snapshot))
+	s.SetTransportProtocolHandler(udp.ProtocolNumber, UDPWithFilter(s, nat, &natLock, snapshot, flows))
 	logrus.Info("allowNet UDP: handler overridden with allowlist-checking forwarder")
 
 	return installOutboundModeGate(s, snapshot)

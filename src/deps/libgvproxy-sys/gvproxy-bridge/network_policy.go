@@ -66,6 +66,7 @@ func (cfg *GvproxyConfig) UnmarshalJSON(data []byte) error {
 }
 
 type egressTransport struct {
+	ctx           context.Context
 	link          *guestLink
 	resolveFamily familyResolver
 	resolve       resolveFunc
@@ -98,6 +99,7 @@ func nicFailureRetry(previous, attempted outboundPolicy) nicRetryMode {
 // One controller owns policy replacement for both transports and the NIC.
 // Forwarders capture immutable snapshots. Managed updates also retire the previous UDP relay.
 type outboundPolicyController struct {
+	flows          networkWork
 	mu             sync.Mutex
 	transport      egressTransport
 	publication    sync.Mutex
@@ -135,6 +137,10 @@ func newOutboundPolicyController(vn *virtualnetwork.VirtualNetwork, config *type
 		return nil, fmt.Errorf("policy updates require one guest NIC, got %d", len(nics))
 	}
 	p := &outboundPolicyController{config: config, guestIP: guestIP, stack: s, nicOps: s, transport: transport}
+	p.flows.ctx = transport.ctx
+	if p.flows.ctx == nil {
+		p.flows.ctx = context.Background()
+	}
 	for id := range nics {
 		p.nic = id
 	}
@@ -143,7 +149,7 @@ func newOutboundPolicyController(vn *virtualnetwork.VirtualNetwork, config *type
 		return nil, err
 	}
 	p.publish(snapshot, "pending")
-	if err := installOutboundHandlers(p.stack, config, config.Ec2MetadataAccess, p.active.Load, ca, secrets); err != nil {
+	if err := installOutboundHandlers(p.stack, config, config.Ec2MetadataAccess, p.active.Load, ca, secrets, &p.flows); err != nil {
 		return nil, err
 	}
 	if initial.Mode == "disabled" {

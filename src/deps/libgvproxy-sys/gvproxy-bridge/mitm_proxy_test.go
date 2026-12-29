@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"fmt"
@@ -18,6 +19,92 @@ import (
 	"golang.org/x/net/http2"
 	"golang.org/x/sync/errgroup"
 )
+
+func TestMitmHTTP1Upgrade(t *testing.T) {
+	addr, stop := startTestUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
+		c, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(5 * time.Second))
+		fmt.Fprint(rw, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n")
+		rw.Flush()
+		_, _ = io.Copy(c, rw.Reader)
+	})
+	defer stop()
+	ca := newTestCA(t)
+	roots, err := ca.CACertPool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	guest, proxy := net.Pipe()
+	defer guest.Close()
+	guest.SetDeadline(time.Now().Add(3 * time.Second))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		mitmAndForward(proxy, "api.example.com", dialTo(addr), ca, nil, &tls.Config{InsecureSkipVerify: true})
+	}()
+	client := tls.Client(guest, &tls.Config{ServerName: "api.example.com", RootCAs: roots})
+	req, err := http.NewRequest("GET", "https://api.example.com/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "echo")
+	if err := req.Write(client); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(client)
+	resp, err := http.ReadResponse(reader, req)
+	if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("upgrade: %v, %v", resp, err)
+	}
+	defer resp.Body.Close()
+	for _, msg := range []string{"first\n", "second\n"} {
+		if _, err := io.WriteString(client, msg); err != nil {
+			t.Fatal(err)
+		}
+		if echo, err := reader.ReadString('\n'); err != nil || echo != msg {
+			t.Fatalf("lost relay after HTTP upgrade: %q, %v", echo, err)
+		}
+	}
+	guest.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("relay survived guest disconnect")
+	}
+}
+
+func TestMitmHTTP1ReleasesServerAfterHandshake(t *testing.T) {
+	ca := newTestCA(t)
+	roots, err := ca.CACertPool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	guest, proxy := net.Pipe()
+	defer guest.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		mitmAndForward(proxy, "api.example.com", nil, ca, nil)
+	}()
+	conn := tls.Client(guest, &tls.Config{ServerName: "api.example.com", RootCAs: roots})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := conn.HandshakeContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+	guest.Close()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("HTTP/1.1 server still waiting for another guest connection")
+	}
+}
 
 // startTestUpstream starts a local HTTPS server that uses the provided handler.
 // Returns the server, its address (host:port), and a cleanup function.

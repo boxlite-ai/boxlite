@@ -36,6 +36,8 @@ pub(crate) mod link;
 #[cfg(feature = "gvproxy")]
 mod logging;
 mod services;
+mod sockets;
+pub(crate) use sockets::prepare_embedded;
 mod stats;
 
 // Re-export public API

@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"sync"
 	"time"
 
 	logrus "github.com/sirupsen/logrus"
@@ -22,6 +23,12 @@ var upstreamDialTimeout = 30 * time.Second
 // to, never to an address the guest picked.
 // upstreamTLSConfig overrides the TLS config for upstream connections (nil = system defaults).
 func mitmAndForward(guestConn net.Conn, hostname string, dial upstreamDial, ca *BoxCA, secrets []SecretConfig, upstreamTLSConfig ...*tls.Config) {
+	mitmAndForwardContext(context.Background(), guestConn, hostname, dial, ca, secrets, upstreamTLSConfig...)
+}
+
+func mitmAndForwardContext(parent context.Context, guestConn net.Conn, hostname string, dial upstreamDial, ca *BoxCA, secrets []SecretConfig, upstreamTLSConfig ...*tls.Config) {
+	lifetime, cancel := context.WithCancel(parent)
+	defer cancel()
 	cert, err := ca.GenerateHostCert(hostname)
 	if err != nil {
 		logrus.WithError(err).WithField("hostname", hostname).Error("MITM: cert generation failed")
@@ -40,7 +47,11 @@ func mitmAndForward(guestConn net.Conn, hostname string, dial upstreamDial, ca *
 		ForceAttemptHTTP2: true,
 		TLSClientConfig:   resolveUpstreamTLS(hostname, upstreamTLSConfig...),
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			conn, err := dial(ctx)
+			dialCtx, stopDial := context.WithCancel(ctx)
+			defer stopDial()
+			stop := context.AfterFunc(lifetime, stopDial)
+			defer stop()
+			conn, err := dial(dialCtx)
 			if err == nil {
 				bindCloudPeer(conn, guestConn)
 			}
@@ -48,6 +59,7 @@ func mitmAndForward(guestConn net.Conn, hostname string, dial upstreamDial, ca *
 		},
 	}
 
+	defer upstreamTransport.CloseIdleConnections()
 	proxy := &httputil.ReverseProxy{
 		// Rewrite runs after hop-by-hop headers are stripped, so a guest's
 		// `Connection: Authorization` cannot remove an injected header.
@@ -72,7 +84,7 @@ func mitmAndForward(guestConn net.Conn, hostname string, dial upstreamDial, ca *
 		},
 	}
 
-	if err := tlsGuest.Handshake(); err != nil {
+	if err := tlsGuest.HandshakeContext(lifetime); err != nil {
 		logrus.WithError(err).WithField("hostname", hostname).Debug("MITM: TLS handshake failed")
 		guestConn.Close()
 		return
@@ -80,24 +92,38 @@ func mitmAndForward(guestConn net.Conn, hostname string, dial upstreamDial, ca *
 
 	if tlsGuest.ConnectionState().NegotiatedProtocol == "h2" {
 		h2srv := &http2.Server{}
-		h2srv.ServeConn(tlsGuest, &http2.ServeConnOpts{Handler: proxy})
+		h2srv.ServeConn(tlsGuest, &http2.ServeConnOpts{Handler: proxy, Context: lifetime})
 	} else {
-		// HTTP/1.1: use http.Server with a proper shutdown mechanism.
-		// After the single connection closes, shut down the server to avoid
-		// leaking a goroutine blocked in Accept().
+		// Wake the second Accept when the only HTTP/1.1 connection ends.
 		listener := newSingleConnListener(tlsGuest)
-		srv := &http.Server{Handler: proxy}
-		srv.Serve(listener) //nolint:errcheck
-		// Serve returns when the connection closes — shut down to release resources
-		srv.Close()
+		var handlers sync.WaitGroup
+		srv := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				handlers.Add(1)
+				defer handlers.Done()
+				proxy.ServeHTTP(w, req)
+			}),
+			BaseContext: func(net.Listener) context.Context { return lifetime },
+			ConnState: func(_ net.Conn, state http.ConnState) {
+				if state == http.StateClosed || state == http.StateHijacked {
+					listener.Close()
+				}
+			},
+		}
+		_ = srv.Serve(listener)
+		// Hijack stops HTTP admission while the handler still relays both
+		// directions. Preserve its request context until the relay exits.
+		handlers.Wait()
+		_ = srv.Close()
 	}
 }
 
 // singleConnListener serves exactly one pre-accepted connection as a net.Listener.
 type singleConnListener struct {
-	ch     chan net.Conn
-	addr   net.Addr
-	closed chan struct{}
+	ch        chan net.Conn
+	addr      net.Addr
+	closed    chan struct{}
+	closeOnce sync.Once
 }
 
 func newSingleConnListener(conn net.Conn) *singleConnListener {
@@ -120,11 +146,7 @@ func (l *singleConnListener) Accept() (net.Conn, error) {
 }
 
 func (l *singleConnListener) Close() error {
-	select {
-	case <-l.closed:
-	default:
-		close(l.closed)
-	}
+	l.closeOnce.Do(func() { close(l.closed) })
 	return nil
 }
 

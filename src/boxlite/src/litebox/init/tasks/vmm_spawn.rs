@@ -193,6 +193,10 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
             None
         };
 
+        if let Some(network) = &instance_spec.network_backend_spec {
+            crate::net::gvproxy::prepare_embedded(&network.socket_path).await?;
+        }
+
         let (vm, mut ctx) = if inputs.checkpoint_restore {
             let controller = build_controller(&box_id, &inputs)?;
             let pinned = disks.take().ok_or_else(|| {
