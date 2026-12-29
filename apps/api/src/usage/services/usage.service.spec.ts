@@ -417,7 +417,7 @@ describe('UsageService.handleBoxResourcesUpdate', () => {
     })
     const effectiveAt = new Date('2026-11-27T00:01:00Z')
     const { service, transactionalEntityManager } = makeService([previous])
-    const current = { ...started, cpu: 6, organizationId: 'org-2', region: 'eu' }
+    const current = { ...started, organizationId: 'org-2', region: 'eu' }
     transactionalEntityManager.findOne.mockResolvedValueOnce(current)
 
     await service.handleBoxResourcesUpdate(new BoxResourcesUpdatedEvent(started, effectiveAt))
@@ -426,13 +426,24 @@ describe('UsageService.handleBoxResourcesUpdate', () => {
     expect(transactionalEntityManager.save).toHaveBeenLastCalledWith(
       expect.objectContaining({
         boxId: box.id,
-        cpu: 6,
+        cpu: 4,
         organizationId: 'org-2',
         region: 'eu',
         startAt: effectiveAt,
         endAt: null,
       }),
     )
+  })
+
+  it('ignores a delayed 4 CPU event after a newer resize to 6 CPUs', async () => {
+    const previous = Object.assign(openPeriod(), { startAt: new Date('2026-11-27T00:00:00Z') })
+    const { service, transactionalEntityManager } = makeService([previous])
+    transactionalEntityManager.findOne.mockResolvedValueOnce({ ...started, cpu: 6 })
+
+    await service.handleBoxResourcesUpdate(new BoxResourcesUpdatedEvent(started, new Date('2026-11-27T00:01:00Z')))
+
+    expect(previous.endAt).toBeNull()
+    expect(transactionalEntityManager.save).not.toHaveBeenCalled()
   })
 })
 

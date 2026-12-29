@@ -118,7 +118,7 @@ func boxStartedAt(box sdkboxlite.BoxInfo) *time.Time {
 }
 
 func (s *BoxSyncService) GetRemoteBoxStates(ctx context.Context) (map[string]apiclient.BoxState, error) {
-	snapshots, err := s.getRemoteBoxSnapshots(ctx, false)
+	snapshots, _, err := s.getRemoteBoxSnapshots(ctx, false)
 	if err != nil {
 		return nil, err
 	}
@@ -129,25 +129,22 @@ func (s *BoxSyncService) GetRemoteBoxStates(ctx context.Context) (map[string]api
 	return states, nil
 }
 
-func (s *BoxSyncService) getRemoteBoxSnapshots(ctx context.Context, includeStopped bool) (map[string]remoteBoxSnapshot, error) {
+func (s *BoxSyncService) getRemoteBoxSnapshots(ctx context.Context, includeStopped bool) (map[string]remoteBoxSnapshot, bool, error) {
 	remoteBoxes, err := s.fetchRunnerBoxes(ctx, string(apiclient.BOXSTATE_STARTED), true)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get boxes from API: %w", err)
+		return nil, false, fmt.Errorf("failed to get boxes from API: %w", err)
 	}
 
+	stoppedFetched := false
 	if includeStopped {
 		stopped, stoppedErr := s.fetchRunnerBoxes(ctx, string(apiclient.BOXSTATE_STOPPED), true)
 		if stoppedErr != nil {
-			s.log.WarnContext(
-				ctx,
-				"Stopped box startup query unavailable; will retry next cycle",
-				"error", stoppedErr,
-			)
+			s.log.WarnContext(ctx, "Stopped box startup query unavailable; will retry next cycle")
 		} else {
 			for boxId, snap := range stopped {
 				remoteBoxes[boxId] = snap
 			}
-			s.stoppedSynced = true
+			stoppedFetched = true
 		}
 	}
 
@@ -162,13 +159,13 @@ func (s *BoxSyncService) getRemoteBoxSnapshots(ctx context.Context, includeStopp
 			"Transitional box query unavailable; skipping start confirmation this cycle",
 			"error", err,
 		)
-		return remoteBoxes, nil
+		return remoteBoxes, stoppedFetched, nil
 	}
 	for boxId, snap := range transitional {
 		remoteBoxes[boxId] = snap
 	}
 
-	return remoteBoxes, nil
+	return remoteBoxes, stoppedFetched, nil
 }
 
 func (s *BoxSyncService) fetchRunnerBoxes(
@@ -276,11 +273,16 @@ func (s *BoxSyncService) PerformSync(ctx context.Context) error {
 		return fmt.Errorf("failed to get local container states: %w", err)
 	}
 
-	remoteSnapshots, err := s.getRemoteBoxSnapshots(ctx, !s.stoppedSynced)
+	remoteSnapshots, stoppedFetched, err := s.getRemoteBoxSnapshots(ctx, !s.stoppedSynced)
 	if err != nil {
 		return fmt.Errorf("failed to get remote box states: %w", err)
 	}
 
+	var freshStates map[string]localContainerState
+	var freshErr error
+	recheckLoaded := false
+
+	stoppedFailed := false
 	syncCount := 0
 	for boxId, local := range localStates {
 		remote, exists := remoteSnapshots[boxId]
@@ -297,6 +299,26 @@ func (s *BoxSyncService) PerformSync(ctx context.Context) error {
 		// say. That report is pushed on its own.
 		_, owesImageReport := s.boxlite.PendingImageReport(boxId)
 		specMismatch := resourcesDrifted(local, remote)
+
+		if specMismatch {
+			if !recheckLoaded {
+				freshStates, freshErr = s.GetLocalContainerStates(ctx)
+				recheckLoaded = true
+			}
+			if freshErr != nil {
+				s.log.ErrorContext(ctx, "Failed to recheck local container states for resource drift", "boxId", boxId, "error", freshErr)
+				if remote.state == apiclient.BOXSTATE_STOPPED {
+					stoppedFailed = true
+				}
+				continue
+			}
+			freshLocal, ok := freshStates[boxId]
+			if !ok {
+				continue
+			}
+			local = freshLocal
+			specMismatch = resourcesDrifted(local, remote)
+		}
 
 		if local.state != convertedRemoteState || owesImageReport || specMismatch {
 			if !s.canReport(local, remote.state) {
@@ -317,10 +339,17 @@ func (s *BoxSyncService) PerformSync(ctx context.Context) error {
 			err := s.syncBoxStateWithResources(ctx, boxId, local, specMismatch)
 			if err != nil {
 				s.log.ErrorContext(ctx, "Failed to sync state for box", "boxId", boxId, "error", err)
+				if remote.state == apiclient.BOXSTATE_STOPPED {
+					stoppedFailed = true
+				}
 				continue
 			}
 			syncCount++
 		}
+	}
+
+	if stoppedFetched && !stoppedFailed {
+		s.stoppedSynced = true
 	}
 
 	if syncCount > 0 {

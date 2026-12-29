@@ -3,6 +3,7 @@ package boxlite
 import (
 	"context"
 	"log/slog"
+	"net/http"
 	"testing"
 
 	"github.com/boxlite-ai/runner/pkg/api/dto"
@@ -24,6 +25,19 @@ func TestFractionalCPUInvalidBeforeRuntime(t *testing.T) {
 		if !errdefs.IsInvalidArgument(err) {
 			t.Fatalf("Recover(%v): %v", n, err)
 		}
+	}
+}
+
+func TestRecoverRejectsCPUAboveRuntimeLimitBeforeDestroy(t *testing.T) {
+	client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("invalid CPU quota reached runtime: %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusBadRequest)
+	})
+	err := client.RecoverBox(t.Context(), "existing", dto.RecoverBoxDTO{
+		CpuQuota: cpuQuota(256), OutboundEnabled: new(bool),
+	})
+	if !errdefs.IsInvalidArgument(err) {
+		t.Fatalf("RecoverBox(256) = %v, want invalid argument", err)
 	}
 }
 

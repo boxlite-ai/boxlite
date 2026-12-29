@@ -257,8 +257,9 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
             loadEagerRelations: false,
           })
           signal.throwIfAborted()
+          const eventExpected = expectedOpenPeriod(event.box)
           const expected = expectedOpenPeriod(currentBox)
-          if (!currentBox || expected === null) return
+          if (!currentBox || expected === null || !eventExpected || !sameShape(eventExpected, expected)) return
 
           const open = await em.findOne(BoxUsagePeriod, {
             where: { boxId: currentBox.id, endAt: IsNull() },

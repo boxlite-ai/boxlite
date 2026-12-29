@@ -33,9 +33,6 @@ func (c *Client) MountVolume(ctx context.Context, boxId string, vol dto.VolumeDT
 	if err != nil {
 		return boxlite.MountInfo{}, err
 	}
-	if len(mounts) != 1 {
-		return boxlite.MountInfo{}, fmt.Errorf("expected 1 prepared volume mount for box %s, got %d", boxId, len(mounts))
-	}
 	m := mounts[0]
 
 	if err := c.mergeBoxVolumeMountRecord(ctx, boxId, mounts); err != nil {
@@ -46,6 +43,15 @@ func (c *Client) MountVolume(ctx context.Context, boxId string, vol dto.VolumeDT
 	if err != nil {
 		c.rollbackVolumeMountRecord(ctx, boxId, []dto.VolumeDTO{vol}, priorRecord)
 		return boxlite.MountInfo{}, err
+	}
+
+	if existing, getErr := bx.Mount().Get(ctx, m.mountPath); getErr == nil && existing != nil &&
+		(existing.State == boxlite.MountMounted || existing.State == boxlite.MountConfigured) &&
+		existing.ManagedVolume == "" &&
+		normalizeVolumePath(existing.Source) == normalizeVolumePath(m.hostPath) &&
+		existing.SubPath == m.subPath &&
+		existing.ReadOnly == m.readOnly {
+		return *existing, nil
 	}
 
 	info, err := bx.Mount().Add(ctx, boxlite.MountOptions{
@@ -68,7 +74,7 @@ func (c *Client) UnmountVolume(ctx context.Context, boxId string, mountPath stri
 	if err != nil {
 		return err
 	}
-	if err := bx.Mount().Remove(ctx, mountPath); err != nil {
+	if err := bx.Mount().Remove(ctx, mountPath); err != nil && !boxlite.IsNotFound(err) {
 		return err
 	}
 

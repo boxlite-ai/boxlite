@@ -492,6 +492,9 @@ func TestPerformSyncStaysQuietWhenStatesAgreeAndNothingIsOwed(t *testing.T) {
 	if _, sent := api.updates["/box/box-1/state"]; sent {
 		t.Error("matching states with nothing owed must not push a state update")
 	}
+	if reader.lists != 1 {
+		t.Fatalf("inventory reads without drift = %d, want 1", reader.lists)
+	}
 }
 
 // A configured-but-never-booted local record folds into Creating. When that
@@ -602,6 +605,70 @@ func TestPerformSyncPushesResourceDriftForStartedBox(t *testing.T) {
 	}
 	if body["state"] != string(apiclient.BOXSTATE_STARTED) || body["cpu"] != float64(4) || body["memoryMib"] != float64(2048) || body["disk"] != float64(20) {
 		t.Fatalf("unexpected spec sync payload: %#v", body)
+	}
+}
+
+func TestPerformSyncRechecksResourceDriftAfterResize(t *testing.T) {
+	resized := remoteBox("resized", apiclient.BOXSTATE_STARTED)
+	resized["cpu"] = 4
+	api := &runnerAPIStub{startedBoxes: []map[string]any{resized, remoteBox("drifted", apiclient.BOXSTATE_STARTED)}}
+	reader := &stubBoxReader{infos: []sdkboxlite.BoxInfo{
+		{ID: "resized", State: sdkboxlite.StateRunning, CPUs: 2},
+		{ID: "drifted", State: sdkboxlite.StateRunning, CPUs: 2},
+	}}
+	handler := api.handler(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("states") == string(apiclient.BOXSTATE_STARTED) {
+			// Both resizes finished after the first inventory. Only one reached the API.
+			reader.infos[0].CPUs = 4
+			reader.infos[1].CPUs = 6
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+
+	if err := newSyncServiceForTest(server, reader).PerformSync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if body := api.updateBodies["/box/resized/state"]; body != nil {
+		t.Fatalf("already converged resize was overwritten: %v", body)
+	}
+	if cpu := api.updateBodies["/box/drifted/state"]["cpu"]; cpu != float64(6) {
+		t.Fatalf("reported CPU = %v, want fresh value 6", cpu)
+	}
+	if reader.lists != 2 {
+		t.Fatalf("inventory reads for two mismatches = %d, want 2", reader.lists)
+	}
+}
+
+func TestPerformSyncRetriesStoppedBoxUntilUpdateSucceeds(t *testing.T) {
+	api := &runnerAPIStub{stoppedBoxes: []map[string]any{remoteBox("stopped", apiclient.BOXSTATE_STOPPED)}}
+	handler := api.handler(t)
+	puts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			puts++
+			if puts == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	reader := &stubBoxReader{infos: []sdkboxlite.BoxInfo{{ID: "stopped", State: sdkboxlite.StateStopped, CPUs: 2}}}
+	service := newSyncServiceForTest(server, reader)
+
+	for cycle, want := range []int{1, 2, 2} {
+		if err := service.PerformSync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if api.stoppedRequests != want || puts != want {
+			t.Fatalf("cycle %d: STOPPED queries = %d, PUTs = %d, want %d each", cycle+1, api.stoppedRequests, puts, want)
+		}
+	}
+	if cpu := api.updateBodies["/box/stopped/state"]["cpu"]; cpu != float64(2) {
+		t.Fatalf("retried CPU = %v, want 2", cpu)
 	}
 }
 
