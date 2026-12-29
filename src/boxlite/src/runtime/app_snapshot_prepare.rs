@@ -148,7 +148,7 @@ fn validate_and_resolve_kernel(
 }
 
 /// Build `BoxOptions` for a temporary builder box matching `profile` and
-/// aligned byte-for-byte with eligible business boxes.
+/// aligned byte-for-byte with eligible regular boxes.
 #[cfg_attr(
     not(any(
         test,
@@ -956,10 +956,10 @@ mod tests {
     }
 
     /// Compute template key through the exact same `AppTemplateKeyParts` wiring
-    /// used by `vmm_spawn::compute_app_template_key` for an eligible business box.
+    /// used by `vmm_spawn::compute_app_template_key` for an eligible regular box.
     #[allow(clippy::too_many_arguments)]
-    async fn business_key(
-        business_options: &BoxOptions,
+    async fn box_key(
+        box_options: &BoxOptions,
         kernel: Option<PreparedKernel>,
         guest_rootfs: Option<&crate::rootfs::guest::GuestRootfs>,
         image_manifest_digest: String,
@@ -976,28 +976,28 @@ mod tests {
             },
             None => None,
         };
-        let has_network = matches!(business_options.network, NetworkSpec::Enabled { .. });
-        let guest_env = build_guest_env(guest_rootfs, business_options);
+        let has_network = matches!(box_options.network, NetworkSpec::Enabled { .. });
+        let guest_env = build_guest_env(guest_rootfs, box_options);
         let hotplug_mib = resolve_native_hotplug_mib(
-            business_options,
+            box_options,
             kernel.as_ref().and_then(|k| k.command_line.as_deref()),
             &guest_env,
             has_network,
         );
-        let disk_virtual_size = target_disk_size(base_disk_size, business_options.disk_size_gb);
+        let disk_virtual_size = target_disk_size(base_disk_size, box_options.disk_size_gb);
         compute_app_template_key_from_parts_with_shim(
             AppTemplateKeyParts {
-                cpus: business_options
+                cpus: box_options
                     .cpu_count()
                     .unwrap()
                     .map(|c| c.vcpus())
                     .unwrap_or(vm_defaults::DEFAULT_CPUS),
-                memory_mib: business_options
+                memory_mib: box_options
                     .memory_mib
                     .unwrap_or(vm_defaults::DEFAULT_MEMORY_MIB),
                 hotplug_mib,
                 network_enabled: has_network,
-                isolate_mounts: business_options.advanced.isolate_mounts,
+                isolate_mounts: box_options.advanced.isolate_mounts,
                 kernel,
                 boot_dir: None,
                 guest_rootfs_path,
@@ -1006,18 +1006,18 @@ mod tests {
                 base_disk_path,
                 disk_virtual_size,
                 image_config,
-                options: business_options.clone(),
+                options: box_options.clone(),
                 auto_start: true,
                 warmup_cmd: matched_warmup_cmd,
             },
             shim_path_override,
         )
         .await
-        .expect("business key")
+        .expect("box key")
     }
 
     #[tokio::test]
-    async fn builder_and_business_template_keys_match_byte_for_byte() {
+    async fn builder_and_box_template_keys_match_byte_for_byte() {
         let dir = TempDir::new_in("/tmp").expect("temp dir");
         // Provide a stub boxlite-shim path when the workspace binary has not
         // been built (e.g. fresh macOS stub test runs) without mutating global
@@ -1070,11 +1070,11 @@ mod tests {
         struct Case {
             name: &'static str,
             profile: AppSnapshotProfile,
-            business: BoxOptions,
+            box_options: BoxOptions,
             use_long_env: bool,
         }
 
-        let make_business = |cpus, memory_mib, disk_size_gb, network| {
+        let make_box = |cpus, memory_mib, disk_size_gb, network| {
             let mut advanced = AdvancedBoxOptions::default();
             advanced.vmm = Some(VmmKind::Native);
             advanced.kernel = Some(KernelOptions::new(&kernel_path).with_format(KernelFormat::Elf));
@@ -1093,7 +1093,7 @@ mod tests {
             Case {
                 name: "default_cpus_and_memory",
                 profile: base_profile("alpine:latest"),
-                business: make_business(None, None, None, NetworkSpec::Disabled),
+                box_options: make_box(None, None, None, NetworkSpec::Disabled),
                 use_long_env: false,
             },
             Case {
@@ -1104,7 +1104,7 @@ mod tests {
                     disk_size_gb: Some(20),
                     ..base_profile("alpine:latest")
                 },
-                business: make_business(Some(2.0), Some(1024), Some(20), NetworkSpec::Disabled),
+                box_options: make_box(Some(2.0), Some(1024), Some(20), NetworkSpec::Disabled),
                 use_long_env: false,
             },
             Case {
@@ -1114,7 +1114,7 @@ mod tests {
                     memory_mib: 512,
                     ..base_profile("alpine:latest")
                 },
-                business: make_business(Some(1.5), Some(512), None, NetworkSpec::Disabled),
+                box_options: make_box(Some(1.5), Some(512), None, NetworkSpec::Disabled),
                 use_long_env: false,
             },
             Case {
@@ -1123,7 +1123,7 @@ mod tests {
                     network_enabled: true,
                     ..base_profile("alpine:latest")
                 },
-                business: make_business(
+                box_options: make_box(
                     None,
                     None,
                     None,
@@ -1140,7 +1140,7 @@ mod tests {
                     warmup_timeout_secs: Some(30),
                     ..base_profile("alpine:latest")
                 },
-                business: make_business(None, None, None, NetworkSpec::Disabled),
+                box_options: make_box(None, None, None, NetworkSpec::Disabled),
                 use_long_env: false,
             },
             Case {
@@ -1149,12 +1149,7 @@ mod tests {
                     network_enabled: true,
                     ..base_profile("alpine:latest")
                 },
-                business: make_business(
-                    None,
-                    None,
-                    None,
-                    NetworkSpec::Enabled { allow_net: vec![] },
-                ),
+                box_options: make_box(None, None, None, NetworkSpec::Enabled { allow_net: vec![] }),
                 use_long_env: true,
             },
         ];
@@ -1175,7 +1170,7 @@ mod tests {
             );
             assert_eq!(
                 container_resources(&builder_opts).unwrap(),
-                container_resources(&case.business).unwrap(),
+                container_resources(&case.box_options).unwrap(),
                 "container resources mismatch for {}",
                 case.name
             );
@@ -1202,8 +1197,8 @@ mod tests {
             .await
             .expect("builder key");
 
-            let biz_key = business_key(
-                &case.business,
+            let regular_box_key = box_key(
+                &case.box_options,
                 Some(kernel.clone()),
                 Some(rootfs),
                 digest.clone(),
@@ -1215,7 +1210,11 @@ mod tests {
             )
             .await;
 
-            assert_eq!(builder_key, biz_key, "key mismatch for case {}", case.name);
+            assert_eq!(
+                builder_key, regular_box_key,
+                "key mismatch for case {}",
+                case.name
+            );
         }
 
         // Verify default diskless native path (`kernel: None`, `guest_rootfs: None`) matches byte-for-byte.
@@ -1229,7 +1228,7 @@ mod tests {
         );
         let mut builtin_adv = AdvancedBoxOptions::default();
         builtin_adv.vmm = Some(VmmKind::Native);
-        let builtin_biz_opts = BoxOptions {
+        let builtin_box_opts = BoxOptions {
             cpus: None,
             memory_mib: None,
             disk_size_gb: None,
@@ -1251,8 +1250,8 @@ mod tests {
         )
         .await
         .expect("builtin builder key");
-        let builtin_biz_key = business_key(
-            &builtin_biz_opts,
+        let builtin_box_key = box_key(
+            &builtin_box_opts,
             None,
             None,
             digest.clone(),
@@ -1263,7 +1262,7 @@ mod tests {
             shim_override.clone(),
         )
         .await;
-        assert_eq!(builtin_builder_key, builtin_biz_key);
+        assert_eq!(builtin_builder_key, builtin_box_key);
 
         // Verify warmup_cmd changes key while warmup_timeout_secs does not.
         let p_none = base_profile("alpine:latest");

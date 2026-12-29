@@ -58,7 +58,8 @@ pub struct BoxliteOptions {
     pub image_registry_proxy: Option<ImageRegistryProxy>,
     /// Application snapshot pre-configuration.
     ///
-    /// `None` (default) falls back to `BOXLITE_APP_SNAPSHOT_CONFIG` when set.
+    /// Sole configuration entry point for application snapshots. `None` (default)
+    /// disables application snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_snapshots: Option<AppSnapshotConfig>,
 }

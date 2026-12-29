@@ -2,7 +2,7 @@
 
 use crate::images::ReferenceIter;
 use crate::runtime::advanced_options::SecurityOptions;
-use crate::runtime::constants::{envs as const_envs, vm_defaults};
+use crate::runtime::constants::vm_defaults;
 use crate::runtime::cpu_count::CpuCount;
 use crate::runtime::layout::FilesystemLayout;
 use crate::runtime::options::{BoxOptions, NetworkSpec, RootfsSpec};
@@ -205,59 +205,12 @@ impl AppSnapshotConfig {
         Ok(())
     }
 
-    /// Resolve the effective configuration from explicit options or `BOXLITE_APP_SNAPSHOT_CONFIG`.
+    /// Resolve and validate the explicit application snapshot configuration.
     ///
-    /// When `explicit` is `Some`, it is validated and returned without reading the environment.
+    /// Returns the disabled default configuration when `explicit` is `None`.
     pub fn resolve(explicit: Option<AppSnapshotConfig>) -> BoxliteResult<Self> {
-        if explicit.is_some() {
-            return Self::resolve_with_env_value(explicit, None);
-        }
-
-        let env_value = match std::env::var(const_envs::BOXLITE_APP_SNAPSHOT_CONFIG) {
-            Ok(value) => Some(value),
-            Err(std::env::VarError::NotPresent) => None,
-            Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(BoxliteError::Config(format!(
-                    "{} must be valid UTF-8",
-                    const_envs::BOXLITE_APP_SNAPSHOT_CONFIG
-                )));
-            }
-        };
-
-        Self::resolve_with_env_value(None, env_value.as_deref())
-    }
-
-    pub(crate) fn resolve_with_env_value(
-        explicit: Option<AppSnapshotConfig>,
-        env_value: Option<&str>,
-    ) -> BoxliteResult<Self> {
-        let config = match explicit {
-            Some(config) => config,
-            None => match env_value.map(str::trim).filter(|value| !value.is_empty()) {
-                None => return Ok(Self::default()),
-                Some(raw) if raw.starts_with('{') => {
-                    serde_json::from_str::<Self>(raw).map_err(|err| {
-                        BoxliteError::Config(format!(
-                            "invalid inline JSON in {}: {err}",
-                            const_envs::BOXLITE_APP_SNAPSHOT_CONFIG
-                        ))
-                    })?
-                }
-                Some(path) => {
-                    let contents = std::fs::read_to_string(path).map_err(|err| {
-                        BoxliteError::Config(format!(
-                            "failed to read {} file {path}: {err}",
-                            const_envs::BOXLITE_APP_SNAPSHOT_CONFIG
-                        ))
-                    })?;
-                    serde_json::from_str::<Self>(&contents).map_err(|err| {
-                        BoxliteError::Config(format!(
-                            "invalid JSON in {} file {path}: {err}",
-                            const_envs::BOXLITE_APP_SNAPSHOT_CONFIG
-                        ))
-                    })?
-                }
-            },
+        let Some(config) = explicit else {
+            return Ok(Self::default());
         };
 
         config.validate()?;
@@ -589,127 +542,77 @@ mod tests {
     }
 
     #[test]
-    fn resolve_supports_inline_json_file_and_blank_env() {
-        let default = AppSnapshotConfig::resolve_with_env_value(None, None).unwrap();
+    fn resolve_returns_default_for_none_and_validates_explicit_config() {
+        let default = AppSnapshotConfig::resolve(None).unwrap();
         assert_eq!(default, AppSnapshotConfig::default());
-
-        let blank = AppSnapshotConfig::resolve_with_env_value(None, Some("   \n\t ")).unwrap();
-        assert_eq!(blank, AppSnapshotConfig::default());
-
-        let inline = r#"  { "enabled": true, "profiles": [{ "image": "alpine:latest", "cpus": 1.5, "memory_mib": 512 }] }  "#;
-        let from_inline = AppSnapshotConfig::resolve_with_env_value(None, Some(inline)).unwrap();
-        assert!(from_inline.enabled);
-        assert_eq!(from_inline.profiles.len(), 1);
-        assert_eq!(from_inline.profiles[0].cpus, 1.5);
-        assert_eq!(from_inline.profiles[0].memory_mib, 512);
-        assert!(!from_inline.profiles[0].network_enabled);
+        assert!(!default.enabled);
+        assert!(default.profiles.is_empty());
 
         let temp = TempDir::new().unwrap();
-        let path = temp.path().join("app-snapshots.json");
-        std::fs::write(
-            &path,
-            serde_json::to_string(&json!({
-                "enabled": true,
-                "dir": temp.path().join("templates"),
-                "profiles": [{
-                    "image": "python:3.12-slim",
-                    "cpus": 2,
-                    "memory_mib": 512,
-                    "warmup_cmd": ["python3", "-c", "print('ok')"],
-                    "warmup_timeout_secs": 30
-                }]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        let explicit = AppSnapshotConfig {
+            enabled: true,
+            dir: Some(temp.path().join("templates")),
+            profiles: vec![AppSnapshotProfile {
+                image: "python:3.12-slim".to_string(),
+                cpus: 2.0,
+                memory_mib: 512,
+                disk_size_gb: None,
+                network_enabled: false,
+                warmup_cmd: Some(vec![
+                    "python3".to_string(),
+                    "-c".to_string(),
+                    "print('ok')".to_string(),
+                ]),
+                warmup_timeout_secs: Some(30),
+            }],
+        };
 
-        let from_file =
-            AppSnapshotConfig::resolve_with_env_value(None, Some(path.to_str().unwrap())).unwrap();
-        assert!(from_file.enabled);
-        assert_eq!(from_file.dir, Some(temp.path().join("templates")));
-        assert_eq!(from_file.profiles[0].memory_mib, 512);
+        let resolved = AppSnapshotConfig::resolve(Some(explicit.clone())).unwrap();
+        assert_eq!(resolved, explicit);
         assert_eq!(
-            from_file.profiles[0].effective_warmup_timeout(),
+            resolved.profiles[0].effective_warmup_timeout(),
             Duration::from_secs(30)
         );
     }
 
     #[test]
-    fn resolve_prefers_explicit_config_over_invalid_env() {
-        let explicit = enabled_config(vec![default_profile("alpine:latest")]);
-        let resolved =
-            AppSnapshotConfig::resolve_with_env_value(Some(explicit.clone()), Some("{invalid"))
-                .unwrap();
-        assert_eq!(resolved, explicit);
-    }
-
-    #[test]
     fn resolve_and_validate_return_config_error_on_invalid_inputs() {
         let cases = [
-            AppSnapshotConfig::resolve_with_env_value(None, Some("{bad json")),
-            AppSnapshotConfig::resolve_with_env_value(None, Some("/nonexistent/app-snap.json")),
-            AppSnapshotConfig::resolve_with_env_value(Some(enabled_config(vec![])), None),
-            AppSnapshotConfig::resolve_with_env_value(
-                Some(AppSnapshotConfig {
-                    enabled: true,
-                    dir: Some(PathBuf::from("relative/dir")),
-                    profiles: vec![default_profile("alpine:latest")],
-                }),
-                None,
-            ),
-            AppSnapshotConfig::resolve_with_env_value(
-                Some(enabled_config(vec![default_profile("   ")])),
-                None,
-            ),
-            AppSnapshotConfig::resolve_with_env_value(
-                Some(enabled_config(vec![AppSnapshotProfile {
-                    cpus: 0.0,
-                    ..default_profile("alpine:latest")
-                }])),
-                None,
-            ),
-            AppSnapshotConfig::resolve_with_env_value(
-                Some(enabled_config(vec![AppSnapshotProfile {
-                    cpus: 1.0001,
-                    ..default_profile("alpine:latest")
-                }])),
-                None,
-            ),
-            AppSnapshotConfig::resolve_with_env_value(
-                Some(enabled_config(vec![AppSnapshotProfile {
-                    memory_mib: 0,
-                    ..default_profile("alpine:latest")
-                }])),
-                None,
-            ),
-            AppSnapshotConfig::resolve_with_env_value(
-                Some(enabled_config(vec![AppSnapshotProfile {
-                    disk_size_gb: Some(0),
-                    ..default_profile("alpine:latest")
-                }])),
-                None,
-            ),
-            AppSnapshotConfig::resolve_with_env_value(
-                Some(enabled_config(vec![AppSnapshotProfile {
-                    warmup_cmd: Some(vec![]),
-                    ..default_profile("alpine:latest")
-                }])),
-                None,
-            ),
-            AppSnapshotConfig::resolve_with_env_value(
-                Some(enabled_config(vec![AppSnapshotProfile {
-                    warmup_cmd: Some(vec!["   ".to_string()]),
-                    ..default_profile("alpine:latest")
-                }])),
-                None,
-            ),
-            AppSnapshotConfig::resolve_with_env_value(
-                Some(enabled_config(vec![AppSnapshotProfile {
-                    warmup_timeout_secs: Some(0),
-                    ..default_profile("alpine:latest")
-                }])),
-                None,
-            ),
+            AppSnapshotConfig::resolve(Some(enabled_config(vec![]))),
+            AppSnapshotConfig::resolve(Some(AppSnapshotConfig {
+                enabled: true,
+                dir: Some(PathBuf::from("relative/dir")),
+                profiles: vec![default_profile("alpine:latest")],
+            })),
+            AppSnapshotConfig::resolve(Some(enabled_config(vec![default_profile("   ")]))),
+            AppSnapshotConfig::resolve(Some(enabled_config(vec![AppSnapshotProfile {
+                cpus: 0.0,
+                ..default_profile("alpine:latest")
+            }]))),
+            AppSnapshotConfig::resolve(Some(enabled_config(vec![AppSnapshotProfile {
+                cpus: 1.0001,
+                ..default_profile("alpine:latest")
+            }]))),
+            AppSnapshotConfig::resolve(Some(enabled_config(vec![AppSnapshotProfile {
+                memory_mib: 0,
+                ..default_profile("alpine:latest")
+            }]))),
+            AppSnapshotConfig::resolve(Some(enabled_config(vec![AppSnapshotProfile {
+                disk_size_gb: Some(0),
+                ..default_profile("alpine:latest")
+            }]))),
+            AppSnapshotConfig::resolve(Some(enabled_config(vec![AppSnapshotProfile {
+                warmup_cmd: Some(vec![]),
+                ..default_profile("alpine:latest")
+            }]))),
+            AppSnapshotConfig::resolve(Some(enabled_config(vec![AppSnapshotProfile {
+                warmup_cmd: Some(vec!["   ".to_string()]),
+                ..default_profile("alpine:latest")
+            }]))),
+            AppSnapshotConfig::resolve(Some(enabled_config(vec![AppSnapshotProfile {
+                warmup_timeout_secs: Some(0),
+                ..default_profile("alpine:latest")
+            }]))),
         ];
 
         for (index, result) in cases.into_iter().enumerate() {

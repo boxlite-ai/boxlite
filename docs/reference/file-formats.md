@@ -94,7 +94,7 @@ exclusively by explicit
 built-in embedded kernel and initramfs by default, or an optional ELF kernel
 override via `PrepareAppSnapshotsOptions::with_kernel(...)`) and stored under
 `{BOXLITE_HOME}/app-snapshots` by default, or under
-the absolute path set in `AppSnapshotConfig.dir`. Business box startup opens published templates
+the absolute path set in `AppSnapshotConfig.dir`. Regular box startup opens published templates
 read-only and never acquires `.{key}.lock` or writes to this directory.
 
 Each template directory is named `app-v1-<sha256[..32]>` and created with mode

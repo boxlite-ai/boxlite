@@ -153,23 +153,22 @@ On Linux x86_64 with the Native VMM, BoxLite supports an explicit-prepare,
 read-only-hit fast-create model. Callers explicitly pre-warm templates via
 `runtime.prepare_app_snapshots()` (or `runtime.prepare_app_snapshots_with_options(...)`
 to pass custom `SecurityOptions` or an optional `CustomKernel` ELF override).
-Subsequent matching business boxes (`start()`) read the published template and
+Subsequent matching regular boxes (`start()`) read the published template and
 fast-restore instead of running a full cold boot. Creating a box (`create()`)
 only persists it in `Configured` state; template lookup and restore happen
 during startup.
 
-When a matching template is absent or preparation has not succeeded, business
+When a matching template is absent or preparation has not succeeded, regular
 boxes perform a plain cold boot directly—they never run `warmup_cmd`, never
 acquire a template creation lock, and never implicitly capture a template.
 
 ### Prerequisites and eligibility
 
-A business box is eligible for read-only application-level snapshot restore
+A regular box is eligible for read-only application-level snapshot restore
 when all of the following hold:
 
 - Linux x86_64 host running with the `native` feature and `VmmKind::Native`.
-- Application snapshots enabled via `BoxliteOptions.app_snapshots` or
-  `BOXLITE_APP_SNAPSHOT_CONFIG` (see
+- Application snapshots enabled via `BoxliteOptions.app_snapshots` (see
   [Configuration](../reference/configuration.md#app_snapshots)), with a unique
   exact match against one configured `AppSnapshotProfile` (`image`, `cpus`,
   `memory_mib`, `disk_size_gb`, and `network_enabled`).
@@ -193,25 +192,10 @@ Boxes that do not satisfy these conditions follow the standard cold-boot path.
 
 ### Configuration and explicit preparation
 
-Configure fixed profiles via `BoxliteOptions.app_snapshots` or
-`BOXLITE_APP_SNAPSHOT_CONFIG` (inline JSON or file path). Every profile
-requires `image`, `cpus`, and `memory_mib`; `disk_size_gb` matches strictly
-(`None` matches only `None`), and `network_enabled` defaults to `false`:
-
-```bash
-export BOXLITE_APP_SNAPSHOT_CONFIG='{
-  "enabled": true,
-  "profiles": [
-    {
-      "image": "python:3.12-slim",
-      "cpus": 1,
-      "memory_mib": 1024,
-      "warmup_cmd": ["python3", "-c", "import json"],
-      "warmup_timeout_secs": 30
-    }
-  ]
-}'
-```
+Configure fixed profiles via `BoxliteOptions.app_snapshots` (or in the CLI
+`--config` file). Every profile requires `image`, `cpus`, and `memory_mib`;
+`disk_size_gb` matches strictly (`None` matches only `None`), and
+`network_enabled` defaults to `false`.
 
 By default, templates are stored in `{BOXLITE_HOME}/app-snapshots`. Set `dir`
 to an absolute path to store them elsewhere.
@@ -305,7 +289,7 @@ omitting `with_kernel(...)` uses the built-in embedded kernel and initramfs
      (both its SQLite row and `boxes/{id}` directory) on success or error, and
      scheduled for best-effort background teardown on future cancellation or
      panic.
-2. **Business box hit (fast restore):**
+2. **Matching box hit (fast restore):**
    - BoxLite computes the template key and validates `meta.json`, regular
      non-symlink files, exact file sizes, and the QCOW2 header and backing
      chain of `roots/{root_qcow2_file}` (plus `guest_rootfs_path` only when a
@@ -324,9 +308,9 @@ omitting `with_kernel(...)` uses the built-in embedded kernel and initramfs
      VMM fails closed to `MAP_PRIVATE` if it is unreadable or `[never]`.
    - Once the restored shim signals `ready.sock`, BoxLite skips redundant
      guest bootstrap and connects the guest session directly.
-3. **Business box miss (plain cold boot):**
+3. **Matching box miss (plain cold boot):**
    - If no valid template exists for the computed key (or key computation
-     fails), the business box proceeds straight to a standard cold boot without
+     fails), the matching box proceeds straight to a standard cold boot without
      acquiring `.{key}.lock`, running `warmup_cmd`, or publishing a template.
 
 See [File formats](../reference/file-formats.md#application-snapshot-templates)
@@ -377,8 +361,8 @@ builder box, and returns an error without publishing a template.
   environment entries (`RUST_LOG` and `RUST_BACKTRACE` read from the host
   process environment) and `advanced.isolate_mounts` are hashed into the
   template key. Keep `RUST_LOG` and `RUST_BACKTRACE` identical between the
-  preparation process and business-box processes, and keep
-  `advanced.isolate_mounts` at its default (`false`) on eligible business boxes
+  preparation process and regular-box processes, and keep
+  `advanced.isolate_mounts` at its default (`false`) on eligible regular boxes
   to match the builder box configuration.
 - **Cleaning up templates:** remove stopped boxes restored from a template
   before deleting `{BOXLITE_HOME}/app-snapshots` (or a custom `dir`,

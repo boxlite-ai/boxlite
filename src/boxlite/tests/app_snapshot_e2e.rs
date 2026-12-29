@@ -672,7 +672,7 @@ async fn app_snapshot_fast_create_e2e() {
 
     let home = PerTestBoxHome::isolated();
 
-    // Stage 1: Cold baseline (explicitly disabled, immune to BOXLITE_APP_SNAPSHOT_CONFIG).
+    // Stage 1: Cold baseline (explicitly disabled).
     let cold_runtime = build_runtime(
         &home,
         Some(AppSnapshotConfig::default()),
@@ -704,7 +704,7 @@ async fn app_snapshot_fast_create_e2e() {
         .expect("shutdown cold runtime");
     drop(cold_runtime);
 
-    // Stage 2: Business miss before explicit prepare must cold-boot without warmup_cmd or capture.
+    // Stage 2: Matching box miss before explicit prepare must cold-boot without warmup_cmd or capture.
     let snap_runtime = build_runtime(&home, Some(default_warmup_config()), enable_custom_kernel);
     let (miss_box, miss_create, miss_start, miss_exec, miss_total) = create_and_echo(
         &snap_runtime,
@@ -811,7 +811,7 @@ async fn app_snapshot_fast_create_e2e() {
         item2.reused
     );
 
-    // Stage 4: Business hit fast restore, persisted warmup state, MAP_PRIVATE/no-THP, isolation, restart.
+    // Stage 4: Matching box hit fast restore, persisted warmup state, MAP_PRIVATE/no-THP, isolation, restart.
     let (box2, hit2_create, hit2_start, hit2_exec, hit2_total) = create_and_echo(
         &snap_runtime,
         &home,

@@ -231,7 +231,7 @@ pub(crate) struct AppTemplateKeyInput {
 }
 
 /// Shared inputs for computing a deterministic app-level template key across
-/// both business restore (`vmm_spawn`) and explicit prepare (`app_snapshot_prepare`).
+/// both box restore (`vmm_spawn`) and explicit prepare (`app_snapshot_prepare`).
 pub(crate) struct AppTemplateKeyParts {
     pub(crate) cpus: u8,
     pub(crate) memory_mib: u32,

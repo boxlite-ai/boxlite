@@ -522,7 +522,7 @@ See [Pull proxy](../guides/image-registry-configuration.md#pull-proxy) for the f
 
 ### `app_snapshots`
 
-Optional pre-configuration enabling explicit template preparation and read-only fast restore of application-level snapshots for matching Linux x86_64 Native VMM boxes. Available on Rust `BoxliteOptions` (`Option<AppSnapshotConfig>`), in the CLI `--config` file, and via [`BOXLITE_APP_SNAPSHOT_CONFIG`](#boxlite_app_snapshot_config).
+Optional pre-configuration enabling explicit template preparation and read-only fast restore of application-level snapshots for matching Linux x86_64 Native VMM boxes. Available on Rust `BoxliteOptions` (`Option<AppSnapshotConfig>`) and in the CLI `--config` file.
 
 Re-exported Rust symbols at the crate root (`boxlite::`):
 - `AppSnapshotConfig`
@@ -531,7 +531,7 @@ Re-exported Rust symbols at the crate root (`boxlite::`):
 - `PreparedAppSnapshot`
 - `DEFAULT_WARMUP_TIMEOUT_SECS` (`60`)
 
-**Default:** `None` (omitted when serializing `BoxliteOptions`; falls back to `BOXLITE_APP_SNAPSHOT_CONFIG` when set)
+**Default:** `None` (omitted when serializing `BoxliteOptions`)
 
 Both `AppSnapshotConfig` and `AppSnapshotProfile` use `#[serde(deny_unknown_fields)]`, so unrecognized keys fail validation with `BoxliteError::Config`.
 
@@ -539,7 +539,7 @@ Both `AppSnapshotConfig` and `AppSnapshotProfile` use `#[serde(deny_unknown_fiel
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `enabled` | `bool` | `false` | Enables explicit preparation via `prepare_app_snapshots*()` and read-only restore for matching business boxes |
+| `enabled` | `bool` | `false` | Enables explicit preparation via `prepare_app_snapshots*()` and read-only restore for matching regular boxes |
 | `dir` | `PathBuf \| null` | `null` | Optional absolute directory for published templates; defaults to `{BOXLITE_HOME}/app-snapshots` (`FilesystemLayout::app_snapshots_dir()`) |
 | `profiles` | `AppSnapshotProfile[]` | `[]` | Allowlist of fixed image and resource profiles; must be non-empty when `enabled` is `true` |
 
@@ -599,8 +599,6 @@ Both `AppSnapshotConfig` and `AppSnapshotProfile` use `#[serde(deny_unknown_fiel
 }
 ```
 
-For the standalone `AppSnapshotConfig` JSON schema accepted by `BOXLITE_APP_SNAPSHOT_CONFIG`, omit the outer `app_snapshots` wrapper; see [BOXLITE_APP_SNAPSHOT_CONFIG](#boxlite_app_snapshot_config) below.
-
 See [File formats](file-formats.md#application-snapshot-templates) for the on-disk layout and [Native VMM engine](../guides/native-vmm.md#application-level-snapshot-fast-create) for explicit preparation, restore, and fallback behavior.
 
 ## Environment variables
@@ -645,26 +643,6 @@ RUST_LOG=trace python script.py
 
 # Module-specific logging
 RUST_LOG=boxlite::runtime=debug python script.py
-```
-
-### `BOXLITE_APP_SNAPSHOT_CONFIG`
-
-Configures [`BoxliteOptions.app_snapshots`](#app_snapshots) from the environment when `options.app_snapshots` is `None`.
-
-**Accepted values:**
-- **Unset or blank**: leaves application snapshots disabled.
-- **Inline JSON** (trimmed value starting with `{`): parsed directly as `AppSnapshotConfig`.
-- **JSON file path**: reads the file and parses its contents as `AppSnapshotConfig`.
-
-**Precedence:** an explicit `BoxliteOptions.app_snapshots = Some(...)` always takes priority and skips reading `BOXLITE_APP_SNAPSHOT_CONFIG`. Invalid UTF-8, unreadable paths, malformed JSON, unknown fields, `dir` overlapping `{BOXLITE_HOME}/tmp` or `{BOXLITE_HOME}/boxes`, or invalid field values fail runtime initialization with `BoxliteError::Config`.
-
-**Examples (`AppSnapshotConfig` JSON):**
-```bash
-# Inline JSON
-export BOXLITE_APP_SNAPSHOT_CONFIG='{"enabled":true,"profiles":[{"image":"alpine:latest","cpus":1,"memory_mib":1024}]}'
-
-# JSON file path (contents use the AppSnapshotConfig object directly, without BoxliteOptions)
-export BOXLITE_APP_SNAPSHOT_CONFIG=/etc/boxlite/app-snapshots.json
 ```
 
 ### `BOXLITE_TMPDIR`
