@@ -54,6 +54,11 @@ in flight per signal and a two-second HTTP deadline per attempt.
 Observe `stats().dropped` and `stats().failed_exports`. Later batches can
 recover independently. Call `exporter.shutdown(timeout).await` after draining.
 
+For [Create](../../api/README.md#trace-a-create-request), `Span::trace`
+exports only sampled spans, without per-stage logs or
+gauges. The `trace_file` example writes selected fields from the API and
+Runner OTLP/HTTP JSON batches to a private local JSON Lines file.
+
 The only metric label is `outcome`. Each resource has a bounded `service.name`.
 All measurements are gauges. Operation IDs, command text, tokens and arbitrary
 tenant input are excluded. The API sends unsampled request audits to the same

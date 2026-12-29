@@ -94,6 +94,39 @@ absent at admission. An early Stop or forced Delete still blocks a delayed
 success after version 2 commits, even after reply loss or cache expiry.
 A later Stop keeps the original 201.
 
+### Trace a Create request
+
+Native Create returns `x-trace-id` even on rejection. Find the same ID in
+the [request audit](AUDIT.md). For sampled requests, filter `cp-api` and
+`cp-runner` spans by `TraceId` in `otel.otel_traces`. A single valid W3C
+version 00 `traceparent` supplies the trace ID and sampling bit. A missing,
+malformed or repeated header starts a fresh trace with 1% sampling.
+
+`api.create` covers HTTP admission through response preparation. Each
+dispatch carries this span as the direct parent of [Runner admission and
+execution](../runner/README.md#reading-a-create-trace).
+
+For a short local session without ClickHouse, start the loopback receiver
+from the repository root with a new file name:
+
+```sh
+make cp-run CRATE=cp-common CP_RUN_ARGS='--example trace_file -- target/create.jsonl'
+```
+
+Point the API's `OTEL_EXPORTER_OTLP_ENDPOINT` and Runner's `CP_OTLP_URL`
+at `http://127.0.0.1:4318` in the same network namespace. This receiver
+discards logs, audits and metrics. Use it only with isolated services.
+To sample one Create, add the printed header to the request:
+
+```sh
+id=$(openssl rand -hex 16)
+printf 'traceparent: 00-%s-%s-01\n' "$id" "$(openssl rand -hex 8)"
+```
+
+After the exporters flush, inspect the timings with
+`jq -s --arg id "$id" 'map(select(.traceId == $id)) | sort_by(.startTimeUnixNano)' target/create.jsonl`.
+Stop the receiver with Ctrl-C. The file has no rotation.
+
 ### Synchronous execution
 
 Apply [the Box name migration](../migrations/0005_box_names.sql) before

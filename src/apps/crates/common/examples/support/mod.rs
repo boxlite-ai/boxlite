@@ -12,7 +12,7 @@ use tokio::{net::TcpListener, sync::mpsc};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-async fn receive(listener: TcpListener, tx: mpsc::Sender<Value>) {
+pub async fn receive(listener: TcpListener, tx: mpsc::Sender<Value>) {
     while let Ok((stream, _)) = listener.accept().await {
         let tx = tx.clone();
         tokio::spawn(async move {

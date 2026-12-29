@@ -1,11 +1,14 @@
 use super::*;
 use serde_json::{Value, json};
 
-fn payloads(service: Service, points: &[Point]) -> (Value, Value, Option<Value>) {
+fn payloads(service: Service, points: &[Point]) -> (Option<Value>, Option<Value>, Option<Value>) {
     let resource = json!({"attributes":[{"key":"service.name","value":{"stringValue":format!("cp-{service:?}").to_lowercase()}}]});
     let (mut spans, mut logs, mut metrics) = (Vec::new(), Vec::new(), Vec::new());
     for p in points {
-        let (name, unit) = p.stage.metric();
+        let (name, unit) = match p.signal {
+            Signal::Measurement(stage) => stage.metric(),
+            Signal::Span(name) => (name, ""),
+        };
         let end = (p.start + p.elapsed.as_nanos()).to_string();
         let labels = json!([{"key":"outcome","value":{"stringValue":format!("{:?}",p.outcome)}}]);
         if p.trace.sampled {
@@ -17,6 +20,9 @@ fn payloads(service: Service, points: &[Point]) -> (Value, Value, Option<Value>)
             }
             spans.push(span);
         }
+        if matches!(p.signal, Signal::Span(_)) {
+            continue;
+        }
         logs.push(json!({"timeUnixNano":end,"severityNumber":9,"body":{"stringValue":name},
             "attributes":labels,"traceId":p.trace.id,"spanId":p.id,"flags":u8::from(p.trace.sampled)}));
         metrics.push(
@@ -24,9 +30,11 @@ fn payloads(service: Service, points: &[Point]) -> (Value, Value, Option<Value>)
             "asDouble":p.value,"attributes":labels}]}}),
         );
     }
-    let logs = json!({"resourceLogs":[{"resource":resource,"scopeLogs":[{"logRecords":logs}]}]});
-    let metrics =
-        json!({"resourceMetrics":[{"resource":resource,"scopeMetrics":[{"metrics":metrics}]}]});
+    let logs = (!logs.is_empty())
+        .then(|| json!({"resourceLogs":[{"resource":resource,"scopeLogs":[{"logRecords":logs}]}]}));
+    let metrics = (!metrics.is_empty()).then(
+        || json!({"resourceMetrics":[{"resource":resource,"scopeMetrics":[{"metrics":metrics}]}]}),
+    );
     let traces = (!spans.is_empty())
         .then(|| json!({"resourceSpans":[{"resource":resource,"scopeSpans":[{"spans":spans}]}]}));
     (logs, metrics, traces)
@@ -50,7 +58,8 @@ pub(super) async fn run(
             n = rx.recv_many(&mut batch,BATCH) => if n == 0 {break;}
         }
         let (logs, metrics, traces) = payloads(service, &batch);
-        let send = async |signal: &str, body: Value| {
+        let send = async |signal: &str, body: Option<Value>| {
+            let Some(body) = body else { return };
             let mut target = url.clone();
             target
                 .path_segments_mut()
@@ -63,11 +72,11 @@ pub(super) async fn run(
             }
         };
         // Keep batches ordered and bound concurrency to one request per signal.
-        tokio::join!(send("logs", logs), send("metrics", metrics), async {
-            if let Some(spans) = traces {
-                send("traces", spans).await;
-            }
-        });
+        tokio::join!(
+            send("logs", logs),
+            send("metrics", metrics),
+            send("traces", traces)
+        );
         batch.clear();
     }
 }

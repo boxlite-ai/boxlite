@@ -973,6 +973,7 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
+ "tracing-subscriber",
  "url",
  "uuid",
 ]

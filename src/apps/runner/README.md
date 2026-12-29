@@ -23,8 +23,8 @@ its own W3C `traceparent`, including the upstream sampling decision. The
 admission and execution spans share the dispatch parent. Wait, create and
 start spans belong to execution or to recovery after a restart. A duplicate
 records admission and its journal lookup. Missing or invalid parents use local 1% root sampling.
-To correlate a whole request, the API must supply the dispatch context per
-item. The bridge exports `cp.operation` spans and their `boxlite.boot`
+The [native Create API](../api/README.md#trace-a-create-request) supplies a
+dispatch parent per item and returns `x-trace-id`. The bridge exports `cp.operation` spans and their `boxlite.boot`
 descendants. Background pulls have no operation parent and produce no boot
 spans. Diagnostics
 inside an active span include its trace and span IDs.

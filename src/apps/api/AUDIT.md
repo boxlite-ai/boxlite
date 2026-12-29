@@ -10,6 +10,9 @@ to a tenant log exporter.
 
 For each completed HTTP request except health probes the API queues one record,
 independent of trace sampling. Find it using the response's `x-request-id`.
+For [native Create](README.md#trace-a-create-request), `x-trace-id` also
+appears in the OTLP log's trace ID and the `trace_id` attribute. This ID
+can come from a caller. Use `x-request-id` to distinguish individual attempts.
 
 ```sql
 SELECT Timestamp, LogAttributes

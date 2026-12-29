@@ -2,6 +2,7 @@ use crate::{
     Backend, Limits,
     middleware::{State, serve},
 };
+use cp_common::telemetry::{Exporter, Service, Telemetry};
 use hyper::{server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{io, net::SocketAddr, sync::Arc};
@@ -21,6 +22,7 @@ pub struct HttpServer {
     stop: CancellationToken,
     pub audit_stats: Arc<crate::audit::AuditStats>,
     task: oneshot::Receiver<io::Result<()>>,
+    traces: Option<Exporter>,
 }
 
 impl HttpServer {
@@ -40,7 +42,7 @@ impl HttpServer {
         backend: B,
         endpoint: &str,
     ) -> io::Result<Self> {
-        Self::bind_inner(addr, limits, backend, None, || {
+        Self::bind_inner(addr, limits, backend, None, Some(endpoint), || {
             crate::audit::Audit::otlp(endpoint)
         })
         .await
@@ -53,7 +55,7 @@ impl HttpServer {
         backend: B,
         output: impl io::Write + Send + 'static,
     ) -> io::Result<Self> {
-        Self::bind_inner(addr, limits, backend, None, || {
+        Self::bind_inner(addr, limits, backend, None, None, || {
             crate::audit::Audit::start(output)
         })
         .await
@@ -66,7 +68,7 @@ impl HttpServer {
         endpoint: &str,
         tls: TlsAcceptor,
     ) -> io::Result<Self> {
-        Self::bind_inner(addr, limits, backend, Some(tls), || {
+        Self::bind_inner(addr, limits, backend, Some(tls), Some(endpoint), || {
             crate::audit::Audit::otlp(endpoint)
         })
         .await
@@ -77,6 +79,7 @@ impl HttpServer {
         limits: Limits,
         backend: B,
         tls: Option<TlsAcceptor>,
+        endpoint: Option<&str>,
         start: impl FnOnce() -> io::Result<(crate::audit::Audit, oneshot::Receiver<()>)>,
     ) -> io::Result<Self> {
         if limits.connections == 0
@@ -100,9 +103,15 @@ impl HttpServer {
         let backlog = limits.connections.min(i32::MAX as usize) as u32;
         let stop = CancellationToken::new();
         let (audit, drained) = start()?;
+        let (telemetry, traces) = endpoint
+            .map(|url| Telemetry::init(Service::Api, url, 10, 1024))
+            .transpose()
+            .map_err(io::Error::other)?
+            .unzip();
         let audit_stats = audit.stats.clone();
         let state = State {
             audit,
+            telemetry,
             backend,
             limits: limits.clone(),
             slots: Arc::new(Semaphore::new(limits.requests)),
@@ -137,6 +146,7 @@ impl HttpServer {
             stop,
             task,
             audit_stats,
+            traces,
         };
         if let Err(error) = ready.await {
             server.shutdown().await?;
@@ -153,7 +163,16 @@ impl HttpServer {
     }
     pub async fn shutdown(mut self) -> io::Result<()> {
         self.stop.cancel();
-        (&mut self.task).await.map_err(io::Error::other)?
+        let result = (&mut self.task).await.map_err(io::Error::other)?;
+        if let Some(traces) = self.traces.take()
+            && traces
+                .shutdown(std::time::Duration::from_secs(3))
+                .await
+                .is_err()
+        {
+            tracing::warn!("API trace export incomplete");
+        }
+        result
     }
 }
 impl Drop for HttpServer {
