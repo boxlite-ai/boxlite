@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import tempfile
 
@@ -24,14 +25,38 @@ DEPENDENCIES = {
 }
 
 
+def _stack_files(path):
+    try:
+        project = stat.S_ISREG(path.with_name("Pulumi.yaml").stat().st_mode)
+    except FileNotFoundError:
+        project = False
+    return path, project, stat.S_ISLNK(path.lstat().st_mode)
+
+
+def _read_catalog():
+    # Path.glob skips unreadable directories. Read all metadata before
+    # validating any declaration so an invalid project cannot mask an I/O error.
+    stacks = []
+    with os.scandir(ROOT) as modules:
+        for module in modules:
+            if not module.is_dir():
+                continue
+            with os.scandir(module.path) as files:
+                for entry in files:
+                    path = Path(entry.path)
+                    if path.match("Pulumi.*.yaml"):
+                        stacks.append(_stack_files(path))
+    return stacks
+
+
 def discover():
     """Read the project catalog. An absent Stack is never provisioned implicitly."""
     declared = set()
-    for path in ROOT.glob("*/Pulumi.*.yaml"):
+    for path, project, symlink in _read_catalog():
         module = path.parent.name
         env = path.name.removeprefix("Pulumi.").removesuffix(".yaml")
         if (not re.fullmatch(r"[a-z][a-z0-9-]*", env) or module not in DEPENDENCIES
-                or not path.with_name("Pulumi.yaml").is_file() or path.is_symlink()):
+                or not project or symlink):
             raise ValueError(f"invalid or unregistered Stack declaration: {path.name}")
         declared.add((env, module))
     if not declared or set(DEPENDENCIES) != {m for _, m in declared}:

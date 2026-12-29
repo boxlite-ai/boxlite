@@ -2,8 +2,10 @@
 from copy import deepcopy
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
+from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
@@ -102,6 +104,7 @@ def scaler_projection(checks, spec, issuer):
     mounts = [dict(name="config", mountPath="/etc/boxlite", readOnly=True),
               dict(name="api-ca", mountPath="/etc/boxlite/ultra", readOnly=True)]
     if issuer:
+        identity = identity and spec.get("securityContext") == dict(runAsNonRoot=True, runAsUser=65532, fsGroup=65532)
         ports.append(dict(name="issuer", containerPort=8443))
         for name, source, files in [("issuer", "ultra-runner-issuer", ("issuer.crt", "issuer.key", "rpc-ca.crt")),
                                     ("issuer-tls", "ultra-autoscaler-tls", ("tls.crt", "tls.key"))]:
@@ -264,11 +267,13 @@ class Readiness(TestCase):
                                             owner="平台", status="无效", reason="INPUT_INVALID",
                                             sources=[], next="重建输入")])
             return records
+        source = json.loads(root) if isinstance(root, bytes) else root
         end = records.pop()
-        self.assertEqual(end, dict(batch=records[0]["batch"], complete=True, rows=len(records), code=code))
+        self.assertEqual(end, dict(batch=source["batch"], complete=True, rows=len(records), code=code))
         self.assertEqual({r["ac"] for r in records}, {f"AC{i}" for i in range(1, 19)})
         order = []
         for r in records:
+            self.assertEqual((r["batch"], r["phase"]), (source["batch"], source["phase"]))
             extra = {"AC4": ["key", "index"], "AC14": list(DIFF)}.get(r["ac"], [])
             self.assertEqual(list(r), COMMON + extra)
             self.assertEqual(r["sources"], sorted(set(r["sources"])))
@@ -343,6 +348,48 @@ class Readiness(TestCase):
         self.assertEqual(readiness.main(io.BytesIO(raw), replay), 0)
         self.assertEqual(good.getvalue(), replay.getvalue())
 
+    def test_catalogue_read_errors_precede_invalid_declarations(self):
+        raw = encode(request("scope"))
+        self.check(raw, 0)
+        with self.subTest(read="catalogue"), patch.object(run, "discover", side_effect=OSError(SENTINEL)):
+            self.check(raw, 2)
+        with self.subTest(read="root"), patch.object(run, "ROOT", Path(__file__)):
+            self.check(raw, 2)
+        scan = os.scandir
+
+        def deny_network(path):
+            if Path(path) == run.ROOT / "network":
+                raise PermissionError(SENTINEL)
+            return scan(path)
+
+        with self.subTest(read="module"), patch("os.scandir", deny_network):
+            self.check(raw, 2)
+
+        stat = Path.stat
+
+        def project_stat(path, **kwargs):
+            if path == denied:
+                raise PermissionError(SENTINEL)
+            return stat(path, **kwargs)
+
+        with TemporaryDirectory() as tmp, patch.object(run, "ROOT", Path(tmp)):
+            for name in run.DEPENDENCIES:
+                folder = run.ROOT / name
+                folder.mkdir()
+                (folder / "Pulumi.yaml").touch()
+                (folder / "Pulumi.ultra.yaml").touch()
+            self.check(raw, 0)
+            # Exchange faults so the outcome is independent of directory order.
+            for missing, peer in [("network", "gke"), ("gke", "network")]:
+                manifest = run.ROOT / missing / "Pulumi.yaml"
+                manifest.unlink()
+                self.find(self.check(raw, 1), "scope", "UNVERIFIED")
+                denied = run.ROOT / peer / "Pulumi.yaml"
+                with self.subTest(missing=missing), patch.object(Path, "stat", project_stat):
+                    self.check(raw, 2)
+                manifest.touch()
+            self.check(raw, 0)
+
     def test_malformed_requests_fail_without_echo(self):
         raw = encode(request("scope"))
         for value in [b"", b"\xef\xbb\xbf" + raw, raw + b"{}", raw + b"\xff", b"null", b"[]",
@@ -394,6 +441,19 @@ class Readiness(TestCase):
         self.check(dict(request("updated"), runners={"rows": []}), 2)
 
     def test_independent_sources_and_authorized_objects(self):
+        subset = request("scope")
+        subset["scope"]["modules"].append("gke")
+        subset["observed"].append(dict(subset["observed"][0], module="gke", upstream=["network"]))
+        subset["evidence"].append(dict(proof(subset, "network", "O"), object="gke"))
+        records = self.check(subset, 1)
+        self.find(records, "network", "SCOPE_MATCH")
+        self.assertEqual(self.find(records, "gke", "UNVERIFIED")["sources"], ["O"])
+        subset["evidence"].append(dict(proof(subset, "network", "A"), object="gke"))
+        self.find(self.check(subset, 0), "gke", "SCOPE_MATCH")
+        for item in (subset["scope"], subset["observed"][1]):
+            with patch.dict(item, env="stage"):
+                self.check(subset, 2)
+
         base = request()
         for name, value in [("batch", "B2"), ("phase", "scope"), ("object", "S1"),
                             ("at", "2026-01-01T00:00:01Z"), ("until", base["asOf"]), ("mapped", None)]:
@@ -595,6 +655,9 @@ class Readiness(TestCase):
                           ("ports", container["ports"][-1], "containerPort", 8080)]
                 for field in ("POD_UID", "CP_WORKLOAD_ACCOUNT"):
                     errors.append(("identity", env[field]["valueFrom"]["fieldRef"], "fieldPath", "metadata.name"))
+                if issuer:
+                    for field, value in [("runAsNonRoot", False), ("runAsUser", 0), ("fsGroup", 0)]:
+                        errors.append(("identity", spec["securityContext"], field, value))
                 for field in ("CP_SCALER_CONFIG", "CP_SCALER_PEERS", "CP_API_CA_FILE", "OTEL_EXPORTER_OTLP_ENDPOINT"):
                     errors.append(("config", env[field], "value", SENTINEL))
                 without_flag = [e for e in container["env"] if e["name"] != "CP_RUNNER_ISSUER"]
@@ -770,7 +833,11 @@ class Readiness(TestCase):
         self.assertEqual(only_seven, ["07"])
         positions = [("Pool", key, root["pool"][key]) for key in ("approved", "compiled", "immutable", "active")]
         positions += [(s["object"], key, s[key]) for s in root["scalers"] for key in ("mounted", "loaded")]
+        self.check(root, 0)
         for obj, link, item in positions:
+            source = item.pop("source")
+            self.check(root, 2)
+            item["source"] = source
             evidence = proof(root, obj, link)
             for mapped in (None, False):
                 evidence["mapped"] = mapped
@@ -871,8 +938,8 @@ class Readiness(TestCase):
         self.check(base, 2)
         del item["slices"]
         self.find(self.check(base, 1), "S2.loaded", "SLICES_UNKNOWN")
-        for level in ("complete", "partial", "invalid"):
+        for level in ("complete", "partial"):
             item["coverage"] = level
             self.check(base, 2)
-        del item["source"]
+        item.update(coverage="invalid", slices=SHARDS)
         self.check(base, 2)

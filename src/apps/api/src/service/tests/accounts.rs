@@ -33,6 +33,64 @@ impl Schema {
     }
 }
 
+// Mirror the four account tables in apps/api/src/migrations, including the
+// post-deploy permission labels. Use PostgreSQL's built-in v4 UUID generator
+// so each test stays inside its own schema without installing extensions.
+const ACCOUNT_SCHEMA: &str = r#"
+    CREATE TYPE user_role_enum AS ENUM ('admin','user');
+    CREATE TYPE organization_user_role_enum AS ENUM ('owner','member');
+    CREATE TYPE api_key_permissions_enum AS ENUM (
+        'write:registries','delete:registries','write:templates','delete:templates',
+        'write:boxes','delete:boxes','read:volumes','write:volumes','delete:volumes',
+        'read:audit_logs','read:images','delete:images','read:registries','write:images',
+        'read:members','write:members','read:apps','write:apps','delete:apps',
+        'write:secrets','read:secrets','write:webhooks'
+    );
+    CREATE TABLE "user" (
+        id varchar PRIMARY KEY, name varchar NOT NULL, email varchar NOT NULL DEFAULT '',
+        "emailVerified" boolean NOT NULL DEFAULT false, "keyPair" text, "publicKeys" text NOT NULL,
+        role user_role_enum NOT NULL DEFAULT 'user', "createdAt" timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE TABLE organization (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(), name varchar NOT NULL, "createdBy" varchar NOT NULL,
+        "telemetryEnabled" boolean NOT NULL DEFAULT true, "defaultRegionId" varchar,
+        max_cpu_per_box int NOT NULL DEFAULT 4, max_memory_per_box int NOT NULL DEFAULT 8,
+        max_disk_per_box int NOT NULL DEFAULT 10, authenticated_rate_limit int,
+        box_create_rate_limit int, box_lifecycle_rate_limit int, authenticated_rate_limit_ttl_seconds int,
+        box_create_rate_limit_ttl_seconds int, box_lifecycle_rate_limit_ttl_seconds int,
+        suspended boolean NOT NULL DEFAULT false, "suspendedAt" timestamptz, "suspensionReason" varchar,
+        "suspensionCleanupGracePeriodHours" int NOT NULL DEFAULT 24, "suspendedUntil" timestamptz,
+        template_deactivation_timeout_minutes int NOT NULL DEFAULT 20160,
+        "boxLimitedNetworkEgress" boolean NOT NULL DEFAULT false,
+        "createdAt" timestamptz NOT NULL DEFAULT now(), "updatedAt" timestamptz NOT NULL DEFAULT now(),
+        "experimentalConfig" jsonb, image_count_limit int NOT NULL DEFAULT 20,
+        domain_count_limit int NOT NULL DEFAULT 1, onboarding jsonb,
+        "nestedVirtualizationEnabled" boolean NOT NULL DEFAULT false, "cancellationFeedback" jsonb,
+        app_hosting_permissions text[] NOT NULL DEFAULT '{}'
+            CHECK (app_hosting_permissions <@ ARRAY['read:apps','write:apps','delete:apps']),
+        "referredByOrganizationId" uuid
+    );
+    CREATE INDEX organization_referred_by_organization_idx ON organization ("referredByOrganizationId")
+        WHERE "referredByOrganizationId" IS NOT NULL;
+    CREATE TABLE organization_user (
+        "organizationId" uuid REFERENCES organization(id) ON DELETE CASCADE, "userId" varchar,
+        role organization_user_role_enum NOT NULL DEFAULT 'member',
+        "isDefaultForUser" boolean NOT NULL DEFAULT false,
+        "createdAt" timestamptz NOT NULL DEFAULT now(), "updatedAt" timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY ("organizationId","userId")
+    );
+    CREATE UNIQUE INDEX organization_user_default_user_unique ON organization_user ("userId")
+        WHERE "isDefaultForUser";
+    CREATE TABLE api_key (
+        "organizationId" uuid, "userId" varchar, name varchar,
+        "keyHash" varchar UNIQUE NOT NULL DEFAULT '', "keyPrefix" varchar NOT NULL DEFAULT '',
+        "keySuffix" varchar NOT NULL DEFAULT '', permissions api_key_permissions_enum[] NOT NULL,
+        "createdAt" timestamp NOT NULL, "lastUsedAt" timestamp, "expiresAt" timestamp,
+        PRIMARY KEY ("organizationId","userId",name)
+    );
+    CREATE INDEX api_key_org_user_idx ON api_key ("organizationId","userId");
+"#;
+
 // Every connection in the service pool must see the same isolated primary.
 pub(in crate::service) async fn isolated_schema(cfg: &mut Config) -> Test<Schema> {
     let mut url = url::Url::parse(&cfg.db)?;
@@ -60,28 +118,28 @@ pub(in crate::service) async fn isolated_schema(cfg: &mut Config) -> Test<Schema
         include_str!("../../../../migrations/0003_box_operations.sql"),
         include_str!("../../../../migrations/0004_commerce.sql"),
         include_str!("../../../../migrations/0005_runner_certificate.sql"),
-        r#"CREATE TYPE user_role_enum AS ENUM ('admin','user');
-           CREATE TYPE api_key_permissions_enum AS ENUM ('write:boxes','delete:boxes');
-           CREATE TABLE "user"(id varchar PRIMARY KEY, role user_role_enum NOT NULL);
-           CREATE TABLE organization(id uuid PRIMARY KEY, suspended bool NOT NULL,
-             max_cpu_per_box int, max_memory_per_box int, max_disk_per_box int);
-           CREATE TABLE organization_user("organizationId" uuid, "userId" varchar);
-           CREATE TABLE api_key("organizationId" uuid, "userId" varchar, "keyHash" varchar UNIQUE,
-             permissions api_key_permissions_enum[] NOT NULL, "expiresAt" timestamp);
-           INSERT INTO "user" VALUES ('member','user');"#
     ))
     .execute(db.pool())
     .await?;
+    sqlx::raw_sql(ACCOUNT_SCHEMA).execute(db.pool()).await?;
+    sqlx::query(r#"INSERT INTO "user"(id,name,"publicKeys") VALUES ('member','Member','[]')"#)
+        .execute(db.pool())
+        .await?;
     let org = Uuid::new_v4().to_string();
     let writer = Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO organization VALUES ($1::text::uuid,false,1,6,12)")
-        .bind(&org)
-        .execute(db.pool())
-        .await?;
-    sqlx::query("INSERT INTO organization_user VALUES ($1::text::uuid,'member')")
-        .bind(&org)
-        .execute(db.pool())
-        .await?;
+    sqlx::query(
+        r#"INSERT INTO organization(id,name,"createdBy",max_cpu_per_box,max_memory_per_box,max_disk_per_box)
+           VALUES ($1::text::uuid,'Primary','member',1,6,12)"#,
+    )
+    .bind(&org)
+    .execute(db.pool())
+    .await?;
+    sqlx::query(
+        r#"INSERT INTO organization_user("organizationId","userId") VALUES ($1::text::uuid,'member')"#,
+    )
+    .bind(&org)
+    .execute(db.pool())
+    .await?;
     account(db.pool(), &writer, &org, "member", "{write:boxes}", None).await?;
     db.close().await?;
     Ok(Schema {
@@ -101,9 +159,10 @@ async fn account(
     ttl_ms: Option<i32>,
 ) -> Test {
     sqlx::query(
-        "INSERT INTO api_key VALUES ($1::text::uuid,$2,
+        r#"INSERT INTO api_key("organizationId","userId",name,"keyHash",permissions,"createdAt","expiresAt")
+           VALUES ($1::text::uuid,$2,gen_random_uuid()::text,
            encode(sha256(convert_to($3,'UTF8')),'hex'),$4::text::api_key_permissions_enum[],
-           (now() AT TIME ZONE 'UTC') + $5::int * interval '1 millisecond')",
+           now() AT TIME ZONE 'UTC', (now() AT TIME ZONE 'UTC') + $5::int * interval '1 millisecond')"#,
     )
     .bind(org)
     .bind(user)
@@ -295,7 +354,8 @@ async fn account_reader_requires_key_and_limit_column_access() -> Test {
     sqlx::raw_sql(&format!(
         r#"CREATE ROLE {role} NOLOGIN;
            GRANT USAGE ON SCHEMA {name} TO {role};
-           GRANT SELECT ON {name}."user", {name}.organization_user TO {role};
+           GRANT SELECT (id,role) ON {name}."user" TO {role};
+           GRANT SELECT ("organizationId","userId") ON {name}.organization_user TO {role};
            GRANT SELECT (id, suspended, max_cpu_per_box, max_memory_per_box)
              ON {name}.organization TO {role};"#
     ))
@@ -325,10 +385,17 @@ async fn account_reader_requires_key_and_limit_column_access() -> Test {
         expect_error(config(), 503, "scheduler_unavailable").await?;
         let credential = credential_key(&env, &schema.writer)?;
         assert_eq!(ttl(&clients.cache, &credential).await?, -2);
-        sqlx::query(&format!("GRANT SELECT ON {name}.api_key TO {role}"))
-            .execute(owner.pool())
-            .await?;
+        sqlx::query(&format!(
+            r#"GRANT SELECT ("organizationId","userId","keyHash",permissions,"expiresAt")
+               ON {name}.api_key TO {role}"#
+        ))
+        .execute(owner.pool())
+        .await?;
         assert_eq!(config().send().await?.status(), 200);
+        let identity = accounts.authenticate(&schema.writer).await?;
+        assert_eq!(identity.org_id, schema.org);
+        assert_eq!(identity.caller_id, "member");
+        assert!(identity.permissions.write && !identity.permissions.delete);
         let limits = Key::BoxLimits(&schema.org).name(&env)?;
         assert_eq!(accounts.limits(&schema.org).await.unwrap_err().status, 503);
         assert_eq!(ttl(&clients.cache, &limits).await?, -2);
@@ -419,19 +486,25 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
             .await?,
         schema.name
     );
-    sqlx::query(r#"INSERT INTO "user" VALUES ('operator','admin'), ('outsider','user')"#)
+    sqlx::query(
+        r#"INSERT INTO "user"(id,name,role,"publicKeys")
+           VALUES ('operator','Operator','admin','[]'), ('outsider','Outsider','user','[]')"#,
+    )
+    .execute(db)
+    .await?;
+    for (id, suspended) in [(&other, false), (&paused, true)] {
+        sqlx::query(
+            r#"INSERT INTO organization(id,name,"createdBy",suspended,max_cpu_per_box)
+               VALUES ($1::text::uuid,'Secondary','member',$2,1)"#,
+        )
+        .bind(id)
+        .bind(suspended)
         .execute(db)
         .await?;
-    for (id, suspended) in [(&other, false), (&paused, true)] {
-        sqlx::query("INSERT INTO organization VALUES ($1::text::uuid,$2,1,8,10)")
-            .bind(id)
-            .bind(suspended)
-            .execute(db)
-            .await?;
     }
     sqlx::query(
-        "INSERT INTO organization_user VALUES ($1::text::uuid,'operator'),
-           ($2::text::uuid,'member'), ($3::text::uuid,'member')",
+        r#"INSERT INTO organization_user("organizationId","userId")
+           VALUES ($1::text::uuid,'operator'), ($2::text::uuid,'member'), ($3::text::uuid,'member')"#,
     )
     .bind(org)
     .bind(&other)

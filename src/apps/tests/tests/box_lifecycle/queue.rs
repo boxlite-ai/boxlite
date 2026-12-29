@@ -260,10 +260,18 @@ pub(super) async fn api_via(
     rig: &Rig,
     proxy: &str,
 ) -> Test<(Arc<cp_valkey::Valkey>, cp_api::Boxes, cp_api::HttpServer)> {
+    api_via_pod(rig, proxy, Uuid::new_v4()).await
+}
+
+pub(super) async fn api_via_pod(
+    rig: &Rig,
+    proxy: &str,
+    pod: Uuid,
+) -> Test<(Arc<cp_valkey::Valkey>, cp_api::Boxes, cp_api::HttpServer)> {
     let cache = Arc::new(cp_valkey::Valkey::connect(proxy, &Default::default()).await?);
     let api = cp_api::Boxes::new(
         rig.cfg.clone(),
-        Uuid::new_v4(),
+        pod,
         rig.db.clone(),
         cache.clone(),
         rig.inventory.clone(),
@@ -737,6 +745,28 @@ enum Delay {
     PeerExpired,
 }
 
+// The admission script uses TIME on the queue's shard. Docker's clock
+// can lag the test process by more than a tick.
+pub(super) async fn wait_for_shard_deadline(
+    db: &mut redis::aio::ConnectionManager,
+    record: &str,
+    due: u64,
+) -> Test {
+    loop {
+        let (seconds, micros): (u64, u64) = redis::cmd("EVAL")
+            .arg("return redis.call('time')")
+            .arg(1)
+            .arg(record)
+            .query_async(db)
+            .await?;
+        let at = seconds * 1_000 + micros / 1_000;
+        if at >= due {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(due - at)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn delayed_queue_admission_does_not_record_an_expired_request() -> Test {
@@ -789,22 +819,11 @@ async fn delayed_queue_write(delay: Delay) -> Test {
         if write["phase"] == delayed
             && let Some((hit, checked)) = hit.take()
         {
-            let due = write["queue_deadline"].as_i64().unwrap();
-            let remaining = due - chrono::Utc::now().timestamp_millis();
-            assert!(remaining > 0);
-            // The script compares the deadline with TIME on the queue's own
-            // shard. Docker's clock can lag the test process by more than a tick.
-            let mut wait = remaining;
-            while wait > 0 {
-                tokio::time::sleep(Duration::from_millis(wait as u64)).await;
-                let (seconds, micros): (i64, i64) = redis::cmd("EVAL")
-                    .arg("return redis.call('time')")
-                    .arg(1)
-                    .arg(&watched)
-                    .query_async(&mut observer)
-                    .await?;
-                wait = due - (seconds * 1_000 + micros / 1_000);
-            }
+            let due = write["queue_deadline"].as_u64().unwrap();
+            let now = chrono::Utc::now().timestamp_millis() as u64;
+            assert!(due > now);
+            tokio::time::sleep(Duration::from_millis(due - now)).await;
+            wait_for_shard_deadline(&mut observer, &watched, due).await?;
             if matches!(delay, Delay::PeerExpired) {
                 while observer.pttl::<_, i64>(&watched).await? <= 0 {
                     tokio::time::sleep(Duration::from_millis(10)).await;

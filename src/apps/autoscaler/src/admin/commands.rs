@@ -270,6 +270,14 @@ mod tests {
                 assert_eq!(empty.control.stable_manifest_sha256, cmd.sha256);
             }
         }
+        for (inflight, ready) in [(1, 0), (0, 1)] {
+            let inventory = Inventory {
+                inflight,
+                ready,
+                ..i.clone()
+            };
+            assert!(decide("set-stable", &cmd, &state, Some(&inventory), 0).is_err());
+        }
         i.instances = 1;
         assert!(decide("set-stable", &cmd, &state, Some(&i), 0).is_err());
         i.instances = 0;

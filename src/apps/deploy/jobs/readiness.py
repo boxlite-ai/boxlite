@@ -109,7 +109,7 @@ class Report:
         selected = set(scope["modules"])
         try:
             declared = set(run.discover())
-        except (ValueError, OSError):
+        except ValueError:
             self.emit(2, "scope", "UNVERIFIED")
             return
         if self.observed.keys() - selected:

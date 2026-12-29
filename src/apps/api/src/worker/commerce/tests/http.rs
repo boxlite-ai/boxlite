@@ -1,13 +1,20 @@
 use super::*;
 
+const RUNNING: (&str, &str) = ("1.125", "1.000977");
+
 #[tokio::test]
 #[ignore = "requires isolated CP_DATABASE_URL"]
 async fn complete_http_body_then_lost_reply_is_retried_with_the_original_key() -> Test {
+    let f = Fixture::start().await?;
+    f.boxes(1..=1, 86_500_000).await?;
+    assert_eq!(f.usage.rollover().await?, 1);
+    retry_after_lost_reply(f, &[RUNNING]).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated CP_DATABASE_URL"]
+async fn lost_reply_retries_all_three_lifecycle_periods() -> Test {
     use crate::{Action, store::lifecycle::LifecycleStore};
-    use tokio::{
-        io::{AsyncBufReadExt, AsyncReadExt, BufReader},
-        net::TcpListener,
-    };
     let f = Fixture::start().await?;
     f.boxes(1..=1, 1000).await?;
     let store = LifecycleStore::new(f.db.clone(), "east".into(), 8)?;
@@ -19,6 +26,14 @@ async fn complete_http_body_then_lost_reply_is_retried_with_the_original_key() -
         store.commit_change(&op, &result).await?;
     }
     store.close().await;
+    retry_after_lost_reply(f, &[RUNNING, ("0", "0"), RUNNING]).await
+}
+
+async fn retry_after_lost_reply(f: Fixture, expected: &[(&str, &str)]) -> Test {
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+        net::TcpListener,
+    };
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let sender = f.worker(&format!("http://{}", listener.local_addr()?))?;
     let receive = async {
@@ -46,14 +61,14 @@ async fn complete_http_body_then_lost_reply_is_retried_with_the_original_key() -
     // Keep the original body intact for the retry comparison.
     let mut periods = first["events"].as_array().unwrap().clone();
     periods.sort_by_key(|event| event["startAt"].as_str().unwrap().to_owned());
-    assert_eq!(periods.len(), 3);
+    assert_eq!(periods.len(), expected.len());
     let mut unique = std::collections::HashSet::new();
     let mut previous = None;
-    for (i, event) in periods.iter().enumerate() {
+    for (event, &(cpu, mem)) in periods.iter().zip(expected) {
         assert!(unique.insert(event["eventKey"].as_str().unwrap()));
         assert_eq!(event["boxId"], "000000000001");
-        assert_eq!(event["cpu"], if i == 1 { "0" } else { "1.125" });
-        assert_eq!(event["mem"], if i == 1 { "0" } else { "1.000977" });
+        assert_eq!(event["cpu"], cpu);
+        assert_eq!(event["mem"], mem);
         assert_eq!(event["disk"], "11");
         let start = event["startAt"].as_str().unwrap();
         let end = event["endAt"].as_str().unwrap();
@@ -61,7 +76,7 @@ async fn complete_http_body_then_lost_reply_is_retried_with_the_original_key() -
         assert_eq!(start, previous.unwrap_or(start));
         previous = Some(end);
     }
-    assert_eq!(f.usage.backlog().await?.0, 3);
+    assert_eq!(f.usage.backlog().await?.0, i64::try_from(expected.len())?);
     assert!(!sender.deliver().await?);
     sender.client.close().await?;
     sqlx::query("UPDATE usage_outbox SET available_at=now() WHERE delivered_at IS NULL")
@@ -78,7 +93,7 @@ async fn complete_http_body_then_lost_reply_is_retried_with_the_original_key() -
     )
     .fetch_all(f.db.pool())
     .await?;
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), expected.len());
     for (event, (start, end, delivered, cleared)) in periods.iter().zip(rows) {
         assert!(delivered && cleared);
         for (field, expected) in [("startAt", start), ("endAt", end)] {

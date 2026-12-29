@@ -244,9 +244,27 @@ class NativeBoot(TestCase):
         self.assertEqual(self.startup, [("installed", *identity), "mount"])
         self.assertEqual(len(calls), 2)
         self.assertEqual(previous, {path: path.read_bytes() for path in boot.TLS.iterdir()})
-        (boot.TLS / "rpc.crt").unlink()
         boot.mount_data.reset_mock()
         self.resize.reset_mock()
+        for name in ("rpc-ca.crt", "rpc.key"):
+            with self.subTest(missing=name):
+                path = boot.TLS / name
+                saved = path.rename(self.work / name)
+                with self.assertRaises(FileNotFoundError) as error:
+                    boot.configure(self.issuer_metadata)
+                self.assertEqual(error.exception.filename, str(path))
+                saved.rename(path)
+        ca = boot.TLS / "rpc-ca.crt"
+        ca.write_bytes((self.work / "trust/https-ca.crt").read_bytes())
+        with self.assertRaisesRegex(ValueError, "unexpected RPC trust root"):
+            boot.configure(self.issuer_metadata)
+        ca.write_bytes(previous[ca])
+        boot.mount_data.assert_not_called()
+        self.resize.assert_not_called()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(self.queries), 2)
+        self.assertEqual(previous, {path: path.read_bytes() for path in boot.TLS.iterdir()})
+        (boot.TLS / "rpc.crt").unlink()
         with self.assertRaisesRegex(ValueError, "bound Runner"):
             boot.configure(self.issuer_metadata)
         self.assertEqual(len(calls), 2)

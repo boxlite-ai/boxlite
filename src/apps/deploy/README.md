@@ -762,9 +762,14 @@ a matching `batch` and `rows` equal to the number of preceding records.
 | Final `code` 1 | Resolve discrepancies or missing evidence using the affected object's reason and owner. |
 | `INPUT_INVALID` or absent final record | Reject the report. Correct the input or retry after resolving the I/O failure. |
 
-Only codes 0 and 1 produce a completed report. For example, `{}` produces
-one `INPUT_INVALID` row with null batch and phase, then exits 2 without a
-completion record. This keeps invalid requests out of the completed reports.
+Only codes 0 and 1 produce a completed report. If the local module catalogue
+is readable but its declarations fail validation, the scope is `UNVERIFIED`
+and the report ends with code 1.
+
+The reader exits 2 for invalid input such as `{}` or an I/O error while
+reading the catalogue. A read error takes precedence even when another
+project has an invalid declaration. The reader emits one `INPUT_INVALID`
+row with null batch and phase and omits the completion record.
 
 Reject interrupted output even if some rows look valid. Make can report
 the same nonzero status for different failures, so inspect the report itself.

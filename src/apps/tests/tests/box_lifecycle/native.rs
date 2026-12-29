@@ -285,6 +285,7 @@ waiter_slice!(autoscaler_waiter_slice_13, "13");
 waiter_slice!(autoscaler_waiter_slice_14, "14");
 waiter_slice!(autoscaler_waiter_slice_15, "15");
 
+#[derive(Clone, Copy)]
 enum Departure {
     Promotion,
     Cancellation,
@@ -292,10 +293,6 @@ enum Departure {
 }
 
 async fn api_waiter(slice: &str, departure: Departure) -> Test {
-    use cp_autoscaler::effective;
-    use cp_contracts::{redis::HashRecord, scheduling::CreateOperation};
-    use redis::AsyncCommands;
-
     let rig = Rig::start(
         Resources {
             cpu_milli: 1500,
@@ -316,21 +313,120 @@ async fn api_waiter(slice: &str, departure: Departure) -> Test {
         )
         .is_err()
     );
+    let exercise = async {
+        if matches!(departure, Departure::Promotion) {
+            return observe_waiter(&rig, slice, departure, rig.pod_uid, rig.url()).await;
+        }
+        let pod = Uuid::new_v4();
+        let listener = tokio::net::TcpListener::bind(support::LOCAL).await?;
+        let url = format!("redis://{}", listener.local_addr()?);
+        let mut witnessed = false;
+        let cache = {
+            let proxy = queue::intercept_writes(listener, async |write: Value| {
+                if !witnessed && write["action"] == "Create" {
+                    match departure {
+                        Departure::Expiry if write["phase"] == "Cancelling" => {
+                            let id = write["id"].as_str().unwrap();
+                            let deadline = write["queue_deadline"].as_u64().unwrap();
+                            assert!(now() >= deadline);
+                            let record = Key::Operation(slice, id).name(&rig.cfg.environment)?;
+                            queue::wait_for_shard_deadline(
+                                &mut rig.redis.clone(),
+                                &record,
+                                deadline,
+                            )
+                            .await?;
+                            assert_expired_waiter(&rig, id, &pod.to_string(), deadline).await?;
+                            witnessed = true;
+                        }
+                        Departure::Cancellation
+                            if write["phase"] == "Done" && write["status"] == 429 =>
+                        {
+                            await_peer_completion(&rig, slice, &write).await?;
+                            witnessed = true;
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(true)
+            });
+            let owner = async {
+                let (cache, api, http) = queue::api_via_pod(&rig, &url, pod).await?;
+                let boxes = format!("http://{}/v1/boxes", http.addr());
+                let result = observe_waiter(&rig, slice, departure, pod, boxes).await;
+                http.shutdown().await?;
+                api.shutdown().await;
+                result?;
+                Test::Ok(cache)
+            };
+            tokio::select! {
+                biased;
+                result = proxy => {
+                    result?;
+                    return Err("queue proxy exited early".into());
+                }
+                result = owner => result?,
+            }
+        };
+        cache.close().await?;
+        assert!(witnessed);
+        Ok(())
+    };
+    let result = tokio::time::timeout(Duration::from_secs(20), exercise).await;
+    rig.shutdown().await?;
+    result?
+}
+
+// Hold the owner's final write until the other API commits the cancellation.
+async fn await_peer_completion(rig: &Rig, slice: &str, write: &Value) -> Test {
+    let id = write["id"].as_str().unwrap();
+    tokio::time::timeout(Duration::from_millis(1500), async {
+        loop {
+            let fields = rig.fields(Key::Operation(slice, id)).await?;
+            let saved: Value = serde_json::from_str(&fields["data"])?;
+            if saved["phase"] == "Done" {
+                assert_eq!(&saved, write);
+                let limit = rig
+                    .fields(Key::QueueLimit(slice, &rig.inventory.org))
+                    .await?;
+                assert_eq!(limit["queued_count"], "0");
+                return Test::Ok(());
+            }
+            assert_eq!(saved["phase"], "Cancelling");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?
+}
+
+async fn observe_waiter(
+    rig: &Rig,
+    slice: &str,
+    departure: Departure,
+    pod: Uuid,
+    url: String,
+) -> Test {
+    use cp_autoscaler::effective;
+    use cp_contracts::{redis::HashRecord, scheduling::CreateOperation};
+    use redis::AsyncCommands;
+
     let spec = json!({"image":"alpine","cpus":1,"memory_mib":1024,"disk_size_gb":10});
     let org = &rig.inventory.org;
-    let mut keys = commerce::keys(&rig, slice);
+    let mut keys = commerce::keys(rig, slice);
     let seed = keys.next().unwrap();
     let key = keys.next().unwrap();
     drop(keys);
     let id = operation_id(org, "owner", Some(&key))?;
-    commerce::plan(&rig, slice, 2).await?;
-    let first = response(
-        rig.post("").header("Idempotency-Key", seed).json(&spec),
-        201,
-    )
-    .await?;
-    let limit = queue::grant(&rig, slice, 0).await?;
-    let request = || rig.post("").header("Idempotency-Key", &key);
+    commerce::plan(rig, slice, 2).await?;
+    let create = |key: &str| {
+        rig.client
+            .post(&url)
+            .bearer_auth("owner")
+            .header("Idempotency-Key", key)
+    };
+    let first = response(create(&seed).json(&spec), 201).await?;
+    let limit = queue::grant(rig, slice, 0).await?;
+    let request = || create(&key);
     let (status, starts) = match departure {
         Departure::Promotion => (201, 2),
         Departure::Cancellation => (429, 1),
@@ -339,7 +435,7 @@ async fn api_waiter(slice: &str, departure: Departure) -> Test {
     let mut waiting = tokio::task::JoinSet::new();
     waiting.spawn(response(request().json(&spec), status));
     let mut db = rig.redis.clone();
-    wait_for_queued(&rig, &limit).await?;
+    wait_for_queued(rig, &limit).await?;
     let record = rig.fields(Key::Operation(slice, &id)).await?;
     assert_eq!(
         response(request().json(&spec), 409).await?["code"],
@@ -355,16 +451,21 @@ async fn api_waiter(slice: &str, departure: Departure) -> Test {
         result??;
         return Err("Create finished before its queue sample".into());
     }
-    let pods = [rig.pod_uid.to_string()];
+    let mut pods = vec![pod.to_string()];
+    if rig.pod_uid != pod {
+        pods.push(rig.pod_uid.to_string());
+    }
     assert_eq!(record["pod"], pods[0]);
     let queue = Key::Queue(slice, &pods[0]).name(&rig.cfg.environment)?;
     assert_eq!(db.zcard::<_, u64>(&queue).await?, 1);
     assert_eq!(db.hget::<_, _, u64>(&limit, "queued_count").await?, 1);
-    commerce::check_counts(&rig, slice, 1, 0).await?;
+    commerce::check_counts(rig, slice, 1, 0).await?;
+    let quota = Key::Quota(slice, org).name(&rig.cfg.environment)?;
+    let revision: u64 = db.hget(&quota, "revision").await?;
     assert_eq!(rig.ledger().await?["holds"], "0");
     assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), 1);
     let slices = queue_slices();
-    let source = source(&rig);
+    let source = source(rig);
     let at = now();
     let demand = |at, r: &cp_autoscaler::valkey_source::Reading| {
         effective(at, &rig.cfg.region, &r.waiting, &r.grants).expect("consistent queue")
@@ -394,21 +495,29 @@ async fn api_waiter(slice: &str, departure: Departure) -> Test {
     assert_eq!(live.resources.cpu_milli, 1000);
     assert_eq!(live.resources.memory_mib, 1024);
     assert_eq!(live.resources.disk_bytes, 10 << 30);
-    assert_eq!(demand(item.deadline_ms - 1, &reading).count, 1);
-    assert_eq!(demand(item.deadline_ms, &reading).count, 0);
+    check_physical_waiter(rig, item).await?;
+    let before = item.deadline_ms - 1;
+    let last = source.sample(&pods, &slices, before).await?;
+    assert_eq!(last.waiting, reading.waiting);
+    assert_eq!(demand(before, &last), live);
+    let cutoff = source.sample(&pods, &slices, item.deadline_ms).await?;
+    assert_eq!(cutoff.waiting, reading.waiting);
+    assert_eq!(demand(item.deadline_ms, &cutoff).count, 0);
+    assert!(now() < item.deadline_ms);
     assert_eq!(rig.fields(Key::Operation(slice, &id)).await?, record);
 
     match departure {
-        Departure::Promotion => invalid_queue_samples(&rig, &item.operation).await?,
+        Departure::Promotion => invalid_queue_samples(rig, &item.operation).await?,
         Departure::Cancellation => {
-            downgrade(&rig, slice).await?;
+            downgrade(rig, slice).await?;
             let at = now();
             let denied = source.sample(&pods, &slices, at).await?;
             assert_eq!(denied.waiting, reading.waiting);
             assert!(at < item.deadline_ms);
             assert_eq!(demand(at, &denied).count, 0);
         }
-        Departure::Expiry => {}
+        // Only the proxied owner can remove the waiter at expiry.
+        Departure::Expiry => rig.api.shutdown().await,
     }
     if !matches!(departure, Departure::Expiry) {
         let box_id = first["box_id"].as_str().unwrap();
@@ -426,6 +535,8 @@ async fn api_waiter(slice: &str, departure: Departure) -> Test {
         Departure::Cancellation => {
             assert_eq!(reply["code"], "resource_exhausted");
             assert_eq!(replay["code"], reply["code"]);
+            let peer = rig.post("").header("Idempotency-Key", &key).json(&spec);
+            assert_eq!(response(peer, status).await?, reply);
         }
         Departure::Expiry => {
             assert!(now() >= item.deadline_ms);
@@ -434,7 +545,7 @@ async fn api_waiter(slice: &str, departure: Departure) -> Test {
         }
     }
     assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), starts);
-    commerce::check_counts(&rig, slice, starts as u64, 0).await?;
+    commerce::check_counts(rig, slice, starts as u64, 0).await?;
     let at = now();
     let settled = source.sample(&pods, &slices, at).await?;
     assert!(settled.waiting.is_empty());
@@ -445,6 +556,11 @@ async fn api_waiter(slice: &str, departure: Departure) -> Test {
         assert!(matches!(op.phase.as_str(), "confirming" | "done"));
     } else {
         assert_eq!(op.phase, "done");
+        assert_eq!(op.op_rev, item.operation.op_rev + 2);
+        assert_eq!(
+            db.hget::<_, _, u64>(&quota, "revision").await?,
+            revision + 1
+        );
         assert_eq!(op.attempt_no, item.operation.attempt_no);
         assert!(op.target_region_id.is_none() && op.runner_id.is_none());
         assert!(op.hold_id.is_none() && op.quota_hold_id.is_none());
@@ -457,31 +573,65 @@ async fn api_waiter(slice: &str, departure: Departure) -> Test {
         } else {
             assert!(saved["denial"].is_null());
         }
-        queue::assert_no_submission(&rig, &id)?;
+        queue::assert_no_submission(rig, &id)?;
     }
     assert!(op.pod_uid.is_none() && op.enqueued_ms.is_none() && op.deadline_ms.is_none());
     assert!(op.op_rev > item.operation.op_rev);
     assert_eq!(op.op_rev.to_string(), after["rev"]);
     assert_eq!(db.zcard::<_, u64>(&queue).await?, 0);
     assert_eq!(db.hget::<_, _, u64>(&limit, "queued_count").await?, 0);
-    rig.shutdown().await
+    assert_eq!(db.hlen::<_, u64>(format!("{quota}:pending")).await?, 0);
+    Ok(())
+}
+
+// In this single-waiter fixture the complete index and the pending receipts
+// must agree on the same operation, owner and revision, even after expiry.
+async fn check_physical_waiter(rig: &Rig, item: &cp_autoscaler::Waiting) -> Test {
+    use cp_contracts::{
+        redis::{Fields, HashRecord},
+        scheduling::CreateOperation,
+    };
+    use redis::AsyncCommands;
+
+    let op = &item.operation;
+    let slice = &op.slice_id;
+    let id = &op.operation_id;
+    let env = &rig.cfg.environment;
+    let mut db = rig.redis.clone();
+    let queue = Key::Queue(slice, &item.pod).name(env)?;
+    let quota = Key::Quota(slice, &op.org_id).name(env)?;
+    let index: Vec<(String, u64)> = db.zrange_withscores(queue, 0, -1).await?;
+    assert_eq!(index, [(id.clone(), item.deadline_ms)]);
+    let pending: Fields = db.hgetall(format!("{quota}:pending")).await?;
+    assert_eq!(pending, Fields::from([(id.clone(), op.box_id.clone())]));
+    assert_eq!(db.hlen::<_, u64>(format!("{quota}:held")).await?, 0);
+    let count = rig.fields(Key::QueueLimit(slice, &op.org_id)).await?;
+    assert_eq!(count["queued_count"], "1");
+    let fields = rig.fields(Key::Operation(slice, id)).await?;
+    assert_eq!(fields["state"], "wait");
+    assert_eq!(&CreateOperation::read(&fields)?, op);
+    let saved: Value = serde_json::from_str(&fields["data"])?;
+    assert_eq!(saved["phase"], "Waiting");
+    assert_eq!(saved["id"], *id);
+    assert_eq!(saved["org"], op.org_id);
+    assert_eq!(saved["box_id"], op.box_id);
+    assert_eq!(saved["pod"], item.pod);
+    assert_eq!(saved["rev"], op.op_rev);
+    assert_eq!(saved["queue_deadline"], item.deadline_ms);
+    assert!(op.enqueued_ms.unwrap() < item.deadline_ms);
+    Ok(())
 }
 
 async fn downgrade(rig: &Rig, slice: &str) -> Test {
     // The peer publishes the lower grant before Stop makes this host available.
     commerce::entitlement(rig, 10, 1).await?;
-    let (peer, http) = rig.peer(rig.cfg.clone()).await?;
     let other = if slice == "00" { "01" } else { "00" };
     let key = commerce::keys(rig, other).next().unwrap();
     let request = rig
-        .client
-        .post(format!("http://{}/v1/boxes", http.addr()))
-        .bearer_auth("owner")
+        .post("")
         .header("Idempotency-Key", key)
         .json(&json!({"image":"alpine"}));
     assert_eq!(response(request, 429).await?["code"], "resource_exhausted");
-    http.shutdown().await?;
-    peer.shutdown().await;
     Ok(())
 }
 
@@ -553,9 +703,37 @@ async fn invalid_queue_samples(rig: &Rig, op: &cp_contracts::scheduling::CreateO
             .is_err()
     );
     db.zrem::<_, _, ()>(&extra, id).await?;
-    let recovered = source.sample(&pods, &slices, now()).await?;
+    // Exhaust the same grant, then restore it while the original waiter lives.
+    assert_eq!(db.hget::<_, _, u64>(&quota, "used").await?, 1);
+    db.hset::<_, _, _, ()>(&quota, "used", 2).await?;
+    let full_at = now();
+    let full = source.sample(&pods, &slices, full_at).await?;
+    assert_eq!(full.waiting, retry.waiting);
+    assert_eq!(full.grants[0].quota_version, version);
+    assert_eq!(full.grants[0].used, 2);
+    assert!(op.waiting(&pods[0], full_at));
+    assert_eq!(
+        effective(full_at, &rig.cfg.region, &full.waiting, &full.grants)
+            .unwrap()
+            .count,
+        0
+    );
+    db.hset::<_, _, _, ()>(&quota, "used", 1).await?;
+    let restored_at = now();
+    let recovered = source.sample(&pods, &slices, restored_at).await?;
     assert_eq!(recovered.waiting, retry.waiting);
     assert_eq!(recovered.grants, retry.grants);
+    assert_eq!(
+        effective(
+            restored_at,
+            &rig.cfg.region,
+            &recovered.waiting,
+            &recovered.grants
+        )
+        .unwrap()
+        .count,
+        1
+    );
     assert!(op.waiting(&pods[0], now()));
     Ok(())
 }
@@ -604,6 +782,7 @@ pub(super) async fn assert_expired_waiter(rig: &Rig, id: &str, pod: &str, deadli
     assert_eq!(reading.waiting.len(), 1);
     assert_eq!(reading.waiting[0].operation.operation_id, id);
     assert_eq!(reading.waiting[0].deadline_ms, deadline);
+    check_physical_waiter(rig, &reading.waiting[0]).await?;
     assert_eq!(reading.grants[0].queued_count, 1);
     assert!(reading.grants[0].available() > 0);
     let demand =
