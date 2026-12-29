@@ -59,7 +59,8 @@ const MARKER_LOOP_LOCK_TTL_SECONDS = 120
  * Drives boxes off draining runners.
  *
  * Stop completion registers migrations in its own transaction. This sweep
- * catches Boxes already stopped when drain begins and retries after rollback.
+ * catches Boxes already stopped when drain begins, queues idle error Boxes
+ * for source verification and retries after rollback.
  */
 @Injectable()
 export class BoxMigrationService {

@@ -1936,9 +1936,42 @@ A manual start on the draining source returns HTTP 409
 and a proxy wake leaves the Box stopped. Retry on the new owner or cancel
 drain to allow starts on the source.
 
-Every minute the API also checks for Boxes already stopped when drain began
-and Boxes with at least 72 hours of continuous compute usage. It joins adjacent
-current and archived usage periods for the same Box and organization.
+Each minute the API checks stopped Boxes, idle Boxes in `error` and running Boxes.
+Only running Boxes need 72 hours of continuous compute usage.
+
+#### Moving a Box in error
+
+Suppose Box X timed out during startup on Runner A. The API still records
+that X should start. Neither the error nor `recoverable` proves X stopped.
+
+1. Wait for admission, pending changes, lifecycle jobs, active checkpoints
+   and earlier migrations to settle. Only admitted tenant Boxes requesting
+   `started` or `stopped` can enter capture. Deletion and warm pool cleanup
+   follow their own paths.
+2. A verifies the same stopped native ID before and after export.
+   A live guest stays up. If A is unreachable or the disk is missing
+   or unreadable, repair the source without substituting a blank disk.
+3. A failed capture keeps X on A and the reason visible after cleanup.
+   A fresh attempt can run five minutes after failure. An unsupported mount
+   still needs correction.
+4. The API checks X's owner, database timestamp, idle state and export
+   receipt before import, secret delivery, credential redemption and the
+   ownership switch. The same volume and target checks apply as for a
+   stopped Box.
+
+| First event | Next event | Result |
+| --- | --- | --- |
+| A's late create result recovers X | The API rechecks X before switching to B | Roll back the move. X stays on A under the running policy. |
+| The API switches X to B | A reports a late lifecycle result | Ignore A's result. X stays on B in `error`. |
+
+After a switch, B holds the disk stopped. X keeps its ID, failure reason
+and code, recovery flags and desired state. Migration opens no usage
+period and schedules no start.
+
+#### Running Boxes
+
+The API joins adjacent current and archived usage periods for the same Box
+and organization.
 
 The scan ignores inverted intervals and never counts them toward uptime.
 Any gap in the last 72 hours prevents a forced stop. Activity, label edits and
@@ -1988,6 +2021,8 @@ backup jobs are excluded from this pruning.
 A blocked running Box stays up.
 Checking capacity does not reserve the target. If capacity disappears after
 stop, the Box waits on its source.
+
+#### Disk transfer and ownership
 
 The Box keeps its public ID and organization. The source captures
 a disk archive under `CHECKPOINT_ARCHIVE_PREFIX`. A compatible v2 Runner in

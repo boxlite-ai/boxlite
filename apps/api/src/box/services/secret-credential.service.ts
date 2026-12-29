@@ -6,6 +6,7 @@ import { DataSource, EntityManager } from 'typeorm'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import type { Job } from '../entities/job.entity'
 import type { BoxSecret } from '../dto/box.dto'
+import { MIGRATION_CURRENT } from '../utils/migration-eligibility'
 
 type CredentialGrant = { secret_id: string }
 type ActiveCredential = {
@@ -23,7 +24,7 @@ type ActiveCredential = {
 const ACTIVE_IMPORT = `
   FROM job j
   JOIN box_migration m ON m."activeJobId" = j.id AND m."boxId" = j."resourceId"
-  JOIN box b ON b.id = m."boxId" AND b."updatedAt" = m."updatedAt"
+  JOIN box b ON b.id = m."boxId"
   JOIN runner source ON source.id = m."sourceRunnerId" AND source.draining
   JOIN runner target ON target.id = m."runnerId" AND target.state = 'ready'
     AND NOT target.draining AND NOT target.unschedulable
@@ -33,8 +34,7 @@ const ACTIVE_IMPORT = `
     AND m."operationId"::text = j.payload::jsonb->>'operationId'
     AND m."targetSequence"::text = j.payload::jsonb->>'targetSequence'
     AND m.archive->'bindings' = j.payload::jsonb->'bindings'
-    AND b."runnerId" = m."sourceRunnerId" AND b.state = 'stopped'
-    AND b."desiredState" = 'stopped' AND NOT b.pending`
+    AND ${MIGRATION_CURRENT}`
 
 // Only the winner of the conditional job claim receives this payload. Never
 // attach the delivery to the stored job, a status response or a recovery scan.

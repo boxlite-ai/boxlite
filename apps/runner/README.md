@@ -1670,6 +1670,11 @@ A running Box first receives an `EXPORT_BOX` check with `checkImageAt`.
 The eventual drain stop rechecks the native disk ID, pin, mounts and target
 check expiry. Stopped Boxes go directly to export.
 
+When the [API reports an error](../../docs/contributing/architecture/platform/api.md#moving-a-box-in-error),
+the Runner checks native state under the lifecycle guard. A receipt requires
+the same stopped native ID before and after capture. A missing disk blocks
+the move, and a running guest stays up.
+
 | Source evidence | Runner action |
 | --- | --- |
 | Pending App Snapshot restore | Keep the source even if its disk is marked initialized. Complete recovery before retrying migration |

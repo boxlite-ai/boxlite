@@ -1366,6 +1366,10 @@ volumes or secrets. [Runner drain](../../docs/contributing/architecture/platform
 can reauthorize external bindings for a migration that keeps the same Box ID.
 A new Box created from a checkpoint cannot inherit those bindings.
 
+Drain can also [move an idle Box in error](../../docs/contributing/architecture/platform/api.md#moving-a-box-in-error)
+when the source verifies its original stopped disk. The Box keeps its
+diagnosis and desired state. This operation leaves the destination stopped.
+
 A source state mismatch returns HTTP 409 with `code: "invalid_state"`.
 Checkpoint capture does not automatically stop the source. Creating a checkpoint
 holds the source's `BOX` job slot until native export completes.

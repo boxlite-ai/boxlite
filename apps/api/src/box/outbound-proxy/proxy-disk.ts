@@ -85,8 +85,7 @@ export async function moveBinding(tx: EntityManager, box: Box, m: BoxMigration, 
     m.archive?.sourceBoxId !== box.id ||
     m.archive?.checkpointId !== m.operationId ||
     m.archive.exportJobId !== m.exportJobId ||
-    m.archive.arcPath !== m.arcPath ||
-    !m.isUndisturbedBy(box)
+    m.archive.arcPath !== m.arcPath
   )
     return false
   const allocation = imported(box, runner.id, pin, m.operationId, m.targetSequence, nativeId)

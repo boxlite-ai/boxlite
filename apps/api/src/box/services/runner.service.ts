@@ -29,6 +29,10 @@ import { BoxClass } from '../enums/box-class.enum'
 import { RunnerState } from '../enums/runner-state.enum'
 import { EventEmitter2 } from '@nestjs/event-emitter'
 import { BoxState } from '../enums/box-state.enum'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
+import { BoxDesiredState } from '../enums/box-desired-state.enum'
+import { Job } from '../entities/job.entity'
+import { ResourceType } from '../enums/resource-type.enum'
 import { RunnerAdapterFactory, RunnerInfo } from '../runner-adapter/runnerAdapter'
 import { VOLUME_MOUNT_OPTIONS_CAPABILITY } from '../utils/runner-volume-mount-options'
 import { RedisLockProvider } from '../common/redis-lock.provider'
@@ -1004,6 +1008,9 @@ export class RunnerService {
           'state',
           'desiredState',
           'pending',
+          'creationAdmission',
+          'outboundDenyNet',
+          'outboundAllowNet',
           'region',
           'class',
           'privileged',
@@ -1031,9 +1038,11 @@ export class RunnerService {
       box.state === BoxState.STARTED &&
       String(box.desiredState) === 'started'
     const running = assigned.filter(needsImageCheck)
-    const [targets, busy] = running.length
-      ? await Promise.all([
-          this.runnerRepository.find({
+    const errors = assigned.filter((box) => runner.draining && box.state === BoxState.ERROR)
+    const checking = [...running, ...errors].map((box) => box.id)
+    const [targets, busy, jobs] = await Promise.all([
+      running.length
+        ? this.runnerRepository.find({
             where: {
               region: runner.region,
               draining: false,
@@ -1041,13 +1050,25 @@ export class RunnerService {
               state: RunnerState.READY,
               availabilityScore: MoreThanOrEqual(this.configService.getOrThrow('runnerScore.thresholds.availability')),
             },
-          }),
-          this.dataSource.getRepository(BoxCheckpointState).find({
+          })
+        : [],
+      checking.length
+        ? this.dataSource.getRepository(BoxCheckpointState).find({
             select: ['boxId'],
-            where: { boxId: In(running.map((box) => box.id)), activeJobId: Not(IsNull()) },
-          }),
-        ])
-      : [[], []]
+            where: { boxId: In(checking), activeJobId: Not(IsNull()) },
+          })
+        : [],
+      errors.length
+        ? this.dataSource.getRepository(Job).find({
+            select: ['resourceId'],
+            where: {
+              resourceType: ResourceType.BOX,
+              resourceId: In(errors.map((box) => box.id)),
+              completedAt: IsNull(),
+            },
+          })
+        : [],
+    ])
     const checks = await migrationImageChecks(this.dataSource.manager, running)
     const imageReasons = {
       blocked: IMAGE_BLOCK,
@@ -1056,6 +1077,7 @@ export class RunnerService {
       ready: 'Source image verified. Waiting for the next drain scan',
     }
     const checkpointing = new Set(busy.map((row) => row.boxId))
+    const active = new Set(jobs.map((job) => job.resourceId))
     for (const box of assigned) {
       let reason =
         box.pending || String(box.desiredState) !== 'stopped' || box.state !== BoxState.STOPPED
@@ -1063,6 +1085,17 @@ export class RunnerService {
           : null
       if (runner.draining && box.organizationId === BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
         reason = 'Waiting for warm pool cleanup'
+      } else if (runner.draining && box.state === BoxState.ERROR) {
+        if (box.desiredState === BoxDesiredState.DESTROYED) reason = 'Waiting for Box deletion'
+        else if (box.creationAdmission !== BoxCreationAdmission.ADMITTED) reason = 'Box creation is not admitted'
+        else if (active.has(box.id)) reason = 'Box has an unfinished lifecycle job'
+        else if (checkpointing.has(box.id)) reason = 'Box has an active checkpoint job'
+        else if (box.pending || box.desiredState === BoxDesiredState.RESIZED)
+          reason = 'Waiting for the Box state change'
+        else
+          reason =
+            exportBlockReason(box, runner, this.configService.get('checkpoint.archivePrefix')) ??
+            'Waiting for the source to verify a stopped disk'
       } else if (needsImageCheck(box)) {
         const check = checks.get(box.id)
         const candidates = targets.filter((r) => canReceive(box, r)).map((r) => r.id)

@@ -28,7 +28,7 @@ describe('JobStateHandlerService business events', () => {
     organizationId = 'org-1',
     completeCreateBox?: jest.Mock,
   ) {
-    const box = { id: 'box-1', organizationId, desiredState }
+    const box = { id: 'box-1', runnerId: 'runner-1', organizationId, desiredState }
     const boxRepository = {
       findOne: jest.fn().mockResolvedValue(box),
       update: jest.fn().mockResolvedValue(undefined),
@@ -291,7 +291,7 @@ describe('JobStateHandlerService delayed CREATE_BOX completion (cold path)', () 
 
     await service.handleJobCompletion(completedCreateJob('2.4.1'))
 
-    expect(boxRepository.recoverFromCreateTimeout).toHaveBeenCalledWith('box-1', '2.4.1')
+    expect(boxRepository.recoverFromCreateTimeout).toHaveBeenCalledWith('box-1', 'runner-1', '2.4.1')
     expect(recordBusinessEvent).toHaveBeenCalledWith(
       expect.objectContaining({ name: 'box.create', outcome: 'success', correlationId: 'box-1' }),
     )
@@ -309,7 +309,7 @@ describe('JobStateHandlerService delayed CREATE_BOX completion (cold path)', () 
 
     await service.handleJobCompletion(completedCreateJob())
 
-    expect(boxRepository.recoverFromCreateTimeout).toHaveBeenCalledWith('box-1', undefined)
+    expect(boxRepository.recoverFromCreateTimeout).toHaveBeenCalledWith('box-1', 'runner-1', undefined)
     expect(recordBusinessEvent).toHaveBeenCalledWith(expect.objectContaining({ name: 'box.create' }))
   })
 
@@ -404,7 +404,7 @@ describe('JobStateHandlerService delayed CREATE_BOX completion (cold path)', () 
 
     await service.handleJobCompletion(completedCreateJob('2.4.1'))
 
-    expect(boxRepository.recoverFromReconciliationError).toHaveBeenCalledWith('box-1', '2.4.1')
+    expect(boxRepository.recoverFromReconciliationError).toHaveBeenCalledWith('box-1', 'runner-1', '2.4.1')
     expect(boxRepository.recoverFromCreateTimeout).not.toHaveBeenCalled()
     expect(recordBusinessEvent).toHaveBeenCalledWith(
       expect.objectContaining({ name: 'box.create', outcome: 'success', correlationId: 'box-1' }),
@@ -432,7 +432,7 @@ describe('JobStateHandlerService delayed CREATE_BOX completion (cold path)', () 
 
     await service.handleJobCompletion(completedCreateJob('2.4.1'))
 
-    expect(boxRepository.recoverFromReconciliationError).toHaveBeenCalledWith('box-1', '2.4.1')
+    expect(boxRepository.recoverFromReconciliationError).toHaveBeenCalledWith('box-1', 'runner-1', '2.4.1')
     expect(boxRepository.recoverFromCreateTimeout).not.toHaveBeenCalled()
     expect(recordBusinessEvent).toHaveBeenCalledWith(
       expect.objectContaining({ name: 'box.create', outcome: 'success', correlationId: 'box-1' }),

@@ -6,6 +6,7 @@ import { DataSource } from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { BoxMigration } from '../entities/box-migration.entity'
+import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import { Job } from '../entities/job.entity'
 import { Runner } from '../entities/runner.entity'
 import { AddSecretCredential1794873600000 } from '../../migrations/pre-deploy/1794873600000-add-secret-credential-migration'
@@ -52,7 +53,7 @@ describeDatabase('Secret credentials with real PostgreSQL and HTTP', () => {
       password: process.env.DB_PASSWORD,
       database: process.env.DB_DATABASE,
       schema,
-      entities: [Job, Box, BoxLastActivity, BoxMigration, Runner],
+      entities: [Job, Box, BoxLastActivity, BoxMigration, Runner, BoxCheckpointState],
       entitySkipConstructor: true,
       extra: { options: `-c search_path=${schema},public` },
     }).initialize()
