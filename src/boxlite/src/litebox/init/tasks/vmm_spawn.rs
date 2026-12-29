@@ -2030,26 +2030,6 @@ async fn try_restore_from_app_template(
     };
     let start_restore_ms = spawn_start.elapsed().as_millis();
 
-    // Bind checkpoint disks before `wait_for_guest_ready` / `Container.PostRestore`
-    // so a bind failure cleanly stops the restore VM and falls back to cold boot
-    // without risking writable host-mount side effects or silently losing export capability.
-    let bound_checkpoint_disks = match bind_app_restore_checkpoint_disks(
-        spawn,
-        &disk_path,
-        &vm,
-        jailer_enabled,
-        &meta.key,
-        pinned_disks,
-    )
-    .await
-    {
-        Ok(running) => running,
-        Err(failure) => {
-            drop(persistent_disk);
-            return Err(failure);
-        }
-    };
-
     let ready_wait_start = std::time::Instant::now();
     if let Err(err) = super::guest_connect::wait_for_guest_ready(
         ready_listener,
@@ -2067,6 +2047,27 @@ async fn try_restore_from_app_template(
         return Err(failure);
     }
     let ready_wait_ms = ready_wait_start.elapsed().as_millis();
+
+    // Bind checkpoint disks after `wait_for_guest_ready` succeeds (once shim has
+    // opened all disks and completed memory restore) and before `Container.PostRestore`,
+    // so the bound fds match the VM's open disks and a bind failure stops the restore VM
+    // for cold-boot fallback without writable host-mount side effects.
+    let bound_checkpoint_disks = match bind_app_restore_checkpoint_disks(
+        spawn,
+        &disk_path,
+        &vm,
+        jailer_enabled,
+        &meta.key,
+        pinned_disks,
+    )
+    .await
+    {
+        Ok(running) => running,
+        Err(failure) => {
+            drop(persistent_disk);
+            return Err(failure);
+        }
+    };
 
     let post_restore_start = std::time::Instant::now();
     if !post_restore_mounts.is_empty() || !post_restore_env.is_empty() {

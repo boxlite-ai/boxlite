@@ -1760,7 +1760,8 @@ async fn app_snapshot_restore_full_checkpoint_export_e2e() {
             &box_a,
             "awk '$2 == \"/dev/shm\" { print $3 }' /proc/mounts"
         )
-        .await,
+        .await
+        .trim(),
         "tmpfs"
     );
 
@@ -1851,7 +1852,8 @@ async fn app_snapshot_restore_full_checkpoint_export_e2e() {
             &box_b,
             "awk '$2 == \"/dev/shm\" { print $3 }' /proc/mounts"
         )
-        .await,
+        .await
+        .trim(),
         "tmpfs"
     );
     assert_eq!(

@@ -1361,6 +1361,37 @@ mod tests {
             fx.layout.sockets().remove();
         }
 
+        // File modified in place (same inode, changed length/mtime) after pin.
+        for filename in [TEMPLATE_ROOT_QCOW2_FILE, STATE_FILENAME, MEMORY_FILENAME] {
+            let fx = AppTemplateFixture::new(false);
+            PidFileWriter::at(&fx.layout.pid_file_path())
+                .unwrap()
+                .write_shim(&ShimPidRecord::current())
+                .unwrap();
+            let pinned = LaunchDisks::pin_for_app_template_restore(
+                &fx.spec,
+                &fx.layout,
+                &fx.bases_dir,
+                &fx.template_root,
+                &fx.gen_dir,
+            )
+            .expect("pin valid fixture");
+            let target = fx.gen_dir.join(filename);
+            let ino_before = fs::metadata(&target).unwrap().ino();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+            {
+                let mut file = fs::OpenOptions::new().append(true).open(&target).unwrap();
+                std::io::Write::write_all(&mut file, b"x").unwrap();
+            }
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o400)).unwrap();
+            assert_eq!(fs::metadata(&target).unwrap().ino(), ino_before);
+            assert!(
+                pinned.bind(&fx.layout, std::process::id()).is_err(),
+                "bind must reject in-place length/content change on {filename}"
+            );
+            fx.layout.sockets().remove();
+        }
+
         // gen_dir replaced with a new directory inode after pin.
         {
             let fx = AppTemplateFixture::new(false);
