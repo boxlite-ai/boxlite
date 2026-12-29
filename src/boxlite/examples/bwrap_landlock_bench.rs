@@ -246,27 +246,30 @@ fn sandbox_backend_name() -> String {
     }
 }
 
-fn resolve_home_dir(cli_home: Option<&Path>) -> BoxliteResult<(PathBuf, &'static str)> {
+struct BenchHome {
+    path: PathBuf,
+    source: &'static str,
+    _temp_guard: Option<tempfile::TempDir>,
+}
+
+fn resolve_home_dir(cli_home: Option<&Path>) -> BoxliteResult<BenchHome> {
     if let Some(path) = cli_home {
         std::fs::create_dir_all(path)?;
-        return Ok((path.to_path_buf(), "cli"));
+        return Ok(BenchHome {
+            path: path.to_path_buf(),
+            source: "cli",
+            _temp_guard: None,
+        });
     }
-    let base = std::env::temp_dir();
-    let pid = std::process::id();
-    for attempt in 0..16u32 {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let candidate = base.join(format!("bwrap-landlock-bench-{pid}-{nanos}-{attempt}"));
-        match std::fs::create_dir(&candidate) {
-            Ok(()) => return Ok((candidate, "temp")),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Err(BoxliteError::Internal(
-        "failed to allocate unique temporary home directory".into(),
-    ))
+    let temp = tempfile::Builder::new()
+        .prefix("boxlite-bench-")
+        .tempdir()?;
+    let path = temp.path().to_path_buf();
+    Ok(BenchHome {
+        path,
+        source: "temp",
+        _temp_guard: Some(temp),
+    })
 }
 
 fn is_valid_sha256_digest(digest: &str) -> bool {
@@ -609,6 +612,7 @@ struct ShimInspection {
 fn classify_observed_backend(
     via_bwrap: Option<bool>,
     status: Option<&ProcStatus>,
+    requested_sandbox: Option<&str>,
 ) -> Option<&'static str> {
     match via_bwrap {
         Some(true) => Some("bwrap"),
@@ -616,7 +620,9 @@ fn classify_observed_backend(
             let has_nnp = status
                 .and_then(|s| s.no_new_privs.as_deref())
                 .is_some_and(|v| v == "1");
-            if has_nnp {
+            // `/proc/<pid>/status` cannot distinguish native Landlock from an
+            // unsandboxed direct spawn whose seccomp filter also sets NoNewPrivs=1.
+            if has_nnp && matches!(requested_sandbox, Some("native" | "landlock")) {
                 Some("native")
             } else {
                 Some("unverified")
@@ -628,7 +634,14 @@ fn classify_observed_backend(
 
 impl ShimInspection {
     fn observed_backend(&self) -> Option<&'static str> {
-        classify_observed_backend(self.via_bwrap, self.status.as_ref())
+        let requested = if self.requested_backend.is_empty()
+            || self.requested_backend == DEFAULT_SANDBOX_LABEL
+        {
+            None
+        } else {
+            Some(self.requested_backend.as_str())
+        };
+        classify_observed_backend(self.via_bwrap, self.status.as_ref(), requested)
     }
 }
 
@@ -1185,7 +1198,9 @@ fn evaluate_thp(samples: &[Sample], thp_check: bool) -> ThpSummary {
 }
 
 async fn run(args: Args) -> BoxliteResult<i32> {
-    let (home_dir, home_source) = resolve_home_dir(args.home.as_deref())?;
+    let bench_home = resolve_home_dir(args.home.as_deref())?;
+    let home_dir = bench_home.path.clone();
+    let home_source = bench_home.source;
     let requested_sandbox = sandbox_backend_name();
     let args = Arc::new(args);
 
@@ -1741,15 +1756,32 @@ AnonHugePages:      2048 kB
 
     #[test]
     fn resolve_home_dir_uses_isolated_temp_dir_by_default() {
-        let (home, source) = resolve_home_dir(None).expect("temp home");
-        assert_eq!(source, "temp");
-        assert!(home.starts_with(std::env::temp_dir()));
-        assert!(home.is_dir());
-        let _ = std::fs::remove_dir(&home);
+        let path;
+        {
+            let home = resolve_home_dir(None).expect("temp home");
+            assert_eq!(home.source, "temp");
+            assert!(home.path.starts_with(std::env::temp_dir()));
+            assert!(home.path.is_dir());
+            path = home.path.clone();
+        }
+        assert!(!path.exists(), "temp home dir should be cleaned up on drop");
+
+        let explicit_parent = tempfile::tempdir().expect("explicit parent");
+        let explicit_path = explicit_parent.path().join("user-home");
+        {
+            let home = resolve_home_dir(Some(&explicit_path)).expect("cli home");
+            assert_eq!(home.source, "cli");
+            assert_eq!(home.path, explicit_path);
+            assert!(home.path.is_dir());
+        }
+        assert!(
+            explicit_path.is_dir(),
+            "explicit --home dir must not be deleted on drop"
+        );
     }
 
     #[test]
-    fn classify_observed_backend_requires_nnp_for_native() {
+    fn classify_observed_backend_requires_nnp_and_native_request() {
         let nnp_on = ProcStatus {
             no_new_privs: Some("1".into()),
             ..Default::default()
@@ -1758,24 +1790,46 @@ AnonHugePages:      2048 kB
             no_new_privs: Some("0".into()),
             ..Default::default()
         };
-        assert_eq!(classify_observed_backend(Some(true), None), Some("bwrap"));
         assert_eq!(
-            classify_observed_backend(Some(true), Some(&nnp_on)),
+            classify_observed_backend(Some(true), None, None),
             Some("bwrap")
         );
         assert_eq!(
-            classify_observed_backend(Some(false), Some(&nnp_on)),
+            classify_observed_backend(Some(true), Some(&nnp_on), Some("native")),
+            Some("bwrap")
+        );
+        assert_eq!(
+            classify_observed_backend(Some(false), Some(&nnp_on), Some("native")),
             Some("native")
         );
         assert_eq!(
-            classify_observed_backend(Some(false), Some(&nnp_off)),
+            classify_observed_backend(Some(false), Some(&nnp_on), Some("landlock")),
+            Some("native")
+        );
+        assert_eq!(
+            classify_observed_backend(Some(false), Some(&nnp_on), None),
             Some("unverified")
         );
         assert_eq!(
-            classify_observed_backend(Some(false), None),
+            classify_observed_backend(Some(false), Some(&nnp_on), Some("auto")),
             Some("unverified")
         );
-        assert_eq!(classify_observed_backend(None, Some(&nnp_on)), None);
+        assert_eq!(
+            classify_observed_backend(Some(false), Some(&nnp_on), Some("bwrap")),
+            Some("unverified")
+        );
+        assert_eq!(
+            classify_observed_backend(Some(false), Some(&nnp_off), Some("native")),
+            Some("unverified")
+        );
+        assert_eq!(
+            classify_observed_backend(Some(false), None, Some("native")),
+            Some("unverified")
+        );
+        assert_eq!(
+            classify_observed_backend(None, Some(&nnp_on), Some("native")),
+            None
+        );
     }
 
     #[test]

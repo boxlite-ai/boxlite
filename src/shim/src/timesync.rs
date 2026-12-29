@@ -536,5 +536,12 @@ mod tests {
                 .expect("RPC under filter");
             assert!(received.lock().expect("capture lock").is_some());
         });
+        drop(runtime);
+        drop(dir);
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        // Skip atexit handlers: under `-C instrument-coverage` (cargo-llvm-cov),
+        // LLVM's `lprofSuspendSigKill` calls `prctl(PR_GET_PDEATHSIG)`, which the
+        // narrowed production VMM seccomp filter intentionally traps with SIGSYS.
+        unsafe { libc::_exit(0) };
     }
 }

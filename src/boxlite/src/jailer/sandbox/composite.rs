@@ -166,6 +166,51 @@ impl Sandbox for CompositeSandbox {
 // ============================================================================
 
 #[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct FailClosedSandbox(String);
+
+#[cfg(target_os = "linux")]
+impl Sandbox for FailClosedSandbox {
+    fn is_available(&self) -> bool {
+        false
+    }
+
+    fn validate_composition(&self) -> BoxliteResult<()> {
+        Err(BoxliteError::Config(self.0.clone()))
+    }
+
+    fn setup(&self, _ctx: &SandboxContext) -> BoxliteResult<()> {
+        Err(BoxliteError::Config(self.0.clone()))
+    }
+
+    fn apply(&self, _ctx: &SandboxContext, cmd: &mut Command) {
+        tracing::error!(
+            error = %self.0,
+            "Linux platform sandbox initialization failed; failing closed in pre_exec"
+        );
+        cmd.env_clear();
+        use std::os::unix::process::CommandExt;
+        // SAFETY: Immediately returns a raw errno without touching libc state.
+        unsafe {
+            cmd.pre_exec(|| Err(std::io::Error::from_raw_os_error(libc::EIO)));
+        }
+    }
+
+    fn try_apply(
+        &self,
+        _ctx: &SandboxContext,
+        _cmd: &mut Command,
+        _require_cgroup: bool,
+    ) -> BoxliteResult<()> {
+        Err(BoxliteError::Config(self.0.clone()))
+    }
+
+    fn name(&self) -> &'static str {
+        "fail-closed"
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl CompositeSandbox {
     /// Construct the Linux platform sandbox selected by `BOXLITE_LINUX_SANDBOX`.
     ///
@@ -182,13 +227,22 @@ impl CompositeSandbox {
         Ok(Self::with_linux_mode(mode))
     }
 
-    /// Non-fallible platform constructor alias.
+    /// Non-fallible platform constructor kept for public API compatibility.
     ///
-    /// Prefer [`try_platform_new`](Self::try_platform_new) in fallible builders so
+    /// Prefer [`try_platform_new`](Self::try_platform_new) in fallible callers so
     /// invalid configuration or unsupported kernels return structured errors.
+    /// When initialization fails, this returns a fail-closed sandbox whose
+    /// `validate_composition`, `setup`, `try_apply`, and `apply` all fail
+    /// without panicking.
     pub fn platform_new() -> Self {
-        Self::try_platform_new()
-            .unwrap_or_else(|err| panic!("failed to initialize Linux platform sandbox: {err}"))
+        match Self::try_platform_new() {
+            Ok(sandbox) => sandbox,
+            Err(err) => {
+                let msg = format!("failed to initialize Linux platform sandbox: {err}");
+                tracing::error!(error = %msg);
+                Self::new(vec![Box::new(FailClosedSandbox(msg))])
+            }
+        }
     }
 
     /// Construct a Linux platform sandbox for a specific backend mode without
@@ -572,5 +626,28 @@ mod tests {
             .try_apply(&ctx, &mut cmd, false)
             .expect_err("multi-element composite containing LandlockSandbox must fail closed");
         assert!(matches!(err, BoxliteError::Config(_)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_fail_closed_sandbox_rejects_without_panicking() {
+        let failed = CompositeSandbox::new(vec![Box::new(FailClosedSandbox(
+            "invalid backend".to_owned(),
+        ))]);
+        assert!(!failed.is_available());
+        assert!(matches!(
+            failed.validate_composition(),
+            Err(BoxliteError::Config(ref msg)) if msg.contains("invalid backend")
+        ));
+        let ctx = test_ctx();
+        assert!(matches!(
+            failed.setup(&ctx),
+            Err(BoxliteError::Config(ref msg)) if msg.contains("invalid backend")
+        ));
+        let mut cmd = Command::new("/bin/true");
+        assert!(matches!(
+            failed.try_apply(&ctx, &mut cmd, false),
+            Err(BoxliteError::Config(ref msg)) if msg.contains("invalid backend")
+        ));
     }
 }

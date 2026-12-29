@@ -237,6 +237,24 @@ impl LinuxSandboxEnvGuard {
             _guard: guard,
         }
     }
+
+    async fn with_jailer_home(value: &str) -> (JailerHome, Self) {
+        let guard = LINUX_SANDBOX_ENV_LOCK.lock().await;
+        let prev = std::env::var_os("BOXLITE_LINUX_SANDBOX");
+        // Clear BOXLITE_LINUX_SANDBOX while warming the shared cache so neither
+        // a caller-supplied value nor the value under test can make
+        // SharedResources::global() fail before the test assertion runs.
+        // SAFETY: Serialized across all tests in this binary via LINUX_SANDBOX_ENV_LOCK.
+        unsafe { std::env::remove_var("BOXLITE_LINUX_SANDBOX") };
+        let env_guard = Self {
+            prev,
+            _guard: guard,
+        };
+        let jh = JailerHome::new();
+        // SAFETY: Serialized across all tests in this binary via LINUX_SANDBOX_ENV_LOCK.
+        unsafe { std::env::set_var("BOXLITE_LINUX_SANDBOX", value) };
+        (jh, env_guard)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -628,8 +646,7 @@ mod native_linux_jailer_tests {
         parse_seccomp_filters(&self_status)
     }
 
-    async fn assert_native_start_fails_closed(options: BoxOptions) {
-        let jh = JailerHome::new();
+    async fn assert_native_start_fails_closed(jh: JailerHome, options: BoxOptions) {
         let t = BoxTestBase::with_home(jh.home, options).await;
         let err =
             t.bx.start()
@@ -766,9 +783,7 @@ mod native_linux_jailer_tests {
 
     #[tokio::test]
     async fn test_native_linux_jailer_invalid_backend_fails_closed() {
-        let _env_guard = LinuxSandboxEnvGuard::set("invalid_backend").await;
-
-        let jh = JailerHome::new();
+        let (jh, _env_guard) = LinuxSandboxEnvGuard::with_jailer_home("invalid_backend").await;
         let t = BoxTestBase::with_home(jh.home, native_options(false)).await;
         let err =
             t.bx.start()
@@ -783,9 +798,9 @@ mod native_linux_jailer_tests {
 
     #[tokio::test]
     async fn test_native_linux_jailer_net_on_seccomp_caps_and_dumpable() {
-        let _env_guard = LinuxSandboxEnvGuard::set("native").await;
+        let (jh, _env_guard) = LinuxSandboxEnvGuard::with_jailer_home("native").await;
         if !boxlite::jailer::landlock::is_native_landlock_supported() {
-            assert_native_start_fails_closed(native_options(true)).await;
+            assert_native_start_fails_closed(jh, native_options(true)).await;
             return;
         }
         let parent_filters = parent_seccomp_filters();
@@ -823,7 +838,6 @@ mod native_linux_jailer_tests {
             host_ip: Some("127.0.0.1".to_string()),
         }];
 
-        let jh = JailerHome::new();
         let t = BoxTestBase::with_home(jh.home, options).await;
         t.bx.start().await.unwrap();
 
@@ -886,14 +900,13 @@ mod native_linux_jailer_tests {
 
     #[tokio::test]
     async fn test_native_linux_jailer_net_off_and_volume_mount() {
-        let _env_guard = LinuxSandboxEnvGuard::set("native").await;
+        let (jh, _env_guard) = LinuxSandboxEnvGuard::with_jailer_home("native").await;
         if !boxlite::jailer::landlock::is_native_landlock_supported() {
-            assert_native_start_fails_closed(native_options(false)).await;
+            assert_native_start_fails_closed(jh, native_options(false)).await;
             return;
         }
         let parent_filters = parent_seccomp_filters();
 
-        let jh = JailerHome::new();
         let vol_dir = jh.home.path.join("vol");
         fs::create_dir_all(&vol_dir).expect("create test volume dir");
         fs::write(vol_dir.join("seed.txt"), b"from-host").expect("write seed file");
@@ -927,18 +940,17 @@ mod native_linux_jailer_tests {
 
     #[tokio::test]
     async fn test_native_linux_jailer_detach_starts_and_stops() {
-        let _env_guard = LinuxSandboxEnvGuard::set("native").await;
+        let (jh, _env_guard) = LinuxSandboxEnvGuard::with_jailer_home("native").await;
 
         let mut options = native_options(false);
         options.detach = true;
 
         if !boxlite::jailer::landlock::is_native_landlock_supported() {
-            assert_native_start_fails_closed(options).await;
+            assert_native_start_fails_closed(jh, options).await;
             return;
         }
         let parent_filters = parent_seccomp_filters();
 
-        let jh = JailerHome::new();
         let t = BoxTestBase::with_home(jh.home, options).await;
         t.bx.start().await.unwrap();
 

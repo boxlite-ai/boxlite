@@ -159,14 +159,16 @@ pub fn add_pre_exec_hook(
 ///
 /// Execution order in the forked child:
 /// 1. Write `shim.pid`
-/// 2. `apply_limits_raw`
-/// 3. `setsid()` (always; intentionally does **not** call `cmd.process_group(0)`)
-/// 4. If `!detach`: `PR_SET_PDEATHSIG(SIGKILL)` + `getppid() != parent_pid` check (`_exit(137)`)
-/// 5. `chdir("/")`
-/// 6. `common::caps::drop_all_capabilities_raw()` (fail-closed)
-/// 7. `landlock::restrict_self_raw(ruleset_fd)` (closes `ruleset_fd`, fail-closed)
-/// 8. `common::fd::set_cloexec_fds_from(3)` (marks all `fd >= 3` `FD_CLOEXEC`, fail-closed)
-/// 9. `dup2(safe_source, target)` for each preserved fd (clears `FD_CLOEXEC` on `target`)
+/// 2. `common::fd::set_cloexec_fds_from(3)` (marks all `fd >= 3` `FD_CLOEXEC`, fail-closed)
+/// 3. `dup2(safe_source, target)` for each preserved fd (clears `FD_CLOEXEC` on `target`)
+/// 4. `apply_limits_raw` (after `dup2` so high preserved targets cannot fail with `EBADF`
+///    under a lowered `RLIMIT_NOFILE`, and before `drop_all_capabilities_raw` so
+///    `CAP_SYS_RESOURCE` remains available to raise inherited hard limits)
+/// 5. `setsid()` (always; intentionally does **not** call `cmd.process_group(0)`)
+/// 6. If `!detach`: `PR_SET_PDEATHSIG(SIGKILL)` + `getppid() != parent_pid` check (`_exit(137)`)
+/// 7. `chdir("/")`
+/// 8. `common::caps::drop_all_capabilities_raw()` (fail-closed)
+/// 9. `landlock::restrict_self_raw(ruleset_fd)` (closes `ruleset_fd`, fail-closed)
 #[cfg(target_os = "linux")]
 pub fn add_native_pre_exec_hook(
     cmd: &mut Command,
@@ -193,10 +195,10 @@ pub fn add_native_pre_exec_hook(
     let parent_pid = unsafe { libc::getpid() };
     let first_close = preserved_fds.iter().map(|(_, t)| *t).fold(2, i32::max) + 1;
     // Duplicate every preserved source above `first_close` with O_CLOEXEC so
-    // step 9 handles `source == target` and cyclic pairs without collision, and
+    // step 3 handles `source == target` and cyclic pairs without collision, and
     // reserve free target slots >= 3 so Command::spawn() cannot allocate its
     // internal exec-error channel on a preserved target. For targets already open
-    // in the parent, snapshot `(st_dev, st_ino)` before `spawn()` so step 9
+    // in the parent, snapshot `(st_dev, st_ino)` before `spawn()` so step 3
     // distinguishes a pre-existing parent pipe/socket from a newly created Rust
     // exec-error channel.
     let mut safe_preserved: Vec<SafePreservedFd> = Vec::with_capacity(preserved_fds.len());
@@ -269,49 +271,11 @@ pub fn add_native_pre_exec_hook(
                     .map_err(std::io::Error::from_raw_os_error)?;
             }
 
-            // 2. Apply resource limits.
-            common::rlimit::apply_limits_raw(&resource_limits)
-                .map_err(std::io::Error::from_raw_os_error)?;
-
-            // 3. Always start a new session in native mode (no bwrap --new-session).
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-
-            // 4. Foreground boxes die with their parent; close the fork-to-prctl race.
-            if !detach {
-                if libc::prctl(
-                    libc::PR_SET_PDEATHSIG,
-                    libc::SIGKILL as libc::c_ulong,
-                    0,
-                    0,
-                    0,
-                ) != 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::getppid() != parent_pid {
-                    libc::_exit(137);
-                }
-            }
-
-            // 5. Anchor cwd at root before Landlock restricts path traversal.
-            if libc::chdir(c"/".as_ptr()) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-
-            // 6. Explicitly drop all capabilities and set PR_SET_NO_NEW_PRIVS(1).
-            common::caps::drop_all_capabilities_raw().map_err(std::io::Error::from_raw_os_error)?;
-
-            // 7. Enforce strict Landlock ABI v6 ruleset (closes ruleset_fd unconditionally).
-            crate::jailer::landlock::restrict_self_raw(ruleset_fd.as_raw_fd())
-                .map_err(std::io::Error::from_raw_os_error)?;
-
-            // 8. Mark all fd >= 3 FD_CLOEXEC without closing Rust's exec-error pipe
+            // 2. Mark all fd >= 3 FD_CLOEXEC without closing Rust's exec-error pipe
             //    so execve failures are still reported synchronously to the parent.
             common::fd::set_cloexec_fds_from(3).map_err(std::io::Error::from_raw_os_error)?;
 
-            // 9. Install preserved descriptors (safe_source >= first_close > target,
+            // 3. Install preserved descriptors (safe_source >= first_close > target,
             //    so dup2 always runs and clears FD_CLOEXEC on target). For unguarded
             //    targets, refuse to clobber any FIFO or Unix socket whose inode
             //    differs from the parent snapshot (Rust stdlib uses AF_UNIX
@@ -331,6 +295,46 @@ pub fn add_native_pre_exec_hook(
                     return Err(std::io::Error::last_os_error());
                 }
             }
+
+            // 4. Apply resource limits after dup2 (avoids EBADF on high preserved
+            //    targets under a lowered RLIMIT_NOFILE) and before dropping
+            //    capabilities (keeps CAP_SYS_RESOURCE for raising hard limits).
+            common::rlimit::apply_limits_raw(&resource_limits)
+                .map_err(std::io::Error::from_raw_os_error)?;
+
+            // 5. Always start a new session in native mode (no bwrap --new-session).
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+
+            // 6. Foreground boxes die with their parent; close the fork-to-prctl race.
+            if !detach {
+                if libc::prctl(
+                    libc::PR_SET_PDEATHSIG,
+                    libc::SIGKILL as libc::c_ulong,
+                    0,
+                    0,
+                    0,
+                ) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    libc::_exit(137);
+                }
+            }
+
+            // 7. Anchor cwd at root before Landlock restricts path traversal.
+            if libc::chdir(c"/".as_ptr()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+
+            // 8. Explicitly drop all capabilities and set PR_SET_NO_NEW_PRIVS(1).
+            common::caps::drop_all_capabilities_raw().map_err(std::io::Error::from_raw_os_error)?;
+
+            // 9. Enforce strict Landlock ABI v6 ruleset (closes ruleset_fd unconditionally).
+            crate::jailer::landlock::restrict_self_raw(ruleset_fd.as_raw_fd())
+                .map_err(std::io::Error::from_raw_os_error)?;
 
             Ok(())
         });

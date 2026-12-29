@@ -490,6 +490,11 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 /// hardlinks and cross-bind-mount parent aliases), filesystem-internal path alias
 /// via `/proc/self/mountinfo`, or authoritative path equality/ancestry
 /// (Landlock rules within one layer are additive).
+///
+/// Scope boundary: checks cover bidirectional conflicts across all explicitly
+/// pinned rules, their ancestor directories, and same-mount/cross-bind-mount
+/// aliases. This does not recursively scan writable directory trees for
+/// pre-existing nested hardlink child files pointing at protected read-only files.
 fn validate_pinned_rw_ro_conflicts(
     pinned_rw: &[PinnedRule],
     pinned_ro: &[PinnedRule],
@@ -662,7 +667,9 @@ fn pin_allowlisted_device(path: &Path, kind: PathKind) -> Result<Option<PinnedRu
 
 fn pin_non_device_path(path: &Path, writable: bool) -> Result<Option<PinnedRule>, JailerError> {
     // Open once and inspect the exact same FD via fstat to eliminate path TOCTOU.
-    // Writable paths never follow a leaf symlink.
+    // Writable paths always use O_NOFOLLOW so runtime entries (exit, disk, shared)
+    // can never be redirected via leaf symlinks; user mount sources are canonicalized
+    // upstream in `prepare_native_landlock`.
     let flags = if writable { libc::O_NOFOLLOW } else { 0 };
     let Ok(fd) = open_path_fd(path, flags) else {
         return Ok(None);
@@ -801,11 +808,13 @@ pub fn build_landlock_ruleset_fd_with_context(
     let mut pinned_sockets: Vec<PinnedRule> = Vec::new();
     let mut extra_ro_paths: Vec<PathBuf> = Vec::new();
     let mut required_paths_seen: HashSet<PathBuf> = HashSet::new();
+    let mut required_raw_paths: HashSet<PathBuf> = HashSet::new();
     let mut required_inodes: HashSet<(libc::dev_t, libc::ino_t)> = HashSet::new();
 
     // 1a. Core writable directories must exist, not be symlinks, and be owned by euid/root.
     for req_path in required_rw_paths {
         let rule = pin_required_rw_dir(req_path)?;
+        required_raw_paths.insert(req_path.clone());
         required_paths_seen.insert(req_path.clone());
         required_paths_seen.insert(lexical_normalize(req_path));
         required_paths_seen.insert(rule.resolved_path.clone());
@@ -885,25 +894,18 @@ pub fn build_landlock_ruleset_fd_with_context(
         }
     }
 
-    // 1d. Box-specific paths. Skip writable entries that already passed strict required-dir
-    // pinning, and never follow a writable symlink (reusing the pinned required dir if it
-    // targets one). Always pin read-only entries so Phase 2 catches any RW/RO conflict.
-    // Devices are never granted here.
+    // 1d. Box-specific paths. Skip writable entries only on exact raw path
+    // equality with a strictly-pinned Phase 1a required directory (never
+    // `lexical_normalize`, so `..` variants still go through O_NOFOLLOW +
+    // `fd_authoritative_path` + Phase 2). Pin every remaining writable path
+    // with O_NOFOLLOW (user writable directory shares arrive canonicalized
+    // from `ResolvedShare` via `additional_path_access`). Always send pinned
+    // writable rules (including bind-mount aliases of required dirs) into
+    // Phase 2 for full path/inode/mountinfo conflict validation; Phase 3
+    // `add_fd_rule` deduplicates identical inodes. Devices are never granted here.
     for pa in paths {
-        if pa.writable {
-            if required_paths_seen.contains(&pa.path)
-                || required_paths_seen.contains(&lexical_normalize(&pa.path))
-            {
-                continue;
-            }
-            match lstat_is_symlink(&pa.path) {
-                Ok(true) => {
-                    // Symlinked writable path: never grant a loose symlink-followed RW rule.
-                    continue;
-                }
-                Ok(false) => {}
-                Err(_) => continue,
-            }
+        if pa.writable && required_raw_paths.contains(&pa.path) {
+            continue;
         }
         match pin_non_device_path(&pa.path, pa.writable)? {
             Some(rule) => {
@@ -1691,6 +1693,51 @@ mod tests {
         assert!(
             err.to_string().contains("shares inode"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_phase1d_writable_symlink_not_followed_with_o_nofollow() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let target_dir = tmp.path().join("target-data");
+        let link_dir = tmp.path().join("link-data");
+        std::fs::create_dir(&target_dir).expect("create target dir");
+        std::os::unix::fs::symlink(&target_dir, &link_dir).expect("create writable symlink");
+
+        // Direct writable pin must not follow leaf symlinks (`O_NOFOLLOW` opens S_IFLNK).
+        assert!(
+            pin_non_device_path(&link_dir, true)
+                .expect("pin symlink ok")
+                .is_none(),
+            "pin_non_device_path must reject writable leaf symlinks"
+        );
+
+        let via_link_c = cstring(&link_dir.join("via-link.txt"));
+        let via_target_c = cstring(&target_dir.join("via-target.txt"));
+        let paths = vec![PathAccess {
+            path: link_dir,
+            writable: true,
+        }];
+        run_sandbox_child(
+            "test_phase1d_writable_symlink_not_followed_with_o_nofollow",
+            &paths,
+            false,
+            false,
+            || {
+                expect_open_errno(
+                    &via_link_c,
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+                    libc::EACCES,
+                    70,
+                )?;
+                expect_open_errno(
+                    &via_target_c,
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+                    libc::EACCES,
+                    71,
+                )?;
+                Ok(())
+            },
         );
     }
 

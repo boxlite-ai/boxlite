@@ -1381,6 +1381,8 @@ fn native_landlock_clone3_enforces_isolation_and_hygiene() {
     let sentinel_r_fd = sentinel_r.as_raw_fd();
     let sentinel_w_fd = sentinel_w.as_raw_fd();
     assert!(sentinel_r_fd >= 4 && sentinel_w_fd >= 4);
+    let sentinel_target =
+        fs::read_link(format!("/proc/self/fd/{sentinel_r_fd}")).expect("readlink sentinel");
 
     // Sync pipe preserved onto fd 3 to verify preserved-FD inheritance alongside
     // stdin_write (fd 0). The child replaces itself with `exec cat` (no shell
@@ -1458,13 +1460,34 @@ fn native_landlock_clone3_enforces_isolation_and_hygiene() {
         .unwrap()
         .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
         .collect();
+    let leaked_sentinel_fds: Vec<(i32, PathBuf)> = fd_entries
+        .iter()
+        .filter_map(|&fd| {
+            let target = fs::read_link(format!("/proc/{pid}/fd/{fd}")).ok()?;
+            (target == sentinel_target).then_some((fd, target))
+        })
+        .collect();
+    let watchdog_fds: Vec<i32> = fd_entries
+        .iter()
+        .copied()
+        .filter(|&fd| {
+            fs::read_link(format!("/proc/{pid}/fd/{fd}"))
+                .ok()
+                .as_deref()
+                == Some(expected_fd3_target.as_path())
+        })
+        .collect();
     let actual_fd3_target = fs::read_link(format!("/proc/{pid}/fd/3")).ok();
+
+    // Verify at the kernel level while the child is still alive that it closed
+    // the sentinel write end (non-blocking read returns EOF == 0).
+    drop(sentinel_w);
+    let sentinel_eof_res = read_nonblock_eof(&sentinel_r);
 
     // Release `exec cat` waiting on stdin (fd 0).
     drop(stdin_write);
     drop(sync_w);
     drop(sentinel_r);
-    drop(sentinel_w);
     let exit_status = waitpid_exit(pid);
     assert!(
         libc::WIFEXITED(exit_status) && libc::WEXITSTATUS(exit_status) == 0,
@@ -1492,10 +1515,17 @@ fn native_landlock_clone3_enforces_isolation_and_hygiene() {
     assert_eq!(sid, pid as i32, "native child must run in its own session");
     assert_eq!(pgid, pid as i32, "native child must be pgroup leader");
 
-    // 3. Verify extra non-CLOEXEC host FDs are closed and watchdog fd 3 is preserved.
+    // 3. Verify extra non-CLOEXEC host FDs are closed by pipe inode and EOF (not FD number,
+    //    because uutils cat opens internal splice pipes on free low descriptors such as 4/5),
+    //    and verify watchdog fd 3 is preserved.
     assert!(
-        !fd_entries.contains(&sentinel_r_fd) && !fd_entries.contains(&sentinel_w_fd),
-        "non-CLOEXEC sentinel pipe ({sentinel_r_fd}, {sentinel_w_fd}) leaked into native child: {fd_entries:?}"
+        leaked_sentinel_fds.is_empty(),
+        "non-CLOEXEC sentinel pipe ({sentinel_target:?}) leaked into native child: {leaked_sentinel_fds:?} (open fds: {fd_entries:?})"
+    );
+    assert_eq!(
+        sentinel_eof_res.expect("non-blocking read on sentinel_r"),
+        0,
+        "child must have closed sentinel write end before exec (expected EOF)"
     );
     assert!(
         fd_entries.contains(&3),
@@ -1506,9 +1536,10 @@ fn native_landlock_clone3_enforces_isolation_and_hygiene() {
         Some(expected_fd3_target.as_path()),
         "fd 3 in native child must refer to the watchdog pipe"
     );
-    assert!(
-        fd_entries.iter().all(|&fd| fd <= 3),
-        "unexpected high fds open in native child: {fd_entries:?}"
+    assert_eq!(
+        watchdog_fds,
+        vec![3],
+        "watchdog pipe ({expected_fd3_target:?}) must appear exclusively on fd 3 (open fds: {fd_entries:?})"
     );
 
     // 4. Verify chdir("/"), minimal env, and Landlock blocking outside-box read.
@@ -1644,7 +1675,8 @@ fn native_landlock_command_pre_exec_enforces_isolation_and_reports_exec_error() 
 
     let (sentinel_r, sentinel_w) = pipe_no_cloexec();
     let sentinel_r_fd = sentinel_r.as_raw_fd();
-    let sentinel_w_fd = sentinel_w.as_raw_fd();
+    let sentinel_target =
+        fs::read_link(format!("/proc/self/fd/{sentinel_r_fd}")).expect("readlink sentinel");
     let (wd_r, wd_w) = pipe_no_cloexec();
     let expected_fd3_target = fs::read_link(format!("/proc/self/fd/{}", wd_r.as_raw_fd())).unwrap();
     let (same_r_raw, same_w) = pipe_no_cloexec();
@@ -1715,14 +1747,24 @@ fn native_landlock_command_pre_exec_enforces_isolation_and_reports_exec_error() 
         .unwrap()
         .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
         .collect();
+    let leaked_sentinel_fds: Vec<(i32, PathBuf)> = fd_entries
+        .iter()
+        .filter_map(|&fd| {
+            let target = fs::read_link(format!("/proc/{pid}/fd/{fd}")).ok()?;
+            (target == sentinel_target).then_some((fd, target))
+        })
+        .collect();
     let actual_fd3_target = fs::read_link(format!("/proc/{pid}/fd/3")).ok();
     let actual_same_target = fs::read_link(format!("/proc/{pid}/fd/{same_fd}")).ok();
     let actual_occ_target = fs::read_link(format!("/proc/{pid}/fd/{occ_fd}")).ok();
 
+    // Verify at the kernel level while the child is still alive that it closed
+    // the sentinel write end (non-blocking read returns EOF == 0).
+    drop(sentinel_w);
+    let sentinel_eof_res = read_nonblock_eof(&sentinel_r);
+
     drop(child.stdin.take());
-    drop((
-        wd_r, wd_w, same_r, same_w, occ_r, occ_w, sentinel_r, sentinel_w,
-    ));
+    drop((wd_r, wd_w, same_r, same_w, occ_r, occ_w, sentinel_r));
     assert!(child.wait().unwrap().success());
 
     let nnp = status_text
@@ -1744,8 +1786,13 @@ fn native_landlock_command_pre_exec_enforces_isolation_and_reports_exec_error() 
     assert_eq!(pgid, pid as i32);
 
     assert!(
-        !fd_entries.contains(&sentinel_r_fd) && !fd_entries.contains(&sentinel_w_fd),
-        "non-CLOEXEC sentinel pipe ({sentinel_r_fd}, {sentinel_w_fd}) leaked: {fd_entries:?}"
+        leaked_sentinel_fds.is_empty(),
+        "non-CLOEXEC sentinel pipe ({sentinel_target:?}) leaked: {leaked_sentinel_fds:?} (open fds: {fd_entries:?})"
+    );
+    assert_eq!(
+        sentinel_eof_res.expect("non-blocking read on sentinel_r"),
+        0,
+        "child must have closed sentinel write end before exec (expected EOF)"
     );
     assert_eq!(
         actual_fd3_target.as_deref(),
@@ -1762,7 +1809,31 @@ fn native_landlock_command_pre_exec_enforces_isolation_and_reports_exec_error() 
         "pre-existing parent FIFO target fd {occ_fd} must be safely replaced by watchdog pipe"
     );
     assert!(
-        report.contains("cwd=/") && report.contains("outside=denied"),
+        report.lines().any(|line| line == "cwd=/")
+            && report.lines().any(|line| line == "outside=denied"),
         "unexpected probe report: {report:?}"
     );
+}
+
+fn read_nonblock_eof(read_fd: &OwnedFd) -> std::io::Result<isize> {
+    let fd = read_fd.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut buf = [0u8; 1];
+    loop {
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return if n < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(n)
+        };
+    }
 }

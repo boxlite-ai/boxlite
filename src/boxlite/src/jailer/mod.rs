@@ -443,10 +443,20 @@ use std::path::PathBuf;
 /// {host_path}                     [per VolumeSpec.read_only]
 /// {source}                        [per MountSpec.read_only]
 /// ```
+#[cfg(test)]
 fn build_path_access(
     layout: &BoxFilesystemLayout,
     volumes: &[VolumeSpec],
     mounts: &[MountSpec],
+) -> BoxliteResult<Vec<PathAccess>> {
+    build_path_access_with_additional(layout, volumes, mounts, &[])
+}
+
+fn build_path_access_with_additional(
+    layout: &BoxFilesystemLayout,
+    volumes: &[VolumeSpec],
+    mounts: &[MountSpec],
+    additional: &[PathAccess],
 ) -> BoxliteResult<Vec<PathAccess>> {
     let mut paths = Vec::new();
     // Runtime-owned directories granted read-only below. A user volume or
@@ -620,10 +630,15 @@ fn build_path_access(
         }
     }
 
-    // A user volume or bind mount naming a runtime-owned path (boot state,
-    // bases, host trust stores) must not strip that path's read-only sandbox
-    // grant: the writable twin is dropped and the volume fails closed, rather
-    // than exposing the runtime's own files to writes from inside the box.
+    // Include caller-supplied grants (including canonicalized directory shares
+    // from `vmm_spawn.rs`) before applying the `runtime_ro` filter so no
+    // additional entry can re-introduce write access to a runtime-owned path.
+    paths.extend_from_slice(additional);
+
+    // A user volume, bind mount, or additional grant overlapping a runtime-owned
+    // path (boot state, bases, host trust stores) — whether exact, ancestor, or
+    // descendant — must not strip that path's read-only sandbox grant or expose
+    // its subtree to writes across bwrap, seatbelt, or native Landlock.
     let runtime_ro: Vec<PathBuf> = runtime_ro
         .iter()
         .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
@@ -633,7 +648,9 @@ fn build_path_access(
             return true;
         }
         let canonical = pa.path.canonicalize().unwrap_or_else(|_| pa.path.clone());
-        !runtime_ro.iter().any(|runtime| runtime == &canonical)
+        !runtime_ro
+            .iter()
+            .any(|runtime| runtime.starts_with(&canonical) || canonical.starts_with(runtime))
     });
 
     Ok(paths)
@@ -1184,6 +1201,16 @@ impl<S: Sandbox> Jailer<S> {
         let (forward_krun_thp, forward_vmm_thp, allow_thp_sysfs) = resolve_host_thp_flags();
         self.configure_native_env(cmd, &ld_library_path, forward_krun_thp, forward_vmm_thp);
 
+        // Exclude the /tmp/bl-{uid}/{box_id} socket binding symlink from Phase 1d
+        // so it can never be treated as a writable path; Phase 1a pins the real
+        // sockets_dir strictly via O_NOFOLLOW | O_DIRECTORY and Phase 1e reuses
+        // that pinned inode. User writable directory shares already arrive
+        // canonicalized from `ResolvedShare` via `additional_path_access`, so
+        // no secondary canonicalization happens here.
+        let socket_binding_dir = self.layout.sockets().binding_dir();
+        ctx.paths
+            .retain(|pa| !(pa.writable && pa.path == socket_binding_dir));
+
         let required_rw_paths = vec![
             self.layout.logs_dir(),
             self.layout.sockets_dir(),
@@ -1408,10 +1435,14 @@ impl<S: Sandbox> Jailer<S> {
 
     /// Translate SecurityOptions → SandboxContext.
     ///
-    /// Delegates to [`build_path_access`] for granular filesystem rules.
+    /// Delegates to [`build_path_access_with_additional`] for granular filesystem rules.
     fn context(&self) -> BoxliteResult<SandboxContext<'_>> {
-        let mut paths = build_path_access(&self.layout, &self.volumes, &self.mounts)?;
-        paths.extend_from_slice(&self.additional_path_access);
+        let paths = build_path_access_with_additional(
+            &self.layout,
+            &self.volumes,
+            &self.mounts,
+            &self.additional_path_access,
+        )?;
         let unix_sockets = if self.layout.sockets_dir().exists() {
             let sockets = self.layout.sockets();
             let net_backend = sockets.net_backend_sock();
@@ -2040,6 +2071,94 @@ mod tests {
                 .any(|p| p.path == bases_canonical && p.writable),
             "a volume naming the runtime bases directory must not gain \
              writable sandbox access"
+        );
+    }
+
+    #[test]
+    fn test_context_additional_path_access_does_not_make_runtime_paths_writable() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let box_dir = home.join("boxes/box-additional-ro");
+        std::fs::create_dir_all(&box_dir).unwrap();
+        let bases_dir = home.join("bases");
+        let bases_sub = bases_dir.join("sub");
+        std::fs::create_dir_all(&bases_sub).unwrap();
+        let user_dir = dir.path().join("user-data");
+        std::fs::create_dir_all(&user_dir).unwrap();
+
+        let bases_link = dir.path().join("bases-link");
+        let home_link = dir.path().join("home-link");
+        let bases_sub_link = dir.path().join("bases-sub-link");
+        std::os::unix::fs::symlink(&bases_dir, &bases_link).unwrap();
+        std::os::unix::fs::symlink(&home, &home_link).unwrap();
+        std::os::unix::fs::symlink(&bases_sub, &bases_sub_link).unwrap();
+
+        let layout = test_layout(box_dir);
+        std::fs::create_dir_all(layout.tmp_dir()).unwrap();
+        std::fs::create_dir_all(layout.logs_dir()).unwrap();
+        let home_canonical = home.canonicalize().unwrap();
+        let bases_canonical = bases_dir.canonicalize().unwrap();
+        let bases_sub_canonical = bases_sub.canonicalize().unwrap();
+        let user_canonical = user_dir.canonicalize().unwrap();
+
+        let forbidden = [
+            bases_canonical.clone(),
+            bases_link.clone(),
+            home_canonical.clone(),
+            home_link.clone(),
+            bases_sub_canonical.clone(),
+            bases_sub_link.clone(),
+        ];
+        let mut additional: Vec<PathAccess> = forbidden
+            .iter()
+            .map(|p| PathAccess {
+                path: p.clone(),
+                writable: true,
+            })
+            .collect();
+        additional.push(PathAccess {
+            path: user_canonical.clone(),
+            writable: true,
+        });
+
+        let jailer = JailerBuilder::new()
+            .with_box_id("box-additional-ro")
+            .with_layout(layout.clone())
+            .with_additional_path_access(additional)
+            .build_with(NoopSandbox::new())
+            .unwrap();
+
+        let ctx = jailer.context().unwrap();
+        assert!(
+            ctx.paths
+                .iter()
+                .any(|p| p.path == bases_canonical && !p.writable),
+            "the bases grant must stay read-only"
+        );
+        assert!(
+            !ctx.paths
+                .iter()
+                .any(|p| p.writable && forbidden.iter().any(|bad| bad == &p.path)),
+            "additional_path_access must strip exact, ancestor, and descendant writable overlaps with runtime_ro: {:?}",
+            ctx.paths
+        );
+        assert!(
+            ctx.paths
+                .iter()
+                .any(|p| p.path == layout.tmp_dir() && p.writable),
+            "tmp dir must remain writable"
+        );
+        assert!(
+            ctx.paths
+                .iter()
+                .any(|p| p.path == layout.logs_dir() && p.writable),
+            "logs dir must remain writable"
+        );
+        assert!(
+            ctx.paths
+                .iter()
+                .any(|p| p.path == user_canonical && p.writable),
+            "disjoint user directory must remain writable"
         );
     }
 
@@ -3084,8 +3203,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let root = tempdir().unwrap();
-        let layout = test_layout(root.path().join("box"));
+        let layout = test_layout(root.path().join("box-spawn-plan"));
         layout.prepare().unwrap();
+        let sockets = layout.sockets();
         let shim_dir = root.path().join("shims/0123456789abcdef");
         std::fs::create_dir_all(&shim_dir).unwrap();
         let shim_bin = shim_dir.join("boxlite-shim");
@@ -3147,14 +3267,16 @@ mod tests {
         );
         assert!(!envs.contains_key("USER"));
         assert!(!envs.contains_key("SHELL"));
+        sockets.remove();
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn test_invalid_landlock_compositions_fail_closed_in_both_orders() {
         let root = tempdir().unwrap();
-        let layout = test_layout(root.path().join("box"));
+        let layout = test_layout(root.path().join("box-invalid-comp"));
         layout.prepare().unwrap();
+        let sockets = layout.sockets();
         let cases = [
             CompositeSandbox::new(vec![
                 Box::new(sandbox::LandlockSandbox::new()),
@@ -3196,5 +3318,169 @@ mod tests {
                 "case {idx}: unexpected prepare error {prep_err:?}"
             );
         }
+        sockets.remove();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_native_writable_symlink_volume_grants_resolved_target_and_rejects_ro_target() {
+        if !landlock::is_native_landlock_supported() {
+            eprintln!(
+                "skipping test_native_writable_symlink_volume_grants_resolved_target_and_rejects_ro_target: {}",
+                landlock::native_landlock_unavailable_reason()
+            );
+            return;
+        }
+        use std::ffi::CString;
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempdir().unwrap();
+        let layout = test_layout(root.path().join("box-symlink-vol"));
+        layout.prepare().unwrap();
+        let sockets = layout.sockets();
+        let shim_dir = root.path().join("shims/0123456789abcdef");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        let shim_bin = shim_dir.join("boxlite-shim");
+        std::fs::write(&shim_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&shim_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let target_dir = root.path().join("target-data");
+        let link_dir = root.path().join("link-data");
+        let ro_dir = root.path().join("protected-ro");
+        let ro_link = root.path().join("link-to-ro");
+        std::fs::create_dir(&target_dir).unwrap();
+        std::fs::create_dir(&ro_dir).unwrap();
+        std::os::unix::fs::symlink(&target_dir, &link_dir).unwrap();
+        std::os::unix::fs::symlink(&ro_dir, &ro_link).unwrap();
+        let target_canonical = target_dir.canonicalize().unwrap();
+        let ro_canonical = ro_dir.canonicalize().unwrap();
+
+        // (a) Mirror `vmm_spawn.rs`: `with_volumes` keeps the raw symlink (skipped
+        // strictly by O_NOFOLLOW in Phase 1d) while `with_additional_path_access`
+        // supplies the single-resolved canonical directory from `ResolvedShare`.
+        let ok_jailer = JailerBuilder::new()
+            .with_box_id("native-symlink-vol-ok")
+            .with_layout(layout.clone())
+            .with_volumes(vec![VolumeSpec {
+                managed_volume: None,
+                host_path: link_dir.to_string_lossy().into_owned(),
+                guest_path: "/mnt/data".to_string(),
+                read_only: false,
+                ..Default::default()
+            }])
+            .with_additional_path_access(vec![PathAccess {
+                path: target_canonical,
+                writable: true,
+            }])
+            .build_with(CompositeSandbox::with_linux_mode(
+                sandbox::LinuxSandboxMode::NativeLandlock,
+            ))
+            .unwrap();
+        let (mut ctx, mut cmd) = ok_jailer.prepare_base_command(&shim_bin, &[]).unwrap();
+        let ruleset_fd = ok_jailer
+            .prepare_native_landlock(&mut ctx, &mut cmd, &shim_bin)
+            .expect("writable symlink volume must resolve and build ruleset");
+        let raw_fd = ruleset_fd.into_raw_fd();
+
+        let via_link = CString::new(link_dir.join("via-link.txt").as_os_str().as_bytes()).unwrap();
+        let via_target =
+            CString::new(target_dir.join("via-target.txt").as_os_str().as_bytes()).unwrap();
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe { libc::close(read_fd) };
+            let report = |step: u8, errno: i32| {
+                let mut msg = [0u8; 5];
+                msg[0] = step;
+                msg[1..5].copy_from_slice(&errno.to_ne_bytes());
+                let _ = unsafe { libc::write(write_fd, msg.as_ptr().cast(), msg.len()) };
+                unsafe { libc::close(write_fd) };
+                unsafe { libc::_exit(1) };
+            };
+            if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+                let e = unsafe { *libc::__errno_location() };
+                unsafe { libc::close(raw_fd) };
+                report(1, e);
+            }
+            if let Err(e) = unsafe { landlock::restrict_self_raw(raw_fd) } {
+                report(2, e);
+            }
+            for (step, cpath) in [(3u8, &via_link), (4u8, &via_target)] {
+                let fd = unsafe {
+                    libc::open(
+                        cpath.as_ptr(),
+                        libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
+                        0o600 as libc::mode_t,
+                    )
+                };
+                if fd < 0 {
+                    report(step, unsafe { *libc::__errno_location() });
+                }
+                unsafe { libc::close(fd) };
+            }
+            unsafe { libc::close(write_fd) };
+            unsafe { libc::_exit(0) };
+        }
+        unsafe { libc::close(raw_fd) };
+        unsafe { libc::close(write_fd) };
+        let mut msg = [0u8; 5];
+        let n = unsafe { libc::read(read_fd, msg.as_mut_ptr().cast(), msg.len()) };
+        unsafe { libc::close(read_fd) };
+        let mut status = 0i32;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(
+            n,
+            0,
+            "child failed at step {:?}: {:?}",
+            msg[0],
+            i32::from_ne_bytes(msg[1..5].try_into().unwrap())
+        );
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+
+        // (b) Writable symlink volume whose resolved `ResolvedShare` target matches
+        // a protected RO volume must fail closed in Phase 2 conflict validation.
+        let bad_jailer = JailerBuilder::new()
+            .with_box_id("native-symlink-vol-ro")
+            .with_layout(layout)
+            .with_volumes(vec![
+                VolumeSpec {
+                    managed_volume: None,
+                    host_path: ro_dir.to_string_lossy().into_owned(),
+                    guest_path: "/mnt/ro".to_string(),
+                    read_only: true,
+                    ..Default::default()
+                },
+                VolumeSpec {
+                    managed_volume: None,
+                    host_path: ro_link.to_string_lossy().into_owned(),
+                    guest_path: "/mnt/rw-link".to_string(),
+                    read_only: false,
+                    ..Default::default()
+                },
+            ])
+            .with_additional_path_access(vec![PathAccess {
+                path: ro_canonical,
+                writable: true,
+            }])
+            .build_with(CompositeSandbox::with_linux_mode(
+                sandbox::LinuxSandboxMode::NativeLandlock,
+            ))
+            .unwrap();
+        let (mut bad_ctx, mut bad_cmd) = bad_jailer.prepare_base_command(&shim_bin, &[]).unwrap();
+        let err = bad_jailer
+            .prepare_native_landlock(&mut bad_ctx, &mut bad_cmd, &shim_bin)
+            .expect_err("writable symlink targeting protected RO volume must fail closed");
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("shares inode")
+                || err_msg.contains("overlaps protected read-only path"),
+            "unexpected error: {err_msg}"
+        );
+        sockets.remove();
     }
 }
