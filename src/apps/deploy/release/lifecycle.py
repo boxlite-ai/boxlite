@@ -650,7 +650,10 @@ def manage(ctx, verb, modules=None, *, keep_network=False, complete_rbac=False, 
                                 port = int(os.environ["CP_NATIVE_DISPATCH_PORT"])
                                 if not 1024 <= port <= 65535 or port in (8080, 8443):
                                     raise ValueError("invalid native dispatch port")
-                                config.write_text(rehearsal._render(config.read_text(), {"nativeDispatchPort": port}))
+                                settings = {"nativeDispatchPort": port}
+                                if os.getenv("CP_RUNNER_ISSUER") == "1":
+                                    settings["runnerIssuer"] = True
+                                config.write_text(rehearsal._render(config.read_text(), settings))
                             entry.update(phase="initializing", inventory={}, config=config.read_text())
                             commit(module, entry)
                             cli(module, "stack", "init", "--no-select")

@@ -5,6 +5,23 @@ requires the incrementally migrated database, the initialized pool row, an
 existing `autoscaler-next` Kubernetes Lease and Workload Identity. The example
 below is independent of this service.
 
+## Native Runner enrollment
+
+Follow the [ultra bootstrap guide](../deploy/certificates/README.md) and apply
+`0005_runner_certificate.sql` before setting `CP_RUNNER_ISSUER=1`. Both
+replicas serve private HTTPS on port 8443 independently of the Lease. Each
+holds a constrained Runner intermediate and a separate HTTPS key. The root
+signing keys stay offline. The VM generates and keeps its RPC private key.
+
+First issuance requires a signed CSR, a GCE identity token bound to that
+request and live VM evidence matching a successful insert in the creation
+plan. A VM may boot before reconciliation observes the operation. In that
+case the issuer returns 503 and the host retries the same request. A committed
+response is recoverable from PostgreSQL on either replica. The enrollment
+table holds public certificates and identifiers only. A conflicting key,
+expired enrollment or active drain blocks bootstrap. This path does not
+authorize renewal, revocation or VM deletion.
+
 ## Service and clients
 
 Build with `make cp-build CRATE=cp-autoscaler`. The deployment job mounts a

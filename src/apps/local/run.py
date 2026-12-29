@@ -251,6 +251,9 @@ class Project:
             integration_test("integration-tests", "collector")
         if "db" in groups:
             integration_test("database", "postgres")
+        if GROUP in ("all", "autoscaler"):
+            run("cp-test", "CRATE=cp-autoscaler",
+                "CP_TEST_ARGS=--lib certificate::tests::bootstrap -- --ignored", need_test=True)
         for backend in sorted(groups & {"redis", "valkey"}):
             print(f"Envoy → {backend}", flush=True)
             with self.restart_proxy(backend) as sync:

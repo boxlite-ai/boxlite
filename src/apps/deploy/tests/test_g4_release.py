@@ -113,6 +113,25 @@ class ManagedRelease(TestCase):
         self.assertNotIn("CP_ULTRA_MAC_DELIVERY", values)
         self.assertEqual(values["CP_API_CA_FILE"], "/etc/boxlite/ultra/ca.crt")
         self.assertIn("ultra-api-ca", [v["secret"]["secretName"] for v in pod["volumes"] if "secret" in v])
+        self.assertNotIn("CP_RUNNER_ISSUER", values)
+
+    def test_native_issuer_has_separate_https_keys_and_excludes_the_api(self):
+        gke = dict(namespace="ultra", project=self.project, region="us-east5", native_dispatch_port=50052,
+                   runner_issuer="https://autoscaler.ultra.internal:8443")
+        req = dict(component="autoscaler", environment="ultra", action="deploy", options={})
+        docs = manifests.resources(req, self.data, {"gke": gke})
+        pod = docs[-1]["spec"]["template"]["spec"]
+        [scaler] = pod["containers"]
+        self.assertIn(dict(name="CP_RUNNER_ISSUER", value="1"), scaler["env"])
+        self.assertIn(dict(name="issuer", containerPort=8443), scaler["ports"])
+        sources = {v["name"]: v["secret"] for v in pod["volumes"] if "secret" in v}
+        self.assertEqual(sources["issuer"]["secretName"], "ultra-runner-issuer")
+        self.assertEqual(sources["issuer-tls"]["secretName"], "ultra-autoscaler-tls")
+        self.assertTrue(all(v["readOnly"] for v in scaler["volumeMounts"]))
+        self.assertNotIn("ultra-runner-issuer", json.dumps(manifests.resources(
+            dict(req, component="api"), self.data, {"gke": gke})))
+        with self.assertRaisesRegex(ValueError, "issuer endpoint"):
+            manifests.resources(req, self.data, {"gke": dict(gke, runner_issuer="https://wrong.invalid")})
 
     def test_private_service_rejects_foreign_selector_and_closes_on_failure(self):
         labels = {"app": "autoscaler", "boxlite-pool": "next", "boxlite-stage": "ultra",

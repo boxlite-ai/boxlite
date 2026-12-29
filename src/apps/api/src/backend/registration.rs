@@ -6,8 +6,8 @@ use cp_contracts::{
     rpc::{CapacityAck, RegisterReply, RegisterRunner},
     runner::RunnerInfo,
 };
+pub use cp_gce::runner_id;
 use cp_valkey::{Effect, Valkey};
-use sha2::{Digest, Sha256};
 
 const REJECT: ApiError = ApiError::new(403, "invalid_runner_registration");
 const UNKNOWN: ApiError = ApiError::new(503, "registration_pending");
@@ -19,20 +19,6 @@ pub struct Grant {
     pub info: RunnerInfo,
     pub ledger_epoch: u64,
     pub stream_epoch: u64,
-}
-
-/// Prototype UUIDv8. Use an unambiguous tuple of immutable VM identity fields.
-pub fn runner_id(environment: &str, project: &str, zone: &str, instance: &str) -> String {
-    let mut hash = Sha256::new();
-    for field in [environment, project, zone, instance] {
-        hash.update((field.len() as u64).to_be_bytes());
-        hash.update(field.as_bytes());
-    }
-    let mut bytes = [0; 16];
-    bytes.copy_from_slice(&hash.finalize()[..16]);
-    uuid::Builder::from_custom_bytes(bytes)
-        .into_uuid()
-        .to_string()
 }
 
 /// Only a verifier can provide the trusted registration. This path never stores the proof.

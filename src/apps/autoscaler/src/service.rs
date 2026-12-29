@@ -234,7 +234,9 @@ pub async fn run() -> Result<()> {
     };
     let listener = TcpListener::bind("0.0.0.0:8080").await?;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let db = Database::connect(&required("CP_DATABASE_URL")?, &Default::default()).await?;
+    let database_url = required("CP_DATABASE_URL")?;
+    let db = Database::connect(&database_url, &Default::default()).await?;
+    let issuer_config = cfg.clone();
     let store = Store::new(db.clone(), &cfg.environment, &cfg.region, &cfg.project)?;
     store.snapshot().await?;
     let cache = Arc::new(Valkey::connect(&required("CP_VALKEY_URL")?, &Default::default()).await?);
@@ -267,6 +269,7 @@ pub async fn run() -> Result<()> {
         _=elect(election,store.clone(),tx)=>Err("election stopped".into()),
         r=health(listener,stop.clone(),leader.clone(),version)=>r,
         r=admin::serve("0.0.0.0:8081".parse()?,store,leader.clone(),Verifier(rx))=>r,
+        r=crate::certificate::serve(&issuer_config,&database_url)=>r,
         r=&mut worker=>{finished=true;r},
     };
     stop.cancel();

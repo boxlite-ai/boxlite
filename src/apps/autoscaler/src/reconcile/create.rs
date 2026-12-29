@@ -207,6 +207,18 @@ impl Controller {
         summary["delivered"] = json!(report.delivered.len());
         summary["failures"] = json!(report.failures);
         summary["labels_complete"] = json!(complete);
+        if b.native.is_some() && b.pool_id.starts_with("ultra-") {
+            let mut targets = std::collections::BTreeMap::new();
+            for vm in &report.delivered {
+                if report.confirmed.get(&vm.name) == Some(&vm.id) {
+                    targets.insert(
+                        &vm.id,
+                        json!([vm.name, vm.zone, vm.disks[0].name, vm.disks[1].name]),
+                    );
+                }
+            }
+            summary["issuer_targets"] = json!(targets);
+        }
         if delegated {
             summary["executor"] = json!("mac");
         }
@@ -219,8 +231,8 @@ impl Controller {
         };
         if phase != plan.status || plan.summary != summary {
             eprintln!(
-                "reconciling plan={} phase={phase} progress={summary}",
-                b.plan_id
+                "reconciling plan={} phase={phase} ready={ready} failed={} unknown={}",
+                b.plan_id, report.failed, report.unknown
             );
             rt.store.advance(g, plan, phase, summary).await?;
             self.quota = None;

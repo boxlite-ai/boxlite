@@ -9,7 +9,7 @@ MANIFEST = "src/apps/Cargo.toml"
 LIBRARIES = {
     "cp-contracts", "cp-common", "cp-rpc", "cp-database",
     "cp-valkey", "cp-storage", "cp-http",
-    "cp-commerce",
+    "cp-commerce", "cp-gce",
 }
 NETWORK = {"reqwest", "hyper", "redis", "deadpool", "rusqlite", "r2d2", "bb8"}
 SERVICES = {"cp-runner", "cp-api", "cp-autoscaler"}

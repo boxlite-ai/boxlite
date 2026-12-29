@@ -4,11 +4,13 @@ import argparse
 from contextlib import closing
 import fcntl
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
 from pathlib import Path
 import platform
+import random
 import re
 import socket
 import sqlite3
@@ -16,6 +18,7 @@ import ssl
 import stat
 import subprocess
 import tempfile
+import time
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 import uuid
@@ -31,6 +34,11 @@ TLS = Path("/etc/boxlite/tls")
 CGROUP = Path("/sys/fs/cgroup/boxlite")
 HOST_TOOLS = Path("/usr/sbin")
 AUDIENCE = "https://api.{environment}.internal/runner"
+ISSUER_HOST = "autoscaler.ultra.internal"
+ISSUER_PORT = 8443
+ISSUER = f"https://{ISSUER_HOST}:{ISSUER_PORT}"
+ISSUE_PATH = "/internal/runner/certificate/issue"
+TRUST_FILES = ("trust.json", "trust.sig", "trust.pub", "rpc-ca.crt", "https-ca.crt")
 UNIT = "/etc/systemd/system/runner-next.service"
 FILES = {UNIT, "/opt/boxlite/bin/native_boot.py", "/opt/boxlite/bin/install-runner-next",
          "/opt/boxlite/runtime/guest-mke2fs", "/opt/boxlite/runtime/guest-resize2fs"}
@@ -48,8 +56,13 @@ def fields(data, names):
 
 
 def validate_profile(profile):
+    optional = set()
+    if isinstance(profile, dict) and "trust_pub_sha256" in profile:
+        optional.add("trust_pub_sha256")
+        pin = profile["trust_pub_sha256"]
+        require(isinstance(pin, str) and re.fullmatch("[0-9a-f]{64}", pin), "invalid trust signing key pin")
     fields(profile, {"audience", "api_port", "listen_port", "capabilities", "queue",
-                     "reserved_cpu_milli", "reserved_mem_mib", "results", "events"})
+                     "reserved_cpu_milli", "reserved_mem_mib", "results", "events"} | optional)
     require(profile["audience"] == AUDIENCE, "invalid identity audience template")
     for name in ("api_port", "listen_port", "queue", "reserved_cpu_milli", "reserved_mem_mib"):
         limit = 65535 if name.endswith("_port") else (1 << 31) - 1
@@ -74,6 +87,42 @@ def trusted(path, executable=False):
             "untrusted native file " + path.name)
 
 
+def public_pem(text, kind="CERTIFICATE"):
+    require(isinstance(text, str) and re.fullmatch(
+        rf"-----BEGIN {kind}-----\r?\n[A-Za-z0-9+/=\r\n]+-----END {kind}-----\r?\n?", text),
+        "expected one public PEM block")
+    return text.rstrip() + "\n"
+
+
+def trust_digests(directory, pin):
+    """Same detached signature and public-only input checks on the builder and VM."""
+    hashes = {}
+    for filename in TRUST_FILES:
+        path = directory / filename
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 16384, "invalid trust file")
+        hashes[filename] = hashlib.sha256(path.read_bytes()).hexdigest()
+    require(hashes["trust.pub"] == pin, "untrusted signing key")
+    public_pem((directory / "trust.pub").read_text(), "PUBLIC KEY")
+    try:
+        subprocess.check_output(["openssl", "dgst", "-sha256", "-verify", directory / "trust.pub",
+                                 "-signature", directory / "trust.sig", directory / "trust.json"],
+                                stderr=subprocess.PIPE, timeout=5)
+    except subprocess.CalledProcessError:
+        raise ValueError("invalid trust signature") from None
+    expected = dict(env="ultra", issuer=ISSUER, rpc_ca_sha256=hashes["rpc-ca.crt"],
+                    https_ca_sha256=hashes["https-ca.crt"])
+    require(json.loads((directory / "trust.json").read_bytes()) == expected, "wrong signed trust configuration")
+    require(hashes["rpc-ca.crt"] != hashes["https-ca.crt"], "independent RPC and HTTPS roots required")
+    for filename in ("rpc-ca.crt", "https-ca.crt"):
+        ca = directory / filename
+        public_pem(ca.read_text())
+        check = subprocess.check_output(["openssl", "x509", "-in", ca, "-noout", "-ext", "basicConstraints"],
+                                        timeout=5)
+        require(b"CA:TRUE" in check, "expected a CA certificate")
+    return hashes
+
+
 def verify_runtime(pin=None):
     descriptor = ROOT / "native.json"
     trusted(descriptor)
@@ -87,11 +136,12 @@ def verify_runtime(pin=None):
             and type(config["journal"]) is int and config["journal"] == 3,
             "unsupported native runtime or journal")
     validate_profile(config["profile"])
-    fields(config["files"], FILES)
+    trust = {"/opt/boxlite/trust/" + name for name in TRUST_FILES} if "trust_pub_sha256" in config["profile"] else set()
+    fields(config["files"], FILES | trust)
     hashes = {path: config[name] for name, path in ARTIFACTS.items()}
     for name, checksum in (hashes | config["files"]).items():
         path = Path(name)
-        trusted(path, name not in (UNIT, ARTIFACTS["kernel"]))
+        trusted(path, name not in (UNIT, ARTIFACTS["kernel"]) and name not in trust)
         digest = hashlib.sha256()
         with path.open("rb") as src:
             for chunk in iter(lambda: src.read(1024 * 1024), b""):
@@ -208,6 +258,15 @@ def rpc_key():
     return key
 
 
+def install_new(path, payload):
+    """Publish a fully synced file without replacing a concurrent winner."""
+    with tempfile.TemporaryDirectory(dir=path.parent) as stage:
+        tmp = Path(stage) / path.name
+        synced_create(tmp, payload)
+        os.link(tmp, path)
+        sync_directory(path.parent)
+
+
 def request_rpc_cert(read=metadata):
     """Only the public CSR leaves the VM. Retries must keep the same private key."""
     env, project, zone, instance, _ = instance_identity(read)
@@ -221,17 +280,17 @@ def request_rpc_cert(read=metadata):
         # Generate in memory and create exclusively. Never overwrite a provisioned key.
         raw = subprocess.check_output(["openssl", "genpkey", "-algorithm", "EC",
                                        "-pkeyopt", "ec_paramgen_curve:prime256v1"], timeout=10)
-        synced_create(key, raw)
+        install_new(key, raw)
     return subprocess.check_output(["openssl", "req", "-new", "-key", rpc_key(), "-passin", "pass:",
                                     "-subj", f"/CN={name}", "-addext", f"subjectAltName=DNS:{name}"],
                                    text=True, timeout=10)
 
 
-def verify_rpc_cert(identity, env):
+def verify_rpc_cert(identity, env, cert=None, ca=None):
     # A failed Rust TLS load after bind_disk leaves an incomplete first-boot journal.
     # Require the same single DNS SAN and both roles before touching the data volume.
     key = rpc_key()
-    cert, ca = TLS / "rpc.crt", TLS / "rpc-ca.crt"
+    cert, ca = cert or TLS / "rpc.crt", ca or TLS / "rpc-ca.crt"
     trusted(cert)
     trusted(ca)
     ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key, password=b"")
@@ -242,6 +301,127 @@ def verify_rpc_cert(identity, env):
     for purpose in ("sslclient", "sslserver"):
         subprocess.check_output(["openssl", "verify", "-trusted", ca, "-untrusted", cert,
                                  "-purpose", purpose, cert], timeout=10)
+
+
+def issue_request(identity, read):
+    # ECDSA requests may change on every signature. Persist the original bytes
+    # before network I/O so a lost response cannot trigger another issuance.
+    path = TLS / "rpc-issue.json"
+    if not os.path.lexists(path):
+        request = dict(request_id=str(uuid.uuid4()), csr=request_rpc_cert(read), runner_id=identity)
+        install_new(path, json.dumps(request).encode("ascii"))
+    trusted(path)
+    request = json.loads(path.read_bytes())
+    fields(request, {"request_id", "csr", "runner_id"})
+    key = rpc_key()
+    rid = request["request_id"]
+    require(request["runner_id"] == identity and str(uuid.UUID(rid, version=4)) == rid,
+            "foreign certificate request")
+    csr = request["csr"].encode("ascii")
+    pub = subprocess.check_output(["openssl", "req", "-noout", "-pubkey"], input=csr)
+    require(pub == subprocess.check_output(["openssl", "pkey", "-in", key, "-pubout", "-passin", "pass:"]),
+            "certificate request key mismatch")
+    der = subprocess.check_output(["openssl", "req", "-outform", "DER"], input=csr)
+    audience = f"{ISSUER}{ISSUE_PATH}/{rid}/{hashlib.sha256(der).hexdigest()}"
+    return dict(request_id=rid, csr=request["csr"], operation="issue"), audience
+
+
+def issuer_address():
+    records = socket.getaddrinfo(ISSUER_HOST, ISSUER_PORT, socket.AF_INET, socket.SOCK_STREAM)
+    addresses = {private_ip(row[4][0]) for row in records}
+    require(len(addresses) == 1, "expected a single private issuer endpoint")
+    return addresses.pop(), ISSUER_PORT
+
+
+def submit_issue(context, payload):
+    # Resolve once, validate the route and verify the configured DNS SAN.
+    # No proxy environment, fallback CA bundle or HTTP redirects.
+    with closing(http.client.HTTPSConnection(ISSUER_HOST, ISSUER_PORT, timeout=12, context=context)) as conn:
+        with socket.create_connection(issuer_address(), timeout=12) as sock:
+            conn.sock = context.wrap_socket(sock, server_hostname=ISSUER_HOST)
+            require(conn.sock.getpeercert().get("subjectAltName") == (("DNS", ISSUER_HOST),),
+                    "unexpected issuer HTTPS identity")
+            conn.request("POST", ISSUE_PATH, json.dumps(payload).encode("ascii"),
+                         {"Content-Type": "application/json"})
+            with conn.getresponse() as response:
+                if response.status in (429, 503):
+                    raise ConnectionError("issuer busy")
+                require(response.status == 200, f"certificate request rejected ({response.status})")
+                data = response.read(32769)
+    require(0 < len(data) <= 32768, "invalid certificate response size")
+    return json.loads(data)
+
+
+def fetch_certificate(request, audience, read, ca):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.hostname_checks_common_name = False
+    context.load_verify_locations(cafile=ca)
+    path = "instance/service-accounts/default/identity?" + urlencode(dict(audience=audience, format="full"))
+    for attempt in range(3):
+        try:
+            token = read(path)
+            require(re.fullmatch(r"[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+", token),
+                    "invalid issuer identity proof")
+            return submit_issue(context, dict(request, identity_token=token))
+        except ssl.SSLError:
+            raise ValueError("issuer TLS verification failed") from None
+        except (OSError, http.client.HTTPException):
+            if attempt == 2:
+                raise ConnectionError("certificate issuer unavailable") from None
+            time.sleep(random.uniform(0.5, 1.0) * (2 ** attempt))
+
+
+def verify_issue(result, identity, env, root):
+    fields(result, {"certificate", "certificate_chain", "issuer_id", "serial_number", "expires_at"})
+    leaf = public_pem(result["certificate"])
+    issuer = public_pem(result["certificate_chain"])
+    require(result["issuer_id"] == hashlib.sha256(ssl.PEM_cert_to_DER_cert(issuer)).hexdigest(),
+            "wrong certificate issuer")
+    details = subprocess.check_output(["openssl", "x509", "-noout", "-serial", "-enddate",
+                                       "-ext", "extendedKeyUsage"], input=leaf, text=True)
+    serial, expiry, *usage = details.splitlines()
+    require(result["serial_number"] == format(int(serial.removeprefix("serial="), 16), "x")
+            and type(result["expires_at"]) is int
+            and result["expires_at"] == ssl.cert_time_to_seconds(expiry.removeprefix("notAfter=")),
+            "wrong certificate serial or expiry")
+    for purpose in ("TLS Web Client Authentication", "TLS Web Server Authentication"):
+        require(purpose in " ".join(usage), "missing RPC certificate purpose")
+    chain = (leaf + issuer).encode("ascii")
+    with tempfile.TemporaryDirectory(dir=TLS) as stage:
+        candidate = Path(stage) / "rpc.crt"
+        intermediate = Path(stage) / "issuer.crt"
+        synced_create(intermediate, issuer.encode("ascii"))
+        # Chain verification may bypass an unused intermediate when a leaf
+        # was signed directly by the root. Require the reported issuer too.
+        subprocess.check_output(["openssl", "verify", "-trusted", intermediate, "-partial_chain"],
+                                input=leaf, text=True, timeout=5)
+        synced_create(candidate, chain)
+        verify_rpc_cert(identity, env, candidate, root)
+    return chain
+
+
+def ensure_rpc_cert(identity, env, profile, read=metadata):
+    if "trust_pub_sha256" not in profile:
+        return verify_rpc_cert(identity, env)
+    require(env == "ultra", "automatic certificates restricted to ultra")
+    trust = ROOT / "trust"
+    trust_digests(trust, profile["trust_pub_sha256"])
+    root = trust / "rpc-ca.crt"
+    TLS.mkdir(mode=0o700, parents=True, exist_ok=True)
+    rpc_directory()
+    ca, cert = TLS / "rpc-ca.crt", TLS / "rpc.crt"
+    if os.path.lexists(ca):
+        trusted(ca)
+        require(ca.read_bytes() == root.read_bytes(), "unexpected RPC trust root")
+    if not os.path.lexists(cert):
+        require(not os.path.lexists(BOOT_BINDING), "missing certificate on bound Runner")
+        request, audience = issue_request(identity, read)
+        result = fetch_certificate(request, audience, read, trust / "https-ca.crt")
+        chain = verify_issue(result, identity, env, root)
+        if not os.path.lexists(ca):
+            install_new(ca, root.read_bytes())
+        install_new(cert, chain)
+    verify_rpc_cert(identity, env)
 
 
 def check_disk_tools():
@@ -282,7 +462,11 @@ def synced_create(path, payload):
         file.write(payload)
         file.flush()
         os.fsync(file.fileno())
-    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    sync_directory(path.parent)
+
+
+def sync_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(fd)
     finally:
@@ -336,7 +520,7 @@ def configure(read=metadata):
     profile = verify_runtime(read("instance/attributes/boxlite-native-sha256"))
     check_host()
     config, env = machine(read, profile)
-    verify_rpc_cert(config["runner_id"], config["environment"])
+    ensure_rpc_cert(config["runner_id"], config["environment"], profile, read)
     mount_data()
     disk_id = inspect_disk(config["runner_id"])
     subprocess.run(["resize2fs", str(DEVICE)], check=True)

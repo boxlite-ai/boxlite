@@ -32,6 +32,15 @@ def parser():
     command.add_argument("--region")
     command.add_argument("--output", choices=["json", "text"], default="text")
     commands = command.add_subparsers(dest="command", required=True)
+    certificates = commands.add_parser("cert", help="native ultra certificate bootstrap").add_subparsers(
+        dest="verb", required=True)
+    for verb in ("init", "install", "status", "verify"):
+        cert = certificates.add_parser(verb, allow_abbrev=False)
+        cert.add_argument("--directory", required=True, type=Path, help="private deployment directory")
+        if verb == "init":
+            cert.add_argument("--offline", required=True, type=Path, help="separate offline CA directory")
+        else:
+            cert.add_argument("--trust-pub-sha256", required=True, help="approved SHA256 of trust.pub")
     lifecycle = commands.add_parser("env").add_subparsers(dest="verb", required=True)
     for verb in ("create", "destroy", "test", "status", "preview", "recover", "deliver", "retire-mock",
                  "export-network", "import-network", "reclaim-network"):
@@ -178,6 +187,16 @@ def inspect_release(ctx, release_id):
 
 
 def invoke(args):
+    if args.command == "cert":
+        if args.local_ultra or (not args.managed_ultra and args.env != "ultra"):
+            raise ValueError("explicit ultra certificate scope required")
+        if args.verb == "init":
+            if args.managed_ultra:
+                raise ValueError("initialize roots offline")
+            return engine.certificates(args.env, args.verb, args.directory, offline=args.offline,
+                                       passphrase_file=Path(os.environ["CP_CERT_PASSPHRASE_FILE"]))
+        if not args.managed_ultra:
+            return engine.certificates(args.env, args.verb, args.directory, pin=args.trust_pub_sha256)
     if args.command == "release" and args.verb in ("publish", "verify"):
         from cpctrl import publisher
         return publisher.run(args)
@@ -243,6 +262,8 @@ def invoke(args):
 
 
 def execute(args, ctx):
+    if args.command == "cert":
+        return engine.certificates(args.env, args.verb, args.directory, pin=args.trust_pub_sha256, ctx=ctx)
     if args.command == "preflight":
         return engine.preflight(ctx)
     if args.command == "plan":

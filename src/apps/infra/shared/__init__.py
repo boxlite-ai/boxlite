@@ -121,14 +121,17 @@ def endpoint(provider, net, name, app, port, protocol, *, target=None, dependenc
     address = gcp.compute.Address(name, address_type="INTERNAL", region=region,
                                   subnetwork=net["subnet_id"], opts=protected,
                                   **({"name": f"{namespace}-{name}"} if shared_project else {}))
+    issuer = shared_project and name == "autoscaler"
     k8s.core.v1.Service(name, metadata={
         "name": f"{app}-internal", "namespace": namespace,
         "annotations": {"networking.gke.io/load-balancer-type": "Internal",
                         "pulumi.com/skipAwait": "true"},
     }, spec={
         "type": "LoadBalancer", "loadBalancerIP": address.address,
-        "loadBalancerSourceRanges": [net["cidr"], net["pod_cidr"]],
-        "selector": {"app": app},
+        "loadBalancerSourceRanges": [net["cidr"]] if issuer else [net["cidr"], net["pod_cidr"]],
+        **({"externalTrafficPolicy": "Local"} if issuer else {}),
+        "selector": ({"app": app, "boxlite-stage": "ultra", "boxlite-pool": "next",
+                      "boxlite-channel": "release"} if issuer else {"app": app}),
         "ports": ports,
     }, opts=pulumi.ResourceOptions(provider=provider, depends_on=list(dependencies)))
     fqdn = f"{name}.{env}.internal"

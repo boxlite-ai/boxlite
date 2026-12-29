@@ -23,7 +23,7 @@ BASE = "/usr/sbin:/usr/bin:/sbin:/bin"
 ALLOWED = {"CP_API_CA_FILE", "CP_API_URL", "CP_ENVOY_URL", "CP_API_TOKEN", "CP_SCALER_READ_TOKEN",
            "CP_SCALER_OPS_TOKEN", "CP_SCALER_RELEASE_TOKEN",
            "CP_DATA_IMAGE", "CP_SYSTEM_IMAGE", "CP_CLICKHOUSE_IMAGE", "CP_DATABASE_URL", "CP_VALKEY_URL",
-           "CP_CACHE_PROBE_IMAGE", "CP_NATIVE_DISPATCH_PORT", "CP_OPS_COST_LIMIT_USD", "REDISCLI_AUTH"}
+           "CP_CACHE_PROBE_IMAGE", "CP_NATIVE_DISPATCH_PORT", "CP_RUNNER_ISSUER", "CP_OPS_COST_LIMIT_USD", "REDISCLI_AUTH"}
 
 
 def require(value):
@@ -113,7 +113,7 @@ def system_tools():
     # Ubuntu 24.04, via ultra NAT. Only the Cloud SDK repository trusts Google's key.
     invoke("apt-get", "update")
     invoke("apt-get", "install", "-y", "curl", "ca-certificates", "gnupg", "python3-venv",
-           "postgresql-client", "redis-tools", "jq", "openssh-client")
+           "postgresql-client", "redis-tools", "jq", "openssh-client", "openssl")
     with tempfile.TemporaryDirectory() as folder:
         key = Path(folder) / "apt.key"
         invoke("curl", "-fsS", "https://packages.cloud.google.com/apt/doc/apt-key.gpg", "-o", key)

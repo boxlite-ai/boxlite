@@ -1,9 +1,15 @@
 use super::{DENIED, Identity, Pool, RegisterRunnerRequest, ResultOf, name};
+use cp_contracts::runner::valid_binary_digest;
 use serde_json::Value;
-use std::net::SocketAddrV4;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use uuid::Uuid;
 
-pub(crate) struct Instance {
+#[derive(Clone, Debug)]
+pub struct Instance {
+    pub runner_id: String,
+    pub private_ip: Ipv4Addr,
+    pub boot_disk: String,
+    pub image_digest: String,
     pub zone: String,
     pub name: String,
     pub id: String,
@@ -48,12 +54,7 @@ fn disk(d: &Value, zone: &str) -> ResultOf<String> {
 }
 
 impl Instance {
-    pub(super) fn check(
-        pool: &Pool,
-        vm: Identity,
-        r: &RegisterRunnerRequest,
-        body: Value,
-    ) -> ResultOf<Self> {
+    pub(super) fn check(pool: &Pool, vm: Identity, body: Value) -> ResultOf<Self> {
         let project = format!(
             "https://www.googleapis.com/compute/v1/projects/{}",
             pool.project
@@ -90,10 +91,11 @@ impl Instance {
             return Err(DENIED);
         }
         let nic = one(&body, "networkInterfaces")?;
-        let addr = r.rpc_addr.parse::<SocketAddrV4>().map_err(|_| DENIED)?;
-        if !addr.ip().is_private()
-            || addr.port() != pool.runner_port
-            || nic["networkIP"] != addr.ip().to_string()
+        let private_ip = nic["networkIP"]
+            .as_str()
+            .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
+            .ok_or(DENIED)?;
+        if !private_ip.is_private()
             || nic["network"] != format!("{project}/global/networks/{}", pool.scope())
             || nic["subnetwork"]
                 != format!(
@@ -117,15 +119,20 @@ impl Instance {
             .and_then(|s| s.parse::<u64>().ok())
             .and_then(|n| n.checked_mul(1 << 30))
             .ok_or(DENIED)?;
-        if disk(boot, &zone)? == data_name
+        let boot_disk = disk(boot, &zone)?;
+        let image_digest = item(&body, "boxlite-image-digest")?;
+        let runtime = item(&body, "boxlite-native-sha256")?;
+        if boot_disk == data_name
+            || disk_bytes == 0
             || boot["boot"] != true
-            || data["boot"] == true
+            || data
+                .get("boot")
+                .is_some_and(|boot| boot.as_bool() != Some(false))
             || data["deviceName"] != "data"
             || data["autoDelete"] != false
-            || !Uuid::parse_str(&r.disk_identity)
-                .is_ok_and(|id| !id.is_nil() && id.to_string() == r.disk_identity)
             || item(&body, "boxlite-environment")? != pool.env
-            || item(&body, "boxlite-image-digest")? != r.image_digest
+            || !valid_binary_digest(image_digest)
+            || !valid_binary_digest(&format!("sha256:{runtime}"))
         {
             return Err(DENIED);
         }
@@ -135,6 +142,10 @@ impl Instance {
             .filter(|s| name(s))
             .ok_or(DENIED)?;
         Ok(Self {
+            runner_id: super::runner_id(&pool.env, &pool.project, &vm.zone, &vm.instance_id),
+            boot_disk,
+            image_digest: image_digest.into(),
+            private_ip,
             zone: vm.zone,
             name: vm.instance_name,
             id: vm.instance_id,
@@ -142,7 +153,23 @@ impl Instance {
             disk: data_name,
             disk_bytes,
             machine: machine.into(),
-            runtime: item(&body, "boxlite-native-sha256")?.into(),
+            runtime: runtime.into(),
         })
+    }
+
+    pub(super) fn bind_registration(
+        self,
+        pool: &Pool,
+        r: &RegisterRunnerRequest,
+    ) -> ResultOf<Self> {
+        let addr = r.rpc_addr.parse::<SocketAddrV4>().map_err(|_| DENIED)?;
+        if addr != SocketAddrV4::new(self.private_ip, pool.runner_port)
+            || self.image_digest != r.image_digest
+            || !Uuid::parse_str(&r.disk_identity)
+                .is_ok_and(|id| !id.is_nil() && id.to_string() == r.disk_identity)
+        {
+            return Err(DENIED);
+        }
+        Ok(self)
     }
 }

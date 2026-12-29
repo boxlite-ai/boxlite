@@ -37,23 +37,10 @@ async fn private_registration_needs_an_approved_batch_and_preserves_a_drain()
     let id = Uuid::new_v4().as_u64_pair().0.to_string();
     let mut r = registration();
     r.runner_id = runner_id(&pool.env, PROJECT, ZONE, &id);
-    r.identity_proof = b"already-verified".to_vec();
-    let vm = || {
-        let mut body = instance();
-        body["id"] = json!(id);
-        Instance::check(
-            &pool,
-            Identity {
-                project_id: PROJECT.into(),
-                zone: ZONE.into(),
-                instance_id: id.clone(),
-                instance_name: NAME.into(),
-            },
-            &r,
-            body,
-        )
-        .unwrap()
-    };
+    let (_google, cloud, key, claims) = google(&id).await;
+    r.identity_proof = sign(&key, &claims);
+    let host = cloud.inspect(&pool, &r).await.unwrap();
+    let vm = || host.clone();
     sqlx::query("CREATE TEMP TABLE scaling_plan (LIKE public.scaling_plan INCLUDING DEFAULTS)")
         .execute(db.pool())
         .await?;

@@ -563,6 +563,37 @@ async fn template_identity_secrets_and_external_addresses_block_launch() {
 }
 
 #[tokio::test]
+async fn enrollment_evidence_requires_a_matching_completed_insert() {
+    let c = cloud();
+    let b = batch(&c).await;
+    let v = vm(1);
+    let inventory = [Vm::parse(&c.config, &v).unwrap()];
+    let receipt = || {
+        Some(Receipt {
+            operation_id: "op-1".into(),
+            operation_group_id: "111".into(),
+        })
+    };
+    let mut op = json!({"operationType":"insert","status":"RUNNING","operationGroupId":"111",
+        "targetLink":v["selfLink"],"targetId":"1"});
+    let report = |op: &Value| b.report(&inventory, receipt(), std::slice::from_ref(op));
+    assert!(report(&op).unwrap().confirmed.is_empty());
+    op["status"] = json!("DONE");
+    assert!(
+        b.report(&inventory, None, &[op.clone()])
+            .unwrap()
+            .confirmed
+            .is_empty()
+    );
+    assert_eq!(report(&op).unwrap().confirmed[&inventory[0].name], "1");
+    op["targetLink"] = json!("projects/example-other/zones/us-east5-a/instances/next-p1-0001");
+    assert!(report(&op).is_err());
+    op["targetLink"] = v["selfLink"].clone();
+    op["targetId"] = json!("2");
+    assert!(report(&op).is_err());
+}
+
+#[tokio::test]
 async fn quota_rejection_and_unknowns_remain_distinct() {
     let mut c = cloud();
     let b = batch(&c).await;

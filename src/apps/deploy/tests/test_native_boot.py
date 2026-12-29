@@ -1,6 +1,7 @@
 """Native Runner launch checks with private metadata fixtures and a real SQLite journal."""
 from contextlib import closing
 import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
 import io
 import json
@@ -10,9 +11,13 @@ import sqlite3
 import ssl
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import Thread
 from unittest import TestCase
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs
+import uuid
 
+from certificates import material
 from release import native_image
 
 
@@ -83,6 +88,8 @@ class NativeBoot(TestCase):
         if provision:
             self.issue()
         commands = self.enterContext(patch.object(boot, "subprocess", wraps=subprocess))
+        commands.PIPE = subprocess.PIPE
+        commands.CalledProcessError = subprocess.CalledProcessError
         self.resize = commands.run = Mock()
         self.verify = self.enterContext(patch.object(boot, "verify_runtime", return_value=profile()))
 
@@ -126,6 +133,153 @@ class NativeBoot(TestCase):
         with self.assertRaisesRegex(ValueError, "untrusted RPC directory"):
             boot.request_rpc_cert(self.attrs.__getitem__)
         self.assertFalse((self.data / "rpc.key").exists())
+
+    def prepare_issuer(self):
+        self.launch_mocks(provision=False)
+        offline = self.work / "offline"
+        offline.mkdir(mode=0o700)
+        material.generate(self.work.resolve(), offline, os.urandom(24).hex().encode() + b"\n")
+        key = self.work / "trust/trust.pub"
+        self.verify.return_value = dict(profile(), trust_pub_sha256=material.sha(key.read_bytes()))
+        self.enterContext(patch.object(boot.time, "sleep"))
+        self.queries = []
+
+    def issuer_metadata(self, key):
+        if key.startswith("instance/service-accounts/default/identity?") and key != self.identity:
+            self.queries.append(parse_qs(key.split("?", 1)[1]))
+            return f"test.issuance.{len(self.queries)}"
+        return self.attrs[key]
+
+    def sign(self, request, san=None):
+        issuer = self.work / "ultra-runner-issuer"
+        ext = self.work / "leaf.ext"
+        name = san or "ca7a3981-7e62-822a-ad1c-2402a311ab26.runner.ultra.internal"
+        ext.write_text(f"subjectAltName=DNS:{name}\nextendedKeyUsage=clientAuth,serverAuth\n"
+                       "basicConstraints=critical,CA:FALSE\nkeyUsage=digitalSignature\n")
+        leaf = material.openssl("x509", "-req", "-CA", issuer / "issuer.crt", "-CAkey", issuer / "issuer.key",
+                                "-set_serial", "12", "-extfile", ext, data=request["csr"].encode())
+        expiry = material.openssl("x509", "-noout", "-enddate", data=leaf).decode().strip().split("=", 1)[1]
+        chain = (issuer / "issuer.crt").read_text()
+        return dict(certificate=leaf.decode(), certificate_chain=chain, serial_number="c",
+                    issuer_id=material.sha(ssl.PEM_cert_to_DER_cert(chain)),
+                    expires_at=ssl.cert_time_to_seconds(expiry))
+
+    def serve_issuer(self, respond, *, wrong_host=False):
+        calls = []
+
+        class Issuer(BaseHTTPRequestHandler):
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                calls.append((self.path, request))
+                reply = respond(request)
+                if reply is not None:
+                    code, payload = reply
+                    self.send_response(code)
+                    self.end_headers()
+                    self.wfile.write(json.dumps(payload).encode())
+
+            def log_message(self, *_):
+                pass
+
+        tls = self.work / ("ultra-api-tls" if wrong_host else "ultra-autoscaler-tls")
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(tls / "tls.crt", tls / "tls.key")
+        server = self.enterContext(HTTPServer(("127.0.0.1", 0), Issuer))
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        worker = Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        worker.start()
+        self.addCleanup(worker.join)
+        self.addCleanup(server.shutdown)
+        self.enterContext(patch.object(boot, "issuer_address", return_value=server.server_address))
+        return calls
+
+    def test_issuer_recovers_lost_reply_and_restarts_without_issuing_again(self):
+        self.prepare_issuer()
+        signed = []
+
+        def respond(request):
+            if not signed:
+                signed.append(self.sign(request))
+                return None  # The issuer committed successfully. Lose the first response.
+            return 200, signed[0]
+
+        calls = self.serve_issuer(respond)
+        boot.configure(self.issuer_metadata)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([path for path, _ in calls], [boot.ISSUE_PATH] * 2)
+        first, second = (request for _, request in calls)
+        self.assertEqual(first.pop("identity_token"), "test.issuance.1")
+        self.assertEqual(second.pop("identity_token"), "test.issuance.2")
+        self.assertEqual(first, second)
+        self.assertEqual(set(first), {"csr", "request_id", "operation"})
+        self.assertEqual(first["operation"], "issue")
+        self.assertEqual(uuid.UUID(first["request_id"]).version, 4)
+        der = material.openssl("req", "-outform", "DER", data=first["csr"].encode())
+        audience = ("https://autoscaler.ultra.internal:8443/internal/runner/certificate/issue/"
+                    + first["request_id"] + "/" + material.sha(der))
+        self.assertEqual(self.queries, [dict(audience=[audience], format=["full"])] * 2)
+        config = json.loads((boot.RUN / "runner.json").read_bytes())
+        self.assertEqual(bytes(config["identity_proof"]), b"test.first.proof")
+        self.assertEqual((boot.TLS / "rpc-ca.crt").read_bytes(), (self.work / "trust/rpc-ca.crt").read_bytes())
+        previous = {path: path.read_bytes() for path in boot.TLS.iterdir()}
+        for path, raw in previous.items():
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertNotIn(b"test.issuance", raw)
+        self.journal(config["runner_id"], config["disk_identity"])
+        boot.configure(self.issuer_metadata)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(previous, {path: path.read_bytes() for path in boot.TLS.iterdir()})
+        (boot.TLS / "rpc.crt").unlink()
+        with self.assertRaisesRegex(ValueError, "bound Runner"):
+            boot.configure(self.issuer_metadata)
+        self.assertEqual(len(calls), 2)
+
+    def test_issuer_wrong_https_host_blocks_disclosure(self):
+        self.prepare_issuer()
+        calls = self.serve_issuer(lambda _: (403, {}), wrong_host=True)
+        with self.assertRaisesRegex(ValueError, "issuer TLS"):
+            boot.configure(self.issuer_metadata)
+        self.assertFalse(calls)
+        boot.mount_data.assert_not_called()
+
+    def test_issuer_response_identity_and_fingerprint_must_match_before_install(self):
+        self.prepare_issuer()
+        changes = iter([dict(serial_number="d"), dict(issuer_id="0" * 64), dict(expires_at=0)])
+
+        def respond(request):
+            return 200, self.sign(request) | next(changes)
+
+        calls = self.serve_issuer(respond)
+        for reason in ("wrong certificate serial", "wrong certificate issuer", "wrong certificate serial"):
+            with self.assertRaisesRegex(ValueError, reason):
+                boot.configure(self.issuer_metadata)
+        self.assertEqual(len(calls), 3)
+        self.assertFalse((boot.TLS / "rpc.crt").exists())
+        boot.mount_data.assert_not_called()
+
+    def test_issuer_rejects_wrong_identity_and_reuses_saved_request_after_failure(self):
+        self.prepare_issuer()
+        sequence = iter([403, 302, 429, 503, 200])
+
+        def respond(request):
+            code = next(sequence)
+            return code, self.sign(request, "foreign.runner.ultra.internal") if code == 200 else {}
+
+        calls = self.serve_issuer(respond)
+        for reason in ("403", "302", "wrong Runner RPC identity"):
+            with self.assertRaisesRegex(ValueError, reason):
+                boot.configure(self.issuer_metadata)
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(len({req["request_id"] for _, req in calls}), 1)
+        self.assertEqual(len({req["csr"] for _, req in calls}), 1)
+        self.assertFalse((boot.TLS / "rpc.crt").exists())
+        self.assertFalse(boot.BOOT_BINDING.exists())
+        boot.mount_data.assert_not_called()
+        with patch.object(boot, "submit_issue") as submit:
+            (self.work / "trust/trust.sig").write_bytes(b"invalid")
+            with self.assertRaisesRegex(ValueError, "signature"):
+                boot.configure(self.issuer_metadata)
+            submit.assert_not_called()
 
     def journal(self, identity, disk):
         (self.data / "runner.disk").write_text(disk)
@@ -299,6 +453,8 @@ class NativeBoot(TestCase):
                 boot.metadata("instance/id")
         for other in ("127.0.0.1", "192.0.2.20", "10.0.0.4"):
             records = [(None, None, None, None, (addr, 80)) for addr in ("10.0.0.5", other)]
+            with patch.object(boot.socket, "getaddrinfo", return_value=records), self.assertRaises(ValueError):
+                boot.issuer_address()
             with patch.object(boot.socket, "getaddrinfo", return_value=records), \
                  patch.object(boot.socket, "create_connection") as connect, self.assertRaises(ValueError):
                 boot.reachable("api.ultra.internal", 80)

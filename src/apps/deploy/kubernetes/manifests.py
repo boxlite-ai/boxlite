@@ -264,6 +264,19 @@ Promise.all(checks)
                                      "items": [{"key": "ca.crt", "path": "ca.crt"}]}})
             container["volumeMounts"].append({"name": "api-ca", "mountPath": "/etc/boxlite/ultra", "readOnly": True})
             container["env"].append({"name": "CP_API_CA_FILE", "value": "/etc/boxlite/ultra/ca.crt"})
+            if "runner_issuer" in stacks["gke"]:
+                if stacks["gke"]["runner_issuer"] != "https://autoscaler.ultra.internal:8443":
+                    raise ValueError("unexpected issuer endpoint")
+                container["env"].append({"name": "CP_RUNNER_ISSUER", "value": "1"})
+                container["ports"].append({"name": "issuer", "containerPort": 8443})
+                pod["securityContext"] = dict(fsGroup=65532, runAsNonRoot=True, runAsUser=65532)
+                for name, source, keys in (
+                        ("issuer", "ultra-runner-issuer", ("issuer.crt", "issuer.key", "rpc-ca.crt")),
+                        ("issuer-tls", "ultra-autoscaler-tls", ("tls.crt", "tls.key"))):
+                    pod["volumes"].append(dict(name=name, secret=dict(secretName=source, defaultMode=0o440,
+                                                   items=[dict(key=k, path=k) for k in keys])))
+                    container["volumeMounts"].append(dict(name=name, mountPath="/etc/boxlite/" + name,
+                                                          readOnly=True))
     if mock and component == "autoscaler":
         from infra import rehearsal
         if rehearsal.enabled.get():

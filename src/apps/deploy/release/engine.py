@@ -14,6 +14,22 @@ from release.rollout import write_record
 from release.runner_clients import Clients
 
 
+def certificates(env, verb, directory, *, pin=None, offline=None, passphrase_file=None, ctx=None):
+    """Offline PKI or an authenticated deployment. No CLI state or secret values in the result."""
+    from certificates import command, material
+    if env != "ultra" or verb not in {"init", "status", "verify", "install"}:
+        raise ValueError("invalid certificate scope")
+    if verb == "init":
+        if ctx is not None or offline is None or passphrase_file is None or os.getenv("GITHUB_ACTIONS"):
+            raise ValueError("initialize roots offline")
+        return material.initialize(directory, offline, passphrase_file)
+    if ctx is None:
+        if verb == "install":
+            raise ValueError("managed ultra required")
+        return dict(material.inspect(directory, pin), scope="offline", live_https=False)
+    return command.deploy(ctx, verb, directory, pin)
+
+
 def legacy(request):
     """Keep the previous request/receipt format for environments not yet migrated."""
     state.validate(request)

@@ -25,6 +25,7 @@ fn namespace(env: &str) -> String {
 }
 
 pub mod admin;
+mod certificate;
 pub mod drain;
 pub mod gcp;
 pub mod leader_election;

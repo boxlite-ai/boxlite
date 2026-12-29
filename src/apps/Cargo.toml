@@ -27,6 +27,7 @@ cp-valkey = { path = "crates/clients/valkey" }
 cp-storage = { path = "crates/clients/storage" }
 cp-http = { path = "crates/clients/http" }
 cp-commerce = { path = "crates/clients/commerce" }
+cp-gce = { path = "crates/clients/gce" }
 cp-api = { path = "api" }
 cp-runner = { path = "runner" }
 boxlite-rest = { package = "boxlite", path = "../boxlite", default-features = false, features = ["rest"] }
@@ -55,6 +56,7 @@ sha2 = "0.10"
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres"] }
 tarpc = { version = "0.38", features = ["tokio1"] }
 tempfile = "3"
+time = "0.3"
 thiserror = "2"
 tokio = { version = "1", features = ["full", "test-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

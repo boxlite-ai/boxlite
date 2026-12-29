@@ -108,6 +108,8 @@ def check_outputs(module, data):
     elif module == "gke":
         expected = dict(cluster=ENV, namespace=ENV, api="https://api.ultra.internal:8443",
                         envoy="redis://envoy.ultra.internal:6379")
+        if "runner_issuer" in data:
+            expected["runner_issuer"] = "https://autoscaler.ultra.internal:8443"
     elif module == "runner-infra":
         require_bucket(data.get("bucket", ""))
         expected = dict(template=f"ultra-runner-{data['template_version']}")

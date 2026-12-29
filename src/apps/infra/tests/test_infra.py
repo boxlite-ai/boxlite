@@ -72,7 +72,13 @@ class Infra(TestCase):
                 with self.subTest(port=port), self.assertRaisesRegex(ValueError, "dispatch listener"):
                     self.check_stack("ultra", "gke", dispatch=port)
 
-    def check_stack(self, env, module, dispatch=None):
+    def test_private_issuer_requires_native_and_never_exposes_admin(self):
+        with patch.dict(os.environ, environment("ultra")):
+            with self.assertRaisesRegex(ValueError, "native dispatch"):
+                self.check_stack("ultra", "gke", issuer=True)
+            self.check_stack("ultra", "gke", dispatch=50052, issuer=True)
+
+    def check_stack(self, env, module, dispatch=None, issuer=False):
         folder = run.ROOT / module
         self.assertIn(f"name: cp-{module}\n", (folder / "Pulumi.yaml").read_text())
         values = dict(line.strip()[3:].split(": ", 1)
@@ -83,6 +89,7 @@ class Infra(TestCase):
         p.get_project.return_value = "cp-" + module
         settings = p.Config.return_value
         settings.require.side_effect = values.__getitem__
+        settings.get_bool.side_effect = lambda key: issuer if key == "runnerIssuer" else None
         settings.get_int.side_effect = lambda key: dispatch if key == "nativeDispatchPort" else None
         settings.require_int.side_effect = lambda key: int(values[key])
         settings.require_bool.side_effect = lambda key: values[key] == "true"
@@ -123,6 +130,23 @@ class Infra(TestCase):
             self.assertEqual(services["api"]["metadata"]["annotations"]["networking.gke.io/load-balancer-type"],
                              "Internal")
             self.assertEqual(len(services["envoy"]["spec"]["ports"]), 1)
+            ingress = k.networking.v1.NetworkPolicy.call_args.kwargs["spec"]["ingress"]
+            if issuer:
+                self.assertEqual(records["runner_issuer"], "https://autoscaler.ultra.internal:8443")
+                private = services["autoscaler"]
+                self.assertEqual(private["metadata"]["annotations"]["networking.gke.io/load-balancer-type"],
+                                 "Internal")
+                self.assertEqual(private["spec"]["ports"], [{"name": "autoscaler", "port": 8443, "targetPort": 8443}])
+                self.assertEqual(private["spec"]["selector"]["boxlite-channel"], "release")
+                self.assertEqual(private["spec"]["externalTrafficPolicy"], "Local")
+                self.assertEqual(len(private["spec"]["loadBalancerSourceRanges"]), 1)
+                self.assertEqual(ingress[2]["ports"], [{"protocol": "TCP", "port": 8443}])
+                self.assertIn("ipBlock", ingress[2]["from"][0])
+            else:
+                self.assertNotIn("runner_issuer", records)
+                self.assertNotIn("autoscaler", services)
+                self.assertEqual(len(ingress), 2)
+            self.assertTrue(all("podSelector" in peer for peer in ingress[1]["from"]))
             cluster = gcp.container.Cluster.call_args.kwargs
             if env == "ultra":
                 self.assertIn("master_authorized_networks_config", cluster)

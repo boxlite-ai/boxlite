@@ -23,7 +23,7 @@ class Boundaries(unittest.TestCase):
                          {"cp-contracts", "tarpc"})
 
     def test_extracted_clients_do_not_depend_on_services(self):
-        for client in ("cp-commerce", "cp-storage"):
+        for client in ("cp-commerce", "cp-storage", "cp-gce"):
             with self.subTest(client=client):
                 self.assertEqual(violations(client, {"cp-api", "cp-http", "cp-common"}), {"cp-api"})
 

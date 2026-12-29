@@ -12,6 +12,12 @@ cp-common.workspace = true
 cp-database.workspace = true
 cp-valkey.workspace = true
 cp-http.workspace = true
+cp-gce.workspace = true
+cp-rpc.workspace = true
+rcgen = { workspace = true, features = ["x509-parser"] }
+time.workspace = true
+x509-cert.workspace = true
+tokio-rustls.workspace = true
 tokio.workspace = true
 sqlx.workspace = true
 redis.workspace = true
@@ -28,6 +34,9 @@ sha2.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [[bin]]
 name = "autoscaler-next"

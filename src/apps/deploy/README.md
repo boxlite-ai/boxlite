@@ -401,7 +401,13 @@ does not check that the Secrets exist. Populate them before deployment.
 
 #### First registration on a private ultra VM
 
-The operator supplies credentials separately from the image. To request
+For automatic first enrollment, follow the [certificate bootstrap guide](certificates/README.md).
+Pin the public trust key in the image profile, enable the private issuer and
+apply the database migration before creating Runners. Each VM generates its
+own RPC key and retains the same request across retries. Failure to verify
+the signed trust bundle or the issuer response blocks startup.
+
+For images without a trust pin, supply credentials separately. To request
 a unique RPC certificate, run this command as root on the target VM over
 an authorized private management channel. It needs access to GCE metadata.
 

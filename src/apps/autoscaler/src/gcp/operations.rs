@@ -16,6 +16,9 @@ pub enum Failure {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Report {
+    /// Native enrollment waits for a successful insert, not just VM labels.
+    #[serde(skip)]
+    pub(crate) confirmed: BTreeMap<String, String>,
     pub receipt: Option<Receipt>,
     pub delivered: Vec<Vm>,
     pub failed: u32,
@@ -107,8 +110,10 @@ impl Batch {
                     &self.plan_id,
                 )) || !op["targetLink"].as_str().is_some_and(|uri| {
                     self.zones().any(|zone| {
-                        uri.ends_with(&format!("/zones/{zone}/instances/{target}"))
-                            && names.get(target).is_none_or(|vm| vm.zone == zone)
+                        uri.ends_with(&format!(
+                            "projects/{}/zones/{zone}/instances/{target}",
+                            self.project
+                        )) && names.get(target).is_none_or(|vm| vm.zone == zone)
                     })
                 }) {
                     return Err("operation target does not match plan".into());
@@ -148,7 +153,17 @@ impl Batch {
             return Err("more results than requested".into());
         }
         let unknown = self.count - delivered.len() as u32 - failed.len() as u32;
+        let confirmed = successful
+            .into_iter()
+            .filter_map(|(name, id)| {
+                names
+                    .get(name)
+                    .filter(|vm| vm.id == id && vm.status == "RUNNING")
+                    .map(|_| (name.to_owned(), id.to_owned()))
+            })
+            .collect();
         Ok(Report {
+            confirmed,
             receipt,
             delivered,
             failed: failed.len() as u32,

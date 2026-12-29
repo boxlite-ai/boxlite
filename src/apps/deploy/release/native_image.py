@@ -30,14 +30,30 @@ def encode(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
+def trust_directory():
+    if "CP_RUNNER_TRUST_DIR" in os.environ:
+        return Path(os.environ["CP_RUNNER_TRUST_DIR"])
+    return Path(os.environ["CP_NATIVE_RUNTIME_DIR"]) / "trust"
+
+
 def manifest(spec):
     native = spec.get("native")
     if not isinstance(native, dict) or set(native) != {*INPUTS, "profile"}:
         raise ValueError("expected a Native Runner profile and five runtime checksums")
     for name in INPUTS:
         match(HASH, native[name])
-    runpy.run_path(str(SOURCE / "native_boot.py"))["validate_profile"](native["profile"])
+    boot = runpy.run_path(str(SOURCE / "native_boot.py"))
+    boot["validate_profile"](native["profile"])
     files = {path: digest(src) for path, src in SCRIPTS.items()}
+    pin = native["profile"].get("trust_pub_sha256")
+    if pin:
+        try:
+            trusted = boot["trust_digests"](trust_directory(), pin)
+        except (KeyError, OSError, subprocess.SubprocessError):
+            raise ValueError("invalid or missing Runner issuer trust inputs") from None
+        files.update({"/opt/boxlite/trust/" + name: sha for name, sha in trusted.items()})
+    elif os.getenv("CP_RUNNER_TRUST_DIR"):
+        raise ValueError("Runner issuer trust directory requires a pinned public key")
     for name in ("guest-mke2fs", "guest-resize2fs"):
         files[INPUTS[name]] = native[name]
     # These inputs cannot be replaced by the online binary installer. A
@@ -122,6 +138,10 @@ def install(work, raw, execute):
             files[dest] = profile[name]
     for dest, src in SCRIPTS.items():
         shutil.copyfile(src, work / Path(dest).name)
+    for dest in files:
+        if dest.startswith("/opt/boxlite/trust/"):
+            name = Path(dest).name
+            shutil.copyfile(trust_directory() / name, work / name)
     (work / "native.json").write_bytes(raw)
     files["/opt/boxlite/native.json"] = hashlib.sha256(raw).hexdigest()
     files["/opt/boxlite/bin/runner-next"] = digest(work / "runner-next")
@@ -134,13 +154,15 @@ def install(work, raw, execute):
         filename = Path(dest).name
         if digest(work / filename) != expected:
             raise ValueError(f"Native Runner checksum mismatch for {filename}")
-        mode = "0644" if filename in ("native.json", "vmlinux", "runner-next.service") else "0755"
+        public = dest.startswith("/opt/boxlite/trust/") or filename in ("native.json", "vmlinux", "runner-next.service")
+        mode = "0644" if public else "0755"
         commands.extend([f"upload {filename} {dest}", f"chown 0 0 {dest}", f"chmod {mode} {dest}"])
     commands.extend([f"ln-sf {UNIT} /etc/systemd/system/multi-user.target.wants/runner-next.service",
                      "sync"])
     execute("guestfish", "--rw", "-a", "disk.raw", "-i", cwd=work, input="\n".join(commands) + "\n")
     # Per-host credentials must never be cloned into another Runner.
     absent = ["/etc/boxlite/tls/rpc.key", "/etc/boxlite/tls/rpc.crt", "/etc/boxlite/tls/rpc-ca.crt",
+              "/etc/boxlite/tls/rpc-issue.json",
               "/opt/boxlite/bin/mock-runner-env", "/var/lib/boxlite-native.binding",
               "/var/lib/boxlite/runner.sqlite", "/var/lib/boxlite/runner.disk"]
     required = ["/usr/bin/openssl", "/usr/sbin/mke2fs", "/usr/sbin/debugfs", "/usr/sbin/resize2fs"]

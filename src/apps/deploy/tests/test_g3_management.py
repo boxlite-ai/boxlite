@@ -113,6 +113,12 @@ class Management(TestCase):
     def attach(self):
         return self.invoke("env", "import-network", "ultra", payload=self.ticket)
 
+    def test_private_issuer_is_opt_in_for_a_native_management_generation(self):
+        self.env["CP_RUNNER_ISSUER"] = "1"
+        self.attach()
+        self.invoke("env", "create", "ultra", "--module", "gke")
+        self.assertIn("cp:runnerIssuer: true", state.read(self.path_vm)["stacks"]["gke"]["config"])
+
     def test_network_handoff_parallel_create_and_return(self):
         self.assertEqual(self.mac("status")["phase"], "delegated")
         self.mac("destroy", code=3)
@@ -123,6 +129,7 @@ class Management(TestCase):
         self.assertEqual(set(ready["changed"]), set(run.DEPENDENCIES) - {"network"})
         self.assertEqual(self.invoke("env", "status", "ultra")["phase"], "ready")
         self.assertIn("cp:nativeDispatchPort: 50052", state.read(self.path_vm)["stacks"]["gke"]["config"])
+        self.assertNotIn("runnerIssuer", state.read(self.path_vm)["stacks"]["gke"]["config"])
         self.invoke("env", "destroy", "ultra", code=3)
         self.runner = True
         self.invoke("env", "destroy", "ultra", "--keep-network", code=3)

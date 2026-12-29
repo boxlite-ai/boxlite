@@ -75,6 +75,15 @@ publish(cluster=cluster.name, namespace=namespace, api=api, envoy=envoy, **crede
 if dispatch is not None:
     pulumi.export("native_dispatch_port", dispatch)
 
+issuer_ingress = []
+if shared_project and cfg.get_bool("runnerIssuer") is True:
+    if dispatch is None:
+        raise ValueError("ultra issuer needs the native dispatch listener")
+    issuer = endpoint(provider, net, "autoscaler", "autoscaler", 8443, "https", dependencies=[ns])
+    pulumi.export("runner_issuer", issuer)
+    issuer_ingress.append({"ports": [{"protocol": "TCP", "port": 8443}],
+                           "from": [{"ipBlock": {"cidr": net["cidr"]}}]})
+
 # Only the two elected peers, the private release jobs and the operations
 # client Pods can reach the administrative listener. Health checks remain
 # available to probes and peer discovery.
@@ -85,5 +94,5 @@ k8s.networking.v1.NetworkPolicy("scaler-ingress",
         "ingress": [{"ports": [{"protocol": "TCP", "port": 8080}]},
                     {"ports": [{"protocol": "TCP", "port": 8081}],
                      "from": [{"podSelector": {"matchLabels": {"app": app}}}
-                              for app in ("autoscaler", "cp-release", "cp-ops")]}],
+                              for app in ("autoscaler", "cp-release", "cp-ops")]}] + issuer_ingress,
     }, opts=scoped)

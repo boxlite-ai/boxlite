@@ -118,7 +118,11 @@ impl Access for Authority {
         registration: &RegisterRunnerRequest,
     ) -> ResultOf<VerifiedRunner> {
         let result = async {
-            let vm = self.cloud.inspect(&self.pool, registration).await?;
+            let vm = self
+                .cloud
+                .inspect(&self.pool, registration)
+                .await
+                .map_err(gce::credentials_error)?;
             self.accounts
                 .cache
                 .verify(&self.accounts.db, &self.pool, vm, registration)

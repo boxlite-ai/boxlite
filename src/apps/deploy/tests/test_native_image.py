@@ -11,6 +11,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from ci import candidate as builder
+from certificates import material
 from release import candidate, images, native_image
 
 
@@ -162,7 +163,7 @@ class NativeImage(TestCase):
         self.publish.assert_not_called()
 
     def test_refuse_cloned_credentials_before_publication(self):
-        for index, name in enumerate(("rpc.key", "rpc.crt", "rpc-ca.crt")):
+        for index, name in enumerate(("rpc.key", "rpc.crt", "rpc-ca.crt", "rpc-issue.json")):
             path = "/etc/boxlite/tls/" + name
             self.disk[path] = b"contaminated"
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "readback"):
@@ -170,6 +171,41 @@ class NativeImage(TestCase):
             self.disk.pop(path)
         self.upload.assert_not_called()
         self.publish.assert_not_called()
+
+    def test_issuer_trust_inputs_pinned_checked_and_read_back_without_private_keys(self):
+        root = self.root.resolve()
+        offline = root / "offline"
+        offline.mkdir(mode=0o700)
+        material.generate(root, offline, os.urandom(24).hex().encode() + b"\n")
+        trust = root / "trust"
+        self.enterContext(patch.dict(os.environ, CP_RUNNER_TRUST_DIR=str(trust)))
+        with self.assertRaisesRegex(ValueError, "pinned"):
+            native_image.manifest(self.spec)
+        profile = self.spec["native"]["profile"]
+        profile["trust_pub_sha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "untrusted signing key"):
+            native_image.manifest(self.spec)
+        profile["trust_pub_sha256"] = sha((trust / "trust.pub").read_bytes())
+        raw = native_image.manifest(self.spec)
+        config = trust / "trust.json"
+        original = config.read_bytes()
+        config.write_bytes(original + b" ")
+        with self.assertRaisesRegex(ValueError, "signature"):
+            native_image.manifest(self.spec)
+        config.write_bytes(original)
+        ca = trust / "rpc-ca.crt"
+        original = ca.read_bytes()
+        ca.write_bytes(original + b" ")
+        with self.assertRaisesRegex(ValueError, "trust configuration"):
+            native_image.manifest(self.spec)
+        ca.write_bytes(original)
+        self.assertEqual(sha(raw), self.build()["native_sha256"])
+        for path in trust.iterdir():
+            dest = "/opt/boxlite/trust/" + path.name
+            self.assertEqual(self.disk[dest], path.read_bytes())
+            self.assertEqual(self.modes[dest], 0o644)
+            self.assertEqual(json.loads(raw)["files"][dest], sha(path.read_bytes()))
+        self.assertFalse(any(path.endswith(".key") for path in self.disk))
 
     def test_missing_host_tool_blocks_publication_even_with_guest_helpers(self):
         for index, name in enumerate(base_files()):
