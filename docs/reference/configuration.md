@@ -552,13 +552,14 @@ Both `AppSnapshotConfig` and `AppSnapshotProfile` use `#[serde(deny_unknown_fiel
 | `memory_mib` | `int` | required | Memory allocation in MiB (`> 0`); matched strictly against effective `options.memory_mib.unwrap_or(1024)` |
 | `disk_size_gb` | `int \| null` | `null` | Optional virtual disk capacity in GiB (`> 0` when set); matched strictly against `options.disk_size_gb` (`None` matches only `None`, `Some(v)` matches only `Some(v)`) |
 | `network_enabled` | `bool` | `false` | Outbound network enablement matched strictly against `matches!(options.network, NetworkSpec::Enabled { .. })` |
+| `nested_virtualization` | `bool` | `false` | Nested virtualization enablement matched strictly against `options.advanced.nested_virtualization`; included in template key hashing so `true` and `false` templates stay strictly isolated |
 | `warmup_cmd` | `String[] \| null` | `null` | Preparation-only command run inside the temporary builder box before capture; excluded from matching, included in template key hashing; rejects empty list or blank program name (`cmd[0].trim().is_empty()`) |
 | `warmup_timeout_secs` | `int \| null` | `null` (`60`) | Optional timeout in seconds for `warmup_cmd` (defaults to `DEFAULT_WARMUP_TIMEOUT_SECS = 60`, rejects `0`); excluded from matching and template key hashing |
 
 **Profile matching and uniqueness rules:**
 - `enabled` must be `true` and the box must use `RootfsSpec::Image(_)`; `RootfsSpec::RootfsPath(_)` never matches.
 - Each profile represents one fixed specification (no omitted-field matching). `image` matches first by trimmed exact string, then by normalized OCI reference candidates produced from the runtime's configured search registries (`ImageRegistry.search = true`, deduplicated from `BoxliteOptions.image_registries`). With no custom search registries, `"alpine"`, `"alpine:latest"`, and `"docker.io/library/alpine:latest"` match each other; when custom search registries are configured, unqualified names resolve strictly against those hosts.
-- `AppSnapshotConfig::validate_unique_profiles` runs during `RuntimeImpl::initialize` (before `layout.prepare()`) and rejects duplicate profiles sharing the same normalized `(image, CpuCount(cpus), memory_mib, disk_size_gb, network_enabled)` tuple so each matching box maps 1:1 to a single profile and `warmup_cmd`.
+- `AppSnapshotConfig::validate_unique_profiles` runs during `RuntimeImpl::initialize` (before `layout.prepare()`) and rejects duplicate profiles sharing the same normalized `(image, CpuCount(cpus), memory_mib, disk_size_gb, network_enabled, nested_virtualization)` tuple so each matching box maps 1:1 to a single profile and `warmup_cmd`.
 - Container-level overrides never match a pre-warmed template. Both `AppSnapshotConfig::find_matching_profile` / `matches_box` and `match_eligible_app_snapshot_profile_core` reject any box setting any of the following 7 fields:
   1. `options.cmd` (`is_some()`, including `Some(vec![])`)
   2. `options.entrypoint` (`is_some()`, including `Some(vec![])`)

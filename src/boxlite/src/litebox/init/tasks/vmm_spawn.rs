@@ -1714,6 +1714,7 @@ async fn compute_app_template_key(
         memory_mib: instance_spec.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB),
         hotplug_mib,
         network_enabled: !instance_spec.disable_network,
+        nested_virtualization: instance_spec.nested_virtualization,
         isolate_mounts: inputs.options.advanced.isolate_mounts,
         kernel,
         boot_dir: (has_custom_kernel && !inputs.boot_assets_deferred)

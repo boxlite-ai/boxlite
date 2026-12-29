@@ -97,6 +97,7 @@ fn app_snapshot_config(warmup_cmd: Vec<String>, warmup_timeout_secs: u64) -> App
             memory_mib: TEST_MEMORY_MIB,
             disk_size_gb: None,
             network_enabled: false,
+            nested_virtualization: false,
             warmup_cmd: Some(warmup_cmd),
             warmup_timeout_secs: Some(warmup_timeout_secs),
         }],
@@ -1479,4 +1480,154 @@ async fn app_snapshot_fast_create_e2e() {
         .shutdown(None)
         .await
         .expect("shutdown snap runtime");
+}
+
+fn host_nested_kvm_enabled() -> bool {
+    [
+        "/sys/module/kvm_intel/parameters/nested",
+        "/sys/module/kvm_amd/parameters/nested",
+    ]
+    .iter()
+    .any(|path| {
+        std::fs::read_to_string(path)
+            .map(|value| matches!(value.trim(), "Y" | "1"))
+            .unwrap_or(false)
+    })
+}
+
+#[tokio::test]
+#[ignore = "requires Linux x86_64 with /dev/kvm, nested=1/Y, cgroup v2, user namespaces, and a boxlite-shim built with native"]
+async fn app_snapshot_nested_virtualization_e2e() {
+    assert!(
+        host_nested_kvm_enabled(),
+        "host must enable nested KVM (/sys/module/kvm_intel/parameters/nested or kvm_amd = Y/1)"
+    );
+
+    let kernel_path = std::env::var_os("VMM_KERNEL").map(PathBuf::from);
+    let kernel_ref = kernel_path.as_deref();
+    let home = PerTestBoxHome::new("app-snap-nested-e2e");
+    let nested_marker = "nested-warmed-v1";
+
+    let nested_cfg = AppSnapshotConfig {
+        enabled: true,
+        dir: None,
+        profiles: vec![AppSnapshotProfile {
+            image: TEST_IMAGE.to_string(),
+            cpus: TEST_CPUS,
+            memory_mib: TEST_MEMORY_MIB,
+            disk_size_gb: None,
+            network_enabled: false,
+            nested_virtualization: true,
+            warmup_cmd: Some(vec![
+                "sh".into(),
+                "-c".into(),
+                format!("printf '{nested_marker}' > {WARMUP_MARKER_PATH} && sync"),
+            ]),
+            warmup_timeout_secs: Some(30),
+        }],
+    };
+
+    let mut builder = RuntimeBuilder::new(BoxliteOptions {
+        home_dir: home.path.clone(),
+        image_registries: common::test_registries(),
+        app_snapshots: Some(nested_cfg),
+        ..Default::default()
+    })
+    .enable(ExperimentalFeature::NestedVirtualization);
+    if kernel_ref.is_some() {
+        builder = builder.enable(ExperimentalFeature::CustomKernel);
+    }
+    let runtime = builder.build().expect("create nested native runtime");
+
+    let prepared = runtime
+        .prepare_app_snapshots_with_options(prepare_opts(kernel_ref))
+        .await
+        .expect("prepare nested app snapshot template");
+    assert_eq!(prepared.len(), 1);
+    assert!(
+        !prepared[0].reused,
+        "first nested prepare must build template"
+    );
+
+    let template_dir = find_single_template_dir(&home);
+    verify_template_artifacts(&home, &template_dir);
+
+    // Warm hit with nested_virtualization=true, jailer enabled, and PostRestore env.
+    let mut nested_opts = native_box_opts(kernel_ref);
+    boxlite::experimental::nested_virtualization::configure(&mut nested_opts);
+    nested_opts.advanced.security.jailer_enabled = true;
+    nested_opts.env = vec![("NESTED_POST_RESTORE".into(), "ok".into())];
+    let (nested_box, n_create, n_start, n_exec, n_total) = create_and_echo_with_opts(
+        &runtime,
+        &home,
+        nested_opts,
+        "app-snap-nested-hit",
+        "nested-hit-ok",
+    )
+    .await;
+
+    let marker = shell_output(&home, &nested_box, &format!("cat {WARMUP_MARKER_PATH}")).await;
+    assert_eq!(marker, nested_marker, "nested box must hit nested template");
+
+    let pr_env = shell_output(&home, &nested_box, "printf '%s' \"$NESTED_POST_RESTORE\"").await;
+    assert_eq!(pr_env, "ok", "PostRestore env must apply on nested restore");
+
+    let cpu_flags = shell_output(
+        &home,
+        &nested_box,
+        "grep -m1 -oE '\\b(vmx|svm)\\b' /proc/cpuinfo",
+    )
+    .await;
+    assert!(
+        matches!(cpu_flags.trim(), "vmx" | "svm"),
+        "expected vmx or svm in restored guest /proc/cpuinfo, got {cpu_flags:?}"
+    );
+    let kvm_node = shell_output(&home, &nested_box, "test -c /dev/kvm && printf 'ok'").await;
+    assert_eq!(kvm_node, "ok", "restored nested guest must expose /dev/kvm");
+
+    verify_private_no_thp_and_print_smaps(
+        &home,
+        nested_box.id().as_str(),
+        "nested-hit",
+        &read_meta_artifact_path(&template_dir, "memory"),
+        true,
+    );
+    println!(
+        "[app_snapshot_e2e] NESTED WARM HIT ok flag={} create={}ms start={}ms exec={}ms total={}ms",
+        cpu_flags.trim(),
+        n_create.as_millis(),
+        n_start.as_millis(),
+        n_exec.as_millis(),
+        n_total.as_millis()
+    );
+    stop_and_remove(&runtime, "nested-hit", nested_box).await;
+
+    // Isolation: identical box with nested_virtualization=false must NOT hit the nested template.
+    let mut non_nested_opts = native_box_opts(kernel_ref);
+    non_nested_opts.advanced.security.jailer_enabled = true;
+    let (plain_box, _, _, _, _) = create_and_echo_with_opts(
+        &runtime,
+        &home,
+        non_nested_opts,
+        "app-snap-nested-isolated",
+        "plain-ok",
+    )
+    .await;
+    assert_warmup_marker_absent(&home, &plain_box, "non-nested isolation check").await;
+    let plain_kvm = shell_output(
+        &home,
+        &plain_box,
+        "if [ -e /dev/kvm ]; then printf 'present'; else printf 'absent'; fi",
+    )
+    .await;
+    assert_eq!(
+        plain_kvm, "absent",
+        "non-nested box must not inherit /dev/kvm from nested template"
+    );
+    stop_and_remove(&runtime, "nested-isolated", plain_box).await;
+
+    runtime
+        .shutdown(None)
+        .await
+        .expect("shutdown nested runtime");
 }

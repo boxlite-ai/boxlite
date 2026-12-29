@@ -84,7 +84,9 @@ pub(crate) fn match_eligible_app_snapshot_profile_core<'a>(
     if reuse_rootfs || !auto_start || !declared_mounts_eligible {
         return None;
     }
-    if spec.checkpoint_restore.is_some() || spec.nested_virtualization {
+    if spec.checkpoint_restore.is_some()
+        || spec.nested_virtualization != profile.nested_virtualization
+    {
         return None;
     }
     if !matches!(options.rootfs, RootfsSpec::Image(_)) {
@@ -138,7 +140,6 @@ pub(crate) fn app_snapshot_preflight_eligible_core(
         && ctx.auto_start
         && !ctx.checkpoint_restore
         && ctx.config.options.max_cpus.is_none()
-        && !ctx.config.options.advanced.nested_virtualization
         && ctx
             .declared
             .as_ref()
@@ -213,6 +214,7 @@ pub(crate) struct AppTemplateKeyInput {
     pub(crate) memory_mib: u32,
     pub(crate) hotplug_mib: u32,
     pub(crate) network_enabled: bool,
+    pub(crate) nested_virtualization: bool,
     pub(crate) isolate_mounts: bool,
     pub(crate) kernel_fingerprint: Option<String>,
     pub(crate) initramfs_fingerprint: Option<String>,
@@ -244,6 +246,7 @@ pub(crate) struct AppTemplateKeyParts {
     pub(crate) memory_mib: u32,
     pub(crate) hotplug_mib: u32,
     pub(crate) network_enabled: bool,
+    pub(crate) nested_virtualization: bool,
     pub(crate) isolate_mounts: bool,
     pub(crate) kernel: Option<PreparedKernel>,
     pub(crate) boot_dir: Option<PathBuf>,
@@ -410,6 +413,7 @@ async fn compute_app_template_key_from_parts_inner(
         memory_mib,
         hotplug_mib,
         network_enabled,
+        nested_virtualization,
         isolate_mounts,
         kernel,
         boot_dir,
@@ -501,6 +505,7 @@ async fn compute_app_template_key_from_parts_inner(
             memory_mib,
             hotplug_mib,
             network_enabled,
+            nested_virtualization,
             isolate_mounts,
             kernel_fingerprint,
             initramfs_fingerprint,

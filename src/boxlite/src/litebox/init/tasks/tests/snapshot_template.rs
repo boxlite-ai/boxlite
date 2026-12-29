@@ -35,6 +35,7 @@ fn enabled_config(image: &str) -> AppSnapshotConfig {
             memory_mib: crate::runtime::constants::vm_defaults::DEFAULT_MEMORY_MIB,
             disk_size_gb: None,
             network_enabled: false,
+            nested_virtualization: false,
             warmup_cmd: None,
             warmup_timeout_secs: None,
         }],
@@ -89,6 +90,7 @@ fn sample_key_input() -> AppTemplateKeyInput {
         memory_mib: 512,
         hotplug_mib: 0,
         network_enabled: false,
+        nested_virtualization: false,
         isolate_mounts: false,
         kernel_fingerprint: Some("kernel-sha".into()),
         initramfs_fingerprint: None,
@@ -340,8 +342,11 @@ fn eligibility_core_rejects_all_disallowed_conditions() {
         )
         .is_none()
     );
+    // Nested virtualization must match the configured profile strictly.
     let mut nested_spec = eligible_spec();
     nested_spec.nested_virtualization = true;
+    let mut nested_options = eligible_options();
+    nested_options.advanced.nested_virtualization = true;
     assert!(
         match_eligible_app_snapshot_profile_core(
             &cfg,
@@ -354,7 +359,70 @@ fn eligibility_core_rejects_all_disallowed_conditions() {
             true,
             true,
         )
-        .is_none()
+        .is_none(),
+        "nested spec with non-nested options must not match non-nested profile"
+    );
+    assert!(
+        match_eligible_app_snapshot_profile_core(
+            &cfg,
+            &[],
+            &nested_spec,
+            &nested_options,
+            None,
+            &rootfs,
+            false,
+            true,
+            true,
+        )
+        .is_none(),
+        "nested options must not match non-nested profile"
+    );
+    let mut nested_cfg = enabled_config("alpine:latest");
+    nested_cfg.profiles[0].nested_virtualization = true;
+    assert!(
+        match_eligible_app_snapshot_profile_core(
+            &nested_cfg,
+            &[],
+            &spec,
+            &nested_options,
+            None,
+            &rootfs,
+            false,
+            true,
+            true,
+        )
+        .is_none(),
+        "non-nested spec must not match nested profile"
+    );
+    assert!(
+        match_eligible_app_snapshot_profile_core(
+            &nested_cfg,
+            &[],
+            &nested_spec,
+            &nested_options,
+            None,
+            &rootfs,
+            false,
+            true,
+            true,
+        )
+        .is_some(),
+        "nested spec and options must match nested profile"
+    );
+    assert!(
+        match_eligible_app_snapshot_profile_core(
+            &nested_cfg,
+            &[],
+            &spec,
+            &options,
+            None,
+            &rootfs,
+            false,
+            true,
+            true,
+        )
+        .is_none(),
+        "non-nested box must not match nested profile"
     );
 
     // RootfsSpec::RootfsPath
@@ -893,6 +961,10 @@ fn app_template_key_is_deterministic_env_order_insensitive_and_dimension_sensiti
         ("memory_mib", Box::new(|i| i.memory_mib = 1024)),
         ("hotplug_mib", Box::new(|i| i.hotplug_mib = 256)),
         ("network_enabled", Box::new(|i| i.network_enabled = true)),
+        (
+            "nested_virtualization",
+            Box::new(|i| i.nested_virtualization = true),
+        ),
         ("isolate_mounts", Box::new(|i| i.isolate_mounts = true)),
         (
             "kernel_fingerprint",
@@ -1826,6 +1898,7 @@ async fn read_boot_assets_digests_accepts_real_store_manifest_and_matches_templa
             memory_mib: 512,
             hotplug_mib: 0,
             network_enabled: false,
+            nested_virtualization: false,
             isolate_mounts: false,
             kernel: Some(staged_kernel),
             boot_dir: Some(layout.boot_dir()),
@@ -1850,6 +1923,7 @@ async fn read_boot_assets_digests_accepts_real_store_manifest_and_matches_templa
             memory_mib: 512,
             hotplug_mib: 0,
             network_enabled: false,
+            nested_virtualization: false,
             isolate_mounts: false,
             kernel: Some(PreparedKernel {
                 path: source_kernel,

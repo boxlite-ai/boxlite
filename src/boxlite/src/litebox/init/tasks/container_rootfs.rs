@@ -819,6 +819,7 @@ mod tests {
                     memory_mib: vm_defaults::DEFAULT_MEMORY_MIB,
                     disk_size_gb: None,
                     network_enabled: false,
+                    nested_virtualization: false,
                     warmup_cmd: None,
                     warmup_timeout_secs: None,
                 }],
@@ -888,7 +889,42 @@ mod tests {
 
         let mut with_nested = base_ctx();
         with_nested.config.options.advanced.nested_virtualization = true;
-        assert!(!app_snapshot_preflight_eligible_core(&with_nested));
+        assert!(
+            !app_snapshot_preflight_eligible_core(&with_nested),
+            "nested box must not match non-nested profile"
+        );
+        let nested_home = tempfile::tempdir().unwrap();
+        let nested_runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: nested_home.path().join("runtime"),
+            image_registries: vec![],
+            app_snapshots: Some(AppSnapshotConfig {
+                enabled: true,
+                dir: None,
+                profiles: vec![AppSnapshotProfile {
+                    image: "alpine:latest".into(),
+                    cpus: f64::from(vm_defaults::DEFAULT_CPUS),
+                    memory_mib: vm_defaults::DEFAULT_MEMORY_MIB,
+                    disk_size_gb: None,
+                    network_enabled: false,
+                    nested_virtualization: true,
+                    warmup_cmd: None,
+                    warmup_timeout_secs: None,
+                }],
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut nested_ctx = base_ctx();
+        nested_ctx.runtime = std::sync::Arc::clone(&nested_runtime);
+        assert!(
+            !app_snapshot_preflight_eligible_core(&nested_ctx),
+            "non-nested box must not match nested profile"
+        );
+        nested_ctx.config.options.advanced.nested_virtualization = true;
+        assert!(
+            app_snapshot_preflight_eligible_core(&nested_ctx),
+            "nested box must pass preflight when matching nested profile"
+        );
 
         let mut with_outbound = base_ctx();
         with_outbound.outbound_policy =

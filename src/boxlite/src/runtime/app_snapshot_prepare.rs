@@ -173,6 +173,7 @@ pub(crate) fn build_builder_box_options(
     let mut advanced = AdvancedBoxOptions::default();
     advanced.vmm = Some(VmmKind::Native);
     advanced.security = opts.security.clone();
+    advanced.nested_virtualization = profile.nested_virtualization;
     advanced.kernel =
         resolved_kernel.map(|kernel| KernelOptions::new(&kernel.path).with_format(kernel.format));
 
@@ -298,6 +299,7 @@ async fn compute_expected_template_key_inner(
         memory_mib,
         hotplug_mib,
         network_enabled: has_network,
+        nested_virtualization: options.advanced.nested_virtualization,
         isolate_mounts: options.advanced.isolate_mounts,
         kernel,
         boot_dir: None,
@@ -913,6 +915,7 @@ mod tests {
             memory_mib: vm_defaults::DEFAULT_MEMORY_MIB,
             disk_size_gb: None,
             network_enabled: false,
+            nested_virtualization: false,
             warmup_cmd: None,
             warmup_timeout_secs: None,
         }
@@ -1002,6 +1005,7 @@ mod tests {
                     .unwrap_or(vm_defaults::DEFAULT_MEMORY_MIB),
                 hotplug_mib,
                 network_enabled: has_network,
+                nested_virtualization: box_options.advanced.nested_virtualization,
                 isolate_mounts: box_options.advanced.isolate_mounts,
                 kernel,
                 boot_dir: None,
@@ -1149,6 +1153,19 @@ mod tests {
                 use_long_env: false,
             },
             Case {
+                name: "nested_virtualization_enabled",
+                profile: AppSnapshotProfile {
+                    nested_virtualization: true,
+                    ..base_profile("alpine:latest")
+                },
+                box_options: {
+                    let mut opts = make_box(None, None, None, NetworkSpec::Disabled);
+                    opts.advanced.nested_virtualization = true;
+                    opts
+                },
+                use_long_env: false,
+            },
+            Case {
                 name: "long_rust_log_downgrades_hotplug",
                 profile: AppSnapshotProfile {
                     network_enabled: true,
@@ -1220,6 +1237,36 @@ mod tests {
                 "key mismatch for case {}",
                 case.name
             );
+            if case.name == "nested_virtualization_enabled" {
+                assert!(
+                    builder_opts.advanced.nested_virtualization,
+                    "builder options must propagate nested_virtualization=true"
+                );
+                let non_nested_profile = base_profile("alpine:latest");
+                let non_nested_opts = build_builder_box_options(
+                    &non_nested_profile,
+                    &prepare_opts,
+                    Some(&kernel),
+                    None,
+                );
+                let non_nested_key = compute_expected_template_key_with_shim(
+                    &non_nested_profile,
+                    &non_nested_opts,
+                    Some(kernel.clone()),
+                    Some(rootfs),
+                    digest.clone(),
+                    base_disk_path.clone(),
+                    base_disk_size,
+                    make_image_config(),
+                    shim_override.clone(),
+                )
+                .await
+                .expect("non-nested builder key");
+                assert_ne!(
+                    builder_key, non_nested_key,
+                    "nested_virtualization=true and false must produce distinct template keys"
+                );
+            }
         }
 
         // Verify default diskless native path (`kernel: None`, `guest_rootfs: None`) matches byte-for-byte.

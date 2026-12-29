@@ -105,7 +105,7 @@ non-symlink directories with no group or other access (`mode & 0o077 == 0`,
 created as `0700`) and, on Unix, owned by the current effective UID
 (`uid == geteuid()`). This ownership and permission check applies only to
 BoxLite's private template directories and files, never to shared parent
-directories such as `/tmp`. The key hashes the effective boot, image, resource,
+directories such as `/tmp`. The key hashes the effective boot, image, resource, `nested_virtualization`,
 environment (`RUST_LOG`, `RUST_BACKTRACE`, `isolate_mounts`), and `warmup_cmd`
 inputs; `warmup_timeout_secs`, `options.volumes`, `options.env`, and
 `outbound_policy` are excluded from the key. Dynamic volumes are appended as

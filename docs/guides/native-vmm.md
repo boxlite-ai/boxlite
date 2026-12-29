@@ -171,14 +171,18 @@ when all of the following hold:
 - Application snapshots enabled via `BoxliteOptions.app_snapshots` (see
   [Configuration](../reference/configuration.md#app_snapshots)), with a unique
   exact match against one configured `AppSnapshotProfile` (`image`, `cpus`,
-  `memory_mib`, `disk_size_gb`, and `network_enabled`).
+  `memory_mib`, `disk_size_gb`, `network_enabled`, and
+  `nested_virtualization`).
 - Built-in pinned ELF64 kernel and uncompressed `newc` cpio initramfs embedded
   in `boxlite-shim` (or an optional direct-boot ELF override via
   `options.advanced.kernel` with `KernelFormat::Elf`), with no guest rootfs
   disk (`guest_rootfs: None`) and a single `[vda (Qcow2, rw)]` block layout.
 - `RootfsSpec::Image(_)` started through the standard managed-container path
-  (internal auto-start bootstrap mode), without rootfs reuse, checkpoint
-  restore, or nested virtualization.
+  (internal auto-start bootstrap mode), without rootfs reuse or checkpoint
+  restore. Nested virtualization is supported when both the runtime enables
+  `ExperimentalFeature::NestedVirtualization` and the matching profile sets
+  `nested_virtualization: true`; templates are strictly isolated by
+  `nested_virtualization` (never shared across `true` and `false`).
 - No container-level overrides (7 fields): `cmd` (`is_some()`), `entrypoint`
   (`is_some()`), `working_dir` (`is_some()`), `user` (`is_some()`),
   `tty: true`, `advanced.privileged: true`, or non-empty
@@ -209,7 +213,7 @@ Boxes that do not satisfy these conditions follow the standard cold-boot path.
 Configure fixed profiles via `BoxliteOptions.app_snapshots` (or in the CLI
 `--config` file). Every profile requires `image`, `cpus`, and `memory_mib`;
 `disk_size_gb` matches strictly (`None` matches only `None`), and
-`network_enabled` defaults to `false`.
+`network_enabled` and `nested_virtualization` default to `false`.
 
 By default, templates are stored in `{BOXLITE_HOME}/app-snapshots`. Set `dir`
 to an absolute path to store them elsewhere.
@@ -236,6 +240,7 @@ let opts = BoxliteOptions {
             memory_mib: 1024,
             disk_size_gb: None,
             network_enabled: false,
+            nested_virtualization: false,
             warmup_cmd: Some(vec!["python3".into(), "-c".into(), "import json".into()]),
             warmup_timeout_secs: Some(30),
         }],

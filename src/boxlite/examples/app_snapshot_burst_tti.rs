@@ -758,6 +758,7 @@ fn warm_snapshot_config(pinned_image: &str, args: &CliArgs) -> AppSnapshotConfig
             memory_mib: args.memory_mib,
             disk_size_gb: None,
             network_enabled: true,
+            nested_virtualization: false,
             warmup_cmd: Some(args.cmd_vec.clone()),
             warmup_timeout_secs: Some(WARMUP_TIMEOUT_SECS),
         }],

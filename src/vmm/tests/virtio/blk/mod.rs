@@ -1278,10 +1278,12 @@ fn opened_disk_reuses_backend_and_rejects_read_only_mismatch() {
         rebind_fs_roots,
         vsock,
         network,
+        nested_virtualization,
     } = RestoreConfig::default();
     assert!(disks.is_empty());
     assert!(filesystem.is_none());
     assert!(!rebind_fs_roots);
     assert!(vsock.is_none());
     assert!(network.is_none());
+    assert!(!nested_virtualization);
 }

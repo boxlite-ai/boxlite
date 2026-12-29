@@ -84,6 +84,9 @@ pub struct AppSnapshotProfile {
     /// Exact outbound network enablement match (defaults to `false`).
     #[serde(default)]
     pub network_enabled: bool,
+    /// Exact nested virtualization match (defaults to `false`).
+    #[serde(default)]
+    pub nested_virtualization: bool,
     /// Optional command run inside the builder box before snapshot capture.
     ///
     /// Excluded from box matching, included in template key hashing.
@@ -188,16 +191,18 @@ impl AppSnapshotConfig {
                     && profile.memory_mib == prev.memory_mib
                     && profile.disk_size_gb == prev.disk_size_gb
                     && profile.network_enabled == prev.network_enabled
+                    && profile.nested_virtualization == prev.nested_virtualization
                     && image_matches(&prev.image, &profile.image, image_registries)
                 {
                     return Err(BoxliteError::Config(format!(
                         "app_snapshots.profiles[{index}] duplicates profiles[{prev_index}] \
-                         (image={}, cpus={}, memory_mib={}, disk_size_gb={:?}, network_enabled={})",
+                         (image={}, cpus={}, memory_mib={}, disk_size_gb={:?}, network_enabled={}, nested_virtualization={})",
                         profile.image,
                         profile.cpus,
                         profile.memory_mib,
                         profile.disk_size_gb,
-                        profile.network_enabled
+                        profile.network_enabled,
+                        profile.nested_virtualization
                     )));
                 }
             }
@@ -385,6 +390,7 @@ fn matches_profile(
 
     let network_enabled = matches!(options.network, NetworkSpec::Enabled { .. });
     network_enabled == profile.network_enabled
+        && options.advanced.nested_virtualization == profile.nested_virtualization
 }
 
 fn image_matches(profile_image: &str, requested_image: &str, image_registries: &[String]) -> bool {
@@ -460,6 +466,7 @@ mod tests {
             memory_mib: vm_defaults::DEFAULT_MEMORY_MIB,
             disk_size_gb: None,
             network_enabled: false,
+            nested_virtualization: false,
             warmup_cmd: None,
             warmup_timeout_secs: None,
         }
@@ -515,6 +522,7 @@ mod tests {
         .unwrap();
         assert_eq!(minimal.disk_size_gb, None);
         assert!(!minimal.network_enabled);
+        assert!(!minimal.nested_virtualization);
         assert_eq!(minimal.warmup_cmd, None);
         assert_eq!(minimal.warmup_timeout_secs, None);
         assert_eq!(
@@ -531,6 +539,7 @@ mod tests {
             memory_mib: 512,
             disk_size_gb: Some(10),
             network_enabled: false,
+            nested_virtualization: false,
             warmup_cmd: None,
             warmup_timeout_secs: None,
         };
@@ -541,7 +550,8 @@ mod tests {
                 "cpus": 2,
                 "memory_mib": 512,
                 "disk_size_gb": 10,
-                "network_enabled": false
+                "network_enabled": false,
+                "nested_virtualization": false
             })
         );
     }
@@ -563,6 +573,7 @@ mod tests {
                 memory_mib: 512,
                 disk_size_gb: None,
                 network_enabled: false,
+                nested_virtualization: false,
                 warmup_cmd: Some(vec![
                     "python3".to_string(),
                     "-c".to_string(),
@@ -653,6 +664,10 @@ mod tests {
                 ..default_profile("alpine:latest")
             },
             AppSnapshotProfile {
+                nested_virtualization: true,
+                ..default_profile("alpine:latest")
+            },
+            AppSnapshotProfile {
                 cpus: 2.0,
                 ..default_profile("alpine:latest")
             },
@@ -662,6 +677,21 @@ mod tests {
             },
         ]);
         assert!(distinct.validate_unique_profiles(&[]).is_ok());
+
+        let dup_nested = enabled_config(vec![
+            AppSnapshotProfile {
+                nested_virtualization: true,
+                ..default_profile("alpine:latest")
+            },
+            AppSnapshotProfile {
+                nested_virtualization: true,
+                ..default_profile("alpine:latest")
+            },
+        ]);
+        assert!(matches!(
+            dup_nested.validate_unique_profiles(&[]),
+            Err(BoxliteError::Config(_))
+        ));
 
         let invalid_cpu = enabled_config(vec![AppSnapshotProfile {
             cpus: 0.0,
@@ -884,6 +914,7 @@ mod tests {
             memory_mib: 1024,
             disk_size_gb: Some(20),
             network_enabled: true,
+            nested_virtualization: false,
             warmup_cmd: Some(vec!["true".to_string()]),
             warmup_timeout_secs: Some(30),
         };
@@ -929,9 +960,36 @@ mod tests {
         with_disk.disk_size_gb = Some(10);
         assert!(!none_cfg.matches_box(&with_disk, &[]));
 
-        let mut with_net = base;
+        let mut with_net = base.clone();
         with_net.network = NetworkSpec::Enabled { allow_net: vec![] };
         assert!(!none_cfg.matches_box(&with_net, &[]));
+
+        let mut with_nested = base.clone();
+        with_nested.advanced.nested_virtualization = true;
+        assert!(!none_cfg.matches_box(&with_nested, &[]));
+
+        let nested_profile = AppSnapshotProfile {
+            nested_virtualization: true,
+            ..default_profile("alpine:latest")
+        };
+        let both_cfg = enabled_config(vec![
+            default_profile("alpine:latest"),
+            nested_profile.clone(),
+        ]);
+        assert_eq!(
+            both_cfg.find_matching_profile(&base, &[]),
+            Some(&default_profile("alpine:latest"))
+        );
+        assert_eq!(
+            both_cfg.find_matching_profile(&with_nested, &[]),
+            Some(&nested_profile)
+        );
+        let nested_only_cfg = enabled_config(vec![nested_profile.clone()]);
+        assert_eq!(
+            nested_only_cfg.find_matching_profile(&with_nested, &[]),
+            Some(&nested_profile)
+        );
+        assert!(nested_only_cfg.find_matching_profile(&base, &[]).is_none());
     }
 
     #[test]
