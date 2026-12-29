@@ -70,13 +70,29 @@ If you already have disposable services with the migrations applied, set
 `CP_DATABASE_URL` and `CP_VALKEY_URL` to their `127.0.0.1` endpoints with
 explicit ports and run only the middle command. Use the Envoy port for Valkey.
 
+The test moves a short-lived child into a temporary cgroup before launching
+a VM. It requires permission to move processes and write `cgroup.kill`.
+An SSH session can create directories yet lack permission to move processes.
+
+For a delegated systemd user, run the middle command in the user service:
+
+```sh
+systemd-run --user --scope make cp-api-runner-kvm
+```
+
+Use the same scope for `make cp-runner-kvm` over SSH. Without migration
+rights that separate test can pass while a detached shim stays alive.
+
 The test creates an Alpine Box over HTTP and saves its Linux boot ID inside
-the guest. After Stop, the instance cgroup must be empty, CPU and memory
+the guest. Both boots must populate the instance cgroup.
+After Stop, the instance cgroup must be empty, CPU and memory
 released, and the QCOW2 v3 disk retained. Start must reuse the instance:
-the saved ID must survive while the current boot ID changes. Forced Delete
-must remove the instance directory and leave no allocated resources or
-unconfirmed results. A subsequent GET must return 404. The guest probe
-only connects to the socket of the instance recorded by the API.
+the saved ID must survive while the current boot ID changes.
+
+Forced Delete must empty the cgroup, remove the instance directory and
+leave no allocated resources or unconfirmed results. A subsequent GET
+must return 404. The guest probe only connects to the socket of the
+instance recorded by the API.
 
 The [harness](tests/support/mod.rs) supplies test identities and inventory,
 fixed host samples and a loopback Commerce service. Search for

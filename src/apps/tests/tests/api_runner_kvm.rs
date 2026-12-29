@@ -14,10 +14,41 @@ use cp_contracts::dispatch::Resources;
 use cp_runner::next::{InstanceRuntime, LocalRuntime, RuntimeError};
 use futures::FutureExt;
 use serde_json::json;
-use std::{env, panic::AssertUnwindSafe, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    env,
+    panic::AssertUnwindSafe,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use support::{Rig, Test, Timeouts, response};
-use tokio::{fs, io::AsyncReadExt, time::timeout};
+use tokio::{fs, io::AsyncReadExt, process::Command, time::timeout};
 use uuid::Uuid;
+
+// An SSH session can create a cgroup yet lack permission to move a process
+// into it. Check with a disposable child before starting a detached VM.
+async fn require_cgroup_access(groups: &Path) -> Test {
+    let parent = if fs::try_exists(groups).await? {
+        groups
+    } else {
+        groups.parent().ok_or("missing cgroup parent")?
+    };
+    let probe = parent.join(format!("api-runner-{}", Uuid::new_v4()));
+    fs::create_dir(&probe).await?;
+    let joined = Command::new("sh")
+        .current_dir(&probe)
+        .args(["-c", "test -w cgroup.kill && echo 0 > cgroup.procs"])
+        .status()
+        .await;
+    fs::remove_dir(&probe).await?;
+    assert!(
+        joined?.success(),
+        "need cgroup migration and cgroup.kill under {}; try systemd-run --user --scope make cp-api-runner-kvm",
+        parent.display()
+    );
+    Ok(())
+}
 
 // Connect to the running guest directly. A probe must never start a stopped Box.
 async fn boot_ids(layout: &BoxFilesystemLayout, script: &str) -> Test<(Uuid, Uuid)> {
@@ -57,7 +88,11 @@ async fn boot_ids(layout: &BoxFilesystemLayout, script: &str) -> Test<(Uuid, Uui
     Ok((saved, current))
 }
 
-async fn lifecycle(rig: &Rig<LocalRuntime>, home: &FilesystemLayout) -> Test {
+async fn lifecycle(
+    rig: &Rig<LocalRuntime>,
+    home: &FilesystemLayout,
+    instances: &mut HashSet<String>,
+) -> Test {
     let spec = json!({"image":"alpine:latest","cpus":2,"memory_mib":4096,"disk_size_gb":10});
     let created = response(rig.post("").json(&spec), 201).await?;
     assert_eq!(created["status"], "running");
@@ -66,6 +101,18 @@ async fn lifecycle(rig: &Rig<LocalRuntime>, home: &FilesystemLayout) -> Test {
     let (state, version, epoch, instance) = rig.record(id).await?;
     assert_eq!((state.as_str(), version, epoch), ("STARTED", 1, 1));
     assert!(BoxID::is_valid(&instance));
+    // Destroy removes the directory before the final assertions and shutdown.
+    instances.insert(instance.clone());
+    let group_empty = || async {
+        rig.runtime
+            .processes_empty(instance.clone())
+            .await
+            .expect("read the instance cgroup")
+    };
+    assert!(
+        !group_empty().await,
+        "Create left the instance cgroup empty"
+    );
     let layout = home.box_layout(&instance, false)?;
     let probe_timeout = Duration::from_secs(30);
     let (saved, first) = timeout(
@@ -87,12 +134,7 @@ async fn lifecycle(rig: &Rig<LocalRuntime>, home: &FilesystemLayout) -> Test {
     );
     // Check Stop before Start gets a chance to replace the first VM.
     timeout(Duration::from_secs(5), async {
-        while !rig
-            .runtime
-            .processes_empty(instance.clone())
-            .await
-            .expect("read the instance cgroup")
-        {
+        while !group_empty().await {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
@@ -118,6 +160,7 @@ async fn lifecycle(rig: &Rig<LocalRuntime>, home: &FilesystemLayout) -> Test {
         rig.record(id).await?,
         ("STARTED".into(), 3, 2, instance.clone())
     );
+    assert!(!group_empty().await, "Start left the instance cgroup empty");
     let (retained, second) = timeout(
         probe_timeout,
         boot_ids(
@@ -138,6 +181,10 @@ async fn lifecycle(rig: &Rig<LocalRuntime>, home: &FilesystemLayout) -> Test {
     )
     .await?;
     response(rig.client.get(url).bearer_auth("owner"), 404).await?;
+    assert!(
+        group_empty().await,
+        "Destroy left processes in the instance cgroup"
+    );
     assert_eq!(rig.record(id).await?, ("DESTROYED".into(), 4, 2, instance));
     assert!(!fs::try_exists(layout.root()).await?);
     rig.assert_lifecycle_settled(id).await
@@ -145,7 +192,11 @@ async fn lifecycle(rig: &Rig<LocalRuntime>, home: &FilesystemLayout) -> Test {
 
 // A failed Create can leave a detached VM before the HTTP client sees a Box ID.
 // Only inspect this test's private home, after Runner has drained.
-async fn cleanup(runtime: &LocalRuntime, home: &FilesystemLayout) -> Test {
+async fn cleanup_instances(
+    runtime: &LocalRuntime,
+    home: &FilesystemLayout,
+    instances: &mut HashSet<String>,
+) -> Test {
     let mut boxes = fs::read_dir(home.boxes_dir()).await?;
     while let Some(entry) = boxes.next_entry().await? {
         let id = entry
@@ -153,6 +204,7 @@ async fn cleanup(runtime: &LocalRuntime, home: &FilesystemLayout) -> Test {
             .into_string()
             .map_err(|_| "invalid instance ID")?;
         if BoxID::is_valid(&id) {
+            instances.insert(id.clone());
             match runtime.remove(id.clone()).await {
                 Ok(()) | Err(RuntimeError::Missing) => {}
                 Err(e) => return Err(format!("could not remove test instance {id}: {e:?}").into()),
@@ -167,8 +219,9 @@ async fn cleanup(runtime: &LocalRuntime, home: &FilesystemLayout) -> Test {
 async fn http_create_stop_start_destroy_qcow2() -> Test {
     let dir = tempfile::tempdir()?;
     let home = FilesystemLayout::new(dir.path().to_owned(), Default::default());
-    let groups = env::var("RUNNER_CGROUP_PARENT")?;
+    let groups = PathBuf::from(env::var("RUNNER_CGROUP_PARENT")?);
     let kernel = env::var("VMM_KERNEL")?;
+    require_cgroup_access(&groups).await?;
     let rig = Rig::with_runtime(
         Resources {
             cpu_milli: 4000,
@@ -189,7 +242,7 @@ async fn http_create_stop_start_destroy_qcow2() -> Test {
             let rt = LocalRuntime::open_for_runner(
                 settings,
                 home.home_dir().to_owned(),
-                groups.into(),
+                groups.clone(),
                 kernel.into(),
             );
             async move { rt.await.map(Arc::new) }
@@ -197,19 +250,34 @@ async fn http_create_stop_start_destroy_qcow2() -> Test {
     )
     .await?;
     let runtime = rig.runtime.clone();
+    let mut instances = HashSet::new();
     let result = AssertUnwindSafe(async {
-        timeout(Duration::from_secs(600), lifecycle(&rig, &home))
-            .await
-            .expect("HTTP lifecycle timed out")
+        timeout(
+            Duration::from_secs(600),
+            lifecycle(&rig, &home, &mut instances),
+        )
+        .await
+        .expect("HTTP lifecycle timed out")
     })
     .catch_unwind()
     .await;
     let shutdown = AssertUnwindSafe(rig.shutdown()).catch_unwind().await;
     if !matches!(result, Ok(Ok(())))
-        && let Err(error) = cleanup(&runtime, &home).await
+        && let Err(error) = cleanup_instances(&runtime, &home, &mut instances).await
     {
         eprintln!("Runtime cleanup failed: {error}");
     }
+    // Clean up before propagating either failure, without masking the cause.
+    let mut cleanup = Ok(());
+    for id in instances {
+        if let Err(error) = fs::remove_dir(groups.join(&id)).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("Could not remove test cgroup {id}: {error}");
+            cleanup = Err(error.into());
+        }
+    }
     result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
-    shutdown.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    shutdown.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+    cleanup
 }
