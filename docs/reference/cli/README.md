@@ -470,7 +470,8 @@ boxlite secret rm "$id"
 | `secret rm UUID` or `secret delete UUID` | `write:secrets` | UUID after confirmed removal |
 
 If the server confirms creation or removal but the CLI cannot write the UUID,
-the CLI reports the completed operation on stderr and exits with status 1.
+the CLI exits with status 1 even if the stderr reader has disconnected.
+When stderr is available, the error identifies the completed operation.
 Check `boxlite secret ls` before retrying.
 
 Pipe the value to `secret create` or supply `--from-env VAR` with the
@@ -1725,19 +1726,19 @@ For a richer treatment of the registry config (auth flows, fallbacks, mirrors), 
 
 ## Exit codes
 
-`boxlite` follows POSIX shell exit-code conventions. The mapping lives at `src/cli/src/util/mod.rs:11-15`.
+`boxlite` follows POSIX shell exit-code conventions.
 
 | Code | Source | Meaning |
 |------|--------|---------|
 | `0` | success | Command (or box command) finished successfully |
-| `1` | runtime | Any anyhow error from a CLI command — `main.rs:71` prints `Error: ...` to stderr and exits `1` |
+| `1` | runtime | A CLI command failed, or shutdown failed after a successful command |
 | `2` | clap | Invalid CLI usage (unknown flag, missing required arg, bad value) |
 | `N` (1-127) | box command | `run`/`exec` propagate the command's exit status |
 | `126` | exec startup refusal | Special case: the command exists but is not executable |
 | `127` | exec startup refusal | Special case: the command was not found |
 | `128 + N` | signal | `run`/`exec` exited because the box command was killed by signal *N* (e.g. `137` for `SIGKILL`, `143` for `SIGTERM`) |
 
-`126`/`127` are the only special cases: an `exec` startup refusal. Every other value keeps its usual meaning: the command's own exit status, a CLI error, or a signal.
+The CLI reports command errors and their causes on stderr. If the reader disconnects, the CLI still waits for pending rollbacks. A shutdown error preserves an existing nonzero status. For example, if `exec` returns `23` and shutdown fails, the CLI exits with `23`.
 
 `boxlite rm`, `start`, `stop`, `restart` aggregate per-target errors and exit `1` if any target failed, after attempting all targets.
 
