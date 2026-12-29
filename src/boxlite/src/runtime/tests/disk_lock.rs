@@ -626,6 +626,54 @@ async fn disk_lock_clone_recovers_after_staging_failure_and_rejects_ref_write_fa
     );
 }
 
+#[tokio::test]
+async fn disk_lock_clone_returns_persisted_box_when_backing_intent_commit_fails() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
+    let source = create(&runtime).await;
+    let (config, _) = runtime.box_manager.box_by_id(source.id()).unwrap().unwrap();
+    let source_disk = config.box_home.join("disks/disk.qcow2");
+    crate::disk::Qcow2Helper::create_disk(&source_disk, true)
+        .unwrap()
+        .leak();
+
+    let database = rusqlite::Connection::open(runtime.layout.db_dir().join("boxlite.db")).unwrap();
+    let source_disk_canonical = source_disk.canonicalize().unwrap();
+    let source_disk_sql = source_disk_canonical.to_string_lossy();
+    database
+        .execute_batch(&format!(
+            "CREATE TRIGGER reject_backing_commit BEFORE UPDATE OF state ON backing_dependency
+             WHEN NEW.state = 'committed'
+              AND NEW.child_path != '{source_disk_sql}'
+              AND NEW.child_path LIKE '%/boxes/%/disks/disk.qcow2'
+             BEGIN SELECT RAISE(ABORT, 'injected backing commit failure'); END;"
+        ))
+        .unwrap();
+    let clone_result = source.clone_box(Default::default(), None).await;
+    database
+        .execute_batch("DROP TRIGGER reject_backing_commit")
+        .unwrap();
+
+    let clone = clone_result.expect("a persisted clone must be returned when edge commit fails");
+    assert_eq!(runtime.box_manager.all_boxes(true).unwrap().len(), 2);
+    let (clone_config, _) = runtime.box_manager.box_by_id(clone.id()).unwrap().unwrap();
+    let child_disk = clone_config.box_home.join("disks/disk.qcow2");
+    let backing = std::path::PathBuf::from(
+        crate::disk::read_backing_file_path(&child_disk)
+            .unwrap()
+            .unwrap(),
+    );
+    let dependencies = runtime.base_disk_mgr.dependencies();
+    assert!(dependencies.has_dependents(&backing).unwrap());
+    assert!(dependencies.backing_for_child(&child_disk).is_err());
+
+    dependencies.recover_intents().unwrap();
+    assert_eq!(
+        dependencies.backing_for_child(&child_disk).unwrap(),
+        Some(backing)
+    );
+}
+
 // Keep logging silent, but execute log-compatible field formatting too.
 fn enable_disk_lock_logs() {
     struct Sink;

@@ -696,6 +696,82 @@ fn recovery_preserves_deleted_snapshot_marker_when_backing_index_is_unavailable(
     );
 }
 
+#[test]
+fn recovery_keeps_corrupt_box_local_and_continues_with_other_boxes() {
+    let (runtime, _temp) = create_test_runtime();
+    let corrupt_config = test_box_config_in_layout(false, &runtime);
+    let corrupt_state = BoxState::new();
+    let corrupt_layout = runtime
+        .layout
+        .box_layout(corrupt_config.id.as_str(), false)
+        .unwrap();
+    std::fs::create_dir_all(corrupt_layout.disks_dir()).unwrap();
+    let corrupt_disk = corrupt_layout
+        .disks_dir()
+        .join(crate::disk::constants::filenames::CONTAINER_DISK);
+    std::fs::write(&corrupt_disk, b"corrupt qcow2 header").unwrap();
+    let corrupt_marker = corrupt_layout.root().join(".snapshot_pending");
+    std::fs::write(
+        &corrupt_marker,
+        serde_json::json!({
+            "snapshot_dir": corrupt_layout.root().join("snapshots/deleted"),
+            "container_disk": corrupt_disk,
+            "source_dev": 0,
+            "source_ino": 0,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let healthy_config = test_box_config_in_layout(false, &runtime);
+    let healthy_state = BoxState::new();
+    let healthy_layout = runtime
+        .layout
+        .box_layout(healthy_config.id.as_str(), false)
+        .unwrap();
+    std::fs::create_dir_all(healthy_layout.disks_dir()).unwrap();
+    let healthy_disk = healthy_layout
+        .disks_dir()
+        .join(crate::disk::constants::filenames::CONTAINER_DISK);
+    crate::disk::Qcow2Helper::create_disk(&healthy_disk, true)
+        .unwrap()
+        .leak();
+    let healthy_marker = healthy_layout.root().join(".snapshot_pending");
+    std::fs::write(
+        &healthy_marker,
+        serde_json::json!({
+            "snapshot_dir": healthy_layout.root().join("snapshots/deleted"),
+            "container_disk": healthy_disk,
+            "source_dev": 0,
+            "source_ino": 0,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let recovery = runtime.recover_pending_snapshots(&[
+        (corrupt_config, corrupt_state),
+        (healthy_config, healthy_state),
+    ]);
+
+    assert!(
+        recovery.is_ok(),
+        "a corrupt disk in one box must not abort runtime recovery"
+    );
+    assert!(
+        corrupt_marker.exists(),
+        "keep the corrupt box marker for a later recovery pass"
+    );
+    assert!(
+        corrupt_disk.exists(),
+        "keep the corrupt disk for manual recovery"
+    );
+    assert!(
+        !healthy_marker.exists(),
+        "continue recovering a healthy box after a corrupt box"
+    );
+}
+
 #[tokio::test]
 async fn ensure_disk_mutable_blocks_pending_paused_and_uncommitted_live_shim() {
     let (runtime, _temp) = create_test_runtime();

@@ -2966,7 +2966,21 @@ impl RuntimeImpl {
         }
 
         if let Some(intent) = backing_intent {
-            self.base_disk_mgr.dependencies().commit(intent)?;
+            let dependencies = self.base_disk_mgr.dependencies();
+            if let Err(error) = dependencies.commit(intent) {
+                tracing::error!(
+                    box_id = %box_id,
+                    %error,
+                    "Clone box was persisted but its backing intent could not be committed; retaining it for recovery"
+                );
+                if let Err(reconcile_error) = dependencies.reconcile_intent(intent) {
+                    tracing::warn!(
+                        box_id = %box_id,
+                        %reconcile_error,
+                        "Could not reconcile persisted clone backing intent; startup recovery will retry"
+                    );
+                }
+            }
         }
 
         self.get(box_id.as_str()).await?.ok_or_else(|| {
@@ -3140,16 +3154,43 @@ impl RuntimeImpl {
                                         }
                                     };
                                     if !has_dependents {
-                                        self.base_disk_mgr
+                                        if let Err(error) = self
+                                            .base_disk_mgr
                                             .dependencies()
-                                            .reconcile_child_from_disk(&container_disk)?;
+                                            .reconcile_child_from_disk(&container_disk)
+                                        {
+                                            tracing::error!(
+                                                path = %marker.display(),
+                                                %error,
+                                                "Cannot reconcile container backing dependency; keeping snapshot marker"
+                                            );
+                                            continue;
+                                        }
                                         match std::fs::remove_file(&marker) {
-                                            Ok(()) => std::fs::File::open(&box_config.box_home)?
-                                                .sync_all()?,
+                                            Ok(()) => {
+                                                if let Err(error) =
+                                                    std::fs::File::open(&box_config.box_home)
+                                                        .and_then(|directory| directory.sync_all())
+                                                {
+                                                    tracing::error!(
+                                                        path = %marker.display(),
+                                                        %error,
+                                                        "Removed stale snapshot marker but could not sync its directory"
+                                                    );
+                                                    continue;
+                                                }
+                                            }
                                             Err(error)
                                                 if error.kind() == std::io::ErrorKind::NotFound => {
                                             }
-                                            Err(error) => return Err(error.into()),
+                                            Err(error) => {
+                                                tracing::error!(
+                                                    path = %marker.display(),
+                                                    %error,
+                                                    "Cannot remove stale snapshot marker; keeping it for a later recovery pass"
+                                                );
+                                                continue;
+                                            }
                                         }
                                         tracing::info!(
                                             path = %marker.display(),
