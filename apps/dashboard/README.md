@@ -1555,12 +1555,30 @@ tab, or a URL with another `preview` value, to switch fixtures.
 
 ## Billing usage and cost
 
-Owners can open **Usage** to see **Settled cost**. Opening this tab requests
-the daily series for the last 30 days. Focus the chart and use the left and
-right arrow keys to inspect a day. **List** requests the last 24 hours and
-shows each hour's quota and wallet amounts. The total follows the selected
-window. Switching organizations clears the previous organization's figures
-while the next request loads.
+Owners with a plan see **Subscription** at the top of **Billing → Usage**.
+For a plan with $250 included and $62.50 spent, **Credit Remaining**
+shows $187.50 and **Credit used** shows $62.50. Unused credit expires at the
+end of each cycle. Unlimited plans show **Unlimited** and omit the credit meter.
+
+**Credit cost** appears above **Usage & Cost** so owners see consumed credit
+before the per-Box estimates. **Chart** plots credit use by source for the last
+30 days. Plan uses the theme's primary color, matching the selected plan in
+Billing. Grant stays cyan and Purchase stays gray in both themes. Shading
+fades toward zero. Overlapping fills preserve each source's daily amount.
+Use the left and right arrow keys on the chart to inspect a day. **List** loads
+the last 24 hours and shows each hour's amounts.
+
+| Source | Credit used | Field in `GET /organization/:id/usage/series` (cents) |
+| --- | --- | --- |
+| Plan | Subscription allowance | `creditFromSubscription` |
+| Grant | Grants and coupons | `creditFromGrant` |
+| Purchase | Purchased credit | `creditFromPurchase` |
+
+The total sums these three sources over the selected period. For example,
+$1.00 of plan credit, $0.60 of grants and $1.50 of purchased credit total $3.10.
+Outstanding debt is excluded. Switching organizations clears the previous
+organization's figures while the next request loads. The billing service must
+supply all three fields, including zeros, for the breakdown to load.
 
 The owner’s **Usage & Cost** card labels per-Box costs as estimates at list price.
 It reads resource usage from `GET /organizations/:id/usage/boxes`
