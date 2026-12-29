@@ -88,6 +88,32 @@ async fn boot_ids(layout: &BoxFilesystemLayout, script: &str) -> Test<(Uuid, Uui
     Ok((saved, current))
 }
 
+async fn exec_and_replay(rig: &Rig<LocalRuntime>, path: &str, boot: Uuid) -> Test {
+    let key = Uuid::new_v4().to_string();
+    let run = || async {
+        let res = rig
+            .post(path)
+            .header("Idempotency-Key", &key)
+            .json(&json!({
+                "sync": true,
+                "command": "sh",
+                "args": ["-ec", "cat /proc/sys/kernel/random/boot_id >> /root/exec-runs; \
+                                sync; cat /root/exec-runs; echo err >&2; exit 7"]
+            }))
+            .send()
+            .await?;
+        assert_eq!(res.status(), 200, "{}", res.text().await?);
+        res.bytes().await
+    };
+    let first = run().await?;
+    let output: serde_json::Value = serde_json::from_slice(&first)?;
+    assert_eq!(output["exit_code"], 7);
+    assert_eq!(output["stdout"], format!("{boot}\n"));
+    assert_eq!(output["stderr"], "err\n");
+    assert_eq!(run().await?, first);
+    Ok(())
+}
+
 async fn lifecycle(
     rig: &Rig<LocalRuntime>,
     home: &FilesystemLayout,
@@ -126,8 +152,26 @@ async fn lifecycle(
     .await??;
     assert_eq!(saved, first);
 
+    let exec = format!("/{id}/exec");
+    exec_and_replay(rig, &exec, first).await?;
+    // A fresh request sees every append, even if the duplicate returned a saved reply.
+    let read_runs = || {
+        rig.post(&exec).json(&json!({
+            "sync": true, "command": "cat",
+            "args": ["/root/exec-runs", "/proc/sys/kernel/random/boot_id"]
+        }))
+    };
+    let runs = response(read_runs(), 200).await?;
+    assert_eq!(runs["exit_code"], 0);
+    assert_eq!(runs["stdout"], format!("{first}\n{first}\n"));
+    let slow = rig.post(&exec).json(&json!({
+        "sync": true, "command": "sleep", "args": ["5"], "timeout_seconds": 0.3
+    }));
+    assert_eq!(response(slow, 408).await?["code"], "timeout");
+
     let stopped = response(rig.post(&format!("/{id}/stop")), 200).await?;
     assert_eq!(stopped["status"], "stopped");
+    assert_eq!(response(read_runs(), 409).await?["code"], "invalid_state");
     assert_eq!(
         rig.record(id).await?,
         ("STOPPED".into(), 2, 1, instance.clone())
@@ -171,6 +215,9 @@ async fn lifecycle(
     .await??;
     assert_eq!(retained, first, "guest disk lost the first boot ID");
     assert_ne!(second, first, "Start did not boot a new kernel");
+    let runs = response(read_runs(), 200).await?;
+    assert_eq!(runs["exit_code"], 0);
+    assert_eq!(runs["stdout"], format!("{first}\n{second}\n"));
 
     let url = format!("{}/{id}", rig.url());
     response(
