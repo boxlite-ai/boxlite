@@ -1201,6 +1201,18 @@ lock before native export. Full restores are routed only to runners with
 `memory_checkpoint`. Turning off memory checkpoint admission blocks new full
 captures and restores without changing access to retained checkpoint metadata.
 
+When an export or upload job fails, tenant-visible `error_reason` is chosen
+from a strict static allowlist of known actionable failures (such as engine or
+nested-virtualization limits, active hot mounts, boxes with secrets, pending
+memory resize, source state mismatches, insufficient disk space, cancellation,
+or timeout). Arbitrary runner or control-plane error text, unknown JSON
+payloads, and internal dependency errors are never echoed in `error_reason` and
+fall back to `Checkpoint export failed` or `Checkpoint upload failed`. Invalid
+archive metadata keeps `Checkpoint job returned invalid archive metadata`.
+Redacted summaries (with NUL bytes replaced by spaces and UTF-16-safe
+truncation to 240 code units) are written only to server-side
+`checkpoint_job_failed` warning logs.
+
 Capture, creation from a checkpoint, and deletion require `write:boxes`; reads require
 organization membership. Turning off checkpoint admission leaves reads, deletion, and
 already accepted work available. Creation waits for the Box to start; a failure after
