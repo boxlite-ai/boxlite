@@ -153,7 +153,22 @@ pub unsafe extern "C" fn boxlite_volume_create(
     user_data: *mut c_void,
     out_error: *mut CBoxliteError,
 ) -> BoxliteErrorCode {
-    unsafe { volume_create(handle, name, cb, user_data, out_error) }
+    unsafe { volume_create(handle, name, ptr::null(), cb, user_data, out_error) }
+}
+
+/// Queue asynchronous volume creation with an optional `storage_backend`
+/// (`"standard"` or `"performance"`). Passing NULL for `storage_backend`
+/// behaves identically to `boxlite_volume_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_volume_create_with_backend(
+    handle: *mut CBoxliteVolumeHandle,
+    name: *const c_char,
+    storage_backend: *const c_char,
+    cb: CBoxVolumeCreateCb,
+    user_data: *mut c_void,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    unsafe { volume_create(handle, name, storage_backend, cb, user_data, out_error) }
 }
 
 /// Queue asynchronous volume listing with the same dispatch, concurrency, and
@@ -252,6 +267,7 @@ pub unsafe extern "C" fn boxlite_free_volume_info_list(list: *mut CVolumeInfoLis
 unsafe fn volume_create(
     handle: *mut VolumeHandle,
     name: *const c_char,
+    storage_backend: *const c_char,
     cb: CBoxVolumeCreateCb,
     user_data: *mut c_void,
     out_error: *mut FFIError,
@@ -289,14 +305,29 @@ unsafe fn volume_create(
                 }
             }
         };
+        let storage_backend = if storage_backend.is_null() {
+            None
+        } else {
+            match crate::util::c_str_to_string(storage_backend) {
+                Ok(backend) => Some(backend),
+                Err(e) => {
+                    let code = error_to_code(&e);
+                    write_error(out_error, e);
+                    return code;
+                }
+            }
+        };
 
         handle_ref.tokio_rt.spawn(async move {
-            let result = core_handle.create(name.as_deref()).await.map(|info| {
-                crate::event_queue::OwnedFfiPtr::new_with(
-                    Box::new(CVolumeInfo::from_volume_info(&info)),
-                    free_volume_info,
-                )
-            });
+            let result = core_handle
+                .create_with_backend(name.as_deref(), storage_backend.as_deref())
+                .await
+                .map(|info| {
+                    crate::event_queue::OwnedFfiPtr::new_with(
+                        Box::new(CVolumeInfo::from_volume_info(&info)),
+                        free_volume_info,
+                    )
+                });
             push_event(
                 &queue,
                 RuntimeEvent::VolumeCreate {

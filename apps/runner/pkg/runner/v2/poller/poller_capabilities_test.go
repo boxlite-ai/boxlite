@@ -12,8 +12,48 @@ import (
 	"testing"
 	"time"
 
+	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
 )
+
+func TestStartupRecoveryCapabilities(t *testing.T) {
+	for _, caps := range [][]string{nil, {dto.BoxResizeCapability, dto.RuntimeMountsCapability}} {
+		api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			want := "afterId=00000000-0000-0000-0000-000000000000&limit=100&page=1&status=IN_PROGRESS"
+			if len(caps) > 0 {
+				want = "afterId=00000000-0000-0000-0000-000000000000&capabilities=box-resize%2Cruntime-mounts&limit=100&page=1&status=IN_PROGRESS"
+			}
+			if r.Method != http.MethodGet || r.URL.Path != "/jobs" || r.URL.RawQuery != want || r.Header.Get("Accept") != "application/json" {
+				t.Errorf("unexpected startup request: %s %s, Accept %q", r.Method, r.URL, r.Header.Get("Accept"))
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"items":[],"total":0,"page":1,"totalPages":0}`)
+		}))
+		defer api.Close()
+		useTestRunnerAPI(t, api.URL)
+		service, err := NewService(&PollerServiceConfig{Capabilities: caps, Logger: slog.Default()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := service.listStartupJobs(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestReplacementRunnerSkipsUnsupportedJobs(t *testing.T) {
+	var future apiclient.JobType
+	if err := json.Unmarshal([]byte(`"FUTURE_OPERATION"`), &future); err != nil {
+		t.Fatal(err)
+	}
+	service := Service{capabilities: []string{dto.BoxResizeCapability}}
+	if service.canRecover(future) || service.canRecover(apiclient.JOBTYPE_MOUNT_VOLUME) || service.canRecover(apiclient.JOBTYPE_UNMOUNT_VOLUME) {
+		t.Fatal("replacement Runner would execute an unsupported job")
+	}
+	if !service.canRecover(apiclient.JOBTYPE_RESIZE_BOX) || !service.canRecover(apiclient.JOBTYPE_START_BOX) {
+		t.Fatal("replacement Runner skipped a supported job")
+	}
+}
 
 // The poll is the claim: a queued mount-options create must only return to a
 // poll that itself declares the capability, because the stored report can
@@ -52,7 +92,7 @@ func TestPollDeclaresCompiledCapabilities(t *testing.T) {
 	}
 
 	close(declared)
-	const want = "filestore,direct-create-v1,volume-mount-options,sync-exec,checkpoint-migration"
+	const want = "filestore,direct-create-v1,volume-mount-options,sync-exec,checkpoint-migration,box-resize,runtime-mounts"
 	if got := <-declared; got != want {
 		t.Fatalf("poll capabilities = %q, want %q", got, want)
 	}

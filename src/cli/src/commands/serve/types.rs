@@ -166,6 +166,8 @@ pub(super) struct BoxResponse {
     pub cpus: f64,
     pub memory_mib: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_size_gb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub privileged: Option<bool>,
     pub labels: HashMap<String, String>,
     pub auto_stop: u32,
@@ -238,6 +240,8 @@ pub(super) struct VolumeResponse {
 pub(super) struct CreateVolumeRequest {
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(default, rename = "storageBackend")]
+    pub storage_backend: Option<String>,
 }
 
 #[derive(Serialize)]

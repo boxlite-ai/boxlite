@@ -257,6 +257,10 @@ pub struct JsBoxInfo {
     /// Allocated memory in MiB
     pub memory_mib: u32,
 
+    /// Configured or resized virtual root disk size in GiB, when reported.
+    #[napi(js_name = "diskSizeGb")]
+    pub disk_size_gb: Option<i64>,
+
     /// Guest privilege recorded at creation, when the producer reported it.
     pub privileged: Option<bool>,
 
@@ -301,6 +305,9 @@ impl From<BoxInfo> for JsBoxInfo {
             image: info.image,
             cpus: info.cpus,
             memory_mib: info.memory_mib,
+            disk_size_gb: info
+                .disk_size_gb
+                .map(|size| i64::try_from(size).unwrap_or(i64::MAX)),
             privileged: info.privileged,
             vmm: info.vmm.map(|v| v.as_str().to_string()),
             network: match info.network {
@@ -341,6 +348,7 @@ mod tests {
             image: "alpine:latest".to_string(),
             cpus: 2.0,
             memory_mib: 512,
+            disk_size_gb: None,
             privileged: None,
             vmm: None,
             network,

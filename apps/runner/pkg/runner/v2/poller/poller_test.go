@@ -6,6 +6,7 @@ package poller
 import (
 	"context"
 	"encoding/json"
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"io"
 	"log/slog"
 	"net/http"
@@ -28,7 +29,7 @@ type startRecorder struct {
 	calls chan<- string
 }
 
-func (b startRecorder) Start(_ context.Context, _ string, _ *string, _ map[string]string) (string, error) {
+func (b startRecorder) Start(_ context.Context, _ string, _ dto.StartBoxOptions) (string, error) {
 	b.calls <- b.owner
 	return b.owner, nil
 }

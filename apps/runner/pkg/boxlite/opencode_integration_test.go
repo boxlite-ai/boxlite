@@ -154,7 +154,7 @@ func TestManagedOpenCode(t *testing.T) {
 					if err := client.Stop(ctx, name, false); err != nil {
 						t.Fatal(err)
 					}
-					if _, err := client.Start(ctx, name, nil, nil); err != nil {
+					if _, err := client.Start(ctx, name, dto.StartBoxOptions{}); err != nil {
 						t.Fatal(err)
 					}
 				}
