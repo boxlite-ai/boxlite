@@ -2087,7 +2087,7 @@ func drainVolumeRoundTrip(t *testing.T, backend string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = b.Start(ctx, id, nil, map[string]string{"volumes": string(raw)})
+		_, err = b.Start(ctx, id, dto.StartBoxOptions{Metadata: map[string]string{"volumes": string(raw)}})
 		return err
 	}
 	wrong := append([]dto.VolumeDTO(nil), volumes...)
