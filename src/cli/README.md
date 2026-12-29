@@ -209,16 +209,37 @@ checks that `GET /v1/config` reports `memory_checkpoints_enabled: true`.
 ```bash
 # Use a REST context, or pass --url with the selected server.
 boxlite --url https://api.example.com stop source
-boxlite --url https://api.example.com checkpoint create source --name dev-base
+# Wait until ready before creating boxes from the checkpoint:
+boxlite --url https://api.example.com checkpoint create source --name dev-base --wait --timeout 600
+# Or return immediately (prints ID; stderr hints if state is creating):
+# boxlite --url https://api.example.com checkpoint create source --name dev-base
 boxlite --url https://api.example.com checkpoint list
-boxlite --url https://api.example.com checkpoint get dev-base
+boxlite --url https://api.example.com checkpoint inspect dev-base
 
 # Saved execution settings are inherited; only --name may accompany --checkpoint.
 boxlite --url https://api.example.com create --checkpoint dev-base --name worker
 boxlite --url https://api.example.com checkpoint delete dev-base
 ```
 
-A capture can initially report `creating`; wait for `ready` before use.
+A capture can initially report `creating`; wait for `ready` before use. Without
+`--wait`, `checkpoint create` still prints only the checkpoint ID to stdout and,
+when the returned state is `creating`, writes a short hint to stderr pointing to
+`boxlite checkpoint inspect <id>` or `--wait`. If the initial state is `failed`,
+the command exits non-zero with the ID and `error_reason`.
+
+Pass `--wait` to poll until the checkpoint reaches a terminal state (`ready`
+prints the ID and exits 0; `failed`, unexpected states, timeouts, or Ctrl-C exit
+non-zero without printing an ID to stdout). `--timeout SECONDS` (default `300`,
+range `1..=86400`) requires `--wait`.
+
+`checkpoint list` shows checkpoints in all states by default, including
+`creating` and `failed`. In table output, `creating` and `failed` rows with
+`size_bytes == 0` render `SIZE` as `-`. When any listed row is `failed` or has a
+non-empty `error_reason`, the table adds an `ERROR` column with collapsed
+whitespace truncated to 60 characters (`-` for healthy rows); `--format json`,
+`--format yaml`, and `-q`/`--quiet` are unchanged. Use `checkpoint inspect <id>`
+(alias for `get`) to view the full `error_reason`.
+
 Capture never automatically stops a Box. `create --checkpoint` refuses an image,
 `--rootfs` and every other create option before sending a request. Deleting a
 checkpoint leaves boxes created from it intact; `--force` tolerates absence and

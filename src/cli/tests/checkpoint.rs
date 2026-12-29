@@ -555,3 +555,497 @@ async fn checkpoint_flags_are_rejected_by_ordinary_archive_import() {
     }
     assert!(server.requests.lock().unwrap().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_create_without_wait_handles_non_terminal_and_terminal_states() {
+    let home = TempDir::new().unwrap();
+
+    let creating = Server::start(|_| {
+        let mut checkpoint = info("checkpoint-creating");
+        checkpoint["state"] = json!("creating");
+        checkpoint["size_bytes"] = json!(0);
+        (StatusCode::ACCEPTED, checkpoint)
+    })
+    .await;
+    cli(&home, &creating)
+        .args(["checkpoint", "create", "source"])
+        .assert()
+        .success()
+        .stdout("checkpoint-creating\n")
+        .stderr(contains("checkpoint-creating"))
+        .stderr(contains("boxlite checkpoint inspect checkpoint-creating"))
+        .stderr(contains("--wait"));
+
+    let ready = Server::start(|_| (StatusCode::OK, info("checkpoint-ready"))).await;
+    cli(&home, &ready)
+        .args(["checkpoint", "create", "source"])
+        .assert()
+        .success()
+        .stdout("checkpoint-ready\n")
+        .stderr("");
+
+    let failed = Server::start(|_| {
+        let mut checkpoint = info("checkpoint-failed");
+        checkpoint["state"] = json!("failed");
+        checkpoint["size_bytes"] = json!(0);
+        checkpoint["error_reason"] = json!("disk export failed");
+        (StatusCode::OK, checkpoint)
+    })
+    .await;
+    cli(&home, &failed)
+        .args(["checkpoint", "create", "source"])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(contains("checkpoint-failed"))
+        .stderr(contains("disk export failed"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_create_wait_polls_until_ready() {
+    let home = TempDir::new().unwrap();
+    let polls = Arc::new(Mutex::new(0usize));
+    let polls_clone = polls.clone();
+    let server = Server::start(move |request| {
+        if request.method == "POST" {
+            let mut checkpoint = info("checkpoint-wait-ok");
+            checkpoint["state"] = json!("creating");
+            checkpoint["size_bytes"] = json!(0);
+            return (StatusCode::ACCEPTED, checkpoint);
+        }
+        let mut count = polls_clone.lock().unwrap();
+        *count += 1;
+        let mut checkpoint = info("checkpoint-wait-ok");
+        if *count < 3 {
+            checkpoint["state"] = json!("creating");
+            checkpoint["size_bytes"] = json!(0);
+        }
+        (StatusCode::OK, checkpoint)
+    })
+    .await;
+    cli(&home, &server)
+        .args(["checkpoint", "create", "source", "--wait"])
+        .assert()
+        .success()
+        .stdout("checkpoint-wait-ok\n")
+        .stderr("");
+    assert_eq!(*polls.lock().unwrap(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_create_wait_reports_failed_state_with_reason() {
+    let home = TempDir::new().unwrap();
+    let server = Server::start(|request| {
+        let mut checkpoint = info("checkpoint-wait-fail");
+        checkpoint["size_bytes"] = json!(0);
+        if request.method == "POST" {
+            checkpoint["state"] = json!("creating");
+            (StatusCode::ACCEPTED, checkpoint)
+        } else {
+            checkpoint["state"] = json!("failed");
+            checkpoint["error_reason"] = json!("guest timed out during quiesce");
+            (StatusCode::OK, checkpoint)
+        }
+    })
+    .await;
+    cli(&home, &server)
+        .args(["checkpoint", "create", "source", "--wait"])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(contains("checkpoint-wait-fail"))
+        .stderr(contains("guest timed out during quiesce"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_create_wait_handles_initial_terminal_states_without_polling() {
+    let home = TempDir::new().unwrap();
+
+    let ready = Server::start(|_| (StatusCode::OK, info("checkpoint-init-ready"))).await;
+    cli(&home, &ready)
+        .args(["checkpoint", "create", "source", "--wait"])
+        .assert()
+        .success()
+        .stdout("checkpoint-init-ready\n")
+        .stderr("");
+    assert_eq!(ready.requests.lock().unwrap().len(), 1);
+
+    let failed = Server::start(|_| {
+        let mut checkpoint = info("checkpoint-init-failed");
+        checkpoint["state"] = json!("failed");
+        checkpoint["size_bytes"] = json!(0);
+        checkpoint["error_reason"] = json!("box not running");
+        (StatusCode::OK, checkpoint)
+    })
+    .await;
+    cli(&home, &failed)
+        .args(["checkpoint", "create", "source", "--wait"])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(contains("checkpoint-init-failed"))
+        .stderr(contains("box not running"));
+    assert_eq!(failed.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_create_wait_fails_on_unexpected_state() {
+    let home = TempDir::new().unwrap();
+    let server = Server::start(|request| {
+        let mut checkpoint = info("checkpoint-wait-1");
+        checkpoint["size_bytes"] = json!(0);
+        if request.method == "POST" {
+            checkpoint["state"] = json!("creating");
+            (StatusCode::ACCEPTED, checkpoint)
+        } else {
+            checkpoint["state"] = json!("deleting");
+            (StatusCode::OK, checkpoint)
+        }
+    })
+    .await;
+    cli(&home, &server)
+        .args(["checkpoint", "create", "source", "--wait"])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(contains("checkpoint-wait-1"))
+        .stderr(contains("unexpected state deleting"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_create_wait_includes_id_when_polling_fails() {
+    let home = TempDir::new().unwrap();
+    let server = Server::start(|request| {
+        if request.method == "POST" {
+            let mut checkpoint = info("checkpoint-poll-err");
+            checkpoint["state"] = json!("creating");
+            checkpoint["size_bytes"] = json!(0);
+            (StatusCode::ACCEPTED, checkpoint)
+        } else {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"message": "backend unavailable"}),
+            )
+        }
+    })
+    .await;
+    cli(&home, &server)
+        .args(["checkpoint", "create", "source", "--wait"])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(contains("checkpoint-poll-err"))
+        .stderr(contains("boxlite checkpoint inspect checkpoint-poll-err"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_create_wait_performs_final_poll_before_timeout() {
+    let home = TempDir::new().unwrap();
+    let polls = Arc::new(Mutex::new(0usize));
+    let polls_clone = polls.clone();
+    let started_at = Arc::new(Mutex::new(None::<std::time::Instant>));
+    let started_at_clone = started_at.clone();
+    let third_poll_elapsed = Arc::new(Mutex::new(None::<Duration>));
+    let third_poll_elapsed_clone = third_poll_elapsed.clone();
+
+    let server = Server::start(move |request| {
+        if request.method == "POST" {
+            *started_at_clone.lock().unwrap() = Some(std::time::Instant::now());
+            let mut checkpoint = info("checkpoint-final-poll");
+            checkpoint["state"] = json!("creating");
+            checkpoint["size_bytes"] = json!(0);
+            return (StatusCode::ACCEPTED, checkpoint);
+        }
+        let mut count = polls_clone.lock().unwrap();
+        *count += 1;
+        let mut checkpoint = info("checkpoint-final-poll");
+        if *count < 3 {
+            checkpoint["state"] = json!("creating");
+            checkpoint["size_bytes"] = json!(0);
+        } else if let Some(started) = *started_at_clone.lock().unwrap() {
+            *third_poll_elapsed_clone.lock().unwrap() = Some(started.elapsed());
+        }
+        (StatusCode::OK, checkpoint)
+    })
+    .await;
+
+    // With 250ms -> 500ms -> 1s backoff and a 1s timeout, poll #3 only runs
+    // because FINAL_POLL_RESERVE triggers one last check before the deadline.
+    cli(&home, &server)
+        .args(["checkpoint", "create", "source", "--wait", "--timeout", "1"])
+        .assert()
+        .success()
+        .stdout("checkpoint-final-poll\n")
+        .stderr("");
+    assert_eq!(*polls.lock().unwrap(), 3);
+    let elapsed = third_poll_elapsed.lock().unwrap().unwrap();
+    assert!(
+        elapsed >= Duration::from_millis(750),
+        "expected final poll near deadline, got {elapsed:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_create_wait_times_out_when_still_creating() {
+    let home = TempDir::new().unwrap();
+    let server = Server::start(|_| {
+        let mut checkpoint = info("checkpoint-wait-timeout");
+        checkpoint["state"] = json!("creating");
+        checkpoint["size_bytes"] = json!(0);
+        (StatusCode::OK, checkpoint)
+    })
+    .await;
+    cli(&home, &server)
+        .args(["checkpoint", "create", "source", "--wait", "--timeout", "1"])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(contains("timed out"))
+        .stderr(contains("1s"))
+        .stderr(contains("checkpoint-wait-timeout"))
+        .stderr(contains(
+            "boxlite checkpoint inspect checkpoint-wait-timeout",
+        ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_create_wait_times_out_during_slow_poll() {
+    let home = TempDir::new().unwrap();
+    let app = Router::new().fallback(|request: Request<Body>| async move {
+        if request.method() == "POST" {
+            let mut checkpoint = info("checkpoint-slow-poll");
+            checkpoint["state"] = json!("creating");
+            checkpoint["size_bytes"] = json!(0);
+            return (StatusCode::ACCEPTED, Json(checkpoint)).into_response();
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        (StatusCode::OK, Json(info("checkpoint-slow-poll"))).into_response()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("boxlite"));
+    command
+        .env("BOXLITE_HOME", home.path())
+        .env("BOXLITE_API_KEY", "cp-key")
+        .env_remove("BOXLITE_REST_URL")
+        .env_remove("BOXLITE_CONTEXT")
+        .env_remove("BOXLITE_PROFILE")
+        .env_remove("BOXLITE_REST_PATH_PREFIX")
+        .env_remove("BOXLITE_SECURITY")
+        .timeout(Duration::from_secs(4))
+        .args([
+            "--url",
+            &url,
+            "--path-prefix",
+            "tenant",
+            "checkpoint",
+            "create",
+            "source",
+            "--wait",
+            "--timeout",
+            "1",
+        ]);
+    for variable in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        command.env_remove(variable);
+    }
+    command
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(contains("timed out"))
+        .stderr(contains("1s"))
+        .stderr(contains("checkpoint-slow-poll"))
+        .stderr(contains("boxlite checkpoint inspect checkpoint-slow-poll"));
+
+    task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_create_rejects_invalid_wait_timeout_combinations_before_http() {
+    let home = TempDir::new().unwrap();
+    let server = Server::start(|_| panic!("rejected flags must not hit HTTP")).await;
+    cli(&home, &server)
+        .args(["checkpoint", "create", "source", "--timeout", "10"])
+        .assert()
+        .failure()
+        .stderr(contains("--wait"));
+    cli(&home, &server)
+        .args(["checkpoint", "create", "source", "--wait", "--timeout", "0"])
+        .assert()
+        .failure()
+        .stderr(contains("invalid value '0' for '--timeout <TIMEOUT>'"));
+    cli(&home, &server)
+        .args([
+            "checkpoint",
+            "create",
+            "source",
+            "--wait",
+            "--timeout",
+            "18446744073709551615",
+        ])
+        .assert()
+        .failure()
+        .stderr(contains("invalid value '18446744073709551615'"));
+    assert!(server.requests.lock().unwrap().is_empty());
+}
+
+fn table_cells_for_row(table: &str, id: &str) -> Vec<String> {
+    let line = table
+        .lines()
+        .find(|line| line.split('│').nth(1).is_some_and(|cell| cell.trim() == id))
+        .unwrap_or_else(|| panic!("row for {id} not found in:\n{table}"));
+    line.split('│')
+        .skip(1)
+        .map(|cell| cell.trim().to_string())
+        .filter(|cell| !cell.is_empty())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_list_formats_zero_size_and_error_column_only_when_needed() {
+    let home = TempDir::new().unwrap();
+    let long_reason = format!("上传失败\n详细原因: {}", "中".repeat(60));
+    let mut creating = info("cp-creating");
+    creating["state"] = json!("creating");
+    creating["size_bytes"] = json!(0);
+    let mut failed = info("cp-failed");
+    failed["state"] = json!("failed");
+    failed["size_bytes"] = json!(0);
+    failed["error_reason"] = json!(long_reason);
+    let ready = info("cp-ready");
+    let mixed = vec![ready.clone(), creating, failed.clone()];
+    let mixed_resp = mixed.clone();
+
+    let server = Server::start(move |request| {
+        let checkpoints = if request.path.ends_with("/checkpoints") {
+            mixed_resp.clone()
+        } else {
+            vec![failed.clone()]
+        };
+        if request.path.ends_with("/checkpoints") {
+            (StatusCode::OK, json!({"checkpoints": checkpoints}))
+        } else {
+            (StatusCode::OK, checkpoints[0].clone())
+        }
+    })
+    .await;
+
+    let table_output = cli(&home, &server)
+        .args(["checkpoint", "list"])
+        .assert()
+        .success()
+        .stdout(contains("ERROR"))
+        .stdout(contains("上传失败 详细原因:"))
+        .stdout(contains("..."))
+        .get_output()
+        .stdout
+        .clone();
+    let table_str = String::from_utf8(table_output).unwrap();
+    assert!(!table_str.contains("0B"), "unexpected 0B in:\n{table_str}");
+    let ready_cells = table_cells_for_row(&table_str, "cp-ready");
+    let creating_cells = table_cells_for_row(&table_str, "cp-creating");
+    let failed_cells = table_cells_for_row(&table_str, "cp-failed");
+    assert_eq!(ready_cells[5], "4.0KiB", "{ready_cells:?}");
+    assert_eq!(ready_cells[7], "-", "{ready_cells:?}");
+    assert_eq!(creating_cells[5], "-", "{creating_cells:?}");
+    assert_eq!(creating_cells[7], "-", "{creating_cells:?}");
+    assert_eq!(failed_cells[5], "-", "{failed_cells:?}");
+    assert!(failed_cells[7].ends_with("..."), "{failed_cells:?}");
+
+    cli(&home, &server)
+        .args(["checkpoint", "get", "cp-failed", "--format", "table"])
+        .assert()
+        .success()
+        .stdout(contains("ERROR"))
+        .stdout(contains("上传失败 详细原因:"))
+        .stdout(contains("..."));
+
+    let json_output = cli(&home, &server)
+        .args(["checkpoint", "list", "--format", "json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let parsed: Value = serde_json::from_slice(&json_output).unwrap();
+    assert_eq!(parsed[2]["error_reason"], json!(long_reason));
+    assert_eq!(parsed[1]["size_bytes"], json!(0));
+
+    let yaml_output = cli(&home, &server)
+        .args(["checkpoint", "list", "--format", "yaml"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let parsed_yaml: Value = serde_yaml::from_slice(&yaml_output).unwrap();
+    assert_eq!(parsed_yaml[2]["error_reason"], json!(long_reason));
+    assert_eq!(parsed_yaml[1]["size_bytes"], json!(0));
+
+    cli(&home, &server)
+        .args(["checkpoint", "list", "-q"])
+        .assert()
+        .success()
+        .stdout("cp-ready\ncp-creating\ncp-failed\n");
+
+    let mut ready_with_reason = ready.clone();
+    ready_with_reason["id"] = json!("cp-warn");
+    ready_with_reason["error_reason"] = json!("transient warning");
+    let reason_only_server = Server::start(move |_| {
+        (
+            StatusCode::OK,
+            json!({"checkpoints": [ready_with_reason.clone()]}),
+        )
+    })
+    .await;
+    let reason_only_output = cli(&home, &reason_only_server)
+        .args(["checkpoint", "list"])
+        .assert()
+        .success()
+        .stdout(contains("ERROR"))
+        .stdout(contains("transient warning"))
+        .get_output()
+        .stdout
+        .clone();
+    let reason_only_table = String::from_utf8(reason_only_output).unwrap();
+    assert_eq!(
+        table_cells_for_row(&reason_only_table, "cp-warn")[7],
+        "transient warning"
+    );
+
+    let healthy_server =
+        Server::start(move |_| (StatusCode::OK, json!({"checkpoints": [ready.clone()]}))).await;
+    let healthy_output = cli(&home, &healthy_server)
+        .args(["checkpoint", "list"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let healthy_table = String::from_utf8(healthy_output).unwrap();
+    assert!(
+        !healthy_table.contains("ERROR"),
+        "healthy list must omit ERROR column:\n{healthy_table}"
+    );
+}
+
+#[test]
+fn checkpoint_list_help_mentions_creating_and_failed_states() {
+    Command::new(assert_cmd::cargo::cargo_bin!("boxlite"))
+        .args(["checkpoint", "list", "--help"])
+        .assert()
+        .success()
+        .stdout(contains("creating"))
+        .stdout(contains("failed"));
+}
