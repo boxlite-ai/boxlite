@@ -157,10 +157,10 @@ export class JobStateHandlerService {
         if (!(await this.handleCreateBoxJobCompletion(job, reportedImageDigest))) return
         break
       case JobType.START_BOX:
-        await this.handleStartBoxJobCompletion(job)
+        if (!(await this.handleStartBoxJobCompletion(job))) return
         break
       case JobType.STOP_BOX:
-        await this.handleStopBoxJobCompletion(job)
+        if (!(await this.handleStopBoxJobCompletion(job))) return
         // The drain sweep queues its stop under the Box row lock. It never owns the Redis lifecycle lock.
         if (job.getPayload()?.reason === PlatformReason.RUNNER_DRAIN) return
         break
@@ -356,7 +356,7 @@ export class JobStateHandlerService {
       this.logger.warn(`Box ${boxId} was not eligible for CREATE_BOX completion for job ${job.id}`)
       return false
     }
-    const runnerMismatch = Boolean(box.runnerId) && box.runnerId !== job.runnerId
+    if (box.runnerId && box.runnerId !== job.runnerId) return false
 
     // A stalled start completed the box before this CREATE_BOX job finished.
     // The state write already happened, so only the reported metadata may be
@@ -373,7 +373,7 @@ export class JobStateHandlerService {
           if (!(error instanceof BoxConflictError)) throw error
         }
       }
-      if (!runnerMismatch) void this.pinCreatedBoxImage(box, reportedImageDigest)
+      void this.pinCreatedBoxImage(box, reportedImageDigest)
       if (box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
         recordBoxJobOutcome('box.create', job.status, box, job)
       }
@@ -386,11 +386,11 @@ export class JobStateHandlerService {
     if (
       box.state === BoxState.ERROR &&
       box.desiredState === BoxDesiredState.STARTED &&
-      box.errorReason === BOX_CREATE_TIMEOUT_ERROR_REASON &&
-      !runnerMismatch
+      box.errorReason === BOX_CREATE_TIMEOUT_ERROR_REASON
     ) {
       const recovered = await this.boxRepository.recoverFromCreateTimeout(
         boxId,
+        job.runnerId,
         typeof updateData.daemonVersion === 'string' ? updateData.daemonVersion : undefined,
       )
       if (!recovered) {
@@ -425,14 +425,10 @@ export class JobStateHandlerService {
     // reviews as an open defect; reopen the ownership-marker discussion only
     // if the window is observed in practice or the box lifecycle grows more
     // concurrent transitions.
-    if (
-      box.state === BoxState.ERROR &&
-      box.desiredState === BoxDesiredState.STARTED &&
-      box.runnerReported !== true &&
-      !runnerMismatch
-    ) {
+    if (box.state === BoxState.ERROR && box.desiredState === BoxDesiredState.STARTED && box.runnerReported !== true) {
       const recovered = await this.boxRepository.recoverFromReconciliationError(
         boxId,
+        job.runnerId,
         typeof updateData.daemonVersion === 'string' ? updateData.daemonVersion : undefined,
       )
       if (!recovered) {
@@ -451,22 +447,24 @@ export class JobStateHandlerService {
     return false
   }
 
-  private async handleStartBoxJobCompletion(job: Job): Promise<void> {
+  // Start and stop return whether this job can release its lifecycle lock.
+  // A new owner or a concurrent writer may have taken the Box over.
+  private async handleStartBoxJobCompletion(job: Job): Promise<boolean> {
     const boxId = job.resourceId
-    if (!boxId) return
 
     try {
       const box = await this.boxRepository.findOne({ where: { id: boxId } })
       if (!box) {
         this.logger.warn(`Box ${boxId} not found for START_BOX job ${job.id}`)
-        return
+        return true
       }
+      if (box.runnerId !== job.runnerId) return false
 
       if (box.desiredState !== BoxDesiredState.STARTED) {
         this.logger.error(
           `Box ${boxId} is not in desired state STARTED for START_BOX job ${job.id}. Desired state: ${box.desiredState}`,
         )
-        return
+        return false
       }
 
       const updateData: Partial<Box> = {}
@@ -490,27 +488,29 @@ export class JobStateHandlerService {
 
       await this.boxRepository.update(boxId, { updateData, entity: box })
       recordBoxJobOutcome('box.start', job.status, box, job)
+      return true
     } catch (error) {
       this.logger.error(`Error handling START_BOX job completion for box ${boxId}:`, error)
+      return !(error instanceof BoxConflictError)
     }
   }
 
-  private async handleStopBoxJobCompletion(job: Job): Promise<void> {
+  private async handleStopBoxJobCompletion(job: Job): Promise<boolean> {
     const boxId = job.resourceId
-    if (!boxId) return
 
     try {
       const box = await this.boxRepository.findOne({ where: { id: boxId } })
       if (!box) {
         this.logger.warn(`Box ${boxId} not found for STOP_BOX job ${job.id}`)
-        return
+        return true
       }
+      if (box.runnerId !== job.runnerId) return false
 
       if (box.desiredState !== BoxDesiredState.STOPPED) {
         this.logger.error(
           `Box ${boxId} is not in desired state STOPPED for STOP_BOX job ${job.id}. Desired state: ${box.desiredState}`,
         )
-        return
+        return false
       }
 
       const updateData: Partial<Box> = {}
@@ -525,7 +525,7 @@ export class JobStateHandlerService {
         job.getPayload()?.reason === PlatformReason.RUNNER_DRAIN &&
         job.getResultMetadata()?.drainSkipped === true
       ) {
-        if (box.state !== BoxState.STOPPING || box.runnerId !== job.runnerId || !box.pending) return
+        if (box.state !== BoxState.STOPPING || !box.pending) return false
         // The Runner verified the source was running and never called stop.
         updateData.state = BoxState.STARTED
         updateData.desiredState = BoxDesiredState.STARTED
@@ -546,8 +546,10 @@ export class JobStateHandlerService {
           : undefined
       await this.boxRepository.update(boxId, { updateData, entity: box, cause })
       recordBoxJobOutcome('box.stop', job.status, box, job)
+      return true
     } catch (error) {
       this.logger.error(`Error handling STOP_BOX job completion for box ${boxId}:`, error)
+      return !(error instanceof BoxConflictError)
     }
   }
 
@@ -561,7 +563,7 @@ export class JobStateHandlerService {
         this.logger.warn(`Box ${boxId} not found for DESTROY_BOX job ${job.id}`)
         return false
       }
-      if (box.desiredState !== BoxDesiredState.DESTROYED) return false
+      if (box.runnerId !== job.runnerId || box.desiredState !== BoxDesiredState.DESTROYED) return false
       const updateData: Partial<Box> = {}
 
       if (job.status === JobStatus.COMPLETED) {

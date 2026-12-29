@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
+import { BOX_CREATE_TIMEOUT_ERROR_REASON, BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { randomUUID } from 'node:crypto'
 import { DataSource, Repository } from 'typeorm'
 import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
@@ -25,6 +26,7 @@ import { BoxService } from '../services/box.service'
 import { UsageService } from '../../usage/services/usage.service'
 import { BoxUsagePeriod } from '../../usage/entities/box-usage-period.entity'
 import { BoxUsagePeriodArchive } from '../../usage/entities/box-usage-period-archive.entity'
+import { expectedOpenPeriod } from '../../usage/services/expected-usage-period'
 import { RunnerService } from '../services/runner.service'
 import { JobService } from '../services/job.service'
 import { SecretCredentialService } from '../services/secret-credential.service'
@@ -159,8 +161,8 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     return new BoxRepository(dataSource, { emit } as any, { invalidateAndWait: jest.fn() } as any)
   }
 
-  async function running() {
-    const box = new Box('us', 'drain-test')
+  async function running(name = 'drain-test') {
+    const box = new Box('us', name)
     Object.assign(box, { organizationId, osUser: 'boxlite', runnerId: drainingRunnerId, state: BoxState.STARTED })
     await boxes.insert(box)
     return boxes.findOneByOrFail({ id: box.id })
@@ -938,6 +940,314 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     await manager.submitMigrationJobs()
   }
 
+  it.each([BoxDesiredState.STARTED, BoxDesiredState.STOPPED])(
+    'moves an idle error Box with desired state %s without opening a usage period',
+    async (desiredState) => {
+      const diagnosis = {
+        state: BoxState.ERROR,
+        desiredState,
+        errorReason: 'Guest did not start',
+        failureCode: 'startup_failed',
+        runnerReported: true,
+        recoverable: desiredState === BoxDesiredState.STARTED,
+      }
+      const box = await parked('failed-start', diagnosis)
+      expect(await migrations.countBy({ boxId: box.id })).toBe(1)
+      const manager = makeManager()
+      await exportBox(manager, box)
+      await manager.submitMigrationJobs()
+      const job = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX })
+      const { operationId, targetSequence } = job.getPayload()
+      const resultMetadata = JSON.stringify({ operationId, targetSequence, nativeId: 'target-native' })
+      if (desiredState === BoxDesiredState.STOPPED)
+        await dataSource.getRepository(Runner).update(drainingRunnerId, { draining: false })
+      await jobs.update(job.id, { status: JobStatus.COMPLETED, completedAt: new Date(), resultMetadata })
+      await manager.submitMigrationJobs()
+      const moved = await boxes.findOneByOrFail({ id: box.id })
+      expect(moved).toMatchObject({ ...diagnosis, runnerId: targetRunnerId, pending: false })
+      expect(expectedOpenPeriod(moved)).toBeNull()
+      const invalidateAndWait = jest.fn()
+      await new BoxMigrationJobReceiver(dataSource, { invalidateAndWait } as any).handleJobCompletion(
+        await jobs.findOneByOrFail({ id: job.id }),
+      )
+      expect(invalidateAndWait).not.toHaveBeenCalled()
+      expect((await boxes.findOneByOrFail({ id: box.id })).updatedAt).toEqual(moved.updatedAt)
+      await manager.submitRollbackJobs()
+      const discard = await jobs.findOneByOrFail({ type: JobType.DISCARD_EXPORTED_BOX })
+      expect(discard.runnerId).toBe(drainingRunnerId)
+      expect(discard.getPayload()).toMatchObject({ sourceBoxId: box.id, checkpointId: operationId })
+      expect(await jobs.countBy({ resourceType: ResourceType.BOX })).toBe(0)
+    },
+  )
+
+  it('leaves busy, unadmitted, deleting and warm error Boxes to their lifecycle owners', async () => {
+    const scenarios: Partial<Box>[] = [
+      { creationAdmission: BoxCreationAdmission.PENDING },
+      { creationAdmission: BoxCreationAdmission.REJECTED },
+      { pending: true },
+      { desiredState: BoxDesiredState.DESTROYED },
+      { desiredState: BoxDesiredState.RESIZED },
+      { organizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION },
+    ]
+    for (const [index, fields] of scenarios.entries())
+      await parked('excluded-' + index, { state: BoxState.ERROR, ...fields })
+    const waiting = await running('waiting-on-create')
+    const checkpoint = await running('checkpoint')
+    await jobs.insert(
+      new Job({
+        type: JobType.CREATE_BOX,
+        runnerId: drainingRunnerId,
+        resourceId: waiting.id,
+        resourceType: ResourceType.BOX,
+      }),
+    )
+    const checkpoints = dataSource.getRepository(BoxCheckpointState)
+    await checkpoints.insert({ boxId: checkpoint.id, activeJobId: randomUUID() })
+    await boxes.update([waiting.id, checkpoint.id], { state: BoxState.ERROR, pending: false })
+    const repo = repository()
+    expect(await repo.markParkedBoxesForExport([drainingRunnerId])).toBe(0)
+    expect(await migrations.count()).toBe(0)
+    const status = await drainService().runnerService.drainStatus(drainingRunnerId)
+    expect(status.boxes).toContainEqual(
+      expect.objectContaining({ boxId: waiting.id, reason: expect.stringMatching(/job/i) }),
+    )
+    expect(status.boxes).toContainEqual(
+      expect.objectContaining({ boxId: checkpoint.id, reason: expect.stringMatching(/checkpoint/i) }),
+    )
+    await jobs.update({ resourceId: waiting.id }, { status: JobStatus.FAILED, completedAt: new Date() })
+    await checkpoints.update({ boxId: checkpoint.id }, { activeJobId: null })
+    expect(await repo.markParkedBoxesForExport([drainingRunnerId])).toBe(2)
+    expect(await repo.markParkedBoxesForExport([drainingRunnerId])).toBe(0)
+    expect((await migrations.find()).map((m) => m.boxId).sort()).toEqual([waiting.id, checkpoint.id].sort())
+  })
+
+  it.each(['timeout', 'reconciliation'])(
+    'guards late %s recovery when ownership changes after the API read',
+    async (cause) => {
+      const errorReason = cause === 'timeout' ? BOX_CREATE_TIMEOUT_ERROR_REASON : 'Could not contact Runner'
+      const box = await parked('late-create', {
+        state: BoxState.ERROR,
+        desiredState: BoxDesiredState.STARTED,
+        errorReason,
+      })
+      const repo = repository()
+      const read = repo.findOne.bind(repo)
+      const changed = jest.spyOn(repo, 'findOne').mockImplementationOnce(async (options) => {
+        const before = await read(options)
+        await boxes.update(box.id, { runnerId: targetRunnerId })
+        return before
+      })
+      const unlock = jest.fn().mockResolvedValue(true)
+      const handler = new JobStateHandlerService(repo, { unlock } as any, {} as any, {} as any, {} as any)
+      const receipt = new Job({
+        type: JobType.CREATE_BOX,
+        runnerId: drainingRunnerId,
+        resourceId: box.id,
+        resourceType: ResourceType.BOX,
+        status: JobStatus.COMPLETED,
+      })
+      await handler.handleJobCompletion(receipt)
+      expect(changed).toHaveBeenCalled()
+      expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({
+        state: BoxState.ERROR,
+        errorReason,
+        runnerId: targetRunnerId,
+      })
+      expect(unlock).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each([
+    [JobType.START_BOX, BoxDesiredState.STARTED],
+    [JobType.STOP_BOX, BoxDesiredState.STOPPED],
+    [JobType.DESTROY_BOX, BoxDesiredState.DESTROYED],
+  ] as const)('ignores %s replay from a former owner', async (type, desiredState) => {
+    const box = await parked('late-lifecycle', {
+      state: BoxState.ERROR,
+      desiredState,
+      runnerId: targetRunnerId,
+      errorReason: 'Boot failed',
+    })
+    const unlock = jest.fn().mockResolvedValue(true)
+    const handler = new JobStateHandlerService(repository(), { unlock } as any, {} as any, {} as any, {} as any)
+    const receipt = new Job({
+      type,
+      runnerId: drainingRunnerId,
+      resourceId: box.id,
+      resourceType: ResourceType.BOX,
+      status: JobStatus.COMPLETED,
+    })
+    await handler.handleJobCompletion(receipt)
+    expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({
+      state: BoxState.ERROR,
+      errorReason: 'Boot failed',
+      runnerId: targetRunnerId,
+    })
+    expect(unlock).not.toHaveBeenCalled()
+  })
+
+  it('ignores late CREATE_BOX metadata from a former owner after a successful restart', async () => {
+    const box = await parked('late-version', {
+      state: BoxState.STARTED,
+      desiredState: BoxDesiredState.STARTED,
+      runnerId: targetRunnerId,
+      daemonVersion: '2.4.1',
+    })
+    const handler = new JobStateHandlerService(repository(), {} as any, {} as any, {} as any, {} as any)
+    const receipt = new Job({
+      type: JobType.CREATE_BOX,
+      status: JobStatus.COMPLETED,
+      runnerId: drainingRunnerId,
+      resourceId: box.id,
+      resourceType: ResourceType.BOX,
+    })
+    receipt.resultMetadata = JSON.stringify({ daemonVersion: '1.0.0' })
+    await handler.handleJobCompletion(receipt)
+    expect((await boxes.findOneByOrFail({ id: box.id })).daemonVersion).toBe('2.4.1')
+  })
+
+  it.each([JobStatus.COMPLETED, JobStatus.FAILED])(
+    'fences a %s start write racing an error Box handoff',
+    async (status) => {
+      const box = await parked('concurrent-start', {
+        state: BoxState.ERROR,
+        desiredState: BoxDesiredState.STARTED,
+        errorReason: 'Original failure',
+      })
+      const repo = repository()
+      const update = repo.update.bind(repo)
+      const attempted = jest.spyOn(repo, 'update').mockImplementationOnce(async (id, params) => {
+        await boxes.update(box.id, { runnerId: targetRunnerId })
+        return update(id, params)
+      })
+      const handler = new JobStateHandlerService(
+        repo,
+        { unlock: async () => true } as any,
+        {} as any,
+        { reasonFor: (_box: Box, reason: string) => reason } as any,
+        {} as any,
+      )
+      await handler.handleJobCompletion(
+        new Job({
+          type: JobType.START_BOX,
+          status,
+          errorMessage: 'Another failure',
+          runnerId: drainingRunnerId,
+          resourceId: box.id,
+          resourceType: ResourceType.BOX,
+        }),
+      )
+      expect(attempted).toHaveBeenCalled()
+      expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({
+        state: BoxState.ERROR,
+        errorReason: 'Original failure',
+        runnerId: targetRunnerId,
+      })
+    },
+  )
+
+  it.each(['recovery', 'late work', 'deletion', 'missing receipt'])(
+    'keeps the source of an error Box on %s during transfer',
+    async (cause) => {
+      const box = await parked('changed', {
+        state: BoxState.ERROR,
+        desiredState: BoxDesiredState.STARTED,
+        errorReason: BOX_CREATE_TIMEOUT_ERROR_REASON,
+      })
+      const manager = makeManager()
+      await exportBox(manager, box)
+      await manager.submitMigrationJobs()
+      const job = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX })
+      const { operationId, targetSequence } = job.getPayload()
+      if (cause === 'recovery') {
+        const handler = new JobStateHandlerService(
+          repository(),
+          { unlock: async () => true } as any,
+          {} as any,
+          {} as any,
+          {} as any,
+        )
+        await handler.handleJobCompletion(
+          new Job({
+            type: JobType.CREATE_BOX,
+            runnerId: drainingRunnerId,
+            resourceId: box.id,
+            resourceType: ResourceType.BOX,
+            status: JobStatus.COMPLETED,
+          }),
+        )
+      }
+      if (cause === 'late work')
+        await jobs.insert(
+          new Job({
+            type: JobType.START_BOX,
+            runnerId: drainingRunnerId,
+            resourceId: box.id,
+            resourceType: ResourceType.BOX,
+          }),
+        )
+      if (cause === 'deletion') await boxes.update(box.id, { desiredState: BoxDesiredState.DESTROYED, pending: true })
+      if (cause === 'missing receipt')
+        await dataSource.query(`UPDATE box_migration SET archive = archive - 'sourceNativeId' WHERE "boxId" = $1`, [
+          box.id,
+        ])
+      await jobs.update(job.id, {
+        status: JobStatus.COMPLETED,
+        completedAt: new Date(),
+        resultMetadata: JSON.stringify({ operationId, targetSequence, nativeId: 'target-native' }),
+      })
+      await manager.submitMigrationJobs()
+      const current = await boxes.findOneByOrFail({ id: box.id })
+      expect(current).toMatchObject({
+        runnerId: drainingRunnerId,
+        state: cause === 'recovery' ? BoxState.STARTED : BoxState.ERROR,
+      })
+      expect(await migrations.findOneByOrFail({ boxId: box.id })).toMatchObject({
+        state: BoxMigrationState.PENDING_ROLLBACK,
+      })
+      await manager.submitRollbackJobs()
+      expect(await jobs.countBy({ type: JobType.ROLLBACK_IMPORT_BOX, runnerId: targetRunnerId })).toBe(1)
+      expect(await jobs.countBy({ type: JobType.DISCARD_EXPORTED_BOX })).toBe(0)
+    },
+  )
+
+  it.each([
+    'migration source must be stopped',
+    'source disk could not be read',
+    'migration source changed during capture',
+    'Invalid migration export receipt',
+  ])('retains the original error Box after a refused export (%s)', async (reason) => {
+    const box = await parked('blocked', { state: BoxState.ERROR, errorReason: 'original diagnosis' })
+    const manager = makeManager()
+    await manager.submitMigrationJobs()
+    const capture = await jobs.findOneByOrFail({ type: JobType.EXPORT_BOX })
+    const invalidReceipt = reason === 'Invalid migration export receipt'
+    await jobs.update(capture.id, {
+      status: invalidReceipt ? JobStatus.COMPLETED : JobStatus.FAILED,
+      errorMessage: invalidReceipt ? null : reason,
+      completedAt: new Date(),
+    })
+    await manager.submitMigrationJobs()
+    await manager.submitRollbackJobs()
+    const cleanup = await jobs.findOneByOrFail({ type: JobType.ROLLBACK_EXPORT_BOX })
+    await jobs.update(cleanup.id, { status: JobStatus.COMPLETED, completedAt: new Date() })
+    await manager.submitRollbackJobs()
+    await manager.submitRollbackJobs()
+    await manager.submitMigrationJobs()
+    const status = await drainService().runnerService.drainStatus(drainingRunnerId)
+    expect(status.boxes).toContainEqual(expect.objectContaining({ boxId: box.id, reason }))
+    expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({
+      state: BoxState.ERROR,
+      errorReason: 'original diagnosis',
+      runnerId: drainingRunnerId,
+    })
+    expect(await jobs.count()).toBe(2)
+    await jobs.update(capture.id, { completedAt: new Date(Date.now() - 360_000) })
+    await manager.submitMigrationJobs()
+    const retry = await jobs.findOneByOrFail({ type: JobType.EXPORT_BOX, status: JobStatus.PENDING })
+    expect(retry.getPayload().checkpointId).not.toEqual(capture.getPayload().checkpointId)
+  })
+
   it.each(['https://collector.example/v1', undefined])(
     'freezes the migration environment with endpoint %s',
     async (url) => {
@@ -1022,7 +1332,12 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     expect(await jobs.countBy({ type: JobType.ROLLBACK_IMPORT_BOX })).toBe(1)
   })
 
-  it.each(['gcs', 's3'])('migrates a stopped Box with a %s volume and inline secret', async (backend) => {
+  it.each([
+    ['gcs', BoxState.STOPPED],
+    ['s3', BoxState.STOPPED],
+    ['gcs', BoxState.ERROR],
+    ['s3', BoxState.ERROR],
+  ] as const)('migrates a %s volume and inline secret on a Box in %s', async (backend, state) => {
     const volumeId = randomUUID()
     await dataSource
       .getRepository(Volume)
@@ -1031,7 +1346,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     const secrets = [
       { name: 'key', hosts: ['example.test'], headers: { Authorization: 'Bearer {value}' }, value: randomUUID() },
     ]
-    const box = await parked('attached', { volumes, secrets })
+    const box = await parked('attached', { volumes, secrets, state })
     const manager = makeManager({ 'volume.storageBackend': backend })
     await manager.submitMigrationJobs()
     expect(await jobs.countBy({ type: JobType.EXPORT_BOX })).toBe(1)
@@ -1062,7 +1377,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     })
     await manager.submitMigrationJobs()
     expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({
-      state: BoxState.STOPPED,
+      state,
       runnerId: targetRunnerId,
       volumes,
       secrets,
@@ -1103,6 +1418,13 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
 
   it.each([
     'active',
+    'active error',
+    'error work before issue',
+    'error lost evidence before issue',
+    'error checkpoint after issue',
+    'error recovery after issue',
+    'error work after issue',
+    'error lost evidence after issue',
     'stale box',
     'stale job',
     'wrong target',
@@ -1119,6 +1441,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
   ])('limits Secret Server delivery to the winning claim of the active import (%s)', async (scenario) => {
     const secretId = randomUUID()
     const box = await parked('server', {
+      ...(scenario.includes('error') && { state: BoxState.ERROR, desiredState: BoxDesiredState.STARTED }),
       secrets: [{ name: 'token', hosts: ['api.example.test'], headers: { Authorization: 'Bearer {value}' }, secretId }],
     })
     const manager = makeManager({ 'secretServer.enabled': true })
@@ -1143,13 +1466,23 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     if (scenario === 'stale job') await migrations.update(box.id, { activeJobId: randomUUID() })
     if (scenario === 'wrong target') await migrations.update(box.id, { runnerId: randomUUID() })
     if (scenario === 'wrong sequence') await migrations.update(box.id, { targetSequence: 2 })
+    if (scenario === 'error work before issue')
+      await jobs.insert(
+        new Job({
+          type: JobType.STOP_BOX,
+          runnerId: drainingRunnerId,
+          resourceId: box.id,
+          resourceType: ResourceType.BOX,
+        }),
+      )
+    if (scenario === 'error lost evidence before issue') await migrations.update(box.id, { exportJobId: randomUUID() })
     const claims = (await Promise.all([claimImport(), claimImport()])).flat()
     expect(claims).toHaveLength(1)
     expect((await jobs.findOneByOrFail({ id: restore.id })).payload).toEqual(restore.payload)
     expect(restore.payload).not.toContain(secretId)
     const { secretCredential, secrets } = JSON.parse(claims[0].payload ?? '')
     expect(secrets).toBeUndefined()
-    if (scenario !== 'active' && !scenario.endsWith('after issue')) {
+    if (!scenario.startsWith('active') && !scenario.endsWith('after issue')) {
       expect(secretCredential).toBeUndefined()
       expect(await dataSource.query('SELECT id FROM secret_credential')).toHaveLength(0)
       return
@@ -1158,6 +1491,19 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     const credentials = new SecretCredentialService(dataSource)
     const consume = (runnerId: string) => credentials.consume(secretCredential.token, runnerId)
     expect(await consume(drainingRunnerId)).toEqual({ active: false })
+    if (scenario === 'error checkpoint after issue')
+      await dataSource.getRepository(BoxCheckpointState).update({ boxId: box.id }, { activeJobId: randomUUID() })
+    if (scenario === 'error recovery after issue') await boxes.update(box.id, { state: BoxState.STARTED })
+    if (scenario === 'error work after issue')
+      await jobs.insert(
+        new Job({
+          type: JobType.START_BOX,
+          runnerId: drainingRunnerId,
+          resourceId: box.id,
+          resourceType: ResourceType.BOX,
+        }),
+      )
+    if (scenario === 'error lost evidence after issue') await migrations.update(box.id, { exportJobId: randomUUID() })
     if (scenario === 'cancel after issue')
       await dataSource.getRepository(Runner).update(drainingRunnerId, { draining: false })
     if (scenario === 'retarget after issue') await migrations.update(box.id, { runnerId: randomUUID() })
@@ -1175,7 +1521,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
       consume(targetRunnerId),
       new SecretCredentialService(observer).consume(secretCredential.token, targetRunnerId),
     ])
-    if (scenario !== 'active') {
+    if (!scenario.startsWith('active')) {
       expect(attempts.map((result) => result.active)).toEqual([false, false])
       return
     }

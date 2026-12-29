@@ -1741,6 +1741,42 @@ func TestMigrationUnavailableBuild(t *testing.T) {
 	}
 }
 
+func TestMigrationRequiresOriginalDisk(t *testing.T) {
+	ctx := t.Context()
+	source := migrationRunner(t)
+	id := uuid.NewString()
+	assertBlocked := func() {
+		t.Helper()
+		result, err := source.ExportMigration(ctx, id, t.TempDir(), nil)
+		if err == nil || result.ArchivePath != "" || result.SourceNativeID != "" {
+			t.Fatalf("missing source produced a capture: %+v, %v", result, err)
+		}
+	}
+	assertBlocked()
+	fixture := checkpointSourceFixture(t, cachedMigrationImage(t, source))
+	bx, err := source.runtime.Import(ctx, fixture.Path, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	native := bx.ID()
+	bx.Close()
+	disk := filepath.Join(source.homeDir, "boxes", native, "disks", "disk.qcow2")
+	if err := os.Rename(disk, disk+".offline"); err != nil {
+		t.Fatal(err)
+	}
+	assertBlocked()
+	if _, err := os.Stat(disk); !os.IsNotExist(err) {
+		t.Fatalf("expected the original disk to remain absent: %v", err)
+	}
+	if err := os.Rename(disk+".offline", disk); err != nil {
+		t.Fatal(err)
+	}
+	result, err := source.ExportMigration(ctx, id, t.TempDir(), nil)
+	if err != nil || result.SourceNativeID != native || result.ArchivePath == "" {
+		t.Fatalf("could not retry with the original disk: %+v, %v", result, err)
+	}
+}
+
 func TestMigrationNativeDiskExport(t *testing.T) {
 	ctx := t.Context()
 	a := migrationRunner(t)
@@ -2340,6 +2376,12 @@ func drainGuestFileRoundTrip(t *testing.T, layout string) {
 	}
 	if mounts != "required" {
 		t.Errorf("missing agent requirement: %q %v", mounts, err)
+	}
+	if result, err := a.ExportMigration(ctx, id, t.TempDir(), nil); err == nil || result.ArchivePath != "" {
+		t.Fatalf("exported a running source: %+v, %v", result, err)
+	}
+	if info, err := bx.Info(ctx); err != nil || info.State != sdk.StateRunning {
+		t.Fatalf("export disturbed the running guest: %+v, %v", info, err)
 	}
 	wrote, err := bx.Exec(ctx, "sh", "-c", `umask 077 && mkdir -p /root/.codex && printf %s "$1" > /drain-proof && cp /drain-proof /root/.codex/auth.json`, "sh", value)
 	if err != nil || wrote.ExitCode != 0 {

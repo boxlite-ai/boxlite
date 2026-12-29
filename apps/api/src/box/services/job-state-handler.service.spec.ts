@@ -121,7 +121,13 @@ describe('JobStateHandlerService migration job routing', () => {
 })
 
 describe('JobStateHandlerService failed pulls', () => {
-  const BOX = { id: 'box-1', organizationId: 'org-1', image: 'quay.io/acme/app:v1', desiredState: 'started' }
+  const BOX = {
+    id: 'box-1',
+    runnerId: 'runner-1',
+    organizationId: 'org-1',
+    image: 'quay.io/acme/app:v1',
+    desiredState: 'started',
+  }
 
   function makeService() {
     const boxRepository = {

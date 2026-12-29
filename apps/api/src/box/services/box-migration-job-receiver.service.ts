@@ -8,6 +8,7 @@ import { BoxMigration } from '../entities/box-migration.entity'
 import { Job } from '../entities/job.entity'
 import { Runner } from '../entities/runner.entity'
 import { BoxMigrationState as State } from '../enums/box-migration-state.enum'
+import { BoxState } from '../enums/box-state.enum'
 import { JobStatus } from '../enums/job-status.enum'
 import { JobType } from '../enums/job-type.enum'
 import { ResourceType } from '../enums/resource-type.enum'
@@ -18,6 +19,7 @@ import { canReceive, lockMigration, migrationJobs, IMAGE_BLOCK, MOUNT_BLOCK } fr
 import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidation.service'
 
 const MAX_CONSECUTIVE_IMPORT_FAILURES = 3
+const INVALID_EXPORT = 'Invalid migration export receipt'
 
 export function isMigrationJobType(type: JobType): boolean {
   return migrationJobs.has(type)
@@ -95,7 +97,7 @@ export class BoxMigrationJobReceiver {
               ...(result.requiresImage === true ? { requiresImage: true } : {}),
             }
           } else if (success) {
-            reason = 'Invalid migration export receipt'
+            reason = INVALID_EXPORT
           }
           const source = await em.findOneBy(Runner, { id: job.runnerId })
           m.state = m.archive && undisturbed && source?.draining ? State.PENDING_IMPORT : State.PENDING_ROLLBACK
@@ -140,16 +142,21 @@ export class BoxMigrationJobReceiver {
           if (m.state !== State.PENDING_ROLLBACK) return
           if (success) {
             m.arcPath = ''
-            // Cleanup errors may have replaced blockReason. Only a structured
-            // receipt from this capture can stop retries for the same source.
+            // Cleanup failures can replace the original capture diagnosis.
             if (undisturbed && !m.archive && m.exportJobId) {
-              const capture = await em.findOneBy(Job, { id: m.exportJobId, status: JobStatus.FAILED })
+              const capture = await em.findOneBy(Job, { id: m.exportJobId })
               const refusal = capture?.getResultMetadata()
-              if (refusal?.operationId === m.operationId) {
+              if (capture?.status === JobStatus.FAILED && refusal?.operationId === m.operationId) {
                 if (refusal.sourceBlock === 'mounts') reason = MOUNT_BLOCK
                 if (refusal.sourceBlock === 'image') reason = IMAGE_BLOCK
-                if (reason) m.state = State.PENDING_EXPORT
               }
+              if (!reason && box.state === BoxState.ERROR && capture?.getPayload()?.checkpointId === m.operationId) {
+                reason =
+                  capture.status === JobStatus.COMPLETED
+                    ? INVALID_EXPORT
+                    : capture.errorMessage?.slice(0, 512) || 'Source could not verify a stopped, readable disk'
+              }
+              if (reason) m.state = State.PENDING_EXPORT
             }
           }
           break

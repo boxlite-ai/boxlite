@@ -1163,8 +1163,13 @@ any row has `kind = 'full'`.
 Each Box has at most one drain migration. A new claim on a previously migrated
 Box starts a fresh operation.
 
-The marker copies the source timestamp inside
-PostgreSQL. The API checks it under the Box lock before committing ownership.
+The marker copies the source timestamp inside PostgreSQL. The API checks it
+under the Box lock before committing ownership. Changing ownership updates
+only `runnerId` and the Box version.
+
+For an idle Box in `error`, the marker authorizes a source check. Import
+also needs the captured native ID and an export receipt for this Box, job,
+operation and archive path.
 
 | Column | Meaning |
 | --- | --- |
@@ -1179,9 +1184,12 @@ preparation job owns only the Box's BACKUP slot. It cannot claim
 `runnerId`, `activeJobId` or `targetSequence`.
 
 Rollback removes the candidate and archive before releasing the row.
-A rejected source retains its failed `exportJobId` with an empty `arcPath`
-in `pending_export` after cleanup. The API keeps the reason visible until
-the Box changes or drain ends.
+A rejected source can retain its `exportJobId` with an empty `arcPath` in
+`pending_export` after cleanup. A retry gets a new operation ID and archive
+path.
+
+For a Box in `error`, the API keeps the capture diagnosis in `blockReason`,
+separate from `box.errorReason`.
 
 A completed move retains its row until the Box is reclaimed or marked
 again. Physical Box deletion and Runner retirement wait for outstanding cleanup.

@@ -754,7 +754,7 @@ describe('BoxRepository.recoverFromCreateTimeout', () => {
       },
     ])
 
-    const box = await repo.recoverFromCreateTimeout('box123456789', '2.4.1')
+    const box = await repo.recoverFromCreateTimeout('box123456789', 'runner-1', '2.4.1')
 
     expect(manager.transaction).not.toHaveBeenCalled()
     expect(query).toHaveBeenCalledTimes(1)
@@ -777,7 +777,7 @@ describe('BoxRepository.recoverFromCreateTimeout', () => {
   it('binds the timeout error reason into the conditional update alongside the version', async () => {
     const { repo, entityManager, query } = makeRepository(jest.fn())
     query.mockResolvedValue([])
-    await expect(repo.recoverFromCreateTimeout('box123456789', '2.4.1')).resolves.toBeNull()
+    await expect(repo.recoverFromCreateTimeout('box123456789', 'runner-1', '2.4.1')).resolves.toBeNull()
 
     expect(entityManager.createQueryBuilder).toHaveBeenCalled()
     const qb = (entityManager.createQueryBuilder as jest.Mock).mock.results[0].value
@@ -796,6 +796,7 @@ describe('BoxRepository.recoverFromCreateTimeout', () => {
       expect.objectContaining({
         state: BoxState.ERROR,
         desiredState: BoxDesiredState.STARTED,
+        runnerId: 'runner-1',
         errorReason: BOX_CREATE_TIMEOUT_ERROR_REASON,
       }),
     )
@@ -804,7 +805,7 @@ describe('BoxRepository.recoverFromCreateTimeout', () => {
   it('omits the daemon version from the SET clause when the job reports none', async () => {
     const { repo, entityManager, query } = makeRepository(jest.fn())
     query.mockResolvedValue([])
-    await repo.recoverFromCreateTimeout('box123456789')
+    await repo.recoverFromCreateTimeout('box123456789', 'runner-1')
 
     const qb = (entityManager.createQueryBuilder as jest.Mock).mock.results[0].value
     expect(qb.set).toHaveBeenCalledWith(
@@ -837,7 +838,7 @@ describe('BoxRepository.recoverFromReconciliationError', () => {
       },
     ])
 
-    const box = await repo.recoverFromReconciliationError('box123456789', '2.4.1')
+    const box = await repo.recoverFromReconciliationError('box123456789', 'runner-1', '2.4.1')
 
     expect(manager.transaction).not.toHaveBeenCalled()
     expect(query).toHaveBeenCalledTimes(1)
@@ -857,7 +858,7 @@ describe('BoxRepository.recoverFromReconciliationError', () => {
   it('binds the runner-reported marker into the conditional update alongside the version', async () => {
     const { repo, entityManager, query } = makeRepository(jest.fn())
     query.mockResolvedValue([])
-    await expect(repo.recoverFromReconciliationError('box123456789', '2.4.1')).resolves.toBeNull()
+    await expect(repo.recoverFromReconciliationError('box123456789', 'runner-1', '2.4.1')).resolves.toBeNull()
 
     expect(entityManager.createQueryBuilder).toHaveBeenCalled()
     const qb = (entityManager.createQueryBuilder as jest.Mock).mock.results[0].value
@@ -876,6 +877,7 @@ describe('BoxRepository.recoverFromReconciliationError', () => {
       expect.objectContaining({
         state: BoxState.ERROR,
         desiredState: BoxDesiredState.STARTED,
+        runnerId: 'runner-1',
         runnerReported: false,
       }),
     )

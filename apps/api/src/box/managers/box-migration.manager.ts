@@ -29,6 +29,7 @@ import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import { Job } from '../entities/job.entity'
 import { Runner } from '../entities/runner.entity'
 import { BoxMigrationState as State } from '../enums/box-migration-state.enum'
+import { BoxState } from '../enums/box-state.enum'
 import { JobStatus } from '../enums/job-status.enum'
 import { JobType } from '../enums/job-type.enum'
 import { ResourceType } from '../enums/resource-type.enum'
@@ -348,14 +349,16 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
       if (m.exportJobId && !m.arcPath) {
         const prior = await em.findOneBy(Job, { id: m.exportJobId })
         if (!supportsMigration(source)) return null
+        const refusal = prior?.getResultMetadata()
+        const block =
+          refusal?.operationId === m.operationId && prior?.status === JobStatus.FAILED ? refusal.sourceBlock : undefined
+        const retryable = block === 'image' || (box.state === BoxState.ERROR && block !== 'mounts')
         if (
           prior?.getPayload()?.capability === MIGRATION_CAPABILITY &&
-          (prior.getResultMetadata()?.sourceBlock !== 'image' ||
-            !prior.completedAt ||
-            Date.now() < prior.completedAt.getTime() + PROBE_RETRY_MS)
+          (!retryable || !prior.completedAt || Date.now() < prior.completedAt.getTime() + PROBE_RETRY_MS)
         )
           return null
-        // Upgrades and a repaired image cache can make the disk eligible.
+        // Start a fresh capture after cleanup, even when the disk was repaired in place.
         m.operationId = randomUUID()
         m.exportJobId = null
       }
