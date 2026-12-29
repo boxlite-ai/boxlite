@@ -18,8 +18,10 @@ fn cluster(file: &File, offset: u64) -> BoxliteResult<Vec<u8>> {
 
 fn entries(table: &[u8]) -> impl Iterator<Item = u64> + '_ {
     table
-        .chunks_exact(8)
-        .map(|word| u64::from_be_bytes(word.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|word| u64::from_be_bytes(*word))
 }
 
 // Derive reference counts independently. The fixed metadata already owns
