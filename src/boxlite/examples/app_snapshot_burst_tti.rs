@@ -167,7 +167,12 @@ fn split_command_line(input: &str) -> Result<Vec<String>, String> {
                     let Some(next) = chars.next() else {
                         return Err("trailing backslash in --cmd".into());
                     };
-                    current.push(next);
+                    if matches!(next, '$' | '`' | '"' | '\\') {
+                        current.push(next);
+                    } else {
+                        current.push('\\');
+                        current.push(next);
+                    }
                 }
                 other => current.push(other),
             }

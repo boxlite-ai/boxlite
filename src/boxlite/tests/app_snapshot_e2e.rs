@@ -1331,15 +1331,17 @@ async fn app_snapshot_fast_create_e2e() {
     );
     stop_and_remove(&snap_runtime, "post-restore-path-override", po_box).await;
 
-    // Stage 8: PostRestore failure (template has symlink at destination;
-    // O_NOFOLLOW rejects it) cleanly stops the restored VM and falls back to cold boot.
+    // Stage 8A: Read-only volume PostRestore failure (template has symlink at
+    // destination; O_NOFOLLOW rejects it) cleanly stops the restored VM and
+    // falls back to cold boot because no host mount is writable.
     let fb_vol_dir = vol_root.join("post-restore-fb");
     std::fs::create_dir_all(&fb_vol_dir).expect("create fb_vol_dir");
+    std::fs::write(fb_vol_dir.join("ro.txt"), "ro-fb-ok").expect("write ro fixture");
     let mut pr_fail_opts = native_box_opts(kernel_ref);
     pr_fail_opts.volumes = vec![VolumeSpec {
         host_path: fb_vol_dir.to_string_lossy().into_owned(),
         guest_path: POST_RESTORE_FAIL_SYMLINK.into(),
-        read_only: false,
+        read_only: true,
         ..Default::default()
     }];
     let pr_fail_log_offset = captured_logs
@@ -1354,17 +1356,14 @@ async fn app_snapshot_fast_create_e2e() {
         "pr-fallback-ok",
     )
     .await;
-    assert_warmup_marker_absent(&home, &pr_fb_box, "stage-8 post-restore fallback").await;
-    shell_output(
+    assert_warmup_marker_absent(&home, &pr_fb_box, "stage-8a post-restore fallback").await;
+    let ro_out = shell_output(
         &home,
         &pr_fb_box,
-        &format!("printf 'fb-ok' > {POST_RESTORE_FAIL_SYMLINK}/fb.txt && sync"),
+        &format!("cat {POST_RESTORE_FAIL_SYMLINK}/ro.txt"),
     )
     .await;
-    assert_eq!(
-        std::fs::read_to_string(fb_vol_dir.join("fb.txt")).expect("read fb host file"),
-        "fb-ok"
-    );
+    assert_eq!(ro_out, "ro-fb-ok");
     let pr_fail_logs = {
         let bytes = captured_logs.lock().unwrap_or_else(|e| e.into_inner());
         String::from_utf8_lossy(&bytes[pr_fail_log_offset..]).into_owned()
@@ -1380,13 +1379,66 @@ async fn app_snapshot_fast_create_e2e() {
         "expected cold-boot fallback log for box {pr_fb_id}:\n{pr_fail_logs}"
     );
     println!(
-        "[app_snapshot_e2e] STAGE 8 POST_RESTORE_FALLBACK ok create={}ms start={}ms exec={}ms total={}ms",
+        "[app_snapshot_e2e] STAGE 8A POST_RESTORE_RO_FALLBACK ok create={}ms start={}ms exec={}ms total={}ms",
         prfb_create.as_millis(),
         prfb_start.as_millis(),
         prfb_exec.as_millis(),
         prfb_total.as_millis()
     );
     stop_and_remove(&snap_runtime, "post-restore-fallback", pr_fb_box).await;
+
+    // Stage 8B: Writable volume PostRestore failure must fail closed after
+    // stopping the restored VM and must NOT fall back to cold boot.
+    let rw_fail_vol_dir = vol_root.join("post-restore-rw-fail");
+    std::fs::create_dir_all(&rw_fail_vol_dir).expect("create rw_fail_vol_dir");
+    let mut pr_rw_fail_opts = native_box_opts(kernel_ref);
+    pr_rw_fail_opts.volumes = vec![VolumeSpec {
+        host_path: rw_fail_vol_dir.to_string_lossy().into_owned(),
+        guest_path: POST_RESTORE_FAIL_SYMLINK.into(),
+        read_only: false,
+        ..Default::default()
+    }];
+    let pr_rw_log_offset = captured_logs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len();
+    let pr_rw_box = snap_runtime
+        .create(
+            pr_rw_fail_opts,
+            Some("app-snap-post-restore-rw-fail".to_string()),
+        )
+        .await
+        .expect("create stage-8b writable post-restore fail box");
+    let pr_rw_id = pr_rw_box.id().as_str().to_owned();
+    let pr_rw_err = pr_rw_box
+        .start()
+        .await
+        .expect_err("writable PostRestore failure must fail closed without cold-boot fallback");
+    let pr_rw_logs = {
+        let bytes = captured_logs.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&bytes[pr_rw_log_offset..]).into_owned()
+    };
+    assert!(
+        pr_rw_logs.contains(
+            "App snapshot Container.PostRestore failed with writable host mounts; stopping restored VM without cold-boot fallback"
+        ),
+        "expected writable PostRestore fail-closed log for box {pr_rw_id} (err={pr_rw_err}):\n{pr_rw_logs}"
+    );
+    assert!(
+        pr_rw_logs.contains(
+            "App-level snapshot PostRestore failed with writable host mounts; aborting without cold-boot fallback"
+        ),
+        "expected no-fallback abort log for box {pr_rw_id} (err={pr_rw_err}):\n{pr_rw_logs}"
+    );
+    assert!(
+        !pr_rw_logs.contains("App-level snapshot restore failed; falling back to cold boot"),
+        "writable PostRestore failure must NOT trigger cold-boot fallback for box {pr_rw_id}:\n{pr_rw_logs}"
+    );
+    println!("[app_snapshot_e2e] STAGE 8B POST_RESTORE_RW_FAIL_CLOSED ok err={pr_rw_err}");
+    snap_runtime
+        .remove(&pr_rw_id, true)
+        .await
+        .unwrap_or_else(|e| panic!("remove post-restore-rw-fail failed: {e}"));
 
     // Stage 9: Same-length corrupted `state` triggers transparent cold-boot fallback and preserves roots/.
     let template_key = template_dir

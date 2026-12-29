@@ -87,6 +87,7 @@ fn sample_key_input() -> AppTemplateKeyInput {
         arch: "x86_64".into(),
         engine: VmmKind::Native.as_checkpoint_engine_id().into(),
         cpus: 2,
+        max_cpus: 2,
         memory_mib: 512,
         hotplug_mib: 0,
         network_enabled: false,
@@ -201,6 +202,23 @@ fn eligibility_core_accepts_valid_image_backed_native_box() {
             &[],
             &spec,
             &with_max_cpus,
+            None,
+            &rootfs,
+            false,
+            true,
+            true,
+        )
+        .is_none()
+    );
+
+    let mut with_boot_mem_limit = options.clone();
+    with_boot_mem_limit.advanced.boot_memory_limit_mib = Some(2048);
+    assert!(
+        match_eligible_app_snapshot_profile_core(
+            &cfg,
+            &[],
+            &spec,
+            &with_boot_mem_limit,
             None,
             &rootfs,
             false,
@@ -958,6 +976,7 @@ fn app_template_key_is_deterministic_env_order_insensitive_and_dimension_sensiti
         ("arch", Box::new(|i| i.arch = "aarch64".into())),
         ("engine", Box::new(|i| i.engine = "libkrun".into())),
         ("cpus", Box::new(|i| i.cpus = 4)),
+        ("max_cpus", Box::new(|i| i.max_cpus = 8)),
         ("memory_mib", Box::new(|i| i.memory_mib = 1024)),
         ("hotplug_mib", Box::new(|i| i.hotplug_mib = 256)),
         ("network_enabled", Box::new(|i| i.network_enabled = true)),
@@ -1895,6 +1914,7 @@ async fn read_boot_assets_digests_accepts_real_store_manifest_and_matches_templa
     let key_with_boot_dir = compute_app_template_key_from_parts_with_shim(
         AppTemplateKeyParts {
             cpus: 2,
+            max_cpus: 2,
             memory_mib: 512,
             hotplug_mib: 0,
             network_enabled: false,
@@ -1920,6 +1940,7 @@ async fn read_boot_assets_digests_accepts_real_store_manifest_and_matches_templa
     let key_without_boot_dir = compute_app_template_key_from_parts_with_shim(
         AppTemplateKeyParts {
             cpus: 2,
+            max_cpus: 2,
             memory_mib: 512,
             hotplug_mib: 0,
             network_enabled: false,

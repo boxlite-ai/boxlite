@@ -2644,8 +2644,9 @@ mod tests {
             Some(gen_a_dir.as_path())
         );
 
+        let box_id = crate::runtime::id::BoxIDMint::mint();
         let box_layout = BoxFilesystemLayout::new(
-            temp.path().join("box-a"),
+            temp.path().join(box_id.as_str()),
             crate::runtime::layout::FsLayoutConfig::without_bind_mount(),
             false,
         );

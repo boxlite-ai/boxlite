@@ -1186,11 +1186,29 @@ struct AppSpawnOutcome {
 }
 
 enum RestoreFailure {
-    /// Failed before VM start or after `vm.stop()` confirmed the restore VM exited.
+    /// Failed before VM start or after `vm.stop()` confirmed the restore VM exited
+    /// without risk of irreversible external writes.
     CanFallback(BoxliteError),
+    /// `Container.PostRestore` failed or timed out after the VM was confirmed
+    /// stopped, with at least one writable host mount attached. Cold-boot
+    /// fallback is forbidden to avoid re-executing irreversible host writes.
+    PostRestoreFailed(BoxliteError),
     /// `vm.stop()` failed; `vm` remains owned by `CleanupGuard` so callers must
     /// neither remove PID/disk artifacts nor start a second VM.
     StopFailed(BoxliteError),
+}
+
+fn classify_post_restore_failure(
+    failure: RestoreFailure,
+    post_restore_mounts: &[boxlite_shared::ContainerPostRestoreMount],
+) -> RestoreFailure {
+    let has_writable_mounts = post_restore_mounts.iter().any(|m| !m.read_only);
+    match failure {
+        RestoreFailure::CanFallback(err) if has_writable_mounts => {
+            RestoreFailure::PostRestoreFailed(err)
+        }
+        other => other,
+    }
 }
 
 fn clone_instance_spec(spec: &InstanceSpec) -> InstanceSpec {
@@ -1709,8 +1727,10 @@ async fn compute_app_template_key(
         &guest_env,
         !instance_spec.disable_network,
     );
+    let cpus = instance_spec.cpus.unwrap_or(DEFAULT_CPUS);
     let parts = super::snapshot_template::AppTemplateKeyParts {
-        cpus: instance_spec.cpus.unwrap_or(DEFAULT_CPUS),
+        cpus,
+        max_cpus: instance_spec.max_cpus.unwrap_or(cpus),
         memory_mib: instance_spec.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB),
         hotplug_mib,
         network_enabled: !instance_spec.disable_network,
@@ -1932,11 +1952,16 @@ async fn try_restore_from_app_template(
 
     let post_restore_start = std::time::Instant::now();
     if !post_restore_mounts.is_empty() || !post_restore_env.is_empty() {
+        let has_writable_mounts = post_restore_mounts.iter().any(|m| !m.read_only);
         let session = crate::portal::GuestSession::new(instance_spec.transport.clone());
         let post_restore_result = tokio::time::timeout(APP_RESTORE_POST_RESTORE_TIMEOUT, async {
             let mut container = session.container().await?;
             container
-                .post_restore(restored_cid.as_str(), post_restore_mounts, post_restore_env)
+                .post_restore(
+                    restored_cid.as_str(),
+                    post_restore_mounts.clone(),
+                    post_restore_env,
+                )
                 .await
         })
         .await
@@ -1947,16 +1972,25 @@ async fn try_restore_from_app_template(
             )))
         });
         if let Err(err) = post_restore_result {
-            tracing::warn!(
-                box_id = %spawn.box_id,
-                key = %meta.key,
-                error = %err,
-                "App snapshot Container.PostRestore failed; stopping restored VM for cold-boot fallback"
-            );
+            if has_writable_mounts {
+                tracing::warn!(
+                    box_id = %spawn.box_id,
+                    key = %meta.key,
+                    error = %err,
+                    "App snapshot Container.PostRestore failed with writable host mounts; stopping restored VM without cold-boot fallback"
+                );
+            } else {
+                tracing::warn!(
+                    box_id = %spawn.box_id,
+                    key = %meta.key,
+                    error = %err,
+                    "App snapshot Container.PostRestore failed; stopping restored VM for cold-boot fallback"
+                );
+            }
             let failure =
                 stop_and_fail_app_restore(spawn, &disk_path, &vm, jailer_enabled, err).await;
             drop(persistent_disk);
-            return Err(failure);
+            return Err(classify_post_restore_failure(failure, &post_restore_mounts));
         }
     }
     let post_restore_ms = post_restore_start.elapsed().as_millis();
@@ -1973,6 +2007,35 @@ async fn try_restore_from_app_template(
     );
 
     Ok(build_app_restore_outcome(vm, persistent_disk, restored_cid))
+}
+
+fn cleanup_failed_app_restore_no_fallback(
+    spawn: &AppSpawnContext<'_>,
+    key: &str,
+    err: &BoxliteError,
+) {
+    tracing::warn!(
+        box_id = %spawn.box_id,
+        key = %key,
+        error = %err,
+        "App-level snapshot PostRestore failed with writable host mounts; aborting without cold-boot fallback"
+    );
+    remove_file_ignore_not_found(&spawn.inputs.container_disk_path);
+    remove_file_ignore_not_found(&spawn.inputs.layout.exit_file_path());
+    remove_file_ignore_not_found(&spawn.inputs.layout.pid_file_path());
+    if let Err(db_err) = spawn
+        .inputs
+        .runtime
+        .box_manager
+        .clear_app_restore_launch(spawn.box_id)
+    {
+        tracing::warn!(
+            box_id = %spawn.box_id,
+            key = %key,
+            error = %db_err,
+            "Failed to clear app snapshot launch metadata after non-fallback PostRestore failure"
+        );
+    }
 }
 
 async fn fallback_from_failed_restore(
@@ -2087,6 +2150,10 @@ async fn spawn_with_app_snapshot(
             Ok(outcome) => Ok(outcome),
             Err(RestoreFailure::CanFallback(err)) => {
                 fallback_from_failed_restore(&spawn, task_name, &key, &err, instance_spec).await
+            }
+            Err(RestoreFailure::PostRestoreFailed(err)) => {
+                cleanup_failed_app_restore_no_fallback(&spawn, &key, &err);
+                Err(err)
             }
             Err(RestoreFailure::StopFailed(err)) => Err(err),
         };
@@ -3399,6 +3466,7 @@ mod tests {
             checkpoint_restore: false,
             checkpoint_restore_guest_rootfs: None,
             never_started: false,
+            persisted_disk_resized: false,
             auto_start: true,
             skip_app_snapshot: false,
         };
@@ -3948,6 +4016,7 @@ mod tests {
                 checkpoint_restore: false,
                 checkpoint_restore_guest_rootfs: None,
                 never_started: false,
+                persisted_disk_resized: false,
                 auto_start: true,
                 skip_app_snapshot: false,
             };
@@ -4130,6 +4199,7 @@ mod tests {
             checkpoint_restore: false,
             checkpoint_restore_guest_rootfs: None,
             never_started: false,
+            persisted_disk_resized: false,
             auto_start: true,
             skip_app_snapshot: false,
         };
@@ -4193,6 +4263,9 @@ mod tests {
                 );
             }
             Ok(_) => panic!("parent-child overlap must be rejected"),
+            Err(RestoreFailure::PostRestoreFailed(e)) => {
+                panic!("unexpected PostRestoreFailed: {e}")
+            }
             Err(RestoreFailure::StopFailed(e)) => panic!("unexpected StopFailed: {e}"),
         }
         assert!(!disk_path.exists(), "must not create COW disk on overlap");
@@ -4220,6 +4293,9 @@ mod tests {
                 );
             }
             Ok(_) => panic!("identical dir overlap must be rejected"),
+            Err(RestoreFailure::PostRestoreFailed(e)) => {
+                panic!("unexpected PostRestoreFailed: {e}")
+            }
             Err(RestoreFailure::StopFailed(e)) => panic!("unexpected StopFailed: {e}"),
         }
         assert!(!disk_path.exists(), "must not create COW disk on overlap");
@@ -4235,5 +4311,45 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn post_restore_failure_forbids_fallback_when_any_mount_is_writable() {
+        let mk_mount = |read_only| boxlite_shared::ContainerPostRestoreMount {
+            device_tag: "aggregate".into(),
+            export_key: "vol0".into(),
+            source_subpath: "vol0".into(),
+            destination: "/data".into(),
+            read_only,
+            is_file: false,
+        };
+
+        // Pure env (no mounts): safe to fall back.
+        let pure_env = classify_post_restore_failure(
+            RestoreFailure::CanFallback(BoxliteError::Engine("env failed".into())),
+            &[],
+        );
+        assert!(matches!(pure_env, RestoreFailure::CanFallback(_)));
+
+        // Read-only mounts only: safe to fall back.
+        let ro_only = classify_post_restore_failure(
+            RestoreFailure::CanFallback(BoxliteError::Engine("ro failed".into())),
+            &[mk_mount(true)],
+        );
+        assert!(matches!(ro_only, RestoreFailure::CanFallback(_)));
+
+        // Any writable mount: must fail closed without cold-boot fallback.
+        let with_rw = classify_post_restore_failure(
+            RestoreFailure::CanFallback(BoxliteError::Engine("rw failed".into())),
+            &[mk_mount(true), mk_mount(false)],
+        );
+        assert!(matches!(with_rw, RestoreFailure::PostRestoreFailed(_)));
+
+        // StopFailed always stays StopFailed regardless of mount writability.
+        let stop_failed = classify_post_restore_failure(
+            RestoreFailure::StopFailed(BoxliteError::Engine("stop failed".into())),
+            &[mk_mount(false)],
+        );
+        assert!(matches!(stop_failed, RestoreFailure::StopFailed(_)));
     }
 }

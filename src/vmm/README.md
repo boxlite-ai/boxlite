@@ -996,7 +996,7 @@ layout, and KVM GPA and slot limits. Before mapping RAM, V4 requires
 `1 ≤ granted < max_vcpus ≤ 64` and V5 requires `1 ≤ granted ≤ max_vcpus ≤ 64`.
 
 `memory_path` must be a regular file of exactly `ram_len` bytes plus any
-plugged hotplug bytes in V3 or V4 snapshots. By default (or when host THP is
+plugged hotplug bytes. By default (or when host THP is
 inactive/unavailable), the constructor opens `memory_path` read-only and maps
 its boot RAM prefix with `MAP_PRIVATE` (`PROT_READ | PROT_WRITE`) on demand so
 restored VMs share clean pages and isolate writes through copy-on-write. On

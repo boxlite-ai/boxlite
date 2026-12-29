@@ -293,10 +293,11 @@ impl Mounts {
     }
 
     /// Whether every declared directory mount originates from a creation-time
-    /// plain host volume (no managed volume, no `sub_path`, and no runtime
-    /// mount/unmount change).
+    /// plain host volume (no managed volume, no `sub_path`, no cloud
+    /// compatibility marker, and no runtime mount/unmount change).
     pub(crate) fn has_only_plain_creation_volumes(&self) -> bool {
         self.changes.is_empty()
+            && self.cloud_targets.is_empty()
             && self
                 .declarations
                 .values()

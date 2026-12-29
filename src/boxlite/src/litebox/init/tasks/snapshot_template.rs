@@ -74,7 +74,10 @@ pub(crate) fn match_eligible_app_snapshot_profile_core<'a>(
     auto_start: bool,
     declared_mounts_eligible: bool,
 ) -> Option<&'a AppSnapshotProfile> {
-    if options.max_cpus.is_some() || AppSnapshotConfig::has_container_overrides(options) {
+    if options.max_cpus.is_some()
+        || options.advanced.boot_memory_limit_mib.is_some()
+        || AppSnapshotConfig::has_container_overrides(options)
+    {
         return None;
     }
     let profile = app_snapshots.find_matching_profile(options, search_registries)?;
@@ -140,6 +143,7 @@ pub(crate) fn app_snapshot_preflight_eligible_core(
         && ctx.auto_start
         && !ctx.checkpoint_restore
         && ctx.config.options.max_cpus.is_none()
+        && ctx.config.options.advanced.boot_memory_limit_mib.is_none()
         && ctx
             .declared
             .as_ref()
@@ -211,6 +215,7 @@ pub(crate) struct AppTemplateKeyInput {
     pub(crate) arch: String,
     pub(crate) engine: String,
     pub(crate) cpus: u8,
+    pub(crate) max_cpus: u8,
     pub(crate) memory_mib: u32,
     pub(crate) hotplug_mib: u32,
     pub(crate) network_enabled: bool,
@@ -243,6 +248,7 @@ pub(crate) struct AppTemplateKeyInput {
 /// both box restore (`vmm_spawn`) and explicit prepare (`app_snapshot_prepare`).
 pub(crate) struct AppTemplateKeyParts {
     pub(crate) cpus: u8,
+    pub(crate) max_cpus: u8,
     pub(crate) memory_mib: u32,
     pub(crate) hotplug_mib: u32,
     pub(crate) network_enabled: bool,
@@ -410,6 +416,7 @@ async fn compute_app_template_key_from_parts_inner(
 
     let AppTemplateKeyParts {
         cpus,
+        max_cpus,
         memory_mib,
         hotplug_mib,
         network_enabled,
@@ -502,6 +509,7 @@ async fn compute_app_template_key_from_parts_inner(
             arch: std::env::consts::ARCH.to_string(),
             engine: "native".to_string(),
             cpus,
+            max_cpus,
             memory_mib,
             hotplug_mib,
             network_enabled,

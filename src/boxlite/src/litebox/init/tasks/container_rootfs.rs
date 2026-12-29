@@ -883,6 +883,14 @@ mod tests {
         with_max_cpus.config.options.max_cpus = Some(4);
         assert!(!app_snapshot_preflight_eligible_core(&with_max_cpus));
 
+        let mut with_boot_mem_limit = base_ctx();
+        with_boot_mem_limit
+            .config
+            .options
+            .advanced
+            .boot_memory_limit_mib = Some(2048);
+        assert!(!app_snapshot_preflight_eligible_core(&with_boot_mem_limit));
+
         let mut with_checkpoint = base_ctx();
         with_checkpoint.checkpoint_restore = true;
         assert!(!app_snapshot_preflight_eligible_core(&with_checkpoint));
@@ -1077,6 +1085,35 @@ mod tests {
                 ..Default::default()
             });
         assert!(!app_snapshot_preflight_eligible_core(&with_sub_path));
+
+        // Cloud compatibility marker volume is rejected via both `VolumeSpec`
+        // and `Mounts::has_only_plain_creation_volumes()`.
+        let mut with_cloud = base_ctx();
+        with_cloud
+            .config
+            .options
+            .volumes
+            .push(crate::runtime::options::VolumeSpec {
+                host_path: plain_host_dir.to_string_lossy().into_owned(),
+                guest_path: "/cloud".into(),
+                read_only: false,
+                managed_volume: Some(String::new()),
+                cloud_volume: true,
+                ..Default::default()
+            });
+        let cloud_state = crate::runtime::types::BoxState::new();
+        runtime
+            .box_manager
+            .add_box(&with_cloud.config, &cloud_state)
+            .unwrap();
+        let cloud_declared = runtime
+            .box_manager
+            .store()
+            .mounts(with_cloud.config.id.as_str())
+            .unwrap();
+        assert!(!cloud_declared.has_only_plain_creation_volumes());
+        with_cloud.declared = Some(cloud_declared);
+        assert!(!app_snapshot_preflight_eligible_core(&with_cloud));
     }
 
     #[tokio::test]

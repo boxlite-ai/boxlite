@@ -54,7 +54,10 @@ pub struct PreparedAppSnapshot {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppSnapshotConfig {
-    /// Enable automatic capture and restore for boxes matching [`Self::profiles`].
+    /// Enable automatic restore from prepared templates for boxes matching [`Self::profiles`].
+    ///
+    /// Regular box starts perform read-only cache hits; templates are built via
+    /// `prepare_app_snapshots*()`.
     #[serde(default)]
     pub enabled: bool,
     /// Optional absolute directory storing published application snapshot templates.
@@ -282,14 +285,18 @@ impl AppSnapshotConfig {
     }
 
     /// Return the configured profile strictly matching `options`, or `None` when
-    /// disabled, specifying `max_cpus`, carrying container overrides,
-    /// non-image-backed, or unmatched.
+    /// disabled, specifying `max_cpus` or `boot_memory_limit_mib`, carrying
+    /// container overrides, non-image-backed, or unmatched.
     pub(crate) fn find_matching_profile<'a>(
         &'a self,
         options: &BoxOptions,
         image_registries: &[String],
     ) -> Option<&'a AppSnapshotProfile> {
-        if !self.enabled || options.max_cpus.is_some() || Self::has_container_overrides(options) {
+        if !self.enabled
+            || options.max_cpus.is_some()
+            || options.advanced.boot_memory_limit_mib.is_some()
+            || Self::has_container_overrides(options)
+        {
             return None;
         }
 
@@ -946,6 +953,10 @@ mod tests {
         let mut wrong_disk = matching.clone();
         wrong_disk.disk_size_gb = Some(30);
         assert!(!cfg.matches_box(&wrong_disk, &[]));
+
+        let mut with_boot_mem_limit = matching.clone();
+        with_boot_mem_limit.advanced.boot_memory_limit_mib = Some(2048);
+        assert!(!cfg.matches_box(&with_boot_mem_limit, &[]));
 
         let mut disabled_net = matching;
         disabled_net.network = NetworkSpec::Disabled;

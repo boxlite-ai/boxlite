@@ -290,12 +290,14 @@ async fn compute_expected_template_key_inner(
         .cpu_count()?
         .map(|cpu| cpu.vcpus())
         .unwrap_or(vm_defaults::DEFAULT_CPUS);
+    let max_cpus = options.native_cpu_ceiling(VmmKind::Native)?;
     let memory_mib = options
         .memory_mib
         .unwrap_or(vm_defaults::DEFAULT_MEMORY_MIB);
 
     let parts = AppTemplateKeyParts {
         cpus,
+        max_cpus,
         memory_mib,
         hotplug_mib,
         network_enabled: has_network,
@@ -1003,6 +1005,7 @@ mod tests {
                     .unwrap()
                     .map(|c| c.vcpus())
                     .unwrap_or(vm_defaults::DEFAULT_CPUS),
+                max_cpus: box_options.native_cpu_ceiling(VmmKind::Native).unwrap(),
                 memory_mib: box_options
                     .memory_mib
                     .unwrap_or(vm_defaults::DEFAULT_MEMORY_MIB),
