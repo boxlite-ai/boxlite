@@ -62,7 +62,7 @@ func (b *policyBackend) Create(ctx context.Context, d dto.CreateBoxDTO) (string,
 	o.After(ctx, b)
 	return b.saved.ID, "daemon", nil
 }
-func (b *policyBackend) Start(ctx context.Context, _ string, _ *string, _ map[string]string) (string, error) {
+func (b *policyBackend) Start(ctx context.Context, _ string, _ dto.StartBoxOptions) (string, error) {
 	b.calls++
 	if b.fail {
 		return "", errors.New("private detail")

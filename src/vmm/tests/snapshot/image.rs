@@ -16,7 +16,7 @@ mod linux {
         lifecycle::Lifecycle,
         memory::{GuestRam, MMIO_HOLE_START, X86_LAYOUT},
         snapshot::image::{
-            Header, MAX_MACHINE_STATE_LEN, SPARSE_WRITE_BLOCK, VERSION_V2, VERSION_V3,
+            Header, MAX_MACHINE_STATE_LEN, SPARSE_WRITE_BLOCK, VERSION_V2, VERSION_V3, VERSION_V5,
             create_new_file, write_sparse_chunk, write_to, write_to_file,
         },
     };
@@ -118,7 +118,7 @@ mod linux {
         for (field, value) in [
             (0..1, &[0][..]), // magic
             (8..9, &[1]),     // legacy v1 version rejected
-            (8..9, &[5]),     // unknown future version
+            (8..9, &[6]),     // unknown future version
             (12..13, &[0]),   // zero vCPUs
             (12..13, &[65]),
             (16..24, &0u64.to_le_bytes()), // RAM length
@@ -145,6 +145,25 @@ mod linux {
             Err(Error::Snapshot(error)) if error.kind() == io::ErrorKind::InvalidData
                 && error.to_string() == "trailing bytes in snapshot state file"
         ));
+    }
+
+    #[test]
+    fn v5_header_round_trips_version_and_metadata() {
+        let ram = GuestRam::new(&[(GuestAddress(0), PAGE)]).unwrap();
+        let mut state = Vec::new();
+        let mut memory = Vec::new();
+        write_to(&mut state, &mut memory, 4, VERSION_V5, b"state", &ram, None).unwrap();
+        let header = Header::read(&mut state.as_slice()).unwrap();
+        assert_eq!(
+            (
+                header.version,
+                header.vcpus,
+                header.ram_len,
+                header.machine_len
+            ),
+            (VERSION_V5, 4, PAGE as u64, 5)
+        );
+        assert_eq!(&state[8..12], &VERSION_V5.to_le_bytes());
     }
 
     #[test]

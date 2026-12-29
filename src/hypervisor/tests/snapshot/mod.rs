@@ -6,7 +6,12 @@
 use kvm_bindings::KVM_MAX_CPUID_ENTRIES;
 use serde::{Serialize, de::DeserializeOwned};
 
-use super::{MAX_SNAPSHOT_MSR_ENTRIES, X86IrqchipState, X86VcpuState, X86VmState};
+use super::{
+    MAX_NESTED_STATE_BYTES, MAX_SNAPSHOT_MSR_ENTRIES, NESTED_STATE_FLAG_GUEST_MODE,
+    NESTED_STATE_FLAG_RUN_PENDING, NESTED_STATE_FORMAT_SVM, NESTED_STATE_FORMAT_VMX,
+    NESTED_STATE_HEADER_BYTES, NESTED_STATE_VMCS_BYTES, X86IrqchipState, X86NestedState,
+    X86VcpuState, X86VmState, x86_vcpu_core_serde,
+};
 
 struct Blob<'a>(&'a [u8]);
 
@@ -30,6 +35,7 @@ fn cpu() -> X86VcpuState {
         mp_state: Default::default(),
         lapic: Default::default(),
         tsc_khz: 1234,
+        nested_state: None,
     };
     let s = &mut state;
     s.regs.rax = 0x123456789;
@@ -416,4 +422,236 @@ fn snapshot_defaults_fail_closed_for_an_unsnapshotable_backend() {
                 && source.raw_os_error().is_none())
         );
     }
+}
+
+fn nested_state_bytes(format: u16, flags: u16, len: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; len];
+    if len >= 2 {
+        bytes[0..2].copy_from_slice(&flags.to_le_bytes());
+    }
+    if len >= 4 {
+        bytes[2..4].copy_from_slice(&format.to_le_bytes());
+    }
+    if len >= 8 {
+        bytes[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+    }
+    if len >= 16 {
+        bytes[8..16].copy_from_slice(&0x2000u64.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn nested_state_postcard_round_trips_vmx_and_svm_shapes() {
+    let cases = [
+        // L1 VMXON without vmcs12.
+        (NESTED_STATE_FORMAT_VMX, 0, NESTED_STATE_HEADER_BYTES),
+        // L2 active VMX guest mode (header + vmcs12).
+        (
+            NESTED_STATE_FORMAT_VMX,
+            NESTED_STATE_FLAG_GUEST_MODE | NESTED_STATE_FLAG_RUN_PENDING,
+            NESTED_STATE_HEADER_BYTES + NESTED_STATE_VMCS_BYTES,
+        ),
+        // Full VMX nested state (header + vmcs12 + shadow/evmcs region).
+        (
+            NESTED_STATE_FORMAT_VMX,
+            NESTED_STATE_FLAG_GUEST_MODE | 0x8000,
+            NESTED_STATE_HEADER_BYTES + 2 * NESTED_STATE_VMCS_BYTES,
+        ),
+        // SVM header-only (e.g. GIF=0).
+        (NESTED_STATE_FORMAT_SVM, 0, NESTED_STATE_HEADER_BYTES),
+        // SVM guest mode (header + vmcb12).
+        (
+            NESTED_STATE_FORMAT_SVM,
+            NESTED_STATE_FLAG_GUEST_MODE,
+            NESTED_STATE_HEADER_BYTES + NESTED_STATE_VMCS_BYTES,
+        ),
+    ];
+    for (format, flags, len) in cases {
+        let mut raw = nested_state_bytes(format, flags, len);
+        if len > NESTED_STATE_HEADER_BYTES {
+            raw[len - 1] = 0xa5;
+        }
+        let state = X86NestedState::from_bytes(raw).unwrap();
+        assert_eq!(state.format(), format);
+        assert_eq!(state.flags(), flags);
+        assert_eq!(state.size(), len as u32);
+        round_trip(&state);
+
+        let mut vcpu = cpu();
+        vcpu.nested_state = Some(state);
+        round_trip(&vcpu);
+    }
+}
+
+#[test]
+fn nested_state_static_validation_rejects_invalid_headers_and_sizes() {
+    // Too short and oversized.
+    for len in [0, 1, 127, MAX_NESTED_STATE_BYTES + 1] {
+        let raw = nested_state_bytes(NESTED_STATE_FORMAT_VMX, 0, len);
+        assert_eq!(
+            X86NestedState::from_bytes(raw).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData,
+            "len={len}"
+        );
+    }
+
+    // Header size mismatch.
+    let mut mismatch = nested_state_bytes(NESTED_STATE_FORMAT_VMX, 0, NESTED_STATE_HEADER_BYTES);
+    mismatch[4..8].copy_from_slice(&((NESTED_STATE_HEADER_BYTES + 8) as u32).to_le_bytes());
+    assert_eq!(
+        X86NestedState::from_bytes(mismatch).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+
+    // Unknown format.
+    for format in [2u16, u16::MAX] {
+        let raw = nested_state_bytes(format, 0, NESTED_STATE_HEADER_BYTES);
+        assert_eq!(
+            X86NestedState::from_bytes(raw).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+
+    // RUN_PENDING without GUEST_MODE.
+    let raw = nested_state_bytes(
+        NESTED_STATE_FORMAT_VMX,
+        NESTED_STATE_FLAG_RUN_PENDING,
+        NESTED_STATE_HEADER_BYTES + NESTED_STATE_VMCS_BYTES,
+    );
+    assert_eq!(
+        X86NestedState::from_bytes(raw).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+
+    // GUEST_MODE truncated below header + vmcs12/vmcb12.
+    for len in [
+        NESTED_STATE_HEADER_BYTES,
+        NESTED_STATE_HEADER_BYTES + NESTED_STATE_VMCS_BYTES - 1,
+    ] {
+        let raw = nested_state_bytes(NESTED_STATE_FORMAT_SVM, NESTED_STATE_FLAG_GUEST_MODE, len);
+        assert_eq!(
+            X86NestedState::from_bytes(raw).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData,
+            "guest mode len={len}"
+        );
+    }
+}
+
+#[test]
+fn nested_state_deserialize_rejects_oversized_and_corrupt_blobs() {
+    let oversized = nested_state_bytes(NESTED_STATE_FORMAT_VMX, 0, MAX_NESTED_STATE_BYTES + 1);
+    let encoded = postcard::to_allocvec(&Blob(&oversized)).unwrap();
+    assert!(postcard::from_bytes::<X86NestedState>(&encoded).is_err());
+
+    let mut bad_format = nested_state_bytes(9, 0, NESTED_STATE_HEADER_BYTES);
+    bad_format[4..8].copy_from_slice(&(NESTED_STATE_HEADER_BYTES as u32).to_le_bytes());
+    let encoded = postcard::to_allocvec(&Blob(&bad_format)).unwrap();
+    assert!(postcard::from_bytes::<X86NestedState>(&encoded).is_err());
+}
+
+#[test]
+fn x86_vcpu_core_serde_matches_legacy_12_field_prefix() {
+    #[derive(Serialize, serde::Deserialize)]
+    struct CoreEnvelope(#[serde(with = "x86_vcpu_core_serde")] X86VcpuState);
+
+    let mut with_nested = cpu();
+    let nested = X86NestedState::from_bytes(nested_state_bytes(
+        NESTED_STATE_FORMAT_VMX,
+        0,
+        NESTED_STATE_HEADER_BYTES,
+    ))
+    .unwrap();
+    with_nested.nested_state = Some(nested);
+
+    let core_bytes = postcard::to_allocvec(&CoreEnvelope(with_nested.clone())).unwrap();
+    let full_none_bytes = postcard::to_allocvec(&cpu()).unwrap();
+    // Full X86VcpuState with nested_state=None appends only the single Option tag byte 0x00.
+    assert_eq!(full_none_bytes.len(), core_bytes.len() + 1);
+    assert_eq!(&full_none_bytes[..core_bytes.len()], core_bytes.as_slice());
+    assert_eq!(*full_none_bytes.last().unwrap(), 0);
+
+    // Core decode produces nested_state=None and ignores trailing bytes (V2/V3/V4 compat).
+    let (decoded, tail) = postcard::take_from_bytes::<CoreEnvelope>(&full_none_bytes).unwrap();
+    assert_eq!(tail, &[0]);
+    assert_eq!(decoded.0, cpu());
+    assert!(decoded.0.nested_state.is_none());
+}
+
+#[test]
+fn parse_nested_state_cap_boundaries() {
+    use crate::kvm::parse_nested_state_cap;
+
+    let err =
+        parse_nested_state_cap(-1, std::io::Error::from_raw_os_error(libc::EINVAL)).unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+    assert_eq!(
+        parse_nested_state_cap(0, std::io::Error::from_raw_os_error(libc::EINVAL)).unwrap(),
+        0
+    );
+    for bad in [1, 64, NESTED_STATE_HEADER_BYTES as i32 - 1] {
+        assert_eq!(
+            parse_nested_state_cap(bad, std::io::Error::from_raw_os_error(0))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::Other
+        );
+    }
+    for ok in [
+        NESTED_STATE_HEADER_BYTES as i32,
+        (NESTED_STATE_HEADER_BYTES + NESTED_STATE_VMCS_BYTES) as i32,
+        8320,
+        MAX_NESTED_STATE_BYTES as i32,
+        MAX_NESTED_STATE_BYTES as i32 + 4096,
+    ] {
+        assert_eq!(
+            parse_nested_state_cap(ok, std::io::Error::from_raw_os_error(0)).unwrap(),
+            ok as usize
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Linux x86_64 with access to /dev/kvm and nested=1"]
+fn kvm_nested_vcpu_round_trips_and_rejects_missing_nested_state() {
+    use crate::KvmVm;
+
+    let src_vm = KvmVm::new().unwrap();
+    let nested_cap = src_vm.nested_state_size().unwrap();
+    assert!(nested_cap >= NESTED_STATE_HEADER_BYTES);
+    let mut cpuid = src_vm.supported_cpuid().to_vec();
+    for entry in &mut cpuid {
+        if entry.leaf == 7 && (!entry.subleaf_required || entry.subleaf == 0) {
+            entry.ecx &= !(1 << 7); // SHSTK is outside the snapshot contract.
+        }
+    }
+    let mut src_cpu = src_vm.create_vcpu(0).unwrap();
+    src_cpu.set_cpu_features(&cpuid, &[]).unwrap();
+    let platform = src_vm.save_state().unwrap();
+    let valid = src_cpu.save_state().unwrap();
+    assert!(valid.nested_state.is_some());
+    drop(src_cpu);
+
+    let dst_vm = KvmVm::new().unwrap();
+    dst_vm.restore_before_vcpus(&platform).unwrap();
+    let mut dst_cpu = dst_vm.create_vcpu(0).unwrap();
+
+    // Missing nested_state must fail in read-only preflight before mutating dst_cpu.
+    let mut missing = valid.clone();
+    missing.nested_state = None;
+    let err = dst_cpu.restore_state(&missing).unwrap_err();
+    assert!(matches!(
+        err,
+        crate::Error::ConfigureVcpu {
+            operation: "restore CPU state",
+            ref source,
+            ..
+        } if source.kind() == std::io::ErrorKind::InvalidInput
+    ));
+
+    // Destination remains fresh and accepts the complete image.
+    let encoded = postcard::to_allocvec(&valid).unwrap();
+    let decoded: X86VcpuState = postcard::from_bytes(&encoded).unwrap();
+    dst_cpu.restore_state(&decoded).unwrap();
+    dst_vm.restore_after_vcpus(&platform).unwrap();
 }

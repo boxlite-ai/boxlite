@@ -14,8 +14,7 @@ notification and can initialize and execute an Alpine box without a separate
 `CustomKernel` opt-in. `EngineCapabilities` advertises `builtin_kernel` and
 `builtin_initramfs` as `true` for Native on Linux x86_64, while Libkrun
 behavior is unchanged. Unsupported requests fail explicitly: non-ELF kernels,
-a disk guest rootfs, a virtio-fs root, full memory checkpoint export or restore
-with nested virtualization, and datagram network backends. On Linux x86_64
+a disk guest rootfs, a virtio-fs root, and datagram network backends. On Linux x86_64
 builds with the `native` feature, both unjailed boxes (`jailer_enabled = false`)
 and jailed boxes (`jailer_enabled = true`) on cgroup v2 support full memory
 checkpoint export (`ExportOptions::full()`) and cross-box restore
@@ -131,11 +130,22 @@ Native uses the same device mapping as libkrun. The workload receives the
 guest's `/dev/kvm` and opens it with its own credentials and resource limits.
 
 Native hides VMX and SVM and omits the device by default.
-Nested boxes cannot export or restore full memory checkpoints.
+Linux x86_64 native boxes with nesting enabled support full memory checkpoint
+export, import, and restore (including jailed restore on cgroup v2) using V5
+snapshots carrying VMX/SVM `X86NestedState`. The destination host must enable
+matching-vendor nested KVM and report sufficient `KVM_CAP_NESTED_STATE`
+capacity; snapshots that advertise VMX/SVM without `nested_state` fail closed,
+and REST or `ArchiveImportPolicy::UntrustedRemote` imports remain blocked.
 
 Run `make test:integration:vmm:nested` with a static C toolchain and Python 3.
-The test checks isolation alongside an ordinary box and runs a child vCPU to `KVM_EXIT_HLT`.
-A statically linked Native VMM boots the pinned Linux kernel with two child vCPUs and repeats after restart.
+It runs the ignored nested KVM unit tests in `boxlite-hypervisor`
+(`kvm_nested_vcpu_round_trips_and_rejects_missing_nested_state`) and
+`boxlite-vmm` (`snapshot::tests::restore::nested_kvm_export_restore_and_reexport`),
+then runs `native_nested` to check isolation alongside an ordinary box, run a
+child vCPU to `KVM_EXIT_HLT`, boot the pinned Linux kernel with two child vCPUs
+(and after restart), round-trip unjailed V5 full memory checkpoints twice,
+restore a jailed V5 checkpoint on cgroup v2, and export/restore an active L2
+guest.
 
 ## Full memory checkpoint E2E tests
 

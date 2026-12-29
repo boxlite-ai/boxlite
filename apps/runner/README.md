@@ -1049,7 +1049,10 @@ Run the focused handler tests with
 [`pkg/api/controllers/boxlite_metrics.go`](pkg/api/controllers/boxlite_metrics.go):
 CPU %, memory and root disk usage and totals, exec counts (`commands_executed_total`,
 `exec_errors_total`), bytes shipped over `/attach`, VM create + boot
-durations, and network counters. Unavailable readings are reported as `0`.
+durations, and network counters. Unavailable readings are reported as `0`; all
+resource and network counter keys are always emitted in JSON (including `0`) so
+REST clients can read zero baselines without treating them as `null`/`None`,
+while `create_duration_ms` and `boot_duration_ms` are omitted when zero.
 A Box that is not running returns `409`. All values come from
 `r.Boxlite.BoxMetrics(ctx, boxId)` and are not aggregated by the runner.
 
@@ -1489,7 +1492,11 @@ If confirmation failed, it retries only the saved status/result/error callback.
 The process-local cache retains neither the job nor its secret payload.
 
 At startup the HTTP listener binds before job recovery begins. Both paths
-register through the same cache. Ordinary creates can replay through
+register through the same cache. On each `GET /jobs` page the Runner declares
+its current capabilities. The API returns resize jobs only to Runners with
+`box-resize` and mount jobs only to those with `runtime-mounts`.
+
+Ordinary creates can replay through
 `runtime.GetOrCreate` after a restart.
 
 [Extended startups](#extended-outbound-startup-and-shutdown) require a fresh
@@ -2030,7 +2037,7 @@ scripts/build/fix-go-symbols.sh target/debug/libboxlite.a
 
 ## CPU allocations
 
-Create and recovery requests accept `cpuQuota` as a number of cores from `0.125` to `16`, in increments of `0.001`.
+Create and recovery requests accept `cpuQuota` as a number of cores of at least `0.125`, in increments of `0.001`. The Runner sets no upper bound; the organization quota and the runtime's technical ceiling apply.
 Omission retains the one-core default; explicit zero, non-finite values, and excess precision are rejected.
 The HTTP and v2 job paths preserve the number through the Go SDK; recovery validates it before destroying the old Box.
 On Linux the runtime attempts to cap total host CPU time on each launch, including the one-core default. Fractional allocations round up the guest vCPU count.

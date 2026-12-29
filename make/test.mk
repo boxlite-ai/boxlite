@@ -1192,14 +1192,17 @@ PHONY_TARGETS += test\:apps\:cloud-app-supervisor
 test\:apps\:cloud-app-supervisor:
 	@$(MAKE) -C apps/cloud-app-supervisor test
 
-# Exercise nested KVM in a local Native box without downloading an OCI image.
+# Exercise nested KVM (hypervisor, VMM, and Native box) without downloading an OCI image.
 PHONY_TARGETS += test\:integration\:vmm\:nested
 test\:integration\:vmm\:nested: _ensure-kvm _ensure-vmm-kernel $(if $(SETUP_DONE),,runtime\:debug)
 	@mkdir -p target/vmm/nested
 	$(CC) -static -O2 -o target/vmm/nested/probe src/boxlite/tests/native_nested/probe.c src/boxlite/src/kvm_smoke.c
 	RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=static" cargo build -p boxlite-vmm --example nested_linux --target x86_64-unknown-linux-gnu
 	python3 src/boxlite/tests/native_nested/bundle.py target/vmm/nested/probe target/vmm/nested/image target/x86_64-unknown-linux-gnu/debug/examples/nested_linux "$(VMM_KERNEL)"
+	@cargo test -p boxlite-hypervisor -p boxlite-vmm --lib --no-run
 	@cargo test -p boxlite --features native --test native_nested --no-run
+	timeout 60s cargo test -p boxlite-hypervisor --lib -- kvm_nested_vcpu_round_trips_and_rejects_missing_nested_state --ignored --test-threads=1 --nocapture
+	timeout 60s cargo test -p boxlite-vmm --lib -- snapshot::tests::restore::nested_kvm_export_restore_and_reexport --ignored --test-threads=1 --nocapture
 	NESTED_BUNDLE="$(CURDIR)/target/vmm/nested/image" timeout 180s cargo test -p boxlite --features native --test native_nested -- --ignored --test-threads=1 --nocapture
 
 # Keep the Runner and any orphaned VM descendants in a disposable user unit.

@@ -14,7 +14,7 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 use super::watchdog;
 
-/// Files `krun_check_nested_virt` reads on Linux to decide whether the loaded
+/// Files libkrun and the native VMM read on Linux to decide whether the loaded
 /// KVM module allows nesting. Absent on macOS, where the probe is a syscall.
 const NESTED_VIRT_PROBE_PATHS: [&str; 2] = [
     "/sys/module/kvm_intel/parameters/nested",
@@ -306,8 +306,8 @@ impl<'a> ShimSpawner<'a> {
         Ok(())
     }
 
-    /// Grant the confined shim the host files libkrun probes before enabling
-    /// nested virtualization. The caller passes the value from the VM request
+    /// Grant the confined shim the host files libkrun and the native VMM probe
+    /// for nested virtualization. The caller passes the value from the VM request
     /// it is about to serialize, which is the authority on what the shim runs.
     pub fn with_nested_virtualization(mut self, enabled: bool) -> Self {
         self.nested_virtualization = enabled;

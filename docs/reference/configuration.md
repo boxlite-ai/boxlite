@@ -300,7 +300,8 @@ processes. Both lists default to empty, preserving BoxLite's Docker-compatible
 
 ### `cpus: float`
 
-CPU allocation, default `1`, from `0.125` to `16` with the bundled kernel, in increments of `0.001`.
+CPU allocation defaults to `1`. The minimum is `0.125` with increments of `0.001`.
+See [CPU configuration](../guides/resource-limits.md#cpu-configuration) for engine limits.
 The guest sees `ceil(cpus)` virtual CPUs. The Linux jailer also tries to cap aggregate CPU time for the Box on the host.
 
 ```python

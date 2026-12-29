@@ -60,9 +60,15 @@ func NewService(cfg *PollerServiceConfig) (*Service, error) {
 }
 
 // A replacement Runner can inherit jobs assigned to a more capable binary.
-// Leave unsupported migrations for a worker that can finish their cleanup.
+// Leave unsupported jobs for a worker that can finish their cleanup.
 func (s *Service) canRecover(kind apiclient.JobType) bool {
 	switch kind {
+	case apiclient.JOBTYPE_UNKNOWN_DEFAULT_OPEN_API:
+		return false
+	case apiclient.JOBTYPE_RESIZE_BOX:
+		return slices.Contains(s.capabilities, dto.BoxResizeCapability)
+	case apiclient.JOBTYPE_MOUNT_VOLUME, apiclient.JOBTYPE_UNMOUNT_VOLUME:
+		return slices.Contains(s.capabilities, dto.RuntimeMountsCapability)
 	case apiclient.JOBTYPE_EXPORT_BOX, apiclient.JOBTYPE_IMPORT_BOX,
 		apiclient.JOBTYPE_ROLLBACK_EXPORT_BOX, apiclient.JOBTYPE_ROLLBACK_IMPORT_BOX,
 		apiclient.JOBTYPE_DISCARD_EXPORTED_BOX:

@@ -4,6 +4,20 @@
 
 package dto
 
+// BootLimits is supplied only by trusted create and start jobs. Both fields are
+// positive integers (zero means unset) and may exceed what the runtime can
+// reserve; the runtime enforces its technical ceiling.
+type BootLimits struct {
+	CPUs      uint64 `json:"cpus"`
+	MemoryMiB uint64 `json:"memoryMib"`
+}
+
+type StartBoxOptions struct {
+	BootLimits BootLimits        `json:"bootLimits"`
+	AuthToken  *string           `json:"authToken,omitempty"`
+	Metadata   map[string]string `json:"metadata,omitempty"`
+}
+
 // CreateBoxDTO carries two unrelated "user" fields. OsUser is a Daytona-era
 // provisioning label: it only ever became a DAYTONA_SANDBOX_USER env var for a
 // computer-use daemon that never read it, and nothing acts on it today.
@@ -14,8 +28,8 @@ type CreateBoxDTO struct {
 	FromVolumeId string `json:"fromVolumeId,omitempty"`
 	Image        string `json:"image" validate:"required"`
 	OsUser       string `json:"osUser" validate:"required"`
-	// CPU allocation in cores (0.125–16), in increments of 0.001; omitted means 1.
-	CpuQuota     *float64          `json:"cpuQuota,omitempty" validate:"omitempty,min=0.125,max=16"`
+	// CPU allocation in cores (at least 0.125), in increments of 0.001; omitted means 1.
+	CpuQuota     *float64          `json:"cpuQuota,omitempty" validate:"omitempty,min=0.125"`
 	GpuQuota     int64             `json:"gpuQuota" validate:"min=0"`
 	MemoryQuota  float64           `json:"memoryQuota" validate:"min=0.125"`
 	StorageQuota int64             `json:"storageQuota" validate:"min=1"`
@@ -50,7 +64,8 @@ type CreateBoxDTO struct {
 
 	// RequireExisting is internal to credential-bearing CREATE_BOX replays.
 	// It prevents a concurrent deletion from turning adoption into creation.
-	RequireExisting bool `json:"-"`
+	RequireExisting bool       `json:"-"`
+	BootLimits      BootLimits `json:"-"`
 } //	@name	CreateBoxDTO
 
 // Same outbound policy shape as CreateBoxDTO; an omitted field is left unchanged.
@@ -63,8 +78,8 @@ type UpdateNetworkSettingsDTO struct {
 type RecoverBoxDTO struct {
 	FromVolumeId string `json:"fromVolumeId,omitempty"`
 	OsUser       string `json:"osUser" validate:"required"`
-	// CPU allocation in cores (0.125–16), in increments of 0.001; omitted means 1.
-	CpuQuota     *float64          `json:"cpuQuota,omitempty" validate:"omitempty,min=0.125,max=16"`
+	// CPU allocation in cores (at least 0.125), in increments of 0.001; omitted means 1.
+	CpuQuota     *float64          `json:"cpuQuota,omitempty" validate:"omitempty,min=0.125"`
 	GpuQuota     int64             `json:"gpuQuota" validate:"min=0"`
 	MemoryQuota  float64           `json:"memoryQuota" validate:"min=0.125"`
 	StorageQuota int64             `json:"storageQuota" validate:"min=1"`

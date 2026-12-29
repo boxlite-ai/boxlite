@@ -204,7 +204,7 @@ Configuration options for creating a box.
 |-------|------|---------|-------------|
 | `image` | `string` | - | OCI image URI |
 | `rootfsPath` | `string` | - | Pre-prepared rootfs directory (alternative to image) |
-| `cpus` | `number` | `1` | CPU allocation (0.125–16, step 0.001); fractional values require a Linux execution host with the jailer enabled; see [resource limits](../../guides/resource-limits.md#cpu-configuration) |
+| `cpus` | `number` | `1` | CPU allocation (minimum 0.125, step 0.001); fractional values require a Linux execution host with the jailer enabled; see [resource limits](../../guides/resource-limits.md#cpu-configuration) |
 | `memoryMib` | `number` | `512` | Memory limit in MiB |
 | `diskSizeGb` | `number` | - | Container disk size in GB, never smaller than the image |
 | `workingDir` | `string` | `"/root"` | Working directory inside container |
@@ -380,6 +380,7 @@ Handle to a running or stopped box.
 | `execSync()` | `(cmd, args?, env?, user?, timeoutSecs?, workingDir?, maxOutputBytes?) => Promise<SyncExecResult>` | Execute non-interactive command synchronously with bounded output (native binding returns `JsSyncExecResult`, exported as `SyncExecResult`) |
 | `executions()` | `() => JsExecutionsHandle` | Live session inventory and recovery; never starts a box |
 | `stop()` | `() => Promise<void>` | Stop the box |
+| `resize()` | `(options?: ResizeOptions) => Promise<BoxResources>` | Resize CPU, memory, and/or root disk (or query current allocation when omitted) |
 | `metrics()` | `() => Promise<JsBoxMetrics>` | Get resource metrics |
 | `export()` | `(dest: string, options?: JsExportOptions \| null) => Promise<string>` | Export a `.boxlite` archive and return its path |
 
@@ -704,6 +705,7 @@ interface SimpleBoxOptions {
 | `exec()` | `(cmd, args[], env?, options?) => Promise<ExecResult>` | Execute with `ExecOptions` (set `sync: true` for bounded synchronous fast path) |
 | `executions()` | `() => Executions` | Live session namespace; an uncreated box lists nothing |
 | `stop()` | `() => Promise<void>` | Stop the box |
+| `resize()` | `(options?: ResizeOptions) => Promise<BoxResources>` | Resize CPU, memory, and/or root disk (or query current allocation when omitted) |
 | `[Symbol.asyncDispose]()` | `() => Promise<void>` | Async disposal |
 
 #### Example

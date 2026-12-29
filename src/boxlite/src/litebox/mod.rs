@@ -181,7 +181,6 @@ impl LiteBox {
     /// Retry the same target after a partial or uncertain result. The operation
     /// continues if the caller cancels its wait.
     pub async fn resize(&self, options: ResizeOptions) -> BoxliteResult<BoxResources> {
-        options.validate()?;
         let backend = Arc::clone(&self.box_backend);
         tokio::spawn(async move { backend.resize(options).await })
             .await

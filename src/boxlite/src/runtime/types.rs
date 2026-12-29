@@ -491,6 +491,11 @@ pub struct BoxInfo {
     /// Allocated memory in MiB.
     pub memory_mib: u32,
 
+    /// Configured or resized virtual root disk size in GiB. `None` when not
+    /// explicitly set and not reported by a remote server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_size_gb: Option<u64>,
+
     /// Guest privilege recorded at creation. `None` means a remote server did
     /// not report the mode; local metadata always contains the stored value.
     #[serde(default)]
@@ -595,6 +600,7 @@ impl BoxInfo {
                 .or(config.options.cpus)
                 .unwrap_or(f64::from(DEFAULT_CPUS)),
             memory_mib: state.effective_memory_mib(config.options.memory_mib),
+            disk_size_gb: state.disk_size_gb.or(config.options.disk_size_gb),
             privileged: Some(config.options.advanced.privileged),
             vmm: Some(config.engine_kind),
             network: Some(NetworkInfo::new(
@@ -634,6 +640,7 @@ impl PartialEq for BoxInfo {
             && self.image == other.image
             && self.cpus == other.cpus
             && self.memory_mib == other.memory_mib
+            && self.disk_size_gb == other.disk_size_gb
             && self.privileged == other.privileged
             && self.vmm == other.vmm
             && self.network == other.network

@@ -590,6 +590,7 @@ Shrink → set guest quota and online CPUs → retire vCPUs → set host quota �
 
 The SDK sends one guest request and skips the VMM resize when the rounded
 target matches the live vCPU count. The host quota applies only with the jailer enabled.
+`BoxInfo.disk_size_gb` reflects the effective root disk capacity alongside `cpus` and `memory_mib`.
 
 Use `bx.resize(ResizeOptions::default())` to read the last saved CPU allocation.
 Restart and disk copies use that allocation and preserve the original ceiling.
@@ -698,6 +699,7 @@ for disk-only export.
 
 Local Linux x86_64 native Boxes enable online memory resize automatically with an internal default ceiling of `min(boot_mib * 8, 32768)` MiB, rounded down to 128 MiB increments from boot RAM (for example, 512 MiB → 4096 MiB, 1024 MiB → 8192 MiB).
 When less than 128 MiB remains below the local ceiling, the Box keeps its boot RAM until the next cold start.
+Cloud uses the organization's effective single-Box limits at creation and cold start. A plan upgrade can require a restart to expand an existing VM's reservation.
 Use the [qualified BoxLite ELF kernel](../../../src/vmm/boot/README.md) and a guest agent with memory observation and container cgroup limit update support.
 
 A custom kernel without automatic memory onlining can still boot normally when there is no prior completed resize target to restore; calling `resize` with a `memory_mib` target returns `Unsupported`.

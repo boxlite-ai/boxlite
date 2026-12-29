@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"os/exec"
 	"os/user"
@@ -875,7 +876,8 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 			startSpan.End()
 			return bx.ID(), "", err
 		}
-		if err := bx.Start(startSpanCtx); err != nil {
+		cpus, memoryMiB := bootReservation(boxDto.BootLimits)
+		if err := bx.StartWithLimits(startSpanCtx, cpus, memoryMiB); err != nil {
 			startSpan.RecordError(err)
 			startSpan.SetStatus(codes.Error, "box start failed")
 			startSpan.End()
@@ -995,8 +997,16 @@ func boxLookupError(err error) error {
 	return err
 }
 
+// bootReservation narrows a job's boot limits to the widths the SDK reservation
+// takes. A value beyond a width is capped there, not rejected: the runtime
+// applies its own technical ceiling. Zero stays zero, which selects the local
+// default.
+func bootReservation(limits dto.BootLimits) (uint8, uint32) {
+	return uint8(min(limits.CPUs, math.MaxUint8)), uint32(min(limits.MemoryMiB, math.MaxUint32))
+}
+
 // Start starts a stopped box and returns the runtime version.
-func (c *Client) Start(ctx context.Context, boxId string, authToken *string, metadata map[string]string) (string, error) {
+func (c *Client) Start(ctx context.Context, boxId string, opts dto.StartBoxOptions) (string, error) {
 	// Same boundary check as Create: Start replays the volume mount record
 	// write from metadata and looks the box up by name, so a
 	// traversal-shaped id is rejected before any of that runs.
@@ -1010,7 +1020,7 @@ func (c *Client) Start(ctx context.Context, boxId string, authToken *string, met
 	}
 	defer operation.Close()
 	ctx = context.WithoutCancel(ctx)
-	if err := c.ensureVolumeMountsFromMetadata(ctx, boxId, metadata); err != nil {
+	if err := c.ensureVolumeMountsFromMetadata(ctx, boxId, opts.Metadata); err != nil {
 		if isFilestoreVolumePreparationError(err) {
 			return "", err
 		}
@@ -1028,7 +1038,8 @@ func (c *Client) Start(ctx context.Context, boxId string, authToken *string, met
 	if err := observation.Before(ctx, bx); err != nil {
 		return "", err
 	}
-	if err := bx.Start(ctx); err != nil {
+	cpus, memoryMiB := bootReservation(opts.BootLimits)
+	if err := bx.StartWithLimits(ctx, cpus, memoryMiB); err != nil {
 		return "", classifyMountStartError(err)
 	}
 	observation.After(ctx, bx)

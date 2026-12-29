@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -81,7 +82,7 @@ func (b *checkpointBackend) ExportCheckpoint(ctx context.Context, boxID, directo
 	return checkpoint.CaptureResult{ArchivePath: archive, PinnedImage: "example/app@sha256:" + strings.Repeat("a", 64)}, err
 }
 
-func (b *checkpointBackend) Start(context.Context, string, *string, map[string]string) (string, error) {
+func (b *checkpointBackend) Start(context.Context, string, dto.StartBoxOptions) (string, error) {
 	if b.start != nil {
 		b.start()
 	}

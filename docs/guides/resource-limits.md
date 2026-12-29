@@ -36,7 +36,9 @@ without applying stored membership quotas and leaves validation to the server.
 Quota reads have a 10-second timeout and do not show loading or error toasts.
 REST and SDK creation requests are independently
 checked by the server; over-limit requests return HTTP 400.
-The REST maximum is `cpus=16`, `memory_mib=32768`, `disk_size_gb=100`.
+Cloud uses the organization's effective per-Box quotas for creation and growth.
+For example, a 32-core grant allows a request for 24 cores on Native. The
+bundled libkrun kernel supports only 16 vCPUs even with the same grant.
 `memory_mib` uses binary MiB; disk uses GiB despite the historical `disk_size_gb` name.
 
 Canceling renewal retains the higher limits until the paid period ends. Payment
@@ -110,7 +112,8 @@ Fractional allocations round up only the guest topology; information queries ret
 They do not reserve physical cores or guarantee latency.
 macOS supports integer allocations and uses the guest vCPU count to size them.
 
-**Range:** `0.125` to `16`, in increments of `0.001`, with the bundled guest kernel.
+**Range:** Start at `0.125` in increments of `0.001`. Native supports up to
+64 vCPUs and the bundled libkrun kernel supports up to 16.
 Zero, negatives, non-finite values, and excessive precision are rejected.
 A custom kernel may allow up to `255`; the derived integer topology must fit the kernel's existing CPU ceiling.
 Existing boxes created above the bundled kernel's ceiling still load and start with the existing warning.
@@ -160,7 +163,7 @@ A successful fractional create must return exactly the requested allocation.
 Missing, rounded, or changed values produce an `Unsupported` error containing the created Box ID; inspect or remove that Box before retrying.
 The SDK never retries creation by rounding or dropping the value; ordinary HTTP failures retain their original error classification.
 Other features may still use `/config`.
-BoxLite Cloud accepts `cpus` from `0.125` to `16` in increments of `0.001`, subject to the organization's per-Box limit.
+After a plan downgrade, existing Boxes can keep or reduce allocations above the new quota.
 The dashboard's Custom CPU input accepts three decimal places and adjusts by `0.1`; invalid input blocks creation.
 Older Cloud servers may reject fractional values.
 

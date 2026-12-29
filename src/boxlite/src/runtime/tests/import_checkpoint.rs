@@ -157,6 +157,12 @@ fn checkpoint_manifest_is_checked_before_archive_members_are_extracted() {
     let mut nested = valid.clone();
     nested.box_options.advanced.nested_virtualization = true;
 
+    let mut nested_non_native = nested.clone();
+    nested_non_native.box_options.advanced.vmm = Some(VmmKind::Libkrun);
+
+    let mut nested_wrong_platform = nested.clone();
+    nested_wrong_platform.memory_checkpoint.platform = "darwin-arm64-hvf".into();
+
     for (manifest, policy, expected_kind) in [
         (
             &empty_disk_checksum,
@@ -168,6 +174,7 @@ fn checkpoint_manifest_is_checked_before_archive_members_are_extracted() {
         (&bad_state_prefix, ArchiveImportPolicy::Trusted, "storage"),
         (&bad_memory_prefix, ArchiveImportPolicy::Trusted, "storage"),
         (&valid, ArchiveImportPolicy::UntrustedRemote, "unsupported"),
+        (&nested, ArchiveImportPolicy::UntrustedRemote, "unsupported"),
         (&wrong_engine, ArchiveImportPolicy::Trusted, "unsupported"),
         (&wrong_platform, ArchiveImportPolicy::Trusted, "unsupported"),
         (
@@ -175,7 +182,16 @@ fn checkpoint_manifest_is_checked_before_archive_members_are_extracted() {
             ArchiveImportPolicy::Trusted,
             "unsupported",
         ),
-        (&nested, ArchiveImportPolicy::Trusted, "unsupported"),
+        (
+            &nested_non_native,
+            ArchiveImportPolicy::Trusted,
+            "unsupported",
+        ),
+        (
+            &nested_wrong_platform,
+            ArchiveImportPolicy::Trusted,
+            "unsupported",
+        ),
     ] {
         write_corrupt_tail_archive(&archive_path, &manifest.to_json_bytes().unwrap());
         let err = extract_and_validate_with_platform(&archive_path, &layout, policy, TEST_PLATFORM)
@@ -188,18 +204,52 @@ fn checkpoint_manifest_is_checked_before_archive_members_are_extracted() {
         assert_eq!(std::fs::read_dir(layout.temp_dir()).unwrap().count(), 0);
     }
 
-    // Without platform override, Linux x86_64 native passes preflight and hits the corrupt tar tail;
-    // other builds remain fail-closed with Unsupported.
-    write_corrupt_tail_archive(&archive_path, &valid.to_json_bytes().unwrap());
-    let err = extract_and_validate(&archive_path, &layout).unwrap_err();
-    if cfg!(all(
-        feature = "native",
-        target_os = "linux",
-        target_arch = "x86_64"
-    )) {
-        assert!(matches!(err, BoxliteError::Storage(_)), "{err:?}");
-    } else {
-        assert!(matches!(err, BoxliteError::Unsupported(_)), "{err:?}");
+    // Trusted native nested archive is rejected on non-Linux-x86_64 platforms
+    // even when manifest.memory_checkpoint.platform matches the override, and
+    // passes preflight on linux-x86_64-kvm (hitting the corrupt tar tail).
+    write_corrupt_tail_archive(
+        &archive_path,
+        &nested_wrong_platform.to_json_bytes().unwrap(),
+    );
+    let err = extract_and_validate_with_platform(
+        &archive_path,
+        &layout,
+        ArchiveImportPolicy::Trusted,
+        "darwin-arm64-hvf",
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, BoxliteError::Unsupported(ref msg) if msg.contains("nested virtualization")),
+        "{err:?}"
+    );
+    assert_eq!(std::fs::read_dir(layout.temp_dir()).unwrap().count(), 0);
+
+    write_corrupt_tail_archive(&archive_path, &nested.to_json_bytes().unwrap());
+    let err = extract_and_validate_with_platform(
+        &archive_path,
+        &layout,
+        ArchiveImportPolicy::Trusted,
+        TEST_PLATFORM,
+    )
+    .unwrap_err();
+    assert!(matches!(err, BoxliteError::Storage(_)), "{err:?}");
+    assert_eq!(std::fs::read_dir(layout.temp_dir()).unwrap().count(), 0);
+
+    // Without platform override, Linux x86_64 native passes preflight (for both
+    // non-nested and nested archives) and hits the corrupt tar tail; other
+    // builds remain fail-closed with Unsupported.
+    for manifest in [&valid, &nested] {
+        write_corrupt_tail_archive(&archive_path, &manifest.to_json_bytes().unwrap());
+        let err = extract_and_validate(&archive_path, &layout).unwrap_err();
+        if cfg!(all(
+            feature = "native",
+            target_os = "linux",
+            target_arch = "x86_64"
+        )) {
+            assert!(matches!(err, BoxliteError::Storage(_)), "{err:?}");
+        } else {
+            assert!(matches!(err, BoxliteError::Unsupported(_)), "{err:?}");
+        }
     }
 }
 

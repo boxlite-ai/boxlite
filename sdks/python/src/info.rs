@@ -395,6 +395,8 @@ pub(crate) struct PyBoxInfo {
     #[pyo3(get)]
     pub(crate) memory_mib: u32,
     #[pyo3(get)]
+    pub(crate) disk_size_gb: Option<u64>,
+    #[pyo3(get)]
     pub(crate) privileged: Option<bool>,
     #[pyo3(get)]
     pub(crate) vmm: Option<String>,
@@ -427,6 +429,7 @@ impl PyBoxInfo {
             "cpus": boxlite::runtime::cpu_count::serialize(&self.cpus, serde_json::value::Serializer)
                 .unwrap_or(serde_json::Value::Null),
             "memory_mib": self.memory_mib,
+            "disk_size_gb": self.disk_size_gb,
             "privileged": self.privileged,
             "vmm": self.vmm,
             "network": network,
@@ -465,6 +468,7 @@ impl From<BoxInfo> for PyBoxInfo {
             image: info.image,
             cpus: info.cpus,
             memory_mib: info.memory_mib,
+            disk_size_gb: info.disk_size_gb,
             privileged: info.privileged,
             vmm: info.vmm.map(|v| v.as_str().to_string()),
             network: info.network.map(PyNetworkInfo::from),
@@ -500,6 +504,7 @@ mod tests {
             image: "alpine:latest".to_string(),
             cpus: 2.0,
             memory_mib: 512,
+            disk_size_gb: None,
             privileged: None,
             vmm: None,
             network,

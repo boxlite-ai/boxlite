@@ -25,7 +25,7 @@ mod volumes;
 use crate::advanced_options::{
     PyAdvancedBoxOptions, PyContainerCapabilities, PyHealthCheckOptions, PySecurityOptions,
 };
-use crate::box_handle::PyBox;
+use crate::box_handle::{PyBox, PyBoxResources};
 use crate::domains::{PyDomain, PyDomainHandle, PyDomainList, PyDomainTarget};
 use crate::exec::{
     PyExecStderr, PyExecStdin, PyExecStdout, PyExecution, PyExecutionInfo, PySyncExecResult,
@@ -72,6 +72,7 @@ fn boxlite_python(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyContainerCapabilities>()?;
     m.add_class::<PyBoxlite>()?;
     m.add_class::<PyBox>()?;
+    m.add_class::<PyBoxResources>()?;
     m.add_class::<mounts::PyMountHandle>()?;
     m.add_class::<mounts::PyMountOptions>()?;
     m.add_class::<mounts::PyMountInfo>()?;

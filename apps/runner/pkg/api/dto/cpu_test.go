@@ -21,6 +21,8 @@ func TestFractionalCPURequest(t *testing.T) {
 		{`{"cpuQuota":1.5}`, 1.5},
 		{`{"cpuQuota":2}`, 2},
 		{`{"cpuQuota":16}`, 16},
+		{`{"cpuQuota":64}`, 64},
+		{`{"cpuQuota":1024.125}`, 1024.125},
 	} {
 		t.Run(tc.raw, func(t *testing.T) {
 			var create CreateBoxDTO
@@ -41,7 +43,7 @@ func TestFractionalCPURequest(t *testing.T) {
 			}
 		})
 	}
-	for _, n := range []float64{0, -1, 0.124, 0.1251, 16.001, math.NaN(), math.Inf(1), math.Inf(-1)} {
+	for _, n := range []float64{0, -1, 0.124, 0.1251, math.NaN(), math.Inf(1), math.Inf(-1)} {
 		if _, err := CPUAllocation(&n); err == nil {
 			t.Errorf("accepted %v", n)
 		}
