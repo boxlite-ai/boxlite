@@ -82,7 +82,7 @@ The proxy endpoint is not the business destination and cannot substitute for it 
 | Approved candidate | Literal IP that passed candidate checks; a connector must not resolve the business hostname again. |
 | Connection address | Literal socket destination after the applicable NAT mapping; distinct from the policy address. |
 | Port and protocol | Actual business destination port and transport protocol, independent of an upstream proxy's listening port. |
-| Registration revision | Separate identity of the selected proxy registration, when proxy routing is supported; never a credential. |
+| Registration ID | Stable organization proxy identity, independent of installed credentials and boot identity. |
 
 Ordinary TCP, hostname-inspected TCP, and secrets MITM must use the same selected transport after their applicable checks.
 Reuse the existing `resolveFunc`, `dialFunc`, `upstreamDial`, and `egressDialer` seams.
@@ -90,8 +90,9 @@ Retries check candidates individually and share one bounded setup deadline; canc
 
 Transport failure does not select a different route implicitly.
 
-The local host alias keeps its existing direct NAT behavior.
-A future remote transport must reject that alias unless it defines an explicit safe mapping; translated loopback is not the proxy server's equivalent destination.
+An unbound Box keeps the local host alias and its direct NAT mapping.
+A bound Box rejects TCP and UDP to that alias before forwarding.
+Loopback on a remote proxy would reach a different host.
 
 ### TCP transport implementation
 
@@ -101,7 +102,16 @@ The selected `connectFunc` receives this target after the applicable checks.
 Its error is returned without selecting the direct socket dialer; an unset connector selects the existing direct transport.
 Configure resolver and transport seams before installing the forwarder. Policy replacement recompiles the filter and retains the same resolver, socket dialer, and connector. An established flow continues with the dialer captured when it started.
 
-Initial unrestricted TCP also installs this boundary; unrestricted UDP delegates to the upstream forwarder.
+Initial unrestricted TCP also installs this boundary.
+
+Both families use UDPProxy after policy checks. IPv4 uses the upstream forwarder and IPv6 supplies a connected endpoint with source and peer checks. Idle flows expire after 90 seconds.
+
+There is no per-Box UDP flow quota or shared reply queue. Each active flow uses host memory and a socket. A failed dial drops that datagram and a later datagram can retry.
+
+The switch checks the current NIC state before each write and retry, including paced writes. A disable cannot recall a write already handed to the device. A delayed reply can reach the Guest after a quick disable and re-enable.
+
+IPv6 route probes run outside the shared writer lock. An unpaced device write that holds the lock can delay both address families until the device accepts the frame or disconnects.
+
 Address setup and controlled hostname resolution each use a bounded setup context, including candidate retries and MITM redials.
 
 The guest-stack transport tests consume the shared NAT and hostname examples, relay HTTP/TLS bytes to test-owned listeners, and verify refused targets never enter the connector.
@@ -115,7 +125,8 @@ Denying `example.org:443` blocks UDP on port 443 even to other destinations, bec
 It also blocks TCP on that port when inspection cannot establish a name.
 
 On replacement, gvproxy accepts up to 64 rules per list and checks denials before grants, including the port when specified.
-TCP can use TLS SNI or an HTTP Host header as evidence for a hostname rule. UDP uses address and port rules.
+TCP can use TLS SNI or an HTTP Host header as evidence for a hostname rule.
+UDP has no such evidence, so a hostname denial blocks UDP on every port it covers.
 
 When an unmarked startup list contains `api_internal.example`, the bridge matches that spelling in HTTP Host on 80 and TLS SNI on 443.
 New rules reject underscores. IP literals in either header cannot satisfy a hostname rule.
@@ -123,11 +134,177 @@ New rules reject underscores. IP literals in either header cannot satisfy a host
 An unmarked startup list retains the historical interpretation of `example.com:443` as a bare name on HTTP port 80 and TLS port 443.
 An explicit `deny_net` list, even an empty one, marks strict startup rules. A replacement also parses the port strictly, so the same rule cannot grant port 80.
 
+### Guest dual stack
+
+The host supplies the network scope to the shim. For a pending dual-stack
+link, the runtime waits for Guest network setup and link confirmation
+before initializing the container.
+
+```mermaid
+sequenceDiagram
+    participant Host
+    participant Shim
+    participant Runtime
+    participant Guest
+    Host->>Shim: Supply managed network scope
+    Runtime->>Shim: Inspect the pending link
+    Shim-->>Runtime: Return IPv6 configuration
+    Runtime->>Guest: Initialize with IPv6 address and route
+    Guest-->>Runtime: Report successful setup
+    Runtime->>Shim: Confirm the link
+    Shim-->>Runtime: Acknowledge confirmation
+    Runtime->>Guest: Initialize the container
+```
+
+Stop uses the recorded process identity without requiring network access.
+A recovered managed update verifies process identity, Box ID, scope version,
+stage and Runner prefixes under the Box lock. Disable checks ownership
+without requiring a working IPv6 route.
+
+If a host gains IPv6, an existing IPv4 shim without a pending or confirmed
+native link can still accept IPv4 updates and disable requests. It rejects
+enabled policies containing native IPv6 prefixes. A new dual-stack launch
+requires matching prefixes and Guest confirmation.
+
+A local memory restore checks the installed address and route with a fresh
+Guest ping challenge. Old or mismatched replies leave native IPv6 closed.
+Managed memory restores lack a verified source kernel digest and use IPv4.
+
+After a local restore without Guest confirmation, a recovered handle can
+still replace IPv4 rules, disable networking and re-enable IPv4. The bridge
+checks the active policy and its replacement under the same lock.
+
+When IPv6 routing is unavailable, disable networking before replacing an
+active native policy. To re-enable with IPv4 only, send the IPv4 rules and
+explicitly clear any retained denials with `deny_net: []`. The Runner still
+needs extended policy support for that request.
+
+If SQLite confirms a failed save, the Runtime attempts to restore the prior
+policy once. A private pre-apply IPv6 rejection during that replay allows
+one local disable while holding the lock. The update still fails and the
+saved policy remains unchanged.
+
+An unavailable IPv6 route can leave an IPv4-only Guest usable. The host
+probe alone cannot authorize policy placement. Check the Runner's advertised
+capabilities and the Guest link separately.
+
+## Managed proxy routes
+
+The host can start a proxy-capable bridge with a separate private route.
+Install DNS handlers and packet ownership checks before attaching the guest.
+An unbound bridge uses the ordinary policy and direct transport.
+
+A proxy change uses the host control socket's outbound PUT.
+It includes the boot identity, previous proxy attempt, fresh attempt and explicit route.
+An omitted route is invalid. A null route stages an unbind.
+
+The bridge cancels unfinished lookups and dials when the route changes.
+An upstream tunnel alone does not establish a guest TCP stream.
+The bridge checks the route after the guest handshake and closes both endpoints if the old route has retired.
+
+Established TCP streams keep their original transport. A new flow uses the replacement.
+An application can retry an interrupted connection, but the bridge never retries directly after a proxy failure.
+
+Each upstream dial needs fresh permission, even through a callback retained by an established stream.
+If a managed interface change fails, the bridge blocks input and forwarding until recovery succeeds.
+This also applies when both the requested and previous policies enabled networking.
+
+### Destinations and authentication
+
+Check the business address and port against the active rules before opening a tunnel.
+Only a confirmed dual-stack link can forward native IPv6 destinations.
+Validate the Runner's actual socket against the selected proxy or relay address.
+
+Resolve proxy hostnames separately on each new connection.
+Filter every result and dial a permitted public literal while retaining the registered TLS name.
+The [address examples](../../../tests/fixtures/outbound/proxy-contract-v1.json) cover special ranges and protected networks.
+
+Use HTTPS when sending credentials.
+HTTP CONNECT and SOCKS5 username/password authentication expose recoverable credentials on the connection from the host to the proxy.
+The host returns only route identity, policy, gate state and bounded diagnostics in its receipt.
+
+### DNS and UDP
+
+The tap service binds the gateway's UDP and TCP port 53 sockets once.
+On managed launches it hands both sockets to the bridge before starting any readers.
+The tap service owns the local zone table and serves its add and list endpoints in both modes.
+
+```mermaid
+flowchart LR
+    Tap[Tap DNS service] -->|Bind once| Sockets[UDP and TCP port 53]
+    Sockets -->|Ordinary launch| Ordinary[Tap readers]
+    Sockets -->|Managed launch| Managed[Bridge readers]
+    Ordinary --> Matcher[Tap zone matcher]
+    Managed --> Matcher
+    Matcher -->|Read| Zones[Tap zone table]
+    Control[Tap add and list handlers] -->|Update or read| Zones
+```
+
+The first matching local zone handles A and AAAA queries for the zone itself and its descendants.
+The root zone matches every name.
+An IPv4 record or default address yields an empty successful AAAA answer, while a missing name without a default yields NXDOMAIN.
+
+Direct IPv4 and IPv6 queries each hold a slot in the instance's lookup limit.
+One answer can reach the caller while the other query is still stopping.
+Retirement waits for both workers to return and discards canceled answers.
+
+Each DNS message keeps its route through the reply write, including local answers and temporary failures during a switch.
+Retirement cancels unfinished lookups and waits for admitted writes before transferring the shared socket to the next route.
+
+For example, a direct lookup can return IPv4 while its IPv6 worker is stopping.
+
+```mermaid
+sequenceDiagram
+    participant Caller as Direct lookup
+    participant A as IPv4 worker
+    participant B as IPv6 worker
+    participant Route as Route controller
+    Caller->>A: Start with one slot
+    Caller->>B: Start with one slot
+    A-->>Caller: Release slot and return address
+    Caller->>B: Cancel at family deadline
+    Note over Caller,B: Caller returns IPv4 while IPv6 still holds its slot
+    Route->>Route: Stop admitting old work and cancel unfinished lookups
+    alt Workers and writers drain in time
+        B-->>Route: Discard late result, release slot and leave old route
+        Route->>Route: Finish other checks, transfer UDP ownership and confirm
+    else Drain fails
+        Route->>Route: Keep old owner and block traffic
+    end
+```
+
+For external names, an unbound Cloud Box uses the Runner’s configured resolver.
+Bound external DNS uses DNS over HTTPS through the selected proxy.
+Failure never falls back to a direct query.
+
+Omit `outbound_udp` for an unbound launch to keep UDP direct.
+An explicit mode requires a proxy binding.
+A bound bridge blocks external UDP by default.
+
+Explicit proxy UDP uses SOCKS5 UDP ASSOCIATE or CONNECT-UDP.
+A matching host release opens the relay after persistence.
+
+Managed traffic shares the ordinary UDP forwarder and its 90-second idle timeout.
+The relay marks replies with their original route before fragmentation.
+The guest writer rejects sealed routes even when a queued datagram has the same addresses and ports as the new route.
+
+Direct access after unbind also requires explicit confirmation.
+A matching `settle_unbind` clears only the unbind requirement.
+If boot recovery is still active, traffic stays blocked until a matching `release`.
+
+A stale release cannot open a successor's gate.
+The bridge discards queued old replies, including fragments, up to the guest socket write.
+The guest may read a frame already handed to the socket before the switch.
+
+The Go build, tests and vet share the same pinned packet ownership patches.
+Run `make test:unit:gvproxy` after changing either dependency.
+Check that both IP families preserve ownership through fragmentation and that queued frames cannot cross a switch.
+
 ## Configuration boundary
 
 The current policy shape is `{ "mode": "enabled" | "disabled", "allow_net": [...] }`.
 An omitted `allow_net` has the existing empty-list meaning; disabled mode rejects a nonempty allowlist.
-This foundation preserves the current rule grammar and does not increase rule limits or enable IPv6 forwarding.
+Enabling a dual-stack link leaves this public rule grammar and its limits unchanged.
 
 Configuration contains user policy only.
 Application status, platform constraints, and proxy authentication material belong outside the public policy object.
@@ -252,6 +429,10 @@ closed until a successful enable.
 An older Runtime can retry a failed NIC change without sending `deny_net` only when both the previous and attempted policies omitted it.
 If either supplied a list, even `[]`, the bridge requires an explicit list on retry.
 
+An unbound managed Box follows the same retry rule after an ordinary NIC failure.
+A cancelled application, failed drain or failed proxy change cannot grant this retry.
+An ordinary PUT cannot bypass an active binding, a pending unbind or a closed recovery gate.
+
 ## Backend migration
 
 Rust 0.16.4 callers must migrate to [ordinary updates](../../guides/networking.md#migrating-rust-callers-from-0164).
@@ -303,3 +484,92 @@ sequenceDiagram
         W-->>R: Release last share after cleanup
     end
 ```
+
+## Organization proxy storage
+
+Each organization proxy has a stable registration ID and one current endpoint.
+Replacing credentials requires both the ID and the intended URL.
+Recreating a name gives it a different ID, so a stale credential write fails.
+
+Changing an authenticated endpoint requires a new credential or explicit clearing.
+Public records expose only a credential presence flag.
+A running Box keeps its installed configuration until rebind or restart.
+
+The [storage schema](platform/schema.md#outbound_proxy_registration-and-outbound_proxy_key) binds each Box to a registration in its own organization.
+A Box or retained checkpoint prevents deletion of that registration.
+The bridge checks registration ID and boot identity independently of password changes.
+
+### Concurrent credential edits
+
+Each replacement supplies a registration ID, endpoint and login.
+Clearing a login or editing only the URL targets the current owner of the name.
+An authenticated endpoint change requires an explicit replacement or clear.
+
+```mermaid
+sequenceDiagram
+    participant A as Editor with old ID
+    participant D as PostgreSQL
+    participant B as Second editor
+    A->>D: Begin transaction
+    B->>D: Delete old registration and commit
+    B->>D: Recreate name with new ID and commit
+    A->>D: Lock registration by organization and name
+    D-->>A: New ID
+    A->>D: Roll back before encryption (409)
+    B->>D: Begin, lock and check new ID
+    B->>D: Share-lock active writer
+    B->>B: Encrypt for this ID and endpoint
+    B->>D: Save endpoint and envelope together, commit
+```
+
+If the first editor locks the row first, deletion waits for that transaction.
+Edits to the same identity commit in lock order.
+A rejected replacement leaves the new registration untouched.
+
+### Database upgrades
+
+Use the [migration checklist](../../../apps/api/src/migrations/README.md#organization-proxies) before deploying to a database with preview artifacts.
+
+Listing requires `read:proxies`.
+Creating, editing and deleting require `write:proxies`.
+The migration grants neither permission to existing principals.
+
+### Credential rotation
+
+Initialize an empty registry with one writer. Keep it configured even after deleting every registration.
+Distribute one fresh key and ID to every replica before switching writers.
+
+The switch verifies the previous writer and waits for saves holding its row lock.
+Whenever a save finds no active row, it repeats the lookup once in the same transaction before encrypting.
+This retry also applies when the lookup did not wait for a lock.
+
+A second empty result or a missing active key on the API replica fails the save with HTTP 503.
+The stored credential stays intact. Retry on a replica that has the current key ring.
+
+| Step | Key rotation | Credential save |
+| --- | --- | --- |
+| 1 | Deactivate A and insert B in one transaction. | |
+| 2 | Hold the uncommitted change. | Request a shared lock on A and wait. |
+| 3 | Commit B as the active writer. | Skip inactive A. The first lookup cannot see B. |
+| 4 | | Repeat the lookup in the same transaction and lock B. |
+| 5 | | Encrypt once with B, save and commit. |
+
+Keep both keys available until re-encryption and the rollback window are complete.
+Retire only inactive, unreferenced keys.
+
+Platform key rotation leaves installed routes and upstream passwords unchanged.
+Running Boxes need no restart.
+Never reuse retired key material under another ID, since the registry cannot detect reuse after removal.
+
+### Rotation budget
+
+For random nonces, cap encryption at [2³² invocations per key across all instances](https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-38d.pdf#page=29).
+Operators must verify the aggregate limit before enabling credential writes.
+The application holds no usage counter.
+
+Include every replica during rollout, retries, failed commits, duplicate creates and administrative re-encryption.
+Budget prior use, bursts and in-flight calls separately.
+A per-organization request limit cannot establish the total.
+
+Choose a rotation date that keeps the worst-case total below the cap through the maximum cutover delay.
+If the bound is unknown or rotation may run late, operators must pause credential writes and re-encryption while keeping readers available.

@@ -112,7 +112,7 @@ fn test_secret_debug_never_leaks_value() {
     let debug = format!("{:?}", secret);
     assert!(
         !debug.contains(test_value),
-        "Secret Debug must not contain the value, got: {debug}"
+        "Secret Debug exposed the value"
     );
     assert!(debug.contains("[REDACTED]"));
 
@@ -120,7 +120,7 @@ fn test_secret_debug_never_leaks_value() {
     let display = format!("{}", secret);
     assert!(
         !display.contains(test_value),
-        "Secret Display must not contain the value, got: {display}"
+        "Secret Display exposed the value"
     );
     assert!(display.contains("[REDACTED]"));
 
@@ -132,7 +132,7 @@ fn test_secret_debug_never_leaks_value() {
     let opts_debug = format!("{:?}", opts);
     assert!(
         !opts_debug.contains(test_value),
-        "BoxOptions Debug must not leak secret values, got: {opts_debug}"
+        "BoxOptions Debug exposed a secret value"
     );
 }
 

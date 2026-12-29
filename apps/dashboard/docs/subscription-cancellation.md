@@ -2,7 +2,7 @@
 
 ## Customer flow
 
-Organization owners can cancel from Billing Overview's Active Plan panel or the current plan in Plans. Both entries open the same FormDialog.
+Organization owners can cancel beside **View plans** in Billing Overview's **Subscribed Plan** panel or from the current plan in Plans. Both entries open the same FormDialog.
 
 Confirmation states the current organization, plan and server-provided cycle end. Paid quota remains available until that boundary.
 

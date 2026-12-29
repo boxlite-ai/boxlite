@@ -37,7 +37,8 @@ pub type ModelLog = Arc<Mutex<Vec<String>>>;
 
 /// Answer chat completions, keyed on the last user text: SLOW streams one
 /// chunk per second for a minute, READ <file> calls the `read` tool on that
-/// file, ASK calls the `question` tool, and anything else answers
+/// file, RUN <command> calls the `shell` tool, REFUSE is an HTTP 400, ASK calls
+/// the `question` tool, and anything else answers
 /// `pong: <text>`. After a tool result it answers `after tool`, naming a
 /// `SECRET` the result contained.
 async fn serve_fake_model(listener: TcpListener, log: ModelLog) {
@@ -92,6 +93,15 @@ async fn answer_completion(mut stream: TcpStream, log: ModelLog) {
             .await;
         return;
     }
+    if prompt == "REFUSE" {
+        let error = json!({ "error": { "message": "refused by the fake model" } }).to_string();
+        let head = format!(
+            "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            error.len()
+        );
+        let _ = stream.write_all(format!("{head}{error}").as_bytes()).await;
+        return;
+    }
     let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
     if stream.write_all(head.as_bytes()).await.is_err() {
         return;
@@ -111,6 +121,9 @@ async fn answer_completion(mut stream: TcpStream, log: ModelLog) {
         (vec![text(reply), stop], Duration::ZERO)
     } else if let Some(file) = prompt.strip_prefix("READ ") {
         (tool_call("read", json!({ "path": file })), Duration::ZERO)
+    } else if let Some(command) = prompt.strip_prefix("RUN ") {
+        let input = json!({ "command": command, "description": "Run it" });
+        (tool_call("shell", input), Duration::ZERO)
     } else if prompt.contains("ASK") {
         let question = json!({ "questions": [{ "question": "Pick one", "header": "Choice",
             "options": [{ "label": "A", "description": "first" }, { "label": "B", "description": "second" }] }] });

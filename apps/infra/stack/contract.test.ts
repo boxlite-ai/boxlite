@@ -719,7 +719,8 @@ test('a billing URL is advertised only where a billing service answers', () => {
   for (const route of redirectedRoutes) {
     // extractSection excludes its end marker, so the closer is matched by the marker itself.
     const routeLine = extractSection(app, `getRouteSubPath(RoutePath.${route})`, '/>')
-    assert.match(routeLine, /element=\{<Navigate to=\{RoutePath\.BILLING\} replace $/)
+    const destination = route === 'BILLING_WALLET' ? '`${RoutePath.BILLING}?tab=wallet`' : 'RoutePath.BILLING'
+    assert.ok(routeLine.endsWith(`element={<Navigate to={${destination}} replace `), routeLine)
   }
   const hiddenRoutes = extractSection(app, 'const HIDDEN_DASHBOARD_ROUTES = [', ']')
   for (const route of redirectedRoutes) {

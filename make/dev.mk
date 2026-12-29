@@ -42,6 +42,14 @@ dev\:c: $(if $(SETUP_DONE),,runtime\:debug)
 	@echo "   Library: target/debug/libboxlite.{dylib,so,a}"
 	@echo "   Header:  sdks/c/include/boxlite.h"
 
+# Blood confines package C sources to their own headers. Build against the
+# generated SDK header here so downloaded packages only need the libraries.
+BLOOD_LIB_DIR := $(abspath $(or $(CARGO_TARGET_DIR),$(PROJECT_ROOT)/target))/debug
+dev\:blood: dev\:c
+	@MACOSX_DEPLOYMENT_TARGET="$${MACOSX_DEPLOYMENT_TARGET:-15.0}" $(CC) -std=c11 -O2 -fPIC \
+		-Isdks/c/include -c sdks/blood/bridge.c -o "$(BLOOD_LIB_DIR)/boxlite_blood.o"
+	@$(AR) rcs "$(BLOOD_LIB_DIR)/libboxlite_blood.a" "$(BLOOD_LIB_DIR)/boxlite_blood.o"
+
 # Build Node.js SDK locally with napi-rs (debug mode)
 dev\:node: $(if $(SETUP_DONE),,runtime\:debug)
 	@cd sdks/node && npm install --silent && npm run build:native && npm run build

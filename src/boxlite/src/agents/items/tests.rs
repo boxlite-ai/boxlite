@@ -50,7 +50,7 @@ fn read_all(records: &[(&str, Vec<AgentItem>)], page_size: u32) -> Vec<Vec<Strin
             }
         }
         let page = page.finish(consumed < records.len()).unwrap();
-        assert!(json_size(&page.items) <= MAX_PAGE_BYTES + page.items.len() + 2);
+        assert!(json_size(&page.items) <= MAX_ITEMS_BYTES + page.items.len() + 2);
         pages.push(page.items.into_iter().map(|item| item.id).collect());
         page_token = page.next_page_token;
         if page_token.is_none() {
@@ -210,6 +210,7 @@ fn bad_paging_is_refused() {
         cursor: None,
         record: "gone".into(),
         remaining: 0,
+        listed_turn: None,
     }
     .encode();
     let mut page = PageBuilder::new(&AgentPageOptions {
@@ -237,6 +238,7 @@ fn only_unfinished_items_of_ended_turns_fail() {
             item("done", Some("t1"), AgentItemStatus::Completed),
             item("unknown", None, AgentItemStatus::InProgress),
         ],
+        turns: Vec::new(),
         next_page_token: None,
     };
     assert_eq!(
@@ -254,4 +256,82 @@ fn only_unfinished_items_of_ended_turns_fail() {
             AgentItemStatus::InProgress,
         ]
     );
+}
+
+#[test]
+fn the_largest_page_stays_within_its_bound() {
+    // Every string needs escapes, which take six bytes each.
+    let hostile = |bytes: usize| "\u{1}".repeat(bytes);
+    let id = |n: usize| format!("{n:03}{}", hostile(MAX_ID_BYTES - 3));
+    let mut page = PageBuilder::new(&AgentPageOptions {
+        page_size: Some(MAX_PAGE_SIZE),
+        page_token: None,
+    })
+    .unwrap();
+    for n in 0..200 {
+        let mut item = text(&n.to_string(), 0);
+        item.turn_id = Some(id(n));
+        page.offer(Some(&"c".repeat(MAX_CURSOR_BYTES)), &id(n), vec![item]);
+    }
+    let mut page = page.finish(true).unwrap();
+    assert_eq!(page.turns.len(), 100);
+    for turn in &mut page.turns {
+        turn.settle(AgentTurnStatus::Failed, Some(&hostile(1 << 20)));
+        assert!(!turn.error.as_ref().unwrap().is_empty());
+        assert!(json_size(&turn.error) <= MAX_TURN_ERROR_BYTES);
+    }
+    page.turns[0].settle(AgentTurnStatus::Failed, Some(&"x".repeat(5000)));
+    assert_eq!(json_size(&page.turns[0].error), MAX_TURN_ERROR_BYTES);
+    let waiting = hostile(1 << 20);
+    page.list_queued(std::iter::repeat_n(("msg", waiting.as_str()), 1000));
+    assert!(page.turns.len() > 100, "the next message is always listed");
+    assert!(json_size(&page) <= MAX_PAGE_BYTES);
+
+    // A full first item page still leaves room for the rest.
+    let mut page = PageBuilder::new(&Default::default()).unwrap();
+    for n in 0..50 {
+        page.offer(None, &n.to_string(), vec![text(&n.to_string(), 60_000)]);
+    }
+    let page = page.finish(true).unwrap();
+    assert!(json_size(&page.items) <= MAX_ITEMS_BYTES);
+}
+
+#[test]
+fn the_messages_next_to_run_are_listed_newest_first() {
+    let ids: Vec<String> = (0..150).map(|n| n.to_string()).collect();
+    let mut page = AgentItemPage {
+        items: Vec::new(),
+        turns: vec![AgentTurnSummary::new(
+            "running".into(),
+            AgentTurnStatus::Running,
+        )],
+        next_page_token: None,
+    };
+    page.list_queued(ids.iter().map(|id| (id.as_str(), "hi")));
+    assert_eq!(page.turns.len(), MAX_QUEUED + 1);
+    assert_eq!(page.turns[0].id, "99");
+    assert_eq!(page.turns[MAX_QUEUED - 1].id, "0");
+    assert_eq!(page.turns[MAX_QUEUED].id, "running");
+}
+
+#[test]
+fn a_token_from_before_turns_were_listed_continues() {
+    let token = URL_SAFE_NO_PAD.encode(r#"{"c":null,"r":"r1","n":0}"#);
+    let mut page = PageBuilder::new(&AgentPageOptions {
+        page_size: None,
+        page_token: Some(token),
+    })
+    .unwrap();
+    page.offer(None, "r1", vec![text("b", 1)]);
+    page.offer(None, "r0", vec![text("a", 1)]);
+    let page = page.finish(false).unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, "a");
+}
+
+#[test]
+fn a_page_from_a_server_without_turns_reads_as_none() {
+    let page = r#"{"items":[],"next_page_token":null}"#;
+    let page: AgentItemPage = serde_json::from_str(page).unwrap();
+    assert!(page.turns.is_empty());
 }

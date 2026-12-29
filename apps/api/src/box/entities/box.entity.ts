@@ -202,6 +202,12 @@ export class Box {
   @Column({ type: 'text', array: true, nullable: true })
   outboundDenyNet?: string[] | null
 
+  @Column({ type: 'uuid', nullable: true })
+  outboundProxyId?: string | null
+
+  @Column({ type: 'boolean', default: false })
+  outboundProxyUdp = false
+
   @Column('jsonb', { nullable: true })
   labels: { [key: string]: string }
 

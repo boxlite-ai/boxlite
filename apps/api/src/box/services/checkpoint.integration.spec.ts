@@ -126,6 +126,7 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     }).initialize()
     await dataSource.query(`CREATE SCHEMA "${schema}"`)
     await dataSource.synchronize()
+    await dataSource.query('CREATE TABLE agent_terminal (box_id varchar PRIMARY KEY)')
     const migrationRunner = dataSource.createQueryRunner()
     try {
       await new AddSecretCredential1794873600000().up(migrationRunner)
@@ -329,6 +330,21 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
       response: { message: 'Source runner does not support full checkpoints', code: 'unsupported' },
     })
     expect(await checkpoints.count()).toBe(0)
+  })
+
+  it('never saves the memory of a Box that holds a personal sign-in', async () => {
+    settings.memoryEnabled = true
+    const box = await fullSource('personal')
+    await dataSource.query('INSERT INTO agent_terminal VALUES ($1)', [box.id])
+    await expect(service.create(organizationId, box.id, 'memory', 'full')).rejects.toMatchObject({
+      status: 400,
+      response: { message: expect.stringContaining('personal sign-in'), code: 'unsupported' },
+    })
+    expect(await checkpoints.count({ where: { name: 'memory' } })).toBe(0)
+    await boxes.update(box.id, { state: BoxState.STOPPED, desiredState: BoxDesiredState.STOPPED })
+    await expect(service.create(organizationId, box.id, 'files', 'disk')).resolves.toMatchObject({
+      kind: 'disk',
+    })
   })
 
   it('persists full metadata and routes restore only to a memory-capable runner', async () => {

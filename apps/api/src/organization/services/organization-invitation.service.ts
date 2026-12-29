@@ -25,6 +25,7 @@ import { UpdateOrganizationInvitationDto } from '../dto/update-organization-invi
 import { OrganizationInvitation } from '../entities/organization-invitation.entity'
 import { OrganizationInvitationStatus } from '../enums/organization-invitation-status.enum'
 import { OrganizationInvitationAcceptedEvent } from '../events/organization-invitation-accepted.event'
+import { OrganizationMemberJoiningEvent } from '../events/organization-member-joining.event'
 import { OrganizationInvitationCreatedEvent } from '../events/organization-invitation-created.event'
 import { UserService } from '../../user/user.service'
 import { EmailUtils } from '../../common/utils/email.util'
@@ -289,6 +290,10 @@ export class OrganizationInvitationService {
     const invitation = await this.prepareStatusUpdate(invitationId, OrganizationInvitationStatus.ACCEPTED)
 
     await this.dataSource.transaction(async (em) => {
+      await this.eventEmitter.emitAsync(
+        OrganizationEvents.MEMBER_JOINING,
+        new OrganizationMemberJoiningEvent(em, invitation.organizationId),
+      )
       await em.save(invitation)
       await this.eventEmitter.emitAsync(
         OrganizationEvents.INVITATION_ACCEPTED,

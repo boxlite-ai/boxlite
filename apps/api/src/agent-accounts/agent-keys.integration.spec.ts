@@ -1,0 +1,473 @@
+// Copyright 2026 BoxLite AI
+// SPDX-License-Identifier: AGPL-3.0
+
+import { Test } from '@nestjs/testing'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import type { AddressInfo } from 'node:net'
+import { DataSource } from 'typeorm'
+import { CombinedAuthGuard } from '../auth/combined-auth.guard'
+import { AuthenticatedRateLimitGuard } from '../common/guards/authenticated-rate-limit.guard'
+import type { OrganizationAuthContext } from '../common/interfaces/auth-context.interface'
+import { SealingKeys } from '../common/utils/sealed'
+import type { TypedConfigService } from '../config/typed-config.service'
+import { AgentConsole1798000000000 } from '../migrations/pre-deploy/1798000000000-agent-console-migration'
+import { AddAgentAccountsAndStarts1798210800000 } from '../migrations/pre-deploy/1798210800000-add-agent-accounts-and-starts-migration'
+import { AddAgentKeys1798502400000 } from '../migrations/pre-deploy/1798502400000-add-agent-keys-migration'
+import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
+import { AgentAccountsService } from './agent-accounts.service'
+import { AgentKeysController } from './agent-keys.controller'
+import { AgentKeysService } from './agent-keys.service'
+import * as provider from './key-provider.client'
+import { CredentialRefused, OpenAiClient } from './openai.client'
+
+const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
+const schema = `agent_keys_${process.pid}_${randomUUID().replaceAll('-', '')}`
+const hash = (key: string) => createHash('sha256').update(key).digest('hex')
+const org = randomUUID()
+const person = (userId: string, role = 'member') =>
+  ({ organizationId: org, userId, organizationUser: { role } }) as OrganizationAuthContext
+const ana = person('ana', 'owner'),
+  ben = person('ben')
+const plan = (credential_id: string, ...fallback_ids: string[]) => ({
+  agent: 'codex',
+  account: 'openai' as const,
+  model: 'gpt-6',
+  credential_id,
+  fallback_ids,
+})
+const input = (label: string) => ({ provider: 'openai', label, scope: 'personal' as const, key: `test-${label}` })
+const shared = { ...input('team'), scope: 'organization' as const, allowed_models: ['gpt-6'] }
+
+describeIfDatabase('named agent keys', () => {
+  let db: DataSource
+  let service: AgentKeysService
+  const api = new OpenAiClient()
+  const values: Record<string, unknown> = {
+    'agentAccounts.encryptionKeys': randomBytes(32).toString('base64'),
+    'agentAccounts.types': ['opencode-go', 'openai-compatible', 'foundry'],
+    'agentAccounts.pairs': ['opencode:openai-compatible'],
+  }
+  const config = { get: (name: string) => values[name] } as unknown as TypedConfigService
+  const migration = new AddAgentKeys1798502400000()
+  const add = async (label: string) => (await service.create(ana, input(label))).id
+  const issue = async (id: string, ...others: string[]) => hash(await service.issue(ana, 'box', plan(id, ...others)))
+  const activeGrant = async (key: string) => {
+    const grant = await service.resolve(key)
+    if (!grant) throw new Error('Expected an active grant')
+    return grant
+  }
+  beforeAll(async () => {
+    db = await new DataSource({
+      type: 'postgres',
+      host: process.env.DB_HOST,
+      port: Number(process.env.DB_PORT || 5432),
+      username: process.env.DB_USERNAME,
+      password: process.env.DB_PASSWORD,
+      database: process.env.DB_DATABASE,
+      extra: { options: `-c search_path=${schema}` },
+    }).initialize()
+    await db.query(`CREATE SCHEMA "${schema}"`)
+    await db.query(`CREATE TABLE organization(id uuid PRIMARY KEY,suspended boolean DEFAULT false,"suspendedUntil" timestamptz);
+      CREATE TABLE organization_user("organizationId" uuid, "userId" varchar, role text, PRIMARY KEY("organizationId","userId"));
+      CREATE TABLE organization_role(id integer,permissions text[]);
+      CREATE TABLE organization_role_assignment("organizationId" uuid, "userId" varchar,"roleId" integer);
+      CREATE TABLE box(id varchar PRIMARY KEY,"organizationId" uuid,state text DEFAULT 'started',"desiredState" text DEFAULT 'started')`)
+    await db.query('INSERT INTO organization(id) VALUES ($1)', [org])
+    await db.query(`INSERT INTO organization_user VALUES ($1,'ana','owner'), ($1,'ben','member')`, [org])
+    await db.query(`INSERT INTO organization_role VALUES (1,ARRAY['write:boxes'])`)
+    await db.query(`INSERT INTO organization_role_assignment VALUES ($1,'ben',1)`, [org])
+    const runner = db.createQueryRunner()
+    await new AgentConsole1798000000000().up(runner)
+    await new AddAgentAccountsAndStarts1798210800000().up(runner)
+    jest.spyOn(api, 'models').mockResolvedValue(['gpt-6', 'gpt-5'])
+    await new AgentAccountsService(db, config, api).connectKey(ana, 'openai', 'personal-before-migration')
+    await migration.up(runner)
+    await runner.release()
+    service = new AgentKeysService(db, config, api)
+  })
+  beforeEach(async () => {
+    await db.query('TRUNCATE agent_key, box CASCADE')
+    await db.query(`INSERT INTO box(id,"organizationId") VALUES ('box',$1)`, [org])
+  })
+  afterAll(async () => {
+    jest.restoreAllMocks()
+    if (!db?.isInitialized) return
+    await db.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
+    await db.destroy()
+  })
+
+  it('accepts a named key over HTTP, rejects invalid changes, and never returns the secret', async () => {
+    const before = process.env.AGENTS_CONSOLE_ENABLED
+    let actor = ana
+    const module = await Test.createTestingModule({
+      controllers: [AgentKeysController],
+      providers: [{ provide: AgentKeysService, useValue: service }],
+    })
+      .overrideGuard(CombinedAuthGuard)
+      .useValue({
+        canActivate(context: { switchToHttp: () => { getRequest: () => Record<string, unknown> } }) {
+          context.switchToHttp().getRequest().user = actor
+          return true
+        },
+      })
+      .overrideGuard(OrganizationResourceActionGuard)
+      .useValue({ canActivate: () => true })
+      .overrideGuard(AuthenticatedRateLimitGuard)
+      .useValue({ canActivate: () => true })
+      .compile()
+    const app = module.createNestApplication({ logger: false })
+    await app.listen(0, '127.0.0.1')
+    const url = `http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}/v1/${org}/agent-keys`
+    const save = (data: object) =>
+      fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) })
+    try {
+      process.env.AGENTS_CONSOLE_ENABLED = 'false'
+      expect((await save(shared)).status).toBe(404)
+      process.env.AGENTS_CONSOLE_ENABLED = 'true'
+      for (const invalid of [
+        { label: '  ' },
+        { label: 'a'.repeat(81) },
+        { key: 'bad\nheader' },
+        { scope: 'admin' },
+        { provider: 'chatgpt' },
+        { allowed_models: [] },
+        { allowed_models: ['unknown'] },
+      ]) {
+        const response = await save({ ...shared, ...invalid })
+        expect(response.status).toBe(400)
+        expect(await response.text()).not.toContain(shared.key)
+      }
+      const saved = await save(shared)
+      expect(saved.status).toBe(201)
+      const body = await saved.json()
+      expect(body).toEqual({ id: expect.any(String) })
+      const keyUrl = `${url}/${body.id}`
+      expect((await fetch(keyUrl + '/test', { method: 'POST' })).status).toBe(204)
+      await issue(body.id)
+      expect(await (await fetch(url + '/boxes/box')).json()).toEqual({
+        label: 'team',
+        scope: 'organization',
+        switched: false,
+        status: 'active',
+      })
+      actor = { ...ana, apiKey: {} as never }
+      expect((await fetch(url + '/boxes/box')).status).toBe(403)
+      actor = ben
+      expect((await fetch(keyUrl, { method: 'DELETE' })).status).toBe(403)
+      actor = ana
+      expect((await fetch(keyUrl, { method: 'DELETE' })).status).toBe(204)
+      expect(await service.get(ana, 'box')).toBeNull()
+    } finally {
+      if (before === undefined) delete process.env.AGENTS_CONSOLE_ENABLED
+      else process.env.AGENTS_CONSOLE_ENABLED = before
+      await app.close()
+    }
+  })
+
+  it('leaves legacy connections intact and seals every named credential separately through rotation', async () => {
+    const first = await add('first'),
+      second = await add('second')
+    const key = await issue(first)
+    expect(JSON.stringify(await db.query('SELECT * FROM agent_key'))).not.toContain('test-first')
+    const previous = values['agentAccounts.encryptionKeys']
+    const next = randomBytes(32).toString('base64')
+    try {
+      values['agentAccounts.encryptionKeys'] = `${next},${previous}`
+      await service.reseal()
+      values['agentAccounts.encryptionKeys'] = next
+      expect((await service.resolve(key))?.credential.token).toBe('test-first')
+      await db.query('UPDATE agent_key SET credential=(SELECT credential FROM agent_key WHERE id=$1) WHERE id=$2', [
+        second,
+        first,
+      ])
+      expect(await service.resolve(key)).toBeUndefined()
+    } finally {
+      values['agentAccounts.encryptionKeys'] = previous
+    }
+    expect((await new AgentAccountsService(db, config, api).credential(ana, 'openai')).token).toBe(
+      'personal-before-migration',
+    )
+  })
+
+  it('lets only a signed-in owner manage shared keys and filters their models before a Box starts', async () => {
+    await expect(service.create(ben, shared)).rejects.toMatchObject({ status: 403 })
+    await expect(service.create({ ...ana, apiKey: {} as never }, shared)).rejects.toMatchObject({ status: 403 })
+    const { id } = await service.create(ana, shared)
+    const privateId = await add('private')
+    const list = await service.list(ben)
+    expect(list.items).toMatchObject([{ id, scope: 'organization', models: { codex: ['gpt-6'] } }])
+    expect(JSON.stringify(list)).not.toContain('test-team')
+    await expect(service.remove(ben, id)).rejects.toMatchObject({ status: 403 })
+    await expect(service.test(ben, privateId)).rejects.toMatchObject({ status: 404 })
+    await expect(service.prepare(ben, plan(privateId))).rejects.toMatchObject({ status: 409 })
+    await expect(service.prepare(ben, { ...plan(id), model: 'gpt-5' })).rejects.toMatchObject({ status: 409 })
+    const key = hash(await service.issue(ben, 'box', plan(id)))
+    expect((await service.resolve(key))?.userId).toBe('ben')
+    expect(await service.get(ana, 'box')).toBeNull()
+    await db.query(`UPDATE organization_role SET permissions='{}'`)
+    expect(await service.resolve(key)).toBeUndefined()
+    await db.query(`UPDATE organization_role SET permissions=ARRAY['write:boxes']`)
+  })
+
+  it('advances a confirmed quota step once across instances, and honors revocation of any step', async () => {
+    const first = await add('first'),
+      second = await add('second'),
+      last = await add('last')
+    const key = await issue(first, second, last)
+    const grant = await activeGrant(key)
+    expect(await service.advance(grant)).toBeUndefined()
+    const other = new AgentKeysService(db, config, api)
+    await service.report(grant, 'quota', { remaining: 0, reset_at: '2030-01-01T00:00:00Z' })
+    expect(await other.get(ana, 'box')).toMatchObject({
+      label: 'first',
+      status: 'quota',
+      usage: { remaining: 0 },
+      reset_at: '2030-01-01T00:00:00Z',
+    })
+    const [a, b] = await Promise.all([service.advance(grant), other.advance(grant)])
+    expect(a).toMatchObject({ index: 1, id: second, credential: { token: 'test-second' } })
+    expect(b).toEqual(a)
+    await service.report(grant, 'expired')
+    expect(await other.get(ana, 'box')).toMatchObject({ label: 'second', switched: true, status: 'active' })
+    if (!a) throw new Error('Expected the second payer')
+    await service.report(a, 'quota')
+    expect(await other.advance(a)).toMatchObject({ index: 2, id: last })
+    expect(await service.advance(grant)).toBeUndefined()
+    await service.remove(ana, first)
+    expect(await other.resolve(key)).toBeUndefined()
+    expect(await service.advance(a)).toBeUndefined()
+  })
+
+  it('keeps one default per provider and scope, and stops on an exhausted list or an authentication failure', async () => {
+    const { id } = await service.create(ana, { ...input('one'), is_default: true })
+    await service.create(ana, { ...input('two'), is_default: true })
+    await service.create(ana, { ...shared, is_default: true })
+    expect((await service.list(ana)).items.filter((item) => item.is_default).map((item) => item.label)).toEqual([
+      'two',
+      'team',
+    ])
+    const key = await issue(id)
+    const grant = await activeGrant(key)
+    await service.report(grant, 'quota')
+    expect(await service.advance(grant)).toBeUndefined()
+    await service.report(grant, 'expired')
+    expect(await service.resolve(key)).toBeUndefined()
+    await service.create(ana, { ...input('one'), id, key: 'new-value' })
+    expect((await service.resolve(key))?.credential.token).toBe('new-value')
+    jest.spyOn(api, 'models').mockRejectedValueOnce(new CredentialRefused('invalid'))
+    await expect(service.test(ana, id)).rejects.toMatchObject({ status: 400 })
+    expect(await service.resolve(key)).toBeUndefined()
+    await service.test(ana, id)
+    expect((await service.resolve(key))?.credential.token).toBe('new-value')
+  })
+
+  it('requires a distinct key on the same endpoint and refuses plan rotation', async () => {
+    const listing = jest.spyOn(provider, 'keyModels').mockResolvedValue(['gpt-6'])
+    const custom = (name: string, address: string, format = 'chat') =>
+      service.create(ana, { ...input(name), provider: 'openai-compatible', fields: { address, format } })
+    const { id } = await custom('first', 'https://one.example/v1')
+    listing.mockClear()
+    await expect(
+      service.create(ana, {
+        ...input('first'),
+        provider: 'openai-compatible',
+        id,
+        fields: { address: 'https://different.example/v1', format: 'chat' },
+      }),
+    ).rejects.toMatchObject({ status: 409 })
+    expect(listing).not.toHaveBeenCalled()
+    const other = await custom('second', 'https://two.example/v1')
+    const wire = await custom('third', 'https://one.example/v1', 'responses')
+    const selected = {
+      ...plan(id),
+      agent: 'opencode',
+      account: 'openai-compatible' as const,
+      model: 'openai-compatible/gpt-6',
+    }
+    await expect(service.prepare(ana, selected)).resolves.toMatchObject({ token: 'test-first' })
+    for (const fallback of [id, other.id, wire.id])
+      await expect(service.prepare(ana, { ...selected, fallback_ids: [fallback] })).rejects.toMatchObject({
+        status: 409,
+      })
+    const go = await service.create(ben, { ...input('go'), provider: 'opencode-go' })
+    const picked = { ...plan(go.id), agent: 'opencode', account: 'opencode-go' as const, model: 'opencode-go/gpt-6' }
+    await expect(service.prepare(ben, picked)).resolves.toMatchObject({ token: 'test-go' })
+    await expect(service.prepare(ben, { ...picked, fallback_ids: [id] })).rejects.toMatchObject({ status: 409 })
+  })
+
+  it('keeps OpenCode Go personal even for the owner of a team', async () => {
+    const listing = jest.spyOn(provider, 'keyModels').mockResolvedValue(['gpt-6'])
+    listing.mockClear()
+    await expect(service.create(ana, { ...shared, provider: 'opencode-go' })).rejects.toMatchObject({ status: 400 })
+    expect(listing).not.toHaveBeenCalled()
+    const { id } = await service.create(ana, { ...input('mine'), provider: 'opencode-go' })
+    const selected = { ...plan(id), agent: 'opencode', account: 'opencode-go' as const, model: 'opencode-go/gpt-6' }
+    const key = hash(await service.issue(ana, 'box', selected))
+    expect((await service.resolve(key))?.userId).toBe('ana')
+    const { items } = await service.list(ana)
+    expect(items).toMatchObject([{ id, scope: 'personal' }])
+    expect(items[0].fallback_ids_by_model).toEqual({})
+    expect((await service.list(ben)).items).toEqual([])
+  })
+
+  it('does not list, start or spend a previously saved organization OpenCode Go key', async () => {
+    jest.spyOn(provider, 'keyModels').mockResolvedValue(['gpt-6'])
+    const { id } = await service.create(ana, { ...input('old'), provider: 'opencode-go' })
+    const selected = { ...plan(id), agent: 'opencode', account: 'opencode-go' as const, model: 'opencode-go/gpt-6' }
+    const key = hash(await service.issue(ana, 'box', selected))
+    // Simulate a stored organization key with a valid binding and an already running grant.
+    const seal = new SealingKeys(String(values['agentAccounts.encryptionKeys']), 'AGENT_ACCOUNT_ENCRYPTION_KEYS')
+    const sealed = seal.seal(
+      JSON.stringify({ key: 'test-old' }),
+      JSON.stringify(['agent_key', org, null, 'opencode-go', id]),
+    )
+    await db.query('UPDATE agent_key SET user_id=NULL,credential=$2 WHERE id=$1', [id, sealed])
+    expect(await service.resolve(key)).toBeUndefined()
+    expect(await service.get(ana, 'box')).toBeNull()
+    expect((await service.list(ben)).items).toEqual([])
+    await expect(service.prepare(ana, selected)).rejects.toMatchObject({ status: 409 })
+    await db.query('DELETE FROM agent_key_grant')
+    await expect(service.issue(ben, 'box', selected)).rejects.toMatchObject({ status: 409 })
+  })
+
+  it('lists only visible matching fallback keys, treating omitted format as chat', async () => {
+    jest.spyOn(provider, 'keyModels').mockResolvedValue(['gpt-6', 'gpt-5'])
+    const endpoint = 'https://one.example/v1'
+    const base = {
+      ...input('primary'),
+      provider: 'openai-compatible',
+      fields: { address: endpoint },
+      allowed_models: ['gpt-6'],
+    }
+    const { id } = await service.create(ana, base)
+    const peer = await service.create(ana, {
+      ...base,
+      ...shared,
+      provider: base.provider,
+      fields: { address: endpoint, format: 'chat' },
+    })
+    await service.create(ben, { ...base, label: 'invisible' })
+    await service.create(ana, { ...base, label: 'different server', fields: { address: 'https://two.example/v1' } })
+    await service.create(ana, {
+      ...base,
+      label: 'different format',
+      fields: { address: endpoint, format: 'responses' },
+    })
+    await service.create(ana, { ...base, label: 'different model', allowed_models: ['gpt-5'] })
+    const expired = await service.create(ana, { ...base, label: 'expired' })
+    await db.query('UPDATE agent_key SET expired=true WHERE id=$1', [expired.id])
+    await add('another provider')
+    const list = await service.list(ana)
+    const alternatives = (keyId: string) => list.items.find((key) => key.id === keyId)?.fallback_ids_by_model
+    expect(alternatives(id)).toEqual({ 'opencode/openai-compatible/gpt-6': [peer.id] })
+    expect(alternatives(peer.id)).toEqual({ 'opencode/openai-compatible/gpt-6': [id] })
+    expect(alternatives(expired.id)).toEqual({})
+    expect(JSON.stringify(list)).not.toContain(endpoint)
+    await expect(
+      service.prepare(ana, {
+        ...plan(id, peer.id),
+        agent: 'opencode',
+        account: 'openai-compatible',
+        model: 'openai-compatible/gpt-6',
+      }),
+    ).resolves.toMatchObject({ token: base.key })
+  })
+
+  it('matches picker and launch eligibility for each Foundry deployment on the same keys', async () => {
+    jest.spyOn(provider, 'keyModels').mockResolvedValue(['same', 'mixed'])
+    const foundry = (name: string, fields: Record<string, string>) =>
+      service.create(ana, {
+        ...input(name),
+        provider: 'foundry',
+        fields: { resource: 'one', ...fields },
+      })
+    const first = await foundry('first', { deployments: 'same,mixed' })
+    const opposite = await foundry('second', { deployments: 'same', claude: 'mixed' })
+    const matching = await foundry('third', { deployments: 'mixed,same' })
+    const list = await service.list(ana)
+    const picked = {
+      ...plan(first.id, opposite.id),
+      agent: 'opencode',
+      account: 'foundry' as const,
+      model: 'foundry/mixed',
+    }
+    await expect(service.prepare(ana, picked)).rejects.toMatchObject({ status: 409 })
+    await expect(service.prepare(ana, { ...picked, fallback_ids: [matching.id] })).resolves.toMatchObject({
+      token: 'test-first',
+    })
+    await expect(service.prepare(ana, { ...picked, model: 'foundry/same' })).resolves.toMatchObject({
+      token: 'test-first',
+    })
+    const alternatives = (id: string) => list.items.find((key) => key.id === id)?.fallback_ids_by_model
+    expect(alternatives(first.id)?.['opencode/foundry/same']).toEqual([opposite.id, matching.id])
+    expect(alternatives(first.id)?.['opencode/foundry/mixed']).toEqual([matching.id])
+    expect(alternatives(opposite.id)?.['opencode/foundry/same']).toEqual([first.id, matching.id])
+    expect(alternatives(opposite.id)?.['opencode/foundry/mixed']).toBeUndefined()
+  })
+
+  it('ignores late quota or rejection reports after a credential is replaced', async () => {
+    const id = await add('one')
+    const key = await issue(id, await add('two'))
+    const stale = await activeGrant(key)
+    await service.create(ana, { ...input('one'), id, key: 'new-value' })
+    await service.report(stale, 'quota')
+    expect(await service.advance(stale)).toBeUndefined()
+    await service.report(stale, 'expired')
+    expect((await service.resolve(key))?.credential.token).toBe('new-value')
+  })
+
+  it('accepts a UUID in either case when replacing a key', async () => {
+    const id = await add('one')
+    await service.create(ana, { ...input('one'), id: id.toUpperCase(), key: 'updated' })
+    expect((await service.prepare(ana, plan(id))).token).toBe('updated')
+  })
+
+  it('treats a null optional fallback list as off', async () => {
+    const id = await add('one')
+    const key = await service.issue(ana, 'box', { ...plan(id), fallback_ids: null })
+    const grant = await activeGrant(hash(key))
+    await service.report(grant, 'quota')
+    expect(await service.advance(grant)).toBeUndefined()
+  })
+
+  it.each(['current', 'next'])('does not switch when the %s key expires after issuance', async (step) => {
+    const first = await add('one')
+    const second = await add('two')
+    const grant = await activeGrant(await issue(first, second))
+    await service.report(grant, 'quota')
+    jest.spyOn(api, 'models').mockRejectedValueOnce(new CredentialRefused('invalid'))
+    await expect(service.test(ana, step === 'current' ? first : second)).rejects.toMatchObject({ status: 400 })
+    expect(await service.advance(grant)).toBeUndefined()
+    expect(await service.get(ana, 'box')).toMatchObject({ label: 'one', switched: false })
+  })
+
+  it('removes the departing member’s personal keys and grants without deleting an organization key', async () => {
+    const { id } = await service.create(ana, shared)
+    const own = await service.create(ben, input('own'))
+    const key = hash(await service.issue(ben, 'box', plan(id, own.id)))
+    await db.query(`DELETE FROM organization_user WHERE "userId"='ben'`)
+    try {
+      expect(await service.resolve(key)).toBeUndefined()
+      expect(await db.query('SELECT id FROM agent_key')).toEqual([{ id }])
+      expect(await db.query('SELECT 1 FROM agent_key_grant')).toEqual([])
+    } finally {
+      await db.query(`INSERT INTO organization_user VALUES ($1,'ben','member')`, [org])
+    }
+    expect(await service.resolve(key)).toBeUndefined()
+  })
+
+  it('refuses rollback with a live grant and reopens saved credentials after a drained rollback', async () => {
+    const first = await add('kept')
+    await issue(first)
+    const runner = db.createQueryRunner()
+    try {
+      await expect(migration.down(runner)).rejects.toThrow('Drain named agent key grants')
+      await db.query('DELETE FROM agent_key_grant')
+      await migration.down(runner)
+      await migration.up(runner)
+      expect((await service.prepare(ana, plan(first))).token).toBe('test-kept')
+    } finally {
+      await runner.release()
+    }
+  })
+})

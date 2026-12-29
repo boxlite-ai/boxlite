@@ -32,6 +32,7 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
             ready_listener,
             skip_guest_wait,
             is_checkpoint_restore,
+            restore_socket,
             shim_pid,
             exit_file,
             console_log,
@@ -52,6 +53,8 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
                     &fallback_layout
                 }
             };
+            let restore_socket = (ctx.checkpoint_restore && ctx.network_backend.is_some())
+                .then(|| layout.net_backend_socket_path());
             let exit_file = layout.exit_file_path();
             let console_log = layout.console_output_path();
             let stderr_file = layout.stderr_file_path();
@@ -72,6 +75,7 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
                 ready_listener,
                 ctx.skip_guest_wait,
                 ctx.checkpoint_restore,
+                restore_socket,
                 ctx.guard.vm_pid(),
                 exit_file,
                 console_log,
@@ -99,6 +103,16 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
             )
             .await
             .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+            if let Some(socket) = restore_socket {
+                // Restoring IPv4 must remain possible with an older Guest.
+                let proof = confirm_restored_link(&session, &socket, box_id.as_str());
+                if !matches!(
+                    tokio::time::timeout(Duration::from_secs(2), proof).await,
+                    Ok(Ok(()))
+                ) {
+                    tracing::warn!(box_id=%box_id, "Could not confirm restored IPv6 link");
+                }
+            }
             session
         } else {
             let listener = ready_listener.ok_or_else(|| {
@@ -215,6 +229,23 @@ async fn wait_for_guest_ready(
         timeout,
     )
     .await
+}
+
+async fn confirm_restored_link(
+    session: &GuestSession,
+    socket: &Path,
+    box_id: &str,
+) -> BoxliteResult<()> {
+    if let Some(link) = crate::net::gvproxy::link::inspect(socket, box_id).await? {
+        let mut guest = session.guest().await?;
+        if !guest.verify_restored_link(link.request()).await? {
+            return Err(BoxliteError::Network(
+                "Guest did not confirm restored IPv6 link".into(),
+            ));
+        }
+        link.confirm().await?;
+    }
+    Ok(())
 }
 
 /// Wait for a checkpoint-restored guest to answer `Guest.Ping` over `box.sock`,

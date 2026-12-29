@@ -21,6 +21,7 @@ Complete API documentation for each SDK:
 | **Node.js** | [Node.js API Reference](nodejs/README.md) | TypeScript definitions, box types, CDP endpoints |
 | **Rust** | [Rust API Reference](rust/README.md) | Core runtime, stream APIs, security options |
 | **C** | [C API Reference](c/README.md) | FFI bindings, typed options, callback streaming |
+| **Blood** | [Blood SDK](../../sdks/blood/README.md#run-commands) | Experimental local and REST Boxes, bounded synchronous execution |
 
 ## CLI reference
 

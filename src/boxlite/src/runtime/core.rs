@@ -14,9 +14,14 @@ use crate::runtime::images::ImageBackend;
 use crate::runtime::options::{BoxArchive, BoxliteOptions, CreateBoxOptions, SecretBindings};
 use crate::runtime::registries::RegistryBackend;
 use crate::runtime::rt_impl::{LocalRuntime, RuntimeImpl};
+use crate::runtime::secrets::{SecretBackend, SecretHandle};
 use crate::runtime::signal_handler::install_signal_handler;
 use crate::runtime::types::BoxInfo;
 use crate::runtime::volumes::VolumeBackend;
+use crate::telemetry::{
+    Sdk,
+    usage::{Operation, Usage},
+};
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 #[cfg(feature = "rest")]
@@ -61,6 +66,7 @@ extern "C" fn shutdown_on_exit() {
 /// **Cloning**: Runtime is cheaply cloneable via `Arc` - all clones share the same state.
 #[derive(Clone)]
 pub struct BoxliteRuntime {
+    pub(crate) usage: Usage,
     backend: Arc<dyn RuntimeBackend>,
     checkpoint_backend: Option<Arc<dyn CheckpointBackend>>,
     /// Image capability — an `Arc` view of the same backend, local or REST.
@@ -80,6 +86,7 @@ pub struct BoxliteRuntime {
     /// Organization domains — `Some` only for REST, like `auth_backend`.
     /// Surfaced via `domains()`.
     domain_backend: Option<Arc<dyn crate::runtime::domains::DomainBackend>>,
+    secret_backend: Option<Arc<dyn SecretBackend>>,
     /// Direct handle to the local `RuntimeImpl` for crate-internal unit tests.
     #[cfg(test)]
     local_impl: Option<Arc<RuntimeImpl>>,
@@ -102,18 +109,23 @@ impl BoxliteRuntime {
     /// - Filesystem initialization fails
     /// - Image API initialization fails
     pub fn new(options: BoxliteOptions) -> BoxliteResult<Self> {
-        let local = LocalRuntime(RuntimeImpl::new(options)?);
-        Ok(Self::from_local(local))
+        let usage = Usage::local(Sdk::Rust, &options.home_dir);
+        Ok(Self::from_local(
+            LocalRuntime(RuntimeImpl::new(options)?),
+            usage,
+        ))
     }
 
     pub(crate) fn new_with_experimental_features(
         options: BoxliteOptions,
         features: ExperimentalFeatures,
+        sdk: Sdk,
     ) -> BoxliteResult<Self> {
+        let usage = Usage::local(sdk, &options.home_dir);
         let local = LocalRuntime(RuntimeImpl::new_with_experimental_features(
             options, features,
         )?);
-        Ok(Self::from_local(local))
+        Ok(Self::from_local(local, usage))
     }
 
     /// Build a local runtime without host validation, for tests on hosts without
@@ -122,7 +134,7 @@ impl BoxliteRuntime {
     #[cfg(any(test, feature = "test-support"))]
     pub fn new_for_test(options: BoxliteOptions) -> BoxliteResult<Self> {
         let local = LocalRuntime(RuntimeImpl::new_for_test(options)?);
-        Ok(Self::from_local(local))
+        Ok(Self::from_local(local, Usage::default()))
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -130,18 +142,18 @@ impl BoxliteRuntime {
         options: BoxliteOptions,
         features: ExperimentalFeatures,
     ) -> BoxliteResult<Self> {
-        Ok(Self::from_local(LocalRuntime(RuntimeImpl::initialize(
-            options, features,
-        )?)))
+        let local = LocalRuntime(RuntimeImpl::initialize(options, features)?);
+        Ok(Self::from_local(local, Usage::default()))
     }
 
-    pub(super) fn from_local(local: LocalRuntime) -> Self {
+    pub(super) fn from_local(local: LocalRuntime, usage: Usage) -> Self {
         #[cfg(test)]
         let local_impl = Some(Arc::clone(&local.0));
         let backend_arc = Arc::new(local);
         let image_backend = Arc::clone(&backend_arc) as Arc<dyn ImageBackend>;
         let volume_backend = Arc::clone(&backend_arc) as Arc<dyn VolumeBackend>;
         Self {
+            usage,
             backend: backend_arc,
             checkpoint_backend: None,
             image_backend,
@@ -149,6 +161,7 @@ impl BoxliteRuntime {
             auth_backend: None,
             registry_backend: None,
             domain_backend: None,
+            secret_backend: None,
             #[cfg(test)]
             local_impl,
         }
@@ -178,6 +191,20 @@ impl BoxliteRuntime {
     /// ```
     #[cfg(feature = "rest")]
     pub fn rest(config: crate::rest::options::BoxliteRestOptions) -> BoxliteResult<Self> {
+        Self::rest_for(config, Sdk::Rust)
+    }
+
+    #[doc(hidden)]
+    #[cfg(feature = "rest")]
+    pub fn rest_for(
+        config: crate::rest::options::BoxliteRestOptions,
+        sdk: Sdk,
+    ) -> BoxliteResult<Self> {
+        let usage = crate::telemetry::usage::Usage::remote_client(
+            sdk,
+            &config.url,
+            config.path_prefix.as_deref(),
+        );
         let rest_runtime = Arc::new(RestRuntime::new(&config)?);
         let auth_backend = Arc::clone(&rest_runtime) as Arc<dyn crate::runtime::auth::AuthBackend>;
         let image_backend = Arc::clone(&rest_runtime) as Arc<dyn ImageBackend>;
@@ -186,7 +213,9 @@ impl BoxliteRuntime {
         let domain_backend =
             Arc::clone(&rest_runtime) as Arc<dyn crate::runtime::domains::DomainBackend>;
         let checkpoint_backend = Arc::clone(&rest_runtime) as Arc<dyn CheckpointBackend>;
+        let secret_backend = Arc::clone(&rest_runtime) as Arc<dyn SecretBackend>;
         Ok(Self {
+            usage,
             backend: rest_runtime,
             checkpoint_backend: Some(checkpoint_backend),
             image_backend,
@@ -194,6 +223,7 @@ impl BoxliteRuntime {
             auth_backend: Some(auth_backend),
             registry_backend: Some(registry_backend),
             domain_backend: Some(domain_backend),
+            secret_backend: Some(secret_backend),
             #[cfg(test)]
             local_impl: None,
         })
@@ -248,8 +278,15 @@ impl BoxliteRuntime {
     /// let same_runtime = BoxliteRuntime::default_runtime();
     /// ```
     pub fn default_runtime() -> &'static Self {
+        Self::default_runtime_for(Sdk::Rust)
+    }
+
+    #[doc(hidden)]
+    pub fn default_runtime_for(sdk: Sdk) -> &'static Self {
         let rt = DEFAULT_RUNTIME.get_or_init(|| {
-            Self::with_defaults()
+            crate::experimental::RuntimeBuilder::new(BoxliteOptions::default())
+                .with_sdk(sdk)
+                .build()
                 .unwrap_or_else(|e| panic!("Failed to initialize BoxliteRuntime:\n\n{e}"))
         });
 
@@ -325,7 +362,14 @@ impl BoxliteRuntime {
     /// }
     /// ```
     pub fn init_default_runtime(options: BoxliteOptions) -> BoxliteResult<()> {
-        let runtime = Self::new(options)?;
+        Self::init_default_runtime_for(options, Sdk::Rust)
+    }
+
+    #[doc(hidden)]
+    pub fn init_default_runtime_for(options: BoxliteOptions, sdk: Sdk) -> BoxliteResult<()> {
+        let runtime = crate::experimental::RuntimeBuilder::new(options)
+            .with_sdk(sdk)
+            .build()?;
         DEFAULT_RUNTIME
             .set(runtime)
             .map_err(|_| BoxliteError::Internal(
@@ -351,8 +395,12 @@ impl BoxliteRuntime {
     ) -> BoxliteResult<LiteBox> {
         // Reject incompatible option combinations at the create boundary (fail
         // here, not at start), uniformly for the local and REST backends.
+        let options = options.into_entries();
         options.sanitize_create()?;
-        self.backend.create(options.into_entries(), name).await
+        let keys = self.usage.create_keys(&options, name.is_some());
+        let bx = self.backend.create(options, name).await?;
+        self.usage.operation(Operation::Create(bx.id(), &keys));
+        Ok(bx.with_usage(&self.usage))
     }
 
     /// Persist a replacement under a trusted Runner key. Never adopt by name.
@@ -379,10 +427,16 @@ impl BoxliteRuntime {
         options: CreateBoxOptions<impl Into<SecretBindings>>,
         name: Option<String>,
     ) -> BoxliteResult<(LiteBox, bool)> {
+        let options = options.into_entries();
         options.sanitize_create()?;
-        self.backend
-            .get_or_create(options.into_entries(), name)
-            .await
+        let keys = self.usage.create_keys(&options, name.is_some());
+        let (bx, created) = self.backend.get_or_create(options, name).await?;
+        if created {
+            self.usage.operation(Operation::Create(bx.id(), &keys));
+        } else {
+            self.usage.count(&["box.reuse"]);
+        }
+        Ok((bx.with_usage(&self.usage), created))
     }
 
     /// Get a handle to an existing box by ID or name.
@@ -391,32 +445,53 @@ impl BoxliteRuntime {
     /// - A box ID (full or prefix)
     /// - A user-defined box name
     pub async fn get(&self, id_or_name: &str) -> BoxliteResult<Option<LiteBox>> {
-        self.backend.get(id_or_name).await
+        self.backend
+            .get(id_or_name)
+            .await
+            .inspect(|_| self.usage.count(&["box.get"]))
+            .map(|b| b.map(|bx| bx.with_usage(&self.usage)))
     }
 
     /// Get information about a specific box by ID or name (without creating a handle).
     pub async fn get_info(&self, id_or_name: &str) -> BoxliteResult<Option<BoxInfo>> {
-        self.backend.get_info(id_or_name).await
+        self.backend
+            .get_info(id_or_name)
+            .await
+            .inspect(|_| self.usage.count(&["box.inspect"]))
     }
 
     /// List all boxes, sorted by creation time (newest first).
     pub async fn list_info(&self) -> BoxliteResult<Vec<BoxInfo>> {
-        self.backend.list_info().await
+        self.backend
+            .list_info()
+            .await
+            .inspect(|_| self.usage.count(&["box.list"]))
     }
 
     /// Check if a box with the given ID or name exists.
     pub async fn exists(&self, id_or_name: &str) -> BoxliteResult<bool> {
-        self.backend.exists(id_or_name).await
+        self.backend
+            .exists(id_or_name)
+            .await
+            .inspect(|_| self.usage.count(&["box.exists"]))
     }
 
     /// Get runtime-wide metrics.
     pub async fn metrics(&self) -> BoxliteResult<RuntimeMetrics> {
-        self.backend.metrics().await
+        self.backend
+            .metrics()
+            .await
+            .inspect(|_| self.usage.count(&["runtime.metrics"]))
     }
 
     /// Remove a box completely by ID or name.
     pub async fn remove(&self, id_or_name: &str, force: bool) -> BoxliteResult<()> {
-        self.backend.remove(id_or_name, force).await
+        self.backend.remove(id_or_name, force).await?;
+        self.usage.operation(Operation::Remove {
+            key: id_or_name,
+            force,
+        });
+        Ok(())
     }
 
     /// Import a box from a `.boxlite` archive.
@@ -429,12 +504,17 @@ impl BoxliteRuntime {
         archive: BoxArchive,
         name: Option<String>,
     ) -> BoxliteResult<LiteBox> {
-        self.backend.import_box(archive, name).await
+        let bx = self.backend.import_box(archive, name).await?;
+        self.usage.count(&["box.import"]);
+        Ok(bx.with_usage(&self.usage))
     }
 
     /// REST-managed disk checkpoints. Operations return Unsupported on local runtimes.
     pub fn checkpoints(&self) -> CheckpointHandle {
-        CheckpointHandle::new(self.checkpoint_backend.as_ref().map(Arc::clone))
+        CheckpointHandle::new(
+            self.checkpoint_backend.as_ref().map(Arc::clone),
+            &self.usage,
+        )
     }
 
     // ========================================================================
@@ -525,6 +605,7 @@ impl BoxliteRuntime {
         Ok(crate::runtime::ImageHandle::new(
             Arc::clone(&self.image_backend),
             self.registry_backend.as_ref().map(Arc::clone),
+            &self.usage,
         ))
     }
 
@@ -558,7 +639,10 @@ impl BoxliteRuntime {
     /// ```
     pub fn volumes(&self) -> BoxliteResult<crate::runtime::VolumeHandle> {
         match &self.volume_backend {
-            Some(backend) => Ok(crate::runtime::VolumeHandle::new(Arc::clone(backend))),
+            Some(backend) => Ok(crate::runtime::VolumeHandle::new(
+                Arc::clone(backend),
+                &self.usage,
+            )),
             None => Err(BoxliteError::Unsupported(
                 "Named volume operations are not available on this runtime".to_string(),
             )),
@@ -595,11 +679,25 @@ impl BoxliteRuntime {
     /// ```
     pub fn auth(&self) -> BoxliteResult<crate::runtime::auth::AuthHandle> {
         match &self.auth_backend {
-            Some(backend) => Ok(crate::runtime::auth::AuthHandle::new(Arc::clone(backend))),
+            Some(backend) => Ok(crate::runtime::auth::AuthHandle::new(
+                Arc::clone(backend),
+                &self.usage,
+            )),
             None => Err(BoxliteError::Unsupported(
                 "identity (auth) is only available on REST runtimes".to_string(),
             )),
         }
+    }
+
+    /// Manage named organization secrets. Embedded runtimes only accept inline secrets.
+    pub fn secrets(&self) -> BoxliteResult<SecretHandle> {
+        let backend = self.secret_backend.as_ref().ok_or_else(|| {
+            BoxliteError::Unsupported(
+                "secret_store_not_supported: organization secrets require a hosted runtime".into(),
+            )
+        })?;
+        backend.check_secret_store()?;
+        Ok(SecretHandle::new(Arc::clone(backend)))
     }
 
     /// Get a handle for the organization's domains.
@@ -610,7 +708,10 @@ impl BoxliteRuntime {
     /// `Unsupported` on a local runtime, which publishes nothing.
     pub fn domains(&self) -> BoxliteResult<crate::runtime::DomainHandle> {
         match &self.domain_backend {
-            Some(backend) => Ok(crate::runtime::DomainHandle::new(Arc::clone(backend))),
+            Some(backend) => Ok(crate::runtime::DomainHandle::new(
+                Arc::clone(backend),
+                &self.usage,
+            )),
             None => Err(BoxliteError::Unsupported(
                 "domains are only available on REST runtimes".to_string(),
             )),
@@ -653,6 +754,126 @@ mod tests {
         })
         .expect("local runtime");
         (runtime, temp_dir)
+    }
+
+    fn reporting_runtime(
+        home: &TempDir,
+        receiver: &crate::telemetry::receiver::Receiver,
+    ) -> BoxliteRuntime {
+        let local = RuntimeImpl::initialize(
+            BoxliteOptions {
+                home_dir: home.path().into(),
+                ..Default::default()
+            },
+            ExperimentalFeatures::default(),
+        )
+        .unwrap();
+        BoxliteRuntime::from_local(
+            LocalRuntime(local),
+            receiver.start(home.path(), Sdk::Python),
+        )
+    }
+
+    #[tokio::test]
+    async fn telemetry_batch_counts_one_call_and_records_each_result() {
+        let home = TempDir::new_in("/tmp").unwrap();
+        let receiver = crate::telemetry::receiver::Receiver::bind().await;
+        let runtime = reporting_runtime(&home, &receiver);
+        let options = || BoxOptions {
+            rootfs: crate::RootfsSpec::Image("private-image:latest".into()),
+            ..Default::default()
+        };
+        let boxes = [
+            runtime.create(options(), None).await.unwrap(),
+            runtime.create(options(), None).await.unwrap(),
+        ];
+        receiver.next().await;
+        runtime.usage.operation(Operation::CloneBatch(&boxes));
+        assert_eq!(runtime.usage.recorded_count("box.clone_batch"), 1);
+        let body = receiver.next().await.body;
+        let events = body["events"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|e| e["event"] == "box.clone"));
+        assert_ne!(events[0]["box_ref"], events[1]["box_ref"]);
+        assert_eq!(events[0]["timestamp"], events[1]["timestamp"]);
+        runtime.shutdown(None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn telemetry_ignores_automatic_removal_during_recovery() {
+        let home = TempDir::new_in("/tmp").unwrap();
+        let receiver = crate::telemetry::receiver::Receiver::bind().await;
+        {
+            let runtime = reporting_runtime(&home, &receiver);
+            let options = BoxOptions {
+                rootfs: crate::RootfsSpec::Image("alpine:latest".into()),
+                auto_delete: Some(1),
+                ..Default::default()
+            };
+            runtime.create(options, None).await.unwrap();
+            let request = receiver.next().await;
+            assert_eq!(request.body["events"][0]["event"], "box.create");
+            runtime.shutdown(None).await.unwrap();
+        }
+        let runtime = reporting_runtime(&home, &receiver);
+        assert!(runtime.list_info().await.unwrap().is_empty());
+        runtime.shutdown(None).await.unwrap();
+        receiver.idle().await;
+    }
+
+    #[tokio::test]
+    async fn telemetry_counts_committed_creates_and_omits_names_and_raw_ids() {
+        let home = TempDir::new_in("/tmp").unwrap();
+        let receiver = crate::telemetry::receiver::Receiver::bind().await;
+        let runtime = reporting_runtime(&home, &receiver);
+        let name = "private-customer-box";
+        let options = || BoxOptions {
+            rootfs: crate::RootfsSpec::Image("private-image:latest".into()),
+            auto_delete: Some(0),
+            ..Default::default()
+        };
+        let (bx, created) = runtime
+            .get_or_create(options(), Some(name.into()))
+            .await
+            .unwrap();
+        assert!(created);
+        let request = receiver.next().await;
+        assert_eq!(request.body["events"][0]["sdk"], "python");
+        let first = &request.body["events"][0];
+        assert_eq!(first["event"], "box.create");
+        assert_eq!(first["success"], true);
+        let reference = first["box_ref"].clone();
+        assert!(reference.is_string());
+        for value in [name, "private-image", bx.id().as_str()] {
+            assert!(!request.body.to_string().contains(value));
+        }
+
+        let (_, created) = runtime
+            .get_or_create(options(), Some(name.into()))
+            .await
+            .unwrap();
+        assert!(!created);
+        assert!(runtime.create(options(), Some(name.into())).await.is_err());
+        bx.stop().await.unwrap();
+        bx.stop().await.unwrap();
+        runtime.remove(bx.id().as_str(), false).await.unwrap();
+        let next = receiver.next().await;
+        let events = next.body["events"].as_array().unwrap();
+        assert_eq!(events.len(), 3);
+        for (event, kind) in events.iter().zip(["box.stop", "box.stop", "box.remove"]) {
+            assert_eq!(event["event"], kind);
+            assert_eq!(event["box_ref"], reference);
+            assert!(event.get("trigger").is_none());
+        }
+        assert!(!next.body.to_string().contains(name));
+        runtime.create(options(), Some(name.into())).await.unwrap();
+        receiver.next().await;
+        runtime.remove(name, false).await.unwrap();
+        assert_eq!(runtime.usage.recorded_count("box.delete"), 2);
+        assert_eq!(runtime.usage.recorded_count("box.create"), 2);
+        assert_eq!(runtime.usage.recorded_count("box.reuse"), 1);
+        runtime.shutdown(None).await.unwrap();
+        receiver.idle().await;
     }
 
     #[tokio::test]
@@ -725,6 +946,15 @@ mod tests {
             err.to_string().contains("remove-on-stop is incompatible"),
             "unexpected message: {err}"
         );
+    }
+
+    #[test]
+    fn secrets_are_unsupported_on_a_local_runtime() {
+        let (runtime, _dir) = local_runtime();
+        assert!(matches!(
+            runtime.secrets(),
+            Err(BoxliteError::Unsupported(_))
+        ));
     }
 
     /// A local runtime pulls with the logins in its options; it has no

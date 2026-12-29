@@ -27,7 +27,7 @@ export function PaymentBrand({ brand }: { brand: string }) {
     <span
       role="img"
       aria-label={brand}
-      className="inline-flex h-10 w-16 shrink-0 items-center justify-center overflow-hidden border border-border bg-card"
+      className="inline-flex h-8 w-12 shrink-0 items-center justify-center overflow-hidden rounded-inset border border-border bg-card"
     >
       {logo ? (
         <img src={logo} alt="" className="h-full w-full object-contain" />

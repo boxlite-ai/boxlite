@@ -14,6 +14,7 @@ import { randomUUID } from 'node:crypto'
 import { DataSource, In, IsNull, MoreThan, Not } from 'typeorm'
 import { isUUID } from 'class-validator'
 import { Box } from '../entities/box.entity'
+import { isTerminalAgent } from '../utils/terminal-agent'
 import { outboundJobFields, requiresExtendedOutbound, supportsExtendedOutbound } from '../utils/extended-outbound'
 import { memoryMibOf } from '../utils/memory-allocation'
 import { BOX_MONOTONIC_UPDATED_AT_SQL } from '../utils/box-monotonic-updated-at'
@@ -120,6 +121,11 @@ export class CheckpointService {
             code: 'invalid_state',
           })
         }
+        if (kind === 'full' && (await isTerminalAgent(manager, box.id)))
+          throw new BadRequestException({
+            message: 'This Box holds a personal sign-in in its memory, so only a disk checkpoint is possible.',
+            code: 'unsupported',
+          })
         if (box.volumes?.length || box.secrets?.length)
           throw new BadRequestException('Checkpoints with volumes or secrets are not supported')
         if (await manager.exists(BoxMigration, { where: { boxId: box.id, state: Not(BoxMigrationState.COMPLETED) } })) {

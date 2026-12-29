@@ -23,7 +23,7 @@ pub async fn run(global: &GlobalFlags, store: &CredentialStore) -> Result<()> {
         return Ok(());
     };
     let url = opts.url.clone();
-    let runtime = BoxliteRuntime::rest(opts)
+    let runtime = BoxliteRuntime::rest_for(opts, boxlite::telemetry::Sdk::Cli)
         .map_err(|e| anyhow!("failed to construct REST runtime: {}", e))?;
     let auth = runtime
         .auth()

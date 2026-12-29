@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from ._checkpoints import SyncCheckpointHandle
     from ._domains import SyncDomainHandle
     from ._images import SyncImageHandle
+    from ._secrets import SyncSecretHandle
 
 logger = logging.getLogger("boxlite.sync_boxlite")
 
@@ -382,6 +383,14 @@ class SyncBoxlite:
         from ._domains import SyncDomainHandle
 
         return SyncDomainHandle(self, self._boxlite.domains)
+
+    @property
+    def secrets(self) -> "SyncSecretHandle":
+        """Manage the organization's named secrets on a hosted runtime."""
+        self._require_started()
+        from ._secrets import SyncSecretHandle
+
+        return SyncSecretHandle(self, self._boxlite.secrets)
 
     def remove(self, id_or_name: str, force: bool = False) -> None:
         """

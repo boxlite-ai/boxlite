@@ -106,6 +106,7 @@ async function provision(stage: string, configuredChannel?: string, servingRegis
         exposure: 'private',
         subnetwork: $util.output(privateSubnetId),
         egressSubnetwork: $util.output(`projects/${project}/regions/${region}/subnetworks/cloudrun-egress`),
+        cloudScope: $util.output('scope'),
         serviceAccount: role === 'api' ? apiAccount : runnerAccount,
       }),
     }

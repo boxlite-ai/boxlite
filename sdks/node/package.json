@@ -1,6 +1,6 @@
 {
   "name": "@boxlite-ai/boxlite",
-  "version": "0.17.4",
+  "version": "0.18.0",
   "description": "BoxLite - Embeddable micro-VM runtime for secure, isolated code execution",
   "type": "module",
   "main": "dist/index.js",
@@ -31,10 +31,11 @@
     "artifacts": "napi create-npm-dirs --npm-dir npm && napi artifacts --output-dir native --npm-dir npm && node -e \"const{readdirSync,rmSync}=require('fs');readdirSync('npm').forEach(p=>{if(!readdirSync('npm/'+p).some(f=>f.endsWith('.node')))rmSync('npm/'+p,{recursive:true})})\"",
     "prepack": "napi prepublish -p npm --skip-optional-publish --tag-style npm",
     "pack:all": "mkdir -p packages && npm pack --pack-destination packages && npm pack --workspaces --pack-destination packages",
-    "test": "vitest run --project unit",
+    "test:types": "tsc --noEmit --strict --skipLibCheck --target ES2020 --module NodeNext tests/fixtures/secret-create.ts",
+    "test": "npm run test:types && vitest run --project unit",
     "test:integration": "vitest run --project integration",
-    "test:all": "vitest run",
-    "test:watch": "vitest"
+    "test:all": "npm run test:types && vitest run",
+    "test:watch": "npm run test:types && vitest"
   },
   "devDependencies": {
     "@napi-rs/cli": "3.7.2",

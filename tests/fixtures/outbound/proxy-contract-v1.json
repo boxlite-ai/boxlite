@@ -1,0 +1,24 @@
+{
+  "contract_version": 1,
+  "proxy_address_cases": [
+    {"id": "ordinary-public", "dials": 1},
+    {"id": "mapped-public", "endpoint": "::ffff:1.1.1.1", "connection_ip": "::ffff:93.184.216.34", "dials": 1},
+    {"id": "mapped-loopback-proxy", "endpoint": "::ffff:127.0.0.1", "dials": 0},
+    {"id": "policy-loopback", "policy_ip": "127.0.0.1", "dials": 0},
+    {"id": "connection-loopback", "connection_ip": "::ffff:127.0.0.1", "dials": 0},
+    {"id": "no-ipv6-business-target", "connection_ip": "2400::1234", "dials": 0},
+    {"id": "private-proxy", "endpoint": "10.0.0.2", "dials": 0},
+    {"id": "private-policy-target", "policy_ip": "10.88.0.42", "dials": 0},
+    {"id": "private-connection-target", "connection_ip": "10.88.0.42", "dials": 0},
+    {"id": "pcp-longest-match", "endpoint": "192.0.0.9", "dials": 1},
+    {"id": "pcp-exception-protected", "endpoint": "192.0.0.9", "protected": "192.0.0.0/24", "dials": 0},
+    {"id": "neighbor-denied", "endpoint": "192.0.0.8", "dials": 0},
+    {"id": "blank-special-use-denied", "endpoint": "192.88.99.42", "dials": 0},
+    {"id": "teredo-na-denied", "endpoint": "2001::1234", "dials": 0},
+    {"id": "unallocated-native-ipv6", "endpoint": "4000::1", "dials": 0},
+    {"id": "reserved-native-ipv6", "endpoint": "3000::1", "dials": 0},
+    {"id": "allocated-native-ipv6", "endpoint": "2400::1234", "dials": 1},
+    {"id": "scoped-native-ipv6", "endpoint": "2400::1234%en0", "dials": 0},
+    {"id": "deployment-host-alias", "policy_ip": "93.184.216.34", "protected": "93.184.216.34/32", "dials": 0}
+  ]
+}

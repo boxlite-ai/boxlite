@@ -784,6 +784,9 @@ impl ContainerService for GuestServer {
             Ok(mut container) => {
                 // Container now owns runner entry and bundle cleanup on drop.
                 init_guard.disarm_bundle_cleanup();
+                if matches!(&rootfs_init.strategy, Some(rootfs_init::Strategy::Disk(_))) {
+                    container.set_disk_rootfs(shared_rootfs.clone());
+                }
 
                 // Init is created, not yet running — Init never runs it; the
                 // host calls Container.Start for that. That its pid and stdio

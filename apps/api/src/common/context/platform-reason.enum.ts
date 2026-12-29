@@ -14,4 +14,6 @@ export enum PlatformReason {
   WARM_POOL = 'warm_pool',
   BOOTSTRAP = 'bootstrap',
   CI_RUNNER = 'ci_runner',
+  AGENT_START = 'agent_start',
+  MEMBER_JOINING = 'member_joining',
 }

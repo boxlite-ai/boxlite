@@ -105,7 +105,9 @@ export class OrganizationAccessGuard implements CanActivate {
       return false
     }
 
-    const organizationUser = await this.organizationUserService.findOneCached(organizationId, authContext.userId)
+    const organizationUser = currentPermissions
+      ? await this.organizationUserService.findOne(organizationId, authContext.userId)
+      : await this.organizationUserService.findOneCached(organizationId, authContext.userId)
 
     if (!organizationUser) {
       this.logger.warn(

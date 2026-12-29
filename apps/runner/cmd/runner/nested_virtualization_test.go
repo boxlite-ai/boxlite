@@ -40,7 +40,7 @@ func TestNestedVirtualizationStartupEnvironmentReachesNativeValidation(t *testin
 func TestNestedVirtualizationStartupPreservesClientSettings(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	cfg := config.Config{
-		BoxliteHomeDir: "/example/home", BoxliteVMM: "native", KernelPath: "/example/kernel", ExperimentalFeatures: " nested-virtualization ",
+		BoxliteHomeDir: "/example/home", BoxliteVMM: "native", KernelPath: "/example/kernel", NativeKernelPath: "/example/native-kernel", ExperimentalFeatures: " nested-virtualization ",
 		InsecureRegistries: " registry.one, ,registry.two,registry.one ",
 		RegistryProxyHost:  "proxy.example", RegistryProxyUsername: "runner", RegistryProxyPassword: "test-password",
 		AWSRegion: "test-region", AWSEndpointUrl: "https://storage.example", AWSAccessKeyId: "test-key", AWSSecretAccessKey: "test-secret",
@@ -48,7 +48,7 @@ func TestNestedVirtualizationStartupPreservesClientSettings(t *testing.T) {
 		VolumeCleanupDryRun: true, VolumeCleanupExclusionPeriod: time.Minute,
 	}
 	want := blclient.ClientConfig{
-		Logger: logger, HomeDir: cfg.BoxliteHomeDir, VMM: cfg.BoxliteVMM, KernelPath: cfg.KernelPath, ExperimentalFeatures: cfg.ExperimentalFeatures,
+		Logger: logger, HomeDir: cfg.BoxliteHomeDir, VMM: cfg.BoxliteVMM, KernelPath: cfg.KernelPath, NativeKernelPath: cfg.NativeKernelPath, ExperimentalFeatures: cfg.ExperimentalFeatures,
 		InsecureRegistries: []string{"registry.one", "registry.two", "registry.one"},
 		RegistryProxy:      blclient.RegistryProxy{Host: cfg.RegistryProxyHost, Username: cfg.RegistryProxyUsername, Password: cfg.RegistryProxyPassword},
 		AWSRegion:          cfg.AWSRegion, AWSEndpointUrl: cfg.AWSEndpointUrl, AWSAccessKeyId: cfg.AWSAccessKeyId, AWSSecretAccessKey: cfg.AWSSecretAccessKey,

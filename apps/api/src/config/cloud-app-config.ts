@@ -1,4 +1,5 @@
 import { createPrivateKey } from 'node:crypto'
+import { DEFAULT_AUTO_STOP_SECONDS } from '../box/constants/box-lifecycle.constants'
 
 function apiBaseUrl(value: string | undefined, name: string) {
   if (!value) return undefined
@@ -54,7 +55,7 @@ export function cloudAppConfig(env: NodeJS.ProcessEnv = process.env) {
     buildTimeoutMs: count('CLOUD_APP_BUILD_TIMEOUT_SECONDS', 1800) * 1000,
     startupTimeoutMs: count('CLOUD_APP_STARTUP_TIMEOUT_SECONDS', 180) * 1000,
     diskSizeGb: count('CLOUD_APP_DISK_SIZE_GB', 10),
-    autoStopSeconds: count('CLOUD_APP_AUTO_STOP_SECONDS', 900, 0),
+    autoStopSeconds: count('CLOUD_APP_AUTO_STOP_SECONDS', DEFAULT_AUTO_STOP_SECONDS, 0),
     runtimeImages: {
       base: env.BOXLITE_SYSTEM_BASE_IMAGE || 'base',
       node: env.BOXLITE_SYSTEM_NODE_IMAGE || 'node',

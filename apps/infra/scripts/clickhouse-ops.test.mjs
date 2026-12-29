@@ -32,11 +32,14 @@ test('readiness command validates image, service, and every telemetry table with
   for (const table of ['otel_logs', 'otel_traces', 'otel_metrics_gauge', 'otel_metrics_sum', 'otel_metrics_summary', 'otel_metrics_histogram', 'otel_metrics_exponential_histogram']) {
     assert.match(command, new RegExp(`DESCRIBE TABLE otel.${table}`))
   }
+  assert.match(command, /DESCRIBE TABLE otel\.box_metric/)
   assert.match(command, /SHOW GRANTS FOR otel_writer/)
   assert.match(command, /INTERVAL 72 HOUR/)
   assert.match(command, /position\(create_table_query, 'toIntervalHour\(72\)'\)/)
+  assert.match(command, /name='box_metric' AND position\(create_table_query, 'toIntervalDay\(7\)'\)/)
   assert.doesNotMatch(command, /position\(create_table_query, 'INTERVAL 72 HOUR'\)/)
   assert.match(command, /--user otel_reader/)
+  assert.match(command, /SELECT count\(\) FROM otel\.box_metric/)
   assert.doesNotMatch(command, /clickhouse-client[^\n]*--password(?:\s|$)/)
   assert.doesNotMatch(command, /docker exec[^\n]*-e CLICKHOUSE_PASSWORD=/)
   assert.doesNotMatch(command, /SecretString.*[=:][^$\n]+/)

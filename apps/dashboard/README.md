@@ -10,7 +10,13 @@ empty `VITE_BASE_API_URL` uses the current origin's `/api` prefix.
 ## Finding and opening Boxes
 
 Boxes opens in List view with the first Box selected at widths of 665px or more.
-On phones, select a Box to fill the workspace and close it to return to the same results.
+On phones, select a Box to show its actions below the list.
+
+The action bar identifies the selected Box and shows its status, any failure reason and available actions.
+It keeps the full table width and leaves pagination within reach. Browsing Boxes skips metrics, audit and secret requests.
+
+Open **Terminal** to move those controls into a side panel with the shell.
+On phones the shell fills the workspace. **Close terminal** ends the session and restores the action bar for the same Box.
 
 | Goal | Action |
 | --- | --- |
@@ -18,14 +24,18 @@ On phones, select a Box to fill the workspace and close it to return to the same
 | Turn off the shortcut | Uncheck **Use / to search Boxes and Secrets** in the profile menu. This browser remembers your choice |
 | Narrow the results | Choose one or more statuses in **Filter**. Starting includes image pulls and restores |
 | Recover from zero matches | Choose **Clear filter** to clear both search and statuses |
-| Inspect another Box | Select a row or card, or use the arrows in the panel to move through the current page |
-| Give the panel more room | Select **Expand details**. **Restore panel** brings the list back |
-| Return to the list | Close details, press Escape outside the terminal or select the same row again |
-| Open the full page | Follow the Box name in the panel for SSH, network settings and mounted volumes |
-| Work in a running Box | Choose **Terminal** in the panel or use the shortcut in the list |
+| Inspect another Box | Select a row or card, or use the arrows to move through the current page |
+| Clear the selection | Close details, press Escape outside the terminal or select the same row again |
+| Open the full page | Choose **Open full page** or follow the selected Box name for [startup settings](#box-startup-settings), lifecycle, activity, SSH, network settings, [attached secrets](#attached-secrets) and mounted volumes |
+| Work in a running Box | Choose **Terminal** in the action bar or use the shortcut in the list |
 | Resume work | Choose **Start** or **Recover** when available |
 | Stop, checkpoint or delete a Box | Open its actions menu |
-| Get setup help | Open **Quickstart** in the profile menu |
+| Get setup help | Choose **Quickstart** beside the Boxes heading or in the profile menu |
+
+Both links open Overview in the same workspace.
+The heading receives focus unless you have moved it elsewhere. Back returns to your filtered list and selection.
+
+Overview slides in slightly from the right over 150 ms. Reduced motion, direct links, Back and Forward skip the animation.
 
 Choose **Copy name** to copy a Box name without opening the Box.
 Each successful copy keeps the check mark visible for 1.3 seconds, even when you copy the same name again.
@@ -33,7 +43,7 @@ Closing the view cancels its pending reset.
 
 Copy the URL to share your view with a teammate in the same organization.
 The link includes the search text, statuses, sort, page, page size and layout.
-It opens the overview without starting a shell.
+It restores the selected Box without starting a shell.
 
 The initial desktop selection stays local until you choose a Box or change the list.
 The `box` parameter identifies the shared selection.
@@ -51,7 +61,7 @@ An offline retry keeps the selection until the request finishes.
 While results are pending or a request has failed, the list and panel actions stay disabled, including **Delete** in an open confirmation dialog.
 
 An open actions menu and the current terminal stay open during a refresh.
-You can still switch panel tabs, copy the Box ID, expand the panel or close it.
+You can still copy the Box ID, open the full page, close the terminal or close the panel.
 
 After a refresh, keyboard focus returns to the same list or panel control if it’s still available.
 For example, **Next Box** and **Stop** regain focus only if the panel still shows the same Box and the button is enabled.
@@ -64,11 +74,13 @@ A missing UUID still shows any Boxes whose names start with the search text.
 | --- | --- |
 | Name, status and last event | Sort across all matching pages |
 | Allocated CPU and memory | Sort when all matches fit on one page |
-| Usage | The last hour of CPU and memory utilization when both measurements are available |
-| Allocated resources | Shown in place of charts when measurements are missing |
-| Audit | Recent events and full history for members with audit access |
+| Usage | Overview shows the last hour of CPU and memory utilization for a running Box when both measurements are available |
+| Allocated resources | Overview shows provisioned CPU, memory and disk even when measurements are missing |
+| Audit | The full Box page shows event history to members with audit access |
 
-Leaving the terminal closes its shell session. Expanding and restoring the panel preserve it.
+Switching Boxes also ends the shell session.
+
+Use **Maximize terminal** for more space in the same session.
 Use the terminal link’s browser menu to open a dedicated terminal in a separate tab.
 
 A fresh organization count of zero opens Quickstart.
@@ -78,6 +90,26 @@ Compare the [original inventory](review-assets/box-filters/before.png) with [car
 
 To check keyboard focus, tab to **Next Box** and wait for a refresh.
 Compare the [missing focus ring](review-assets/inspector-focus/before.png) with the [restored focus ring](review-assets/inspector-focus/after.png).
+
+### Reading Box metrics
+
+Choose **Open full page → Metrics** to compare CPU, Memory, Network and Disk.
+Each chart appears when it has readings. On short screens, scroll the page to reach each chart.
+
+The default range covers the last hour. Select a range from **15m** to **7d**, or choose **Refresh metrics** to advance it immediately.
+
+| Chart | How to read it |
+| --- | --- |
+| CPU | The latest percentage appears beside the average and peak. The dashed peak trace appears for **24h** and **7d**. |
+| Memory and Disk | Switch each chart between **%** and **GiB** independently. In GiB, the dashed line shows the memory limit or total disk space. |
+| Network | The solid line shows downloads to the Box. The dashed line shows uploads from the Box. |
+
+When only peaks are available for a resource, the page shows **CPU peak** in percent or **Memory peak** in GiB.
+The headline is the highest peak in the selected range. Hover to read each sample.
+
+A dot marks an isolated peak, and gaps stay open. If the response contains only capacity limits, the page shows **No metrics available**.
+
+See [Box metric history](../infra/docs/clickhouse.md#box-metric-history-contract) for sampling intervals, aggregation and gaps.
 
 ## Production dashboard checks
 
@@ -131,7 +163,7 @@ Playwright intercepts configuration and identity provider traffic to verify the 
 Vite builds the mock Console in `apps/dist/dashboard-quality`. The mock worker starts before the first API request.
 
 Playwright checks both themes at 375px and 1280px. It tests search, empty results, recovery, layout switching, status filters, reload, Back and automated accessibility.
-It also checks Box selection, audit history, terminal sizing and returning to the list.
+It checks that selecting Boxes skips detail requests and tests terminal sizing, attached secrets, volume access, metrics and audit history.
 
 The [inspector focus checks](scripts/tests/box-focus.mjs) delay mock replies while the dashboard polls normally.
 They track the original **Start** button because a poll can replace it before Playwright checks whether it disappeared.
@@ -151,6 +183,7 @@ It also checks Escape, focus return and accessibility in the open drawer at 375p
 At 375px, it waits for populated Checkpoints, Images, registries, image details, Quickstart, Applet, members and invitations before running axe.
 
 At 320px, it checks both Audit views, Applet details, provider sign-in, billing usage and history, and the profile menu.
+At 320px and 1280px, it checks that member details fit and that you can reach Referrals and all four Privacy switches.
 
 At the same width, it checks sign-in failures, account-switch failures and the static sign-in error page.
 The error page must ignore query text, load without scripts and expose a keyboard-accessible return link.
@@ -421,7 +454,9 @@ identity and organization. Browser storage never decides the entry page.
 
 ### Product analytics preferences
 
-Open **Management → Organization → Settings → Privacy Preferences** at `/dashboard/settings?tab=settings` to change the defaults for new and existing accounts.
+Open the profile menu and choose **Privacy** at `/dashboard/user/privacy`. On a phone, tap your avatar to open the menu.
+The bookmark `/dashboard/settings?tab=settings` redirects to the same page.
+
 Each switch shows the signed-in account's choice, which also applies to organizations the account created.
 
 | Switch | Default | What turning it off does |
@@ -675,22 +710,22 @@ A real CLI, SSH server or cloud handshake requires separate verification.
 
 ## Box overview and terminal
 
-Each Box has three pages, linked by **Overview**, **Terminal** and **Audit**. The existing
-`/dashboard/boxes/:boxId` URL opens Overview; `/terminal` opens the dedicated
-shell page; `/audit` lists the Box's events, described in [Audit](#audit).
-The current destination is marked for assistive technology.
+Open **Overview** at `/dashboard/boxes/:boxId`. Use **Terminal** (`/terminal`) for a shell,
+[**Metrics**](#reading-box-metrics) (`/metrics`) for charts and [**Audit**](#audit) (`/audit`) for Box events.
+Each page keeps the shared identity, lifecycle actions, SSH controls and navigation.
 
-Both routes keep the shared identity, lifecycle actions, SSH controls and navigation stable.
-Overview shows provisioned CPU, memory and disk capacity. Terminal skips the Overview catalog requests.
+Usage tooltips and Box audit events show English dates and times in your local time zone.
+The organization-wide Audit page uses your browser’s language.
 
-The Volumes table lists each mount by name or ID and path. Long values wrap inside their fields.
+The Volumes table shows the source volume and subdirectory, the mount path inside the Box and its access mode.
+For example, `customer-data/acme` mounted at `/data` with **Read-only** access lets the Box read that subdirectory.
 Select **All volumes** in the heading to open the organization’s volume list.
 
 Terminal uses the available content height. Its toolbar includes the themed text-size
 selector, Clear terminal, Scroll to bottom, Maximize and Restore controls.
 Sizes are 12, 13, 14 and 16px; resizing and maximizing preserve the mounted shell buffer.
 Covered application controls become inert while maximized. Escape remains terminal input.
-The shared header provides Start to authorized members when the Box state permits it.
+For a stopped Box, members with write access can choose **Start Box** in the terminal panel.
 See [Terminal viewport controls](#terminal-viewport-controls) for font and restoration behavior.
 
 Only an explicit execution-exit frame reports **Session ended**. A dropped
@@ -837,7 +872,31 @@ refetch this list.
 
 ## Billing plans
 
-Billing separates account status in Overview from the grouped Plans comparison.
+Billing names the selected organization above its four tabs. Overview waits
+for the subscription and wallet before showing the owner's figures.
+The first row, **Subscribed Plan**, shows the renewal, trial end or scheduled
+change below the plan name. **View plans** opens the public comparison.
+Owners can cancel or keep a subscription beside that button.
+
+The second row shows **Credit Balance** and a **View wallet** button for funding
+controls. The total uses `balanceCents` from `GET /organization/:id/wallet`.
+It includes active plan credit and reflects any debt. Unsettled usage affects
+the Wallet tab's available balance (`ongoingBalanceCents`) until settlement.
+
+The third row groups active `creditDetails` by source. **Plan Included Credits**,
+**Granted Credits** and **Purchased Credits** each show the remaining amount and
+how much of the original amount has been used. Two grants of $30 and $50 with
+$20 and $40 remaining show $60 left and $20 used out of $80. Exhausted and
+expired entries drop out of these figures. An unlimited plan reads **Unlimited**.
+
+**Credit detail** lists each active entry in wallet order. The two grants
+above appear on separate rows with their original amounts ($30 and $50) and
+usage (33.33% and 20%). Dates use the browser's local time. **Never** means
+the entry has no expiration date. Below 768 px, **Credits** labels the original
+amount, **Usage** shows only the percentage and dates use `2026-12-31` format.
+Scroll the table horizontally to see both dates. Tablets and larger screens
+show **Credits received**, a segmented usage bar and dates like **Dec 31, 2026**.
+
 See [subscription plans](docs/subscription-cards/README.md) for source facts,
 frontend presentation, catalogue-price checks and the local mock preview.
 
@@ -948,6 +1007,11 @@ palette duplicating those controls.
 
 ## Wallet history
 
+Owners can choose a preset or enter a custom amount under **Add funds**.
+Tabbing through the custom field keeps the preset selected until you edit the
+amount. **Auto-reload** separates the balance that triggers a reload from
+the target balance. On narrow screens, funding appears above saved cards.
+
 Invoices and credit activity use separate, paginated tabs.
 Tab into either history and use the arrow keys to scroll through its rows and columns.
 On narrow screens the history scrolls within the page, keeping the payment controls in view.
@@ -962,7 +1026,7 @@ hold, next to **Add payment method**.
 
 ### Managing saved cards
 
-The Wallet's Payment Method panel lists every saved card. The default card is
+The **Payment methods** panel lists every saved card. The default card is
 listed first with a **Default** badge and has no actions; the other cards keep
 the API's order. Each other card has a `⋯` menu with **Set as default** and
 **Remove**; removal asks for confirmation first. The last row of the panel holds
@@ -987,6 +1051,9 @@ server's result.
 
 ### Coupon links
 
+The bookmark `/dashboard/billing/wallet` opens `/dashboard/billing?tab=wallet`.
+It discards the query and fragment so opening a bookmark cannot submit a coupon.
+
 Share `https://<console>/redeem?code=CODE` to hand out a coupon. The `/redeem`
 route opens `/dashboard/billing?tab=wallet&code=CODE`. Signed-out visitors sign
 in first, and the sign-in return path keeps the query.
@@ -994,7 +1061,7 @@ in first, and the sign-in return path keeps the query.
 Wallet submits a reward claim when the signed-in user has a verified email and
 owns their only organization. An owner with multiple organizations can switch
 organizations from Wallet and confirm the claim there. The link keeps its coupon
-code across the switch. If Wallet cannot verify membership, use **Retry verification**.
+code across the switch. If Billing cannot verify membership, select **Retry**.
 Codes entered under **Have a coupon code?** redeem independently.
 
 When Commerce accepts the claim, Wallet clears `code` from the URL and prompts
@@ -1292,17 +1359,23 @@ can be removed but not given another role. The member whose personal
 organization this is has no remove action, because the API refuses that
 removal.
 
-The Management navigation's Organization entry opens two tabs. General shows the editable
-name and copyable ID. Member combines members and outgoing invitations in one
-table, with Member, Invited, and Expired statuses. Owners can invite, remove members,
-and cancel invitations. Expired invitations offer Remove (with confirmation) and
-Resend. Resending creates a new invitation with the same permissions and the current
-default lifetime, then removes the expired record. Creation failure preserves the
-old row; cleanup failure reports that the new invitation exists and refreshes both
-rows, so the owner can remove the expired one. The old link remains unusable.
+**Management → Organization** opens two tabs. **General** shows the name and ID in Organization details.
+Eligible owners can also see [Referrals](#referral-links).
+
+**Members** lists members and outgoing invitations with Member, Invited, and Expired statuses.
+Below 768px, each entry stacks the email, status and role, plus the sender and expiration for invitations.
+Resizing keeps the same page, open action menu and keyboard focus.
+
+Owners can invite people, remove members and cancel invitations.
+Expired invitations offer **Remove** with confirmation and **Resend**.
+Resending creates an invitation with the same permissions and the current default lifetime, then removes the expired record.
+
+If creation fails, the old row stays.
+If cleanup fails, the Console confirms the new invitation and shows both rows so the owner can remove the expired one.
+The old link remains unusable.
+
 Use the organization switcher below the BoxLite name to change organizations.
-The Member tab can be bookmarked at
-`/dashboard/settings?tab=member`; older `/dashboard/members` links redirect there.
+Bookmark **Members** at `/dashboard/settings?tab=member`. Older `/dashboard/members` links redirect there.
 
 ## Accepting an invitation opens the organization
 
@@ -1313,9 +1386,9 @@ cancelled, or mismatched invitations show an error and keep the current organiza
 
 Email links are the only console entry for accepting invitations; there is no
 personal invitation list or pending-count badge. Successful acceptance refreshes
-the organization list, switches to the joined organization, and opens its Member tab.
+the organization list, switches to the joined organization, and opens its Members tab.
 Existing emailed URLs remain valid. Opening `/dashboard/user/invitations` without
-an invitation ID redirects to the current organization's Member tab without accepting anything.
+an invitation ID redirects to the current organization's Members tab without accepting anything.
 
 The new selection is saved only after membership validation succeeds. If switching
 fails, acceptance still succeeds. The page explains that joining succeeded and
@@ -1482,16 +1555,23 @@ tab, or a URL with another `preview` value, to switch fixtures.
 
 ## Billing usage and cost
 
-Billing → Usage shows a **Usage & Cost** card under This Cycle, for organization
-owners only. It reads pure resource usage from `GET /organizations/:id/usage/boxes`
+Owners can open **Usage** to see **Settled cost**. Opening this tab requests
+the daily series for the last 30 days. Focus the chart and use the left and
+right arrow keys to inspect a day. **List** requests the last 24 hours and
+shows each hour's quota and wallet amounts. The total follows the selected
+window. Switching organizations clears the previous organization's figures
+while the next request loads.
+
+The owner’s **Usage & Cost** card labels per-Box costs as estimates at list price.
+It reads resource usage from `GET /organizations/:id/usage/boxes`
 (capped at 92 days, paginated and ordered by CPU usage descending) and estimates
 list-price costs client-side using Commerce's published `GET /usage-prices` rates.
 If list prices are unavailable, the card still renders archived resource hours and
 Box totals.
 
 Usage appears once a period is archived: a running Box shows up after it stops
-or its period rolls over at 24 hours. The cost is at list price per Box and can
-differ by a few cents from Cost Over Time, which charts what Commerce settled.
+or its period rolls over at 24 hours. List-price estimates can differ from
+the amount Commerce settled for the same period.
 In mock mode, `src/mocks/usage-handlers.ts` serves the endpoint.
 
 In the local mock preview, use `?preview=balance-subscription` for subscription-only,
@@ -1591,6 +1671,8 @@ destination, so Back returns to the referring page.
 
 At 1024px wide and above, the sidebar opens by default at any window height.
 In short windows, the links scroll independently while the sidebar toggle and profile stay visible.
+Scroll to the last link, hide the sidebar and reopen it. The link stays in view because the
+profile keeps its space below the links while its button moves to the top bar.
 
 Choose **Hide sidebar** to make room for a table or editor. **Show sidebar** restores the same links.
 The browser remembers your desktop choice across reloads when local storage is available.
@@ -1598,7 +1680,7 @@ The browser remembers your desktop choice across reloads when local storage is a
 The toggle stays in place while the sidebar, top bar and page move together over 190 ms.
 Select it again during the transition to reverse direction. With reduced motion enabled the layout changes immediately.
 
-When the Boxes panel is open, available space determines which columns fit.
+When the Box terminal is open beside the list, available space determines which columns fit.
 The CPU, Memory and Image columns share the sidebar transition as they enter or leave the table.
 
 Below 1024px, **Show sidebar** opens a left drawer over the page.
@@ -1613,11 +1695,25 @@ Opening the drawer preserves your desktop preference.
 | Management | API Keys, Webhooks for owners when enabled, Billing, Organization when selected, and Audit with read permission |
 
 Use Tab and Shift+Tab to move between links. Escape closes the drawer and returns focus to **Show sidebar**.
-The current destination keeps its route highlight, including on nested pages.
+The current destination has a leading mark and a tinted background, including on nested pages.
+Hovering another link leaves that mark in place. Keyboard focus appears inside the row so
+the scroll area cannot clip it.
+
+The sidebar and drawer share 18px icons, body labels and meta headings. Desktop links have a
+36px minimum height with a mouse. Drawer links, the drawer close button and touch rows use 44px targets.
 
 Use **Boxes** to return to the list. When the sidebar is closed, the BoxLite logo opens the list.
 
-Open the profile menu for theme options, Quickstart, Docs, Discord, account switching and sign out.
+The header and loading screen pair the 32px Scout symbol with the [official SVG wordmark](../../assets/logo/README.md#choosing-a-size).
+The organization has its own row below the wordmark, outside the home link.
+
+With one organization, hover over its name or focus it with Tab to see the full name and ID.
+With multiple organizations, open the switcher for full names and IDs. The check marks the current organization.
+**Default** identifies the account default, which can differ from the current selection.
+Use the arrow keys to move between choices and Escape to return to the switcher.
+
+Open the profile menu for [Privacy](#product-analytics-preferences), theme options, the search shortcut,
+Agent accounts when enabled, Quickstart, Docs, Discord, account switching and sign out.
 Use the arrow keys to move through the menu, then press Enter to choose System, Light or Dark.
 
 The lock identifies Secrets and the key identifies API Keys.
@@ -1730,30 +1826,33 @@ Leave the maximum blank to inherit Commerce, or use zero to pause new workers.
 Other Boxes consume the same commercial account allowance. Repository limits are
 not exposed. GitHub owns job logs; use existing Box tools for worker inspection.
 
-**Connects** (`/dashboard/ci/connects`) uses a registry-style table for GitHub accounts;
-owners can connect a personal account or organization.
-Each connection has a quiet **Update** action beside its trash control.
-It edits private-repository permission on the existing verified binding; changing
-GitHub account identity still requires authorization. A changed policy refreshes
-the listener catalog. Delivered jobs continue and original cleanup remains available;
-workers awaiting JIT configuration may be retired under the new policy.
-Public repositories authorized for the App are enabled by default. **Allow private
-repositories** additionally permits installed private repositories; it starts unchecked. For Organization accounts,
-BoxLite automatically creates or synchronizes its dedicated GitHub runner group;
-users do not repeat the setting in GitHub. The existing inventory wake performs
-this asynchronously; the connection remains provisioning until remote policy and
-repository membership pass readback. A GitHub failure retries with the saved
-desired policy. Failed API saves retain the dialog and checkbox, and successful
-saves refresh only the original organization.
+On **GitHub connections** (`/dashboard/ci/connects`), owners can connect a personal account or organization.
+Choose **Update** beside the trash control to edit private repository access for a verified connection.
+Changing the GitHub account requires authorization.
+
+A policy change refreshes the listener catalog.
+Delivered jobs continue, and the original cleanup remains available.
+BoxLite may retire workers awaiting JIT configuration under the new policy.
+
+The App enables authorized public repositories by default.
+Select **Allow private repositories** to include installed private repositories. The checkbox starts unchecked.
+
+For organization accounts, BoxLite creates or synchronizes the dedicated GitHub runner group automatically.
+The inventory wake handles this in the background, so users can skip configuring the group in GitHub.
+Provisioning continues until BoxLite verifies remote policy and repository membership.
+
+After a GitHub failure, BoxLite retries with the saved policy.
+Failed API saves retain the dialog and checkbox.
+Successful saves refresh only the original organization.
 
 Deleting a connection requires confirmation and waits for the server before removing
 the row. It stops new admissions, cancels stored unfinished authorizations for that
 matching CI App plus every unfinished browser grant in this BoxLite organization, and preserves running-worker cleanup and the shared capacity setting.
 A new verified connection can reconnect later. Switching BoxLite organizations
 does not redirect an in-flight delete. Legacy Organization `?tab=ci` links and
-successful browser authorization lead to Connects. `start:mock` includes synthetic
+successful browser authorization lead to GitHub connections. `start:mock` includes synthetic
 JIT Boxes and deletable connections for local presentation checks.
-Neither CI page has a manual Refresh control. Connects fetches on entry and after
+Neither CI page has a manual Refresh control. The GitHub connections tab fetches on entry and after
 successful additions/updates/deletions; it does not poll the connection list.
 
 **How to run a job** follows the stable CI page description as an underlined button that opens
@@ -1773,16 +1872,22 @@ needed; existing workflow triggers remain unchanged.
 
 **Try a test workflow** optionally expands a complete manual test with default-branch
 instructions. **Troubleshooting** explains queueing, trigger and execution problems,
-and links to Connects for repository authorization or Runners for capacity.
+and links to GitHub connections for repository authorization or Runners for capacity.
 The guide has no repository selector or duplicate authorization inventory.
 Connection errors stay local and do not block reading or copying the configuration.
 Copying does not dispatch a job; results and logs remain in GitHub Actions.
 
-In `start:mock`, open the workflow guide next to the CI page description. Use Connects
+In `start:mock`, open the workflow guide next to the CI page description. Use GitHub connections
 to inspect the installed repositories and private repository policy.
-The empty Runners page checks owner-visible connection settings before choosing
-its next step. No connections leads to **Set up GitHub**, which opens Connects in a new tab and preserves the current guide; existing
-connections keep **No active runners** and show a collapsible **Configure a workflow** section, with repository checks still required. The empty inventory embeds the same copyable runner diff as the side sheet. No-connection owners see the existing new-tab Connects entry beside that diff. Loading, error, member and unavailable states retain their existing feedback. See [inline setup](docs/ci-inline-setup/README.md).
+The empty Runners page checks the connections visible to the owner.
+
+- Without a connection, **Set up GitHub** opens **GitHub connections** in a new tab and preserves the guide.
+- With connections, **No active runners** includes a collapsible **Configure a workflow** section. Repository checks still apply.
+
+The empty inventory shows the same copyable runner diff as the side sheet.
+Owners without a connection can open GitHub connections beside the diff.
+See [inline setup](docs/ci-inline-setup/README.md).
+
 Loading, permission uncertainty, members without owner access, failed reads
 (including failed refreshes of cached empty data), and disabled CI have distinct
 messages. They never imply that GitHub is connected or disconnected.
@@ -1801,7 +1906,7 @@ temporary Cancel beside it. Failures release the button for retry, and browser
 restoration invalidates late start results. After login, the
 normal CI page opens an account dialog using shared AsciiButton, form dialogs and thin-line
 icons. OAuth-visible personal/owner choices show **Install**, **Connect**, or a
-green Check for an existing connection. The Connects table contains only
+green Check for an existing connection. The GitHub connections table contains only
 connections and has no redundant Status column. Switch account is clickable text
 beside Signed in as; it cancels the unfinished grant and forces GitHub's account
 picker. Committed connections remain intact. Closing, Escape, Back and browser
@@ -1863,13 +1968,18 @@ sequenceDiagram
     Note over D,A: Browser metadata never grants binding authority
 ```
 
-Browser connect recovery keeps routing metadata after an ambiguous network failure;
-**Retry authorization status** reads the existing grant without exchanging the OAuth
-code again. A late response can clear only its own attempt. Opening Back to Connects
-in another tab preserves the current grant. If browser storage cannot select the
-original BoxLite organization, the callback retains the result and offers an explicit
-retry. A failed cancellation offers **Discard local authorization** with a warning
-that the server grant may remain active until expiry.
+Browser connect recovery keeps routing metadata after an ambiguous network failure.
+**Retry authorization status** reads the existing grant without exchanging the OAuth code again.
+A late response can clear only its own attempt.
+
+| When you choose **Back to GitHub connections** | What happens |
+| --- | --- |
+| During initial verification | Leaving in the same tab requests cancellation. |
+| After a verification failure or during a status retry | The tab keeps the unfinished attempt so you can recover it. |
+| In a new tab | The original tab keeps the grant. |
+
+If browser storage cannot select the original BoxLite organization, the callback retains the result and offers a retry.
+If cancellation fails in GitHub connections, **Discard local authorization** warns that the server grant may remain active until expiry.
 
 A recovered pending connection checks authorization status once per second until
 GitHub completes it or the browser grant expires. Closing the dialog or switching
@@ -1881,7 +1991,7 @@ later Runners page keeps Previous available so the user can return to loaded row
 
 ### CI repository access
 
-Expand an installed account in Connect GitHub, or a connected row in Connects,
+Expand an installed account in Connect GitHub, or a connected row in GitHub connections,
 to view repositories authorized for its original Personal or Org App. Lists load
 one page on demand and show both Public and Private repositories, independently
 of CI eligibility. The Update dialog shows only the installed repository total,
@@ -1904,6 +2014,9 @@ The terminal loads its own typeface.
 Desktop mock comparisons: [list before](../../docs/contributing/investigations/assets/console-typography/main-boxes-light.png), [list after](../../docs/contributing/investigations/assets/console-typography/topic01-boxes-light.png), [Quickstart before](../../docs/contributing/investigations/assets/console-typography/main-quickstart-light.png), [Quickstart after](../../docs/contributing/investigations/assets/console-typography/topic01-quickstart-light.png), and [dark Quickstart](../../docs/contributing/investigations/assets/console-typography/topic01-quickstart-dark.png). These 1440 × 900 screenshots isolate typography and code surfaces against main `ed367805d`; navigation and resource workflows are separate changes.
 
 ## Tabs and selection feedback
+
+Press Tab at the start of the Console and activate **Skip to content** to move focus past the sidebar.
+The current tab, filters and URL stay in place. On narrow screens, Box navigation keeps all permitted labels visible and hides the icons.
 
 Content tabs use a persistent underline. Compact choices, such as theme and chart/list mode, use a selected surface. Hover previews interaction without replacing selected feedback. Navigation links preserve route semantics; in-page tabs retain tab/panel keyboard behavior. Icon effects respect reduced motion. Billing, Organization and Quickstart use the same choice rules.
 
@@ -1934,6 +2047,44 @@ Open the inspector to see or copy the Box ID.
 Other resource rows start at 48px. API keys, Volumes and Domains group names with icons and use quiet row actions.
 The Members table gives owners separate columns for invitation sender and expiry.
 
+Checkpoints, Images, registries, Volumes, CI, Audit, API Keys and Wallet history adapt to the width available beside the sidebar.
+Applet deployments, deployment steps, services, users and variables follow the same layout.
+
+Below 980px, each record groups its identity, labeled fields and actions. Fields use two columns from 560px and a single column below that.
+
+Use `record-head` on a grid header or `record-table` on a native table with column headers.
+Place the identity first inside `record-row`. Label secondary cells with `data-field` and group commands in `record-actions`.
+
+Keep one copy of each control so keyboard focus survives resizing.
+
+In **CI → GitHub connections**, expand an account to see its installed repositories. Long names wrap beside the visibility label.
+On compact screens, let both the spanning row and its cell fill the list so **Install app for repos** and the paging controls stay visible.
+
+In **Applet → Logs**, select a message to see its details. Long tokens wrap on screen.
+**Copy** keeps the timestamp, source and original message, including whitespace.
+
+In **Applet → Deployments → Services**, press Enter or Space on a service name to show its process details.
+**Restart** is a separate action for users with write access.
+
+When a link opens an Applet section, keep its selected tab in view as the strip resizes.
+Leave space for the keyboard focus ring inside each scrollable tab.
+On narrow screens, Billing hides decorative tab icons so the labels and focus rings fit even with increased letter spacing.
+
+Use arrow keys to move through an open action menu and Escape to return to its trigger.
+While a modal menu or dialog hides the workspace, its background controls must also be unavailable to keyboard focus.
+Canceling an Applet deletion returns focus to the menu button.
+
+Applet menus and confirmations wrap long names and public URLs. On short screens the warning can scroll between the title
+and the actions, keeping **Cancel** in reach. To enable **Delete environment**, type the exact name shown in the heading.
+
+The SQL console wraps long identifiers in errors and preserves line breaks in the query editor.
+
+In local previews, the Applet view uses the requested `env` for the confirmation name.
+The preview shares sample data across environments.
+
+API Keys names the selected key in both the revoke button and the confirmation.
+Choose **Cancel** to return to the filtered inventory without revoking the key.
+
 Name copying reuses the clipboard hook: success appears after the write completes, failure leaves the name uncopied, and the action does not navigate the row.
 
 Desktop mock evidence: [Boxes before](../../docs/contributing/investigations/assets/console-row-layout/rows-boxes-before.png), [after](../../docs/contributing/investigations/assets/console-row-layout/rows-boxes-after.png), [dark](../../docs/contributing/investigations/assets/console-row-layout/rows-boxes-dark.png); [Members before](../../docs/contributing/investigations/assets/console-row-layout/rows-members-before.png) and [after](../../docs/contributing/investigations/assets/console-row-layout/rows-members-after.png). Both revisions use the same built-in mock records; these screenshots isolate the row layout from the icon parent.
@@ -1951,11 +2102,15 @@ Images and Private registries offer Retry on an initial failure. A failed refres
 
 Keep transport details out of messages and disable local filters until data arrives.
 
-Resource tables retain a minimum readable width in narrow desktop containers. Boxes keep the sticky header and records in one scrolling region so horizontal scrolling cannot misalign columns. Member tables use a wider minimum for owner-only invitation columns.
+The Boxes table keeps the sticky header and records in one scrolling region so horizontal scrolling cannot misalign columns.
+The Members table stacks fields below 768px without replacing the focused row.
 
 Boxes, Volumes, Domains, and API Keys use the same request-state distinction. First-request failures offer Retry instead of an empty inventory. Background refresh errors retain loaded records, and an active retry disables its recovery button. Domain permission messages remain separate from request failures.
 
 Boxes filters query the server, so they remain editable after a failed request even when no inventory is cached. Changing a search can recover independently of Retry. Client-side inventory filters still wait for data.
+
+On **Applet**, choose **Retry** if the first request fails. After a failed refresh, you can still use the last loaded list and retry.
+If your search finds nothing, **Clear filter** restores the cached results without another request.
 
 ### Contextual documentation links
 
@@ -1965,12 +2120,15 @@ API Key and Webhook empty states no longer advertise generic home-page links as 
 
 The source scan catches inline URLs and appended paths; it does not prove a destination's meaning or availability. When updating a guide, open the destination and check its content against the UI task.
 
-
 ### Inspecting image versions
 
-Image details presents Tags, Versions, referencing Boxes, and pin history as single-line rows beneath a compact summary. The detail page offers View SDK example instead of duplicate Box creation controls. Curated images retain their short reference in SDK examples; organization images use their existing start reference.
+Image details groups tags, versions, referencing Boxes and pin history below the image name. Choose **View SDK example** to see the image reference.
+Curated images use their short reference and organization images use their start reference.
 
-Select a version digest to inspect and copy its complete digest, original pull reference, first-seen timestamp, and recorded upstream status. A missing upstream digest remains a past observation: only runners that cached the version can still start it; other runners need an available version pinned under a new alias. The Versions table scrolls horizontally in narrow containers, reserving space for the digest and upstream marker. Full provenance remains available in the dialog.
+Select a version digest to inspect and copy its complete digest, original pull reference, first-seen timestamp and recorded upstream status.
+
+A missing upstream digest describes the last check. Only runners that cached the version can still start it.
+Other runners need an available version pinned under a new alias.
 
 Pinning guidance belongs in the Pin a tag dialog. Pin/unpin permissions, OCI tag validation, API error feedback, and running Box behavior are unchanged. Referencing Boxes retain their detail links and status indicators. The page scrolls naturally instead of placing its tables in a second vertical scrolling region.
 
@@ -1978,19 +2136,25 @@ Pinning guidance belongs in the Pin a tag dialog. Pin/unpin permissions, OCI tag
 
 Checkpoint creation and Box restoration use the shared form dialog, field styles and footer actions. Source Box is a themed selector; eligibility filtering, fixed-source rechecks, permissions and organization-switch guards remain unchanged. Invalid names explain their accepted format without discarding the draft. Deletion requires the exact checkpoint name and retains the confirmation after a refusal.
 
-The inventory uses the shared single-line row layout with source links, explicit status markers and a disk-and-clock glyph. A failed source lookup leaves the source identifier visible; only a successful lookup can identify a deleted source. Empty filtered results offer Clear filter.
+Each checkpoint shows source links, explicit status markers and a disk-and-clock glyph. A failed source lookup leaves the source identifier visible; only a successful lookup can identify a deleted source. Empty filtered results offer Clear filter.
 
-Initial capability and inventory failures share one recovery region and Retry retries failed requests. Refresh failures retain cached inventory, including a previously empty result. Recovery buttons are disabled during their own requests. Capability-disabled feedback remains distinct from a request failure, and retains Retry capabilities if refreshing that cached result fails. The inventory scrolls locally below its minimum width so names and actions remain readable. Creating-state motion respects reduced motion; failed-status details remain available to keyboard users.
+If capabilities or inventory fail to load, use **Retry** to repeat the failed requests. Refresh failures retain cached inventory, including a previously empty result. Recovery buttons are disabled during their own requests.
+
+Capability-disabled feedback remains distinct from a request failure, and retains Retry capabilities if refreshing that cached result fails. Creating-state motion respects reduced motion; failed-status details remain available to keyboard users.
 
 ### CI runner capacity and recovery
 
-Runners use single-line resource rows, explicit status text and fixed 25-row pagination. Server-side search stays editable after a failed request. Initial failures show a retry state; refresh failures retain cached rows, including a successful empty inventory. Cached page counts remain available after a refresh failure, allowing navigation to another page. Paging stays locked during active requests; placeholder data does not provide a page count. Polling and socket invalidation remain active.
+Runners show their status and resource allocation in pages of 25 rows. Server-side search stays editable after a failed request. Initial failures show a retry state; refresh failures retain cached rows, including a successful empty inventory.
+
+Cached page counts remain available after a refresh failure, allowing navigation to another page. Paging stays locked during active requests; placeholder data does not provide a page count. Polling and socket invalidation remain active.
 
 Owners edit the concurrency limit in a centered modal. Numeric text stays editable until submission validates it; zero pauses new jobs, and “Use account limit” clears the draft to inherit the account allowance. Cancellation discards the draft. Saving locks dismissal and duplicate submission, while failures keep the draft available for correction. Focus returns to Edit limit when the modal closes.
 
 ### CI GitHub connection management
 
-Connects filters account names locally and uses the shared table, empty, loading and retry states. Refresh failures retain existing connections. Repository details expand within the account row, and policy updates use the themed checkbox and form dialog. Failed updates retain the draft; pending mutations remain scoped to the original organization. The callback recovery screen keeps the same authorization and storage-recovery behavior with aligned typography and buttons.
+The GitHub connections tab filters account names locally and uses the shared table, empty, loading and retry states. Refresh failures retain existing connections. Repository details expand within the account row, and policy updates use the themed checkbox and form dialog.
+
+Failed updates retain the draft; pending mutations remain scoped to the original organization. The callback recovery screen keeps the same authorization and storage-recovery behavior with aligned typography and buttons.
 
 Mock previews support `?preview=ci-empty` and `?preview=ci-repositories`; the latter includes enough repositories to exercise paging. These fixtures run only with dashboard mocking enabled and do not change production APIs.
 
@@ -1999,6 +2163,16 @@ the small-screen breakpoint; account type and actions follow on a second row.
 Desktop rows retain aligned columns. Expanded repository details span both layouts.
 
 ### Terminal viewport controls
+
+The Box page, Boxes inspector and Agent terminal share the same controls.
+On touchscreens, the buttons have 44px targets. At narrow widths the display controls wrap together and connection errors stay readable beside **Reconnect**.
+The eraser clears the display and scrollback while keeping the current line and shell. The down arrow returns to the latest output.
+
+On phones, choose **Maximize terminal** to fit the shell above the on-screen keyboard.
+At normal zoom, the maximized terminal follows the browser’s visible viewport as the keyboard opens or closes.
+Pinch zoom stays under browser control.
+
+Keep the display gutters outside the element measured by xterm. Padding that element can push the last row beyond the frame.
 
 Terminal text size uses the shared themed selector. Changing size refits the existing xterm instance without reconnecting or replacing its buffer. The terminal loads the configured monospace font before applying it; a failed font request keeps a usable fallback and the active shell.
 
@@ -2136,8 +2310,8 @@ Switching validates membership without changing the current permission context,
 saves the session, then performs a full document navigation. This discards in-memory
 query state and connections. Resource lists retain their section without query/hash;
 Box, Image and App details return to their lists. In Applet, the destination shows
-the selected organization's Apps or its access request page. Settings and billing switches land on
-Boxes, avoiding a destination that may require permissions the new member lacks.
+the selected organization's Apps or its access request page. Switching from Organization, Privacy or Billing opens
+Boxes unless you are [redeeming a coupon](#coupon-links) in Wallet.
 Non-list pages ask before discarding edits or terminal connections. Running Boxes
 continue running. This conservative route warning is not general form-dirty tracking;
 list-page modal editors already block access to the header.
@@ -2152,16 +2326,15 @@ the completed link in browser history.
 | Join organization | Accept once → refresh memberships → select organization → open Members | Check the invited address if acceptance fails. If only selection fails, use the organization switcher |
 
 GitHub CI authorization callbacks save the authenticated
-user’s organization session before returning to Connects, including attempts started
+user’s organization session before returning to GitHub connections, including attempts started
 before the session selection rollout. Storage failure keeps a retry action on the callback.
 
 ### Referral links
 
-In **Organization → General**, the organization's policy determines whether
-the Console shows a referral link and how it generates the link.
-If a link appears, you can choose a sharing channel and copy the full URL.
-The total below the link counts organizations that signed up through your
-organization's referrals. If the total fails to load, you can retry it and
+Owners of ambassador organizations can open **Organization → General → Referrals**
+to choose a sharing channel and copy the full URL.
+The total counts organizations referred across all channels.
+If the total fails to load, you can retry it and
 still copy the link.
 
 ### Local organization review
@@ -2176,7 +2349,6 @@ The existing MSW worker supplies three synthetic memberships. Without the flag,
 mock mode has one organization. Mock resource fixtures are shared: these previews
 verify navigation and UI, not backend resource isolation. Review with real accounts
 having distinct memberships and resources before production rollout.
-
 
 ## Signing out and switching accounts
 
@@ -2205,7 +2377,7 @@ membership is confirmed. If access cannot be confirmed, choose an organization.
 Invitations, email verification, App permissions and details use delayed status
 in the workspace.
 
-GitHub authorization keeps **Back to Connects** available while the request runs.
+GitHub authorization keeps **Back to GitHub connections** available while the request runs.
 Account checks retain their request timeouts, and admitted Console sessions stay
 mounted during background refreshes.
 
@@ -2276,6 +2448,43 @@ For local authentication transition review, the mock target accepts
 mock navigation by 2.5 seconds. Account switching still reports that the real
 sign-in service is required; these fixtures do not simulate an identity provider.
 
+### Attached secrets
+
+Choose **Open full page → Overview → Attached secrets** to inspect the secrets configured for a running or stopped Box.
+Members with `read:secrets` can see each name, allowed hosts and header names.
+Copy the guest variable name, such as `BOXLITE_SECRET_OPENAI`, to reference its placeholder in the Box.
+
+Credentials and header templates stay hidden. The host list describes routing rules and cannot confirm network connectivity.
+
+An empty list means the Box has no configured secrets. If the request fails, choose **Retry**.
+Manage saved secrets under [Secrets](#organization-secrets).
+
+### Box startup settings
+
+Select a Box, choose **Open full page** and look under **Overview → Configuration**.
+**Entrypoint** and **Command** show the overrides saved when the Box was created, even while it is stopped.
+Each quoted string is one argument.
+
+| Entrypoint | Command | Meaning |
+| --- | --- | --- |
+| `["node"]` | `["server.js", "--port", "3000"]` | Start Node with three arguments |
+| `["/init"]` | No override | Run the saved entrypoint without the image's command |
+| No override | No override | The Box supplies neither override |
+| Not available | Not available | The server did not report either setting |
+
+These settings describe startup configuration. They cannot confirm what is running or whether an application is ready.
+Starting a process in Terminal leaves them unchanged.
+
+Anyone who can read Box details in the organization can see the arguments.
+Keep credentials in [Secrets](#organization-secrets).
+
+Configuration also shows the main command's exit code (including zero), privilege mode,
+allocated GPUs, labels and environment variable names when available.
+Environment values stay hidden.
+
+**Last activity** shows the most recent recorded use of the Box.
+**Last event** shows when its record changed.
+
 ### Existing Box lifecycle policy
 
 Overview includes a read-only Lifecycle group within Configuration. Values come
@@ -2320,35 +2529,79 @@ Owners can cancel from Billing Overview or the Plans current-plan card using one
 
 ## Organization secrets
 
-Open **Infrastructure → Secrets** to manage credentials for the selected organization.
-Members with `read:secrets` can see names, allowed hosts and request header names.
+Open **Resources → Secrets** for the selected organization.
+
+Members with `read:secrets` can inspect routing details. Members with `write:secrets`
+can create secrets and delete those they can see. System administrators have both permissions.
+
+### Create a secret
+
+Choose **Create secret** and search by provider, service or host. When the organization
+has no secrets, members with both permissions can choose a shortcut or **Browse all 19 providers**.
+
+- **Provider preset** — Check the allowed host and request header shown in the form.
+  Paste the API key, token or other requested credential into **Secret value**.
+- **Custom secret** — Enter the value and at least one trusted host, one per line.
+  You can edit the first header, which defaults to `Authorization` and `Bearer {value}`.
+  **Add header** opens a blank row.
+
+Use a distinct name for each header and
+exactly one literal `{value}` per template, with no other braces.
+
+Use 1–64 ASCII letters, digits, hyphens or underscores for the name. Names
+like `registry-pull` and `registry_pull` conflict in the same organization.
+
+Choose **Create secret** to save. The value stays hidden after saving.
+The dashboard clears your draft when you choose **Back**, close the form,
+save or switch organizations.
+
+### HTTPS service presets
+
+Each preset replaces an existing header on HTTPS requests to its allowed host.
+Use the HTTP drivers listed below for databases. Native database connections
+and AWS request signing fall outside these presets.
+
+The six shortcuts cover OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter and GitHub.
+The full chooser also includes the services below.
+
+| Service | Allowed host | Enter | Request header |
+| --- | --- | --- | --- |
+| [AWS Bedrock Runtime](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html) | `bedrock-runtime.us-east-1.amazonaws.com` | Bedrock API key for US East (N. Virginia) | `Authorization: Bearer {value}` |
+| [Discord](https://docs.discord.com/developers/reference) | `discord.com` | Bot token | `Authorization: Bot {value}` |
+| [Google Cloud Storage](https://docs.cloud.google.com/storage/docs/getting-bucket-metadata) | `storage.googleapis.com` | OAuth access token | `Authorization: Bearer {value}` |
+| [Google Sheets](https://developers.google.com/workspace/sheets/api/reference/rest/v4/spreadsheets/get) | `sheets.googleapis.com` | OAuth access token | `Authorization: Bearer {value}` |
+| [Hugging Face Hub](https://huggingface.co/docs/hub/en/security-tokens) | `huggingface.co` | Access token | `Authorization: Bearer {value}` |
+| [MongoDB Atlas Administration API](https://www.mongodb.com/docs/atlas/configure-api-access/) | `cloud.mongodb.com` | OAuth access token | `Authorization: Bearer {value}` |
+| [MySQL via PlanetScale HTTP](https://github.com/planetscale/database-js) | `<region>.connect.psdb.cloud` or `<provider>.connect.psdb.cloud` | Username and password | `Authorization: Basic {value}` |
+| [OpenTelemetry OTLP/HTTP](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/main/extension/bearertokenauthextension/README.md) | Your trusted HTTPS collector | Bearer token | `Authorization: Bearer {value}` |
+| [Postgres via Neon HTTP](https://github.com/neondatabase/serverless) | `api.<region>.<cloud>.neon.tech` | Postgres connection URI | `Neon-Connection-String: {value}` |
+| [Qdrant Cloud](https://qdrant.tech/documentation/cloud/cluster-access/) | `<cluster-id>.<region>.<provider>.cloud.qdrant.io` | Database API key | `api-key: {value}` |
+| [Slack Web API](https://docs.slack.dev/apis/web-api/) | `slack.com` | Access token | `Authorization: Bearer {value}` |
+| [Twilio](https://www.twilio.com/docs/usage/requests-to-twilio) | `api.twilio.com` | API key SID and secret | `Authorization: Basic {value}` |
+| [Weights & Biases](https://docs.coreweave.com/products/wandb/ref/python) | `api.forge.coreweave.com` | API key only | `Authorization: Basic {value}` |
+
+For PlanetScale, Neon, Qdrant and OpenTelemetry, enter one exact hostname
+without a scheme, port, path or wildcard. Choose a trusted collector that
+accepts bearer tokens. The collector controls its response and could echo
+the credential back to the Box.
+
+For Basic authentication, enter the original credentials. The dashboard
+encodes the ASCII `username:password` pair locally in Base64 before saving.
+Twilio uses the key SID as the username and Weights & Biases uses `api`.
+
+For Cloud Storage, Sheets and Atlas, enter an OAuth access token.
+The form rejects JSON keys. BoxLite does not refresh expired tokens.
+
+### Inspect or delete a secret
+
 Press **/** to search the current page by name or any allowed host. The search
-stays active when you change pages. A provider icon identifies a single matching
-host. Select a row to see all hosts, the immutable ID, request header templates
-and guest placeholder. System
-administrators can manage organization secrets with the same access as the API.
+stays active across pages. A provider icon identifies a single matching host.
 
-With `write:secrets`, choose **Create secret** and select OpenAI, Anthropic,
-Gemini, DeepSeek, OpenRouter or GitHub. Check the destination, paste your key
-or token and save.
+Select a row to see all hosts, request header templates, the guest placeholder
+and the immutable ID.
 
-**Advanced settings** shows the header template.
-Use **Back** to discard the draft and choose another template.
-
-Keep the suggested name or give it a name of 1–64 ASCII
-letters, digits, hyphens or underscores, such as `registry-pull_2`. The Dashboard
-asks you to correct spaces anywhere in the name before submitting. Names such
-as `registry-pull` and `registry_pull` conflict within the same organization.
-
-For other endpoints, choose **Custom secret**. Enter the value in the masked field
-and supply at least one trusted host and one header.
-
-For example, a template of
-`Bearer {value}` on the `Authorization` header applies the credential on matching hosts.
-Each template takes one literal `{value}`.
-
-Closing the form, creating the secret or
-switching organizations clears the draft. Saved records show routing metadata.
+**Copy variable name** copies only the environment variable
+name, such as `BOXLITE_SECRET_OPENAI`.
 
 To remove a secret, open the row menu, choose **Delete** and confirm the name.
 A Box that references the secret prevents removal, even while stopped. Destroy the
@@ -2363,28 +2616,38 @@ mock stores routing metadata and discards the entered credential value.
 
 ### Use saved secrets in New Box
 
-Choose **Add secret** to search the loaded names and hosts. Use **Load more secrets**
-for later pages. Check the secrets this Box needs and choose **Done**.
+With `read:secrets` and `write:boxes`, choose **New Box** on a secret’s row.
+The form shows that secret and its hosts above **Size**.
 
-Use **Remove** to undo a selection. With nothing selected, the request omits `secrets`.
+Choose **Remove** (× on phones) to undo the selection. With nothing selected, the request
+omits `secrets`.
 
-Readers with write access can choose **Create new secret** without leaving New Box.
+Choose **Add secret** in New Box to search loaded names and hosts.
+Use **Load more secrets** for later pages. Check the secrets you need and choose **Done**.
+
+Both the picker and your selection show every allowed host below the secret name.
+As on the Secrets page, a single matching host identifies the provider.
+A lock marks secrets with multiple hosts or an unrecognized host.
+
+Readers with `write:secrets` can also choose **Create new secret**.
 Saving selects the new secret and stores it in the organization even if you cancel
 the Box or creation fails. Switching organizations clears the selection.
 
-The API resolves names when creating the Box. Any process in that Box can use
-the credential on its allowed hosts.
+The API resolves names when creating the Box. A reused name can select a
+different credential or different hosts. Any process in the Box can use the
+credential on its allowed hosts.
 
-For example, with `openai`, set
-`OPENAI_API_KEY="$BOXLITE_SECRET_OPENAI"` for a client that requires an API key.
-This variable holds a placeholder.
+The guest variable holds a placeholder. For example, with the `openai` preset,
+set `OPENAI_API_KEY="$BOXLITE_SECRET_OPENAI"` for a client that requires an API key.
 
-The proxy replaces an existing Authorization
-header on HTTPS requests to `api.openai.com`. See the
+The client must send the configured `Authorization` header. The proxy replaces its
+value only on HTTPS requests to `api.openai.com`. See the
 [injection rules](../../docs/reference/configuration.md#secrets).
 
 Provider icons come from @lobehub/icons-static-svg 1.107.0 under the
-[MIT license](public/providers/LICENSE.txt).
+[MIT license](public/providers/LICENSE.txt) and Simple Icons 16.41.0 under
+[CC0](src/assets/templates/SIMPLE-ICONS-LICENSE.txt). Slack and Twilio use
+Simple Icons 11.15.0 under the same CC0 license.
 
 ## Agents preview
 
@@ -2404,28 +2667,69 @@ this check.
 Run the [cloud smoke test](../e2e/README.md#agents-console-rollout) to verify
 the organization list as well.
 
-**Agents** opens on a prompt. Describe a task, pick an account, and select **Start**.
-Each agent runs in its own Box.
+In **Agents**, choose a program, account and model. Check who pays for model usage,
+describe the task, optionally add a public GitHub repository as `owner/name`, then select **Start**.
+The Dashboard follows setup and opens chat or the program's terminal in its own Box.
+
+Where a personal sign-in is available inside the Box, the task is optional. Choose **Open** and sign in
+in the terminal. After a stop, the Box keeps your files but you need to sign in there again.
+
+### Choose who pays
+
+From **Account → Manage agent accounts**, select **Add named key**. Choose a provider, name the key
+and enter the provider's settings. Available programs and models depend on what the server enables for that account.
+
+For an OpenAI-compatible server, choose **Chat Completions** or
+**Responses**. For Ollama, leave the server blank for Ollama Cloud or enter an HTTPS address ending in
+`/v1`.
+
+- To limit access, enter a comma-separated list of provider model IDs without the OpenCode prefix.
+- The organization owner can share API keys and set a default. A compatible personal default takes precedence.
+  OpenCode Go keys stay personal, including in a team.
+- Check the selected account before starting, since anyone with access to the Box can spend on its key.
+- Use **Test** to check access and **Replace** to rotate a key with the same settings. Removing a key
+  ends access for agents that rely on it, including as a fallback. The Box and files stay.
+
+**Fallback** starts off. For a named API key, select up to four other keys in the order to try on quota exhaustion.
+The picker shows only keys approved by the server for the same provider, model, endpoint and API format.
+
+Changing the model clears your selection. Two Foundry keys can match for one deployment and use different APIs for another.
+
+Personal subscriptions and OpenCode Go do not offer fallback. Use **Turn off fallback** to clear the list before launch.
+
+The person who started the agent can see which named key is active, any switch and any usage or reset
+time the provider reports. If quota runs out, return to the same chat or terminal after reset. Check
+what the agent already did and send a follow-up there.
+
+The Dashboard never replays a partial turn.
+If the provider rejects a key, replace it or ask the organization owner to replace it, then continue.
 
 ### Server endpoints
 
-The page reads the hosted agent routes above and these, which the API does not serve yet.
-Until it does, starting an agent and **Agent accounts** report an error, so keep the switch off outside development.
+The page reads the hosted agent routes above and these. [Agent accounts](../api/README.md#agent-accounts) and
+[Agent starts](../api/README.md#agent-starts) describe how the API answers them.
 
 | Route under `/v1/{organizationId}` | Use |
 | --- | --- |
-| `GET /agent-accounts` | The person's own accounts, their state and their models |
-| `POST /agent-accounts/{provider}/connect` | A sign-in address and, if the provider needs one, a one-time code |
+| `GET /agent-accounts` | Personal and shared accounts, available models by program, `fallback_ids_by_model` for each named key and permission to manage shared keys |
+| `POST /agent-accounts/{provider}/connect` | Saves the `key` it is given, or answers with a sign-in address |
+| `POST /agent-accounts/chatgpt/complete` | Finishes the sign-in when ChatGPT sends the person back to **Agent accounts** |
 | `POST /agent-accounts/{provider}/test`, `DELETE /agent-accounts/{provider}` | **Test** and **Remove** |
+| `POST /agent-keys`, `POST /agent-keys/{id}/test`, `DELETE /agent-keys/{id}` | Add, replace, test and remove a named key |
+| `GET /agent-keys/boxes/{boxId}` | Active named key and recovery status for the person who started the agent |
+| `POST /agent-starts/terminal` | Start a program that asks for a personal sign-in inside the Box |
 | `POST /agent-starts`, `GET /agent-starts/{id}` | Start an agent, then follow its phase until `done` or `error` |
-| `POST /boxes/{boxId}/agent-account` | Give a running agent the renewed sign-in |
 
-The Dashboard never receives an account's token. The person signs in on the provider's own page.
+The Dashboard never receives an account's token. The person signs in on the provider's own page, or enters a key
+that the page sends once and does not keep.
 
-The server must enforce two rules when these routes ship. They keep one person's sign-in out of another person's Box:
+How the page reads `GET /agents`:
 
-- `GET /agents` may return `account` only to the person who started the agent. Without it the page never asks for a sign-in.
-- `POST /boxes/{boxId}/agent-account` must refuse anyone else.
+- **`account`:** only the person who started the agent gets it. The Dashboard looks up the named key by Box
+  when this field is present. An empty answer means there is no named key.
+- **`agent_id`:** `terminal` opens the native program. Both keyed agents and personal sign-ins can use this view.
+- **After a new sign-in:** a running agent works again without a change to its Box.
+- **`key_revoked`:** when it is `true`, the agent has lost its account for good, so the page offers a new agent.
 
 ### Radix versions
 
@@ -2438,7 +2742,7 @@ Change them together with the other `@radix-ui` packages.
 ### Preview sample agents
 
 `npm run start:mock` (from `apps/`) lists two sample agents, so you can review the page without a Box or an account.
-`src/mocks/agent-fixtures.ts` holds their records in the shapes the Runner forwards.
+`src/mocks/agent-fixtures.ts` holds the items that the API returns for them.
 
 | Agent | What it covers |
 | --- | --- |
@@ -2464,8 +2768,9 @@ When a status read fails, the agent stays in its last known group until a read w
 
 - A reply appears while the agent writes it. The saved copy replaces it once the reply is complete.
 - A message that cannot be sent returns to the message field.
+- **Send now** marks a message **At the next step**. After a reload it shows **Next** until the agent reads it.
 - **Terminal** and **Preview** stay open while you switch views.
-- Codex has no queue and never asks for approval, so its commands run without one in its workspace sandbox.
+- Codex has no queue and never asks for approval, so its commands run without one, with [every right of the Box user](../../docs/reference/agents.md#what-a-codex-agent-can-do-in-its-box).
 - Codex does not save a reply you stop. It stays on the page until the next turn or a reload.
 
 ### When a Box stops
@@ -2476,22 +2781,33 @@ An idle or waiting agent's Box can therefore stop by itself, and the agent then 
 - History is saved in the Box, so a sleeping Box shows its conversation once it wakes.
 - If an approval was waiting, OpenCode asks for it again after the wake.
 
-### Read history
+### Read an agent
 
-`GET …/agents/{agentId}/turns` returns turns newest first, or oldest first with `order=asc`.
-Set `pageSize` to 1–100 (default 20) and pass `next_page_token` back as `pageToken`.
+The page uses two [public reads](../../docs/reference/agents.md) and never sees a record in the agent's own format:
 
-Each turn holds its items in order. `GET …/agents/{agentId}/turns/{turnId}/items` reads one turn.
+| Read                           | Tells                                                 | How often                                                 |
+| ------------------------------ | ----------------------------------------------------- | --------------------------------------------------------- |
+| `GET …/agents/{agentId}/state` | What the agent does now, what waits, and what it asks | Every 5 seconds, and after an event                       |
+| `GET …/agents/{agentId}/items` | What was said and done, newest first                  | Every 2 seconds while the agent works, and after an event |
 
-History reads never wake a Box or start the agent's service. They fail with 502 while that service is down.
-The page then requests `GET …/agents/{agentId}` once, which starts it, and reads again.
+`state` does not say how the last turn ended. For an agent at rest, the list also reads the newest item and its turn.
+A failed turn shows as **Failed**, although Codex then reports `unknown`.
 
-That request counts as using the Box, so for an idle or waiting agent the page repeats a failed read only a few times.
-It then waits for **Try again** or for the person to come back to the tab.
+**Joining pages.** A page holds up to 100 items, so one long turn can fill several. `src/api/agent-history.ts` keeps what it has read:
 
-An approval or question comes from the status, so the person can answer it even then.
+1. It reads back to the newest held item that can no longer change.
+2. It replaces everything above that item with what it just read.
+3. With nothing held, it reads back to a message from the person, up to 1,000 items.
 
-Codex threads over 64 MiB and OpenCode pages over 16 MiB are refused.
+**Show earlier messages** goes on from the oldest held item. If the agent refuses that place, the conversation is read afresh.
+
+**What a read does to the Box:**
+
+- It never wakes a sleeping Box and does not count as using a running one.
+- It starts the agent's service if that is down. OpenCode then goes on with a turn that was cut off, so a tool call can run twice.
+- An open list therefore resumes such a turn seconds after its Box starts. **Stop** ends a turn; stopping the Box only pauses it.
+
+An approval or question comes from `state`, so the person can answer it even while the items cannot be read.
 
 ### Preview an app
 
@@ -2499,7 +2815,9 @@ Codex threads over 64 MiB and OpenCode pages over 16 MiB are refused.
 
 - **Make a public link** turns on inbound access for the Box and creates a public tunnel. Anyone with the link can open the app.
 - Turning on inbound access also opens the Box's earlier public links again, so the page says so first.
+  It reads the setting again on each click, and asks once more if someone turned inbound access off meanwhile.
+- While inbound access is off, a remembered link is not shown, but **Stop sharing** still revokes it.
 - If only the link fails, inbound access stays on, and the page then shows it as on.
-- **Stop sharing** revokes the tunnel; inbound access stays on.
+- **Stop sharing** revokes the port's current tunnel, even one made elsewhere since; inbound access stays on.
 - The API cannot list tunnels, so each browser remembers the links it made.
 - **Turn it off** revokes the port's tunnel when it was made elsewhere, including a private one.

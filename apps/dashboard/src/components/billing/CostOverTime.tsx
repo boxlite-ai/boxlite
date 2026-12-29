@@ -5,12 +5,10 @@
 
 import { TabIcon } from '@/components/ui/TabIcon'
 import { SEGMENTED_LIST, SEGMENTED_TRIGGER } from '@/components/ui/tabs'
-import { ResourceEmptyState, ResourceLoadingState } from '@/components/ResourceLayout'
-import { Panel, PanelNote, SectionTitle } from '@/components/ascii'
+import { ResourceEmptyState, ResourceErrorState, ResourceLoadingState } from '@/components/ResourceLayout'
+import { Panel, SectionTitle } from '@/components/ascii'
 import { ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from '@/components/ui/chart'
-import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
-import { Button } from '@/components/ui/button'
-import { AlertCircle, BarChart3, RefreshCw } from '@/components/ui/icon'
+import { BarChart3 } from '@/components/ui/icon'
 import { useOwnerUsageSeriesQuery } from '@/hooks/queries/billingQueries'
 import { UsageFundingBucket } from '@/billing-api'
 import { formatMoney } from '@/lib/utils'
@@ -55,7 +53,7 @@ const shortHour = (value: string) => {
     : date.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })
 }
 
-const ROW = 'grid grid-cols-[1fr_110px_110px_110px] items-center gap-x-4'
+const hourlyAmount = (amount: number) => formatMoney(amount, { minimumFractionDigits: 3, maximumFractionDigits: 3 })
 
 /** Displays daily or hourly usage costs, with totals calculated for the active time window. */
 export function CostOverTime() {
@@ -77,13 +75,14 @@ export function CostOverTime() {
   // The header total describes what is on screen: 30 days in chart view, the
   // last 24 hours in list view.
   const activePoints = view === 'chart' ? points : hours
-  const total = useMemo(() => activePoints.reduce((sum, p) => sum + p.total, 0), [activePoints])
+  const total = activePoints.reduce((sum, point) => sum + point.total, 0)
+  const period = view === 'chart' ? 'Last 30 days' : 'Last 24 hours'
 
   return (
     <section>
       <SectionTitle
-        title="Cost Over Time"
-        count={total > 0 ? formatMoney(total) : undefined}
+        title="Settled cost"
+        count={total > 0 && !active.isError ? `${formatMoney(total)} · ${period}` : period}
         right={
           <div role="group" aria-label="Cost view" className={SEGMENTED_LIST}>
             {(['chart', 'list'] as const).map((mode) => (
@@ -104,43 +103,35 @@ export function CostOverTime() {
       />
       <Panel>
         {active.isError ? (
-          <Empty className="py-12">
-            <EmptyHeader>
-              <EmptyMedia variant="icon" className="bg-destructive-background text-destructive">
-                <AlertCircle />
-              </EmptyMedia>
-              <EmptyTitle className="text-destructive">Failed to load cost data</EmptyTitle>
-              <EmptyDescription>Something went wrong while fetching the funding series.</EmptyDescription>
-            </EmptyHeader>
-            <EmptyContent>
-              <Button variant="secondary" size="sm" onClick={() => active.refetch()}>
-                <RefreshCw />
-                Retry
-              </Button>
-            </EmptyContent>
-          </Empty>
+          <ResourceErrorState title="Cost unavailable" retrying={active.isFetching} onRetry={() => active.refetch()} />
         ) : active.isLoading ? (
           <div className="flex h-[180px] items-center justify-center">
             <ResourceLoadingState title="Loading cost history…" />
           </div>
-        ) : view === 'chart' && total === 0 ? (
+        ) : !activePoints.length || (view === 'chart' && total === 0) ? (
           <ResourceEmptyState
             title="No cost yet"
             icon={<BarChart3 className="size-6" />}
-            description="Settled cost appears here once boxes run — quota-covered first."
+            description="No settled usage in this period."
           />
         ) : view === 'chart' ? (
           <div className="px-[22px] py-5">
-            <div className="mb-3 flex flex-wrap items-center gap-4">
-              {Object.entries(chartConfig).map(([key, { label, color }]) => (
+            <div className="mb-3 flex flex-wrap items-center gap-x-6 gap-y-2">
+              {(['quota', 'wallet'] as const).map((key) => (
                 <span key={key} className="inline-flex items-center gap-1.5 font-sans text-meta">
-                  <span className="size-[9px] shrink-0" style={{ background: color }} />
-                  <span className="text-foreground">{label}</span>
+                  <span className="size-2.5 shrink-0 rounded-sm" style={{ background: chartConfig[key].color }} />
+                  <span className="text-muted-foreground">{chartConfig[key].label}</span>
+                  <span className="font-mono tabular-nums">
+                    {formatMoney(points.reduce((sum, p) => sum + p[key], 0))}
+                  </span>
                 </span>
               ))}
             </div>
-            <ChartContainer config={chartConfig} className="aspect-auto h-[180px] w-full">
-              <AreaChart data={points}>
+            <ChartContainer
+              config={chartConfig}
+              className="aspect-auto h-[180px] w-full rounded-inset focus-within:ring-2 focus-within:ring-ring"
+            >
+              <AreaChart data={points} accessibilityLayer title="Daily settled cost by funding source">
                 <defs>
                   {Object.keys(chartConfig).map((key) => (
                     <linearGradient key={key} id={`cost-${key}`} x1="0" y1="0" x2="0" y2="1">
@@ -174,6 +165,7 @@ export function CostOverTime() {
                   content={
                     <ChartTooltipContent
                       indicator="dot"
+                      valueFormatter={(amount) => formatMoney(Number(amount))}
                       labelFormatter={(label, payload) =>
                         `${shortDay(String(label))}: ${formatMoney(
                           payload.reduce((acc, curr) => acc + (curr.value as number), 0),
@@ -185,6 +177,7 @@ export function CostOverTime() {
                 <Area
                   dataKey="quota"
                   type="monotoneX"
+                  isAnimationActive={false}
                   stackId="a"
                   stroke="var(--color-quota)"
                   fill="url(#cost-quota)"
@@ -192,6 +185,7 @@ export function CostOverTime() {
                 <Area
                   dataKey="wallet"
                   type="monotoneX"
+                  isAnimationActive={false}
                   stackId="a"
                   activeDot={false}
                   stroke="var(--color-wallet)"
@@ -202,6 +196,7 @@ export function CostOverTime() {
                 <Area
                   dataKey="wallet"
                   type="monotoneX"
+                  isAnimationActive={false}
                   stroke="transparent"
                   fill="transparent"
                   tooltipType="none"
@@ -211,37 +206,37 @@ export function CostOverTime() {
             </ChartContainer>
           </div>
         ) : (
-          <div className="max-h-[240px] overflow-y-auto px-[22px] py-4">
-            <div
-              className={`${ROW} border-b border-border pb-2 font-sans text-label uppercase tracking-[1px] text-muted-foreground`}
-            >
-              <span>Hour</span>
-              <span className="text-right">Quota</span>
-              <span className="text-right">Wallet</span>
-              <span className="text-right">Total</span>
-            </div>
-            {hours.map((p) => (
-              <div
-                key={p.time}
-                className={`${ROW} border-b border-border/40 py-[11px] font-mono text-meta transition-colors hover:bg-muted/30`}
-              >
-                <span className="text-foreground">{shortHour(p.time)}</span>
-                <span
-                  className={`text-right tabular-nums ${p.quota > 0 ? 'text-foreground' : 'text-muted-foreground'}`}
-                >
-                  {p.quota > 0 ? formatMoney(p.quota, { minimumFractionDigits: 3, maximumFractionDigits: 3 }) : '—'}
-                </span>
-                <span className={`text-right tabular-nums ${p.wallet > 0 ? 'text-warning' : 'text-muted-foreground'}`}>
-                  {p.wallet > 0 ? formatMoney(p.wallet, { minimumFractionDigits: 3, maximumFractionDigits: 3 }) : '—'}
-                </span>
-                <span className="text-right tabular-nums text-foreground">
-                  {formatMoney(p.total, { minimumFractionDigits: 3, maximumFractionDigits: 3 })}
-                </span>
-              </div>
-            ))}
-            <div className="pt-2">
-              <PanelNote>Last 24 hours · per-hour granularity</PanelNote>
-            </div>
+          <div
+            className="max-h-60 overflow-auto rounded-surface focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            role="region"
+            aria-label="Hourly costs"
+            tabIndex={0}
+          >
+            <table className="w-full whitespace-nowrap text-right text-meta">
+              <caption className="sr-only">Hourly settled cost for the last 24 hours</caption>
+              <thead className="sticky top-0 bg-card text-muted-foreground">
+                <tr className="[&>th]:px-4 [&>th]:py-3 [&>th]:font-medium">
+                  <th scope="col" className="text-left">
+                    Hour
+                  </th>
+                  <th scope="col">Quota</th>
+                  <th scope="col">Wallet</th>
+                  <th scope="col">Total</th>
+                </tr>
+              </thead>
+              <tbody className="font-mono tabular-nums">
+                {hours.map((p) => (
+                  <tr key={p.time} className="border-t border-border hover:bg-muted/30 [&>*]:px-4 [&>*]:py-2.5">
+                    <th scope="row" className="text-left font-normal">
+                      {shortHour(p.time)}
+                    </th>
+                    <td>{p.quota > 0 ? hourlyAmount(p.quota) : '—'}</td>
+                    <td>{p.wallet > 0 ? hourlyAmount(p.wallet) : '—'}</td>
+                    <td className="font-semibold">{hourlyAmount(p.total)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         )}
       </Panel>

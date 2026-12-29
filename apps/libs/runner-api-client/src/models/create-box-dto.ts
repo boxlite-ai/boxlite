@@ -39,6 +39,10 @@ export interface CreateBoxDTO {
     'memoryQuota'?: number;
     'metadata'?: { [key: string]: string; };
     /**
+     * Selects Native for a new Box. Replays keep the saved VMM.
+     */
+    'nativeVmm'?: boolean;
+    /**
      * Requires explicit authorization on the Runner process; omitted means off.
      */
     'nestedVirtualization'?: boolean;

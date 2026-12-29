@@ -32,7 +32,7 @@ import {
   VOLUME_MOUNT_OPTIONS_CAPABILITY,
   VOLUME_MOUNT_OPTIONS_UNSUPPORTED_MESSAGE,
 } from '../../utils/runner-volume-mount-options'
-import { BOX_CREATE_TIMEOUT_ERROR_REASON } from '../../constants/box.constants'
+import { BOX_CREATE_TIMEOUT_ERROR_REASON, BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../../constants/box.constants'
 
 import { resolveNestedVirtualization } from '../../runner-adapter/nested-virtualization-policy'
 
@@ -138,19 +138,17 @@ export class BoxStartAction extends BoxAction {
     }
 
     const dispatchBox = this.withVolumes(box, volumes)
-    const nestedVirtualization = await resolveNestedVirtualization(
-      box.organizationId,
-      this.organizationService,
-      runnerAdapter,
-      this.configService.getOrThrow('runnerHealthTimeout') * 1000,
-    )
+    const policy = await this.organizationService.readBoxCreationPolicy(box.organizationId, 'dispatch')
+    const nestedVirtualization =
+      policy.nestedVirtualizationEnabled &&
+      (await resolveNestedVirtualization(runnerAdapter, this.configService.getOrThrow('runnerHealthTimeout') * 1000))
     if (!(await ownsBoxLock(this.redisLockProvider, box.id, context))) return DONT_SYNC_AGAIN
     if (!this.outboundReady(runner, dispatchBox)) return DONT_SYNC_AGAIN
-    if (fenceCommittedSnapshot) {
-      await runnerAdapter.createBox(dispatchBox, image, metadata, nestedVirtualization, true)
-    } else {
-      await runnerAdapter.createBox(dispatchBox, image, metadata, nestedVirtualization)
-    }
+    await runnerAdapter.createBox(dispatchBox, image, metadata, {
+      nestedVirtualization,
+      nativeVmm: box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION && policy.nativeVmmEnabled,
+      fenceCommittedSnapshot,
+    })
 
     await this.updateBoxState(box, BoxState.CREATING, context)
     return SYNC_AGAIN

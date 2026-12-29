@@ -92,6 +92,7 @@ for (const mode of ['light', 'dark']) {
   const stacked = layer(word).replace(/transform="[^"]+"/, 'transform="translate(-87.398 101.471) scale(0.040850)"')
   const symbol = svg(28, 28, symbolBox, flat)
   write(`apps/dashboard/src/assets/boxlite-icon-on-${mode}.svg`, symbol)
+  write(`apps/dashboard/src/assets/boxlite-word-on-${mode}.svg`, word)
   write(`apps/dashboard/src/assets/boxlite-on-${mode}.svg`, svg(531, 201, '-64.4 -70.91 374.65881 141.82', flat + horizontal))
   kit('boxlite-symbol' + suffix, symbol, 48, 48)
   write(`assets/logo/boxlite-word${suffix}.png`, render(word, 600, 130.5, 4))

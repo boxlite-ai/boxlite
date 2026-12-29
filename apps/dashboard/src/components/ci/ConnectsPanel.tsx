@@ -170,7 +170,7 @@ export function ConnectsPanel() {
       )}
       <div className="resource-content scroll-edge">
         {connections.length > 0 && (
-          <table className="resource-table w-full min-w-[720px] table-fixed text-left font-sans text-body">
+          <table className="record-table resource-table w-full table-fixed text-left font-sans text-body">
             <colgroup>
               <col className="w-[32%]" />
               <col className="w-[15%]" />
@@ -181,7 +181,7 @@ export function ConnectsPanel() {
             <thead className="border-b border-border">
               <tr>
                 {['GitHub account', 'Type', 'Listener', 'Private repositories', 'Actions'].map((title) => (
-                  <th key={title} className="last:text-right">
+                  <th key={title} scope="col" className="last:text-right">
                     {title}
                   </th>
                 ))}
@@ -190,7 +190,7 @@ export function ConnectsPanel() {
             <tbody>
               {connections.map((connection) => (
                 <Fragment key={connection.binding_id}>
-                  <tr className="border-b border-border/60 transition-colors hover:bg-accent/40 focus-within:bg-accent/40">
+                  <tr className="record-row border-b border-border/60 transition-colors hover:bg-accent/40 focus-within:bg-accent/40">
                     <td>
                       <button
                         type="button"
@@ -218,10 +218,10 @@ export function ConnectsPanel() {
                         />
                       </button>
                     </td>
-                    <td className="text-muted-foreground">
+                    <td data-field="Type" className="text-muted-foreground">
                       {connection.account_type === 'Organization' ? 'Organization' : 'Personal'}
                     </td>
-                    <td>
+                    <td data-field="Listener">
                       <StatusIndicator
                         label={connection.listener_status}
                         title={connection.listener_status}
@@ -230,16 +230,17 @@ export function ConnectsPanel() {
                         color={`hsl(var(--${connection.listener_status === 'ready' ? 'success' : connection.listener_status === 'provisioning' ? 'warning' : 'muted-foreground'}))`}
                       />
                     </td>
-                    <td className="text-muted-foreground">
+                    <td data-field="Private repositories" className="text-muted-foreground">
                       {connection.allow_private_repositories ? 'Allowed' : 'Excluded'}
                     </td>
-                    <td className="text-right">
+                    <td className="record-actions text-right">
                       <div className="flex items-center justify-end gap-1">
                         <AsciiButton
                           variant="quiet"
                           size="sm"
                           type="button"
                           disabled={busy}
+                          aria-label={`Update connection to ${connection.github_account}`}
                           title={`Update connection to ${connection.github_account}`}
                           onClick={() => {
                             setMessage('')

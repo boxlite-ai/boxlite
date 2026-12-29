@@ -51,7 +51,7 @@ export function CheckpointTable({
   }
 
   return (
-    <Table className="resource-table min-w-[1040px] table-fixed border-separate border-spacing-0">
+    <Table className="record-table resource-table table-fixed border-separate border-spacing-0">
       <colgroup>
         <col />
         <col className="w-[14%]" />
@@ -64,7 +64,7 @@ export function CheckpointTable({
       <TableHeader>
         <TableRow className="bg-transparent hover:bg-transparent">
           {['Name', 'ID', 'Source Box', 'Status', 'Archive size', 'Created', 'Actions'].map((label) => (
-            <TableHead key={label} className="resource-list-head last:text-right">
+            <TableHead key={label} scope="col" className="resource-list-head last:text-right">
               {label}
             </TableHead>
           ))}
@@ -79,7 +79,7 @@ export function CheckpointTable({
           return (
             <TableRow
               key={checkpoint.id}
-              className="border-border/60 bg-transparent hover:bg-accent/40 focus-within:bg-accent/40 [&_td]:whitespace-nowrap"
+              className="record-row border-border/60 bg-transparent hover:bg-accent/40 focus-within:bg-accent/40 md:[&_td]:whitespace-nowrap"
             >
               <TableCell>
                 <ResourceIdentity icon={<CheckpointGlyph state={checkpoint.state} />}>
@@ -88,12 +88,12 @@ export function CheckpointTable({
                   </span>
                 </ResourceIdentity>
               </TableCell>
-              <TableCell className="font-mono text-meta text-muted-foreground">
+              <TableCell data-field="ID" className="font-mono text-meta text-muted-foreground">
                 <span className="block truncate" title={checkpoint.id}>
                   {checkpoint.id}
                 </span>
               </TableCell>
-              <TableCell className="font-mono text-meta">
+              <TableCell data-field="Source Box" className="font-mono text-meta">
                 {deleted ? (
                   <span
                     className="block truncate text-muted-foreground"
@@ -116,14 +116,20 @@ export function CheckpointTable({
                   </span>
                 )}
               </TableCell>
-              <TableCell>
+              <TableCell data-field="Status">
                 <CheckpointStatusIndicator checkpoint={checkpoint} />
               </TableCell>
-              <TableCell className="font-mono text-meta">{ready ? formatBytes(checkpoint.size_bytes) : '—'}</TableCell>
-              <TableCell className="font-mono text-meta text-muted-foreground" title={checkpoint.created_at}>
+              <TableCell data-field="Archive size" className="font-mono text-meta">
+                {ready ? formatBytes(checkpoint.size_bytes) : '—'}
+              </TableCell>
+              <TableCell
+                data-field="Created"
+                className="font-mono text-meta text-muted-foreground"
+                title={checkpoint.created_at}
+              >
                 {timeAgo(checkpoint.created_at)}
               </TableCell>
-              <TableCell>
+              <TableCell className="record-actions">
                 <div className="flex items-center justify-end gap-[6px]">
                   <Button
                     size="sm"

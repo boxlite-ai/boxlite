@@ -242,10 +242,9 @@ function RuntimeLogs({
           <span className="text-muted-foreground">· {live ? 'Pause' : 'Resume'}</span>
         </ToolButton>
       }
-      wide={!error && !isLoading && visible.length > 0}
     >
       <div className="flex flex-wrap items-center gap-3 border-b border-border/60 pb-3">
-        <SearchField value={search} onChange={setSearch} placeholder="Search messages…" className="w-[220px]" />
+        <SearchField value={search} onChange={setSearch} placeholder="Search messages…" className="md:w-[220px]" />
         <FilterGroup>
           {(['all', 'warn', 'error'] as const).map((candidate) => (
             <FilterChip key={candidate} selected={level === candidate} onClick={() => setLevel(candidate)}>
@@ -267,7 +266,7 @@ function RuntimeLogs({
             </FilterChip>
           </FilterGroup>
         )}
-        <FilterGroup className="ml-auto">
+        <FilterGroup className="flex-wrap sm:ml-auto">
           {curatedList.map((name) => {
             const count = counts[name] ?? 0
             if (count === 0 && !sources.has(name)) return null
@@ -328,7 +327,7 @@ function RuntimeLogs({
                       type="button"
                       onClick={() => setSelected(selected === line.id ? null : line.id)}
                       className={cn(
-                        `grid ${ROW_GRID} w-full items-center px-2 py-[5px] text-left text-meta transition-colors hover:bg-card/60`,
+                        `grid ${ROW_GRID} w-full items-center px-2 py-[5px] text-left text-meta transition-colors hover:bg-card/60 max-sm:grid-cols-[76px_1fr]`,
                         selected === line.id && 'bg-card',
                         fresh.has(line.id) ? 'bg-brand/10 transition-none' : 'transition-colors duration-700',
                       )}
@@ -339,7 +338,7 @@ function RuntimeLogs({
                       <span className="truncate text-muted-foreground">{line.source}</span>
                       <span
                         className={cn(
-                          'truncate',
+                          'max-sm:col-span-full max-sm:[overflow-wrap:anywhere] sm:truncate',
                           line.level === 'error'
                             ? 'text-destructive'
                             : line.level === 'warn'
@@ -363,7 +362,7 @@ function RuntimeLogs({
           )}
         </div>
         {detail && (
-          <Panel className="sticky top-2 self-start border-l border-border/60">
+          <Panel className="sticky top-2 min-w-0 self-start border-l border-border/60">
             <div className="flex items-center justify-between px-4 py-2 text-meta text-muted-foreground">
               <span className="font-medium text-foreground">Log line</span>
               <button
@@ -413,7 +412,7 @@ function RuntimeLogs({
                 <span className="flex items-center justify-between text-muted-foreground">
                   Message <CopyIconButton text={detail.raw} />
                 </span>
-                <pre className="whitespace-pre-wrap break-words bg-card/60 p-3 text-meta leading-[1.6] text-foreground">
+                <pre className="whitespace-pre-wrap bg-card/60 p-3 text-meta leading-[1.6] text-foreground [overflow-wrap:anywhere]">
                   {detail.message}
                 </pre>
               </div>

@@ -53,6 +53,7 @@ import { AdminModule } from './admin/admin.module'
 import { ClickHouseModule } from './clickhouse/clickhouse.module'
 import { BoxliteRestModule } from './boxlite-rest/boxlite-rest.module'
 import { McpModule } from './mcp/mcp.module'
+import { AgentStartsModule } from './agent-starts/agent-starts.module'
 import { CloudAppModule } from './cloud-app/cloud-app.module'
 
 function typeOrmModuleOptions(configService: TypedConfigService) {
@@ -233,6 +234,7 @@ function typeOrmModuleOptions(configService: TypedConfigService) {
     ClickHouseModule,
     BoxliteRestModule,
     McpModule,
+    AgentStartsModule,
     OpenFeatureModule.forRoot({
       contextFactory: (request: ExecutionContext) => {
         const req = request.switchToHttp().getRequest()

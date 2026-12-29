@@ -45,6 +45,7 @@ vi.mock('@/hooks/queries/billingQueries', () => ({
       name: 'Test',
       balanceCents: 2_000,
       ongoingBalanceCents: 1_000,
+      creditDetails: [],
       creditCardConnected: true,
     },
     isError: false,
@@ -68,6 +69,7 @@ vi.mock('@/hooks/queries/usePlansQuery', () => ({
 vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({
     selectedOrganization: { id: 'org-1' },
+    organizationMembersStatus: 'ready',
     authenticatedUserOrganizationMember: { role: OrganizationUserRoleEnum.OWNER },
   }),
 }))
@@ -106,7 +108,7 @@ describe('Billing trial overview', () => {
       )
     })
 
-    expect(host.textContent).toContain('Active Plan')
+    expect(host.textContent).toContain('Subscribed Plan')
     expect(host.textContent).toContain('Pro$149/mo')
     expect(host.textContent).toMatch(/FREE TRIAL\s*·\s*3\s*days\s*left/)
     expect(host.textContent).not.toContain('Usage section')

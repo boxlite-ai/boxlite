@@ -43,6 +43,7 @@ import { TypedConfigService } from '../../config/typed-config.service'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import type { BoxCreationQuotaService } from '../services/box-creation-quota.service'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
+import { requireMayRun } from '../utils/terminal-agent'
 
 // SQLSTATE lock_not_available — a statement waited longer than lock_timeout to
 // acquire a lock.
@@ -1150,6 +1151,8 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         (await this.isDraining(entityManager, box.runnerId))
       )
         throw new DrainStartConflict()
+      if (box.desiredState !== BoxDesiredState.STARTED && updateData.desiredState === BoxDesiredState.STARTED)
+        await requireMayRun(entityManager, box)
       await params.onLocked?.(entityManager, box)
       await params.onPersist?.(entityManager)
       const previousBox = { ...box }
@@ -1248,6 +1251,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         // Check the owner returned by the locked write, including a concurrent
         // switch to B. Throwing rolls back the proxy intent and its timestamp.
         if (await this.isDraining(entityManager, raw.runnerId)) throw new DrainStartConflict()
+        await requireMayRun(entityManager, raw)
 
         // RETURNING * yields a plain pg row; hydrate it into a real Box so the
         // value honors the Promise<Box> contract and downstream consumers (the

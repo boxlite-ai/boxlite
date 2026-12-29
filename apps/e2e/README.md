@@ -143,11 +143,13 @@ Server and Runner prerequisites:
 
 - API: `CHECKPOINTS_ENABLED=true`, `MEMORY_CHECKPOINTS_ENABLED=true`, and
   checkpoint archive storage (`CHECKPOINT_ARCHIVE_PREFIX`, etc.).
-- Runner: a Linux `x86_64` KVM host configured with `BOXLITE_KERNEL_PATH` so
-  restore has `custom-kernel` support and healthcheck advertises
-  `memory_checkpoint` (`linux/amd64`, valid host CPU identity, and non-empty
-  `BOXLITE_KERNEL_PATH`). Creating a new native source box for capture uses
-  `BOXLITE_VMM=native` and `BOXLITE_KERNEL_PATH`.
+- Runner: a Linux `x86_64` KVM host with valid host CPU identity that
+  advertises `memory_checkpoint`. Native runners (`BOXLITE_VMM=native`) use the
+  embedded kernel by default and advertise `memory_checkpoint` without
+  `BOXLITE_KERNEL_PATH` (set `BOXLITE_NATIVE_KERNEL_PATH` to override the
+  native kernel); `libkrun` runners advertise `memory_checkpoint` when
+  `BOXLITE_KERNEL_PATH` is configured for `custom-kernel` support. Creating a
+  new native source box for capture uses `BOXLITE_VMM=native`.
 
 By default, the test skips when `capabilities.memory_checkpoints_enabled` is
 not `true` (a non-200 `/v1/config` response still fails). Set
@@ -577,6 +579,12 @@ The missing-subpath case first provisions the root with a writable mount, so a
 missing root cannot satisfy the same diagnostic. With the local mock enabled,
 missing Filestore configuration or a different instance fails the test.
 E2E does not stop Ganesha. Release all mounts before stopping it separately.
+A killed stack leaves the runner's NFS mount and its mount records in place;
+the next startup prunes records naming no local Box, and the cleanup that
+follows reclaims their mounts only when `VOLUME_CLEANUP_DRY_RUN=false` — the
+CI workflow sets it, while the local default `true` logs the proposed
+reclamation and keeps the mount mounted. Stale records self-heal under either
+setting, so a killed stack needs no manual record cleanup.
 
 ### Instance selection and coverage
 

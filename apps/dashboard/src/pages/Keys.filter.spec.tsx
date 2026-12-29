@@ -94,7 +94,7 @@ describe('API key list filter', () => {
     expect(document.body.textContent).not.toContain('crm_key')
     expect(document.body.textContent).toContain('quickstart-agent')
     expect(input?.parentElement?.textContent).toContain('2')
-    expect(document.querySelectorAll('button[aria-label="Revoke key"]')).toHaveLength(2)
+    expect(document.querySelectorAll('button[aria-label^="Revoke key "]')).toHaveLength(2)
   })
 
   it('distinguishes no matches from first-use empty state and restores rows when cleared', async () => {
@@ -105,7 +105,7 @@ describe('API key list filter', () => {
     const clear = [...document.querySelectorAll('button')].find((b) => b.textContent === 'Clear filter')
     expect(clear).toBeTruthy()
     await act(async () => clear?.click())
-    expect(document.querySelectorAll('button[aria-label="Revoke key"]')).toHaveLength(3)
+    expect(document.querySelectorAll('button[aria-label^="Revoke key "]')).toHaveLength(3)
   })
 
   it('keeps the first-use guidance when there are no keys and no filter', async () => {
@@ -117,10 +117,27 @@ describe('API key list filter', () => {
     expect(document.querySelector('.resource-empty a[href^="https://docs.boxlite.ai"]')).toBeNull()
   })
 
+  it('identifies the filtered key and lets the user cancel without revoking it', async () => {
+    await render()
+    await search('CRM')
+    await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label^="Revoke key"]')?.click())
+    const dialog = document.querySelector('[role="dialog"]')
+    expect(dialog?.textContent).toContain('crm_key')
+    expect(dialog?.textContent).not.toContain('blk_live')
+    const cancel = [...document.querySelectorAll('button')].find((button) => button.textContent === 'Cancel')
+    expect(cancel).toBeTruthy()
+    await act(async () => cancel?.click())
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+    expect(state.revoke).not.toHaveBeenCalled()
+  })
+
   it('revokes the matching key after filtering without changing its identity', async () => {
     await render()
     await search('CRM')
-    await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="Revoke key"]')?.click())
+    const trigger = document.querySelector<HTMLButtonElement>('button[aria-label="Revoke key crm_key"]')
+    expect(trigger).toBeTruthy()
+    await act(async () => trigger?.click())
+    expect(state.revoke).not.toHaveBeenCalled()
     const confirm = [...document.querySelectorAll('button')].find((b) => b.textContent === 'Revoke')
     await act(async () => confirm?.click())
     expect(state.revoke).toHaveBeenCalledWith({ userId: 'user-1', name: 'crm_key', organizationId: 'org-1' })

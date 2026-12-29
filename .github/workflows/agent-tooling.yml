@@ -27,7 +27,7 @@ permissions:
 
 jobs:
   validate:
-    runs-on: boxlite
+    runs-on: ${{ vars.BOXLITE_CI_DISABLE == 'true' && 'ubuntu-latest' || 'boxlite' }}
     steps:
       - uses: actions/checkout@v4
       - name: Resolve tooling.ref, validate the profile, adopt the tip

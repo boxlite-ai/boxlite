@@ -6,7 +6,7 @@
 import type { Box } from '@boxlite-ai/api-client'
 import { BoxDetailField } from './BoxDetailFields'
 
-export function duration(seconds: number): string {
+function duration(seconds: number): string {
   const parts: string[] = []
   for (const [unit, size] of [
     ['d', 86400],
@@ -45,9 +45,9 @@ function IntervalValue({ value, deletion = false }: { value: unknown; deletion?:
 /** Server policy only: creation defaults and form validation do not describe existing Boxes. */
 export function BoxLifecycle({ box }: { box: Box }) {
   return (
-    <section aria-label="Lifecycle" className="px-4 pb-3 pt-1">
+    <section aria-label="Lifecycle" className="mx-4 border-t border-border/60 py-3">
       <h3 className="mb-1 text-body font-semibold">Lifecycle</h3>
-      <dl className="[&>div]:grid-cols-[88px_minmax(0,1fr)]">
+      <dl>
         <BoxDetailField label="Auto-stop" className="font-sans">
           <IntervalValue value={box.autoStop} />
         </BoxDetailField>

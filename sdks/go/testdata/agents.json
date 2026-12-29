@@ -178,7 +178,21 @@
         "type": "user_message"
       }
     ],
-    "next_page_token": "next"
+    "next_page_token": "next",
+    "turns": [
+      {
+        "error": null,
+        "id": "next",
+        "status": "queued",
+        "text": "then this"
+      },
+      {
+        "error": "quota",
+        "id": "turn",
+        "status": "failed",
+        "text": null
+      }
+    ]
   },
   "numeric_config": {
     "limits": [

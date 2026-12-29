@@ -135,6 +135,7 @@ describe('Attach handshake telemetry over real TCP and httpxy sockets', () => {
           autoResume: false,
         }),
         updateLastActivityAt: jest.fn().mockResolvedValue(undefined),
+        isTerminalAgent: async () => false,
       } as never,
       {
         findOne: jest.fn().mockResolvedValue({

@@ -998,12 +998,13 @@ describe('CreateBoxDialog per-org resource cap', () => {
     )
   })
 
-  it('defaults to stop-when-idle with no auto-delete, matching the previous defaults', async () => {
+  it('defaults Stop when idle to Never with no auto-delete and wake enabled', async () => {
     await renderOpen()
+    expect(document.querySelector('button[aria-label="Stop when idle"]')?.textContent).toBe('Never')
     await submit()
 
     expect(mutationMocks.createBox).toHaveBeenCalledWith(
-      expect.objectContaining({ autoStopIntervalSeconds: 900, autoDelete: 0, autoResume: true }),
+      expect.objectContaining({ autoStopIntervalSeconds: 0, autoDelete: 0, autoResume: true }),
     )
   })
 
@@ -1014,6 +1015,8 @@ describe('CreateBoxDialog per-org resource cap', () => {
   it('submits auto-delete as an absolute value strictly later than auto-stop', async () => {
     await renderOpen()
 
+    await openDropdown('Stop when idle')
+    await selectMenuItem('15 min')
     await openDropdown('Delete after stopping')
     await selectMenuItem('1 hour')
 
@@ -1040,14 +1043,10 @@ describe('CreateBoxDialog per-org resource cap', () => {
     expect(document.body.textContent).not.toContain('auto_delete=')
   })
 
-  // "Never" (0) must be reachable only by deliberately picking it from a fixed
-  // list — the whole point of moving off free text was to make the old bug
-  // (clearing an input to retype silently sent 0) structurally impossible.
-  it('sends auto_stop=0 when "Never" is deliberately selected, and only then', async () => {
+  it('lets a user disable a selected idle timer', async () => {
     await renderOpen()
-    await submit()
-    expect(mutationMocks.createBox.mock.calls.at(-1)?.[0].autoStopIntervalSeconds).toBe(900)
-
+    await openDropdown('Stop when idle')
+    await selectMenuItem('15 min')
     await openDropdown('Stop when idle')
     await selectMenuItem('Never')
     await submit()
@@ -1055,16 +1054,19 @@ describe('CreateBoxDialog per-org resource cap', () => {
     expect(mutationMocks.createBox.mock.calls.at(-1)?.[0].autoStopIntervalSeconds).toBe(0)
   })
 
-  // Delete is framed as "after stopping" only while a stop is set; with Stop
-  // on "Never" there is no stop to be after, so the label switches to the
-  // idle-relative framing instead — same field, same aria-label, different copy.
-  it('relabels the delete field to "when idle" once Stop is set to Never', async () => {
+  it('keeps deletion conditional on stopping when the idle timer is disabled', async () => {
     await renderOpen()
     await openDropdown('Stop when idle')
     await selectMenuItem('Never')
 
-    expect(document.body.textContent).toContain('Delete when idle')
-    expect(document.body.textContent).not.toContain('Delete after stopping')
+    expect(document.body.textContent).toContain('Delete after stopping')
+    await openDropdown('Delete after stopping')
+    await selectMenuItem('1 hour')
+    await submit()
+    expect(mutationMocks.createBox.mock.calls.at(-1)?.[0]).toMatchObject({
+      autoStopIntervalSeconds: 0,
+      autoDelete: 3600,
+    })
   })
 
   // The mount path rules are enforced server-side; replicating them in the form

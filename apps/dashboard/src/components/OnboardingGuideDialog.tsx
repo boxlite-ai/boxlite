@@ -71,9 +71,6 @@ const SCENARIOS = [
     id: 'publish',
     tab: 'Build an app online',
     promise: 'Get a public URL',
-    // Not "deploy": preview traffic keeps a running box alive but cannot wake a
-    // stopped one, and boxes stop themselves after 15 idle minutes. "Online" is
-    // the weaker word, and the weaker word is the true one.
     title: "Put your agent's app online.",
     sub: 'One prompt. Your agent builds it, BoxLite puts it online.',
   },
@@ -425,7 +422,7 @@ function InlineCodeSteps({
           {
             id: 'preview',
             title: '5. Create a preview',
-            note: 'Start a small web server on port 3000 and print its public preview URL. Open that URL in your browser to see Hello from BoxLite. Anyone with the URL can access this demo. The script leaves your Box running. Idle auto-stop still applies (15 minutes by default); manage it from Boxes.',
+            note: 'Start a web server on port 3000 and open the public preview URL to see Hello from BoxLite. Anyone with the URL can access this demo. The Box keeps running and may incur charges. Preview requests can wake a stopped Box. Delete the demo Box from Boxes when finished.',
             code: parts.preview,
           },
         ] as const

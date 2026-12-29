@@ -219,7 +219,8 @@ export function BoxTable(props: BoxTableProps) {
               )}
               {deletePermitted && (
                 <DropdownMenuItem
-                  className="cursor-pointer text-destructive focus:text-destructive"
+                  variant="destructive"
+                  className="cursor-pointer"
                   disabled={isPageLocked || !!boxIsLoading[box.id]}
                   onSelect={() => handleDelete(box.id)}
                 >

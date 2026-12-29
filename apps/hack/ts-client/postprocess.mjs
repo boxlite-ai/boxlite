@@ -217,12 +217,64 @@ if (existsSync(apiDir)) {
   }
 }
 
+// The model template assumes a local ./api export and a generated README.
+// These examples use the published client and link to the corresponding operation.
+const nativeVmmOperations = {
+  'AdminOrganizationNativeVmm.md': 'adminGetOrganizationNativeVmm',
+  'AdminSetOrganizationNativeVmmRequest.md': 'adminSetOrganizationNativeVmm',
+}
+
+function fixNativeVmmOperations(source) {
+  const section = /^# \*\*(admin(Get|Set)OrganizationNativeVmm)\*\*[\s\S]*?^\[\[Back to top\]\].*$/gm
+  return source.replace(section, (_, operation, action) => {
+    const update = action === 'Set'
+    const parameter = update ? ', request: AdminSetOrganizationNativeVmmRequest' : ''
+    const request = update ? ', { enabled: true }' : ''
+    const purpose = update
+      ? 'Enable Native for new Boxes. To disable it, send [a request](AdminSetOrganizationNativeVmmRequest.md) with `enabled: false`.'
+      : 'Read whether new Boxes in the organization use Native.'
+    return `# **${operation}**
+
+\`${operation}(organizationId: string${parameter})\`
+
+${purpose}
+
+Set \`BOXLITE_API_URL\` to the API base URL and \`BOXLITE_ORGANIZATION_ID\` to the organization UUID.
+Supply an Admin API key or system administrator JWT in \`BOXLITE_ADMIN_API_KEY\` without the Bearer prefix.
+
+\`\`\`typescript
+import { AdminApi, Configuration } from '@boxlite-ai/api-client';
+
+const basePath = process.env.BOXLITE_API_URL;
+const accessToken = process.env.BOXLITE_ADMIN_API_KEY;
+const organizationId = process.env.BOXLITE_ORGANIZATION_ID;
+if (!basePath || !accessToken || !organizationId) throw new Error('Missing admin settings');
+
+const admin = new AdminApi(new Configuration({ basePath, accessToken }));
+const { data } = await admin.${operation}(organizationId${request});
+console.log(data.enabled);
+\`\`\`
+
+The response contains the [organization setting](AdminOrganizationNativeVmm.md).`
+  })
+}
+
 const docsDir = `${srcDir}/docs`
 if (existsSync(docsDir)) {
   for (const fileName of readdirSync(docsDir).filter((fileName) => fileName.endsWith('.md'))) {
     const docsPath = `${docsDir}/${fileName}`
     const generatedDocs = readFileSync(docsPath, 'utf8')
-    const fixedDocs = fixParameterDocumentation(generatedDocs)
+    let fixedDocs = fixParameterDocumentation(generatedDocs)
+    if (fileName === 'AdminApi.md') fixedDocs = fixNativeVmmOperations(fixedDocs)
+    const operation = nativeVmmOperations[fileName]
+    if (operation) {
+      fixedDocs = fixedDocs
+        .replace('[default to undefined]', 'Required')
+        .replace('import {', 'import type {')
+        .replace("from './api'", "from '@boxlite-ai/api-client'")
+        .replace('    enabled,', '    enabled: true,')
+        .replace(/^\[\[Back to Model list\]\].*$/m, `[${operation}](AdminApi.md#${operation.toLowerCase()})`)
+    }
 
     if (fixedDocs !== generatedDocs) writeFileSync(docsPath, fixedDocs)
   }

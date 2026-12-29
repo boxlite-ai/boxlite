@@ -122,6 +122,7 @@ async fn run(cwd: &Path, url: &str, args: &[&str], exit: i32) -> Value {
     let output = tokio::process::Command::new(assert_cmd::cargo::cargo_bin!("boxlite"))
         .current_dir(cwd)
         .env_clear()
+        .env("BOXLITE_TELEMETRY", "off")
         .env("PATH", "")
         .env("HOME", cwd)
         .env("BOXLITE_API_URL", url)

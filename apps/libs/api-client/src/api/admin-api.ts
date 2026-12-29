@@ -36,6 +36,8 @@ import type { AdminJobOverviewPage } from '../models';
 // @ts-ignore
 import type { AdminOrganizationDetail } from '../models';
 // @ts-ignore
+import type { AdminOrganizationNativeVmm } from '../models';
+// @ts-ignore
 import type { AdminOrganizationNestedVirtualization } from '../models';
 // @ts-ignore
 import type { AdminOrganizationOverviewPage } from '../models';
@@ -45,6 +47,8 @@ import type { AdminRegionOverview } from '../models';
 import type { AdminRegionOverviewPage } from '../models';
 // @ts-ignore
 import type { AdminRunner } from '../models';
+// @ts-ignore
+import type { AdminSetOrganizationNativeVmmRequest } from '../models';
 // @ts-ignore
 import type { AdminSetOrganizationNestedVirtualizationRequest } from '../models';
 // @ts-ignore
@@ -287,6 +291,44 @@ export const AdminApiAxiosParamCreator = function (configuration?: Configuration
             // verify required parameter 'organizationId' is not null or undefined
             assertParamExists('adminGetOrganizationAppHostingPermissions', 'organizationId', organizationId)
             const localVarPath = `/admin/organizations/{organizationId}/app-hosting-permissions`
+                .replace('{organizationId}', encodeURIComponent(String(organizationId)));
+            // use dummy base URL string because the URL constructor only accepts absolute URLs.
+            const localVarUrlObj = new URL(localVarPath, DUMMY_BASE_URL);
+            let baseOptions;
+            if (configuration) {
+                baseOptions = configuration.baseOptions;
+            }
+
+            const localVarRequestOptions = { method: 'GET', ...baseOptions, ...options};
+            const localVarHeaderParameter = {} as any;
+            const localVarQueryParameter = {} as any;
+
+            // authentication bearer required
+            // http bearer authentication required
+            await setBearerAuthToObject(localVarHeaderParameter, configuration)
+
+            localVarHeaderParameter['Accept'] = 'application/json';
+
+            setSearchParams(localVarUrlObj, localVarQueryParameter);
+            let headersFromBaseOptions = baseOptions && baseOptions.headers ? baseOptions.headers : {};
+            localVarRequestOptions.headers = {...localVarHeaderParameter, ...headersFromBaseOptions, ...options.headers};
+
+            return {
+                url: toPathString(localVarUrlObj),
+                options: localVarRequestOptions,
+            };
+        },
+        /**
+         * 
+         * @summary Read the Native VMM setting for new Boxes
+         * @param {string} organizationId 
+         * @param {*} [options] Override http request option.
+         * @throws {RequiredError}
+         */
+        adminGetOrganizationNativeVmm: async (organizationId: string, options: RawAxiosRequestConfig = {}): Promise<RequestArgs> => {
+            // verify required parameter 'organizationId' is not null or undefined
+            assertParamExists('adminGetOrganizationNativeVmm', 'organizationId', organizationId)
+            const localVarPath = `/admin/organizations/{organizationId}/native-vmm`
                 .replace('{organizationId}', encodeURIComponent(String(organizationId)));
             // use dummy base URL string because the URL constructor only accepts absolute URLs.
             const localVarUrlObj = new URL(localVarPath, DUMMY_BASE_URL);
@@ -1099,6 +1141,49 @@ export const AdminApiAxiosParamCreator = function (configuration?: Configuration
         },
         /**
          * 
+         * @summary Set the Native VMM policy for new Boxes
+         * @param {string} organizationId 
+         * @param {AdminSetOrganizationNativeVmmRequest} adminSetOrganizationNativeVmmRequest 
+         * @param {*} [options] Override http request option.
+         * @throws {RequiredError}
+         */
+        adminSetOrganizationNativeVmm: async (organizationId: string, adminSetOrganizationNativeVmmRequest: AdminSetOrganizationNativeVmmRequest, options: RawAxiosRequestConfig = {}): Promise<RequestArgs> => {
+            // verify required parameter 'organizationId' is not null or undefined
+            assertParamExists('adminSetOrganizationNativeVmm', 'organizationId', organizationId)
+            // verify required parameter 'adminSetOrganizationNativeVmmRequest' is not null or undefined
+            assertParamExists('adminSetOrganizationNativeVmm', 'adminSetOrganizationNativeVmmRequest', adminSetOrganizationNativeVmmRequest)
+            const localVarPath = `/admin/organizations/{organizationId}/native-vmm`
+                .replace('{organizationId}', encodeURIComponent(String(organizationId)));
+            // use dummy base URL string because the URL constructor only accepts absolute URLs.
+            const localVarUrlObj = new URL(localVarPath, DUMMY_BASE_URL);
+            let baseOptions;
+            if (configuration) {
+                baseOptions = configuration.baseOptions;
+            }
+
+            const localVarRequestOptions = { method: 'PUT', ...baseOptions, ...options};
+            const localVarHeaderParameter = {} as any;
+            const localVarQueryParameter = {} as any;
+
+            // authentication bearer required
+            // http bearer authentication required
+            await setBearerAuthToObject(localVarHeaderParameter, configuration)
+
+            localVarHeaderParameter['Content-Type'] = 'application/json';
+            localVarHeaderParameter['Accept'] = 'application/json';
+
+            setSearchParams(localVarUrlObj, localVarQueryParameter);
+            let headersFromBaseOptions = baseOptions && baseOptions.headers ? baseOptions.headers : {};
+            localVarRequestOptions.headers = {...localVarHeaderParameter, ...headersFromBaseOptions, ...options.headers};
+            localVarRequestOptions.data = serializeDataIfNeeded(adminSetOrganizationNativeVmmRequest, localVarRequestOptions, configuration)
+
+            return {
+                url: toPathString(localVarUrlObj),
+                options: localVarRequestOptions,
+            };
+        },
+        /**
+         * 
          * @summary Set organization nesting allowlist
          * @param {string} organizationId 
          * @param {AdminSetOrganizationNestedVirtualizationRequest} adminSetOrganizationNestedVirtualizationRequest 
@@ -1309,6 +1394,19 @@ export const AdminApiFp = function(configuration?: Configuration) {
             const localVarAxiosArgs = await localVarAxiosParamCreator.adminGetOrganizationAppHostingPermissions(organizationId, options);
             const localVarOperationServerIndex = configuration?.serverIndex ?? 0;
             const localVarOperationServerBasePath = operationServerMap['AdminApi.adminGetOrganizationAppHostingPermissions']?.[localVarOperationServerIndex]?.url;
+            return (axios, basePath) => createRequestFunction(localVarAxiosArgs, globalAxios, BASE_PATH, configuration)(axios, localVarOperationServerBasePath || basePath);
+        },
+        /**
+         * 
+         * @summary Read the Native VMM setting for new Boxes
+         * @param {string} organizationId 
+         * @param {*} [options] Override http request option.
+         * @throws {RequiredError}
+         */
+        async adminGetOrganizationNativeVmm(organizationId: string, options?: RawAxiosRequestConfig): Promise<(axios?: AxiosInstance, basePath?: string) => AxiosPromise<AdminOrganizationNativeVmm>> {
+            const localVarAxiosArgs = await localVarAxiosParamCreator.adminGetOrganizationNativeVmm(organizationId, options);
+            const localVarOperationServerIndex = configuration?.serverIndex ?? 0;
+            const localVarOperationServerBasePath = operationServerMap['AdminApi.adminGetOrganizationNativeVmm']?.[localVarOperationServerIndex]?.url;
             return (axios, basePath) => createRequestFunction(localVarAxiosArgs, globalAxios, BASE_PATH, configuration)(axios, localVarOperationServerBasePath || basePath);
         },
         /**
@@ -1539,6 +1637,20 @@ export const AdminApiFp = function(configuration?: Configuration) {
         },
         /**
          * 
+         * @summary Set the Native VMM policy for new Boxes
+         * @param {string} organizationId 
+         * @param {AdminSetOrganizationNativeVmmRequest} adminSetOrganizationNativeVmmRequest 
+         * @param {*} [options] Override http request option.
+         * @throws {RequiredError}
+         */
+        async adminSetOrganizationNativeVmm(organizationId: string, adminSetOrganizationNativeVmmRequest: AdminSetOrganizationNativeVmmRequest, options?: RawAxiosRequestConfig): Promise<(axios?: AxiosInstance, basePath?: string) => AxiosPromise<AdminOrganizationNativeVmm>> {
+            const localVarAxiosArgs = await localVarAxiosParamCreator.adminSetOrganizationNativeVmm(organizationId, adminSetOrganizationNativeVmmRequest, options);
+            const localVarOperationServerIndex = configuration?.serverIndex ?? 0;
+            const localVarOperationServerBasePath = operationServerMap['AdminApi.adminSetOrganizationNativeVmm']?.[localVarOperationServerIndex]?.url;
+            return (axios, basePath) => createRequestFunction(localVarAxiosArgs, globalAxios, BASE_PATH, configuration)(axios, localVarOperationServerBasePath || basePath);
+        },
+        /**
+         * 
          * @summary Set organization nesting allowlist
          * @param {string} organizationId 
          * @param {AdminSetOrganizationNestedVirtualizationRequest} adminSetOrganizationNestedVirtualizationRequest 
@@ -1647,6 +1759,16 @@ export const AdminApiFactory = function (configuration?: Configuration, basePath
          */
         adminGetOrganizationAppHostingPermissions(organizationId: string, options?: RawAxiosRequestConfig): AxiosPromise<OrganizationAppHostingPermissionsDto> {
             return localVarFp.adminGetOrganizationAppHostingPermissions(organizationId, options).then((request) => request(axios, basePath));
+        },
+        /**
+         * 
+         * @summary Read the Native VMM setting for new Boxes
+         * @param {string} organizationId 
+         * @param {*} [options] Override http request option.
+         * @throws {RequiredError}
+         */
+        adminGetOrganizationNativeVmm(organizationId: string, options?: RawAxiosRequestConfig): AxiosPromise<AdminOrganizationNativeVmm> {
+            return localVarFp.adminGetOrganizationNativeVmm(organizationId, options).then((request) => request(axios, basePath));
         },
         /**
          * 
@@ -1831,6 +1953,17 @@ export const AdminApiFactory = function (configuration?: Configuration, basePath
         },
         /**
          * 
+         * @summary Set the Native VMM policy for new Boxes
+         * @param {string} organizationId 
+         * @param {AdminSetOrganizationNativeVmmRequest} adminSetOrganizationNativeVmmRequest 
+         * @param {*} [options] Override http request option.
+         * @throws {RequiredError}
+         */
+        adminSetOrganizationNativeVmm(organizationId: string, adminSetOrganizationNativeVmmRequest: AdminSetOrganizationNativeVmmRequest, options?: RawAxiosRequestConfig): AxiosPromise<AdminOrganizationNativeVmm> {
+            return localVarFp.adminSetOrganizationNativeVmm(organizationId, adminSetOrganizationNativeVmmRequest, options).then((request) => request(axios, basePath));
+        },
+        /**
+         * 
          * @summary Set organization nesting allowlist
          * @param {string} organizationId 
          * @param {AdminSetOrganizationNestedVirtualizationRequest} adminSetOrganizationNestedVirtualizationRequest 
@@ -1933,6 +2066,17 @@ export class AdminApi extends BaseAPI {
      */
     public adminGetOrganizationAppHostingPermissions(organizationId: string, options?: RawAxiosRequestConfig) {
         return AdminApiFp(this.configuration).adminGetOrganizationAppHostingPermissions(organizationId, options).then((request) => request(this.axios, this.basePath));
+    }
+
+    /**
+     * 
+     * @summary Read the Native VMM setting for new Boxes
+     * @param {string} organizationId 
+     * @param {*} [options] Override http request option.
+     * @throws {RequiredError}
+     */
+    public adminGetOrganizationNativeVmm(organizationId: string, options?: RawAxiosRequestConfig) {
+        return AdminApiFp(this.configuration).adminGetOrganizationNativeVmm(organizationId, options).then((request) => request(this.axios, this.basePath));
     }
 
     /**
@@ -2129,6 +2273,18 @@ export class AdminApi extends BaseAPI {
      */
     public adminSetOrganizationAppHostingPermissions(organizationId: string, organizationAppHostingPermissionsDto: OrganizationAppHostingPermissionsDto, options?: RawAxiosRequestConfig) {
         return AdminApiFp(this.configuration).adminSetOrganizationAppHostingPermissions(organizationId, organizationAppHostingPermissionsDto, options).then((request) => request(this.axios, this.basePath));
+    }
+
+    /**
+     * 
+     * @summary Set the Native VMM policy for new Boxes
+     * @param {string} organizationId 
+     * @param {AdminSetOrganizationNativeVmmRequest} adminSetOrganizationNativeVmmRequest 
+     * @param {*} [options] Override http request option.
+     * @throws {RequiredError}
+     */
+    public adminSetOrganizationNativeVmm(organizationId: string, adminSetOrganizationNativeVmmRequest: AdminSetOrganizationNativeVmmRequest, options?: RawAxiosRequestConfig) {
+        return AdminApiFp(this.configuration).adminSetOrganizationNativeVmm(organizationId, adminSetOrganizationNativeVmmRequest, options).then((request) => request(this.axios, this.basePath));
     }
 
     /**

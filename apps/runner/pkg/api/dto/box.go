@@ -40,6 +40,9 @@ type CreateBoxDTO struct {
 	// Requires explicit authorization on the Runner process; omitted means off.
 	NestedVirtualization bool `json:"nestedVirtualization,omitempty"`
 
+	// Selects Native for a new Box. Replays keep the saved VMM.
+	NativeVmm bool `json:"nativeVmm,omitempty"`
+
 	// Nullable for backward compatibility
 	OrganizationId *string `json:"organizationId,omitempty"`
 	RegionId       *string `json:"regionId,omitempty"`

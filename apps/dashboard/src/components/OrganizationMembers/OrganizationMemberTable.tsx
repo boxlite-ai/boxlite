@@ -23,7 +23,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { TableHeader, TableRow, TableHead, TableBody, TableCell, Table } from '@/components/ui/table'
 import { RemoveOrganizationMemberDialog } from '@/components/OrganizationMembers/RemoveOrganizationMemberDialog'
 import { CancelOrganizationInvitationDialog } from '@/components/OrganizationMembers/CancelOrganizationInvitationDialog'
-import { capitalize } from '@/lib/utils'
+import { capitalize, cn } from '@/lib/utils'
 import { DEFAULT_PAGE_SIZE } from '@/constants/Pagination'
 import { TableEmptyState } from '../TableEmptyState'
 
@@ -40,6 +40,21 @@ interface DataTableProps {
 }
 
 type MemberRow = (OrganizationUser & { kind: 'member' }) | (OrganizationInvitation & { kind: 'invitation' })
+
+function MemberIdentity({ email }: { email: string }) {
+  return (
+    <ResourceIdentity icon={<UserRound />}>
+      <span className="font-mono text-body font-semibold [overflow-wrap:anywhere]">{email}</span>
+    </ResourceIdentity>
+  )
+}
+
+function compactCell(column: string, row: MemberRow) {
+  if (column === 'email') return 'max-md:min-w-0 max-md:self-center'
+  if (column === 'actions') return 'max-md:col-start-2 max-md:row-start-1'
+  if (row.kind === 'member' && (column === 'invitedBy' || column === 'expiresAt')) return 'max-md:sr-only'
+  return 'max-md:col-span-full max-md:grid max-md:grid-cols-[4rem_minmax(0,1fr)] max-md:gap-2'
+}
 
 /** Combines members and pending invitations while preserving permission-gated role and invitation actions. */
 export function OrganizationMemberTable({
@@ -91,6 +106,7 @@ export function OrganizationMemberTable({
     },
   })
 
+  const pageRows = table.getRowModel().rows
   const handleConfirmAction = async () => {
     if (!action) return false
     const success = await (action.kind === 'member' ? onRemoveMember(action.userId) : onCancelInvitation(action.id))
@@ -101,27 +117,28 @@ export function OrganizationMemberTable({
   return (
     <>
       <div>
-        <div>
+        <div className="max-md:overflow-hidden max-md:rounded-surface max-md:border max-md:border-border">
           <Table
+            aria-label="Members and invitations"
             className={
               ownerMode
-                ? 'resource-table w-full min-w-[640px] table-fixed'
-                : 'resource-table w-full min-w-[400px] table-fixed'
+                ? 'resource-table w-full table-fixed md:min-w-[640px] md:[&_td:last-child]:px-2'
+                : 'resource-table w-full table-fixed md:min-w-[400px]'
             }
           >
-            <colgroup>
-              <col className={ownerMode ? 'w-[28%]' : 'w-[60%]'} />
-              <col className={ownerMode ? 'w-[12%]' : 'w-[20%]'} />
-              <col className={ownerMode ? 'w-[12%]' : 'w-[20%]'} />
+            <colgroup className="max-md:hidden">
+              <col className={ownerMode ? 'w-[31%]' : 'w-[60%]'} />
+              <col className={ownerMode ? 'w-[13%]' : 'w-[20%]'} />
+              <col className={ownerMode ? 'w-[11%]' : 'w-[20%]'} />
               {ownerMode && (
                 <>
-                  <col className="w-[20%]" />
-                  <col className="w-[22%]" />
-                  <col className="w-[6%]" />
+                  <col className="w-[19%]" />
+                  <col className="w-[19%]" />
+                  <col className="w-[7%]" />
                 </>
               )}
             </colgroup>
-            <TableHeader className={loadingData || table.getRowModel().rows.length === 0 ? 'hidden' : undefined}>
+            <TableHeader className={loadingData || pageRows.length === 0 ? 'hidden' : 'max-md:sr-only'}>
               {table.getHeaderGroups().map((headerGroup) => (
                 <TableRow key={headerGroup.id}>
                   {headerGroup.headers.map((header) => {
@@ -134,23 +151,36 @@ export function OrganizationMemberTable({
                 </TableRow>
               ))}
             </TableHeader>
-            <TableBody>
+            <TableBody className="max-md:block">
               {loadingData ? (
                 <TableRow>
                   <TableCell colSpan={columns.length}>
                     <ResourceLoadingState title="Loading members…" />
                   </TableCell>
                 </TableRow>
-              ) : table.getRowModel().rows?.length ? (
-                table.getRowModel().rows.map((row) => (
+              ) : pageRows.length ? (
+                pageRows.map((row) => (
                   <TableRow
                     key={row.id}
                     data-state={row.getIsSelected() && 'selected'}
-                    className={isLoading(row.original) ? 'opacity-50 pointer-events-none' : undefined}
+                    className={cn(
+                      'max-md:grid max-md:!h-auto max-md:grid-cols-[minmax(0,1fr)_auto] max-md:gap-x-2 max-md:gap-y-1.5 max-md:px-4 max-md:py-3 max-md:[&_td]:p-0',
+                      isLoading(row.original) && 'opacity-50 pointer-events-none',
+                    )}
                   >
-                    {row.getVisibleCells().map((cell) => (
-                      <TableCell key={cell.id}>{flexRender(cell.column.columnDef.cell, cell.getContext())}</TableCell>
-                    ))}
+                    {row.getVisibleCells().map((cell) => {
+                      const { id, columnDef } = cell.column
+                      return (
+                        <TableCell key={cell.id} className={compactCell(id, row.original)}>
+                          {id !== 'email' && typeof columnDef.header === 'string' && (
+                            <span aria-hidden="true" className="text-meta text-muted-foreground md:hidden">
+                              {columnDef.header}
+                            </span>
+                          )}
+                          {flexRender(columnDef.cell, cell.getContext())}
+                        </TableCell>
+                      )
+                    })}
                   </TableRow>
                 ))
               ) : (
@@ -207,13 +237,7 @@ const getColumns = ({
     {
       accessorKey: 'email',
       header: 'Email',
-      cell: ({ row }) => (
-        <ResourceIdentity icon={<UserRound />}>
-          <span className="resource-name" title={row.original.email}>
-            {row.original.email}
-          </span>
-        </ResourceIdentity>
-      ),
+      cell: ({ row }) => <MemberIdentity email={row.original.email} />,
     },
     {
       id: 'status',
@@ -236,7 +260,7 @@ const getColumns = ({
         header: 'Invited by',
         cell: ({ row }) => (
           <span
-            className="block truncate text-meta text-muted-foreground"
+            className="block text-meta text-muted-foreground [overflow-wrap:anywhere]"
             title={row.original.kind === 'invitation' ? row.original.invitedBy : undefined}
           >
             {row.original.kind === 'invitation' ? row.original.invitedBy : '—'}
@@ -249,7 +273,7 @@ const getColumns = ({
         cell: ({ row }) => {
           const expires = row.original.kind === 'invitation' ? new Date(row.original.expiresAt).toLocaleString() : '—'
           return (
-            <span className="block truncate font-mono text-meta text-muted-foreground" title={expires}>
+            <span className="block font-mono text-meta text-muted-foreground [overflow-wrap:anywhere]" title={expires}>
               {expires}
             </span>
           )
@@ -270,8 +294,8 @@ const getColumns = ({
           <div className="text-right">
             <DropdownMenu>
               <DropdownMenuTrigger asChild disabled={isLoading(item)}>
-                <Button variant="quiet" size="icon-sm">
-                  <span className="sr-only">Open menu</span>
+                <Button variant="quiet" size="icon-sm" className="max-md:size-11">
+                  <span className="sr-only">Open menu for {item.email}</span>
                   <MoreHorizontal className="h-4 w-4" />
                 </Button>
               </DropdownMenuTrigger>

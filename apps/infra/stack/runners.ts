@@ -19,6 +19,7 @@ import { CLOUD_RUNNER_KERNEL, kernelDeployment } from 'mdeploy/runner-kernel'
 export interface RunnerInputs {
   foundation: FoundationResources
   api: ApiResources['api']
+  boxMetricsEnabled: boolean
   otelCollectorOtlpHttpUrl: $util.Output<string>
   region: string
   accountId: string
@@ -192,6 +193,7 @@ const runnerUserDataFor = (token: $util.Input<string>) =>
       buildRunnerUserData({
         apiUrl,
         token: resolvedToken,
+        boxMetricsEnabled: input.boxMetricsEnabled,
         otelEndpoint,
         awsRegion: REGION,
         artifact: runnerArtifact,
@@ -409,6 +411,7 @@ for (const { label, instance } of !deploysRunner
 async function buildRunnerUserData(input: {
   apiUrl: string
   token: string
+  boxMetricsEnabled: boolean
   otelEndpoint: string
   awsRegion: string
   artifact: { tarballName: string; tarballUrl: string; checksumUrl: string; fetch: string }
@@ -540,7 +543,7 @@ Environment=BOXLITE_HOME_DIR=/var/lib/boxlite
 Environment=AWS_REGION=${input.awsRegion}
 Environment=OTEL_LOGGING_ENABLED=true
 Environment=OTEL_TRACING_ENABLED=true
-Environment=OTEL_EXPORTER_OTLP_ENDPOINT=${input.otelEndpoint}${
+Environment=OTEL_EXPORTER_OTLP_ENDPOINT=${input.otelEndpoint}${input.boxMetricsEnabled ? `\nEnvironment=BOX_METRICS_ENDPOINT=${input.otelEndpoint}` : ''}${
     input.ghcrSecretArn
       ? `
 # ghcr: username + secret ARN are non-secret; the start-wrapper fetches the TOKEN at runtime.

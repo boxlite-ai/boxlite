@@ -5,14 +5,19 @@
 
 import { randomUUID } from 'node:crypto'
 import { ExecutionContext, INestApplication, ValidationPipe } from '@nestjs/common'
+import { EventEmitter2, EventEmitterModule } from '@nestjs/event-emitter'
 import { AuthGuard } from '@nestjs/passport'
 import { Test } from '@nestjs/testing'
 import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
 import axios from 'axios'
 import { DataSource, Repository } from 'typeorm'
+import { ApiKey } from '../../api-key/api-key.entity'
+import { ApiKeyService } from '../../api-key/api-key.service'
 import { AuthenticatedRateLimitGuard } from '../../common/guards/authenticated-rate-limit.guard'
+import { apiKeyRevokedCacheKey } from '../../common/utils/api-key'
 import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
 import { SystemRole } from '../../user/enums/system-role.enum'
+import { OrganizationEvents } from '../constants/organization-events.constant'
 import { Organization } from '../entities/organization.entity'
 import { OrganizationInvitation } from '../entities/organization-invitation.entity'
 import { OrganizationRole } from '../entities/organization-role.entity'
@@ -45,6 +50,7 @@ describeWithDatabase('Organization role authorization (HTTP and Postgres)', () =
   let roleB: OrganizationRole
   let globalRole: OrganizationRole
   let redis: FakeRedis
+  let events: EventEmitter2
 
   beforeAll(async () => {
     if (!['127.0.0.1', 'localhost', '::1'].includes(process.env.DB_HOST ?? '')) {
@@ -58,7 +64,7 @@ describeWithDatabase('Organization role authorization (HTTP and Postgres)', () =
       password: process.env.DB_PASSWORD,
       database: process.env.DB_DATABASE,
       schema,
-      entities: [Organization, OrganizationInvitation, OrganizationRole, OrganizationUser],
+      entities: [ApiKey, Organization, OrganizationInvitation, OrganizationRole, OrganizationUser],
       namingStrategy: new CustomNamingStrategy(),
       extra: { options: `-c search_path=${schema},public` },
     }).initialize()
@@ -67,12 +73,13 @@ describeWithDatabase('Organization role authorization (HTTP and Postgres)', () =
     organizations = db.getRepository(Organization)
     roles = db.getRepository(OrganizationRole)
     memberships = db.getRepository(OrganizationUser)
-    roleService = new OrganizationRoleService(roles)
+    events = new EventEmitter2()
+    roleService = new OrganizationRoleService(roles, events)
     // One fake for the service, the membership service and the guard, so their
     // generation-guarded fills and invalidations run as in production.
     redis = new FakeRedis()
     ;(roleService as any).redis = redis
-    userService = new OrganizationUserService(memberships, roleService, {} as never, {} as never, db, redis as never)
+    userService = new OrganizationUserService(memberships, roleService, {} as never, events, db, redis as never)
     const organizationService = new OrganizationService(
       organizations,
       {} as never,
@@ -83,6 +90,7 @@ describeWithDatabase('Organization role authorization (HTTP and Postgres)', () =
       {} as never,
     )
     const moduleRef = await Test.createTestingModule({
+      imports: [EventEmitterModule.forRoot()],
       controllers: [OrganizationRoleController],
       providers: [
         { provide: OrganizationRoleService, useValue: roleService },
@@ -90,8 +98,15 @@ describeWithDatabase('Organization role authorization (HTTP and Postgres)', () =
         { provide: OrganizationService, useValue: { findOne: organizationService.findOne.bind(organizationService) } },
         { provide: OrganizationUserService, useValue: userService },
         { provide: getRedisConnectionToken(), useValue: redis },
+        // Deletes keys through the listeners it registers in production.
+        {
+          provide: ApiKeyService,
+          useValue: new ApiKeyService(db.getRepository(ApiKey), {} as never, redis as never, {} as never),
+        },
       ],
     })
+      .overrideProvider(EventEmitter2)
+      .useValue(events)
       .overrideGuard(AuthGuard('jwt'))
       .useValue({
         canActivate: (context: ExecutionContext) => {
@@ -128,7 +143,7 @@ describeWithDatabase('Organization role authorization (HTTP and Postgres)', () =
   })
 
   beforeEach(async () => {
-    await db.query(`TRUNCATE "${schema}".organization, "${schema}".organization_role CASCADE`)
+    await db.query(`TRUNCATE "${schema}".organization, "${schema}".organization_role, "${schema}".api_key CASCADE`)
     orgA = await organizations.save({ name: 'Organization A', createdBy: 'owner-a' })
     orgB = await organizations.save({ name: 'Organization B', createdBy: 'owner-b' })
     roleA = await roleService.create(orgA.id, initial)
@@ -262,17 +277,24 @@ describeWithDatabase('Organization role authorization (HTTP and Postgres)', () =
       ).map((row) => row.userId)
 
     // Runs the concurrent write after the service's snapshot and before its own write.
-    function interleave(method: 'save' | 'remove', write: () => Promise<unknown>) {
-      const real = roles[method].bind(roles)
-      return jest.spyOn(roles, method).mockImplementationOnce((async (entity: unknown) => {
-        await write()
-        return (real as (entity: unknown) => Promise<unknown>)(entity)
-      }) as never)
+    function interleaveInUpdate(write: () => Promise<unknown>) {
+      const real = roles.manager.transaction.bind(roles.manager)
+      return jest.spyOn(roles.manager, 'transaction').mockImplementationOnce((async (
+        operation: (manager: any) => Promise<unknown>,
+      ) =>
+        real((manager: any) => {
+          const save = manager.save.bind(manager)
+          manager.save = async (...args: Parameters<typeof save>) => {
+            await write()
+            return save(...args)
+          }
+          return operation(manager)
+        })) as never)
     }
 
     it('keeps an assignment made while the role was being updated', async () => {
       await assign('member-a')
-      const spy = interleave('save', () => assign('owner-a'))
+      const spy = interleaveInUpdate(() => assign('owner-a'))
 
       expect((await call('put', roleA.id, changed)).status).toBe(200)
 
@@ -283,7 +305,7 @@ describeWithDatabase('Organization role authorization (HTTP and Postgres)', () =
     it('keeps a removal made while the role was being updated', async () => {
       await assign('member-a')
       await assign('owner-a')
-      const spy = interleave('save', () => unassign('member-a'))
+      const spy = interleaveInUpdate(() => unassign('member-a'))
 
       expect((await call('put', roleA.id, changed)).status).toBe(200)
 
@@ -391,6 +413,125 @@ describeWithDatabase('Organization role authorization (HTTP and Postgres)', () =
         )
       }
     })
+  })
+
+  describe('API keys after a role change', () => {
+    const boxes = [Permission.WRITE_BOXES]
+    const volumes = [Permission.DELETE_VOLUMES]
+    let ops: OrganizationRole
+
+    const addKey = (userId: string, name: string, permissions: Permission[], organizationId = orgA.id) =>
+      db.getRepository(ApiKey).save({
+        organizationId,
+        userId,
+        name,
+        permissions,
+        keyHash: `${userId}-${name}-${organizationId}`,
+        createdAt: new Date(),
+      })
+    const keys = async () => {
+      const rows = await db.getRepository(ApiKey).find({ order: { userId: 'ASC', name: 'ASC' } })
+      return rows.map(({ userId, name }) => `${userId} ${name}`)
+    }
+    const revoked = (userId: string, name: string) =>
+      redis.values.has(apiKeyRevokedCacheKey(`${userId}-${name}-${orgA.id}`))
+    // Leaves `volumes` as what remains of the role, or removes the role.
+    const change = (method: 'put' | 'delete', role = roleA) =>
+      call(method, role.id, method === 'put' ? { ...initial, permissions: volumes } : undefined)
+
+    beforeEach(async () => {
+      ops = await roleService.create(orgA.id, { ...initial, name: 'Ops' })
+    })
+
+    it.each(['put', 'delete'] as const)(
+      'deletes only keys with a permission their member lost on %s',
+      async (method) => {
+        const { id } = await roleService.create(orgA.id, { ...initial, name: 'Volumes', permissions: volumes })
+        await memberships.save([
+          { organizationId: orgA.id, userId: 'member-a', assignedRoles: [roleA, { id }] },
+          { organizationId: orgA.id, userId: 'member-ops', assignedRoles: [roleA, ops] },
+          { organizationId: orgA.id, userId: 'member-other', assignedRoles: [ops] },
+          { organizationId: orgA.id, userId: 'owner-a', role: OrganizationMemberRole.OWNER, assignedRoles: [roleA] },
+        ])
+        await addKey('member-a', 'boxes', boxes)
+        await addKey('member-a', 'boxes and volumes', [...boxes, ...volumes])
+        await addKey('member-a', 'volumes', volumes)
+        await addKey('member-a', 'elsewhere', boxes, orgB.id)
+        for (const userId of ['member-ops', 'member-other', 'owner-a']) await addKey(userId, 'boxes', boxes)
+
+        expect((await change(method)).status).toBe(200)
+
+        expect(await keys()).toEqual([
+          'member-a elsewhere',
+          'member-a volumes',
+          'member-ops boxes',
+          'member-other boxes',
+          'owner-a boxes',
+        ])
+        expect([revoked('member-a', 'boxes'), revoked('member-a', 'volumes')]).toEqual([true, false])
+      },
+    )
+
+    it('keeps every key when a role is renamed and gains a permission', async () => {
+      await memberships.save({ organizationId: orgA.id, userId: 'member-a', assignedRoles: [roleA] })
+      await addKey('member-a', 'boxes', boxes)
+
+      const response = await call('put', roleA.id, { ...initial, name: 'New', permissions: [...boxes, ...volumes] })
+
+      expect(response.status).toBe(200)
+      expect(await keys()).toEqual(['member-a boxes'])
+    })
+
+    it.each(['put', 'delete'] as const)('changes neither role nor keys when a listener fails on %s', async (method) => {
+      await memberships.save({ organizationId: orgA.id, userId: 'member-a', assignedRoles: [roleA] })
+      await addKey('member-a', 'boxes', boxes)
+      const fail = async () => Promise.reject(new Error('listener failed'))
+      events.on(OrganizationEvents.PERMISSIONS_UNASSIGNED, fail)
+
+      const response = await change(method).finally(() => events.off(OrganizationEvents.PERMISSIONS_UNASSIGNED, fail))
+
+      expect(response.status).toBe(500)
+      expect(await roles.findOneBy({ id: roleA.id })).toMatchObject(initial)
+      expect((await userService.findOne(orgA.id, 'member-a'))?.assignedRoles).toHaveLength(1)
+      expect(await keys()).toEqual(['member-a boxes'])
+      expect(revoked('member-a', 'boxes')).toBe(false)
+    })
+
+    // Without turns, each change would still see the permission in the other role.
+    it.each(['put', 'delete'] as const)(
+      'deletes the key when both roles lose the permission at once on %s',
+      async (method) => {
+        await memberships.save({ organizationId: orgA.id, userId: 'member-a', assignedRoles: [roleA, ops] })
+        await addKey('member-a', 'boxes', boxes)
+        const waiting = async () => {
+          for (let i = 0; i < 100; i++) {
+            const blocked: unknown[] = await db.query(
+              `SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%FOR NO KEY UPDATE%'`,
+            )
+            if (blocked.length) return
+            await new Promise((resolve) => setTimeout(resolve, 50))
+          }
+        }
+        let second: ReturnType<typeof change> | undefined
+        const real = roles.manager.transaction.bind(roles.manager)
+        const spy = jest.spyOn(roles.manager, 'transaction').mockImplementationOnce((async (
+          operation: (manager: any) => Promise<unknown>,
+        ) =>
+          real(async (manager: any) => {
+            const result = await operation(manager)
+            // The first change is written and not committed.
+            second = change(method, ops)
+            await Promise.race([second, waiting()])
+            return result
+          })) as never)
+
+        const first = await change(method)
+
+        spy.mockRestore()
+        expect([first.status, (await second)?.status]).toEqual([200, 200])
+        expect(await keys()).toEqual([])
+      },
+    )
   })
 
   describe.each(['update', 'delete'] as const)('%s identifiers', (operation) => {

@@ -89,7 +89,7 @@ export function RunnersPanel() {
           />
         )}
         {!!runners.data?.items.length && (
-          <table className="resource-table w-full min-w-[900px] table-fixed text-left font-sans text-body">
+          <table className="record-table resource-table w-full table-fixed text-left font-sans text-body">
             <colgroup>
               <col className="w-[23%]" />
               <col className="w-[14%]" />
@@ -103,7 +103,9 @@ export function RunnersPanel() {
             <thead className="border-b border-border">
               <tr>
                 {['Name', 'Box ID', 'Image', 'CPU', 'Memory', 'Disk', 'Status', 'Created'].map((title) => (
-                  <th key={title}>{title}</th>
+                  <th key={title} scope="col">
+                    {title}
+                  </th>
                 ))}
               </tr>
             </thead>
@@ -111,7 +113,7 @@ export function RunnersPanel() {
               {runners.data?.items.map((box) => (
                 <tr
                   key={box.id}
-                  className="border-b border-border/60 transition-colors hover:bg-accent/40 focus-within:bg-accent/40"
+                  className="record-row border-b border-border/60 transition-colors hover:bg-accent/40 focus-within:bg-accent/40"
                 >
                   <td>
                     <ResourceIdentity icon={<BoxResourceIcon box={box} />}>
@@ -124,20 +126,26 @@ export function RunnersPanel() {
                       </Link>
                     </ResourceIdentity>
                   </td>
-                  <td className="font-mono text-muted-foreground">
+                  <td data-field="Box ID" className="font-mono text-muted-foreground">
                     <span className="block truncate" title={box.id}>
                       {box.id}
                     </span>
                   </td>
-                  <td className="font-mono text-muted-foreground">
+                  <td data-field="Image" className="font-mono text-muted-foreground">
                     <span className="block truncate" title={box.image}>
                       {box.image || '—'}
                     </span>
                   </td>
-                  <td className="whitespace-nowrap font-mono text-muted-foreground">{box.cpu ?? '—'} vCPU</td>
-                  <td className="whitespace-nowrap font-mono text-muted-foreground">{box.memory ?? '—'} GiB</td>
-                  <td className="whitespace-nowrap font-mono text-muted-foreground">{box.disk ?? '—'} GiB</td>
-                  <td>
+                  <td data-field="CPU" className="font-mono text-muted-foreground md:whitespace-nowrap">
+                    {box.cpu ?? '—'} vCPU
+                  </td>
+                  <td data-field="Memory" className="font-mono text-muted-foreground md:whitespace-nowrap">
+                    {box.memory ?? '—'} GiB
+                  </td>
+                  <td data-field="Disk" className="font-mono text-muted-foreground md:whitespace-nowrap">
+                    {box.disk ?? '—'} GiB
+                  </td>
+                  <td data-field="Status">
                     {box.errorReason ? (
                       <Tooltip>
                         <TooltipTrigger asChild>
@@ -154,7 +162,9 @@ export function RunnersPanel() {
                       <BoxStatusIndicator box={box} />
                     )}
                   </td>
-                  <td className="font-mono text-muted-foreground">{box.createdAt ? timeAgo(box.createdAt) : '—'}</td>
+                  <td data-field="Created" className="font-mono text-muted-foreground">
+                    {box.createdAt ? timeAgo(box.createdAt) : '—'}
+                  </td>
                 </tr>
               ))}
             </tbody>

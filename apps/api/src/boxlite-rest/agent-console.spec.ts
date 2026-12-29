@@ -115,9 +115,9 @@ describe('Agent index lifecycle', () => {
   it('keeps the list bound to the authenticated organization', async () => {
     const query = jest.fn().mockResolvedValue([{ agent_id: 'ses_a' }])
     const controller = new AgentConsoleController(new AgentIndex({ query } as unknown as DataSource))
-    const auth = { organizationId: 'org' } as OrganizationAuthContext
+    const auth = { organizationId: 'org', userId: 'u' } as OrganizationAuthContext
     await expect(controller.list(auth)).resolves.toEqual({ items: [{ agent_id: 'ses_a' }] })
-    expect(query.mock.calls.map(([, params]) => params)).toEqual([['org']])
+    expect(query.mock.calls.map(([, params]) => params)).toEqual([['org', 'u']])
     process.env.AGENTS_CONSOLE_ENABLED = 'false'
     expect(() => controller.list(auth)).toThrow(NotFoundException)
     expect(query).toHaveBeenCalledTimes(1)

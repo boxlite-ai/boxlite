@@ -14,8 +14,10 @@ import { cn, getRelativeTimeString } from '@/lib/utils'
 import { AuditLog } from '@boxlite-ai/api-client'
 import { ColumnDef, flexRender, getCoreRowModel, useReactTable } from '@tanstack/react-table'
 import { TextSearch } from '@/components/ui/icon'
-import { useEffect, useRef, useState } from 'react'
+import { type CSSProperties, useEffect, useRef, useState } from 'react'
 import { AuditLogDetailsSheet, getActionLabel, getTargetLabel, ResultLabel } from './AuditLogDetailsSheet'
+
+const columnWidth = 'md:min-w-[var(--audit-width)] md:max-w-[var(--audit-width)]'
 
 interface Props {
   data: AuditLog[]
@@ -30,6 +32,7 @@ interface Props {
   onPaginationChange: (pagination: { pageIndex: number; pageSize: number }) => void
   /** Hide the Target column when every row belongs to one resource. */
   showTarget?: boolean
+  timestampLocale?: string
   /** Scroll the table back to its first row whenever this changes, such as on a new page or filter. */
   resetScrollKey?: string
   /** Clear any open event details whenever the filter scope changes. */
@@ -47,12 +50,13 @@ export function AuditLogTable({
   onPaginationChange,
   totalItems,
   showTarget = true,
+  timestampLocale,
   resetScrollKey,
   filterScopeKey,
   canGoLast,
 }: Props) {
   const [selectedLog, setSelectedLog] = useState<AuditLog | null>(null)
-  const columns = getColumns(showTarget, setSelectedLog)
+  const columns = getColumns(showTarget, setSelectedLog, timestampLocale)
   useEffect(() => {
     setSelectedLog(null)
   }, [filterScopeKey])
@@ -87,7 +91,7 @@ export function AuditLogTable({
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div ref={frameRef} className="flex min-h-0 flex-1 flex-col rounded-md border [&>div]:min-h-0">
-        <Table>
+        <Table className="record-table">
           <TableHeader className="sticky top-0 z-10 bg-background">
             {table.getHeaderGroups().map((headerGroup) => (
               <TableRow key={headerGroup.id}>
@@ -95,10 +99,9 @@ export function AuditLogTable({
                   return (
                     <TableHead
                       key={header.id}
-                      style={{
-                        minWidth: header.column.columnDef.size,
-                        maxWidth: header.column.columnDef.size,
-                      }}
+                      scope="col"
+                      className={columnWidth}
+                      style={{ '--audit-width': `${header.getSize()}px` } as CSSProperties}
                     >
                       {header.isPlaceholder ? null : flexRender(header.column.columnDef.header, header.getContext())}
                     </TableHead>
@@ -118,20 +121,22 @@ export function AuditLogTable({
               table.getRowModel().rows.map((row) => (
                 <TableRow
                   key={row.id}
-                  className={cn('cursor-pointer', isRefetching && 'opacity-70 transition-opacity')}
+                  className={cn('record-row cursor-pointer', isRefetching && 'opacity-70 transition-opacity')}
                   onClick={() => setSelectedLog(row.original)}
                 >
-                  {row.getVisibleCells().map((cell) => (
-                    <TableCell
-                      key={cell.id}
-                      style={{
-                        minWidth: cell.column.columnDef.size,
-                        maxWidth: cell.column.columnDef.size,
-                      }}
-                    >
-                      {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                    </TableCell>
-                  ))}
+                  {row.getVisibleCells().map((cell, index) => {
+                    const actions = cell.column.id === 'details'
+                    return (
+                      <TableCell
+                        key={cell.id}
+                        className={cn(columnWidth, actions && 'record-actions')}
+                        data-field={index === 0 || actions ? undefined : cell.column.id}
+                        style={{ '--audit-width': `${cell.column.getSize()}px` } as CSSProperties}
+                      >
+                        {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                      </TableCell>
+                    )
+                  })}
                 </TableRow>
               ))
             ) : (
@@ -157,7 +162,11 @@ export function AuditLogTable({
         showPageSizeSelector={false}
         canGoLast={canGoLast}
       />
-      <AuditLogDetailsSheet log={selectedLog} onOpenChange={(open) => !open && setSelectedLog(null)} />
+      <AuditLogDetailsSheet
+        log={selectedLog}
+        timestampLocale={timestampLocale}
+        onOpenChange={(open) => !open && setSelectedLog(null)}
+      />
     </div>
   )
 }
@@ -174,14 +183,18 @@ function TargetCell({ log }: { log: AuditLog }) {
   )
 }
 
-const getColumns = (showTarget: boolean, onViewDetails: (log: AuditLog) => void): ColumnDef<AuditLog>[] => {
+const getColumns = (
+  showTarget: boolean,
+  onViewDetails: (log: AuditLog) => void,
+  timestampLocale?: string,
+): ColumnDef<AuditLog>[] => {
   const columns: ColumnDef<AuditLog>[] = [
     {
       header: 'Time',
       size: 180,
       cell: ({ row }) => {
         const createdAt = new Date(row.original.createdAt)
-        const localeString = createdAt.toLocaleString()
+        const localeString = createdAt.toLocaleString(timestampLocale)
         const relativeTimeString = getRelativeTimeString(row.original.createdAt).relativeTimeString
 
         return (
@@ -231,7 +244,7 @@ const getColumns = (showTarget: boolean, onViewDetails: (log: AuditLog) => void)
     },
     {
       id: 'details',
-      header: '',
+      header: () => <span className="sr-only">Actions</span>,
       size: 108,
       cell: ({ row }) => (
         <div className="flex justify-end">
@@ -239,6 +252,7 @@ const getColumns = (showTarget: boolean, onViewDetails: (log: AuditLog) => void)
             type="button"
             variant="quiet"
             size="sm"
+            aria-label={`View details for ${getActionLabel(row.original)} at ${new Date(row.original.createdAt).toLocaleString(timestampLocale)}`}
             onClick={(event) => {
               event.stopPropagation()
               onViewDetails(row.original)

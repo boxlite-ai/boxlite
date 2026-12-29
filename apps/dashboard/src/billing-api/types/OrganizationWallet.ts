@@ -4,9 +4,21 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+/** Active wallet entries. Grant and expiry times are Unix seconds. */
+export interface WalletCreditDetail {
+  type: 'planIncluded' | 'granted' | 'purchased'
+  includeCreditCents: number
+  remainingCreditCents: number
+  consumedCreditCents: number
+  grantedAt: number
+  expiresAt?: number
+}
+
 export interface OrganizationWallet {
+  /** Settled total, including subscription credits and debt. */
   balanceCents: number
   ongoingBalanceCents: number
+  creditDetails?: WalletCreditDetail[]
   name: string
   creditCardConnected: boolean
 

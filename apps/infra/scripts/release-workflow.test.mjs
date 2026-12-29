@@ -155,7 +155,9 @@ test('release caller routes the pinned C SDK build to its qualified runner', () 
     const inputs = Object.fromEntries(Object.entries(caller.with).map(([key, value]) => [key, evaluate(value, context)]))
     assert.equal(inputs.ref, sha, 'runner selection must preserve the resolved source commit')
     for (const { os, target } of platforms) {
-      const actual = evaluate(callee['runs-on'], { inputs, matrix: { os } })
+      const context = { inputs, matrix: { os } }
+      const actual = evaluate(callee['runs-on'], { ...context, vars: {} })
+      assert.equal(evaluate(callee['runs-on'], { ...context, vars: { BOXLITE_CI_DISABLE: 'true' } }), os)
       assert.equal(actual, target === 'linux-x64-gnu' ? linuxX64 : os, command + ' ' + mode + ' ' + target)
     }
   }
@@ -914,7 +916,8 @@ test('Linux, other platforms and image lookup start from independent release lan
   for (const [id, inventory] of [['reuse', 'linux_drafts'], ['reuse-other', 'other_drafts']]) {
     const job = jobs[id]
     assert.deepEqual([...ancestors(id)], ['resolve'])
-    assert.equal(job['runs-on'], 'boxlite-2vcpu-4gbmem-30gbdisk')
+    assert.equal(evaluate(job['runs-on'], { vars: {} }), 'boxlite-2vcpu-4gbmem-30gbdisk')
+    assert.equal(evaluate(job['runs-on'], { vars: { BOXLITE_CI_DISABLE: 'true' } }), 'ubuntu-latest')
     assert.equal(job.concurrency, undefined, 'the two draft readers must run in parallel')
     const stage = job.steps.find(step => step.uses === './.github/actions/stage-release-draft')
     assert.equal(stage['continue-on-error'], true)

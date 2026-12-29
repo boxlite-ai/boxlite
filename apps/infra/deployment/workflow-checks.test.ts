@@ -20,19 +20,28 @@ const picomatch = createRequire(import.meta.url)('picomatch') as (pattern: strin
 const workflow = (name: string): any => loadYaml(readFileSync(join(REPO_ROOT, '.github/workflows', name), 'utf8'))
 const matches = (pattern: string, path: string) => picomatch(pattern, { dot: true })(path)
 
-function matrixRunner(selection: string, os: string, inputs = new data.Dictionary()) {
-  const osEntry = { key: 'os', value: new data.StringData(os) }
-  const context = new data.Dictionary(
-    { key: 'matrix', value: new data.Dictionary(osEntry, { key: 'platform', value: new data.Dictionary(osEntry) }) },
-    { key: 'inputs', value: inputs },
-  )
+function assertRunner(
+  selection: string,
+  normal: string,
+  context: Record<string, unknown> = {},
+  hosted = /^boxlite(?:-|$)/.test(normal) ? 'ubuntu-latest' : normal,
+) {
   const expression = selection.replace(/^\$\{\{\s*|\s*\}\}$/g, '')
-  const ast = new Parser(new Lexer(expression).lex().tokens, ['matrix', 'inputs'], []).parse()
-  return new Evaluator(ast, context).evaluate().coerceString()
+  const ast = new Parser(new Lexer(expression).lex().tokens, ['vars', ...Object.keys(context)], []).parse()
+  for (const [flag, disabled] of [
+    [undefined, false], ['', false], ['false', false], ['1', false], ['true', true], ['TRUE', true],
+  ] as const) {
+    const vars = { BOXLITE_CI_DISABLE: flag }
+    const inputs = JSON.parse(JSON.stringify({ ...context, vars }), data.reviver)
+    const actual = new Evaluator(ast, inputs).evaluate().coerceString()
+    assert.equal(actual, disabled ? hosted : normal, JSON.stringify({ ...context, vars }))
+  }
 }
 
 for (const [name, job, linuxRunner] of [
   ['lint.yml', 'clippy', 'boxlite-4vcpu-16gbmem-64gbdisk'],
+  ['test.yml', 'build-test-guest', 'boxlite-4vcpu-16gbmem-64gbdisk'],
+  ['test.yml', 'build-test-runtime', 'boxlite-4vcpu-16gbmem-64gbdisk'],
   ['test.yml', 'guest_artifacts', 'boxlite-4vcpu-16gbmem-64gbdisk'],
   ['test.yml', 'python', 'boxlite'],
   ['test.yml', 'node', 'boxlite'],
@@ -43,17 +52,26 @@ for (const [name, job, linuxRunner] of [
   ['build-go.yml', 'test', 'boxlite-4vcpu-16gbmem-30gbdisk'],
   ['build-node.yml', 'test', 'boxlite-4vcpu-16gbmem-30gbdisk'],
 ] as const) {
-  test(`${name}/${job} uses BoxLite for Linux x64 and native runners for other platforms`, () => {
+  test(`${name}/${job} switches only Linux x64 to hosted Ubuntu`, () => {
     const { platforms } = JSON.parse(readFileSync(join(REPO_ROOT, '.github/ci-config.json'), 'utf8'))
     const selection = workflow(name).jobs[job]['runs-on']
     for (const { os, target } of platforms) {
       const expected = target === 'linux-x64-gnu' ? linuxRunner : os
-      assert.equal(matrixRunner(selection, os), expected, os)
+      assertRunner(selection, expected, { matrix: { os, platform: { os } }, inputs: {} })
     }
   })
 }
 
 for (const [name, job, runner] of [
+  ['agent-tooling.yml', 'validate', 'boxlite'],
+  ['release-dependency-audit.yml', 'audit', 'boxlite'],
+  ['package-node.yml', 'package', 'boxlite-4vcpu-16gbmem-30gbdisk'],
+  ['package-runtime.yml', 'package', 'boxlite'],
+  ['lint.yml', 'apps', 'boxlite-2vcpu-8gbmem-30gbdisk'],
+  ...['changes', 'rustfmt', 'python', 'node', 'c', 'go', 'install_script', 'lint-conclusion']
+    .map(job => ['lint.yml', job, 'boxlite']),
+  ...['changes', 'setup', 'plugins', 'coverage-empty', 'test-conclusion']
+    .map(job => ['test.yml', job, 'boxlite']),
   ['start-product-release.yml', 'classify', 'boxlite'],
   ['start-product-release.yml', 'start', 'boxlite'],
   ['config.yml', 'config', 'boxlite'],
@@ -66,15 +84,19 @@ for (const [name, job, runner] of [
   ['test.yml', 'serve-rest-e2e', 'boxlite-4vcpu-16gbmem-64gbdisk'],
   ['build-box-images.yml', 'build', 'boxlite-4vcpu-16gbmem-64gbdisk'],
 ] as const) {
-  test(`${name}/${job} requests its qualified BoxLite runner`, () => {
-    assert.equal(workflow(name).jobs[job]['runs-on'], runner)
+  test(`${name}/${job} can switch its qualified BoxLite runner to hosted Ubuntu`, () => {
+    assertRunner(workflow(name).jobs[job]['runs-on'], runner)
   })
 }
 
+test('hosted infrastructure checks use Ubuntu 24.04 for non-UTF-8 firmware cache paths', () => {
+  assertRunner(workflow('test.yml').jobs.infra['runs-on'], 'boxlite', {}, 'ubuntu-24.04')
+})
+
 for (const job of ['resolve', 'request-e2e-override', 'e2e-override', 'report']) {
-  test(`release metadata job ${job} runs its scripts with Node 22 on BoxLite`, () => {
+  test(`release metadata job ${job} selects the runner and prepares Node 22 before executing scripts`, () => {
     const definition = workflow('mbuild-release.yml').jobs[job]
-    assert.equal(definition['runs-on'], 'boxlite')
+    assertRunner(definition['runs-on'], 'boxlite')
     const setup = definition.steps.findIndex((step: any) =>
       step.uses?.startsWith('actions/setup-node@') && step.with['node-version'] === '22')
     const script = definition.steps.findIndex((step: any) => /\bnode\s/.test(step.run ?? ''))
@@ -92,10 +114,7 @@ for (const [file, job] of [['build-c.yml', 'resolve-ref'], ['build-runner-binary
       ['mdeploy-all.yml@refs/heads/main', 'ubuntu-latest'],
     ]) {
       const github = { repository, workflow_ref: `${repository}/.github/workflows/${caller}` }
-      const context = JSON.parse(JSON.stringify({ github }), data.reviver)
-      const ast = new Parser(new Lexer(selection.slice(3, -2).trim()).lex().tokens, ['github'], []).parse()
-      const runner = new Evaluator(ast, context).evaluate().coerceString()
-      assert.equal(runner, expected, caller)
+      assertRunner(selection, expected, { github })
     }
   })
 }
@@ -110,10 +129,36 @@ for (const [name, job, downloads] of [
   })
 }
 
+test('hosted Lighthouse keeps common Chrome flags and enables the system sandbox helper', t => {
+  const step = workflow('test.yml').jobs.dashboard.steps.find((step: any) => step.id === 'quality')
+  const root = mkdtempSync(join(tmpdir(), 'dashboard-launcher-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const launcher = join(root, 'apps/node_modules/chrome-launcher')
+  mkdirSync(launcher, { recursive: true })
+  writeFileSync(join(launcher, 'index.js'), 'exports.Launcher = { defaultFlags: () => ["--mute-audio", "--no-first-run"] }')
+  const record = `make() {
+    printf '%s\\n' "$@"
+    env | grep -E '^(CHROME_DEVEL_SANDBOX|LHCI_)' | sort
+  }`
+  const hosted = [
+    'CHROME_DEVEL_SANDBOX=/opt/google/chrome/chrome-sandbox',
+    'LHCI_SETTINGS__CHROME_FLAGS=--mute-audio --no-first-run --disable-dev-shm-usage',
+    'LHCI_SETTINGS__CHROME_IGNORE_DEFAULT_FLAGS=true',
+  ]
+  for (const runner of ['github-hosted', 'self-hosted']) {
+    const result = spawnSync('bash', ['-e', '-c', record + '\n' + step.run], {
+      cwd: root, env: { PATH: process.env.PATH, RUNNER_ENVIRONMENT: runner }, encoding: 'utf8', timeout: 5000,
+    })
+    assert.equal(result.status, 0, result.stderr)
+    const expected = runner === 'github-hosted' ? hosted : []
+    assert.deepEqual(result.stdout.trim().split('\n'), ['test:apps:dashboard:quality', ...expected], runner)
+  }
+})
+
 test('dashboard production checks run after a passing or failing preview, but skip cancellation and failed setup', () => {
   const jobs = workflow('test.yml').jobs
   const steps = jobs.dashboard.steps
-  const preview = steps.find((step: any) => step.run === 'make test:apps:dashboard:quality')
+  const preview = steps.find((step: any) => step.id === 'quality')
   const production = steps.find((step: any) => step.run === 'make test:apps:dashboard:production')
   assert.ok(preview?.id && production && steps.indexOf(preview) < steps.indexOf(production))
   assert.equal(production['working-directory'], '.')
@@ -168,19 +213,33 @@ for (const [name, job, matrix] of [
 ] as const) {
   test(`${name}/${job} uses GitHub-hosted Ubuntu`, () => {
     const selection = workflow(name).jobs[job]['runs-on']
-    assert.equal(matrix ? matrixRunner(selection, 'ubuntu-latest') : selection, 'ubuntu-latest')
+    if (matrix) assertRunner(selection, 'ubuntu-latest', { matrix: { platform: { os: 'ubuntu-latest' } } })
+    else assert.equal(selection, 'ubuntu-latest')
   })
 }
 
 test('selected-commit and recovery C SDK builds can run independently of BoxLite', () => {
   const selection = workflow('build-c.yml').jobs.build['runs-on']
-  for (const input of [
-    { key: 'ref', value: new data.StringData('a'.repeat(40)) },
-    { key: 'linux_x64_only', value: new data.BooleanData(true) },
-  ]) {
-    assert.equal(matrixRunner(selection, 'ubuntu-latest', new data.Dictionary(input)), 'ubuntu-latest')
+  for (const inputs of [{ ref: 'a'.repeat(40) }, { linux_x64_only: true }]) {
+    assertRunner(selection, 'ubuntu-latest', { matrix: { os: 'ubuntu-latest' }, inputs })
   }
 })
+
+test('the native ARM64 guest stays on its own platform', () => {
+  const selection = workflow('test.yml').jobs['build-test-guest-arm64']['runs-on']
+  const os = 'ubuntu-24.04-arm'
+  assertRunner(selection, os, { matrix: { platform: { os } } })
+})
+
+for (const job of ['serve-rest-e2e', 'nix']) {
+  test(`${job} enables user namespaces only on hosted Ubuntu before checking them`, () => {
+    const { steps } = workflow('test.yml').jobs[job]
+    const setup = steps.findIndex((step: any) => step.run?.includes('sysctl -w kernel.apparmor_restrict_unprivileged_userns=0'))
+    const check = steps.findIndex((step: any) => step.run?.includes('unshare --user'))
+    assert.ok(setup >= 0 && setup < check)
+    assert.equal(steps[setup].if, "runner.environment == 'github-hosted'")
+  })
+}
 
 test('the C SDK worker installs its host tools before checking out a selected commit', () => {
   const steps = workflow('build-c.yml').jobs.build.steps
@@ -233,7 +292,7 @@ test('CodeQL downloads the official Linux x64 gzip bundle before extraction', ()
 
 test('CodeQL places every language on its qualified runner and retains its build mode', () => {
   const job = workflow('codeql.yml').jobs.analyze
-  assert.equal(job['runs-on'], '${{ matrix.runner }}')
+  for (const matrix of job.strategy.matrix.include) assertRunner(job['runs-on'], matrix.runner, { matrix })
   assert.deepEqual(job.strategy.matrix.include, [
     { language: 'actions', 'build-mode': 'none', runner: 'boxlite' },
     { language: 'c-cpp', 'build-mode': 'none', runner: 'boxlite-2vcpu-4gbmem-30gbdisk' },

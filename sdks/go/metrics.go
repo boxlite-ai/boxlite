@@ -18,10 +18,13 @@ type RuntimeMetrics struct {
 	TotalExecErrors       int
 }
 
-// BoxMetrics holds per-box metrics.
+// BoxMetrics holds per-box metrics. Unavailable readings are zero.
 type BoxMetrics struct {
 	CPUPercent           float64
 	MemoryBytes          int64
+	MemoryTotalBytes     int64
+	DiskUsedBytes        int64
+	DiskTotalBytes       int64
 	CommandsExecuted     int
 	ExecErrors           int
 	BytesSent            int64
@@ -98,11 +101,15 @@ func (b *Box) Metrics(ctx context.Context) (*BoxMetrics, error) {
 	}
 }
 
-// cBoxMetricsToGo converts the C struct to its Go counterpart.
-func cBoxMetricsToGo(cm *C.CBoxMetrics) BoxMetrics {
+type nativeBoxMetrics = C.CBoxMetrics
+
+func cBoxMetricsToGo(cm *nativeBoxMetrics) BoxMetrics {
 	return BoxMetrics{
 		CPUPercent:           float64(cm.cpu_percent),
 		MemoryBytes:          int64(cm.memory_bytes),
+		MemoryTotalBytes:     int64(cm.memory_total_bytes),
+		DiskUsedBytes:        int64(cm.disk_used_bytes),
+		DiskTotalBytes:       int64(cm.disk_total_bytes),
 		CommandsExecuted:     int(cm.commands_executed),
 		ExecErrors:           int(cm.exec_errors),
 		BytesSent:            int64(cm.bytes_sent),

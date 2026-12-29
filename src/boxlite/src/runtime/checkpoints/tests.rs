@@ -6,7 +6,7 @@ const LEGACY_CHECKPOINT: &str = r#"{"id":"checkpoint","name":"backup","source_bo
 async fn invalid_checkpoint_arguments_are_rejected_before_backend_dispatch() {
     // A valid request would reach this absent backend and return Unsupported.
     // InvalidArgument therefore also establishes the validation order.
-    let checkpoints = CheckpointHandle::new(None);
+    let checkpoints = CheckpointHandle::new(None, &Default::default());
     for source in ["", "source\0suffix"] {
         assert!(matches!(
             checkpoints.create(source, None).await,
@@ -38,7 +38,7 @@ async fn invalid_checkpoint_arguments_are_rejected_before_backend_dispatch() {
 
 #[tokio::test]
 async fn create_with_options_validates_arguments_before_backend_dispatch() {
-    let checkpoints = CheckpointHandle::new(None);
+    let checkpoints = CheckpointHandle::new(None, &Default::default());
     for (source, name, kind) in [
         ("", None, None),
         ("source\0suffix", None, Some(CheckpointKind::Disk)),

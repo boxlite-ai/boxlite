@@ -285,6 +285,7 @@ impl Default for TunnelOptions {
 
 /// A prepared, one-shot tunnel to one TCP service inside a box.
 pub struct BoxTunnel {
+    usage: crate::telemetry::usage::Usage,
     /// The public URI the backend minted while preparing, if any.
     uri: Option<String>,
     is_public: bool,
@@ -303,6 +304,7 @@ impl BoxTunnel {
             uri,
             is_public: true,
             token: None,
+            usage: Default::default(),
             open: Arc::new(move || Box::pin(open())),
         }
     }
@@ -332,7 +334,9 @@ impl BoxTunnel {
     /// This opens the connection, so it fails while nothing in the box
     /// listens on the port.
     pub async fn connect(self) -> BoxliteResult<BoxConnection> {
-        (self.open)().await
+        (self.open)()
+            .await
+            .inspect(|_| self.usage.count(&["tunnel.connect"]))
     }
 
     /// Consume this prepared tunnel into a local multi-connection forwarder.
@@ -360,7 +364,9 @@ impl BoxTunnel {
             run_forwarder(listener, opener, task_state).await;
         });
 
+        self.usage.count(&["tunnel.forward"]);
         Ok(TunnelForwarder {
+            usage: self.usage,
             owner: Arc::new(ForwarderOwner { state }),
         })
     }
@@ -389,18 +395,28 @@ fn guest_target(target: SocketAddr) -> BoxliteResult<SocketAddr> {
 /// Obtained via `litebox.network()`. Owns backend handles and can be used
 /// independently from the originating `LiteBox` borrow.
 pub struct NetworkHandle {
+    usage: crate::telemetry::usage::Usage,
     network_backend: Arc<dyn BoxNetworkBackend>,
 }
 
 impl NetworkHandle {
-    pub(crate) fn new(network_backend: Arc<dyn BoxNetworkBackend>) -> Self {
-        Self { network_backend }
+    pub(crate) fn new(
+        network_backend: Arc<dyn BoxNetworkBackend>,
+        usage: &crate::telemetry::usage::Usage,
+    ) -> Self {
+        Self {
+            usage: usage.clone(),
+            network_backend,
+        }
     }
 
     /// Replace inbound access policy. Non-empty inbound allowlists are unsupported.
     pub async fn update_inbound(&self, config: InboundNetworkConfig) -> BoxliteResult<()> {
         NetworkSpec::try_from(config.clone())?;
-        self.network_backend.update_inbound(config).await
+        self.network_backend
+            .update_inbound(config)
+            .await
+            .inspect(|_| self.usage.count(&["network.inbound_update"]))
     }
 
     /// Replace outbound policy, including the entire allowlist.
@@ -409,7 +425,10 @@ impl NetworkHandle {
     /// connections retain their policy; disabled suspends network traffic.
     pub async fn update_outbound(&self, config: OutboundNetworkConfig) -> BoxliteResult<()> {
         config.validate()?;
-        self.network_backend.update_outbound(config).await
+        self.network_backend
+            .update_outbound(config)
+            .await
+            .inspect(|_| self.usage.count(&["network.outbound_update"]))
     }
 
     /// Prepare a one-shot tunnel to a service inside the box under `options`;
@@ -430,7 +449,11 @@ impl NetworkHandle {
         options: TunnelOptions,
     ) -> BoxliteResult<BoxTunnel> {
         let target = guest_target(target)?;
-        self.network_backend.tunnel(target, options).await
+        let keys = crate::telemetry::usage::options::tunnel(&options);
+        let mut tunnel = self.network_backend.tunnel(target, options).await?;
+        self.usage.count(keys);
+        tunnel.usage = self.usage.clone();
+        Ok(tunnel)
     }
 
     /// Withdraw the tunnel declaration for `port`.
@@ -443,13 +466,17 @@ impl NetworkHandle {
                 "tunnel port must be non-zero".into(),
             ));
         }
-        self.network_backend.revoke_tunnel(port).await
+        self.network_backend
+            .revoke_tunnel(port)
+            .await
+            .inspect(|_| self.usage.count(&["tunnel.revoke"]))
     }
 }
 
 /// A running local listener that opens one box tunnel per client.
 #[derive(Clone)]
 pub struct TunnelForwarder {
+    usage: crate::telemetry::usage::Usage,
     owner: Arc<ForwarderOwner>,
 }
 
@@ -469,13 +496,21 @@ impl TunnelForwarder {
 
     /// Wait for explicit closure or a fatal listener error.
     pub async fn wait(&self) -> BoxliteResult<()> {
-        self.owner.state.wait().await
+        self.owner
+            .state
+            .wait()
+            .await
+            .inspect(|_| self.usage.count(&["tunnel.wait"]))
     }
 
     /// Stop accepting and cancel active relays, then wait for cleanup.
     pub async fn close(&self) -> BoxliteResult<()> {
         self.owner.state.cancel.cancel();
-        self.wait().await
+        self.owner
+            .state
+            .wait()
+            .await
+            .inspect(|_| self.usage.count(&["tunnel.close"]))
     }
 }
 
@@ -742,7 +777,7 @@ mod tests {
     }
 
     fn echo_network() -> NetworkHandle {
-        NetworkHandle::new(Arc::new(EchoNetworkBackend))
+        NetworkHandle::new(Arc::new(EchoNetworkBackend), &Default::default())
     }
 
     #[derive(Default)]
@@ -771,7 +806,7 @@ mod tests {
     #[tokio::test]
     async fn tunnel_resolves_localhost_to_the_guest_ip_and_refuses_other_hosts() {
         let backend = Arc::new(RecordingNetworkBackend::default());
-        let network = NetworkHandle::new(backend.clone());
+        let network = NetworkHandle::new(backend.clone(), &Default::default());
         let guest: SocketAddr = format!("{GUEST_IP}:3001").parse().unwrap();
         network
             .tunnel(localhost(3000), TunnelOptions::default())
@@ -836,7 +871,7 @@ mod tests {
         let backend = Arc::new(UriNetworkBackend::default());
         let port = 3000;
 
-        let tunnel = NetworkHandle::new(backend.clone())
+        let tunnel = NetworkHandle::new(backend.clone(), &Default::default())
             .tunnel(localhost(port), TunnelOptions::default())
             .await
             .unwrap();
@@ -883,7 +918,7 @@ mod tests {
         let backend = Arc::new(RefusingNetworkBackend::default());
         let port = 3000;
 
-        let tunnel = NetworkHandle::new(backend.clone())
+        let tunnel = NetworkHandle::new(backend.clone(), &Default::default())
             .tunnel(localhost(port), TunnelOptions::default())
             .await
             .expect("preparing a tunnel must not dial the guest");
@@ -918,7 +953,7 @@ mod tests {
     async fn tunnel_reports_a_box_without_networking_on_tunnel() {
         let port = 3000;
 
-        let Err(err) = NetworkHandle::new(Arc::new(NetworkDisabledBackend))
+        let Err(err) = NetworkHandle::new(Arc::new(NetworkDisabledBackend), &Default::default())
             .tunnel(localhost(port), TunnelOptions::default())
             .await
         else {
@@ -1009,7 +1044,7 @@ mod tests {
     #[tokio::test]
     async fn tunnel_forward_prepares_only_once() {
         let backend = Arc::new(UriNetworkBackend::default());
-        let forwarder = NetworkHandle::new(backend.clone())
+        let forwarder = NetworkHandle::new(backend.clone(), &Default::default())
             .tunnel(localhost(3000), TunnelOptions::default())
             .await
             .unwrap()
@@ -1034,7 +1069,7 @@ mod tests {
     #[tokio::test]
     async fn forward_reports_bound_address_before_accepting() {
         let backend = Arc::new(HoldingNetworkBackend::default());
-        let tunnel = NetworkHandle::new(backend.clone())
+        let tunnel = NetworkHandle::new(backend.clone(), &Default::default())
             .tunnel(localhost(8080), TunnelOptions::default())
             .await
             .unwrap();
@@ -1061,7 +1096,7 @@ mod tests {
     #[tokio::test]
     async fn tunnel_rejects_zero_guest_port_before_opening() {
         let backend = Arc::new(HoldingNetworkBackend::default());
-        let error = match NetworkHandle::new(backend.clone())
+        let error = match NetworkHandle::new(backend.clone(), &Default::default())
             .tunnel(localhost(0), TunnelOptions::default())
             .await
         {
@@ -1113,7 +1148,10 @@ mod tests {
 
     #[tokio::test]
     async fn forward_client_setup_failure_does_not_stop_later_clients() {
-        let network = NetworkHandle::new(Arc::new(FailSecondNetworkBackend::default()));
+        let network = NetworkHandle::new(
+            Arc::new(FailSecondNetworkBackend::default()),
+            &Default::default(),
+        );
         let forwarder = network
             .tunnel(localhost(8080), TunnelOptions::default())
             .await
@@ -1172,7 +1210,7 @@ mod tests {
     #[tokio::test]
     async fn forward_acquires_all_64_permits_before_accepting_another_client() {
         let backend = Arc::new(HoldingNetworkBackend::default());
-        let network = NetworkHandle::new(backend.clone());
+        let network = NetworkHandle::new(backend.clone(), &Default::default());
         let forwarder = network
             .tunnel(localhost(8080), TunnelOptions::default())
             .await
@@ -1337,7 +1375,7 @@ mod tests {
     #[tokio::test]
     async fn tunnel_uri_is_none_when_the_backend_mints_none() {
         let backend = Arc::new(HoldingNetworkBackend::default());
-        let tunnel = NetworkHandle::new(backend.clone())
+        let tunnel = NetworkHandle::new(backend.clone(), &Default::default())
             .tunnel(localhost(8080), TunnelOptions::default())
             .await
             .unwrap();

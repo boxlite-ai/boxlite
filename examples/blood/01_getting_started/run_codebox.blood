@@ -1,0 +1,81 @@
+namespace examples.run_codebox
+
+pub fn main() -> u8 fails { boxlite.Error, std.sys.IoError } {
+    provide { boxlite.Native, std.sys.Host } {
+        let b = boxlite.SimpleBox.create("python:slim")?
+        defer boxlite.SimpleBox.close(move b)?
+        let python = "/usr/local/bin/python"
+
+        let fibonacci = """
+            def fib(n):
+                return n if n < 2 else fib(n - 1) + fib(n - 2)
+            print([fib(i) for i in range(10)])
+            """
+        let sequence = b.exec(python, ["-c", fibonacci])?
+        if sequence.exit_code != 0 || sequence.stdout != "[0, 1, 1, 2, 3, 5, 8, 13, 21, 34]\n" {
+            std.sys.Stdio.eprintln("Unexpected Fibonacci sequence")
+            return 1
+        }
+        std.sys.Stdio.write_out("Fibonacci ${sequence.stdout}")?
+
+        let transactions = """
+            from collections import Counter
+            rows = [('alice', 100, 'food'), ('bob', 250, 'transport'), ('alice', 50, 'food'),
+                    ('charlie', 300, 'entertainment'), ('bob', 150, 'food')]
+            totals, categories = Counter(), Counter()
+            for user, amount, category in rows:
+                totals[user] += amount
+                categories[category] += 1
+            amounts = [amount for _, amount, _ in rows]
+            print(dict(totals))
+            print(dict(categories))
+            print('Mean', sum(amounts) / len(amounts), 'min', min(amounts), 'max', max(amounts))
+            """
+        let report = b.exec(python, ["-c", transactions])?
+        if report.exit_code != 0 || !report.stdout.contains("{'alice': 150, 'bob': 400, 'charlie': 300}")
+            || !report.stdout.contains("{'food': 3, 'transport': 1, 'entertainment': 1}")
+            || !report.stdout.ends_with("Mean 170.0 min 50 max 300\n") {
+            std.sys.Stdio.eprintln("Unexpected transaction totals or statistics")
+            return 1
+        }
+        std.sys.Stdio.write_out(report.stdout)?
+
+        let environment = """
+            import os, socket
+            print('Guest', socket.gethostname(), 'home', os.getenv('HOME', 'unknown'))
+            print('Writable /tmp', os.access('/tmp', os.W_OK))
+            """
+        let guest = b.exec(python, ["-c", environment])?
+        if guest.exit_code != 0 || !guest.stdout.ends_with("Writable /tmp True\n") {
+            std.sys.Stdio.eprintln("Could not verify the guest environment")
+            return 1
+        }
+        std.sys.Stdio.write_out(guest.stdout)?
+
+        if std.sys.Env.var("BOXLITE_EXAMPLE_NETWORK") == .Some("1") {
+            let args = ["-m", "pip", "install", "--disable-pip-version-check", "requests"]
+            let install = b.exec(python, args, boxlite.ExecOptions { timeout_secs: 120.0 })?
+            if install.exit_code != 0 {
+                std.sys.Stdio.eprintln("Could not install requests in the guest. ${install.stderr}")
+                return 1
+            }
+            let zen = """
+                import requests
+                response = requests.get('https://api.github.com/zen', timeout=10)
+                response.raise_for_status()
+                print(response.status_code, response.text.strip())
+                """
+            let response = b.exec(python, ["-c", zen])?
+            if response.exit_code != 0 {
+                std.sys.Stdio.eprintln("GitHub Zen request failed. ${response.stderr}")
+                return 1
+            }
+            if !response.stdout.starts_with("200 ") || response.stdout.trim() == "200" {
+                std.sys.Stdio.eprintln("Expected a GitHub Zen message with HTTP status 200")
+                return 1
+            }
+            std.sys.Stdio.write_out(response.stdout)?
+        }
+        0
+    }
+}

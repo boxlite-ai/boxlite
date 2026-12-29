@@ -15,6 +15,8 @@ import pytest
 
 import boxlite
 
+os.environ["BOXLITE_TELEMETRY"] = "off"
+
 # BOXLITE_REQUIRE_NATIVE=1 (set by scripts/test/coverage-bindings.sh after
 # it builds the extension): importing the module proves it loads, and the
 # names prove the SSH surface exists — an absent or broken module, or a

@@ -30,13 +30,13 @@ const TRIGGER_BASE =
 
 /** Content navigation marks the current panel with a line, leaving action fills to buttons. */
 const UNDERLINE_LIST =
-  'inline-flex h-10 w-full shrink-0 items-end justify-start gap-5 rounded-none border-b border-border bg-transparent p-0'
+  'inline-flex h-10 w-full shrink-0 items-end justify-start gap-2 rounded-none border-b border-border bg-transparent p-0'
 
 const UNDERLINE_TRIGGER = [
   TRIGGER_BASE,
   // Reserve the indicator in every state and overlap the baseline without shifting content.
-  'choice-trigger [--tab-icon-surface:hsl(var(--background))] relative -mb-px h-full shrink-0 gap-1.5 rounded-none border-b-2 border-transparent bg-transparent px-0 py-2 text-body focus-visible:z-20',
-  'text-muted-foreground hover:text-foreground',
+  'choice-trigger [--tab-icon-surface:hsl(var(--background))] relative -mb-px h-full shrink-0 gap-1.5 rounded-none border-b-2 border-transparent bg-transparent px-1.5 py-2 text-body focus-visible:z-20',
+  'text-muted-foreground hover:text-foreground focus-visible:ring-inset',
   'data-[state=active]:border-foreground data-[state=active]:text-foreground',
 ].join(' ')
 

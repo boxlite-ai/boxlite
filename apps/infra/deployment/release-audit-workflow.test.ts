@@ -129,7 +129,6 @@ test('release audit uses a bounded job with read-only checkout and skips app dep
   assert.equal(Object.keys(spec.jobs).length, 1)
   assert.equal(job.name, 'Release dependency audit')
   assert.deepEqual(spec.permissions, { contents: 'read' })
-  assert.equal(job['runs-on'], 'boxlite')
   assert.ok(job['timeout-minutes'] > 0 && job['timeout-minutes'] <= 5)
   assert.equal(job['continue-on-error'], undefined)
   assert.equal(job.steps.find((step: any) => step.uses?.startsWith('actions/checkout@')).with['persist-credentials'], false)

@@ -27,6 +27,7 @@ This directory contains integration tests for the BoxLite runtime. Tests run con
 | `sigstop_quiesce.rs` | Yes | SIGSTOP-based quiesce for snapshot operations |
 | `rest_integration.rs` | Yes | REST API integration tests |
 | `agents_opencode.rs` | Yes | OpenCode 2.2 agent adapter; ignored by default, run with `make test:integration:agents` and `BOXLITE_TEST_OPENCODE_BINARY` (see the file header). Its fake model lives in `common/opencode.rs`, which the CLI `agents` tests also include |
+| `agents_codex.rs` | Yes | Codex 0.177.4 agent adapter; ignored by default, run with `make test:integration:codex` and `BOXLITE_TEST_CODEX_BINARY`, the `bin/codex` of an unpacked Codex package. Its fake model lives in `common/codex_provider.py` |
 | `timing_profile.rs` | Yes | Boot latency profiling |
 | `network.rs` | No | Network configuration tests |
 | `runtime.rs` | No | Runtime initialization and configuration tests |

@@ -55,6 +55,11 @@ BoxLite keeps boxes, images, and its database under its home directory, `~/.boxl
 └── .lock                      # Runtime lock file (prevents multiple instances)
 ```
 
+[Client usage reporting](../concepts/telemetry.md#user-state) stores its files in a separate directory per OS user.
+The optional `config.json` there holds `endpoint` and `interval`.
+
+No command writes this file; edit it by hand. Environment overrides stay process-local.
+
 Named volumes keep resource identity outside `_data`, so guest writes cannot alter their own id or
 creation metadata. Box configuration stores only the canonical volume id and mount declaration, not
 the resolved host path. The path is resolved again on each start. Temporary and deleted operation

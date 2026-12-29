@@ -100,7 +100,7 @@ fn read_stdin_line(label: &str) -> Result<String> {
 /// other error is reported and the credential is NOT saved.
 async fn validate(profile: &Profile) -> Result<Option<Principal>> {
     let opts = credentials::into_rest_options(profile.clone());
-    let runtime = BoxliteRuntime::rest(opts)
+    let runtime = BoxliteRuntime::rest_for(opts, boxlite::telemetry::Sdk::Cli)
         .map_err(|e| anyhow!("failed to construct REST runtime: {}", e))?;
     let auth = runtime
         .auth()

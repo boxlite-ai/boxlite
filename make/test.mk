@@ -1,3 +1,12 @@
+# Disable reporting for test tools and all their children, including nested make.
+export BOXLITE_TELEMETRY
+test coverage codecov: override BOXLITE_TELEMETRY := off
+test\:% coverage\:%: override BOXLITE_TELEMETRY := off
+
+# The boxlite --lib harness compiles out real producers. Its explicit test
+# writers use temporary directories and exercise the environment controls.
+RUST_UNIT_ENV = env -u BOXLITE_TELEMETRY -u BOXLITE_TELEMETRY_URL -u BOXLITE_TELEMETRY_INTERVAL -u DO_NOT_TRACK
+
 PHONY_TARGETS += test test\:unit\:cli test\:unit\:vmm test\:unit\:guest test\:guest-perms test\:guest-artifacts test\:perf\:import-export _ensure-infra-deps test\:apps\:infra test\:apps\:infra-config test\:skill\:boxlite-diagrams
 PHONY_TARGETS += test\:integration\:vmm\:kvm test\:integration\:vmm\:elf test\:integration\:vmm\:linux _ensure-kvm _ensure-vmm-kernel test\:vmm\:boot
 PHONY_TARGETS += test\:integration\:vmm\:hvf _ensure-hvf
@@ -180,6 +189,9 @@ test\:changed\:c:
 test\:changed\:go:
 	@$(MAKE) test:unit:go
 
+test\:changed\:blood:
+	@$(MAKE) test:unit:blood
+
 # The infra tests are left to `test:changed:ci`, so they still run when the Go build here fails.
 test\:changed\:apps:
 	@$(MAKE) test:apps:projects
@@ -205,6 +217,7 @@ else
 		$(if $(filter cli,$(CHANGED_COMPONENTS)),test:integration:cli) \
 		$(if $(filter python,$(CHANGED_COMPONENTS)),test:integration:python) \
 		$(if $(filter node,$(CHANGED_COMPONENTS)),test:integration:node) \
+		$(if $(filter blood,$(CHANGED_COMPONENTS)),test:integration:blood) \
 		$(if $(filter c,$(CHANGED_COMPONENTS)),test:integration:c)))
 	@echo ""
 	@echo "✅ Changed-component integration tests passed"
@@ -268,15 +281,15 @@ test\:unit\:rust:
 	@echo "🧪 Running Rust unit tests..."
 	@rc=0; \
 	if command -v cargo-nextest >/dev/null 2>&1; then \
-		cargo nextest run --no-tests=warn $(NEXTEST_PROFILE_FLAG) $(RUST_UNIT_CORE_ARGS) $(NEXTEST_FILTER) || rc=$$?; \
+		$(RUST_UNIT_ENV) cargo nextest run --no-tests=warn $(NEXTEST_PROFILE_FLAG) $(RUST_UNIT_CORE_ARGS) $(NEXTEST_FILTER) || rc=$$?; \
 		cargo nextest run --no-tests=warn $(NEXTEST_PROFILE_FLAG) $(RUST_UNIT_SHARED_ARGS) $(NEXTEST_FILTER) || rc=$$?; \
 		cargo nextest run --no-tests=warn $(NEXTEST_PROFILE_FLAG) $(RUST_UNIT_VMM_ARGS) $(NEXTEST_FILTER) || rc=$$?; \
 	else \
-		cargo test $(RUST_UNIT_CORE_ARGS) -- --test-threads=1 $(CARGOTEST_FILTER) || rc=$$?; \
+		$(RUST_UNIT_ENV) cargo test $(RUST_UNIT_CORE_ARGS) -- --test-threads=1 $(CARGOTEST_FILTER) || rc=$$?; \
 		cargo test $(RUST_UNIT_SHARED_ARGS) -- --test-threads=1 $(CARGOTEST_FILTER) || rc=$$?; \
 		cargo test $(RUST_UNIT_VMM_ARGS) -- --test-threads=1 $(CARGOTEST_FILTER) || rc=$$?; \
 	fi; \
-	cargo test $(RUST_UNIT_REST_ARGS) -- --test-threads=1 $(REST_CARGOTEST_FILTER) || rc=$$?; \
+	$(RUST_UNIT_ENV) cargo test $(RUST_UNIT_REST_ARGS) -- --test-threads=1 $(REST_CARGOTEST_FILTER) || rc=$$?; \
 	exit $$rc
 
 # Inline tests also execute installed proxies through the actual CLI binary.
@@ -374,9 +387,11 @@ $(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_BLK_SNAPSHOT_INIT) $(VMM_FS_SNAP
 	@mkdir -p "$(@D)"
 	$(CC) -O2 -nostdlib -static -fno-pie -no-pie -fno-stack-protector -fno-builtin -Wl,--build-id=none "$<" -o "$@"
 
-$(VMM_GVPROXY_E2E): $(PROJECT_ROOT)/src/deps/libgvproxy-sys/gvproxy-bridge/cmd/gvproxy-e2e/main.go
+GVPROXY_BRIDGE_DIR := $(PROJECT_ROOT)/src/deps/libgvproxy-sys/gvproxy-bridge
+$(VMM_GVPROXY_E2E): $(wildcard $(GVPROXY_BRIDGE_DIR)/cmd/gvproxy-e2e/*.go) \
+	$(addprefix $(GVPROXY_BRIDGE_DIR)/,go.mod go.sum go-with-gvproxy-patch.sh write-vendor-overlay.go gvisor-tap-vsock.patch)
 	@mkdir -p "$(@D)"
-	cd $(PROJECT_ROOT)/src/deps/libgvproxy-sys/gvproxy-bridge && go build -o "$@" ./cmd/gvproxy-e2e
+	cd $(PROJECT_ROOT)/src/deps/libgvproxy-sys/gvproxy-bridge && bash go-with-gvproxy-patch.sh build -o "$@" ./cmd/gvproxy-e2e
 
 _ensure-vmm-kernel:
 	@test -r "$(VMM_KERNEL)" || { echo "VMM_KERNEL=$(VMM_KERNEL) is not readable; run make vmm:boot or set VMM_KERNEL" >&2; exit 1; }
@@ -575,7 +590,7 @@ test\:unit\:codex-schema:
 	@uv run --no-project --with jsonschema python src/boxlite/tests/common/codex_schema.py "$(MAKE)"
 
 test\:integration\:codex: $(if $(SETUP_DONE),,runtime\:debug)
-	@test -x "$$BOXLITE_TEST_CODEX_BINARY" || { echo "Set BOXLITE_TEST_CODEX_BINARY to the Linux Codex 0.177.4 executable"; exit 1; }
+	@test -x "$$BOXLITE_TEST_CODEX_BINARY" || { echo "Set BOXLITE_TEST_CODEX_BINARY to bin/codex in an unpacked Linux Codex 0.177.4 package"; exit 1; }
 	@cargo test -p boxlite --features krun,gvproxy,test-support,native --test agents_codex -- --ignored --test-threads=1 --nocapture
 
 test\:integration\:agents: $(if $(SETUP_DONE),,runtime\:debug)
@@ -664,7 +679,14 @@ test\:unit\:ffi:
 # Go bridge unit tests for the embedded gvproxy library.
 test\:unit\:gvproxy:
 	@echo "🧪 Running gvproxy bridge unit tests..."
-	@cd src/deps/libgvproxy-sys/gvproxy-bridge && go test ./... $(GOTEST_FILTER)
+	@cd src/deps/libgvproxy-sys/gvproxy-bridge && bash go-with-gvproxy-patch.sh test ./... $(GOTEST_FILTER)
+
+# Opt-in Linux network namespace test. Run with permission to create
+# network namespaces and configure veth links in the test environment.
+.PHONY: test\:integration\:gvproxy
+test\:integration\:gvproxy:
+	@cd src/deps/libgvproxy-sys/gvproxy-bridge && bash go-with-gvproxy-patch.sh test \
+		-exec 'unshare --net env BOXLITE_TEST_MANAGED_NET=1' -run '^TestManagedLinuxSockets$$' -count=1 -v .
 
 # OpenAPI reference-server unit tests: the error class the server answers with
 # must be one openapi/box.openapi.yaml declares, and must match the triple
@@ -768,6 +790,25 @@ test\:integration\:node: _local-registry
 test\:all\:node:
 	$(call run_suites,test:unit:node test:integration:node)
 
+BLOOD_TEST_ENV = LIBRARY_PATH="$(BLOOD_LIB_DIR)" \
+	DYLD_LIBRARY_PATH="$(BLOOD_LIB_DIR)" LD_LIBRARY_PATH="$(BLOOD_LIB_DIR)" \
+	BOXLITE_RUNTIME_DIR="$(BLOOD_LIB_DIR)/runtime" BOXLITE_TELEMETRY=off BLOOD_NO_VERDICT_CACHE=1
+
+test\:unit\:blood: dev\:blood
+	@$(CC) -std=c11 -Wall -Wextra -Werror $(BLOOD_TEST_CFLAGS) -Isdks/c/include sdks/blood/tests/teardown.c \
+		-L"$(BLOOD_LIB_DIR)" -lboxlite -o "$(BLOOD_LIB_DIR)/test_blood_teardown"
+	@$(BLOOD_TEST_ENV) "$(BLOOD_LIB_DIR)/test_blood_teardown"
+	@cd sdks/blood && $(BLOOD_TEST_ENV) python3 tests/rest.py
+
+test\:integration\:blood test\:network\:blood: dev\:blood
+	@home=$$(mktemp -d /tmp/boxlite-blood-XXXXXX) && trap 'rm -rf "$$home"' EXIT && \
+	 cd sdks/blood && BOXLITE_HOME="$$home" BLOOD_TEST_COHORT=0 $(BLOOD_TEST_ENV) \
+	 blood test --engine native --tag $(if $(findstring network,$@),network,vm) --timeout 240
+
+test\:examples\:blood: cli
+	@$(MAKE) dev:blood SETUP_DONE=1
+	@$(BLOOD_TEST_ENV) bash sdks/blood/tests/examples.sh "$(BLOOD_LIB_DIR)/boxlite"
+
 # C SDK unit tests (no VM required).
 test\:unit\:c:
 	@echo "🧪 Running C SDK unit tests..."
@@ -827,6 +868,10 @@ _ensure-infra-deps:
 # is the subset that checks without `sst install`; test:apps:infra-config below covers the rest.
 test\:apps\:infra-local:
 	@$(MAKE) -C apps/infra-local test
+
+PHONY_TARGETS += test\:apps\:box-metric
+test\:apps\:box-metric:
+	@node --test apps/infra/clickhouse/tests/box-metric.test.mjs
 
 test\:apps\:infra: _ensure-infra-deps
 	@echo "🧪 Type-checking infrastructure scripts..."
@@ -1158,3 +1203,22 @@ test\:e2e\:runner-logs: _ensure-infra-deps
 	@systemd-run --user --wait --collect --pipe --same-dir --property=RuntimeMaxSec=180 \
 		--setenv=PATH --setenv=RUNNER_LOG_IMAGE --setenv=INSECURE_REGISTRIES \
 		./apps/infra/node_modules/.bin/tsx --test apps/infra/mdeploy/tests/runner-logs.test.ts
+
+PHONY_TARGETS += test\:telemetry
+test\:telemetry: test\:telemetry\:client
+
+PHONY_TARGETS += test\:telemetry\:client
+test\:telemetry\:client:
+	@cargo test -p boxlite --no-default-features --features rest --test telemetry_usage --test telemetry_runtime
+
+PHONY_TARGETS += test\:telemetry\:latency
+test\:telemetry\:latency:
+	@BOXLITE_DEPS_STUB=1 cargo test --release -p boxlite --no-default-features --features rest --test telemetry_usage -- --ignored --exact latency_budget --nocapture
+
+PHONY_TARGETS += test\:apps\:box-metric-collector build\:box-metric-collector
+test\:apps\:box-metric-collector:
+	@cd apps/otel-collector/exporter && go test ./boxmetric
+
+build\:box-metric-collector:
+	@mkdir -p apps/dist/apps/otel-collector
+	@cd apps && GOWORK=off go run -mod=mod go.opentelemetry.io/collector/cmd/builder@v0.144.0 --config otel-collector/builder-config.yaml

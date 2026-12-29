@@ -6,12 +6,19 @@
 import { Button } from '@/components/ui/button'
 import { StatCard } from '@/components/ascii'
 import { AppCards } from '@/components/apps/AppCards'
+import { useMenuReturnFocus } from '@/components/apps/confirm'
 import { CreateAppDialog } from '@/components/apps/CreateAppDialog'
 import { RecentlyDeleted } from '@/components/apps/RecentlyDeleted'
 import { OrganizationScope } from '@/components/apps/OrganizationScope'
 import { deleteAppBody, toastDeleted } from '@/components/apps/deleteCopy'
 import { AppletAgentGuideLink } from '@/components/apps/spec'
-import { ResourceFilter } from '@/components/ResourceLayout'
+import {
+  ResourceErrorNotice,
+  ResourceErrorState,
+  ResourceFilter,
+  ResourceFilterEmptyState,
+  ResourceLoadingState,
+} from '@/components/ResourceLayout'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -29,7 +36,7 @@ import { useAppsQuery } from '@/hooks/queries/useAppsQuery'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import type { AppSummary } from '@/lib/apps/types'
-import { errorText, useAppsScope } from '@/lib/apps/client'
+import { useAppsScope } from '@/lib/apps/client'
 import { handleApiError } from '@/lib/error-handling'
 import { useMemo, useState } from 'react'
 import { generatePath, useNavigate } from 'react-router-dom'
@@ -44,7 +51,7 @@ const Apps: React.FC = () => {
   const { selectedOrganization } = useSelectedOrganization()
   const navigate = useNavigate()
   const appsQuery = useAppsQuery()
-  const { data: apps = [], isLoading, error, refetch } = appsQuery
+  const { data: apps = [], isFetching, refetch } = appsQuery
   const mutation = useAppMutation()
   const restore = useRestoreApp()
   const [filter, setFilter] = useState('')
@@ -55,6 +62,7 @@ const Apps: React.FC = () => {
       ? `${selectedOrganization.name} is suspended: ${selectedOrganization.suspensionReason}`
       : null
   const [toDelete, setToDelete] = useState<AppSummary | null>(null)
+  const menuFocus = useMenuReturnFocus()
 
   const visible = useMemo(() => {
     const needle = filter.trim().toLowerCase()
@@ -62,7 +70,8 @@ const Apps: React.FC = () => {
     return apps.filter((app) => app.name.includes(needle) || (app.url ?? '').includes(needle))
   }, [apps, filter])
 
-  const isEmpty = !isLoading && !error && apps.length === 0
+  const isEmpty = appsQuery.data?.length === 0
+  const retry = { onRetry: () => void refetch(), retrying: isFetching }
 
   const live = apps.filter((app) => app.status === 'live' || app.status === 'degraded').length
   const sleeping = apps.filter((app) => app.status === 'sleeping').length
@@ -80,6 +89,7 @@ const Apps: React.FC = () => {
               value={filter}
               onChange={setFilter}
               count={appsQuery.data ? visible.length : '—'}
+              disabled={!appsQuery.data}
             />
             <Button
               type="button"
@@ -107,17 +117,29 @@ const Apps: React.FC = () => {
         </div>
       )}
 
-      <AppCards
-        apps={visible}
-        filter={filter.trim() && apps.length > 0 ? filter.trim() : undefined}
-        loading={isLoading}
-        error={error ? errorText(error) : null}
-        onRetry={() => refetch()}
-        onRowClick={(app) => navigate(generatePath(RoutePath.APP_DETAILS, { appId: app.id }))}
-        onDelete={canDelete ? setToDelete : undefined}
-        onCreate={cannotCreate ? undefined : () => setCreateOpen(true)}
-        cannotCreate={cannotCreate}
-      />
+      {appsQuery.isRefetchError && <ResourceErrorNotice title="Could not refresh apps." {...retry} />}
+      {appsQuery.isLoadingError ? (
+        <ResourceErrorState title="Could not load apps" {...retry} />
+      ) : appsQuery.isPending ? (
+        <ResourceLoadingState title="Loading apps…" />
+      ) : apps.length > 0 && visible.length === 0 ? (
+        <ResourceFilterEmptyState title="No app matches your filter" onClear={() => setFilter('')} />
+      ) : (
+        <AppCards
+          apps={visible}
+          onRowClick={(app) => navigate(generatePath(RoutePath.APP_DETAILS, { appId: app.id }))}
+          onDelete={
+            canDelete
+              ? (app) => {
+                  menuFocus.remember()
+                  setToDelete(app)
+                }
+              : undefined
+          }
+          onCreate={cannotCreate ? undefined : () => setCreateOpen(true)}
+          cannotCreate={cannotCreate}
+        />
+      )}
 
       <RecentlyDeleted />
 
@@ -131,7 +153,7 @@ const Apps: React.FC = () => {
       />
 
       <AlertDialog open={!!toDelete} onOpenChange={(open) => !open && setToDelete(null)}>
-        <AlertDialogContent className="font-sans">
+        <AlertDialogContent className="font-sans" onCloseAutoFocus={menuFocus.restore}>
           <AlertDialogHeader>
             <AlertDialogTitle>Delete {toDelete?.name}?</AlertDialogTitle>
             <AlertDialogDescription asChild className="text-body">
@@ -141,7 +163,7 @@ const Apps: React.FC = () => {
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
             <AlertDialogAction
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              variant="destructive"
               onClick={async () => {
                 const target = toDelete
                 setToDelete(null)

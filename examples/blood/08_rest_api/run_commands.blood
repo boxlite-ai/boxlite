@@ -1,0 +1,28 @@
+namespace examples.run_commands
+
+pub fn main() -> u8 fails { boxlite.Error, std.sys.IoError } {
+    provide { boxlite.Native, std.sys.Host } {
+        let .Some(url) = std.sys.Env.var("BOXLITE_REST_URL") else {
+            std.sys.Stdio.eprintln("Set BOXLITE_REST_URL to your BoxLite server")
+            return 2
+        }
+        let remote = boxlite.RestOptions { url, api_key: std.sys.Env.var("BOXLITE_REST_API_KEY") }
+        let b = boxlite.SimpleBox.create("alpine:3.19", .Rest(remote))?
+        defer boxlite.SimpleBox.close(move b)?
+
+        let result = b.exec("sh", ["-c", "echo one; echo two; echo warning >&2; exit 42"])?
+        if result.exit_code != 42 || result.stdout != "one\ntwo\n" || result.stderr != "warning\n" {
+            std.sys.Stdio.eprintln("Unexpected command output or exit status")
+            return 1
+        }
+        std.sys.Stdio.write_out("${result.stdout}Guest exited with ${result.exit_code}\n")?
+
+        let task = boxlite.ProcessOptions { env: [("GREETING", "hello-from-rest")] }
+        let reply = b.exec("env", [], boxlite.ExecOptions {}, task)?
+        if reply.exit_code != 0 || !reply.stdout.contains("GREETING=hello-from-rest") {
+            std.sys.Stdio.eprintln("Missing command environment")
+            return 1
+        }
+        0
+    }
+}

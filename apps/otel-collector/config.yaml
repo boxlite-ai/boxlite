@@ -7,6 +7,14 @@ receivers:
         endpoint: 0.0.0.0:4318
         include_metadata: true
 
+processors:
+  boxmetric:
+    api_url: ${env:BOXLITE_API_URL:-http://localhost:3000/api}
+    endpoint: ${env:CLICKHOUSE_ENDPOINT:-https://clickhouse-disabled.invalid:443}
+    database: ${env:CLICKHOUSE_DATABASE:-otel}
+    username: ${env:CLICKHOUSE_USERNAME:-default}
+    password: ${env:CLICKHOUSE_PASSWORD:-unused}
+
 exporters:
   boxlite_exporter:
     # Box authentication header name
@@ -86,6 +94,7 @@ service:
       exporters: [boxlite_exporter]
     metrics:
       receivers: [otlp]
+      processors: [boxmetric]
       exporters: [boxlite_exporter]
     logs:
       receivers: [otlp]

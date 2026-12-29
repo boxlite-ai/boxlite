@@ -202,8 +202,9 @@ export class OrganizationUserService {
     organizationUser.role = role
     organizationUser.assignedRoles = assignedRoles
 
+    let unassignment: OrganizationResourcePermissionsUnassignedEvent | undefined
     if (permissionsToRevoke.length > 0) {
-      const unassignment = await this.dataSource.transaction(async (em) => {
+      unassignment = await this.dataSource.transaction(async (em) => {
         organizationUser = await em.save(organizationUser)
         const event = new OrganizationResourcePermissionsUnassignedEvent(
           em,
@@ -214,12 +215,15 @@ export class OrganizationUserService {
         await this.eventEmitter.emitAsync(OrganizationEvents.PERMISSIONS_UNASSIGNED, event)
         return event
       })
-      await unassignment.runAfterCommitTasks()
     } else {
       organizationUser = await this.organizationUserRepository.save(organizationUser)
     }
 
-    await invalidateMembershipAccessCache(this.redis, organizationId, userId)
+    // Together, so that clearing keys does not lengthen the time in which the old membership can create a new one.
+    await Promise.all([
+      invalidateMembershipAccessCache(this.redis, organizationId, userId),
+      unassignment?.runAfterCommitTasks(),
+    ])
 
     const user = await this.userService.findOne(userId)
 

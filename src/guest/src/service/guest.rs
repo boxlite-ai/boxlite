@@ -1,17 +1,18 @@
 //! Guest service implementation.
 //!
 //! Handles guest initialization and management (Bootstrap, Init, Ping,
-//! Shutdown, Quiesce, Thaw, SyncClock, SetOnlineCpus and ResizeFilesystem RPCs).
+//! Shutdown, Quiesce, Thaw, SyncClock, SetOnlineCpus, GetMetrics and ResizeFilesystem RPCs).
 
+use crate::service::metrics::collect_metrics;
 use crate::service::server::GuestServer;
 use boxlite_shared::{
-    container_init_response, guest_init_response, Container as ContainerService,
-    Guest as GuestService, GuestBootstrapRequest, GuestBootstrapResponse, GuestInitError,
-    GuestInitRequest, GuestInitResponse, GuestInitSuccess, PingRequest, PingResponse,
-    QuiesceRequest, QuiesceResponse, ResizeFilesystemRequest, ResizeFilesystemResponse,
-    SetContainerMemoryLimitRequest, SetContainerMemoryLimitResponse, SetOnlineCpusRequest,
-    SetOnlineCpusResponse, ShutdownRequest, ShutdownResponse, SyncClockRequest, SyncClockResponse,
-    ThawRequest, ThawResponse,
+    container_init_response, guest_init_response, Container as ContainerService, GetMetricsRequest,
+    GetMetricsResponse, Guest as GuestService, GuestBootstrapRequest, GuestBootstrapResponse,
+    GuestInitError, GuestInitRequest, GuestInitResponse, GuestInitSuccess, PingRequest,
+    PingResponse, QuiesceRequest, QuiesceResponse, ResizeFilesystemRequest,
+    ResizeFilesystemResponse, SetContainerMemoryLimitRequest, SetContainerMemoryLimitResponse,
+    SetOnlineCpusRequest, SetOnlineCpusResponse, ShutdownRequest, ShutdownResponse,
+    SyncClockRequest, SyncClockResponse, ThawRequest, ThawResponse,
 };
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
@@ -81,6 +82,7 @@ fn guest_info() -> PingResponse {
         version: env!("CARGO_PKG_VERSION").to_string(),
         safe_managed_volume_sub_path: true,
         records_boot_mounts: crate::storage::attach::identifies_namespaces(),
+        ipv6: None,
     }
 }
 
@@ -200,19 +202,33 @@ impl GuestService for GuestServer {
             }
         }
 
+        if let Some(plan) = &req.ipv6 {
+            crate::network::ipv6::configure(plan)
+                .await
+                .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        }
+
         // Mark as initialized
         init_state.initialized = true;
         mounted.commit();
 
         info!("✅ Guest initialized successfully");
         Ok(Response::new(GuestInitResponse {
-            result: Some(guest_init_response::Result::Success(GuestInitSuccess {})),
+            result: Some(guest_init_response::Result::Success(GuestInitSuccess {
+                ipv6: req.ipv6,
+            })),
         }))
     }
 
-    async fn ping(&self, _request: Request<PingRequest>) -> Result<Response<PingResponse>, Status> {
+    async fn ping(&self, request: Request<PingRequest>) -> Result<Response<PingResponse>, Status> {
         debug!("Received ping request");
-        Ok(Response::new(guest_info()))
+        let mut info = guest_info();
+        if let Some(plan) = request.into_inner().ipv6 {
+            if crate::network::ipv6::verify(&plan).await.unwrap_or(false) {
+                info.ipv6 = Some(plan);
+            }
+        }
+        Ok(Response::new(info))
     }
 
     async fn shutdown(
@@ -594,6 +610,34 @@ impl GuestService for GuestServer {
         })
         .await
         .map_err(|error| Status::internal(format!("resize task failed: {error}")))?
+    }
+
+    async fn get_metrics(
+        &self,
+        request: Request<GetMetricsRequest>,
+    ) -> Result<Response<GetMetricsResponse>, Status> {
+        let request = request.into_inner();
+        let requested_id = request.container_id.filter(|id| !id.is_empty());
+        let selected = {
+            let containers = self.containers.lock().await;
+            match requested_id {
+                Some(id) => containers.get(&id).cloned(),
+                None if containers.len() == 1 => containers.values().next().cloned(),
+                None => None,
+            }
+        };
+        let disk_rootfs = match selected {
+            Some(container) => container
+                .lock()
+                .await
+                .disk_rootfs()
+                .map(std::path::Path::to_path_buf),
+            None => None,
+        };
+        let response = tokio::task::spawn_blocking(move || collect_metrics(disk_rootfs.as_deref()))
+            .await
+            .map_err(|error| Status::internal(format!("metrics task failed: {error}")))?;
+        Ok(Response::new(response))
     }
 }
 
@@ -989,7 +1033,10 @@ mod tests {
                 .await
                 .unwrap();
             let mut guest = boxlite_shared::GuestClient::new(channel);
-            guest.ping(boxlite_shared::PingRequest {}).await.unwrap();
+            guest
+                .ping(boxlite_shared::PingRequest::default())
+                .await
+                .unwrap();
             guest
                 .memory_observation(boxlite_shared::MemoryObservationRequest { qualify: false })
                 .await
@@ -1238,6 +1285,43 @@ mod tests {
             .expect_err("a denied clock_settime must fail the RPC");
 
         assert_eq!(status.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn get_metrics_omits_disk_for_non_disk_container_and_reports_for_disk() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let server = GuestServer::new(GuestLayout::with_base(root.path()));
+
+        // No container registered: omits disk metrics.
+        let empty = server
+            .get_metrics(Request::new(GetMetricsRequest::default()))
+            .await
+            .expect("empty guest get_metrics succeeds")
+            .into_inner();
+        assert_eq!(empty.disk_used_bytes, None);
+        assert_eq!(empty.disk_total_bytes, None);
+
+        // Register a container with Disk strategy pointing to a real directory.
+        let disk_dir = root.path().join("shared_rootfs");
+        std::fs::create_dir_all(&disk_dir).unwrap();
+        let mut container = crate::container::Container::for_unit_test(
+            "c1",
+            disk_dir.clone(),
+            root.path().join("bundle"),
+        );
+        container.set_disk_rootfs(disk_dir);
+        server.containers.lock().await.insert(
+            "c1".into(),
+            std::sync::Arc::new(tokio::sync::Mutex::new(container)),
+        );
+
+        let with_disk = server
+            .get_metrics(Request::new(GetMetricsRequest::default()))
+            .await
+            .expect("disk guest get_metrics succeeds")
+            .into_inner();
+        assert!(with_disk.disk_total_bytes.is_some());
+        assert!(with_disk.disk_used_bytes.is_some());
     }
 
     #[tokio::test]

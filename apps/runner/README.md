@@ -181,12 +181,44 @@ tunnel to port 47098. Never publish this port. Keep `CODEX_HOME` private
 to the Box, including conversation history and provider credentials.
 See [the SDK contract](../../docs/reference/agents.md#codex-on-a-provisioned-runner).
 
+## Native VMM selection
+
+The [organization rollout](../../docs/contributing/architecture/platform/api.md#native-vmm-rollout-by-organization)
+sets the internal create field `nativeVmm` for a new Native Box. This selects
+the kernel and initramfs embedded in the Linux x86_64 shim by default and
+ignores `BOXLITE_KERNEL_PATH`; if `BOXLITE_NATIVE_KERNEL_PATH` is configured,
+new Native Boxes use that override kernel instead.
+
+Without that request, new Boxes use the Runner's `BOXLITE_VMM` setting
+(default `libkrun`) and its effective kernel path (`BOXLITE_KERNEL_PATH` on
+`libkrun`, or the embedded kernel / `BOXLITE_NATIVE_KERNEL_PATH` on
+`native`). Keep the Runner default at `libkrun` for an organization rollout.
+
+Nested virtualization and guest privilege remain independent of engine selection.
+
+Under the target lease the Runner checks for an existing Box before choosing
+the engine for `GetOrCreate`. A previous allocation keeps its saved engine
+even when the organization policy or Runner default changes.
+
+Lookup errors other than confirmed absence stop creation. If a public name
+matches another Box by runtime ID or prefix, the Runner rejects the ambiguous
+lookup. A replay requiring an existing Box cannot create a replacement.
+
+For a checkpoint replacement, the Runner verifies the recorded identity first.
+A new allocation through `RunnerCreate` uses the requested engine and saves
+the replacement key. Redelivery can recover the same Box and engine even if
+the Runner stopped before publishing the replacement ID.
+
+After a successful start during creation, the `started box` log records
+`boxId` and the observed `vmm` from the runtime when Box information is
+available. Failure to read this information does not fail the operation.
+
 ## Nested virtualization capability
 
 Cloud requests nesting when creating a Box. Runner captures its process
 `BOXLITE_EXPERIMENTAL` at startup and combines authorization with current Linux
-Intel/AMD KVM nested settings. Missing permission or unsupported hosts select an
-ordinary new Box. Guest privilege remains independent.
+Intel/AMD KVM nested settings. Missing permission or unsupported hosts select a
+Box without nesting. Guest privilege remains independent.
 
 V0 `/info` reports `nestedVirtualizationEnabled`; Cloud carries the report through
 its authenticated V2 heartbeat. Actual creation uses the standard Go
@@ -959,10 +991,16 @@ Run the focused handler tests with
 
 `GET /v1/boxes/:boxId/metrics` returns the JSON shape in
 [`pkg/api/controllers/boxlite_metrics.go`](pkg/api/controllers/boxlite_metrics.go):
-CPU %, memory bytes, exec counts (`commands_executed_total`,
+CPU %, memory and root disk usage and totals, exec counts (`commands_executed_total`,
 `exec_errors_total`), bytes shipped over `/attach`, VM create + boot
-durations, and network counters. All values come from
+durations, and network counters. Unavailable readings are reported as `0`.
+A Box that is not running returns `409`. All values come from
 `r.Boxlite.BoxMetrics(ctx, boxId)` and are not aggregated by the runner.
+
+With `BOX_METRICS_ENDPOINT` set, the Runner also samples running Boxes every
+30 seconds and sends resource readings to the trusted Collector. See the
+[history contract](../infra/docs/clickhouse.md#box-metric-history-contract)
+for credentials, retries, storage and verification.
 
 ### 6. Runner info + Prometheus
 
@@ -1091,6 +1129,13 @@ read-only mount cannot create the volume directory.
   refusal, then PENDING_DELETE until the manager lands the row DELETED (the
   name is released by the same `name-deleted` rename). The NFS data
   directory itself is left in place for ops cleanup.
+- Mount records are the reclaim's only ownership proof, so a record whose Box
+  no longer exists would wedge the instance's reclaim forever. Startup removes
+  that state once, before the runner can dispatch anything: records naming no
+  local Box are pruned and the orphan cleanup that follows reclaims the mounts
+  they kept mounted, honoring the cleanup's dry-run mode. A refused runtime
+  listing keeps every record, and the prune never runs mid-flight, where a
+  record could belong to a create that has not reached the runtime yet.
 
 ### Runner/API version skew
 
@@ -1474,20 +1519,32 @@ Each healthcheck reports host `cpuModel` and `cpuFingerprint` when detected
 (omitting empty fields so the control plane fails closed for full checkpoint
 restores). The runner advertises the `memory_checkpoint` capability when the
 host is `linux/amd64`, both `cpuModel` and `cpuFingerprint` are valid and
-non-empty, and `BOXLITE_KERNEL_PATH` is configured. Reporting does not depend
-on `BOXLITE_VMM`. Restoring a full memory checkpoint selects the native VMM
-automatically from the archive manifest; archives with a custom kernel require
-an accessible kernel file on the target runner and `custom-kernel` runtime
-support enabled by `BOXLITE_KERNEL_PATH`. Non-`linux/amd64` hosts, hosts with
-missing CPU identity, or runners without `BOXLITE_KERNEL_PATH` keep the
-capability list equal to `CompiledCapabilities()`.
+non-empty, and either `BOXLITE_VMM=native` or a `libkrun` runner has
+`BOXLITE_KERNEL_PATH` configured. Restoring a full memory checkpoint selects the
+native VMM automatically from the archive manifest. When restoring an archive
+that records a custom kernel, import preserves and validates that original
+kernel path (it must exist and be readable on the target runner) and does not
+override it with `BOXLITE_NATIVE_KERNEL_PATH` or `BOXLITE_KERNEL_PATH`. Those
+environment variables (or an explicit `BOXLITE_EXPERIMENTAL=custom-kernel`)
+enable the runtime's `custom-kernel` opt-in required to restore custom-kernel
+archives and run existing custom-kernel boxes. Non-`linux/amd64` hosts, hosts
+with missing CPU identity, or `libkrun` runners without `BOXLITE_KERNEL_PATH`
+keep the capability list equal to `CompiledCapabilities()`.
 
-Select the VMM backend for newly created boxes with `BOXLITE_VMM`: empty
-(default) or `libkrun` uses `libkrun`, and `native` selects the native BoxLite
-VMM. Creating a new native source box for full checkpoint capture uses
-`BOXLITE_VMM=native` with a readable absolute `BOXLITE_KERNEL_PATH` at startup.
-Invalid `BOXLITE_VMM` values, and missing kernel paths when
-`BOXLITE_VMM=native`, fail fast before runtime startup.
+Select the [default VMM for new Boxes](#native-vmm-selection) with `BOXLITE_VMM`.
+When `BOXLITE_KERNEL_PATH` is set on `libkrun`, it must be a readable absolute
+regular file, applies to newly created `libkrun` boxes, and enables
+`custom-kernel` runtime support. On `native` (and for per-box `nativeVmm`
+requests on `libkrun`), newly created native boxes use the embedded
+`boxlite-shim` kernel by default unless `BOXLITE_NATIVE_KERNEL_PATH` is set to
+a readable absolute regular file, which overrides the kernel for newly created
+native boxes and enables `custom-kernel` runtime support. A legacy
+`BOXLITE_KERNEL_PATH` on `native` is ignored for newly created boxes (logged
+while keeping the process environment variable intact for host health checks),
+but still keeps `custom-kernel` runtime support enabled to stay compatible with
+existing custom-kernel archives and boxes. Invalid `BOXLITE_VMM` values, invalid
+`BOXLITE_KERNEL_PATH` values on `libkrun`, and invalid
+`BOXLITE_NATIVE_KERNEL_PATH` values fail fast before runtime startup.
 
 Checkpoint capture separates native export from upload. `EXPORT_CHECKPOINT`
 owns the source `BOX` job slot; it reports an immutable archive record and never

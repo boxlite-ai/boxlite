@@ -47,6 +47,7 @@ import {
   Monitor,
   MoonIcon,
   PanelLeft,
+  ShieldCheck,
   SunIcon,
 } from '@/components/ui/icon'
 import {
@@ -94,6 +95,30 @@ function ThemeMenuItems({ theme, setTheme }: { theme: Theme; setTheme: (theme: T
       ))}
     </DropdownMenuRadioGroup>
   )
+}
+
+// Radix hides either the whole background or individual branches around live regions.
+// Leave regions that were already inert (like a collapsed sidebar) alone.
+function syncModalFocus(root: HTMLDivElement | null) {
+  if (!root) return
+  const locked = new Set<HTMLElement>()
+  const observer = new MutationObserver((records) => {
+    for (const { target } of records) {
+      if (!(target instanceof HTMLElement)) continue
+      if (target.hasAttribute('data-aria-hidden')) {
+        if (target.inert) continue
+        locked.add(target)
+        target.inert = true
+      } else if (locked.delete(target)) {
+        target.inert = false
+      }
+    }
+  })
+  observer.observe(root, { attributeFilter: ['data-aria-hidden'], subtree: true })
+  return () => {
+    observer.disconnect()
+    for (const element of locked) element.inert = false
+  }
 }
 
 /** The same destinations power the desktop sidebar and the narrow-screen drawer. */
@@ -176,8 +201,8 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
       {agentsEnabled && link({ label: 'Agents', path: RoutePath.AGENTS, icon: 'agent' })}
       {link(boxes)}
       {groups.map((group) => (
-        <div key={group.label} role="group" aria-label={group.label} className="mt-[17px]">
-          <div className="mb-1.5 px-3 text-meta font-semibold text-muted-foreground">{group.label}</div>
+        <div key={group.label} role="group" aria-label={group.label} className="mt-4">
+          <div className="mb-1 px-3 text-meta font-semibold text-muted-foreground">{group.label}</div>
           {group.items.map(link)}
         </div>
       ))}
@@ -185,7 +210,17 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
   )
 
   return (
-    <div className="workspace" data-sidebar={!compact && sidebarOpen ? 'open' : 'closed'}>
+    <div ref={syncModalFocus} className="workspace" data-sidebar={!compact && sidebarOpen ? 'open' : 'closed'}>
+      <a
+        href="#workspace-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-50 focus:rounded-control focus:bg-card focus:px-4 focus:py-2 focus:ring-2 focus:ring-ring"
+        onClick={(event) => {
+          event.preventDefault()
+          document.getElementById('workspace-content')?.focus()
+        }}
+      >
+        Skip to content
+      </a>
       <AlertDialog open={switchAccountOpen} onOpenChange={setSwitchAccountOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
@@ -218,7 +253,7 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
             <SheetContent
               side="left"
               aria-describedby={undefined}
-              className="flex w-[min(18rem,calc(100vw_-_2rem))] flex-col gap-0 p-0"
+              className="workspace-sheet flex w-[min(18rem,calc(100vw_-_2rem))] flex-col gap-0 p-0 [&>button]:right-2.5 [&>button]:top-2.5 [&>button]:size-11"
               onCloseAutoFocus={(event) => {
                 if (desktopToggle.current) {
                   event.preventDefault()
@@ -226,19 +261,20 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
                 }
               }}
             >
-              <SheetTitle className="shrink-0 px-6 py-4 text-body">Navigation</SheetTitle>
+              <SheetTitle className="flex h-16 shrink-0 items-center gap-2.5 border-b px-6 font-sans text-em">
+                <PanelLeft aria-hidden className="size-[18px] text-muted-foreground" />
+                Navigation
+              </SheetTitle>
               {destinations}
             </SheetContent>
           </Sheet>
         )}
         <div className="workspace-identity">
-          <div className="min-w-0 flex-1">
+          <div className="console-identity">
             {!compact && sidebarOpen ? (
-              <span className="inline-flex align-top">
-                <ConsoleBrand />
-              </span>
+              <ConsoleBrand />
             ) : (
-              <Link to={RoutePath.BOXES} aria-label="BoxLite home" className="inline-flex align-top">
+              <Link to={RoutePath.BOXES} aria-label="BoxLite home" className="w-fit focus-visible:outline-none">
                 <ConsoleBrand />
               </Link>
             )}
@@ -294,6 +330,13 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
               )}
             </DropdownMenuLabel>
             <DropdownMenuSeparator />
+            <DropdownMenuItem asChild className="cursor-pointer">
+              <Link to={RoutePath.PRIVACY}>
+                <ShieldCheck className="size-4" />
+                Privacy
+              </Link>
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
             <ThemeMenuItems theme={theme} setTheme={setTheme} />
             <DropdownMenuSeparator />
             <DropdownMenuCheckboxItem
@@ -344,7 +387,11 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
           </DropdownMenuContent>
         </DropdownMenu>
       </header>
-      <div className="workspace-content flex min-h-0 min-w-0 flex-1 flex-col">
+      <div
+        id="workspace-content"
+        tabIndex={-1}
+        className="workspace-content flex min-h-0 min-w-0 flex-1 flex-col focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+      >
         <BoxSearchShortcut.Provider value={searchShortcut}>{children}</BoxSearchShortcut.Provider>
       </div>
     </div>

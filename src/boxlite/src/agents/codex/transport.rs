@@ -108,7 +108,7 @@ impl Client {
                 return Err(invalid("missing or invalid service token"));
             }
             let target = SocketAddr::from((Ipv4Addr::LOCALHOST, PORT));
-            let socket = NetworkHandle::new(network)
+            let socket = NetworkHandle::new(network, &Default::default())
                 .tunnel(target, TunnelOptions::default())
                 .await?
                 .connect()
