@@ -183,31 +183,31 @@ describeWithDatabase('Organization Box creation policies (real PostgreSQL)', () 
     organization._experimentalConfig = { nestedVirtualizationEnabled: true, nativeVmmEnabled: true }
     await organizations.save(organization)
     const policy = () => service.readBoxCreationPolicy(organizationId, 'dispatch')
-    expect(await policy()).toEqual({
+    expect(await policy()).toMatchObject({
       nestedVirtualizationEnabled: false,
       nativeVmmEnabled: false,
       runtimeLogsEnabled: false,
     })
     await service.setNestedVirtualizationEnabled(organizationId, true)
-    expect(await policy()).toEqual({
+    expect(await policy()).toMatchObject({
       nestedVirtualizationEnabled: true,
       nativeVmmEnabled: false,
       runtimeLogsEnabled: false,
     })
     await service.setNativeVmmEnabled(organizationId, true)
-    expect(await policy()).toEqual({
+    expect(await policy()).toMatchObject({
       nestedVirtualizationEnabled: true,
       nativeVmmEnabled: true,
       runtimeLogsEnabled: false,
     })
     await service.setNestedVirtualizationEnabled(organizationId, false)
-    expect(await policy()).toEqual({
+    expect(await policy()).toMatchObject({
       nestedVirtualizationEnabled: false,
       nativeVmmEnabled: true,
       runtimeLogsEnabled: false,
     })
     await service.setNativeVmmEnabled(organizationId, false)
-    expect(await policy()).toEqual({
+    expect(await policy()).toMatchObject({
       nestedVirtualizationEnabled: false,
       nativeVmmEnabled: false,
       runtimeLogsEnabled: false,

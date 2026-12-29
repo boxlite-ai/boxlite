@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -40,6 +41,20 @@ func (c *Client) PromoteTurn(ctx context.Context, boxID, session, message string
 	}
 	defer service.close()
 	return service.promote(ctx, message)
+}
+
+// RemoveQueuedTurn takes back an OpenCode message that still waits. It returns
+// ErrNotQueued for one that started, and never stops a turn.
+func (c *Client) RemoveQueuedTurn(ctx context.Context, boxID, session, message string) error {
+	if !previewMessageID.MatchString(message) {
+		return ErrInvalidSession
+	}
+	service, err := c.openCodeSession(ctx, boxID, session)
+	if err != nil {
+		return err
+	}
+	defer service.close()
+	return service.remove(ctx, message)
 }
 
 // openCodeSession is one session of the OpenCode service in a Box, reached
@@ -106,18 +121,48 @@ func (s *openCodeSession) patch(ctx context.Context, path string, fields map[str
 }
 
 func (s *openCodeSession) promote(ctx context.Context, message string) error {
-	raw, err := s.call(ctx, http.MethodGet, "/inbox", nil)
+	queued, err := s.lists(ctx, "/inbox", message)
 	if err != nil {
 		return err
 	}
-	var queue struct{ Data []struct{ ID string } }
-	if json.Unmarshal(raw, &queue) != nil || queue.Data == nil {
-		return errors.New("invalid OpenCode response")
+	if !queued {
+		return ErrNotQueued
 	}
-	for _, queued := range queue.Data {
-		if queued.ID == message {
-			return s.patch(ctx, "/inbox/"+message, map[string]string{"delivery": "steer"})
-		}
+	return s.patch(ctx, "/inbox/"+message, map[string]string{"delivery": "steer"})
+}
+
+func (s *openCodeSession) remove(ctx context.Context, message string) error {
+	queued, err := s.lists(ctx, "/inbox", message)
+	if err != nil {
+		return err
 	}
-	return ErrNotQueued
+	if !queued {
+		return ErrNotQueued
+	}
+	if _, err := s.call(ctx, http.MethodDelete, "/inbox/"+message, nil); err != nil {
+		return err
+	}
+	// OpenCode reports success also when the message started first. It is then
+	// among the newest in the history.
+	started, err := s.lists(ctx, "/message?order=desc&limit=50", message)
+	if err != nil {
+		return err
+	}
+	if started {
+		return ErrNotQueued
+	}
+	return nil
+}
+
+// lists reports whether the list at path holds the message.
+func (s *openCodeSession) lists(ctx context.Context, path, message string) (bool, error) {
+	raw, err := s.call(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return false, err
+	}
+	var list struct{ Data []struct{ ID string } }
+	if json.Unmarshal(raw, &list) != nil || list.Data == nil {
+		return false, errors.New("invalid OpenCode response")
+	}
+	return slices.ContainsFunc(list.Data, func(entry struct{ ID string }) bool { return entry.ID == message }), nil
 }

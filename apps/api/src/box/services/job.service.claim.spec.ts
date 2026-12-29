@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { In, MoreThan } from 'typeorm'
+import { In, MoreThan, Not } from 'typeorm'
 import { Job } from '../entities/job.entity'
 import { JobController } from '../controllers/job.controller'
 import { RunnerContext } from '../../common/interfaces/runner-context.interface'
@@ -240,25 +240,24 @@ describe('JobService.updateJobStatus same-status redelivery gate', () => {
 })
 
 describe('JobService.flushRunnerStatusUpdateBatch EXPORT_CHECKPOINT redelivery', () => {
+  function replayRepository(type: JobType) {
+    const row = {
+      id: 'job-1',
+      runnerId: 'runner-1',
+      type,
+      status: JobStatus.COMPLETED,
+      previousStatus: JobStatus.COMPLETED,
+    }
+    const manager = { query: jest.fn().mockResolvedValue([[row], 1]) }
+    return { manager: { transaction: (run: (tx: typeof manager) => Promise<void>) => run(manager) } }
+  }
+
   // The checkpoint receiver guards its effects with the checkpoint's
   // pessimistic lock and its activeJobId/runnerId checks, so a same-status
   // terminal redelivery whose first dispatch already landed is a no-op there —
   // while a lost first dispatch needs this one to retry.
   it('dispatches a same-status terminal redelivery to the guarded receiver', async () => {
-    const jobRepository = {
-      query: jest.fn().mockResolvedValue([
-        [
-          Object.assign(Object.create(Job.prototype) as Job, {
-            id: 'job-1',
-            runnerId: 'runner-1',
-            type: JobType.EXPORT_CHECKPOINT,
-            status: JobStatus.COMPLETED,
-            previousStatus: JobStatus.COMPLETED,
-          }),
-        ],
-      ]),
-      findBy: jest.fn().mockResolvedValue([]),
-    }
+    const jobRepository = replayRepository(JobType.EXPORT_CHECKPOINT)
     const handlers = { handleJobCompletion: jest.fn().mockResolvedValue(undefined) }
     const service = new JobService(jobRepository as any, {} as any, {} as any, handlers as any)
     const waiter = { jobId: 'job-1', runnerId: 'runner-1', resolve: jest.fn(), reject: jest.fn() }
@@ -272,20 +271,7 @@ describe('JobService.flushRunnerStatusUpdateBatch EXPORT_CHECKPOINT redelivery',
   })
 
   it('still swallows a same-status terminal row of a gated type', async () => {
-    const jobRepository = {
-      query: jest.fn().mockResolvedValue([
-        [
-          Object.assign(Object.create(Job.prototype) as Job, {
-            id: 'job-1',
-            runnerId: 'runner-1',
-            type: JobType.IMPORT_CHECKPOINT,
-            status: JobStatus.COMPLETED,
-            previousStatus: JobStatus.COMPLETED,
-          }),
-        ],
-      ]),
-      findBy: jest.fn().mockResolvedValue([]),
-    }
+    const jobRepository = replayRepository(JobType.IMPORT_CHECKPOINT)
     const handlers = { handleJobCompletion: jest.fn().mockResolvedValue(undefined) }
     const service = new JobService(jobRepository as any, {} as any, {} as any, handlers as any)
     const waiter = { jobId: 'job-1', runnerId: 'runner-1', resolve: jest.fn(), reject: jest.fn() }
@@ -317,7 +303,13 @@ describe('JobService.findJobsForRunner', () => {
     // extended startups. The caller also needs the extended capability to see those jobs.
     await service.findJobsForRunner(runnerId, status, 2, 100)
     expect(repository.findAndCount).toHaveBeenLastCalledWith({
-      where: { runnerId, status, directDispatching: false, payload: expect.objectContaining({ type: 'raw' }) },
+      where: {
+        runnerId,
+        status,
+        directDispatching: false,
+        type: Not(In([JobType.RESIZE_BOX, JobType.MOUNT_VOLUME, JobType.UNMOUNT_VOLUME])),
+        payload: expect.objectContaining({ type: 'raw' }),
+      },
       order: { createdAt: 'DESC' },
       skip: 100,
       take: 100,
@@ -326,6 +318,7 @@ describe('JobService.findJobsForRunner', () => {
     const controller = new JobController(service)
     await controller.listJobs({ runnerId, role: 'runner' } as RunnerContext, {
       afterId: cursor,
+      capabilities: 'checkpoint-migration, box-resize',
       page: 1,
       limit: 100,
       status,
@@ -335,6 +328,7 @@ describe('JobService.findJobsForRunner', () => {
         runnerId,
         status,
         id: MoreThan(cursor),
+        type: Not(In([JobType.MOUNT_VOLUME, JobType.UNMOUNT_VOLUME])),
         directDispatching: false,
         payload: expect.objectContaining({ type: 'raw' }),
       },
@@ -356,5 +350,15 @@ describe('JobService.findJobsForRunner', () => {
       skip: 0,
       take: 100,
     })
+  })
+})
+
+describe('JobService.claimPendingJobs (box operation capabilities)', () => {
+  it('skips RESIZE_BOX for runners without box-resize capability without starving eligible jobs', async () => {
+    const gatedResize = Object.assign(makePendingJob('job-resize'), { type: JobType.RESIZE_BOX })
+    const eligibleCreate = makePendingJob('job-create')
+    const { service } = makeService([gatedResize, eligibleCreate], (id) => id === 'job-create')
+    const claimed = await claimPendingJobs(service, 'runner-1', 1, [])
+    expect(claimed.map((job) => job.id)).toEqual(['job-create'])
   })
 })

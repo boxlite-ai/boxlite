@@ -983,21 +983,15 @@ func boxLookupError(err error) error {
 
 // StartWithRuntimeLogs starts a stopped box after arming opt-in runtime logs when enabled.
 func (c *Client) StartWithRuntimeLogs(ctx context.Context, boxId string, authToken *string, metadata map[string]string, runtimeLogsEnabled bool) (string, error) {
-	if runtimeLogsEnabled {
-		c.mu.Lock()
-		c.pendingRuntimeLogs[boxId] = true
-		c.mu.Unlock()
-		defer func() {
-			c.mu.Lock()
-			delete(c.pendingRuntimeLogs, boxId)
-			c.mu.Unlock()
-		}()
-	}
-	return c.Start(ctx, boxId, authToken, metadata)
+	return c.start(ctx, boxId, authToken, metadata, &runtimeLogsEnabled)
 }
 
 // Start starts a stopped box and returns the runtime version.
 func (c *Client) Start(ctx context.Context, boxId string, authToken *string, metadata map[string]string) (string, error) {
+	return c.start(ctx, boxId, authToken, metadata, nil)
+}
+
+func (c *Client) start(ctx context.Context, boxId string, authToken *string, metadata map[string]string, runtimeLogsOverride *bool) (string, error) {
 	// Same boundary check as Create: Start replays the volume mount record
 	// write from metadata and looks the box up by name, so a
 	// traversal-shaped id is rejected before any of that runs.
@@ -1030,6 +1024,9 @@ func (c *Client) Start(ctx context.Context, boxId string, authToken *string, met
 	runtimeLogsEnabled := c.pendingRuntimeLogs[boxId]
 	delete(c.pendingRuntimeLogs, boxId)
 	c.mu.Unlock()
+	if runtimeLogsOverride != nil {
+		runtimeLogsEnabled = *runtimeLogsOverride
+	}
 
 	armedLogs := c.armRuntimeLogsBeforeBoot(ctx, boxId, runtimeLogsEnabled, bx)
 	if err := bx.Start(ctx); err != nil {

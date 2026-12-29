@@ -14,27 +14,6 @@ import { parse } from 'yaml'
 import { CreateBoxDto, OutboundNetworkSpecDto } from './create-box.dto'
 import { createBoxToCreateBox } from '../mappers/box-to-box.mapper'
 
-// A box with 0 vCPUs can never boot (libkrun set_vm_config(0, ...) -> EINVAL),
-// so the create endpoint must reject undersized resources at the request
-// boundary. These assert the @Min constraints stay wired on CreateBoxDto —
-// drop a decorator and the matching case goes red. (The global ValidationPipe
-// in main.ts turns these constraint violations into HTTP 400s; that wiring is
-// verified live, not here.)
-describe('CreateBoxDto cpu ceiling', () => {
-  it('rejects cpus past the guest kernel limit with a max constraint', async () => {
-    const errors = await validate(plainToInstance(CreateBoxDto, { cpus: 17 }))
-
-    const fieldError = errors.find((e) => e.property === 'cpus')
-    expect(fieldError?.constraints).toHaveProperty('max')
-  })
-
-  it('accepts cpus exactly at the guest kernel limit', async () => {
-    const errors = await validate(plainToInstance(CreateBoxDto, { cpus: 16 }))
-
-    expect(errors).toHaveLength(0)
-  })
-})
-
 describe('CreateBoxDto resource minimums', () => {
   it.each([
     ['cpus', { cpus: 0 }],

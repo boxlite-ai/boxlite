@@ -82,7 +82,7 @@ describe('SpeculativeCreateAdmissionService', () => {
       return { id: 'box-1', organizationId: 'org-1', state: BoxState.STARTED }
     })
 
-    await service.finalize({ id: 'box-1', organizationId: 'org-1' }, work, { cpu: 1, mem: 1, disk: 1 })
+    await service.finalize({ id: 'box-1', organizationId: 'org-1' }, work)
 
     expect(order).toEqual(['reserve', 'admit'])
     expect(quota.trackCommitted).toHaveBeenCalledWith('org-1', 'box-1')
@@ -90,23 +90,11 @@ describe('SpeculativeCreateAdmissionService', () => {
     expect(eventEmitter.emitAsync).toHaveBeenCalledWith(BoxEvents.ADMITTED, expect.anything())
   })
 
-  it('rejects commercial per-box limits before reserving quota', async () => {
-    const { service, quota, work } = makeService()
-
-    await expect(
-      service.finalize({ id: 'box-1', organizationId: 'org-1' }, work, { cpu: 8, mem: 1, disk: 1 }),
-    ).rejects.toMatchObject({ status: 400, response: { code: 'invalid_argument' } })
-
-    expect(quota.reserveExisting).not.toHaveBeenCalled()
-  })
-
   it('does not release quota or destroy an already admitted Box after a later failure', async () => {
     const { service, quota, repository, compensation, work } = makeService()
     quota.trackCommitted.mockRejectedValue(new Error('Redis unavailable'))
 
-    await expect(
-      service.finalize({ id: 'box-1', organizationId: 'org-1' }, work, { cpu: 1, mem: 1, disk: 1 }),
-    ).rejects.toThrow('Redis unavailable')
+    await expect(service.finalize({ id: 'box-1', organizationId: 'org-1' }, work)).rejects.toThrow('Redis unavailable')
     repository.transitionCreationAdmission.mockRejectedValue(new BoxConflictError())
     await service.reject({ id: 'box-1', organizationId: 'org-1' }, new Error('later failure'))
 
@@ -118,9 +106,9 @@ describe('SpeculativeCreateAdmissionService', () => {
     const { service, quota, repository, compensation, work } = makeService()
     repository.transitionCreationAdmission.mockRejectedValue(new Error('commit outcome unknown'))
 
-    await expect(
-      service.finalize({ id: 'box-1', organizationId: 'org-1' }, work, { cpu: 1, mem: 1, disk: 1 }),
-    ).rejects.toThrow('commit outcome unknown')
+    await expect(service.finalize({ id: 'box-1', organizationId: 'org-1' }, work)).rejects.toThrow(
+      'commit outcome unknown',
+    )
     await service.reject({ id: 'box-1', organizationId: 'org-1' }, new Error('unknown outcome'))
 
     expect(quota.releaseExisting).not.toHaveBeenCalled()
@@ -144,7 +132,7 @@ describe('SpeculativeCreateAdmissionService', () => {
         .mockReturnValueOnce(new Promise(() => undefined))
         .mockRejectedValueOnce(new BoxConflictError())
 
-      const finalizing = service.finalize({ id: 'box-1', organizationId: 'org-1' }, work, { cpu: 1, mem: 1, disk: 1 })
+      const finalizing = service.finalize({ id: 'box-1', organizationId: 'org-1' }, work)
       const assertion = expect(finalizing).rejects.toThrow('Box creation admission commit outcome is unknown')
       await jest.advanceTimersByTimeAsync(10_000)
       await assertion
@@ -165,28 +153,23 @@ describe('SpeculativeCreateAdmissionService', () => {
       return { id: 'box-1', organizationId: 'org-1', creationAdmission: BoxCreationAdmission.ADMITTED }
     })
 
-    await expect(
-      service.finalize({ id: 'box-1', organizationId: 'org-1' }, work, { cpu: 1, mem: 1, disk: 1 }),
-    ).resolves.toMatchObject({ creationAdmission: BoxCreationAdmission.ADMITTED })
+    await expect(service.finalize({ id: 'box-1', organizationId: 'org-1' }, work)).resolves.toMatchObject({
+      creationAdmission: BoxCreationAdmission.ADMITTED,
+    })
   })
 
   it('aborts deferred admission after startup fails without reserving or committing', async () => {
     const { service, quota, repository } = makeService()
     const controller = new AbortController()
-    let resolveLimits!: (value: any) => void
+    const count = Promise.withResolvers<number>()
     const work = {
-      maxCreatedBoxes: Promise.resolve(3),
-      resourceLimits: new Promise<any>((resolve) => (resolveLimits = resolve)),
+      maxCreatedBoxes: count.promise,
+      resourceLimits: Promise.resolve({ maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }),
       done: jest.fn(),
     }
-    const finalizing = service.finalize(
-      { id: 'box-1', organizationId: 'org-1' },
-      work,
-      { cpu: 1, mem: 1, disk: 1 },
-      controller.signal,
-    )
+    const finalizing = service.finalize({ id: 'box-1', organizationId: 'org-1' }, work, controller.signal)
     controller.abort(new Error('startup failed'))
-    resolveLimits({ maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 })
+    count.resolve(3)
 
     await expect(finalizing).rejects.toThrow('startup failed')
     expect(quota.reserveExisting).not.toHaveBeenCalled()
@@ -196,18 +179,13 @@ describe('SpeculativeCreateAdmissionService', () => {
   it('rejects promptly on abort without waiting for slow Commerce reads', async () => {
     const { service, quota, repository } = makeService()
     const controller = new AbortController()
-    // Neither read ever settles: a startup failure must not wait on Commerce.
+    // A startup failure must not wait for the Box count.
     const work = {
       maxCreatedBoxes: new Promise<number | undefined>(() => undefined),
       resourceLimits: new Promise<any>(() => undefined),
       done: jest.fn(),
     }
-    const finalizing = service.finalize(
-      { id: 'box-1', organizationId: 'org-1' },
-      work,
-      { cpu: 1, mem: 1, disk: 1 },
-      controller.signal,
-    )
+    const finalizing = service.finalize({ id: 'box-1', organizationId: 'org-1' }, work, controller.signal)
     controller.abort(new Error('startup failed'))
 
     await expect(
@@ -228,14 +206,14 @@ describe('SpeculativeCreateAdmissionService', () => {
     const controller = new AbortController()
     const removeEventListener = jest.spyOn(controller.signal, 'removeEventListener')
     const work = {
-      maxCreatedBoxes: Promise.resolve(3),
-      resourceLimits: Promise.reject(new Error('commerce unavailable')),
+      maxCreatedBoxes: Promise.reject(new Error('commerce unavailable')),
+      resourceLimits: Promise.resolve({ maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }),
       done: jest.fn(),
     }
 
-    await expect(
-      service.finalize({ id: 'box-1', organizationId: 'org-1' }, work, { cpu: 1, mem: 1, disk: 1 }, controller.signal),
-    ).rejects.toThrow('commerce unavailable')
+    await expect(service.finalize({ id: 'box-1', organizationId: 'org-1' }, work, controller.signal)).rejects.toThrow(
+      'commerce unavailable',
+    )
     expect(removeEventListener).toHaveBeenCalledWith('abort', expect.any(Function))
     expect(quota.reserveExisting).not.toHaveBeenCalled()
   })
@@ -244,9 +222,7 @@ describe('SpeculativeCreateAdmissionService', () => {
     const { service, quota, work } = makeService()
     quota.reserveExisting.mockRejectedValue(new BoxCreationLimitExceededError(3, 3))
 
-    const error = await service
-      .finalize({ id: 'box-1', organizationId: 'org-1' }, work, { cpu: 1, mem: 1, disk: 1 })
-      .catch((failure) => failure)
+    const error = await service.finalize({ id: 'box-1', organizationId: 'org-1' }, work).catch((failure) => failure)
 
     expect(error.getStatus()).toBe(429)
     expect(hasNoEffect(error)).toBe(false)

@@ -234,7 +234,7 @@ describe('BoxliteBoxController creation limit', () => {
     const speculativeAdmission = {
       isEnabled: jest.fn(() => true),
       start: jest.fn(() => work),
-      finalize: jest.fn((_box, _work, _requested, signal) => {
+      finalize: jest.fn((_box, _work, signal) => {
         admissionSignal = signal
         return new Promise(() => undefined)
       }),
@@ -270,7 +270,7 @@ describe('BoxliteBoxController creation limit', () => {
     const speculativeAdmission = {
       isEnabled: jest.fn(() => true),
       start: jest.fn(() => work),
-      finalize: jest.fn((_box, _work, _requested, signal) => {
+      finalize: jest.fn((_box, _work, signal) => {
         admissionSignal = signal
         return new Promise((_resolve, reject) =>
           signal?.addEventListener(

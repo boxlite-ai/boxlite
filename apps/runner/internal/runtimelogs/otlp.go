@@ -113,7 +113,10 @@ func EncodeOTLPBatch(records []Record) ([]byte, error) {
 	}
 
 	enc := zstdPool.Get().(*zstd.Encoder)
-	defer zstdPool.Put(enc)
+	defer func() {
+		enc.Reset(nil)
+		zstdPool.Put(enc)
+	}()
 	var out bytes.Buffer
 	enc.Reset(&out)
 	if _, err := enc.Write(raw); err != nil {

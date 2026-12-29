@@ -278,6 +278,7 @@ impl BoxStore {
                       ELSE json_set(?3, '$.outbound_control', json -> '$.outbound_control') END, \
                  '$.outbound_policy', json_extract(json, '$.outbound_policy'), \
                  '$.disk_size_gb', json_extract(json, '$.disk_size_gb'), \
+                 '$.memory_mib', json_extract(json, '$.memory_mib'), \
                  '$.memory_resize', json_extract(json, '$.memory_resize'), \
                  '$.cpu_allocation', json_extract(json, '$.cpu_allocation'), \
                  '$.mounts', coalesce(json(?5), json(coalesce(json_extract(json, '$.mounts'), '{}')))) \
@@ -358,6 +359,48 @@ impl BoxStore {
         })?;
         if changed == 0 {
             return Err(BoxliteError::InvalidState("CPU resize run changed".into()));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn update_cpu_resize_offline(
+        &self,
+        box_id: &str,
+        allocation: crate::runtime::cpu_count::CpuCount,
+    ) -> BoxliteResult<()> {
+        let changed = self.db.try_operation(|conn| {
+            conn.execute(
+                "UPDATE box_state SET json=json_set(json,'$.cpu_allocation',?1)
+                 WHERE id=?2 AND status IN ('configured', 'stopped')",
+                params![allocation.cores(), box_id],
+            )
+        })?;
+        if changed == 0 {
+            return Err(BoxliteError::InvalidState(
+                "CPU offline resize requires a configured or stopped box".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn update_memory_resize_offline(
+        &self,
+        box_id: &str,
+        memory_mib: u32,
+    ) -> BoxliteResult<()> {
+        let changed = self.db.try_operation(|conn| {
+            conn.execute(
+                "UPDATE box_state SET json=json_set(json_remove(json,'$.memory_resize'),'$.memory_mib',?1)
+                 WHERE id=?2 AND status IN ('configured', 'stopped')",
+                params![memory_mib, box_id],
+            )
+        })?;
+        if changed == 0 {
+            return Err(BoxliteError::InvalidState(
+                "memory offline resize requires a configured or stopped box".into(),
+            ));
         }
         Ok(())
     }

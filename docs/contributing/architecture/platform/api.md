@@ -1085,6 +1085,10 @@ Box, never a user's token or API key.
 person who started one can read it. `POST /v1/{prefix}/agent-starts/terminal` opens an agent with
 [its own sign-in](../../../../apps/api/README.md#agents-with-their-own-sign-in).
 
+Two more routes serve the Dashboard's queue: `POST …/agents/{agent_id}/turns/{turn_id}/promote` sends a waiting
+message to the running turn, and `POST …/turns/{turn_id}/remove` [takes it back](../../../../apps/runner/README.md#agent-turns-and-event-streams).
+Both require `write:boxes`. Remove also works for an account that may not start new work.
+
 The twelve [hosted Agent operations](../../../reference/agents.md#hosted-api)
 use the same Box lookup and runner credentials. Each requires `write:boxes`.
 

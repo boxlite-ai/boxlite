@@ -22,7 +22,7 @@ import type { DtoVolumeDTO } from './dto-volume-dto';
 
 export interface RecoverBoxDTO {
     /**
-     * CPU allocation in cores (0.125–16), in increments of 0.001; omitted means 1.
+     * CPU allocation in cores (at least 0.125), in increments of 0.001; omitted means 1.
      */
     'cpuQuota'?: number;
     'env'?: { [key: string]: string; };
