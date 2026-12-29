@@ -372,10 +372,14 @@ fn vm_contract_boot_layout_and_nested_cold_start() {
         ));
     }
     spec.checkpoint_restore = Some(CheckpointFiles::in_dir("saved"));
-    assert!(matches!(
-        spec.validate_capabilities(),
-        Err(VmmError::Unsupported(_))
-    ));
+    if supported && cfg!(feature = "native") {
+        spec.validate_capabilities().unwrap();
+    } else {
+        assert!(matches!(
+            spec.validate_capabilities(),
+            Err(VmmError::Unsupported(_))
+        ));
+    }
     spec.checkpoint_restore = None;
     spec.nested_virtualization = false;
     spec.kernel = None;

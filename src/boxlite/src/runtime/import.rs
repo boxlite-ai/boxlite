@@ -238,9 +238,10 @@ fn validate_full_checkpoint_manifest(
                     "full memory checkpoint restore requires the native engine".into(),
                 ));
             }
-            if nested_virtualization {
+            if nested_virtualization && test_platform != "linux-x86_64-kvm" {
                 return Err(BoxliteError::Unsupported(
-                    "full memory checkpoint restore does not support nested virtualization".into(),
+                    "full memory checkpoint restore does not support nested virtualization on this platform"
+                        .into(),
                 ));
             }
             test_platform

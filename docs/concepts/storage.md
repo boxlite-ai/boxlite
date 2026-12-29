@@ -169,7 +169,9 @@ two independent formats and version namespaces:
      import verifies non-empty `container_disk_checksum`, `state_size_bytes > 0`,
      `memory_size_bytes > 0`, `ArchiveImportPolicy::Trusted` (untrusted uploads
      are rejected with `Unsupported`), `"native"` engine/platform compatibility
-     (rejected for unsupported engines/platforms or nested virtualization),
+     (rejected for unsupported engines/platforms; nested virtualization is
+     allowed for trusted Linux x86_64 Native imports while untrusted remote
+     imports remain rejected),
      the `sha256:` prefix on `state_checksum`, and the `sparse-sha256:` prefix
      on `memory_checksum` before extracting, checking logical sizes of `state`
      and `memory`, and verifying checksums (`disk.qcow2`, `state`, `memory`,
@@ -237,8 +239,12 @@ two independent formats and version namespaces:
      during sandbox setup, and waits for `cgroup.procs` to drain before
      committing `Stopped` from `Paused`. Non-Linux hosts, cgroup v1,
      non-directory/symlinked/unreadable/incomplete cgroup paths, non-empty
-     process trees, nested virtualization, other engines, and other platforms
-     fail closed. See the
+     process trees, other engines, and other platforms fail closed. For nested
+     virtualization on Linux x86_64 Native, V5 snapshots store per-vCPU VMX/SVM
+     state (`X86NestedState`), `RestoreConfig.nested_virtualization` must match
+     the snapshot, VMX/SVM snapshots without `nested_state` (including V2/V3/V4)
+     fail closed, and the target host must enable matching-vendor nested KVM
+     with sufficient `KVM_CAP_NESTED_STATE` capacity. See the
      [VM control contract](../contributing/architecture/vmm/README.md).
 
 **Fail-closed rejection rules:**

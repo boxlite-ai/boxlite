@@ -4,6 +4,7 @@
 //! V2 pairs framed machine state with packed boot RAM. V3 appends plugged
 //! virtio-mem blocks in ascending `(slot, block)` order. V4 records a partial
 //! vCPU grant and uses the corresponding RAM layout with or without virtio-mem.
+//! V5 appends per-vCPU KVM nested virtualization state (`X86NestedState`).
 
 use std::{
     fs::{File, OpenOptions},
@@ -26,6 +27,7 @@ pub(super) const MAGIC: &[u8; 8] = b"BXLVMST1";
 pub(crate) const VERSION_V2: u32 = 2;
 pub(crate) const VERSION_V3: u32 = 3;
 pub(crate) const VERSION_V4: u32 = 4;
+pub(crate) const VERSION_V5: u32 = 5;
 pub(super) const HEADER_LEN: usize = 32;
 pub(super) const CHUNK: usize = 1 << 20;
 const SPARSE_WRITE_BLOCK: usize = 4 << 10;
@@ -45,7 +47,9 @@ impl Header {
         let mut bytes = [0; HEADER_LEN];
         reader.read_exact(&mut bytes).map_err(Error::Snapshot)?;
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        if &bytes[..8] != MAGIC || !matches!(version, VERSION_V2 | VERSION_V3 | VERSION_V4) {
+        if &bytes[..8] != MAGIC
+            || !matches!(version, VERSION_V2 | VERSION_V3 | VERSION_V4 | VERSION_V5)
+        {
             return Err(invalid_data("unknown snapshot magic or version"));
         }
         let header = Self {

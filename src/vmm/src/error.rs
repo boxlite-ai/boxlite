@@ -20,8 +20,6 @@ pub enum ControlReason {
     InvalidState,
     /// The VM includes a device that does not support pause or snapshot.
     UnsupportedDevice,
-    /// Memory export cannot capture nested CPU state.
-    NestedVirtualization,
     /// The operation did not complete before its deadline.
     DeadlineTimeout,
     /// A pause request timed out before taking effect and was cancelled.
@@ -35,7 +33,6 @@ impl fmt::Display for ControlReason {
         f.write_str(match self {
             Self::Unsupported => "operation is unsupported on this host platform",
             Self::InvalidState => "invalid state",
-            Self::NestedVirtualization => "cannot export nested CPU state",
             Self::UnsupportedDevice => "the VM includes a device that does not support snapshots",
             Self::DeadlineTimeout => "vCPU acknowledgements are still incomplete",
             Self::PauseCancelled => "timed out before taking effect and was cancelled",
