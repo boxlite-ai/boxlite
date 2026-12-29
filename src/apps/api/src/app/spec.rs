@@ -38,6 +38,16 @@ pub(super) struct Spec {
     pub runtime: Vec<u8>,
 }
 
+pub(super) fn valid_image(image: &str) -> bool {
+    !image.is_empty()
+        && image.len() <= 512
+        && image.as_bytes()[0].is_ascii_alphanumeric()
+        && image
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"/.:_-@".contains(&c))
+        && !image.split('/').any(|part| matches!(part, "" | "." | ".."))
+}
+
 impl Spec {
     pub fn parse(body: Value, id: &str) -> ResultOf<Self> {
         let input: Input = serde_json::from_value(body).map_err(|_| INVALID)?;
@@ -50,17 +60,7 @@ impl Spec {
             || memory_mib == 0
             || disk == 0
             || disk > MAX_LUA >> 30
-            || input.image.is_empty()
-            || input.image.len() > 512
-            || !input.image.as_bytes()[0].is_ascii_alphanumeric()
-            || !input
-                .image
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"/.:_-@".contains(&c))
-            || input
-                .image
-                .split('/')
-                .any(|part| matches!(part, "" | "." | ".."))
+            || !valid_image(&input.image)
             || input.name.as_deref().is_some_and(|name| {
                 name.is_empty()
                     || name.len() > 128

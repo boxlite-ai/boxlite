@@ -67,6 +67,10 @@ pub trait Instance: Send + Sync {
     fn stop(&self) -> Response<'_, ()>;
 }
 pub trait InstanceRuntime: Send + Sync {
+    /// Populate the same cache used by Create. Simulated runtimes may lack an image store.
+    fn pull_image(&self, _image: String) -> Response<'_, ()> {
+        Box::pin(async { Err(RuntimeError::InvalidInput) })
+    }
     fn instance(&self, id: String) -> Response<'_, Box<dyn Instance>> {
         self.get(id, false)
     }
@@ -342,6 +346,13 @@ impl LocalRuntime {
     }
 }
 impl InstanceRuntime for LocalRuntime {
+    fn pull_image(&self, image: String) -> Response<'_, ()> {
+        Box::pin(async move {
+            self.engine.images()?.pull(&image).await?;
+            Ok(())
+        })
+    }
+
     fn instance(&self, id: String) -> Response<'_, Box<dyn Instance>> {
         Box::pin(async move {
             let id = boxlite::BoxID::parse(&id).ok_or(RuntimeError::InvalidInput)?;

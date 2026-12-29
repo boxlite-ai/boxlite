@@ -141,6 +141,7 @@ impl RunnerStore {
         Ok(RegisterRunnerResponse {
             runner_id: req.runner_id,
             runner_process_id: req.runner_process_id,
+            curated_image_refs: Vec::new(),
             ledger_epoch: self.cache.epoch,
             region_id: self.cache.region.clone(),
             position: Some(CapacityPosition {

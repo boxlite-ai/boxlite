@@ -174,6 +174,7 @@ pub struct Boxes {
 
 pub(crate) struct Core {
     pub cfg: Settings,
+    curated_image_refs: Vec<String>,
     pod: String,
     access: Arc<dyn Access>,
     pub scheduler: Scheduler,
@@ -249,6 +250,7 @@ impl Boxes {
         ));
         let ops = OperationStore::new(cache, quota);
         let core = Arc::new(Core {
+            curated_image_refs: super::curated::from_env(),
             scheduler: Scheduler::new(runners.clone(), ops.clone(), &tasks, stop.clone()),
             client: RunnerClient::new(&cfg, &tasks, stop.clone()),
             exec: exec::Connections::new(&cfg, &tasks, stop.clone()),
@@ -314,9 +316,11 @@ impl Core {
         match r.msg.ok_or(INVALID)? {
             Request::RegisterRunner(req) => {
                 let verified = self.access.verify_runner(&req).await?;
-                Ok(Reply::RegisterRunner(
-                    self.runners.register(req, verified).await?,
-                ))
+                let mut reply = self.runners.register(req, verified).await?;
+                reply
+                    .curated_image_refs
+                    .clone_from(&self.curated_image_refs);
+                Ok(Reply::RegisterRunner(reply))
             }
             Request::ReportCapacityEvents(r) => {
                 Ok(Reply::ReportCapacityEvents(self.capacity.report(r).await?))
