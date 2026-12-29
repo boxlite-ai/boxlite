@@ -10,6 +10,7 @@ use tokio::time::timeout;
 mod api;
 mod contract;
 mod delivery_limits;
+mod prewarm;
 mod recovery;
 mod tracing_export;
 
@@ -23,6 +24,9 @@ struct Peer {
     reported: Notify,
     digests: Mutex<Vec<ReportImageDigestRequest>>,
     registrations: Mutex<Vec<RegisterRunnerRequest>>,
+    curated_image_refs: Vec<String>,
+    pulls: Mutex<Vec<String>>,
+    pull_started: Notify,
     report_epoch: Option<u64>,
     protected: Mutex<Vec<Vec<String>>>,
     beats: Mutex<Vec<String>>,
@@ -162,6 +166,17 @@ impl Instance for Arc<Vm> {
 }
 struct Runtime(Arc<Peer>);
 impl InstanceRuntime for Runtime {
+    fn pull_image(&self, image: String) -> VmResult<'_, ()> {
+        Box::pin(async move {
+            self.0.pulls.lock().unwrap().push(image.clone());
+            self.0.pull_started.notify_one();
+            match image.as_str() {
+                "blocked" => std::future::pending().await,
+                "failed" => Err(RuntimeError::Unknown),
+                _ => Ok(()),
+            }
+        })
+    }
     fn mint_id(&self, name: &str) -> String {
         self.0
             .next_id
@@ -338,6 +353,7 @@ impl ControlPlane for Peer {
             Ok(RegisterRunnerResponse {
                 runner_id: r.runner_id,
                 runner_process_id: r.runner_process_id,
+                curated_image_refs: self.curated_image_refs.clone(),
                 region_id: "r1".into(),
                 ledger_epoch: REGISTERED_LEDGER,
                 position: self

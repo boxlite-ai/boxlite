@@ -83,6 +83,25 @@ name alone cannot authorize a start. Older unfinished Creates without an
 ID remain pending for verification. Cloud Creates require the jailer;
 disabling it in the runtime spec produces `INVALID_INPUT`.
 
+### Startup image prewarm
+
+After accepting registration, Runner reads `curated_image_refs` from the
+API reply. An empty or missing list skips the job. Each boot starts at most
+one pass, even if registration took several attempts. Recovery and readiness
+proceed while it runs.
+
+The job waits less than 45 seconds, using the random process ID to spread
+registry traffic across hosts. It pulls images in order through the same
+local Runtime cache that Create uses. Each reference gets one attempt and
+a ten-minute timeout. Failures and timeouts log the zero-based list index
+and leave the next image eligible. Shutdown cancels the task after workers
+finish or their drain deadline expires.
+
+For example, if the second image times out, Runner can still cache the
+third. A Box can pull missing layers as usual. A concurrent tag refresh can
+download the same layers, and unused images occupy space on the data disk.
+See [API image configuration](../api/README.md#runner-prewarm-images).
+
 ### Synchronous execution
 
 The [API](../api/README.md#synchronous-execution) sends one command at a time

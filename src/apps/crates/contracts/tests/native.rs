@@ -1,5 +1,5 @@
 use cp_contracts::{
-    dispatch::{CapacityPosition, RegisterRunnerRequest},
+    dispatch::{CapacityPosition, RegisterRunnerRequest, RegisterRunnerResponse},
     redis::{HashRecord, native::RunnerInfo},
     samples::{State, native_host},
     types::Resources,
@@ -26,6 +26,19 @@ fn native_wire_numbers_are_independent_of_prototype_registration() {
             .ledger_epoch,
         3
     );
+}
+
+#[test]
+fn registration_reply_accepts_absent_and_repeated_image_refs() {
+    // Runner and process IDs (tags 1 and 8), followed by two entries at tag 9.
+    let wire = b"\x0a\x01h\x42\x01p\x4a\x04base\x4a\x04node";
+    let old = RegisterRunnerResponse::decode(&wire[..6]).unwrap();
+    assert!(old.curated_image_refs.is_empty());
+    let reply = RegisterRunnerResponse::decode(&wire[..]).unwrap();
+    assert_eq!(reply.runner_id, "h");
+    assert_eq!(reply.runner_process_id, "p");
+    assert_eq!(reply.curated_image_refs, ["base", "node"]);
+    assert_eq!(reply.encode_to_vec(), wire);
 }
 
 #[test]

@@ -519,6 +519,9 @@ pub struct RegisterRunnerResponse {
     pub position: Option<CapacityPosition>,
     #[prost(string, tag = "8")]
     pub runner_process_id: String,
+    /// Public OCI references for one best-effort startup pass. Empty skips prewarming.
+    #[prost(string, repeated, tag = "9")]
+    pub curated_image_refs: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Message)]

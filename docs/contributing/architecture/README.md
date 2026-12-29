@@ -124,6 +124,22 @@ pending waiter releases only its own admission, not the current owner's lock.
 Dropping an acquired guard releases its lock; process exit also releases file
 locks when the last owning descriptor closes.
 
+Each Box has a lifecycle lock and a disk lock with the same numeric ID.
+The kernel holds the `flock` state. The files are empty, so recovery can
+rebuild them from persisted IDs even after a reboot.
+
+On Linux, `FilesystemLayout` checks that `/dev/shm` is a writable tmpfs and
+that the current user owns the private directories leading to a writable
+`/dev/shm/boxlite-<uid>/<home digest>/locks`. The digest is the first 32 hex
+characters of SHA-256 over the home path bytes. Runtimes sharing `/dev/shm`
+and a UID need distinct home paths. If these checks or manager creation fail,
+the affected namespace uses `FileLockManager` under `<home>/locks`.
+
+On tmpfs, `TmpFileLockManager` reserves the ID under the allocation mutex,
+releases the mutex, then creates the file. A slow create leaves other IDs
+available. An error or panic during file creation releases the reservation.
+The home directory fallback holds the mutex through file creation.
+
 Run `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=lock::` for the lock contract
 checks. Blocking tests acknowledge a failed acquisition before checking that the
 waiter cannot acquire until release. Cancellation checks probe read and write
@@ -320,7 +336,9 @@ awaiting stops and clears it only after every stop succeeds. Timeout, failure, o
 cancellation leaves a later synchronous shutdown or runtime Drop able to retry.
 
 Disk APIs use the runtime's shared lock manager with persisted box lock IDs in
-an independent `<home>/locks/disk/` namespace, serializing operations across handles.
+an independent `disk/` namespace beneath the lifecycle lock directory (see
+[Reader/writer locks](#readerwriter-locks) for where that directory lives),
+serializing operations across handles.
 Blocking acquisition follows disk → lifecycle → short state guard order, with
 box existence rechecked after disk admission and before disk side effects.
 
@@ -864,7 +882,7 @@ BoxLite uses an `RwLock` for shared runtime state:
 ### Per-entity reader/writer locks
 
 `src/boxlite/src/lock/` provides locks identified by persisted `LockId` values.
-`FileLockManager` uses shared/exclusive `flock` locks across processes;
+`FileLockManager` and `TmpFileLockManager` use shared/exclusive `flock` locks across processes;
 `InMemoryLockManager` supplies the same read/write compatibility for tests within
 one process. Different lock IDs are independent.
 

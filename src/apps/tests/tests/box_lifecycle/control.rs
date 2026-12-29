@@ -42,6 +42,11 @@ async fn registration_retry_returns_the_stored_drain_decision() -> Test {
         panic!("valid registration retry rejected");
     };
     assert_eq!(reply.position.unwrap().ledger_epoch, rig.cfg.ledger_epoch);
+    let base = std::env::var("BOXLITE_SYSTEM_BASE_IMAGE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "ghcr.io/boxlite-ai/boxlite-agent-base:v0.1.0".into());
+    assert_eq!(reply.curated_image_refs.first(), Some(&base));
     let control = reply.control.unwrap();
     assert_eq!(control.control_version, 7);
     assert!(control.draining);

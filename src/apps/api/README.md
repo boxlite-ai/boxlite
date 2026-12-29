@@ -348,6 +348,27 @@ flowchart LR
 | 8443 | HTTPS Box lifecycle routes with bearer authentication |
 | `CP_NATIVE_DISPATCH_PORT` | [Mutually authenticated Runner registration and reports](../crates/rpc/README.md#native-dispatch) |
 
+### Runner prewarm images
+
+At startup, the API reads public image references for the
+[Runner's background pull](../runner/README.md#startup-image-prewarm).
+Each verified native registration receives the list in its existing reply.
+Create still requires an explicit image reference.
+
+| API environment variable | Default reference |
+| --- | --- |
+| `BOXLITE_SYSTEM_BASE_IMAGE` | `ghcr.io/boxlite-ai/boxlite-agent-base:v0.1.0` |
+| `BOXLITE_SYSTEM_PYTHON_IMAGE` | `ghcr.io/boxlite-ai/boxlite-agent-python:v0.1.0` |
+| `BOXLITE_SYSTEM_NODE_IMAGE` | `ghcr.io/boxlite-ai/boxlite-agent-node:v0.1.0` |
+
+Empty overrides keep the defaults. `BOXLITE_SYSTEM_IMAGES` appends
+comma-separated pairs, for example `tools=example.org/tools:v2,cli=example.org/cli:v1`.
+Names label entries only; they do not create aliases for Box requests.
+Malformed pairs, invalid image syntax or a list exceeding the 32 KiB budget
+(reference bytes plus three bytes per entry) produce a warning and an empty
+list. Registration still succeeds. Changes take effect on the next Runner
+registration against an API started with the updated environment.
+
 ### Prepare the pool
 
 1. Apply the [control-plane migrations](../migrations/) to the API primary.

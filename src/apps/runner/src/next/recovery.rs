@@ -65,7 +65,8 @@ impl Runner {
         let db = Store::open(&cfg, fresh).await?;
         let stats = db.stats();
         let r = &mut cfg.registration;
-        r.runner_process_id = uuid::Uuid::new_v4().to_string();
+        let process_id = uuid::Uuid::new_v4();
+        r.runner_process_id = process_id.to_string();
         r.boot_seq = stats.boot_seq;
         r.binary_digest =
             tokio::task::spawn_blocking(crate::registration::executable_digest).await??;
@@ -144,6 +145,15 @@ impl Runner {
         state.tasks.spawn(async move {
             s.heartbeats(first).await;
         });
+        if !response.curated_image_refs.is_empty() {
+            // Only the accepted registration can start a pass. Spread fleet restarts
+            // using the random process ID already minted for this boot.
+            let delay = Duration::from_millis((process_id.as_u128() % 45_000) as u64);
+            let s = state.clone();
+            state.tasks.spawn(async move {
+                s.prewarm(response.curated_image_refs, delay).await;
+            });
+        }
         Ok(Self(state))
     }
     /// The caller can expose sessions between register and recover. Durable
@@ -236,6 +246,29 @@ enum Maintenance {
     Digest,
 }
 impl State {
+    pub(super) async fn prewarm(&self, images: Vec<String>, delay: Duration) {
+        tokio::select! {
+            _ = self.stop.cancelled() => return,
+            _ = sleep(delay) => {}
+        }
+        let total = images.len();
+        let mut pulled = 0;
+        for (index, image) in images.into_iter().enumerate() {
+            tokio::select! {
+                biased;
+                _ = self.stop.cancelled() => return,
+                result = timeout(Duration::from_secs(600), self.runtime.pull_image(image)) => {
+                    match result {
+                        Ok(Ok(())) => pulled += 1,
+                        Ok(Err(error)) => tracing::warn!(index, ?error, "startup image pull failed"),
+                        Err(_) => tracing::warn!(index, "startup image pull timed out"),
+                    }
+                }
+            }
+        }
+        tracing::info!(pulled, total, "startup image prewarm finished");
+    }
+
     async fn heartbeats(&self, mut first: bool) {
         let mut n = 1;
         let mut stalled = false;
