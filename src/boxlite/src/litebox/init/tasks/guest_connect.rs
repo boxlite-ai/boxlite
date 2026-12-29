@@ -23,6 +23,12 @@ pub struct GuestConnectTask;
 
 #[async_trait]
 impl PipelineTask<InitCtx> for GuestConnectTask {
+    #[tracing::instrument(
+        target = "boxlite.boot",
+        level = "debug",
+        name = "box.guest_connect",
+        skip_all
+    )]
     async fn run(self: Box<Self>, ctx: InitCtx) -> BoxliteResult<()> {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
@@ -150,6 +156,12 @@ pub(super) fn bind_ready_listener(ready_transport: &BoxTransport) -> BoxliteResu
 /// 1. Guest connects to ready socket (success)
 /// 2. Shim process exits unexpectedly (fast failure with diagnostic)
 /// 3. `timeout` expires (slow failure fallback with on-host evidence)
+#[tracing::instrument(
+    target = "boxlite.boot",
+    level = "debug",
+    name = "guest.wait_ready",
+    skip_all
+)]
 async fn wait_for_guest_ready(
     listener: UnixListener,
     shim_pid: Option<u32>,
@@ -171,6 +183,7 @@ async fn wait_for_guest_ready(
                     "Ready socket accept failed: {}", e
                 ))),
                 Err(_) => {
+                    let _diagnostics = boot_span!("guest.diagnose_timeout").entered();
                     // Collect cheap diagnostics so the user/operator can tell
                     // *which* failure class hit (vs. the previous generic
                     // "Common causes:" list). Order: do not change semantics,
@@ -239,6 +252,7 @@ async fn wait_for_guest_ready(
             }
         }
         exit_code = wait_for_process_exit(shim_pid) => {
+            let _crash = boot_span!("guest.read_crash").entered();
             // Parse exit file and present user-friendly message
             let report = CrashReport::from_exit_file(
                 exit_file,

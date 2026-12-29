@@ -94,6 +94,54 @@ absent at admission. An early Stop or forced Delete still blocks a delayed
 success after version 2 commits, even after reply loss or cache expiry.
 A later Stop keeps the original 201.
 
+### Trace a Create request
+
+Native Create returns `x-trace-id` even on rejection. Find the same ID in
+the [request audit](AUDIT.md). For sampled requests, filter `cp-api` and
+`cp-runner` spans by `TraceId` in `otel.otel_traces`. A single valid W3C
+version 00 `traceparent` supplies the trace ID and sampling bit. A missing,
+malformed or repeated header starts a fresh trace with 100% sampling.
+
+`api.create` covers HTTP admission through response preparation. Compare
+its three sequential stages on a successful dispatch:
+
+| Span | Time included |
+| --- | --- |
+| `api.schedule` | Select a Runner, check quota, wait for capacity and save the reservation |
+| `api.runner_rpc` | Submit through the shared session and poll for the result, including [Runner admission and execution](../runner/README.md#reading-a-create-trace) |
+| `api.commit_result` | Reconcile capacity, commit the creation in PostgreSQL and save the reply in Redis |
+
+The remaining time includes authentication and HTTP body processing.
+Runner spans are children of `api.runner_rpc`; adding them to the RPC
+duration would count that time twice. Replays can skip dispatch entirely.
+
+For a short local session without ClickHouse, start the loopback receiver
+from the repository root with a new file name:
+
+```sh
+make cp-run CRATE=cp-common CP_RUN_ARGS='--example trace_file -- target/create.jsonl'
+```
+
+Point the API's `OTEL_EXPORTER_OTLP_ENDPOINT` and Runner's `CP_OTLP_URL`
+at `http://127.0.0.1:4318` in the same network namespace. This receiver
+discards logs, audits and metrics. Use it only with isolated services.
+To sample one Create, add the printed header to the request:
+
+```sh
+id=$(openssl rand -hex 16)
+printf 'traceparent: 00-%s-%s-01\n' "$id" "$(openssl rand -hex 8)"
+```
+
+After the exporters flush, list the API timings in milliseconds:
+
+```sh
+jq -sr --arg id "$id" 'map(select(.traceId == $id and .service == "cp-api"))
+  | sort_by(.startTimeUnixNano)[] | [.name, .durationMs] | @tsv' target/create.jsonl
+```
+
+If the RPC dominates, repeat with `cp-runner` to inspect startup.
+Stop the receiver with Ctrl-C. The file has no rotation.
+
 ### Synchronous execution
 
 Apply [the Box name migration](../migrations/0005_box_names.sql) before

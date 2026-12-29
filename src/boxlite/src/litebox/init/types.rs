@@ -96,7 +96,8 @@ pub fn resolve_user_volumes(
         mounts: mounts.to_vec(),
         ..Default::default()
     };
-    let managed = store.resolve_for_boot(&options)?;
+    let managed =
+        boot_span!("volume.resolve_managed").in_scope(|| store.resolve_for_boot(&options))?;
     let mut managed_by_id: std::collections::HashMap<_, _> = managed
         .into_iter()
         .map(|mount| (mount.volume_id.clone(), mount))
@@ -504,7 +505,7 @@ impl Drop for CleanupGuard {
 
         // Stop the VM this start created
         if let Some(vm) = &self.vm
-            && let Err(e) = vm.rollback_start()
+            && let Err(e) = boot_span!("vmm.rollback").in_scope(|| vm.rollback_start())
         {
             tracing::warn!("Failed to stop VM during cleanup: {}", e);
         }
@@ -524,7 +525,9 @@ impl Drop for CleanupGuard {
         //    artifacts are torn down. Deletion is user-initiated."
         // Replaces the previous unconditional remove_box() which silently
         // orphaned on-disk state and lost the user's sandbox.
-        let synced_failed_state = match self.runtime.box_manager.update_box(&self.box_id) {
+        let synced_failed_state = match boot_span!("box.reload_failed")
+            .in_scope(|| self.runtime.box_manager.update_box(&self.box_id))
+        {
             Ok(mut state) => {
                 if let Some(epoch) = self.runner_epoch {
                     use crate::litebox::RunnerLaunch;
@@ -539,7 +542,9 @@ impl Drop for CleanupGuard {
                 }
                 state.mark_failed(reason);
                 state.record_resolved_image(self.resolved_image.take());
-                match self.runtime.box_manager.save_box(&self.box_id, &state) {
+                match boot_span!("box.persist_failed")
+                    .in_scope(|| self.runtime.box_manager.save_box(&self.box_id, &state))
+                {
                     Ok(()) => Some(state),
                     Err(e) => {
                         tracing::warn!(

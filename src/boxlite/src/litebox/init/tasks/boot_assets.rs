@@ -38,17 +38,21 @@ impl PipelineTask<InitCtx> for BootAssetsTask {
 
         let kernel = match configured {
             None => None,
-            Some(configured) => Some(
-                tokio::task::spawn_blocking(move || {
-                    let store = BootAssetStore::new(layout);
-                    store.prepare(&configured)
-                })
-                .await
-                .map_err(|error| {
-                    BoxliteError::Internal(format!("boot assets task panicked: {error}"))
-                })?
-                .inspect_err(|error| log_task_error(&box_id, task_name, error))?,
-            ),
+            Some(configured) => {
+                let span = boot_span!("box.boot_assets");
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        let _entered = span.enter();
+                        let store = BootAssetStore::new(layout);
+                        store.prepare(&configured)
+                    })
+                    .await
+                    .map_err(|error| {
+                        BoxliteError::Internal(format!("boot assets task panicked: {error}"))
+                    })?
+                    .inspect_err(|error| log_task_error(&box_id, task_name, error))?,
+                )
+            }
         };
 
         ctx.lock().await.boot_assets = Some(PreparedBootAssets { kernel });
@@ -80,16 +84,20 @@ impl BootAssetStore {
     }
 
     fn stage(&self, configured: &KernelOptions) -> BoxliteResult<PreparedKernel> {
-        configured.sanitize()?;
+        boot_span!("kernel.validate").in_scope(|| configured.sanitize())?;
         self.publish_generation(configured)
     }
 
     fn prepare(&self, configured: &KernelOptions) -> BoxliteResult<PreparedKernel> {
-        if let Some(prepared) = self.load_current(configured)? {
+        if let Some(prepared) =
+            boot_span!("kernel.load").in_scope(|| self.load_current(configured))?
+        {
             return Ok(prepared);
         }
 
-        if let Some(legacy) = self.legacy_configuration(configured) {
+        if let Some(legacy) =
+            boot_span!("kernel.lookup_legacy").in_scope(|| self.legacy_configuration(configured))
+        {
             tracing::info!(
                 boot_dir = %self.layout.boot_dir().display(),
                 "Migrating legacy custom boot assets"
@@ -201,6 +209,7 @@ impl BootAssetStore {
     }
 
     fn publish_generation(&self, configured: &KernelOptions) -> BoxliteResult<PreparedKernel> {
+        let _publish = boot_span!("kernel.publish").entered();
         let kernel_source = canonical_source(&configured.path, "kernel")?;
         let initramfs_source = configured
             .initramfs
@@ -232,14 +241,17 @@ impl BootAssetStore {
             })?;
 
             let staged_kernel = staging_dir.join(LEGACY_KERNEL_FILE);
-            copy_asset(&kernel_source, &staged_kernel, "kernel")?;
-            let kernel_sha256 = sha256_file(&staged_kernel)?;
+            boot_span!("kernel.copy")
+                .in_scope(|| copy_asset(&kernel_source, &staged_kernel, "kernel"))?;
+            let kernel_sha256 =
+                boot_span!("kernel.checksum").in_scope(|| sha256_file(&staged_kernel))?;
             let initramfs_sha256 = initramfs_source
                 .as_deref()
                 .map(|source| {
                     let destination = staging_dir.join(LEGACY_INITRAMFS_FILE);
-                    copy_asset(source, &destination, "initramfs")?;
-                    sha256_file(&destination)
+                    boot_span!("initramfs.copy")
+                        .in_scope(|| copy_asset(source, &destination, "initramfs"))?;
+                    boot_span!("initramfs.checksum").in_scope(|| sha256_file(&destination))
                 })
                 .transpose()?;
 
@@ -266,7 +278,8 @@ impl BootAssetStore {
                 kernel_sha256,
                 initramfs_sha256,
             };
-            write_manifest(&manifest_staging, &manifest)?;
+            boot_span!("kernel.write_manifest")
+                .in_scope(|| write_manifest(&manifest_staging, &manifest))?;
             std::fs::rename(&manifest_staging, boot_dir.join(MANIFEST_FILE)).map_err(|error| {
                 BoxliteError::Storage(format!(
                     "failed to publish boot assets manifest in {}: {error}",
@@ -296,6 +309,7 @@ impl BootAssetStore {
     }
 
     fn cleanup_after_publish(&self, current_generation: &str) {
+        let _cleanup = boot_span!("kernel.cleanup").entered();
         let boot_dir = self.layout.boot_dir();
         let generations_dir = boot_dir.join(GENERATIONS_DIR);
         self.prune_superseded_generations(&generations_dir, current_generation);

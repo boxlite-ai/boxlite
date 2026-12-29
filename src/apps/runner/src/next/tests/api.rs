@@ -269,7 +269,10 @@ impl ApiMock {
         engine: Option<&boxlite::BoxliteRuntime>,
         probe: Probe,
     ) {
-        let (op, _) = lifecycle_create("lifecycle", probe);
+        let (mut op, _) = lifecycle_create("lifecycle", probe);
+        if engine.is_some() && probe == Probe::Disk {
+            op.traceparent = "00-00000000000000000000000000000001-0000000000000001-01".into();
+        }
         let all = op.reserved.unwrap();
         if probe == Probe::Denied {
             // Omit required_caps so the request reaches Runtime's own policy check.
@@ -695,7 +698,69 @@ async fn api_mock_tcp_create_stop_start_destroy() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Linux x86_64, KVM, native boxlite-shim, VMM_KERNEL and writable cgroup v2"]
 async fn api_mock_tcp_native_shim_qcow2() {
+    if tracing_export::run_isolated("api::api_mock_tcp_native_shim_qcow2") {
+        return;
+    }
+    let capture = tracing_export::Capture::start().await;
     exercise_native(Probe::Disk).await;
+    let spans = capture.finish().await;
+    let find = |name: &str| {
+        spans
+            .iter()
+            .find(|s| s["name"] == name && s["traceId"] == "00000000000000000000000000000001")
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing Create span {name}: {:?}",
+                    spans.iter().map(|s| &s["name"]).collect::<Vec<_>>()
+                )
+            })
+    };
+    for (child, parent) in [
+        ("inventory.persist", "inventory.get_or_create"),
+        ("box.boot_assets", "runner.boot_box"),
+        ("kernel.copy", "kernel.publish"),
+        ("box.guest_rootfs", "runner.boot_box"),
+        ("guest_disk.ext4", "guest_disk.prepare"),
+        ("box.container_rootfs", "runner.boot_box"),
+        ("registry.get_manifest", "image.pull_registry"),
+        ("registry.get_layer", "image.download_layer"),
+        ("image.extract_layer", "image.extract_layers"),
+        ("container_disk.ext4", "container_disk.build"),
+        ("container_disk.create_cow", "box.container_rootfs"),
+        ("vmm.launch_shim", "box.vmm_spawn"),
+        ("vmm.stage_shim", "vmm.launch_shim"),
+        ("vmm.prepare_jail", "vmm.launch_shim"),
+        ("vmm.journal_spawn", "vmm.launch_shim"),
+        ("vmm.spawn_process", "vmm.launch_shim"),
+        ("vmm.write_config", "vmm.launch_shim"),
+        ("runner.read_box_state", "runner.operation"),
+        ("guest.wait_ready", "box.guest_connect"),
+        ("guest.connect", "box.guest_init"),
+        ("guest.bootstrap", "box.guest_init"),
+        ("box.publish_ports", "runner.boot_box"),
+        ("box.persist_running", "runner.boot_box"),
+        ("runner.journal.complete", "runner.operation"),
+    ] {
+        assert_eq!(
+            find(child)["parentSpanId"],
+            find(parent)["spanId"],
+            "{child}"
+        );
+    }
+    for (before, after) in [
+        ("box.boot_assets", "vmm.launch_shim"),
+        ("box.guest_rootfs", "vmm.launch_shim"),
+        ("box.container_rootfs", "vmm.launch_shim"),
+        ("vmm.launch_shim", "guest.wait_ready"),
+        ("guest.wait_ready", "guest.bootstrap"),
+        ("box.persist_running", "runner.journal.complete"),
+    ] {
+        let nanos = |name, field: &str| find(name)[field].as_str().unwrap().parse::<u64>().unwrap();
+        assert!(
+            nanos(before, "endTimeUnixNano") <= nanos(after, "startTimeUnixNano"),
+            "{before} must finish before {after}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

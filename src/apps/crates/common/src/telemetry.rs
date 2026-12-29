@@ -1,5 +1,5 @@
-//! W3C trace context and OTLP/HTTP JSON export. The queue accepts only typed,
-//! low-cardinality stages and outcomes. Audit payloads never enter this path.
+//! W3C trace context and OTLP/HTTP JSON export. The queue accepts typed
+//! measurements and fixed span names. Audit payloads never enter this path.
 mod export;
 #[cfg(test)]
 mod recovery;
@@ -85,6 +85,17 @@ struct Trace {
 }
 
 impl Trace {
+    fn incoming(header: Option<&str>, sample_per_mille: u16) -> Self {
+        header.and_then(Self::extract).unwrap_or_else(|| {
+            let id = Uuid::new_v4();
+            Self {
+                id: id.simple().to_string(),
+                parent: None,
+                sampled: id.as_u128() % 1000 < u128::from(sample_per_mille),
+            }
+        })
+    }
+
     fn extract(header: &str) -> Option<Self> {
         let mut parts = header.split('-');
         let (version, id, parent, flags) =
@@ -115,10 +126,16 @@ pub fn trace_id(traceparent: &str) -> Option<String> {
 }
 
 #[derive(Debug)]
+enum Signal {
+    Measurement(Stage),
+    Span(&'static str),
+}
+
+#[derive(Debug)]
 struct Point {
     trace: Trace,
     id: String,
-    stage: Stage,
+    signal: Signal,
     start: u128,
     elapsed: Duration,
     outcome: Outcome,
@@ -226,14 +243,51 @@ impl Telemetry {
     }
 
     pub fn start(&self, stage: Stage, traceparent: Option<&str>) -> Span {
-        let trace = traceparent.and_then(Trace::extract).unwrap_or_else(|| {
-            let id = Uuid::new_v4();
-            Trace {
-                id: id.simple().to_string(),
-                parent: None,
-                sampled: id.as_u128() % 1000 < u128::from(self.sample_per_mille),
-            }
-        });
+        Span::new(
+            Some(self),
+            Signal::Measurement(stage),
+            Trace::incoming(traceparent, self.sample_per_mille),
+        )
+    }
+}
+
+#[derive(Debug)]
+#[must_use]
+pub struct Span {
+    telemetry: Option<Telemetry>,
+    point: Option<Point>,
+    clock: Instant,
+}
+
+impl Span {
+    /// Trace-only spans never add a log or metric. Keep propagation working
+    /// even for an in-process listener without an exporter.
+    pub fn trace(telemetry: Option<&Telemetry>, name: &'static str, parent: Option<&str>) -> Self {
+        let rate = telemetry.map_or(0, |t| t.sample_per_mille);
+        Self::new(telemetry, Signal::Span(name), Trace::incoming(parent, rate))
+    }
+
+    pub fn trace_id(&self) -> &str {
+        &self.point.as_ref().expect("active span").trace.id
+    }
+
+    pub fn child(&self, name: &'static str) -> Option<Self> {
+        let parent = self.point.as_ref()?;
+        let telemetry = self.telemetry.as_ref()?;
+        parent.trace.sampled.then(|| {
+            Self::new(
+                Some(telemetry),
+                Signal::Span(name),
+                Trace {
+                    id: parent.trace.id.clone(),
+                    parent: Some(parent.id.clone()),
+                    sampled: true,
+                },
+            )
+        })
+    }
+
+    fn new(telemetry: Option<&Telemetry>, signal: Signal, trace: Trace) -> Self {
         let start = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -241,29 +295,19 @@ impl Telemetry {
         let point = Point {
             trace,
             id: Uuid::new_v4().simple().to_string()[..16].to_owned(),
-            stage,
+            signal,
             start,
             elapsed: Duration::ZERO,
             outcome: Outcome::Cancelled,
             value: 0.0,
         };
         Span {
-            telemetry: self.clone(),
+            telemetry: telemetry.cloned(),
             point: Some(point),
             clock: Instant::now(),
         }
     }
-}
 
-#[derive(Debug)]
-#[must_use]
-pub struct Span {
-    telemetry: Telemetry,
-    point: Option<Point>,
-    clock: Instant,
-}
-
-impl Span {
     pub fn traceparent(&self) -> String {
         let p = self.point.as_ref().expect("active span");
         format!("00-{}-{}-0{}", p.trace.id, p.id, u8::from(p.trace.sampled))
@@ -278,15 +322,15 @@ impl Span {
     }
 
     fn record(&mut self, outcome: Outcome, value: Option<f64>) {
-        if let Some(mut point) = self.point.take() {
+        if let Some(mut point) = self.point.take()
+            && let Some(telemetry) = &self.telemetry
+            && (point.trace.sampled || matches!(point.signal, Signal::Measurement(_)))
+        {
             point.elapsed = self.clock.elapsed();
             point.outcome = outcome;
             point.value = value.unwrap_or(point.elapsed.as_secs_f64() * 1000.0);
-            if self.telemetry.tx.try_send(point).is_err() {
-                self.telemetry
-                    .counters
-                    .dropped
-                    .fetch_add(1, Ordering::Relaxed);
+            if telemetry.tx.try_send(point).is_err() {
+                telemetry.counters.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
     }

@@ -10,6 +10,14 @@ use tracing_subscriber::EnvFilter;
 // Only set when an executable explicitly calls `init_logging_for`.
 static LOG_GUARD: OnceLock<tracing_appender::non_blocking::WorkerGuard> = OnceLock::new();
 
+// Boot spans cross the Runner's export boundary. Only fixed operation names
+// belong here; options, paths, image references and errors can contain secrets.
+macro_rules! boot_span {
+    ($name:literal) => {
+        tracing::debug_span!(target: "boxlite.boot", $name)
+    };
+}
+
 pub mod agents;
 pub mod event_listener;
 pub mod experimental;

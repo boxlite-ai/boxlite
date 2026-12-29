@@ -200,7 +200,9 @@ impl ColdStart {
         admission: Option<Arc<OwnedLockGuard>>,
     ) -> BoxliteResult<Self> {
         let executor = tokio::runtime::Handle::current();
+        let span = boot_span!("box.prepare_outbound");
         tokio::task::spawn_blocking(move || {
+            let _entered = span.enter();
             let store = ctx.runtime.box_manager.store();
             if let Err(error) = store.prepare_outbound(ctx.config.id.as_str(), true) {
                 ctx.guard.set_last_error(&error);
@@ -412,7 +414,8 @@ impl BoxBuilder {
         let declared = if status != BoxStatus::Running
             && crate::vmm::VmHandle::engine_capabilities(config.engine_kind).persisted_mounts
         {
-            let declared = runtime.box_manager.store().mounts(config.id.as_str())?;
+            let declared = boot_span!("box.load_mounts")
+                .in_scope(|| runtime.box_manager.store().mounts(config.id.as_str()))?;
             declared.apply_to_boot(&mut config.options)?;
             Some(declared)
         } else {

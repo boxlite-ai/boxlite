@@ -394,6 +394,12 @@ fn collect_extra_ro_paths(config: &InstanceSpec) -> Vec<PathBuf> {
 
 impl VmHandle {
     /// A successful spawn does not imply guest readiness.
+    #[tracing::instrument(
+        target = "boxlite.boot",
+        level = "debug",
+        name = "vmm.launch_shim",
+        skip_all
+    )]
     pub async fn start(ctx: &ShimController, spec: InstanceSpec) -> VmmResult<Self> {
         if spec.box_id != ctx.box_id.as_str() || spec.engine != ctx.engine_type {
             return Err(BoxliteError::InvalidArgument("invalid instance identity".into()).into());
@@ -500,7 +506,9 @@ impl ShimController {
         // caller thread so Linux `--die-with-parent` isn't tied to a transient
         // blocking-pool thread and cancelled starts cannot spawn orphaned shims.
         let staged_shim = if self.options.advanced.security.jailer_enabled {
+            use tracing::Instrument;
             match crate::jailer::shim_cache::stage_shim_async(&self.binary_path, &shim_cache_dir)
+                .instrument(boot_span!("vmm.stage_shim"))
                 .await
             {
                 Ok(staged) => crate::jailer::StagedShim::Staged(staged),

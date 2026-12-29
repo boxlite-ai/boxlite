@@ -35,6 +35,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use tokio::sync::{OnceCell, RwLock, watch};
+use tracing::Instrument;
 
 // ============================================================================
 // INNER STATE (no locking awareness)
@@ -597,7 +598,12 @@ impl ImageStore {
                 return result;
             }
 
-            if receiver.changed().await.is_ok() {
+            if receiver
+                .changed()
+                .instrument(boot_span!("image.wait_pull"))
+                .await
+                .is_ok()
+            {
                 return receiver
                     .borrow()
                     .as_ref()
@@ -929,6 +935,12 @@ impl ImageStore {
     /// verify layers outside the lock, and either publish under a write lock
     /// (backfilling any missing digest alias) or return directly under a read
     /// lock when the in-memory cache is full and no alias backfill is needed.
+    #[tracing::instrument(
+        target = "boxlite.boot",
+        level = "debug",
+        name = "image.cache_lookup",
+        skip_all
+    )]
     async fn cached_manifest(
         &self,
         reference: &Reference,
@@ -1048,6 +1060,12 @@ impl ImageStore {
         None
     }
 
+    #[tracing::instrument(
+        target = "boxlite.boot",
+        level = "debug",
+        name = "image.cache_read",
+        skip_all
+    )]
     fn load_cached_from_disk(
         &self,
         inner: &ImageStoreInner,
@@ -1145,6 +1163,12 @@ impl ImageStore {
         })
     }
 
+    #[tracing::instrument(
+        target = "boxlite.boot",
+        level = "debug",
+        name = "image.verify_config",
+        skip_all
+    )]
     fn verified_config(
         &self,
         inner: &ImageStoreInner,
@@ -1237,11 +1261,20 @@ impl ImageStore {
     ///
     /// This method handles the actual network I/O - manifest pull, layer download, etc.
     /// Lock is released during network I/O to allow other operations.
+    #[tracing::instrument(
+        target = "boxlite.boot",
+        level = "debug",
+        name = "image.pull_registry",
+        skip_all
+    )]
     async fn pull_from_registry(
         &self,
         reference: &Reference,
     ) -> Result<ImageManifest, RegistryPullError> {
-        let client = self.client_for(reference).await?;
+        let client = self
+            .client_for(reference)
+            .instrument(boot_span!("registry.get_client"))
+            .await?;
         let auth = registry_auth_for(reference.registry(), &self.image_registries);
 
         // Step 0: Fetch the token first. Left to the manifest request, the
@@ -1250,12 +1283,14 @@ impl ImageStore {
         // token is cached, so the requests below reuse it.
         client
             .auth(reference, &auth, oci_client::RegistryOperation::Pull)
+            .instrument(boot_span!("registry.auth"))
             .await
             .map_err(|e| RegistryPullError::from_token_exchange(e, &auth))?;
 
         // Step 1: Pull manifest (no lock needed)
         let (manifest, manifest_digest_str) = client
             .pull_manifest(reference, &auth)
+            .instrument(boot_span!("registry.get_manifest"))
             .await
             .map_err(|e| RegistryPullError::from_registry("manifest", e))?;
 
@@ -1275,10 +1310,12 @@ impl ImageStore {
         // Step 4: Download layers (no lock during download, atomic file writes)
         let verified_evict_gen = self
             .download_layers(&client, reference, &image_manifest.layers)
+            .instrument(boot_span!("image.download_layers"))
             .await?;
 
         // Step 5: Download config (no lock during download)
         self.download_config(&client, reference, &image_manifest.config_digest)
+            .instrument(boot_span!("image.download_config"))
             .await?;
 
         // Step 5b: Verify and parse once, for both DiffID verification and startup.
@@ -1297,6 +1334,7 @@ impl ImageStore {
         // Step 6: Index it under the ref it was pulled by and the digest it resolved to
         if let Some(config) = self
             .record_in_index(reference, &image_manifest, verified_evict_gen)
+            .instrument(boot_span!("image.update_index"))
             .await?
         {
             image_manifest.verified_config = Some(config);
@@ -1582,6 +1620,7 @@ impl ImageStore {
                 &platform_reference,
                 &registry_auth_for(reference.registry(), &self.image_registries),
             )
+            .instrument(boot_span!("registry.get_platform_manifest"))
             .await
             .map_err(|e| RegistryPullError::from_registry("platform manifest", e))?;
 
@@ -1774,6 +1813,12 @@ impl ImageStore {
         Ok(verified_evict_gen)
     }
 
+    #[tracing::instrument(
+        target = "boxlite.boot",
+        level = "debug",
+        name = "image.download_layer",
+        skip_all
+    )]
     async fn download_layer(
         storage: &ImageStorage,
         client: &oci_client::Client,
@@ -1798,6 +1843,7 @@ impl ImageStore {
 
             let mut staged = match storage
                 .stage_layer_download(&layer.digest, layer.size)
+                .instrument(boot_span!("image.stage_layer"))
                 .await
             {
                 Ok(result) => result,
@@ -1823,9 +1869,14 @@ impl ImageStore {
                     },
                     staged.file(),
                 )
+                .instrument(boot_span!("registry.get_layer"))
                 .await
             {
-                Ok(_) => match staged.commit().await {
+                Ok(_) => match staged
+                    .commit()
+                    .instrument(boot_span!("image.commit_layer"))
+                    .await
+                {
                     Ok(true) => {
                         tracing::info!("Downloaded and verified layer: {}", layer.digest);
                         return Ok(());
@@ -1853,7 +1904,10 @@ impl ImageStore {
                         &format!("layer {}", layer.digest),
                         e,
                     ));
-                    staged.abort().await;
+                    staged
+                        .abort()
+                        .instrument(boot_span!("image.abort_layer"))
+                        .await;
                 }
             }
         }
@@ -1872,13 +1926,16 @@ impl ImageStore {
         config_digest: &str,
     ) -> Result<(), RegistryPullError> {
         let storage = self.storage().await;
-        if storage.has_config(config_digest) {
+        if boot_span!("image.lookup_config").in_scope(|| storage.has_config(config_digest)) {
             tracing::debug!("Config blob already cached: {}", config_digest);
             return Ok(());
         }
 
         tracing::debug!("Downloading config blob: {}", config_digest);
-        let mut staged = storage.stage_config_download(config_digest).await?;
+        let mut staged = storage
+            .stage_config_download(config_digest)
+            .instrument(boot_span!("image.stage_config"))
+            .await?;
 
         // Download to temp file (no lock)
         if let Err(e) = client
@@ -1893,14 +1950,22 @@ impl ImageStore {
                 },
                 staged.file(),
             )
+            .instrument(boot_span!("registry.get_config"))
             .await
         {
-            staged.abort().await;
+            staged
+                .abort()
+                .instrument(boot_span!("image.abort_config"))
+                .await;
             return Err(RegistryPullError::from_registry("config", e));
         }
 
         // Verify and commit (atomic move to final location)
-        if !staged.commit().await? {
+        if !staged
+            .commit()
+            .instrument(boot_span!("image.commit_config"))
+            .await?
+        {
             return Err(BoxliteError::Storage(format!(
                 "Config blob verification failed for {}",
                 config_digest
@@ -1955,7 +2020,10 @@ impl ImageStore {
         let (roots, cacheable) = if config.accept_invalid_certificates {
             (&[][..], true)
         } else if matches!(config.protocol, ClientProtocol::Http) {
-            match system_trust::root_certificates().await {
+            match system_trust::root_certificates()
+                .instrument(boot_span!("registry.load_roots"))
+                .await
+            {
                 Ok(roots) => (roots, true),
                 Err(_) => (&[][..], false),
             }

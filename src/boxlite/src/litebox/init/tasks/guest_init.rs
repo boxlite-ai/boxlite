@@ -21,6 +21,7 @@ use boxlite_shared::{
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 /// Oldest guest release that honors `advanced.capabilities` on
 /// `Container.Init`. An earlier guest drops the field and starts the container
@@ -65,6 +66,12 @@ struct GuestBootstrapConfig {
 
 #[async_trait]
 impl PipelineTask<InitCtx> for GuestInitTask {
+    #[tracing::instrument(
+        target = "boxlite.boot",
+        level = "debug",
+        name = "box.guest_init",
+        skip_all
+    )]
     async fn run(self: Box<Self>, ctx: InitCtx) -> BoxliteResult<()> {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
@@ -93,9 +100,11 @@ impl PipelineTask<InitCtx> for GuestInitTask {
         // The ready socket has already fired, but the guest may still be
         // preparing to serve. Start the lazy channel handshake while assembling
         // the request; do not issue a guest RPC until both are complete.
-        let (guest_interface, bootstrap) =
-            tokio::try_join!(biased; guest_session.guest(), prepare_bootstrap(&ctx))
-                .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+        let (guest_interface, bootstrap) = tokio::try_join!(biased;
+            guest_session.guest().instrument(boot_span!("guest.connect")),
+            prepare_bootstrap(&ctx).instrument(boot_span!("guest.prepare_bootstrap"))
+        )
+        .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
         let outcome = run_guest_init_with_interface(
             guest_session,
@@ -278,7 +287,10 @@ async fn run_guest_init_rpc(
     .flatten()
     .max();
     if let Some(minimum) = minimum.filter(|&version| version > FIRST_BOOTSTRAP_GUEST_VERSION) {
-        guest_interface.require_min_version(minimum).await?;
+        guest_interface
+            .require_min_version(minimum)
+            .instrument(boot_span!("guest.check_version"))
+            .await?;
     }
     let needs_safe_subpaths = requires_safe_volume_sub_path(&bootstrap.container.mounts);
 
@@ -291,7 +303,11 @@ async fn run_guest_init_rpc(
     let records_boot_mounts = if !bootstrap.container.mounts.iter().any(recorded) {
         true
     } else {
-        match guest_interface.require_boot_mount_records().await {
+        match guest_interface
+            .require_boot_mount_records()
+            .instrument(boot_span!("guest.check_mounts"))
+            .await
+        {
             Ok(()) => true,
             // Only a guest without the capability gets plain binds. Any other
             // failure is reported, so a retry keeps the records.
@@ -320,15 +336,24 @@ async fn run_guest_init_rpc(
         container_init: Some(container_init.clone()),
         auto_start,
     };
-    let started = guest_interface.bootstrap(bootstrap_req).await?;
+    let started = guest_interface
+        .bootstrap(bootstrap_req)
+        .instrument(boot_span!("guest.bootstrap"))
+        .await?;
 
     // Bootstrap supplies version and capabilities inline. On legacy guests,
     // only the checks that apply to this request need Ping before either Init.
     if let Some(minimum) = minimum.filter(|&version| version <= FIRST_BOOTSTRAP_GUEST_VERSION) {
-        guest_interface.require_min_version(minimum).await?;
+        guest_interface
+            .require_min_version(minimum)
+            .instrument(boot_span!("guest.check_version"))
+            .await?;
     }
     if needs_safe_subpaths {
-        guest_interface.require_safe_volume_sub_path().await?;
+        guest_interface
+            .require_safe_volume_sub_path()
+            .instrument(boot_span!("guest.check_subpath"))
+            .await?;
     }
     if let Some(started) = started {
         return Ok(GuestInitOutcome {
@@ -337,14 +362,26 @@ async fn run_guest_init_rpc(
         });
     }
 
-    guest_interface.init(guest_init).await?;
-    let mut container_interface = guest_session.container().await?;
-    container_interface.init(container_init).await?;
+    guest_interface
+        .init(guest_init)
+        .instrument(boot_span!("guest.init"))
+        .await?;
+    let mut container_interface = guest_session
+        .container()
+        .instrument(boot_span!("container.connect"))
+        .await?;
+    container_interface
+        .init(container_init)
+        .instrument(boot_span!("container.init"))
+        .await?;
     // Only detached boots start inline during legacy fallback; non-detached
     // boots return started=false so the post-init cancellable worker runs
     // Container.Start without holding the lifecycle lock.
     let started = if auto_start && detach {
-        container_interface.start(&container_id).await?;
+        container_interface
+            .start(&container_id)
+            .instrument(boot_span!("container.start"))
+            .await?;
         true
     } else {
         false

@@ -339,7 +339,8 @@ impl GuestRootfsManager {
     }
 
     fn get_or_create_minimal_at(&self, paths: &[PathBuf; 3]) -> BoxliteResult<GuestRootfs> {
-        let key = Self::minimal_version_key(paths)?;
+        let key =
+            boot_span!("guest_disk.cache_key").in_scope(|| Self::minimal_version_key(paths))?;
         if let Some(disk) = self.find(&key) {
             tracing::debug!(version_key = %key, "get_or_create_minimal: cache hit");
             return Self::disk_to_guest_rootfs(disk, Vec::new());
@@ -347,8 +348,10 @@ impl GuestRootfsManager {
 
         tracing::info!(version_key = %key, "get_or_create_minimal: cache miss — building");
         let [guest, mke2fs, resize2fs] = paths;
-        let guest = GuestBinary::resolve_at(guest.clone())?;
-        let artifacts = GuestArtifacts::resolve_at(&guest, mke2fs.clone(), resize2fs.clone())?;
+        let guest = boot_span!("guest_disk.find_binary")
+            .in_scope(|| GuestBinary::resolve_at(guest.clone()))?;
+        let artifacts = boot_span!("guest_disk.find_tools")
+            .in_scope(|| GuestArtifacts::resolve_at(&guest, mke2fs.clone(), resize2fs.clone()))?;
         tracing::debug!(
             artifact_id = artifacts.id(),
             "Validated minimal rootfs artifacts"
@@ -375,7 +378,7 @@ impl GuestRootfsManager {
         })?;
 
         let tree_root = temp.path().join("rootfs");
-        stage_tree(&tree_root, artifacts)?;
+        boot_span!("guest_disk.stage_files").in_scope(|| stage_tree(&tree_root, artifacts))?;
         // Don't publish a disk under a key for files replaced during staging.
         if Self::minimal_version_key(paths)? != key {
             return Err(BoxliteError::Storage(
@@ -383,7 +386,8 @@ impl GuestRootfsManager {
             ));
         }
         let staged_path = temp.path().join("minimal-rootfs.ext4");
-        let disk = create_ext4_from_dir(&tree_root, &staged_path, 0)?;
+        let disk = boot_span!("guest_disk.ext4")
+            .in_scope(|| create_ext4_from_dir(&tree_root, &staged_path, 0))?;
         self.install(key, disk)
     }
 
@@ -408,6 +412,7 @@ impl GuestRootfsManager {
 
     /// Look up a cached guest rootfs by version key (DB-backed).
     fn find(&self, version_key: &str) -> Option<Disk> {
+        let _lookup = boot_span!("guest_disk.lookup").entered();
         let record = self
             .base_disk_mgr
             .store()
@@ -490,6 +495,7 @@ impl GuestRootfsManager {
     ///
     /// Generates a `BaseDiskID` filename and inserts a DB record for tracking.
     fn install(&self, version_key: &str, staged_disk: Disk) -> BoxliteResult<Disk> {
+        let _install = boot_span!("guest_disk.install").entered();
         // Defensive: another process may have installed while we were building.
         if let Some(disk) = self.find(version_key) {
             tracing::debug!(version_key = %version_key, "Guest rootfs already installed (race)");

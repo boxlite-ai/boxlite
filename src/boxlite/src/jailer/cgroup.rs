@@ -239,14 +239,17 @@ pub(crate) async fn setup_cgroup_for_sandbox_async(
     box_id: &str,
     config: &CgroupConfig,
 ) -> Result<PathBuf, CgroupSetupError> {
+    use tracing::Instrument;
     let (boxlite_cgroup, box_cgroup) = prepare_cgroup_setup(box_id)?;
-    let mut generation = Some(ensure_delegation_for_setup(
-        &DELEGATION,
-        &boxlite_cgroup,
-        &box_cgroup,
-    )?);
-    recreate_box_cgroup_async(&DELEGATION, &boxlite_cgroup, &box_cgroup, &mut generation).await?;
-    finish_cgroup_setup(box_id, &boxlite_cgroup, &box_cgroup, generation, config)
+    let mut generation = Some(
+        boot_span!("cgroup.delegate")
+            .in_scope(|| ensure_delegation_for_setup(&DELEGATION, &boxlite_cgroup, &box_cgroup))?,
+    );
+    recreate_box_cgroup_async(&DELEGATION, &boxlite_cgroup, &box_cgroup, &mut generation)
+        .instrument(boot_span!("cgroup.create"))
+        .await?;
+    boot_span!("cgroup.apply_limits")
+        .in_scope(|| finish_cgroup_setup(box_id, &boxlite_cgroup, &box_cgroup, generation, config))
 }
 
 fn prepare_cgroup_setup(box_id: &str) -> Result<(PathBuf, PathBuf), CgroupSetupError> {

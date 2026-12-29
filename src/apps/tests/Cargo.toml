@@ -26,6 +26,7 @@ uuid.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 rcgen.workspace = true
 cp-autoscaler = { path = "../autoscaler" }
 boxlite-rest.workspace = true

@@ -11,6 +11,12 @@ pub struct FilesystemTask;
 
 #[async_trait]
 impl PipelineTask<InitCtx> for FilesystemTask {
+    #[tracing::instrument(
+        target = "boxlite.boot",
+        level = "debug",
+        name = "box.filesystem",
+        skip_all
+    )]
     async fn run(self: Box<Self>, ctx: InitCtx) -> BoxliteResult<()> {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
@@ -28,17 +34,21 @@ impl PipelineTask<InitCtx> for FilesystemTask {
             .box_layout(box_id.as_str(), isolate_mounts)
             .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
-        layout
-            .prepare()
+        boot_span!("box.prepare_dirs")
+            .in_scope(|| layout.prepare())
             .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
         #[cfg(target_os = "linux")]
         let bind_mount = if isolate_mounts {
             use crate::fs::{BindMountConfig, create_bind_mount};
-            let mount = create_bind_mount(
-                &BindMountConfig::new(&layout.mounts_dir(), &layout.shared_dir()).read_only(),
-            )
-            .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+            let mount = boot_span!("box.bind_mount")
+                .in_scope(|| {
+                    create_bind_mount(
+                        &BindMountConfig::new(&layout.mounts_dir(), &layout.shared_dir())
+                            .read_only(),
+                    )
+                })
+                .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
             Some(mount)
         } else {
             None

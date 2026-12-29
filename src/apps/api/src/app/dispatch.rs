@@ -1,6 +1,8 @@
 use super::boxes::Core;
 use crate::{
-    Action, ApiError, INVALID, ResultOf, UNKNOWN, now,
+    Action, ApiError, INVALID, ResultOf, UNKNOWN,
+    middleware::create_stage,
+    now,
     scheduler::Placement,
     store::{
         operation::{NO_CAPACITY, Operation, Phase, QUEUE_FULL},
@@ -8,6 +10,7 @@ use crate::{
         runner::Host,
     },
 };
+use cp_common::telemetry::{Outcome, Span};
 use cp_contracts::dispatch::{
     AdmissionOutcome, CapacityEvent, CloseOutcome, CreateInput, ExecutionOutcome, ExecutionResult,
     InstanceTarget, OperationKind, OperationProgress, OperationSubmission, Resources,
@@ -148,6 +151,17 @@ impl Operation {
     }
 }
 
+fn finish_stage<T>(span: Option<Span>, result: ResultOf<T>) -> ResultOf<T> {
+    if let Some(span) = span {
+        span.finish(if result.is_ok() {
+            Outcome::Ok
+        } else {
+            Outcome::Error
+        });
+    }
+    result
+}
+
 impl Core {
     pub(crate) async fn execute(
         &self,
@@ -157,7 +171,8 @@ impl Core {
     ) -> ResultOf<Value> {
         let budget = Duration::from_millis(op.deadline.saturating_sub(now()));
         let run = async {
-            let host = match self.scheduler.bind(op).await {
+            let schedule = create_stage("api.schedule");
+            let host = match finish_stage(schedule, self.scheduler.bind(op).await) {
                 Ok(Placement::Bound(host)) => host,
                 Ok(Placement::Replay(reply)) => return reply,
                 Ok(Placement::Unavailable) => return self.reject_unplaced(op, NO_CAPACITY).await,
@@ -170,10 +185,14 @@ impl Core {
                 }
                 Err(e) => return Err(e),
             };
-            let delivery = self
-                .client
-                .submit(&host, op.submit(runtime, trace)?)
-                .await?;
+            let rpc = create_stage("api.runner_rpc");
+            let parent = rpc.as_ref().map(Span::traceparent).unwrap_or(trace);
+            let item = op.submit(runtime, parent);
+            let delivery = match item {
+                Ok(item) => self.client.submit(&host, item).await,
+                Err(error) => Err(error),
+            };
+            let delivery = finish_stage(rpc, delivery)?;
             if delivery
                 .progress
                 .receipt
@@ -183,8 +202,11 @@ impl Core {
                 self.close_attempt(op, &host).await?;
                 return op.replay(&op.org, &op.hash);
             }
-            self.complete(op, &host, delivery.progress, &delivery.events, true)
-                .await
+            let commit = create_stage("api.commit_result");
+            let result = self
+                .complete(op, &host, delivery.progress, &delivery.events, true)
+                .await;
+            finish_stage(commit, result)
         };
         let outcome = tokio::time::timeout(budget, run)
             .await

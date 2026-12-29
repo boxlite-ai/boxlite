@@ -429,9 +429,10 @@ impl<'a> ShimSpawner<'a> {
         // Both launch paths cross this point once, after jail preparation.
         // No child may be created if the journal commit fails.
         if let Some(journal) = self.journal {
-            journal.prewrite(self.box_id)?;
+            boot_span!("vmm.journal_spawn").in_scope(|| journal.prewrite(self.box_id))?;
         }
 
+        let _spawn = boot_span!("vmm.spawn_process").entered();
         #[cfg(target_os = "linux")]
         if let Some(spawned) = self.try_spawn_no_fork_child(jail, no_args, &stderr_file)? {
             return Ok(spawned);
@@ -513,7 +514,10 @@ impl<'a> ShimSpawner<'a> {
     ) -> BoxliteResult<SpawnedShim> {
         let (jail, keepalive, child_setup) = self.build_jail_and_watchdog(detach)?;
 
-        jail.prepare_async().await?;
+        use tracing::Instrument;
+        jail.prepare_async()
+            .instrument(boot_span!("vmm.prepare_jail"))
+            .await?;
 
         self.finish_spawn_async(&jail, keepalive, child_setup, config_json)
             .await
@@ -549,7 +553,9 @@ impl<'a> ShimSpawner<'a> {
         mut stdin: impl std::io::Write,
         config_json: &str,
     ) -> BoxliteResult<()> {
-        if let Err(e) = stdin.write_all(config_json.as_bytes()) {
+        if let Err(e) =
+            boot_span!("vmm.write_config").in_scope(|| stdin.write_all(config_json.as_bytes()))
+        {
             drop(stdin);
             let diagnostic = self.diagnose_stdin_failure(guard, &e);
             return Err(self.log_and_wrap_stdin_error(diagnostic, &e));

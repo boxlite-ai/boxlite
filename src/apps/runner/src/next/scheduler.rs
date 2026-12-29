@@ -78,27 +78,36 @@ impl State {
     ) -> io::Result<()> {
         if self.stop.is_cancelled() {
             for i in items {
-                trace::operation(&i, "runner.admission").record("outcome", "Rejected");
+                trace::operation(&i, "runner.op_permission").record("outcome", "Rejected");
                 slots.send(i.reject(Reject::NotAdmitting), i.kind());
             }
             return Ok(());
         }
+        // One SQLite batch, but each caller waits under its own trace parent.
+        let admissions: Vec<_> = items
+            .iter()
+            .map(|item| trace::operation(item, "runner.op_permission"))
+            .collect();
+        let lookups: Vec<_> = admissions.iter().filter(|span| !span.is_disabled()).map(|span| {
+            tracing::info_span!(target: "cp.operation", parent: span, "runner.journal.lookup")
+        }).collect();
         let lookup = self.db.lookup_batch(items.clone())?;
         let s = self.clone();
         self.workers.spawn(async move {
-            let Ok(rows) = lookup.await else {
-                for i in items {
-                    trace::operation(&i, "runner.admission").record("outcome", "Rejected");
+            let rows = lookup.await;
+            drop(lookups);
+            let Ok(rows) = rows else {
+                for (i, admission) in items.into_iter().zip(admissions) {
+                    admission.record("outcome", "Rejected");
                     slots.send(i.reject(Reject::NotAdmitting), i.kind());
                 }
                 return;
             };
             let mut tasks = JoinSet::new();
             let mut operations = HashMap::new();
-            for (i, reply) in rows {
+            for ((i, reply), admission) in rows.into_iter().zip(admissions) {
                 if let Some(r) = reply {
-                    trace::operation(&i, "runner.admission")
-                        .record("outcome", tracing::field::debug(r.outcome()));
+                    admission.record("outcome", tracing::field::debug(r.outcome()));
                     slots.send(r, i.kind());
                     continue;
                 }
@@ -112,8 +121,7 @@ impl State {
                         i.reject(Reject::InputConflict)
                     };
                     drop(pending);
-                    trace::operation(&i, "runner.admission")
-                        .record("outcome", tracing::field::debug(reply.outcome()));
+                    admission.record("outcome", tracing::field::debug(reply.outcome()));
                     slots.send(reply, i.kind());
                     continue;
                 }
@@ -124,7 +132,7 @@ impl State {
                 let task = tasks.spawn(async move {
                     tokio::select! {
                         _=state.abort.cancelled()=>{},
-                        _=state.schedule(i,receipt)=>{}
+                        _=state.schedule(i,receipt,admission)=>{}
                     }
                 });
                 operations.insert(task.id(), identity);
@@ -193,9 +201,13 @@ impl State {
         self.check_retired();
     }
 
-    async fn schedule(self: &Arc<Self>, i: OperationSubmission, mut receipts: ReceiptSlots) {
+    async fn schedule(
+        self: &Arc<Self>,
+        i: OperationSubmission,
+        mut receipts: ReceiptSlots,
+        admission: tracing::Span,
+    ) {
         let kind = i.kind();
-        let admission = trace::operation(&i, "runner.admission");
         let mut reject = |why| {
             admission.record("outcome", "Rejected");
             receipts.send(i.reject(why), kind)
@@ -243,6 +255,7 @@ impl State {
                             s.runtime.mint_id(name)
                         })
                     })
+                    .instrument(tracing::info_span!(target: "cp.operation", parent: &admission, "runner.journal.accept"))
                     .await;
                 match decision {
                     Err(_) => return reject(Reject::NotAdmitting),
@@ -288,6 +301,7 @@ impl State {
                 };
                 slot = Some(p);
             }
+            let wait = tracing::info_span!(target: "cp.operation", parent: &admission, "runner.wait_admission");
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => {
                     return reject(if launch && i.deadline_ms <= now() {
@@ -300,8 +314,10 @@ impl State {
                 _ = reconciled, if needs_verification => continue,
                 _ = wake => {}
             }
+            drop(wait);
             let query = i.clone();
-            match self.db.run(false, move |tx| tx.lookup(&query)).await {
+            match self.db.run(false, move |tx| tx.lookup(&query))
+                .instrument(tracing::info_span!(target: "cp.operation", parent: &admission, "runner.journal.recheck")).await {
                 Ok(Some(reply)) => return receipts.send(reply, kind),
                 Err(_) => return reject(Reject::NotAdmitting),
                 _ => {}
@@ -312,7 +328,7 @@ impl State {
         let stage = if recover {
             "runner.recovery"
         } else {
-            "runner.execute"
+            "runner.operation"
         };
         let span = trace::operation(&w.item, stage);
         self.perform_traced(w, recover, dest).instrument(span).await
@@ -359,6 +375,7 @@ impl State {
             match self
                 .db
                 .run(true, move |tx| tx.complete(&work, &f, &process, &host))
+                .instrument(tracing::info_span!(target: "cp.operation", "runner.journal.complete"))
                 .await
             {
                 Ok(Some(result)) => {

@@ -45,7 +45,7 @@ impl RequestAudit {
         }
     }
 
-    fn fields(&self, status: u16, timestamp_ms: i64) -> Value {
+    fn fields(&self, status: u16, timestamp_ms: i64, trace_id: Option<&str>) -> Value {
         // A timeout cannot establish what happened on the Runner.
         let outcome = match status {
             401 | 403 => "denied",
@@ -59,6 +59,9 @@ impl RequestAudit {
             "action":self.action, "http_status":status, "outcome":outcome,
             "org_id":self.org_id, "operation_id":self.operation_id, "box_id":self.box_id,
         });
+        if let Some(id) = trace_id {
+            fields["trace_id"] = id.into();
+        }
         if let Some(exec) = &self.execution {
             fields["exec_stage"] = exec.stage.into();
             fields["elapsed_ms"] = exec.elapsed_ms.into();
@@ -76,15 +79,15 @@ impl RequestAudit {
         fields
     }
 
-    fn line(&self, status: u16) -> String {
+    fn line(&self, status: u16, trace_id: Option<&str>) -> String {
         format!(
             "{}\n",
-            self.fields(status, chrono::Utc::now().timestamp_millis())
+            self.fields(status, chrono::Utc::now().timestamp_millis(), trace_id)
         )
     }
 
-    fn log(&self, status: u16, timestamp_ms: i64) -> Value {
-        let fields = self.fields(status, timestamp_ms);
+    fn log(&self, status: u16, timestamp_ms: i64, trace_id: Option<&str>) -> Value {
+        let fields = self.fields(status, timestamp_ms, trace_id);
         let attributes: Vec<_> = fields
             .as_object()
             .unwrap()
@@ -99,8 +102,12 @@ impl RequestAudit {
                 json!({"key":key, "value":value})
             })
             .collect();
-        json!({"timeUnixNano":format!("{}000000",fields["occurred_at_ms"]),
-            "severityNumber":9, "body":{"stringValue":"cp.audit.request"}, "attributes":attributes})
+        let mut log = json!({"timeUnixNano":format!("{}000000",fields["occurred_at_ms"]),
+            "severityNumber":9, "body":{"stringValue":"cp.audit.request"}, "attributes":attributes});
+        if let Some(id) = trace_id {
+            log["traceId"] = id.into();
+        }
+        log
     }
 }
 
@@ -119,7 +126,14 @@ pub struct Audit {
 #[derive(Clone)]
 enum Destination {
     Capture(mpsc::SyncSender<String>),
-    Otlp(tokio::sync::mpsc::Sender<(RequestAudit, u16, i64)>),
+    Otlp(tokio::sync::mpsc::Sender<AuditRecord>),
+}
+
+struct AuditRecord {
+    request: RequestAudit,
+    status: u16,
+    timestamp_ms: i64,
+    trace_id: Option<String>,
 }
 
 impl Audit {
@@ -131,7 +145,7 @@ impl Audit {
             .map_err(|_| io::ErrorKind::InvalidInput)?
             .pop_if_empty()
             .extend(["v1", "logs"]);
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<(RequestAudit, u16, i64)>(8192);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<AuditRecord>(8192);
         let stats = Arc::new(AuditStats::default());
         let worker = stats.clone();
         let (done, drained) = oneshot::channel();
@@ -151,7 +165,10 @@ impl Audit {
                 }
                 let records: Vec<_> = batch
                     .drain(..)
-                    .map(|(event, status, ts)| event.log(status, ts))
+                    .map(|r| {
+                        r.request
+                            .log(r.status, r.timestamp_ms, r.trace_id.as_deref())
+                    })
                     .collect();
                 let body = json!({"resourceLogs":[{
                     "resource":{"attributes":[{"key":"service.name","value":{"stringValue":"cp-api"}}]},
@@ -205,10 +222,26 @@ impl Audit {
     }
 
     pub fn record(&self, request: RequestAudit, status: u16) {
+        self.record_with_trace(request, status, None);
+    }
+
+    pub(crate) fn record_with_trace(
+        &self,
+        request: RequestAudit,
+        status: u16,
+        trace_id: Option<String>,
+    ) {
         let dropped = match &self.tx {
-            Destination::Capture(tx) => tx.try_send(request.line(status)).is_err(),
+            Destination::Capture(tx) => tx
+                .try_send(request.line(status, trace_id.as_deref()))
+                .is_err(),
             Destination::Otlp(tx) => tx
-                .try_send((request, status, chrono::Utc::now().timestamp_millis()))
+                .try_send(AuditRecord {
+                    request,
+                    status,
+                    timestamp_ms: chrono::Utc::now().timestamp_millis(),
+                    trace_id,
+                })
                 .is_err(),
         };
         if dropped {

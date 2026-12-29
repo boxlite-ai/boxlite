@@ -1,5 +1,6 @@
 use crate::audit::{Audit, RequestAudit};
 use bytes::Bytes;
+use cp_common::telemetry::{Outcome, Span, Telemetry};
 use http::{HeaderValue, Request, Response, header::AUTHORIZATION};
 use http_body_util::Full;
 use hyper::body::Incoming;
@@ -39,6 +40,7 @@ fn error(err: ApiError) -> Output {
 pub(crate) struct State<B> {
     pub backend: B,
     pub audit: Audit,
+    pub telemetry: Option<Telemetry>,
     pub limits: Limits,
     pub slots: Arc<Semaphore>,
     pub exec_slots: Arc<Semaphore>,
@@ -47,44 +49,108 @@ pub(crate) struct State<B> {
     pub upgrades: Arc<Semaphore>,
 }
 
+tokio::task_local! {
+    static CREATE: Option<Span>;
+}
+
+pub(crate) fn create_stage(name: &'static str) -> Option<Span> {
+    CREATE
+        .try_with(|root| root.as_ref()?.child(name))
+        .ok()
+        .flatten()
+}
+
+// Set the parent before admission so rejected requests also have a trace ID.
+// The existing Create dispatch path carries this header to the Runner.
+fn create_span<T>(request: &mut Request<T>, telemetry: Option<&Telemetry>) -> Option<Span> {
+    if request.method() != "POST" {
+        return None;
+    }
+    let path = request.uri().path();
+    let path = path
+        .strip_prefix("/api/")
+        .or_else(|| path.strip_prefix('/'))?;
+    let mut parts = path.split('/');
+    if parts.next() != Some("v1")
+        || !matches!(
+            (parts.next(), parts.next(), parts.next()),
+            (Some("boxes"), None, None) | (Some(_), Some("boxes"), None)
+        )
+    {
+        return None;
+    }
+    let mut headers = request.headers().get_all("traceparent").iter();
+    let parent = headers
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .filter(|_| headers.next().is_none());
+    let span = Span::trace(telemetry, "api.create", parent);
+    request.headers_mut().insert(
+        "traceparent",
+        HeaderValue::from_str(&span.traceparent()).expect("W3C traceparent"),
+    );
+    Some(span)
+}
+
 pub(crate) async fn serve<B: Backend>(
     state: State<B>,
     request: Request<Incoming>,
 ) -> Result<Output, Infallible> {
-    let service = ServiceBuilder::new().service(service_fn(move |request: Request<Incoming>| {
-        let state = state.clone();
-        async move {
-            let probe =
-                request.method() == "GET" && matches!(request.uri().path(), "/healthz" | "/readyz");
-            let mut audit = RequestAudit::new();
-            let native = state.backend.native();
-            let target = native.and_then(|_| exec::target(&request));
-            let mut output = if let (Some(boxes), Some(target)) = (native, target) {
-                exec::serve(boxes, &state, request, target, &mut audit).await
-            } else if let Ok(_permit) = state.slots.clone().try_acquire_owned() {
-                match timeout(
-                    state.limits.timeout,
-                    dispatch(state.clone(), request, &mut audit),
-                )
-                .await
-                {
-                    Ok(Ok(response)) => response,
-                    Ok(Err(err)) => error(err),
-                    Err(_) => error(ApiError::new(504, "deadline_exceeded")),
+    let service =
+        ServiceBuilder::new().service(service_fn(move |mut request: Request<Incoming>| {
+            let state = state.clone();
+            async move {
+                let probe = request.method() == "GET"
+                    && matches!(request.uri().path(), "/healthz" | "/readyz");
+                let mut audit = RequestAudit::new();
+                let native = state.backend.native();
+                let mut span =
+                    native.and_then(|_| create_span(&mut request, state.telemetry.as_ref()));
+                let target = native.and_then(|_| exec::target(&request));
+                let mut output = if let (Some(boxes), Some(target)) = (native, target) {
+                    exec::serve(boxes, &state, request, target, &mut audit).await
+                } else if let Ok(_permit) = state.slots.clone().try_acquire_owned() {
+                    let work = timeout(
+                        state.limits.timeout,
+                        dispatch(state.clone(), request, &mut audit),
+                    );
+                    let mut scoped = std::pin::pin!(CREATE.scope(span, work));
+                    let response = scoped.as_mut().await;
+                    span = scoped.take_value().flatten();
+                    match response {
+                        Ok(Ok(response)) => response,
+                        Ok(Err(err)) => error(err),
+                        Err(_) => error(ApiError::new(504, "deadline_exceeded")),
+                    }
+                } else {
+                    error(ApiError::new(429, "resource_exhausted"))
+                };
+                let id = HeaderValue::from_str(&audit.id.to_string()).expect("UUID header");
+                output.headers_mut().insert("x-request-id", id);
+                let trace_id = span.map(|span| {
+                    let id = span.trace_id().to_owned();
+                    output.headers_mut().insert(
+                        "x-trace-id",
+                        HeaderValue::from_str(&id).expect("hex trace ID"),
+                    );
+                    span.finish(match output.status().as_u16() {
+                        200..=299 => Outcome::Ok,
+                        504 => Outcome::Timeout,
+                        400..=499 => Outcome::Rejected,
+                        _ => Outcome::Error,
+                    });
+                    id
+                });
+                if let http_body_util::Either::Right(body) = output.body_mut() {
+                    body.audit_on_write(state.audit, audit);
+                } else if !probe {
+                    state
+                        .audit
+                        .record_with_trace(audit, output.status().as_u16(), trace_id);
                 }
-            } else {
-                error(ApiError::new(429, "resource_exhausted"))
-            };
-            let id = HeaderValue::from_str(&audit.id.to_string()).expect("UUID header");
-            output.headers_mut().insert("x-request-id", id);
-            if let http_body_util::Either::Right(body) = output.body_mut() {
-                body.audit_on_write(state.audit, audit);
-            } else if !probe {
-                state.audit.record(audit, output.status().as_u16());
+                Ok(output)
             }
-            Ok(output)
-        }
-    }));
+        }));
     service.oneshot(request).await
 }
 

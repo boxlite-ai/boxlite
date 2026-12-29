@@ -77,9 +77,12 @@ impl BlobSource {
     pub async fn extract_layers(&self, digests: &[String]) -> BoxliteResult<Vec<PathBuf>> {
         let source = self.clone();
         let digests = digests.to_vec();
-        tokio::task::spawn_blocking(move || match &source {
-            Self::Store(s) => s.extract_layers(&digests),
-            Self::LocalBundle(l) => l.extract_layers(&digests),
+        let span = boot_span!("image.extract_layers");
+        tokio::task::spawn_blocking(move || {
+            span.in_scope(|| match &source {
+                Self::Store(s) => s.extract_layers(&digests),
+                Self::LocalBundle(l) => l.extract_layers(&digests),
+            })
         })
         .await
         .map_err(|e| BoxliteError::Internal(format!("Extract layers task failed: {}", e)))?
@@ -122,9 +125,12 @@ impl StoreBlobSource {
     pub fn extract_layers(&self, digests: &[String]) -> BoxliteResult<Vec<PathBuf>> {
         use rayon::prelude::*;
 
+        let parent = tracing::Span::current();
         digests
             .par_iter()
             .map(|digest| {
+                let _entered = parent.enter();
+                let _layer = boot_span!("image.extract_layer").entered();
                 let tarball_path = self.storage.layer_tarball_path(digest);
                 let extracted_path = self.storage.layer_extracted_path(digest);
 
@@ -212,9 +218,12 @@ impl LocalBundleBlobSource {
             ))
         })?;
 
+        let parent = tracing::Span::current();
         digests
             .par_iter()
             .map(|digest| {
+                let _entered = parent.enter();
+                let _layer = boot_span!("image.extract_layer").entered();
                 let tarball_path = self.layer_tarball_path(digest);
                 let extracted_path = self.extracted_path(digest);
 

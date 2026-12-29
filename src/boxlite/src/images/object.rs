@@ -152,6 +152,12 @@ impl ImageObject {
         self.read_config_from_disk().await.map(Arc::new)
     }
 
+    #[tracing::instrument(
+        target = "boxlite.boot",
+        level = "debug",
+        name = "image.read_config",
+        skip_all
+    )]
     async fn read_config_from_disk(&self) -> BoxliteResult<oci_spec::image::ImageConfiguration> {
         let config_path = self.blob_source.config_path(&self.manifest.config_digest);
         let config_json = tokio::fs::read_to_string(&config_path).await.map_err(|e| {
@@ -231,7 +237,7 @@ impl ImageObject {
         let extracted = self.blob_source.extract_layers(&digests).await?;
 
         // Full per-layer DiffID hashing (re-runs the cheap count check).
-        self.verify_diff_ids()?;
+        boot_span!("image.verify_diff_ids").in_scope(|| self.verify_diff_ids())?;
 
         Ok(extracted)
     }

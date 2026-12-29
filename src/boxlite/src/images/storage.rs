@@ -55,6 +55,7 @@ impl ImageStorage {
     /// **Mutability**: Atomic - writes file only if it doesn't exist, safe for
     /// concurrent access (idempotent check-then-write).
     pub fn save_manifest(&self, manifest: &OciManifest, digest: &str) -> BoxliteResult<()> {
+        let _save = boot_span!("image.save_manifest").entered();
         let manifest_path = self.manifest_path(digest);
 
         if manifest_path.exists() {
@@ -81,6 +82,7 @@ impl ImageStorage {
     ///
     /// **Mutability**: Immutable - reads file only, no state changes.
     pub fn load_manifest(&self, digest: &str) -> BoxliteResult<OciManifest> {
+        let _read = boot_span!("image.load_manifest").entered();
         let manifest_path = self.manifest_path(digest);
 
         if !manifest_path.exists() {
@@ -145,6 +147,12 @@ impl ImageStorage {
 
     /// Check the size of a committed layer, or hash it if the size is unknown.
     /// Staged downloads verify the SHA256 before publishing the file.
+    #[tracing::instrument(
+        target = "boxlite.boot",
+        level = "debug",
+        name = "image.verify_layer",
+        skip_all
+    )]
     pub async fn verify_layer(&self, digest: &str, size: i64) -> BoxliteResult<bool> {
         use sha2::{Digest, Sha256};
         use std::io::ErrorKind;
@@ -362,6 +370,7 @@ impl ImageStorage {
     /// **Mutability**: Immutable - reads file only, no state changes.
     #[allow(dead_code)]
     pub fn load_config(&self, digest: &str) -> BoxliteResult<String> {
+        let _read = boot_span!("image.load_config").entered();
         let config_path = self.config_path(digest);
 
         if !config_path.exists() {

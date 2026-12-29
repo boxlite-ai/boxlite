@@ -132,7 +132,9 @@ impl Instance for LiteBox {
     }
     fn info(&self) -> Response<'_, Observation> {
         Box::pin(async {
-            let (info, marker) = self.local_launch_info()?;
+            let (info, marker) =
+                tracing::debug_span!(target: "boxlite.boot", "runner.read_box_state")
+                    .in_scope(|| self.local_launch_info())?;
             if info.status == BoxStatus::Failed
                 && info.pid.is_none()
                 && matches!(marker, Some(boxlite::litebox::RunnerLaunch::NotSpawned(_)))
@@ -439,8 +441,14 @@ impl InstanceRuntime for LocalRuntime {
     }
     fn evidence(&self, id: String) -> Response<'_, Evidence> {
         Box::pin(async move {
-            let empty = self.read_processes(&id).await?;
-            let directory_gone = self.directory_absent(&id).await?;
+            let empty = self
+                .read_processes(&id)
+                .instrument(tracing::debug_span!(target: "boxlite.boot", "runner.check_cgroup"))
+                .await?;
+            let directory_gone = self
+                .directory_absent(&id)
+                .instrument(tracing::debug_span!(target: "boxlite.boot", "runner.check_box_dir"))
+                .await?;
             Ok(Evidence {
                 empty,
                 directory_gone,
@@ -473,12 +481,20 @@ impl State {
         }
         let mut remove = true;
         let mut never_spawned = false;
-        match self.timed(self.runtime.get(id.into(), false)).await {
+        match self
+            .timed(self.runtime.get(id.into(), false))
+            .instrument(tracing::debug_span!(target: "boxlite.boot", "runner.lookup_box"))
+            .await
+        {
             Ok(bx) => {
                 // A first launch can fail before the jailer creates its cgroup.
                 // Never extend this exception to a restart or a missing handle.
                 never_spawned = matches!(
-                    self.timed(bx.launch_info(1)).await,
+                    self.timed(bx.launch_info(1))
+                        .instrument(
+                            tracing::debug_span!(target: "boxlite.boot", "runner.launch_info")
+                        )
+                        .await,
                     Ok(Launch::NotSpawned | Launch::Unattempted)
                 );
             }
@@ -490,7 +506,11 @@ impl State {
                 if delay > 0 {
                     tokio::time::sleep(Duration::from_secs(delay)).await;
                 }
-                match self.timed(self.runtime.remove(id.into())).await {
+                match self
+                    .timed(self.runtime.remove(id.into()))
+                    .instrument(tracing::debug_span!(target: "boxlite.boot", "runner.remove_box"))
+                    .await
+                {
                     Ok(()) | Err(RuntimeError::Missing) => break,
                     Err(RuntimeError::Busy) if delay < 4 => continue,
                     Err(RuntimeError::Busy) => return Finish::Uncertain("REMOVE_BUSY"),
@@ -500,7 +520,14 @@ impl State {
         }
         let check = async {
             if never_spawned {
-                return match self.runtime.directory_gone(id.into()).await {
+                return match self
+                    .runtime
+                    .directory_gone(id.into())
+                    .instrument(
+                        tracing::debug_span!(target: "boxlite.boot", "runner.check_box_dir"),
+                    )
+                    .await
+                {
                     Ok(true) => Finish::Removed,
                     Ok(false) => Finish::DiskLeft,
                     Err(_) => Finish::Uncertain("REMOVE_FAILED"),
@@ -617,7 +644,11 @@ impl State {
             opts.auto_delete = Some(0);
             opts.auto_resume = Some(false);
             let existing = if recover {
-                match self.timed(self.runtime.get(w.id.clone(), false)).await {
+                match self
+                    .timed(self.runtime.get(w.id.clone(), false))
+                    .instrument(tracing::info_span!(target: "cp.operation", "runner.lookup_box"))
+                    .await
+                {
                     Ok(bx) => Some(bx),
                     Err(RuntimeError::Missing) => None,
                     _ => return None,
@@ -629,7 +660,9 @@ impl State {
                 self.scheduler
                     .starts
                     .acquire()
-                    .instrument(tracing::info_span!(target: "cp.operation", "runner.wait_start"))
+                    .instrument(
+                        tracing::info_span!(target: "cp.operation", "runner.wait_boot_slot"),
+                    )
                     .await
                     .ok()?,
             );
@@ -638,7 +671,9 @@ impl State {
             } else {
                 match self
                     .timed(self.runtime.create(w.id.clone(), i.box_id.clone(), opts))
-                    .instrument(tracing::info_span!(target: "cp.operation", "runner.create"))
+                    .instrument(
+                        tracing::info_span!(target: "cp.operation", "inventory.get_or_create"),
+                    )
                     .await
                 {
                     Ok((bx, true)) if bx.id() == w.id => bx,
@@ -660,6 +695,9 @@ impl State {
                                 let id = w.id.clone();
                                 move |tx| tx.bound(&id)
                             })
+                            .instrument(
+                                tracing::info_span!(target: "cp.operation", "runner.journal.bound"),
+                            )
                             .await
                             .ok()?
                         {
@@ -679,7 +717,11 @@ impl State {
             }
         };
         if recover {
-            match self.timed(bx.launch_info(w.epoch)).await {
+            match self
+                .timed(bx.launch_info(w.epoch))
+                .instrument(tracing::info_span!(target: "cp.operation", "runner.launch_info"))
+                .await
+            {
                 // The independent exit observation releases compute after
                 // recording a successful start, even if the run already ended.
                 Ok(Launch::Started(digest) | Launch::Exited(digest)) => {
@@ -705,14 +747,16 @@ impl State {
                 self.scheduler
                     .starts
                     .acquire()
-                    .instrument(tracing::info_span!(target: "cp.operation", "runner.wait_start"))
+                    .instrument(
+                        tracing::info_span!(target: "cp.operation", "runner.wait_boot_slot"),
+                    )
                     .await
                     .ok()?,
             );
         }
         let started = self
             .timed(bx.start(w.epoch))
-            .instrument(tracing::info_span!(target: "cp.operation", "runner.start"))
+            .instrument(tracing::info_span!(target: "cp.operation", "runner.boot_box"))
             .await;
         drop(permit);
         if started.is_ok() {
@@ -735,7 +779,12 @@ impl State {
         )
     }
     async fn cleanup_create(&self, id: &str, code: &'static str) -> Finish {
-        if matches!(self.destroy(id).await, Finish::Removed) {
+        if matches!(
+            self.destroy(id)
+                .instrument(tracing::info_span!(target: "cp.operation", "runner.cleanup"))
+                .await,
+            Finish::Removed
+        ) {
             Finish::Failed(code)
         } else {
             Finish::Uncertain(code)

@@ -661,7 +661,9 @@ impl RuntimeImpl {
         loop {
             if let Some(name) = &name {
                 let observed_epoch = self.sync_state.read().unwrap().removal_epoch;
-                if let Some((config, state)) = self.box_manager.box_by_name(name)? {
+                if let Some((config, state)) = boot_span!("inventory.lookup_name")
+                    .in_scope(|| self.box_manager.box_by_name(name))?
+                {
                     if reuse_existing {
                         let Some(adopted) = self.adopt_existing_box_if_epoch(
                             &options,
@@ -710,7 +712,9 @@ impl RuntimeImpl {
                 // A concurrent creator may have claimed this name since the initial lookup.
                 if reuse_existing && let Some(name) = &name {
                     let observed_epoch = self.sync_state.read().unwrap().removal_epoch;
-                    if let Some((config, state)) = self.box_manager.box_by_name(name)? {
+                    if let Some((config, state)) = boot_span!("inventory.lookup_name")
+                        .in_scope(|| self.box_manager.box_by_name(name))?
+                    {
                         let Some(adopted) = self.adopt_existing_box_if_epoch(
                             &options,
                             config,
@@ -744,8 +748,8 @@ impl RuntimeImpl {
                     Some(pair) => break pair,
                     None => {
                         persist_epoch = self.sync_state.read().unwrap().removal_epoch;
-                        let Some((fresh_config, fresh_state)) =
-                            self.box_manager.box_by_id(&box_id)?
+                        let Some((fresh_config, fresh_state)) = boot_span!("inventory.reload")
+                            .in_scope(|| self.box_manager.box_by_id(&box_id))?
                         else {
                             return Err(BoxliteError::NotFound(box_id.to_string()));
                         };
@@ -1973,8 +1977,10 @@ impl RuntimeImpl {
         mode: crate::volumes::VolumeReferenceMode,
         clone_dependency: Option<CloneDependency>,
     ) -> BoxliteResult<()> {
-        let id = self.lock_manager.allocate()?;
-        if let Err(e) = self.disk_lock_manager.allocate_and_retrieve(id) {
+        let id = boot_span!("inventory.allocate_lock").in_scope(|| self.lock_manager.allocate())?;
+        if let Err(e) = boot_span!("inventory.allocate_disk_lock")
+            .in_scope(|| self.disk_lock_manager.allocate_and_retrieve(id))
+        {
             tracing::warn!(lock_id = %id, error = %e,
                 "Retaining lifecycle ID to prevent reuse against residual disk locks; recovery required");
             return Err(e);
@@ -1993,7 +1999,9 @@ impl RuntimeImpl {
                 )
             })
             .unwrap_or((None, None));
+        let persist = boot_span!("inventory.persist");
         let persist_task = tokio::task::spawn_blocking(move || {
+            let _entered = persist.enter();
             let _runtime = runtime;
             let _source_admission = source_admission;
             let result = match base_disk_id {
@@ -2030,6 +2038,7 @@ impl RuntimeImpl {
 
     /// A numeric ID stays unavailable until its disk namespace is clean.
     fn free_box_locks(&self, id: crate::lock::LockId) {
+        let _span = boot_span!("inventory.free_locks").entered();
         if let Err(e) = self.disk_lock_manager.free(id) {
             tracing::warn!(lock_id = %id, error = %e,
                 "Retaining lifecycle ID to prevent reuse against residual disk locks; recovery required");
@@ -2594,6 +2603,12 @@ fn reject_local_unsupported_options(options: &BoxOptions) -> BoxliteResult<()> {
     Ok(())
 }
 
+#[tracing::instrument(
+    target = "boxlite.boot",
+    level = "debug",
+    name = "inventory.validate",
+    skip_all
+)]
 async fn sanitize_local_options(
     features: &ExperimentalFeatures,
     options: BoxOptions,

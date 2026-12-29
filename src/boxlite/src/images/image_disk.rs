@@ -13,6 +13,7 @@ use std::sync::{Arc, LazyLock, Weak};
 
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::Mutex as AsyncMutex;
+use tracing::Instrument;
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
@@ -157,7 +158,10 @@ impl ImageDiskManager {
                 flight
             })
         };
-        let guard = flight.lock_owned().await;
+        let guard = flight
+            .lock_owned()
+            .instrument(boot_span!("container_disk.wait_build"))
+            .await;
         // A preceding caller may have installed the disk while we waited.
         if let Some(disk) = self.find(digest)? {
             return Ok(disk);
@@ -166,10 +170,13 @@ impl ImageDiskManager {
         let build = build(self.clone(), digest.to_owned());
         // Keep both the build (including its staging directory) and the lock
         // alive if the requesting task is cancelled during mkfs.
-        tokio::spawn(async move {
-            let _guard = guard;
-            build.await
-        })
+        tokio::spawn(
+            async move {
+                let _guard = guard;
+                build.await
+            }
+            .instrument(boot_span!("container_disk.build")),
+        )
         .await
         .map_err(|e| BoxliteError::Internal(format!("Image disk build task failed: {e}")))?
     }
@@ -177,6 +184,7 @@ impl ImageDiskManager {
     /// Look up a cached disk by image digest. One stat on the cache slot
     /// verifies the file has not been removed, replaced, or resized.
     fn find(&self, digest: &str) -> BoxliteResult<Option<Arc<ImageDiskInfo>>> {
+        let _lookup = boot_span!("container_disk.lookup_base").entered();
         let cached = self.disk_info.read().get(digest).cloned();
         if let Some(ref info) = cached
             && info.still_matches()
@@ -240,31 +248,38 @@ impl ImageDiskManager {
         digest: &str,
     ) -> BoxliteResult<Arc<ImageDiskInfo>> {
         // All work happens in a temp directory (staged)
-        let temp = tempfile::tempdir_in(&self.temp_dir).map_err(|e| {
-            BoxliteError::Storage(format!(
-                "Failed to create temp directory in {}: {}",
-                self.temp_dir.display(),
-                e
-            ))
-        })?;
+        let temp = boot_span!("container_disk.temp_dir")
+            .in_scope(|| tempfile::tempdir_in(&self.temp_dir))
+            .map_err(|e| {
+                BoxliteError::Storage(format!(
+                    "Failed to create temp directory in {}: {}",
+                    self.temp_dir.display(),
+                    e
+                ))
+            })?;
 
         // Extract image layers to merged directory
         let merged_path = temp.path().join("merged");
-        let prepared = RootfsBuilder::new().prepare(merged_path, image).await?;
+        let prepared = RootfsBuilder::new()
+            .prepare(merged_path, image)
+            .instrument(boot_span!("image.merge_layers"))
+            .await?;
 
         // Create ext4 from merged directory (blocking I/O)
         let temp_disk_path = temp.path().join("image.ext4");
         let prepared_path = prepared.path.clone();
         let disk_clone = temp_disk_path.clone();
         let reserve_bytes = self.reserve_bytes;
+        let span = boot_span!("container_disk.ext4");
         let temp_disk = tokio::task::spawn_blocking(move || {
+            let _entered = span.enter();
             create_ext4_from_dir(&prepared_path, &disk_clone, reserve_bytes)
         })
         .await
         .map_err(|e| BoxliteError::Internal(format!("Disk creation task failed: {}", e)))??;
 
         // Atomically install staged disk to cache
-        self.install(digest, temp_disk)
+        boot_span!("container_disk.install").in_scope(|| self.install(digest, temp_disk))
     }
 
     /// Atomically install a staged disk to the cache directory.
