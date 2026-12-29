@@ -1131,6 +1131,13 @@ async fn remove_clone_while_sibling_is_registering(moved: bool) {
     ));
     if moved {
         assert!(futures::poll!(&mut publish).is_pending());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while staged.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("staging directory should move before persistence reaches the locked registry");
     }
     assert_eq!(staged.exists(), !moved);
     bx.runtime.remove_box(clone.id(), false).unwrap();

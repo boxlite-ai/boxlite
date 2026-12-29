@@ -1678,7 +1678,7 @@ impl RuntimeImpl {
         use std::collections::HashSet;
 
         let timeout_duration = timeout_to_duration(timeout);
-        let deadline = timeout_duration.map(|d| tokio::time::Instant::now() + d);
+        let mut deadline = timeout_duration.map(|d| tokio::time::Instant::now() + d);
 
         // Even if already cancelled, wait for any in-flight rollbacks within the deadline.
         if self.shutdown_token.is_cancelled() {
@@ -1720,11 +1720,13 @@ impl RuntimeImpl {
         // Let any provision that passed its shutdown check finish (including
         // its blocking DB write) before sweeping persisted boxes. Otherwise a
         // late provision can publish after this shutdown snapshot was taken.
-        if self.wait_pending_provisions_async(deadline).await.is_err() {
+        let provisioning_timed_out = self.wait_pending_provisions_async(deadline).await.is_err();
+        if provisioning_timed_out {
             self.sync_cleanup_pending.store(true, Ordering::Release);
-            return Err(BoxliteError::Internal(
-                "Shutdown completed with errors: pending box provisioning: timeout".into(),
-            ));
+            // The provisioning wait may consume the whole shutdown budget.
+            // Give existing boxes a fresh budget to stop before returning the
+            // provisioning timeout to the caller.
+            deadline = timeout_duration.map(|duration| tokio::time::Instant::now() + duration);
         }
 
         // Collect all active non-detached boxes
@@ -1746,6 +1748,9 @@ impl RuntimeImpl {
         // When the DB is unavailable or times out, keep sync_cleanup_pending set
         // instead of failing shutdown() so in-memory active boxes and watchers
         // still drain (matches watcher_shutdown_reaps_child_after_failed_state_read).
+        if provisioning_timed_out {
+            errors.push("pending box provisioning: timeout".to_string());
+        }
         let box_manager = self.box_manager.clone();
         let sweep_task = tokio::task::spawn_blocking(move || box_manager.all_boxes(true));
         let sweep_result = if let Some(dl) = deadline {
@@ -1844,7 +1849,9 @@ impl RuntimeImpl {
         if self.wait_pending_provisions_async(deadline).await.is_err() {
             self.sync_cleanup_pending.store(true, Ordering::Release);
             tracing::warn!("Pending box provisioning timed out during shutdown");
-            errors.push("pending box provisioning: timeout".to_string());
+            if !provisioning_timed_out {
+                errors.push("pending box provisioning: timeout".to_string());
+            }
         }
 
         if errors.is_empty() {
