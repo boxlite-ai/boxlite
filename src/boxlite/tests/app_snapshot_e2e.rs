@@ -1754,6 +1754,16 @@ async fn app_snapshot_restore_full_checkpoint_export_e2e() {
     const PID_FILE: &str = "/tmp/app_snap_ckpt_pid";
     const TICK_FILE: &str = "/tmp/app_snap_ckpt_tick";
 
+    assert_eq!(
+        shell_output(
+            &home,
+            &box_a,
+            "awk '$2 == \"/dev/shm\" { print $3 }' /proc/mounts"
+        )
+        .await,
+        "tmpfs"
+    );
+
     shell_output(
         &home,
         &box_a,
@@ -1836,6 +1846,15 @@ async fn app_snapshot_restore_full_checkpoint_export_e2e() {
         DISK_SENTINEL_VALUE
     );
     assert_eq!(
+        shell_output(
+            &home,
+            &box_b,
+            "awk '$2 == \"/dev/shm\" { print $3 }' /proc/mounts"
+        )
+        .await,
+        "tmpfs"
+    );
+    assert_eq!(
         shell_output(&home, &box_b, &format!("cat {RAM_SENTINEL_PATH}")).await,
         RAM_SENTINEL_VALUE
     );
@@ -1845,6 +1864,15 @@ async fn app_snapshot_restore_full_checkpoint_export_e2e() {
         .parse()
         .expect("parse restored pid");
     assert_eq!(restored_pid, src_pid);
+    assert_eq!(
+        shell_output(
+            &home,
+            &box_b,
+            &format!("kill -0 {restored_pid} && [ -d \"/proc/{restored_pid}\" ] && printf alive")
+        )
+        .await,
+        "alive"
+    );
 
     let tick_base: u64 = shell_output(&home, &box_b, &format!("cat {TICK_FILE}"))
         .await

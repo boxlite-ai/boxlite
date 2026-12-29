@@ -71,37 +71,114 @@ fn private_readonly_regular(path: &Path) -> BoxliteResult<File> {
     Ok(file)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    modified: SystemTime,
+}
+
+impl FileStamp {
+    fn from_file(file: &File) -> BoxliteResult<Self> {
+        let meta = file.metadata()?;
+        Ok(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            modified: meta.modified()?,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 struct AllowedAppTemplateGen<'a> {
     template_root: &'a Path,
     gen_dir: &'a Path,
 }
 
+struct ValidatedAppTemplateGen {
+    roots_dir: PathBuf,
+    template_root_id: (u64, u64),
+    roots_dir_id: (u64, u64),
+    gen_dir_id: (u64, u64),
+    canonical_gen_dir: PathBuf,
+    root_qcow2_file: File,
+    root_qcow2_stamp: FileStamp,
+}
+
+struct PinnedAppTemplate {
+    template_root: PathBuf,
+    template_root_id: (u64, u64),
+    roots_dir: PathBuf,
+    roots_dir_id: (u64, u64),
+    gen_dir_id: (u64, u64),
+    state_stamp: FileStamp,
+    memory_stamp: FileStamp,
+    root_qcow2_stamp: FileStamp,
+}
+
+struct VerifiedAppTemplateDirs {
+    template_root_id: (u64, u64),
+    roots_dir_id: (u64, u64),
+    gen_dir_id: (u64, u64),
+    canonical_gen_dir: PathBuf,
+}
+
+fn verify_app_template_dirs(
+    template_root: &Path,
+    roots_dir: &Path,
+    gen_dir: &Path,
+) -> BoxliteResult<VerifiedAppTemplateDirs> {
+    if !template_root.is_absolute()
+        || !roots_dir.is_absolute()
+        || !gen_dir.is_absolute()
+        || !matches!(gen_dir.components().next_back(), Some(Component::Normal(_)))
+    {
+        return Err(invalid());
+    }
+    let root_fd = private_directory(template_root)?;
+    let roots_fd = private_directory(roots_dir)?;
+    let gen_fd = private_directory(gen_dir)?;
+    if roots_dir.parent() != Some(template_root)
+        || roots_dir.file_name() != Some(std::ffi::OsStr::new(TEMPLATE_ROOTS_DIR))
+    {
+        return Err(invalid());
+    }
+    let gen_parent = gen_dir.parent().ok_or_else(invalid)?;
+    let template_root_canonical = template_root.canonicalize()?;
+    let roots_canonical = roots_dir.canonicalize()?;
+    if roots_canonical.parent() != Some(template_root_canonical.as_path())
+        || gen_parent != roots_dir
+        || gen_parent.canonicalize()? != roots_canonical
+    {
+        return Err(invalid());
+    }
+    Ok(VerifiedAppTemplateDirs {
+        template_root_id: identity(&root_fd)?,
+        roots_dir_id: identity(&roots_fd)?,
+        gen_dir_id: identity(&gen_fd)?,
+        canonical_gen_dir: gen_dir.canonicalize()?,
+    })
+}
+
 fn validate_allowed_app_template_gen(
     allowed: AllowedAppTemplateGen<'_>,
-) -> BoxliteResult<(PathBuf, File)> {
-    if !allowed.template_root.is_absolute()
-        || !allowed.gen_dir.is_absolute()
-        || !matches!(
-            allowed.gen_dir.components().next_back(),
-            Some(Component::Normal(_))
-        )
-    {
-        return Err(invalid());
-    }
+) -> BoxliteResult<ValidatedAppTemplateGen> {
     let roots_dir = allowed.template_root.join(TEMPLATE_ROOTS_DIR);
-    private_directory(allowed.template_root)?;
-    private_directory(&roots_dir)?;
-    private_directory(allowed.gen_dir)?;
-    let gen_parent = allowed.gen_dir.parent().ok_or_else(invalid)?;
-    if gen_parent != roots_dir.as_path()
-        || gen_parent.canonicalize()? != roots_dir.canonicalize()?
-    {
-        return Err(invalid());
-    }
+    let dirs = verify_app_template_dirs(allowed.template_root, &roots_dir, allowed.gen_dir)?;
     let root_qcow2_file =
         private_readonly_regular(&allowed.gen_dir.join(TEMPLATE_ROOT_QCOW2_FILE))?;
-    Ok((allowed.gen_dir.canonicalize()?, root_qcow2_file))
+    let root_qcow2_stamp = FileStamp::from_file(&root_qcow2_file)?;
+    Ok(ValidatedAppTemplateGen {
+        roots_dir,
+        template_root_id: dirs.template_root_id,
+        roots_dir_id: dirs.roots_dir_id,
+        gen_dir_id: dirs.gen_dir_id,
+        canonical_gen_dir: dirs.canonical_gen_dir,
+        root_qcow2_file,
+        root_qcow2_stamp,
+    })
 }
 
 fn is_allowed_template_root_qcow2(path: &Path, canonical_gen_dir: &Path) -> BoxliteResult<bool> {
@@ -118,7 +195,7 @@ fn is_allowed_template_root_qcow2(path: &Path, canonical_gen_dir: &Path) -> Boxl
 struct PinnedCheckpoint {
     files: CheckpointFiles,
     dir: PathBuf,
-    is_app_template: bool,
+    app_template: Option<PinnedAppTemplate>,
     state_file: File,
     memory_file: File,
 }
@@ -237,25 +314,48 @@ impl LaunchDisks {
             }
             _ => return Err(invalid()),
         };
-        let allowed_root = validated_gen
-            .as_ref()
-            .map(|(_, (canonical_gen_dir, root_file))| (canonical_gen_dir.as_path(), root_file));
+        let allowed_root = validated_gen.as_ref().map(|(_, validated)| {
+            (
+                validated.canonical_gen_dir.as_path(),
+                &validated.root_qcow2_file,
+                validated.root_qcow2_stamp,
+            )
+        });
         let mut disks = Self::open_inner(layout, bases, guest_root_path, allowed_root)?;
         if let Some(files) = spec.checkpoint_restore.as_ref() {
-            let (dir, is_app_template, state_file, memory_file) =
-                if let Some((allowed, _)) = &validated_gen {
-                    private_directory(allowed.gen_dir)?;
+            let (dir, app_template, state_file, memory_file) =
+                if let Some((allowed, validated)) = &validated_gen {
+                    if identity(&private_directory(allowed.gen_dir)?)? != validated.gen_dir_id {
+                        return Err(invalid());
+                    }
+                    let state_file = private_readonly_regular(&files.state_path)?;
+                    let memory_file = private_readonly_regular(&files.memory_path)?;
+                    let (_, root_pinned) = disks.bases.first().ok_or_else(invalid)?;
+                    let root_qcow2_stamp = FileStamp::from_file(root_pinned)?;
+                    if root_qcow2_stamp != validated.root_qcow2_stamp {
+                        return Err(invalid());
+                    }
+                    let app_template = PinnedAppTemplate {
+                        template_root: allowed.template_root.to_owned(),
+                        template_root_id: validated.template_root_id,
+                        roots_dir: validated.roots_dir.clone(),
+                        roots_dir_id: validated.roots_dir_id,
+                        gen_dir_id: validated.gen_dir_id,
+                        state_stamp: FileStamp::from_file(&state_file)?,
+                        memory_stamp: FileStamp::from_file(&memory_file)?,
+                        root_qcow2_stamp,
+                    };
                     (
                         allowed.gen_dir.to_owned(),
-                        true,
-                        private_readonly_regular(&files.state_path)?,
-                        private_readonly_regular(&files.memory_path)?,
+                        Some(app_template),
+                        state_file,
+                        memory_file,
                     )
                 } else {
                     directory(&layout.checkpoint_dir())?;
                     (
                         layout.checkpoint_dir(),
-                        false,
+                        None,
                         regular(&files.state_path)?,
                         regular(&files.memory_path)?,
                     )
@@ -273,7 +373,7 @@ impl LaunchDisks {
             disks.checkpoint = Some(PinnedCheckpoint {
                 files: files.clone(),
                 dir,
-                is_app_template,
+                app_template,
                 state_file,
                 memory_file,
             });
@@ -294,7 +394,7 @@ impl LaunchDisks {
         layout: &BoxFilesystemLayout,
         bases: &Path,
         root: Option<&Path>,
-        allowed_root: Option<(&Path, &File)>,
+        allowed_root: Option<(&Path, &File, FileStamp)>,
     ) -> BoxliteResult<Self> {
         box_paths(layout)?;
         directory(bases)?;
@@ -325,7 +425,7 @@ impl LaunchDisks {
             None
         };
         let mut layers = Vec::new();
-        let mut next = qcow2::read_backing_file_path(&layout.disk_path())?;
+        let mut next = qcow2::read_backing_file_path_from_file(&vda, &layout.disk_path())?;
         if allowed_root.is_some() && next.is_none() {
             return Err(invalid());
         }
@@ -337,13 +437,15 @@ impl LaunchDisks {
                 return Err(invalid());
             }
             let file = if layers.is_empty()
-                && let Some((canonical_gen_dir, expected_root_file)) = allowed_root
+                && let Some((canonical_gen_dir, expected_root_file, expected_stamp)) = allowed_root
             {
                 if !is_allowed_template_root_qcow2(&path, canonical_gen_dir)? {
                     return Err(invalid());
                 }
                 let candidate = private_readonly_regular(&path)?;
-                if identity(&candidate)? != identity(expected_root_file)? {
+                if identity(&candidate)? != identity(expected_root_file)?
+                    || FileStamp::from_file(&candidate)? != expected_stamp
+                {
                     return Err(invalid());
                 }
                 candidate
@@ -360,8 +462,8 @@ impl LaunchDisks {
             if !seen.insert(identity(&file)?) {
                 return Err(invalid());
             }
-            next = if qcow2::has_qcow2_magic(&path)? {
-                qcow2::read_backing_file_path(&path)?
+            next = if qcow2::has_qcow2_magic_from_file(&file, &path)? {
+                qcow2::read_backing_file_path_from_file(&file, &path)?
             } else {
                 None
             };
@@ -424,12 +526,34 @@ impl LaunchDisks {
         }
         self.verify_disk_identities(layout)?;
         if let Some(ckpt) = &self.checkpoint {
-            if ckpt.is_app_template {
-                private_directory(&ckpt.dir)?;
-                if identity(&private_readonly_regular(&ckpt.files.state_path)?)?
-                    != identity(&ckpt.state_file)?
-                    || identity(&private_readonly_regular(&ckpt.files.memory_path)?)?
-                        != identity(&ckpt.memory_file)?
+            if let Some(app_tmpl) = &ckpt.app_template {
+                let dirs = verify_app_template_dirs(
+                    &app_tmpl.template_root,
+                    &app_tmpl.roots_dir,
+                    &ckpt.dir,
+                )?;
+                if dirs.template_root_id != app_tmpl.template_root_id
+                    || dirs.roots_dir_id != app_tmpl.roots_dir_id
+                    || dirs.gen_dir_id != app_tmpl.gen_dir_id
+                {
+                    return Err(invalid());
+                }
+                let state_file = private_readonly_regular(&ckpt.files.state_path)?;
+                let memory_file = private_readonly_regular(&ckpt.files.memory_path)?;
+                if identity(&state_file)? != identity(&ckpt.state_file)?
+                    || FileStamp::from_file(&state_file)? != app_tmpl.state_stamp
+                    || identity(&memory_file)? != identity(&ckpt.memory_file)?
+                    || FileStamp::from_file(&memory_file)? != app_tmpl.memory_stamp
+                {
+                    return Err(invalid());
+                }
+                let (root_path, root_pinned) = self.bases.first().ok_or_else(invalid)?;
+                if !is_allowed_template_root_qcow2(root_path, &dirs.canonical_gen_dir)? {
+                    return Err(invalid());
+                }
+                let root_qcow2_file = private_readonly_regular(root_path)?;
+                if identity(&root_qcow2_file)? != identity(root_pinned)?
+                    || FileStamp::from_file(&root_qcow2_file)? != app_tmpl.root_qcow2_stamp
                 {
                     return Err(invalid());
                 }
@@ -846,13 +970,16 @@ mod tests {
     #[test]
     fn regular_pin_rejects_app_template_backing_while_app_template_pin_accepts_and_flattens() {
         for use_image_store in [false, true] {
-            let fx = AppTemplateFixture::new(use_image_store);
+            let mut fx = AppTemplateFixture::new(use_image_store);
 
-            // Regular LaunchDisks::pin must stay strict and reject app-template backing.
+            // Regular LaunchDisks::pin must stay strict and reject app-template backing
+            // even when checkpoint_restore is None (isolating the backing-chain check).
+            let saved_ckpt = fx.spec.checkpoint_restore.take();
             assert!(
                 LaunchDisks::pin(&fx.spec, &fx.layout, &fx.bases_dir).is_err(),
                 "LaunchDisks::pin must reject template_root/roots/<gen>/root.qcow2"
             );
+            fx.spec.checkpoint_restore = saved_ckpt;
 
             let pinned = LaunchDisks::pin_for_app_template_restore(
                 &fx.spec,
@@ -1022,14 +1149,49 @@ mod tests {
             fx.layout.sockets().remove();
         }
 
-        // allowed_gen_dir not a direct child of template_root/roots.
+        // allowed_gen_dir not a direct child of template_root/roots (all other
+        // preconditions satisfied so only the direct-child check fails).
         {
-            let fx = AppTemplateFixture::new(false);
+            let mut fx = AppTemplateFixture::new(false);
             let nested = fx.roots_dir.join("nested").join("child");
             fs::create_dir_all(&nested).unwrap();
             fs::set_permissions(nested.parent().unwrap(), fs::Permissions::from_mode(0o700))
                 .unwrap();
             fs::set_permissions(&nested, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let nested_root = nested.join(TEMPLATE_ROOT_QCOW2_FILE);
+            let _ = Qcow2Helper::create_cow_child_disk(
+                &fx.base_path,
+                BackingFormat::Raw,
+                &nested_root,
+                256 * 1024,
+            )
+            .unwrap()
+            .leak();
+            fs::set_permissions(&nested_root, fs::Permissions::from_mode(0o400)).unwrap();
+            fs::write(nested.join(STATE_FILENAME), b"state-bytes").unwrap();
+            fs::write(nested.join(MEMORY_FILENAME), b"memory-bytes").unwrap();
+            fs::set_permissions(
+                nested.join(STATE_FILENAME),
+                fs::Permissions::from_mode(0o400),
+            )
+            .unwrap();
+            fs::set_permissions(
+                nested.join(MEMORY_FILENAME),
+                fs::Permissions::from_mode(0o400),
+            )
+            .unwrap();
+            fs::remove_file(fx.layout.disk_path()).unwrap();
+            let _ = Qcow2Helper::create_cow_child_disk(
+                &nested_root,
+                BackingFormat::Qcow2,
+                &fx.layout.disk_path(),
+                256 * 1024,
+            )
+            .unwrap()
+            .leak();
+            fx.spec.checkpoint_restore = Some(CheckpointFiles::in_dir(&nested));
+
             assert!(
                 LaunchDisks::pin_for_app_template_restore(
                     &fx.spec,
@@ -1112,6 +1274,118 @@ mod tests {
                 )
                 .is_err(),
                 "must reject unmanaged backing below root.qcow2"
+            );
+            fx.layout.sockets().remove();
+        }
+    }
+
+    #[test]
+    fn app_template_bind_rejects_tampered_dirs_and_files() {
+        // Directory mode broadened to 0755 after pin.
+        for pick in 0..3 {
+            let fx = AppTemplateFixture::new(false);
+            PidFileWriter::at(&fx.layout.pid_file_path())
+                .unwrap()
+                .write_shim(&ShimPidRecord::current())
+                .unwrap();
+            let pinned = LaunchDisks::pin_for_app_template_restore(
+                &fx.spec,
+                &fx.layout,
+                &fx.bases_dir,
+                &fx.template_root,
+                &fx.gen_dir,
+            )
+            .expect("pin valid fixture");
+            let dir = match pick {
+                0 => &fx.template_root,
+                1 => &fx.roots_dir,
+                _ => &fx.gen_dir,
+            };
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                pinned.bind(&fx.layout, std::process::id()).is_err(),
+                "bind must reject 0755 dir pick={pick}"
+            );
+            fx.layout.sockets().remove();
+        }
+
+        // File mode broadened to 0644 after pin.
+        for filename in [TEMPLATE_ROOT_QCOW2_FILE, STATE_FILENAME, MEMORY_FILENAME] {
+            let fx = AppTemplateFixture::new(false);
+            PidFileWriter::at(&fx.layout.pid_file_path())
+                .unwrap()
+                .write_shim(&ShimPidRecord::current())
+                .unwrap();
+            let pinned = LaunchDisks::pin_for_app_template_restore(
+                &fx.spec,
+                &fx.layout,
+                &fx.bases_dir,
+                &fx.template_root,
+                &fx.gen_dir,
+            )
+            .expect("pin valid fixture");
+            fs::set_permissions(fx.gen_dir.join(filename), fs::Permissions::from_mode(0o644))
+                .unwrap();
+            assert!(
+                pinned.bind(&fx.layout, std::process::id()).is_err(),
+                "bind must reject 0644 on {filename}"
+            );
+            fx.layout.sockets().remove();
+        }
+
+        // File replaced with a new inode after pin (even keeping 0400 and identical bytes).
+        for filename in [TEMPLATE_ROOT_QCOW2_FILE, STATE_FILENAME, MEMORY_FILENAME] {
+            let fx = AppTemplateFixture::new(false);
+            PidFileWriter::at(&fx.layout.pid_file_path())
+                .unwrap()
+                .write_shim(&ShimPidRecord::current())
+                .unwrap();
+            let pinned = LaunchDisks::pin_for_app_template_restore(
+                &fx.spec,
+                &fx.layout,
+                &fx.bases_dir,
+                &fx.template_root,
+                &fx.gen_dir,
+            )
+            .expect("pin valid fixture");
+            let target = fx.gen_dir.join(filename);
+            let bytes = fs::read(&target).unwrap();
+            let replacement = fx.gen_dir.join(format!("{filename}.new"));
+            fs::write(&replacement, &bytes).unwrap();
+            fs::set_permissions(&replacement, fs::Permissions::from_mode(0o400)).unwrap();
+            fs::rename(&replacement, &target).unwrap();
+            assert!(
+                pinned.bind(&fx.layout, std::process::id()).is_err(),
+                "bind must reject replaced inode on {filename}"
+            );
+            fx.layout.sockets().remove();
+        }
+
+        // gen_dir replaced with a new directory inode after pin.
+        {
+            let fx = AppTemplateFixture::new(false);
+            PidFileWriter::at(&fx.layout.pid_file_path())
+                .unwrap()
+                .write_shim(&ShimPidRecord::current())
+                .unwrap();
+            let pinned = LaunchDisks::pin_for_app_template_restore(
+                &fx.spec,
+                &fx.layout,
+                &fx.bases_dir,
+                &fx.template_root,
+                &fx.gen_dir,
+            )
+            .expect("pin valid fixture");
+            let backup_gen = fx.roots_dir.join("backup-gen");
+            fs::rename(&fx.gen_dir, &backup_gen).unwrap();
+            fs::create_dir(&fx.gen_dir).unwrap();
+            fs::set_permissions(&fx.gen_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            for filename in [TEMPLATE_ROOT_QCOW2_FILE, STATE_FILENAME, MEMORY_FILENAME] {
+                fs::rename(backup_gen.join(filename), fx.gen_dir.join(filename)).unwrap();
+            }
+            assert!(
+                pinned.bind(&fx.layout, std::process::id()).is_err(),
+                "bind must reject replaced gen_dir inode"
             );
             fx.layout.sockets().remove();
         }

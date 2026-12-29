@@ -1036,7 +1036,7 @@ impl Drop for StagingDirCleanup {
 fn copy_file_create_new(src: &Path, dst: &Path) -> io::Result<u64> {
     use std::io::{Read, Seek, SeekFrom, Write};
 
-    const CHUNK_SIZE: usize = 64 * 1024;
+    const CHUNK_SIZE: usize = 4096;
     let mut src_file = File::open(src)?;
     let mut dst_file = OpenOptions::new().write(true).create_new(true).open(dst)?;
     let result = (|| -> io::Result<u64> {

@@ -2180,9 +2180,20 @@ fn copy_file_create_new_preserves_sparse_holes_and_trailing_zeros_exact_bytes() 
     fs::write(&src, &payload).unwrap();
 
     let copied = copy_file_create_new(&src, &dst).unwrap();
+    let dst_meta = fs::metadata(&dst).unwrap();
     assert_eq!(copied, payload.len() as u64);
-    assert_eq!(fs::metadata(&dst).unwrap().len(), payload.len() as u64);
+    assert_eq!(dst_meta.len(), payload.len() as u64);
     assert_eq!(fs::read(&dst).unwrap(), payload);
+    // APFS on macOS reports full physical blocks after writing bytes followed by
+    // `seek`/`set_len`, so check `MetadataExt::blocks()` on Linux (matching
+    // `shared::tar::tests::sparse_files_land_with_their_holes`).
+    #[cfg(target_os = "linux")]
+    assert!(
+        dst_meta.blocks() * 512 < dst_meta.len(),
+        "expected sparse destination with fewer allocated blocks ({} * 512) than logical size ({})",
+        dst_meta.blocks(),
+        dst_meta.len()
+    );
 
     // Must reject overwriting an existing destination (`create_new(true)`).
     let err = copy_file_create_new(&src, &dst).unwrap_err();
@@ -2193,4 +2204,16 @@ fn copy_file_create_new_preserves_sparse_holes_and_trailing_zeros_exact_bytes() 
     let clean_dst = dir.path().join("clean-dst.bin");
     assert!(copy_file_create_new(&missing_src, &clean_dst).is_err());
     assert!(!clean_dst.exists());
+
+    // A source read failure after `dst` is created (opening a directory succeeds on
+    // Unix, then `read()` fails with EISDIR) must remove the partially created target.
+    #[cfg(unix)]
+    {
+        let src_dir = dir.path().join("src-dir");
+        let cleanup_dst = dir.path().join("cleanup-dst.bin");
+        fs::create_dir(&src_dir).unwrap();
+        let err = copy_file_create_new(&src_dir, &cleanup_dst).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EISDIR));
+        assert!(!cleanup_dst.exists());
+    }
 }

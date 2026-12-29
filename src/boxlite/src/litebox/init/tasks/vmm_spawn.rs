@@ -205,6 +205,7 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
         };
 
         let mut deferred_disk: Option<crate::disk::Disk> = None;
+        let mut bound_checkpoint_disks: Option<crate::litebox::checkpoint::RunningDisks> = None;
         let mut persist_deferred_after_vm = false;
         let mut skip_ready_wait = false;
         let mut skip_guest_init = false;
@@ -273,6 +274,7 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
                 .await?
             };
             deferred_disk = outcome.disk;
+            bound_checkpoint_disks = outcome.bound_checkpoint_disks;
             if let Some(pinned) = outcome.pinned_disks {
                 disks = Some(pinned);
             }
@@ -303,7 +305,9 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
         let pid = vm.pid();
         ctx.guard.set_vm(vm);
         ctx.ready_listener = ready_listener;
-        if let Some(disks) = disks {
+        if let Some(bound) = bound_checkpoint_disks {
+            ctx.guard.checkpoint_disks = Some(bound);
+        } else if let Some(disks) = disks {
             ctx.guard.checkpoint_disks = disks.bind(&inputs.layout, pid).ok();
         }
         if inputs.checkpoint_restore {
@@ -1154,13 +1158,14 @@ fn build_app_restore_outcome(
     vm: VmHandle,
     persistent_disk: crate::disk::Disk,
     restored_cid: ContainerID,
-    pinned_disks: Option<crate::litebox::checkpoint::LaunchDisks>,
+    bound_checkpoint_disks: Option<crate::litebox::checkpoint::RunningDisks>,
 ) -> AppSpawnOutcome {
     AppSpawnOutcome {
         vm,
         ready_listener: None,
         disk: Some(persistent_disk),
-        pinned_disks,
+        pinned_disks: None,
+        bound_checkpoint_disks,
         // `record_app_restore_launch` already atomically persisted
         // `container_id`, `rootfs_initialized`, and `resolved_image` before
         // launching the restore shim; re-persisting after Ready could race
@@ -1180,6 +1185,9 @@ struct AppSpawnOutcome {
     /// Cold-boot paths mark it persistent before `persist_rootfs_initialized` and leave this `None`.
     disk: Option<crate::disk::Disk>,
     pinned_disks: Option<crate::litebox::checkpoint::LaunchDisks>,
+    /// Pre-bound running checkpoint disks from app-template restore so
+    /// `VmmSpawnTask::run` never silently swallows a bind error via `.ok()`.
+    bound_checkpoint_disks: Option<crate::litebox::checkpoint::RunningDisks>,
     persist_after_vm: bool,
     skip_ready_wait: bool,
     skip_guest_init: bool,
@@ -1552,6 +1560,7 @@ async fn spawn_cold_from_base_disk(
         ready_listener,
         disk: None,
         pinned_disks,
+        bound_checkpoint_disks: None,
         persist_after_vm: false,
         skip_ready_wait: false,
         skip_guest_init: false,
@@ -1883,6 +1892,28 @@ async fn validate_aggregate_exports_async(
     })?
 }
 
+async fn bind_app_restore_checkpoint_disks(
+    spawn: &AppSpawnContext<'_>,
+    disk_path: &std::path::Path,
+    vm: &VmHandle,
+    jailer_enabled: bool,
+    key: &str,
+    pinned_disks: crate::litebox::checkpoint::LaunchDisks,
+) -> Result<crate::litebox::checkpoint::RunningDisks, RestoreFailure> {
+    match pinned_disks.bind(&spawn.inputs.layout, vm.pid()) {
+        Ok(running) => Ok(running),
+        Err(err) => {
+            tracing::warn!(
+                box_id = %spawn.box_id,
+                key = %key,
+                error = %err,
+                "App snapshot checkpoint disk bind failed; stopping restored VM for cold-boot fallback"
+            );
+            Err(stop_and_fail_app_restore(spawn, disk_path, vm, jailer_enabled, err).await)
+        }
+    }
+}
+
 async fn try_restore_from_app_template(
     spawn: &AppSpawnContext<'_>,
     template_root: &std::path::Path,
@@ -1999,6 +2030,26 @@ async fn try_restore_from_app_template(
     };
     let start_restore_ms = spawn_start.elapsed().as_millis();
 
+    // Bind checkpoint disks before `wait_for_guest_ready` / `Container.PostRestore`
+    // so a bind failure cleanly stops the restore VM and falls back to cold boot
+    // without risking writable host-mount side effects or silently losing export capability.
+    let bound_checkpoint_disks = match bind_app_restore_checkpoint_disks(
+        spawn,
+        &disk_path,
+        &vm,
+        jailer_enabled,
+        &meta.key,
+        pinned_disks,
+    )
+    .await
+    {
+        Ok(running) => running,
+        Err(failure) => {
+            drop(persistent_disk);
+            return Err(failure);
+        }
+    };
+
     let ready_wait_start = std::time::Instant::now();
     if let Err(err) = super::guest_connect::wait_for_guest_ready(
         ready_listener,
@@ -2077,7 +2128,7 @@ async fn try_restore_from_app_template(
         vm,
         persistent_disk,
         restored_cid,
-        Some(pinned_disks),
+        Some(bound_checkpoint_disks),
     ))
 }
 
@@ -3869,7 +3920,7 @@ mod tests {
     }
 
     #[test]
-    fn build_app_restore_outcome_preserves_pinned_disks() {
+    fn build_app_restore_outcome_preserves_bound_checkpoint_disks() {
         use crate::disk::BackingFormat;
         use crate::runtime::layout::FsLayoutConfig;
         use std::os::unix::fs::PermissionsExt;
@@ -3959,18 +4010,210 @@ mod tests {
         let (mut child, vm) =
             crate::vmm::controller::stand_in_shim(&layout, &box_id, VmmKind::Native);
         let pid = child.id();
+        let bound = pinned
+            .bind(&layout, pid)
+            .expect("pinned disks must bind to running shim");
         let disk = crate::disk::Disk::new(layout.disk_path(), crate::disk::DiskFormat::Qcow2, true);
-        let outcome = build_app_restore_outcome(vm, disk, ContainerID::new(), Some(pinned));
-        let bound = outcome
-            .pinned_disks
-            .expect("build_app_restore_outcome must retain pinned_disks")
-            .bind(&layout, pid);
+        let outcome = build_app_restore_outcome(vm, disk, ContainerID::new(), Some(bound));
+        assert!(
+            outcome.pinned_disks.is_none(),
+            "app restore outcome must not defer bind to VmmSpawnTask::run"
+        );
+        let retained = outcome
+            .bound_checkpoint_disks
+            .expect("build_app_restore_outcome must retain bound_checkpoint_disks");
+        let confirmed = retained.confirm(&layout, pid);
         let _ = child.kill();
         let _ = child.wait();
         assert!(
-            bound.is_ok(),
-            "pinned disks retained by outcome must bind to running shim: {:?}",
-            bound.err()
+            confirmed.is_ok(),
+            "retained bound checkpoint disks must confirm live shim: {:?}",
+            confirmed.err()
+        );
+        layout.sockets().remove();
+    }
+
+    #[tokio::test]
+    async fn bind_app_restore_checkpoint_disks_fails_and_falls_back_on_bind_error() {
+        use crate::disk::BackingFormat;
+        use crate::litebox::init::types::{ContainerBaseDisk, InitPipelineContext};
+        use crate::runtime::layout::FsLayoutConfig;
+        use crate::runtime::options::BoxliteOptions;
+        use crate::runtime::rt_impl::RuntimeImpl;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let home = dir.path();
+        let runtime_home = home.join("runtime");
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: runtime_home.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let bases_dir = runtime.layout.bases_dir();
+        std::fs::create_dir_all(&bases_dir).unwrap();
+        let base_path = bases_dir.join("base.ext4");
+        std::fs::write(&base_path, vec![0u8; 65536]).unwrap();
+
+        let template_root = runtime_home.join("app-snapshots");
+        let roots_dir = template_root.join(super::super::snapshot_template::TEMPLATE_ROOTS_DIR);
+        let gen_dir = roots_dir.join("app-v1-testkey-bindfail");
+        std::fs::create_dir_all(&gen_dir).unwrap();
+        std::fs::set_permissions(&template_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&roots_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&gen_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let root_qcow2 = gen_dir.join(super::super::snapshot_template::TEMPLATE_ROOT_QCOW2_FILE);
+        let _ = crate::disk::Qcow2Helper::create_cow_child_disk(
+            &base_path,
+            BackingFormat::Raw,
+            &root_qcow2,
+            65536,
+        )
+        .unwrap()
+        .leak();
+        std::fs::set_permissions(&root_qcow2, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let ckpt_files = crate::vmm::CheckpointFiles::in_dir(&gen_dir);
+        std::fs::write(&ckpt_files.state_path, b"state").unwrap();
+        std::fs::write(&ckpt_files.memory_path, b"memory").unwrap();
+        std::fs::set_permissions(
+            &ckpt_files.state_path,
+            std::fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &ckpt_files.memory_path,
+            std::fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+
+        let box_id = crate::runtime::id::BoxIDMint::mint();
+        let layout = BoxFilesystemLayout::new(
+            runtime.layout.boxes_dir().join(box_id.as_str()),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        layout.prepare().unwrap();
+        let _ = crate::disk::Qcow2Helper::create_cow_child_disk(
+            &root_qcow2,
+            BackingFormat::Qcow2,
+            &layout.disk_path(),
+            65536,
+        )
+        .unwrap()
+        .leak();
+        let container_id = ContainerID::new();
+        let config = crate::litebox::config::BoxConfig {
+            id: box_id.clone(),
+            name: None,
+            created_at: chrono::Utc::now(),
+            container: crate::litebox::config::ContainerRuntimeConfig {
+                id: container_id.clone(),
+            },
+            options: BoxOptions::default(),
+            engine_kind: VmmKind::Native,
+            box_home: layout.root().to_path_buf(),
+        };
+        runtime
+            .box_manager
+            .add_box(&config, &crate::litebox::state::BoxState::new())
+            .unwrap();
+
+        let mut spec = crate::vmm::tests::instance_spec();
+        spec.engine = VmmKind::Native;
+        spec.box_id = box_id.to_string();
+        spec.exit_file = layout.exit_file_path();
+        spec.guest_rootfs = None;
+        spec.transport = BoxTransport::unix(layout.sockets().box_sock());
+        spec.ready_transport = BoxTransport::unix(layout.sockets().ready_sock());
+        spec.block_devices = crate::vmm::BlockDevices::new();
+        spec.block_devices.add(crate::vmm::BlockDevice {
+            block_id: "vda".into(),
+            disk_path: layout.disk_path(),
+            read_only: false,
+            format: crate::vmm::DiskFormat::Qcow2,
+        });
+        spec.checkpoint_restore = Some(ckpt_files);
+
+        let pinned = crate::litebox::checkpoint::LaunchDisks::pin_for_app_template_restore(
+            &spec,
+            &layout,
+            &bases_dir,
+            &template_root,
+            &gen_dir,
+        )
+        .expect("pin app template disks");
+
+        let (mut child, vm) =
+            crate::vmm::controller::stand_in_shim(&layout, &box_id, VmmKind::Native);
+        // Tamper with gen_dir permissions after pin so bind() must fail.
+        std::fs::set_permissions(&gen_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut init_ctx = InitPipelineContext::new(config, runtime.clone(), false, false, None);
+        init_ctx.guard.disarm();
+        let ctx = std::sync::Arc::new(tokio::sync::Mutex::new(init_ctx));
+        let disk_path = layout.disk_path();
+        let inputs = VmmSpawnInputs {
+            outbound_policy: None,
+            options: BoxOptions::default(),
+            layout: layout.clone(),
+            container_image_config: Some(ContainerImageConfig::default()),
+            prepared_kernel: None,
+            boot_assets_deferred: false,
+            container_disk_path: disk_path.clone(),
+            container_base_disk: None,
+            container_id,
+            engine_kind: VmmKind::Native,
+            runtime,
+            reuse_rootfs: false,
+            checkpoint_restore: false,
+            checkpoint_restore_guest_rootfs: None,
+            never_started: false,
+            persisted_disk_resized: false,
+            auto_start: true,
+            skip_app_snapshot: false,
+        };
+        let base_disk = ContainerBaseDisk {
+            base_disk_path: base_path,
+            disk_virtual_size: 65536,
+            image_manifest_digest: "sha256:abc".into(),
+            resolved_image: None,
+            template_image_config: ContainerImageConfig::default(),
+        };
+        let spawn = AppSpawnContext {
+            ctx: &ctx,
+            box_id: &box_id,
+            base_disk: &base_disk,
+            inputs: &inputs,
+        };
+
+        let result = bind_app_restore_checkpoint_disks(
+            &spawn,
+            &disk_path,
+            &vm,
+            false,
+            "app-v1-testkey",
+            pinned,
+        )
+        .await;
+        let _ = child.wait();
+        match result {
+            Err(RestoreFailure::CanFallback(err)) => {
+                assert!(
+                    err.to_string()
+                        .contains("unverified VM checkpoint generation"),
+                    "unexpected bind error: {err}"
+                );
+            }
+            Ok(_) => panic!("bind failure must not succeed"),
+            Err(RestoreFailure::PostRestoreFailed(e)) => {
+                panic!("unexpected PostRestoreFailed: {e}")
+            }
+            Err(RestoreFailure::StopFailed(e)) => panic!("unexpected StopFailed: {e}"),
+        }
+        assert!(
+            !disk_path.exists(),
+            "failed bind must stop VM and retire attempt disk"
         );
         layout.sockets().remove();
     }

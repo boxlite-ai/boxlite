@@ -463,9 +463,13 @@ builder box, and returns an error without publishing a template.
   `plugged_hotplug_mib == 0`, and `retained_empty_mib == 0`); otherwise
   `resize()` returns `InvalidState`.
 - **Full checkpoint export:** boxes restored from an application snapshot
-  cannot currently be re-exported as full memory checkpoint archives
-  (`ExportOptions::full()`), because their backing chain includes the
-  template directory outside `bases/` and `images/disk-images/`.
+  support full memory checkpoint export (`ExportOptions::full()`). Launch pins
+  and re-verifies the private template generation directory
+  (`roots/{key}-{gen_uuid}/`, mode `0700`, with `0400` `root.qcow2`, `state`,
+  and `memory`), binds the verified generation before `Container.PostRestore`
+  (falling back to cold boot on bind failure), and flattens
+  `top -> root.qcow2 -> base_disk` into a standalone `disk.qcow2` so the
+  exported archive is independent of `app-snapshots/`.
 
 ## Full memory checkpoint E2E tests
 
