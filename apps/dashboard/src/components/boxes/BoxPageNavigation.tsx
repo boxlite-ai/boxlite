@@ -9,7 +9,7 @@ import { TabIcon } from '@/components/ui/TabIcon'
 import { cn } from '@/lib/utils'
 import { generatePath, Link } from 'react-router-dom'
 
-export type BoxView = 'overview' | 'terminal' | 'metrics' | 'audit'
+export type BoxView = 'overview' | 'terminal' | 'metrics' | 'logs' | 'audit'
 
 export function BoxPageNavigation({
   boxId,
@@ -36,6 +36,7 @@ export function BoxPageNavigation({
           { page: 'overview', label: 'Overview', path: RoutePath.BOX_DETAILS, icon: 'overview' },
           { page: 'terminal', label: 'Terminal', path: RoutePath.BOX_TERMINAL, icon: 'terminal' },
           { page: 'metrics', label: 'Metrics', path: RoutePath.BOX_METRICS, icon: 'chart' },
+          { page: 'logs', label: 'Logs', path: RoutePath.BOX_LOGS, icon: 'list' },
           { page: 'audit', label: 'Audit', path: RoutePath.BOX_AUDIT, icon: 'document' },
         ] as const
       )

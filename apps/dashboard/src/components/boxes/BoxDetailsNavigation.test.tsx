@@ -170,6 +170,7 @@ describe('BoxTerminal page', () => {
       ['Overview', null],
       ['Terminal', 'page'],
       ['Metrics', null],
+      ['Logs', null],
       ['Audit', null],
     ])
     await act(async () =>
@@ -385,8 +386,8 @@ describe('BoxTerminal page', () => {
   )
 
   it.each([
-    ['omits', false, true, ['Overview', 'Terminal', 'Metrics']],
-    ['shows', true, false, ['Overview', 'Terminal', 'Metrics', 'Audit']],
+    ['omits', false, true, ['Overview', 'Terminal', 'Metrics', 'Logs']],
+    ['shows', true, false, ['Overview', 'Terminal', 'Metrics', 'Logs', 'Audit']],
   ] as const)(
     '%s the Audit tab when audit read is %s and Box write is %s',
     async (_, canReadAuditLogs, writable, expected) => {

@@ -66,6 +66,7 @@ import {
 
 const BILLING_API_URL = `${window.location.origin}/api/billing`
 const API_URL = import.meta.env.VITE_API_URL
+const MOCK_LOGS_ANCHOR_MS = Date.now()
 // Keep startup arguments on detail reads, outside the shared list fixtures.
 const startupByBox = new Map<string, Pick<Box, 'entrypoint' | 'cmd' | 'exitCode'>>([
   ['mock-box-running', { entrypoint: ['python'], cmd: ['server.py', '--port', '3000'] }],
@@ -276,6 +277,274 @@ export const handlers = [
         tx_bytes_per_second: 65_000 + (i % 4) * 30_000,
       })),
     )
+  }),
+  http.get(`${API_URL}/box/:boxId/logs`, ({ params, request }) => {
+    const searchParams = new URL(request.url).searchParams
+    const boxId = String(params.boxId)
+    const sourceFilter = searchParams.get('source')
+    const streamFilter = searchParams.get('stream')
+    const execFilter = searchParams.get('executionId')
+    const fromMs = Number(searchParams.get('from'))
+    const toMs = Number(searchParams.get('to'))
+    const ts = (offsetSec: number) => new Date(MOCK_LOGS_ANCHOR_MS - offsetSec * 1000).toISOString()
+
+    const matches = (r: { timestamp: string; source: string; stream: string; executionId: string }) => {
+      const t = Date.parse(r.timestamp)
+      if (Number.isFinite(fromMs) && t < fromMs) return false
+      if (Number.isFinite(toMs) && t > toMs) return false
+      if (sourceFilter && r.source !== sourceFilter) return false
+      if (streamFilter && r.stream !== streamFilter) return false
+      if (execFilter && r.executionId !== execFilter) return false
+      return true
+    }
+
+    // Empty state demo on creating/pulling box
+    if (boxId === 'mock-box-pulling') {
+      return HttpResponse.json({ items: [], hasMore: false })
+    }
+
+    // Stopped box: historical batch worker logs
+    if (boxId === 'mock-box-stopped' || boxId === 'mock-box-agent-2') {
+      const items = [
+        {
+          timestamp: ts(7200),
+          source: 'main',
+          stream: 'stdout',
+          executionId: '',
+          body: 'Starting batch-worker v1.8.0 (python 3.12.7)',
+        },
+        {
+          timestamp: ts(7195),
+          source: 'exec',
+          stream: 'stdout',
+          executionId: 'exec_01k8j2a9f',
+          body: '$ python3 -m jobs.export_parquet --date 2026-12-28',
+        },
+        {
+          timestamp: ts(7180),
+          source: 'exec',
+          stream: 'stdout',
+          executionId: 'exec_01k8j2a9f',
+          body: 'Read 142,880 rows from /data/events.parquet in 1.84s',
+        },
+        {
+          timestamp: ts(7174),
+          source: 'exec',
+          stream: 'stderr',
+          executionId: 'exec_01k8j2a9f',
+          body: 'DeprecationWarning: pyarrow.parquet.write_metadata will change in v18',
+        },
+        {
+          timestamp: ts(7160),
+          source: 'exec',
+          stream: 'stdout',
+          executionId: 'exec_01k8j2a9f',
+          body: 'Uploaded artifact s3://exports/2026-12-28.parquet (38.4 MiB) exit=0',
+        },
+        {
+          timestamp: ts(7155),
+          source: 'main',
+          stream: 'stdout',
+          executionId: '',
+          body: 'Received SIGTERM; draining worker and shutting down cleanly',
+        },
+      ].filter(matches)
+      return HttpResponse.json({ items, hasMore: false })
+    }
+
+    // Error box: crash stacktrace logs
+    if (boxId === 'mock-box-error') {
+      const items = [
+        {
+          timestamp: ts(900),
+          source: 'main',
+          stream: 'stdout',
+          executionId: '',
+          body: 'node dist/server.js --port 8080',
+        },
+        {
+          timestamp: ts(898),
+          source: 'main',
+          stream: 'stdout',
+          executionId: '',
+          body: 'Connecting to upstream redis://cache.internal:6379',
+        },
+        {
+          timestamp: ts(895),
+          source: 'main',
+          stream: 'stderr',
+          executionId: '',
+          body: 'Error: ECONNREFUSED 10.0.4.18:6379 (attempt 1/3)',
+        },
+        {
+          timestamp: ts(892),
+          source: 'main',
+          stream: 'stderr',
+          executionId: '',
+          body: 'Error: ECONNREFUSED 10.0.4.18:6379 (attempt 2/3)',
+        },
+        {
+          timestamp: ts(889),
+          source: 'main',
+          stream: 'stderr',
+          executionId: '',
+          body: 'FATAL: Redis unreachable after 3 retries — exiting with code 1',
+        },
+        {
+          timestamp: ts(889),
+          source: 'main',
+          stream: 'stderr',
+          executionId: '',
+          body: '    at connectRedis (/app/dist/cache.js:44:15)',
+        },
+      ].filter(matches)
+      return HttpResponse.json({ items, hasMore: false })
+    }
+
+    const base = [
+      {
+        timestamp: ts(420),
+        source: 'main',
+        stream: 'stdout',
+        executionId: '',
+        body: 'Bootstrapping container entrypoint /usr/local/bin/web-api',
+      },
+      {
+        timestamp: ts(418),
+        source: 'main',
+        stream: 'stdout',
+        executionId: '',
+        body: 'Applying schema checks (0 pending migrations)',
+      },
+      {
+        timestamp: ts(415),
+        source: 'main',
+        stream: 'stdout',
+        executionId: '',
+        body: 'Warmup probe /readyz -> 200 OK (18ms)',
+      },
+      {
+        timestamp: ts(210),
+        source: 'main',
+        stream: 'stdout',
+        executionId: '',
+        body: 'Starting web-api v2.4.1 (node 22.12.0, pid=1)',
+      },
+      {
+        timestamp: ts(209),
+        source: 'main',
+        stream: 'stdout',
+        executionId: '',
+        body: 'Loaded configuration from /etc/web-api/config.yaml (concurrency=8)',
+      },
+      {
+        timestamp: ts(208),
+        source: 'main',
+        stream: 'stdout',
+        executionId: '',
+        body: 'Listening on http://0.0.0.0:3000',
+      },
+      {
+        timestamp: ts(185),
+        source: 'exec',
+        stream: 'stdout',
+        executionId: 'exec_01k8m9f2a',
+        body: '$ python3 scripts/seed_index.py --batch 500',
+      },
+      {
+        timestamp: ts(184),
+        source: 'exec',
+        stream: 'stdout',
+        executionId: 'exec_01k8m9f2a',
+        body: 'Connected to local SQLite store at /workspace/data/index.db',
+      },
+      {
+        timestamp: ts(183),
+        source: 'exec',
+        stream: 'stderr',
+        executionId: 'exec_01k8m9f2a',
+        body: 'WARNING: missing optional field "embedding_v2" in 3 rows, falling back to v1',
+      },
+      {
+        timestamp: ts(181),
+        source: 'exec',
+        stream: 'stdout',
+        executionId: 'exec_01k8m9f2a',
+        body: 'Indexed 500 documents in 1.11s (exit 0)',
+      },
+      {
+        timestamp: ts(120),
+        source: 'main',
+        stream: 'stdout',
+        executionId: '',
+        body: 'POST /v1/jobs 202 Accepted job_id=job_94ac12 latency_ms=14',
+      },
+      {
+        timestamp: ts(118),
+        source: 'main',
+        stream: 'stderr',
+        executionId: '',
+        body: 'Error: upstream webhook timeout after 1500ms (url=https://hooks.internal/notify, attempt=1/3)',
+      },
+      {
+        timestamp: ts(116),
+        source: 'main',
+        stream: 'stdout',
+        executionId: '',
+        body: 'Retrying webhook delivery job_id=job_94ac12 attempt=2/3 -> 200 OK',
+      },
+      {
+        timestamp: ts(75),
+        source: 'exec',
+        stream: 'stdout',
+        executionId: 'exec_01k8ma4c7',
+        body: '$ pytest tests/test_pipeline.py -q',
+      },
+      {
+        timestamp: ts(73),
+        source: 'exec',
+        stream: 'stderr',
+        executionId: 'exec_01k8ma4c7',
+        body: 'FAILED tests/test_pipeline.py::test_parse_empty_payload - AssertionError: expected 400, got 500',
+      },
+      {
+        timestamp: ts(73),
+        source: 'exec',
+        stream: 'stderr',
+        executionId: 'exec_01k8ma4c7',
+        body: '  File "/workspace/src/parser.py", line 84, in parse_payload: KeyError: "records"',
+      },
+      {
+        timestamp: ts(72),
+        source: 'exec',
+        stream: 'stdout',
+        executionId: 'exec_01k8ma4c7',
+        body: '1 failed, 18 passed in 1.49s',
+      },
+      {
+        timestamp: ts(30),
+        source: 'main',
+        stream: 'stderr',
+        executionId: '',
+        body: '[boxlite] rate limit exceeded (128 KiB/s); dropped 42,180 bytes of stdout/stderr output',
+      },
+      {
+        timestamp: ts(12),
+        source: 'main',
+        stream: 'stdout',
+        executionId: '',
+        body: 'GET /healthz 200 OK rss=148MiB open_fds=42',
+      },
+      {
+        timestamp: ts(3),
+        source: 'main',
+        stream: 'stdout',
+        executionId: '',
+        body: 'POST /v1/jobs 202 Accepted job_id=job_94ac19 payload={"items":[1,2,3],"mode":"batch"} latency_ms=9',
+      },
+    ].filter(matches)
+
+    return HttpResponse.json({ items: base, hasMore: false })
   }),
   http.get(`${API_URL}/box/paginated`, ({ request }) => {
     const searchParams = new URL(request.url).searchParams

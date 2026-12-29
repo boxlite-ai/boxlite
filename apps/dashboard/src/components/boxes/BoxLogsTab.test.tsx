@@ -1,0 +1,185 @@
+// @vitest-environment jsdom
+/*
+ * Copyright (c) 2026 BoxLite AI
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+import React, { act } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { AxiosError, AxiosHeaders } from 'axios'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { BoxState, type Box } from '@boxlite-ai/api-client'
+import { BoxLogsTab } from './BoxLogsTab'
+import type { BoxLogsResponse } from '@/hooks/useBoxLogs'
+
+const mocks = vi.hoisted(() => ({
+  get: vi.fn(),
+  selectedOrganization: { id: 'org-1', name: 'Acme' } as { id: string; name: string } | null,
+}))
+
+vi.mock('@/hooks/useApi', () => ({
+  useApi: () => ({
+    axiosInstance: {
+      get: mocks.get,
+    },
+  }),
+}))
+
+vi.mock('@/hooks/useSelectedOrganization', () => ({
+  useSelectedOrganization: () => ({
+    selectedOrganization: mocks.selectedOrganization,
+  }),
+}))
+
+const SAMPLE_RESPONSE: BoxLogsResponse = {
+  items: [
+    {
+      timestamp: '2026-12-28T10:00:01.123Z',
+      source: 'main',
+      stream: 'stdout',
+      executionId: '',
+      body: 'Listening on :3000',
+    },
+    {
+      timestamp: '2026-12-28T10:00:05.456Z',
+      source: 'exec',
+      stream: 'stderr',
+      executionId: 'exec_01k8ma4c7',
+      body: 'FAILED tests/test_pipeline.py',
+    },
+  ],
+  hasMore: false,
+}
+
+const makeBox = (overrides: Partial<Box> = {}): Box =>
+  ({
+    id: 'box-1',
+    name: 'web-api',
+    state: BoxState.STARTED,
+    ...overrides,
+  }) as Box
+
+async function flush() {
+  await act(async () => {
+    await Promise.resolve()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  })
+}
+
+describe('BoxLogsTab', () => {
+  let container: HTMLDivElement
+  let root: Root
+
+  beforeEach(() => {
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+    mocks.get.mockReset()
+    mocks.selectedOrganization = { id: 'org-1', name: 'Acme' }
+    container = document.createElement('div')
+    document.body.appendChild(container)
+    root = createRoot(container)
+  })
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount()
+    })
+    container.remove()
+  })
+
+  async function renderTab(box: Box = makeBox()) {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <BoxLogsTab box={box} />
+        </QueryClientProvider>,
+      )
+    })
+    await flush()
+  }
+
+  it('renders log rows, opens the detail sheet on click, and filters by execution ID', async () => {
+    mocks.get.mockResolvedValue({ data: SAMPLE_RESPONSE })
+
+    await renderTab(makeBox({ id: 'box/special' }))
+
+    expect(mocks.get).toHaveBeenCalledWith(
+      '/box/box%2Fspecial/logs',
+      expect.objectContaining({
+        headers: { 'X-BoxLite-Organization-ID': 'org-1' },
+        params: expect.objectContaining({ limit: 500 }),
+      }),
+    )
+    expect(container.textContent).toContain('Listening on :3000')
+    expect(container.textContent).toContain('exec · a4c7')
+    expect(container.textContent).toContain('Lines: 2')
+    expect(container.textContent).toContain('1 stderr')
+
+    const rows = container.querySelectorAll('tbody tr')
+    expect(rows).toHaveLength(2)
+
+    await act(async () => {
+      rows[1].dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+    await flush()
+
+    expect(document.body.textContent).toContain('Log entry')
+    expect(document.body.textContent).toContain('exec_01k8ma4c7')
+
+    const filterBtn = [...document.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Filter this execution'),
+    )
+    expect(filterBtn).toBeDefined()
+
+    await act(async () => {
+      filterBtn?.click()
+    })
+    await flush()
+
+    expect(mocks.get).toHaveBeenLastCalledWith(
+      '/box/box%2Fspecial/logs',
+      expect.objectContaining({
+        params: expect.objectContaining({ executionId: 'exec_01k8ma4c7' }),
+      }),
+    )
+  })
+
+  it('shows the disabled state when the organization returns 403', async () => {
+    const err = new AxiosError('Forbidden', 'ERR_BAD_REQUEST', undefined, undefined, {
+      status: 403,
+      statusText: 'Forbidden',
+      headers: new AxiosHeaders(),
+      config: { headers: new AxiosHeaders() },
+      data: {},
+    })
+    mocks.get.mockRejectedValue(err)
+
+    await renderTab()
+
+    expect(container.textContent).toContain('Runtime logs are not enabled')
+  })
+
+  it('shows the empty state when no logs are returned', async () => {
+    mocks.get.mockResolvedValue({ data: { items: [], hasMore: false } })
+    await renderTab()
+    expect(container.textContent).toContain('No logs yet')
+  })
+
+  it('shows the error state and retries when requested', async () => {
+    mocks.get.mockRejectedValueOnce(new Error('network'))
+    mocks.get.mockResolvedValueOnce({ data: SAMPLE_RESPONSE })
+    await renderTab()
+    expect(container.textContent).toContain('Failed to load logs')
+
+    const retryBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('Retry'))
+    expect(retryBtn).toBeDefined()
+    await act(async () => {
+      retryBtn?.click()
+    })
+    await flush()
+    expect(container.textContent).toContain('Listening on :3000')
+  })
+})

@@ -57,6 +57,7 @@ import { toast } from 'sonner'
 import { BoxOverview } from './BoxOverview'
 import { BoxTerminalSession } from './BoxTerminalSession'
 import { cn } from '@/lib/utils'
+import { BoxLogsTab } from './BoxLogsTab'
 import { BoxMetricsTab } from './BoxMetricsTab'
 import { BoxPageNavigation, type BoxView } from './BoxPageNavigation'
 import { AuditLogsView } from '@/pages/AuditLogs'
@@ -69,6 +70,7 @@ const PAGE_TITLE_SUFFIX: Record<BoxView, string> = {
   overview: '',
   terminal: ' · Terminal',
   metrics: ' · Metrics',
+  logs: ' · Logs',
   audit: ' · Audit',
 }
 
@@ -247,7 +249,7 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
           'motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-right-2 duration-150',
         page === 'terminal' && box && isStoppable(box)
           ? 'h-[var(--app-content-height,calc(100svh_-_60px))] min-h-[640px]'
-          : page === 'audit'
+          : page === 'audit' || page === 'logs'
             ? 'h-[var(--app-content-height,calc(100svh_-_60px))]'
             : 'min-h-[var(--app-content-height,calc(100svh_-_60px))]',
       )}
@@ -409,6 +411,8 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
             </div>
           ) : page === 'metrics' ? (
             <BoxMetricsTab boxId={box.id} />
+          ) : page === 'logs' ? (
+            <BoxLogsTab box={box} refreshSignal={refreshSignal} />
           ) : page === 'audit' ? (
             <AuditLogsView target={auditTarget} refreshSignal={refreshSignal} />
           ) : (

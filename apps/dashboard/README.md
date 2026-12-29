@@ -111,6 +111,17 @@ A dot marks an isolated peak, and gaps stay open. If the response contains only 
 
 See [Box metric history](../infra/docs/clickhouse.md#box-metric-history-contract) for sampling intervals, aggregation and gaps.
 
+### Reading Box runtime logs
+
+Choose **Open full page → Logs** to inspect persisted non-TTY `main` process and `exec` command output for a Box (including stopped and failed Boxes within the 3-day retention window).
+
+- **Filters**: select a time range (**15m**, **1h**, **6h**, **24h**, or **3d**), source (**All sources**, **Main process**, or **Exec commands**), and output stream (**All output**, **stdout**, or **stderr only**).
+- **Row details**: each row shows single-line `Time`, `Source`, `Stream`, and `Output`. Select a row to open the **Log entry** side sheet with full unwrapped output, UTC and local timestamps, copy actions, and a one-click **Filter this execution** button for `exec` rows.
+- **Export and refresh**: use the top-right actions to download visible lines as a `.log` file or refresh the selected range.
+- **Organization gate**: organizations without `runtime_logs_enabled` receive `403` from `GET /box/:boxIdOrName/logs` and see an informational empty state.
+
+See [Box runtime logs storage and ingestion](../infra/docs/clickhouse.md#box-runtime-logs-storage-and-ingestion) for the ClickHouse schema, query parameters, and retention policy.
+
 ## Production dashboard checks
 
 With Google Chrome installed, run the [live checks](../../.github/workflows/README.md#production-dashboard-checks) from the repository root.

@@ -3,13 +3,17 @@ import { Test } from '@nestjs/testing'
 import { AddressInfo } from 'node:net'
 import { CombinedAuthGuard } from '../../auth/combined-auth.guard'
 import { RunnerAuthGuard } from '../../auth/runner-auth.guard'
+import { ClickHouseService } from '../../clickhouse/clickhouse.service'
+import { AuthenticatedRateLimitGuard } from '../../common/guards/authenticated-rate-limit.guard'
+import { OrganizationResourceActionGuard } from '../../organization/guards/organization-resource-action.guard'
 import { OrganizationService } from '../../organization/services/organization.service'
 import { BoxRepository } from '../repositories/box.repository'
+import { BoxService } from '../services/box.service'
 import { BoxLogController } from './box-log.controller'
 
 describe('BoxLogController', () => {
   let app: INestApplication
-  let base: string
+  let baseUrl: string
 
   const boxA = 'BoxA12345678'
   const boxB = 'BoxB12345678'
@@ -21,6 +25,7 @@ describe('BoxLogController', () => {
     { id: boxOtherRunner, organizationId: 'org-enabled', runnerId: 'runner-2' },
   ]
   let enabledOrgs = new Set(['org-enabled'])
+  let clickhouseConfigured = true
 
   const boxRepo = {
     find: jest.fn(async ({ where }: any) => {
@@ -29,8 +34,17 @@ describe('BoxLogController', () => {
     }),
   }
 
+  const boxService = {
+    findOneByIdOrName: jest.fn(),
+  }
+
   const orgService = {
     findRuntimeLogsEnabledIds: jest.fn(async (ids: string[]) => new Set(ids.filter((id) => enabledOrgs.has(id)))),
+  }
+
+  const clickhouse = {
+    isConfigured: jest.fn(() => clickhouseConfigured),
+    query: jest.fn(),
   }
 
   beforeAll(async () => {
@@ -38,7 +52,9 @@ describe('BoxLogController', () => {
       controllers: [BoxLogController],
       providers: [
         { provide: BoxRepository, useValue: boxRepo },
+        { provide: BoxService, useValue: boxService },
         { provide: OrganizationService, useValue: orgService },
+        { provide: ClickHouseService, useValue: clickhouse },
       ],
     })
       .overrideGuard(CombinedAuthGuard)
@@ -46,56 +62,153 @@ describe('BoxLogController', () => {
         canActivate(ctx: ExecutionContext) {
           const req = ctx.switchToHttp().getRequest()
           const runnerId = req.headers['x-test-runner-id']
-          if (!runnerId) throw new UnauthorizedException()
-          req.user = { runnerId }
-          req.runnerContext = { runnerId }
+          const orgId = req.headers['x-test-org-id']
+          if (!runnerId && !orgId) throw new UnauthorizedException()
+          if (runnerId) {
+            req.user = { runnerId }
+            req.runnerContext = { runnerId }
+          }
+          if (orgId) {
+            req.user = { organizationId: orgId }
+          }
           return true
         },
       })
       .overrideGuard(RunnerAuthGuard)
+      .useValue({ canActivate: () => true })
+      .overrideGuard(OrganizationResourceActionGuard)
+      .useValue({ canActivate: () => true })
+      .overrideGuard(AuthenticatedRateLimitGuard)
       .useValue({ canActivate: () => true })
       .compile()
 
     app = module.createNestApplication()
     app.setGlobalPrefix('api')
     await app.listen(0)
-    base = `http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}/api/runners/me/box-log-owners`
+    baseUrl = `http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}/api`
   })
 
   afterAll(async () => app?.close())
 
   beforeEach(() => {
+    jest.clearAllMocks()
     enabledOrgs = new Set(['org-enabled'])
+    clickhouseConfigured = true
     boxesData = [
       { id: boxA, organizationId: 'org-enabled', runnerId: 'runner-1' },
       { id: boxB, organizationId: 'org-disabled', runnerId: 'runner-1' },
       { id: boxOtherRunner, organizationId: 'org-enabled', runnerId: 'runner-2' },
     ]
+    boxService.findOneByIdOrName.mockResolvedValue({ id: boxA, organizationId: 'org-enabled' })
+    clickhouse.query.mockResolvedValue([])
   })
 
-  const post = (body: unknown, runnerId: string | undefined = 'runner-1') =>
-    fetch(base, {
+  const postOwners = (body: unknown, runnerId: string | undefined = 'runner-1') =>
+    fetch(`${baseUrl}/runners/me/box-log-owners`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...(runnerId ? { 'x-test-runner-id': runnerId } : {}) },
       body: JSON.stringify(body),
     })
 
-  it('returns authoritative organizationId only for owned boxes with runtime logs enabled', async () => {
-    const res = await post([boxA, boxB, boxOtherRunner])
-    expect(res.status).toBe(200)
-    expect(await res.json()).toEqual({ [boxA]: { organizationId: 'org-enabled' } })
+  const getLogs = (boxRef: string, query = '', orgId: string | undefined = 'org-enabled') =>
+    fetch(`${baseUrl}/box/${encodeURIComponent(boxRef)}/logs${query ? `?${query}` : ''}`, {
+      headers: orgId ? { 'x-test-org-id': orgId } : {},
+    })
+
+  describe('POST /runners/me/box-log-owners', () => {
+    it('returns authoritative organizationId only for owned boxes with runtime logs enabled', async () => {
+      const res = await postOwners([boxA, boxB, boxOtherRunner])
+      expect(res.status).toBe(200)
+      expect(await res.json()).toEqual({ [boxA]: { organizationId: 'org-enabled' } })
+    })
+
+    it('immediately drops boxes when organization disables runtime logs', async () => {
+      enabledOrgs = new Set()
+      const res = await postOwners([boxA])
+      expect(res.status).toBe(200)
+      expect(await res.json()).toEqual({})
+    })
+
+    it('rejects unauthenticated and invalid payloads', async () => {
+      expect((await postOwners([boxA], '')).status).toBe(401)
+      expect((await postOwners([])).status).toBe(400)
+      expect((await postOwners('not-an-array')).status).toBe(400)
+    })
   })
 
-  it('immediately drops boxes when organization disables runtime logs', async () => {
-    enabledOrgs = new Set()
-    const res = await post([boxA])
-    expect(res.status).toBe(200)
-    expect(await res.json()).toEqual({})
-  })
+  describe('GET /box/:boxIdOrName/logs', () => {
+    it('binds tenant, canonical box ID, filters, reverses newest rows into chronological order, and sets hasMore', async () => {
+      const now = Date.now()
+      const from = now - 60_000
+      clickhouse.query.mockResolvedValue([
+        { timestamp_ms: now - 1_000, source: 'exec', stream: 'stderr', execution_id: 'exec-1', body: 'third' },
+        { timestamp_ms: now - 2_000, source: 'exec', stream: 'stderr', execution_id: 'exec-1', body: 'second' },
+        { timestamp_ms: now - 3_000, source: 'exec', stream: 'stderr', execution_id: 'exec-1', body: 'first' },
+      ])
 
-  it('rejects unauthenticated and invalid payloads', async () => {
-    expect((await post([boxA], '')).status).toBe(401)
-    expect((await post([])).status).toBe(400)
-    expect((await post('not-an-array')).status).toBe(400)
+      const res = await getLogs(
+        'web-api',
+        `from=${from}&to=${now}&source=exec&stream=stderr&executionId=exec-1&limit=2`,
+      )
+      expect(res.status).toBe(200)
+      expect(res.headers.get('cache-control')).toBe('private, no-store')
+      expect(await res.json()).toEqual({
+        items: [
+          {
+            timestamp: new Date(now - 2_000).toISOString(),
+            source: 'exec',
+            stream: 'stderr',
+            executionId: 'exec-1',
+            body: 'second',
+          },
+          {
+            timestamp: new Date(now - 1_000).toISOString(),
+            source: 'exec',
+            stream: 'stderr',
+            executionId: 'exec-1',
+            body: 'third',
+          },
+        ],
+        hasMore: true,
+      })
+
+      expect(clickhouse.query).toHaveBeenCalledWith(expect.stringContaining('otel.box_log'), {
+        org: 'org-enabled',
+        box: boxA,
+        from_ms: from,
+        to_ms: now,
+        source: 'exec',
+        stream: 'stderr',
+        execution_id: 'exec-1',
+        fetch_limit: 3,
+      })
+    })
+
+    it('rejects invalid time ranges, source, stream, executionId, and limit', async () => {
+      const now = Date.now()
+      expect((await getLogs(boxA, `from=${now}&to=${now - 1}`)).status).toBe(400)
+      expect((await getLogs(boxA, `from=${now - 4 * 86_400_000}&to=${now}`)).status).toBe(400)
+      expect((await getLogs(boxA, `from=${now - 1000}&to=${now}&source=tty`)).status).toBe(400)
+      expect((await getLogs(boxA, `from=${now - 1000}&to=${now}&stream=stdin`)).status).toBe(400)
+      expect((await getLogs(boxA, `from=${now - 1000}&to=${now}&executionId=${'x'.repeat(129)}`)).status).toBe(400)
+      expect((await getLogs(boxA, `from=${now - 1000}&to=${now}&limit=501`)).status).toBe(400)
+      expect((await getLogs(boxA, `from=${now - 1000}&to=${now}&limit=0`)).status).toBe(400)
+      expect(clickhouse.query).not.toHaveBeenCalled()
+    })
+
+    it('fails closed when unauthenticated, ClickHouse disabled, org not allowlisted, or box belongs to another org', async () => {
+      expect((await getLogs(boxA, '', '')).status).toBe(401)
+
+      clickhouseConfigured = false
+      expect((await getLogs(boxA)).status).toBe(503)
+      clickhouseConfigured = true
+
+      expect((await getLogs(boxB, '', 'org-disabled')).status).toBe(403)
+
+      boxService.findOneByIdOrName.mockResolvedValueOnce({ id: boxA, organizationId: 'foreign-org' })
+      expect((await getLogs(boxA)).status).toBe(403)
+
+      expect(clickhouse.query).not.toHaveBeenCalled()
+    })
   })
 })
