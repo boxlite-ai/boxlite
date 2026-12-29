@@ -161,7 +161,6 @@ export class CreateBoxDto {
     example: 0.5,
     type: 'number',
     minimum: 0.125,
-    maximum: 16,
     multipleOf: 0.001,
   })
   @IsOptional()

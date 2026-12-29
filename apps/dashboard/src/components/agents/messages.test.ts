@@ -256,12 +256,23 @@ it('says that a turn failed after the agent had written something', () => {
   expect(blocks([turn('failed', [wrote('Looking')])])).toMatchObject([{ text: 'Looking' }, failed])
 })
 
-it('tells a message this page sent on from one for the next turn', () => {
+it('lists queued messages in the order they run, and tells which this page sent on', () => {
   const queued = (id: string, text: string): AgentTurn => ({ id, status: 'queued', text, error: null })
   const { items, turns } = history(turn('running', []))
-  expect(toQueue({ items, turns: [queued('m1', 'Now'), queued('m2', 'Later'), ...turns] }, new Set(['m1']))).toEqual([
-    { id: 'm1', text: 'Now', steering: true },
-    { id: 'm2', text: 'Later', steering: false },
+  expect(toQueue({ items, turns: [queued('m2', 'Later'), queued('m1', 'Now'), ...turns] }, new Set(['m1']))).toEqual([
+    { id: 'm1', text: 'Now', steering: true, editable: true },
+    { id: 'm2', text: 'Later', steering: false, editable: true },
+  ])
+})
+
+it.each([
+  ['20 KB', 'x'.repeat(20 * 1024), true],
+  ['a byte more', 'x'.repeat(20 * 1024) + 'x', false],
+  ['20 KB of two-byte characters', 'é'.repeat(20 * 1024), false],
+  ['no text', null, false],
+])('offers to edit a queued message only when the agent lists all of it: %s', (_, text, editable) => {
+  expect(toQueue({ items: [], turns: [{ id: 'm1', status: 'queued', text, error: null }] })).toMatchObject([
+    { editable },
   ])
 })
 

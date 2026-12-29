@@ -30,6 +30,8 @@ export type AgentState = {
   active_turn_id: string | null
   queued_turn_ids: string[]
   requests: AgentRequest[]
+  /** Messages wait and nothing runs. Set by the page, which reads the state twice to tell. */
+  resting?: boolean
 }
 /** `text` is the message of a turn that waits. Any other turn has its message among the items. */
 export type AgentTurn = { id: string; status: string; text: string | null; error: string | null }
@@ -129,6 +131,11 @@ export type AgentNow = { state: AgentState; latest?: AgentTurn }
 export const isBusy = ({ status, queued_turn_ids, requests }: AgentState) =>
   status === 'busy' || queued_turn_ids.length > 0 || requests.length > 0
 
+const isResting = ({ active_turn_id, queued_turn_ids, requests }: AgentState) =>
+  !active_turn_id && queued_turn_ids.length > 0 && !requests.length
+/** A message that was just sent looks the same as one that waits after a stop, until the agent takes it. */
+const TAKES_A_MESSAGE_MS = 1000
+
 export function agentStatus(boxState: string, now?: AgentNow): { status: AgentStatus; need?: string } {
   // A sleeping Box keeps its conversation, so the agent waits rather than fails.
   if (boxState !== 'started' || !now) return { status: 'idle' }
@@ -139,6 +146,7 @@ export function agentStatus(boxState: string, now?: AgentNow): { status: AgentSt
       status: 'needs_input',
       need: request.kind.type === 'permission' ? 'Approval needed' : 'Asked a question',
     }
+  if (state.resting && latest?.status === 'cancelled') return { status: 'idle' }
   if (isBusy(state) || latest?.status === 'running') return { status: 'working' }
   // Codex does not go back to `ready` after a turn that failed, so the turn decides.
   return { status: latest?.status === 'failed' ? 'failed' : 'idle' }
@@ -162,8 +170,14 @@ export function agentsApi(http: AxiosInstance, org: string) {
   const post = async <T>(url: string, body?: object, headers?: Record<string, string>) =>
     (await http.post<T>(url, body, { headers })).data
 
-  const state = (boxId: string, id: string, signal?: AbortSignal) =>
-    get<AgentState>(agent(boxId, id) + '/state', signal)
+  const state = async (boxId: string, id: string, signal?: AbortSignal): Promise<AgentState> => {
+    const read = () => get<AgentState>(agent(boxId, id) + '/state', signal)
+    const first = await read()
+    if (!isResting(first)) return first
+    await new Promise((resolve) => setTimeout(resolve, TAKES_A_MESSAGE_MS))
+    const second = await read()
+    return { ...second, resting: isResting(second) }
+  }
   const items =
     (boxId: string, id: string, signal?: AbortSignal): ReadPage =>
     (page) =>
@@ -175,7 +189,9 @@ export function agentsApi(http: AxiosInstance, org: string) {
     items,
     now: async ({ box_id, agent_id }: Pick<AgentEntry, 'box_id' | 'agent_id'>, signal?: AbortSignal) => {
       const now: AgentNow = { state: await state(box_id, agent_id, signal) }
-      return isBusy(now.state) ? now : { ...now, latest: await readLatestTurn(items(box_id, agent_id, signal)) }
+      return isBusy(now.state) && !now.state.resting
+        ? now
+        : { ...now, latest: await readLatestTurn(items(box_id, agent_id, signal)) }
     },
     events: async (boxId: string, id: string, signal: AbortSignal) =>
       (
@@ -191,6 +207,14 @@ export function agentsApi(http: AxiosInstance, org: string) {
     steer: (boxId: string, id: string, turn: string, text: string) =>
       post<{ id: string }>(`${agent(boxId, id)}/turns/${segment(turn)}/steer`, { text }),
     promote: (boxId: string, id: string, turn: string) => post(`${agent(boxId, id)}/turns/${segment(turn)}/promote`),
+    /** Takes back a message that waits. It fails with 409 once the message started, and never stops a turn. */
+    remove: (boxId: string, id: string, turn: string) => post(`${agent(boxId, id)}/turns/${segment(turn)}/remove`),
+    /** Writes one file to `path` in the Box, and creates the folders on the way. */
+    upload: (boxId: string, path: string, file: File) =>
+      http.put(box(boxId) + '/files', tar(file), {
+        params: { path },
+        headers: { 'Content-Type': 'application/x-tar' },
+      }),
     interrupt: (boxId: string, id: string, turn: string) =>
       post(`${agent(boxId, id)}/turns/${segment(turn)}/interrupt`),
     respond: (boxId: string, id: string, request: string, response: object) =>
@@ -238,6 +262,32 @@ export function agentsApi(http: AxiosInstance, org: string) {
   }
 }
 export type AgentsApi = ReturnType<typeof agentsApi>
+
+/** An archive of one file, as the files route expects. The file gets its name from the path it is written to. */
+function tar(file: File): Blob {
+  const header = new Uint8Array(512)
+  const put = (at: number, text: string) => header.set(new TextEncoder().encode(text), at)
+  const octal = (value: number, digits: number) => value.toString(8).padStart(digits, '0')
+  put(0, 'file')
+  put(100, octal(0o644, 7))
+  put(108, octal(0, 7))
+  put(116, octal(0, 7))
+  put(124, octal(file.size, 11))
+  put(136, octal(Math.floor(Date.now() / 1000), 11))
+  // The checksum counts its own field as spaces.
+  put(148, ' '.repeat(8))
+  put(156, '0')
+  put(257, 'ustar\x0000')
+  put(
+    148,
+    octal(
+      header.reduce((sum, byte) => sum + byte, 0),
+      6,
+    ) + '\0 ',
+  )
+  // The content fills whole blocks, and two empty blocks end the archive.
+  return new Blob([header, file, new Uint8Array((512 - (file.size % 512)) % 512), new Uint8Array(1024)])
+}
 
 // OpenCode and Codex
 const AGENT_SERVICE_PORTS = [47096, 47098]

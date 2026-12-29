@@ -118,6 +118,26 @@ impl DiskBackend for ImagoBackend {
     }
 }
 
+/// Offline virtual capacity growth for a QCOW2 image (reuses imago's sparse
+/// metadata-only resize without copying data clusters). Returns the resulting
+/// virtual size in bytes.
+pub fn grow_qcow2_offline(path: &Path, bytes: u64) -> io::Result<u64> {
+    let mut backend = ImagoBackend::open(path, DiskFormat::Qcow2, false)?;
+    let current = backend.disk_info().capacity_sectors << SECTOR_SHIFT;
+    if bytes == current {
+        return Ok(current);
+    }
+    if bytes < current {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("cannot shrink qcow2 image from {current} bytes to {bytes} bytes"),
+        ));
+    }
+    let info = backend.resize_grow(bytes)?;
+    backend.flush()?;
+    Ok(info.capacity_sectors << SECTOR_SHIFT)
+}
+
 #[cfg(target_os = "linux")]
 fn check_file_size_limit(bytes: u64, metadata_reserve: u64) -> io::Result<()> {
     let mut limit = libc::rlimit64 {

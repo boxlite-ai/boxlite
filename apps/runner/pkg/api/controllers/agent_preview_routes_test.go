@@ -25,6 +25,7 @@ func TestAgentPreviewRouteValidation(t *testing.T) {
 		{"PATCH", "", strings.Repeat(" ", 4096) + `{"title":"ok"}`, 400},
 		{"PATCH", "", `{"title":"` + strings.Repeat("名", 120) + `"}`, 503},
 		{"POST", "/turns/msg_a/promote", "", 503},
+		{"POST", "/turns/msg_a/remove", "", 503},
 		{"GET", "/status", "", 404},
 		{"GET", "/turns", "", 404},
 		{"GET", "/turns/msg_a/items", "", 404},

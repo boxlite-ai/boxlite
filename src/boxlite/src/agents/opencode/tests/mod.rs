@@ -211,12 +211,15 @@ fn history(newest_first: Vec<Value>) -> String {
 
 #[tokio::test]
 async fn opencode_controls_use_native_session_scope() {
+    let running = vec![assistant("msg_2", "tick", None), user("msg_earlier", 10.0)];
     let (session, requests) = scripted_session(vec![
         ok(json!({ "data": {} })),
-        ok(json!({ "interrupted": false })),
+        empty(),
+        history(running),
+        ok(json!({ "interrupted": true })),
         respond("204 No Content", Value::Null),
     ]);
-    let state = session.turn_state("msg_earlier", AgentTurnStatus::Completed, None);
+    let state = session.turn_state("msg_earlier", AgentTurnStatus::Running, None);
     let agent = Agent::new(session);
     let turn = agent.turn(state);
     let control = AgentControlOptions::default();
@@ -235,7 +238,9 @@ async fn opencode_controls_use_native_session_scope() {
         request_lines(&requests),
         [
             "POST /api/session/ses_test/prompt HTTP/1.1",
-            "POST /api/session/ses_test/interrupt HTTP/1.1",
+            INBOX,
+            NEWEST,
+            INTERRUPT,
             "DELETE /api/session/ses_test HTTP/1.1",
         ]
     );
@@ -244,7 +249,128 @@ async fn opencode_controls_use_native_session_scope() {
         body_of(&requests[0]),
         json!({ "id": receipt.id, "text": "change direction", "delivery": "steer" })
     );
-    assert_eq!(body_of(&requests[1]), json!({}));
+    assert_eq!(body_of(&requests[3]), json!({}));
+}
+
+const INBOX: &str = "GET /api/session/ses_test/inbox HTTP/1.1";
+const NEWEST: &str = "GET /api/session/ses_test/message?order=desc&limit=50 HTTP/1.1";
+const CANCEL: &str = "DELETE /api/session/ses_test/inbox/msg_3 HTTP/1.1";
+const INTERRUPT: &str = "POST /api/session/ses_test/interrupt HTTP/1.1";
+
+/// Interrupt `turn_id` against these responses; returns what the adapter sent.
+async fn interrupt(turn_id: &str, responses: Vec<String>) -> (BoxliteResult<()>, Vec<String>) {
+    let (session, requests) = scripted_session(responses);
+    let outcome = session.interrupt(turn_id, &Default::default()).await;
+    (outcome, request_lines(&requests))
+}
+
+fn waiting(id: &str) -> String {
+    ok(json!({ "data": [{ "id": id, "type": "user", "delivery": "queue" }] }))
+}
+
+fn cancelled() -> String {
+    respond("204 No Content", Value::Null)
+}
+
+#[tokio::test]
+async fn interrupting_a_queued_turn_leaves_the_running_one_alone() {
+    let running = vec![assistant("msg_2", "tick", None), user("msg_1", 10.0)];
+
+    let (outcome, sent) = interrupt(
+        "msg_3",
+        vec![waiting("msg_3"), cancelled(), history(running)],
+    )
+    .await;
+
+    outcome.unwrap();
+    assert_eq!(sent, [INBOX, CANCEL, NEWEST]);
+}
+
+#[tokio::test]
+async fn interrupting_a_queued_turn_stops_it_when_it_started_meanwhile() {
+    // OpenCode answers a cancel that came too late with 204 as well.
+    let started = || vec![user("msg_3", 30.0), idle("succeeded")];
+
+    let (outcome, sent) = interrupt(
+        "msg_3",
+        vec![
+            waiting("msg_3"),
+            cancelled(),
+            history(started()),
+            history(started()),
+            ok(json!({ "interrupted": true })),
+        ],
+    )
+    .await;
+
+    outcome.unwrap();
+    assert_eq!(sent, [INBOX, CANCEL, NEWEST, NEWEST, INTERRUPT]);
+}
+
+#[tokio::test]
+async fn interrupting_an_ended_turn_leaves_newer_work_alone() {
+    let completed = assistant("msg_2", "done", Some("stop"));
+    let cut_off = assistant("msg_2", "tick", None);
+    for step in [completed, cut_off] {
+        let newer = vec![
+            assistant("msg_4", "tick", None),
+            user("msg_3", 30.0),
+            step,
+            user("msg_1", 10.0),
+        ];
+
+        let (outcome, sent) = interrupt("msg_1", vec![empty(), history(newer)]).await;
+
+        outcome.unwrap();
+        assert_eq!(sent, [INBOX, NEWEST]);
+    }
+}
+
+#[tokio::test]
+async fn a_turn_longer_than_one_history_read_can_still_be_interrupted() {
+    // Every read of `newest` and the 19 pages behind it holds only steps.
+    let read = |newest: Value| {
+        let page = |page: usize| {
+            let step = assistant(&format!("msg_step{page}"), "tick", Some("tool-calls"));
+            let messages = if page == 0 {
+                vec![newest.clone()]
+            } else {
+                vec![step]
+            };
+            ok(json!({ "data": messages, "cursor": { "next": format!("cGFnZQ{page}") } }))
+        };
+        (0..HISTORY_MAX_PAGES).map(page).collect::<Vec<_>>()
+    };
+    let step = assistant("msg_2", "tick", Some("tool-calls"));
+
+    let mut busy = vec![empty()];
+    busy.extend(read(step.clone()));
+    busy.extend(read(step));
+    busy.push(ok(json!({ "interrupted": true })));
+    let (outcome, sent) = interrupt("msg_1", busy).await;
+    outcome.unwrap();
+    assert_eq!(sent.last().unwrap(), INTERRUPT);
+
+    let mut at_rest = vec![empty()];
+    at_rest.extend(read(idle("succeeded")));
+    at_rest.push(history(vec![idle("succeeded")]));
+    let (outcome, sent) = interrupt("msg_1", at_rest).await;
+    assert!(
+        matches!(outcome, Err(BoxliteError::NotFound(_))),
+        "{outcome:?}"
+    );
+    assert!(!sent.contains(&INTERRUPT.to_owned()));
+}
+
+#[tokio::test]
+async fn an_id_that_is_not_a_message_never_reaches_an_interrupt_path() {
+    let (outcome, sent) = interrupt("msg_1/../..", vec![]).await;
+
+    assert!(
+        matches!(outcome, Err(BoxliteError::NotFound(_))),
+        "{outcome:?}"
+    );
+    assert!(sent.is_empty());
 }
 
 #[tokio::test]

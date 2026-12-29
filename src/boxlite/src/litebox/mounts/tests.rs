@@ -425,7 +425,11 @@ async fn a_volume_request_is_checked_before_anything_is_declared() {
             ..request.clone()
         },
         MountOptions {
-            sub_path: Some("team".into()),
+            sub_path: Some(String::new()),
+            ..fx.request()
+        },
+        MountOptions {
+            sub_path: Some("../escape".into()),
             ..fx.request()
         },
         MountOptions {
@@ -622,4 +626,64 @@ async fn a_sub_path_mount_cannot_boot_beside_a_cloud_volume_of_a_legacy_box() {
     assert_eq!(boot.mounts[0].mount_type, MountType::Volume);
     assert_eq!(boot.mounts[0].source.as_deref(), Some(volume.id.as_str()));
     assert_eq!(boot.mounts[0].sub_path.as_deref(), Some("team/backend"));
+}
+
+#[tokio::test]
+async fn host_bind_mount_supports_sub_path_and_cloud_creation_round_trips() {
+    let cloud_root = tempfile::tempdir_in("/tmp").unwrap();
+    let fx = Fixture::with_legacy_volumes(
+        BoxStatus::Stopped,
+        vec![VolumeSpec::cloud_bind_mount(
+            cloud_root.path().to_str().unwrap(),
+            "/cloud",
+            "initial/sub",
+            true,
+        )],
+    );
+    let bx = fx.handle();
+
+    // Creation-time cloud bind mount is exposed as a host directory mount with sub_path,
+    // never misclassified as a managed volume with an empty ID.
+    let listed = bx.mount_list().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].managed_volume, None);
+    assert_eq!(listed[0].source, cloud_root.path());
+    assert_eq!(listed[0].target, Path::new("/cloud"));
+    assert_eq!(listed[0].sub_path.as_deref(), Some("initial/sub"));
+    assert!(listed[0].read_only);
+
+    // Runtime host bind mount with sub_path: RW creates missing subpath, RO rejects missing subpath.
+    let second_root = tempfile::tempdir_in("/tmp").unwrap();
+    let ro_missing = MountOptions {
+        source: second_root.path().to_path_buf(),
+        managed_volume: None,
+        sub_path: Some("missing/dir".into()),
+        target: PathBuf::from("/ro-missing"),
+        read_only: true,
+    };
+    assert!(matches!(
+        bx.mount_add(ro_missing).await,
+        Err(BoxliteError::NotFound(_))
+    ));
+    assert!(!second_root.path().join("missing").exists());
+
+    let rw_create = MountOptions {
+        source: second_root.path().to_path_buf(),
+        managed_volume: None,
+        sub_path: Some("team/app".into()),
+        target: PathBuf::from(WORK),
+        read_only: false,
+    };
+    let added = bx.mount_add(rw_create).await.unwrap();
+    assert_eq!(added.managed_volume, None);
+    assert_eq!(added.sub_path.as_deref(), Some("team/app"));
+    assert!(second_root.path().join("team/app").is_dir());
+
+    // Boot options keep both cloud bind mounts with their sub_paths.
+    let boot = next_options(&fx).unwrap();
+    assert!(boot.mounts.is_empty());
+    assert_eq!(boot.volumes.len(), 2);
+    let work_vol = boot.volumes.iter().find(|v| v.guest_path == WORK).unwrap();
+    assert!(work_vol.has_cloud_compat_marker());
+    assert_eq!(work_vol.sub_path.as_deref(), Some("team/app"));
 }

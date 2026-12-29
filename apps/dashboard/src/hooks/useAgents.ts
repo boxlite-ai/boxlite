@@ -139,7 +139,9 @@ export function useConversation(boxId: string, agentId: string, awake: boolean, 
   })
   /** What the agent does, once enough is read to tell. */
   const nowWith = (held?: History): AgentNow | undefined =>
-    state.data && (held || isBusy(state.data)) ? { state: state.data, latest: held && latestTurn(held) } : undefined
+    state.data && (held || (isBusy(state.data) && !state.data.resting))
+      ? { state: state.data, latest: held && latestTurn(held) }
+      : undefined
   const isWorking = (now?: AgentNow) => agentStatus(awake ? 'started' : 'stopped', now).status === 'working'
   const history = useQuery({
     queryKey: historyKey,
