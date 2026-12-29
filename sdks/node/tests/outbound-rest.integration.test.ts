@@ -184,6 +184,18 @@ test("outbound REST requests", async () => {
       { mode: "enabled", allow_net: [] },
     ]);
     const before = requests.length;
+    const outbound = { ...spec, allowNet: null as unknown as string[] };
+    for (const network of [
+      outbound,
+      { outbound: { ...outbound, denyNet: denied } },
+    ]) {
+      await expect
+        .soft(async () => runtime.create({ ...legacy, network }))
+        .rejects.toThrow(/allowNet/);
+    }
+    await expect
+      .soft(async () => first.box.network.updateOutbound(outbound))
+      .rejects.toThrow(/allowNet/);
     for (const field of ["denyNet", "allow_net", "deny_net"]) {
       const inbound = { mode: spec.mode, [field]: ["blocked.example"] };
       const invalid = { image: "alpine:latest", network: { inbound } };

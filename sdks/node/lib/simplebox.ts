@@ -453,13 +453,13 @@ export class NetworkHandle {
   }
 }
 
-function validateDenials(value: unknown): void {
+function validateRules(field: "allowNet" | "denyNet", value: unknown): void {
   if (value === undefined) return;
   if (
     !Array.isArray(value) ||
     Array.from(value).some((rule) => typeof rule !== "string" || !rule.trim())
   ) {
-    throw new TypeError("denyNet must be an array of non-empty rules");
+    throw new TypeError(`${field} must be an array of non-empty rules`);
   }
 }
 
@@ -467,7 +467,10 @@ function validatePolicyFields(
   spec: Record<string, unknown>,
   direction: "inbound" | "outbound",
 ): void {
-  if (direction === "outbound") validateDenials(spec.denyNet);
+  if (direction === "outbound") {
+    validateRules("allowNet", spec.allowNet);
+    validateRules("denyNet", spec.denyNet);
+  }
   if (
     Object.keys(spec).some(
       (key) =>
@@ -491,14 +494,12 @@ function validateNetworkReplacement(
     throw new TypeError(`${direction}.mode must be "enabled" or "disabled"`);
   }
   validatePolicyFields(spec, direction);
-  const rules = spec.allowNet ?? [];
+  if (direction === "inbound") validateRules("allowNet", spec.allowNet ?? []);
   if (
-    !Array.isArray(rules) ||
-    rules.some((rule) => typeof rule !== "string" || !rule.trim())
+    Array.isArray(spec.allowNet) &&
+    spec.allowNet.length &&
+    (direction === "inbound" || spec.mode === "disabled")
   ) {
-    throw new TypeError("allowNet must be an array of non-empty rules");
-  }
-  if (rules.length && (direction === "inbound" || spec.mode === "disabled")) {
     throw new TypeError(`${direction} ${spec.mode} does not support allowNet`);
   }
 }

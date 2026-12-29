@@ -193,7 +193,14 @@ capabilities and the Guest link separately.
 ## Configuration boundary
 
 Use `mode`, `allow_net` and `deny_net` for [outbound policies](../../guides/networking.md#reading-and-editing-rules).
-Each list accepts 64 rules. An omitted allowlist means empty, and disabled mode rejects nonempty allows.
+An omitted allowlist means empty, and disabled mode rejects nonempty allows.
+
+Replacements and startup policies with an explicit `deny_net` accept up to 64 rules per list.
+Legacy startup arrays bypass this count check.
+
+Node callers must supply arrays when setting `allowNet` or `denyNet`. Passing
+`null` is invalid. Go rejects embedded NUL bytes and invalid UTF-8 in either
+list before converting creation options to C strings.
 
 An update that omits `deny_net` requires confirmation that neither installed nor saved policy has active denials.
 Send an explicit empty list to clear denials. Persist that marker for port or IPv6 allows so startup can distinguish them from historical rules.
@@ -319,21 +326,38 @@ Racing edit   GET reports denial → clear commits → eviction succeeds → reu
 
 ### Checkpoint and migration
 
-Cloud takes the expected mode and rules from the checkpoint environment or
-the locked migration source. Ordinary allows travel separately from the
-extended payload. The target journal freezes those values across retries.
+The Runtime validates the archive and reads its Box options during import.
+A full checkpoint requires a memory-capable Runner. Version 1 stores ordinary
+or extended rules in `BoxOptions` and restores the saved outbound disable flag.
 
-Disk import validates the archive and the stopped candidate. A full checkpoint
-requires a memory-capable Runner. Version 1 stores ordinary or extended rules
-in the existing `BoxOptions` and applies saved outbound overrides on restore.
 Restore full checkpoints with extended rules only on upgraded Runtimes.
 An older reader can accept version 1 and ignore `deny_net`, allowing traffic
 the saved policy denied.
 
-Before publication, the Runner verifies the restore key, native ID, absence
-of a live PID and effective policy. A configured candidate is eligible only for
-a full checkpoint with a pending memory restore. A retry after a lost reply
-uses the same checks before replacing the predecessor.
+The Runner records the imported native ID before removing the predecessor.
+If the import reply is lost, the Runner looks up the candidate by name and
+checks its native ID and persisted restore key. The candidate must be stopped,
+have no PID and have a different ID from the predecessor.
+
+This retry reuses the completed import without independently comparing its
+effective outbound policy with the source policy.
+
+```mermaid
+sequenceDiagram
+    participant R as Runner
+    participant B as Runtime
+    participant J as Restore journal
+    R->>B: Import checkpoint
+    B--xR: Import reply lost
+    R->>B: Look up candidate by name on retry
+    B-->>R: Native ID, restore key match, state and PID
+    R->>R: Verify identity, stopped state and no PID
+    R->>J: Publish the verified candidate ID
+    R->>B: Confirm the target resolves to that ID
+    opt Predecessor still matches its recorded ID
+        R->>B: Remove predecessor
+    end
+```
 
 ### Traffic during a change
 

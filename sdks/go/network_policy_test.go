@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -66,6 +67,34 @@ func TestNetworkPolicyCreateCrossFFI(t *testing.T) {
 				t.Fatalf("got %d requests, want one creation", calls.Load())
 			}
 		})
+	}
+}
+
+func TestNetworkPolicyCreateRejectsLossyRules(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		http.Error(w, "unexpected create", http.StatusBadRequest)
+	}))
+	defer server.Close()
+	rt, err := NewRest(BoxliteRestOptions{URL: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	for _, rule := range []string{"api.example.org\x00:443", "\xff"} {
+		for field, outbound := range map[string]OutboundNetworkSpec{
+			"allow_net": {Mode: NetworkModeEnabled, AllowNet: []string{rule}},
+			"deny_net":  {Mode: NetworkModeEnabled, DenyNet: []string{rule}},
+		} {
+			_, err := rt.Create(context.Background(), "alpine:latest", WithNetwork(NetworkSpec{Outbound: outbound}))
+			if err == nil || !strings.Contains(err.Error(), field) {
+				t.Errorf("expected %s error for %q, got %v", field, rule, err)
+			}
+		}
+	}
+	if n := calls.Load(); n != 0 {
+		t.Errorf("invalid rules sent %d requests", n)
 	}
 }
 

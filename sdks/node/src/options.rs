@@ -488,9 +488,15 @@ impl FromNapiValue for JsNetworkSpec {
                 .get::<Option<JsInboundNetworkSpec>>("inbound")?
                 .flatten(),
             mode: object.get::<Option<String>>("mode")?.flatten(),
-            allow_net: object.get::<Option<Vec<String>>>("allowNet")?.flatten(),
+            allow_net: outbound_rules(&object, "allowNet")?,
         })
     }
+}
+
+fn outbound_rules(object: &Object<'_>, field: &str) -> napi::Result<Option<Vec<String>>> {
+    object
+        .get::<Vec<String>>(field)
+        .map_err(|_| Error::from_reason(format!("{field} must be an array of strings")))
 }
 
 fn network_object(raw: Unknown<'_>) -> napi::Result<Object<'_>> {
@@ -548,10 +554,8 @@ impl FromNapiValue for JsOutboundNetworkSpec {
             mode: object
                 .get("mode")?
                 .ok_or_else(|| Error::from_reason("outbound.mode is required"))?,
-            allow_net: object.get::<Option<Vec<String>>>("allowNet")?.flatten(),
-            deny_net: object
-                .get::<Vec<String>>("denyNet")
-                .map_err(|_| Error::from_reason("denyNet must be an array of strings"))?,
+            allow_net: outbound_rules(&object, "allowNet")?,
+            deny_net: outbound_rules(&object, "denyNet")?,
         })
     }
 }

@@ -53,6 +53,14 @@ describe("network policy updates", () => {
     await expect(
       network.updateOutbound({ mode: "enabled", allowNet: [""] }),
     ).rejects.toThrow("allowNet");
+    const outbound = {
+      mode: "enabled" as const,
+      allowNet: null as unknown as string[],
+    };
+    expect(
+      () => new SimpleBox({ image: "alpine", network: { outbound } }),
+    ).toThrow("allowNet");
+    await expect(network.updateOutbound(outbound)).rejects.toThrow("allowNet");
     expect(ensure).not.toHaveBeenCalled();
   });
 

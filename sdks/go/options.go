@@ -620,8 +620,26 @@ func WithAdvancedOptions(adv *AdvancedBoxOptions) BoxOption {
 	}
 }
 
+// C strings truncate at NUL and the native options reader requires UTF-8.
+func validateRuleEncoding(field string, rules []string) error {
+	for _, rule := range rules {
+		if strings.ContainsRune(rule, 0) || !utf8.ValidString(rule) {
+			return fmt.Errorf("invalid %s entry", field)
+		}
+	}
+	return nil
+}
+
 // buildCOptions validates caller presence before converting defaults to the C ABI.
 func buildCOptions(image string, cfg *boxConfig) (*C.CBoxliteOptions, error) {
+	if cfg.network != nil {
+		if err := validateRuleEncoding("allow_net", cfg.network.Outbound.AllowNet); err != nil {
+			return nil, err
+		}
+		if err := validateRuleEncoding("deny_net", cfg.network.Outbound.DenyNet); err != nil {
+			return nil, err
+		}
+	}
 	if cfg.checkpointSet || cfg.checkpoint != "" {
 		if cfg.checkpoint == "" || strings.ContainsRune(cfg.checkpoint, '\x00') || cfg.checkpointOverride {
 			return nil, &Error{Code: ErrInvalidArgument, Message: "a checkpoint requires a nonempty selector and accepts only WithName"}
@@ -794,10 +812,6 @@ func buildCOptions(image string, cfg *boxConfig) (*C.CBoxliteOptions, error) {
 		if cfg.network.Outbound.DenyNet != nil {
 			C.boxlite_options_add_network_deny(cOpts, nil)
 			for _, host := range cfg.network.Outbound.DenyNet {
-				if strings.ContainsRune(host, 0) || !utf8.ValidString(host) {
-					C.boxlite_options_free(cOpts)
-					return nil, fmt.Errorf("invalid deny_net entry")
-				}
 				cHost := toCString(host)
 				C.boxlite_options_add_network_deny(cOpts, cHost)
 				C.free(unsafe.Pointer(cHost))

@@ -1904,7 +1904,9 @@ enum BoxliteErrorCode boxlite_network_update_inbound(CBoxNetworkHandle *network,
                                                      CBoxliteError *out_error);
 
 // Replace outbound policy from {"mode":"enabled","allow_net":["example.com"]}.
-// An empty enabled allowlist clears restrictions. Blocks until applied or rejected.
+// An empty allowlist removes only the allowlist restriction. Include active
+// denials in deny_net or pass deny_net: [] to clear them explicitly.
+// Blocks until applied or rejected.
 enum BoxliteErrorCode boxlite_network_update_outbound(CBoxNetworkHandle *network,
                                                       const char *policy_json,
                                                       CBoxliteError *out_error);
