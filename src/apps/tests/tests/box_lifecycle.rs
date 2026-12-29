@@ -28,7 +28,7 @@ mod support;
 use cp_contracts::dispatch::Resources;
 use serde_json::{Value, json};
 use std::{sync::atomic::Ordering, time::Duration};
-use support::{Rig, Test};
+use support::{Rig, Test, response};
 use uuid::Uuid;
 
 fn operation_slice(id: &str) -> String {
@@ -38,18 +38,6 @@ fn operation_slice(id: &str) -> String {
 
 fn queue_slices() -> Vec<String> {
     (0..16).map(|i| format!("{i:02}")).collect()
-}
-
-async fn response(req: reqwest::RequestBuilder, status: u16) -> Test<Value> {
-    let res = req.send().await?;
-    let code = res.status().as_u16();
-    let raw = res.bytes().await?;
-    assert_eq!(code, status, "{}", String::from_utf8_lossy(&raw));
-    if status == 204 {
-        assert!(raw.is_empty());
-        return Ok(Value::Null);
-    }
-    Ok(serde_json::from_slice(&raw)?)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -81,11 +69,7 @@ async fn create_stop_start_delete_uses_one_journal_and_one_owner() -> Test {
     assert_eq!(ledger["allocated_disk_bytes"], "0");
     assert_eq!(ledger["held_disk_bytes"], "0");
     assert_eq!(ledger["applied_through"], "1");
-    let record = || {
-        sqlx::query_as::<_,(String,i64,i64,String)>(
-        "SELECT state,box_version,run_epoch,instance_id FROM box_lifecycle WHERE box_id=$1 AND org_id=$2::text::uuid"
-    ).bind(id).bind(&rig.inventory.org).fetch_one(rig.db.pool())
-    };
+    let record = || rig.record(id);
     let (state, version, epoch, instance) = record().await?;
     assert_eq!((state.as_str(), version, epoch), ("STARTED", 1, 1));
     assert_eq!(response(create(), 201).await?, first);
@@ -150,32 +134,7 @@ async fn create_stop_start_delete_uses_one_journal_and_one_owner() -> Test {
     assert_eq!(record().await?, ("DESTROYED".to_owned(), 4, 2, instance));
     assert_eq!(response(create(), 201).await?, first);
     assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), 2);
-    rig.wait_until(|| {
-        let p = rig.runner.progress();
-        p.acked_seq == 4 && p.pending_results == 0
-    })
-    .await?;
-    assert_eq!(rig.runner.progress().allocated, Resources::default());
-    let ledger = rig.ledger().await?;
-    for field in [
-        "held_cpu_milli",
-        "held_mem_mib",
-        "held_disk_bytes",
-        "allocated_cpu_milli",
-        "allocated_mem_mib",
-        "allocated_disk_bytes",
-        "holds",
-    ] {
-        assert_eq!(ledger[field], "0", "{field}");
-    }
-    assert_eq!(ledger["applied_through"], "4");
-    let journal: (i64, i64, i64, i64) = rig.sqlite()?.query_row(
-        "SELECT count(*),count(result_confirmed_ms),count(nullif(hold_id,'')),count(result_bytes)
-         FROM operation WHERE box_id=?",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-    )?;
-    assert_eq!(journal, (4, 4, 1, 0));
+    rig.assert_lifecycle_settled(id).await?;
     let (hold, attempt): (String, u32) = rig.sqlite()?.query_row(
         "SELECT hold_id,accepted_attempt_no FROM operation WHERE kind='CREATE' AND box_id=?",
         [id],

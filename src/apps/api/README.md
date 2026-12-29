@@ -17,6 +17,8 @@ The [lifecycle tests](../tests/tests/box_lifecycle.rs) run the REST SDK,
 HTTP service, typed TCP sessions, real Runner and its SQLite journal.
 The harness uses an [in-memory runtime and fixed host samples](../tests/tests/support/runner.rs)
 and [test identities, Runner inventory and loopback Commerce](../tests/tests/support/mod.rs).
+To verify the same HTTP operations against a native VM and its QCOW2 disk,
+run the separate [HTTP lifecycle on Linux KVM](../tests/README.md#http-lifecycle-on-linux-kvm).
 
 | Request | Success | Effect |
 | --- | --- | --- |

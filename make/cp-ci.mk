@@ -1,5 +1,5 @@
 # Each library must compile without feature unification from another member.
-.PHONY: cp-deps cp-compat cp-kvm cp-runner-kvm cp-runner-nested-kvm
+.PHONY: cp-deps cp-compat cp-kvm cp-runner-kvm cp-api-runner-kvm cp-runner-nested-kvm
 cp-deps:
 	python3 -B src/apps/ci/test_boundaries.py
 	python3 -B src/apps/ci/dependencies.py
@@ -16,6 +16,9 @@ cp-kvm: _ensure-kvm _ensure-vmm-kernel
 
 cp-runner-kvm: _ensure-kvm _ensure-vmm-kernel
 	python3 -IB src/apps/ci/runner_kvm.py
+
+cp-api-runner-kvm: _ensure-kvm _ensure-vmm-kernel
+	$(if $(CP_DATABASE_URL),,python3 -B src/apps/local/with_endpoints.py )python3 -IB src/apps/ci/runner_kvm.py --api
 
 cp-runner-nested-kvm: _vmm-nested-bundle
 	NESTED_BUNDLE="$(CURDIR)/target/vmm/nested/image" python3 -IB src/apps/ci/runner_kvm.py --nested

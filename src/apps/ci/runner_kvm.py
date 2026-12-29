@@ -26,9 +26,17 @@ def stage_runtime(dest):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--nested", action="store_true")
-    suffix = "nested_kvm" if parser.parse_args().nested else "native_shim_qcow2"
-    test = f"next::tests::api::api_mock_tcp_{suffix}"
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--nested", action="store_true")
+    mode.add_argument("--api", action="store_true")
+    options = parser.parse_args()
+    if options.api:
+        crate, target = "cp-integration-tests", "--test api_runner_kvm"
+        test = "http_create_stop_start_destroy_qcow2"
+    else:
+        crate, target = "cp-runner", "--lib"
+        suffix = "nested_kvm" if options.nested else "native_shim_qcow2"
+        test = f"next::tests::api::api_mock_tcp_{suffix}"
     if os.environ.get("BOXLITE_DEPS_STUB"):
         sys.exit("Unset BOXLITE_DEPS_STUB for Runner KVM")
     groups = Path(os.environ.get("RUNNER_CGROUP_PARENT", ""))
@@ -37,9 +45,9 @@ def main():
         sys.exit("Set RUNNER_CGROUP_PARENT to Runtime's absolute BoxLite cgroup v2 directory")
     with tempfile.TemporaryDirectory() as runtime:
         stage_runtime(Path(runtime))
-        args = f"--lib {test} -- --ignored --exact --nocapture --format pretty"
+        args = f"{target} {test} -- --ignored --exact --nocapture --format pretty"
         result = subprocess.run(
-            ["make", "cp-test", "CRATE=cp-runner", f"CP_TEST_ARGS={args}",
+            ["make", "cp-test", f"CRATE={crate}", f"CP_TEST_ARGS={args}",
              f"BOXLITE_RUNTIME_DIR={runtime}"], cwd=ROOT,
             stdout=subprocess.PIPE, text=True,
         )

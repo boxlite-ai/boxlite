@@ -15,6 +15,7 @@ use cp_valkey::Valkey;
 use redis::AsyncCommands;
 use reqwest::{Client, RequestBuilder};
 use runner::{MockRuntime, Sample};
+use serde_json::Value;
 use std::{
     io,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
@@ -33,6 +34,7 @@ pub struct Inventory {
     pub verified: VerifiedRunner,
 }
 
+// TODO(api-runner-kvm): authenticate callers and verify Runner identity with real credentials.
 #[async_trait::async_trait]
 impl Access for Inventory {
     async fn authenticate(&self, token: &str) -> Result<Identity, ApiError> {
@@ -108,7 +110,14 @@ impl Access for Inventory {
     }
 }
 
-pub struct Rig {
+pub struct Timeouts {
+    pub operation: Duration,
+    pub request: Duration,
+    pub registration: Duration,
+    pub drain: Duration,
+}
+
+pub struct Rig<R = MockRuntime> {
     pub pod_uid: Uuid,
     pub api: Boxes,
     pub commerce: Commerce,
@@ -119,7 +128,7 @@ pub struct Rig {
     pub runner: Runner,
     runner_settings: cp_runner::next::Settings,
     sink: Arc<dyn HeartbeatSink>,
-    pub runtime: Arc<MockRuntime>,
+    pub runtime: Arc<R>,
     pub cfg: Settings,
     pub inventory: Arc<Inventory>,
     pub client: Client,
@@ -128,6 +137,18 @@ pub struct Rig {
     pub redis: redis::aio::ConnectionManager,
     pub journal: std::path::PathBuf,
     _dir: tempfile::TempDir,
+}
+
+pub async fn response(req: RequestBuilder, status: u16) -> Test<Value> {
+    let res = req.send().await?;
+    let code = res.status().as_u16();
+    let raw = res.bytes().await?;
+    assert_eq!(code, status, "{}", String::from_utf8_lossy(&raw));
+    if status == 204 {
+        assert!(raw.is_empty());
+        return Ok(Value::Null);
+    }
+    Ok(serde_json::from_slice(&raw)?)
 }
 
 fn endpoint(name: &str, scheme: &str) -> Test<String> {
@@ -140,6 +161,8 @@ fn endpoint(name: &str, scheme: &str) -> Test<String> {
 }
 
 impl Rig {
+    const REGISTRATION: Duration = Duration::from_secs(8);
+
     pub async fn start(physical: Resources, timeout: Duration) -> Test<Self> {
         Self::in_pool(
             physical,
@@ -168,6 +191,48 @@ impl Rig {
         environment: String,
         org: String,
         sink: impl FnOnce(RedisHeartbeat) -> Arc<dyn HeartbeatSink>,
+    ) -> Test<Self> {
+        Self::with_runtime(
+            physical,
+            Timeouts {
+                operation: timeout,
+                request: Duration::from_secs(12),
+                registration: Self::REGISTRATION,
+                drain: Duration::from_secs(2),
+            },
+            environment,
+            org,
+            sink,
+            |_| async { Ok(MockRuntime::new()) },
+        )
+        .await
+    }
+
+    /// Keep the journal and guest state. Expose the new listener only when
+    /// the test is ready for API recovery to query the new process.
+    pub async fn restart(&mut self) -> Test {
+        self.runner = register(
+            &self.runner_settings,
+            async { Ok(self.runtime.clone() as Arc<dyn InstanceRuntime>) },
+            &self.control,
+            self.sink.clone(),
+            &self.cfg,
+            Self::REGISTRATION,
+        )
+        .await?;
+        self.runner.recover().await?;
+        Ok(())
+    }
+}
+
+impl<R: InstanceRuntime + 'static> Rig<R> {
+    pub async fn with_runtime<F: Future<Output = io::Result<Arc<R>>>>(
+        physical: Resources,
+        timeouts: Timeouts,
+        environment: String,
+        org: String,
+        sink: impl FnOnce(RedisHeartbeat) -> Arc<dyn HeartbeatSink>,
+        open: impl FnOnce(&cp_runner::next::Settings) -> F,
     ) -> Test<Self> {
         let db = Database::connect(
             &endpoint("CP_DATABASE_URL", "postgres")?,
@@ -225,11 +290,12 @@ impl Rig {
         let cfg = Settings {
             environment,
             ledger_epoch: 12,
-            operation_timeout: timeout,
-            execution_reserve: timeout / 2,
+            operation_timeout: timeouts.operation,
+            execution_reserve: timeouts.operation / 2,
             required_capabilities: vec!["image".into()],
             ..Default::default()
         };
+        // TODO(api-runner-kvm): point Commerce at an isolated external billing service.
         let plans = recorder::Server::start(|request| {
             match request.uri().path() {
                 "/api/plan" => recorder::reply(200, r#"[{"id":"pro","concurrencyLimit":1000}]"#),
@@ -255,8 +321,9 @@ impl Rig {
             inventory.clone(),
             commerce.clone(),
         )?;
-        let http =
-            HttpServer::bind_with_audit(LOCAL, Default::default(), api.clone(), io::sink()).await?;
+        let mut limits = cp_api::Limits::default();
+        limits.timeout = limits.timeout.max(timeouts.request);
+        let http = HttpServer::bind_with_audit(LOCAL, limits, api.clone(), io::sink()).await?;
         let control = api.listen(LOCAL).await?;
         let dir = tempfile::tempdir()?;
         let journal = dir.path().join("runner.sqlite");
@@ -276,16 +343,30 @@ impl Rig {
         settings.report_interval = Duration::from_millis(80);
         settings.heartbeat_interval = Duration::from_millis(750);
         settings.resend = Duration::from_millis(100);
-        settings.drain_wait = Duration::from_secs(2);
-        let runtime = MockRuntime::new();
-        let runner = register(&settings, &runtime, &control, sink.clone(), &cfg).await?;
+        settings.drain_wait = timeouts.drain;
+        // Runner opens the runtime only after it has validated the journal.
+        let mut runtime = None;
+        let init = async {
+            let rt = open(&settings).await?;
+            runtime = Some(rt.clone());
+            Ok(rt as Arc<dyn InstanceRuntime>)
+        };
+        let runner = register(
+            &settings,
+            init,
+            &control,
+            sink.clone(),
+            &cfg,
+            timeouts.registration,
+        )
+        .await?;
         ready
             .send(runner.clone())
             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
         runner.recover().await?;
         let client = Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(12))
+            .timeout(timeouts.request)
             .build()?;
         let rig = Self {
             pod_uid,
@@ -298,7 +379,7 @@ impl Rig {
             runner,
             runner_settings: settings,
             sink,
-            runtime,
+            runtime: runtime.expect("registered Runner opened its runtime"),
             cfg,
             inventory,
             client,
@@ -324,21 +405,6 @@ impl Rig {
         })
         .await??;
         Ok(rig)
-    }
-
-    /// Keep the journal and guest state. Expose the new listener only when
-    /// the test is ready for API recovery to query the new process.
-    pub async fn restart(&mut self) -> Test {
-        self.runner = register(
-            &self.runner_settings,
-            &self.runtime,
-            &self.control,
-            self.sink.clone(),
-            &self.cfg,
-        )
-        .await?;
-        self.runner.recover().await?;
-        Ok(())
     }
 
     pub async fn peer(&self, cfg: Settings) -> Test<(Boxes, HttpServer)> {
@@ -374,6 +440,49 @@ impl Rig {
             .await
     }
 
+    pub async fn record(&self, id: &str) -> Test<(String, i64, i64, String)> {
+        Ok(sqlx::query_as(
+            "SELECT state,box_version,run_epoch,instance_id FROM box_lifecycle
+             WHERE box_id=$1 AND org_id=$2::text::uuid",
+        )
+        .bind(id)
+        .bind(&self.inventory.org)
+        .fetch_one(self.db.pool())
+        .await?)
+    }
+
+    pub async fn assert_lifecycle_settled(&self, id: &str) -> Test {
+        self.wait_until(|| {
+            let p = self.runner.progress();
+            p.acked_seq == 4 && p.pending_results == 0
+        })
+        .await?;
+        let progress = self.runner.progress();
+        assert_eq!(progress.event_seq, 4);
+        assert_eq!(progress.allocated, Resources::default());
+        let ledger = self.ledger().await?;
+        for field in [
+            "held_cpu_milli",
+            "held_mem_mib",
+            "held_disk_bytes",
+            "allocated_cpu_milli",
+            "allocated_mem_mib",
+            "allocated_disk_bytes",
+            "holds",
+        ] {
+            assert_eq!(ledger[field], "0", "{field}");
+        }
+        assert_eq!(ledger["applied_through"], "4");
+        let journal: (i64, i64, i64, i64) = self.sqlite()?.query_row(
+            "SELECT count(*),count(result_confirmed_ms),count(nullif(hold_id,'')),count(result_bytes)
+             FROM operation WHERE box_id=?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        assert_eq!(journal, (4, 4, 1, 0));
+        Ok(())
+    }
+
     pub fn registration(&self) -> RegisterRunnerRequest {
         let stats = self.runner.progress();
         RegisterRunnerRequest {
@@ -406,8 +515,9 @@ impl Rig {
     }
 
     pub async fn shutdown(self) -> Test {
-        self.http.shutdown().await?;
+        let http = self.http.shutdown().await;
         assert!(self.runner.shutdown().await);
+        http?;
         if let Some(server) = self.server {
             server.shutdown().await?;
         }
@@ -445,22 +555,24 @@ async fn runner_endpoint() -> Test<(Server, tokio::sync::oneshot::Sender<Runner>
 
 async fn register(
     settings: &cp_runner::next::Settings,
-    runtime: &Arc<MockRuntime>,
+    runtime: impl Future<Output = io::Result<Arc<dyn InstanceRuntime>>>,
     control: &Server,
     sink: Arc<dyn HeartbeatSink>,
     cfg: &Settings,
+    timeout: Duration,
 ) -> Test<Runner> {
     let register = Runner::register(
         settings.clone(),
-        async { Ok(runtime.clone() as Arc<dyn InstanceRuntime>) },
+        runtime,
         Arc::new(DispatchClient::<ControlPlaneRequest>::new(
             control.addr(),
             cfg.rpc.clone(),
         )?),
         sink,
+        // TODO(api-runner-kvm): use LinuxSampler for the test data volume and cgroup.
         Arc::new(Sample(settings.registration.physical.unwrap())),
     );
-    Ok(tokio::time::timeout(Duration::from_secs(8), register).await??)
+    Ok(tokio::time::timeout(timeout, register).await??)
 }
 
 #[tokio::test]

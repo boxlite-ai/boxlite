@@ -29,6 +29,7 @@ sha2.workspace = true
 rcgen.workspace = true
 cp-autoscaler = { path = "../autoscaler" }
 boxlite-rest.workspace = true
+boxlite-shared = { path = "../../shared" }
 cp-api.workspace = true
 cp-common.workspace = true
 cp-database.workspace = true
@@ -56,3 +57,9 @@ path = "mocks/workload.rs"
 [[test]]
 name = "mocks"
 path = "mocks/e2e.rs"
+
+# cp-api runs ignored tests on hosts without KVM. Select this target by name.
+[[test]]
+name = "api_runner_kvm"
+path = "tests/api_runner_kvm.rs"
+test = false
