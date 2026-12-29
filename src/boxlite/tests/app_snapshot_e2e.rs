@@ -280,16 +280,24 @@ fn list_roots_entries(home: &PerTestBoxHome) -> BTreeSet<String> {
         .collect()
 }
 
-fn read_meta_root_qcow2_file(template_dir: &Path) -> String {
+fn read_meta_generation_dir(template_dir: &Path) -> String {
     let meta_json =
         std::fs::read_to_string(template_dir.join("meta.json")).expect("read template meta.json");
     let parsed: serde_json::Value =
         serde_json::from_str(&meta_json).expect("parse template meta.json");
     parsed
-        .get("root_qcow2_file")
+        .get("generation_dir")
         .and_then(|v| v.as_str())
-        .unwrap_or_else(|| panic!("meta.json missing root_qcow2_file: {meta_json}"))
+        .unwrap_or_else(|| panic!("meta.json missing generation_dir: {meta_json}"))
         .to_owned()
+}
+
+fn read_meta_artifact_path(template_dir: &Path, filename: &str) -> PathBuf {
+    let gen_dir = read_meta_generation_dir(template_dir);
+    let template_root = template_dir
+        .parent()
+        .expect("template_dir must have parent template_root");
+    template_root.join("roots").join(gen_dir).join(filename)
 }
 
 fn assert_no_template_dirs(home: &PerTestBoxHome, label: &str) {
@@ -313,13 +321,10 @@ fn assert_no_template_dirs(home: &PerTestBoxHome, label: &str) {
             root.display()
         );
     }
-    let root_artifacts: Vec<String> = list_roots_entries(home)
-        .into_iter()
-        .filter(|name| name.ends_with(".qcow2") || name.contains(".tmp"))
-        .collect();
+    let root_artifacts: Vec<String> = list_roots_entries(home).into_iter().collect();
     assert!(
         root_artifacts.is_empty(),
-        "{label}: expected no generation qcow2 or .tmp files in {}/app-snapshots/roots, got {root_artifacts:?}",
+        "{label}: expected no generation dirs or .tmp entries in {}/app-snapshots/roots, got {root_artifacts:?}",
         home.path.display()
     );
 }
@@ -365,58 +370,66 @@ fn verify_template_artifacts(home: &PerTestBoxHome, template_dir: &Path) -> Path
         .file_name()
         .and_then(|n| n.to_str())
         .expect("template dir name must be valid UTF-8");
-    for filename in ["state", "memory", "meta.json"] {
-        let path = template_dir.join(filename);
-        let meta = std::fs::metadata(&path)
-            .unwrap_or_else(|e| panic!("missing template artifact {}: {e}", path.display()));
+    let meta_path = template_dir.join("meta.json");
+    let meta_file = std::fs::metadata(&meta_path)
+        .unwrap_or_else(|e| panic!("missing template artifact {}: {e}", meta_path.display()));
+    assert!(
+        meta_file.is_file() && meta_file.len() > 0,
+        "template artifact {} must be a non-empty regular file",
+        meta_path.display()
+    );
+    for legacy in ["state", "memory", "root.qcow2", "nonzero_chunks.bin"] {
         assert!(
-            meta.is_file() && meta.len() > 0,
-            "template artifact {} must be a non-empty regular file",
-            path.display()
+            !template_dir.join(legacy).exists(),
+            "legacy {legacy} must not exist inside {}",
+            template_dir.display()
         );
     }
-    assert!(
-        !template_dir.join("root.qcow2").exists(),
-        "legacy root.qcow2 must not exist inside {}",
-        template_dir.display()
-    );
-    assert!(
-        !template_dir.join("nonzero_chunks.bin").exists(),
-        "nonzero_chunks.bin must not exist in {}",
-        template_dir.display()
-    );
-    let meta_json =
-        std::fs::read_to_string(template_dir.join("meta.json")).expect("read template meta.json");
+    let meta_json = std::fs::read_to_string(&meta_path).expect("read template meta.json");
     assert!(
         !meta_json.contains("nonzero_chunks") && !meta_json.contains("total_chunks"),
         "meta.json must not contain sparse THP fields: {meta_json}"
     );
     let parsed: serde_json::Value =
         serde_json::from_str(&meta_json).expect("parse template meta.json");
-    let root_qcow2_file = parsed
-        .get("root_qcow2_file")
-        .and_then(|v| v.as_str())
-        .unwrap_or_else(|| panic!("meta.json missing root_qcow2_file: {meta_json}"));
-    assert!(
-        root_qcow2_file.starts_with(&format!("{key}-")) && root_qcow2_file.ends_with(".qcow2"),
-        "unexpected root_qcow2_file {root_qcow2_file:?} for key {key:?}"
-    );
     let roots_dir = home.path.join("app-snapshots").join("roots");
-    let root_qcow2_path = roots_dir.join(root_qcow2_file);
-    let root_meta = std::fs::metadata(&root_qcow2_path).unwrap_or_else(|e| {
-        panic!(
-            "missing immutable root disk {}: {e}",
-            root_qcow2_path.display()
-        )
-    });
+    let prefix = format!("{key}-");
+    let generation_dir = parsed
+        .get("generation_dir")
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| panic!("meta.json missing generation_dir: {meta_json}"));
+    let gen_id = generation_dir
+        .strip_prefix(&prefix)
+        .unwrap_or_else(|| panic!("unexpected generation_dir {generation_dir:?} for key {key:?}"));
     assert!(
-        root_meta.is_file() && root_meta.len() > 0,
-        "immutable root disk {} must be a non-empty regular file",
-        root_qcow2_path.display()
+        !gen_id.is_empty(),
+        "empty generation id in generation_dir {generation_dir:?}"
     );
+    let gen_path = roots_dir.join(generation_dir);
+    assert!(
+        gen_path.is_dir(),
+        "missing immutable generation dir {}",
+        gen_path.display()
+    );
+    for filename in ["root.qcow2", "state", "memory"] {
+        let artifact_path = gen_path.join(filename);
+        let artifact_meta = std::fs::metadata(&artifact_path).unwrap_or_else(|e| {
+            panic!(
+                "missing immutable template artifact {}: {e}",
+                artifact_path.display()
+            )
+        });
+        assert!(
+            artifact_meta.is_file() && artifact_meta.len() > 0,
+            "immutable template artifact {} must be a non-empty regular file",
+            artifact_path.display()
+        );
+    }
+    let root_qcow2_path = gen_path.join("root.qcow2");
     println!(
-        "[app_snapshot_e2e] template dir={} root={} meta={}",
+        "[app_snapshot_e2e] template dir={} gen_dir={} root={} meta={}",
         template_dir.display(),
+        gen_path.display(),
         root_qcow2_path.display(),
         meta_json.trim()
     );
@@ -576,7 +589,7 @@ fn verify_private_no_thp_and_print_smaps(
 ) {
     let outer_pid = read_shim_pid(home, box_id);
     let pid = resolve_smaps_target_pid(outer_pid);
-    let memory_path = template_dir.join("memory");
+    let memory_path = read_meta_artifact_path(template_dir, "memory");
     let vmas = parse_smaps_memory_vmas(pid, &memory_path);
     if thp_restore_expected() {
         assert!(
@@ -681,10 +694,13 @@ fn verify_private_no_thp_and_print_smaps(
 }
 
 fn corrupt_template_state_same_length(template_dir: &Path) -> usize {
-    let dir_perms = std::fs::metadata(template_dir)
-        .expect("stat template dir")
+    let state_path = read_meta_artifact_path(template_dir, "state");
+    let parent_dir = state_path
+        .parent()
+        .expect("state_path must have generation dir");
+    let dir_perms = std::fs::metadata(parent_dir)
+        .expect("stat generation dir")
         .permissions();
-    let state_path = template_dir.join("state");
     let state_meta = std::fs::metadata(&state_path).expect("stat template state");
     let state_perms = state_meta.permissions();
     let orig_len = usize::try_from(state_meta.len()).expect("state len fits in usize");
@@ -692,7 +708,7 @@ fn corrupt_template_state_same_length(template_dir: &Path) -> usize {
 
     let mut writable_dir = dir_perms.clone();
     writable_dir.set_mode(dir_perms.mode() | 0o700);
-    std::fs::set_permissions(template_dir, writable_dir).expect("chmod template dir writable");
+    std::fs::set_permissions(parent_dir, writable_dir).expect("chmod generation dir writable");
 
     let mut writable_state = state_perms.clone();
     writable_state.set_mode(state_perms.mode() | 0o600);
@@ -704,7 +720,7 @@ fn corrupt_template_state_same_length(template_dir: &Path) -> usize {
     std::fs::write(&state_path, &corrupted).expect("corrupt state file");
 
     std::fs::set_permissions(&state_path, state_perms).expect("restore template state perms");
-    std::fs::set_permissions(template_dir, dir_perms).expect("restore template dir perms");
+    std::fs::set_permissions(parent_dir, dir_perms).expect("restore generation dir perms");
     orig_len
 }
 
@@ -813,13 +829,13 @@ async fn app_snapshot_fast_create_e2e() {
         "stage-3 returned template_dir must match published dir"
     );
     let root_qcow2_path = verify_template_artifacts(&home, &template_dir);
-    let meta_root_before_reuse = read_meta_root_qcow2_file(&template_dir);
-    let assert_clean_publish = |label: &str, expected_root_file: &str| {
-        let expected_roots = BTreeSet::from([expected_root_file.to_owned()]);
+    let meta_gen_before_reuse = read_meta_generation_dir(&template_dir);
+    let assert_clean_publish = |label: &str, expected_gen_dir: &str| {
+        let expected_roots = BTreeSet::from([expected_gen_dir.to_owned()]);
         assert_eq!(
             list_roots_entries(&home),
             expected_roots,
-            "{label}: roots/ must contain exactly [meta.root_qcow2_file]"
+            "{label}: roots/ must contain exactly [meta.generation_dir]"
         );
         let root_dir = home.path.join("app-snapshots");
         let staging: Vec<String> = std::fs::read_dir(&root_dir)
@@ -834,7 +850,7 @@ async fn app_snapshot_fast_create_e2e() {
             root_dir.display()
         );
     };
-    assert_clean_publish("stage-3 after initial prepare", &meta_root_before_reuse);
+    assert_clean_publish("stage-3 after initial prepare", &meta_gen_before_reuse);
     assert_no_orphan_boxes(&snap_runtime, &home, "stage-3 after initial prepare").await;
     println!(
         "[app_snapshot_e2e] STAGE 3 PREPARE  elapsed={}ms key={} reused={}",
@@ -860,12 +876,12 @@ async fn app_snapshot_fast_create_e2e() {
         item2.template_dir, item1.template_dir,
         "stage-3 reused template_dir must match"
     );
-    let meta_root_after_reuse = read_meta_root_qcow2_file(&template_dir);
+    let meta_gen_after_reuse = read_meta_generation_dir(&template_dir);
     assert_eq!(
-        meta_root_after_reuse, meta_root_before_reuse,
-        "stage-3 reused meta.json must still reference the first root_qcow2_file"
+        meta_gen_after_reuse, meta_gen_before_reuse,
+        "stage-3 reused meta.json must still reference the first generation_dir"
     );
-    assert_clean_publish("stage-3 after idempotent prepare", &meta_root_after_reuse);
+    assert_clean_publish("stage-3 after idempotent prepare", &meta_gen_after_reuse);
     assert_no_orphan_boxes(&snap_runtime, &home, "stage-3 after idempotent prepare").await;
     println!(
         "[app_snapshot_e2e] STAGE 3 REUSE    elapsed={}ms key={} reused={}",

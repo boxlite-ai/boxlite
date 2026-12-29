@@ -1793,6 +1793,7 @@ async fn try_restore_from_app_template(
     template_root: &std::path::Path,
     template_dir: &std::path::Path,
     meta: &super::snapshot_template::AppTemplateMeta,
+    checkpoint_files: &crate::vmm::CheckpointFiles,
     instance_spec: &mut InstanceSpec,
     container_mounts: &[ContainerMount],
 ) -> Result<AppSpawnOutcome, RestoreFailure> {
@@ -1840,7 +1841,7 @@ async fn try_restore_from_app_template(
 
     let ready_listener =
         bind_ready_listener(&instance_spec.ready_transport).map_err(RestoreFailure::CanFallback)?;
-    instance_spec.checkpoint_restore = Some(crate::vmm::CheckpointFiles::in_dir(template_dir));
+    instance_spec.checkpoint_restore = Some(checkpoint_files.clone());
     instance_spec.signal_ready_on_restore = true;
 
     // Flip `disk` to persistent BEFORE entering `start_restore` so cancelling
@@ -2048,7 +2049,7 @@ async fn spawn_with_app_snapshot(
         inputs,
     };
     let template_dir = template_root.join(&key);
-    if let Some(meta) = super::snapshot_template::validate_app_template_dir(
+    if let Some(validated) = super::snapshot_template::validate_app_template_dir(
         &template_root,
         &template_dir,
         &key,
@@ -2058,7 +2059,8 @@ async fn spawn_with_app_snapshot(
             &spawn,
             &template_root,
             &template_dir,
-            &meta,
+            &validated.meta,
+            &validated.checkpoint_files,
             instance_spec,
             container_mounts,
         )
@@ -4131,13 +4133,14 @@ mod tests {
             template_kind: "app_post_bootstrap".into(),
             key: "app-v1-00000000000000000000000000000000".into(),
             container_id: ContainerID::new().as_str().to_owned(),
+            generation_dir: "app-v1-00000000000000000000000000000000-1".into(),
             state_bytes: 1,
             memory_bytes: 1,
-            root_qcow2_file: "app-v1-00000000000000000000000000000000-1.qcow2".into(),
             root_qcow2_bytes: 1,
             guest_rootfs_path: None,
             guest_rootfs_bytes: None,
         };
+        let checkpoint_files = meta.checkpoint_files(dir.path());
 
         let run_case = |shares: Vec<(&str, &std::path::Path, bool)>| {
             let mut spec = crate::vmm::tests::instance_spec();
@@ -4159,6 +4162,7 @@ mod tests {
             dir.path(),
             dir.path(),
             &meta,
+            &checkpoint_files,
             &mut parent_child_spec,
             &[],
         )
@@ -4185,6 +4189,7 @@ mod tests {
             dir.path(),
             dir.path(),
             &meta,
+            &checkpoint_files,
             &mut same_dir_spec,
             &[],
         )

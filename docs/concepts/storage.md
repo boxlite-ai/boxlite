@@ -73,36 +73,47 @@ Boxes fast-restored from an application snapshot template (see
 use a three-layer copy-on-write chain for the container root disk (`vda`):
 
 ```text
-boxes/{box-id}/disks/disk.qcow2                    # Per-box writable COW layer
-  └─▶ app-snapshots/roots/{key}-{gen_uuid}.qcow2   # Immutable generation layer (mode 0400)
-        └─▶ images/disk-images/{base}.ext4         # Shared immutable image ext4 base
+boxes/{box-id}/disks/disk.qcow2                     # Per-box writable COW layer
+  └─▶ app-snapshots/roots/{key}-{gen_uuid}/root.qcow2 # Immutable generation layer (mode 0400, 0700 dir)
+        └─▶ images/disk-images/{base}.ext4          # Shared immutable image ext4 base
 ```
 
-- The immutable intermediate layer `app-snapshots/roots/{key}-{gen_uuid}.qcow2`
+- The immutable intermediate layer `app-snapshots/roots/{key}-{gen_uuid}/root.qcow2`
   is captured and published only by explicit template preparation
   (`prepare_app_snapshots*()`). After a temporary builder box completes cold
   boot and any configured `warmup_cmd` succeeds, BoxLite resets the guest
   session (20 ms drain) and runs `pause -> save -> copy disk.qcow2 -> resume`
   (copying the builder's `disk.qcow2` to a staging file in the builder's temp
-  directory while paused), publishing the layer atomically into `roots/` only
-  after a successful resume and then stopping and removing the temporary builder
-  box (torn down on both success and failure paths). The published layer
-  therefore captures both container startup and `warmup_cmd` writes.
+  directory while paused), publishing `root.qcow2`, `state`, and `memory` into
+  an exclusive `roots/{key}-{gen_uuid}/` directory only after a successful
+  resume and then stopping and removing the temporary builder box (torn down on
+  both success and failure paths). The published layer therefore captures both
+  container startup and `warmup_cmd` writes.
 - Each restored box writes only to its own `disks/disk.qcow2`; the immutable
-  generation disk referenced by `meta.json`'s `root_qcow2_file` and the base
-  ext4 image stay read-only and shared across instances.
-- Replacing a corrupted `app-snapshots/{key}/` directory or changing
-  `warmup_cmd` (which produces a new key) never deletes older generation files
-  under `app-snapshots/roots/`. Existing stopped boxes keep their recorded
+  generation directory referenced by `meta.json`'s `generation_dir` contains
+  `root.qcow2`, `state`, and `memory` (all mode `0400` inside a `0700`
+  directory under `roots/`). Giving each generation its own `0700` directory
+  ensures jailed `bwrap --ro-bind` of the backing file's parent directory
+  exposes only that single generation, never other templates or generations.
+  Private template directories (`mode & 0o077 == 0`, created as `0700`) and
+  files (`0400`) must be non-symlink entries and, on Unix, owned by the current
+  effective UID (`uid == geteuid()`); this check never applies to shared parent
+  directories such as `/tmp`.
+- Replacing a corrupted `app-snapshots/{key}/` directory only atomically
+  switches `{key}/meta.json` to a new generation, and changing `warmup_cmd`
+  produces a new key directory. Neither operation modifies or deletes older
+  generation directories (`roots/{key}-{gen_uuid}/`), so concurrent restores
+  cannot tear across generations and existing stopped boxes keep their recorded
   backing file intact and continue to restart safely.
 - Diskless native application-snapshot boxes boot from the built-in initramfs
   embedded in `boxlite-shim` with no `/dev/vdb` guest rootfs disk; when a
   template metadata record carries optional `guest_rootfs_path` /
   `guest_rootfs_bytes`, restore validation verifies that file exists with the
   recorded byte length.
-- Because stopped restored boxes keep their `app-snapshots/roots/{key}-{gen_uuid}.qcow2`
-  file as their backing layer, remove those boxes before deleting the template
-  root or its `roots/` directory. See
+- Because stopped restored boxes keep their
+  `app-snapshots/roots/{key}-{gen_uuid}/root.qcow2` file as their backing
+  layer, remove those boxes before deleting the template root or its `roots/`
+  directory. See
   [File formats](../reference/file-formats.md#application-snapshot-templates)
   for the template layout.
 

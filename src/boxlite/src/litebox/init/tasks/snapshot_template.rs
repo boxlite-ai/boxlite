@@ -2,9 +2,9 @@
 //! validation, and atomic publication.
 //!
 //! Only image-backed Native boxes matching [`AppSnapshotConfig`] are eligible.
-//! Published templates reuse the baseline dual-file checkpoint filenames
-//! (`state` and `memory`) alongside `meta.json`, with immutable per-generation
-//! container backing disks stored under `roots/<key>-<gen_uuid>.qcow2`.
+//! Published templates store `meta.json` in `<key>/`, with each immutable
+//! generation isolated in its own `0700` directory
+//! `roots/<key>-<gen_uuid>/{state,memory,root.qcow2}` (files `0400`).
 
 #![cfg_attr(
     not(all(feature = "native", target_os = "linux", target_arch = "x86_64")),
@@ -34,7 +34,7 @@ use crate::runtime::id::BoxID;
 use crate::runtime::options::{BoxOptions, OutboundNetworkConfig, RootfsSpec};
 use crate::util::find_binary;
 use crate::vmm::checkpoint::{checkpoint_capture_dir, remove_capture_dir_ignore_not_found};
-use crate::vmm::{DiskFormat, InstanceSpec, PreparedKernel, VmmKind};
+use crate::vmm::{CheckpointFiles, DiskFormat, InstanceSpec, PreparedKernel, VmmKind};
 
 /// Bump when app-level template layout, snapshot metadata, or restore protocol changes.
 pub(crate) const APP_TEMPLATE_SCHEMA_VERSION: u32 = 1;
@@ -42,10 +42,13 @@ pub(crate) const APP_TEMPLATE_SCHEMA_VERSION: u32 = 1;
 /// Template kind tag written to `meta.json` for app-level post-bootstrap snapshots.
 pub(crate) const APP_TEMPLATE_KIND: &str = "app_post_bootstrap";
 
-/// Subdirectory under template root holding immutable per-generation backing disks.
+/// Subdirectory under template root holding isolated per-generation directories.
 pub(crate) const TEMPLATE_ROOTS_DIR: &str = "roots";
 
-/// Metadata filename written alongside `state` and `memory`.
+/// Backing qcow2 filename stored inside each `roots/<key>-<gen_uuid>/` directory.
+pub(crate) const TEMPLATE_ROOT_QCOW2_FILE: &str = "root.qcow2";
+
+/// Metadata filename stored inside each `<key>/` template directory.
 pub(crate) const TEMPLATE_META_FILE: &str = "meta.json";
 
 /// Returns `true` when every entry in `options.volumes` is a plain host
@@ -304,16 +307,13 @@ pub(crate) fn read_boot_assets_digests(
 }
 
 /// Compute the deterministic app-level template key from shared runtime inputs.
+#[cfg(not(test))]
 pub(crate) async fn compute_app_template_key_from_parts(
     parts: AppTemplateKeyParts,
 ) -> BoxliteResult<String> {
-    compute_app_template_key_from_parts_inner(
-        parts,
-        #[cfg(test)]
-        None,
-    )
-    .await
-    .map(|(key, _)| key)
+    compute_app_template_key_from_parts_inner(parts)
+        .await
+        .map(|(key, _)| key)
 }
 
 type BootAssetsDigests = (String, Option<String>);
@@ -557,9 +557,9 @@ pub(crate) struct AppTemplateMeta {
     pub(crate) template_kind: String,
     pub(crate) key: String,
     pub(crate) container_id: String,
+    pub(crate) generation_dir: String,
     pub(crate) state_bytes: u64,
     pub(crate) memory_bytes: u64,
-    pub(crate) root_qcow2_file: String,
     pub(crate) root_qcow2_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) guest_rootfs_path: Option<PathBuf>,
@@ -568,23 +568,56 @@ pub(crate) struct AppTemplateMeta {
 }
 
 impl AppTemplateMeta {
-    /// Returns the immutable per-generation backing qcow2 path under `template_root/roots/`.
-    pub(crate) fn root_qcow2_path(&self, template_root: &Path) -> PathBuf {
+    /// Returns the immutable per-generation directory under `template_root/roots/`.
+    pub(crate) fn generation_path(&self, template_root: &Path) -> PathBuf {
         template_root
             .join(TEMPLATE_ROOTS_DIR)
-            .join(&self.root_qcow2_file)
+            .join(&self.generation_dir)
+    }
+
+    /// Returns the immutable per-generation state path under `template_root/roots/<gen>/`.
+    pub(crate) fn state_path(&self, template_root: &Path) -> PathBuf {
+        self.generation_path(template_root).join(STATE_FILENAME)
+    }
+
+    /// Returns the immutable per-generation memory path under `template_root/roots/<gen>/`.
+    pub(crate) fn memory_path(&self, template_root: &Path) -> PathBuf {
+        self.generation_path(template_root).join(MEMORY_FILENAME)
+    }
+
+    /// Returns the immutable per-generation backing qcow2 path under `template_root/roots/<gen>/`.
+    pub(crate) fn root_qcow2_path(&self, template_root: &Path) -> PathBuf {
+        self.generation_path(template_root)
+            .join(TEMPLATE_ROOT_QCOW2_FILE)
+    }
+
+    /// Returns the immutable per-generation dual-file checkpoint paths under `template_root/roots/<gen>/`.
+    pub(crate) fn checkpoint_files(&self, template_root: &Path) -> CheckpointFiles {
+        CheckpointFiles {
+            state_path: self.state_path(template_root),
+            memory_path: self.memory_path(template_root),
+        }
     }
 }
 
+/// Validated template metadata paired with immutable per-generation checkpoint paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ValidatedAppTemplate {
+    pub(crate) meta: AppTemplateMeta,
+    pub(crate) checkpoint_files: CheckpointFiles,
+}
+
 /// Validates that `dir` holds a complete, matching app-level snapshot template
-/// whose immutable backing qcow2 under `template_root/roots/`, backing chain
-/// bound to `expected_base_disk`, and non-symlink `guest_rootfs_path` are intact.
+/// whose `meta.json` (`0400`) points at an isolated private generation directory
+/// `template_root/roots/<key>-<gen_uuid>/` (`0700`, non-symlink, owned by the
+/// current user on Unix) containing intact `0400` `state`, `memory`, and
+/// `root.qcow2` artifacts bound to `expected_base_disk`.
 pub(crate) fn validate_app_template_dir(
     template_root: &Path,
     dir: &Path,
     expected_key: &str,
     expected_base_disk: &Path,
-) -> Option<AppTemplateMeta> {
+) -> Option<ValidatedAppTemplate> {
     validate_template_key(expected_key).ok()?;
     if !is_private_real_dir(template_root) || !is_private_real_dir(dir) {
         return None;
@@ -594,7 +627,7 @@ pub(crate) fn validate_app_template_dir(
         return None;
     }
     let meta_path = dir.join(TEMPLATE_META_FILE);
-    if !is_regular_non_symlink(&meta_path) {
+    if !is_private_real_file(&meta_path) {
         return None;
     }
     let meta_bytes = fs::read(&meta_path).ok()?;
@@ -603,9 +636,9 @@ pub(crate) fn validate_app_template_dir(
         || meta.template_kind != APP_TEMPLATE_KIND
         || meta.key != expected_key
         || crate::runtime::types::ContainerID::parse(&meta.container_id).is_none()
+        || !validate_generation_dir_name(expected_key, &meta.generation_dir)
         || meta.state_bytes == 0
         || meta.memory_bytes == 0
-        || !validate_root_qcow2_filename(expected_key, &meta.root_qcow2_file)
         || meta.root_qcow2_bytes == 0
     {
         return None;
@@ -617,13 +650,17 @@ pub(crate) fn validate_app_template_dir(
         _ => return None,
     }
 
-    let state_path = dir.join(STATE_FILENAME);
-    let memory_path = dir.join(MEMORY_FILENAME);
+    let gen_dir = meta.generation_path(template_root);
+    if !is_private_real_dir(&gen_dir) {
+        return None;
+    }
+
+    let checkpoint_files = meta.checkpoint_files(template_root);
     let root_qcow2_path = meta.root_qcow2_path(template_root);
 
-    if !regular_file_matches_size(&state_path, meta.state_bytes)
-        || !regular_file_matches_size(&memory_path, meta.memory_bytes)
-        || !regular_file_matches_size(&root_qcow2_path, meta.root_qcow2_bytes)
+    if !private_regular_file_matches_size(&checkpoint_files.state_path, meta.state_bytes)
+        || !private_regular_file_matches_size(&checkpoint_files.memory_path, meta.memory_bytes)
+        || !private_regular_file_matches_size(&root_qcow2_path, meta.root_qcow2_bytes)
     {
         return None;
     }
@@ -645,7 +682,10 @@ pub(crate) fn validate_app_template_dir(
         }
     }
 
-    Some(meta)
+    Some(ValidatedAppTemplate {
+        meta,
+        checkpoint_files,
+    })
 }
 
 /// Returns `true` when a snapshot save failure is transient and worth retrying.
@@ -656,8 +696,43 @@ pub(crate) fn is_retryable_snapshot_save_error(err: &BoxliteError) -> bool {
         || msg.contains("conflicts with a snapshot reset")
 }
 
+#[cfg(unix)]
+fn is_private_owner_and_mode(uid: u32, expected_uid: u32, mode: u32) -> bool {
+    uid == expected_uid && (mode & 0o077) == 0
+}
+
+#[cfg(unix)]
+fn is_private_file_owner_and_mode(uid: u32, expected_uid: u32, mode: u32) -> bool {
+    uid == expected_uid && (mode & 0o777) == 0o400
+}
+
+#[cfg(unix)]
+fn validate_private_dir_owner_and_mode(
+    dir: &Path,
+    label: &str,
+    uid: u32,
+    expected_uid: u32,
+    mode: u32,
+) -> BoxliteResult<()> {
+    if uid != expected_uid {
+        return Err(BoxliteError::Config(format!(
+            "{label} {} is not owned by current user (uid {uid}, expected {expected_uid})",
+            dir.display()
+        )));
+    }
+    let perms = mode & 0o777;
+    if perms & 0o077 != 0 {
+        return Err(BoxliteError::Config(format!(
+            "{label} {} must have private permissions with no group or other access (e.g. 0700); found {perms:04o}",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Returns `true` when `path` is a real directory (not a symlink) and, on
-/// Unix, grants no group or other permissions (`mode & 0o077 == 0`).
+/// Unix, is owned by the current effective user and grants no group or other
+/// permissions (`mode & 0o077 == 0`).
 pub(crate) fn is_private_real_dir(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
@@ -667,7 +742,9 @@ pub(crate) fn is_private_real_dir(path: &Path) -> bool {
     }
     #[cfg(unix)]
     {
-        if (meta.permissions().mode() & 0o077) != 0 {
+        // SAFETY: geteuid has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if !is_private_owner_and_mode(meta.uid(), euid, meta.permissions().mode()) {
             return false;
         }
     }
@@ -693,14 +770,44 @@ fn is_regular_non_symlink(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn regular_file_matches_size(path: &Path, expected_len: u64) -> bool {
-    fs::symlink_metadata(path)
-        .map(|meta| meta.file_type().is_file() && meta.len() == expected_len)
-        .unwrap_or(false)
+fn is_private_real_file(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if !is_private_file_owner_and_mode(meta.uid(), euid, meta.permissions().mode()) {
+            return false;
+        }
+    }
+    true
 }
 
-fn validate_root_qcow2_filename(key: &str, filename: &str) -> bool {
-    let mut components = Path::new(filename).components();
+fn private_regular_file_matches_size(path: &Path, expected_len: u64) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.len() != expected_len {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if !is_private_file_owner_and_mode(meta.uid(), euid, meta.permissions().mode()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_generation_dir_name(key: &str, dir_name: &str) -> bool {
+    let mut components = Path::new(dir_name).components();
     if !matches!(
         (components.next(), components.next()),
         (Some(Component::Normal(_)), None)
@@ -708,10 +815,7 @@ fn validate_root_qcow2_filename(key: &str, filename: &str) -> bool {
         return false;
     }
     let prefix = format!("{key}-");
-    let Some(rest) = filename.strip_prefix(&prefix) else {
-        return false;
-    };
-    let Some(gen_id) = rest.strip_suffix(".qcow2") else {
+    let Some(gen_id) = dir_name.strip_prefix(&prefix) else {
         return false;
     };
     !gen_id.is_empty() && gen_id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
@@ -916,19 +1020,6 @@ impl Drop for StagingDirCleanup {
     }
 }
 
-struct FileCleanup {
-    path: PathBuf,
-    committed: bool,
-}
-
-impl Drop for FileCleanup {
-    fn drop(&mut self) {
-        if !self.committed {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
 fn copy_file_create_new(src: &Path, dst: &Path) -> io::Result<u64> {
     let mut src_file = File::open(src)?;
     let mut dst_file = OpenOptions::new().write(true).create_new(true).open(dst)?;
@@ -990,13 +1081,15 @@ fn check_existing_private_dir(dir: &Path, meta: &fs::Metadata, label: &str) -> B
     }
     #[cfg(unix)]
     {
-        let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(BoxliteError::Config(format!(
-                "{label} {} must have private permissions with no group or other access (e.g. 0700); found {mode:04o}",
-                dir.display()
-            )));
-        }
+        // SAFETY: geteuid has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        validate_private_dir_owner_and_mode(
+            dir,
+            label,
+            meta.uid(),
+            euid,
+            meta.permissions().mode(),
+        )?;
     }
     Ok(())
 }
@@ -1123,10 +1216,11 @@ fn replace_dir_atomically(
 }
 
 /// Atomically publish an app-level post-bootstrap snapshot template containing
-/// `state`, `memory`, and `meta.json` (all `chmod 0400`) into `root/<key>`, and
-/// an immutable per-generation backing disk into `root/roots/<key>-<uuid>.qcow2`
-/// (also `chmod 0400`). Cleans up staging, any unreferenced new `roots/` file,
-/// and the checkpoint capture directory on every path.
+/// `meta.json` (`chmod 0400`) in `root/<key>`, and an isolated immutable
+/// generation directory `root/roots/<key>-<uuid>/` (`chmod 0700`) containing
+/// `state`, `memory`, and `root.qcow2` (all `chmod 0400`). Cleans up staging,
+/// any unreferenced new generation directory, and the checkpoint capture
+/// directory on every path; never deletes previous generation directories.
 pub(crate) fn publish_app_template(
     root: &Path,
     key: &str,
@@ -1195,35 +1289,48 @@ fn publish_app_template_inner(
 
     let target_dir = root.join(key);
     if let Some(existing) = validate_app_template_dir(root, &target_dir, key, expected_base_disk) {
-        return Ok(existing);
+        return Ok(existing.meta);
     }
 
     let src_state = capture_dir.join(STATE_FILENAME);
     let src_memory = capture_dir.join(MEMORY_FILENAME);
     let (staging_dir, mut cleanup) = create_staging_dir(root, key)?;
 
-    let dst_state = staging_dir.join(STATE_FILENAME);
-    let dst_memory = staging_dir.join(MEMORY_FILENAME);
+    let generation_dir = format!("{key}-{}", uuid::Uuid::new_v4().simple());
+    let tmp_gen_dir = roots_dir.join(format!(".{generation_dir}.tmp"));
+    fs::create_dir(&tmp_gen_dir).map_err(|error| {
+        BoxliteError::Engine(format!(
+            "cannot create snapshot generation staging dir {}: {error}",
+            tmp_gen_dir.display()
+        ))
+    })?;
+    set_mode(&tmp_gen_dir, 0o700).map_err(|error| {
+        BoxliteError::Engine(format!(
+            "cannot set private mode on snapshot generation staging dir {}: {error}",
+            tmp_gen_dir.display()
+        ))
+    })?;
+    let mut tmp_gen_cleanup = StagingDirCleanup {
+        path: tmp_gen_dir.clone(),
+        committed: false,
+    };
 
-    let state_bytes = move_or_copy_file(&src_state, &dst_state).map_err(|error| {
+    let tmp_state = tmp_gen_dir.join(STATE_FILENAME);
+    let tmp_memory = tmp_gen_dir.join(MEMORY_FILENAME);
+    let tmp_root_qcow2 = tmp_gen_dir.join(TEMPLATE_ROOT_QCOW2_FILE);
+
+    let state_bytes = move_or_copy_file(&src_state, &tmp_state).map_err(|error| {
         BoxliteError::Engine(format!(
             "cannot stage app snapshot state from {}: {error}",
             src_state.display()
         ))
     })?;
-    let memory_bytes = move_or_copy_file(&src_memory, &dst_memory).map_err(|error| {
+    let memory_bytes = move_or_copy_file(&src_memory, &tmp_memory).map_err(|error| {
         BoxliteError::Engine(format!(
             "cannot stage app snapshot memory from {}: {error}",
             src_memory.display()
         ))
     })?;
-
-    let root_qcow2_file = format!("{key}-{}.qcow2", uuid::Uuid::new_v4().simple());
-    let tmp_root_qcow2 = roots_dir.join(format!(".{root_qcow2_file}.tmp"));
-    let mut tmp_root_cleanup = FileCleanup {
-        path: tmp_root_qcow2.clone(),
-        committed: false,
-    };
     let root_qcow2_bytes =
         move_or_copy_file(root_qcow2_staging, &tmp_root_qcow2).map_err(|error| {
             BoxliteError::Engine(format!(
@@ -1245,33 +1352,46 @@ fn publish_app_template_inner(
     }
     validate_backing_chain_matches(&tmp_root_qcow2, expected_base_disk)?;
 
-    set_mode(&tmp_root_qcow2, 0o400).map_err(|error| {
-        BoxliteError::Engine(format!(
-            "cannot set read-only mode on {}: {error}",
-            tmp_root_qcow2.display()
-        ))
-    })?;
-    File::open(&tmp_root_qcow2)
-        .and_then(|file| file.sync_all())
-        .map_err(|error| {
+    for (path, label) in [
+        (&tmp_state, "state"),
+        (&tmp_memory, "memory"),
+        (&tmp_root_qcow2, "root disk"),
+    ] {
+        set_mode(path, 0o400).map_err(|error| {
             BoxliteError::Engine(format!(
-                "cannot fsync app snapshot root disk {}: {error}",
-                tmp_root_qcow2.display()
+                "cannot set read-only mode on {}: {error}",
+                path.display()
             ))
         })?;
-
-    let immutable_root_qcow2 = roots_dir.join(&root_qcow2_file);
-    let mut root_file_cleanup = FileCleanup {
-        path: immutable_root_qcow2.clone(),
-        committed: false,
-    };
-    fs::rename(&tmp_root_qcow2, &immutable_root_qcow2).map_err(|error| {
+        File::open(path)
+            .and_then(|file| file.sync_all())
+            .map_err(|error| {
+                BoxliteError::Engine(format!(
+                    "cannot fsync app snapshot {label} {}: {error}",
+                    path.display()
+                ))
+            })?;
+    }
+    sync_dir(&tmp_gen_dir).map_err(|error| {
         BoxliteError::Engine(format!(
-            "cannot publish immutable app snapshot root disk {}: {error}",
-            immutable_root_qcow2.display()
+            "cannot fsync app snapshot generation staging dir {}: {error}",
+            tmp_gen_dir.display()
         ))
     })?;
-    tmp_root_cleanup.committed = true;
+
+    let immutable_gen_dir = roots_dir.join(&generation_dir);
+    fs::rename(&tmp_gen_dir, &immutable_gen_dir).map_err(|error| {
+        BoxliteError::Engine(format!(
+            "cannot publish immutable app snapshot generation dir {}: {error}",
+            immutable_gen_dir.display()
+        ))
+    })?;
+    tmp_gen_cleanup.committed = true;
+    let mut gen_dir_cleanup = StagingDirCleanup {
+        path: immutable_gen_dir.clone(),
+        committed: false,
+    };
+
     sync_dir(&roots_dir).map_err(|error| {
         BoxliteError::Engine(format!(
             "cannot fsync app template roots dir {}: {error}",
@@ -1284,9 +1404,9 @@ fn publish_app_template_inner(
         template_kind: APP_TEMPLATE_KIND.to_string(),
         key: key.to_string(),
         container_id: container_id.to_string(),
+        generation_dir,
         state_bytes,
         memory_bytes,
-        root_qcow2_file,
         root_qcow2_bytes,
         guest_rootfs_path,
         guest_rootfs_bytes,
@@ -1309,15 +1429,12 @@ fn publish_app_template_inner(
                 meta_path.display()
             ))
         })?;
-
-    for path in [&dst_state, &dst_memory, &meta_path] {
-        set_mode(path, 0o400).map_err(|error| {
-            BoxliteError::Engine(format!(
-                "cannot set read-only mode on {}: {error}",
-                path.display()
-            ))
-        })?;
-    }
+    set_mode(&meta_path, 0o400).map_err(|error| {
+        BoxliteError::Engine(format!(
+            "cannot set read-only mode on {}: {error}",
+            meta_path.display()
+        ))
+    })?;
 
     sync_dir(&staging_dir).map_err(|error| {
         BoxliteError::Engine(format!(
@@ -1327,7 +1444,7 @@ fn publish_app_template_inner(
     })?;
 
     if let Some(existing) = validate_app_template_dir(root, &target_dir, key, expected_base_disk) {
-        return Ok(existing);
+        return Ok(existing.meta);
     }
 
     replace_dir_atomically(root, key, &staging_dir, &target_dir).map_err(|error| {
@@ -1337,7 +1454,7 @@ fn publish_app_template_inner(
         ))
     })?;
     cleanup.committed = true;
-    root_file_cleanup.committed = true;
+    gen_dir_cleanup.committed = true;
 
     sync_dir(root).map_err(|error| {
         BoxliteError::Engine(format!(

@@ -296,24 +296,40 @@ omitting `with_kernel(...)` uses the built-in embedded kernel and initramfs
      session (waiting `20 ms` to drain vsock) and runs
      `pause -> save -> copy disk.qcow2 -> resume` (10 s pause/resume timeouts,
      up to 6 attempts with `50 ms` delay on retryable errors, checking resume
-     on ambiguous pause outcomes), and atomically publishes
-     `roots/{key}-{gen_uuid}.qcow2` (mode `0400`) and
-     `{key}/{state,memory,meta.json}` (directory mode `0700`, file mode
-     `0400`) before releasing the lock.
+     on ambiguous pause outcomes), and atomically publishes the three immutable
+     generation artifacts inside an exclusive mode-`0700` directory
+     `roots/{key}-{gen_uuid}/` (`root.qcow2`, `state`, and `memory`, each mode
+     `0400` and synced) before writing, syncing, `chmod 0400`, and atomically
+     replacing `{key}/meta.json` (directory mode `0700`, file mode `0400`) as
+     the generation pointer and releasing the lock. Private template directories
+     and files enforce non-symlink `mode & 0o077 == 0` (created as `0700`) /
+     `0400` permissions and, on Unix, `uid == geteuid()` (never applied to
+     shared parent directories such as `/tmp`). Replacing `{key}/` never
+     modifies or deletes older generation directories under `roots/`.
    - A `BuilderBoxCleanupGuard` stays armed across the entire builder lifecycle
      and teardown so the temporary builder box is stopped and force-removed
      (both its SQLite row and `boxes/{id}` directory) on success or error, and
      scheduled for best-effort background teardown on future cancellation or
      panic.
 2. **Matching box hit (fast restore):**
-   - BoxLite computes the template key and validates `meta.json`, regular
-     non-symlink files, exact file sizes, and the QCOW2 header and backing
-     chain of `roots/{root_qcow2_file}` (plus `guest_rootfs_path` only when a
-     disk-backed guest rootfs is recorded).
+   - BoxLite computes the template key and validates `{key}/meta.json` along
+     with the exclusive generation directory `roots/{generation_dir}/` (real
+     non-symlink directory, `mode & 0o077 == 0`, Unix `uid == geteuid()`) and
+     its three immutable files (`root.qcow2`, `state`, and `memory`: regular
+     non-symlink files, mode `0400`, Unix `uid == geteuid()`, exact file sizes,
+     and the QCOW2 header and backing chain of `root.qcow2`, plus
+     `guest_rootfs_path` only when a disk-backed guest rootfs is recorded).
+     The resolved immutable `state` and `memory` paths are passed directly via
+     `ValidatedAppTemplate.checkpoint_files` into
+     `InstanceSpec.checkpoint_restore` so a concurrent repair replacing
+     `{key}/meta.json` cannot tear a restore across generations.
    - It prepares the per-box `shared/containers/{restored_cid}` directory,
      creates a private `disks/disk.qcow2` backed by
-     `roots/{root_qcow2_file}`, preopens `vda`, and opens the
-     template `memory` file read-only. When `options.volumes` are configured,
+     `roots/{generation_dir}/root.qcow2`, preopens `vda`, and opens the
+     immutable `roots/{generation_dir}/memory` read-only. Because the jailer
+     read-only binds the backing file's parent directory into `bwrap`, each
+     jailed restore exposes only `roots/{generation_dir}/`, isolating other
+     templates and generations. When `options.volumes` are configured,
      the host appends them as extra `fs_shares` exports (`uservol0..N`); with
      `rebind_root == true`, `AggregateFs::restore` accepts that superset while
      still strictly verifying presence and `read_only` consistency for every
@@ -383,11 +399,15 @@ builder box, and returns an error without publishing a template.
 
 - **Storage:** each restored box writes to its own
   `boxes/{box-id}/disks/disk.qcow2` layered on top of the immutable
-  `app-snapshots/roots/{key}-{gen_uuid}.qcow2` (see
-  [Storage](../concepts/storage.md#application-snapshot-cow-chains)).
-- **Memory:** published `memory` files are exported sparsely (4 KiB blocks,
-  skipping all-zero blocks while preserving the exact logical size) and are
-  never modified in place. By default each restored box opens the file
+  `app-snapshots/roots/{key}-{gen_uuid}/root.qcow2` (see
+  [Storage](../concepts/storage.md#application-snapshot-cow-chains)). Because
+  each generation lives in its own `0700` subdirectory, jailed `bwrap` restores
+  only `--ro-bind` that single generation directory and cannot read other
+  templates' or generations' disks, state, or memory.
+- **Memory:** published `roots/{key}-{gen_uuid}/memory` files are exported sparsely (4 KiB blocks,
+  skipping all-zero blocks while preserving the exact logical size), are
+  immutable per generation, and are never modified in place. By default each
+  restored box opens the file
   read-only and maps it `PROT_READ | PROT_WRITE` with `MAP_PRIVATE` for
   demand-paged clean-page sharing and higher density; on Linux with
   `BOXLITE_VMM_USE_THP=1` and host THP active (`[always]` or `[madvise]`),
@@ -409,10 +429,14 @@ builder box, and returns an error without publishing a template.
   to match the builder box configuration.
 - **Cleaning up templates:** remove stopped boxes restored from a template
   before deleting `{BOXLITE_HOME}/app-snapshots` (or a custom `dir`,
-  especially its `roots/` subdirectory). Changing `warmup_cmd` or replacing a
-  corrupted `{key}/` directory never deletes older generation files under
-  `roots/`, so stopped boxes continue to restart, whereas manually deleting
-  referenced `roots/` files breaks subsequent restarts. Running boxes remain
+  especially its `roots/` subdirectory). Changing `warmup_cmd` produces a new
+  `{key}/` directory while leaving existing templates and `roots/` generation
+  directories intact; replacing a corrupted `{key}/` directory only swaps its
+  `meta.json` pointer and never deletes older generation directories
+  (`roots/{key}-{gen_uuid}/` containing `root.qcow2`, `state`, and `memory`),
+  so stopped boxes continue to restart. Manually deleting referenced
+  `roots/{key}-{gen_uuid}/` directories breaks subsequent restarts. Running
+  boxes remain
   unaffected while their open descriptors and mappings live.
 - **Deferred custom-kernel staging:** when an explicit `CustomKernel` override
   is configured, warm-restored boxes defer per-box boot asset staging (kernel

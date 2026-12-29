@@ -28,14 +28,15 @@ BoxLite keeps boxes, images, and its database under its home directory, `~/.boxl
 │       ├── libkrunfw.*        # Bundled firmware loaded from beside the shim
 │       └── .complete         # BoxLite version and build profile on separate lines
 ├── bases/                     # Immutable clone bases and guest rootfs cache
-├── app-snapshots/             # Application snapshot templates (default root)
+├── app-snapshots/             # Application snapshot templates (default root), mode 0700
 │   ├── .{key}.lock            # Cross-process flock lock for explicit preparation
-│   ├── roots/                 # Immutable per-generation backing disks, mode 0700
-│   │   └── {key}-{gen_uuid}.qcow2 # mode 0400, template container COW disk
+│   ├── roots/                 # Immutable per-generation directories, mode 0700
+│   │   └── {key}-{gen_uuid}/  # Isolated per-generation directory, mode 0700
+│   │       ├── root.qcow2     # mode 0400, template container COW disk
+│   │       ├── state          # mode 0400, serialized VMM device and CPU state
+│   │       └── memory         # mode 0400, sparse raw guest RAM (MAP_PRIVATE or anon-THP restore)
 │   └── {key}/                 # key = "app-v1-<sha256[..32]>", mode 0700
-│       ├── state              # mode 0400, serialized VMM device and CPU state
-│       ├── memory             # mode 0400, sparse raw guest RAM (MAP_PRIVATE or anon-THP restore)
-│       └── meta.json          # mode 0400, template metadata and root_qcow2_file
+│       └── meta.json          # mode 0400, generation pointer (generation_dir, container_id, byte sizes)
 ├── images/                    # OCI image cache
 │   ├── layers/                # Layer blobs
 │   ├── manifests/             # Image manifests
@@ -98,46 +99,67 @@ the absolute path set in `AppSnapshotConfig.dir`. Regular box startup opens publ
 read-only and never acquires `.{key}.lock` or writes to this directory.
 
 Each template directory is named `app-v1-<sha256[..32]>` and created with mode
-`0700`. The key hashes the effective boot, image, resource, environment
-(`RUST_LOG`, `RUST_BACKTRACE`, `isolate_mounts`), and `warmup_cmd` inputs;
-`warmup_timeout_secs`, `options.volumes`, `options.env`, and `outbound_policy`
-are excluded from the key. Dynamic volumes are appended as extra `fs_shares`
-exports (`uservol0..N`) during `AggregateFs::restore` (`rebind_root == true`),
-and dynamic volumes and `env` are applied after restore via
-`Container.PostRestore` (merged `env` applies to post-restore `exec` calls and
-does not alter the already-running PID 1 environment). Changing `warmup_cmd`
-produces a new key directory while leaving existing templates and `roots/`
-generation files intact.
+`0700`. Private template directories (`app-snapshots/`, `roots/`,
+`roots/{key}-{gen_uuid}/`, `{key}/`, and staging directories) must be real
+non-symlink directories with no group or other access (`mode & 0o077 == 0`,
+created as `0700`) and, on Unix, owned by the current effective UID
+(`uid == geteuid()`). This ownership and permission check applies only to
+BoxLite's private template directories and files, never to shared parent
+directories such as `/tmp`. The key hashes the effective boot, image, resource,
+environment (`RUST_LOG`, `RUST_BACKTRACE`, `isolate_mounts`), and `warmup_cmd`
+inputs; `warmup_timeout_secs`, `options.volumes`, `options.env`, and
+`outbound_policy` are excluded from the key. Dynamic volumes are appended as
+extra `fs_shares` exports (`uservol0..N`) during `AggregateFs::restore`
+(`rebind_root == true`), and dynamic volumes and `env` are applied after
+restore via `Container.PostRestore` (merged `env` applies to post-restore
+`exec` calls and does not alter the already-running PID 1 environment).
+Changing `warmup_cmd` produces a new key directory while leaving existing
+templates and `roots/` generation directories intact.
 
 Concurrent preparation calls for the same key serialize on `.{key}.lock` (an
 in-process mutex plus cross-process `flock`) and double-check template validity
 after acquiring the lock, reusing a valid template published by another caller
 instead of rebuilding.
 
-Its three metadata/snapshot files are published atomically from a temporary
-`.{key}.tmp.*` staging directory via `rename(2)` with mode `0400`, while its
-immutable per-generation container backing disk lives separately under `roots/`
-(directory mode `0700`, file mode `0400`):
+Each generation's three artifacts (`root.qcow2`, `state`, and `memory`) are
+staged inside a temporary mode-`0700` directory `roots/.{key}-{gen_uuid}.tmp/`
+with mode `0400` and synced, then atomically renamed into an exclusive
+immutable mode-`0700` generation directory `roots/{key}-{gen_uuid}/` before
+`{key}/meta.json` (mode `0400`) is written, synced, `chmod 0400`, and published
+atomically from `.{key}.tmp.*` via `rename(2)`:
 
 | Path | Mode | Contents |
 | --- | --- | --- |
-| `{key}/state` | `0400` | Serialized VMM device and CPU state |
-| `{key}/memory` | `0400` | Sparse raw guest RAM file preserving exact logical length (4 KiB zero blocks skipped); opened read-only for `MAP_PRIVATE` mapping by default, or sparse anonymous `MADV_HUGEPAGE` copy when `BOXLITE_VMM_USE_THP=1` and host THP is active |
-| `{key}/meta.json` | `0400` | Template metadata, key, file lengths, `root_qcow2_file`, container ID, and optional guest rootfs reference (omitted for diskless native templates) |
-| `roots/{key}-{gen_uuid}.qcow2` | `0400` | Immutable per-generation template container QCOW2 disk backed by `images/disk-images/*.ext4` |
+| `{key}/meta.json` | `0400` | Atomic generation pointer recording template key, `container_id`, `generation_dir`, exact file lengths (`state_bytes`, `memory_bytes`, `root_qcow2_bytes`), and optional guest rootfs reference (omitted for diskless native templates) |
+| `roots/{key}-{gen_uuid}/` | `0700` | Exclusive immutable per-generation directory isolating this generation's artifacts for jailed `bwrap --ro-bind` |
+| `roots/{key}-{gen_uuid}/root.qcow2` | `0400` | Immutable per-generation template container QCOW2 disk backed by `images/disk-images/*.ext4` |
+| `roots/{key}-{gen_uuid}/state` | `0400` | Immutable per-generation serialized VMM device and CPU state |
+| `roots/{key}-{gen_uuid}/memory` | `0400` | Immutable per-generation sparse raw guest RAM file preserving exact logical length (4 KiB zero blocks skipped); opened read-only for `MAP_PRIVATE` mapping by default, or sparse anonymous `MADV_HUGEPAGE` copy when `BOXLITE_VMM_USE_THP=1` and host THP is active |
 
-Published template files and `roots/` disks are never modified in place, so
-concurrent restored boxes share `memory` as demand-paged `MAP_PRIVATE` mappings
-by default (or copy non-hole extents into private anonymous `MADV_HUGEPAGE`
-memory on Linux when `BOXLITE_VMM_USE_THP=1` and host THP is `[always]` or
-`[madvise]`)
-and layer their own private `boxes/{box-id}/disks/disk.qcow2` on top of the
-generation disk named by `meta.json`'s `root_qcow2_file`. Replacing a corrupted
-`{key}/` template directory or changing `warmup_cmd` never deletes prior
-generation files in `roots/`, so existing stopped boxes referencing an older
-generation remain restartable. Diskless native templates omit
-`guest_rootfs_path` and `guest_rootfs_bytes` because they boot from the
-built-in initramfs inside `boxlite-shim`. See
+Giving each generation its own `0700` subdirectory ensures that when the jailer
+walks a box disk's backing chain and read-only binds the backing file's parent
+directory into `bwrap`, only `roots/{key}-{gen_uuid}/` is mounted—never the
+shared `roots/` directory—isolating every other template's and generation's
+disks, VMM state, and raw guest RAM.
+
+Published `{key}/meta.json` and `roots/{key}-{gen_uuid}/` generation artifacts
+are never modified in place, and validation requires real non-symlink
+directories (`mode & 0o077 == 0`) and regular non-symlink files (mode `0400`),
+exact recorded sizes, and (on Unix) `uid == geteuid()`. Atomically replacing
+`{key}/` only switches the metadata pointer to a new generation and never
+modifies or deletes prior generation directories in `roots/`, eliminating
+generation-tearing races between concurrent repair and box restore. Concurrent
+restored boxes share the immutable `roots/{key}-{gen_uuid}/memory` file as
+demand-paged `MAP_PRIVATE` mappings by default (or copy non-hole extents into
+private anonymous `MADV_HUGEPAGE` memory on Linux when `BOXLITE_VMM_USE_THP=1`
+and host THP is `[always]` or `[madvise]`) and layer their own private
+`boxes/{box-id}/disks/disk.qcow2` on top of
+`roots/{key}-{gen_uuid}/root.qcow2`. Replacing a corrupted `{key}/` template
+directory or changing `warmup_cmd` never deletes prior generation directories
+in `roots/`, so existing stopped boxes referencing an older generation remain
+restartable. Diskless native templates omit `guest_rootfs_path` and
+`guest_rootfs_bytes` because they boot from the built-in initramfs inside
+`boxlite-shim`. See
 [Storage](../concepts/storage.md#application-snapshot-cow-chains) for the full
 backing chain.
 

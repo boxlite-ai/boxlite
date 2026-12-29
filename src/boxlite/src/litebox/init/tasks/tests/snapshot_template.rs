@@ -1006,12 +1006,27 @@ fn publish_and_validate_roundtrip_enforces_layout_and_permissions() {
         meta.guest_rootfs_bytes,
         Some(b"guest-rootfs-image".len() as u64)
     );
-    assert!(validate_root_qcow2_filename(&key, &meta.root_qcow2_file));
+    assert!(validate_generation_dir_name(&key, &meta.generation_dir));
+    let gen_dir = meta.generation_path(&fx.root);
     let root_qcow2_path = meta.root_qcow2_path(&fx.root);
-    assert!(root_qcow2_path.starts_with(fx.root.join(TEMPLATE_ROOTS_DIR)));
+    let checkpoint_files = meta.checkpoint_files(&fx.root);
+    assert!(gen_dir.starts_with(fx.root.join(TEMPLATE_ROOTS_DIR)));
+    assert_eq!(root_qcow2_path.parent(), Some(gen_dir.as_path()));
+    assert_eq!(
+        checkpoint_files.state_path.parent(),
+        Some(gen_dir.as_path())
+    );
+    assert_eq!(
+        checkpoint_files.memory_path.parent(),
+        Some(gen_dir.as_path())
+    );
     assert!(root_qcow2_path.is_file());
+    assert!(checkpoint_files.state_path.is_file());
+    assert!(checkpoint_files.memory_path.is_file());
 
     assert!(!fx.capture_dir.exists());
+    assert!(!target_dir.join(STATE_FILENAME).exists());
+    assert!(!target_dir.join(MEMORY_FILENAME).exists());
     assert!(!target_dir.join("root.qcow2").exists());
     assert!(!target_dir.join("nonzero_chunks.bin").exists());
     assert!(!target_dir.join("state.bin").exists());
@@ -1024,33 +1039,36 @@ fn publish_and_validate_roundtrip_enforces_layout_and_permissions() {
 
     #[cfg(unix)]
     {
-        assert_eq!(
-            fs::metadata(&fx.root).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-        assert_eq!(
-            fs::metadata(fx.root.join(TEMPLATE_ROOTS_DIR))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
-        );
-        for name in [STATE_FILENAME, MEMORY_FILENAME, TEMPLATE_META_FILE] {
-            let mode = fs::metadata(target_dir.join(name))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o400, "expected 0400 for {name}");
+        for dir in [&fx.root, &fx.root.join(TEMPLATE_ROOTS_DIR), &gen_dir] {
+            assert_eq!(
+                fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "expected 0700 for {}",
+                dir.display()
+            );
         }
-        let root_mode = fs::metadata(&root_qcow2_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(root_mode, 0o400, "expected 0400 for immutable root qcow2");
+        let meta_mode = fs::metadata(target_dir.join(TEMPLATE_META_FILE))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(meta_mode, 0o400, "expected 0400 for {TEMPLATE_META_FILE}");
+        for artifact in [
+            &checkpoint_files.state_path,
+            &checkpoint_files.memory_path,
+            &root_qcow2_path,
+        ] {
+            let mode = fs::metadata(artifact).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o400, "expected 0400 for {}", artifact.display());
+        }
     }
 
     assert_eq!(
         validate_app_template_dir(&fx.root, &target_dir, &key, &fx.base_disk),
-        Some(meta)
+        Some(ValidatedAppTemplate {
+            meta,
+            checkpoint_files,
+        })
     );
     assert_eq!(
         validate_app_template_dir(&fx.root, &target_dir, "app-v1-wrong", &fx.base_disk),
@@ -1073,14 +1091,21 @@ fn validate_rejects_tampering_symlinks_bad_magic_missing_backing_and_guest_rootf
             serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
         json["nonzero_chunks"] = serde_json::json!(1);
         fs::write(&meta_path, serde_json::to_vec(&json).unwrap()).unwrap();
+        set_mode(&meta_path, 0o400).unwrap();
         assert_eq!(
             validate_app_template_dir(&fx.root, &target, &key, &fx.base_disk),
             None
         );
     }
 
-    // Path traversal in root_qcow2_file
-    {
+    // Path traversal or wrong key prefix in generation_dir
+    for bad_value in [
+        format!("../{key}-deadbeef"),
+        format!("{key}/nested"),
+        "app-v1-other-deadbeef".to_string(),
+        format!("{key}-"),
+        format!("{key}-nothex!"),
+    ] {
         let fx = PublishFixture::new();
         fx.publish(&key).unwrap();
         let target = fx.root.join(&key);
@@ -1088,59 +1113,123 @@ fn validate_rejects_tampering_symlinks_bad_magic_missing_backing_and_guest_rootf
         set_mode(&meta_path, 0o600).unwrap();
         let mut json: serde_json::Value =
             serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
-        json["root_qcow2_file"] = serde_json::json!(format!("../{key}-deadbeef.qcow2"));
+        json["generation_dir"] = serde_json::json!(bad_value);
         fs::write(&meta_path, serde_json::to_vec(&json).unwrap()).unwrap();
+        set_mode(&meta_path, 0o400).unwrap();
         assert_eq!(
             validate_app_template_dir(&fx.root, &target, &key, &fx.base_disk),
-            None
+            None,
+            "expected validation failure for generation_dir={bad_value}"
         );
     }
 
-    // Truncated state file
-    {
-        let fx = PublishFixture::new();
-        fx.publish(&key).unwrap();
-        let target = fx.root.join(&key);
-        let state_path = target.join(STATE_FILENAME);
-        set_mode(&state_path, 0o600).unwrap();
-        fs::write(&state_path, b"short").unwrap();
-        assert_eq!(
-            validate_app_template_dir(&fx.root, &target, &key, &fx.base_disk),
-            None
-        );
-    }
-
-    // Symlink replacing state / memory / meta.json / immutable root qcow2 / template dir / guest_rootfs_path
+    // Non-private mode on generation_dir
     #[cfg(unix)]
     {
-        for name in [STATE_FILENAME, MEMORY_FILENAME, TEMPLATE_META_FILE] {
+        let fx = PublishFixture::new();
+        let meta = fx.publish(&key).unwrap();
+        let target = fx.root.join(&key);
+        let gen_dir = meta.generation_path(&fx.root);
+        for bad_mode in [0o755, 0o770] {
+            set_mode(&gen_dir, bad_mode).unwrap();
+            assert_eq!(
+                validate_app_template_dir(&fx.root, &target, &key, &fx.base_disk),
+                None,
+                "generation_dir mode {bad_mode:04o} must fail validation"
+            );
+            set_mode(&gen_dir, 0o700).unwrap();
+        }
+    }
+
+    // Symlink replacing generation_dir itself
+    #[cfg(unix)]
+    {
+        let fx = PublishFixture::new();
+        let meta = fx.publish(&key).unwrap();
+        let target = fx.root.join(&key);
+        let gen_dir = meta.generation_path(&fx.root);
+        let real_gen = fx.root.join("real-gen-dir");
+        fs::rename(&gen_dir, &real_gen).unwrap();
+        std::os::unix::fs::symlink(&real_gen, &gen_dir).unwrap();
+        assert_eq!(
+            validate_app_template_dir(&fx.root, &target, &key, &fx.base_disk),
+            None,
+            "symlink generation_dir must fail validation"
+        );
+    }
+
+    // Truncated immutable state file
+    {
+        let fx = PublishFixture::new();
+        let meta = fx.publish(&key).unwrap();
+        let target = fx.root.join(&key);
+        let state_path = meta.state_path(&fx.root);
+        set_mode(&state_path, 0o600).unwrap();
+        fs::write(&state_path, b"short").unwrap();
+        set_mode(&state_path, 0o400).unwrap();
+        assert_eq!(
+            validate_app_template_dir(&fx.root, &target, &key, &fx.base_disk),
+            None
+        );
+    }
+
+    // Non-0400 mode on meta.json or immutable roots/ files
+    #[cfg(unix)]
+    {
+        let fx = PublishFixture::new();
+        let meta = fx.publish(&key).unwrap();
+        let target = fx.root.join(&key);
+        for path in [
+            target.join(TEMPLATE_META_FILE),
+            meta.state_path(&fx.root),
+            meta.memory_path(&fx.root),
+            meta.root_qcow2_path(&fx.root),
+        ] {
+            set_mode(&path, 0o600).unwrap();
+            assert_eq!(
+                validate_app_template_dir(&fx.root, &target, &key, &fx.base_disk),
+                None,
+                "mode 0600 on {} must fail validation",
+                path.display()
+            );
+            set_mode(&path, 0o400).unwrap();
+        }
+    }
+
+    // Symlink replacing meta.json / immutable state / memory / root qcow2 / template dir / guest_rootfs_path
+    #[cfg(unix)]
+    {
+        {
             let fx = PublishFixture::new();
             fx.publish(&key).unwrap();
             let target = fx.root.join(&key);
-            let file_path = target.join(name);
-            let backup = fx.root.join(format!("backup-{name}"));
+            let file_path = target.join(TEMPLATE_META_FILE);
+            let backup = fx.root.join(format!("backup-{TEMPLATE_META_FILE}"));
             fs::rename(&file_path, &backup).unwrap();
             std::os::unix::fs::symlink(&backup, &file_path).unwrap();
             assert_eq!(
                 validate_app_template_dir(&fx.root, &target, &key, &fx.base_disk),
                 None,
-                "symlink for {name} must fail validation"
+                "symlink for {TEMPLATE_META_FILE} must fail validation"
             );
         }
 
-        // Symlink replacing immutable root qcow2 under roots/
-        {
+        for ext in ["state", "memory", "qcow2"] {
             let fx = PublishFixture::new();
             let meta = fx.publish(&key).unwrap();
             let target = fx.root.join(&key);
-            let root_path = meta.root_qcow2_path(&fx.root);
-            let backup = fx.root.join("backup-root.qcow2");
-            fs::rename(&root_path, &backup).unwrap();
-            std::os::unix::fs::symlink(&backup, &root_path).unwrap();
+            let artifact_path = match ext {
+                "state" => meta.state_path(&fx.root),
+                "memory" => meta.memory_path(&fx.root),
+                _ => meta.root_qcow2_path(&fx.root),
+            };
+            let backup = fx.root.join(format!("backup-artifact.{ext}"));
+            fs::rename(&artifact_path, &backup).unwrap();
+            std::os::unix::fs::symlink(&backup, &artifact_path).unwrap();
             assert_eq!(
                 validate_app_template_dir(&fx.root, &target, &key, &fx.base_disk),
                 None,
-                "symlink for immutable root qcow2 must fail validation"
+                "symlink for immutable {ext} artifact must fail validation"
             );
         }
 
@@ -1185,6 +1274,7 @@ fn validate_rejects_tampering_symlinks_bad_magic_missing_backing_and_guest_rootf
         let mut bytes = fs::read(&qcow2_path).unwrap();
         bytes[0..4].copy_from_slice(b"NOPE");
         fs::write(&qcow2_path, &bytes).unwrap();
+        set_mode(&qcow2_path, 0o400).unwrap();
         assert_eq!(
             validate_app_template_dir(&fx.root, &target, &key, &fx.base_disk),
             None
@@ -1312,19 +1402,24 @@ fn publish_rejects_mismatched_backing_disk_and_preserves_old_generation_root() {
         }
     }
 
-    // Replacing a corrupt template dir creates a new immutable root file
-    // and leaves the previous generation's root file completely untouched (S4-B1).
+    // Replacing a corrupt template dir creates new immutable root/state/memory files
+    // and leaves the previous generation's files completely untouched (S4-B1 + Major A).
     {
         let fx = PublishFixture::new();
         let first = fx.publish(&key).unwrap();
-        let first_root = first.root_qcow2_path(&fx.root);
-        assert!(first_root.is_file());
-
-        // Corrupt state file in template dir so next publish replaces {root}/{key}
         let target = fx.root.join(&key);
-        let state_path = target.join(STATE_FILENAME);
-        set_mode(&state_path, 0o600).unwrap();
-        fs::write(&state_path, b"corrupt").unwrap();
+        let validated1 = validate_app_template_dir(&fx.root, &target, &key, &fx.base_disk).unwrap();
+        let first_root = validated1.meta.root_qcow2_path(&fx.root);
+        let first_state_path = validated1.checkpoint_files.state_path.clone();
+        let first_memory_path = validated1.checkpoint_files.memory_path.clone();
+        let first_root_bytes = fs::read(&first_root).unwrap();
+        let first_state_bytes = fs::read(&first_state_path).unwrap();
+        let first_memory_bytes = fs::read(&first_memory_path).unwrap();
+
+        // Corrupt meta.json in template dir so next publish replaces {root}/{key}
+        let meta_path = target.join(TEMPLATE_META_FILE);
+        set_mode(&meta_path, 0o600).unwrap();
+        fs::write(&meta_path, b"corrupt").unwrap();
 
         fs::create_dir_all(&fx.capture_dir).unwrap();
         fs::write(fx.capture_dir.join(STATE_FILENAME), b"state-payload-gen2").unwrap();
@@ -1332,26 +1427,38 @@ fn publish_rejects_mismatched_backing_disk_and_preserves_old_generation_root() {
         let new_staging = fx._dir.path().join("staging-root-gen2.qcow2");
         write_qcow2_with_backing(&new_staging, Some(&fx.base_disk.to_string_lossy()));
 
+        let gen2_cid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde2";
         let second = publish_app_template(
             &fx.root,
             &key,
             &fx.box_tmp_dir,
             &new_staging,
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde2",
+            gen2_cid,
             Some(&fx.guest_rootfs),
             &fx.base_disk,
         )
         .unwrap();
         let second_root = second.root_qcow2_path(&fx.root);
-        assert_ne!(first.root_qcow2_file, second.root_qcow2_file);
-        assert!(
-            first_root.is_file(),
-            "old generation root qcow2 must remain intact"
-        );
+        let second_state_path = second.state_path(&fx.root);
+        let second_memory_path = second.memory_path(&fx.root);
+        assert_ne!(first.generation_dir, second.generation_dir);
+
+        // Generation 1 immutable files resolved before repair must remain readable and unchanged.
+        assert_eq!(fs::read(&first_root).unwrap(), first_root_bytes);
+        assert_eq!(fs::read(&first_state_path).unwrap(), first_state_bytes);
+        assert_eq!(fs::read(&first_memory_path).unwrap(), first_memory_bytes);
+
+        // New validation returns complete, consistent generation 2.
+        let validated2 = validate_app_template_dir(&fx.root, &target, &key, &fx.base_disk).unwrap();
+        assert_eq!(validated2.meta, second);
+        assert_eq!(validated2.meta.container_id, gen2_cid);
+        assert_eq!(validated2.checkpoint_files.state_path, second_state_path);
+        assert_eq!(validated2.checkpoint_files.memory_path, second_memory_path);
         assert!(second_root.is_file());
+        assert_eq!(fs::read(&second_state_path).unwrap(), b"state-payload-gen2");
         assert_eq!(
-            validate_app_template_dir(&fx.root, &target, &key, &fx.base_disk),
-            Some(second)
+            fs::read(&second_memory_path).unwrap(),
+            b"memory-payload-gen2"
         );
     }
 }
@@ -1369,9 +1476,13 @@ fn publish_replaces_corrupt_target_and_rejects_invalid_inputs_cleanly() {
         fs::write(target.join("stale"), b"garbage").unwrap();
 
         let meta = fx.publish(&key).unwrap();
+        let checkpoint_files = meta.checkpoint_files(&fx.root);
         assert_eq!(
             validate_app_template_dir(&fx.root, &target, &key, &fx.base_disk),
-            Some(meta)
+            Some(ValidatedAppTemplate {
+                meta,
+                checkpoint_files,
+            })
         );
         assert!(!target.join("stale").exists());
         let mut entries: Vec<_> = fs::read_dir(&fx.root)
@@ -1384,7 +1495,7 @@ fn publish_replaces_corrupt_target_and_rejects_invalid_inputs_cleanly() {
         assert_eq!(entries, expected);
     }
 
-    // Valid target preserved; unreferenced new root file cleaned up
+    // Valid target preserved; unreferenced new roots/ files cleaned up
     {
         let fx = PublishFixture::new();
         let first = fx.publish(&key).unwrap();
@@ -1402,11 +1513,11 @@ fn publish_replaces_corrupt_target_and_rejects_invalid_inputs_cleanly() {
         .unwrap();
         assert_eq!(second, first);
         assert!(!fx2.capture_dir.exists());
-        let root_files: Vec<_> = fs::read_dir(fx.root.join(TEMPLATE_ROOTS_DIR))
+        let root_entries: Vec<_> = fs::read_dir(fx.root.join(TEMPLATE_ROOTS_DIR))
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
             .collect();
-        assert_eq!(root_files, vec![first.root_qcow2_file]);
+        assert_eq!(root_entries, vec![first.generation_dir]);
     }
 
     // Empty container_id / missing guest_rootfs / non-qcow2 root disk clean up capture dir
@@ -1450,9 +1561,13 @@ fn publish_replaces_corrupt_target_and_rejects_invalid_inputs_cleanly() {
         let raw = fs::read_to_string(fx.root.join(&key).join(TEMPLATE_META_FILE)).unwrap();
         assert!(!raw.contains("guest_rootfs_path"));
         assert!(!raw.contains("guest_rootfs_bytes"));
+        let checkpoint_files = meta.checkpoint_files(&fx.root);
         assert_eq!(
             validate_app_template_dir(&fx.root, &fx.root.join(&key), &key, &fx.base_disk),
-            Some(meta)
+            Some(ValidatedAppTemplate {
+                meta,
+                checkpoint_files,
+            })
         );
     }
     {
@@ -1841,4 +1956,111 @@ fn copy_file_create_new_refuses_existing_symlink() {
     assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
     assert_eq!(fs::read(&target).unwrap(), b"original-target");
     assert!(fs::symlink_metadata(&dst).unwrap().file_type().is_symlink());
+}
+
+#[cfg(unix)]
+#[test]
+fn private_owner_and_mode_helpers_reject_wrong_uid_and_shared_modes() {
+    let dir = Path::new("/tmp/template-owner-check");
+    assert!(
+        validate_private_dir_owner_and_mode(dir, "snapshot template dir", 1000, 1000, 0o700)
+            .is_ok()
+    );
+    assert!(is_private_owner_and_mode(1000, 1000, 0o700));
+    assert!(is_private_file_owner_and_mode(1000, 1000, 0o400));
+
+    let err_uid =
+        validate_private_dir_owner_and_mode(dir, "snapshot template dir", 1001, 1000, 0o700)
+            .expect_err("wrong uid must be rejected");
+    assert!(matches!(err_uid, BoxliteError::Config(_)), "{err_uid:?}");
+    assert!(!is_private_owner_and_mode(1001, 1000, 0o700));
+    assert!(!is_private_file_owner_and_mode(1001, 1000, 0o400));
+
+    let err_mode =
+        validate_private_dir_owner_and_mode(dir, "snapshot template dir", 1000, 1000, 0o755)
+            .expect_err("0755 must be rejected");
+    assert!(matches!(err_mode, BoxliteError::Config(_)), "{err_mode:?}");
+    assert!(!is_private_owner_and_mode(1000, 1000, 0o755));
+    assert!(!is_private_file_owner_and_mode(1000, 1000, 0o444));
+    assert!(!is_private_file_owner_and_mode(1000, 1000, 0o600));
+}
+
+#[test]
+fn concurrent_repair_preserves_gen1_immutable_artifacts_while_exposing_gen2() {
+    let fx = PublishFixture::new();
+    let key = compute_app_template_key(&sample_key_input());
+    let target = fx.root.join(&key);
+
+    let gen1 = fx.publish(&key).unwrap();
+    let resolved_gen1 =
+        validate_app_template_dir(&fx.root, &target, &key, &fx.base_disk).expect("gen1 valid");
+    let gen1_root = resolved_gen1.meta.root_qcow2_path(&fx.root);
+    let gen1_state = resolved_gen1.checkpoint_files.state_path.clone();
+    let gen1_memory = resolved_gen1.checkpoint_files.memory_path.clone();
+    let gen1_cid = resolved_gen1.meta.container_id.clone();
+
+    let gen1_root_bytes = fs::read(&gen1_root).unwrap();
+    let gen1_state_bytes = fs::read(&gen1_state).unwrap();
+    let gen1_memory_bytes = fs::read(&gen1_memory).unwrap();
+
+    // Simulate a repair replacing {key}/ after reader already resolved gen1 paths.
+    let meta_path = target.join(TEMPLATE_META_FILE);
+    set_mode(&meta_path, 0o600).unwrap();
+    fs::write(&meta_path, b"corrupt-trigger-repair").unwrap();
+
+    fs::create_dir_all(&fx.capture_dir).unwrap();
+    fs::write(
+        fx.capture_dir.join(STATE_FILENAME),
+        b"state-gen2-payload-bytes",
+    )
+    .unwrap();
+    fs::write(
+        fx.capture_dir.join(MEMORY_FILENAME),
+        b"memory-gen2-payload-bytes",
+    )
+    .unwrap();
+    let gen2_staging = fx._dir.path().join("gen2-root.qcow2");
+    write_qcow2_with_backing(&gen2_staging, Some(&fx.base_disk.to_string_lossy()));
+    let gen2_cid = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    let gen2 = publish_app_template(
+        &fx.root,
+        &key,
+        &fx.box_tmp_dir,
+        &gen2_staging,
+        gen2_cid,
+        Some(&fx.guest_rootfs),
+        &fx.base_disk,
+    )
+    .unwrap();
+
+    assert_ne!(gen1.container_id, gen2.container_id);
+    assert_ne!(gen1.generation_dir, gen2.generation_dir);
+
+    // Reader holding gen1's resolved immutable paths sees intact gen1 payloads.
+    assert_eq!(gen1_cid, TEST_CONTAINER_ID);
+    assert_eq!(fs::read(&gen1_root).unwrap(), gen1_root_bytes);
+    assert_eq!(fs::read(&gen1_state).unwrap(), gen1_state_bytes);
+    assert_eq!(fs::read(&gen1_memory).unwrap(), gen1_memory_bytes);
+
+    // New readers see a complete, self-consistent gen2.
+    let resolved_gen2 =
+        validate_app_template_dir(&fx.root, &target, &key, &fx.base_disk).expect("gen2 valid");
+    assert_eq!(resolved_gen2.meta.container_id, gen2_cid);
+    assert_eq!(
+        resolved_gen2.checkpoint_files.state_path,
+        gen2.state_path(&fx.root)
+    );
+    assert_eq!(
+        resolved_gen2.checkpoint_files.memory_path,
+        gen2.memory_path(&fx.root)
+    );
+    assert_eq!(
+        fs::read(&resolved_gen2.checkpoint_files.state_path).unwrap(),
+        b"state-gen2-payload-bytes"
+    );
+    assert_eq!(
+        fs::read(&resolved_gen2.checkpoint_files.memory_path).unwrap(),
+        b"memory-gen2-payload-bytes"
+    );
 }

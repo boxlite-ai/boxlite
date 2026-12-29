@@ -218,8 +218,9 @@ impl AppSnapshotConfig {
     }
 
     /// Reject the effective template root directory when it overlaps
-    /// `layout.temp_dir()` or `layout.boxes_dir()`, whether configured
-    /// explicitly or resolved from the default `<home_dir>/app-snapshots`.
+    /// `layout.temp_dir()`, `layout.boxes_dir()`, `layout.bases_dir()`, or
+    /// `layout.images_dir()`, whether configured explicitly or resolved from
+    /// the default `<home_dir>/app-snapshots`.
     ///
     /// Skips layout validation when application snapshots are disabled and no
     /// explicit directory is configured so unrelated homes with a pre-existing
@@ -233,6 +234,8 @@ impl AppSnapshotConfig {
         for (label, forbidden) in [
             ("temp_dir", layout.temp_dir()),
             ("boxes_dir", layout.boxes_dir()),
+            ("bases_dir", layout.bases_dir()),
+            ("images_dir", layout.images_dir()),
         ] {
             let normalized_forbidden = normalize_path(&forbidden);
             if normalized_dir.starts_with(&normalized_forbidden)
@@ -699,13 +702,19 @@ mod tests {
         let layout = FilesystemLayout::new(home.clone(), FsLayoutConfig::without_bind_mount());
         std::fs::create_dir_all(layout.temp_dir()).unwrap();
         std::fs::create_dir_all(layout.boxes_dir()).unwrap();
+        std::fs::create_dir_all(layout.bases_dir()).unwrap();
+        std::fs::create_dir_all(layout.images_dir()).unwrap();
 
         let link_to_temp = temp.path().join("link-to-temp");
         let link_to_boxes = temp.path().join("link-to-boxes");
+        let link_to_bases = temp.path().join("link-to-bases");
+        let link_to_images = temp.path().join("link-to-images");
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(layout.temp_dir(), &link_to_temp).unwrap();
             std::os::unix::fs::symlink(layout.boxes_dir(), &link_to_boxes).unwrap();
+            std::os::unix::fs::symlink(layout.bases_dir(), &link_to_bases).unwrap();
+            std::os::unix::fs::symlink(layout.images_dir(), &link_to_images).unwrap();
         }
 
         let mut rejected = vec![
@@ -713,14 +722,22 @@ mod tests {
             layout.temp_dir().join("sub"),
             layout.boxes_dir(),
             layout.boxes_dir().join("sub"),
+            layout.bases_dir(),
+            layout.bases_dir().join("sub"),
+            layout.images_dir(),
+            layout.images_dir().join("sub"),
             home.join("other").join("..").join("tmp").join("nested"),
             home.join("other").join("..").join("boxes").join("nested"),
+            home.join("other").join("..").join("bases").join("nested"),
+            home.join("other").join("..").join("images").join("nested"),
             home.clone(),
         ];
         #[cfg(unix)]
         {
             rejected.push(link_to_temp.join("nested"));
             rejected.push(link_to_boxes.join("nested"));
+            rejected.push(link_to_bases.join("nested"));
+            rejected.push(link_to_images.join("nested"));
         }
 
         for bad_dir in rejected {
