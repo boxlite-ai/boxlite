@@ -18,12 +18,17 @@ pub(crate) type MountsFn = extern "C" fn(*const c_char, *const CBoxliteError, *m
 /// duration of the callback. Copy the JSON to keep it beyond that call.
 pub type CBoxMountCb = Option<extern "C" fn(*const c_char, *const CBoxliteError, *mut c_void)>;
 
+/// Resize completion on the drain thread. Both pointers are borrowed for the
+/// duration of the callback. Copy the JSON to keep it beyond that call.
+pub type CBoxResizeCb = Option<extern "C" fn(*const c_char, *const CBoxliteError, *mut c_void)>;
+
 enum MountOp {
     Add(MountOptions),
     Remove(String),
     List,
     Export,
     Get(String),
+    Resize(boxlite::ResizeOptions),
 }
 
 fn json(value: impl Serialize) -> Result<CString, BoxliteError> {
@@ -71,6 +76,7 @@ unsafe fn schedule(
         return refuse(error);
     }
     let mount = handle.handle.mount();
+    let handle_box = Arc::clone(&handle.handle);
     let queue = Arc::clone(&handle.queue);
     let runtime = Arc::clone(&handle.tokio_rt);
     let user_data = user_data as usize;
@@ -83,6 +89,21 @@ unsafe fn schedule(
             MountOp::List => mount.list().await.and_then(json),
             MountOp::Export => mount.runner_export_mounts().await.and_then(json),
             MountOp::Get(target) => mount.get(target).await.and_then(json),
+            MountOp::Resize(options) => handle_box.resize(options).await.and_then(|res| {
+                #[derive(serde::Serialize)]
+                struct CBoxResources {
+                    disk_size_gb: u64,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    cpus: Option<f64>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    memory_mib: Option<u32>,
+                }
+                json(CBoxResources {
+                    disk_size_gb: res.disk_size_gb,
+                    cpus: res.cpus.map(|c| c.cores()),
+                    memory_mib: res.memory_mib,
+                })
+            }),
         };
         push_event(
             &queue,
@@ -121,6 +142,64 @@ pub unsafe extern "C" fn boxlite_box_mount_add(
             sub_path: None,
         }))
     });
+    unsafe { schedule(handle, op, cb, user_data, out_error) }
+}
+
+/// Deliver a host directory (optionally a safe relative `sub_path` beneath it)
+/// to a Box. When `sub_path` is NULL, behaves identically to
+/// `boxlite_box_mount_add`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_box_mount_add_with_subpath(
+    handle: *mut CBoxHandle,
+    source: *const c_char,
+    sub_path: *const c_char,
+    target: *const c_char,
+    read_only: bool,
+    cb: CBoxMountCb,
+    user_data: *mut c_void,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    let sub_path = if sub_path.is_null() {
+        Ok(None)
+    } else {
+        unsafe { parse_required_string(sub_path, "sub_path") }.map(Some)
+    };
+    let op = sub_path.and_then(|sub_path| {
+        unsafe { parse_required_string(source, "source") }.and_then(|source| {
+            Ok(MountOp::Add(MountOptions {
+                source: source.into(),
+                target: unsafe { parse_required_string(target, "target") }?.into(),
+                read_only,
+                managed_volume: None,
+                sub_path,
+            }))
+        })
+    });
+    unsafe { schedule(handle, op, cb, user_data, out_error) }
+}
+
+/// Resize CPU, memory, and/or root disk of a Box (or query current resources
+/// when `options_json` is NULL or `"{}"`). The callback receives the resulting
+/// `BoxResources` JSON on the drain thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_box_resize(
+    handle: *mut CBoxHandle,
+    options_json: *const c_char,
+    cb: CBoxResizeCb,
+    user_data: *mut c_void,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    let op = if options_json.is_null() {
+        Ok(MountOp::Resize(boxlite::ResizeOptions::default()))
+    } else {
+        unsafe { crate::util::c_str_to_string(options_json) }.and_then(|raw| {
+            serde_json::from_str::<boxlite::ResizeOptions>(&raw)
+                .map(MountOp::Resize)
+                .map_err(|err| {
+                    BoxliteError::InvalidArgument(format!("invalid resize options JSON: {err}"))
+                })
+        })
+    };
     unsafe { schedule(handle, op, cb, user_data, out_error) }
 }
 

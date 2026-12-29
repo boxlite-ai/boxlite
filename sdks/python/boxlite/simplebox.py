@@ -311,6 +311,23 @@ class SimpleBox:
             )
         return await self._box.info()
 
+    async def resize(
+        self,
+        *,
+        cpus: float | None = None,
+        memory_mib: int | None = None,
+        disk_size_gb: int | None = None,
+    ):
+        """Resize CPU, memory, and/or root disk (or query current resources)."""
+        if not self._started:
+            raise RuntimeError(
+                "Box not started. Use 'async with SimpleBox(...) as box:' "
+                "or call 'await box.start()' first."
+            )
+        return await self._box.resize(
+            cpus=cpus, memory_mib=memory_mib, disk_size_gb=disk_size_gb
+        )
+
     @property
     def created(self) -> bool | None:
         """Whether this box was newly created (True) or an existing box was reused (False).

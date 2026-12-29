@@ -387,7 +387,7 @@ async def run_100_boxes():
 - Limited by host storage
 
 **CPUs:**
-- Range: 1 to 16 (the bundled guest kernel brings up at most 16 vCPUs)
+- Native supports up to 64 vCPUs and the bundled libkrun kernel supports up to 16.
 - Can oversubscribe (shares-based)
 
 **Tested configurations:**

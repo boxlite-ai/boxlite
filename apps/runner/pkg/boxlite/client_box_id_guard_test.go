@@ -74,7 +74,7 @@ func TestCreateAdmitsWellFormedBoxId(t *testing.T) {
 func TestStartAndDestroyRejectTraversalShapedBoxId(t *testing.T) {
 	c := testClient(t)
 
-	_, startErr := c.Start(context.Background(), "../esc", nil, nil)
+	_, startErr := c.Start(context.Background(), "../esc", dto.StartBoxOptions{})
 	if startErr == nil || !strings.Contains(startErr.Error(), "invalid box id") {
 		t.Fatalf("Start with traversal id: expected the box id guard error, got %v", startErr)
 	}

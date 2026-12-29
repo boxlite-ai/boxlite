@@ -17,6 +17,8 @@ import type {
   BoxVmm,
   JsBox,
   JsBoxInfo,
+  JsBoxResources,
+  JsResizeOptions,
   JsBoxOptions,
   ExecutionInfo,
   JsSshAccount,
@@ -839,6 +841,14 @@ export class SimpleBox {
   async getInfo(): Promise<JsBoxInfo> {
     const box = await this._ensureBox();
     return box.info();
+  }
+
+  /**
+   * Resize CPU, memory, and/or root disk (or query current resources).
+   */
+  async resize(options?: JsResizeOptions): Promise<JsBoxResources> {
+    const box = await this._ensureBox();
+    return box.resize(options ?? null);
   }
 
   private _parseExecArgs<TOptions extends object>(

@@ -223,7 +223,7 @@ Configuration options for creating a box.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `image` | `str` | Required | OCI image URI (e.g., `"python:slim"`, `"alpine:latest"`) |
-| `cpus` | `float` | `1` | CPU allocation (0.125–16, step 0.001); fractional values require a Linux execution host with the jailer enabled; see [resource limits](../../guides/resource-limits.md#cpu-configuration) |
+| `cpus` | `float` | `1` | CPU allocation (minimum 0.125, step 0.001); fractional values require a Linux execution host with the jailer enabled; see [resource limits](../../guides/resource-limits.md#cpu-configuration) |
 | `memory_mib` | `int` | `512` | Memory limit in MiB (128-65536) |
 | `disk_size_gb` | `int \| None` | `None` | Container disk size in GB, never smaller than the image (None = image size) |
 | `working_dir` | `str \| None` | `None` | Uses the image's `WORKDIR` or `/` if the image specifies none. |
@@ -377,6 +377,7 @@ Handle to a running or stopped box.
 | `attach()` | `(execution_id=None, stdin=True) -> Execution` | Follow a running session (async) |
 | `executions()` | `() -> Executions` | Live session inventory and recovery; never boots a box |
 | `stop()` | `() -> None` | Stop the box gracefully (async) |
+| `resize()` | `(*, cpus: float \| None = None, memory_mib: int \| None = None, disk_size_gb: int \| None = None) -> BoxResources` | Resize CPU, memory, and/or root disk (or query current allocation when all args are omitted; async; sync mirror on `SyncBox`/`SyncSimpleBox`) |
 | `info()` | `async () -> BoxInfo` | Get box metadata |
 | `metrics()` | `() -> BoxMetrics` | Get resource usage metrics (async) |
 | `export()` | `async (*, dest: str, options: ExportOptions \| None = None) -> str` | Export a `.boxlite` archive and return its path |

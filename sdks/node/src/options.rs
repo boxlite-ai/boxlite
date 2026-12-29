@@ -182,7 +182,7 @@ pub struct JsBoxOptions {
     /// inherits the saved settings, so every other option must be left unset.
     pub checkpoint: Option<String>,
 
-    /// CPU allocation (default: 1, range: 0.125-16); fractional values require a Linux execution host
+    /// CPU allocation (default 1, minimum 0.125). Fractional values require a Linux execution host
     pub cpus: Option<f64>,
 
     /// Memory limit in MiB (default: 512)

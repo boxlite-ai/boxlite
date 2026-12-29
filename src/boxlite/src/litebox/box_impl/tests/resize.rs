@@ -1027,6 +1027,7 @@ async fn resize_rejects_other_engines_and_supports_stopped_offline_resize() {
     let info = fixture.bx.info().await.unwrap();
     assert_eq!(info.cpus, 4.0);
     assert_eq!(info.memory_mib, 2048);
+    assert_eq!(info.disk_size_gb, Some(15));
 }
 
 #[tokio::test]

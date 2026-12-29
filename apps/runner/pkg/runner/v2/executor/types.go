@@ -5,7 +5,13 @@
 
 package executor
 
-type StartBoxPayload struct {
-	AuthToken *string           `json:"authToken,omitempty"`
-	Metadata  map[string]string `json:"metadata,omitempty"`
+type ResizeBoxPayload struct {
+	CPUs       *float64 `json:"cpus,omitempty"`
+	MemoryMiB  *uint32  `json:"memoryMib,omitempty"`
+	DiskSizeGB *uint64  `json:"diskSizeGb,omitempty"`
+}
+
+type UnmountVolumePayload struct {
+	MountPath string `json:"mountPath"`
+	VolumeID  string `json:"volumeId,omitempty"`
 }
