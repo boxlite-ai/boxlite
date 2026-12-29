@@ -116,15 +116,17 @@ curl -sS "$API/v1/boxes/$BOX/exec" \
 
 Box GET and exec accept an optional `/api` before `/v1` and `default` or
 an authorised organisation UUID before `/boxes`. Exact IDs take precedence
-over names. A name like `build.test` must identify exactly one Box.
-GET reports the actual `auto_stop` in seconds, including zero.
+over names. For GET or command dispatch, a name like `build.test` must
+identify exactly one Box. GET reports the actual `auto_stop` in seconds,
+including zero.
 
 The API checks the key, membership, access and current assignment in one
 primary database query. System administrators can select another active
-organisation. A pending deletion revokes access. Exec requires a committed
-allocation for this run and checks the organisation's balance. It consumes
-no additional Box grant. A stopped Box requires `auto_resume`; otherwise
-exec returns 409. After Start the API checks access and the new run again.
+organisation. A pending deletion blocks GET and command dispatch. To run a
+command, the API checks the committed allocation for this run and the
+organisation's balance. It consumes no additional Box grant. A stopped Box
+requires `auto_resume`; otherwise exec returns 409. After Start the API
+checks access and the new run again.
 
 The Runner must accept the command within five seconds of the API receiving
 the headers. Reading the body, authorising the caller and waking the Box
@@ -170,10 +172,17 @@ For replay, send a UUID in `Idempotency-Key` **on the first request**.
 The [replay store](src/store/replay.lua) retains the original target and
 fingerprint for 24 hours from registration. Reuse the same caller,
 organisation, path identifier, query and JSON. A changed input returns
-409. A retry must pass access and balance checks again.
+409. Each retry must pass authentication, write permission and balance
+checks again.
+
+For a stored 200 response the API returns the original bytes without waking
+a Box or running the command again. This works during and after deletion,
+even if several Boxes share the name or another Box has taken it. If the
+API rejected an earlier attempt before dispatch and marked it `retryable`,
+the path must still resolve to the original Box to run the command.
 
 Only complete 200 replies up to 783,360 encoded JSON bytes can be replayed.
-Results above that size still reach the first caller if they fit the
+Larger results still reach the first caller if they fit the
 Runner's output budget and RPC frame limit. An expired heartbeat cannot
 transfer execution rights. An unknown result returns 422, or 503 for a
 platform failure or corrupt record. For example, after a 501 the same key

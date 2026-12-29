@@ -657,7 +657,7 @@ async fn sync_exec_uses_the_sdk_and_checks_write_permission_for_every_post() -> 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
-async fn sync_exec_replay_binds_the_first_target_and_never_repeats_unknown_work() -> Test {
+async fn sync_exec_replays_complete_results_but_binds_retries_to_the_original_box() -> Test {
     let (rig, id) = setup().await?;
     let key = Uuid::new_v4().to_string();
     let input = json!({"command":"example","sync":true,"env":{"BOXLITE_EXECUTOR":"guest"}});
@@ -700,13 +700,17 @@ async fn sync_exec_replay_binds_the_first_target_and_never_repeats_unknown_work(
         response(post(&id, &stopped).json(&input), 409).await?["code"],
         "invalid_state"
     );
+    let retry_key = Uuid::new_v4().to_string();
+    let retry = || post("build.test", &retry_key).json(&input);
+    assert_eq!(response(retry(), 409).await?["code"], "invalid_state");
     assert_eq!(rig.runtime.executions.load(Ordering::SeqCst), 1);
     assert_eq!(rig.runtime.starts.load(Ordering::SeqCst), 1);
     response(rig.post(&format!("/{id}/start")), 200).await?;
-    assert_eq!(
-        response(post(&id, &stopped).json(&input), 200).await?["stdout"],
-        "2:2"
-    );
+    let by_id = || post(&id, &stopped).json(&input);
+    let resumed = by_id().send().await?;
+    assert_eq!(resumed.status(), 200);
+    let resumed = resumed.bytes().await?;
+    assert_eq!(serde_json::from_slice::<Value>(&resumed)?["stdout"], "2:2");
     let large = Uuid::new_v4().to_string();
     let big = || {
         post(&id, &large).json(&json!({"command":"large","sync":true,"max_output_bytes":10485760}))
@@ -726,16 +730,105 @@ async fn sync_exec_replay_binds_the_first_target_and_never_repeats_unknown_work(
     )
     .await?;
     assert_ne!(other["box_id"], id);
-    assert_eq!(response(submit(), 409).await?["code"], "invalid_state");
+    // The name is ambiguous. Only a completed request has a result to return.
+    assert_eq!(response(retry(), 409).await?["code"], "invalid_state");
+    let replay = submit().send().await?;
+    assert_eq!(replay.status(), 200);
+    assert_eq!(replay.bytes().await?, original);
     rig.client
         .delete(format!("{}/{id}?force=true", rig.url()))
         .bearer_auth("owner")
         .send()
         .await?
         .error_for_status()?;
-    assert_eq!(response(submit(), 409).await?["code"], "invalid_state");
-    response(post(&id, &stopped).json(&input), 404).await?;
+    // A retry that could run a command must never follow the name to another Box.
+    assert_eq!(response(retry(), 409).await?["code"], "invalid_state");
+    assert_eq!(
+        response(post("build.test", &key).json(&changed), 409).await?["code"],
+        "idempotency_request_mismatch"
+    );
+    for (request, expected) in [(submit(), original), (by_id(), resumed)] {
+        let replay = request.send().await?;
+        assert_eq!(replay.status(), 200);
+        assert_eq!(replay.bytes().await?, expected);
+    }
     assert_eq!(rig.runtime.executions.load(Ordering::SeqCst), 3);
+    rig.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn sync_exec_replay_after_name_reuse_audits_the_original_box() -> Test {
+    let (rig, id) = setup().await?;
+    let log = tempfile::NamedTempFile::new()?;
+    let http = cp_api::HttpServer::bind_with_audit(
+        support::LOCAL,
+        Default::default(),
+        rig.api.clone(),
+        log.reopen()?,
+    )
+    .await?;
+    let key = Uuid::new_v4().to_string();
+    let url = format!("http://{}/v1/boxes/build.test/exec", http.addr());
+    let request = |url: &str, who: &str| {
+        rig.client
+            .post(url)
+            .bearer_auth(who)
+            .header("Idempotency-Key", &key)
+            .json(&json!({"command":"pwd","sync":true}))
+    };
+    let post = |who: &str| request(&url, who);
+    let original = post("owner")
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    response(
+        rig.client
+            .delete(format!("{}/{id}?force=true", rig.url()))
+            .bearer_auth("owner"),
+        204,
+    )
+    .await?;
+    let replacement = response(
+        rig.post("")
+            .json(&json!({"name":"build.test","image":"alpine"})),
+        201,
+    )
+    .await?;
+    assert_ne!(replacement["box_id"], id);
+    for (who, status, code) in [
+        ("reader", 403, "permission_denied"),
+        ("expired", 401, "unauthenticated"),
+        ("other", 404, "not_found"),
+    ] {
+        assert_eq!(response(post(who), status).await?["code"], code);
+    }
+    let scoped = format!(
+        "http://{}/v1/{}/boxes/build.test/exec",
+        http.addr(),
+        rig.inventory.org
+    );
+    assert_eq!(
+        response(request(&scoped, "other"), 403).await?["code"],
+        "permission_denied"
+    );
+    let replay = post("owner").send().await?;
+    assert_eq!(replay.status(), 200);
+    let event = replay.headers()["x-request-id"].to_str()?.to_owned();
+    assert_eq!(replay.bytes().await?, original);
+    assert_eq!(rig.runtime.executions.load(Ordering::SeqCst), 1);
+    http.shutdown().await?;
+    let row = std::fs::read_to_string(log.path())?
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .find(|row| row["event_id"] == event)
+        .unwrap();
+    assert_eq!(row["exec_stage"], "replay");
+    assert_eq!(row["box_id"], id);
     rig.shutdown().await
 }
 
@@ -833,7 +926,7 @@ async fn sync_exec_reports_a_failed_wake_without_repeating_start() -> Test {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
-async fn sync_exec_refreshes_the_launch_and_refuses_old_or_revoked_targets() -> Test {
+async fn sync_exec_refreshes_the_launch_and_replays_success_during_deletion() -> Test {
     let (rig, id) = setup().await?;
     let exec = || rig.post(&format!("/{id}/exec"));
     let body = json!({"command":"pwd","sync":true,"timeout_seconds":0.1,"max_output_bytes":1024});
@@ -862,13 +955,16 @@ async fn sync_exec_refreshes_the_launch_and_refuses_old_or_revoked_targets() -> 
     }
     assert_eq!(rig.runtime.starts.load(Ordering::SeqCst), 1);
     assert_eq!(rig.runtime.executions.load(Ordering::SeqCst), 0);
-    assert_eq!(response(submit(), 200).await?["stdout"], "2:1");
+    let original = submit().send().await?.error_for_status()?.bytes().await?;
+    assert_eq!(serde_json::from_slice::<Value>(&original)?["stdout"], "2:1");
     sqlx::query("UPDATE box_lifecycle SET delete_requested=true WHERE box_id=$1")
         .bind(&id)
         .execute(rig.db.pool())
         .await?;
     response(exec().json(&body), 404).await?;
-    response(submit(), 404).await?;
+    let replay = submit().send().await?;
+    assert_eq!(replay.status(), 200);
+    assert_eq!(replay.bytes().await?, original);
     assert_eq!(rig.runtime.executions.load(Ordering::SeqCst), 1);
     rig.shutdown().await
 }

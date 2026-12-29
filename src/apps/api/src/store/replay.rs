@@ -18,7 +18,11 @@ pub(crate) struct Claim {
 
 pub(crate) enum Decision {
     Submit(Claim),
-    Replay(Bytes, usize),
+    Replay {
+        body: Bytes,
+        bytes: usize,
+        box_id: String,
+    },
 }
 
 impl Claim {
@@ -35,17 +39,18 @@ impl Claim {
         };
         let (tx, rx) = oneshot::channel();
         let (accept, ack) = oneshot::channel();
-        let owned = claim.clone();
         // Cancellation can race a write on another Valkey connection. Only
         // the task observing a confirmed write may compensate that write.
         tokio::spawn(async move {
-            let result = claim.run("claim", &hash, &target).await;
-            if let Ok(kind @ ("new" | "retry")) = result.as_deref() {
-                let _ = tx.send(Ok(None));
+            let result = claim.run::<redis::Value>("claim", &hash, &target).await;
+            if let Ok(redis::Value::BulkString(kind)) = &result
+                && matches!(kind.as_slice(), b"new" | b"retry")
+            {
+                let _ = tx.send(Ok(Decision::Submit(claim.clone())));
                 if ack.await.is_err() {
                     claim
                         .update(
-                            if kind == "new" {
+                            if kind == b"new" {
                                 "release"
                             } else {
                                 "retryable"
@@ -55,19 +60,17 @@ impl Claim {
                         .await;
                 }
             } else {
-                let _ = tx.send(result.and_then(|reply| decode(&reply)).map(Some));
+                let _ = tx.send(result.and_then(|reply| replay(reply, target)));
             }
         });
-        match rx.await.map_err(|_| STORAGE)?? {
-            Some((body, bytes)) => Ok(Decision::Replay(body, bytes)),
-            None => {
-                accept.send(()).map_err(|_| STORAGE)?;
-                Ok(Decision::Submit(owned))
-            }
+        let decision = rx.await.map_err(|_| STORAGE)??;
+        if matches!(decision, Decision::Submit(_)) {
+            accept.send(()).map_err(|_| STORAGE)?;
         }
+        Ok(decision)
     }
 
-    async fn run(&self, action: &str, data: &str, target: &str) -> ResultOf<String> {
+    async fn run<T: FromRedisValue>(&self, action: &str, data: &str, target: &str) -> ResultOf<T> {
         self.cache
             .eval(
                 include_str!("replay.lua"),
@@ -79,7 +82,10 @@ impl Claim {
     }
 
     pub async fn update(&self, action: &str, value: &str) {
-        if !matches!(self.run(action, value, "").await.as_deref(), Ok("ok")) {
+        if !matches!(
+            self.run::<String>(action, value, "").await.as_deref(),
+            Ok("ok")
+        ) {
             tracing::warn!(action, "exec replay update unconfirmed");
         }
     }
@@ -101,6 +107,22 @@ impl Claim {
             self.update("unknown", "").await;
         }
     }
+}
+
+fn replay(reply: redis::Value, target: String) -> ResultOf<Decision> {
+    // A scalar result reuses the ID already verified by the claim script.
+    // A changed or missing lookup needs the ID stored with the original claim.
+    let (box_id, record) = match reply {
+        pair @ redis::Value::Array(_) => <(String, String)>::from_owned_redis_value(pair),
+        value => String::from_owned_redis_value(value).map(|record| (target, record)),
+    }
+    .map_err(|_| STORAGE)?;
+    let (body, bytes) = decode(&record)?;
+    Ok(Decision::Replay {
+        body,
+        bytes,
+        box_id,
+    })
 }
 
 fn capture(output: &CommandOutput) -> Option<String> {
@@ -249,7 +271,8 @@ mod tests {
     async fn exec_claim_cancellation_expiry_and_late_completion()
     -> Result<(), Box<dyn std::error::Error>> {
         let cache = isolated_cache().await?;
-        let acquire = || Claim::acquire(cache.clone(), "test", "input".into(), "box".into());
+        let target = "abcd12345678";
+        let acquire = || Claim::acquire(cache.clone(), "test", "input".into(), target.into());
         let Decision::Submit(first) = acquire().await? else {
             panic!()
         };
@@ -285,8 +308,8 @@ mod tests {
         let Decision::Submit(second) = acquire().await? else {
             panic!()
         };
-        assert_eq!(first.run("release", "", "").await?, "lost");
-        assert_eq!(first.run("complete", "wrong", "").await?, "lost");
+        assert_eq!(first.run::<String>("release", "", "").await?, "lost");
+        assert_eq!(first.run::<String>("complete", "wrong", "").await?, "lost");
         assert_eq!(
             acquire().await.err().unwrap().code,
             "idempotency_in_progress"
@@ -299,16 +322,31 @@ mod tests {
                 ..Default::default()
             })
             .await;
-        let Decision::Replay(body, 4) = acquire().await? else {
+        let Decision::Replay {
+            body,
+            bytes: 4,
+            box_id,
+        } = acquire().await?
+        else {
             panic!()
         };
+        assert_eq!(box_id, target);
         assert_eq!(
             serde_json::from_slice::<CommandOutput>(&body)?.stdout,
             "late"
         );
         assert!((1..=60000).contains(&ttl().await?));
-        edit("return redis.call('HSET',KEYS[1],'response','new')").await?;
-        assert_eq!(acquire().await.err().unwrap().status, 503);
+        // Never pass a damaged target from the replay record to the audit log.
+        edit("return redis.call('HSET',KEYS[1],'target','private/data')").await?;
+        let err = acquire().await.err().unwrap();
+        assert_eq!((err.status, err.code), (503, CORRUPT.code));
+        edit("return redis.call('HSET',KEYS[1],'target','abcd12345678','response','new')").await?;
+        let err = acquire().await.err().unwrap();
+        assert_eq!((err.status, err.code), (503, CORRUPT.code));
+        // A reply that cannot be read as UTF-8 is a storage error.
+        edit("return redis.call('HSET',KEYS[1],'response','{'..string.char(255))").await?;
+        let err = acquire().await.err().unwrap();
+        assert_eq!((err.status, err.code), (503, STORAGE.code));
         edit("return redis.call('PEXPIRE',KEYS[1],0)").await?;
         let Decision::Submit(new) = acquire().await? else {
             panic!()

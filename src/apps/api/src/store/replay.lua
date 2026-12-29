@@ -1,10 +1,8 @@
--- The TTL belongs to the original claim. An expired heartbeat never grants
--- another submitter ownership, even if the original response arrives late.
+-- Only the first claim sets the TTL. Heartbeat expiry never grants ownership.
 local key = KEYS[1]
 local action, token = ARGV[1], ARGV[2]
 if action == 'claim' then
-    -- Envoy routes this script to the primary for this key. Checking a
-    -- separate connection could inspect a different shard.
+    -- Check this key's primary behind Envoy.
     local memory = redis.call('INFO', 'memory')
     if not string.find(memory, '\nmaxmemory_policy:noeviction\r?\n') then
         return 'unavailable'
@@ -12,8 +10,11 @@ if action == 'claim' then
 end
 local state, owner, hash, target, heartbeat = unpack(redis.call(
     'HMGET', key, 'state', 'owner', 'hash', 'target', 'heartbeat'))
-local time = redis.call('TIME')
-local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+local now
+if state ~= 'complete' then
+    local time = redis.call('TIME')
+    now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+end
 if action == 'claim' then
     if not state then
         if redis.call('EXISTS', key) == 1 then return 'corrupt' end
@@ -32,15 +33,17 @@ if action == 'claim' then
     end
     if state == 'unknown' or state == 'platform' then return state end
     if target == '' then return 'unknown' end
+    if state == 'complete' then
+        if #target ~= 12 then return 'corrupt' end
+        local response = redis.call('HGET',key,'response')
+        -- A stored value must never grant 'new' or 'retry'.
+        if not response or response:sub(1,1) ~= '{' or #response > 1048576 then return 'corrupt' end
+        if target == ARGV[4] then return response end
+        if target:find('%W') then return 'corrupt' end
+        return {target, response}
+    end
     if ARGV[4] == '' then return 'gone' end
     if target ~= ARGV[4] then return 'changed' end
-    if state == 'complete' then
-        local response = redis.call('HGET',key,'response')
-        -- A damaged payload must not be interpreted as the "new" or "retry"
-        -- response that transfers permission to start a command.
-        if not response or string.sub(response,1,1) ~= '{' or #response > 1048576 then return 'corrupt' end
-        return response
-    end
     if state ~= 'retryable' or redis.call('HEXISTS',key,'response') == 1 then return 'corrupt' end
     redis.call('HSET',key,'owner',token,'state','pending','heartbeat',now+5000)
     return 'retry'

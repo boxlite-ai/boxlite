@@ -300,13 +300,15 @@ impl Boxes {
         let target = auth.target.as_ref().map(|t| t.binding.box_id.clone());
         audit.box_id = target.as_ref().ok().cloned();
         core.balance(&auth.who.org_id, send_by).await?;
-        let id = audit.id.to_string();
         let replay = if let Some(key) = req
             .key
             .map_err(|err| Failure::api(err, "Idempotency-Key must be a single UUID"))?
         {
-            let digest = replay::operation_id(&auth.who, "startExecution", Some(&key))?;
-            audit.operation_id = Some(digest.clone());
+            let digest = audit.operation_id.insert(replay::operation_id(
+                &auth.who,
+                "startExecution",
+                Some(&key),
+            )?);
             let hash = replay::hash(Some(&req.name), &req.query, &req.body)?;
             let bound = target.unwrap_or_else(|e| {
                 if e.status == 409 {
@@ -337,12 +339,17 @@ impl Boxes {
         let claim = if let Some((digest, hash, bound)) = replay {
             let result = timeout_at(
                 send_by,
-                Claim::acquire(core.runners.cache.clone(), &digest, hash, bound),
+                Claim::acquire(core.runners.cache.clone(), digest, hash, bound),
             )
             .await
             .map_err(|_| ApiError::new(503, "idempotency_storage_unavailable"))??;
             match result {
-                Decision::Replay(body, bytes) => {
+                Decision::Replay {
+                    body,
+                    bytes,
+                    box_id,
+                } => {
+                    audit.box_id = Some(box_id);
                     core.balance(&auth.who.org_id, send_by).await?;
                     let details = audit.execution.get_or_insert_default();
                     details.stage = "replay";
@@ -358,6 +365,7 @@ impl Boxes {
         } else {
             None
         };
+        let id = audit.id.to_string();
         let backend = self.clone();
         let keyed = claim.is_some();
         let task = async move |stage: &mut &'static str| {

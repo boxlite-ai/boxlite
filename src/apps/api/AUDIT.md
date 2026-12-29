@@ -25,8 +25,9 @@ command arguments and raw request and response bodies are excluded.
 
 Synchronous exec records `exec_stage`, `elapsed_ms`, `output_bytes`, a valid
 incoming `trace_id` and any `error_code`. The byte count covers stdout and
-stderr before JSON escaping, including on replay. Elapsed time ends when
-the API prepares the response.
+stderr before JSON escaping, including on replay. When `exec_stage` is
+`replay`, `box_id` identifies the Box that ran the command, even after
+deletion or name reuse. Elapsed time ends when the API prepares the response.
 
 For an HTTP 200 result the API queues the event when the write finishes.
 `response_write` is `flushed` after the final socket flush or `incomplete`
