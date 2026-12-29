@@ -57,6 +57,18 @@ it('queues a follow-up during a turn, promotes it and stops that turn', async ()
   expect((await agent.shown()).status).toBe('idle')
 })
 
+it('takes back a queued message, and keeps the others waiting after a stop', async () => {
+  const agent = await find('opencode')
+  const active = await api.send(...agent.ids, 'Go')
+  const [first, second] = [await api.send(...agent.ids, 'One'), await api.send(...agent.ids, 'Two')]
+  await api.remove(...agent.ids, first.id)
+  await expect(api.remove(...agent.ids, active.id)).rejects.toMatchObject({ response: { status: 409 } })
+  expect((await agent.state()).queued_turn_ids).toEqual([second.id])
+  await api.interrupt(...agent.ids, active.id)
+  expect(await agent.state()).toMatchObject({ queued_turn_ids: [second.id], resting: true })
+  expect((await agent.shown()).status).toBe('idle')
+})
+
 it('records a sent message as the newest turn', async () => {
   const agent = await find('codex')
   const sent = await api.send(...agent.ids, 'Check the tests')

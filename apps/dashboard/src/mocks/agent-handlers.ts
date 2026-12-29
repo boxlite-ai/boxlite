@@ -30,7 +30,7 @@ export function itemsOf({ turns, queue }: Conversation, query: URLSearchParams):
   const all = turns.flatMap((turn) => turn.items).reverse()
   const items = all.slice(start, start + Number(query.get('pageSize') ?? 50))
   const listed = new Set(items.map((item) => item.turn_id))
-  const queued = start ? [] : queue.map(({ id, text }) => ({ id, status: 'queued', text, error: null }))
+  const queued = start ? [] : queue.map(({ id, text }) => ({ id, status: 'queued', text, error: null })).reverse()
   const begun = turns
     .filter((turn) => listed.has(turn.id))
     .map(({ id, status, error = null }) => ({ id, status, text: null, error }))
@@ -272,10 +272,25 @@ export function createAgentHandlers() {
       }),
     ),
     http.post(
+      `${base}/:agentId/turns/:turnId/remove`,
+      forAgent(({ agent, param }) => {
+        const message = agent.queue.find((m) => m.id === param('turnId'))
+        if (!message) return HttpResponse.json({ message: 'This message is no longer waiting.' }, { status: 409 })
+        agent.queue = agent.queue.filter((m) => m !== message)
+        return HttpResponse.json({ id: message.id, status: 'removed' })
+      }),
+    ),
+    http.put('*/v1/:organizationId/boxes/:boxId/files', () => new HttpResponse(null, { status: 204 })),
+    http.post(
       `${base}/:agentId/turns/:turnId/interrupt`,
       forAgent(({ agent, param }) => {
-        if (!agent.turns.some((t) => t.id === param('turnId'))) return missing()
-        for (const turn of agent.turns) if (turn.status === 'running') turn.status = 'cancelled'
+        const id = param('turnId')
+        const waits = agent.queue.some((m) => m.id === id)
+        const turn = agent.turns.find((t) => t.id === id)
+        if (!waits && !turn) return missing()
+        agent.queue = agent.queue.filter((m) => m.id !== id)
+        if (turn?.status !== 'running') return new HttpResponse(null, { status: 204 })
+        for (const other of agent.turns) if (other.status === 'running') other.status = 'cancelled'
         agent.requests = []
         return new HttpResponse(null, { status: 204 })
       }),

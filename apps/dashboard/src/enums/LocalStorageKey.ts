@@ -10,5 +10,6 @@ export enum LocalStorageKey {
   WelcomePrefix = 'Welcome_',
   AnnouncementBannerDismissed = 'AnnouncementBannerDismissed',
   AgentLinksPrefix = 'AgentLinks_',
+  AgentFollowUps = 'AgentFollowUps',
   BoxTableColumnVisibility = 'BoxTableColumnVisibilityV2',
 }
