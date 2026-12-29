@@ -10,6 +10,9 @@ Name | Type | Description | Notes
 **recoverable** | **boolean** | Whether the box is recoverable | [optional] [default to undefined]
 **imageDigest** | **string** | Registry digest of the image the box booted from | [optional] [default to undefined]
 **imageSizeBytes** | **number** | Declared on-registry size of that image, in bytes | [optional] [default to undefined]
+**cpu** | **number** | Actual CPU allocation reported by the runner runtime | [optional] [default to undefined]
+**memoryMib** | **number** | Actual memory allocation in MiB reported by the runner runtime | [optional] [default to undefined]
+**disk** | **number** | Actual root disk allocation in GiB reported by the runner runtime | [optional] [default to undefined]
 
 ## Example
 
@@ -22,6 +25,9 @@ const instance: UpdateBoxStateDto = {
     recoverable,
     imageDigest,
     imageSizeBytes,
+    cpu,
+    memoryMib,
+    disk,
 };
 ```
 

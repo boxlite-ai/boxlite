@@ -195,18 +195,12 @@ func (a *JobsAPIService) GetJobExecute(r JobsAPIGetJobRequest) (*Job, *http.Resp
 type JobsAPIListJobsRequest struct {
 	ctx context.Context
 	ApiService JobsAPI
-	capabilities *string
 	page *float32
 	limit *float32
 	status *JobStatus
 	offset *float32
 	afterId *string
-}
-
-// Comma-separated capabilities of the running worker
-func (r JobsAPIListJobsRequest) Capabilities(capabilities string) JobsAPIListJobsRequest {
-	r.capabilities = &capabilities
-	return r
+	capabilities *string
 }
 
 // Page number of the results
@@ -236,6 +230,12 @@ func (r JobsAPIListJobsRequest) Offset(offset float32) JobsAPIListJobsRequest {
 // List jobs in ascending ID order after this UUID. Start with the nil UUID.
 func (r JobsAPIListJobsRequest) AfterId(afterId string) JobsAPIListJobsRequest {
 	r.afterId = &afterId
+	return r
+}
+
+// Comma-separated Runner capabilities for startup recovery.
+func (r JobsAPIListJobsRequest) Capabilities(capabilities string) JobsAPIListJobsRequest {
+	r.capabilities = &capabilities
 	return r
 }
 
@@ -279,9 +279,6 @@ func (a *JobsAPIService) ListJobsExecute(r JobsAPIListJobsRequest) (*PaginatedJo
 	localVarQueryParams := url.Values{}
 	localVarFormParams := url.Values{}
 
-	if r.capabilities != nil {
-		parameterAddToHeaderOrQuery(localVarQueryParams, "capabilities", r.capabilities, "form", "")
-	}
 	if r.page != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "page", r.page, "form", "")
 	} else {
@@ -304,6 +301,9 @@ func (a *JobsAPIService) ListJobsExecute(r JobsAPIListJobsRequest) (*PaginatedJo
 	}
 	if r.afterId != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "afterId", r.afterId, "form", "")
+	}
+	if r.capabilities != nil {
+		parameterAddToHeaderOrQuery(localVarQueryParams, "capabilities", r.capabilities, "form", "")
 	}
 	// to determine the Content-Type header
 	localVarHTTPContentTypes := []string{}

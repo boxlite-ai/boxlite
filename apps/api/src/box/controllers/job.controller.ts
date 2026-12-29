@@ -23,6 +23,13 @@ import { JobAccessGuard } from '../guards/job-access.guard'
 import { claimableOutbound, hasExtendedOutbound } from '../utils/extended-outbound'
 import { migrationJobs, MIGRATION_CAPABILITY } from '../utils/runner-migration'
 
+function declaredRunnerCapabilities(value: string): string[] {
+  return value
+    .split(',')
+    .map((capability) => capability.trim())
+    .filter(Boolean)
+}
+
 @ApiTags('jobs')
 @Controller('jobs')
 @UseGuards(RunnerAuthGuard)
@@ -38,6 +45,12 @@ export class JobController {
     summary: 'List jobs for the runner',
     operationId: 'listJobs',
     description: 'Returns a paginated list of jobs for the runner, optionally filtered by status.',
+  })
+  @ApiQuery({
+    name: 'capabilities',
+    required: false,
+    type: String,
+    description: 'Comma-separated Runner capabilities for startup recovery.',
   })
   @ApiQuery({
     name: 'afterId',
@@ -80,7 +93,7 @@ export class JobController {
       query.page,
       query.limit,
       query.afterId,
-      query.capabilities?.split(','),
+      query.capabilities === undefined ? undefined : declaredRunnerCapabilities(query.capabilities),
     )
   }
 
@@ -127,10 +140,7 @@ export class JobController {
 
     const timeoutSeconds = timeout ? Math.min(Number(timeout), 60) : 30
     const limitNumber = limit ? Math.min(Number(limit), 100) : 10
-    const declaredCapabilities = (capabilities ?? '')
-      .split(',')
-      .map((capability) => capability.trim())
-      .filter(Boolean)
+    const declaredCapabilities = declaredRunnerCapabilities(capabilities ?? '')
 
     // Create AbortSignal from request's 'close' event
     const abortController = new AbortController()
@@ -192,7 +202,7 @@ export class JobController {
     this.logger.log(`Runner ${runnerContext.runnerId} fetching job ${jobId}`)
 
     const job = await this.jobService.findOne(jobId)
-    const declared = capabilities?.split(',')
+    const declared = capabilities === undefined ? undefined : declaredRunnerCapabilities(capabilities)
     if (
       !job ||
       (declared && migrationJobs.has(job.type) && !declared.includes(MIGRATION_CAPABILITY)) ||

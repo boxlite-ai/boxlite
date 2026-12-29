@@ -15,18 +15,16 @@ operation.description = [
   .filter(Boolean)
   .join('\n\n')
 
-// Keep pagination, cursor and Axios options in their original argument slots.
-for (const path of ['/jobs', '/jobs/{jobId}']) {
-  const read = spec.paths[path].get
-  read.parameters = read.parameters.filter(
-    (parameter) => !(parameter.in === 'query' && parameter.name === 'capabilities'),
-  )
-  read.description = [
-    read.description,
-    'Pass worker capabilities as a comma-separated string in options.params.capabilities.',
-  ]
-    .filter(Boolean)
-    .join('\n\n')
-}
+// Keep Axios options in the second argument of getJob.
+const getJob = spec.paths['/jobs/{jobId}'].get
+getJob.parameters = getJob.parameters.filter(
+  (parameter) => !(parameter.in === 'query' && parameter.name === 'capabilities'),
+)
+getJob.description = [
+  getJob.description,
+  'Pass worker capabilities as a comma-separated string in options.params.capabilities.',
+]
+  .filter(Boolean)
+  .join('\n\n')
 
 writeFileSync(output, JSON.stringify(spec))

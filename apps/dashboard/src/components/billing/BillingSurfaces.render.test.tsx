@@ -3,16 +3,19 @@
 import { act, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, useLocation } from 'react-router-dom'
+import { within } from '@testing-library/dom'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { type OrganizationPlan, type OrganizationWallet, type Plan } from '@/billing-api'
 import { CycleOverview } from './CycleOverview'
 import { PlanComparison } from './PlanComparison'
 
 vi.mock('@/hooks/queries/useUsagePricesQuery', () => ({ useUsagePricesQuery: () => ({ data: undefined }) }))
+vi.mock('@/hooks/use-mobile', () => ({ useIsMobile: () => false }))
 const wallet: OrganizationWallet = {
   name: 'Test',
   balanceCents: 2000,
   ongoingBalanceCents: 1000,
+  creditDetails: [],
   creditCardConnected: true,
 }
 const catalog: Plan[] = [
@@ -74,6 +77,24 @@ function RouteProbe() {
 }
 
 describe('billing surface contracts', () => {
+  it('distinguishes the destinations of repeated upgrade actions by accessible name', () => {
+    const host = render(
+      <MemoryRouter>
+        <PlanComparison
+          plans={[
+            { ...catalog[0], priceMonthlyCents: 0 },
+            { ...catalog[1], priceMonthlyCents: 1000 },
+            { ...catalog[2], priceMonthlyCents: 10000 },
+          ]}
+        />
+      </MemoryRouter>,
+    )
+    const view = within(host)
+    expect(view.getByRole('button', { name: 'Upgrade to Starter' }).textContent).toContain('Upgrade')
+    expect(view.getByRole('button', { name: 'Upgrade to Team' }).textContent).toContain('Upgrade')
+    expect(view.getByRole('link', { name: 'Book a call about Custom' }).textContent).toContain('Book a call')
+  })
+
   it('uses catalog money for the subscription value comparison', () => {
     const host = render(
       <MemoryRouter>
@@ -248,6 +269,7 @@ describe('billing surface contracts', () => {
     )
     expect(host.querySelector('thead')?.textContent).toContain('Starter$149')
     expect(host.querySelectorAll('thead a[href="https://boxlite.ai/contact"]')).toHaveLength(3)
+    expect(within(host).getByRole('link', { name: 'Contact us about Team' }).textContent).toContain('Contact us')
     expect([...host.querySelectorAll('thead button')].every((button) => button.disabled)).toBe(true)
     expect(host.querySelector('output')?.textContent).toBe('/')
   })
@@ -343,17 +365,76 @@ describe('billing surface contracts', () => {
       expect(host.querySelector('output')?.textContent).toBe('/')
     }
   })
-  it('keeps plan price, consumed quota and wallet distinct in the compact summary', () => {
-    const host = render(<CycleOverview wallet={wallet} organizationPlan={plan} catalogPlan={catalog[1]} />)
+  it('keeps the settled total, source meters and individual credit expirations distinct', () => {
+    const grantedAt = new Date(2026, 11, 1).getTime() / 1000
+    const expiresAt = new Date(2026, 11, 31).getTime() / 1000
+    const host = render(
+      <CycleOverview
+        wallet={{
+          ...wallet,
+          balanceCents: 8845,
+          ongoingBalanceCents: 8745,
+          creditDetails: [
+            {
+              type: 'planIncluded',
+              includeCreditCents: 2000,
+              remainingCreditCents: 1845,
+              consumedCreditCents: 155,
+              grantedAt: new Date(2026, 11, 3).getTime() / 1000,
+              expiresAt: new Date(2027, 0, 3).getTime() / 1000,
+            },
+            {
+              type: 'granted',
+              includeCreditCents: 3000,
+              remainingCreditCents: 2000,
+              consumedCreditCents: 1000,
+              grantedAt,
+              expiresAt,
+            },
+            {
+              type: 'granted',
+              includeCreditCents: 5000,
+              remainingCreditCents: 4000,
+              consumedCreditCents: 1000,
+              grantedAt,
+              expiresAt,
+            },
+            {
+              type: 'purchased',
+              includeCreditCents: 5000,
+              remainingCreditCents: 5000,
+              consumedCreditCents: 0,
+              grantedAt: new Date(2026, 10, 1).getTime() / 1000,
+            },
+          ],
+        }}
+        organizationPlan={plan}
+        catalogPlan={catalog[1]}
+      />,
+    )
+    const view = within(host)
+    expect(view.getByRole('heading', { name: 'Credit detail' })).toBeDefined()
+    const table = view.getByRole('table', { name: 'Credit detail' })
+    const rows = within(table).getAllByRole('row')
+    expect(rows.map((row) => [...row.children].map((cell) => cell.textContent))).toEqual([
+      ['#', 'Credits received', 'Credit type', 'Usage', 'Granted on', 'Expires on'],
+      ['1', '$20.00', 'Plan Included', '7.75%', 'Dec 3, 2026', 'Jan 3, 2027'],
+      ['2', '$30.00', 'Granted', '33.33%', 'Dec 1, 2026', 'Dec 31, 2026'],
+      ['3', '$50.00', 'Granted', '20%', 'Dec 1, 2026', 'Dec 31, 2026'],
+      ['4', '$50.00', 'Purchased', '0%', 'Nov 1, 2026', 'Never'],
+    ])
+    expect(view.getByRole('heading', { name: 'Subscribed Plan' })).toBeDefined()
     expect(host.textContent).toContain('Pro$149/mo')
-    expect(host.textContent).toContain('Wallet balance$10.00')
-    expect(host.textContent).toContain('Quota consumed$62.50 / $250.00')
-    expect(host.textContent).not.toContain('no subscription')
+    expect(host.textContent).toContain('Credit Balance$88.45')
+    expect(host.textContent).not.toContain('$87.45')
+    expect(host.textContent).toContain('Plan Included Credits$18.45Credits used$1.55 / $20.00')
+    expect(host.textContent).toContain('Granted Credits$60.00Credits used$20.00 / $80.00')
+    expect(host.textContent).toContain('Purchased Credits$50.00Credits used$0.00 / $50.00')
     expect(host.textContent).not.toContain('FREE TRIAL')
   })
   it('shows the remaining trial time in the active subscription summary', () => {
     vi.useFakeTimers()
-    vi.setSystemTime(new Date('2026-08-04T00:00:00.000Z'))
+    vi.setSystemTime(new Date(2026, 7, 4))
     const host = render(
       <CycleOverview
         wallet={wallet}
@@ -361,7 +442,7 @@ describe('billing surface contracts', () => {
           ...plan,
           trial: {
             startedAt: new Date('2026-08-01T00:00:00.000Z'),
-            endsAt: new Date('2026-08-07T00:00:00.000Z'),
+            endsAt: new Date(2026, 7, 7),
             conversionAmountCents: 14900,
             currency: 'USD',
             conversionState: 'not_attempted',
@@ -373,25 +454,29 @@ describe('billing surface contracts', () => {
     expect(host.textContent).toContain('Pro$149/mo')
     expect(host.textContent).toContain('FREE TRIAL')
     expect(host.textContent).toMatch(/3\s*days\s*left/)
+    expect(host.textContent).toContain('Trial ends Aug 7, 2026')
   })
-  it('shows grant progress across the summary width and retains plan guidance', () => {
-    const host = render(
-      <CycleOverview
-        wallet={{ ...wallet, creditGrantedCents: 10000, creditRemainingCents: 6000 }}
-        plansAnchorId="plans"
-      />,
-    )
-    expect(host.textContent).toContain('Free credits left$60.00of $100.00 granted')
-    expect(host.textContent).toContain('Credits used$40.00 / $100.00')
-    expect(host.querySelector('a[href="#plans"]')).not.toBeNull()
-    const creditLabel = [...host.querySelectorAll('span')].find((node) => node.textContent === 'Credits used')!
-    expect(creditLabel.parentElement?.parentElement?.classList.contains('lg:col-span-2')).toBe(true)
+  it('keeps all three empty categories visible and preserves debt without a subscription', () => {
+    const host = render(<CycleOverview wallet={{ ...wallet, balanceCents: -125, ongoingBalanceCents: -225 }} />)
+    expect(host.textContent).toContain('Pay as you go')
+    expect(host.textContent).toContain('Credit Balance-$1.25')
+    expect(host.textContent).toContain('No active credits.')
+    for (const label of ['Plan Included Credits', 'Granted Credits', 'Purchased Credits']) {
+      expect(host.textContent).toContain(label + '$0.00')
+    }
   })
-  it('shows wallet-funded usage without claiming a subscription or grant', () => {
-    const host = render(<CycleOverview wallet={wallet} />)
-    expect(host.textContent).toContain('Pay as you gono subscription')
-    expect(host.textContent).toContain('Uninvoiced usage$10.00')
-    expect(host.textContent).not.toContain('Free credits left')
+  it('distinguishes an unlimited plan from an empty category', () => {
+    const unlimited = { ...plan, includedQuotaCents: null, quotaRemainingCents: null }
+    const host = render(<CycleOverview wallet={wallet} organizationPlan={unlimited} />)
+    expect(host.textContent).toContain('Plan Included CreditsUnlimited')
+    expect(host.textContent).toContain('Granted Credits$0.00')
+  })
+  it('does not report zero balances when the wallet omits its breakdown', () => {
+    const host = render(<CycleOverview wallet={{ ...wallet, creditDetails: undefined }} organizationPlan={plan} />)
+    expect(host.textContent).toContain('Credit Balance$20.00')
+    expect(host.textContent).toContain('Granted Credits—')
+    expect(host.textContent).toContain('Credit details unavailable.')
+    expect(host.textContent).not.toContain('Credits used')
   })
   it('keeps current plan disabled and routes upgrade and downgrade to confirmation', () => {
     const host = render(

@@ -166,6 +166,7 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
     await dataSource.query(`CREATE SCHEMA "${schemaName}"`)
     ownsSchema = true
     await dataSource.synchronize()
+    await dataSource.query('CREATE TABLE agent_terminal (box_id varchar PRIMARY KEY)')
     boxes = dataSource.getRepository(Box)
     redis = new Redis({
       host: process.env.REDIS_HOST,

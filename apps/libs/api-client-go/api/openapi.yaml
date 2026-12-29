@@ -771,14 +771,6 @@ paths:
         \ by status."
       operationId: listJobs
       parameters:
-      - description: Comma-separated capabilities of the running worker
-        explode: true
-        in: query
-        name: capabilities
-        required: false
-        schema:
-          type: string
-        style: form
       - description: Page number of the results
         explode: true
         in: query
@@ -824,6 +816,14 @@ paths:
         required: false
         schema:
           format: uuid
+          type: string
+        style: form
+      - description: Comma-separated Runner capabilities for startup recovery.
+        explode: true
+        in: query
+        name: capabilities
+        required: false
+        schema:
           type: string
         style: form
       responses:
@@ -5144,6 +5144,9 @@ components:
         recoverable: true
         imageDigest: sha256:0000000000000000000000000000000000000000000000000000000000000000
         imageSizeBytes: 123456789
+        cpu: 2
+        memoryMib: 2048
+        disk: 20
       properties:
         state:
           description: The new state for the box
@@ -5179,6 +5182,18 @@ components:
           description: "Declared on-registry size of that image, in bytes"
           example: 123456789
           format: int64
+          type: integer
+        cpu:
+          description: Actual CPU allocation reported by the runner runtime
+          example: 2
+          type: number
+        memoryMib:
+          description: Actual memory allocation in MiB reported by the runner runtime
+          example: 2048
+          type: integer
+        disk:
+          description: Actual root disk allocation in GiB reported by the runner runtime
+          example: 20
           type: integer
       required:
       - state
@@ -5765,6 +5780,9 @@ components:
       - EXPORT_CHECKPOINT
       - UPLOAD_CHECKPOINT
       - IMPORT_CHECKPOINT
+      - RESIZE_BOX
+      - MOUNT_VOLUME
+      - UNMOUNT_VOLUME
       type: string
     Job:
       example:

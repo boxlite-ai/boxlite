@@ -7,6 +7,7 @@
 import { billingAdmission } from './billing-admission'
 import { assertCpuAllocation } from '../utils/cpu-allocation'
 import { requestedMemoryMib } from '../utils/memory-allocation'
+import { resourceChanges } from '../utils/runner-box-operations'
 import {
   BadGatewayException,
   BadRequestException,
@@ -43,6 +44,7 @@ import { isFilestoreVolume } from '../entities/volume.entity'
 import { CreateBoxDto } from '../dto/create-box.dto'
 import { appForEnvironment } from './app-environment'
 import { BoxState } from '../enums/box-state.enum'
+import { isTerminalAgent, requireMayRun } from '../utils/terminal-agent'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
 import { BoxConflictError } from '../errors/box-conflict.error'
@@ -72,6 +74,7 @@ import { Runner } from '../entities/runner.entity'
 import { Organization } from '../../organization/entities/organization.entity'
 import { BoxEvents } from '../constants/box-events.constants'
 import { BoxStateRequest, BoxStateUpdatedEvent } from '../events/box-state-updated.event'
+import { BoxResourcesUpdatedEvent } from '../events/box-resources-updated.event'
 import { BoxDestroyedEvent } from '../events/box-destroyed.event'
 import { BoxStartedEvent } from '../events/box-started.event'
 import { BoxDesiredStateUpdatedEvent } from '../events/box-desired-state-updated.event'
@@ -82,7 +85,7 @@ import { OrganizationSuspendedBoxStoppedEvent } from '../../organization/events/
 import { TypedConfigService } from '../../config/typed-config.service'
 import { WarmPool } from '../entities/warm-pool.entity'
 import { BoxDto, BoxDtoReads, BoxSecret, BoxVolume } from '../dto/box.dto'
-import { RunnerAdapterFactory } from '../runner-adapter/runnerAdapter'
+import { type RunnerAdapter, RunnerAdapterFactory } from '../runner-adapter/runnerAdapter'
 import {
   DISABLED_OUTBOUND_RULES_ERROR,
   hasDisabledOutboundRules,
@@ -131,7 +134,7 @@ import { copyEntity } from '../../common/utils/entity-copy.util'
 import { Region } from '../../region/entities/region.entity'
 import { BoxActivityService } from './box-activity.service'
 import { BoxCreationQuotaService } from './box-creation-quota.service'
-import { assertWithinKernelLimits, assertWithinPerBoxLimits, PerBoxLimits } from './per-box-limits'
+import { assertWithinPerBoxLimits, PerBoxLimits } from './per-box-limits'
 import { OrganizationBoxLimitsService } from '../../organization/services/organization-box-limits.service'
 import { requiresFreshBox } from '../utils/warm-pool-eligibility.util'
 import { reserveBoxSecretTransfer } from './box-secret-cleanup.service'
@@ -469,9 +472,9 @@ export class BoxService {
       : Promise.resolve(options.maxCreatedBoxesPromise ?? options.maxCreatedBoxes)
     const policyPromise = this.organizationService.readBoxCreationPolicy(organization.id, 'admission')
     const regionPromise = this.getValidatedOrDefaultRegion(organization, createBoxDto.target)
-    const limitsPromise = speculative
-      ? Promise.resolve(null)
-      : this.organizationBoxLimits.resolve(organization, { forCreation: true })
+    const limitsPromise =
+      options.speculativeAdmission?.resourceLimits ??
+      this.organizationBoxLimits.resolve(organization, { forCreation: true })
     const [admission, policy, regionResult, limitsResult] = await Promise.allSettled([
       admissionPromise,
       policyPromise,
@@ -502,17 +505,9 @@ export class BoxService {
       const memoryMib = requestedMemoryMib(mem)
       const disk = createBoxDto.disk ?? DEFAULT_BOX_DISK
       const gpu = createBoxDto.gpu ?? DEFAULT_BOX_GPU
-      // Reject over-limit requests at the boundary (the "security option"
-      // per-box ceilings) rather than persisting out-of-range values. The
-      // speculative path enforces the kernel and platform ceilings here —
-      // constants, no Commerce read — and leaves the org ceilings to the
-      // admission finalization, which runs after dispatch by design.
-      if (!speculative) {
-        if (limitsResult.status === 'rejected') throw limitsResult.reason
-        assertWithinPerBoxLimits(cpu, mem, disk, limitsResult.value as PerBoxLimits)
-      } else {
-        assertWithinKernelLimits(cpu, mem, disk)
-      }
+      // Check size before dispatch. Only the Box count can wait until startup.
+      if (limitsResult.status === 'rejected') throw limitsResult.reason
+      assertWithinPerBoxLimits(cpu, mem, disk, limitsResult.value)
       this.organizationService.assertOrganizationIsNotSuspended(organization)
 
       const entries = createBoxDto.secrets ?? []
@@ -1762,6 +1757,8 @@ export class BoxService {
     if (box.state !== BoxState.ERROR) {
       throw new BadRequestError('Box must be in error state to recover')
     }
+    // Recovery starts the Box on its Runner first. Nobody can join while the Box is in error.
+    await requireMayRun(this.boxRepository.manager, box)
 
     if (box.pending) {
       throw new BoxError('Box state change in progress')
@@ -1828,7 +1825,22 @@ export class BoxService {
 
     // Now that box is in STOPPED state, use the normal start flow
     // This handles state validation and event emission.
-    return await this.start(box.id, organization, ctx)
+    try {
+      return await this.start(box.id, organization, ctx)
+    } catch (error) {
+      await this.stopRefusedRecovery(box, runnerAdapter)
+      throw error
+    }
+  }
+
+  /** The Runner has the recovered Box running already, so a refused start would leave it running as a stopped one. */
+  private async stopRefusedRecovery({ id, organizationId }: Box, runnerAdapter: RunnerAdapter): Promise<void> {
+    try {
+      const { desiredState } = await this.findOneByIdOrName(id, organizationId)
+      if (desiredState === BoxDesiredState.STOPPED) await runnerAdapter.stopBox(id)
+    } catch (error) {
+      this.logger.warn(`Recovered box ${id} may still run on its runner: ${error.message}`)
+    }
   }
 
   async updateInboundEnabled(boxIdOrName: string, inboundEnabled: boolean, organizationId?: string): Promise<Box> {
@@ -1843,6 +1855,10 @@ export class BoxService {
       updateData,
       entity: box,
     })
+  }
+
+  isTerminalAgent(boxId: string): Promise<boolean> {
+    return isTerminalAgent(this.boxRepository.manager, boxId)
   }
 
   async updateLastActivityAt(boxId: string, lastActivityAt: Date, previewOpen = false): Promise<void> {
@@ -2147,6 +2163,7 @@ export class BoxService {
     errorReason?: string,
     reportedImage?: ReportedImage,
     snapshot?: Box,
+    reportedResources?: { cpu?: number; memoryMib?: number; disk?: number },
   ): Promise<void> {
     if (snapshot && snapshot.id !== boxId) throw new NotFoundException(`Box with ID ${boxId} not found`)
     const box =
@@ -2187,6 +2204,20 @@ export class BoxService {
     }
 
     if (box.state === newState) {
+      if ((newState === BoxState.STARTED || newState === BoxState.STOPPED) && !box.pending && reportedResources) {
+        const specUpdate = resourceChanges(box, reportedResources)
+        if (Object.keys(specUpdate).length > 0) {
+          try {
+            const updated = await this.boxRepository.updateWhere(box.id, {
+              updateData: specUpdate,
+              whereCondition: { pending: false, state: newState, runnerId: box.runnerId },
+            })
+            this.eventEmitter.emit(BoxEvents.RESOURCES_UPDATED, new BoxResourcesUpdatedEvent(updated))
+          } catch (error) {
+            if (!(error instanceof BoxConflictError)) throw error
+          }
+        }
+      }
       this.logger.debug(`Box ${boxId} is already in state ${newState}`)
       return
     }

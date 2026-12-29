@@ -48,6 +48,8 @@ import { SpeculativeCreateAdmissionService } from './speculative-create-admissio
 
 import { AgentConsoleController, AgentIndex } from './agent-console'
 import { AgentAccountCallbackController, AgentAccountsController } from '../agent-accounts/agent-accounts.controller'
+import { AgentKeysController } from '../agent-accounts/agent-keys.controller'
+import { AgentKeysService } from '../agent-accounts/agent-keys.service'
 import { AgentModelController } from '../agent-model/agent-model.controller'
 import { AgentModelService } from '../agent-model/agent-model.service'
 import { AgentAccountsService } from '../agent-accounts/agent-accounts.service'
@@ -69,6 +71,7 @@ import { OpenAiClient } from '../agent-accounts/openai.client'
   controllers: [
     AgentConsoleController,
     AgentAccountsController,
+    AgentKeysController,
     AgentAccountCallbackController,
     AgentModelController,
     BoxliteCheckpointController,
@@ -92,6 +95,7 @@ import { OpenAiClient } from '../agent-accounts/openai.client'
   providers: [
     AgentIndex,
     AgentAccountsService,
+    AgentKeysService,
     OpenAiClient,
     AgentModelService,
     RunnerProxyAgents,
@@ -109,6 +113,6 @@ import { OpenAiClient } from '../agent-accounts/openai.client'
     CiSecretsService,
     CiWebhookService,
   ],
-  exports: [AgentAccountsService, AgentModelService, BoxliteWsProxyService, CommerceBoxLimitService],
+  exports: [AgentAccountsService, AgentKeysService, AgentModelService, BoxliteWsProxyService, CommerceBoxLimitService],
 })
 export class BoxliteRestModule {}

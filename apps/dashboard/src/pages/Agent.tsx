@@ -2,12 +2,14 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { replaceEqualDeep, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { generatePath, Link, useLocation, useNavigate, useParams } from 'react-router-dom'
-import type { History } from '@/api/agent-history'
-import { agentStatus, type AgentStatus, type AgentTurn } from '@/api/agents'
+import { readNewest, type History } from '@/api/agent-history'
+import { agentStatus, isUnanswered, type AgentStatus, type AgentTurn, type SessionKey } from '@/api/agents'
+import { BoxliteError } from '@/api/errors'
 import { Responding } from '@/components/agents/AgentBlocks'
 import { AgentChat, type ChatActions } from '@/components/agents/AgentChat'
 import { AgentPreview } from '@/components/agents/AgentPreview'
-import { harness, PHASES, problem, provider, STATUS } from '@/components/agents/catalog'
+import type { Upload } from '@/components/agents/files'
+import { harness, payer, PHASES, problem, provider, STATUS, usageText } from '@/components/agents/catalog'
 import { ConnectAccountDialog } from '@/components/agents/ConnectAccountDialog'
 import {
   errorMessage,
@@ -30,6 +32,7 @@ import {
   useAgentList,
   useAgentsApi,
   useConversation,
+  useSessionKey,
   type ListedAgent,
 } from '@/hooks/useAgents'
 import { usePageTitle } from '@/hooks/usePageTitle'
@@ -80,6 +83,7 @@ const idleActions: ChatActions = {
   send: async () => {},
   steer: async () => {},
   promote: () => {},
+  remove: async () => false,
   stop: async () => {},
 }
 
@@ -98,7 +102,7 @@ function StartingAgent({ id }: { id: string }) {
   const navigate = useNavigate()
   useEffect(() => {
     if (data?.phase !== 'done' || !data.box_id || !data.agent_id) return
-    cache.setQueryData(agentKeys.task(org, data.agent_id), data.task)
+    if (data.agent_id !== 'terminal') cache.setQueryData(agentKeys.task(org, data.agent_id), data.task)
     navigate(generatePath(RoutePath.AGENT_DETAILS, { boxId: data.box_id, agentId: data.agent_id }), { replace: true })
   }, [data, cache, navigate, org])
   const failure = data?.error ?? (error && problem(error))
@@ -110,7 +114,7 @@ function StartingAgent({ id }: { id: string }) {
     >
       <AgentChat
         messages={[
-          ...(data ? [userMessage('task', data.task)] : []),
+          ...(data?.task ? [userMessage('task', data.task)] : []),
           ...(failure ? [errorMessage('failure', failure)] : []),
         ]}
         queue={[]}
@@ -147,6 +151,131 @@ function Pane({ open, children }: { open: boolean; children: ReactNode }) {
   return <div className={open ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>{children}</div>
 }
 
+/** Switches between the views of an agent, and links to its Box. */
+function Views({
+  agent,
+  views,
+  view,
+  show,
+}: {
+  agent: ListedAgent
+  views: readonly View[]
+  view: View
+  show: (view: View) => void
+}) {
+  return (
+    <>
+      <div role="group" aria-label="View" className="flex gap-1">
+        {views.map((item) => (
+          <Button
+            key={item}
+            size="sm"
+            variant={item === view ? 'secondary' : 'quiet'}
+            aria-pressed={item === view}
+            onClick={() => show(item)}
+          >
+            {item}
+          </Button>
+        ))}
+      </div>
+      <Button asChild size="sm" variant="quiet">
+        <Link
+          to={generatePath(RoutePath.BOX_DETAILS, { boxId: agent.box_id })}
+          aria-label={`Open Box ${agent.box_name}`}
+          className="max-w-48"
+        >
+          <Container />
+          <span className="truncate">{agent.box_name}</span>
+        </Link>
+      </Button>
+    </>
+  )
+}
+
+/** Shows the program, and starts it when it does not run. The program runs on when nobody looks. */
+const OPEN_PROGRAM = 'exec sh /home/boxlite/.boxlite-agent/open'
+
+function KeyNotice({ info }: { info: SessionKey }) {
+  const reset = info.reset_at ?? info.usage?.reset_at
+  const time = reset && new Date(reset).toLocaleString()
+  return (
+    <div role="status" className="px-3 py-2 text-meta [overflow-wrap:anywhere]">
+      {info.switched ? 'Switched to ' : 'Using '}
+      {payer(info)}. {info.status === 'active' && usageText(info.usage)}
+      {info.status === 'quota' &&
+        (time ? `Quota reached. Continue here after ${time}.` : 'Quota reached. Continue here when the quota resets.')}
+      {info.status === 'expired' && (
+        <>
+          Key rejected. {info.scope === 'organization' && 'The organization owner can '}
+          <Link className="underline focus-visible:outline-ring" to={RoutePath.AGENT_ACCOUNTS}>
+            {info.scope === 'organization' ? 'replace the key' : 'Replace the key'}
+          </Link>{' '}
+          to continue.
+        </>
+      )}
+      {info.status === 'revoked' && 'Key revoked. Start a new agent.'}
+    </div>
+  )
+}
+
+function TerminalAgent({ agent }: { agent: ListedAgent }) {
+  const { api, org } = useAgentsApi()
+  const cache = useQueryClient()
+  const { name } = harness(agent.provider)
+  const session = useSessionKey(agent)
+  const [view, setView] = useState<View>('Terminal')
+  const wake = useMutation({
+    mutationFn: () => api.wake(agent.box_id),
+    onSettled: () => cache.invalidateQueries({ queryKey: agentKeys.list(org) }),
+  })
+  return (
+    <Frame
+      title={agent.title || name}
+      right={<Views agent={agent} views={['Terminal', 'Preview']} view={view} show={setView} />}
+    >
+      {agent.key_revoked ? (
+        <p role="alert" className="px-3 py-2 text-meta">
+          Key revoked. Start a new agent.
+        </p>
+      ) : (
+        session.data && <KeyNotice info={session.data} />
+      )}
+      {agent.box_state === 'started' ? (
+        <>
+          <Pane open={view === 'Terminal'}>
+            <BoxTerminal
+              boxId={agent.box_id}
+              boxName={agent.box_name}
+              command={OPEN_PROGRAM}
+              className="min-h-0 flex-1"
+            />
+          </Pane>
+          {view === 'Preview' && (
+            <Pane open>
+              <AgentPreview boxId={agent.box_id} active working={false} />
+            </Pane>
+          )}
+        </>
+      ) : (
+        <div className="m-auto grid max-w-md justify-items-center gap-3 p-8 text-center text-body">
+          <p>
+            This Box is asleep. Your files are still there.{' '}
+            {!agent.account && !agent.key_revoked && 'If you signed in here, sign in again after it wakes.'}
+          </p>
+          <Button size="sm" disabled={wake.isPending} onClick={() => wake.mutate()}>
+            {wake.isPending ? 'Waking…' : 'Wake'}
+          </Button>
+          {wake.isError && (
+            <p role="alert" className="text-destructive-foreground">
+              {problem(wake.error)}
+            </p>
+          )}
+        </div>
+      )}
+    </Frame>
+  )
+}
+
 function OpenAgent({ agent }: { agent: ListedAgent }) {
   const { box_id: boxId, agent_id: agentId } = agent
   const { api, org } = useAgentsApi()
@@ -164,6 +293,7 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
     !!task,
   )
   const accounts = useAgentAccounts()
+  const session = useSessionKey(agent)
 
   const refreshAll = () =>
     Promise.all([
@@ -203,6 +333,16 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
   const working = status === 'working' || (sent?.as === 'message' && (act.isPending || !!sending)) || opening
 
   const [stopped, setStopped] = useState<string>()
+  /** Messages that wait after a stop. A new one goes behind them. */
+  const parked = !!state.data?.resting && status === 'idle'
+  const upload = async (files: Upload) => {
+    for (const { path, file } of files) await api.upload(boxId, path, file)
+  }
+  /** After a lost answer: a message that neither waits nor started was taken back. */
+  const isGone = async (id: string) => {
+    const { items, turns } = await readNewest(api.items(boxId, agentId))
+    return !turns.some((turn) => turn.id === id) && !items.some((item) => item.turn_id === id)
+  }
   // The mutation shows the error; the composer takes the text back.
   const deliver = async (text: string, as: Sending['as'], work: () => Promise<unknown>) => {
     setSending({ text, as, before: saidIds(messages, saved), turn: current })
@@ -216,20 +356,44 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
     }
   }
   const actions: ChatActions = {
-    send: (text) =>
-      deliver(text, active ? 'queued' : 'message', async () => {
+    send: (text, files) =>
+      deliver(text, active || parked ? 'queued' : 'message', async () => {
         if (!awake) await api.wake(boxId)
+        await upload(files)
         await api.send(boxId, agentId, text)
       }),
-    steer: async (text) => {
+    steer: async (text, files) => {
       if (!running) throw new Error('No turn is running')
-      await deliver(text, 'steering', async () => steer((await api.steer(boxId, agentId, running, text)).id))
+      await deliver(text, 'steering', async () => {
+        await upload(files)
+        steer((await api.steer(boxId, agentId, running, text)).id)
+      })
     },
     promote: (id) =>
       act.mutate(async () => {
         await api.promote(boxId, agentId, id)
         steer(id)
       }),
+    remove: async (id) => {
+      let known = true
+      const work = async () => {
+        try {
+          await api.remove(boxId, agentId, id)
+        } catch (error) {
+          if (error instanceof BoxliteError && error.statusCode === 404)
+            throw new Error('Messages cannot be taken back in this Box yet.')
+          if (!isUnanswered(error)) throw error
+          known = false
+          const gone = await isGone(id)
+          known = true
+          if (!gone) throw error
+        }
+      }
+      return act.mutateAsync(work).then(
+        () => true,
+        () => !known,
+      )
+    },
     stop: async () => {
       if (!running) return
       setStopped(running)
@@ -237,13 +401,14 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
     },
   }
 
-  const account = accounts.data?.find((item) => item.provider === agent.account)
-  const { short, keys } = provider(agent.account ?? '', account?.name)
-  const accountName = agent.account ? short : null
+  const account =
+    session.data === null ? accounts.data?.items.find((item) => !item.id && item.provider === agent.account) : undefined
+  const { short, key } = provider(agent.account ?? '', account?.name)
+  const accountName = session.data ? payer(session.data) : agent.account ? short : null
   // The agent itself may only say that it could not finish.
   const expired = account?.status === 'expired'
   // Removing an account deletes the keys of its agents, and the list of agents can be older than that.
-  const ended = !!agent.key_revoked || account?.status === 'none'
+  const ended = !!agent.key_revoked || session.data?.status === 'revoked' || account?.status === 'none'
   // The newest one says why the last click did nothing.
   const failed = [act, wake, earlier].filter(({ isError }) => isError).sort((a, b) => b.submittedAt - a.submittedAt)[0]
   const failure = failed?.error ?? (history.data ? null : history.error)
@@ -270,34 +435,15 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
       status={working ? 'working' : status}
       about={[harness(agent.provider).name, accountName, agent.repository]}
       right={
-        <>
-          <div role="group" aria-label="View" className="flex gap-1">
-            {VIEWS.map((item) => (
-              <Button
-                key={item}
-                size="sm"
-                variant={item === view ? 'secondary' : 'quiet'}
-                aria-pressed={item === view}
-                onClick={() => {
-                  setView(item)
-                  setOpened((items) => (items.includes(item) ? items : [...items, item]))
-                }}
-              >
-                {item}
-              </Button>
-            ))}
-          </div>
-          <Button asChild size="sm" variant="quiet">
-            <Link
-              to={generatePath(RoutePath.BOX_DETAILS, { boxId })}
-              aria-label={`Open Box ${agent.box_name}`}
-              className="max-w-48"
-            >
-              <Container />
-              <span className="truncate">{agent.box_name}</span>
-            </Link>
-          </Button>
-        </>
+        <Views
+          agent={agent}
+          views={VIEWS}
+          view={view}
+          show={(item) => {
+            setView(item)
+            setOpened((items) => (items.includes(item) ? items : [...items, item]))
+          }}
+        />
       }
     >
       {!awake && (
@@ -326,6 +472,7 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
             queues={harness(agent.provider).queues}
             queue={queue}
             working={active || working}
+            waiting={parked && !sending}
             reachable={!!running}
             stopping={!!running && stopped === running}
             progress={progress}
@@ -375,6 +522,8 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
                       <Link to={RoutePath.AGENTS}>New agent</Link>
                     </Button>
                   </section>
+                ) : session.data ? (
+                  <KeyNotice info={session.data} />
                 ) : account?.message ? (
                   <p role="alert" className="mb-2 text-body text-destructive-foreground">
                     {account.message}
@@ -386,11 +535,11 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
                       className="mb-3 flex flex-wrap items-center gap-3 rounded-control border border-warning-separator bg-warning-background p-3 text-body"
                     >
                       <p className="min-w-0 flex-1 basis-56 text-warning-foreground">
-                        Your {accountName} {keys ? 'stopped working. Enter a new one' : 'sign-in expired. Sign in'} to
+                        Your {accountName} {key ? 'stopped working. Enter a new one' : 'sign-in expired. Sign in'} to
                         carry on with this agent.
                       </p>
                       <Button size="sm" onClick={() => setSigningIn(true)}>
-                        {keys ? 'Enter a key' : 'Sign in'}
+                        {key ? 'Enter a key' : 'Sign in'}
                       </Button>
                     </section>
                   )
@@ -433,7 +582,10 @@ function FindAgent({ boxId, agentId }: { boxId: string; agentId: string }) {
   // A list read before this page opened may be older than the agent.
   const [opened] = useState(() => Date.now())
   const agent = agents?.find((item) => item.box_id === boxId && item.agent_id === agentId)
-  if (agent) return <OpenAgent key={agentId} agent={agent} />
+  if (agent) {
+    const Shown = agent.agent_id === 'terminal' ? TerminalAgent : OpenAgent
+    return <Shown key={boxId + agentId} agent={agent} />
+  }
   if (!error && (!agents || readAt < opened))
     return (
       <Frame title={task?.split('\n')[0] ?? 'Agent'} status={task ? 'working' : undefined}>

@@ -16,6 +16,7 @@ import {
   agentStatus,
   isBusy,
   readAgentEvents,
+  type AgentAccount,
   type AgentEntry,
   type AgentNow,
   type AgentsApi,
@@ -43,7 +44,7 @@ type Statuses = Record<string, AgentNow>
 /** Reads each running agent's status, four at a time. An agent whose read fails keeps its last known status. */
 async function readStatuses(api: AgentsApi, entries: AgentEntry[], signal: AbortSignal, last: Statuses = {}) {
   const found: Statuses = {}
-  const todo = entries.filter((entry) => entry.box_state === 'started')
+  const todo = entries.filter((entry) => entry.box_state === 'started' && entry.agent_id !== 'terminal')
   await Promise.all(
     Array.from({ length: 4 }, async () => {
       for (let entry = todo.shift(); entry && !signal.aborted; entry = todo.shift()) {
@@ -88,11 +89,32 @@ export function useAgentList(enabled = true) {
 }
 export type ListedAgent = NonNullable<ReturnType<typeof useAgentList>['agents']>[number]
 
+/** An agent with a named key can change payer without changing Box or agent ID. */
+export function useSessionKey(agent: ListedAgent) {
+  const { api, org } = useAgentsApi()
+  return useQuery({
+    queryKey: ['agent-session-key', org, agent.box_id],
+    queryFn: ({ signal }) => api.sessionKey(agent.box_id, signal),
+    enabled: !!org && !!agent.account && !agent.key_revoked,
+    refetchInterval: ({ state }) => (state.data === null || state.data?.status === 'revoked' ? false : 5000),
+  })
+}
+
 export function useAgentAccounts(poll?: number) {
   const { api, org } = useAgentsApi()
   return useQuery({
     queryKey: agentKeys.accounts(org),
     queryFn: ({ signal }) => api.accounts(signal),
+    // A stale shared subscription can be removed, but never tested, replaced or selected.
+    select: (data) => ({
+      ...data,
+      items: data.items.map(
+        (account): AgentAccount =>
+          account.provider === 'opencode-go' && account.scope === 'organization'
+            ? { ...account, status: 'unavailable', models: {}, message: 'OpenCode Go keys are personal.' }
+            : account,
+      ),
+    }),
     enabled: !!org,
     refetchInterval: poll,
   })
@@ -117,7 +139,9 @@ export function useConversation(boxId: string, agentId: string, awake: boolean, 
   })
   /** What the agent does, once enough is read to tell. */
   const nowWith = (held?: History): AgentNow | undefined =>
-    state.data && (held || isBusy(state.data)) ? { state: state.data, latest: held && latestTurn(held) } : undefined
+    state.data && (held || (isBusy(state.data) && !state.data.resting))
+      ? { state: state.data, latest: held && latestTurn(held) }
+      : undefined
   const isWorking = (now?: AgentNow) => agentStatus(awake ? 'started' : 'stopped', now).status === 'working'
   const history = useQuery({
     queryKey: historyKey,

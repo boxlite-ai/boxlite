@@ -2,15 +2,34 @@
 
 ## Design
 
-Overview shows the current account's plan, wallet and quota. A View plans action
-opens the independent, URL-addressable Plans tab. Plans uses a grouped comparison
-table, adapted from the Modal Plans page reviewed on 2026-11-17. Plan names,
-prices and actions form the column headers; one shared feature label per row
-replaces repeated card lists. Desktop uses natural page scrolling with the plan header pinned below the app
-header. Narrow layouts use a bounded table viewport with pinned feature labels.
-Monthly prices use `/mo` and wrap below the plan name when space is tight.
-Owners see a tinted column and a top border on their current plan. The
-subscription documentation link follows the table.
+Overview shows the current plan, then total credits, then three columns for
+plan, grant and purchase balances. **View plans** opens the independent,
+URL-addressable Plans tab.
+
+Plans uses a grouped comparison table adapted from the Modal Plans page
+reviewed on 2026-11-17. Each column
+shows a plan name, its monthly fee or pricing model, and any available actions.
+Owners can identify their current plan by the checkmark, label and tinted column.
+
+### Comparing plans on small screens
+
+Wide screens keep the headings below the app header as the page scrolls.
+Narrow screens fit whole plans beside pinned feature names and scroll inside the table.
+The subscription documentation link follows the table.
+
+When plans extend offscreen, the corner shows the visible range and **Previous plan** and **Next plan** buttons.
+For example, at 320 pixels the mock Starter owner sees **2 of 5**. Choose
+**Next plan** to see Team beside the same features.
+
+Swipe or use the left and right arrow keys with the comparison focused to move between plans.
+Browsing leaves the subscription unchanged.
+
+Start with the current plan visible when known, otherwise start at the first plan.
+The table measures the rendered columns
+after a resize. Keep horizontal snap points on both headings and data cells
+so arrow keys work even at the bottom of a long comparison.
+
+### Catalog and benefits
 
 The authoritative benefits are from Notion `11·16 新的订阅计划`
 (41a8d8d971798052930bfdcdb28e3877), with the product definitions: Free is
@@ -20,8 +39,7 @@ The Plans page preserves the order of self-serve catalog entries and appends Cus
 When the catalog includes Starter (legacy), all members see it after Custom.
 Its header shows the name and price without a purchase button.
 
-Owners still
-see the current plan or scheduled start date when applicable.
+Owners see the current plan or scheduled start date when applicable.
 
 The retired name matches regardless of case or whitespace. A $5 Starter
 still uses the regular Starter price check. Unrecognized names such as Go
@@ -75,7 +93,7 @@ has no documented duration and is kept separate.
 ### Free trial offers
 
 Owners see a gold ribbon beside the action on plans with a free trial, for example **Free Trial 3 Days**.
-It fits inside the existing button row and wraps in narrow columns. For this offer, the **Trial eligibility**
+Long offers can wrap below the action to keep the full duration visible. For this offer, the **Trial eligibility**
 row reads **3 days · card verification required**. Owners can retry from Plans if offers are temporarily unavailable.
 
 | Plan actions | With a three-day trial |
@@ -89,6 +107,10 @@ error/retry and empty states, owner/non-owner actions, and cancelled/scheduled
 plans. Verify unchanged confirmation targets, exact catalogue prices, missing
 facts versus unsupported, and retention reference points. Inspect desktop light
 and dark themes, sticky headers, keyboard focus and narrow horizontal scrolling.
+
+`make test:apps:dashboard:quality` checks the 320-pixel view in Chromium.
+It measures the current column against the pinned label and viewport.
+It also steps between plans, checks the first boundary and uses the keyboard at the last row.
 
 ### Scroll overflow regression
 

@@ -346,7 +346,7 @@ export interface ScheduledChange {
   keptLabel: string
 }
 
-/** The queued change as the Active Plan panel states it, with the control that discards it. */
+/** The queued change shown under the plan name and the action that discards it. */
 export function scheduledChange({
   plan,
   catalog,

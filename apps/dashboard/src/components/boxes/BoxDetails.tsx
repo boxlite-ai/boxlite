@@ -353,7 +353,8 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end" className="min-w-[12rem]">
                     <DropdownMenuItem
-                      className="cursor-pointer text-destructive focus:text-destructive"
+                      variant="destructive"
+                      className="cursor-pointer"
                       onClick={() => setDeleteDialogOpen(true)}
                     >
                       <Trash2 className="size-4" /> Delete

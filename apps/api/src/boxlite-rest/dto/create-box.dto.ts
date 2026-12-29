@@ -18,6 +18,7 @@ import {
   IsBoolean,
   IsObject,
   IsArray,
+  Max,
   Min,
   IsIn,
   MaxLength,
@@ -308,15 +309,15 @@ export class CreateBoxDto {
   cpus?: number
 
   @IsOptional()
-  @IsNumber()
   @IsInt()
   @Min(128)
+  @Max(2147483647)
   memory_mib?: number
 
   @IsOptional()
-  @IsNumber()
   @IsInt()
   @Min(1)
+  @Max(2147483647)
   disk_size_gb?: number
 
   @IsOptional()

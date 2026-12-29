@@ -15,6 +15,15 @@ export type MockAgent = {
 }
 
 const models = { opencode: ['openai/gpt-6.2', 'openai/gpt-6.2-mini'], codex: ['gpt-6.2-codex', 'gpt-6.2-mini'] }
+export const mockModels = (provider: string): AgentAccount['models'] =>
+  provider === 'openai' || provider === 'chatgpt'
+    ? models
+    : {
+        opencode: [`${provider}/example-model`],
+        ...(['foundry', 'bedrock', 'anthropic'].includes(provider) && { claude: ['example-model'] }),
+        ...(provider === 'foundry' && { codex: ['gpt-example'] }),
+        ...(provider === 'openrouter' && { pi: ['example-model'] }),
+      }
 // Sample states only. The mock never asks for a sign-in and stores none.
 export const mockAccounts = (): AgentAccount[] => [
   {
@@ -24,7 +33,31 @@ export const mockAccounts = (): AgentAccount[] => [
     expires_at: '2027-03-01T09:00:00Z',
     models,
   },
-  { provider: 'claude', status: 'none', models: {} },
+  { provider: 'openai', status: 'none', models: {} },
+  {
+    provider: 'openrouter',
+    status: 'connected',
+    connected_at: '2026-12-20T09:00:00Z',
+    models: {
+      opencode: ['moonshotai/kimi-k3.2-flash', 'anthropic/claude-sonnet-5.6', 'openai/gpt-6.3-astra']
+        .concat(Array.from({ length: 60 }, (_, i) => `example/model-${i + 1}`))
+        .map((model) => `openrouter/${model}`),
+    },
+  },
+  { provider: 'anthropic', status: 'none', models: {} },
+  { provider: 'ollama', status: 'expired', connected_at: '2026-12-10T09:00:00Z', models: {} },
+  { provider: 'opencode-go', status: 'none', models: {} },
+  { provider: 'grok', status: 'none', models: {} },
+  { provider: 'grok-build', status: 'unavailable', models: {} },
+  { provider: 'muse', status: 'none', models: {} },
+  { provider: 'aster', status: 'unavailable', models: {} },
+  { provider: 'foundry', status: 'none', models: {} },
+  { provider: 'bedrock', status: 'none', models: {} },
+  { provider: 'openai-compatible', status: 'none', models: {} },
+  { provider: 'anthropic-compatible', status: 'none', models: {} },
+  { provider: 'claude', status: 'in_box', models: {} },
+  { provider: 'google', status: 'unavailable', models: {} },
+  { provider: 'muse-plan', status: 'unavailable', models: {} },
   { provider: 'copilot', status: 'unavailable', models: {} },
 ]
 

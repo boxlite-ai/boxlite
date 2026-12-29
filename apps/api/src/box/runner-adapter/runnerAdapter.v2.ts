@@ -10,7 +10,14 @@ import { TypedConfigService } from '../../config/typed-config.service'
 import { SecretCredentialService } from '../services/secret-credential.service'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Repository, IsNull, EntityManager } from 'typeorm'
-import { RunnerAdapter, RunnerCreateOptions, RunnerInfo, RunnerBoxInfo, StartBoxResponse } from './runnerAdapter'
+import {
+  BootLimits,
+  RunnerAdapter,
+  RunnerCreateOptions,
+  RunnerInfo,
+  RunnerBoxInfo,
+  StartBoxResponse,
+} from './runnerAdapter'
 import { Runner } from '../entities/runner.entity'
 import { Box } from '../entities/box.entity'
 import { memoryGiBOf } from '../utils/memory-allocation'
@@ -481,7 +488,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     box: Box,
     image: string,
     metadata?: { [key: string]: string },
-    { nestedVirtualization, nativeVmm, fenceCommittedSnapshot = false }: RunnerCreateOptions = {},
+    { nestedVirtualization, nativeVmm, bootLimits, fenceCommittedSnapshot = false }: RunnerCreateOptions = {},
   ): Promise<StartBoxResponse | undefined> {
     if (!image) {
       throw new Error(`Box ${box.id} has no image; cannot create on runner`)
@@ -511,6 +518,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
       image,
       osUser: box.osUser,
       cpuQuota: box.cpu,
+      bootLimits,
       gpuQuota: box.gpu,
       memoryQuota: memoryGiBOf(box),
       storageQuota: box.disk,
@@ -572,6 +580,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     authToken: string,
     metadata: Record<string, string>,
     boxSnapshot: Box,
+    bootLimits?: BootLimits,
   ): Promise<StartBoxResponse | undefined> {
     await this.jobService.createJob(
       null,
@@ -579,7 +588,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
       this.runner.id,
       ResourceType.BOX,
       boxId,
-      { authToken, metadata, ...outboundJobFields(boxSnapshot) },
+      { authToken, metadata, bootLimits, ...outboundJobFields(boxSnapshot) },
       { boxSnapshot },
     )
     return undefined

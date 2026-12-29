@@ -16,7 +16,7 @@ import {
   UseGuards,
 } from '@nestjs/common'
 import { ApiExcludeController } from '@nestjs/swagger'
-import { IsOptional, IsString, Matches, MaxLength } from 'class-validator'
+import { IsObject, IsOptional, IsString, Matches, MaxLength } from 'class-validator'
 import type { Response } from 'express'
 import { RoutePath } from '../../../shared/console-routes'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
@@ -31,16 +31,23 @@ import { TypedConfigService } from '../config/typed-config.service'
 import { RequiredOrganizationResourcePermissions } from '../organization/decorators/required-organization-resource-permissions.decorator'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
-import { AgentAccountsService, isProvider, type Provider } from './agent-accounts.service'
+import { AgentAccountsService, isProvider, type KeyAccount, type Provider } from './agent-accounts.service'
+import { AgentKeysService } from './agent-keys.service'
 
 // Codes, states and keys are printable ASCII without spaces.
 const TOKEN = /^[\x21-\x7e]+$/
 
 export class ConnectKeyInput {
   @IsString({ message: 'Enter an API key.' })
-  @MaxLength(500)
+  // A short-lived AWS key is much longer than the others.
+  @MaxLength(5000)
   @Matches(TOKEN, { message: 'This does not look like an API key.' })
   key: string
+
+  /** What this provider needs besides the key, such as a region. Checked against the provider's own rules. */
+  @IsOptional()
+  @IsObject()
+  fields?: Record<string, string>
 }
 export class CompleteSignInInput {
   @IsString()
@@ -63,6 +70,11 @@ function known(provider: string): Provider {
   if (!isProvider(provider)) throw new NotFoundException('Unknown account')
   return provider
 }
+function takesKey(provider: string): KeyAccount {
+  const account = known(provider)
+  if (account === 'chatgpt') throw new NotFoundException('This account needs a sign-in')
+  return account
+}
 
 /** An API key may sit in a Box or a script. With it, nobody may point a person's agents at another account. */
 function requireSignedIn(who: OrganizationAuthContext) {
@@ -75,12 +87,19 @@ function requireSignedIn(who: OrganizationAuthContext) {
 @UseGuards(CombinedAuthGuard, AuthenticatedRateLimitGuard, OrganizationResourceActionGuard)
 @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
 export class AgentAccountsController {
-  constructor(private readonly accounts: AgentAccountsService) {}
+  constructor(
+    private readonly accounts: AgentAccountsService,
+    private readonly keys: AgentKeysService,
+  ) {}
 
   @Get()
   async list(@AuthContext() who: OrganizationAuthContext) {
     requireConsole()
-    return { items: await this.accounts.list(who) }
+    const shared = await this.accounts.shared(who)
+    const items = await this.accounts.list(who, shared)
+    if (who.apiKey) return { items }
+    const named = await this.keys.list(who)
+    return { items: [...items, ...named.items], can_manage: named.can_manage, shared }
   }
 
   /** Changes nothing yet, so the audit log only gets {@link complete}. */
@@ -99,12 +118,20 @@ export class AgentAccountsController {
     return this.accounts.completeSignIn(who, { code, state, clientId: client_id })
   }
 
-  @Post('openai/connect')
+  @Post(':provider/connect')
   @HttpCode(200)
-  @Audit({ action: AuditAction.CREATE, targetType: AuditTarget.AGENT_ACCOUNT, targetIdFromRequest: () => 'openai' })
-  async connectKey(@AuthContext() who: OrganizationAuthContext, @Body() { key }: ConnectKeyInput) {
+  @Audit({
+    action: AuditAction.CREATE,
+    targetType: AuditTarget.AGENT_ACCOUNT,
+    targetIdFromRequest: (req) => req.params.provider,
+  })
+  async connectKey(
+    @AuthContext() who: OrganizationAuthContext,
+    @Param('provider') provider: string,
+    @Body() { key, fields }: ConnectKeyInput,
+  ) {
     requireSignedIn(who)
-    await this.accounts.connectKey(who, key)
+    await this.accounts.connectKey(who, takesKey(provider), key, fields)
     return {}
   }
 

@@ -13,11 +13,13 @@ import { TypedConfigService } from '../config/typed-config.service'
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
 import { AgentAccountCallbackController, AgentAccountsController } from './agent-accounts.controller'
 import { AgentAccountsService } from './agent-accounts.service'
+import { AgentKeysService } from './agent-keys.service'
 
 describe('agent account routes', () => {
   const before = process.env.AGENTS_CONSOLE_ENABLED
   const who = expect.objectContaining({ organizationId: 'org', userId: 'ana' })
   const accounts = {
+    shared: jest.fn().mockResolvedValue(true),
     list: jest.fn().mockResolvedValue([]),
     startSignIn: jest.fn().mockResolvedValue('https://auth.openai.com/x'),
     completeSignIn: jest.fn(),
@@ -41,6 +43,10 @@ describe('agent account routes', () => {
       controllers: [AgentAccountsController, AgentAccountCallbackController],
       providers: [
         { provide: AgentAccountsService, useValue: accounts },
+        {
+          provide: AgentKeysService,
+          useValue: { list: async () => ({ items: [{ label: 'Research' }], can_manage: false }) },
+        },
         { provide: AuditService, useValue: audit },
         { provide: APP_INTERCEPTOR, useClass: AuditInterceptor },
         { provide: TypedConfigService, useValue: { getOrThrow: () => 'https://console.example.com' } },
@@ -80,7 +86,10 @@ describe('agent account routes', () => {
   }
 
   it('acts for the signed-in person', async () => {
-    expect(await call('GET', '')).toEqual({ status: 200, body: { items: [] } })
+    expect(await call('GET', '')).toEqual({
+      status: 200,
+      body: { items: [{ label: 'Research' }], shared: true, can_manage: false },
+    })
     expect(await call('POST', '/chatgpt/connect', {})).toEqual({
       status: 200,
       body: { url: 'https://auth.openai.com/x' },
@@ -89,7 +98,10 @@ describe('agent account routes', () => {
     expect(await call('POST', '/chatgpt/complete', answer)).toMatchObject({ status: 204 })
     expect(accounts.completeSignIn).toHaveBeenCalledWith(who, { code: 'c', state: 's', clientId: 'oaiapp_1' })
     expect(await call('POST', '/openai/connect', { key: 'sk-1' })).toEqual({ status: 200, body: {} })
-    expect(accounts.connectKey).toHaveBeenCalledWith(who, 'sk-1')
+    expect(accounts.connectKey).toHaveBeenCalledWith(who, 'openai', 'sk-1', undefined)
+    const fields = { region: 'us-east-1' }
+    expect(await call('POST', '/bedrock/connect', { key: 'k', fields })).toEqual({ status: 200, body: {} })
+    expect(accounts.connectKey).toHaveBeenCalledWith(who, 'bedrock', 'k', fields)
     expect(await call('POST', '/openai/test')).toMatchObject({ status: 204 })
     expect(await call('DELETE', '/openai')).toEqual({ status: 200, body: { revoked: false } })
     expect(accounts.remove).toHaveBeenCalledWith(who, 'openai')
@@ -97,7 +109,7 @@ describe('agent account routes', () => {
 
   it('lets an API key see and test the accounts of its owner, but not change them', async () => {
     apiKey = { permissions: ['write:boxes'] }
-    expect(await call('GET', '')).toMatchObject({ status: 200 })
+    expect(await call('GET', '')).toEqual({ status: 200, body: { items: [] } })
     expect(await call('POST', '/openai/test')).toMatchObject({ status: 204 })
     for (const [method, path, body] of [
       ['POST', '/chatgpt/connect', {}],
@@ -115,6 +127,7 @@ describe('agent account routes', () => {
 
   it.each([
     ['no key', '/openai/connect', {}],
+    ['fields that are not a list of names', '/bedrock/connect', { key: 'k', fields: 'us-east-1' }],
     ['a key with a line break', '/openai/connect', { key: 'sk-1\nx: y' }],
     ['no state', '/chatgpt/complete', { code: 'c' }],
     ['a client ID that is not one', '/chatgpt/complete', { code: 'c', state: 's', client_id: 'a b' }],

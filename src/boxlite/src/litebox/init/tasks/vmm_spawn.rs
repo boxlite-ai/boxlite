@@ -64,6 +64,7 @@ struct VmmSpawnInputs {
     checkpoint_restore: bool,
     checkpoint_restore_guest_rootfs: Option<bool>,
     never_started: bool,
+    persisted_disk_resized: bool,
 }
 
 impl VmmSpawnInputs {
@@ -113,6 +114,7 @@ impl VmmSpawnInputs {
             checkpoint_restore,
             checkpoint_restore_guest_rootfs: ctx.checkpoint_restore_guest_rootfs,
             never_started: ctx.never_started,
+            persisted_disk_resized: ctx.persisted_disk_resized,
         })
     }
 }
@@ -281,6 +283,7 @@ async fn build_config(
         checkpoint_restore,
         checkpoint_restore_guest_rootfs,
         never_started,
+        persisted_disk_resized,
     } = inputs;
 
     // BoxTransport setup
@@ -313,10 +316,12 @@ async fn build_config(
     // 3. Guest mount: Resize on fresh start or when retrying a box that has
     //    never reached Running yet (e.g. first start failed after creating disk),
     //    unless restoring from a memory checkpoint.
-    //    - Fresh start / never-started retry with custom size: resize2fs expands filesystem
-    //    - Restart of a previously started box / checkpoint restore: filesystem already resized, skip resize
-    let need_resize =
-        options.disk_size_gb.is_some() && (!reuse_rootfs || *never_started) && !*checkpoint_restore;
+    //    - Fresh start / never-started retry with custom size / persisted disk resize:
+    //      idempotent resize2fs expands filesystem when needed.
+    //    - Checkpoint restore: filesystem already active, skip resize.
+    let need_resize = !*checkpoint_restore
+        && (*persisted_disk_resized
+            || (options.disk_size_gb.is_some() && (!reuse_rootfs || *never_started)));
     let rootfs_device = volume_mgr.add_block_device(
         container_disk_path,
         DiskFormat::Qcow2,
@@ -494,7 +499,13 @@ async fn build_config(
         nested_virtualization: options.advanced.nested_virtualization,
         // VM resources
         cpus: options.cpu_count()?.map(|cpu| cpu.vcpus()),
-        max_cpus: options.max_cpus,
+        max_cpus: if cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && *engine_kind == VmmKind::Native
+        {
+            Some(options.native_cpu_ceiling(*engine_kind)?)
+        } else {
+            options.max_cpus
+        },
         memory_mib: options.memory_mib,
         hotplug_mib: options.native_hotplug_mib(*engine_kind),
         kernel: prepared_kernel.clone(),

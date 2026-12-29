@@ -1,0 +1,67 @@
+namespace consumer
+
+// sdks/python/tests/test_sync_codebox.py runs Python inside the guest.
+@tag("vm")
+test "guest Python evaluates snippets and sends exceptions to stderr" {
+    provide { boxlite.Native } {
+        let b = boxlite.SimpleBox.create("python:slim")?
+        defer boxlite.SimpleBox.close(move b)?
+        b.start()?
+        let info = b.info()?
+        assert !b.id().is_empty() && info.id == b.id()
+        assert info.image == "python:slim"
+
+        for example in [
+            ("print('Hello, World!')", "Hello, World!\n"),
+            ("print(2 + 2)", "4\n"),
+            ("x = 10\ny = 20\nprint(x + y)", "30\n"),
+            ("import math\nprint(round(math.pi, 2))", "3.14\n")
+        ] {
+            let result = b.exec("/usr/local/bin/python", ["-c", example.0.clone()])?
+            assert result.exit_code == 0
+            assert result.stdout == example.1
+            assert result.stderr.is_empty()
+        }
+
+        let raised = b.exec("/usr/local/bin/python", ["-c", "raise ValueError('test error')"])?
+        assert raised.exit_code != 0
+        assert raised.stdout.is_empty()
+        assert raised.stderr.contains("ValueError: test error")
+    }
+}
+
+@tag("vm")
+test "guest Python runs the copied script under its destination name" {
+    provide { boxlite.Native, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("boxlite-codebox-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let source = dir.join("test_script.py")?
+        std.sys.write_text(source, "print('Hello from script!')\nprint(__file__)\n")?
+
+        let b = boxlite.SimpleBox.create("python:slim")?
+        defer boxlite.SimpleBox.close(move b)?
+        b.copy_in(source, "/workspace/renamed.py")?
+        let result = b.exec("/usr/local/bin/python", ["/workspace/renamed.py"])?
+        assert result.exit_code == 0
+        assert result.stdout == "Hello from script!\n/workspace/renamed.py\n"
+        assert result.stderr.is_empty()
+    }
+}
+
+@tag("network")
+test "guest Python installs six and imports it in a fresh process" {
+    provide { boxlite.Native } {
+        let b = boxlite.SimpleBox.create("python:slim")?
+        defer boxlite.SimpleBox.close(move b)?
+        b.start()?
+        let args = ["-m", "pip", "install", "--disable-pip-version-check", "six"]
+        let installed = b.exec("/usr/local/bin/python", args, boxlite.ExecOptions { timeout_secs: 120.0 })?
+        assert installed.exit_code == 0
+        assert installed.stdout.contains("Successfully installed six-")
+            || installed.stdout.contains("Requirement already satisfied: six")
+        let imported = b.exec("/usr/local/bin/python", ["-c", "import six; print(six.PY3)"])?
+        assert imported.exit_code == 0
+        assert imported.stdout == "True\n"
+        assert imported.stderr.is_empty()
+    }
+}

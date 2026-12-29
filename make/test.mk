@@ -189,6 +189,9 @@ test\:changed\:c:
 test\:changed\:go:
 	@$(MAKE) test:unit:go
 
+test\:changed\:blood:
+	@$(MAKE) test:unit:blood
+
 # The infra tests are left to `test:changed:ci`, so they still run when the Go build here fails.
 test\:changed\:apps:
 	@$(MAKE) test:apps:projects
@@ -214,6 +217,7 @@ else
 		$(if $(filter cli,$(CHANGED_COMPONENTS)),test:integration:cli) \
 		$(if $(filter python,$(CHANGED_COMPONENTS)),test:integration:python) \
 		$(if $(filter node,$(CHANGED_COMPONENTS)),test:integration:node) \
+		$(if $(filter blood,$(CHANGED_COMPONENTS)),test:integration:blood) \
 		$(if $(filter c,$(CHANGED_COMPONENTS)),test:integration:c)))
 	@echo ""
 	@echo "✅ Changed-component integration tests passed"
@@ -790,6 +794,25 @@ test\:integration\:node: _local-registry
 # Node.js SDK full suite.
 test\:all\:node:
 	$(call run_suites,test:unit:node test:integration:node)
+
+BLOOD_TEST_ENV = LIBRARY_PATH="$(BLOOD_LIB_DIR)" \
+	DYLD_LIBRARY_PATH="$(BLOOD_LIB_DIR)" LD_LIBRARY_PATH="$(BLOOD_LIB_DIR)" \
+	BOXLITE_RUNTIME_DIR="$(BLOOD_LIB_DIR)/runtime" BOXLITE_TELEMETRY=off BLOOD_NO_VERDICT_CACHE=1
+
+test\:unit\:blood: dev\:blood
+	@$(CC) -std=c11 -Wall -Wextra -Werror $(BLOOD_TEST_CFLAGS) -Isdks/c/include sdks/blood/tests/teardown.c \
+		-L"$(BLOOD_LIB_DIR)" -lboxlite -o "$(BLOOD_LIB_DIR)/test_blood_teardown"
+	@$(BLOOD_TEST_ENV) "$(BLOOD_LIB_DIR)/test_blood_teardown"
+	@cd sdks/blood && $(BLOOD_TEST_ENV) python3 tests/rest.py
+
+test\:integration\:blood test\:network\:blood: dev\:blood
+	@home=$$(mktemp -d /tmp/boxlite-blood-XXXXXX) && trap 'rm -rf "$$home"' EXIT && \
+	 cd sdks/blood && BOXLITE_HOME="$$home" BLOOD_TEST_COHORT=0 $(BLOOD_TEST_ENV) \
+	 blood test --engine native --tag $(if $(findstring network,$@),network,vm) --timeout 240
+
+test\:examples\:blood: cli
+	@$(MAKE) dev:blood SETUP_DONE=1
+	@$(BLOOD_TEST_ENV) bash sdks/blood/tests/examples.sh "$(BLOOD_LIB_DIR)/boxlite"
 
 # C SDK unit tests (no VM required).
 test\:unit\:c:

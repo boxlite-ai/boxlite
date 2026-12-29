@@ -52,13 +52,22 @@ export function EnvironmentSwitcher({
     <>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <Button type="button" variant="outline" aria-label={`Switch environment, current ${current}`}>
+          <Button
+            type="button"
+            variant="outline"
+            aria-label={`Switch environment, current ${current}`}
+            className="h-auto min-h-9 max-w-full whitespace-normal py-2 leading-snug [overflow-wrap:anywhere]"
+          >
             <GitBranch className="size-3.5 shrink-0" />
             {current}
             <ChevronDown className="size-4" />
           </Button>
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" className="min-w-[19rem] font-sans text-body">
+        <DropdownMenuContent
+          align="start"
+          collisionPadding={8}
+          className="w-[23rem] max-w-[calc(100vw-2rem)] font-sans text-body"
+        >
           <div className="px-2 py-1.5 text-meta text-muted-foreground">Environments</div>
           {envs.map((env) => {
             const status = appStatusOf(env.status)
@@ -72,8 +81,8 @@ export function EnvironmentSwitcher({
                   {env.name === current && <Check className="size-4 text-foreground" />}
                 </span>
                 <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                  <span className="flex items-center justify-between gap-3">
-                    <span className="text-foreground">{env.name}</span>
+                  <span className="flex flex-wrap items-center justify-between gap-x-3">
+                    <span className="text-foreground [overflow-wrap:anywhere]">{env.name}</span>
                     <span className="flex items-center gap-1.5 text-meta text-muted-foreground">
                       <span className="inline-block size-[6px]" style={{ background: status.color }} />
                       {env.lastDeploy ? `${env.lastDeploy.releaseId} · ${status.label}` : status.label}
@@ -98,7 +107,8 @@ export function EnvironmentSwitcher({
           ) : (
             <DropdownMenuItem
               disabled={!canWrite}
-              className="cursor-pointer gap-3 text-destructive focus:text-destructive"
+              variant="destructive"
+              className="cursor-pointer gap-3 [overflow-wrap:anywhere]"
               onClick={onDelete}
             >
               <span className="w-4">

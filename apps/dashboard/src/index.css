@@ -547,26 +547,30 @@ body {
     border-color: var(--nav-line);
   }
   .workspace-identity {
-    --mark: 32px;
     @apply relative mr-auto flex h-full min-w-0 items-center;
     width: min(280px, 60%);
   }
-  .console-brand {
-    @apply inline-flex items-center gap-2.5 text-foreground;
-    font: 800 16px/1.25 var(--font-sans);
-    letter-spacing: -0.04em;
+  .console-identity {
+    --mark: 32px;
+    --brand-gap: 10px;
+    @apply flex h-12 min-w-0 flex-1 flex-col;
   }
+  .console-brand {
+    @apply flex h-6 items-center;
+    gap: var(--brand-gap);
+  }
+  /* Center Scout across both rows while keeping the home link in the first. */
   .console-brand > :first-child {
+    @apply translate-y-3 shrink-0;
     width: var(--mark);
     height: var(--mark);
   }
-  .console-brand > :last-child {
-    margin-top: -18px;
+  .console-identity a:focus-visible .console-brand > :first-child {
+    @apply rounded-control outline outline-2 outline-offset-2 outline-ring;
   }
   .workspace-organization {
-    @apply absolute top-1/2 min-w-0 text-muted-foreground;
-    left: calc(var(--mark) + 10px);
-    right: 0;
+    @apply mr-1 flex h-6 min-w-0 items-center text-muted-foreground;
+    margin-left: calc(var(--mark) + var(--brand-gap));
   }
   .workspace-collapse,
   .workspace-menu,
@@ -667,10 +671,6 @@ body {
       content: '';
       @apply absolute inset-x-0 top-full;
       border-bottom: 1px solid var(--nav-line);
-    }
-    .workspace-organization {
-      left: 58px;
-      right: 53px;
     }
     .workspace-links {
       @apply pointer-events-auto block;
@@ -781,7 +781,7 @@ body {
     @apply mb-1 flex size-12 items-center justify-center rounded-surface bg-muted text-primary [&>svg]:size-6 [&>svg]:stroke-[1.5];
   }
   .resource-list-head {
-    @apply min-h-10 border-y border-border bg-muted px-4 py-2 font-sans text-meta font-medium normal-case tracking-normal text-muted-foreground;
+    @apply min-h-10 border-y border-border bg-muted px-4 py-2 font-sans text-meta font-semibold normal-case tracking-normal text-muted-foreground;
   }
   .resource-list-row {
     @apply min-h-12 border-b border-border/60 px-4 py-2 text-body transition-colors hover:bg-accent/40 focus-within:bg-accent/40;
@@ -840,6 +840,69 @@ body {
   }
   .form-field-input {
     @apply h-10 rounded-control w-full border border-border bg-background px-3 text-body text-foreground outline-none transition-colors focus:border-foreground/50 focus:ring-2 focus:ring-foreground/10 aria-[invalid=true]:border-destructive;
+  }
+}
+
+/* Keep each resource and its actions mounted when columns turn into labeled fields. */
+:where(div, section):has(> .record-table, > .record-head) {
+  container: records / inline-size;
+}
+@container records (width < 980px) {
+  .record-table,
+  .record-table tbody,
+  .record-table tbody tr:has(> td[colspan]),
+  .record-table tr:not(.record-row) > td[colspan] {
+    @apply block w-full min-w-0;
+  }
+  .record-table colgroup,
+  .record-head,
+  .record-row > span:empty:not([data-field]) {
+    display: none;
+  }
+  .record-table thead {
+    @apply sr-only;
+  }
+  .record-table tbody tr {
+    height: auto;
+  }
+  .record-table tbody tr.record-row {
+    @apply border;
+  }
+  .record-row {
+    @apply mb-3 grid w-full min-w-0 shrink-0 grid-cols-1 items-center gap-2 rounded-surface border border-border bg-card px-4 py-3 text-meta;
+    overflow-wrap: anywhere;
+  }
+  .record-row > * {
+    min-width: 0;
+  }
+  .record-table .record-row > td {
+    @apply min-w-0 max-w-full border-0 p-0;
+  }
+  .record-row :is([class~='resource-name'], [class~='resource-link'], [class~='truncate']),
+  .record-table .record-row > td,
+  .record-row > * {
+    white-space: normal;
+  }
+  .record-row > [data-field] {
+    @apply flex items-baseline justify-between gap-3 text-right;
+  }
+  .record-row > [data-field]::before {
+    @apply max-w-[42%] shrink-0 text-left font-sans text-meta font-medium text-muted-foreground;
+    content: attr(data-field);
+  }
+  .record-row > .record-actions:not(:empty) {
+    @apply flex flex-wrap items-center justify-end gap-2 border-t border-border/60 pt-2;
+  }
+  .record-actions :is(a, button) {
+    @apply min-h-10 min-w-10;
+  }
+  .record-row > :not([data-field]) {
+    grid-column: 1 / -1;
+  }
+}
+@container records (560px <= width < 980px) {
+  .record-row {
+    @apply grid-cols-2 gap-x-8;
   }
 }
 

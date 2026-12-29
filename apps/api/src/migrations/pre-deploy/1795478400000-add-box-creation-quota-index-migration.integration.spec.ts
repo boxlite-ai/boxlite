@@ -3,12 +3,14 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { IndexDatabase } from '../../../test/index-database'
 import { randomUUID } from 'node:crypto'
 import { DataSource, QueryRunner } from 'typeorm'
 import { BOX_CREATION_LIMIT_EXCLUDED_STATES } from '../../box/repositories/box.repository'
 import { AddBoxCreationQuotaIndex1795478400000 } from './1795478400000-add-box-creation-quota-index-migration'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
+const indexDb = new IndexDatabase()
 const migration = new AddBoxCreationQuotaIndex1795478400000()
 const indexName = 'box_creation_quota_idx'
 const connectionOptions = {
@@ -17,10 +19,12 @@ const connectionOptions = {
   port: Number(process.env.DB_PORT || 5432),
   username: process.env.DB_USERNAME,
   password: process.env.DB_PASSWORD,
-  database: process.env.DB_DATABASE,
+  database: indexDb.name,
 }
 
 describeIfDatabase('Box creation quota index (integration, real Postgres)', () => {
+  beforeAll(() => indexDb.create())
+
   let db: DataSource
   let schema: string
   let shadow: string
@@ -190,4 +194,6 @@ describeIfDatabase('Box creation quota index (integration, real Postgres)', () =
     await expect(migration.down(runner)).rejects.toThrow('unexpected definition')
     expect(await index()).toEqual(collision)
   })
+
+  afterAll(() => indexDb.drop())
 })

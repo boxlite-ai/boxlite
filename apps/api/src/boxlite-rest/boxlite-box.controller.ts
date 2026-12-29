@@ -24,6 +24,7 @@ import {
   Logger,
   Req,
   BadRequestException,
+  InternalServerErrorException,
   Optional,
   HttpException,
 } from '@nestjs/common'
@@ -43,6 +44,7 @@ import { AuthenticatedRateLimitGuard } from '../common/guards/authenticated-rate
 import { OrganizationAuthContext } from '../common/interfaces/auth-context.interface'
 import { extendedRequest } from '../box/utils/extended-outbound'
 import { BoxService, type SpeculativeAdmissionWork } from '../box/services/box.service'
+import { BoxRuntimeOperationsService } from '../box/services/box-runtime-operations.service'
 import { BoxStateWaiterService } from '../box/services/box-state-waiter.service'
 import { CheckpointRecoverService } from '../box/services/checkpoint-recover.service'
 import { recordBoxRequested } from '../box/utils/box-business-event.util'
@@ -51,6 +53,8 @@ import { BoxState } from '../box/enums/box-state.enum'
 import { BoxCreationAdmission } from '../box/enums/box-creation-admission.enum'
 import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
 import { BoxResponseDto, ListBoxesResponseDto } from './dto/box-response.dto'
+import { BoxResourcesResponseDto, ResizeBoxDto } from './dto/resize-box.dto'
+import { ListMountsResponseDto, MountInfoDto, MountRequestDto, MountTargetQueryDto } from './dto/mount.dto'
 import { CreateBoxDto, InboundNetworkSpecDto, OutboundNetworkSpecDto } from './dto/create-box.dto'
 import { boxToBoxResponse, createBoxToCreateBox } from './mappers/box-to-box.mapper'
 import { Audit, AUDIT_TARGET_ID, MASKED_AUDIT_VALUE, TypedRequest } from '../audit/decorators/audit.decorator'
@@ -114,6 +118,7 @@ export class BoxliteBoxController {
     private readonly checkpointRecoverService: CheckpointRecoverService,
     private readonly boxUsageService: BoxUsageService,
     @Optional() private readonly speculativeAdmission?: SpeculativeCreateAdmissionService,
+    @Optional() private readonly runtimeOperations?: BoxRuntimeOperationsService,
   ) {}
 
   @Post()
@@ -177,7 +182,6 @@ export class BoxliteBoxController {
     try {
       if (!extendedRequest(createBoxDto) && this.speculativeAdmission?.isEnabled()) {
         speculativeWork = await this.speculativeAdmission.start(organization)
-        void speculativeWork.resourceLimits.catch(() => undefined)
       }
       const maxCreatedBoxes =
         speculativeWork?.maxCreatedBoxes ?? this.commerceBoxLimitService.resolveMaxCreatedBoxes(organization.id)
@@ -194,16 +198,7 @@ export class BoxliteBoxController {
       if (speculativeWork && speculativeWork.persistedAdmission === BoxCreationAdmission.PENDING) {
         deferredAdmission = true
         const abort = new AbortController()
-        const admission = this.speculativeAdmission!.finalize(
-          box,
-          speculativeWork,
-          {
-            cpu: box.cpu,
-            mem: box.memory,
-            disk: box.disk,
-          },
-          abort.signal,
-        )
+        const admission = this.speculativeAdmission!.finalize(box, speculativeWork, abort.signal)
           .catch((error) => {
             // A startup failure aborts finalize mid-flight, so the rejection can
             // surface as the waiter's AbortError instead of the cause; keep the
@@ -748,6 +743,120 @@ export class BoxliteBoxController {
       allow_net: box.outboundAllowNet ?? [],
       ...(dto.deny_net !== undefined || box.outboundDenyNet != null ? { deny_net: box.outboundDenyNet ?? [] } : {}),
     }
+  }
+
+  @Post(':boxId/resize')
+  @UseGuards(BillingAdmissionGuard)
+  @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
+  @HttpCode(200)
+  @ApiResponse({
+    status: 200,
+    description: 'Updated or queried box resources',
+    type: BoxResourcesResponseDto,
+  })
+  @Audit({
+    action: AuditAction.RESIZE,
+    targetType: AuditTarget.BOX,
+    targetIdFromRequest: (req) => req.params.boxId,
+    requestMetadata: {
+      body: (req: TypedRequest<ResizeBoxDto>) => ({
+        cpus: req.body?.cpus,
+        memory_mib: req.body?.memory_mib,
+        disk_size_gb: req.body?.disk_size_gb,
+      }),
+    },
+  })
+  async resizeBox(
+    @AuthContext() authContext: OrganizationAuthContext,
+    @Param('boxId') boxId: string,
+    @Body() dto: ResizeBoxDto,
+  ): Promise<BoxResourcesResponseDto> {
+    return this.requireRuntimeOperations().resizeBox(boxId, authContext.organization, dto)
+  }
+
+  @Get(':boxId/mounts')
+  @ApiResponse({
+    status: 200,
+    description: 'Runtime mounts declared or active on the box',
+    type: ListMountsResponseDto,
+  })
+  async listMounts(
+    @AuthContext() authContext: OrganizationAuthContext,
+    @Param('boxId') boxId: string,
+  ): Promise<ListMountsResponseDto> {
+    const mounts = await this.requireRuntimeOperations().listMounts(boxId, authContext.organizationId)
+    return { mounts }
+  }
+
+  @Post(':boxId/mounts')
+  @UseGuards(BillingAdmissionGuard)
+  @RequiredOrganizationResourcePermissions([
+    OrganizationResourcePermission.WRITE_BOXES,
+    OrganizationResourcePermission.READ_VOLUMES,
+    OrganizationResourcePermission.WRITE_VOLUMES,
+  ])
+  @HttpCode(201)
+  @ApiResponse({
+    status: 201,
+    description: 'Mount attached to the box',
+    type: MountInfoDto,
+  })
+  @Audit({
+    action: AuditAction.ATTACH,
+    targetType: AuditTarget.BOX,
+    targetIdFromRequest: (req) => req.params.boxId,
+    requestMetadata: {
+      body: (req: TypedRequest<MountRequestDto>) => ({
+        managed_volume: req.body?.managed_volume,
+        target: req.body?.target,
+        sub_path: req.body?.sub_path,
+        read_only: req.body?.read_only,
+      }),
+    },
+  })
+  async addMount(
+    @AuthContext() authContext: OrganizationAuthContext,
+    @Param('boxId') boxId: string,
+    @Body() dto: MountRequestDto,
+  ): Promise<MountInfoDto> {
+    return this.requireRuntimeOperations().addMount(boxId, authContext.organization, dto)
+  }
+
+  @Get(':boxId/mounts/by-target')
+  @ApiResponse({
+    status: 200,
+    description: 'Single mount looked up by target path',
+    type: MountInfoDto,
+  })
+  async getMountByTarget(
+    @AuthContext() authContext: OrganizationAuthContext,
+    @Param('boxId') boxId: string,
+    @Query() query: MountTargetQueryDto,
+  ): Promise<MountInfoDto | null> {
+    return this.requireRuntimeOperations().getMount(boxId, authContext.organizationId, query.target)
+  }
+
+  @Delete(':boxId/mounts/by-target')
+  @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
+  @HttpCode(204)
+  @Audit({
+    action: AuditAction.DETACH,
+    targetType: AuditTarget.BOX,
+    targetIdFromRequest: (req) => req.params.boxId,
+  })
+  async removeMountByTarget(
+    @AuthContext() authContext: OrganizationAuthContext,
+    @Param('boxId') boxId: string,
+    @Query() query: MountTargetQueryDto,
+  ): Promise<void> {
+    await this.requireRuntimeOperations().removeMount(boxId, authContext.organization, query.target)
+  }
+
+  private requireRuntimeOperations(): BoxRuntimeOperationsService {
+    if (!this.runtimeOperations) {
+      throw new InternalServerErrorException('BoxRuntimeOperationsService is not configured')
+    }
+    return this.runtimeOperations
   }
 
   private isStartAlreadyInProgress(box: Box): boolean {

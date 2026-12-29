@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright-core'
 import { preview } from 'vite'
 import { auditDevice, fleetUrl } from './lighthouse.mjs'
+import { checkBillingPlans } from './tests/billing-plans.mjs'
+import { checkConsoleLayout } from './tests/console-layout.mjs'
 import { checkBoxOpening, checkBoxOverview, checkBoxSelection, checkInlineTerminal } from './tests/box-open.mjs'
 import { checkInspectorFocus } from './tests/box-focus.mjs'
 import { checkPanelRetry } from './tests/box-retry.mjs'
@@ -187,6 +189,11 @@ async function checkSidebar(browser) {
     }
     const show = page.getByRole('button', { name: 'Show sidebar' })
     const hide = page.getByRole('button', { name: 'Hide sidebar' })
+    const checkIdentity = async () => {
+      const home = await page.getByRole('link', { name: 'BoxLite home' }).boundingBox()
+      const organization = await page.getByText('Mock Org', { exact: true }).boundingBox()
+      assert.ok(home && organization && home.y + home.height <= organization.y, 'Home overlaps the organization row')
+    }
     assert.ok(await navigation.isVisible(), 'Short desktop windows must keep the sidebar')
     await checkManagement()
     const failures = []
@@ -195,6 +202,7 @@ async function checkSidebar(browser) {
     const last = navigation.getByRole('link').last()
     await last.scrollIntoViewIfNeeded()
     await hide.click()
+    await checkIdentity()
     await show.click()
     const visible = await last.evaluate((link) => {
       const bounds = link.closest('nav').getBoundingClientRect()
@@ -211,6 +219,7 @@ async function checkSidebar(browser) {
     const drawer = page.getByRole('dialog', { name: 'Navigation' })
     for (const width of [1023, 375]) {
       await page.setViewportSize({ width, height: 360 })
+      await checkIdentity()
       await show.click()
       await checkManagement()
       await page.keyboard.press('Tab')
@@ -312,7 +321,7 @@ async function checkMobileRoutes(browser) {
       }
       if (route === 'billing?tab=wallet') {
         await page.getByRole('tab', { name: /Credit activity/ }).click()
-        await page.locator('[data-transaction-header]').first().waitFor()
+        await page.locator('[data-transaction-amount]').first().waitFor()
         await checkAccessibility(page, 'credit-activity').catch((error) => failures.push(error.message))
       }
     }
@@ -489,6 +498,8 @@ try {
     await checkTerminal(browser, fleetUrl)
     await checkSidebar(browser)
     await checkBoxOpening(browser, fleetUrl)
+    await checkBillingPlans(browser, fleetUrl)
+    await checkConsoleLayout(browser, fleetUrl)
     await checkMobileRoutes(browser)
     await checkSettings(browser, fleetUrl)
     await checkInspectorFocus(browser, fleetUrl)

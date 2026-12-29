@@ -1,0 +1,6 @@
+Package {
+    name: "consumer"
+    caps: []
+    test_caps: [.Fs, .Env]
+    deps: [Dep { name: "boxlite", allow_ffi: true }]
+}

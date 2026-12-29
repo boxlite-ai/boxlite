@@ -872,16 +872,30 @@ refetch this list.
 
 ## Billing plans
 
-Billing names the selected organization above its four tabs. Overview puts the
-current plan, remaining quota and wallet balance together. If a plan includes
-$100 and usage consumes $25, the owner sees $75 remaining and a meter filled
-to 25%. **View wallet** opens funding controls. **View plans** opens the public
-comparison, which members can also use.
+Billing names the selected organization above its four tabs. Overview waits
+for the subscription and wallet before showing the owner's figures.
+The first row, **Subscribed Plan**, shows the renewal, trial end or scheduled
+change below the plan name. **View plans** opens the public comparison.
+Owners can cancel or keep a subscription beside that button.
 
-Overview waits for the subscription and wallet before identifying the funding
-source. An unlimited allowance reads **Unlimited**. With no subscription,
-owners see either a credit grant or pay-as-you-go usage. Overview and Wallet
-both show how much of a grant has been used and how much remains.
+The second row shows **Credit Balance** and a **View wallet** button for funding
+controls. The total uses `balanceCents` from `GET /organization/:id/wallet`.
+It includes active plan credit and reflects any debt. Unsettled usage affects
+the Wallet tab's available balance (`ongoingBalanceCents`) until settlement.
+
+The third row groups active `creditDetails` by source. **Plan Included Credits**,
+**Granted Credits** and **Purchased Credits** each show the remaining amount and
+how much of the original amount has been used. Two grants of $30 and $50 with
+$20 and $40 remaining show $60 left and $20 used out of $80. Exhausted and
+expired entries drop out of these figures. An unlimited plan reads **Unlimited**.
+
+**Credit detail** lists each active entry in wallet order. The two grants
+above appear on separate rows with their original amounts ($30 and $50) and
+usage (33.33% and 20%). Dates use the browser's local time. **Never** means
+the entry has no expiration date. Below 768 px, **Credits** labels the original
+amount, **Usage** shows only the percentage and dates use `2026-12-31` format.
+Scroll the table horizontally to see both dates. Tablets and larger screens
+show **Credits received**, a segmented usage bar and dates like **Dec 31, 2026**.
 
 See [subscription plans](docs/subscription-cards/README.md) for source facts,
 frontend presentation, catalogue-price checks and the local mock preview.
@@ -1541,7 +1555,7 @@ tab, or a URL with another `preview` value, to switch fixtures.
 
 ## Billing usage and cost
 
-Owners see **Settled cost** on Overview and Usage. Opening Overview requests
+Owners can open **Usage** to see **Settled cost**. Opening this tab requests
 the daily series for the last 30 days. Focus the chart and use the left and
 right arrow keys to inspect a day. **List** requests the last 24 hours and
 shows each hour's quota and wallet amounts. The total follows the selected
@@ -1689,6 +1703,14 @@ The sidebar and drawer share 18px icons, body labels and meta headings. Desktop 
 36px minimum height with a mouse. Drawer links, the drawer close button and touch rows use 44px targets.
 
 Use **Boxes** to return to the list. When the sidebar is closed, the BoxLite logo opens the list.
+
+The header and loading screen pair the 32px Scout symbol with the [official SVG wordmark](../../assets/logo/README.md#choosing-a-size).
+The organization has its own row below the wordmark, outside the home link.
+
+With one organization, hover over its name or focus it with Tab to see the full name and ID.
+With multiple organizations, open the switcher for full names and IDs. The check marks the current organization.
+**Default** identifies the account default, which can differ from the current selection.
+Use the arrow keys to move between choices and Escape to return to the switcher.
 
 Open the profile menu for [Privacy](#product-analytics-preferences), theme options, the search shortcut,
 Agent accounts when enabled, Quickstart, Docs, Discord, account switching and sign out.
@@ -1993,6 +2015,9 @@ Desktop mock comparisons: [list before](../../docs/contributing/investigations/a
 
 ## Tabs and selection feedback
 
+Press Tab at the start of the Console and activate **Skip to content** to move focus past the sidebar.
+The current tab, filters and URL stay in place. On narrow screens, Box navigation keeps all permitted labels visible and hides the icons.
+
 Content tabs use a persistent underline. Compact choices, such as theme and chart/list mode, use a selected surface. Hover previews interaction without replacing selected feedback. Navigation links preserve route semantics; in-page tabs retain tab/panel keyboard behavior. Icon effects respect reduced motion. Billing, Organization and Quickstart use the same choice rules.
 
 Desktop mock evidence: [previous tabs](../../docs/contributing/investigations/assets/console-tabs/topic02-tabs-before-light.png), [updated light tabs](../../docs/contributing/investigations/assets/console-tabs/topic02-tabs-light.png), and [updated dark tabs](../../docs/contributing/investigations/assets/console-tabs/topic02-tabs-dark.png). The comparison isolates this change against the sidebar parent; both versions already use Inter and Commit Mono. Billing tabs retain arrow-key navigation and their associated panels.
@@ -2022,6 +2047,44 @@ Open the inspector to see or copy the Box ID.
 Other resource rows start at 48px. API keys, Volumes and Domains group names with icons and use quiet row actions.
 The Members table gives owners separate columns for invitation sender and expiry.
 
+Checkpoints, Images, registries, Volumes, CI, Audit, API Keys and Wallet history adapt to the width available beside the sidebar.
+Applet deployments, deployment steps, services, users and variables follow the same layout.
+
+Below 980px, each record groups its identity, labeled fields and actions. Fields use two columns from 560px and a single column below that.
+
+Use `record-head` on a grid header or `record-table` on a native table with column headers.
+Place the identity first inside `record-row`. Label secondary cells with `data-field` and group commands in `record-actions`.
+
+Keep one copy of each control so keyboard focus survives resizing.
+
+In **CI → GitHub connections**, expand an account to see its installed repositories. Long names wrap beside the visibility label.
+On compact screens, let both the spanning row and its cell fill the list so **Install app for repos** and the paging controls stay visible.
+
+In **Applet → Logs**, select a message to see its details. Long tokens wrap on screen.
+**Copy** keeps the timestamp, source and original message, including whitespace.
+
+In **Applet → Deployments → Services**, press Enter or Space on a service name to show its process details.
+**Restart** is a separate action for users with write access.
+
+When a link opens an Applet section, keep its selected tab in view as the strip resizes.
+Leave space for the keyboard focus ring inside each scrollable tab.
+On narrow screens, Billing hides decorative tab icons so the labels and focus rings fit even with increased letter spacing.
+
+Use arrow keys to move through an open action menu and Escape to return to its trigger.
+While a modal menu or dialog hides the workspace, its background controls must also be unavailable to keyboard focus.
+Canceling an Applet deletion returns focus to the menu button.
+
+Applet menus and confirmations wrap long names and public URLs. On short screens the warning can scroll between the title
+and the actions, keeping **Cancel** in reach. To enable **Delete environment**, type the exact name shown in the heading.
+
+The SQL console wraps long identifiers in errors and preserves line breaks in the query editor.
+
+In local previews, the Applet view uses the requested `env` for the confirmation name.
+The preview shares sample data across environments.
+
+API Keys names the selected key in both the revoke button and the confirmation.
+Choose **Cancel** to return to the filtered inventory without revoking the key.
+
 Name copying reuses the clipboard hook: success appears after the write completes, failure leaves the name uncopied, and the action does not navigate the row.
 
 Desktop mock evidence: [Boxes before](../../docs/contributing/investigations/assets/console-row-layout/rows-boxes-before.png), [after](../../docs/contributing/investigations/assets/console-row-layout/rows-boxes-after.png), [dark](../../docs/contributing/investigations/assets/console-row-layout/rows-boxes-dark.png); [Members before](../../docs/contributing/investigations/assets/console-row-layout/rows-members-before.png) and [after](../../docs/contributing/investigations/assets/console-row-layout/rows-members-after.png). Both revisions use the same built-in mock records; these screenshots isolate the row layout from the icon parent.
@@ -2039,13 +2102,15 @@ Images and Private registries offer Retry on an initial failure. A failed refres
 
 Keep transport details out of messages and disable local filters until data arrives.
 
-Resource tables retain a minimum readable width in narrow desktop containers.
 The Boxes table keeps the sticky header and records in one scrolling region so horizontal scrolling cannot misalign columns.
 The Members table stacks fields below 768px without replacing the focused row.
 
 Boxes, Volumes, Domains, and API Keys use the same request-state distinction. First-request failures offer Retry instead of an empty inventory. Background refresh errors retain loaded records, and an active retry disables its recovery button. Domain permission messages remain separate from request failures.
 
 Boxes filters query the server, so they remain editable after a failed request even when no inventory is cached. Changing a search can recover independently of Retry. Client-side inventory filters still wait for data.
+
+On **Applet**, choose **Retry** if the first request fails. After a failed refresh, you can still use the last loaded list and retry.
+If your search finds nothing, **Clear filter** restores the cached results without another request.
 
 ### Contextual documentation links
 
@@ -2057,9 +2122,13 @@ The source scan catches inline URLs and appended paths; it does not prove a dest
 
 ### Inspecting image versions
 
-Image details presents Tags, Versions, referencing Boxes, and pin history as single-line rows beneath a compact summary. The detail page offers View SDK example instead of duplicate Box creation controls. Curated images retain their short reference in SDK examples; organization images use their existing start reference.
+Image details groups tags, versions, referencing Boxes and pin history below the image name. Choose **View SDK example** to see the image reference.
+Curated images use their short reference and organization images use their start reference.
 
-Select a version digest to inspect and copy its complete digest, original pull reference, first-seen timestamp, and recorded upstream status. A missing upstream digest remains a past observation: only runners that cached the version can still start it; other runners need an available version pinned under a new alias. The Versions table scrolls horizontally in narrow containers, reserving space for the digest and upstream marker. Full provenance remains available in the dialog.
+Select a version digest to inspect and copy its complete digest, original pull reference, first-seen timestamp and recorded upstream status.
+
+A missing upstream digest describes the last check. Only runners that cached the version can still start it.
+Other runners need an available version pinned under a new alias.
 
 Pinning guidance belongs in the Pin a tag dialog. Pin/unpin permissions, OCI tag validation, API error feedback, and running Box behavior are unchanged. Referencing Boxes retain their detail links and status indicators. The page scrolls naturally instead of placing its tables in a second vertical scrolling region.
 
@@ -2067,13 +2136,17 @@ Pinning guidance belongs in the Pin a tag dialog. Pin/unpin permissions, OCI tag
 
 Checkpoint creation and Box restoration use the shared form dialog, field styles and footer actions. Source Box is a themed selector; eligibility filtering, fixed-source rechecks, permissions and organization-switch guards remain unchanged. Invalid names explain their accepted format without discarding the draft. Deletion requires the exact checkpoint name and retains the confirmation after a refusal.
 
-The inventory uses the shared single-line row layout with source links, explicit status markers and a disk-and-clock glyph. A failed source lookup leaves the source identifier visible; only a successful lookup can identify a deleted source. Empty filtered results offer Clear filter.
+Each checkpoint shows source links, explicit status markers and a disk-and-clock glyph. A failed source lookup leaves the source identifier visible; only a successful lookup can identify a deleted source. Empty filtered results offer Clear filter.
 
-Initial capability and inventory failures share one recovery region and Retry retries failed requests. Refresh failures retain cached inventory, including a previously empty result. Recovery buttons are disabled during their own requests. Capability-disabled feedback remains distinct from a request failure, and retains Retry capabilities if refreshing that cached result fails. The inventory scrolls locally below its minimum width so names and actions remain readable. Creating-state motion respects reduced motion; failed-status details remain available to keyboard users.
+If capabilities or inventory fail to load, use **Retry** to repeat the failed requests. Refresh failures retain cached inventory, including a previously empty result. Recovery buttons are disabled during their own requests.
+
+Capability-disabled feedback remains distinct from a request failure, and retains Retry capabilities if refreshing that cached result fails. Creating-state motion respects reduced motion; failed-status details remain available to keyboard users.
 
 ### CI runner capacity and recovery
 
-Runners use single-line resource rows, explicit status text and fixed 25-row pagination. Server-side search stays editable after a failed request. Initial failures show a retry state; refresh failures retain cached rows, including a successful empty inventory. Cached page counts remain available after a refresh failure, allowing navigation to another page. Paging stays locked during active requests; placeholder data does not provide a page count. Polling and socket invalidation remain active.
+Runners show their status and resource allocation in pages of 25 rows. Server-side search stays editable after a failed request. Initial failures show a retry state; refresh failures retain cached rows, including a successful empty inventory.
+
+Cached page counts remain available after a refresh failure, allowing navigation to another page. Paging stays locked during active requests; placeholder data does not provide a page count. Polling and socket invalidation remain active.
 
 Owners edit the concurrency limit in a centered modal. Numeric text stays editable until submission validates it; zero pauses new jobs, and “Use account limit” clears the draft to inherit the account allowance. Cancellation discards the draft. Saving locks dismissal and duplicate submission, while failures keep the draft available for correction. Focus returns to Edit limit when the modal closes.
 
@@ -2594,8 +2667,42 @@ this check.
 Run the [cloud smoke test](../e2e/README.md#agents-console-rollout) to verify
 the organization list as well.
 
-**Agents** opens on a prompt. Describe a task, pick an account, and select **Start**.
-Each agent runs in its own Box.
+In **Agents**, choose a program, account and model. Check who pays for model usage,
+describe the task, optionally add a public GitHub repository as `owner/name`, then select **Start**.
+The Dashboard follows setup and opens chat or the program's terminal in its own Box.
+
+Where a personal sign-in is available inside the Box, the task is optional. Choose **Open** and sign in
+in the terminal. After a stop, the Box keeps your files but you need to sign in there again.
+
+### Choose who pays
+
+From **Account → Manage agent accounts**, select **Add named key**. Choose a provider, name the key
+and enter the provider's settings. Available programs and models depend on what the server enables for that account.
+
+For an OpenAI-compatible server, choose **Chat Completions** or
+**Responses**. For Ollama, leave the server blank for Ollama Cloud or enter an HTTPS address ending in
+`/v1`.
+
+- To limit access, enter a comma-separated list of provider model IDs without the OpenCode prefix.
+- The organization owner can share API keys and set a default. A compatible personal default takes precedence.
+  OpenCode Go keys stay personal, including in a team.
+- Check the selected account before starting, since anyone with access to the Box can spend on its key.
+- Use **Test** to check access and **Replace** to rotate a key with the same settings. Removing a key
+  ends access for agents that rely on it, including as a fallback. The Box and files stay.
+
+**Fallback** starts off. For a named API key, select up to four other keys in the order to try on quota exhaustion.
+The picker shows only keys approved by the server for the same provider, model, endpoint and API format.
+
+Changing the model clears your selection. Two Foundry keys can match for one deployment and use different APIs for another.
+
+Personal subscriptions and OpenCode Go do not offer fallback. Use **Turn off fallback** to clear the list before launch.
+
+The person who started the agent can see which named key is active, any switch and any usage or reset
+time the provider reports. If quota runs out, return to the same chat or terminal after reset. Check
+what the agent already did and send a follow-up there.
+
+The Dashboard never replays a partial turn.
+If the provider rejects a key, replace it or ask the organization owner to replace it, then continue.
 
 ### Server endpoints
 
@@ -2604,10 +2711,13 @@ The page reads the hosted agent routes above and these. [Agent accounts](../api/
 
 | Route under `/v1/{organizationId}` | Use |
 | --- | --- |
-| `GET /agent-accounts` | The person's own accounts, their state and their models |
+| `GET /agent-accounts` | Personal and shared accounts, available models by program, `fallback_ids_by_model` for each named key and permission to manage shared keys |
 | `POST /agent-accounts/{provider}/connect` | Saves the `key` it is given, or answers with a sign-in address |
 | `POST /agent-accounts/chatgpt/complete` | Finishes the sign-in when ChatGPT sends the person back to **Agent accounts** |
 | `POST /agent-accounts/{provider}/test`, `DELETE /agent-accounts/{provider}` | **Test** and **Remove** |
+| `POST /agent-keys`, `POST /agent-keys/{id}/test`, `DELETE /agent-keys/{id}` | Add, replace, test and remove a named key |
+| `GET /agent-keys/boxes/{boxId}` | Active named key and recovery status for the person who started the agent |
+| `POST /agent-starts/terminal` | Start a program that asks for a personal sign-in inside the Box |
 | `POST /agent-starts`, `GET /agent-starts/{id}` | Start an agent, then follow its phase until `done` or `error` |
 
 The Dashboard never receives an account's token. The person signs in on the provider's own page, or enters a key
@@ -2615,7 +2725,9 @@ that the page sends once and does not keep.
 
 How the page reads `GET /agents`:
 
-- **`account`:** only the person who started the agent gets it. Without it the page never asks for a sign-in.
+- **`account`:** only the person who started the agent gets it. The Dashboard looks up the named key by Box
+  when this field is present. An empty answer means there is no named key.
+- **`agent_id`:** `terminal` opens the native program. Both keyed agents and personal sign-ins can use this view.
 - **After a new sign-in:** a running agent works again without a change to its Box.
 - **`key_revoked`:** when it is `true`, the agent has lost its account for good, so the page offers a new agent.
 
@@ -2648,18 +2760,37 @@ When a status read fails, the agent stays in its last known group until a read w
 
 | While the agent | Control | Effect |
 | --- | --- | --- |
-| Works | **Queue** (Enter) | Sends the message when the turn ends |
+| Works | **Queue** | Sends the message when the turn ends |
 | Works | **Send now** | The agent reads the message at its next step |
-| Works | **Stop** | Ends the turn; the conversation stays |
+| Works | The menu beside the button | Makes Enter queue (the default) or send now; Alt+Enter does the other one |
+| Works | **Stop** | Ends the turn; the conversation and the queued messages stay |
+| Has queued messages | **Edit**, **Remove**, **Send now** | Moves the text back above your draft, drops it, or hands it over |
 | Waits for you | **Allow once**, **Deny**, or an answer | Carries on from there |
 | Sleeps | A message, or **Wake** | Starts the Box |
 
 - A reply appears while the agent writes it. The saved copy replaces it once the reply is complete.
 - A message that cannot be sent returns to the message field.
-- **Send now** marks a message **At the next step**. After a reload it shows **Next** until the agent reads it.
 - **Terminal** and **Preview** stay open while you switch views.
 - Codex has no queue and never asks for approval, so its commands run without one, with [every right of the Box user](../../docs/reference/agents.md#what-a-codex-agent-can-do-in-its-box).
 - Codex does not save a reply you stop. It stays on the page until the next turn or a reload.
+
+Queued messages:
+
+- **Send now** marks a message **At the next step**. After a reload it shows **Next** until the agent reads it.
+- **Edit** and **Remove** only reach a message that still waits. One that started runs on, and the page says so.
+- **Edit** is offered up to 20 KB, because the agent can list a longer message shortened.
+- After **Stop**, queued messages show **Waiting** and the agent is idle. **Send now** starts one; a new message runs after them.
+- The browser keeps the Enter choice for every agent (`AgentFollowUps`).
+
+### Attach files
+
+Pick, drop or paste up to 10 files of 20 MB each. `src/components/agents/files.ts` holds the limits.
+
+- Each file goes to `/home/boxlite/uploads/<message>/<name>` in the Box, outside the repository.
+- The message lists the paths, and the agent opens the files with its own tools. Whether it can read an image depends on the model.
+- Names lose path separators and control characters. A repeated name gets a number, such as `shot-2.png`.
+- A failed upload keeps the message and its files in the message field.
+- Pasted spreadsheet cells and rich text stay text, although the clipboard also holds a picture of them.
 
 ### When a Box stops
 

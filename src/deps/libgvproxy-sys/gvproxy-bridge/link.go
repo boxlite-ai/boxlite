@@ -21,6 +21,7 @@ type linkLaunch struct {
 }
 
 type guestLink struct {
+	dns           *cloudDNSResolver
 	launch        *linkLaunch
 	guard         platformGuard
 	nativeUDP     *nativeUDPForwarder
@@ -108,9 +109,11 @@ func openNetwork(ctx context.Context, cfg GvproxyConfig, tap *types.Configuratio
 		tap.IPv6Link = &types.IPv6Link{Gateway: gateway, Guest: plan.Guest, GuestMAC: mac, AllowTraffic: link.enabled.Load, AllowData: link.ready}
 	}
 
-	if link.launch != nil && cfg.CloudScope != nil {
-		resolver := &cloudDNSResolver{endpoint: netip.MustParseAddrPort("169.254.169.254:53")}
-		vn, err := virtualnetwork.NewWithDNSResolver(ctx, tap, resolver)
+	if cfg.CloudScope != nil {
+		link.dns = &cloudDNSResolver{endpoint: netip.MustParseAddrPort("169.254.169.254:53")}
+	}
+	if link.launch != nil && link.dns != nil {
+		vn, err := virtualnetwork.NewWithDNSResolver(ctx, tap, link.dns)
 		return vn, transport, err
 	}
 	vn, err := virtualnetwork.New(tap)

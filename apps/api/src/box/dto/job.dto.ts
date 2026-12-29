@@ -160,15 +160,15 @@ export class PaginatedJobsDto {
 
 @ApiSchema({ name: 'ListJobsQuery' })
 export class ListJobsQueryDto {
-  @ApiPropertyOptional({ description: 'Comma-separated capabilities of the running worker' })
-  @IsOptional()
-  @IsString()
-  capabilities?: string
-
   @ApiHideProperty() // Documented on listJobs after its existing positional parameters.
   @IsOptional()
   @Matches(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i)
   afterId?: string
+
+  @ApiHideProperty()
+  @IsOptional()
+  @IsString()
+  capabilities?: string
 
   @PageNumber(1)
   page = 1

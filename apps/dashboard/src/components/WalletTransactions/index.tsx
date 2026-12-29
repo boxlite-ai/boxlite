@@ -10,7 +10,7 @@ import type { WalletTransaction } from '@/billing-api'
 import type { WalletTransactionsTableProps } from './types'
 import { walletTransactionLabel } from './columns'
 
-const ROW = 'grid min-w-[620px] grid-cols-[100px_110px_1fr_90px_80px] items-center gap-x-4'
+const ROW = 'grid grid-cols-[100px_110px_1fr_90px_80px] items-center gap-x-4'
 
 // Keyed loosely on purpose: `status` is a hand-copied union, so a value
 // Commerce adds later arrives here before this map knows the key.
@@ -86,7 +86,7 @@ export function WalletTransactionsTable({ data, loading }: WalletTransactionsTab
       tabIndex={0}
       className="scrollbar-elevated max-h-[420px] overflow-auto focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
     >
-      <div className={`${ROW} sticky top-0 z-10 resource-list-head bg-background`}>
+      <div className={`${ROW} sticky top-0 z-10 resource-list-head record-head bg-background`}>
         <span data-transaction-header>Date</span>
         <span data-transaction-header>Type</span>
         <span data-transaction-header />
@@ -100,21 +100,22 @@ export function WalletTransactionsTable({ data, loading }: WalletTransactionsTab
       {data.map((transaction) => {
         const status = statusMark(transaction.status)
         return (
-          <div key={transaction.id} className={`${ROW} resource-list-row font-sans`}>
+          <div key={transaction.id} className={`${ROW} resource-list-row record-row font-sans`}>
             <span data-transaction-date className="font-mono text-foreground">
               {transactionDate(transaction)}
             </span>
-            <span data-transaction-type className="text-muted-foreground">
+            <span data-field="Type" data-transaction-type className="text-muted-foreground">
               {walletTransactionLabel(transaction)}
             </span>
-            <span />
+            <span className="hidden md:block" />
             <span
+              data-field="Amount"
               data-transaction-amount
-              className={`text-right font-mono tabular-nums ${transaction.direction === 'inbound' ? 'text-success' : 'text-foreground'}`}
+              className={`text-right font-mono tabular-nums ${transaction.direction === 'inbound' ? 'text-success-foreground' : 'text-foreground'}`}
             >
               {transactionAmount(transaction)}
             </span>
-            <span className="text-right">
+            <span data-field="Status" className="text-right">
               <StatusIndicator data-transaction-status {...status} normalizeLabel={false} />
             </span>
           </div>

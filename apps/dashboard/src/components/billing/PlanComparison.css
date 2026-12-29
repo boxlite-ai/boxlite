@@ -4,76 +4,110 @@
 }
 
 .plan-comparison-scroll {
+  --feature-width: clamp(108px, 26cqw, 180px);
+  --visible-plans: 1;
   /* Keep absolute screen-reader labels inside this scroll boundary. */
   position: relative;
   overflow: auto;
-  max-height: max(320px, calc(100svh - 340px));
+  max-height: max(360px, calc(100svh - 234px));
+  scroll-padding-inline-start: var(--feature-width);
+  scroll-snap-type: x mandatory;
 }
 
 .plan-comparison-table {
-  min-width: var(--plan-table-width);
+  /* The scrollport's content width excludes space occupied by a vertical scrollbar. */
+  --plan-width: max(140px, (100% - var(--feature-width)) / var(--visible-plans));
+  min-width: calc(var(--feature-width) + var(--plan-count) * var(--plan-width));
+  overflow-wrap: anywhere;
 }
 
-/* The ribbon sits inside the action's existing 32px row. Its available width
-   follows the button, including when a catalogue price requires Contact us. */
-.plan-trial-space {
-  position: relative;
-  flex: 1 1 0;
-  min-width: 0;
-  container: plan-trial / inline-size;
+.plan-comparison-table thead th:not(:first-child) {
+  vertical-align: top;
+  padding-block: 14px;
+}
+
+/* The browser only considers snap points near the visible rows. */
+.plan-comparison-table thead th:not(:first-child),
+.plan-comparison-table td {
+  scroll-snap-align: none start;
+}
+
+.plan-comparison-table thead th:not(:first-child) [data-slot='button'] {
+  white-space: normal;
+  height: auto;
+  min-height: 36px;
+  max-width: 100%;
+}
+
+.plan-comparison-table thead th:first-child button {
+  @apply size-10;
+  /* Pinned controls already occupy the space reserved by scroll-padding. */
+  scroll-margin-inline-start: calc(-1 * var(--feature-width));
+}
+
+@media (pointer: coarse) {
+  .plan-comparison-table thead th:first-child {
+    padding-inline: 8px;
+  }
+  .plan-comparison-table thead th:first-child button {
+    @apply size-11;
+  }
+  .plan-comparison-table thead th:not(:first-child) [data-slot='button'] {
+    min-height: 44px;
+  }
+}
+
+.plan-comparison-table button[aria-disabled='true'] {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.plan-name {
+  @apply flex items-center gap-2 text-em font-semibold;
+}
+
+.plan-name svg {
+  @apply size-4 shrink-0 text-primary;
+}
+
+.plan-price {
+  @apply mb-2 mt-1 flex min-h-8 flex-wrap items-baseline content-center gap-x-1;
 }
 
 .plan-trial-ribbon {
-  position: absolute;
-  inset: 0 auto auto 0;
-  transform: translateY(-50%);
-  width: max-content;
-  max-width: 100%;
+  @apply text-meta font-semibold;
+  padding: 2px 8px 2px 4px;
+  background: linear-gradient(109deg, #e3b96e, #f9e5b6 50%, #edca87);
   color: #3d2a0f;
-  font-size: 11.5px;
-  font-weight: 600;
-  line-height: 13px;
-  text-align: center;
-  white-space: nowrap;
-}
-
-.plan-trial-ribbon::before {
-  content: '';
-  position: absolute;
-  right: 100%;
-  top: 2px;
-  border: solid transparent;
-  border-width: 0 0 4px 3px;
-  border-bottom-color: #906221;
-}
-
-.plan-trial-face {
-  display: block;
-  overflow: hidden;
-  padding: 2px 7px 2px 4px;
-  background: linear-gradient(109deg, #d4a75b, #f9e5b6 32%, #edca87 80%, #f9e5b6);
   clip-path: polygon(0 0, 100% 0, calc(100% - 5px) 50%, 100% 100%, 0 100%);
+  line-height: 15px;
+  text-align: center;
+  overflow-wrap: anywhere;
 }
 
-.plan-trial-face > span {
+.plan-trial-ribbon span {
   display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
   font-weight: 500;
 }
 
-@container plan-trial (min-width: 108px) {
-  .plan-trial-face {
-    padding-block: 5px;
-    text-overflow: ellipsis;
-  }
-  .plan-trial-face > span {
-    display: inline;
+@container (min-width: 510px) {
+  .plan-comparison-scroll {
+    --visible-plans: 2;
   }
 }
 
-/* Use the page's vertical scroll when the comparison fits the available content
-   width. Narrow layouts retain local scrolling and a pinned feature column. */
+@container (min-width: 740px) {
+  .plan-comparison-scroll {
+    --visible-plans: 3;
+  }
+}
+
+@container (min-width: 930px) {
+  .plan-comparison-scroll {
+    --visible-plans: 4;
+  }
+}
+
 @container (min-width: 1120px) {
   .plan-comparison-scroll {
     overflow: visible;

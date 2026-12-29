@@ -9,6 +9,7 @@ import { setupServer } from 'msw/node'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import { BoxliteError } from '@/api/errors'
+import { LocalStorageKey } from '@/enums/LocalStorageKey'
 import { RoutePath } from '@/enums/RoutePath'
 import type { AgentItem, AgentRequest } from '@/api/agents'
 import { mockItem, type MockTurn } from '@/mocks/agent-fixtures'
@@ -31,7 +32,9 @@ vi.mock('@/hooks/useSelectedOrganization', () => ({
 }))
 vi.mock('@/hooks/usePageTitle', () => ({ usePageTitle: () => undefined }))
 vi.mock('@/contexts/ThemeContext', () => ({ useTheme: () => ({ resolvedTheme: 'light' }) }))
-vi.mock('@/components/boxes/BoxTerminal', () => ({ BoxTerminal: () => <p>Terminal</p> }))
+vi.mock('@/components/boxes/BoxTerminal', () => ({
+  BoxTerminal: ({ command }: { command?: string }) => <p>{command ? 'Runs ' + command : 'Terminal'}</p>,
+}))
 vi.mock('@pierre/diffs/react', () => ({
   PatchDiff: ({ patch }: { patch: string }) => {
     mocks.drawPatch()
@@ -502,14 +505,15 @@ it('stops the turn that is running', async () => {
   expect(button('Stopping…')).toHaveProperty('disabled', true)
 })
 
-const press = (key: string) =>
+const press = (key: string, held: KeyboardEventInit = {}) =>
   act(async () =>
     document
       .querySelector('textarea[aria-label="Message"]')
-      ?.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })),
+      ?.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...held })),
   )
 
 it.each(['opencode', 'codex'])('sends %s nothing for the turn before the one a message starts', async (provider) => {
+  localStorage.setItem(LocalStorageKey.AgentFollowUps, 'steer')
   const asked = serveAgent({ status: 'completed', provider })
   await open(AGENT)
   await until(() => expect(button('Send')).toBeTruthy())
@@ -551,6 +555,232 @@ it('moves a queued message into the running turn', async () => {
   await sees('Then add docs')
   await click('Send now')
   await until(() => expect(asked).toEqual([['/agents/a/turns/m1/promote', undefined]]))
+})
+
+it.each([
+  ['Edit message', 'Then add docs\n\nAnd tests'],
+  ['Remove message', 'And tests'],
+])('takes a queued message back with %s', async (control, left) => {
+  const queue = [{ id: 'm1', text: 'Then add docs' }]
+  const asked = serveAgent({ queue })
+  server.use(
+    http.post(url('/boxes/b/agents/a/turns/m1/remove'), () => {
+      queue.pop()
+      return HttpResponse.json({ id: 'm1', status: 'removed' })
+    }),
+  )
+  await open(AGENT)
+  await sees('Then add docs')
+  await type('Message', 'And tests')
+  await click(control)
+  await until(() => expect(document.querySelector('[aria-label="Queued messages"]')).toBeNull())
+  await until(() => expect(field('Message')).toBe(left))
+  expect(document.activeElement).toBe(document.querySelector('textarea[aria-label="Message"]'))
+  expect(asked).toEqual([])
+})
+
+it.each([
+  [409, 'status code 409'],
+  [404, 'Messages cannot be taken back in this Box yet.'],
+])('leaves a message with the agent when taking it back answers %s', async (status, says) => {
+  serveAgent({ queue: [{ id: 'm1', text: 'Then add docs' }] })
+  server.use(http.post(url('/boxes/b/agents/a/turns/m1/remove'), () => HttpResponse.json({}, { status })))
+  await open(AGENT)
+  await sees('Then add docs')
+  await click('Edit message')
+  await until(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain(says))
+  expect(field('Message')).toBe('')
+})
+
+it.each([
+  ['neither waits nor started', [], 'Then add docs'],
+  ['still waits', [{ id: 'm1', text: 'Then add docs' }], ''],
+])('after a lost answer, looks for the message: it %s', async (_, after, left) => {
+  let queue = [{ id: 'm1', text: 'Then add docs' }]
+  serveAgent({})
+  server.use(
+    ...serveSaved(
+      () => ({ turns: [{ id: 't', status: 'running', items: [said('t', 'Go')] }], queue }),
+      '/boxes/b/agents/a',
+    ),
+    http.post(url('/boxes/b/agents/a/turns/m1/remove'), () => {
+      queue = after
+      return HttpResponse.json({}, { status: 504 })
+    }),
+  )
+  await open(AGENT)
+  await sees('Then add docs')
+  await click('Edit message')
+  if (left) await until(() => expect(field('Message')).toBe(left))
+  else await until(() => expect(document.querySelector('[role="alert"]')).toBeTruthy())
+  expect(field('Message')).toBe(left)
+  expect(!!button('Edit message')).toBe(!left)
+})
+
+it('shows an agent that was stopped with messages waiting as idle, and starts it again', async () => {
+  const queue = [{ id: 'm1', text: 'Then add docs' }]
+  const asked = serveAgent({ status: 'cancelled', queue })
+  await open(AGENT)
+  await sees('Waiting')
+  await until(() => expect(button('Send')).toBeTruthy())
+  expect(page()).toContain('Idle')
+  expect(button('Stop')).toBeUndefined()
+  await click('Send now')
+  await until(() => expect(asked).toEqual([['/agents/a/turns/m1/promote', undefined]]))
+})
+
+it('does not take a message that was just sent for one that waits after a stop', async () => {
+  serveAgent({ status: 'cancelled' })
+  let reads = 0
+  const waits = { status: 'busy', active_turn_id: null, queued_turn_ids: ['m1'], requests: [] }
+  server.use(
+    http.get(url('/boxes/b/agents/a/state'), () =>
+      HttpResponse.json(reads++ % 2 ? { ...waits, active_turn_id: 'm1', queued_turn_ids: [] } : waits),
+    ),
+  )
+  await open(AGENT)
+  await until(() => expect(button('Stop')).toBeTruthy())
+  expect(page()).not.toContain('Idle')
+})
+
+it.each([
+  ['queue', {}, 'turns'],
+  ['queue', { altKey: true }, 'steer'],
+  ['steer', {}, 'steer'],
+  ['steer', { altKey: true }, 'turns'],
+])('with Enter set to %s, %o asks for %s', async (choice, held, path) => {
+  localStorage.setItem(LocalStorageKey.AgentFollowUps, choice)
+  const asked = serveAgent({})
+  await open(AGENT)
+  await until(() => expect(button('Stop')).toHaveProperty('disabled', false))
+  await type('Message', 'In English')
+  await press('Enter', held)
+  await until(() => expect(asked).toHaveLength(1))
+  expect(asked[0]).toEqual([path === 'steer' ? '/agents/a/turns/t/steer' : '/agents/a/turns', { text: 'In English' }])
+})
+
+/** Records each upload, and answers it with `status`. */
+function takeUploads(status = 204) {
+  const uploads: { path: string; content: string }[] = []
+  server.use(
+    http.put(url('/boxes/b/files'), async ({ request }) => {
+      const archive = new TextDecoder().decode(await request.arrayBuffer())
+      uploads.push({
+        path: new URL(request.url).searchParams.get('path') ?? '',
+        content: archive.slice(512, 512 + parseInt(archive.slice(124, 135), 8)),
+      })
+      return new HttpResponse(null, { status })
+    }),
+  )
+  return uploads
+}
+/** Drops or pastes files, with what the clipboard holds beside them. Returns whether the page left it to the browser. */
+const give = (event: 'drop' | 'paste', files: File[], beside: Record<string, string> = {}) =>
+  act(async () => {
+    const at = document.querySelector('textarea[aria-label="Message"]')
+    const from = event === 'drop' ? 'dataTransfer' : 'clipboardData'
+    const data = { files, getData: (type: string) => beside[type] ?? '' }
+    return at?.dispatchEvent(Object.assign(new Event(event, { bubbles: true, cancelable: true }), { [from]: data }))
+  })
+
+it.each(['drop', 'paste'] as const)('puts files in the Box after a %s, and their paths in the message', async (way) => {
+  const asked = serveAgent({ status: 'completed' })
+  const uploads = takeUploads()
+  await open(AGENT)
+  await until(() => expect(button('Send')).toBeTruthy())
+  await type('Message', 'Match these')
+  await give(way, [new File(['one'], 'shot.png'), new File(['two'], 'shot.png')])
+  await click('Send')
+  await until(() => expect(asked).toHaveLength(1))
+  expect(uploads.map(({ content }) => content)).toEqual(['one', 'two'])
+  const paths = uploads.map(({ path }) => path)
+  expect(paths[0]).toMatch(/^\/home\/boxlite\/uploads\/[0-9a-f]{8}\/shot\.png$/)
+  expect(paths[1]).toBe(paths[0].replace('shot.png', 'shot-2.png'))
+  expect(asked[0]).toEqual([
+    '/agents/a/turns',
+    { text: `Match these\n\nAttached files:\n- ${paths[0]}\n- ${paths[1]}` },
+  ])
+  expect(button('Remove shot.png')).toBeUndefined()
+})
+
+it.each([
+  ['spreadsheet cells as text', { 'text/plain': '1\t2', 'text/html': '<table></table>' }, false],
+  ['a copied file, whose name comes as text', { 'text/plain': 'shot.png' }, true],
+  ['a copied picture, which comes with its tag', { 'text/html': '<img>' }, true],
+])('pastes %s', async (_, beside, attaches) => {
+  serveAgent({ status: 'completed' })
+  await open(AGENT)
+  await until(() => expect(button('Send')).toBeTruthy())
+  expect(await give('paste', [new File(['one'], 'shot.png')], beside)).toBe(!attaches)
+  expect(!!button('Remove shot.png')).toBe(attaches)
+})
+
+it('sends a file without any text', async () => {
+  const asked = serveAgent({ status: 'completed' })
+  const [uploads] = [takeUploads()]
+  await open(AGENT)
+  await until(() => expect(button('Send')).toHaveProperty('disabled', true))
+  await give('drop', [new File(['one'], 'shot.png')])
+  await press('Enter')
+  await until(() => expect(asked).toEqual([['/agents/a/turns', { text: 'Attached files:\n- ' + uploads[0]?.path }]]))
+})
+
+it('keeps the message and its files when an upload fails', async () => {
+  const asked = serveAgent({ status: 'completed' })
+  takeUploads(500)
+  await open(AGENT)
+  await until(() => expect(button('Send')).toBeTruthy())
+  await type('Message', 'Match this')
+  await give('drop', [new File(['one'], 'shot.png')])
+  await click('Send')
+  await until(() => expect(button('Remove shot.png')).toBeTruthy())
+  expect(field('Message')).toBe('Match this')
+  expect(asked).toEqual([])
+})
+
+const files = (count: number) => Array.from({ length: count }, (_, i) => new File(['x'], `${i}.txt`))
+const attached = () => document.querySelectorAll('[aria-label="Attached files"] li').length
+
+it('does not send more files than a message takes after a failed upload returned some', async () => {
+  serveAgent({ status: 'completed' })
+  let uploads = 0
+  let fail = () => {}
+  const failed = new Promise<void>((resolve) => (fail = resolve))
+  server.use(
+    http.put(url('/boxes/b/files'), async () => {
+      uploads++
+      await failed
+      return new HttpResponse(null, { status: 500 })
+    }),
+  )
+  await open(AGENT)
+  await until(() => expect(button('Send')).toBeTruthy())
+  await give('drop', files(10))
+  await click('Send')
+  await until(() => expect(uploads).toBe(1))
+  await give('drop', files(1))
+  fail()
+  await until(() => expect(attached()).toBe(11))
+  await click('Send')
+  await sees('A message takes up to 10 files of 20 MB each.')
+  expect(attached()).toBe(11)
+  expect(uploads).toBe(1)
+})
+
+it('refuses more files than a message takes, and keeps the ones it has', async () => {
+  serveAgent({ status: 'completed' })
+  await open(AGENT)
+  await until(() => expect(button('Send')).toBeTruthy())
+  await give('drop', files(10))
+  expect(attached()).toBe(10)
+  await give('drop', files(1))
+  await sees('A message takes up to 10 files of 20 MB each.')
+  expect(attached()).toBe(10)
+  await click('Remove 0.txt')
+  const large = Object.defineProperty(new File([], 'large.bin'), 'size', { value: 20 * 1024 * 1024 + 1 })
+  await give('drop', [large])
+  await sees('A message takes up to 10 files of 20 MB each.')
+  expect(attached()).toBe(9)
 })
 
 it.each([
@@ -1477,4 +1707,543 @@ it('opens a public link only when asked, and remembers it so it can be closed', 
   expect(mocks.revokeBoxTunnel).toHaveBeenCalledWith('org-1', 'mock-box-agent-1', 8000)
   await sees('No public link is open for this port.')
   expect(document.querySelector('iframe')).toBeNull()
+})
+
+it('finds a model by a part of its name when an account has many', async () => {
+  const models = Array.from({ length: 40 }, (_, i) => `openrouter/vendor/model-${i}`)
+  const items = [
+    { provider: 'chatgpt', status: 'none', models: {} },
+    { provider: 'openrouter', status: 'connected', models: { opencode: [...models, 'openrouter/other/tiny:free'] } },
+    { provider: 'muse', status: 'unavailable', models: {} },
+  ]
+  const started: unknown[] = []
+  server.use(
+    http.get(url('/agent-accounts'), () => HttpResponse.json({ items })),
+    http.post(url('/agent-starts'), async ({ request }) => {
+      started.push(await request.json())
+      return HttpResponse.json({ id: 'start_1' }, { status: 201 })
+    }),
+  )
+  await open(RoutePath.AGENTS)
+  await until(() => expect(button('Account: OpenRouter')).toBeTruthy())
+  await click('Model: vendor/model-0')
+  const search = document.querySelector<HTMLInputElement>('input[aria-label="Search models"]')
+  if (!search) throw Error('No search')
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(search, 'tiny')
+    search.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const options = () => [...document.querySelectorAll<HTMLElement>('[role="option"]')]
+  await until(() => expect(options().map((option) => option.textContent)).toEqual(['other/tiny:free']))
+  await act(async () => options()[0].click())
+  await until(() => expect(button('Model: other/tiny:free')).toBeTruthy())
+  await type('Task', 'Add docs')
+  await click('Start')
+  await until(() =>
+    expect(started).toEqual([
+      expect.objectContaining({ agent: 'opencode', account: 'openrouter', model: 'openrouter/other/tiny:free' }),
+    ]),
+  )
+})
+
+const TERMINAL_ENTRY = {
+  box_id: 'box-claude',
+  box_name: 'agent-claude',
+  box_state: 'started',
+  agent_id: 'terminal',
+  provider: 'claude',
+  title: null,
+  turn_id: null,
+  updated_at: '2026-12-20T09:00:00Z',
+}
+
+it('opens Claude Code without a task, an account or a model', async () => {
+  const sent: unknown[] = []
+  server.use(
+    http.post(url('/agent-starts/terminal'), async ({ request }) => {
+      sent.push([await request.json(), !!request.headers.get('Idempotency-Key')])
+      return HttpResponse.json({ id: 'start-1' }, { status: 202 })
+    }),
+    http.get(url('/agent-starts/:id'), () =>
+      HttpResponse.json({
+        id: 'start-1',
+        task: 'Claude Code',
+        agent: 'claude',
+        phase: 'done',
+        box_id: 'box-claude',
+        agent_id: 'terminal',
+      }),
+    ),
+    http.get(url('/agents'), () => HttpResponse.json({ items: [TERMINAL_ENTRY] })),
+  )
+  await open(RoutePath.AGENTS)
+  await pick('Agent: OpenCode', 'Claude Code')
+  await sees('opens in its own terminal')
+  expect(field('Task')).toBe('')
+  expect(button('Repository: No repository')).toBeTruthy()
+  expect(document.querySelector('[aria-label^="Model:"]')).toBeNull()
+  await click('Open')
+  await sees('Runs exec sh /home/boxlite/.boxlite-agent/open')
+  expect(sent).toEqual([[{ agent: 'claude' }, true]])
+  expect(where()).toBe('/dashboard/agents/box-claude/terminal')
+  expect(document.querySelector('textarea[aria-label="Message"]')).toBeNull()
+})
+
+it('says why Claude Code did not open', async () => {
+  server.use(
+    http.post(url('/agent-starts/terminal'), () =>
+      HttpResponse.json({ message: 'You are not the only member' }, { status: 409 }),
+    ),
+  )
+  await open(RoutePath.AGENTS)
+  await pick('Agent: OpenCode', 'Claude Code')
+  await click('Open')
+  await until(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain('409'))
+  expect(where()).toBe(RoutePath.AGENTS)
+})
+
+it('tells the person to sign in again when the Box of Claude Code sleeps', async () => {
+  let state = 'stopped'
+  server.use(
+    http.get(url('/agents'), () => HttpResponse.json({ items: [{ ...TERMINAL_ENTRY, box_state: state }] })),
+    http.post(url('/boxes/box-claude/start'), () => {
+      state = 'started'
+      return HttpResponse.json({})
+    }),
+  )
+  await open('/dashboard/agents/box-claude/terminal')
+  await sees('If you signed in here, sign in again after it wakes')
+  expect(page()).not.toContain('Runs exec')
+  await click('Wake')
+  await sees('Runs exec')
+})
+
+it('has nothing to connect for a plan that the person signs in to inside the agent', async () => {
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await sees('You sign in inside each Claude Code agent')
+  expect(button('Connect Claude subscription')).toBeUndefined()
+  expect(button('Remove Claude subscription')).toBeUndefined()
+})
+
+it('lists subscriptions and API keys apart', async () => {
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await sees('OpenRouter API key')
+  const names = (group: string) =>
+    [...document.querySelectorAll(`section[aria-label="${group}"] h3`)].map((heading) => heading.textContent)
+  expect(names('Subscriptions')).toEqual([
+    'ChatGPT subscription',
+    'Claude subscription',
+    'Google subscription',
+    'Muse subscription',
+    'GitHub Copilot subscription',
+  ])
+  expect(names('API keys')).toContain('Grok API key')
+  expect(button('Replace Ollama API key')).toBeTruthy()
+  expect(button('Connect Aster API key')).toBeUndefined()
+})
+
+it('asks for what a provider needs besides the key, and sends only what was filled in', async () => {
+  const sent: unknown[] = []
+  server.use(
+    http.post(url('/agent-accounts/bedrock/connect'), async ({ request }) => {
+      sent.push(await request.json())
+      return HttpResponse.json({})
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Connect AWS Bedrock key')
+  const required = [...document.querySelectorAll('[aria-required="true"]')] as HTMLInputElement[]
+  expect(required.map(({ labels }) => labels?.[0].textContent)).toEqual([
+    'Region',
+    'Bedrock API key or secret access key',
+  ])
+  const enter = (label: string, text: string) =>
+    act(async () => {
+      const name = [...document.querySelectorAll('label')].find((item) => item.textContent?.startsWith(label))
+      const input = name?.control as HTMLInputElement
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, text)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+  await enter('Bedrock API key', 'secret')
+  expect(button('Connect')).toHaveProperty('disabled', true)
+  await enter('Region', ' us-east-1 ')
+  await enter('Access key ID', ' ')
+  await click('Connect')
+  await sees('Connected.')
+  expect(sent).toEqual([{ key: 'secret', fields: { region: 'us-east-1' } }])
+})
+
+const namedKey = {
+  id: 'team',
+  label: 'Platform',
+  scope: 'organization',
+  provider: 'bedrock',
+  status: 'connected',
+  is_default: true,
+  models: { opencode: ['bedrock/sonnet'], claude: ['sonnet'] },
+}
+
+function interceptStarts() {
+  const sent: unknown[] = []
+  server.use(
+    http.post(url('/agent-starts*'), async ({ request }) => {
+      sent.push([new URL(request.url).pathname, await request.json(), !!request.headers.get('Idempotency-Key')])
+      return HttpResponse.json({ id: 'unused' }, { status: 202 })
+    }),
+  )
+  return sent
+}
+
+function inputFor(label: string) {
+  const input = [...document.querySelectorAll('label')].find(
+    (item) => item.control instanceof HTMLInputElement && item.textContent?.includes(label),
+  )?.control
+  if (!(input instanceof HTMLInputElement)) throw Error('No field ' + label)
+  return input
+}
+
+async function enterValue(label: string, text: string) {
+  await until(() => expect(inputFor(label)).toBeTruthy())
+  await act(async () => {
+    const input = inputFor(label)
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, text)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+}
+
+it('keeps the repository and optional task when signing in inside the Box', async () => {
+  const sent = interceptStarts()
+  await open(RoutePath.AGENTS)
+  await type('Task', 'Fix the build')
+  await click('Repository: No repository')
+  await enterValue('Public GitHub repository', 'octocat/hello')
+  await click('Use')
+  await pick('Agent: OpenCode', 'Claude Code')
+  await click('Open')
+  await until(() =>
+    expect(sent).toEqual([
+      [
+        '/v1/org-1/agent-starts/terminal',
+        { agent: 'claude', task: 'Fix the build', repository: 'octocat/hello' },
+        true,
+      ],
+    ]),
+  )
+})
+
+it.each([
+  ['on', ['two', 'one']],
+  ['off', undefined],
+])('starts native Claude with fallback %s and only the compatible named keys', async (_, ids) => {
+  const sent = interceptStarts()
+  const items = [
+    { ...namedKey, fallback_ids_by_model: { 'claude/sonnet': ['one', 'two', 'other', 'wrong'] } },
+    { ...namedKey, id: 'one', label: 'First', is_default: false },
+    { ...namedKey, id: 'two', label: 'Second', is_default: false },
+    { ...namedKey, id: 'other', label: 'Wrong model', is_default: false, models: { claude: ['haiku'] } },
+    { ...namedKey, id: 'wrong', label: 'Wrong agent', is_default: false, models: { opencode: ['bedrock/sonnet'] } },
+  ]
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items })))
+  await open(RoutePath.AGENTS)
+  await pick('Agent: OpenCode', 'Claude Code')
+  await sees('Platform · Organization')
+  await type('Task', 'Fix tests')
+  await act(async () => document.querySelector('summary')?.click())
+  expect(document.querySelector('fieldset')?.textContent).not.toMatch(/Wrong/)
+  await act(async () => inputFor('Second').click())
+  await act(async () => inputFor('First').click())
+  await sees('Second → First')
+  if (!ids) await click('Turn off fallback')
+  await click('Start')
+  await until(() =>
+    expect(sent).toEqual([
+      [
+        '/v1/org-1/agent-starts',
+        {
+          agent: 'claude',
+          account: 'bedrock',
+          credential_id: 'team',
+          model: 'sonnet',
+          task: 'Fix tests',
+          ...(ids && { fallback_ids: ids }),
+        },
+        true,
+      ],
+    ]),
+  )
+})
+
+it('shows personal defaults ahead of organization defaults and stops if a selected key disappears', async () => {
+  const personal = { ...namedKey, scope: 'personal', label: 'Mine', id: 'mine' }
+  const items = [namedKey, personal]
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items })))
+  await open(RoutePath.AGENTS)
+  await sees('Mine · Personal')
+  await pick('Account: Mine', 'Platform · Organization · Bedrock')
+  await type('Task', 'Test app')
+  items.shift()
+  await act(() => client.refetchQueries({ queryKey: ['agent-accounts'] }))
+  await sees('An account is unavailable.')
+  expect(button('Start')).toHaveProperty('disabled', true)
+  expect(field('Task')).toBe('Test app')
+})
+
+it('shows organization keys and usage to members without management actions', async () => {
+  const items = [{ ...namedKey, usage: { remaining: 0, limit: 100, reset_at: '2026-12-29T08:00:00Z' } }]
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items, can_manage: false })))
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await sees('0 of 100 left · Resets')
+  expect(button('Remove Platform · Organization · Bedrock')).toBeUndefined()
+  expect(button('Replace Platform · Organization · Bedrock')).toBeUndefined()
+})
+
+it('connects a named organization key with an explicit model list and never stores the key', async () => {
+  const body: unknown[] = []
+  server.use(
+    http.post(url('/agent-keys'), async ({ request }) => {
+      body.push(await request.json())
+      return HttpResponse.json({ id: 'new' })
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Add named key')
+  await enterValue('Key name', ' Team ')
+  await act(async () => inputFor('Share with the organization').click())
+  await act(async () => inputFor('Set as organization default').click())
+  await enterValue('Allowed models', 'one, two')
+  await enterValue('API key', 'sample-test-key')
+  await click('Connect')
+  await until(() =>
+    expect(body).toEqual([
+      {
+        label: 'Team',
+        provider: 'openai',
+        scope: 'organization',
+        is_default: true,
+        key: 'sample-test-key',
+        allowed_models: ['one', 'two'],
+      },
+    ]),
+  )
+  expect(
+    JSON.stringify([
+      { ...localStorage },
+      { ...sessionStorage },
+      client
+        .getQueryCache()
+        .getAll()
+        .map((q) => q.state),
+    ]),
+  ).not.toContain('sample-test-key')
+})
+
+it('reports a switched key, quota and reconnect separately without replaying a turn', async () => {
+  const calls = serveAgent({ account: 'openai', status: 'failed' })
+  let status = 'quota'
+  server.use(
+    http.get(url('/agent-keys/boxes/b'), () =>
+      HttpResponse.json({
+        label: 'Build',
+        scope: 'organization',
+        switched: true,
+        status,
+        reset_at: '2026-12-30T08:00:00Z',
+      }),
+    ),
+  )
+  await open(AGENT)
+  await sees('Switched to Build · Organization.')
+  await sees('Quota reached. Continue here after')
+  expect(page()).not.toContain('This agent can no longer use its account')
+  status = 'expired'
+  await act(() => client.refetchQueries({ queryKey: ['agent-session-key'] }))
+  await sees('Key rejected.')
+  expect(page()).not.toContain('Quota reached')
+  expect(calls).toEqual([])
+})
+
+it('keeps a terminal sign-in separate from a named key for the same agent', async () => {
+  const sent = interceptStarts()
+  const items = [namedKey, { provider: 'claude', status: 'in_box', models: {} }]
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items })))
+  await open(RoutePath.AGENTS)
+  await pick('Agent: OpenCode', 'Claude Code')
+  await sees('Platform · Organization')
+  await type('Task', 'Read the README')
+  await pick('Account: Platform', 'Claude subscription')
+  await sees('Sign in there')
+  expect(page()).not.toContain('Platform')
+  expect(document.querySelector('[aria-label^="Model:"]')).toBeNull()
+  await click('Open')
+  await until(() =>
+    expect(sent).toEqual([['/v1/org-1/agent-starts/terminal', { agent: 'claude', task: 'Read the README' }, true]]),
+  )
+})
+
+it('limits fallback to four keys and excludes OpenCode Go even for named keys', async () => {
+  const items = [
+    { ...namedKey, fallback_ids_by_model: { 'opencode/bedrock/sonnet': ['0', '1', '2', '3', '4'] } },
+    ...Array.from({ length: 5 }, (_, i) => ({ ...namedKey, id: String(i), label: 'Backup ' + i, is_default: false })),
+  ]
+  let provider = 'bedrock'
+  server.use(
+    http.get(url('/agent-accounts'), () =>
+      HttpResponse.json({ items: items.map((item) => ({ ...item, provider, scope: 'personal' })) }),
+    ),
+  )
+  await open(RoutePath.AGENTS)
+  await sees('Platform · Personal')
+  await act(async () => document.querySelector('summary')?.click())
+  for (let i = 0; i < 4; i++) await act(async () => inputFor('Backup ' + i).click())
+  expect(inputFor('Backup 4').disabled).toBe(true)
+  await click('Turn off fallback')
+  provider = 'opencode-go'
+  await act(() => client.refetchQueries({ queryKey: ['agent-accounts'] }))
+  await sees('OpenCode Go')
+  expect(page()).not.toContain('Fallback')
+})
+
+const goKey = { ...namedKey, provider: 'opencode-go', models: { opencode: ['opencode-go/example'] } }
+
+it('only lets a team owner save OpenCode Go for personal use', async () => {
+  const body: unknown[] = []
+  server.use(
+    http.get(url('/agent-accounts'), () =>
+      HttpResponse.json({
+        items: [{ provider: 'opencode-go', status: 'none', models: {} }, goKey],
+        can_manage: true,
+        shared: true,
+      }),
+    ),
+    http.post(url('/agent-keys'), async ({ request }) => {
+      body.push(await request.json())
+      return HttpResponse.json({ id: 'personal' })
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Add named key')
+  await enterValue('Key name', 'My Go')
+  expect(page()).not.toContain('Share with the organization')
+  expect(button('Replace Platform · Organization · OpenCode Go')).toBeUndefined()
+  await enterValue('API key', 'sample')
+  await click('Connect')
+  await until(() => expect(body).toEqual([expect.objectContaining({ provider: 'opencode-go', scope: 'personal' })]))
+})
+
+it('never offers a shared OpenCode Go default and can start with the personal key in a team', async () => {
+  const sent = interceptStarts()
+  const items = [goKey, { ...goKey, scope: 'personal', id: 'mine', label: 'Mine', is_default: false }]
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items, can_manage: true, shared: true })))
+  await open(RoutePath.AGENTS)
+  await sees('OpenCode Go')
+  expect(button('Account: Mine')).toBeTruthy()
+  await act(async () =>
+    button('Account: Mine')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })),
+  )
+  await sees('Manage agent accounts')
+  expect(page()).not.toContain('Platform')
+  await act(async () => document.querySelector<HTMLElement>('[role="menuitem"]')?.click())
+  await type('Task', 'Read my file')
+  await click('Start')
+  await until(() =>
+    expect(sent).toEqual([
+      ['/v1/org-1/agent-starts', expect.objectContaining({ account: 'opencode-go', credential_id: 'mine' }), true],
+    ]),
+  )
+})
+
+it('offers fallback only for server-approved peers with the same model, endpoint and format', async () => {
+  const base = { ...namedKey, provider: 'openai-compatible', models: { opencode: ['custom/example'] } }
+  const items = [
+    { ...base, fallback_ids_by_model: { 'opencode/custom/example': ['peer'] } },
+    { ...base, id: 'peer', label: 'Same server' },
+    { ...base, id: 'endpoint', label: 'Other server' },
+    { ...base, id: 'format', label: 'Other format' },
+  ]
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items })))
+  await open(RoutePath.AGENTS)
+  await sees('Platform · Organization')
+  await act(async () => document.querySelector('summary')?.click())
+  expect(document.querySelector('fieldset')?.textContent).toContain('Same server')
+  expect(document.querySelector('fieldset')?.textContent).not.toMatch(/Other server|Other format/)
+})
+
+it('matches Foundry fallback to the selected deployment and clears it when the format differs', async () => {
+  const base = { ...namedKey, provider: 'foundry', models: { opencode: ['foundry/same', 'foundry/mixed'] } }
+  const items = [
+    { ...base, fallback_ids_by_model: { 'opencode/foundry/same': ['peer'] } },
+    { ...base, id: 'peer', label: 'Backup', is_default: false },
+  ]
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items })))
+  await open(RoutePath.AGENTS)
+  await sees('Platform · Organization')
+  expect(page()).toContain('Fallback')
+  await act(async () => document.querySelector('summary')?.click())
+  expect(document.querySelector('fieldset')?.textContent).toContain('Backup')
+  await act(async () => inputFor('Backup').click())
+  await pick('Model: same', 'mixed')
+  expect(page()).not.toContain('Fallback')
+  await pick('Model: mixed', 'same')
+  expect(inputFor('Backup').checked).toBe(false)
+})
+
+it('hides fallback when no server eligibility list is available', async () => {
+  const items = [namedKey, { ...namedKey, id: 'other', label: 'Other' }]
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items })))
+  await open(RoutePath.AGENTS)
+  await sees('Platform · Organization')
+  expect(page()).not.toContain('Fallback')
+})
+
+it('replaces a named key by ID without changing its scope or allowed models', async () => {
+  const body: unknown[] = []
+  const items = [{ ...namedKey, allowed_models: ['sonnet'] }]
+  server.use(
+    http.get(url('/agent-accounts'), () => HttpResponse.json({ items, can_manage: true })),
+    http.post(url('/agent-keys'), async ({ request }) => {
+      body.push(await request.json())
+      return HttpResponse.json({ id: 'team' })
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Replace Platform · Organization · Bedrock')
+  expect(inputFor('Key name').readOnly).toBe(true)
+  expect(inputFor('Share with the organization').disabled).toBe(true)
+  expect(inputFor('Allowed models').readOnly).toBe(true)
+  await enterValue('Region', 'us-east-1')
+  await enterValue('Bedrock API key', 'replacement')
+  await click('Replace')
+  await until(() =>
+    expect(body).toEqual([
+      {
+        id: 'team',
+        label: 'Platform',
+        scope: 'organization',
+        provider: 'bedrock',
+        is_default: true,
+        fields: { region: 'us-east-1' },
+        allowed_models: ['sonnet'],
+        key: 'replacement',
+      },
+    ]),
+  )
+})
+
+it('keeps a keyed terminal available while its quota is exhausted', async () => {
+  server.use(
+    http.get(url('/agents'), () => HttpResponse.json({ items: [{ ...TERMINAL_ENTRY, account: 'bedrock' }] })),
+    http.get(url('/agent-keys/boxes/box-claude'), () =>
+      HttpResponse.json({
+        label: 'Platform',
+        scope: 'organization',
+        switched: false,
+        status: 'quota',
+      }),
+    ),
+  )
+  await open('/dashboard/agents/box-claude/terminal')
+  await sees('Using Platform · Organization.')
+  await sees('Continue here when the quota resets')
+  await sees('Runs exec')
+  expect(page()).not.toContain('Sign in')
 })

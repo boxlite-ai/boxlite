@@ -1081,16 +1081,24 @@ scopes are `box:delete` and `volume:delete`, corresponding to `delete:boxes` and
 </details>
 
 [Agent accounts](../../../../apps/api/README.md#agent-accounts) add `/v1/{prefix}/agent-accounts` for the Dashboard. Each
-person manages only their own accounts, and the routes require `write:boxes`.
+person manages their own accounts. Signed-in owners can also manage [named organization keys](../../../../apps/api/README.md#named-keys-and-recovery)
+and allowed models under `/v1/{prefix}/agent-keys`.
+
+Both sets of routes require `write:boxes`.
 They are left out of the OpenAPI document and answer 404 unless `AGENTS_CONSOLE_ENABLED=true`.
 
-The [agent model relay](../../../../apps/api/README.md#agent-model-relay) serves `POST /agent-model/v1/responses` and
-`GET /agent-model/v1/models` to agents inside Boxes. It accepts only the key of a running
+The [agent model relay](../../../../apps/api/README.md#agent-model-relay) serves `POST /agent-model/v1/responses`,
+`/messages` and `/chat/completions`, and `GET /agent-model/v1/models`, to agents inside Boxes. It accepts only the key of a running
 Box, never a user's token or API key.
 
 [Agent starts](../../../../apps/api/README.md#agent-starts) add `POST /v1/{prefix}/agent-starts` and
 `GET /v1/{prefix}/agent-starts/{id}` for the Dashboard. They require `write:boxes`, and only the
-person who started one can read it.
+person who started one can read it. `POST /v1/{prefix}/agent-starts/terminal` opens an agent with
+[its own sign-in](../../../../apps/api/README.md#agents-with-their-own-sign-in).
+
+Two more routes serve the Dashboard's queue: `POST …/agents/{agent_id}/turns/{turn_id}/promote` sends a waiting
+message to the running turn, and `POST …/turns/{turn_id}/remove` [takes it back](../../../../apps/runner/README.md#agent-turns-and-event-streams).
+Both require `write:boxes`. Remove also works for an account that may not start new work.
 
 The twelve [hosted Agent operations](../../../reference/agents.md#hosted-api)
 use the same Box lookup and runner credentials. Each requires `write:boxes`.

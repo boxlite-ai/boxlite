@@ -1,0 +1,148 @@
+namespace consumer
+
+// test_options.py and examples/python/02_features/set_cmd_and_user.py
+@tag("vm")
+test "configured main command waits for explicit start and preserves argv" {
+    provide { boxlite.Native } {
+        let options = boxlite.BoxOptions {
+            entrypoint: ["/bin/sleep"]
+            cmd: ["300"]
+            process: boxlite.ProcessOptions { user: .Some("nobody:nobody") }
+        }
+        let b = boxlite.SimpleBox.create("alpine:3.19", .Local, options)?
+        defer boxlite.SimpleBox.close(move b)?
+        assert (try b.exec("true")) is .Err(.Native { code: 4, .. })
+        b.start()?
+        let init = b.exec("cat", ["/proc/1/cmdline"])?
+        assert init.exit_code == 0
+        assert init.stdout == "/bin/sleep\x00300\x00"
+        let group = b.exec("id", ["-g"])?
+        assert group.exit_code == 0
+        assert group.stdout == "65534\n"
+    }
+}
+
+// test_sync_simplebox.py, test_sync_api.py and test_exec.py
+@tag("vm")
+test "SimpleBox exec preserves argv, stdout, stderr and exit code" {
+    provide { boxlite.Native } {
+        let b = boxlite.SimpleBox.create("alpine:3.19")?
+        defer boxlite.SimpleBox.close(move b)?
+        let greeting = b.exec("echo", ["hello", "world"])?
+        assert greeting.exit_code == 0
+        assert greeting.stdout == "hello world\n"
+        assert greeting.stderr.is_empty()
+        assert greeting.error_message is .None
+
+        let files = b.exec("ls", ["-la", "/"])?
+        assert files.exit_code == 0
+        assert files.stdout.contains("bin")
+        let args = b.exec("printf", ["<%s>\\n", "one two", "", "世界", "; true"])?
+        assert args.exit_code == 0
+        assert args.stdout == "<one two>\n<>\n<世界>\n<; true>\n"
+
+        let mixed = b.exec("sh", ["-c", "echo stdout && echo stderr >&2"])?
+        assert mixed.exit_code == 0
+        assert mixed.stdout == "stdout\n"
+        assert mixed.stderr == "stderr\n"
+        let failed = b.exec("sh", ["-c", "exit 42"])?
+        assert failed.exit_code == 42
+        assert failed.stdout.is_empty() && failed.stderr.is_empty()
+    }
+}
+
+// test_exec_stdin_eof.py and test_sync_simplebox.py
+@tag("vm")
+test "one-shot exec closes stdin and SimpleBox recovers after timeout" {
+    provide { boxlite.Native } {
+        let b = boxlite.SimpleBox.create("alpine:3.19")?
+        defer boxlite.SimpleBox.close(move b)?
+        // Boot before measuring command deadlines.
+        let ready = b.exec("true")?
+        assert ready.exit_code == 0
+        let count = b.exec("wc", ["-c"], boxlite.ExecOptions { timeout_secs: 3.0 })?
+        assert count.exit_code == 0
+        assert count.stdout.trim() == "0"
+
+        let deadline = boxlite.ExecOptions { timeout_secs: 2.0 }
+        let .Err(.Native { code: 1, message }) = try b.exec("sleep", ["60"], deadline) else {
+            assert false
+            return
+        }
+        assert message.contains("execution timed out")
+        let recovered = b.exec("echo", ["ready"])?
+        assert recovered.exit_code == 0
+        assert recovered.stdout == "ready\n"
+    }
+}
+
+priv fn check_lines(output: str, stream: str) {
+    let lines = output.lines()
+    assert lines.len() == 5000
+    for i in 0..lines.len() {
+        assert lines[i] == "$stream line $i padding to increase size"
+    }
+}
+
+// test_sync_simplebox.py::TestSyncSimpleBoxConcurrentStreams
+@tag("vm")
+test "concurrent stdout and stderr capture drains 5000 lines per stream" {
+    provide { boxlite.Native } {
+        let b = boxlite.SimpleBox.create("alpine:3.19")?
+        defer boxlite.SimpleBox.close(move b)?
+        // Fill stderr beyond pipe capacity before the first stdout byte.
+        let lines = r#"BEGIN { for (i=0; i<5000; i++) print stream, "line", i, "padding to increase size" }"#
+        let script = r#"awk -v stream=stderr "$1" >&2 && awk -v stream=stdout "$1""#
+        let opts = boxlite.ExecOptions { timeout_secs: 60.0 }
+        let result = b.exec("sh", ["-c", script, "sh", lines], opts)?
+        assert result.exit_code == 0
+        assert !result.stdout_truncated && !result.stderr_truncated
+        check_lines(result.stderr, "stderr")
+        check_lines(result.stdout, "stdout")
+    }
+}
+
+// test_simplebox.py, test_box_management.py, test_options.py and test_sync_simplebox.py
+@tag("vm")
+test "SimpleBox info and metrics survive combined cwd, user and env overrides" {
+    provide { boxlite.Native } {
+        let defaults = boxlite.ProcessOptions {
+            cwd: .Some("/tmp")
+            user: .Some("1000:1000")
+            env: [("SCOPE", "box"), ("KEEP", "two words")]
+        }
+        let options = boxlite.BoxOptions {
+            process: defaults
+            cpus: .Some(2.0)
+            memory_mib: .Some(512)
+        }
+        let b = boxlite.SimpleBox.create("alpine:3.19", .Local, options)?
+        defer boxlite.SimpleBox.close(move b)?
+        let probe = r#"pwd && id -u && echo "$SCOPE" && echo "$KEEP""#
+        let initial = b.exec("sh", ["-c", probe.clone()])?
+        assert initial.exit_code == 0
+        assert initial.stdout == "/tmp\n1000\nbox\ntwo words\n"
+        let info = b.info()?
+        let before = b.metrics()?
+        assert before.commands_executed_total >= 1
+
+        let process = boxlite.ProcessOptions {
+            cwd: .Some("/")
+            user: .Some("nobody")
+            env: [("SCOPE", "exec")]
+        }
+        let changed = b.exec("sh", ["-c", probe.clone()], boxlite.ExecOptions {}, process)?
+        assert changed.exit_code == 0
+        assert changed.stdout == "/\n65534\nexec\ntwo words\n"
+        let restored = b.exec("sh", ["-c", probe])?
+        assert restored.exit_code == 0
+        assert restored.stdout == initial.stdout
+        let after = b.metrics()?
+        assert after.commands_executed_total == before.commands_executed_total + 2
+        assert after.exec_errors == before.exec_errors
+        assert info.id == b.id() && info.id.len() == 12
+        assert info.image == "alpine:3.19"
+        assert info.status == "running"
+        assert info.cpus == 2.0 && info.memory_mib == 512
+    }
+}

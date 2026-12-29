@@ -567,7 +567,7 @@ pub struct BoxInfo {
 impl BoxInfo {
     /// Create BoxInfo from config and state.
     pub fn new(config: &crate::litebox::config::BoxConfig, state: &BoxState) -> Self {
-        use crate::runtime::constants::vm_defaults::{DEFAULT_CPUS, DEFAULT_MEMORY_MIB};
+        use crate::runtime::constants::vm_defaults::DEFAULT_CPUS;
         use crate::runtime::options::RootfsSpec;
 
         let mut network_config =
@@ -594,7 +594,7 @@ impl BoxInfo {
                 .map(|cpu| cpu.cores())
                 .or(config.options.cpus)
                 .unwrap_or(f64::from(DEFAULT_CPUS)),
-            memory_mib: config.options.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB),
+            memory_mib: state.effective_memory_mib(config.options.memory_mib),
             privileged: Some(config.options.advanced.privileged),
             vmm: Some(config.engine_kind),
             network: Some(NetworkInfo::new(

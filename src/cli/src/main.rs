@@ -14,6 +14,7 @@ mod volumespec;
 #[path = "../tests/fixtures/ssh_cloud.rs"]
 mod ssh_cloud_fixture;
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::OnceLock;
@@ -201,13 +202,13 @@ where
             // not just the outer message. Without this, `.with_context()` calls
             // swallow the underlying reqwest / openidconnect failure that the
             // user actually needs to see.
-            eprintln!("Error: {:#}", error);
+            let _ = writeln!(std::io::stderr(), "Error: {error:#}");
             1
         }
     };
 
     if let Err(error) = shutdown.await {
-        eprintln!("Error: {error:#}");
+        let _ = writeln!(std::io::stderr(), "Error: {error:#}");
         if exit_code == 0 {
             exit_code = 1;
         }
@@ -487,6 +488,31 @@ mod tests {
         })
         .await;
         assert_eq!(code_from_nonzero, 23);
+
+        let mut drained = false;
+        let code = finalize_cli_exit_with(Err(anyhow::anyhow!("command failed")), async {
+            tokio::task::yield_now().await;
+            drained = true;
+            anyhow::bail!("Pending rollbacks timed out")
+        })
+        .await;
+        assert!(drained);
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn finalize_cli_exit_with_closed_stderr() {
+        // Run the same checks against a real broken pipe without redirecting other tests.
+        let test = "tests::finalize_cli_exit_with_returns_nonzero_on_drain_timeout";
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .stderr(writer)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains(test), "{stdout}");
     }
 
     #[tokio::test]

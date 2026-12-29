@@ -57,6 +57,18 @@ it('queues a follow-up during a turn, promotes it and stops that turn', async ()
   expect((await agent.shown()).status).toBe('idle')
 })
 
+it('takes back a queued message, and keeps the others waiting after a stop', async () => {
+  const agent = await find('opencode')
+  const active = await api.send(...agent.ids, 'Go')
+  const [first, second] = [await api.send(...agent.ids, 'One'), await api.send(...agent.ids, 'Two')]
+  await api.remove(...agent.ids, first.id)
+  await expect(api.remove(...agent.ids, active.id)).rejects.toMatchObject({ response: { status: 409 } })
+  expect((await agent.state()).queued_turn_ids).toEqual([second.id])
+  await api.interrupt(...agent.ids, active.id)
+  expect(await agent.state()).toMatchObject({ queued_turn_ids: [second.id], resting: true })
+  expect((await agent.shown()).status).toBe('idle')
+})
+
 it('records a sent message as the newest turn', async () => {
   const agent = await find('codex')
   const sent = await api.send(...agent.ids, 'Check the tests')
@@ -64,6 +76,25 @@ it('records a sent message as the newest turn', async () => {
   expect(turns[0]).toMatchObject({ id: sent.id, status: 'running' })
   expect(items[0]).toMatchObject({ turn_id: sent.id, text: 'Check the tests' })
   expect((await agent.shown()).status).toBe('working')
+})
+
+it('offers models once an account is connected', async () => {
+  const models = async () => (await api.accounts()).items.find(({ provider }) => provider === 'grok')?.models
+  expect(await models()).toEqual({})
+  await api.connectKey('grok', 'sample')
+  expect((await models())?.opencode).toHaveLength(1)
+})
+
+it('opens an agent that has its own screen', async () => {
+  const { id } = await api.open('claude', 'key-1')
+  let start = await api.starting(id)
+  for (let read = 0; read < 5 && start.phase !== 'done'; read++) start = await api.starting(id)
+  expect(start).toMatchObject({ phase: 'done', agent: 'claude', agent_id: 'terminal' })
+  expect((await api.list()).find(({ agent_id }) => agent_id === 'terminal')).toMatchObject({
+    provider: 'claude',
+    box_id: start.box_id,
+    turn_id: null,
+  })
 })
 
 it('pages through a conversation', async () => {
@@ -93,11 +124,27 @@ it('starts an agent phase by phase, then lists it', async () => {
 })
 
 it('connects, tests and removes an account', async () => {
-  const status = async () => (await api.accounts()).find((account) => account.provider === 'claude')?.status
+  const status = async () => (await api.accounts()).items.find((account) => account.provider === 'claude')?.status
   await expect(api.test('claude')).rejects.toMatchObject({ response: { status: 409 } })
   await api.connect('claude')
   expect(await status()).toBe('connected')
   await api.test('claude')
   await api.disconnect('claude')
   expect(await status()).toBe('none')
+})
+
+it('lists matching named keys without exposing credentials or mismatched endpoints and formats', async () => {
+  const account = { provider: 'openai-compatible', scope: 'personal' as const, key: 'mock-secret' }
+  const fields = { address: 'https://example.test/v1' }
+  await api.addKey({ ...account, label: 'Primary', fields })
+  await api.addKey({ ...account, label: 'Peer', fields })
+  await api.addKey({ ...account, label: 'Other server', fields: { address: 'https://other.test/v1' } })
+  await api.addKey({ ...account, label: 'Other format', fields: { ...fields, format: 'responses' } })
+  const { items } = await api.accounts()
+  const peer = items.find((item) => item.label === 'Peer')
+  expect(peer?.id).toBeTruthy()
+  expect(items.find((item) => item.label === 'Primary')?.fallback_ids_by_model).toEqual({
+    'opencode/openai-compatible/example-model': [peer?.id],
+  })
+  expect(JSON.stringify(items)).not.toContain('mock-secret')
 })

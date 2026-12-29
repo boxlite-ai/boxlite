@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { act } from 'react'
+import { screen } from '@testing-library/dom'
+import userEvent from '@testing-library/user-event'
+import { act, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -108,14 +110,14 @@ describe('ConsoleNavigation primary navigation', () => {
     organizationState.permissions = new Set(['read:apps', 'read:audit_logs'])
   })
 
-  function renderRoute(path: string) {
+  function renderRoute(path: string, children?: ReactNode) {
     const host = document.createElement('div')
     document.body.appendChild(host)
     act(() => {
       root = createRoot(host)
       root.render(
         <MemoryRouter initialEntries={[path]}>
-          <ConsoleNavigation isBannerVisible={false} />
+          <ConsoleNavigation isBannerVisible={false}>{children}</ConsoleNavigation>
         </MemoryRouter>,
       )
     })
@@ -128,6 +130,16 @@ describe('ConsoleNavigation primary navigation', () => {
   function profileAvatar() {
     return required(document.querySelector('[aria-label^="Open profile menu"] > span'))
   }
+
+  it('moves keyboard focus past navigation when Skip to content is activated', async () => {
+    const user = userEvent.setup()
+    renderRoute('/dashboard/boxes')
+
+    await act(async () => user.tab())
+    expect(document.activeElement).toBe(screen.getByRole('link', { name: 'Skip to content' }))
+    await act(async () => user.keyboard('{Enter}'))
+    expect(document.activeElement).toBe(required(document.getElementById('workspace-content')))
+  })
 
   it('includes the visible account name in the profile button label', () => {
     renderRoute('/dashboard/boxes')
@@ -343,6 +355,38 @@ describe('ConsoleNavigation primary navigation', () => {
     expect(document.querySelector('[role="dialog"]')).toBeNull()
   })
 
+  it('locks background controls around live updates and releases only drawer locks on close or unmount', async () => {
+    compact = true
+    renderRoute(
+      '/dashboard/boxes',
+      <>
+        <button>Refresh</button>
+        <button>Archived</button>
+        <span aria-live="polite">3 Boxes</span>
+      </>,
+    )
+    const trigger = screen.getByRole('button', { name: 'Show sidebar' })
+    const refresh = screen.getByRole('button', { name: 'Refresh' })
+    const archived = screen.getByRole('button', { name: 'Archived' })
+    archived.inert = true
+
+    await act(async () => trigger.click())
+    expect(refresh.inert).toBe(true)
+    const status = screen.getByText('3 Boxes')
+    expect(status.closest('[aria-hidden="true"]')).toBeNull()
+    expect(status.inert).toBeFalsy()
+    await act(async () => userEvent.keyboard('{Escape}'))
+    expect(refresh.inert).toBe(false)
+    expect(archived.inert).toBe(true)
+
+    await act(async () => trigger.click())
+    expect(refresh.inert).toBe(true)
+    act(() => root?.unmount())
+    root = null
+    expect(refresh.inert).toBe(false)
+    expect(archived.inert).toBe(true)
+  })
+
   it('respects the saved slash shortcut and lets the user turn it on and off', async () => {
     const host = document.createElement('div')
     document.body.appendChild(host)
@@ -425,6 +469,20 @@ describe('ConsoleNavigation primary navigation', () => {
     expect(document.querySelector('[role="dialog"]')).toBeNull()
   })
 
+  it('reveals the single organization name and ID on focus without offering a switch', async () => {
+    renderRoute('/dashboard/boxes')
+    const label = required(document.querySelector<HTMLElement>('.workspace-organization span'))
+    expect(document.querySelector('.workspace-organization button')).toBeNull()
+    expect(label.textContent).toBe(organizationState.personal.name)
+    expect(label.tabIndex).toBe(0)
+    await act(async () => label.focus())
+    await vi.waitFor(() => {
+      const tooltip = required(document.querySelector('[role="tooltip"]'))
+      expect(tooltip.textContent).toContain(organizationState.personal.name)
+      expect(tooltip.textContent).toContain(organizationState.personal.id)
+    })
+  })
+
   it('shows the global switcher with complete IDs and removes the profile organization list', async () => {
     organizationState.organizations = [
       { id: 'org-1', name: 'Default Organization', isDefaultForAuthenticatedUser: true },
@@ -455,6 +513,8 @@ describe('ConsoleNavigation primary navigation', () => {
     )
     await act(async () => switcher.click())
     const dialog = required(document.querySelector('[role="dialog"]'))
+    const title = document.getElementById(dialog.getAttribute('aria-labelledby') ?? '')
+    expect(title?.textContent).toBe('Organizations')
     expect(dialog.textContent).toContain('Default Organizationorg-1')
     expect(dialog.textContent).toContain('Acmeorg-2')
     expect(dialog.querySelector('[aria-current="true"]')?.textContent).toContain('org-1')

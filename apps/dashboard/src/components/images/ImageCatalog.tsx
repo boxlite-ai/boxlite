@@ -46,8 +46,7 @@ import { toast } from 'sonner'
 // One definition for the header and every row, for the reason spelled out in
 // Volumes: two grid containers solving independently drift apart column by
 // column.
-const ROW_GRID =
-  'grid min-w-[760px] grid-cols-[minmax(0,2.6fr)_minmax(0,1.2fr)_72px_48px_100px_110px] items-center gap-4'
+const ROW_GRID = 'grid grid-cols-[minmax(0,2.6fr)_minmax(0,1.2fr)_72px_48px_100px_110px] items-center gap-4'
 
 function BoxLinks({ boxes }: { boxes: Box[] }) {
   return (
@@ -76,6 +75,7 @@ export function ImageCatalog() {
   const images = inventory ?? []
   const { data: usage, error: usageError } = useImageUsageQuery()
   const { byImage, byId, truncated } = useBoxesByImageQuery()
+  const boxCountHint = truncated ? `Counted over the first ${byId.size} boxes` : undefined
   const deleteImage = useDeleteImageMutation()
 
   const canDelete = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.DELETE_IMAGES)
@@ -193,13 +193,11 @@ export function ImageCatalog() {
             onRetry={() => void refetch()}
           />
         )}
-        <div className={cn(ROW_GRID, 'resource-list-head', rows.length === 0 && 'hidden')}>
+        <div className={cn(ROW_GRID, 'resource-list-head record-head', rows.length === 0 && 'hidden')}>
           <span>Image</span>
           <span>Tags</span>
           <span>Size</span>
-          <span title={truncated ? `Counted over the first ${byId.size} boxes` : undefined}>
-            Boxes{truncated ? '*' : ''}
-          </span>
+          <span title={boxCountHint}>Boxes{truncated ? '*' : ''}</span>
           <span>Last started</span>
           <span className="text-right">Actions</span>
         </div>
@@ -208,7 +206,7 @@ export function ImageCatalog() {
           const key = image.id ?? image.curatedRef ?? image.name
           const boxes = byImage.get(image.name) ?? []
           return (
-            <div key={key} className={cn(ROW_GRID, 'resource-list-row')}>
+            <div key={key} className={cn(ROW_GRID, 'resource-list-row record-row')}>
               <button
                 type="button"
                 onClick={() =>
@@ -224,21 +222,31 @@ export function ImageCatalog() {
                   <TechnicalText value={image.curatedRef ?? image.name} className="resource-name hover:underline" />
                 </ResourceIdentity>
               </button>
-              <span className="truncate font-mono text-meta text-muted-foreground" title={image.aliases.join(', ')}>
+              <span
+                data-field="Tags"
+                className="truncate font-mono text-meta text-muted-foreground"
+                title={image.aliases.join(', ')}
+              >
                 {image.aliases.length === 0
                   ? '—'
                   : image.aliases.length === 1
                     ? image.aliases[0]
                     : `${image.aliases[0]} +${image.aliases.length - 1}`}
               </span>
-              <span className="font-mono text-meta tabular-nums text-muted-foreground">
+              <span data-field="Size" className="font-mono text-meta tabular-nums text-muted-foreground">
                 <FormattedBytes bytes={image.sizeBytes} />
               </span>
-              <span className="font-mono text-meta tabular-nums text-muted-foreground">
+              <span
+                data-field={truncated ? 'Boxes*' : 'Boxes'}
+                title={boxCountHint}
+                className="font-mono text-meta tabular-nums text-muted-foreground"
+              >
                 {boxes.length > 0 ? boxes.length : '—'}
               </span>
-              <span className="font-mono text-meta text-muted-foreground">{timeAgo(image.lastUsedAt)}</span>
-              <div className="flex items-center justify-end gap-1">
+              <span data-field="Last started" className="font-mono text-meta text-muted-foreground">
+                {timeAgo(image.lastUsedAt)}
+              </span>
+              <div className="record-actions flex items-center justify-end gap-1">
                 {canCreateBox && (
                   <AsciiButton
                     variant="quiet"
@@ -248,6 +256,7 @@ export function ImageCatalog() {
                       image.templateId ? openTemplate(image.templateId) : setNewBoxImage(imageStartRef(image))
                     }
                     data-console-action="new_box"
+                    aria-label={`New Box from ${imageStartRef(image)}`}
                     title={`New Box from ${imageStartRef(image)}`}
                   >
                     New Box

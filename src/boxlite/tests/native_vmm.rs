@@ -1334,7 +1334,7 @@ async fn exercise_native_memory_resize(
     );
     let over_ceiling = bx.resize(request(4224)).await.unwrap_err();
     assert!(
-        matches!(&over_ceiling, BoxliteError::InvalidArgument(msg) if msg.contains("4096")),
+        matches!(&over_ceiling, BoxliteError::InvalidState(msg) if msg.contains("4096")),
         "unexpected over-ceiling error: {over_ceiling}"
     );
     let initial_guest_bytes = guest_managed_bytes(&bx).await;

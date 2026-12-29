@@ -60,7 +60,7 @@ function DeploymentRow({
     <div
       data-testid={`deployment-row-${release.number}`}
       className={cn(
-        `relative grid ${ROW_GRID} min-h-[52px] items-center border-b border-border/60 px-4 py-2 font-sans text-body transition-colors hover:bg-card/50 focus-within:bg-card/50`,
+        `record-row relative grid ${ROW_GRID} min-h-[52px] items-center border-b border-border/60 px-4 py-2 font-sans text-body transition-colors hover:bg-card/50 focus-within:bg-card/50`,
         inProgress && 'bg-warning/[0.04]',
       )}
     >
@@ -96,13 +96,17 @@ function DeploymentRow({
         )}
         {inProgress && <Progress release={release} />}
       </span>
-      <span className="truncate text-muted-foreground" title={release.by}>
+      <span data-field="By" className="truncate text-muted-foreground" title={release.by}>
         {actorName(release.by, { short: true })}
       </span>
-      <span className="text-muted-foreground" title={new Date(release.createdAt).toLocaleString('en-US')}>
+      <span
+        data-field="When"
+        className="text-muted-foreground"
+        title={new Date(release.createdAt).toLocaleString('en-US')}
+      >
         {relTime(release.createdAt)}
       </span>
-      <span className="relative flex justify-end">
+      <span className="record-actions relative flex justify-end">
         <HoverActions>
           {release.rollback.possible && !rollingBack && (
             <ToolButton requiresWrite onClick={() => onRollback(release)}>
@@ -224,7 +228,7 @@ function History({
     return !search || haystack.includes(search.toLowerCase())
   })
   return (
-    <Screen title="Deployments" wide={rows.length > 0}>
+    <Screen title="Deployments">
       <div className="flex flex-wrap items-center gap-3 pb-3">
         <SearchField value={search} onChange={setSearch} placeholder="Filter deployments…" />
         <FilterGroup>
@@ -247,7 +251,11 @@ function History({
         )
       ) : (
         <>
-          <GridHeader grid={ROW_GRID} columns={['Status', '', 'What changed', 'By', 'When', '']} />
+          <GridHeader
+            className="record-head"
+            grid={ROW_GRID}
+            columns={['Status', '', 'What changed', 'By', 'When', '']}
+          />
           {rows.map((release) => (
             <DeploymentRow
               key={release.id}

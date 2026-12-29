@@ -355,7 +355,6 @@ function Sql({ app, db, initial }: { app: AppDetail; db: AppDatabaseDetail; init
           </ToolButton>
         </>
       }
-      wide
     >
       <div className="flex flex-wrap items-center gap-1 pb-3">
         <span className="mr-2 text-label uppercase tracking-[1px] text-muted-foreground">Snippets</span>
@@ -385,6 +384,8 @@ function Sql({ app, db, initial }: { app: AppDetail; db: AppDatabaseDetail; init
           ))}
         </div>
         <textarea
+          aria-label="SQL query"
+          wrap="off"
           ref={ref}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
@@ -396,11 +397,11 @@ function Sql({ app, db, initial }: { app: AppDetail; db: AppDatabaseDetail; init
           }}
           spellCheck={false}
           rows={lines}
-          className="resize-none bg-transparent px-3 py-3 font-mono text-body leading-[20px] text-foreground outline-none"
+          className="resize-none bg-transparent px-3 py-3 font-mono text-body leading-[20px] text-foreground outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         />
       </div>
 
-      <div className="flex h-10 items-center gap-3 text-meta text-muted-foreground">
+      <div className="flex min-h-10 flex-wrap items-center gap-x-3 gap-y-1 py-2 text-meta text-muted-foreground">
         <span className="text-meta uppercase tracking-[2px] text-foreground">
           <span className="text-brand">▸</span> Results
         </span>
@@ -439,7 +440,7 @@ function Sql({ app, db, initial }: { app: AppDetail; db: AppDatabaseDetail; init
       </div>
       {error && (
         <p
-          className="whitespace-pre-wrap border border-destructive/40 bg-destructive/[0.04] px-3 py-2 text-body text-destructive"
+          className="whitespace-pre-wrap border border-destructive/40 bg-destructive/[0.04] px-3 py-2 text-body text-destructive-foreground [overflow-wrap:anywhere]"
           data-testid="sql-error"
         >
           {error}

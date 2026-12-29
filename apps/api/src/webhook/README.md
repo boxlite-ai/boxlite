@@ -289,7 +289,7 @@ independently and allow new reason codes.
 | Field | Known values |
 | --- | --- |
 | `actorKind` | `user`, `admin`, `platform` |
-| `reason` for platform operations | `auto_stop`, `auto_delete`, `auto_resume`, `org_suspension`, `billing_negative`, `warm_pool`, `ci_runner` |
+| `reason` for platform operations | `auto_stop`, `auto_delete`, `auto_resume`, `org_suspension`, `billing_negative`, `warm_pool`, `ci_runner`, `agent_start`, `member_joining` |
 | `reason` for specific transitions | `create_timeout`, `warm_pool_claim`, `checkpoint_restored`, `checkpoint_import_failed`, `checkpoint_cancelled` |
 
 Claiming a running Box from the warm pool produces a `started` → `started`

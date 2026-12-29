@@ -68,7 +68,7 @@ asyncio.run(main())
 ```
 
 <details>
-<summary>Other languages — Node.js, Go, Rust (and the C SDK)</summary>
+<summary>Other languages — Node.js, Go, Rust, C and Blood</summary>
 
 **Node.js** (`npm install @boxlite-ai/boxlite`, Node 18+)
 
@@ -108,6 +108,8 @@ let mut execution = litebox.exec(BoxCommand::new("echo").arg("Hello from BoxLite
 let mut stdout = execution.stdout().unwrap();
 while let Some(line) = stdout.next().await { println!("{}", line); }
 ```
+
+**[Blood](./sdks/blood/README.md)** (experimental, Blood 0.0.25) runs bounded commands in a local or remote Box. The compiler checks that you close each Box exactly once.
 
 Full runnable versions: [Python](./sdks/python/), [Node](./sdks/node/), [Go](./sdks/go/), [Rust](./docs/reference/rust/), [C](./sdks/c/).
 
@@ -179,7 +181,7 @@ Neither cloud is preferred; the stage declaration selects the provider.
 | **Networking** | outbound internet · local TCP port forwarding · portable local/remote tunnels · network I/O metrics |
 | **Images** | pull + cache any OCI image · custom & private [registries](./docs/guides/image-registry-configuration.md) · custom rootfs |
 | **Observability** | per-box & runtime metrics — CPU, memory, network, boot time, commands · console logs · live `stats` |
-| **Interfaces** | Python · Node.js · Go · Rust · C SDKs · the `boxlite` CLI · a REST API (WebSocket exec, optional auth) |
+| **Interfaces** | Python · Node.js · Go · Rust · C · [Blood](./sdks/blood/README.md) (experimental) · the `boxlite` CLI · a REST API (WebSocket exec, optional auth) |
 
 ## Ecosystem
 

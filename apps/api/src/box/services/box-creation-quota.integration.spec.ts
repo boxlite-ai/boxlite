@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { IndexDatabase } from '../../../test/index-database'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { EventEmitter2 } from '@nestjs/event-emitter'
@@ -25,6 +26,7 @@ import { BoxCreationQuotaService } from './box-creation-quota.service'
 import { LockOwnershipLostError, RedisLockLease, RedisLockProvider } from '../common/redis-lock.provider'
 
 const describeIfServices = process.env.DB_HOST && process.env.REDIS_HOST ? describe : describe.skip
+const indexDb = new IndexDatabase()
 const schemaName = `redis_box_quota_${process.pid}_${randomUUID().replaceAll('-', '')}`
 const organizationId = randomUUID()
 const otherOrganizationId = randomUUID()
@@ -70,13 +72,14 @@ describeIfServices('Redis Box creation quota (real PostgreSQL and Redis)', () =>
   let ownsRunLock = false
 
   beforeAll(async () => {
+    await indexDb.create()
     dataSource = await new DataSource({
       type: 'postgres',
       host: process.env.DB_HOST,
       port: Number(process.env.DB_PORT || 5432),
       username: process.env.DB_USERNAME,
       password: process.env.DB_PASSWORD,
-      database: process.env.DB_DATABASE,
+      database: indexDb.name,
       schema: schemaName,
       entities: [Box, BoxLastActivity],
       namingStrategy: new CustomNamingStrategy(),
@@ -189,7 +192,7 @@ describeIfServices('Redis Box creation quota (real PostgreSQL and Redis)', () =>
       redis?.disconnect()
       lockRedis?.disconnect()
       if (dataSource?.isInitialized) {
-        await dataSource.destroy().catch(() => undefined)
+        await dataSource.destroy()
       }
     }
   })
@@ -676,4 +679,6 @@ describeIfServices('Redis Box creation quota (real PostgreSQL and Redis)', () =>
     await expect(repository.insert(newBox('first-org-over'), 1)).rejects.toBeInstanceOf(BoxCreationLimitExceededError)
     expect(await postgresBoxCount()).toBe(2)
   }, 20_000)
+
+  afterAll(() => indexDb.drop())
 })

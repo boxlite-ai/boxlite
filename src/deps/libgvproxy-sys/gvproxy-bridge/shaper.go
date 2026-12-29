@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/bits"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"gvisor.dev/gvisor/pkg/tcpip"
 )
 
 // Per-box bandwidth shaping for the guest link.
@@ -663,11 +665,14 @@ func (c *probeClock) check(frame queuedFrame) (time.Time, bool) {
 	return deadline, ok && time.Now().Before(deadline)
 }
 
+var errSealedUDPFrame = errors.New("UDP reply belongs to a sealed generation")
+
 type queuedFrame struct {
-	data  []byte
-	admit func() bool
-	probe func(context.Context) bool
-	stamp time.Duration
+	generation *udpLinkGeneration
+	data       []byte
+	admit      func() bool
+	probe      func(context.Context) bool
+	stamp      time.Duration
 }
 
 // Write shapes RX, what reaches the box, by queueing rather than blocking.
@@ -698,8 +703,27 @@ func (c *shapedConn) Paced() bool { return c.rxTokenBucket != nil }
 
 // WriteChecked preserves admission through pacing and zero-byte retries.
 func (c *shapedConn) WriteChecked(p []byte, admit func() bool, probe func(context.Context) bool) (int, error) {
+	return c.WriteOwned(p, nil, admit, probe)
+}
+
+// WriteGuestFrame accepts the optional packet owner from the tap writer. Keep
+// the generation beside the queued bytes so the pacer never has to infer it
+// from addresses or ports that may be reused after reconciliation.
+func (c *shapedConn) WriteGuestFrame(p []byte, owner tcpip.PacketOwner) (int, error) {
+	return c.WriteOwned(p, owner, nil, nil)
+}
+func (c *shapedConn) WriteOwned(p []byte, owner tcpip.PacketOwner, admit func() bool, probe func(context.Context) bool) (int, error) {
+	generation, _ := owner.(*udpLinkGeneration)
 	if c.rxTokenBucket == nil {
-		return c.Conn.Write(p)
+		n, err := c.deliverFrame(queuedFrame{data: p, generation: generation})
+		if errors.Is(err, errSealedUDPFrame) {
+			return len(p), nil
+		}
+		return n, err
+	}
+	if generation != nil && generation.isSealed() {
+		c.dropped(int64(len(p)))
+		return len(p), nil
 	}
 
 	size := int64(len(p))
@@ -718,7 +742,7 @@ func (c *shapedConn) WriteChecked(p []byte, admit func() bool, probe func(contex
 	frame := make([]byte, len(p))
 	copy(frame, p)
 
-	queued := queuedFrame{data: frame, admit: admit, probe: probe}
+	queued := queuedFrame{generation: generation, data: frame, admit: admit, probe: probe}
 	queue := c.queue
 	if probe != nil {
 		queued.stamp = c.probes.stamp()
@@ -771,6 +795,28 @@ func (c *shapedConn) pace(queue <-chan queuedFrame) {
 	}
 }
 
+func (c *shapedConn) deliverFrame(frame queuedFrame) (int, error) {
+	generation := frame.generation
+	if generation == nil {
+		return c.Conn.Write(frame.data)
+	}
+	if !generation.admit() {
+		return 0, errSealedUDPFrame
+	}
+	n, err := c.Conn.Write(frame.data)
+	complete := n == len(frame.data) && err == nil
+	retryable := n == 0 && errors.Is(err, syscall.ENOBUFS)
+	uncertain := !complete && !retryable
+	if uncertain {
+		_ = c.Conn.Close()
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+	}
+	generation.finish(uncertain)
+	return n, err
+}
+
 // writeFrame reports whether the pacer should keep running.
 func (c *shapedConn) writeFrame(frame queuedFrame, charge int64) bool {
 	for {
@@ -786,8 +832,12 @@ func (c *shapedConn) writeFrame(frame queuedFrame, charge int64) bool {
 			c.dropped(int64(len(frame.data)))
 			return true
 		}
-		n, err := c.Conn.Write(frame.data)
+		n, err := c.deliverFrame(frame)
 		c.writeMu.Unlock()
+		if errors.Is(err, errSealedUDPFrame) {
+			c.dropped(int64(len(frame.data)))
+			return true
+		}
 		if err != nil || n != len(frame.data) {
 			if n == 0 && errors.Is(err, syscall.ENOBUFS) {
 				// The same retry upstream performs (gvisor-tap-vsock#367), but

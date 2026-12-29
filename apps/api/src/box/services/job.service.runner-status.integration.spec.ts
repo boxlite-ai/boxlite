@@ -218,6 +218,20 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
     expect(await repository.findOneByOrFail({ id: pending.id })).toMatchObject({ status: JobStatus.PENDING })
   })
 
+  it('keeps unsupported operations out of recovery after a Runner downgrade', async () => {
+    const active = JobStatus.IN_PROGRESS
+    const start = await insertJob(active, null, undefined, JobType.START_BOX)
+    const resize = await insertJob(active, null, undefined, JobType.RESIZE_BOX)
+    await insertJob(active, null, undefined, JobType.MOUNT_VOLUME)
+    await insertJob(active, null, undefined, JobType.UNMOUNT_VOLUME)
+    const page = (caps?: string[]) => service.findJobsForRunner(runnerId, active, 1, 1, undefined, caps)
+    expect(await page()).toMatchObject({ total: 1, items: [{ id: start.id }] })
+    expect((await page(['runtime-mounts'])).total).toBe(3)
+    const cpu = await service.findJobsForRunner(runnerId, active, 1, 100, undefined, ['box-resize'])
+    expect(cpu.items.map((job) => job.id).sort()).toEqual([start.id, resize.id].sort())
+    expect((await page(['runtime-mounts', 'box-resize'])).total).toBe(4)
+  })
+
   it('filters recovery by live capabilities before counting or paging', async () => {
     const native = JSON.stringify({ outbound: { deny_net: ['[2001:db8::1]:443'] } })
     const mapped = JSON.stringify({ outbound: { allow_net: ['::ffff:192.0.2.1'] } })

@@ -1030,6 +1030,9 @@ const configuration = {
   boxOtel: {
     endpointUrl: process.env.BOX_OTEL_ENDPOINT_URL,
   },
+  otel: {
+    spanCiListenerEnabled: process.env.OTEL_SPAN_CI_LISTENER_ENABLE === 'true',
+  },
   otelCollector: {
     apiKey: process.env.OTEL_COLLECTOR_API_KEY,
   },
@@ -1056,6 +1059,9 @@ const configuration = {
   },
   agentAccounts: {
     encryptionKeys: process.env.AGENT_ACCOUNT_ENCRYPTION_KEYS,
+    // The account types this server offers besides ChatGPT and OpenAI, each once it has run real work.
+    types: process.env.AGENT_ACCOUNT_TYPES?.split(',').map((type) => type.trim()),
+    pairs: process.env.AGENT_ACCOUNT_PAIRS?.split(',').map((pair) => pair.trim()),
     // The relay, as an agent inside a Box reaches it: this API's `/api/agent-model/v1`.
     modelUrl: process.env.AGENT_MODEL_URL || undefined,
     // Where an API key is used. A local stack can name any server that speaks OpenAI's Responses API.

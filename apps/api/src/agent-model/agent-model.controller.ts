@@ -5,9 +5,9 @@ import { Controller, Get, HttpException, Logger, Post, Req, Res } from '@nestjs/
 import { ApiExcludeController } from '@nestjs/swagger'
 import type { Request, Response } from 'express'
 import { requireConsole } from '../boxlite-rest/agent-console'
-import { AgentModelService } from './agent-model.service'
+import { AgentModelService, type RelayPath } from './agent-model.service'
 
-/** The only two model routes an agent in a Box can reach. Its key is the Box's, not a person's. */
+/** The only model routes an agent in a Box can reach. Its key is the Box's, not a person's. */
 @ApiExcludeController()
 @Controller('agent-model/v1')
 export class AgentModelController {
@@ -20,12 +20,22 @@ export class AgentModelController {
     return this.relay(req, res, '/responses')
   }
 
+  @Post('messages')
+  messages(@Req() req: Request, @Res() res: Response) {
+    return this.relay(req, res, '/messages')
+  }
+
+  @Post('chat/completions')
+  chat(@Req() req: Request, @Res() res: Response) {
+    return this.relay(req, res, '/chat/completions')
+  }
+
   @Get('models')
   list(@Req() req: Request, @Res() res: Response) {
     return this.relay(req, res, '/models')
   }
 
-  private async relay(req: Request, res: Response, path: '/responses' | '/models') {
+  private async relay(req: Request, res: Response, path: RelayPath) {
     requireConsole()
     try {
       await this.models.relay(req, res, path)
