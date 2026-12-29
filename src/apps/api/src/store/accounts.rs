@@ -37,6 +37,12 @@ principal AS (
 )
 "#;
 
+const AUTHENTICATION_QUERY: &str = const_format::concatcp!(
+    "WITH requested AS (SELECT NULL::uuid AS org), ",
+    PRINCIPAL,
+    "SELECT p.*, p.org::text AS account_org FROM principal p"
+);
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Principal {
     pub who: Identity,
@@ -239,16 +245,12 @@ impl Accounts {
             .pending
             .run((hash.clone(), entry.version.clone()), async {
                 let deadline = Self::deadline();
-                let row = sqlx::query(const_format::concatcp!(
-                    "WITH requested AS (SELECT NULL::uuid AS org), ",
-                    PRINCIPAL,
-                    "SELECT p.*, p.org::text AS account_org FROM principal p"
-                ))
-                .bind(&hash)
-                .fetch_optional(self.db.pool())
-                .await
-                .map_err(|_| UNAVAILABLE)?
-                .ok_or(UNAUTHORIZED)?;
+                let row = sqlx::query(AUTHENTICATION_QUERY)
+                    .bind(&hash)
+                    .fetch_optional(self.db.pool())
+                    .await
+                    .map_err(|_| UNAVAILABLE)?
+                    .ok_or(UNAUTHORIZED)?;
                 let principal = Principal::from_row(&row, deadline);
                 if !principal.member || !principal.active || principal.who.caller_id.is_empty() {
                     return Err(UNAUTHORIZED);

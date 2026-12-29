@@ -12,6 +12,8 @@ async fn evict(cache: &Cache, key: Key<'_>) -> Test {
     Ok(())
 }
 
+mod schema;
+
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn key_scope_expiry_and_organization_are_checked_against_the_primary() -> Test {

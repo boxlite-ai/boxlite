@@ -642,6 +642,14 @@ individually and projects only the five PEM files above from `ultra-api-tls`.
 Missing keys block the Pod before launch. A successful manifest preview
 does not check that the Secrets exist. Populate them before deployment.
 
+Check the [API template](kubernetes/manifests.py) and each expected API Pod
+for one required `secretKeyRef` per setting, pointing to the same key in
+`ultra-api`. Flag `envFrom`, optional keys and literal overrides.
+Preserve the observed order and duplicates so the
+[offline check](#offline-pool-readiness) can report zero-based positions.
+
+Check each Autoscaler's own settings, role, ports and read-only mounts separately.
+
 #### First registration on a private ultra VM
 
 For automatic first enrollment, follow the [certificate bootstrap guide](certificates/README.md).
@@ -676,7 +684,102 @@ proofs out of build specs, instance attributes and logs. Check the
 [API inputs and workload permissions](../api/README.md#prepare-the-pool)
 before enabling traffic.
 
+### Offline pool readiness
+
+Run `make cp-pool-readiness` from the repository root with one redacted
+JSON document on standard input. The [reader](jobs/readiness.py) compares
+the supplied observations with the [local module catalogue](../infra/run.py)
+and the supplied approvals. It makes no service calls or changes.
+
+Use synthetic labels for projects, regions, objects, batches and sources,
+keeping the mapping outside the report. Never include credentials, certificate
+contents, raw manifests or connection strings. This minimal example checks
+only the network module and its empty dependency list.
+
+```sh
+make cp-pool-readiness <<'JSON'
+{
+  "batch":"B","phase":"scope","asOf":"2026-01-01T00:00:00Z",
+  "scope":{"source":"A","env":"ultra","project":"P","region":"R","modules":["network"]},
+  "observed":[{"source":"O","env":"ultra","project":"P","region":"R","module":"network","upstream":[]}],
+  "evidence":[
+    {"batch":"B","phase":"scope","object":"network","source":"A","mapped":true,
+     "at":"2026-01-01T00:00:00Z","until":"2026-01-01T00:01:00Z"},
+    {"batch":"B","phase":"scope","object":"network","source":"O","mapped":true,
+     "at":"2026-01-01T00:00:00Z","until":"2026-01-01T00:01:00Z"}
+  ]
+}
+JSON
+```
+
+Expect `SCOPE_MATCH` for `network` and `OUT_OF_SCOPE` for the five other
+modules. Only `scope` permits a subset. Include all dependencies of each
+selected module and supply distinct approval and observation sources.
+
+The [input schema](jobs/readiness_input.py) accepts UTF-8 up to 8 MiB and
+eight nesting levels. Use unique keys, exact fields and no JSON numbers.
+Labels start with an ASCII letter and contain up to 64 ASCII letters or digits.
+
+Bind evidence to one batch, phase, object and source. Use whole UTC seconds
+with `at <= asOf < until`. Use `true` for confirmed, `false` for contradicted
+and `null` for unknown checks.
+
+| Phase | Evidence beyond the scope fields |
+| --- | --- |
+| `bootstrap` | Supply `expected`, `pool`, `api` and `scalers` for all modules, every API Pod and both Autoscalers. Expect an empty Runner inventory. |
+| `bound` | Include the first stable binding and retain evidence that the pool is empty. |
+| `updated` | Add the configuration transition and `runners` observations for each expected Runner. |
+| `trial` | Include Runners and organisations. Supply `queues` for each organisation, approved version and [slice](../api/README.md#how-the-autoscaler-reads-waiting-requests). |
+
+Keep the approved inventory independent of the observations. For full
+input shapes, see the [synthetic examples](tests/test_readiness.py).
+
+Use `complete`, `partial` or `unknown` for binding and slice coverage.
+Only complete observations establish which entries are missing.
+
+Read standard output as one JSON object per line. Each result has
+`batch`, `phase`, `ac`, `object`, `layer`, `owner`, `status`, `reason`,
+`sources` and `next`. Verify the final record has `complete` set to `true`,
+a matching `batch` and `rows` equal to the number of preceding records.
+
+| Result | Interpretation |
+| --- | --- |
+| Final `code` 0 | The supplied offline checks agree. Field checks can still be pending. |
+| Final `code` 1 | Resolve discrepancies or missing evidence using the affected object's reason and owner. |
+| `INPUT_INVALID` or absent final record | Reject the report. Correct the input or retry after resolving the I/O failure. |
+
+Only codes 0 and 1 produce a completed report. For example, `{}` produces
+one `INPUT_INVALID` row with null batch and phase, then exits 2 without a
+completion record. This keeps invalid requests out of the completed reports.
+
+Reject interrupted output even if some rows look valid. Make can report
+the same nonzero status for different failures, so inspect the report itself.
+
+No offline result authorizes deployment, a configuration change or traffic.
+
 ### Native rollout
+
+For the [first binding](release/dispatch.py), verify an empty pool in
+`observe` mode, no unresolved plans and no existing stable pointer.
+Confirm the candidate tag and manifest digest by reading the pointer back.
+Retain that evidence when checking a subsequent configuration transition.
+
+Compare all eight slice lists independently. The [publisher](jobs/regions.py)
+preserves the supplied list, so a single-slice example can compile while
+omitting live requests.
+
+```text
+Approved list → Compiled settings → Immutable version → Active configuration
+                                                       ├─ Replica A  mounted → loaded
+                                                       └─ Replica B  mounted → loaded
+```
+
+Each list must contain exactly `"00"` through `"15"` once each. Check
+`missingSlices`, `extraSlices`, `duplicateSlices` and `invalidIndexes`.
+Partial and unknown lists have null differences.
+
+The regional directory carries the pool projection. Its version alone
+cannot establish which slices either process loaded.
 
 Set `CP_RELEASE_BUCKET` on release clients to the same private bucket as
 the builder. The workflow uploads only the manifest checksum to Actions.

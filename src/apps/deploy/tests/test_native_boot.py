@@ -80,8 +80,16 @@ class NativeBoot(TestCase):
                        input=csr, text=True, capture_output=True, check=True)
 
     def launch_mocks(self, provision=True):
+        self.startup = []
+        verify = boot.verify_rpc_cert
+
+        def verify_and_record(identity, env, cert=None, ca=None):
+            verify(identity, env, cert, ca)
+            self.startup.append(("installed" if cert is None else "staged", identity, env))
+
+        self.enterContext(patch.object(boot, "verify_rpc_cert", verify_and_record))
         self.enterContext(patch.object(boot, "check_host"))
-        self.enterContext(patch.object(boot, "mount_data"))
+        self.enterContext(patch.object(boot, "mount_data", side_effect=lambda: self.startup.append("mount")))
         self.enterContext(patch.object(boot, "capacity",
                                        return_value=dict(cpu_milli=4000, mem_mib=8192, disk_bytes=8 << 30)))
         self.enterContext(patch.object(boot, "reachable", side_effect=lambda host, port: f"10.0.0.9:{port}"))
@@ -219,6 +227,8 @@ class NativeBoot(TestCase):
                     + first["request_id"] + "/" + material.sha(der))
         self.assertEqual(self.queries, [dict(audience=[audience], format=["full"])] * 2)
         config = json.loads((boot.RUN / "runner.json").read_bytes())
+        identity = config["runner_id"], config["environment"]
+        self.assertEqual(self.startup, [("staged", *identity), ("installed", *identity), "mount"])
         self.assertEqual(bytes(config["identity_proof"]), b"test.first.proof")
         self.assertEqual((boot.TLS / "rpc-ca.crt").read_bytes(), (self.work / "trust/rpc-ca.crt").read_bytes())
         previous = {path: path.read_bytes() for path in boot.TLS.iterdir()}
@@ -226,13 +236,42 @@ class NativeBoot(TestCase):
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             self.assertNotIn(b"test.issuance", raw)
         self.journal(config["runner_id"], config["disk_identity"])
+        self.startup.clear()
         boot.configure(self.issuer_metadata)
+        self.assertEqual(self.startup, [("installed", *identity), "mount"])
         self.assertEqual(len(calls), 2)
         self.assertEqual(previous, {path: path.read_bytes() for path in boot.TLS.iterdir()})
         (boot.TLS / "rpc.crt").unlink()
+        boot.mount_data.reset_mock()
+        self.resize.reset_mock()
         with self.assertRaisesRegex(ValueError, "bound Runner"):
             boot.configure(self.issuer_metadata)
         self.assertEqual(len(calls), 2)
+        self.assertEqual(len(self.queries), 2)
+        boot.mount_data.assert_not_called()
+        self.resize.assert_not_called()
+        self.assertFalse((boot.TLS / "rpc.crt").exists())
+
+    def test_late_failures_leave_disk_unbound_and_reuse_installed_certificate(self):
+        self.prepare_issuer()
+        submit = self.enterContext(patch.object(boot, "submit_issue", side_effect=lambda _, req: self.sign(req)))
+        for reason, capacity, attrs in (
+                ("insufficient native capacity", dict(cpu_milli=profile()["reserved_cpu_milli"]), {}),
+                ("invalid identity proof", {}, {self.identity: ""})):
+            with (self.subTest(reason=reason), patch.dict(boot.capacity.return_value, capacity),
+                  patch.dict(self.attrs, attrs)):
+                with self.assertRaisesRegex(ValueError, reason):
+                    boot.configure(self.issuer_metadata)
+                self.assertTrue((boot.TLS / "rpc.crt").is_file())
+                self.assertFalse(boot.BOOT_BINDING.exists())
+                self.assertFalse((self.data / ".native-binding").exists())
+                self.assertFalse((boot.RUN / "runner.json").exists())
+                self.assertFalse((boot.RUN / "runner.env").exists())
+        self.assertEqual(self.resize.call_count, 2)
+        boot.configure(self.issuer_metadata)
+        submit.assert_called_once()
+        self.assertEqual(len(self.queries), 1)
+        self.assertTrue(boot.BOOT_BINDING.exists())
 
     def test_issuer_wrong_https_host_blocks_disclosure(self):
         self.prepare_issuer()
@@ -297,6 +336,7 @@ class NativeBoot(TestCase):
         settings = boot.RUN / "runner.json"
         config = json.loads(settings.read_bytes())
         self.assertEqual(config["runner_id"], "ca7a3981-7e62-822a-ad1c-2402a311ab26")
+        self.assertEqual(self.startup, [("installed", config["runner_id"], config["environment"]), "mount"])
         self.assertEqual(config["api"], "10.0.0.9:50052")
         self.assertEqual(config["listen"], "10.0.0.8:50051")
         self.assertEqual(config["cpu_milli"], 4000)

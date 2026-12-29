@@ -57,6 +57,45 @@ endpoint. The collector forwards to a dedicated temporary listener on the host. 
 suite uses neither production credentials nor live cloud services. Managed failover, IAM,
 HyperDX UI queries and VM performance need separate validation.
 
+## Check a native pool locally
+
+From the repository root, use the [offline reader](../deploy/README.md#offline-pool-readiness)
+with redacted input. Run its tests and the isolated API suite separately.
+
+```sh
+make cp-release-test
+make cp-local-check CP_GROUP=api
+```
+
+The first command runs offline tests with synthetic inputs. The second
+starts disposable services and runs the ignored API and lifecycle tests.
+Cache the [container images](stack.py) and Rust dependencies before working
+without network access.
+
+| Check | Local evidence | Still requires direct verification |
+| --- | --- | --- |
+| [Release inputs](../deploy/tests/test_readiness.py) | Missing and conflicting observations, API setting references and slice differences on both replicas | Actual mounted files, process settings and source mappings |
+| [Runner startup](../deploy/tests/test_native_boot.py) | Certificate checks precede disk mounting. A failed capacity check leaves a fresh disk unbound. | VM identity, storage, registration and current capacity |
+| [Database schema](../api/src/store/accounts/tests/schema.rs) | An empty schema gains the Runner certificate table from migration 0005. The account query still needs its own tables. | Tables and permissions on the selected primary |
+| [HTTPS access](../api/src/service/tests/accounts.rs) | Synthetic accounts, organisation isolation, permissions, connection reuse and cache expiry | Actual account access and upstream availability |
+| [Box limits](../tests/tests/box_lifecycle.rs) | CPU, memory and disk boundaries, two API instances competing for one grant and release after Delete | Approved limits and current usage |
+| [Waiting requests](../tests/tests/box_lifecycle/native.rs) | HTTP Create, Pod queue entries and Autoscaler demand through Envoy | Actual Pod discovery, grants and scaling actions |
+
+Look for `native::autoscaler_waiter_slice_00` through
+`native::autoscaler_waiter_slice_15` in `tests.log`. Each case exercises
+three independent exits from a one-slot queue.
+
+| Trigger | Original request and retry | Effective demand after exit |
+| --- | --- | --- |
+| Stop frees capacity | 201 with the same Box | 0 |
+| A peer lowers the grant before Stop | 429 `resource_exhausted` | 0 |
+| The queue deadline passes | 503 `no_capacity` | 0 |
+
+The tests supply Pod identities and use an in-memory runtime. They check
+the [queue contract](../api/README.md#how-the-autoscaler-reads-waiting-requests)
+with real PostgreSQL, SQLite and Valkey. A passing run cannot certify a
+deployed pool or authorize a rollout.
+
 ## Local service coverage
 
 Use `make cp-local-up CP_GROUP=clickhouse`, then

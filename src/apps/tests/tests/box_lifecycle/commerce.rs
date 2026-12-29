@@ -27,7 +27,7 @@ async fn pool() -> Test<Rig> {
     .await
 }
 
-async fn entitlement(rig: &Rig, version: u64, limit: u64) -> Test {
+pub(super) async fn entitlement(rig: &Rig, version: u64, limit: u64) -> Test {
     let org = &rig.inventory.org;
     let env = &rig.cfg.environment;
     let mut cache = rig.redis.clone();
@@ -98,31 +98,59 @@ async fn two_apis_contend_for_the_last_organization_grant() -> Test {
     let (other, http) = rig.peer(rig.cfg.clone()).await?;
     plan(&rig, "10", 1).await?;
     let mut ids = keys(&rig, "10");
-    let mut request = |url| {
+    let (left, right) = (ids.next().unwrap(), ids.next().unwrap());
+    drop(ids);
+    let peer = format!("http://{}/v1/boxes", http.addr());
+    let request = |url: &str, key: &str| {
         rig.client
             .post(url)
             .bearer_auth("owner")
-            .header("Idempotency-Key", ids.next().unwrap())
+            .header("Idempotency-Key", key)
             .json(&json!({"image":"alpine"}))
     };
     let (a, b) = tokio::try_join!(
-        request(rig.url()).send(),
-        request(format!("http://{}/v1/boxes", http.addr())).send(),
+        request(&rig.url(), &left).send(),
+        request(&peer, &right).send(),
     )?;
-    let mut codes = [a.status().as_u16(), b.status().as_u16()];
-    codes.sort();
+    let (winner, denied, key, replay_url) = if a.status() == 201 {
+        (a, b, left, peer)
+    } else {
+        (b, a, right, rig.url())
+    };
+    assert_eq!(winner.status(), 201);
+    assert_eq!(denied.status(), 429);
+    assert_eq!(denied.json::<Value>().await?["code"], "resource_exhausted");
+    let first = winner.json::<Value>().await?;
+    let id = first["box_id"].as_str().unwrap();
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM box_lifecycle WHERE org_id=$1::text::uuid AND state='STARTED'",
     )
     .bind(&rig.inventory.org)
     .fetch_one(rig.db.pool())
     .await?;
-    assert_eq!((codes, count), ([201, 429], 1));
+    assert_eq!(count, 1);
     assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), 1);
     check_counts(&rig, "10", 1, 0).await?;
+    let replay = || request(&replay_url, &key);
+    assert_eq!(response(replay(), 201).await?, first);
+    response(rig.post(&format!("/{id}/stop")), 200).await?;
+    check_counts(&rig, "10", 1, 0).await?;
+    response(rig.post(&format!("/{id}/start")), 200).await?;
+    check_counts(&rig, "10", 1, 0).await?;
+    response(
+        rig.client
+            .delete(format!("{}/{id}?force=true", rig.url()))
+            .bearer_auth("owner"),
+        204,
+    )
+    .await?;
+    check_counts(&rig, "10", 0, 0).await?;
+    assert_eq!(response(replay(), 201).await?, first);
+    check_counts(&rig, "10", 0, 0).await?;
+    assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), 2);
+    rig.assert_lifecycle_settled(id).await?;
     http.shutdown().await?;
     other.shutdown().await;
-    drop(ids);
     rig.shutdown().await
 }
 
@@ -181,18 +209,29 @@ async fn a_stopped_box_keeps_the_grant_until_confirmed_delete() -> Test {
 async fn oversized_box_never_reaches_the_runner() -> Test {
     let rig = pool().await?;
     plan(&rig, "03", 3).await?;
-    let key = keys(&rig, "03").next().unwrap();
-    let request = rig
-        .post("")
-        .header("Idempotency-Key", key)
-        .json(&json!({"image":"alpine", "cpus":4.001}));
-    let code = request.send().await?.status().as_u16();
-    assert!(
-        (400..500).contains(&code),
-        "a box over its CPU limit returned {code}"
-    );
-    assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), 0);
-    check_counts(&rig, "03", 0, 0).await?;
+    let mut ids = keys(&rig, "03");
+    let mut create = |spec: Value| {
+        rig.post("")
+            .header("Idempotency-Key", ids.next().unwrap())
+            .json(&spec)
+    };
+    for spec in [
+        json!({"image":"alpine","cpus":4.001}),
+        json!({"image":"alpine","memory_mib":8193}),
+        json!({"image":"alpine","disk_size_gb":11}),
+    ] {
+        let denied = response(create(spec), 429).await?;
+        assert_eq!(denied["code"], "resource_exhausted");
+        check_counts(&rig, "03", 0, 0).await?;
+        assert_eq!(rig.ledger().await?["holds"], "0");
+        assert_eq!(rig.runner.progress().event_seq, 0);
+        assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), 0);
+    }
+    let limit = json!({"image":"alpine","cpus":4,"memory_mib":8192,"disk_size_gb":10});
+    response(create(limit), 201).await?;
+    check_counts(&rig, "03", 1, 0).await?;
+    assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), 1);
+    drop(ids);
     rig.shutdown().await
 }
 

@@ -52,6 +52,10 @@ cp-scaler-policy-test:
 	PATH="$(if $(CP_SOLVER_BIN),$(CP_SOLVER_BIN):)$$PATH" $(MAKE) cp-test CRATE=cp-autoscaler
 	PATH="$(if $(CP_SOLVER_BIN),$(CP_SOLVER_BIN):)$$PATH" python3 -B src/apps/ci/scaler_policy.py
 
+.PHONY: cp-pool-readiness
+cp-pool-readiness:
+	@PYTHONPATH=src/apps:src/apps/deploy python3 -B -m jobs.readiness
+
 cp-release-test:
 	PYTHONPATH=src/apps:src/apps/deploy python3 -B -m unittest discover -v -s src/apps/infra/tests
 	PYTHONPATH=src/apps:src/apps/deploy python3 -B -m unittest discover -v -s src/apps/deploy/tests

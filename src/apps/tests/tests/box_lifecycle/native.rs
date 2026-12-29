@@ -256,9 +256,42 @@ async fn retirement_needs_a_later_control_ack_and_two_empty_inventories() -> Tes
     rig.shutdown().await
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires isolated PostgreSQL and Envoy"]
-async fn autoscaler_counts_a_live_api_waiter_once_and_observes_its_departure() -> Test {
+macro_rules! waiter_slice {
+    ($name:ident, $slice:literal) => {
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        #[ignore = "requires isolated PostgreSQL and Envoy"]
+        async fn $name() -> Test {
+            api_waiter($slice, Departure::Promotion).await?;
+            api_waiter($slice, Departure::Cancellation).await?;
+            api_waiter($slice, Departure::Expiry).await
+        }
+    };
+}
+
+waiter_slice!(autoscaler_waiter_slice_00, "00");
+waiter_slice!(autoscaler_waiter_slice_01, "01");
+waiter_slice!(autoscaler_waiter_slice_02, "02");
+waiter_slice!(autoscaler_waiter_slice_03, "03");
+waiter_slice!(autoscaler_waiter_slice_04, "04");
+waiter_slice!(autoscaler_waiter_slice_05, "05");
+waiter_slice!(autoscaler_waiter_slice_06, "06");
+waiter_slice!(autoscaler_waiter_slice_07, "07");
+waiter_slice!(autoscaler_waiter_slice_08, "08");
+waiter_slice!(autoscaler_waiter_slice_09, "09");
+waiter_slice!(autoscaler_waiter_slice_10, "10");
+waiter_slice!(autoscaler_waiter_slice_11, "11");
+waiter_slice!(autoscaler_waiter_slice_12, "12");
+waiter_slice!(autoscaler_waiter_slice_13, "13");
+waiter_slice!(autoscaler_waiter_slice_14, "14");
+waiter_slice!(autoscaler_waiter_slice_15, "15");
+
+enum Departure {
+    Promotion,
+    Cancellation,
+    Expiry,
+}
+
+async fn api_waiter(slice: &str, departure: Departure) -> Test {
     use cp_autoscaler::effective;
     use cp_contracts::{redis::HashRecord, scheduling::CreateOperation};
     use redis::AsyncCommands;
@@ -269,7 +302,7 @@ async fn autoscaler_counts_a_live_api_waiter_once_and_observes_its_departure() -
             mem_mib: 1536,
             disk_bytes: 8 << 30,
         },
-        Duration::from_secs(12),
+        Duration::from_secs(8),
     )
     .await?;
     assert!(
@@ -285,38 +318,59 @@ async fn autoscaler_counts_a_live_api_waiter_once_and_observes_its_departure() -
     );
     let spec = json!({"image":"alpine","cpus":1,"memory_mib":1024,"disk_size_gb":10});
     let org = &rig.inventory.org;
-    let key = Uuid::new_v4().to_string();
+    let mut keys = commerce::keys(&rig, slice);
+    let seed = keys.next().unwrap();
+    let key = keys.next().unwrap();
+    drop(keys);
     let id = operation_id(org, "owner", Some(&key))?;
-    let slice = &operation_slice(&id);
-    super::commerce::plan(&rig, slice, 2).await?;
-    let seed = super::commerce::keys(&rig, slice)
-        .find(|k| k != &key)
-        .unwrap();
+    commerce::plan(&rig, slice, 2).await?;
     let first = response(
         rig.post("").header("Idempotency-Key", seed).json(&spec),
         201,
     )
     .await?;
     let limit = queue::grant(&rig, slice, 0).await?;
-    let request = || rig.post("").header("Idempotency-Key", &key).json(&spec);
-    let waiting = tokio::spawn(response(request(), 201));
+    let request = || rig.post("").header("Idempotency-Key", &key);
+    let (status, starts) = match departure {
+        Departure::Promotion => (201, 2),
+        Departure::Cancellation => (429, 1),
+        Departure::Expiry => (503, 1),
+    };
+    let waiting = tokio::spawn(response(request().json(&spec), status));
     let mut db = rig.redis.clone();
     wait_for_queued(&rig, &limit).await?;
-    response(request(), 409).await?;
     let record = rig.fields(Key::Operation(slice, &id)).await?;
+    assert_eq!(
+        response(request().json(&spec), 409).await?["code"],
+        "idempotency_in_progress"
+    );
+    let changed = request().json(&json!({"image":"busybox"}));
+    assert_eq!(
+        response(changed, 409).await?["code"],
+        "idempotency_request_mismatch"
+    );
+    assert_eq!(rig.fields(Key::Operation(slice, &id)).await?, record);
+    assert!(!waiting.is_finished());
     let pods = [rig.pod_uid.to_string()];
     assert_eq!(record["pod"], pods[0]);
+    let queue = Key::Queue(slice, &pods[0]).name(&rig.cfg.environment)?;
+    assert_eq!(db.zcard::<_, u64>(&queue).await?, 1);
+    assert_eq!(db.hget::<_, _, u64>(&limit, "queued_count").await?, 1);
+    commerce::check_counts(&rig, slice, 1, 0).await?;
+    assert_eq!(rig.ledger().await?["holds"], "0");
+    assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), 1);
     let slices = queue_slices();
     let source = source(&rig);
-    // An unverified slice cannot establish demand, even with a valid waiter.
-    let quota = Key::Quota(slice, org).name(&rig.cfg.environment)?;
-    let version: u64 = db.hget(&quota, "quota_version").await?;
-    assert_eq!(db.hget::<_, _, u64>(&quota, "used").await?, 1);
-    db.hdel::<_, _, ()>(&quota, "quota_version").await?;
-    assert!(source.sample(&pods, &slices, now()).await.is_err());
-    db.hset::<_, _, _, ()>(&quota, "quota_version", version)
-        .await?;
     let at = now();
+    let demand = |at, r: &cp_autoscaler::valkey_source::Reading| {
+        effective(at, &rig.cfg.region, &r.waiting, &r.grants).expect("consistent queue")
+    };
+    if slice == "13" {
+        // Read the same live queue at the same timestamp with each slice list.
+        let partial = source.sample(&pods, &["07".into()], at).await?;
+        assert!(partial.waiting.is_empty());
+        assert_eq!(demand(at, &partial).count, 0);
+    }
     let reading = source
         .sample(&pods, &slices, at)
         .await
@@ -324,21 +378,110 @@ async fn autoscaler_counts_a_live_api_waiter_once_and_observes_its_departure() -
     assert_eq!(reading.waiting.len(), 1);
     let item = &reading.waiting[0];
     assert_eq!(item.operation.operation_id, id);
+    assert_eq!(item.operation.slice_id, slice);
+    assert_eq!(item.operation.org_id, *org);
+    assert_eq!(item.operation.pod_uid.as_ref(), Some(&pods[0]));
+    assert!(item.operation.hold_id.is_none() && item.operation.quota_hold_id.is_none());
     assert_eq!(item.operation.required_caps, ["image"]);
     assert_eq!(item.operation.op_rev.to_string(), record["rev"]);
-    let demand = |at, r: &cp_autoscaler::valkey_source::Reading| {
-        effective(at, &rig.cfg.region, &r.waiting, &r.grants).expect("consistent queue")
-    };
+    assert_eq!(db.zscore::<_, _, u64>(&queue, &id).await?, item.deadline_ms);
     let live = demand(at, &reading);
     assert_eq!(live.count, 1);
     assert_eq!(live.resources.cpu_milli, 1000);
     assert_eq!(live.resources.memory_mib, 1024);
     assert_eq!(live.resources.disk_bytes, 10 << 30);
+    assert_eq!(demand(item.deadline_ms - 1, &reading).count, 1);
     assert_eq!(demand(item.deadline_ms, &reading).count, 0);
+
+    match departure {
+        Departure::Promotion => invalid_queue_samples(&rig, &item.operation).await?,
+        Departure::Cancellation => {
+            downgrade(&rig, slice).await?;
+            let at = now();
+            let denied = source.sample(&pods, &slices, at).await?;
+            assert_eq!(denied.waiting, reading.waiting);
+            assert!(at < item.deadline_ms);
+            assert_eq!(demand(at, &denied).count, 0);
+        }
+        Departure::Expiry => {}
+    }
+    if !matches!(departure, Departure::Expiry) {
+        let box_id = first["box_id"].as_str().unwrap();
+        response(rig.post(&format!("/{box_id}/stop")), 200).await?;
+    }
+    let reply = waiting.await??;
+    let replay = response(request().json(&spec), status).await?;
+    match departure {
+        Departure::Promotion => {
+            assert_eq!(reply["box_id"], item.operation.box_id);
+            assert_eq!(replay, reply);
+        }
+        Departure::Cancellation => {
+            assert_eq!(reply["code"], "resource_exhausted");
+            assert_eq!(replay["code"], reply["code"]);
+        }
+        Departure::Expiry => {
+            assert!(now() >= item.deadline_ms);
+            assert_eq!(reply["code"], "no_capacity");
+            assert_eq!(replay["code"], reply["code"]);
+        }
+    }
+    assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), starts);
+    commerce::check_counts(&rig, slice, starts as u64, 0).await?;
+    let at = now();
+    let settled = source.sample(&pods, &slices, at).await?;
+    assert!(settled.waiting.is_empty());
+    assert_eq!(demand(at, &settled).count, 0);
+    let after = rig.fields(Key::Operation(slice, &id)).await?;
+    let op = CreateOperation::read(&after)?;
+    assert_ne!(op.phase, "queued");
+    assert!(op.pod_uid.is_none() && op.enqueued_ms.is_none() && op.deadline_ms.is_none());
+    assert!(op.op_rev > item.operation.op_rev);
+    assert_eq!(op.op_rev.to_string(), after["rev"]);
+    assert_eq!(db.zcard::<_, u64>(&queue).await?, 0);
+    assert_eq!(db.hget::<_, _, u64>(&limit, "queued_count").await?, 0);
+    rig.shutdown().await
+}
+
+async fn downgrade(rig: &Rig, slice: &str) -> Test {
+    // The peer publishes the lower grant before Stop makes this host available.
+    commerce::entitlement(rig, 10, 1).await?;
+    let (peer, http) = rig.peer(rig.cfg.clone()).await?;
+    let other = if slice == "00" { "01" } else { "00" };
+    let key = commerce::keys(rig, other).next().unwrap();
+    let request = rig
+        .client
+        .post(format!("http://{}/v1/boxes", http.addr()))
+        .bearer_auth("owner")
+        .header("Idempotency-Key", key)
+        .json(&json!({"image":"alpine"}));
+    assert_eq!(response(request, 429).await?["code"], "resource_exhausted");
+    http.shutdown().await?;
+    peer.shutdown().await;
+    Ok(())
+}
+
+async fn invalid_queue_samples(rig: &Rig, op: &cp_contracts::scheduling::CreateOperation) -> Test {
+    use cp_autoscaler::effective;
+    use redis::AsyncCommands;
+
+    let slice = &op.slice_id;
+    let id = &op.operation_id;
+    let pods = [rig.pod_uid.to_string()];
+    let slices = queue_slices();
+    let source = source(rig);
+    let mut db = rig.redis.clone();
+    // An unverified slice cannot establish demand, even with a valid waiter.
+    let quota = Key::Quota(slice, &op.org_id).name(&rig.cfg.environment)?;
+    let version: u64 = db.hget(&quota, "quota_version").await?;
+    db.hdel::<_, _, ()>(&quota, "quota_version").await?;
+    assert!(source.sample(&pods, &slices, now()).await.is_err());
+    db.hset::<_, _, _, ()>(&quota, "quota_version", version)
+        .await?;
     // A stale index on a replacement Pod cannot turn one request into two.
     let replacement = Uuid::new_v4().to_string();
     let extra = Key::Queue(slice, &replacement).name(&rig.cfg.environment)?;
-    db.zadd::<_, _, _, ()>(&extra, &id, item.deadline_ms)
+    db.zadd::<_, _, _, ()>(&extra, id, op.deadline_ms.unwrap())
         .await?;
     let stale = source
         .sample(std::slice::from_ref(&replacement), &slices, now())
@@ -350,31 +493,8 @@ async fn autoscaler_counts_a_live_api_waiter_once_and_observes_its_departure() -
             .await
             .is_err()
     );
-    db.zrem::<_, _, ()>(&extra, &id).await?;
-
-    db.hset::<_, _, _, ()>(&quota, "used", 2).await?;
-    assert_eq!(
-        demand(now(), &source.sample(&pods, &slices, now()).await?).count,
-        0
-    );
-    db.hset::<_, _, _, ()>(&quota, "used", 1).await?;
-    let box_id = first["box_id"].as_str().unwrap();
-    response(rig.post(&format!("/{box_id}/stop")), 200).await?;
-    waiting.await??;
-    assert!(
-        source
-            .sample(&pods, &slices, now())
-            .await?
-            .waiting
-            .is_empty()
-    );
-    let after = rig.fields(Key::Operation(slice, &id)).await?;
-    let op = CreateOperation::read(&after)?;
-    assert_ne!(op.phase, "queued");
-    assert!(op.pod_uid.is_none() && op.enqueued_ms.is_none() && op.deadline_ms.is_none());
-    assert_eq!(op.op_rev.to_string(), after["rev"]);
-    assert_eq!(db.hget::<_, _, u64>(&limit, "queued_count").await?, 0);
-    rig.shutdown().await
+    db.zrem::<_, _, ()>(&extra, id).await?;
+    Ok(())
 }
 
 async fn wait_for_queued(rig: &Rig, limit: &str) -> Test {

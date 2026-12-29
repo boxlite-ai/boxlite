@@ -100,6 +100,13 @@ pub(crate) struct Quota {
 }
 
 impl Quota {
+    #[cfg(test)]
+    pub(crate) fn test_clients(
+        &self,
+    ) -> (&Database, &Arc<cp_valkey::Valkey>, &cp_commerce::Commerce) {
+        (&self.db, &self.cache.db, &self.commerce.client)
+    }
+
     pub fn new(
         cache: Cache,
         db: Database,

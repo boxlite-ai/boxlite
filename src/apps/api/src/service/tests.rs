@@ -6,6 +6,8 @@ use tempfile::TempDir;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
+pub(crate) mod accounts;
+
 pub(super) type Test<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub(super) const API: &str = "api.ultra.internal";
 
@@ -177,6 +179,7 @@ async fn https_or_rpc_expiry_withdraws_readiness_and_requires_new_files_on_resta
         let get = |path: &str| client.get(format!("{probe}{path}")).send();
         if index == 0 {
             assert_eq!(get("/ready").await?.status(), 503);
+            assert_eq!(get("/config-version").await?.status(), 503);
             assert_eq!(get("/live").await?.status(), 200);
             let publish = redis::cmd("HSET").arg(&key).arg(pool.fields()?).clone();
             clients
@@ -214,6 +217,7 @@ async fn https_or_rpc_expiry_withdraws_readiness_and_requires_new_files_on_resta
         }
         timeout(Wait::from_secs(7), drain).await??;
         assert_eq!(get("/ready").await?.status(), 503);
+        assert_eq!(get("/config-version").await?.status(), 503);
         assert!(client.get(&url).send().await.is_err());
         assert!(local(dir.path()).is_err());
         finished.send(()).unwrap();

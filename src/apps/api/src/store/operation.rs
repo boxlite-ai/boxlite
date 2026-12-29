@@ -248,6 +248,8 @@ impl Operation {
 
 #[derive(Clone)]
 pub(crate) struct OperationStore {
+    #[cfg(test)]
+    pub(crate) calls: std::sync::Arc<crate::app::boxes::TestCalls>,
     cache: Cache,
     pub(crate) quota: std::sync::Arc<Quota>,
 }
@@ -291,8 +293,18 @@ pub(super) fn checks(cache: &Cache, bucket: &str) -> ResultOf<String> {
 }
 
 impl OperationStore {
+    #[cfg(test)]
+    pub(crate) fn test_quota(&self) -> &Quota {
+        &self.quota
+    }
+
     pub fn new(cache: Cache, quota: std::sync::Arc<Quota>) -> Self {
-        Self { cache, quota }
+        Self {
+            cache,
+            quota,
+            #[cfg(test)]
+            calls: Default::default(),
+        }
     }
 
     pub async fn release(&self, op: &Operation) -> ResultOf<()> {
@@ -348,6 +360,10 @@ impl OperationStore {
         op: &mut Operation,
         target: Option<Target>,
     ) -> ResultOf<Option<Operation>> {
+        #[cfg(test)]
+        self.calls
+            .schedule
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let phase = if target.is_some() {
             Phase::Binding
         } else {
@@ -389,7 +405,15 @@ impl OperationStore {
                 .transition(op, phase, target.as_ref(), grant.as_ref())
                 .await?;
             match reply {
-                Write::Saved => return Ok(None),
+                Write::Saved => {
+                    #[cfg(test)]
+                    if admission && op.quota_hold_id.is_some() {
+                        self.calls
+                            .hold
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    return Ok(None);
+                }
                 Write::Replay(original) => return Ok(Some(*original)),
                 Write::Repair | Write::Stale if remaining == 0 => break,
                 Write::Repair => self.quota.repair_slice(&op.org, bucket(&op.id)?).await?,

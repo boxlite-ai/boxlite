@@ -1,5 +1,6 @@
 """Provider-independent verification for N5.4 and N5.5."""
 import copy
+import hashlib
 import json
 from pathlib import Path
 from unittest import TestCase
@@ -157,13 +158,36 @@ class Configuration(TestCase):
 
     def test_database_migrations_pinned_before_execution(self):
         data = candidate()
+        paths = sorted((HERE.parent / "migrations").glob("*.sql"))
+        self.assertIn("0005_runner_certificate.sql", data["migrations"])
+        self.assertEqual(data["migrations"], {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                                              for path in paths})
         sql = migrate.script(data, "dev", "us-east5")
         self.assertLess(sql.index("pg_advisory_xact_lock"), sql.index("CREATE TABLE"))
-        self.assertIn("cp_init_next_pool('dev', 'us-east5')", sql)
+        start = 0
+        for path in paths:
+            body = sql.index(path.read_text(), start)
+            digest = data["migrations"][path.name]
+            start = sql.index(f"INSERT INTO cp_migrations(name,sha256) VALUES ('{path.name}','{digest}')", body)
+        self.assertLess(start, sql.index("cp_init_next_pool('dev', 'us-east5')"))
         self.assertTrue(sql.rstrip().endswith("COMMIT;"))
-        data["migrations"]["0002_scaler.sql"] = "b" * 64
-        with self.assertRaises(ValueError), patch.object(migrate, "apply", side_effect=AssertionError):
-            components.run(request("migrate"), data, self.stacks)
+
+    def test_migration_set_and_digest_must_match_before_apply(self):
+        data = candidate()
+        all_files = data["migrations"]
+        missing = all_files.copy()
+        cert = missing.pop("0005_runner_certificate.sql")
+        extra = {"9999_extra.sql": cert}
+        for case, files, reason in (
+                ("missing", missing, "unexpected migration file set"),
+                ("extra", all_files | extra, "unexpected migration file set"),
+                ("renamed", missing | extra, "unexpected migration file set"),
+                ("changed", all_files | {"0002_scaler.sql": "b" * 64}, "migration digest mismatch"),
+                ("last", all_files | {max(all_files): "0" * 64}, "migration digest mismatch")):
+            with self.subTest(case=case), patch.object(migrate, "apply") as apply:
+                with self.assertRaisesRegex(ValueError, reason):
+                    components.run(request("migrate"), dict(data, migrations=files), self.stacks)
+                apply.assert_not_called()
 
 
 class Services(TestCase):

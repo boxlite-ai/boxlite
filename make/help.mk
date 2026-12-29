@@ -23,6 +23,7 @@ help:
 	@echo "    make cp-scaler-policy-test  - Scaling decisions and isolated Envoy integration"
 	@echo "    make cp-ultra-test          - Local ultra release, policy and mock service checks"
 	@echo "    make cp-release-test        - Offline release and infrastructure rehearsals"
+	@echo "    make cp-pool-readiness      - Check redacted pool evidence from stdin offline"
 	@echo ""
 	@echo "  Code Quality:"
 	@echo "    make fmt                   - Format Rust/Python/Node/C code"
