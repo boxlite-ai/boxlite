@@ -148,16 +148,27 @@ async fn import_box_inner(
                 Some(container_id),
                 outbound_policy,
                 Some(has_guest_rootfs),
+                Some(staging_temp),
             )
             .await?
     } else {
         runtime
             // An archive carries the box's options but not what its image resolved
             // to, so an imported box has no record until one is rebuilt.
-            .provision_box(staging_dir, name, options, restore_key, None, None)
+            .provision_box_with_restore(
+                staging_dir,
+                name,
+                options,
+                restore_key,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(staging_temp),
+            )
             .await?
     };
-    drop(staging_temp);
 
     tracing::info!(
         box_id = %litebox.id(),

@@ -1126,6 +1126,7 @@ async fn remove_clone_while_sibling_is_registering(moved: bool) {
             base_disk_id: record.id().clone(),
             source_admission: source_admission.clone(),
             backing_intent,
+            staging_guard: None,
         }),
     ));
     if moved {

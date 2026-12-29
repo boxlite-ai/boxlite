@@ -294,12 +294,9 @@ impl BoxImpl {
             let mut clones = Vec::with_capacity(count);
             for i in 0..staging_dirs.entries.len() {
                 let (staging, backing_intent) = staging_dirs.entries[i]
-                    .as_ref()
+                    .take()
                     .expect("clone staging entry is present until provisioned");
                 let staging_path = staging.path().to_path_buf();
-                let backing_intent = *backing_intent;
-                // Keep the TempDir alive until provisioning moves it to the final box home.
-                // On failure, it and all remaining staging dirs are cleaned up on drop.
                 let litebox = rt
                     .provision_box(
                         staging_path,
@@ -311,14 +308,12 @@ impl BoxImpl {
                             base_disk_id: layer.id.clone(),
                             source_admission: Arc::clone(&source_admission),
                             backing_intent,
+                            staging_guard: Some(staging),
                         }),
                     )
                     .await?;
 
                 clones.push(litebox);
-                // A successful provision moved the directory; discard the
-                // staging guard without cancelling the now-committed edge.
-                staging_dirs.entries[i].take();
             }
 
             tracing::info!(

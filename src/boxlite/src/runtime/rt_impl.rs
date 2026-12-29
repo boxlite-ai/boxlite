@@ -181,6 +181,116 @@ fn sync_directory_tree(path: &std::path::Path) -> std::io::Result<()> {
     std::fs::File::open(path)?.sync_all()
 }
 
+fn cleanup_clone_staging_after_error(
+    staging: tempfile::TempDir,
+    dependencies: &crate::db::BackingDependencyStore,
+    intent: crate::db::BackingIntent,
+    reason: &str,
+) {
+    let staging_path = staging.path().to_path_buf();
+    drop(staging);
+    match staging_path.try_exists() {
+        Ok(false) => {
+            if let Err(error) = dependencies.cancel_intents_under(&staging_path) {
+                tracing::warn!(
+                    path = %staging_path.display(),
+                    %error,
+                    reason,
+                    "Could not cancel clone intents after staging cleanup"
+                );
+            }
+            if let Err(error) = dependencies.reconcile_intent(intent) {
+                tracing::warn!(
+                    path = %staging_path.display(),
+                    %error,
+                    reason,
+                    "Could not reconcile clone intent after staging cleanup"
+                );
+            }
+        }
+        Ok(true) => tracing::warn!(
+            path = %staging_path.display(),
+            reason,
+            "Keeping clone backing intent because staging cleanup failed"
+        ),
+        Err(error) => tracing::warn!(
+            path = %staging_path.display(),
+            %error,
+            reason,
+            "Keeping clone backing intent after uncertain staging cleanup"
+        ),
+    }
+}
+
+fn cleanup_unpublished_box_home(
+    box_home: &std::path::Path,
+    staging_dir: &std::path::Path,
+    dependencies: &crate::db::BackingDependencyStore,
+    intent: Option<crate::db::BackingIntent>,
+) -> BoxliteResult<()> {
+    for path in [box_home, staging_dir] {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(BoxliteError::Storage(format!(
+                    "Failed to clean unpublished box path {}: {error}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    if let Some(intent) = intent
+        && let Err(error) = dependencies.cancel(intent)
+    {
+        tracing::warn!(
+            path = %box_home.display(),
+            %error,
+            "Could not cancel clone backing intent after unpublished box cleanup"
+        );
+    }
+    Ok(())
+}
+
+fn spawn_provision_cleanup_monitor(
+    runtime_lock: Arc<RuntimeLock>,
+    pending: PendingProvisionGuard,
+    box_home: PathBuf,
+    staging_dir: PathBuf,
+    dependencies: crate::db::BackingDependencyStore,
+    intent: Option<crate::db::BackingIntent>,
+    move_done: tokio::sync::oneshot::Receiver<()>,
+    published: tokio::sync::oneshot::Receiver<()>,
+) -> tokio::task::JoinHandle<()> {
+    // This async monitor owns cleanup until the Box row is durable. The
+    // publication receiver closes if provisioning exits before persistence.
+    // Wait for the move worker first so cleanup cannot race a directory copy.
+    tokio::spawn(async move {
+        let _ = move_done.await;
+        if published.await.is_err() {
+            let cleanup_path = box_home.clone();
+            let cleanup = tokio::task::spawn_blocking(move || {
+                let _pending = pending;
+                let _runtime_lock = runtime_lock;
+                cleanup_unpublished_box_home(&box_home, &staging_dir, &dependencies, intent)
+            });
+            match cleanup.await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(
+                    path = %cleanup_path.display(),
+                    %error,
+                    "Could not clean unpublished box after provisioning was abandoned"
+                ),
+                Err(error) => tracing::warn!(
+                    path = %cleanup_path.display(),
+                    %error,
+                    "Unpublished box cleanup task failed after provisioning was abandoned"
+                ),
+            }
+        }
+    })
+}
+
 /// Recursively copy a directory tree, preserving symlinks as symlinks.
 fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
@@ -431,6 +541,39 @@ impl Drop for PendingRollbackGuard {
     }
 }
 
+/// Tracks provisioning workers and cleanup that shutdown must wait for before
+/// releasing the runtime home lock.
+struct PendingProvisionGuard(Arc<RollbackTracker>);
+
+impl PendingProvisionGuard {
+    fn new(tracker: Arc<RollbackTracker>) -> Self {
+        tracker.increment();
+        Self(tracker)
+    }
+}
+
+impl Drop for PendingProvisionGuard {
+    fn drop(&mut self) {
+        self.0.decrement();
+    }
+}
+
+#[cfg(test)]
+struct ProvisionMoveTestGate {
+    started: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl ProvisionMoveTestGate {
+    fn new() -> Self {
+        Self {
+            started: tokio::sync::Notify::new(),
+            resume: tokio::sync::Notify::new(),
+        }
+    }
+}
+
 /// Runtime inner implementation.
 ///
 /// **Locking Strategy**:
@@ -515,6 +658,10 @@ pub struct RuntimeImpl {
     /// Tracks in-flight async/background `CleanupGuard` rollbacks so
     /// `shutdown()` / `shutdown_sync()` wait for them before returning.
     pending_rollbacks: Arc<RollbackTracker>,
+    /// Tracks in-flight Box provisioning through staging moves and persistence.
+    pending_provisions: Arc<RollbackTracker>,
+    #[cfg(test)]
+    provision_move_test_gate: std::sync::Mutex<Option<Arc<ProvisionMoveTestGate>>>,
 }
 
 /// Synchronized state protected by RwLock.
@@ -570,6 +717,7 @@ pub(crate) struct CloneDependency {
     pub base_disk_id: crate::BaseDiskID,
     pub source_admission: Arc<crate::lock::OwnedLockGuard>,
     pub backing_intent: crate::db::BackingIntent,
+    pub staging_guard: Option<tempfile::TempDir>,
 }
 
 impl RuntimeImpl {
@@ -799,6 +947,9 @@ impl RuntimeImpl {
             _runtime_lock: Arc::new(runtime_lock),
             shutdown_token: CancellationToken::new(),
             pending_rollbacks: Arc::new(RollbackTracker::new()),
+            pending_provisions: Arc::new(RollbackTracker::new()),
+            #[cfg(test)]
+            provision_move_test_gate: std::sync::Mutex::new(None),
         });
 
         tracing::debug!("initialized runtime");
@@ -962,6 +1113,8 @@ impl RuntimeImpl {
                     crate::volumes::VolumeReferenceMode::Selector,
                     None,
                     restore_key.clone(),
+                    None,
+                    None,
                 )
                 .await
             {
@@ -1407,6 +1560,17 @@ impl RuntimeImpl {
         self.pending_rollbacks.wait_sync(timeout)
     }
 
+    async fn wait_pending_provisions_async(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(), ()> {
+        self.pending_provisions.wait_async(deadline).await
+    }
+
+    fn wait_pending_provisions_sync(&self, timeout: std::time::Duration) -> bool {
+        self.pending_provisions.wait_sync(timeout)
+    }
+
     async fn wait_pending_cleanup_retry_async(
         &self,
         deadline: Option<tokio::time::Instant>,
@@ -1474,10 +1638,16 @@ impl RuntimeImpl {
         if !cleanup_done {
             tracing::warn!("Pending box storage cleanup timed out during sync shutdown");
         }
-        if !rollbacks_done || !cleanup_done {
+        let provisions_done = self.wait_pending_provisions_sync(
+            deadline.saturating_duration_since(std::time::Instant::now()),
+        );
+        if !provisions_done {
+            tracing::warn!("Pending box provisioning timed out during sync shutdown");
+        }
+        if !rollbacks_done || !cleanup_done || !provisions_done {
             self.sync_cleanup_pending.store(true, Ordering::Release);
         }
-        rollbacks_done && cleanup_done
+        rollbacks_done && cleanup_done && provisions_done
     }
 
     #[cfg(test)]
@@ -1517,7 +1687,8 @@ impl RuntimeImpl {
                 .wait_pending_cleanup_retry_async(deadline)
                 .await
                 .is_err();
-            return if rollbacks_pending || cleanup_pending {
+            let provisions_pending = self.wait_pending_provisions_async(deadline).await.is_err();
+            return if rollbacks_pending || cleanup_pending || provisions_pending {
                 self.sync_cleanup_pending.store(true, Ordering::Release);
                 let mut pending = Vec::new();
                 if rollbacks_pending {
@@ -1525,6 +1696,9 @@ impl RuntimeImpl {
                 }
                 if cleanup_pending {
                     pending.push("pending box storage cleanup");
+                }
+                if provisions_pending {
+                    pending.push("pending box provisioning");
                 }
                 Err(BoxliteError::Internal(format!(
                     "Shutdown completed with errors: {}: timeout",
@@ -1542,6 +1716,16 @@ impl RuntimeImpl {
         self.watchers.reap_pending_exits();
         // Drop must retry if any await below is cancelled or incomplete.
         self.sync_cleanup_pending.store(true, Ordering::Release);
+
+        // Let any provision that passed its shutdown check finish (including
+        // its blocking DB write) before sweeping persisted boxes. Otherwise a
+        // late provision can publish after this shutdown snapshot was taken.
+        if self.wait_pending_provisions_async(deadline).await.is_err() {
+            self.sync_cleanup_pending.store(true, Ordering::Release);
+            return Err(BoxliteError::Internal(
+                "Shutdown completed with errors: pending box provisioning: timeout".into(),
+            ));
+        }
 
         // Collect all active non-detached boxes
         let mut active_boxes: Vec<SharedBoxImpl> = {
@@ -1657,6 +1841,11 @@ impl RuntimeImpl {
             tracing::warn!("Pending box storage cleanup timed out during shutdown");
             errors.push("pending box storage cleanup: timeout".to_string());
         }
+        if self.wait_pending_provisions_async(deadline).await.is_err() {
+            self.sync_cleanup_pending.store(true, Ordering::Release);
+            tracing::warn!("Pending box provisioning timed out during shutdown");
+            errors.push("pending box provisioning: timeout".to_string());
+        }
 
         if errors.is_empty() {
             if !db_paused_sweep_failed && !active_boxes.is_empty() && !has_db_only_running {
@@ -1696,6 +1885,17 @@ impl RuntimeImpl {
         self.shutdown_token.cancel();
         self.watchers.reap_pending_exits();
         self.sync_cleanup_pending.store(false, Ordering::Release);
+
+        let provision_timeout = if wait_rollbacks {
+            std::time::Duration::from_secs(5)
+        } else {
+            std::time::Duration::ZERO
+        };
+        if !self.wait_pending_provisions_sync(provision_timeout) {
+            self.sync_cleanup_pending.store(true, Ordering::Release);
+            tracing::warn!("Sync shutdown deferred: box provisioning is still in progress");
+            return;
+        }
 
         let boxes = match self.box_manager.all_boxes(true) {
             Ok(b) => b,
@@ -2942,6 +3142,7 @@ impl RuntimeImpl {
             None,
             None,
             None,
+            None,
         )
         .await
     }
@@ -2958,6 +3159,47 @@ impl RuntimeImpl {
         restore_container_id: Option<ContainerID>,
         restore_outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
         restore_guest_rootfs: Option<bool>,
+        staging_guard: Option<tempfile::TempDir>,
+    ) -> BoxliteResult<LiteBox> {
+        // Clone staging has a durable backing intent before provisioning starts.
+        // Keep the operation alive if its caller drops the future, so staging
+        // can still become a persisted Box instead of being abandoned midway.
+        let runtime = Arc::clone(self);
+        let pending = PendingProvisionGuard::new(Arc::clone(&self.pending_provisions));
+        tokio::spawn(async move {
+            let _pending = pending;
+            runtime
+                .provision_box_with_restore_inner(
+                    staging_dir,
+                    name,
+                    options,
+                    restore_key,
+                    resolved_image,
+                    clone_dependency,
+                    restore_container_id,
+                    restore_outbound_policy,
+                    restore_guest_rootfs,
+                    staging_guard,
+                )
+                .await
+        })
+        .await
+        .map_err(|error| BoxliteError::Internal(format!("Box provisioning task failed: {error}")))?
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn provision_box_with_restore_inner(
+        self: &Arc<Self>,
+        staging_dir: std::path::PathBuf,
+        name: Option<String>,
+        options: BoxOptions,
+        restore_key: Option<String>,
+        resolved_image: Option<crate::images::ResolvedImage>,
+        mut clone_dependency: Option<CloneDependency>,
+        restore_container_id: Option<ContainerID>,
+        restore_outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
+        restore_guest_rootfs: Option<bool>,
+        staging_guard: Option<tempfile::TempDir>,
     ) -> BoxliteResult<LiteBox> {
         use crate::litebox::config::ContainerRuntimeConfig;
 
@@ -2972,73 +3214,155 @@ impl RuntimeImpl {
         let backing_intent = clone_dependency
             .as_ref()
             .map(|dependency| dependency.backing_intent);
+        let clone_staging_guard = clone_dependency
+            .as_mut()
+            .and_then(|dependency| dependency.staging_guard.take());
+        if self.shutdown_token.is_cancelled() {
+            if let (Some(intent), Some(staging)) = (backing_intent, clone_staging_guard) {
+                cleanup_clone_staging_after_error(
+                    staging,
+                    self.base_disk_mgr.dependencies(),
+                    intent,
+                    "runtime shut down before clone provisioning",
+                );
+            }
+            return Err(BoxliteError::Stopped(
+                "Cannot provision box: runtime has been shut down".into(),
+            ));
+        }
         if let Some(intent) = backing_intent {
             let child_path = box_home
                 .join("disks")
                 .join(crate::disk::constants::filenames::CONTAINER_DISK);
-            self.base_disk_mgr
-                .dependencies()
-                .retarget(intent, &child_path)?;
-        }
-        if let Err(error) = move_dir_cross_fs(&staging_dir, &box_home) {
-            let child_path = box_home
-                .join("disks")
-                .join(crate::disk::constants::filenames::CONTAINER_DISK);
-            let child_exists = match child_path.try_exists() {
-                Ok(exists) => exists,
-                Err(check_error) => {
-                    tracing::warn!(
-                        path = %child_path.display(),
-                        %check_error,
-                        "Keeping clone backing intent after uncertain directory move"
+            let dependencies = self.base_disk_mgr.dependencies();
+            if let Err(error) = dependencies.retarget(intent, &child_path) {
+                if let Some(staging) = clone_staging_guard {
+                    cleanup_clone_staging_after_error(
+                        staging,
+                        dependencies,
+                        intent,
+                        "clone backing intent retarget failed",
                     );
-                    true
                 }
-            };
-            if child_exists {
-                tracing::warn!(
-                    path = %child_path.display(),
-                    "Keeping clone backing intent after partial directory move"
-                );
-            } else {
-                let staged_child = staging_dir
+                return Err(error);
+            }
+        }
+        // Keep cleanup ownership until the Box row is durable. If this future
+        // is cancelled at any await, the monitor waits for the move worker and
+        // removes any unpublished paths plus its backing intent.
+        let (move_done_tx, move_done_rx) = tokio::sync::oneshot::channel();
+        let (published_tx, published_rx) = tokio::sync::oneshot::channel();
+        let cleanup_monitor = spawn_provision_cleanup_monitor(
+            Arc::clone(&self._runtime_lock),
+            PendingProvisionGuard::new(Arc::clone(&self.pending_provisions)),
+            box_home.clone(),
+            staging_dir.clone(),
+            self.base_disk_mgr.dependencies().clone(),
+            backing_intent,
+            move_done_rx,
+            published_rx,
+        );
+        drop(cleanup_monitor);
+
+        #[cfg(test)]
+        let move_gate = self
+            .provision_move_test_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        #[cfg(test)]
+        if let Some(gate) = move_gate {
+            gate.started.notify_one();
+            gate.resume.notified().await;
+        }
+
+        // Directory moves may fall back to a recursive copy and sync every
+        // file before publication. Keep that blocking filesystem work off the
+        // async executor and keep staging TempDirs alive while it runs.
+        let staging_dir_for_move = staging_dir.clone();
+        let box_home_for_move = box_home.clone();
+        let dependencies = self.base_disk_mgr.dependencies().clone();
+        let move_runtime_lock = Arc::clone(&self._runtime_lock);
+        let pending_move = PendingProvisionGuard::new(Arc::clone(&self.pending_provisions));
+        let move_result = tokio::task::spawn_blocking(move || {
+            let _pending_move = pending_move;
+            let _runtime_lock = move_runtime_lock;
+            let mut staging_guards = (staging_guard, clone_staging_guard);
+            let result = move_dir_cross_fs(&staging_dir_for_move, &box_home_for_move);
+            if result.is_err()
+                && let Some(intent) = backing_intent
+            {
+                let child_path = box_home_for_move
                     .join("disks")
                     .join(crate::disk::constants::filenames::CONTAINER_DISK);
-                let staged_exists = match staged_child.try_exists() {
-                    Ok(exists) => exists,
-                    Err(check_error) => {
-                        tracing::warn!(
-                            path = %staged_child.display(),
-                            %check_error,
-                            "Keeping clone backing intent after uncertain staging check"
-                        );
-                        true
-                    }
-                };
-                if staged_exists {
-                    if let Some(intent) = backing_intent {
-                        if let Err(retarget_error) = self
-                            .base_disk_mgr
-                            .dependencies()
-                            .retarget(intent, &staged_child)
-                        {
-                            tracing::warn!(
+                match child_path.try_exists() {
+                    Ok(true) => tracing::warn!(
+                        path = %child_path.display(),
+                        "Keeping clone backing intent after partial directory move"
+                    ),
+                    Err(check_error) => tracing::warn!(
+                        path = %child_path.display(),
+                        %check_error,
+                        "Keeping clone backing intent after uncertain failed move"
+                    ),
+                    Ok(false) => {
+                        drop(std::mem::replace(
+                            &mut staging_guards,
+                            (None, None),
+                        ));
+                        let staged_child = staging_dir_for_move
+                            .join("disks")
+                            .join(crate::disk::constants::filenames::CONTAINER_DISK);
+                        match staged_child.try_exists() {
+                            Ok(true) => {
+                                if let Err(retarget_error) =
+                                    dependencies.retarget(intent, &staged_child)
+                                {
+                                    tracing::warn!(
+                                        path = %staged_child.display(),
+                                        %retarget_error,
+                                        "Could not retarget clone intent after failed directory move"
+                                    );
+                                }
+                            }
+                            Ok(false) => {
+                                if let Err(cancel_error) = dependencies.cancel(intent) {
+                                    tracing::warn!(
+                                        path = %child_path.display(),
+                                        %cancel_error,
+                                        "Could not cancel clone intent after failed directory move"
+                                    );
+                                }
+                            }
+                            Err(check_error) => tracing::warn!(
                                 path = %staged_child.display(),
-                                %retarget_error,
-                                "Could not retarget clone intent after failed directory move"
-                            );
+                                %check_error,
+                                "Keeping clone backing intent after uncertain staging check"
+                            ),
                         }
                     }
-                } else if let Some(intent) = backing_intent {
-                    let _ = self.base_disk_mgr.dependencies().cancel(intent);
                 }
             }
+            drop(staging_guards);
+            let _ = move_done_tx.send(());
+            result
+        })
+        .await
+        .map_err(|error| {
+            BoxliteError::Internal(format!("Box directory move task failed: {error}"))
+        })?;
+        if let Err(error) = move_result {
             return Err(BoxliteError::Storage(format!(
                 "Failed to move {} to {}: {}",
                 staging_dir.display(),
                 box_home.display(),
                 error
             )));
+        }
+        if self.shutdown_token.is_cancelled() {
+            return Err(BoxliteError::Stopped(
+                "Cannot finish box provisioning: runtime has been shut down".into(),
+            ));
         }
 
         let engine_kind = options.advanced.vmm.unwrap_or_default();
@@ -3078,6 +3402,10 @@ impl RuntimeImpl {
                 crate::volumes::VolumeReferenceMode::CanonicalId,
                 clone_dependency,
                 restore_key,
+                Some(PendingProvisionGuard::new(Arc::clone(
+                    &self.pending_provisions,
+                ))),
+                Some(published_tx),
             )
             .await
         {
@@ -3100,24 +3428,6 @@ impl RuntimeImpl {
             return Err(e);
         }
 
-        if let Some(intent) = backing_intent {
-            let dependencies = self.base_disk_mgr.dependencies();
-            if let Err(error) = dependencies.commit(intent) {
-                tracing::error!(
-                    box_id = %box_id,
-                    %error,
-                    "Clone box was persisted but its backing intent could not be committed; retaining it for recovery"
-                );
-                if let Err(reconcile_error) = dependencies.reconcile_intent(intent) {
-                    tracing::warn!(
-                        box_id = %box_id,
-                        %reconcile_error,
-                        "Could not reconcile persisted clone backing intent; startup recovery will retry"
-                    );
-                }
-            }
-        }
-
         self.get(box_id.as_str()).await?.ok_or_else(|| {
             BoxliteError::Internal("Provisioned box not found after persist".to_string())
         })
@@ -3132,6 +3442,8 @@ impl RuntimeImpl {
         mode: crate::volumes::VolumeReferenceMode,
         clone_dependency: Option<CloneDependency>,
         restore_key: Option<String>,
+        pending_provision: Option<PendingProvisionGuard>,
+        provision_published: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> BoxliteResult<()> {
         let id = self.lock_manager.allocate()?;
         if let Err(e) = self.disk_lock_manager.allocate_and_retrieve(id) {
@@ -3145,15 +3457,21 @@ impl RuntimeImpl {
         let runtime = Arc::clone(self);
         let mut persisted_config = config.clone();
         let state_for_persist = state.clone();
-        let (base_disk_id, source_admission) = clone_dependency
+        let (base_disk_id, source_admission, backing_intent) = clone_dependency
             .map(|dependency| {
                 (
                     Some(dependency.base_disk_id),
                     Some(dependency.source_admission),
+                    Some(dependency.backing_intent),
                 )
             })
-            .unwrap_or((None, None));
+            .unwrap_or((None, None, None));
+        let dependencies = self.base_disk_mgr.dependencies().clone();
         let persist_task = tokio::task::spawn_blocking(move || {
+            // Drop the Runtime Arc before decrementing the tracker, so
+            // shutdown cannot observe zero while the worker still holds the
+            // runtime home lock alive.
+            let _pending_provision = pending_provision;
             let _runtime = runtime;
             let _source_admission = source_admission;
             use crate::db::BoxOrigin;
@@ -3167,6 +3485,28 @@ impl RuntimeImpl {
                 mode,
                 origin,
             );
+            if result.is_ok() {
+                // Signal durable publication before intent finalization so a
+                // cancellation cannot remove an already-persisted Box. The
+                // pending intent is independently retried by startup recovery.
+                if let Some(published) = provision_published {
+                    let _ = published.send(());
+                }
+                if let Some(intent) = backing_intent
+                    && let Err(error) = dependencies.commit(intent)
+                {
+                    tracing::error!(
+                        %error,
+                        "Clone box was persisted but its backing intent could not be committed; retaining it for recovery"
+                    );
+                    if let Err(reconcile_error) = dependencies.reconcile_intent(intent) {
+                        tracing::warn!(
+                            %reconcile_error,
+                            "Could not reconcile persisted clone backing intent; startup recovery will retry"
+                        );
+                    }
+                }
+            }
             (persisted_config, result)
         });
         let (persisted_config, persist_result) = match persist_task.await {
@@ -6523,6 +6863,8 @@ mod tests {
                 crate::volumes::VolumeReferenceMode::CanonicalId,
                 None,
                 None,
+                None,
+                None,
             )
             .await
             .unwrap();
@@ -6593,6 +6935,8 @@ mod tests {
                 crate::volumes::VolumeReferenceMode::CanonicalId,
                 None,
                 None,
+                None,
+                None,
             )
             .await
             .unwrap();
@@ -6626,6 +6970,8 @@ mod tests {
                 &mut config_a,
                 &mut state_a,
                 crate::volumes::VolumeReferenceMode::CanonicalId,
+                None,
+                None,
                 None,
                 None,
             )

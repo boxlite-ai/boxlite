@@ -118,6 +118,35 @@ async fn shutdown_waits_for_pending_box_storage_cleanup_worker() {
 }
 
 #[tokio::test]
+async fn shutdown_waits_for_pending_box_provision() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let pending_move = PendingProvisionGuard::new(Arc::clone(&runtime.pending_provisions));
+    let worker = std::thread::spawn(move || {
+        let _pending_move = pending_move;
+        started_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .unwrap();
+
+    let runtime_for_shutdown = Arc::clone(&runtime);
+    let shutdown = tokio::spawn(async move { runtime_for_shutdown.shutdown(None).await });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(
+        !shutdown.is_finished(),
+        "shutdown returned before the provision move worker"
+    );
+
+    release_tx.send(()).unwrap();
+    shutdown.await.unwrap().unwrap();
+    worker.join().unwrap();
+}
+
+#[tokio::test]
 async fn shutdown_sync_waits_for_cleanup_worker_when_box_query_fails() {
     let home = TempDir::new_in("/tmp").unwrap();
     let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
@@ -148,6 +177,227 @@ async fn shutdown_sync_waits_for_cleanup_worker_when_box_query_fails() {
 
     release_tx.send(()).unwrap();
     shutdown.await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_sync_waits_for_pending_box_provision() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let pending_move = PendingProvisionGuard::new(Arc::clone(&runtime.pending_provisions));
+    let worker = std::thread::spawn(move || {
+        let _pending_move = pending_move;
+        started_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .unwrap();
+
+    let runtime_for_shutdown = Arc::clone(&runtime);
+    let shutdown = tokio::task::spawn_blocking(move || runtime_for_shutdown.shutdown_sync());
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(
+        !shutdown.is_finished(),
+        "sync shutdown returned before provision move worker"
+    );
+
+    release_tx.send(()).unwrap();
+    shutdown.await.unwrap();
+    worker.join().unwrap();
+}
+
+#[tokio::test]
+async fn failed_clone_intent_retarget_cleans_staging_and_intent() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
+    let staging = TempDir::new_in(runtime.layout.boxes_dir()).unwrap();
+    let staged_child = staging.path().join("disks/disk.qcow2");
+    std::fs::create_dir_all(staged_child.parent().unwrap()).unwrap();
+    std::fs::write(&staged_child, b"staged child").unwrap();
+    let staging_path = staging.path().to_path_buf();
+    let backing = runtime.layout.bases_dir().join("unregistered.qcow2");
+    let dependencies = runtime.base_disk_mgr.dependencies();
+    let backing_intent = dependencies.begin(&staged_child, &backing).unwrap();
+    dependencies.invalidate().unwrap();
+
+    let lock_id = runtime.lock_manager.allocate().unwrap();
+    let locker = runtime.lock_manager.retrieve(lock_id).unwrap();
+    let source_admission = Arc::new(crate::lock::OwnedLockGuard::new_async(locker).await);
+    let result = runtime
+        .provision_box(
+            staging_path.clone(),
+            None,
+            BoxOptions::default(),
+            None,
+            None,
+            Some(CloneDependency {
+                base_disk_id: crate::BaseDiskIDMint::mint(),
+                source_admission,
+                backing_intent,
+                staging_guard: Some(staging),
+            }),
+        )
+        .await;
+
+    assert!(result.is_err());
+    assert!(!staging_path.exists());
+    dependencies
+        .initialize_from_filesystem(&runtime.layout.boxes_dir(), &runtime.layout.bases_dir())
+        .unwrap();
+    assert!(!dependencies.has_dependents(&backing).unwrap());
+}
+
+#[tokio::test]
+async fn abandoned_provision_move_cleans_unpublished_home_and_intent() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
+    let staging = TempDir::new_in(runtime.layout.boxes_dir()).unwrap();
+    let staged_child = staging.path().join("disks/disk.qcow2");
+    std::fs::create_dir_all(staged_child.parent().unwrap()).unwrap();
+    std::fs::write(&staged_child, b"staged child").unwrap();
+
+    let box_home = runtime.layout.boxes_dir().join("unpublished-box");
+    let final_child = box_home.join("disks/disk.qcow2");
+    let backing = runtime.layout.bases_dir().join("unregistered.qcow2");
+    let dependencies = runtime.base_disk_mgr.dependencies().clone();
+    let intent = dependencies.begin(&staged_child, &backing).unwrap();
+    dependencies.retarget(intent, &final_child).unwrap();
+
+    let (move_done_tx, move_done_rx) = tokio::sync::oneshot::channel();
+    let (published_tx, published_rx) = tokio::sync::oneshot::channel();
+    let monitor = spawn_provision_cleanup_monitor(
+        Arc::clone(&runtime._runtime_lock),
+        PendingProvisionGuard::new(Arc::clone(&runtime.pending_provisions)),
+        box_home.clone(),
+        staging.path().to_path_buf(),
+        dependencies.clone(),
+        Some(intent),
+        move_done_rx,
+        published_rx,
+    );
+
+    std::fs::rename(staging.path(), &box_home).unwrap();
+    move_done_tx.send(()).unwrap();
+    drop(published_tx); // Simulate cancellation before the DB row is published.
+    monitor.await.unwrap();
+
+    assert!(!box_home.exists());
+    assert!(!dependencies.has_dependents(&backing).unwrap());
+}
+
+#[tokio::test]
+async fn cancelled_provision_waiter_does_not_cancel_box_persistence() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
+    let staging = TempDir::new_in(runtime.layout.boxes_dir()).unwrap();
+    let staging_path = staging.path().to_path_buf();
+    let name = "cancelled-provision-waiter".to_owned();
+    let runtime_for_provision = Arc::clone(&runtime);
+    let provision = tokio::spawn(async move {
+        runtime_for_provision
+            .provision_box(
+                staging_path,
+                Some(name),
+                BoxOptions::default(),
+                None,
+                None,
+                None,
+            )
+            .await
+    });
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let pending = *runtime
+            .pending_provisions
+            .count
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if pending > 0
+            || runtime
+                .box_manager
+                .box_by_name("cancelled-provision-waiter")
+                .unwrap()
+                .is_some()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "provisioning did not start"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    provision.abort();
+    let _ = provision.await;
+    runtime
+        .wait_pending_provisions_async(Some(deadline))
+        .await
+        .unwrap();
+    assert!(
+        runtime
+            .box_manager
+            .box_by_name("cancelled-provision-waiter")
+            .unwrap()
+            .is_some(),
+        "dropping the caller must not abandon a staged Box"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_clone_waiter_finishes_staged_clone_with_committed_backing() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
+    let source = create(&runtime).await;
+    let (source_config, _) = runtime.box_manager.box_by_id(source.id()).unwrap().unwrap();
+    let source_disk = source_config.box_home.join("disks/disk.qcow2");
+    crate::disk::Qcow2Helper::create_disk(&source_disk, true)
+        .unwrap()
+        .leak();
+
+    let gate = Arc::new(ProvisionMoveTestGate::new());
+    *runtime
+        .provision_move_test_gate
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(Arc::clone(&gate));
+    let clone_name = "cancelled-clone-waiter".to_owned();
+    let clone =
+        tokio::spawn(async move { source.clone_box(Default::default(), Some(clone_name)).await });
+
+    gate.started.notified().await;
+    clone.abort();
+    let _ = clone.await;
+    gate.resume.notify_one();
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    runtime
+        .wait_pending_provisions_async(Some(deadline))
+        .await
+        .unwrap();
+    let (clone_config, _) = runtime
+        .box_manager
+        .box_by_name("cancelled-clone-waiter")
+        .unwrap()
+        .expect("the clone must persist after its waiter is cancelled");
+    let child_disk = clone_config.box_home.join("disks/disk.qcow2");
+    let dependencies = runtime.base_disk_mgr.dependencies();
+    let backing = std::path::PathBuf::from(
+        crate::disk::read_backing_file_path(&child_disk)
+            .unwrap()
+            .expect("clone overlay must keep its backing path"),
+    );
+    assert_eq!(
+        dependencies.backing_for_child(&child_disk).unwrap(),
+        Some(backing)
+    );
+    assert_eq!(runtime.box_manager.all_boxes(true).unwrap().len(), 2);
+    *runtime
+        .provision_move_test_gate
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = None;
 }
 
 #[tokio::test]
