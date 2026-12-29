@@ -45,7 +45,7 @@ BoxLite keeps boxes, images, and its database under its home directory, `~/.boxl
 │       └── _data/             # Payload exposed to boxes over virtio-fs
 ├── db/
 │   └── boxlite.db             # SQLite: boxes, images, base disks, snapshots
-├── locks/                     # Per-box lifecycle lock files
+├── locks/                     # Fallback location for per-box locks
 │   ├── <id>                   # Persisted box lock ID
 │   └── disk/
 │       └── <id>               # Disk operations, same ID in a separate namespace
@@ -54,6 +54,10 @@ BoxLite keeps boxes, images, and its database under its home directory, `~/.boxl
 ├── credentials.toml           # Credentials from boxlite auth login
 └── .lock                      # Runtime lock file (prevents multiple instances)
 ```
+
+On Linux, the Runtime prefers a private directory on a writable `/dev/shm`
+tmpfs for [per-box locks](../contributing/architecture/README.md#readerwriter-locks).
+The runtime-wide `.lock` stays in the home directory.
 
 Named volumes keep resource identity outside `_data`, so guest writes cannot alter their own id or
 creation metadata. Box configuration stores only the canonical volume id and mount declaration, not
@@ -124,6 +128,11 @@ two archive types use separate manifest formats and version namespaces; see
 BoxLite keeps box configuration and state (`box_config`, `box_state`), the image index
 (`image_index`), base disks (`base_disk`), and snapshots in one SQLite database. There are no
 per-box configuration files.
+
+Box lookup checks the exact ID, then the exact name, then an unambiguous ID prefix.
+SQLite uses the `box_config` primary key and unique name index for non-empty
+lookups. Named creation checks the exact name only. ID-only and existence
+checks require a matching `box_state` row and skip JSON decoding.
 
 **Location:** `~/.boxlite/db/boxlite.db`
 

@@ -252,7 +252,7 @@ impl BoxSockets {
 /// directory (not a symlink) owned by us; group/other permission bits are
 /// repaired; anything else is a loud error (a squatted parent is a denial of
 /// service, never a redirection).
-fn ensure_owned_private_dir(dir: &Path) -> BoxliteResult<()> {
+pub(crate) fn ensure_owned_private_dir(dir: &Path) -> BoxliteResult<()> {
     use std::os::unix::fs::DirBuilderExt;
     match std::fs::DirBuilder::new().mode(0o700).create(dir) {
         Ok(()) => return Ok(()),
