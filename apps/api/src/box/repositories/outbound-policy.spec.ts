@@ -52,6 +52,42 @@ function fixture() {
 }
 
 describe('outbound policy persistence', () => {
+  it.each([
+    ['enabled', 0],
+    ['enabled', 1],
+    ['disabled', 0],
+    ['disabled', 1],
+  ] as const)('checks Runtime clear space after %s (%i bytes over)', async (mode, over) => {
+    const { repository, box, execute } = fixture()
+    box.outboundAllowNet = Array(4092).fill('a.example.org')
+    const previous = { mode: 'enabled', allow_net: box.outboundAllowNet }
+    const clearSize = () => Buffer.byteLength(JSON.stringify({ ...previous, deny_net: [] }))
+    box.outboundAllowNet[0] += 'x'.repeat(65536 + over - clearSize())
+    expect(clearSize()).toBe(65536 + over)
+    expect(Buffer.byteLength(JSON.stringify({ outbound: previous }))).toBeLessThanOrEqual(65536)
+    const apply = jest.fn().mockResolvedValue(undefined)
+    execute.mockRejectedValueOnce(new Error('save failed'))
+    const policy = { mode, allow_net: mode === 'enabled' ? ['allowed.example'] : [] }
+    const result = repository.replaceOutbound('box1', 'org1', policy, apply)
+    await expect(result).rejects.toThrow(over ? 'live policy is uncertain' : 'save failed')
+    expect(apply).toHaveBeenCalledTimes(over ? 1 : 2)
+    expect(box.outboundAllowNet).toEqual(previous.allow_net)
+    if (!over) expect(apply).toHaveBeenLastCalledWith(box, previous)
+  })
+
+  it.each(['enabled', 'disabled'] as const)('does not replay an oversized predecessor after %s', async (mode) => {
+    const { repository, box, execute } = fixture()
+    const installed = Array(18000).fill('api.example.com')
+    box.outboundAllowNet = installed
+    const apply = jest.fn().mockResolvedValue(undefined)
+    const policy = { mode, allow_net: mode === 'enabled' ? ['allowed.example'] : [] }
+    execute.mockRejectedValueOnce(new Error('save failed'))
+    await expect(repository.replaceOutbound('box1', 'org1', policy, apply)).rejects.toThrow('live policy is uncertain')
+    expect(apply).toHaveBeenCalledTimes(1)
+    expect(apply).toHaveBeenCalledWith(box, policy)
+    expect(box.outboundAllowNet).toEqual(installed)
+  })
+
   it('invalidates by identity alone when commit confirmation is lost', async () => {
     const { repository, manager, transaction, cache } = fixture()
     transaction.mockImplementationOnce(async (fn) => {

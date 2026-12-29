@@ -1695,14 +1695,18 @@ impl OutboundNetworkConfig {
         self.validate()?;
         let mut restore = self.clone();
         restore.deny_net.get_or_insert_default();
-        let bytes =
-            serde_json::to_vec(&restore).map_err(|e| BoxliteError::Internal(e.to_string()))?;
-        if bytes.len() > Self::WIRE_LIMIT {
+        restore.wire_body().map(|_| ())
+    }
+
+    pub(crate) fn wire_body(&self) -> BoxliteResult<String> {
+        let body =
+            serde_json::to_string(self).map_err(|e| BoxliteError::Internal(e.to_string()))?;
+        if body.len() > Self::WIRE_LIMIT {
             return Err(BoxliteError::InvalidArgument(
-                "outbound policy exceeds 64 KiB including restoration".into(),
+                "outbound policy is too large".into(),
             ));
         }
-        Ok(())
+        Ok(body)
     }
 
     pub fn validate(&self) -> BoxliteResult<()> {
@@ -1711,11 +1715,6 @@ impl OutboundNetworkConfig {
             ("allow_net", self.allow_net.as_slice()),
             ("deny_net", self.deny_net.as_deref().unwrap_or_default()),
         ] {
-            if rules.len() > 64 {
-                return Err(BoxliteError::InvalidArgument(format!(
-                    "{field} exceeds 64 rules"
-                )));
-            }
             for rule in rules {
                 if !valid_outbound_rule(rule.trim()) {
                     return Err(BoxliteError::InvalidArgument(format!(
@@ -3305,7 +3304,7 @@ mod tests {
     /// box keeps an allowlist that can never be re-sent or rolled back to.
     /// Start and import keep accepting them, so older saved boxes still run.
     #[test]
-    fn outbound_contract_and_rule_count() {
+    fn outbound_contract_and_long_lists() {
         let cases: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../tests/fixtures/outbound/contract-v1.json"
         ))
@@ -3325,7 +3324,14 @@ mod tests {
                 let policy: OutboundNetworkConfig =
                     serde_json::from_value(serde_json::json!({"mode": "enabled", (field): rules}))
                         .unwrap();
-                assert_eq!(policy.validate().is_ok(), n <= 64);
+                policy.validate_write().unwrap();
+                let mut invalid = policy;
+                invalid
+                    .deny_net
+                    .as_mut()
+                    .unwrap_or(&mut invalid.allow_net)
+                    .push("*.".into());
+                assert!(invalid.validate_write().is_err());
             }
         }
     }

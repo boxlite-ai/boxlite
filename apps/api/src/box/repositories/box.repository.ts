@@ -37,7 +37,7 @@ import { registryProxyHost } from '../../registry/utils/registry-proxy.util'
 import { matchingCredential } from '../../registry/utils/matching-credential'
 import { parseImageRef, upstreamRefOf } from '../../image/utils/image-ref.util'
 import { storedDenies, EXTENDED_OUTBOUND } from '../utils/extended-outbound'
-import { OutboundPolicy } from '../runner-adapter/network-policy'
+import { canReplayOutbound, OutboundPolicy } from '../runner-adapter/network-policy'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION, BOX_CREATE_TIMEOUT_ERROR_REASON } from '../constants/box.constants'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
@@ -207,7 +207,10 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         if (rawUpdatedAt) box.updatedAt = rawUpdatedAt
       } catch (error) {
         try {
-          if (box.outboundDenyNet == null && previous.allow_net.some((rule) => rule.includes(':'))) {
+          if (
+            !canReplayOutbound(previous) ||
+            (box.outboundDenyNet == null && previous.allow_net.some((rule) => rule.includes(':')))
+          ) {
             throw new Error('Cannot safely replay historical allow rules')
           }
           await apply(box, previous)

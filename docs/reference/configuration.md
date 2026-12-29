@@ -50,7 +50,7 @@ Structured network configuration for outbound connectivity.
 **Shape:**
 - `mode`: `"enabled"` or `"disabled"`
 - `allow_net` lists destinations to allow when outbound is enabled.
-- `deny_net` lists destinations to block. Each list accepts up to 64 entries, counting duplicates.
+- `deny_net` lists destinations to block.
 
 **Notes:**
 - `"enabled"` gives the guest outbound connectivity.

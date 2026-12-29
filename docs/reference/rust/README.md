@@ -1652,8 +1652,8 @@ pub enum NetworkSpec {
 }
 ```
 
-Creation and `update_outbound` accept up to 64 entries per list. Use IPv4 or
-IPv6 addresses, CIDRs, exact ASCII hostnames or subdomain wildcards, optionally
+For creation and `update_outbound`, use IPv4 or IPv6 addresses, CIDRs,
+exact ASCII hostnames or subdomain wildcards, optionally
 with a port from 1 to 65535. Bracket IPv6 when adding a port, as in `[2001:db8::1]:443`.
 
 A deny overrides an allow, including a secret's TLS grant on port 443.

@@ -377,13 +377,7 @@ impl NetworkBackend for GvproxyBackend {
         config: &crate::runtime::options::OutboundNetworkConfig,
     ) -> BoxliteResult<()> {
         config.validate()?;
-        let body =
-            serde_json::to_string(config).map_err(|e| BoxliteError::Internal(e.to_string()))?;
-        if body.len() > crate::runtime::options::OutboundNetworkConfig::WIRE_LIMIT {
-            return Err(BoxliteError::InvalidArgument(
-                "outbound policy exceeds 64 KiB".into(),
-            ));
-        }
+        let body = config.wire_body()?;
         let mut unconfirmed = false;
         let result = Self::exchange(
             &self.control_socket_path,

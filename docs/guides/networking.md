@@ -75,7 +75,7 @@ boxlite inspect mybox
 | --- | --- |
 | Replacement | Repeat `--allow-net` and `--deny-net` once per rule. Use `--clear-deny-net` alone for the deny list on updates. |
 | Default list | Omit `--allow-net` to replace with an empty list. |
-| Rules | Up to 64 entries per list, including duplicates. Use hostnames, wildcard subdomains, IP addresses or CIDRs, optionally with a port. |
+| Rules | Use hostnames, wildcard subdomains, IP addresses or CIDRs, optionally with a port. |
 | Invalid combinations | Reject inbound allowlists, disabled outbound with any `--allow-net`, and empty rules such as `''`. |
 | Local/serve outbound | Requires a running box created with networking enabled. |
 | Local inbound | Unsupported; inbound visibility is enforced by the cloud proxy. |
@@ -263,11 +263,7 @@ the outbound PUT. Read saved rules in Box details or `Network.Outbound.DenyNet`
 in CLI inspect. An ordinary explicit clear can return `[]` on PUT and omit
 the field in saved details.
 
-The replacement and its rollback each have a 65,536-byte JSON limit.
-A policy omitting the deny list must fit in 65,522 bytes to leave room
-for an explicit clear on rollback.
-
-Each list accepts up to 64 entries, counting duplicates. Specify an address, CIDR, ASCII hostname or subdomain wildcard such as `*.example.org`.
+In either list, specify an address, CIDR, ASCII hostname or subdomain wildcard such as `*.example.org`.
 An optional port ranges from 1 to 65535.
 
 Bracket IPv6 when adding a port, as in `[2001:db8::/32]:443`. Parsing IPv6 rules does not enable guest IPv6.

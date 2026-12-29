@@ -30,8 +30,8 @@ func TestOutboundPolicyWire(t *testing.T) {
 			t.Fatal(err)
 		}
 		*target = append(*target, "other.org")
-		if p.Validate() == nil {
-			t.Errorf("accepted 65 %s rules", list)
+		if err := p.Validate(); err != nil {
+			t.Errorf("rejected 65 %s rules: %v", list, err)
 		}
 	}
 	for _, p := range []OutboundNetworkPolicy{{Mode: "unknown"}, {Mode: "disabled", AllowNet: []string{"example.org"}}} {

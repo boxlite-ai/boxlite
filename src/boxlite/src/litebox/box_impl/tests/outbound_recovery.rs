@@ -146,7 +146,7 @@ async fn replace_installed_rules(rules: Vec<String>, valid_new_rules: bool) {
     attach_test_vm(&coordinator, original, &backend);
     let installed = backend.outbound().await.unwrap();
     assert_eq!(installed.allow_net, rules);
-    assert_eq!(installed.validate().is_ok(), valid_new_rules);
+    assert_eq!(installed.validate_write().is_ok(), valid_new_rules);
     let disabled = OutboundNetworkConfig {
         mode: NetworkMode::Disabled,
         ..Default::default()
@@ -1301,6 +1301,50 @@ async fn outbound_creation_and_update_reserve_room_for_restoration() {
         assert_eq!(backend.0.lock().unwrap().writes.len(), writes);
         assert_eq!(backend.outbound().await.unwrap(), policy);
         check_details(bx, &saved).await;
+    }
+}
+
+#[tokio::test]
+async fn outbound_oversized_predecessor_does_not_block_replacement_or_disable() {
+    for candidate in [
+        disabled(),
+        OutboundNetworkConfig {
+            allow_net: vec!["example.org".into()],
+            ..Default::default()
+        },
+    ] {
+        for fail in [false, true] {
+            let (fixture, backend) = recording_box().await;
+            let bx = &fixture.box_impl;
+            let saved = OutboundNetworkConfig::default();
+            bx.update_outbound(saved.clone()).await.unwrap();
+            {
+                let mut proxy = backend.0.lock().unwrap();
+                proxy.live.allow_net = vec!["api.example.com".into(); 18_000];
+                proxy.writes.clear();
+            }
+            if fail {
+                reject_save(bx);
+            }
+            let result = bx.update_outbound(candidate.clone()).await;
+            if fail {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("live policy is uncertain")
+                );
+                check_details(bx, &saved).await;
+            } else {
+                result.unwrap();
+                check_details(bx, &candidate).await;
+            }
+            assert_eq!(backend.outbound().await.unwrap(), candidate);
+            assert_eq!(
+                backend.0.lock().unwrap().writes.as_slice(),
+                std::slice::from_ref(&candidate)
+            );
+        }
     }
 }
 

@@ -4588,7 +4588,6 @@ components:
         allow_net:
           deprecated: true
           type: array
-          maxItems: 64
           items:
             type: string
           description: |
@@ -4609,7 +4608,6 @@ components:
             omits the interface. A runtime update suspends traffic on the existing interface.
         allow_net:
           type: array
-          maxItems: 64
           items:
             type: string
           description: |
@@ -4623,12 +4621,11 @@ components:
             unless an IP or CIDR rule covers it.
         deny_net:
           type: array
-          maxItems: 64
           items:
             type: string
           description: |
-            Denials override allows and secret grants for new flows. Both lists
-            accept up to 64 entries. On PUT include existing denials or send
+            Denials override allows and secret grants for new flows.
+            On PUT include existing denials or send
             an empty array to clear them. Omitting a saved nonempty list fails.
 
     InboundNetworkSpec:

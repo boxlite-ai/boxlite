@@ -125,9 +125,16 @@ async fn exercise(fault: &str) {
     check(&bx, &prior, true).await;
     match fault {
         "invalid" => {
-            bx.network().update_outbound(next.clone()).await.unwrap();
-            check(&bx, &next, false).await;
-            for rules in [vec![neighbor.rule(); 65], vec!["example.org:65536".into()]] {
+            let mut rules = vec!["203.0.113.7".to_string(); 128];
+            rules.push(target.rule());
+            let long = Policy {
+                deny_net: Some(rules.clone()),
+                ..Default::default()
+            };
+            bx.network().update_outbound(long.clone()).await.unwrap();
+            check(&bx, &long, false).await;
+            rules.push("example.org:65536".into());
+            for rules in [vec![neighbor.rule(); 10_000], rules] {
                 let bad = Policy {
                     deny_net: Some(rules),
                     ..Default::default()
@@ -136,7 +143,7 @@ async fn exercise(fault: &str) {
                     bx.network().update_outbound(bad).await,
                     Err(boxlite::BoxliteError::InvalidArgument(_))
                 ));
-                check(&bx, &next, false).await;
+                check(&bx, &long, false).await;
             }
         }
         "busy" => {

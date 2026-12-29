@@ -5,7 +5,6 @@
  */
 import { isIPv4, isIPv6 } from 'net'
 
-export const MAX_NETWORK_ALLOW_LIST_ENTRIES = 64
 export const DISABLED_OUTBOUND_RULES_ERROR = 'disabled outbound cannot include allow_net'
 
 // Field validators handle types and rule syntax; this checks their combination.
@@ -19,13 +18,8 @@ const HOSTNAME_LABEL_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/
 /**
  * Validates network allow list entries accepted by the Box API/core contract:
  * IPs, CIDRs, exact and wildcard names with optional destination ports.
- * Count before normalizing so repeated entries cannot evade the limit.
  */
 export function validateNetworkAllowList(allowNet: string[]): void {
-  if (allowNet.length > MAX_NETWORK_ALLOW_LIST_ENTRIES) {
-    throw new Error(`Network allow list cannot contain more than ${MAX_NETWORK_ALLOW_LIST_ENTRIES} networks`)
-  }
-
   for (const network of allowNet) {
     if (!isValidNetworkAllowEntry(network)) {
       throw new Error(

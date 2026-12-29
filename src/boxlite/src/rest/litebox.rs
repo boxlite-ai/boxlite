@@ -790,7 +790,7 @@ impl BoxNetworkBackend for RestBox {
     }
 
     async fn update_outbound(&self, config: OutboundNetworkConfig) -> BoxliteResult<()> {
-        config.validate()?;
+        config.validate_write()?;
         self.client
             .put_no_content(
                 &format!("/boxes/{}/network/outbound", self.box_id_str()),
@@ -1968,6 +1968,10 @@ mod tests {
             &Default::default(),
         );
         for policy in [
+            OutboundNetworkConfig {
+                allow_net: vec![format!("example.org{}", " ".repeat(65536))],
+                ..Default::default()
+            },
             OutboundNetworkConfig {
                 deny_net: Some(vec!["example.com:0".into()]),
                 ..Default::default()

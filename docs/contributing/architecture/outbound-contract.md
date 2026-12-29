@@ -124,7 +124,7 @@ For HTTP/2 fixture concurrency, `http2.Transport` owns connection pooling and st
 Denying `example.org:443` blocks UDP on port 443 even to other destinations, because UDP supplies no hostname.
 It also blocks TCP on that port when inspection cannot establish a name.
 
-On replacement, gvproxy accepts up to 64 rules per list and checks denials before grants, including the port when specified.
+On replacement, gvproxy checks denials before grants, including the port when specified.
 TCP can use TLS SNI or an HTTP Host header as evidence for a hostname rule.
 UDP has no such evidence, so a hostname denial blocks UDP on every port it covers.
 
@@ -308,9 +308,6 @@ Check that both IP families preserve ownership through fragmentation and that qu
 Use `mode`, `allow_net` and `deny_net` for [outbound policies](../../guides/networking.md#reading-and-editing-rules).
 An omitted allowlist means empty, and disabled mode rejects nonempty allows.
 
-Replacements and startup policies with an explicit `deny_net` accept up to 64 rules per list.
-Legacy startup arrays bypass this count check.
-
 Node callers must supply arrays when setting `allowNet` or `denyNet`. Passing
 `null` is invalid. Go rejects embedded NUL bytes and invalid UTF-8 in either
 list before converting creation options to C strings.
@@ -414,9 +411,9 @@ saved override distinct from the request. The run, control evidence and prior
 override must all match to confirm that the write did not take effect.
 
 Confirmed non-application or a failure before statement execution permits one
-attempt to restore the previous live policy. Startup rules may exceed the
-64 KiB write limit or use a spelling outside the write grammar. Reading
-installed rules uses a bound derived from trusted startup configuration.
+attempt to restore the previous live policy. An installed policy that cannot
+be replayed can still be replaced or disabled. If persistence fails after
+such a change, report the live policy as uncertain.
 
 A failed confirmation or ambiguous execution result can leave live and saved
 rules different. A late request or compensation can overwrite another update.

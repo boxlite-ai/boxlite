@@ -7,7 +7,6 @@
 import { BadRequestException, Logger } from '@nestjs/common'
 import { Transform, Type, plainToInstance } from 'class-transformer'
 import {
-  ArrayMaxSize,
   ArrayNotEmpty,
   IsDefined,
   IsNotEmpty,
@@ -35,7 +34,6 @@ import {
   DISABLED_OUTBOUND_RULES_ERROR,
   hasDisabledOutboundRules,
   isValidNetworkAllowEntry,
-  MAX_NETWORK_ALLOW_LIST_ENTRIES,
 } from '../../box/utils/network-validation.util'
 
 const logger = new Logger('CreateBoxDto')
@@ -90,7 +88,6 @@ export class OutboundNetworkSpecDto {
 
   @ValidateIf((_, value) => value !== undefined)
   @IsArray()
-  @ArrayMaxSize(MAX_NETWORK_ALLOW_LIST_ENTRIES)
   @IsString({ each: true })
   @Validate(IsNetworkAllowEntryConstraint, { each: true })
   @Validate(IsOutboundPolicyCombinationConstraint)
@@ -98,7 +95,6 @@ export class OutboundNetworkSpecDto {
 
   @ValidateIf((_, value) => value !== undefined)
   @IsArray()
-  @ArrayMaxSize(MAX_NETWORK_ALLOW_LIST_ENTRIES)
   @IsString({ each: true })
   @Validate(IsNetworkAllowEntryConstraint, { each: true })
   deny_net?: string[]

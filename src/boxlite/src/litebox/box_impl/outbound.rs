@@ -186,12 +186,12 @@ async fn restore_outbound(
     error: BoxliteError,
 ) -> BoxliteError {
     // Replaying an unmarked legacy port as a strict grant can open a different port.
-    if let Some(mut prior) =
-        previous.filter(|p| p.validate().is_ok() && (p.deny_net.is_some() || p.valid_legacy()))
-    {
-        if clear_denies {
-            prior.deny_net.get_or_insert_default();
-        }
+    let mut replay =
+        previous.filter(|p| p.validate().is_ok() && (p.deny_net.is_some() || p.valid_legacy()));
+    if clear_denies && let Some(prior) = replay.as_mut() {
+        prior.deny_net.get_or_insert_default();
+    }
+    if let Some(prior) = replay.filter(|p| p.wire_body().is_ok()) {
         match backend.set_outbound(&prior).await {
             Ok(()) => return error,
             Err(BoxliteError::Network(reason)) if reason == NATIVE_REJECTED => {

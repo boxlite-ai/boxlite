@@ -83,9 +83,6 @@ func (p OutboundNetworkPolicy) Matches(info *boxlite.NetworkInfo) bool {
 }
 
 func (p OutboundNetworkPolicy) Validate() error {
-	if len(p.AllowNet) > 64 || len(p.DenyNet) > 64 {
-		return errdefs.ErrInvalidArgument.WithMessage("too many outbound rules")
-	}
 	if p.Mode != boxlite.NetworkModeEnabled && p.Mode != boxlite.NetworkModeDisabled {
 		return errdefs.ErrInvalidArgument.WithMessage("invalid outbound mode")
 	}

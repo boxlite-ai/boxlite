@@ -27,11 +27,10 @@ describe('network allow list validation', () => {
     ).not.toThrow()
   })
 
-  it('counts all 64 rules before normalization', () => {
-    const entries = Array(64).fill('*.example.com:443')
+  it('validates every rule in long lists, including repeated entries', () => {
+    const entries = Array(128).fill('*.example.com:443')
     expect(() => validateNetworkAllowList(entries)).not.toThrow()
-    expect(() => validateNetworkAllowList([...entries, 'a.com'])).toThrow('more than 64 networks')
-    expect(() => validateNetworkAllowList([' '])).toThrow('Invalid network allow list entry')
+    expect(() => validateNetworkAllowList([...entries, ' '])).toThrow('Invalid network allow list entry')
   })
 
   it.each(['[2001:db8::/64]:53', '192.0.2.0/24:443', '::ffff:192.0.2.8/96', 'example.org:65535'])(

@@ -440,7 +440,7 @@ impl<S> crate::CreateBoxOptions<S> {
     /// types (`CreateBoxRequest::from_options`), in `boxlite serve`
     /// (`src/cli/src/commands/serve/types.rs`), and in the spec.
     fn sanitize_remote(&self) -> BoxliteResult<()> {
-        self.outbound_config().validate()?;
+        self.outbound_config().validate_write()?;
         // The server validates CPU quota support on its execution host.
         self.cpu_count()?;
         if self.max_cpus.is_some() {
@@ -3050,14 +3050,19 @@ mod tests {
     #[tokio::test]
     async fn outbound_create_rejects_invalid_exclusions_before_rest_dispatch() {
         let runtime = RestRuntime::new(&BoxliteRestOptions::new("http://localhost:1")).unwrap();
-        let options = BoxOptions {
-            deny_net: Some(vec!["example.com:65536".into()]),
-            ..Default::default()
-        };
-        assert!(matches!(
-            RuntimeBackend::create(&runtime, options.into_entries(), None).await,
-            Err(BoxliteError::InvalidArgument(_))
-        ));
+        for rule in [
+            "example.com:65536".into(),
+            format!("example.org{}", " ".repeat(65536)),
+        ] {
+            let options = BoxOptions {
+                deny_net: Some(vec![rule]),
+                ..Default::default()
+            };
+            assert!(matches!(
+                RuntimeBackend::create(&runtime, options.into_entries(), None).await,
+                Err(BoxliteError::InvalidArgument(_))
+            ));
+        }
     }
 
     #[tokio::test]
