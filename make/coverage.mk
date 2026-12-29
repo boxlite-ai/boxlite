@@ -9,17 +9,28 @@ COVERAGE_REPORT_ARGS = --ignore-filename-regex '(^|/)(src/deps/[^/]+/vendor|src/
 # first drops profiles left by earlier runs, which would otherwise be merged
 # in and inflate the numbers. As in test:unit:rust, every pass runs even when
 # an earlier one fails, and the recipe exits non-zero if any pass failed.
+#
+# RUST_UNIT_PASSES picks the passes, so two hosts can share one suite: CI runs
+# `vmm` on an arm64 Mac and the others on an x86_64 Mac. `all` runs each one.
+RUST_UNIT_PASS_NAMES := core shared vmm rest runtime cli bindings guest
+RUST_UNIT_PASSES ?= all
+rust_unit_pass = case " $(RUST_UNIT_PASSES) " in *" all "*|*" $(1) "*) true ;; *) false ;; esac
+
 define run_unit_coverage
+	@for pass in $(RUST_UNIT_PASSES); do \
+		case " all $(RUST_UNIT_PASS_NAMES) " in *" $$pass "*) ;; *) echo "Unknown RUST_UNIT_PASSES entry: $$pass" >&2; exit 2 ;; esac; \
+	done; \
+	test -n "$(strip $(RUST_UNIT_PASSES))" || { echo "RUST_UNIT_PASSES is empty" >&2; exit 2; }
 	@cargo llvm-cov clean --workspace
 	@rc=0; \
-	$(RUST_UNIT_ENV) cargo llvm-cov nextest --no-report --no-tests=warn $(NEXTEST_PROFILE_FLAG) $(RUST_UNIT_CORE_ARGS) $(NEXTEST_FILTER) || rc=$$?; \
-	cargo llvm-cov nextest --no-report --no-tests=warn $(NEXTEST_PROFILE_FLAG) $(RUST_UNIT_SHARED_ARGS) $(NEXTEST_FILTER) || rc=$$?; \
-	cargo llvm-cov nextest --no-report --no-tests=warn $(NEXTEST_PROFILE_FLAG) $(RUST_UNIT_VMM_ARGS) $(NEXTEST_FILTER) || rc=$$?; \
-	$(RUST_UNIT_ENV) cargo llvm-cov test --no-report $(RUST_UNIT_REST_ARGS) -- --test-threads=1 $(REST_CARGOTEST_FILTER) || rc=$$?; \
-	$(MAKE) coverage:runtime || rc=$$?; \
-	$(MAKE) coverage:cli || rc=$$?; \
-	$(MAKE) coverage:bindings || rc=$$?; \
-	if [ "$$(uname)" = Linux ]; then \
+	if $(call rust_unit_pass,core); then $(RUST_UNIT_ENV) cargo llvm-cov nextest --no-report --no-tests=warn $(NEXTEST_PROFILE_FLAG) $(RUST_UNIT_CORE_ARGS) $(NEXTEST_FILTER) || rc=$$?; fi; \
+	if $(call rust_unit_pass,shared); then cargo llvm-cov nextest --no-report --no-tests=warn $(NEXTEST_PROFILE_FLAG) $(RUST_UNIT_SHARED_ARGS) $(NEXTEST_FILTER) || rc=$$?; fi; \
+	if $(call rust_unit_pass,vmm); then cargo llvm-cov nextest --no-report --no-tests=warn $(NEXTEST_PROFILE_FLAG) $(RUST_UNIT_VMM_ARGS) $(NEXTEST_FILTER) || rc=$$?; fi; \
+	if $(call rust_unit_pass,rest); then $(RUST_UNIT_ENV) cargo llvm-cov test --no-report $(RUST_UNIT_REST_ARGS) -- --test-threads=1 $(REST_CARGOTEST_FILTER) || rc=$$?; fi; \
+	if $(call rust_unit_pass,runtime); then $(MAKE) coverage:runtime || rc=$$?; fi; \
+	if $(call rust_unit_pass,cli); then $(MAKE) coverage:cli || rc=$$?; fi; \
+	if $(call rust_unit_pass,bindings); then $(MAKE) coverage:bindings || rc=$$?; fi; \
+	if $(call rust_unit_pass,guest) && [ "$$(uname)" = Linux ]; then \
 		cargo llvm-cov nextest $(GUEST_RUNNER_CONFIG) --no-report --no-tests=fail $(NEXTEST_PROFILE_FLAG) -p boxlite-guest $(NEXTEST_FILTER) || rc=$$?; \
 	fi; \
 	exit $$rc

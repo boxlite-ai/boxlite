@@ -66,7 +66,10 @@ mod whp;
 
 // The exact complement of the three backend cfgs above: without this, a host with
 // no backend builds green into a library that exposes no VM operations.
+// `boxlite_no_vm_backend` is the one exception: build.rs sets it for an x86_64
+// Mac that only runs unit tests which never create a VM.
 #[cfg(not(any(
+    boxlite_no_vm_backend,
     all(target_os = "macos", target_arch = "aarch64"),
     all(
         target_os = "linux",

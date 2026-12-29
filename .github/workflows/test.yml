@@ -788,6 +788,29 @@ jobs:
       matrix:
         platform: ${{ fromJSON(needs.changes.outputs.darwin-arm64) }}
     permissions: *coverage-permissions
+    # Apple Silicon runs every pass for the queued release run. Otherwise it
+    # runs the hypervisor and VMM pass, and rust-macos-x86_64 runs the rest.
+    env:
+      RUST_UNIT_PASSES: ${{ needs.changes.outputs.is-release == 'true' && 'all' || 'vmm' }}
+    steps: *rust-test-steps
+
+  # No unit test here boots a VM, so the passes that do not need the arm64
+  # backend run on an x86_64 Mac. BOXLITE_NO_VM_BACKEND lets the hypervisor
+  # crate compile for that host, which has no backend.
+  rust-macos-x86_64:
+    name: Rust Tests (macOS x86_64 host)
+    needs: changes
+    if: >-
+      ${{ needs.changes.outputs.is-release != 'true' && github.event_name != 'merge_group' &&
+          needs.changes.outputs.rust == 'true' }}
+    runs-on: macos-15-intel
+    strategy:
+      matrix:
+        platform: ${{ fromJSON(needs.changes.outputs.darwin-arm64) }}
+    permissions: *coverage-permissions
+    env:
+      RUST_UNIT_PASSES: core shared rest runtime cli bindings
+      BOXLITE_NO_VM_BACKEND: "1"
     steps: *rust-test-steps
 
   rust-copy-vm:
@@ -879,7 +902,9 @@ jobs:
     name: Python Tests (${{ matrix.platform.target }} / Python ${{ matrix.python-version }})
     needs: changes
     if: ${{ needs.changes.outputs.python == 'true' }}
-    runs-on: &sdk-runner ${{ vars.BOXLITE_CI_DISABLE != 'true' && matrix.platform.os == 'ubuntu-latest' && 'boxlite' || matrix.platform.os }}
+    # The SDK unit tests build no native code, so their macOS rows use the
+    # x86_64 runner. The queued release run keeps them on Apple Silicon.
+    runs-on: &sdk-runner ${{ matrix.platform.os == 'macos-15' && needs.changes.outputs.is-release != 'true' && 'macos-15-intel' || vars.BOXLITE_CI_DISABLE != 'true' && matrix.platform.os == 'ubuntu-latest' && 'boxlite' || matrix.platform.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -1161,7 +1186,8 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             profile: debug
-          - os: macos-15
+          # The guest is cross-built and never run on the host, so any Mac CPU works.
+          - os: macos-15-intel
             target: aarch64-unknown-linux-musl
             profile: release
     permissions:
@@ -1581,6 +1607,7 @@ jobs:
       - build-test-runtime
       - rust
       - rust-macos
+      - rust-macos-x86_64
       - rust-copy-vm
       - serve-rest-e2e
       - python

@@ -38,6 +38,9 @@ function assertRunner(
   }
 }
 
+// macOS legs that never execute arm64 product code run on the x86_64 runner.
+const X86_64_MAC_JOBS = new Set(['lint.yml/clippy', 'test.yml/python', 'test.yml/node'])
+
 for (const [name, job, linuxRunner] of [
   ['lint.yml', 'clippy', 'boxlite-4vcpu-16gbmem-64gbdisk'],
   ['test.yml', 'build-test-guest', 'boxlite-4vcpu-16gbmem-64gbdisk'],
@@ -55,12 +58,28 @@ for (const [name, job, linuxRunner] of [
   test(`${name}/${job} switches only Linux x64 to hosted Ubuntu`, () => {
     const { platforms } = JSON.parse(readFileSync(join(REPO_ROOT, '.github/ci-config.json'), 'utf8'))
     const selection = workflow(name).jobs[job]['runs-on']
+    const needs = { changes: { outputs: { 'is-release': 'false' } } }
     for (const { os, target } of platforms) {
-      const expected = target === 'linux-x64-gnu' ? linuxRunner : os
-      assertRunner(selection, expected, { matrix: { os, platform: { os } }, inputs: {} })
+      const moved = target === 'darwin-arm64' && X86_64_MAC_JOBS.has(`${name}/${job}`)
+      const expected = target === 'linux-x64-gnu' ? linuxRunner : moved ? 'macos-15-intel' : os
+      assertRunner(selection, expected, { matrix: { os, platform: { os } }, inputs: {}, needs })
     }
   })
 }
+
+test('the queued release run keeps the SDK unit tests on Apple Silicon', () => {
+  const needs = { changes: { outputs: { 'is-release': 'true' } } }
+  for (const job of ['python', 'node']) {
+    const selection = workflow('test.yml').jobs[job]['runs-on']
+    assertRunner(selection, 'macos-15', { matrix: { platform: { os: 'macos-15' } }, needs })
+  }
+})
+
+test('the macOS guest artifacts row cross-builds on the x86_64 runner', () => {
+  const rows = workflow('test.yml').jobs.guest_artifacts.strategy.matrix.include
+  const mac = rows.filter((row: any) => row.os.startsWith('macos'))
+  assert.deepEqual(mac, [{ os: 'macos-15-intel', target: 'aarch64-unknown-linux-musl', profile: 'release' }])
+})
 
 for (const [name, job, runner] of [
   ['agent-tooling.yml', 'validate', 'boxlite'],
