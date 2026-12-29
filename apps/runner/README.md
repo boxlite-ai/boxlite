@@ -1660,7 +1660,9 @@ job from capturing the changed source again.
 #### Same Box migration
 
 Both Runners advertise `checkpoint-migration-v2` on heartbeat and poll.
-Startup replay declares the same capabilities on the individual job read.
+Startup replay sends the binary's capabilities on the job list and the
+individual job read. A replacement Runner needs the same migration protocol,
+mount options and outbound networking support as the job requires.
 
 A running Box first receives an `EXPORT_BOX` check with `checkImageAt`.
 The eventual drain stop rechecks the native disk ID, pin, mounts and target
