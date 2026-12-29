@@ -142,13 +142,43 @@ pub(crate) fn clear_aborted_checkpoint(box_id: &BoxID, checkpoint_dir: &std::pat
 /// data dir), where a plain `rename()` fails with "Invalid cross-device link".
 fn move_dir_cross_fs(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     match std::fs::rename(src, dst) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            sync_directory_tree(dst)?;
+            sync_parent_directory(src)?;
+            if src.parent() != dst.parent() {
+                sync_parent_directory(dst)?;
+            }
+            Ok(())
+        }
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
             copy_dir_recursive(src, dst)?;
-            std::fs::remove_dir_all(src)
+            sync_directory_tree(dst)?;
+            sync_parent_directory(dst)?;
+            std::fs::remove_dir_all(src).and_then(|()| sync_parent_directory(src))
         }
         Err(e) => Err(e),
     }
+}
+
+fn sync_parent_directory(path: &std::path::Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+fn sync_directory_tree(path: &std::path::Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let child = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            sync_directory_tree(&child)?;
+        } else if file_type.is_file() {
+            std::fs::File::open(child)?.sync_all()?;
+        }
+    }
+    std::fs::File::open(path)?.sync_all()
 }
 
 /// Recursively copy a directory tree, preserving symlinks as symlinks.
@@ -3093,28 +3123,39 @@ impl RuntimeImpl {
                                     .box_home
                                     .join("disks")
                                     .join(crate::disk::constants::filenames::CONTAINER_DISK);
-                                if !snapshot_disk.exists()
-                                    && container_disk.exists()
-                                    && !self
+                                if !snapshot_disk.exists() && container_disk.exists() {
+                                    let has_dependents = match self
                                         .base_disk_mgr
                                         .dependencies()
-                                        .has_dependents(&snapshot_disk)?
-                                {
-                                    self.base_disk_mgr
-                                        .dependencies()
-                                        .reconcile_child_from_disk(&container_disk)?;
-                                    match std::fs::remove_file(&marker) {
-                                        Ok(()) => {
-                                            std::fs::File::open(&box_config.box_home)?.sync_all()?
+                                        .has_dependents(&snapshot_disk)
+                                    {
+                                        Ok(has_dependents) => has_dependents,
+                                        Err(error) => {
+                                            tracing::error!(
+                                                path = %marker.display(),
+                                                %error,
+                                                "Cannot verify snapshot dependents; keeping marker until backing index is available"
+                                            );
+                                            continue;
                                         }
-                                        Err(error)
-                                            if error.kind() == std::io::ErrorKind::NotFound => {}
-                                        Err(error) => return Err(error.into()),
+                                    };
+                                    if !has_dependents {
+                                        self.base_disk_mgr
+                                            .dependencies()
+                                            .reconcile_child_from_disk(&container_disk)?;
+                                        match std::fs::remove_file(&marker) {
+                                            Ok(()) => std::fs::File::open(&box_config.box_home)?
+                                                .sync_all()?,
+                                            Err(error)
+                                                if error.kind() == std::io::ErrorKind::NotFound => {
+                                            }
+                                            Err(error) => return Err(error.into()),
+                                        }
+                                        tracing::info!(
+                                            path = %marker.display(),
+                                            "Removed stale snapshot marker for a deleted snapshot"
+                                        );
                                     }
-                                    tracing::info!(
-                                        path = %marker.display(),
-                                        "Removed stale snapshot marker for a deleted snapshot"
-                                    );
                                 }
                             }
                             if let Err(error) = crate::litebox::local_snapshot::recover_pending_snapshot_with_dependencies(

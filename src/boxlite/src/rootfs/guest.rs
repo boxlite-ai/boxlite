@@ -622,10 +622,63 @@ impl GuestRootfsManager {
 
         for record in &records {
             let base_path = PathBuf::from(record.base_path());
+            let lookup_path = match base_path.canonicalize() {
+                Ok(path) => path,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    match fs::symlink_metadata(&base_path) {
+                        Ok(metadata) if metadata.file_type().is_symlink() => {
+                            tracing::warn!(
+                                path = %base_path.display(),
+                                %error,
+                                "GC: preserving rootfs whose backing symlink cannot be resolved"
+                            );
+                            preserved_referenced += 1;
+                            continue;
+                        }
+                        Err(metadata_error)
+                            if metadata_error.kind() != std::io::ErrorKind::NotFound =>
+                        {
+                            tracing::warn!(
+                                path = %base_path.display(),
+                                %metadata_error,
+                                "GC: preserving rootfs whose backing path cannot be inspected"
+                            );
+                            preserved_referenced += 1;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    let resolved = base_path
+                        .parent()
+                        .and_then(|parent| parent.canonicalize().ok())
+                        .zip(base_path.file_name());
+                    match resolved {
+                        Some((parent, file_name)) => parent.join(file_name),
+                        None => {
+                            tracing::warn!(
+                                path = %base_path.display(),
+                                %error,
+                                "GC: preserving rootfs whose missing backing path parent cannot be resolved"
+                            );
+                            preserved_referenced += 1;
+                            continue;
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        path = %base_path.display(),
+                        %error,
+                        "GC: preserving rootfs whose backing path cannot be resolved"
+                    );
+                    preserved_referenced += 1;
+                    continue;
+                }
+            };
             let version_key = record.name().unwrap_or("");
 
             // Keep entries referenced by existing boxes
-            if referenced.contains(&base_path) {
+            if referenced.contains(&lookup_path) {
                 preserved_referenced += 1;
                 continue;
             }
@@ -1151,6 +1204,185 @@ mod tests {
         assert!(
             !unreferenced_file.exists(),
             "Unreferenced stale entry should be removed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_gc_preserves_referenced_legacy_rootfs_record_with_symlinked_path() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bases_dir = dir.path().join("bases");
+        let boxes_dir = dir.path().join("boxes");
+        std::fs::create_dir_all(&bases_dir).unwrap();
+        std::fs::create_dir_all(&boxes_dir).unwrap();
+
+        let store = test_store();
+        let referenced_file = bases_dir.join("eee55555.ext4");
+        std::fs::write(&referenced_file, "keep me").unwrap();
+        let legacy_bases_alias = dir.path().join("legacy-bases");
+        std::os::unix::fs::symlink(&bases_dir, &legacy_bases_alias).unwrap();
+        let legacy_record_path = legacy_bases_alias.join("eee55555.ext4");
+        insert_rootfs_record(
+            &store,
+            "eee55555",
+            "img123-oldguest",
+            legacy_record_path.to_str().unwrap(),
+        );
+
+        let unreferenced_file = bases_dir.join("fff66666.ext4");
+        std::fs::write(&unreferenced_file, "delete me").unwrap();
+        insert_rootfs_record(
+            &store,
+            "fff66666",
+            "img456-oldguest",
+            unreferenced_file.to_str().unwrap(),
+        );
+
+        let box_disks = boxes_dir.join("box-1").join("disks");
+        std::fs::create_dir_all(&box_disks).unwrap();
+        let qcow2_path = box_disks.join("guest-rootfs.qcow2");
+        let backing_bytes = referenced_file
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+            .into_bytes();
+        let mut buf = vec![0u8; 1024];
+        buf[0..4].copy_from_slice(&0x514649fbu32.to_be_bytes());
+        buf[4..8].copy_from_slice(&3u32.to_be_bytes());
+        buf[8..16].copy_from_slice(&512u64.to_be_bytes());
+        buf[16..20].copy_from_slice(&(backing_bytes.len() as u32).to_be_bytes());
+        buf[512..512 + backing_bytes.len()].copy_from_slice(&backing_bytes);
+        std::fs::write(&qcow2_path, &buf).unwrap();
+
+        let base_disk_mgr = BaseDiskManager::new(bases_dir, store);
+        let mgr = GuestRootfsManager::new(base_disk_mgr, dir.path().to_path_buf());
+        initialize_test_backing_index(&mgr, &boxes_dir);
+
+        let removed = mgr.gc_inner(&boxes_dir, None).unwrap();
+        assert_eq!(removed, 1);
+        assert!(
+            referenced_file.exists(),
+            "referenced legacy rootfs must stay"
+        );
+        assert!(
+            !unreferenced_file.exists(),
+            "unreferenced stale rootfs should be removed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_gc_preserves_missing_referenced_legacy_rootfs_record_with_symlinked_path() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bases_dir = dir.path().join("bases");
+        let boxes_dir = dir.path().join("boxes");
+        std::fs::create_dir_all(&bases_dir).unwrap();
+        std::fs::create_dir_all(&boxes_dir).unwrap();
+
+        let store = test_store();
+        let referenced_file = bases_dir.join("eee55555.ext4");
+        std::fs::write(&referenced_file, "referenced before it disappeared").unwrap();
+        let legacy_bases_alias = dir.path().join("legacy-bases");
+        std::os::unix::fs::symlink(&bases_dir, &legacy_bases_alias).unwrap();
+        let legacy_record_path = legacy_bases_alias.join("eee55555.ext4");
+        insert_rootfs_record(
+            &store,
+            "eee55555",
+            "img123-oldguest",
+            legacy_record_path.to_str().unwrap(),
+        );
+
+        let box_disks = boxes_dir.join("box-1").join("disks");
+        std::fs::create_dir_all(&box_disks).unwrap();
+        let qcow2_path = box_disks.join("guest-rootfs.qcow2");
+        let backing_bytes = referenced_file
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+            .into_bytes();
+        let mut buf = vec![0u8; 1024];
+        buf[0..4].copy_from_slice(&0x514649fbu32.to_be_bytes());
+        buf[4..8].copy_from_slice(&3u32.to_be_bytes());
+        buf[8..16].copy_from_slice(&512u64.to_be_bytes());
+        buf[16..20].copy_from_slice(&(backing_bytes.len() as u32).to_be_bytes());
+        buf[512..512 + backing_bytes.len()].copy_from_slice(&backing_bytes);
+        std::fs::write(&qcow2_path, &buf).unwrap();
+
+        let base_disk_mgr = BaseDiskManager::new(bases_dir, store.clone());
+        let mgr = GuestRootfsManager::new(base_disk_mgr, dir.path().to_path_buf());
+        initialize_test_backing_index(&mgr, &boxes_dir);
+        std::fs::remove_file(&referenced_file).unwrap();
+
+        let removed = mgr.gc_inner(&boxes_dir, None).unwrap();
+        assert_eq!(removed, 0, "referenced legacy rootfs row must be retained");
+        assert_eq!(
+            store
+                .list_by_box(GLOBAL_SOURCE, Some(BaseDiskKind::Rootfs))
+                .unwrap()
+                .len(),
+            1,
+            "the missing backing must not make its legacy DB record collectible"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_gc_preserves_missing_referenced_legacy_rootfs_symlink_record() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bases_dir = dir.path().join("bases");
+        let boxes_dir = dir.path().join("boxes");
+        std::fs::create_dir_all(&bases_dir).unwrap();
+        std::fs::create_dir_all(&boxes_dir).unwrap();
+
+        let store = test_store();
+        let referenced_file = bases_dir.join("eee55555.ext4");
+        std::fs::write(&referenced_file, "referenced before it disappeared").unwrap();
+        let legacy_record_path = dir.path().join("legacy-rootfs.ext4");
+        std::os::unix::fs::symlink(&referenced_file, &legacy_record_path).unwrap();
+        insert_rootfs_record(
+            &store,
+            "eee55555",
+            "img123-oldguest",
+            legacy_record_path.to_str().unwrap(),
+        );
+
+        let box_disks = boxes_dir.join("box-1").join("disks");
+        std::fs::create_dir_all(&box_disks).unwrap();
+        let qcow2_path = box_disks.join("guest-rootfs.qcow2");
+        let backing_bytes = referenced_file
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+            .into_bytes();
+        let mut buf = vec![0u8; 1024];
+        buf[0..4].copy_from_slice(&0x514649fbu32.to_be_bytes());
+        buf[4..8].copy_from_slice(&3u32.to_be_bytes());
+        buf[8..16].copy_from_slice(&512u64.to_be_bytes());
+        buf[16..20].copy_from_slice(&(backing_bytes.len() as u32).to_be_bytes());
+        buf[512..512 + backing_bytes.len()].copy_from_slice(&backing_bytes);
+        std::fs::write(&qcow2_path, &buf).unwrap();
+
+        let base_disk_mgr = BaseDiskManager::new(bases_dir, store.clone());
+        let mgr = GuestRootfsManager::new(base_disk_mgr, dir.path().to_path_buf());
+        initialize_test_backing_index(&mgr, &boxes_dir);
+        std::fs::remove_file(&referenced_file).unwrap();
+
+        let removed = mgr.gc_inner(&boxes_dir, None).unwrap();
+        assert_eq!(removed, 0, "referenced legacy rootfs row must be retained");
+        assert!(
+            legacy_record_path.symlink_metadata().is_ok(),
+            "GC must leave the unresolved legacy symlink in place"
+        );
+        assert_eq!(
+            store
+                .list_by_box(GLOBAL_SOURCE, Some(BaseDiskKind::Rootfs))
+                .unwrap()
+                .len(),
+            1,
+            "the missing backing must not make its legacy DB record collectible"
         );
     }
 

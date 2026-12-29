@@ -654,6 +654,48 @@ fn recovery_clears_marker_for_deleted_snapshot_without_invalidating_index() {
     );
 }
 
+#[test]
+fn recovery_preserves_deleted_snapshot_marker_when_backing_index_is_unavailable() {
+    let (runtime, _temp) = create_test_runtime();
+    let config = test_box_config_in_layout(false, &runtime);
+    let state = BoxState::new();
+    let layout = runtime
+        .layout
+        .box_layout(config.id.as_str(), false)
+        .unwrap();
+    let disks_dir = layout.disks_dir();
+    std::fs::create_dir_all(&disks_dir).unwrap();
+    let container_disk = disks_dir.join(crate::disk::constants::filenames::CONTAINER_DISK);
+    crate::disk::Qcow2Helper::create_disk(&container_disk, true)
+        .unwrap()
+        .leak();
+    let marker = layout.root().join(".snapshot_pending");
+    std::fs::write(
+        &marker,
+        serde_json::json!({
+            "snapshot_dir": layout.root().join("snapshots/deleted"),
+            "container_disk": container_disk,
+            "source_dev": 0,
+            "source_ino": 0,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    runtime.base_disk_mgr.dependencies().invalidate().unwrap();
+
+    let recovery = runtime.recover_pending_snapshots(&[(config, state)]);
+
+    assert!(
+        recovery.is_ok(),
+        "an unavailable backing index must not abort unrelated runtime recovery"
+    );
+    assert!(marker.exists(), "keep the marker for a later recovery pass");
+    assert!(
+        container_disk.exists(),
+        "do not mutate the disk without the index"
+    );
+}
+
 #[tokio::test]
 async fn ensure_disk_mutable_blocks_pending_paused_and_uncommitted_live_shim() {
     let (runtime, _temp) = create_test_runtime();
