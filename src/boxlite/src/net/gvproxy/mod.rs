@@ -77,12 +77,8 @@ pub fn is_shared_endpoint(
         && *path == home.join("gvproxy").join(box_id).join("data/net.sock")
 }
 
-/// Embedded sockets are siblings. The shared shim sees only the data directory.
+/// Only embedded networks bind a control socket alongside the data socket.
 pub(crate) fn control_socket_path(data_socket: &Path) -> PathBuf {
-    #[cfg(target_os = "linux")]
-    if let Some(path) = shared::control_path(data_socket) {
-        return path;
-    }
     data_socket.with_file_name(CONTROL_SOCK)
 }
 

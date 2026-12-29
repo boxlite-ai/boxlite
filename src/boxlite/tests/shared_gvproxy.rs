@@ -7,6 +7,7 @@ use boxlite::runtime::options::{
     RootfsSpec,
 };
 use boxlite::{BoxliteRuntime, LiteBox};
+use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -58,9 +59,25 @@ async fn connect(bx: &LiteBox, tag: &str) -> Lines<BufReader<TcpStream>> {
     .unwrap_or_else(|_| panic!("no reply from {tag} on {port}"))
 }
 
-async fn peer_pid(path: &Path) -> i32 {
-    let stream = UnixStream::connect(path).await.unwrap();
+async fn manager_pid(root: &Path) -> i32 {
+    let sockets: Vec<_> = std::fs::read_dir(root)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| entry.file_type().unwrap().is_socket())
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(sockets, [root.join("manager.sock")]);
+    let stream = UnixStream::connect(&sockets[0]).await.unwrap();
     stream.peer_cred().unwrap().pid().unwrap()
+}
+
+async fn check_shared_network(root: &Path, bx: &LiteBox, pid: i32) {
+    let dir = root.join(bx.id().as_str());
+    let data = dir.join("data/net.sock").symlink_metadata().unwrap();
+    assert!(data.file_type().is_socket());
+    assert!(!dir.join("control.sock").try_exists().unwrap());
+    assert_eq!(manager_pid(root).await, pid);
+    assert!(bx.metrics().await.unwrap().network_bytes_received.is_some());
 }
 
 fn check_shim_mounts(home: &Path, id: &str) {
@@ -114,8 +131,7 @@ async fn check_unpublished_boxes(runtime: &BoxliteRuntime, root: &Path, pid: i32
     let network = d.info().await.unwrap().network.unwrap();
     assert_eq!(network.outbound.mode, NetworkMode::Disabled);
     assert!(network.published_ports.unwrap().is_empty());
-    let control = root.join(d.id().as_str()).join("control.sock");
-    assert_eq!(peer_pid(&control).await, pid);
+    check_shared_network(root, &d, pid).await;
     tokio::try_join!(c.stop(), d.stop()).unwrap();
 }
 
@@ -143,13 +159,10 @@ async fn shared_gvproxy_preserves_peer_traffic_across_restart() {
     drop(listener);
     tokio::try_join!(a.start(), b.start()).unwrap();
     let mut a_stream = connect(&a, "A").await;
-    let manager = root.join("manager.sock");
     let pid = if shared {
-        let pid = peer_pid(&manager).await;
+        let pid = manager_pid(&root).await;
         for bx in [&a, &b] {
-            let dir = root.join(bx.id().as_str());
-            assert!(dir.join("data/net.sock").exists());
-            assert_eq!(peer_pid(&dir.join("control.sock")).await, pid);
+            check_shared_network(&root, bx, pid).await;
             check_shim_mounts(home.path(), bx.id().as_str());
         }
         check_unpublished_boxes(&runtime, &root, pid).await;
@@ -168,7 +181,7 @@ async fn shared_gvproxy_preserves_peer_traffic_across_restart() {
         b = runtime.get(&id).await.unwrap().unwrap();
         b.start().await.unwrap();
         if let Some(pid) = pid {
-            assert_eq!(peer_pid(&root.join(&id).join("control.sock")).await, pid);
+            check_shared_network(&root, &b, pid).await;
         }
         let next = timeout(Duration::from_secs(2), async {
             let stream = a_stream.get_mut().get_mut();
@@ -214,6 +227,8 @@ async fn shared_gvproxy_detached_reopen() {
             bx.start().await.unwrap();
             assert_eq!(bx.info().await.unwrap().pid, Some(pid));
             drop(connect(&bx, "detached").await);
+            let dir = Path::new(&home).join("gvproxy").join(bx.id().as_str());
+            assert!(!dir.join("control.sock").try_exists().unwrap());
             bx.network()
                 .update_outbound(OutboundNetworkConfig {
                     mode: NetworkMode::Disabled,
@@ -236,9 +251,19 @@ async fn shared_gvproxy_detached_reopen() {
             std::env::var("BOXLITE_GVPROXY_MODE").unwrap_or_else(|_| "embedded".into()),
         );
     let started = child.status().unwrap();
+    let root = home.path().join("gvproxy");
+    let shared = std::env::var("BOXLITE_GVPROXY_MODE").as_deref() == Ok("shared");
+    let pid = if shared {
+        Some(manager_pid(&root).await)
+    } else {
+        None
+    };
     let result = child.env_remove("BOXLITE_GVPROXY_MODE").status();
     let runtime = open(home.path());
     let bx = runtime.get(NAME).await.unwrap().unwrap();
+    if let Some(pid) = pid {
+        assert_eq!(manager_pid(&root).await, pid);
+    }
     bx.stop().await.unwrap();
     assert!(started.success());
     assert!(result.unwrap().success());

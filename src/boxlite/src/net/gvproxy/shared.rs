@@ -98,7 +98,6 @@ fn reclaim_before(root: &Path, boot: i64) -> BoxliteResult<()> {
         if location(&dir).is_none() || private_directory(&dir).is_err() {
             continue;
         }
-        reclaim(dir.join("control.sock"));
         let data = dir.join("data");
         if private_directory(&data).is_ok() {
             reclaim(data.join("net.sock"));
@@ -116,48 +115,100 @@ fn location(dir: &Path) -> Option<(&Path, &str)> {
         .then_some((root, id))
 }
 
-pub(super) fn control_path(data: &Path) -> Option<PathBuf> {
-    let dir = data.parent()?.parent()?;
-    location(dir)?;
-    data.ends_with("data/net.sock")
-        .then(|| dir.join("control.sock"))
+/// The data path identifies the Box. All Boxes in the home use the same
+/// control socket, so a socket path alone cannot route a service request.
+pub(super) struct Network {
+    root: PathBuf,
+    pub id: String,
+    owner: std::sync::OnceLock<Option<(String, i32)>>,
 }
 
-fn network(control: &Path) -> Option<(&Path, &str)> {
-    if !control.ends_with("control.sock") {
-        return None;
+impl Network {
+    pub fn from_data(data: &Path) -> Option<Self> {
+        let (root, id) = location(data.parent()?.parent()?)?;
+        data.ends_with("data/net.sock").then(|| Self {
+            root: root.to_owned(),
+            id: id.to_owned(),
+            owner: Default::default(),
+        })
     }
-    location(control.parent()?)
-}
 
-pub(super) async fn active_handle(control: &Path) -> BoxliteResult<Option<(String, i32)>> {
-    let Some((root, id)) = network(control) else {
-        return Ok(None);
-    };
-    private_directory(&root.join(id))?;
-    let reply = manager::call(root, id, "query", None, None).await?;
-    if reply.state != "active" {
-        return Err(error("no active network for this Box"));
+    pub fn pin(&self, handle: String, pid: i32) -> BoxliteResult<&str> {
+        if pid <= 0 || handle.len() != 32 || !handle.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(error("invalid gvproxy identity"));
+        }
+        match self.owner.get_or_init(|| Some((handle.clone(), pid))) {
+            Some((expected, owner)) if *expected == handle && *owner == pid => Ok(expected),
+            _ => Err(error("gvproxy network changed")),
+        }
     }
-    Ok(Some((reply.handle, reply.pid)))
-}
 
-pub(super) async fn release(control: &Path, handle: &str, pid: i32) {
-    if let Some((root, id)) = network(control) {
-        // EOF often wins the race and the last manager may already be gone.
-        let result = timeout(
-            Duration::from_millis(250),
-            manager::call(root, id, "release", Some((handle, pid)), None),
-        )
-        .await;
-        if !matches!(result, Ok(Ok(_))) {
-            tracing::debug!(%id, "Shared network release was not acknowledged");
+    fn active(&self, reply: manager::Reply) -> BoxliteResult<&str> {
+        if reply.state != "active" {
+            return Err(error("no active network for this Box"));
+        }
+        self.pin(reply.handle, reply.pid)
+    }
+
+    pub async fn connect(&self) -> BoxliteResult<(tokio::net::UnixStream, manager::Peer)> {
+        private_directory(&self.root.join(&self.id))?;
+        let expected = match self.owner.get() {
+            Some(Some((_, pid))) => Some(*pid),
+            Some(None) => return Err(error("gvproxy network changed")),
+            None => None,
+        };
+        manager::connect(&self.root, expected).await
+    }
+
+    pub async fn verify(
+        &self,
+        peer: &manager::Peer,
+        sender: &mut super::services::HttpSender,
+    ) -> BoxliteResult<&str> {
+        let reply = peer.request(sender, &self.id, "query", None, None).await?;
+        peer.verify_path(&self.root)?;
+        self.active(reply)
+    }
+
+    pub async fn query(&self) -> BoxliteResult<&str> {
+        let (stream, peer) = self.connect().await?;
+        let mut sender = super::services::http_sender(stream).await?;
+        self.verify(&peer, &mut sender).await
+    }
+
+    pub async fn attach(&self) -> BoxliteResult<()> {
+        let result = timeout(Duration::from_secs(5), self.query())
+            .await
+            .unwrap_or_else(|_| Err(error("network lookup timed out")));
+        if result.is_err() {
+            // A failed attach must not adopt a future run on first use.
+            let _ = self.owner.set(None);
+        }
+        result.map(|_| ())
+    }
+
+    pub async fn release(&self) {
+        if let Some(Some((handle, pid))) = self.owner.get() {
+            release(&self.root, &self.id, handle, *pid).await;
         }
     }
 }
 
+async fn release(root: &Path, id: &str, handle: &str, pid: i32) {
+    // EOF often wins the race and the last manager may already be gone.
+    let result = timeout(
+        Duration::from_millis(250),
+        manager::call(root, id, "release", Some((handle, pid)), None),
+    )
+    .await;
+    if !matches!(result, Ok(Ok(_))) {
+        tracing::debug!(%id, "Shared network release was not acknowledged");
+    }
+}
+
 pub(crate) struct Reservation {
-    control: PathBuf,
+    root: PathBuf,
+    id: String,
     handle: String,
     pid: i32,
     armed: bool,
@@ -165,8 +216,14 @@ pub(crate) struct Reservation {
 
 impl Reservation {
     async fn query(&self) -> BoxliteResult<String> {
-        let (root, id) = network(&self.control).ok_or_else(|| error("invalid control path"))?;
-        let reply = manager::call(root, id, "query", Some((&self.handle, self.pid)), None).await?;
+        let reply = manager::call(
+            &self.root,
+            &self.id,
+            "query",
+            Some((&self.handle, self.pid)),
+            None,
+        )
+        .await?;
         Ok(reply.state)
     }
 
@@ -193,10 +250,11 @@ impl Drop for Reservation {
         if self.armed
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
-            let control = self.control.clone();
+            let root = self.root.clone();
+            let id = self.id.clone();
             let handle = self.handle.clone();
             let pid = self.pid;
-            runtime.spawn(async move { release(&control, &handle, pid).await });
+            runtime.spawn(async move { release(&root, &id, &handle, pid).await });
         }
     }
 }
@@ -222,8 +280,8 @@ pub(crate) async fn provision(
     }
     spec.network_backend_endpoint = Some(endpoint);
     spec.validate_shim_network(true)?;
-    let control = super::control_socket_path(&params.socket_path);
-    let (root, id) = network(&control).ok_or_else(|| error("invalid network path"))?;
+    let root = spec.home_dir.join("gvproxy");
+    let id = &spec.box_id;
     let mut config = GvproxyConfig::from_spec(&params);
     if config.capture_file.is_some() {
         return Err(error("packet capture requires embedded mode"));
@@ -233,16 +291,17 @@ pub(crate) async fn provision(
     config.control_socket_path.clear();
     let wire = config.wire(link.as_deref())?;
     crate::util::find_binary("boxlite-shim-shared")?;
-    let slot = manager::reserve(root, id).await?;
+    let slot = manager::reserve(&root, id).await?;
     let guard = Reservation {
-        control: control.clone(),
+        root: root.clone(),
+        id: id.clone(),
         handle: slot.handle,
         pid: slot.pid,
         armed: true,
     };
     backend.pin_shared_network(guard.handle.clone(), guard.pid)?;
     let result = manager::call(
-        root,
+        &root,
         id,
         "provision",
         Some((&guard.handle, guard.pid)),

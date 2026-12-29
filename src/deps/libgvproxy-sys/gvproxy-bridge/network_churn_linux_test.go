@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -12,6 +13,9 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 )
 
 // Run the longer soak with BOXLITE_GVPROXY_CHURN=1 make test:unit:gvproxy GOTEST_FILTER='-run TestSharedNetworkChurn -count=1'.
@@ -104,11 +108,8 @@ func (c *managerClient) recyclePeer(i int, survivor *guestTap, tcpAddr, udpAddr 
 	if _, err := udp.Write([]byte("churn")); err != nil {
 		c.t.Fatal(err)
 	}
-	tunnel := c.dial("B", "control.sock")
+	tunnel := c.dialTunnel(handle)
 	defer tunnel.Close()
-	if _, err := fmt.Fprintf(tunnel, "POST /tunnel?ip=192.168.127.2&port=81 HTTP/1.1\r\nHost: localhost\r\nX-BoxLite-Handle: %s\r\n\r\n", handle); err != nil {
-		c.t.Fatal(err)
-	}
 	checkChurnDNS(c.t, survivor)
 	switch i % 3 {
 	case 0:
@@ -125,15 +126,85 @@ func (c *managerClient) recyclePeer(i int, survivor *guestTap, tcpAddr, udpAddr 
 	c.await("B", "free")
 }
 
+func (c *managerClient) dialTunnel(handle string) net.Conn {
+	c.t.Helper()
+	tunnel := c.dial("manager.sock")
+	if _, err := fmt.Fprintf(tunnel, "POST /tunnel?ip=192.168.127.2&port=81 HTTP/1.1\r\nHost: localhost\r\nX-BoxLite-Id: B\r\nX-BoxLite-Handle: %s\r\n\r\n", handle); err != nil {
+		tunnel.Close()
+		c.t.Fatal(err)
+	}
+	return tunnel
+}
+
+func TestSharedTunnelsLeaveManagementAvailable(t *testing.T) {
+	c := startTestManager(t, time.Minute)
+	a := c.provision("A")
+	survivor := c.attachGuest("A")
+	defer survivor.conn.Close()
+	b := c.provision("B")
+	guest := c.attachGuest("B")
+	defer guest.conn.Close()
+	cfg := testGvproxyConfig()
+	listener, err := gonet.ListenTCP(attachGuestStack(t, guest, cfg), tcpip.FullAddress{
+		NIC: 1, Addr: addr(t, cfg.GuestIP), Port: 81,
+	}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	stopAccept := time.AfterFunc(3*time.Second, func() { listener.Close() })
+	defer stopAccept.Stop()
+
+	// Hold more live relays than the management admission limit.
+	tunnels := make([]net.Conn, 33)
+	peers := make([]net.Conn, len(tunnels))
+	for i := range tunnels {
+		conn := c.dialTunnel(b)
+		defer conn.Close()
+		var ack [2]byte
+		if _, err := io.ReadFull(conn, ack[:]); err != nil || string(ack[:]) != "OK" {
+			t.Fatalf("tunnel %d handshake: %q %v", i, ack, err)
+		}
+		tunnels[i] = conn
+		peer, err := listener.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer peer.Close()
+		peers[i] = peer
+	}
+	c.control("A", a, http.StatusOK)
+	for i, conn := range tunnels {
+		if _, err := peers[i].Write([]byte{byte(i)}); err != nil {
+			t.Fatal(err)
+		}
+		var payload [1]byte
+		if _, err := io.ReadFull(conn, payload[:]); err != nil || payload[0] != byte(i) {
+			t.Fatalf("tunnel %d payload: %v %v", i, payload, err)
+		}
+	}
+	if r := c.call("release", "B", b, nil); r.State != "closing" {
+		t.Fatalf("release with active tunnels: %+v", r)
+	}
+	c.await("B", "free")
+	for i, conn := range tunnels {
+		if _, err := conn.Read(make([]byte, 1)); err != io.EOF {
+			t.Fatalf("tunnel %d failed to close: %v", i, err)
+		}
+	}
+	checkChurnDNS(t, survivor)
+}
+
 func (c *managerClient) dialForward(handle, network, local string) net.Conn {
 	c.t.Helper()
-	control := c.dial("B", "control.sock")
+	control := c.dial("manager.sock")
 	defer control.Close()
 	body := fmt.Sprintf(`{"protocol":%q,"local":%q,"remote":"192.168.127.2:80"}`, network, local)
 	req, err := http.NewRequest(http.MethodPost, "http://localhost/services/forwarder/expose", strings.NewReader(body))
 	if err != nil {
 		c.t.Fatal(err)
 	}
+	req.Header.Set("X-BoxLite-Id", "B")
 	req.Header.Set("X-BoxLite-Handle", handle)
 	if err := req.Write(control); err != nil {
 		c.t.Fatal(err)

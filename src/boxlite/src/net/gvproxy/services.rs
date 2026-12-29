@@ -8,8 +8,8 @@
 //! dynamic port forwarding, DNS, and lease/stat inspection — mirroring the
 //! unix-connector pattern in `portal/connection.rs`.
 //!
-//! A client reopening a detached Box discovers the current network on first
-//! use. Subsequent calls and retries must address that same network.
+//! Shared mode carries lifecycle checks and HTTP services over one connection.
+//! A client reopening a detached Box must keep addressing that same network.
 
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::path::PathBuf;
@@ -84,14 +84,13 @@ impl HostPortReservation {
 /// gvproxy backend — the [`NetworkBackend`] the core constructs for a box from
 /// its [`NetworkBackendConfig`]. It produces the wire [`NetworkBackendSpec`] (via
 /// [`spec`](NetworkBackend::spec)) and is the runtime control client: each
-/// control call opens a one-shot HTTP/1.1 connection to the derived control socket.
+/// control call opens an HTTP/1.1 connection to the selected endpoint.
 #[derive(Debug, Clone)]
 pub struct GvproxyBackend {
     /// The box's network config — read by [`spec`](NetworkBackend::spec) and the
     /// source of the data socket the control socket is derived from.
     config: NetworkBackendConfig,
-    control_socket_path: PathBuf,
-    owner: Arc<ControlOwner>,
+    control: Arc<Control>,
     outbound_read_limit: usize,
 }
 
@@ -110,8 +109,7 @@ impl GvproxyBackend {
             })
             .max(256 * 1024);
         Self {
-            control_socket_path: super::control_socket_path(&config.socket_path),
-            owner: Arc::default(),
+            control: Arc::new(Control::from_data(&config.socket_path)),
             config: config.clone(),
             outbound_read_limit,
         }
@@ -124,80 +122,59 @@ impl GvproxyBackend {
         path: &str,
         body: Option<String>,
     ) -> BoxliteResult<(u16, String)> {
-        self.owner
-            .exchange(
-                &self.control_socket_path,
-                self.outbound_read_limit,
-                method,
-                path,
-                body,
-                &mut false,
-            )
+        self.control
+            .exchange(self.outbound_read_limit, method, path, body, &mut false)
             .await
     }
 }
 
-/// One backend and its clones share a pin, including the readback after
-/// an uncertain PUT. A pending IPv6 confirmation retains its own read's pin.
-#[derive(Default)]
-pub(super) struct ControlOwner {
-    #[cfg(target_os = "linux")]
-    pin: std::sync::OnceLock<Option<(String, i32)>>,
+pub(super) type HttpSender = http1::SendRequest<Full<Bytes>>;
+
+pub(super) async fn http_sender(stream: UnixStream) -> BoxliteResult<HttpSender> {
+    let stream = NoSigpipeUnixStream::new(stream)
+        .map_err(|e| BoxliteError::Network(format!("gvproxy services socket setup failed: {e}")))?;
+    let (sender, conn) = http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|e| BoxliteError::Network(format!("gvproxy services handshake failed: {e}")))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok(sender)
 }
 
-impl std::fmt::Debug for ControlOwner {
+/// Clones share one network identity, including readback after an uncertain PUT.
+pub(super) enum Control {
+    Embedded(PathBuf),
+    #[cfg(target_os = "linux")]
+    Shared(super::shared::Network),
+}
+
+impl std::fmt::Debug for Control {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ControlOwner").finish_non_exhaustive()
+        f.debug_struct("Control").finish_non_exhaustive()
     }
 }
 
-impl ControlOwner {
-    #[cfg(target_os = "linux")]
-    fn pin(&self, current: Option<(String, i32)>) -> BoxliteResult<Option<&str>> {
-        if let Some((handle, pid)) = &current
-            && (*pid <= 0 || handle.len() != 32 || !handle.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
-            return Err(BoxliteError::Network("invalid gvproxy identity".into()));
+impl Control {
+    pub(super) fn from_data(data: &std::path::Path) -> Self {
+        #[cfg(target_os = "linux")]
+        if let Some(network) = super::shared::Network::from_data(data) {
+            return Self::Shared(network);
         }
-        let pinned = self.pin.get_or_init(|| current.clone());
-        if *pinned != current {
-            return Err(BoxliteError::Network("gvproxy network changed".into()));
-        }
-        Ok(pinned.as_ref().map(|(handle, _)| handle.as_str()))
+        Self::Embedded(super::control_socket_path(data))
     }
 
-    #[cfg(target_os = "linux")]
-    async fn verify(
-        &self,
-        socket: &std::path::Path,
-        stream: Option<&UnixStream>,
-    ) -> BoxliteResult<Option<&str>> {
-        let current = super::shared::active_handle(socket).await?;
-        if let (Some((_, pid)), Some(stream)) = (&current, stream) {
-            let peer = stream.peer_cred().map_err(|e| {
-                BoxliteError::Network(format!("gvproxy control peer credentials: {e}"))
-            })?;
-            if peer.pid() != Some(*pid) {
-                return Err(BoxliteError::Network(
-                    "gvproxy control peer mismatch".into(),
-                ));
-            }
-        }
-        self.pin(current)
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    async fn verify(
-        &self,
-        _socket: &std::path::Path,
-        _stream: Option<&UnixStream>,
-    ) -> BoxliteResult<Option<&str>> {
-        Ok(None)
+    async fn embedded_stream(socket: &std::path::Path) -> BoxliteResult<UnixStream> {
+        UnixStream::connect(socket).await.map_err(|e| {
+            BoxliteError::Network(format!(
+                "gvproxy services connect {} failed: {e}",
+                socket.display()
+            ))
+        })
     }
 
     pub(super) async fn exchange(
         &self,
-        socket: &std::path::Path,
         limit: usize,
         method: Method,
         path: &str,
@@ -205,35 +182,34 @@ impl ControlOwner {
         unconfirmed: &mut bool,
     ) -> BoxliteResult<(u16, String)> {
         let exchange = async move {
-            // gvproxy closes the socket once it has replied; a write that races
-            // that close must fail instead of raising `SIGPIPE`.
-            let stream = UnixStream::connect(socket).await.map_err(|e| {
-                BoxliteError::Network(format!(
-                    "gvproxy services connect {} failed: {e}",
-                    socket.display()
-                ))
-            })?;
-            let handle = self.verify(socket, Some(&stream)).await?;
-            let stream = NoSigpipeUnixStream::new(stream).map_err(|e| {
-                BoxliteError::Network(format!("gvproxy services socket setup failed: {e}"))
-            })?;
-
-            let (mut sender, conn) = http1::handshake(TokioIo::new(stream)).await.map_err(|e| {
-                BoxliteError::Network(format!("gvproxy services handshake failed: {e}"))
-            })?;
-
-            // Drive the connection concurrently while we read the response.
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-
-            let mut builder = Request::builder()
+            let builder = Request::builder()
                 .method(method)
                 .uri(path)
                 .header(hyper::header::HOST, "gvproxy");
-            if let Some(handle) = handle {
-                builder = builder.header("X-BoxLite-Handle", handle);
-            }
+            #[cfg(target_os = "linux")]
+            let mut shared = None;
+            let (mut sender, builder) = match self {
+                Self::Embedded(socket) => (
+                    http_sender(Self::embedded_stream(socket).await?).await?,
+                    builder,
+                ),
+                #[cfg(target_os = "linux")]
+                Self::Shared(network) => {
+                    let (stream, peer) = network.connect().await?;
+                    let mut sender = http_sender(stream).await?;
+                    let handle = network.verify(&peer, &mut sender).await?;
+                    sender.ready().await.map_err(|e| {
+                        BoxliteError::Network(format!("gvproxy services connection closed: {e}"))
+                    })?;
+                    shared = Some((network, peer));
+                    (
+                        sender,
+                        builder
+                            .header("X-BoxLite-Id", &network.id)
+                            .header("X-BoxLite-Handle", handle),
+                    )
+                }
+            };
             let req = builder
                 .body(Full::<Bytes>::new(Bytes::from(body.unwrap_or_default())))
                 .map_err(|e| {
@@ -259,7 +235,10 @@ impl ControlOwner {
                     BoxliteError::Network(format!("gvproxy services read {path} failed: {e}"))
                 })?
                 .to_bytes();
-            self.verify(socket, None).await?;
+            #[cfg(target_os = "linux")]
+            if let Some((network, peer)) = shared {
+                network.verify(&peer, &mut sender).await?;
+            }
             Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
         };
 
@@ -440,25 +419,25 @@ fn bind_conflict_error(context: &str, status: u16, body: &str) -> BoxliteError {
 impl NetworkBackend for GvproxyBackend {
     #[cfg(target_os = "linux")]
     fn pin_shared_network(&self, handle: String, pid: i32) -> BoxliteResult<()> {
-        self.owner.pin(Some((handle, pid)))?;
+        let Control::Shared(network) = self.control.as_ref() else {
+            return Err(BoxliteError::Network("missing shared network".into()));
+        };
+        network.pin(handle, pid)?;
         Ok(())
     }
 
     #[cfg(target_os = "linux")]
     async fn attach_shared_network(&self) -> BoxliteResult<()> {
-        if let Err(error) = self.owner.verify(&self.control_socket_path, None).await {
-            // VM stop remains available after a failed attach. Prevent this
-            // backend's first later operation from adopting another launch.
-            let _ = self.owner.pin.set(None);
-            return Err(error);
+        if let Control::Shared(network) = self.control.as_ref() {
+            network.attach().await?;
         }
         Ok(())
     }
 
     #[cfg(target_os = "linux")]
     async fn release_shared_network(&self) {
-        if let Some(Some((handle, pid))) = self.owner.pin.get() {
-            super::shared::release(&self.control_socket_path, handle, *pid).await;
+        if let Control::Shared(network) = self.control.as_ref() {
+            network.release().await;
         }
     }
 
@@ -476,9 +455,8 @@ impl NetworkBackend for GvproxyBackend {
         }
         let mut unconfirmed = false;
         let result = self
-            .owner
+            .control
             .exchange(
-                &self.control_socket_path,
                 self.outbound_read_limit,
                 Method::PUT,
                 "/network/outbound",
@@ -654,20 +632,30 @@ impl NetworkBackend for GvproxyBackend {
         // The bridge acks only once the guest accepted the connection
         // (`controlMux` in gvproxy-bridge), so a port nothing listens on fails
         // here instead of yielding a pipe that closes at once.
-        let ctl = self.control_socket_path.clone();
         let handshake = async {
-            let mut stream = UnixStream::connect(&ctl).await.map_err(|e| {
-                BoxliteError::Network(format!(
-                    "gvproxy tunnel connect {} failed: {e}",
-                    ctl.display()
-                ))
-            })?;
-            let header = self
-                .owner
-                .verify(&ctl, Some(&stream))
-                .await?
-                .map(|handle| format!("X-BoxLite-Handle: {handle}\r\n"))
-                .unwrap_or_default();
+            let (mut stream, header) = match self.control.as_ref() {
+                Control::Embedded(ctl) => (
+                    UnixStream::connect(ctl).await.map_err(|e| {
+                        BoxliteError::Network(format!(
+                            "gvproxy tunnel connect {} failed: {e}",
+                            ctl.display()
+                        ))
+                    })?,
+                    String::new(),
+                ),
+                #[cfg(target_os = "linux")]
+                Control::Shared(network) => {
+                    let handle = network.query().await?;
+                    let (stream, _) = network.connect().await?;
+                    (
+                        stream,
+                        format!(
+                            "X-BoxLite-Id: {}\r\nX-BoxLite-Handle: {handle}\r\n",
+                            network.id
+                        ),
+                    )
+                }
+            };
             let req = format!(
                 "POST /tunnel?ip={}&port={} HTTP/1.1\r\nHost: gvproxy\r\n{header}\r\n",
                 target.ip(),
@@ -683,7 +671,11 @@ impl NetworkBackend for GvproxyBackend {
             if &ack != b"OK" {
                 return Err(tunnel_rejection(&mut stream, ack).await);
             }
-            self.owner.verify(&ctl, None).await?;
+            // Once hijacked, the stream carries guest bytes only.
+            #[cfg(target_os = "linux")]
+            if let Control::Shared(network) = self.control.as_ref() {
+                network.query().await?;
+            }
             Ok::<_, BoxliteError>(stream)
         };
 
@@ -790,54 +782,8 @@ fn dns_zone_to_wire(zone: &DnsZoneSpec) -> Value {
 mod outbound_tests;
 
 #[cfg(all(test, target_os = "linux"))]
-pub(super) mod shared_test {
-    use super::*;
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    use tokio::io::{AsyncBufReadExt, BufReader};
-    use tokio::net::UnixListener;
-
-    pub const FIRST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    pub const NEXT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-
-    /// The manager and control listener run in the same process so tests
-    /// exercise actual Unix peer credentials on both connections.
-    pub fn manager(
-        home: &tempfile::TempDir,
-        owners: &'static [&'static str],
-    ) -> (PathBuf, tokio::task::JoinHandle<()>) {
-        let root = home.path().join("gvproxy");
-        let data = root.join("box1/data");
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&data)
-            .unwrap();
-        let stat = root.metadata().unwrap();
-        let listener = UnixListener::bind(root.join("manager.sock")).unwrap();
-        let task = tokio::spawn(async move {
-            for owner in owners {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut line = String::new();
-                BufReader::new(&mut stream)
-                    .read_line(&mut line)
-                    .await
-                    .unwrap();
-                let request: Value = serde_json::from_str(&line).unwrap();
-                assert_eq!(request["op"], "query");
-                assert_eq!(request["id"], "box1");
-                let reply = serde_json::json!({
-                    "version": 1, "state": "active", "handle": owner,
-                    "device": stat.dev(), "inode": stat.ino()
-                });
-                stream
-                    .write_all(format!("{reply}\n").as_bytes())
-                    .await
-                    .unwrap();
-            }
-        });
-        (data.join("net.sock"), task)
-    }
-}
+#[path = "tests/manager.rs"]
+pub(super) mod shared_test;
 
 #[cfg(test)]
 mod tests {
@@ -966,10 +912,12 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct CapturedRequest {
-        request_line: String,
-        handle: Option<String>,
-        body: String,
+    pub(super) struct CapturedRequest {
+        pub(super) request_line: String,
+        pub(super) handle: Option<String>,
+        #[cfg(target_os = "linux")]
+        pub(super) id: Option<String>,
+        pub(super) body: String,
     }
 
     fn test_backend(
@@ -1028,7 +976,9 @@ mod tests {
         })
     }
 
-    async fn read_captured_request(conn: &mut tokio::net::UnixStream) -> CapturedRequest {
+    pub(super) async fn read_captured_request(
+        conn: &mut tokio::net::UnixStream,
+    ) -> CapturedRequest {
         use tokio::io::AsyncReadExt;
 
         let mut headers = Vec::new();
@@ -1054,6 +1004,12 @@ mod tests {
 
         CapturedRequest {
             request_line: headers_text.lines().next().unwrap().to_string(),
+            #[cfg(target_os = "linux")]
+            id: headers_text.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("x-boxlite-id")
+                    .then(|| value.trim().to_owned())
+            }),
             handle: headers_text.lines().find_map(|line| {
                 let (name, value) = line.split_once(':')?;
                 name.eq_ignore_ascii_case("x-boxlite-handle")
@@ -1080,27 +1036,28 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn shared_controls_and_tunnels_pin_the_attached_owner() {
-        use shared_test::{FIRST, NEXT, manager};
+        use shared_test::{FIRST, Manager, NEXT};
         let home = tempfile::tempdir_in("/tmp").unwrap();
-        let (data, manager) = manager(&home, &[FIRST, FIRST, FIRST, FIRST, FIRST, NEXT]);
+        let (data, manager) = Manager::new(&home);
         let (_, _, mut config) = test_backend(&home);
         config.socket_path = data;
         let backend = GvproxyBackend::from_config(&config);
-        let listener = tokio::net::UnixListener::bind(&backend.control_socket_path).unwrap();
         let server = tokio::spawn(async move {
-            let (mut http, _) = listener.accept().await.unwrap();
-            assert_eq!(
-                read_captured_request(&mut http).await.handle.as_deref(),
-                Some(FIRST)
-            );
-            write_services_response(&mut http, 200, "[]").await;
-            let (mut tunnel, _) = listener.accept().await.unwrap();
-            assert_eq!(
-                read_captured_request(&mut tunnel).await.handle.as_deref(),
-                Some(FIRST)
-            );
-            tunnel.write_all(b"OK").await.unwrap();
-            listener
+            manager.query(&mut manager.accept().await, FIRST).await;
+            let mut http = manager.accept().await;
+            manager.query(&mut http, FIRST).await;
+            manager
+                .service(&mut http, "GET /services/forwarder/all", "[]")
+                .await;
+            manager.query(&mut http, FIRST).await;
+
+            manager.query(&mut manager.accept().await, FIRST).await;
+            let mut tunnel = manager.accept().await;
+            manager
+                .service(&mut tunnel, "POST /tunnel?ip=192.168.127.2&port=80", "")
+                .await;
+            manager.query(&mut manager.accept().await, FIRST).await;
+            manager.reject_replacement(NEXT).await;
         });
         backend.attach_shared_network().await.unwrap();
         assert!(backend.list_forwards().await.unwrap().is_empty());
@@ -1108,75 +1065,68 @@ mod tests {
             .tunnel("192.168.127.2:80".parse().unwrap())
             .await
             .unwrap();
-        let _listener = server.await.unwrap();
-        assert!(
-            backend
-                .clone()
-                .list_forwards()
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("network changed")
-        );
-        manager.await.unwrap();
+        let err = backend.clone().list_forwards().await.unwrap_err();
+        assert!(err.to_string().contains("network changed"), "{err}");
+        server.await.unwrap();
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn shared_controls_discard_replies_after_replacement() {
-        use shared_test::{FIRST, NEXT, manager};
+        use shared_test::{FIRST, Manager, NEXT};
         let home = tempfile::tempdir_in("/tmp").unwrap();
-        let (data, manager) = manager(&home, &[FIRST, NEXT]);
+        let (data, manager) = Manager::new(&home);
         let (_, _, mut config) = test_backend(&home);
         config.socket_path = data;
         let backend = GvproxyBackend::from_config(&config);
         backend
             .pin_shared_network(FIRST.into(), std::process::id() as i32)
             .unwrap();
-        let server = spawn_services_response(&backend.control_socket_path, 200, "[]");
+        let server = tokio::spawn(async move {
+            let mut stream = manager.accept().await;
+            manager.query(&mut stream, FIRST).await;
+            manager
+                .service(&mut stream, "GET /services/forwarder/all", "[]")
+                .await;
+            manager.query(&mut stream, NEXT).await;
+        });
         let err = backend.list_forwards().await.unwrap_err();
         assert!(err.to_string().contains("network changed"), "{err}");
-        assert_eq!(server.await.unwrap().handle.as_deref(), Some(FIRST));
-        manager.await.unwrap();
+        server.await.unwrap();
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn shared_lost_policy_reply_does_not_read_a_replacement() {
-        use shared_test::{FIRST, NEXT, manager};
+        use shared_test::{FIRST, Manager, NEXT};
         let home = tempfile::tempdir_in("/tmp").unwrap();
-        let (data, manager) = manager(&home, &[FIRST, NEXT]);
+        let (data, manager) = Manager::new(&home);
         let (_, _, mut config) = test_backend(&home);
         config.socket_path = data;
         let backend = GvproxyBackend::from_config(&config);
-        let listener = tokio::net::UnixListener::bind(&backend.control_socket_path).unwrap();
         let server = tokio::spawn(async move {
-            let (mut put, _) = listener.accept().await.unwrap();
-            let request = read_captured_request(&mut put).await;
-            assert_eq!(request.request_line, "PUT /network/outbound HTTP/1.1");
-            assert_eq!(request.handle.as_deref(), Some(FIRST));
+            let mut put = manager.accept().await;
+            manager.query(&mut put, FIRST).await;
+            manager.service(&mut put, "PUT /network/outbound", "").await;
             drop(put);
-            let (mut replacement, _) = listener.accept().await.unwrap();
-            assert_eq!(replacement.read(&mut [0u8; 1]).await.unwrap(), 0);
+            manager.reject_replacement(NEXT).await;
         });
         assert!(backend.set_outbound(&Default::default()).await.is_err());
-        manager.await.unwrap();
         server.await.unwrap();
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn shared_failed_attach_cannot_adopt_a_later_launch() {
-        use shared_test::{NEXT, manager};
+        use shared_test::Manager;
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let (_, _, mut config) = test_backend(&home);
         config.socket_path = home.path().join("gvproxy/box1/data/net.sock");
         let backend = GvproxyBackend::from_config(&config);
         assert!(backend.attach_shared_network().await.is_err());
-        let (_, manager) = manager(&home, &[NEXT]);
+        let (_, _manager) = Manager::new(&home);
         let err = backend.attach_shared_network().await.unwrap_err();
         assert!(err.to_string().contains("network changed"), "{err}");
-        manager.await.unwrap();
     }
 
     #[test]

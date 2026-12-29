@@ -67,24 +67,20 @@ async fn refused_manager_preserves_ambiguous_socket() {
 
 #[tokio::test]
 async fn mismatched_home_cannot_obtain_network_credentials() {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use crate::net::gvproxy::services::shared_test::Manager;
     let tmp = tempfile::tempdir().unwrap();
-    select_mode(tmp.path(), Some(OsStr::new("shared")), || Ok(false)).unwrap();
+    let (_, peer) = Manager::new(&tmp);
     let root = tmp.path().join("gvproxy");
-    let listener = tokio::net::UnixListener::bind(root.join("manager.sock")).unwrap();
     let peer = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut reader = BufReader::new(stream);
-        let mut payload = String::new();
-        reader.read_line(&mut payload).await.unwrap();
-        let request: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        let mut stream = peer.accept().await;
+        let request = Manager::management(&mut stream).await;
         assert_eq!(request["op"], "reserve");
         assert!(request.get("config").is_none());
-        reader
-            .get_mut()
-            .write_all(b"{\"version\":1,\"device\":0,\"inode\":0,\"state\":\"pending\"}\n")
-            .await
-            .unwrap();
+        Manager::reply(
+            &mut stream,
+            r#"{"version":1,"device":0,"inode":0,"state":"pending"}"#,
+        )
+        .await;
     });
     let result = manager::call(&root, "a", "reserve", None, None).await;
     assert!(

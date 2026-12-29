@@ -1,4 +1,4 @@
-//! One bounded request per connection to the manager for this home.
+//! Authenticate the shared Unix peer before sending lifecycle or service requests.
 
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -8,14 +8,15 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use boxlite_shared::errors::BoxliteResult;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::Request;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::time::{sleep, timeout};
 
+use super::super::services::{HttpSender, http_sender};
 use super::{error, private_directory};
-use crate::util::NoSigpipeUnixStream;
 
 #[derive(Deserialize)]
 pub(super) struct Reply {
@@ -31,55 +32,64 @@ pub(super) struct Reply {
     pub pid: i32,
 }
 
-pub(super) async fn call(
-    root: &Path,
-    id: &str,
-    op: &str,
-    owner: Option<(&str, i32)>,
-    config: Option<Value>,
-) -> BoxliteResult<Reply> {
-    timeout(Duration::from_secs(5), async {
-        let home = private_directory(root)?;
-        let path = root.join("manager.sock");
-        let socket = fs::symlink_metadata(&path)?;
-        if !socket.file_type().is_socket() || socket.uid() != home.uid() {
-            return Err(error("invalid management socket"));
-        }
-        let stream = UnixStream::connect(&path).await?;
-        let peer = stream.peer_cred()?;
-        let pid = peer
-            .pid()
-            .filter(|p| *p > 0)
-            .ok_or_else(|| error("missing peer pid"))?;
-        let current = fs::symlink_metadata(path)?;
-        if peer.uid() != home.uid()
-            || owner.is_some_and(|(_, expected)| expected != pid)
-            || current.dev() != socket.dev()
-            || current.ino() != socket.ino()
-        {
+pub(in crate::net::gvproxy) struct Peer {
+    pub pid: i32,
+    home: fs::Metadata,
+    socket: fs::Metadata,
+}
+
+impl Peer {
+    // A live connection can outlast a socket name being replaced.
+    pub fn verify_path(&self, root: &Path) -> BoxliteResult<()> {
+        let current = fs::symlink_metadata(root.join("manager.sock"))?;
+        if current.dev() != self.socket.dev() || current.ino() != self.socket.ino() {
             return Err(error("management socket owner changed"));
         }
-        let mut stream = NoSigpipeUnixStream::new(stream)?;
+        Ok(())
+    }
+
+    pub(super) async fn request(
+        &self,
+        sender: &mut HttpSender,
+        id: &str,
+        op: &str,
+        handle: Option<&str>,
+        config: Option<Value>,
+    ) -> BoxliteResult<Reply> {
         let mut request = json!({"version":1, "op":op, "id":id});
-        if let Some((handle, _)) = owner {
+        if let Some(handle) = handle {
             request["handle"] = json!(handle);
         }
         if let Some(config) = config {
             request["config"] = config;
         }
-        let mut bytes = serde_json::to_vec(&request)?;
-        bytes.push(b'\n');
+        let bytes = serde_json::to_vec(&request)?;
         if bytes.len() > 1 << 20 {
             return Err(error("request exceeds 1 MiB"));
         }
-        stream.write_all(&bytes).await?;
-        let mut data = Vec::new();
-        stream.take(4097).read_to_end(&mut data).await?;
-        if data.len() > 4096 || !data.ends_with(b"\n") {
-            return Err(error("incomplete or oversized reply"));
+        let req = Request::post("/manage")
+            .header("host", "gvproxy")
+            .header("content-type", "application/json")
+            .body(Full::new(bytes.into()))
+            .map_err(|_| error("invalid management request"))?;
+        sender
+            .ready()
+            .await
+            .map_err(|_| error("management connection closed"))?;
+        let response = sender
+            .send_request(req)
+            .await
+            .map_err(|_| error("management request failed"))?;
+        if response.status() != 200 {
+            return Err(error("management request rejected"));
         }
+        let data = Limited::new(response.into_body(), 4096)
+            .collect()
+            .await
+            .map_err(|_| error("incomplete or oversized reply"))?
+            .to_bytes();
         let mut reply: Reply = serde_json::from_slice(&data)?;
-        if reply.version != 1 || reply.device != home.dev() || reply.inode != home.ino() {
+        if reply.version != 1 || reply.device != self.home.dev() || reply.inode != self.home.ino() {
             return Err(error("manager protocol or home mismatch"));
         }
         if !reply.error.is_empty() {
@@ -88,12 +98,51 @@ pub(super) async fn call(
         if !matches!(reply.state.as_str(), "busy" | "free")
             && (reply.handle.len() != 32
                 || !reply.handle.bytes().all(|b| b.is_ascii_hexdigit())
-                || owner.is_some_and(|(expected, _)| expected != reply.handle))
+                || handle.is_some_and(|expected| expected != reply.handle))
         {
             return Err(error("network handle changed"));
         }
-        reply.pid = pid;
+        reply.pid = self.pid;
         Ok(reply)
+    }
+}
+
+pub(super) async fn connect(
+    root: &Path,
+    expected: Option<i32>,
+) -> BoxliteResult<(UnixStream, Peer)> {
+    let home = private_directory(root)?;
+    let path = root.join("manager.sock");
+    let socket = fs::symlink_metadata(&path)?;
+    if !socket.file_type().is_socket() || socket.uid() != home.uid() {
+        return Err(error("invalid management socket"));
+    }
+    let stream = UnixStream::connect(&path).await?;
+    let cred = stream.peer_cred()?;
+    let pid = cred
+        .pid()
+        .filter(|p| *p > 0)
+        .ok_or_else(|| error("missing peer pid"))?;
+    if cred.uid() != home.uid() || expected.is_some_and(|owner| owner != pid) {
+        return Err(error("management socket owner changed"));
+    }
+    let peer = Peer { pid, home, socket };
+    peer.verify_path(root)?;
+    Ok((stream, peer))
+}
+
+pub(super) async fn call(
+    root: &Path,
+    id: &str,
+    op: &str,
+    owner: Option<(&str, i32)>,
+    config: Option<Value>,
+) -> BoxliteResult<Reply> {
+    timeout(Duration::from_secs(5), async {
+        let (stream, peer) = connect(root, owner.map(|(_, pid)| pid)).await?;
+        let mut sender = http_sender(stream).await?;
+        peer.request(&mut sender, id, op, owner.map(|(handle, _)| handle), config)
+            .await
     })
     .await
     .map_err(|_| error("management request timed out"))?

@@ -203,9 +203,8 @@ type GvproxyConfig struct {
 	CAKeyPEM         string          `json:"ca_key_pem,omitempty"`
 	OutboundUDP      string          `json:"outbound_udp,omitempty"`
 	RecoveryGate     *recoveryGateID `json:"recovery_gate,omitempty"`
-	// ControlSocketPath, when set, binds gvproxy's ServicesMux (dynamic port
-	// forwarding / DNS / DHCP leases / stats / cam) to a host unix socket the
-	// boxlite core dials. Empty => the services API is not exposed.
+	// ControlSocketPath binds the embedded network's services to a host
+	// Unix socket. Shared networks expose their services through the manager.
 	ControlSocketPath string `json:"control_socket_path,omitempty"`
 
 	// RateLimit, when set, shapes the guest link in both directions. Absent or
@@ -213,25 +212,13 @@ type GvproxyConfig struct {
 	RateLimit *RateLimitConfig `json:"rate_limit,omitempty"`
 }
 
-// Only the manager supplies lifecycle callbacks. They must not block
-// the guest reader or wait for the network worker.
+// The manager supplies lifecycle callbacks. Startup publishes the network's
+// services before activate can admit the guest.
 type sharedLink struct {
-	handle   string
 	activate func() bool
 	release  func()
-}
-
-func (link *sharedLink) protect(next http.Handler) http.Handler {
-	if link == nil {
-		return next
-	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-BoxLite-Handle") != link.handle {
-			http.Error(w, "stale network handle", http.StatusConflict)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
+	ctx      context.Context
+	services http.Handler
 }
 
 // GvproxyInstance tracks a running gvisor-tap-vsock instance
@@ -573,29 +560,30 @@ func startGvproxyOnTransport(config GvproxyConfig, managed *managedNetworkStartu
 		// Store VirtualNetwork reference for stats collection
 		instance.vn = vn
 
-		// Bind gvproxy's ServicesMux (via controlMux, which replaces /tunnel) to
-		// a host unix socket so the boxlite core can drive dynamic port
-		// forwarding / DNS / leases on the running box.
-		// ServicesMux (not Mux) excludes the raw L2 /connect, so the VM's NIC
-		// can never be attached through this socket.
-		if config.ControlSocketPath != "" {
-			l, name, lErr := bindStream(config.ControlSocketPath)
-			if lErr != nil {
-				logrus.WithFields(logrus.Fields{"error": lErr, "path": config.ControlSocketPath}).Error("Failed to bind gvproxy services socket")
-				initErr <- fmt.Errorf("failed to bind gvproxy services socket %q: %w", config.ControlSocketPath, lErr)
-				return
+		// ServicesMux excludes raw L2 /connect. Only the guest socket can
+		// attach the VM's NIC, regardless of which listener serves control.
+		if config.shared != nil || config.ControlSocketPath != "" {
+			mux := http.NewServeMux()
+			mux.Handle("/", controlMux(vn.ServicesMux(), vn.DialContextTCP))
+			mux.Handle("/network/outbound", policy)
+			mux.Handle("/network/guest-link", egress.link)
+			if gateway != nil {
+				mux.Handle(outboundRecoveryGatePath, policy)
+			}
+			services := work.handler(mux)
+			if link := config.shared; link != nil {
+				link.ctx, link.services = ctx, services
 			} else {
+				l, name, lErr := bindStream(config.ControlSocketPath)
+				if lErr != nil {
+					logrus.WithFields(logrus.Fields{"error": lErr, "path": config.ControlSocketPath}).Error("Failed to bind gvproxy services socket")
+					initErr <- fmt.Errorf("failed to bind gvproxy services socket %q: %w", config.ControlSocketPath, lErr)
+					return
+				}
 				controlListener, controlName = l, name
 				logrus.WithField("path", config.ControlSocketPath).Info("Serving gvproxy ServicesMux")
-				mux := http.NewServeMux()
-				mux.Handle("/", controlMux(vn.ServicesMux(), vn.DialContextTCP))
-				mux.Handle("/network/outbound", policy)
-				mux.Handle("/network/guest-link", egress.link)
-				if gateway != nil {
-					mux.Handle(outboundRecoveryGatePath, policy)
-				}
 				controlServer = &http.Server{
-					Handler:           work.handler(config.shared.protect(mux)),
+					Handler:           services,
 					ReadHeaderTimeout: 5 * time.Second,
 					BaseContext:       func(net.Listener) context.Context { return ctx },
 				}

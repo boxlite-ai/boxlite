@@ -65,15 +65,27 @@ The first networked Box starts gvproxy under bubblewrap. Linux needs user
 namespaces and the packaged `boxlite-gvproxy` and `boxlite-shim-shared`
 executables. Host limits apply to the process outside individual Box quotas.
 
-A Box with networking
-disabled skips gvproxy. A Box that only denies outbound access still gets a
-network.
+A Box with networking disabled skips gvproxy. A Box that only denies
+outbound access still gets a network.
+
+Under the home's private `gvproxy/` directory, the runtime uses one
+`manager.sock` for network lifecycle requests, port forwarding, DNS, stats
+and service tunnels. Each Box keeps its own guest data socket.
 
 ```text
-Box A ── Unix stream ──► network A ─┐
-                                    ├── one gvproxy per user and BoxLite home
-Box B ── Unix stream ──► network B ─┘
+                         One shared gvproxy
+Runtime ── HTTP ──► manager.sock ──┬──► network A
+                                  └──► network B
+Shim A ◄──────────► A/data/net.sock ◄──► network A
+Shim B ◄──────────► B/data/net.sock ◄──► network B
 ```
+
+The runtime sends lifecycle requests to `POST /manage`. For service requests
+it sends the Box ID and a handle that identifies the current run. After a
+restart, gvproxy rejects requests carrying the previous handle.
+
+Each shim can see only its own `data/` directory in this tree.
+Embedded mode keeps a separate `gvproxy-ctl.sock` beside each `net.sock`.
 
 Closing a CLI or SDK client leaves detached Boxes connected. When B's guest
 stream closes, gvproxy releases B's network. A can keep using its existing

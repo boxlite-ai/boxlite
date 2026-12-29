@@ -1,13 +1,13 @@
 package main
 
 import (
-	"bufio"
-	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -59,6 +59,7 @@ type sharedManager struct {
 	listener *net.UnixListener
 	socket   *socketName
 	startup  time.Duration
+	managing chan struct{}
 
 	mu       sync.Mutex
 	slots    map[string]*sharedSlot
@@ -88,7 +89,7 @@ func openSharedManager(root string) (*sharedManager, error) {
 	}
 	return &sharedManager{
 		root: root, home: home.Sys().(*syscall.Stat_t), listener: listener, socket: socket,
-		slots: make(map[string]*sharedSlot), startup: time.Minute,
+		slots: make(map[string]*sharedSlot), startup: time.Minute, managing: make(chan struct{}, 32),
 	}, nil
 }
 
@@ -101,30 +102,48 @@ func (m *sharedManager) serve() error {
 	})
 	defer idle.Stop()
 
-	var clients sync.WaitGroup
-	limit := make(chan struct{}, 32)
+	server := &http.Server{
+		Handler:     m,
+		ReadTimeout: 5 * time.Second,
+		IdleTimeout: 5 * time.Second,
+		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
+			return context.WithValue(ctx, managerConnKey{}, conn)
+		},
+	}
+	err := server.Serve(ownedListener{m.listener})
+	if !errors.Is(err, net.ErrClosed) {
+		return err
+	}
+	// Flush the last release reply. A client stalled mid-header or body
+	// must not keep the idle manager alive.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := server.Shutdown(ctx); err != nil {
+		_ = server.Close()
+	}
+	return m.socket.unlink()
+}
+
+type managerConnKey struct{}
+
+type ownedListener struct{ *net.UnixListener }
+
+func (l ownedListener) Accept() (net.Conn, error) {
 	for {
-		conn, err := m.listener.AcceptUnix()
+		conn, err := l.AcceptUnix()
 		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
-				break
-			}
 			// Descriptor pressure must not take down existing guests.
 			if errors.Is(err, unix.EMFILE) || errors.Is(err, unix.ENFILE) {
 				time.Sleep(100 * time.Millisecond)
 				continue
 			}
-			return err
+			return nil, err
 		}
-		limit <- struct{}{}
-		clients.Go(func() {
-			defer func() { <-limit }()
-			defer conn.Close()
-			m.respond(conn)
-		})
+		if peerOwnedBy(conn, uint32(os.Geteuid())) {
+			return conn, nil
+		}
+		_ = conn.Close()
 	}
-	clients.Wait()
-	return m.socket.unlink()
 }
 
 // Hold mu across the last removal and admission cutoff. Requests already
@@ -149,14 +168,75 @@ func peerOwnedBy(conn *net.UnixConn, uid uint32) bool {
 	return err == nil && allowed
 }
 
-func (m *sharedManager) respond(conn *net.UnixConn) {
-	if !peerOwnedBy(conn, uint32(os.Geteuid())) || conn.SetDeadline(time.Now().Add(5*time.Second)) != nil {
+func (m *sharedManager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.ProtoMajor != 1 || r.ProtoMinor != 1 {
+		http.Error(w, "HTTP/1.1 required", http.StatusHTTPVersionNotSupported)
+		return
+	}
+	if r.URL.Path == "/manage" {
+		m.manage(w, r)
+		return
+	}
+	link := m.activeLink(r.Header)
+	if link == nil {
+		http.Error(w, "stale network handle", http.StatusConflict)
+		return
+	}
+
+	// Cancellation interrupts guest dials and raw tunnels. Closing the
+	// stream also interrupts a stalled HTTP body. Join a racing close before
+	// net/http can reuse this connection for a different Box.
+	conn := r.Context().Value(managerConnKey{}).(net.Conn)
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	closed := make(chan struct{})
+	stop := context.AfterFunc(link.ctx, func() {
+		cancel()
+		_ = conn.Close()
+		close(closed)
+	})
+	defer func() {
+		if !stop() {
+			<-closed
+		}
+	}()
+	link.services.ServeHTTP(w, r.WithContext(ctx))
+}
+
+func (m *sharedManager) activeLink(headers http.Header) *sharedLink {
+	ids, handles := headers.Values("X-BoxLite-Id"), headers.Values("X-BoxLite-Handle")
+	if len(ids) != 1 || len(handles) != 1 {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := m.slots[ids[0]]
+	if s == nil || s.state != "active" || s.handle != handles[0] {
+		return nil
+	}
+	return &s.link
+}
+
+func (m *sharedManager) manage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "post only", http.StatusMethodNotAllowed)
+		return
+	}
+	// Only management requests count toward the limit. Tunnels can
+	// outlive many requests, including the release that closes them.
+	select {
+	case m.managing <- struct{}{}:
+		defer func() { <-m.managing }()
+	default:
+		http.Error(w, "manager busy", http.StatusServiceUnavailable)
+		return
+	}
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		return
 	}
 	reply := sharedResponse{State: "busy", Error: "invalid management request"}
-	line, err := bufio.NewReader(io.LimitReader(conn, requestLimit)).ReadBytes('\n')
-	if err == nil {
-		if req, ok := decodeSharedRequest(line); ok {
+	if r.ContentLength > 0 && r.ContentLength <= requestLimit {
+		if req, ok := decodeSharedRequest(r.Body); ok {
 			reply = m.dispatch(req)
 		}
 	}
@@ -164,14 +244,15 @@ func (m *sharedManager) respond(conn *net.UnixConn) {
 	reply.Device, reply.Inode = m.home.Dev, m.home.Ino
 	// Lost acknowledgements are recovered via query. A client disconnect
 	// never cancels a reservation or an active guest.
-	_ = json.NewEncoder(conn).Encode(reply)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(reply)
 }
 
 // Read exact, unique envelope keys. encoding/json otherwise folds case
 // and accepts a second operation or handle in the same request.
-func decodeSharedRequest(line []byte) (sharedRequest, bool) {
+func decodeSharedRequest(body io.Reader) (sharedRequest, bool) {
 	var req sharedRequest
-	d := json.NewDecoder(bytes.NewReader(line))
+	d := json.NewDecoder(body)
 	d.DisallowUnknownFields()
 	if token, err := d.Token(); err != nil || token != json.Delim('{') {
 		return req, false
@@ -201,6 +282,7 @@ type sharedSlot struct {
 	deadline          time.Time
 	provisioned       chan struct{}
 	instance          int64
+	link              sharedLink
 	boxDir            os.FileInfo
 	dataDir           os.FileInfo
 }
@@ -326,9 +408,7 @@ func (m *sharedManager) start(s *sharedSlot, cfg GvproxyConfig) (int64, error) {
 		return -1, os.ErrPermission
 	}
 	cfg.SocketPath = filepath.Join(data, "net.sock")
-	cfg.ControlSocketPath = filepath.Join(dir, "control.sock")
-	cfg.shared = &sharedLink{
-		handle: s.handle,
+	s.link = sharedLink{
 		activate: func() bool {
 			// Accept can run before startGvproxy publishes its instance.
 			// Wait outside mu so cancellation can still win the race.
@@ -348,6 +428,7 @@ func (m *sharedManager) start(s *sharedSlot, cfg GvproxyConfig) (int64, error) {
 			m.closeLocked(s)
 		},
 	}
+	cfg.shared = &s.link
 	return startGvproxy(cfg, nil)
 }
 
