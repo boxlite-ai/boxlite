@@ -139,12 +139,14 @@ def install(work, raw, execute):
     commands.extend([f"ln-sf {UNIT} /etc/systemd/system/multi-user.target.wants/runner-next.service",
                      "sync"])
     execute("guestfish", "--rw", "-a", "disk.raw", "-i", cwd=work, input="\n".join(commands) + "\n")
-    # Refuse a base with the mock installer gate or an old data journal.
-    absent = ["/opt/boxlite/bin/mock-runner-env", "/var/lib/boxlite-native.binding",
+    # Per-host credentials must never be cloned into another Runner.
+    absent = ["/etc/boxlite/tls/rpc.key", "/etc/boxlite/tls/rpc.crt", "/etc/boxlite/tls/rpc-ca.crt",
+              "/opt/boxlite/bin/mock-runner-env", "/var/lib/boxlite-native.binding",
               "/var/lib/boxlite/runner.sqlite", "/var/lib/boxlite/runner.disk"]
-    checks = [f"exists {path}" for path in absent]
+    required = ["/usr/bin/openssl", "/usr/sbin/mke2fs", "/usr/sbin/debugfs", "/usr/sbin/resize2fs"]
+    checks = [f"exists {path}" for path in absent + required]
     checks.extend(f"checksum sha256 {dest}" for dest in files)
     result = execute("guestfish", "--ro", "-a", "disk.raw", "-i", cwd=work,
                      input="\n".join(checks) + "\n", stdout=subprocess.PIPE)
-    if result.stdout.splitlines() != ["false"] * len(absent) + list(files.values()):
-        raise ValueError("Native Runner image readback failed or base disk is not clean")
+    if result.stdout.splitlines() != ["false"] * len(absent) + ["true"] * len(required) + list(files.values()):
+        raise ValueError("Native Runner image readback failed, missing host tools or unclean base disk")

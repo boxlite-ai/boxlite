@@ -84,8 +84,19 @@ class ManagedRelease(TestCase):
         self.assertEqual(values["CP_GCP_PROJECT"]["value"], self.project)
         self.assertEqual(values["CP_NATIVE_DISPATCH_PORT"]["value"], "50052")
         self.assertEqual([v["containerPort"] for v in api["ports"]], [8443, 50052])
-        self.assertEqual(api["envFrom"], [{"secretRef": {"name": "ultra-api"}}])
+        self.assertNotIn("envFrom", api)
+        keys = {"CP_DATABASE_URL", "CP_COMMERCE_PUBLIC_URL", "CP_COMMERCE_INTERNAL_URL",
+                "CP_COMMERCE_TOKEN", "CP_RUNNER_RPC_PORT", "CP_LEDGER_EPOCH", "CP_CPU_BPS",
+                "CP_MEMORY_BPS", "CP_REQUIRED_CAPABILITIES"}
+        self.assertEqual({k: v["valueFrom"]["secretKeyRef"] for k, v in values.items()
+                          if "secretKeyRef" in v.get("valueFrom", {})},
+                         {k: {"name": "ultra-api", "key": k} for k in keys})
         self.assertEqual(pod["volumes"][0]["secret"]["secretName"], "ultra-api-tls")
+        tls = pod["volumes"][0]["secret"]
+        self.assertEqual(tls["defaultMode"], 0o440)
+        self.assertEqual({v["key"]: v["path"] for v in tls["items"]},
+                         {k: k for k in ("tls.crt", "tls.key", "rpc-ca.crt", "rpc.crt", "rpc.key")})
+        self.assertEqual(pod["securityContext"], dict(fsGroup=65532, runAsNonRoot=True, runAsUser=65532))
         self.assertTrue(api["volumeMounts"][0]["readOnly"])
         self.assertEqual(api["readinessProbe"]["httpGet"], {"port": 8080, "path": "/ready"})
         for port in (None, 0, 8080, 8443, 65536, True):

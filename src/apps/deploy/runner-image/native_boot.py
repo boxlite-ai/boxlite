@@ -12,6 +12,7 @@ import platform
 import re
 import socket
 import sqlite3
+import ssl
 import stat
 import subprocess
 import tempfile
@@ -26,7 +27,9 @@ DATA = Path("/var/lib/boxlite")
 DEVICE = Path("/dev/disk/by-id/google-data")
 BOOT_BINDING = Path("/var/lib/boxlite-native.binding")
 RUN = Path("/run/boxlite")
+TLS = Path("/etc/boxlite/tls")
 CGROUP = Path("/sys/fs/cgroup/boxlite")
+HOST_TOOLS = Path("/usr/sbin")
 AUDIENCE = "https://api.{environment}.internal/runner"
 UNIT = "/etc/systemd/system/runner-next.service"
 FILES = {UNIT, "/opt/boxlite/bin/native_boot.py", "/opt/boxlite/bin/install-runner-next",
@@ -142,7 +145,7 @@ def runner_id(environment, project, zone, instance):
     return str(uuid.UUID(bytes=bytes(value)))
 
 
-def machine(read, profile):
+def instance_identity(read):
     env = read("instance/attributes/boxlite-environment")
     project = read("project/project-id")
     zone = read("instance/zone").split("/")[-1]
@@ -156,6 +159,11 @@ def machine(read, profile):
     require(re.fullmatch(prefix + r"[a-z0-9-]+-[0-9]{4}", name) and
             read("instance/service-accounts/default/email") == f"{scope}-runner@{project}.iam.gserviceaccount.com",
             "wrong pool or service identity")
+    return env, project, zone, instance, name
+
+
+def machine(read, profile):
+    env, project, zone, instance, name = instance_identity(read)
     ip = private_ip(read("instance/network-interfaces/0/ip"))
     digest = read("instance/attributes/boxlite-image-digest")
     require(re.fullmatch(r"sha256:[0-9a-f]{64}", digest), "invalid image digest")
@@ -182,8 +190,66 @@ def machine(read, profile):
                   data_dir=str(DATA), cgroup_parent=str(CGROUP), host=host, api=dispatch,
                   listen=f"{ip}:{profile['listen_port']}")
     config.update({k: profile[k] for k in ("capabilities", "results", "events", "queue")})
-    return config, dict(BOXLITE_RUNTIME_DIR=str(ROOT / "runtime"), VMM_KERNEL=ARTIFACTS["kernel"],
+    return config, dict(BOXLITE_RUNTIME_DIR=f"{ROOT / 'runtime'}:{HOST_TOOLS}", VMM_KERNEL=ARTIFACTS["kernel"],
                         RUNNER_REDIS_URL=envoy, CP_OTLP_URL=otlp)
+
+
+def rpc_directory():
+    info = TLS.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == ROOT_UID and not info.st_mode & 0o022,
+            "untrusted RPC directory")
+
+
+def rpc_key():
+    rpc_directory()
+    key = TLS / "rpc.key"
+    trusted(key)
+    require(not key.stat().st_mode & 0o077, "private RPC key required")
+    return key
+
+
+def request_rpc_cert(read=metadata):
+    """Only the public CSR leaves the VM. Retries must keep the same private key."""
+    env, project, zone, instance, _ = instance_identity(read)
+    require(env == "ultra", "certificate request restricted to ultra")
+    name = f"{runner_id(env, project, zone, instance)}.runner.{env}.internal"
+    TLS.mkdir(mode=0o700, parents=True, exist_ok=True)
+    rpc_directory()
+    key = TLS / "rpc.key"
+    if not os.path.lexists(key):
+        require(not os.path.lexists(TLS / "rpc.crt"), "existing certificate has no key")
+        # Generate in memory and create exclusively. Never overwrite a provisioned key.
+        raw = subprocess.check_output(["openssl", "genpkey", "-algorithm", "EC",
+                                       "-pkeyopt", "ec_paramgen_curve:prime256v1"], timeout=10)
+        synced_create(key, raw)
+    return subprocess.check_output(["openssl", "req", "-new", "-key", rpc_key(), "-passin", "pass:",
+                                    "-subj", f"/CN={name}", "-addext", f"subjectAltName=DNS:{name}"],
+                                   text=True, timeout=10)
+
+
+def verify_rpc_cert(identity, env):
+    # A failed Rust TLS load after bind_disk leaves an incomplete first-boot journal.
+    # Require the same single DNS SAN and both roles before touching the data volume.
+    key = rpc_key()
+    cert, ca = TLS / "rpc.crt", TLS / "rpc-ca.crt"
+    trusted(cert)
+    trusted(ca)
+    ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key, password=b"")
+    san = subprocess.check_output(["openssl", "x509", "-in", cert, "-noout", "-ext", "subjectAltName"],
+                                  text=True, timeout=10)
+    require(san.partition("\n")[2].strip() == f"DNS:{identity}.runner.{env}.internal",
+            "wrong Runner RPC identity")
+    for purpose in ("sslclient", "sslserver"):
+        subprocess.check_output(["openssl", "verify", "-trusted", ca, "-untrusted", cert,
+                                 "-purpose", purpose, cert], timeout=10)
+
+
+def check_disk_tools():
+    # The guest helpers have different names. The host disk builder uses
+    # RuntimeBinaryFinder, which does not search the shell's PATH.
+    for name in ("mke2fs", "debugfs"):
+        require(not os.path.lexists(ROOT / "runtime" / name), "shadowed host disk tool")
+        trusted(HOST_TOOLS / name, executable=True)
 
 
 def check_host():
@@ -197,6 +263,7 @@ def check_host():
                  Path("/proc/pressure/cpu"), Path("/proc/pressure/memory")):
         require(path.read_text().strip(), "missing Runner sampling counters")
     trusted(ROOT / "bin/runner-next", executable=True)
+    check_disk_tools()
 
 
 def mount_data():
@@ -269,6 +336,7 @@ def configure(read=metadata):
     profile = verify_runtime(read("instance/attributes/boxlite-native-sha256"))
     check_host()
     config, env = machine(read, profile)
+    verify_rpc_cert(config["runner_id"], config["environment"])
     mount_data()
     disk_id = inspect_disk(config["runner_id"])
     subprocess.run(["resize2fs", str(DEVICE)], check=True)
@@ -294,9 +362,13 @@ def configure(read=metadata):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--verify-runtime", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--verify-runtime", action="store_true")
+    mode.add_argument("--request-rpc-cert", action="store_true")
     args = parser.parse_args()
     if args.verify_runtime:
         verify_runtime()
+    elif args.request_rpc_cert:
+        print(request_rpc_cert(), end="")
     else:
         configure()

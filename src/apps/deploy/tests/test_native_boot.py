@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import ssl
+import subprocess
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -34,6 +36,7 @@ class NativeBoot(TestCase):
         self.data.mkdir()
         (self.data / "lost+found").mkdir()
         self.enterContext(patch.multiple(boot, ROOT=self.work, ROOT_UID=os.geteuid(), DATA=self.data,
+                                         TLS=self.work / "tls",
                                          RUN=self.work / "run", BOOT_BINDING=self.work / "binding"))
         self.attrs = {
             "instance/id": "123",
@@ -53,14 +56,76 @@ class NativeBoot(TestCase):
                          "audience=https%3A%2F%2Fapi.ultra.internal%2Frunner&format=full")
         self.attrs[self.identity] = "test.first.proof"
 
-    def launch_mocks(self):
+    def issue(self, role="clientAuth,serverAuth", san=None):
+        csr = boot.request_rpc_cert(self.attrs.__getitem__)
+        self.assertIn("BEGIN CERTIFICATE REQUEST", csr)
+        self.assertNotIn("PRIVATE KEY", csr)
+        ca = boot.TLS / "rpc-ca.crt"
+        signing = self.work / "issuer.key"
+        if not ca.exists():
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+                            "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", signing, "-out", ca,
+                            "-subj", "/CN=Local RPC test", "-addext", "basicConstraints=critical,CA:TRUE"],
+                           check=True, capture_output=True)
+        extensions = self.work / "extensions"
+        name = "ca7a3981-7e62-822a-ad1c-2402a311ab26.runner.ultra.internal"
+        extensions.write_text(f"subjectAltName=DNS:{san or name}\nextendedKeyUsage={role}\n")
+        subprocess.run(["openssl", "x509", "-req", "-CA", ca, "-CAkey", signing, "-set_serial", "12",
+                        "-extfile", extensions, "-out", boot.TLS / "rpc.crt"],
+                       input=csr, text=True, capture_output=True, check=True)
+
+    def launch_mocks(self, provision=True):
         self.enterContext(patch.object(boot, "check_host"))
         self.enterContext(patch.object(boot, "mount_data"))
         self.enterContext(patch.object(boot, "capacity",
                                        return_value=dict(cpu_milli=4000, mem_mib=8192, disk_bytes=8 << 30)))
         self.enterContext(patch.object(boot, "reachable", side_effect=lambda host, port: f"10.0.0.9:{port}"))
-        self.resize = self.enterContext(patch.object(boot.subprocess, "run"))
+        if provision:
+            self.issue()
+        commands = self.enterContext(patch.object(boot, "subprocess", wraps=subprocess))
+        self.resize = commands.run = Mock()
         self.verify = self.enterContext(patch.object(boot, "verify_runtime", return_value=profile()))
+
+    def test_tls_precedes_disk_binding_and_reuses_the_host_key(self):
+        self.launch_mocks(provision=False)
+        with self.assertRaises(FileNotFoundError):
+            boot.configure(self.attrs.__getitem__)
+        self.issue(san="another.runner.ultra.internal")
+        key = boot.TLS / "rpc.key"
+        initial = key.read_bytes()
+        self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+        with self.assertRaisesRegex(ValueError, "wrong Runner RPC identity"):
+            boot.configure(self.attrs.__getitem__)
+        self.issue(role="clientAuth")
+        with self.assertRaises(subprocess.CalledProcessError):
+            boot.configure(self.attrs.__getitem__)
+        self.issue()
+        self.assertEqual(initial, key.read_bytes())
+        key.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "private RPC key"):
+            boot.configure(self.attrs.__getitem__)
+        key.chmod(0o600)
+        key.write_bytes((self.work / "issuer.key").read_bytes())
+        with self.assertRaises(ssl.SSLError):
+            boot.configure(self.attrs.__getitem__)
+        self.resize.assert_not_called()
+        boot.mount_data.assert_not_called()
+        self.assertFalse(boot.BOOT_BINDING.exists())
+        self.assertFalse(boot.RUN.exists())
+        key.write_bytes(initial)
+        boot.configure(self.attrs.__getitem__)
+        self.assertTrue(boot.BOOT_BINDING.exists())
+
+    def test_csr_refuses_foreign_instance_and_symlink_directory(self):
+        self.attrs["instance/id"] = "0123"
+        with self.assertRaisesRegex(ValueError, "GCE instance"):
+            boot.request_rpc_cert(self.attrs.__getitem__)
+        self.assertFalse(boot.TLS.exists())
+        self.attrs["instance/id"] = "123"
+        boot.TLS.symlink_to(self.data)
+        with self.assertRaisesRegex(ValueError, "untrusted RPC directory"):
+            boot.request_rpc_cert(self.attrs.__getitem__)
+        self.assertFalse((self.data / "rpc.key").exists())
 
     def journal(self, identity, disk):
         (self.data / "runner.disk").write_text(disk)
@@ -84,6 +149,7 @@ class NativeBoot(TestCase):
         self.assertEqual(config["data_dir"], str(self.data))
         self.assertEqual(bytes(config["identity_proof"]).decode(), self.attrs[self.identity])
         env = boot.RUN / "runner.env"
+        self.assertIn(f"BOXLITE_RUNTIME_DIR={self.work}/runtime:/usr/sbin\n", env.read_text())
         self.assertIn("RUNNER_REDIS_URL=redis://envoy.ultra.internal:6379\n", env.read_text())
         self.assertNotIn("proof", env.read_text())
         self.assertNotIn("proof", boot.BOOT_BINDING.read_text())
@@ -172,6 +238,21 @@ class NativeBoot(TestCase):
         self.assertIn("ExecStartPre=/usr/bin/python3 -I /opt/boxlite/bin/native_boot.py", unit)
         self.assertIn("ExecStart=/opt/boxlite/bin/runner-next /run/boxlite/runner.json", unit)
         self.assertIn("KillMode=process", unit)
+
+    def test_host_disk_tools_must_be_executable_and_not_shadowed(self):
+        with patch.object(boot, "HOST_TOOLS", self.work):
+            for name in ("mke2fs", "debugfs"):
+                path = self.work / name
+                path.write_bytes(b"host tool")
+                path.chmod(0o644)
+                with self.assertRaisesRegex(ValueError, "untrusted native file"):
+                    boot.check_disk_tools()
+                path.chmod(0o755)
+            boot.check_disk_tools()
+            (self.work / "runtime").mkdir()
+            (self.work / "runtime/debugfs").touch()
+            with self.assertRaisesRegex(ValueError, "shadowed"):
+                boot.check_disk_tools()
 
     def test_host_requires_kvm_and_controller_evidence(self):
         with patch.object(boot.platform, "machine", return_value="x86_64"), \

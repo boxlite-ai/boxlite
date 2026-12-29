@@ -359,9 +359,18 @@ Match capabilities, reserves and backlog limits to the pool.
 }
 ```
 
-The guest needs Python 3.10+, SQLite 3.37+, util-linux, KVM, PSI and
-writable CPU, memory and PID controllers under cgroup v2. Attach a clean
-ext4 data disk as `data`. Preserve both volumes on restart. If the two
+The Runner VM needs Python 3.10+ with SSL, SQLite 3.37+, OpenSSL 3,
+util-linux, e2fsprogs, KVM, PSI and writable CPU, memory and PID controllers
+under cgroup v2. The native shim uses the pinned ELF kernel. Host disk
+preparation requires `/usr/sbin/mke2fs` and `/usr/sbin/debugfs` in addition
+to the guest helpers. Leave the host tools in the base OS. The startup
+script sets `BOXLITE_RUNTIME_DIR=/opt/boxlite/runtime:/usr/sbin`.
+Match the profile's capability set to each eligible machine in the
+creation plan. Only add `nested-virtualization` for a qualified host
+when the Box itself needs nested KVM.
+
+Attach a clean ext4 data disk as `data`. Preserve both volumes on restart.
+If the two
 binding files or the journal disagree, isolate the VM and inspect both
 volumes before recovery. Never regenerate the missing identity by hand.
 
@@ -385,8 +394,34 @@ mounts Secret `ultra-api-tls` read-only. Each Runner needs its own files.
 | `rpc-ca.crt` | Dedicated RPC trust roots for this environment |
 | `rpc.crt`, `rpc.key` | Certificate chain starting with the leaf and matching key. Allow both client and server use. Use a single DNS SAN of `api.{env}.internal` or `{runner_id}.runner.{env}.internal` for that VM. |
 
-The operator supplies credentials separately from the image. Replace the
-files and roll the processes before expiry. They read files at startup.
+The native ultra Pod references the nine required settings in `ultra-api`
+individually and projects only the five PEM files above from `ultra-api-tls`.
+Missing keys block the Pod before launch. A successful manifest preview
+does not check that the Secrets exist. Populate them before deployment.
+
+#### First registration on a private ultra VM
+
+The operator supplies credentials separately from the image. To request
+a unique RPC certificate, run this command as root on the target VM over
+an authorized private management channel. It needs access to GCE metadata.
+
+```sh
+umask 077
+python3 -I /opt/boxlite/bin/native_boot.py --request-rpc-cert > /run/runner.csr
+```
+
+1. Send only the public CSR to the environment's RPC issuer. Independently
+   match its single SAN against the VM identity in the approved plan before
+   signing. Repeating the command reuses the VM's key.
+2. Place the signed leaf and intermediates in `rpc.crt` and the trusted
+   RPC root bundle in `rpc-ca.crt` under `/etc/boxlite/tls`. Keep the
+   directory root-owned, the private key mode 0600 and all files regular.
+   The issuer and certificate delivery channel must be provisioned separately.
+3. Start `runner-next.service`. Before binding a new disk, startup checks
+   the key pair, exact identity, chain and both TLS purposes. Verify the
+   API registration and fresh heartbeat before admitting work.
+
+Replace the files and roll the processes before expiry. They read files at startup.
 Expired local credentials stop the service. Keep private keys and GCE
 proofs out of build specs, instance attributes and logs. Check the
 [API inputs and workload permissions](../api/README.md#prepare-the-pool)

@@ -26,7 +26,7 @@ class Manual(NativeInputs, TestCase):
         self.enterContext(patch.object(publisher, "builder_ready"))
         self.enterContext(patch.object(images, "execute", side_effect=self.execute))
         self.enterContext(patch.object(builder, "git", side_effect=AssertionError("manual path used Git")))
-        self.disk, self.modes, self.objects, self.writes = {}, {}, {}, []
+        self.disk, self.modes, self.objects, self.writes = test_native_image.base_files(), {}, {}, []
         self.corrupt = self.timeout = None
         self.owner = "123"
         self.spec["data_image"] = dict(path="projects/example-ultra/global/images/ultra-data", id="12")

@@ -14,6 +14,11 @@ from ci import candidate as builder
 from release import candidate, images, native_image
 
 
+def base_files():
+    return {path: b"installed" for path in ("/usr/bin/openssl", "/usr/sbin/mke2fs",
+                                             "/usr/sbin/debugfs", "/usr/sbin/resize2fs")}
+
+
 def executable(label):
     header = struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01", 2, 62, 1,
                          0x400000, 64, 0, 0, 64, 56, 1, 0, 0, 0)
@@ -47,7 +52,7 @@ class NativeImage(TestCase):
         self.spec = dict(base_raw_sha256=candidate.digest(base), template_version="next-v1",
                          image_project=private, bucket="ultra-builds", native=native, runtime="v1",
                          data_image=dict(path=f"projects/{private}/global/images/ultra-data", id="12"))
-        self.disk = {}
+        self.disk = base_files()
         self.modes = {}
         self.corrupt = None
         self.execute = self.enterContext(patch.object(images, "execute", side_effect=self.guestfish))
@@ -153,6 +158,25 @@ class NativeImage(TestCase):
         self.disk["/opt/boxlite/bin/mock-runner-env"] = b"mock"
         with self.assertRaisesRegex(ValueError, "readback"):
             self.build("v2")
+        self.upload.assert_not_called()
+        self.publish.assert_not_called()
+
+    def test_refuse_cloned_credentials_before_publication(self):
+        for index, name in enumerate(("rpc.key", "rpc.crt", "rpc-ca.crt")):
+            path = "/etc/boxlite/tls/" + name
+            self.disk[path] = b"contaminated"
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "readback"):
+                self.build(f"v{index}")
+            self.disk.pop(path)
+        self.upload.assert_not_called()
+        self.publish.assert_not_called()
+
+    def test_missing_host_tool_blocks_publication_even_with_guest_helpers(self):
+        for index, name in enumerate(base_files()):
+            self.disk.pop(name)
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "missing host tools"):
+                self.build(f"v{index}")
+            self.disk[name] = b"installed"
         self.upload.assert_not_called()
         self.publish.assert_not_called()
 

@@ -6,6 +6,10 @@ import re
 
 DEPLOY = Path(__file__).resolve().parents[1]
 PORT = {"api": 8443, "autoscaler": 8081, "envoy": 6379, "otel-collector": 4318, "hyperdx": 8080}
+API_SETTINGS = ("CP_DATABASE_URL", "CP_COMMERCE_PUBLIC_URL", "CP_COMMERCE_INTERNAL_URL",
+                "CP_COMMERCE_TOKEN", "CP_RUNNER_RPC_PORT", "CP_LEDGER_EPOCH", "CP_CPU_BPS",
+                "CP_MEMORY_BPS", "CP_REQUIRED_CAPABILITIES")
+API_TLS = ("tls.crt", "tls.key", "rpc-ca.crt", "rpc.crt", "rpc.key")
 FILES = {
     "api": Path(__file__),
     "autoscaler": Path(__file__),
@@ -107,13 +111,18 @@ def resources(request, manifest, stacks):
     ready = live = {"tcpSocket": {"port": port}}
     if component in {"api", "autoscaler"}:
         secret_name = ("ultra-mock-" if mock else "ultra-" if env == "ultra" else "cp-") + component
-        container["envFrom"] = [{"secretRef": {"name": secret_name}}]
         container["env"] = [
             {"name": "CP_ENV", "value": env},
             {"name": "POD_UID", "valueFrom": {"fieldRef": {"fieldPath": "metadata.uid"}}},
             {"name": "CP_VALKEY_URL", "value": f"redis://envoy.{ns}.svc:6379"},
             {"name": "OTEL_EXPORTER_OTLP_ENDPOINT", "value": f"http://otel-collector.{ns}.svc:4318"},
         ]
+        if component == "api" and env == "ultra" and not mock:
+            # Required key references keep a partial Secret from starting a rollout
+            # with missing settings, without granting the publisher Secret reads.
+            container["env"].extend(secret(key, secret_name, key) for key in API_SETTINGS)
+        else:
+            container["envFrom"] = [{"secretRef": {"name": secret_name}}]
         if env == "ultra":
             from release.candidate import ULTRA_PROJECT
             if not ULTRA_PROJECT or stacks["gke"]["project"] != ULTRA_PROJECT:
@@ -155,6 +164,10 @@ def resources(request, manifest, stacks):
             else:
                 count = replicas(opts.get("replicas", 2))
             pod["volumes"] = [{"name": "tls", "secret": {"secretName": "ultra-api-tls" if env == "ultra" else "cp-api-tls"}}]
+            if env == "ultra" and not mock:
+                tls = pod["volumes"][0]["secret"]
+                tls.update(items=[dict(key=key, path=key) for key in API_TLS], defaultMode=0o440)
+                pod["securityContext"] = dict(fsGroup=65532, runAsNonRoot=True, runAsUser=65532)
             container["volumeMounts"] = [{"name": "tls", "mountPath": "/etc/boxlite/tls", "readOnly": True}]
     elif component == "envoy":
         count = replicas(opts.get("replicas", 2))
