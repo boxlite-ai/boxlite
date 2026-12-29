@@ -21,10 +21,10 @@ type BoxMetricsResponse struct {
 	BytesReceived    int64   `json:"bytes_received_total"`
 	CreateDurationMs int64   `json:"create_duration_ms,omitempty"`
 	BootDurationMs   int64   `json:"boot_duration_ms,omitempty"`
-	NetworkBytesSent int64   `json:"network_bytes_sent,omitempty"`
-	NetworkBytesRecv int64   `json:"network_bytes_received,omitempty"`
-	NetworkTCPConns  int     `json:"network_tcp_connections,omitempty"`
-	NetworkTCPErrors int     `json:"network_tcp_errors,omitempty"`
+	NetworkBytesSent int64   `json:"network_bytes_sent"`
+	NetworkBytesRecv int64   `json:"network_bytes_received"`
+	NetworkTCPConns  int     `json:"network_tcp_connections"`
+	NetworkTCPErrors int     `json:"network_tcp_errors"`
 }
 
 func BoxliteMetrics(ctx *gin.Context) {
