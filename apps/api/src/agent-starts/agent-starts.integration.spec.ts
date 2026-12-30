@@ -232,16 +232,26 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
   }
 
   it.each([
-    ['grok', 'xai/gpt-6', { xai: { models: { 'gpt-6': { name: 'gpt-6' } } } }],
+    ['grok', 'xai/gpt-6', { xai: { models: { 'gpt-6': { name: 'gpt-6' }, 'azure-gpt': { name: 'azure-gpt' } } } }],
     [
       'aster',
       'aster/gpt-6',
-      { aster: { package: '@opencode/ai/providers/openai-compatible', models: { 'gpt-6': { name: 'gpt-6' } } } },
+      {
+        aster: { models: { 'gpt-6': { name: 'gpt-6', package: '@opencode/ai/providers/openai-compatible' } } },
+      },
     ],
     [
       'foundry',
       'foundry/gpt-6',
-      { foundry: { package: '@opencode/ai/providers/anthropic-compatible', models: { 'gpt-6': { name: 'gpt-6' } } } },
+      // Each model of one account may need another format.
+      {
+        foundry: {
+          models: {
+            'gpt-6': { name: 'gpt-6', package: '@opencode/ai/providers/anthropic-compatible' },
+            'azure-gpt': { name: 'azure-gpt', package: '@opencode/ai/providers/openai-compatible/responses' },
+          },
+        },
+      },
     ],
     ['openai', 'openai/gpt-6', { openai: { settings: { baseURL: 'https://api.example.com/api/agent-model/v1' } } }],
   ] as const)('points OpenCode at the relay for a %s account', async (account, model, providers) => {

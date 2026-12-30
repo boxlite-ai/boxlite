@@ -1100,10 +1100,13 @@ Two more routes serve the Dashboard's queue: `POST …/agents/{agent_id}/turns/{
 message to the running turn, and `POST …/turns/{turn_id}/remove` [takes it back](../../../../apps/runner/README.md#agent-turns-and-event-streams).
 Both require `write:boxes`. Remove also works for an account that may not start new work.
 
-The twelve [hosted Agent operations](../../../reference/agents.md#hosted-api)
+The thirteen [hosted Agent operations](../../../reference/agents.md#hosted-api)
 use the same Box lookup and runner credentials. Each requires `write:boxes`.
 
-MCP clients can call eleven operations with an API key.
+The API answers `GET …/agents/{agent_id}/models` itself for a Box that runs on an account's key: it asks the Runner,
+then keeps [what the account offers](../../../../apps/api/README.md#models-of-a-running-agent).
+
+MCP clients can call twelve operations with an API key.
 To subscribe to events, use the REST SSE route `GET /api/v1/{prefix}/boxes/{box_id}/agents/{agent_id}/events`.
 
 The events route streams directly from the runner. Agent POST routes accept one

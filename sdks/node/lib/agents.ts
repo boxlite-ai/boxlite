@@ -28,6 +28,17 @@ export interface AgentSendOptions extends AgentControlOptions {
   /** Defaults to queue. */
   mode?: "queue" | "reject";
   data?: AgentJson;
+  /** Applies to this turn and later ones; omitted keeps the current model. */
+  model?: string;
+  /** One of the model's `reasoningLevels`; also applies to later turns. */
+  reasoning?: string;
+}
+/** A model the agent can switch to. */
+export interface AgentModel {
+  id: string;
+  name: string;
+  /** Empty when the model has no choice of reasoning effort. */
+  reasoningLevels: string[];
 }
 export type AgentStatus = "ready" | "busy" | "closing" | "closed" | "unknown";
 export type AgentTurnStatus =
@@ -199,6 +210,8 @@ export interface Agent {
   events(options?: AgentEventsOptions): AgentEventStream;
   /** Read the state from the agent now; `state` is the handle's snapshot. */
   getState(): Promise<AgentState>;
+  /** Read the models the agent can switch to, for `send`'s `model`. */
+  models(): Promise<AgentModel[]>;
   /** Read one page of the conversation, newest item first. */
   items(options?: AgentPageOptions): Promise<AgentItemPage>;
   requests(): Promise<AgentRequest[]>;
@@ -248,6 +261,7 @@ interface NativeAgent {
   getTurn(id: string): Promise<NativeTurn>;
   events(options?: AgentEventsOptions): NativeStream;
   getState(): Promise<RecordValue>;
+  models(): Promise<RecordValue>;
   items(options?: AgentPageOptions): Promise<RecordValue>;
   requests(): Promise<RecordValue[]>;
   respond(
@@ -481,6 +495,13 @@ class WrappedAgent implements Agent {
   }
   async getState(): Promise<AgentState> {
     return agentState(await this.native.getState());
+  }
+  async models(): Promise<AgentModel[]> {
+    const { models } = await this.native.models();
+    return (models as RecordValue[]).map(
+      ({ reasoning_levels, ...model }) =>
+        ({ ...model, reasoningLevels: reasoning_levels }) as AgentModel,
+    );
   }
   async items(options?: AgentPageOptions): Promise<AgentItemPage> {
     return itemPage(await this.native.items(options));

@@ -1,6 +1,7 @@
 mod connection;
 mod history;
 mod limits;
+mod models;
 use super::*;
 use futures::{SinkExt, StreamExt};
 use tokio::io::DuplexStream;

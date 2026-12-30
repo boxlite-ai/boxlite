@@ -4,7 +4,7 @@
 //! `docs/reference/agents.md`.
 
 use super::{
-    AgentCapabilities, AgentConfig, AgentEvent, AgentItemPage, AgentPage, AgentRequest,
+    AgentCapabilities, AgentConfig, AgentEvent, AgentItemPage, AgentModel, AgentPage, AgentRequest,
     AgentRequestKind, AgentResponse, AgentResult, AgentState, AgentStatus, AgentSteeringReceipt,
     AgentSteeringStatus, AgentTurnState, AgentTurnStatus,
 };
@@ -27,6 +27,10 @@ pub fn agent_state(state: &AgentState) -> Value {
 
 pub fn items(page: &AgentItemPage) -> Value {
     serde_json::to_value(page).expect("agent item fields are JSON-serializable")
+}
+
+pub fn models(models: &[AgentModel]) -> Value {
+    json!({ "models": models })
 }
 
 pub fn agents(page: &AgentPage) -> Value {

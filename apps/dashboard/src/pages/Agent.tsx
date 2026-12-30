@@ -3,13 +3,21 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { replaceEqualDeep, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { generatePath, Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { readNewest, type History } from '@/api/agent-history'
-import { agentStatus, isUnanswered, type AgentStatus, type AgentTurn, type SessionKey } from '@/api/agents'
+import {
+  agentStatus,
+  isUnanswered,
+  type AgentStatus,
+  type AgentTurn,
+  type SendOptions,
+  type SessionKey,
+} from '@/api/agents'
 import { BoxliteError } from '@/api/errors'
 import { Responding } from '@/components/agents/AgentBlocks'
 import { AgentChat, type ChatActions } from '@/components/agents/AgentChat'
 import { AgentPreview } from '@/components/agents/AgentPreview'
 import type { Upload } from '@/components/agents/files'
 import { harness, payer, PHASES, problem, provider, STATUS, usageText } from '@/components/agents/catalog'
+import { ModelSettings } from '@/components/agents/ModelSettings'
 import { ConnectAccountDialog } from '@/components/agents/ConnectAccountDialog'
 import {
   errorMessage,
@@ -30,6 +38,7 @@ import {
   agentKeys,
   useAgentAccounts,
   useAgentList,
+  useAgentModels,
   useAgentsApi,
   useConversation,
   useSessionKey,
@@ -294,6 +303,7 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
   )
   const accounts = useAgentAccounts()
   const session = useSessionKey(agent)
+  const models = useAgentModels(agent)
 
   const refreshAll = () =>
     Promise.all([
@@ -335,6 +345,11 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
   const [stopped, setStopped] = useState<string>()
   /** Messages that wait after a stop. A new one goes behind them. */
   const parked = !!state.data?.resting && status === 'idle'
+  const busy = parked
+    ? 'Send or remove the waiting messages first'
+    : active || working
+      ? 'You can change this when the agent is done'
+      : undefined
   const upload = async (files: Upload) => {
     for (const { path, file } of files) await api.upload(boxId, path, file)
   }
@@ -356,12 +371,16 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
     }
   }
   const actions: ChatActions = {
-    send: (text, files) =>
-      deliver(text, active || parked ? 'queued' : 'message', async () => {
-        if (!awake) await api.wake(boxId)
-        await upload(files)
-        await api.send(boxId, agentId, text)
-      }),
+    send: (text, files) => {
+      const work = (options?: SendOptions) =>
+        deliver(text, active || parked ? 'queued' : 'message', async () => {
+          if (!awake) await api.wake(boxId)
+          await upload(files)
+          await api.send(boxId, agentId, text, options)
+        })
+      // The agent keeps its model until it is idle, so a message that waits does not change it.
+      return busy ? work() : models.apply(work)
+    },
     steer: async (text, files) => {
       if (!running) throw new Error('No turn is running')
       await deliver(text, 'steering', async () => {
@@ -478,6 +497,18 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
             progress={progress}
             actions={actions}
             readOnly={ended && !active}
+            settings={
+              models.data && (
+                <ModelSettings
+                  agent={agent.provider}
+                  data={models.data}
+                  choice={models.choice}
+                  choose={models.choose}
+                  busy={busy}
+                  onOpen={() => void models.refetch()}
+                />
+              )
+            }
             before={
               history.isLoading && awake && !shown.length ? (
                 <div role="status" aria-label="Loading conversation" className="grid gap-4">

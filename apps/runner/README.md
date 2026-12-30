@@ -70,10 +70,14 @@ as `{"text":"Review the change"}`. OpenCode uses queue mode. On success the
 runner returns 201 with the turn snapshot. Follow its `Location` with GET to
 read the turn under the same Box and agent.
 
-Three GET routes read a conversation from the agent's own store:
+`options.model` and `options.reasoning` switch the agent's model and effort. An
+empty or non-string value returns 400.
+
+Four GET routes read from the agent's own store:
 
 - `state`, under the agent, returns its status and active turn now.
 - `items`, under the agent, returns messages and tool calls newest first.
+- `models`, under the agent, returns the models it can [switch to](../../docs/reference/agents.md#models-and-effort).
 - `GET /v1/boxes/{boxId}/agents?agent={implementation}` lists the Box's conversations.
 
 `items` and the list accept `pageSize` (1 to 100) and `pageToken`. An unknown,
