@@ -101,12 +101,13 @@ describe('CheckpointService cache projection', () => {
   )
 
   it.each([
-    ['full', BoxState.STARTED, 'Intel Xeon', 'fp-1', 'Intel Xeon', 'fp-1'],
-    ['full', BoxState.STARTED, undefined, undefined, null, null],
-    ['disk', BoxState.STOPPED, 'Intel Xeon', 'fp-1', null, null],
+    ['full', BoxState.STARTED, 'Intel Xeon', 'fp-1', 'Intel Xeon', 'fp-1', null],
+    ['full', BoxState.STARTED, 'Intel Xeon', 'fp-1', 'Intel Xeon', 'fp-1', ['example.org']],
+    ['full', BoxState.STARTED, undefined, undefined, null, null, null],
+    ['disk', BoxState.STOPPED, 'Intel Xeon', 'fp-1', null, null, null],
   ] as const)(
     'records sourceCpuModel/sourceCpuFingerprint for %s checkpoints',
-    async (kind, state, cpuModel, cpuFingerprint, expectedModel, expectedFingerprint) => {
+    async (kind, state, cpuModel, cpuFingerprint, expectedModel, expectedFingerprint, outboundDenyNet) => {
       const box = new Box('us-east', 'source')
       Object.assign(box, {
         id: 'box-1',
@@ -114,6 +115,7 @@ describe('CheckpointService cache projection', () => {
         runnerId: 'runner-1',
         state,
         desiredState: state,
+        outboundDenyNet,
         pending: false,
         volumes: [],
         secrets: [],
@@ -128,7 +130,8 @@ describe('CheckpointService cache projection', () => {
         }),
         findOneBy: jest.fn().mockResolvedValue({
           id: 'runner-1',
-          capabilities: ['memory_checkpoint'],
+          apiVersion: '2',
+          capabilities: outboundDenyNet ? ['memory_checkpoint', 'extended-outbound'] : ['memory_checkpoint'],
           cpuModel,
           cpuFingerprint,
         }),
@@ -160,6 +163,7 @@ describe('CheckpointService cache projection', () => {
 
       expect(checkpoint.sourceCpuModel).toBe(expectedModel)
       expect(checkpoint.sourceCpuFingerprint).toBe(expectedFingerprint)
+      expect(checkpoint.environment.outboundDenyNet).toEqual(outboundDenyNet)
     },
   )
 })

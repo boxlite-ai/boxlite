@@ -31,7 +31,7 @@ use crate::runtime::options::{
 };
 
 use super::client::{ApiClient, WsStream, transport_error};
-use super::error::map_http_body;
+use super::error::{decode_envelope, map_http_body};
 use super::exec::RestExecControl;
 use super::types::{
     BoxMetricsResponse, BoxResponse, CloneBoxRequest, CreateSnapshotRequest, ExecRequest,
@@ -239,12 +239,55 @@ impl BoxBackend for RestBox {
         self.validate_info(info)
     }
 
-    async fn start(&self) -> BoxliteResult<()> {
+    async fn start(&self, limits: Option<crate::litebox::state::BootLimits>) -> BoxliteResult<()> {
+        if limits.is_some() {
+            return Err(BoxliteError::Unsupported(
+                "Boot limits require a local Box".into(),
+            ));
+        }
         let box_id = self.box_id_str();
         let path = format!("/boxes/{}/start", box_id);
         let resp: BoxResponse = self.client.post_empty(&path).await?;
         self.validate_info(resp.to_box_info()?)?;
         Ok(())
+    }
+
+    async fn resize(&self, options: crate::ResizeOptions) -> BoxliteResult<crate::BoxResources> {
+        options.validate()?;
+        let path = format!("/boxes/{}/resize", self.box_id_str());
+        let resp = self
+            .client
+            .authorized_request(Method::POST, &path)
+            .await?
+            .json(&options)
+            .send()
+            .await
+            .map_err(transport_error)?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            if status == reqwest::StatusCode::NOT_IMPLEMENTED {
+                if let Some(env) = decode_envelope(&text)
+                    && !env.message.trim().is_empty()
+                {
+                    return Err(BoxliteError::Unsupported(env.message));
+                }
+                return Err(BoxliteError::Unsupported(
+                    "server does not support box resize".into(),
+                ));
+            }
+            if status == reqwest::StatusCode::NOT_FOUND
+                && decode_envelope(&text).is_none_or(|env| env.code != "not_found")
+            {
+                return Err(BoxliteError::Unsupported(
+                    "server does not support box resize".into(),
+                ));
+            }
+            return Err(map_http_body(status, &text));
+        }
+        resp.json::<crate::BoxResources>()
+            .await
+            .map_err(|e| BoxliteError::Internal(format!("invalid resize response: {e}")))
     }
 
     async fn list_executions(&self) -> BoxliteResult<Vec<crate::ExecutionInfo>> {
@@ -785,6 +828,7 @@ impl BoxNetworkBackend for RestBox {
     }
 
     async fn update_outbound(&self, config: OutboundNetworkConfig) -> BoxliteResult<()> {
+        config.validate_write()?;
         self.client
             .put_no_content(
                 &format!("/boxes/{}/network/outbound", self.box_id_str()),
@@ -1955,13 +1999,41 @@ mod tests {
     type SharedState = Arc<Mutex<ServerState>>;
 
     #[tokio::test]
+    async fn outbound_invalid_updates_fail_before_rest_dispatch() {
+        use crate::runtime::options::OutboundNetworkConfig;
+        let handle = crate::litebox::NetworkHandle::new(
+            Arc::new(rest_box_for(1, "policy-box")),
+            &Default::default(),
+        );
+        for policy in [
+            OutboundNetworkConfig {
+                allow_net: vec![format!("example.org{}", " ".repeat(65536))],
+                ..Default::default()
+            },
+            OutboundNetworkConfig {
+                deny_net: Some(vec!["example.com:0".into()]),
+                ..Default::default()
+            },
+            OutboundNetworkConfig {
+                allow_net: vec!["example.com:65536".into()],
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                handle.update_outbound(policy).await,
+                Err(BoxliteError::InvalidArgument(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
     async fn network_policy_updates_send_directional_puts_and_preserve_errors() {
         use crate::{InboundNetworkConfig, NetworkMode, OutboundNetworkConfig};
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
             let mut requests = Vec::new();
-            for status in [200, 200, 400] {
+            for status in [200, 200, 200, 200, 400] {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 // Read exactly through the header so no body bytes get discarded.
                 let mut header = Vec::new();
@@ -1969,6 +2041,11 @@ mod tests {
                     header.push(stream.read_u8().await.unwrap());
                 }
                 let header = String::from_utf8(header).unwrap();
+                assert!(
+                    header
+                        .lines()
+                        .any(|line| line.eq_ignore_ascii_case("content-type: application/json"))
+                );
                 let length: usize = header
                     .lines()
                     .find_map(|line| {
@@ -2005,11 +2082,21 @@ mod tests {
             .unwrap();
         handle
             .update_outbound(OutboundNetworkConfig {
+                deny_net: None,
                 mode: NetworkMode::Enabled,
                 allow_net: vec!["example.com".into()],
             })
             .await
             .unwrap();
+        for deny_net in [vec!["example.com:443".to_string()], vec![]] {
+            handle
+                .update_outbound(OutboundNetworkConfig {
+                    deny_net: Some(deny_net),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
         let error = handle
             .update_outbound(OutboundNetworkConfig::default())
             .await
@@ -2033,9 +2120,17 @@ mod tests {
             serde_json::json!({"mode":"enabled","allow_net":["example.com"]})
         );
         assert_eq!(
-            requests[2].1,
+            requests[4].1,
             serde_json::json!({"mode":"enabled","allow_net":[]})
         );
+        assert_eq!(
+            requests[2].1["deny_net"],
+            serde_json::json!(["example.com:443"])
+        );
+        assert_eq!(requests[3].1["deny_net"], serde_json::json!([]));
+        for request in &requests[2..=3] {
+            assert_eq!(request.0, requests[1].0);
+        }
     }
 
     /// Read the first HTTP request line + headers off a freshly accepted TCP
@@ -4799,6 +4894,139 @@ mod tests {
 
         assert!(matches!(err, BoxliteError::NotFound(_)), "{err:?}");
         server.await.unwrap();
+    }
+
+    async fn serve_resize_reply(
+        listener: TcpListener,
+        status: u16,
+        content_type: &'static str,
+        body: &'static str,
+    ) {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let read = read_request_head(&mut socket).await;
+        let end = read.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let head = String::from_utf8_lossy(&read[..end]).to_ascii_lowercase();
+        assert!(
+            head.starts_with("post /v1/boxes/resize-box/resize http/1.1\r\n"),
+            "unexpected resize request: {head}"
+        );
+        let length: usize = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut req_body = read[end..].to_vec();
+        let received = req_body.len();
+        req_body.resize(length, 0);
+        socket.read_exact(&mut req_body[received..]).await.unwrap();
+        socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 {status} Reply\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn resize_preserves_structured_501_error_message() {
+        let cases = [
+            (
+                r#"{"statusCode":501,"message":"CPU resize requires Native Linux x86_64 (code=13)","code":"unsupported"}"#,
+                "CPU resize requires Native Linux x86_64 (code=13)",
+            ),
+            (
+                r#"{"error":{"message":"resize requires the native Linux VMM","type":"UnsupportedError","code":"unsupported"}}"#,
+                "resize requires the native Linux VMM",
+            ),
+            (
+                r#"{"statusCode":501,"error":"Not Implemented","message":"CPU resize requires Native Linux x86_64"}"#,
+                "CPU resize requires Native Linux x86_64",
+            ),
+        ];
+
+        for (body, expected) in cases {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let bx = rest_box_for(listener.local_addr().unwrap().port(), "resize-box");
+            let server = tokio::spawn(serve_resize_reply(listener, 501, "application/json", body));
+            let err = bx
+                .resize(crate::ResizeOptions {
+                    cpus: Some(2.0),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            server.await.unwrap();
+            match err {
+                BoxliteError::Unsupported(msg) => assert_eq!(msg, expected),
+                other => panic!("expected Unsupported({expected:?}), got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn resize_falls_back_on_unstructured_501_and_unrouted_404() {
+        let fallback_cases = [
+            (501, "text/plain", ""),
+            (501, "text/plain", "Not Implemented"),
+            (
+                501,
+                "application/json",
+                r#"{"code":"unsupported","message":"   "}"#,
+            ),
+            (404, "text/plain", ""),
+            (
+                404,
+                "application/json",
+                r#"{"statusCode":404,"message":"Cannot POST /v1/boxes/resize-box/resize","error":"Not Found"}"#,
+            ),
+        ];
+
+        for (status, content_type, body) in fallback_cases {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let bx = rest_box_for(listener.local_addr().unwrap().port(), "resize-box");
+            let server = tokio::spawn(serve_resize_reply(listener, status, content_type, body));
+            let err = bx
+                .resize(crate::ResizeOptions {
+                    cpus: Some(2.0),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            server.await.unwrap();
+            match err {
+                BoxliteError::Unsupported(msg) => {
+                    assert_eq!(msg, "server does not support box resize")
+                }
+                other => panic!("expected Unsupported fallback for HTTP {status}, got {other:?}"),
+            }
+        }
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let bx = rest_box_for(listener.local_addr().unwrap().port(), "resize-box");
+        let server = tokio::spawn(serve_resize_reply(
+            listener,
+            404,
+            "application/json",
+            r#"{"code":"not_found","message":"box resize-box not found"}"#,
+        ));
+        let err = bx
+            .resize(crate::ResizeOptions {
+                cpus: Some(2.0),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        match err {
+            BoxliteError::NotFound(msg) => assert_eq!(msg, "box resize-box not found"),
+            other => panic!("expected NotFound for structured 404, got {other:?}"),
+        }
     }
 
     mod agents;

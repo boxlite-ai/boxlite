@@ -88,6 +88,14 @@ class AgentResult(TypedDict):
     error: str | None
 
 
+class AgentModel(TypedDict):
+    """A model the agent can switch to."""
+
+    id: str
+    name: str
+    reasoning_levels: list[str]
+
+
 class AgentState(TypedDict):
     id: str
     status: AgentStatus
@@ -220,8 +228,12 @@ class AgentCreateOptions(AgentControlOptions):
 
 @dataclass(frozen=True, kw_only=True)
 class AgentSendOptions(AgentControlOptions):
+    """``model`` and ``reasoning`` apply to this turn and later ones."""
+
     mode: Literal["queue", "reject"] = "queue"
     data: JsonValue = None
+    model: str | None = None
+    reasoning: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -365,7 +377,12 @@ class Agent:
         options = options or AgentSendOptions()
         return AgentTurn(
             await self._native.send(
-                text, options.mode, json.dumps(options.data), options.idempotency_key
+                text,
+                options.mode,
+                json.dumps(options.data),
+                options.idempotency_key,
+                options.model,
+                options.reasoning,
             )
         )
 
@@ -379,6 +396,10 @@ class Agent:
     async def get_state(self) -> AgentState:
         """Read the state from the agent now; `state` is the handle's snapshot."""
         return json.loads(await self._native.read_state())
+
+    async def models(self) -> list[AgentModel]:
+        """Read the models the agent can switch to, for ``AgentSendOptions.model``."""
+        return json.loads(await self._native.models())["models"]
 
     async def items(self, options: AgentPageOptions | None = None) -> AgentItemPage:
         """Read one page of the conversation, newest item first."""

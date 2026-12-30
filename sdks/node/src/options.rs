@@ -10,7 +10,9 @@ use boxlite::runtime::options::{
     InboundNetworkConfig, MountSpec, NetworkMode, NetworkSpec, OutboundNetworkConfig, PortProtocol,
     PortSpec, RegistryTransport, RootfsSpec, Secret, VolumeSpec,
 };
-use napi::bindgen_prelude::Error;
+use napi::bindgen_prelude::{
+    Error, FromNapiValue, JsValue, Object, Unknown, ValidateNapiValue, ValueType, sys,
+};
 use napi_derive::napi;
 
 #[cfg(test)]
@@ -182,7 +184,7 @@ pub struct JsBoxOptions {
     /// inherits the saved settings, so every other option must be left unset.
     pub checkpoint: Option<String>,
 
-    /// CPU allocation (default: 1, range: 0.125-16); fractional values require a Linux execution host
+    /// CPU allocation (default 1, minimum 0.125). Fractional values require a Linux execution host
     pub cpus: Option<f64>,
 
     /// Memory limit in MiB (default: 512)
@@ -443,7 +445,7 @@ pub(crate) fn inline_secret(entry: serde_json::Value) -> boxlite::BoxliteResult<
 }
 
 /// Structured network configuration.
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 #[derive(Clone, Debug)]
 pub struct JsNetworkSpec {
     /// Outbound guest network policy.
@@ -465,7 +467,62 @@ pub struct JsNetworkSpec {
     pub allow_net: Option<Vec<String>>,
 }
 
-#[napi(object)]
+impl ValidateNapiValue for JsNetworkSpec {}
+
+impl FromNapiValue for JsNetworkSpec {
+    unsafe fn from_napi_value(env: sys::napi_env, value: sys::napi_value) -> napi::Result<Self> {
+        // SAFETY: N-API supplies the value and environment for this call.
+        let object = network_object(unsafe { Unknown::from_napi_value(env, value)? })?;
+        for key in Object::keys(&object)? {
+            if matches!(key.as_str(), "denyNet" | "deny_net" | "allow_net") {
+                return Err(Error::from_reason(
+                    "Use network.outbound.allowNet and network.outbound.denyNet.",
+                ));
+            }
+        }
+        Ok(Self {
+            outbound: object
+                .get::<Option<JsOutboundNetworkSpec>>("outbound")?
+                .flatten(),
+            inbound: object
+                .get::<Option<JsInboundNetworkSpec>>("inbound")?
+                .flatten(),
+            mode: object.get::<Option<String>>("mode")?.flatten(),
+            allow_net: outbound_rules(&object, "allowNet")?,
+        })
+    }
+}
+
+fn outbound_rules(object: &Object<'_>, field: &str) -> napi::Result<Option<Vec<String>>> {
+    object
+        .get::<Vec<String>>(field)
+        .map_err(|_| Error::from_reason(format!("{field} must be an array of strings")))
+}
+
+fn network_object(raw: Unknown<'_>) -> napi::Result<Object<'_>> {
+    if raw.get_type()? != ValueType::Object || raw.is_array()? {
+        return Err(Error::from_reason("network policy must be an object"));
+    }
+    // SAFETY: the input has been checked to be an object.
+    unsafe { raw.cast() }
+}
+
+fn validate_policy_fields(
+    object: &Object<'_>,
+    direction: &str,
+    allowed: &[&str],
+) -> napi::Result<()> {
+    for key in Object::keys(object)? {
+        if !allowed.contains(&key.as_str()) {
+            return Err(Error::from_reason(format!(
+                "unknown {direction} policy field"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[napi(object, object_from_js = false)]
 #[derive(Clone, Debug)]
 pub struct JsOutboundNetworkSpec {
     /// Network mode: "enabled" or "disabled".
@@ -481,14 +538,34 @@ pub struct JsOutboundNetworkSpec {
     /// range is refused unless an IP or CIDR rule covers it.
     #[napi(js_name = "allowNet")]
     pub allow_net: Option<Vec<String>>,
+    /// Outbound denials take precedence. An empty array requests a clear.
+    #[napi(js_name = "denyNet")]
+    pub deny_net: Option<Vec<String>>,
 }
 
-/// Aligned field-for-field with `JsOutboundNetworkSpec`: `mode="enabled"`
+impl ValidateNapiValue for JsOutboundNetworkSpec {}
+
+impl FromNapiValue for JsOutboundNetworkSpec {
+    unsafe fn from_napi_value(env: sys::napi_env, value: sys::napi_value) -> napi::Result<Self> {
+        // SAFETY: N-API supplies the value and environment for this call.
+        let object = network_object(unsafe { Unknown::from_napi_value(env, value)? })?;
+        validate_policy_fields(&object, "outbound", &["mode", "allowNet", "denyNet"])?;
+        Ok(Self {
+            mode: object
+                .get("mode")?
+                .ok_or_else(|| Error::from_reason("outbound.mode is required"))?,
+            allow_net: outbound_rules(&object, "allowNet")?,
+            deny_net: outbound_rules(&object, "denyNet")?,
+        })
+    }
+}
+
+/// Inbound `mode="enabled"`
 /// means exposed services follow each tunnel's access policy;
 /// `mode="disabled"` means unreachable from outside. `allowNet` exists for
 /// shape symmetry only — no layer enforces an inbound allowlist yet, so a
 /// non-empty value is rejected.
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 #[derive(Clone, Debug)]
 pub struct JsInboundNetworkSpec {
     /// Inbound mode: "enabled" or "disabled".
@@ -498,6 +575,22 @@ pub struct JsInboundNetworkSpec {
     /// symmetry with the outbound spec; inbound access follows `mode` alone.
     #[napi(js_name = "allowNet")]
     pub allow_net: Option<Vec<String>>,
+}
+
+impl ValidateNapiValue for JsInboundNetworkSpec {}
+
+impl FromNapiValue for JsInboundNetworkSpec {
+    unsafe fn from_napi_value(env: sys::napi_env, value: sys::napi_value) -> napi::Result<Self> {
+        // SAFETY: N-API supplies the value and environment for this call.
+        let object = network_object(unsafe { Unknown::from_napi_value(env, value)? })?;
+        validate_policy_fields(&object, "inbound", &["mode", "allowNet"])?;
+        Ok(Self {
+            mode: object
+                .get("mode")?
+                .ok_or_else(|| Error::from_reason("inbound.mode is required"))?,
+            allow_net: object.get::<Option<Vec<String>>>("allowNet")?.flatten(),
+        })
+    }
 }
 
 impl From<JsPortSpec> for PortSpec {
@@ -557,6 +650,7 @@ impl TryFrom<JsNetworkSpec> for (NetworkSpec, NetworkSpec) {
             (Some(outbound), None, None) => Some(outbound),
             (None, None, None) => None,
             (None, mode, allow_net) => Some(JsOutboundNetworkSpec {
+                deny_net: None,
                 mode: mode.unwrap_or_else(|| "enabled".to_string()),
                 allow_net,
             }),
@@ -564,6 +658,7 @@ impl TryFrom<JsNetworkSpec> for (NetworkSpec, NetworkSpec) {
 
         let outbound = match outbound {
             Some(outbound) => NetworkSpec::try_from(OutboundNetworkConfig {
+                deny_net: None,
                 mode: outbound.mode.parse::<NetworkMode>()?,
                 allow_net: outbound.allow_net.unwrap_or_default(),
             })?,
@@ -585,7 +680,7 @@ impl TryFrom<JsBoxOptions> for CreateBoxOptions {
 
     /// Reject supplied checkpoint settings before conversion erases defaults.
     #[allow(deprecated)]
-    fn try_from(js_opts: JsBoxOptions) -> Result<Self, Self::Error> {
+    fn try_from(mut js_opts: JsBoxOptions) -> Result<Self, Self::Error> {
         if js_opts.checkpoint.is_some()
             && (js_opts.cpus.is_some()
                 || js_opts.memory_mib.is_some()
@@ -625,7 +720,11 @@ impl TryFrom<JsBoxOptions> for CreateBoxOptions {
         // Convert volumes
         let (volumes, mounts) = split_js_volumes(js_opts.volumes.unwrap_or_default())?;
 
-        // Convert network spec — the two directions become two fields
+        // NetworkSpec holds only the mode and grants. BoxOptions stores denials separately.
+        let deny_net = js_opts
+            .network
+            .as_mut()
+            .and_then(|network| network.outbound.as_mut()?.deny_net.take());
         let (network, inbound_network) = match js_opts.network {
             Some(spec) => <(NetworkSpec, NetworkSpec)>::try_from(spec)?,
             None => (NetworkSpec::default(), NetworkSpec::disabled()),
@@ -720,6 +819,7 @@ impl TryFrom<JsBoxOptions> for CreateBoxOptions {
             volumes,
             mounts,
             network,
+            deny_net,
             inbound_network,
             ports,
             auto_remove,
@@ -1169,6 +1269,7 @@ mod tests {
             volumes: None,
             network: Some(JsNetworkSpec {
                 outbound: Some(JsOutboundNetworkSpec {
+                    deny_net: None,
                     mode: "enabled".into(),
                     allow_net: Some(vec!["example.com".into(), "*.openai.com".into()]),
                 }),
@@ -1372,6 +1473,7 @@ mod tests {
     fn disabled_network_rejects_allow_net() {
         let err = <(NetworkSpec, NetworkSpec)>::try_from(JsNetworkSpec {
             outbound: Some(JsOutboundNetworkSpec {
+                deny_net: None,
                 mode: "disabled".into(),
                 allow_net: Some(vec!["example.com".into()]),
             }),
@@ -1424,6 +1526,7 @@ mod tests {
     fn legacy_flat_network_spec_rejects_mixing_with_outbound() {
         let err = <(NetworkSpec, NetworkSpec)>::try_from(JsNetworkSpec {
             outbound: Some(JsOutboundNetworkSpec {
+                deny_net: None,
                 mode: "enabled".into(),
                 allow_net: None,
             }),

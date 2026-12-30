@@ -169,6 +169,28 @@ BOXLITE_E2E_REQUIRE_FULL_CHECKPOINT=1 BOXLITE_E2E_SKIP_PATH_VERIFY=1 \
   make test:rest:e2e AUTH=api-key FILTER=full_memory_checkpoint
 ```
 
+### Native VMM features (box resize and runtime mounts)
+
+`cases/test_resize.py::test_online_and_offline_box_resize` and
+`cases/test_volumes.py::test_runtime_mount_and_unmount_managed_volume` require a
+Native Linux `x86_64` VMM (`VmmKind::Native`). Both share `lib/native_vmm.py`:
+
+- On remote stages (`STAGE_IS_REMOTE`), they skip by default **only** when the
+  Runner returns a structured `UnsupportedError` matching the verified
+  non-native VMM rejection contract (`CPU resize requires Native Linux x86_64`,
+  `resize requires the native Linux VMM`, or
+  `runtime directory mounts need the native VMM; box <id> runs <non-Native>`).
+- Generic errors (such as `"server does not support box resize"`), `CAP_SYS_ADMIN`
+  refusals, broken Native builds (`runs Native`), 404s, and 500s always fail.
+- Local stacks (`not STAGE_IS_REMOTE`) never skip.
+- Set `BOXLITE_E2E_REQUIRE_NATIVE_VMM=1` on Native-VMM-enabled remote stages so
+  a non-native VMM rejection fails loudly instead of skipping:
+
+```bash
+BOXLITE_E2E_REQUIRE_NATIVE_VMM=1 BOXLITE_E2E_SKIP_PATH_VERIFY=1 \
+  make test:rest:e2e AUTH=api-key FILTER='test_online_and_offline_box_resize or test_runtime_mount_and_unmount_managed_volume'
+```
+
 ### Agents console rollout
 
 Use a hosted profile with Box write access. Set the expected value independently
@@ -444,6 +466,11 @@ export BOXLITE_E2E_TAG_IMAGE_NEW=docker.io/library/alpine:3.20
 # failing. Without it a 404 on /images is treated as the regression it is:
 export BOXLITE_E2E_ALLOW_MISSING_CATALOG=1
 
+# On a remote stage whose organization runs Native VMM, turn non-native VMM
+# rejections in box resize and runtime-mount cases into hard failures instead
+# of skips:
+export BOXLITE_E2E_REQUIRE_NATIVE_VMM=1
+
 # The live disk-expansion case (test_disk_expansion.py) runs only with both
 # set, after an operator has already grown the runner's data disk in GCP —
 # the test polls admin REST until the healthcheck-reported filesystem size
@@ -667,7 +694,7 @@ organization through `/v1/me` and reads its stored permission names through
 | dev | `BOXLITE_DEV_API_KEY` | `p1` | Existing main suite and sweep; foreign identity for p2 boxes |
 | dev | `BOXLITE_DEV_P2_API_KEY` | `p2` | Owns identity and catalog boxes in a different organization from p1 |
 | dev | `BOXLITE_DEV_P2_READONLY_API_KEY` | `p2_readonly` | Reads p2's private previews; cannot manage their network |
-| prod | `BOXLITE_PROD_API_KEY` | `p1` | Smoke suite only |
+| prod | `BOXLITE_PROD_API_KEY` | `p1` | Smoke suite; also the [startup benchmark](#computesdk-startup-benchmark) |
 
 Both dev owner keys need `write:boxes` and `delete:boxes`; p2 also needs
 `read:images` and `delete:images` for catalog inspection and cleanup. The readonly key
@@ -992,12 +1019,14 @@ apps/e2e/
 ├── fixture_setup.py         # Register snapshots / quota / profile (local stack only)
 ├── run.sh                   # bootstrap + fixture_setup + pytest
 ├── sweep.py                 # Reclaim boxes earlier runs stranded (cloud)
+├── computesdk/tti.mjs       # ComputeSDK's startup case for perf-cloud.yml, without its packages
 ├── two_sided.sh             # Validates that test catches bug + PR fixes it
 ├── pytest.ini
 ├── lib/
 │   ├── catalog_boxes.py     # Boxes against the catalog: pull budget, report window
 │   ├── e2e_auth.py          # Auth context: API-key / OIDC, env vars / profile
 │   ├── images.py            # Curated ref derived from apps/box-images/VERSION
+│   ├── native_vmm.py        # Remote non-native VMM skip gate (BOXLITE_E2E_REQUIRE_NATIVE_VMM)
 │   └── path_verification.py # Helpers that prove SDK→API→Runner was the route
 ├── sdks/
 │   ├── node/                # TypeScript drivers (fallback: scripts/test/image.js)
@@ -1062,6 +1091,77 @@ The existing profile helper checks HTTPS, organization membership and key permis
 before writing the test profiles. Stage runs the main suite, identity lane and
 isolated catalog lane, without dev's automatic sweep or
 shared-subdomain fixture. Production still runs the single-profile smoke suite.
+
+### ComputeSDK startup benchmark
+
+`.github/workflows/perf-cloud.yml` runs ComputeSDK's sandbox TTI case against `dev`,
+`stage` or `prod`. It creates 100 boxes at once and times each from the create request until
+`node -v` succeeds. The run fails unless all 100 succeed.
+
+```bash
+gh workflow run perf-cloud.yml --ref main -f stage=stage -f deployed_sha=<full-sha>
+```
+
+`stage` defaults to `dev`. `deployed_sha` is optional and only labels the report.
+
+The summary shows the ready count, median, p95, p99 and slowest box. The raw JSON is
+kept as an artifact.
+**Logs and results are public**, because this repository is public.
+
+As specified in the [benchmark design update](https://github.com/boxlite-ai/boxlite/issues/3900#issuecomment-8090201315),
+`computesdk/tti.mjs` reproduces the
+[ComputeSDK case](https://github.com/computesdk/benchmarks/blob/f011b92f914a71e3c7b048484b92b164d6fcc434/benchmarks/sandbox/tti.bench.ts)
+with Node alone, so no third-party package runs with the stage's key. It keeps:
+
+- the box: `node:22-alpine`, 1 vCPU and 128 MiB
+- the timing: from the create request until `node -v` succeeds, without the delete
+- the limits: 120 seconds to create, 30 for the command and 15 to delete
+- the statistics: successful boxes only, with 5% dropped from each end
+
+If ComputeSDK changes its case, update the script and the commit linked here and in it by hand.
+
+Each run gets only the key and URL of its stage, under the names cloud E2E uses:
+
+| `stage` | Repository secret | Default API |
+| --- | --- | --- |
+| `dev` | `BOXLITE_DEV_API_KEY` | `api.dev.boxlite.ai` |
+| `stage` | `BOXLITE_STAGE_API_KEY` | `api.stage.boxlite.ai` |
+| `prod` | `BOXLITE_PROD_API_KEY` | `api.boxlite.ai` |
+
+A missing key stops the run before it creates a box. The key's organization must
+allow 100 more boxes. Runs queue with cloud E2E for the same stage.
+
+The workflow checks the selected API URL before any step receives the key.
+Use an HTTPS base URL without credentials, query or fragment. The benchmark
+and cleanup requests reject redirects.
+
+A `prod` run is a deliberate exception to the rule that prod gets one box at a time
+and no sweep. Its burst competes with customers for capacity.
+Prefer a prod key from an organization that holds only benchmark boxes, because the sweep
+deletes every box there whose name starts with `perf-cloud-`.
+
+Boxes are named `perf-cloud-<uuid>`. The workflow sweeps that prefix before each run.
+After the benchmark, cleanup fails unless two consecutive passes succeed within
+four attempts.
+
+The benchmark requests deletion after each measurement. Each sweep checks
+visible boxes idle for at least one minute and waits for HTTP 404 on the
+deletions it submitted. A new pass starts from the current list.
+
+**A leftover box may keep running and incur charges.** A failed deletion
+can disappear from the list before a later sweep sees it.
+
+If cleanup fails, check the unconfirmed IDs in the log directly
+with `GET /v1/<prefix>/boxes/<id>` using the same organization. Escalate persistent
+errors with the IDs. An empty list alone cannot confirm deletion.
+
+If a job was interrupted, check that no benchmark is active, then sweep visible
+boxes with the same prefix.
+
+```bash
+BOXLITE_E2E_API_URL=<selected-api-url> BOXLITE_E2E_API_KEY=<selected-api-key> \
+  python3 apps/e2e/sweep.py --name-prefix perf-cloud- --idle-minutes 1 --apply
+```
 
 ### Cross-Runner checkpoint restore
 

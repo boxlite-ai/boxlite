@@ -11,6 +11,7 @@ package boxlite
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -132,5 +133,39 @@ func TestBoxCloseIsIdempotent(t *testing.T) {
 	}
 	if err := box.Close(); err != nil {
 		t.Fatalf("second Close: %v", err)
+	}
+}
+
+// GetInfo submits a native request directly on the runtime, without a Box handle.
+func TestRuntimeGetInfoClose(t *testing.T) {
+	rt, box := newRaceTestBox(t)
+	defer box.Close()
+	if info, err := rt.GetInfo(t.Context(), "box1"); err != nil || info == nil {
+		t.Fatalf("read before close = %v, %v", info, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := rt.GetInfo(ctx, "box1"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled read = %v", err)
+	}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if _, err := rt.GetInfo(t.Context(), "box1"); err != nil && !errors.Is(err, ErrRuntimeClosed) {
+				t.Errorf("read during close = %v", err)
+			}
+		}()
+	}
+	close(start)
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+	if _, err := rt.GetInfo(t.Context(), "box1"); !errors.Is(err, ErrRuntimeClosed) {
+		t.Fatalf("read after close = %v", err)
 	}
 }

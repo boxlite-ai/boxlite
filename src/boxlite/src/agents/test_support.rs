@@ -57,8 +57,8 @@ impl AgentBackend for TestBackend {
     fn id(&self) -> &str {
         "agent-1"
     }
-    fn config(&self) -> &AgentConfig {
-        &self.config
+    fn config(&self) -> AgentConfig {
+        self.config.clone()
     }
     fn capabilities(&self) -> AgentCapabilities {
         AgentCapabilities {
@@ -122,7 +122,20 @@ impl AgentBackend for TestBackend {
             next_page_token: options.page_size.map(|size| format!("after-{size}")),
         })
     }
+    async fn models(&self) -> BoxliteResult<Vec<AgentModel>> {
+        Ok(vec![AgentModel {
+            id: "fake/model".into(),
+            name: "Fake Model".into(),
+            reasoning_levels: vec!["low".into(), "high".into()],
+        }])
+    }
     async fn send(&self, text: &str, options: &AgentSendOptions) -> BoxliteResult<AgentTurnState> {
+        let selection = [&options.model, &options.reasoning].map(|value| value.as_deref());
+        if selection != [None, None] && selection != [Some("fake/model"), Some("high")] {
+            return Err(BoxliteError::InvalidState(format!(
+                "cannot switch to {selection:?}"
+            )));
+        }
         let mut state = self.complete(text, options.data.clone());
         if text == "hold wait observers" {
             state.status = AgentTurnStatus::Running;

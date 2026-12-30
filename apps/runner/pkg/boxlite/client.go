@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"os/exec"
 	"os/user"
@@ -133,11 +134,16 @@ func networkSpec(boxDto dto.CreateBoxDTO) (boxlite.NetworkSpec, error) {
 		return boxlite.NetworkSpec{}, errMissingOutboundPolicy
 	}
 	policy := dto.OutboundNetworkPolicy{Mode: boxlite.NetworkModeEnabled, AllowNet: boxDto.OutboundAllowNet}
-	if !*boxDto.OutboundEnabled {
+	if boxDto.OutboundEnabled != nil && !*boxDto.OutboundEnabled {
 		policy.Mode = boxlite.NetworkModeDisabled
 	}
 	if err := policy.Validate(); err != nil {
 		return boxlite.NetworkSpec{}, err
+	}
+	if boxDto.OutboundDenyNet != nil {
+		return boxlite.NetworkSpec{Outbound: boxlite.OutboundNetworkSpec{
+			Mode: policy.Mode, AllowNet: allowNetEntries(policy.AllowNet), DenyNet: boxDto.OutboundDenyNet,
+		}}, nil
 	}
 	return boxlite.NetworkSpec{Mode: policy.Mode, AllowNet: allowNetEntries(policy.AllowNet)}, nil
 }
@@ -557,11 +563,14 @@ func (c *Client) HostCPUIdentity() HostCPUIdentity {
 	return c.hostCPU
 }
 
-// MemoryCheckpointEnabled reports whether this runner supports cloud full memory
-// checkpoints: host OS/arch is linux/amd64, host CPU identity is valid, and
-// either BOXLITE_VMM=native (which uses the embedded kernel or an optional
+// MemoryCheckpointEnabled reports the runner-level memory_checkpoint capability:
+// host OS/arch is linux/amd64, host CPU identity is valid, and either
+// BOXLITE_VMM=native (using the embedded kernel or an optional
 // BOXLITE_NATIVE_KERNEL_PATH) or a libkrun runner has BOXLITE_KERNEL_PATH
-// configured.
+// configured. A default libkrun runner with BOXLITE_KERNEL_PATH advertises this
+// capability so hybrid runners can serve per-box native VMM boxes; whether a
+// specific box supports a full memory checkpoint is enforced authoritatively by
+// the runtime engine (Rust core) on export.
 func (c *Client) MemoryCheckpointEnabled() bool {
 	return memoryCheckpointEnabled(runtime.GOOS, runtime.GOARCH, c.vmm, c.kernelPath, c.hostCPU)
 }
@@ -764,10 +773,10 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		return "", "", err
 	}
 	var bx *boxlite.Box
+	var created bool
 	if boxDto.RequireExisting || id != boxDto.Id {
 		bx, err = c.getResolvedBox(ctx, boxDto.Id, id)
 	}
-	// The target lease excludes HTTP destruction until adoption/start finishes.
 	// Never recreate a replay target whose single-use credential was skipped.
 	if boxDto.RequireExisting && bx == nil {
 		if len(volumeMounts) > 0 && boxlite.IsNotFound(err) {
@@ -790,7 +799,6 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		}
 		ctx, getOrCreateSpan := otel.Tracer("runner").Start(ctx, "box.get_or_create")
 		getOrCreateSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
-		var created bool
 		bx, created, err = c.getOrCreateBox(ctx, boxDto, replacementKey, opts)
 		if err == nil && created {
 			if recordErr := operation.PublishReplacement(bx.ID()); recordErr != nil {
@@ -817,6 +825,25 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 			c.rollbackVolumeMountRecord(ctx, boxDto.Id, boxDto.Volumes, priorVolumeRecord)
 		}
 		return "", "", fmt.Errorf("failed to create box: %w", err)
+	}
+
+	// The target lease excludes HTTP destruction until adoption/start finishes.
+	if !created && (boxDto.OutboundDenyNet != nil || len(boxDto.OutboundAllowNet) > 10) {
+		info, lookupErr := dto.ReadStartupInfo(parentCtx, func(readCtx context.Context) (*boxlite.BoxInfo, error) {
+			return c.nativeBoxInfo(readCtx, boxDto.Id)
+		})
+		outbound := network.Outbound
+		if boxDto.OutboundDenyNet == nil {
+			outbound = boxlite.OutboundNetworkSpec{Mode: network.Mode, AllowNet: network.AllowNet}
+		}
+		expected := dto.OutboundNetworkPolicy{
+			Mode: outbound.Mode, AllowNet: outbound.AllowNet, DenyNet: outbound.DenyNet,
+			Unmarked: boxDto.OutboundDenyNet == nil,
+		}
+		if lookupErr != nil || info == nil || info.ID != bx.ID() || !expected.Matches(info.Network) {
+			bx.Close()
+			return "", "", fmt.Errorf("existing box outbound policy mismatch")
+		}
 	}
 
 	c.mu.Lock()
@@ -847,13 +874,20 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	if !skipStart {
 		startSpanCtx, startSpan := otel.Tracer("runner").Start(ctx, "box.start")
 		startSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
-		if err := bx.Start(startSpanCtx); err != nil {
+		observation := dto.StartupObservationFrom(ctx)
+		if err := observation.Before(startSpanCtx, bx); err != nil {
+			startSpan.End()
+			return bx.ID(), "", err
+		}
+		cpus, memoryMiB := bootReservation(boxDto.BootLimits)
+		if err := bx.StartWithLimits(startSpanCtx, cpus, memoryMiB); err != nil {
 			startSpan.RecordError(err)
 			startSpan.SetStatus(codes.Error, "box start failed")
 			startSpan.End()
 			return bx.ID(), "", fmt.Errorf("failed to start box: %w", classifyMountStartError(err))
 		}
 		startSpan.End()
+		observation.After(startSpanCtx, bx)
 		c.recordPulledImage(ctx, boxDto.Id, bx)
 	}
 
@@ -966,8 +1000,16 @@ func boxLookupError(err error) error {
 	return err
 }
 
+// bootReservation narrows a job's boot limits to the widths the SDK reservation
+// takes. A value beyond a width is capped there, not rejected: the runtime
+// applies its own technical ceiling. Zero stays zero, which selects the local
+// default.
+func bootReservation(limits dto.BootLimits) (uint8, uint32) {
+	return uint8(min(limits.CPUs, math.MaxUint8)), uint32(min(limits.MemoryMiB, math.MaxUint32))
+}
+
 // Start starts a stopped box and returns the runtime version.
-func (c *Client) Start(ctx context.Context, boxId string, authToken *string, metadata map[string]string) (string, error) {
+func (c *Client) Start(ctx context.Context, boxId string, opts dto.StartBoxOptions) (string, error) {
 	// Same boundary check as Create: Start replays the volume mount record
 	// write from metadata and looks the box up by name, so a
 	// traversal-shaped id is rejected before any of that runs.
@@ -981,7 +1023,7 @@ func (c *Client) Start(ctx context.Context, boxId string, authToken *string, met
 	}
 	defer operation.Close()
 	ctx = context.WithoutCancel(ctx)
-	if err := c.ensureVolumeMountsFromMetadata(ctx, boxId, metadata); err != nil {
+	if err := c.ensureVolumeMountsFromMetadata(ctx, boxId, opts.Metadata); err != nil {
 		if isFilestoreVolumePreparationError(err) {
 			return "", err
 		}
@@ -995,9 +1037,15 @@ func (c *Client) Start(ctx context.Context, boxId string, authToken *string, met
 	if err != nil {
 		return "", err
 	}
-	if err := bx.Start(ctx); err != nil {
+	observation := dto.StartupObservationFrom(ctx)
+	if err := observation.Before(ctx, bx); err != nil {
+		return "", err
+	}
+	cpus, memoryMiB := bootReservation(opts.BootLimits)
+	if err := bx.StartWithLimits(ctx, cpus, memoryMiB); err != nil {
 		return "", classifyMountStartError(err)
 	}
+	observation.After(ctx, bx)
 	// The other place a box is first started: one created with SkipStart has
 	// pulled nothing until now.
 	c.recordPulledImage(ctx, boxId, bx)

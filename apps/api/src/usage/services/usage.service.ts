@@ -11,6 +11,7 @@ import { metrics, type Counter } from '@opentelemetry/api'
 import { BoxUsagePeriod } from '../entities/box-usage-period.entity'
 import { OnEvent } from '@nestjs/event-emitter'
 import { BoxStateUpdatedEvent } from '../../box/events/box-state-updated.event'
+import { BoxResourcesUpdatedEvent } from '../../box/events/box-resources-updated.event'
 import { BoxDesiredStateUpdatedEvent } from '../../box/events/box-desired-state-updated.event'
 import { BoxCreatedEvent } from '../../box/events/box-create.event'
 import { BoxState } from '../../box/enums/box-state.enum'
@@ -234,6 +235,53 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
             break
           }
         }
+      },
+      `box ${event.box.id}`,
+    )
+  }
+
+  @OnEvent(BoxEvents.RESOURCES_UPDATED)
+  @TrackJobExecution()
+  async handleBoxResourcesUpdate(event: BoxResourcesUpdatedEvent) {
+    const lease = await this.waitForLock(event.box.id)
+
+    await this.withLease(
+      lease,
+      async (signal) => {
+        signal.throwIfAborted()
+        await this.boxUsagePeriodRepository.manager.transaction(async (em) => {
+          // A stop or destroy can overtake the event. Lock in the same order as rollover.
+          const currentBox = await em.findOne(Box, {
+            where: { id: event.box.id },
+            lock: { mode: 'pessimistic_write' },
+            loadEagerRelations: false,
+          })
+          signal.throwIfAborted()
+          const eventExpected = expectedOpenPeriod(event.box)
+          const expected = expectedOpenPeriod(currentBox)
+          if (!currentBox || expected === null || !eventExpected || !sameShape(eventExpected, expected)) return
+
+          const open = await em.findOne(BoxUsagePeriod, {
+            where: { boxId: currentBox.id, endAt: IsNull() },
+            lock: { mode: 'pessimistic_write' },
+          })
+          signal.throwIfAborted()
+          if (open && sameShape(open, expected)) return
+
+          const now = new Date()
+          const effectiveAt =
+            event.effectiveAt && !Number.isNaN(event.effectiveAt.getTime()) && event.effectiveAt <= now
+              ? event.effectiveAt
+              : now
+          const transitionAt = open && effectiveAt < open.startAt ? now : effectiveAt
+
+          if (open) {
+            await this.closeUsagePeriod(currentBox.id, em, transitionAt)
+            signal.throwIfAborted()
+          }
+          await this.createUsagePeriod(currentBox, expected, em, transitionAt)
+          signal.throwIfAborted()
+        })
       },
       `box ${event.box.id}`,
     )

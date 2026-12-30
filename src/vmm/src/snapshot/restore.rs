@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    collections::HashMap,
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
-use boxlite_hypervisor::{KvmVm, X86CpuidEntry, X86Vm};
+use boxlite_hypervisor::{KvmVm, NESTED_STATE_HEADER_BYTES, X86CpuidEntry, X86Vm};
 use vm_memory::GuestAddress;
 
 use super::{
@@ -15,15 +16,16 @@ use super::{
     state::VcpuRecord,
 };
 use crate::{
-    Error, RestoreConfig, Result, Vm,
-    cpu_features::{X86MemoryCaps, check_snapshot_cpu_compat},
+    Error, OpenedDisk, RestoreConfig, Result, Vm,
+    cpu_features::{X86MemoryCaps, check_nested_virtualization, check_snapshot_cpu_compat},
     devices::{
         Filesystem, add_hotplug_device, add_restorable_devices, add_slot_device,
         console::{ConsoleWorker, DEFAULT_QUEUE_BYTES},
         virtio_console,
     },
     hotplug::{HotplugSnapshot, HotplugWindow, RestoredHotplug},
-    memory::{GuestRam, X86_LAYOUT},
+    lifecycle::Nesting,
+    memory::{GuestRam, RestoreBackingMode, X86_LAYOUT},
 };
 
 fn open_snapshot(state_path: &Path, memory_path: &Path) -> Result<(Header, File, File, u64)> {
@@ -46,11 +48,21 @@ pub(crate) fn from_paths(
     config: RestoreConfig,
     console: Box<dyn Write + Send>,
 ) -> Result<Vm<KvmVm>> {
+    from_paths_with_opened_disks(state_path, memory_path, config, console, HashMap::new())
+}
+
+pub(crate) fn from_paths_with_opened_disks(
+    state_path: &Path,
+    memory_path: &Path,
+    config: RestoreConfig,
+    console: Box<dyn Write + Send>,
+    opened_disks: HashMap<String, OpenedDisk>,
+) -> Result<Vm<KvmVm>> {
     from_paths_with_devices(
         state_path,
         memory_path,
         prepare_kvm,
-        Some((&config, console)),
+        Some((&config, console, opened_disks)),
     )
 }
 
@@ -60,28 +72,75 @@ pub(crate) fn from_paths_device_less(state_path: &Path, memory_path: &Path) -> R
 }
 
 #[cfg(test)]
-pub(super) fn from_paths_with<H, C>(
+pub(crate) fn from_paths_device_less_in_mode(
     state_path: &Path,
     memory_path: &Path,
+    backing_mode: RestoreBackingMode,
+) -> Result<Vm<KvmVm>> {
+    from_paths_with_devices_in_mode(
+        state_path,
+        memory_path,
+        prepare_kvm,
+        None,
+        Some(backing_mode),
+    )
+}
+
+#[cfg(test)]
+pub(super) fn from_paths_with_mode<H, C>(
+    state_path: &Path,
+    memory_path: &Path,
+    backing_mode: RestoreBackingMode,
     prepare: impl FnOnce(&[(GuestAddress, usize)]) -> Result<C>,
 ) -> Result<Vm<H>>
 where
     H: X86Vm + 'static,
     C: FnOnce() -> boxlite_hypervisor::Result<H>,
 {
-    from_paths_with_devices(
+    from_paths_with_devices_in_mode(
         state_path,
         memory_path,
-        |ranges, _, _| prepare(ranges),
+        |ranges, _, _, _| prepare(ranges),
         None,
+        Some(backing_mode),
     )
 }
+
+type RestoreDevices<'a> = (
+    &'a RestoreConfig,
+    Box<dyn Write + Send>,
+    HashMap<String, OpenedDisk>,
+);
 
 fn from_paths_with_devices<H, C>(
     state_path: &Path,
     memory_path: &Path,
-    prepare: impl FnOnce(&[(GuestAddress, usize)], Option<&HotplugSnapshot>, &[VcpuRecord]) -> Result<C>,
-    devices: Option<(&RestoreConfig, Box<dyn Write + Send>)>,
+    prepare: impl FnOnce(
+        &[(GuestAddress, usize)],
+        Option<&HotplugSnapshot>,
+        &[VcpuRecord],
+        Nesting,
+    ) -> Result<C>,
+    devices: Option<RestoreDevices<'_>>,
+) -> Result<Vm<H>>
+where
+    H: X86Vm + 'static,
+    C: FnOnce() -> boxlite_hypervisor::Result<H>,
+{
+    from_paths_with_devices_in_mode(state_path, memory_path, prepare, devices, None)
+}
+
+fn from_paths_with_devices_in_mode<H, C>(
+    state_path: &Path,
+    memory_path: &Path,
+    prepare: impl FnOnce(
+        &[(GuestAddress, usize)],
+        Option<&HotplugSnapshot>,
+        &[VcpuRecord],
+        Nesting,
+    ) -> Result<C>,
+    devices: Option<RestoreDevices<'_>>,
+    backing_mode: Option<RestoreBackingMode>,
 ) -> Result<Vm<H>>
 where
     H: X86Vm + 'static,
@@ -98,7 +157,15 @@ where
                 .map(|_| memory.try_clone())
                 .transpose()
                 .map_err(Error::Snapshot)?;
-            let ram = GuestRam::from_file_with_len(ranges, memory, expected_file_len)?;
+            let ram = match backing_mode {
+                #[cfg(test)]
+                Some(mode) => {
+                    GuestRam::from_file_with_len_in_mode(ranges, memory, expected_file_len, mode)?
+                }
+                #[cfg(not(test))]
+                Some(_) => unreachable!("production restore never overrides backing mode"),
+                None => GuestRam::from_file_with_len(ranges, memory, expected_file_len)?,
+            };
             let restored_hotplug = match (hotplug, hotplug_file.as_mut()) {
                 (Some(hp), Some(file)) => {
                     file.seek(SeekFrom::Start(ram_len))
@@ -118,10 +185,17 @@ where
     )
 }
 
+pub(super) struct HostRestoreCaps<'a> {
+    pub(super) supported_cpuid: &'a [X86CpuidEntry],
+    pub(super) nested_state_size: io::Result<usize>,
+    pub(super) available_slots: usize,
+}
+
 fn prepare_kvm(
     ranges: &[(GuestAddress, usize)],
     hotplug: Option<&HotplugSnapshot>,
     vcpus: &[VcpuRecord],
+    nesting: Nesting,
 ) -> Result<impl FnOnce() -> boxlite_hypervisor::Result<KvmVm> + use<>> {
     let prepared = KvmVm::prepare()?;
     let available_slots = prepared.memory_slots_after(ranges.iter().map(|&(_, size)| size));
@@ -129,24 +203,81 @@ fn prepare_kvm(
         ranges,
         hotplug,
         vcpus,
-        prepared.supported_cpuid(),
-        available_slots,
+        nesting,
+        HostRestoreCaps {
+            supported_cpuid: prepared.supported_cpuid(),
+            nested_state_size: prepared.nested_state_size(),
+            available_slots,
+        },
     )?;
     Ok(move || KvmVm::from_prepared(prepared))
+}
+
+fn as_unsupported(error: io::Error) -> Error {
+    if error.kind() == io::ErrorKind::Unsupported {
+        Error::Snapshot(error)
+    } else {
+        Error::Snapshot(io::Error::new(io::ErrorKind::Unsupported, error))
+    }
 }
 
 pub(super) fn validate_kvm_restore_caps(
     ranges: &[(GuestAddress, usize)],
     hotplug: Option<&HotplugSnapshot>,
     vcpus: &[VcpuRecord],
-    supported_cpuid: &[X86CpuidEntry],
-    available_slots: usize,
+    nesting: Nesting,
+    host: HostRestoreCaps<'_>,
 ) -> Result<()> {
-    let caps = X86MemoryCaps::from_cpuid(supported_cpuid).map_err(Error::HostMemoryCapability)?;
+    validate_kvm_restore_caps_with(
+        ranges,
+        hotplug,
+        vcpus,
+        nesting,
+        host,
+        check_nested_virtualization,
+    )
+}
+
+pub(super) fn validate_kvm_restore_caps_with(
+    ranges: &[(GuestAddress, usize)],
+    hotplug: Option<&HotplugSnapshot>,
+    vcpus: &[VcpuRecord],
+    nesting: Nesting,
+    host: HostRestoreCaps<'_>,
+    check_host_nested: impl FnOnce(&[X86CpuidEntry]) -> io::Result<Nesting>,
+) -> Result<()> {
+    let caps =
+        X86MemoryCaps::from_cpuid(host.supported_cpuid).map_err(Error::HostMemoryCapability)?;
     check_gpa_limit(ranges, caps.physical_end)?;
-    check_snapshot_cpu_compat(vcpus, supported_cpuid).map_err(Error::Snapshot)?;
+    check_snapshot_cpu_compat(vcpus, host.supported_cpuid).map_err(Error::Snapshot)?;
+    if nesting != Nesting::Disabled {
+        let host_nested_max = host.nested_state_size.map_err(as_unsupported)?;
+        let max_snapshot_nested = vcpus
+            .iter()
+            .filter_map(|v| v.state.nested_state.as_ref().map(|ns| ns.as_bytes().len()))
+            .max()
+            .unwrap_or(0);
+        let required = NESTED_STATE_HEADER_BYTES.max(max_snapshot_nested);
+        if host_nested_max < required {
+            return Err(Error::Snapshot(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "host KVM nested state size {host_nested_max} is insufficient for snapshot (need >= {required})"
+                ),
+            )));
+        }
+        let host_nesting = check_host_nested(host.supported_cpuid).map_err(as_unsupported)?;
+        if host_nesting != nesting {
+            return Err(Error::Snapshot(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "host nested virtualization mode {host_nesting:?} does not match snapshot {nesting:?}"
+                ),
+            )));
+        }
+    }
     if let Some(snapshot) = hotplug {
-        HotplugWindow::validate_restored(snapshot, ranges, caps.physical_end, available_slots)
+        HotplugWindow::validate_restored(snapshot, ranges, caps.physical_end, host.available_slots)
             .map_err(Error::Snapshot)?;
     }
     Ok(())
@@ -183,7 +314,7 @@ where
         state_reader,
         None,
         |ranges, _, _, hotplug| read_ram_and_hotplug(ranges, hotplug, memory_reader),
-        |ranges, _, _| prepare(ranges),
+        |ranges, _, _, _| prepare(ranges),
         None,
     )
 }
@@ -201,14 +332,39 @@ where
     H: X86Vm + 'static,
     C: FnOnce() -> boxlite_hypervisor::Result<H>,
 {
+    from_readers_with_opened_disks(
+        state_reader,
+        memory_reader,
+        memory_len,
+        config,
+        console,
+        HashMap::new(),
+        prepare,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn from_readers_with_opened_disks<H, C>(
+    state_reader: &mut impl Read,
+    memory_reader: &mut impl Read,
+    memory_len: Option<u64>,
+    config: &RestoreConfig,
+    console: Box<dyn Write + Send>,
+    opened_disks: HashMap<String, OpenedDisk>,
+    prepare: impl FnOnce(&[(GuestAddress, usize)], Option<&HotplugSnapshot>) -> Result<C>,
+) -> Result<Vm<H>>
+where
+    H: X86Vm + 'static,
+    C: FnOnce() -> boxlite_hypervisor::Result<H>,
+{
     let header = Header::read(state_reader)?;
     from_header_with_devices(
         header,
         state_reader,
         memory_len,
         |ranges, _, _, hotplug| read_ram_and_hotplug(ranges, hotplug, memory_reader),
-        |ranges, hotplug, _| prepare(ranges, hotplug),
-        Some((config, console)),
+        |ranges, hotplug, _, _| prepare(ranges, hotplug),
+        Some((config, console, opened_disks)),
     )
 }
 
@@ -238,8 +394,13 @@ pub(super) fn from_header_with_devices<H, C>(
         u64,
         Option<HotplugSnapshot>,
     ) -> Result<(GuestRam, Option<RestoredHotplug>)>,
-    prepare: impl FnOnce(&[(GuestAddress, usize)], Option<&HotplugSnapshot>, &[VcpuRecord]) -> Result<C>,
-    devices: Option<(&RestoreConfig, Box<dyn Write + Send>)>,
+    prepare: impl FnOnce(
+        &[(GuestAddress, usize)],
+        Option<&HotplugSnapshot>,
+        &[VcpuRecord],
+        Nesting,
+    ) -> Result<C>,
+    devices: Option<RestoreDevices<'_>>,
 ) -> Result<Vm<H>>
 where
     H: X86Vm + 'static,
@@ -249,17 +410,6 @@ where
         .ranges(header.ram_len)
         .map_err(|error| Error::Snapshot(io::Error::new(io::ErrorKind::InvalidData, error)))?;
     let mut machine = header.read_machine(state_reader)?;
-    if machine
-        .vcpus
-        .iter()
-        .flat_map(|cpu| &cpu.state.cpuid)
-        .any(|e| crate::cpu_features::advertises_nesting(e.function, e.ecx))
-    {
-        return Err(Error::Snapshot(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "snapshot lacks nested CPU state; cold boot from disk instead",
-        )));
-    }
     if devices.is_none() && machine.hotplug.is_some() {
         return Err(Error::Snapshot(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -284,17 +434,30 @@ where
             "snapshot memory file length does not match the header",
         )));
     }
-    if let Some((config, _)) = &devices {
+    let nesting = machine.nesting();
+    if let Some((config, _, _)) = &devices {
         config.validate()?;
+        if nesting != Nesting::Disabled && !config.nested_virtualization {
+            return Err(Error::Snapshot(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "nested virtualization snapshot requires RestoreConfig::nested_virtualization",
+            )));
+        }
+        if nesting == Nesting::Disabled && config.nested_virtualization {
+            return Err(Error::Snapshot(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "RestoreConfig::nested_virtualization is enabled for a non-nested snapshot",
+            )));
+        }
     }
-    let create = prepare(&ranges, machine.hotplug.as_ref(), &machine.vcpus)?;
+    let create = prepare(&ranges, machine.hotplug.as_ref(), &machine.vcpus, nesting)?;
     let (ram, restored_hotplug) = load_ram(
         &ranges,
         header.ram_len,
         expected_memory_len,
         machine.hotplug.take(),
     )?;
-    if let Some((config, console)) = devices {
+    if let Some((config, console, mut opened_disks)) = devices {
         let (writer, worker) =
             ConsoleWorker::spawn(console, DEFAULT_QUEUE_BYTES).map_err(Error::SpawnConsole)?;
         // The chipset matches device snapshots by name, so the saved device list
@@ -321,7 +484,14 @@ where
                     writer.clone(),
                     config.vsock.as_ref(),
                     config.network.as_ref(),
+                    &mut opened_disks,
                 )?;
+                if let Some((block_id, _)) = opened_disks.drain().next() {
+                    return Err(Error::Snapshot(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("unexpected pre-opened disk {block_id:?}"),
+                    )));
+                }
                 if snapshot_has_console {
                     add_slot_device(&mut slots, &mut used, |slot| {
                         virtio_console::add(chipset, &ctx, slot, writer)

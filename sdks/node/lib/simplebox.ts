@@ -17,6 +17,8 @@ import type {
   BoxVmm,
   JsBox,
   JsBoxInfo,
+  JsBoxResources,
+  JsResizeOptions,
   JsBoxOptions,
   ExecutionInfo,
   JsSshAccount,
@@ -156,6 +158,8 @@ export interface OutboundNetworkSpec {
 
   /** Outbound allowlist when network is enabled. */
   allowNet?: string[];
+  /** Overrides allowed destinations. Pass [] to clear saved denials. */
+  denyNet?: string[];
 }
 
 export interface InboundNetworkSpec {
@@ -187,6 +191,11 @@ function assertNetworkSpecShape(value: unknown): void {
   // outbound direction. Still accepted; mixing it with `outbound` is not,
   // because there would be no single answer for what outbound should be.
   const hasLegacyFields = "mode" in value || "allowNet" in value;
+  if ("denyNet" in value || "deny_net" in value || "allow_net" in value) {
+    throw new TypeError(
+      "Use network.outbound.allowNet and network.outbound.denyNet.",
+    );
+  }
   if (hasLegacyFields && "outbound" in value) {
     throw new TypeError(
       "SimpleBoxOptions.network cannot mix outbound with the deprecated mode/allowNet. Use network: { outbound: { mode, allowNet }, inbound }.",
@@ -219,6 +228,7 @@ function assertNetworkSpecShape(value: unknown): void {
         `SimpleBoxOptions.network.${direction} must be an object.`,
       );
     }
+    validatePolicyFields(policy, direction);
     if (typeof policy.mode !== "string") {
       throw new TypeError(
         `SimpleBoxOptions.network.${direction}.mode is required and must be "enabled" or "disabled".`,
@@ -416,7 +426,7 @@ export class NetworkHandle {
     await box.network.updateInbound(spec);
   }
 
-  /** Replace outbound policy. Enabled with an empty list clears restrictions. */
+  /** Replace outbound policy. Include denials or pass denyNet: [] to clear them. */
   async updateOutbound(spec: OutboundNetworkSpec): Promise<void> {
     validateNetworkReplacement(spec, "outbound");
     const box = this.existingBox();
@@ -445,6 +455,36 @@ export class NetworkHandle {
   }
 }
 
+function validateRules(field: "allowNet" | "denyNet", value: unknown): void {
+  if (value === undefined) return;
+  if (
+    !Array.isArray(value) ||
+    Array.from(value).some((rule) => typeof rule !== "string" || !rule.trim())
+  ) {
+    throw new TypeError(`${field} must be an array of non-empty rules`);
+  }
+}
+
+function validatePolicyFields(
+  spec: Record<string, unknown>,
+  direction: "inbound" | "outbound",
+): void {
+  if (direction === "outbound") {
+    validateRules("allowNet", spec.allowNet);
+    validateRules("denyNet", spec.denyNet);
+  }
+  if (
+    Object.keys(spec).some(
+      (key) =>
+        key !== "mode" &&
+        key !== "allowNet" &&
+        !(direction === "outbound" && key === "denyNet"),
+    )
+  ) {
+    throw new TypeError(`unknown ${direction} policy field`);
+  }
+}
+
 function validateNetworkReplacement(
   spec: unknown,
   direction: "inbound" | "outbound",
@@ -455,17 +495,13 @@ function validateNetworkReplacement(
   ) {
     throw new TypeError(`${direction}.mode must be "enabled" or "disabled"`);
   }
-  if (Object.keys(spec).some((key) => key !== "mode" && key !== "allowNet")) {
-    throw new TypeError(`unknown ${direction} policy field`);
-  }
-  const rules = spec.allowNet ?? [];
+  validatePolicyFields(spec, direction);
+  if (direction === "inbound") validateRules("allowNet", spec.allowNet ?? []);
   if (
-    !Array.isArray(rules) ||
-    rules.some((rule) => typeof rule !== "string" || !rule.trim())
+    Array.isArray(spec.allowNet) &&
+    spec.allowNet.length &&
+    (direction === "inbound" || spec.mode === "disabled")
   ) {
-    throw new TypeError("allowNet must be an array of non-empty rules");
-  }
-  if (rules.length && (direction === "inbound" || spec.mode === "disabled")) {
     throw new TypeError(`${direction} ${spec.mode} does not support allowNet`);
   }
 }
@@ -839,6 +875,14 @@ export class SimpleBox {
   async getInfo(): Promise<JsBoxInfo> {
     const box = await this._ensureBox();
     return box.info();
+  }
+
+  /**
+   * Resize CPU, memory, and/or root disk (or query current resources).
+   */
+  async resize(options?: JsResizeOptions): Promise<JsBoxResources> {
+    const box = await this._ensureBox();
+    return box.resize(options ?? null);
   }
 
   private _parseExecArgs<TOptions extends object>(

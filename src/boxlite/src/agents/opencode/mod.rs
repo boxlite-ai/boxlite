@@ -7,7 +7,9 @@
 //!                          0.0.0.0:47096 when different, print the password
 //!                ──tunnel► GET  /api/info                  (version must be 2.2.2)
 //!                ──exec──► opencode service start          (only when nothing runs)
-//! Session::send  ──tunnel► POST /api/session/{id}/prompt   {id, delivery: "queue"}
+//! Session::send  ──tunnel► POST /api/session/{id}/model    (only to change it, while idle)
+//!                          POST /api/session/{id}/prompt   {id, delivery: "queue"}
+//! Session::models ─tunnel► GET  /api/model
 //! Session::turn  ──tunnel► GET  inbox, history newest-first,
 //!                          then pending requests while the turn runs
 //! Session::get_state ────► GET  inbox, history back to the last idle marker,
@@ -25,10 +27,12 @@
 
 mod history;
 mod http;
+mod models;
 #[cfg(test)]
 pub(super) mod tests;
 
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::sync::{Arc, LazyLock, PoisonError, Weak};
 use std::time::Duration;
 
@@ -39,10 +43,10 @@ use serde_json::{Map, Value, json};
 use super::AgentBackend;
 use super::{
     AgentCapabilities, AgentConfig, AgentControlOptions, AgentCreateOptions, AgentEvent,
-    AgentEventStream, AgentEventsOptions, AgentItemPage, AgentOutcome, AgentPageOptions,
-    AgentRequest, AgentRequestKind, AgentResponse, AgentResult, AgentSendMode, AgentSendOptions,
-    AgentState, AgentStatus, AgentSteeringReceipt, AgentSteeringStatus, AgentTurnState,
-    AgentTurnStatus,
+    AgentEventStream, AgentEventsOptions, AgentItemPage, AgentModel, AgentOutcome,
+    AgentPageOptions, AgentRequest, AgentRequestKind, AgentResponse, AgentResult, AgentSendMode,
+    AgentSendOptions, AgentState, AgentStatus, AgentSteeringReceipt, AgentSteeringStatus,
+    AgentTurnState, AgentTurnStatus,
 };
 use crate::litebox::BoxCommand;
 use crate::runtime::backend::{BoxBackend, BoxNetworkBackend};
@@ -81,14 +85,17 @@ const MAX_FOLLOWED_SUBAGENTS: usize = 1000;
 /// Longest native ID accepted; OpenCode mints 30-byte IDs.
 const MAX_NATIVE_ID_BYTES: usize = 64;
 
+/// Locks that exist while a caller holds them, by what they guard.
+type SharedLocks<K> = std::sync::Mutex<HashMap<K, Weak<tokio::sync::Mutex<()>>>>;
+
 /// One setup at a time per Box. The runtime lock admits one host process per
 /// BoxLite home, so these locks order every setup a Box sees.
-static SETUPS: LazyLock<std::sync::Mutex<HashMap<BoxID, Weak<tokio::sync::Mutex<()>>>>> =
-    LazyLock::new(Default::default);
+static SETUPS: LazyLock<SharedLocks<BoxID>> = LazyLock::new(Default::default);
 
 /// The Box's OpenCode server, reachable over a Box tunnel.
 #[derive(Debug)]
 pub(super) struct Server {
+    box_id: BoxID,
     client: Client,
 }
 
@@ -104,11 +111,11 @@ impl Server {
         network: Arc<dyn BoxNetworkBackend>,
         bin_dir: Option<&str>,
     ) -> BoxliteResult<Arc<Self>> {
-        let lock = setup_lock(box_backend.id());
+        let lock = shared_lock(&SETUPS, box_backend.id());
         let _setup = lock.lock().await;
         let shell = Shell { bin_dir };
         let (state, password) = setup(box_backend.as_ref(), &shell).await?;
-        let server = Self::new(network, &password);
+        let server = Self::new(box_backend.id(), network, &password);
         match server.version().await {
             Ok(version) => check_version(&version)?,
             // 401: whatever holds the port does not know the service password.
@@ -128,8 +135,9 @@ impl Server {
         Ok(Arc::new(server))
     }
 
-    pub(super) fn new(network: Arc<dyn BoxNetworkBackend>, password: &str) -> Self {
+    pub(super) fn new(box_id: &BoxID, network: Arc<dyn BoxNetworkBackend>, password: &str) -> Self {
         Self {
+            box_id: box_id.clone(),
             client: Client::new(network, PORT, password),
         }
     }
@@ -228,19 +236,14 @@ impl Session {
             .ok_or_else(|| {
                 BoxliteError::Internal(format!("OpenCode returned a session without an ID: {info}"))
             })?;
-        let model = match (
-            info["model"]["providerID"].as_str(),
-            info["model"]["id"].as_str(),
-        ) {
-            (Some(provider), Some(model)) => Some(format!("{provider}/{model}")),
-            _ => None,
-        };
+        let selection = models::Selection::of(info);
         Ok(Self {
             server,
             id: id.to_owned(),
             directory: info["location"]["directory"].as_str().map(str::to_owned),
             config: AgentConfig {
-                model,
+                model: selection.as_ref().map(models::Selection::model),
+                reasoning: selection.as_ref().map(models::Selection::reasoning),
                 ..AgentConfig::default()
             },
         })
@@ -261,8 +264,8 @@ impl AgentBackend for Session {
         &self.id
     }
 
-    fn config(&self) -> &AgentConfig {
-        &self.config
+    fn config(&self) -> AgentConfig {
+        self.config.clone()
     }
 
     fn capabilities(&self) -> AgentCapabilities {
@@ -309,10 +312,21 @@ impl AgentBackend for Session {
         })
     }
 
-    /// OpenCode interrupts whichever execution is active in the session when
-    /// the request arrives. An idle session is a successful no-op.
-    async fn interrupt(&self, _turn_id: &str, options: &AgentControlOptions) -> BoxliteResult<()> {
+    /// Take back a turn that still waits, stop one that runs, and leave an
+    /// ended one alone. OpenCode's own interrupt names no turn: it stops
+    /// whatever the session runs when the request arrives, so a turn that
+    /// starts just before that can still be stopped instead.
+    async fn interrupt(&self, turn_id: &str, options: &AgentControlOptions) -> BoxliteResult<()> {
         check_control_options("turn.interrupt", options)?;
+        if !is_message_id(turn_id) {
+            return Err(self.missing_turn(turn_id));
+        }
+        if self.is_queued(turn_id).await? && self.cancel_queued(turn_id).await? {
+            return Ok(());
+        }
+        if !self.may_be_running(turn_id).await? {
+            return Ok(());
+        }
         self.server
             .client
             .post(&format!("/api/session/{}/interrupt", self.id), &json!({}))
@@ -347,6 +361,9 @@ impl AgentBackend for Session {
     async fn send(&self, text: &str, options: &AgentSendOptions) -> BoxliteResult<AgentTurnState> {
         let turn_id = mint_id("msg_");
         let body = prompt_body(&turn_id, text, options)?;
+        let lock = self.send_lock();
+        let _send = lock.lock().await;
+        super::within_deadline("agent.send", self.select_model(options)).await?;
         self.server
             .client
             .post_idempotent(&format!("/api/session/{}/prompt", self.id), &body)
@@ -371,15 +388,7 @@ impl AgentBackend for Session {
         if !is_message_id(turn_id) {
             return Err(self.missing_turn(turn_id));
         }
-        let inbox = self
-            .server
-            .client
-            .get(&format!("/api/session/{}/inbox", self.id))
-            .await?;
-        let queued = inbox["data"]
-            .as_array()
-            .is_some_and(|items| items.iter().any(|item| item["id"] == turn_id));
-        if queued {
+        if self.is_queued(turn_id).await? {
             return Ok(self.turn_state(turn_id, AgentTurnStatus::Queued, None));
         }
         let (input, later) = self.history_from(turn_id).await?;
@@ -411,6 +420,10 @@ impl AgentBackend for Session {
 
     async fn items(&self, options: &AgentPageOptions) -> BoxliteResult<AgentItemPage> {
         super::within_deadline("agent.items", self.read_items(options)).await
+    }
+
+    async fn models(&self) -> BoxliteResult<Vec<AgentModel>> {
+        super::within_deadline("agent.models", self.read_models()).await
     }
 
     /// Open this session's live events, including subagent sessions created
@@ -510,6 +523,40 @@ impl Session {
         Ok(ids.map(str::to_owned).collect())
     }
 
+    async fn is_queued(&self, turn_id: &str) -> BoxliteResult<bool> {
+        Ok(self
+            .inbox()
+            .await?
+            .iter()
+            .any(|entry| entry["id"] == turn_id))
+    }
+
+    /// Cancel a turn seen in the inbox. Returns `false` when it started first:
+    /// OpenCode reports success then too, but the turn is among the newest
+    /// messages of the history.
+    async fn cancel_queued(&self, turn_id: &str) -> BoxliteResult<bool> {
+        let path = format!("/api/session/{}/inbox/{turn_id}", self.id);
+        self.server.client.delete(&path).await?;
+        let newest = self.history_page(None).await?;
+        let mut newest = newest["data"].as_array().into_iter().flatten();
+        Ok(!newest.any(|message| input_id(message) == Some(turn_id)))
+    }
+
+    /// Whether the session can be running this turn. One that began before the
+    /// history read may be, unless the session was idle since.
+    async fn may_be_running(&self, turn_id: &str) -> BoxliteResult<bool> {
+        match self.history_from(turn_id).await {
+            Ok((_, later)) => Ok(observe(turn_id, &later).status == AgentTurnStatus::Running),
+            Err(missing @ BoxliteError::NotFound(_)) => {
+                match self.history_since_idle().await?.complete() {
+                    Some(_) => Err(missing),
+                    None => Ok(true),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// What waits for delivery, in the order OpenCode admitted it.
     async fn inbox(&self) -> BoxliteResult<Vec<Value>> {
         let path = format!("/api/session/{}/inbox", self.id);
@@ -553,7 +600,7 @@ impl Session {
         kind: RequestKind,
         request_id: &str,
     ) -> BoxliteResult<(Value, String)> {
-        let mut native = self.list_pending(kind).await?;
+        let mut native = self.get_located(kind.list_path()).await?;
         let request = native["data"]
             .as_array_mut()
             .into_iter()
@@ -606,10 +653,9 @@ impl Session {
         ))
     }
 
-    /// OpenCode lists pending requests in a project location. Use the
-    /// session's directory so that it works when the service started elsewhere.
-    async fn list_pending(&self, kind: RequestKind) -> BoxliteResult<Value> {
-        let path = kind.list_path();
+    /// OpenCode answers these lists for a project location. Use the session's
+    /// directory so that it works when the service started elsewhere.
+    async fn get_located(&self, path: &str) -> BoxliteResult<Value> {
         let client = &self.server.client;
         match &self.directory {
             Some(directory) => {
@@ -656,8 +702,12 @@ struct PendingRequests {
 
 impl PendingRequests {
     async fn read(session: &Session) -> BoxliteResult<Self> {
-        let permissions = session.list_pending(RequestKind::Permission).await?;
-        let forms = session.list_pending(RequestKind::Question).await?;
+        let permissions = session
+            .get_located(RequestKind::Permission.list_path())
+            .await?;
+        let forms = session
+            .get_located(RequestKind::Question.list_path())
+            .await?;
         let of_kind = |list: &Value, kind: RequestKind| {
             let requests = list["data"].as_array().cloned().unwrap_or_default();
             requests.into_iter().map(move |request| (request, kind))
@@ -1274,6 +1324,7 @@ fn capabilities() -> AgentCapabilities {
             "agent.get_turn",
             "agent.get_state",
             "agent.items",
+            "agent.models",
             "agent.events",
             "agent.config",
             "agent.capabilities",
@@ -1394,15 +1445,18 @@ fn check_version(version: &str) -> BoxliteResult<()> {
     )))
 }
 
-/// The setup lock of one Box, shared while any setup holds it.
-fn setup_lock(box_id: &BoxID) -> Arc<tokio::sync::Mutex<()>> {
-    let mut setups = SETUPS.lock().unwrap_or_else(PoisonError::into_inner);
-    setups.retain(|_, lock| lock.strong_count() > 0);
-    if let Some(lock) = setups.get(box_id).and_then(Weak::upgrade) {
+/// The lock of one key, shared while any caller holds it.
+fn shared_lock<K: Clone + Eq + Hash>(
+    locks: &SharedLocks<K>,
+    key: &K,
+) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = locks.lock().unwrap_or_else(PoisonError::into_inner);
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
         return lock;
     }
     let lock = Arc::new(tokio::sync::Mutex::new(()));
-    setups.insert(box_id.clone(), Arc::downgrade(&lock));
+    locks.insert(key.clone(), Arc::downgrade(&lock));
     lock
 }
 

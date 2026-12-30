@@ -2,12 +2,22 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { replaceEqualDeep, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { generatePath, Link, useLocation, useNavigate, useParams } from 'react-router-dom'
-import type { History } from '@/api/agent-history'
-import { agentStatus, type AgentStatus, type AgentTurn, type SessionKey } from '@/api/agents'
+import { readNewest, type History } from '@/api/agent-history'
+import {
+  agentStatus,
+  isUnanswered,
+  type AgentStatus,
+  type AgentTurn,
+  type SendOptions,
+  type SessionKey,
+} from '@/api/agents'
+import { BoxliteError } from '@/api/errors'
 import { Responding } from '@/components/agents/AgentBlocks'
 import { AgentChat, type ChatActions } from '@/components/agents/AgentChat'
 import { AgentPreview } from '@/components/agents/AgentPreview'
+import type { Upload } from '@/components/agents/files'
 import { harness, payer, PHASES, problem, provider, STATUS, usageText } from '@/components/agents/catalog'
+import { ModelSettings } from '@/components/agents/ModelSettings'
 import { ConnectAccountDialog } from '@/components/agents/ConnectAccountDialog'
 import {
   errorMessage,
@@ -21,23 +31,24 @@ import {
 } from '@/components/agents/messages'
 import { BoxTerminal } from '@/components/boxes/BoxTerminal'
 import { Button } from '@/components/ui/button'
-import { ArrowLeft, Container } from '@/components/ui/icon'
+import { ArrowLeft, Container, MessageCircle, Monitor, SquareTerminal } from '@/components/ui/icon'
 import { Skeleton } from '@/components/ui/skeleton'
 import { RoutePath } from '@/enums/RoutePath'
 import {
   agentKeys,
   useAgentAccounts,
   useAgentList,
+  useAgentModels,
   useAgentsApi,
   useConversation,
   useSessionKey,
   type ListedAgent,
 } from '@/hooks/useAgents'
 import { usePageTitle } from '@/hooks/usePageTitle'
-import { cn } from '@/lib/utils'
 
 const VIEWS = ['Chat', 'Terminal', 'Preview'] as const
 type View = (typeof VIEWS)[number]
+const VIEW_ICONS = { Chat: MessageCircle, Terminal: SquareTerminal, Preview: Monitor }
 
 function Frame({
   title,
@@ -53,20 +64,30 @@ function Frame({
   children: ReactNode
 }) {
   usePageTitle(title)
+  const details = about?.filter(Boolean).join(' · ')
   return (
-    <main className="flex h-[var(--app-content-height)] min-h-0 flex-col">
-      <header className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-border px-4 py-3">
+    <main className="flex h-[var(--app-content-height)] min-h-0 flex-col [overflow-wrap:anywhere]">
+      <header className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-border bg-card px-3 py-2.5 sm:px-4">
         <Button asChild variant="quiet" size="icon-sm">
           <Link to={RoutePath.AGENTS} aria-label="Back to agents">
             <ArrowLeft />
           </Link>
         </Button>
-        <div className="min-w-0 flex-1 basis-56">
-          <h1 className="truncate text-em font-semibold">{title}</h1>
+        <div className="grid min-w-0 flex-1 basis-52 grid-cols-1 gap-0.5">
+          <h1 className="truncate text-em font-semibold" title={title}>
+            {title}
+          </h1>
           {status && (
             <p className="flex items-center gap-2 text-meta text-muted-foreground">
-              <span className={cn('size-2 shrink-0 rounded-full', STATUS[status].dot)} />
-              <span className="truncate">{[STATUS[status].name, ...(about ?? [])].filter(Boolean).join(' · ')}</span>
+              <span className="resource-status">
+                <span aria-hidden className={STATUS[status].dot} />
+                {STATUS[status].name}
+              </span>
+              {details && (
+                <span className="truncate border-l border-border pl-2" title={details}>
+                  {details}
+                </span>
+              )}
             </p>
           )}
         </div>
@@ -81,6 +102,7 @@ const idleActions: ChatActions = {
   send: async () => {},
   steer: async () => {},
   promote: () => {},
+  remove: async () => false,
   stop: async () => {},
 }
 
@@ -161,31 +183,37 @@ function Views({
   show: (view: View) => void
 }) {
   return (
-    <>
-      <div role="group" aria-label="View" className="flex gap-1">
-        {views.map((item) => (
-          <Button
-            key={item}
-            size="sm"
-            variant={item === view ? 'secondary' : 'quiet'}
-            aria-pressed={item === view}
-            onClick={() => show(item)}
-          >
-            {item}
-          </Button>
-        ))}
+    <div className="flex w-full min-w-0 items-center justify-between gap-2 sm:w-auto">
+      <div role="group" aria-label="View" className="flex rounded-control border border-border bg-background p-0.5">
+        {views.map((item) => {
+          const Icon = VIEW_ICONS[item]
+          return (
+            <Button
+              key={item}
+              size="sm"
+              variant="quiet"
+              className="px-2 focus-visible:z-10 sm:px-3"
+              aria-pressed={item === view}
+              onClick={() => show(item)}
+            >
+              <Icon aria-hidden className="hidden xs:block" />
+              {item}
+            </Button>
+          )
+        })}
       </div>
-      <Button asChild size="sm" variant="quiet">
+      <Button asChild size="sm" variant="quiet" className="min-w-0 shrink px-1.5 sm:px-2.5">
         <Link
           to={generatePath(RoutePath.BOX_DETAILS, { boxId: agent.box_id })}
           aria-label={`Open Box ${agent.box_name}`}
+          title={agent.box_name}
           className="max-w-48"
         >
           <Container />
           <span className="truncate">{agent.box_name}</span>
         </Link>
       </Button>
-    </>
+    </div>
   )
 }
 
@@ -196,7 +224,7 @@ function KeyNotice({ info }: { info: SessionKey }) {
   const reset = info.reset_at ?? info.usage?.reset_at
   const time = reset && new Date(reset).toLocaleString()
   return (
-    <div role="status" className="px-3 py-2 text-meta [overflow-wrap:anywhere]">
+    <div role="status" className="flex-none rounded-control bg-muted px-3 py-2 text-meta [overflow-wrap:anywhere]">
       {info.switched ? 'Switched to ' : 'Using '}
       {payer(info)}. {info.status === 'active' && usageText(info.usage)}
       {info.status === 'quota' &&
@@ -291,6 +319,7 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
   )
   const accounts = useAgentAccounts()
   const session = useSessionKey(agent)
+  const models = useAgentModels(agent)
 
   const refreshAll = () =>
     Promise.all([
@@ -330,6 +359,21 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
   const working = status === 'working' || (sent?.as === 'message' && (act.isPending || !!sending)) || opening
 
   const [stopped, setStopped] = useState<string>()
+  /** Messages that wait after a stop. A new one goes behind them. */
+  const parked = !!state.data?.resting && status === 'idle'
+  const busy = parked
+    ? 'Send or remove the waiting messages first'
+    : active || working
+      ? 'You can change this when the agent is done'
+      : undefined
+  const upload = async (files: Upload) => {
+    for (const { path, file } of files) await api.upload(boxId, path, file)
+  }
+  /** After a lost answer: a message that neither waits nor started was taken back. */
+  const isGone = async (id: string) => {
+    const { items, turns } = await readNewest(api.items(boxId, agentId))
+    return !turns.some((turn) => turn.id === id) && !items.some((item) => item.turn_id === id)
+  }
   // The mutation shows the error; the composer takes the text back.
   const deliver = async (text: string, as: Sending['as'], work: () => Promise<unknown>) => {
     setSending({ text, as, before: saidIds(messages, saved), turn: current })
@@ -343,20 +387,48 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
     }
   }
   const actions: ChatActions = {
-    send: (text) =>
-      deliver(text, active ? 'queued' : 'message', async () => {
-        if (!awake) await api.wake(boxId)
-        await api.send(boxId, agentId, text)
-      }),
-    steer: async (text) => {
+    send: (text, files) => {
+      const work = (options?: SendOptions) =>
+        deliver(text, active || parked ? 'queued' : 'message', async () => {
+          if (!awake) await api.wake(boxId)
+          await upload(files)
+          await api.send(boxId, agentId, text, options)
+        })
+      // The agent keeps its model until it is idle, so a message that waits does not change it.
+      return busy ? work() : models.apply(work)
+    },
+    steer: async (text, files) => {
       if (!running) throw new Error('No turn is running')
-      await deliver(text, 'steering', async () => steer((await api.steer(boxId, agentId, running, text)).id))
+      await deliver(text, 'steering', async () => {
+        await upload(files)
+        steer((await api.steer(boxId, agentId, running, text)).id)
+      })
     },
     promote: (id) =>
       act.mutate(async () => {
         await api.promote(boxId, agentId, id)
         steer(id)
       }),
+    remove: async (id) => {
+      let known = true
+      const work = async () => {
+        try {
+          await api.remove(boxId, agentId, id)
+        } catch (error) {
+          if (error instanceof BoxliteError && error.statusCode === 404)
+            throw new Error('Messages cannot be taken back in this Box yet.')
+          if (!isUnanswered(error)) throw error
+          known = false
+          const gone = await isGone(id)
+          known = true
+          if (!gone) throw error
+        }
+      }
+      return act.mutateAsync(work).then(
+        () => true,
+        () => !known,
+      )
+    },
     stop: async () => {
       if (!running) return
       setStopped(running)
@@ -435,11 +507,24 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
             queues={harness(agent.provider).queues}
             queue={queue}
             working={active || working}
+            waiting={parked && !sending}
             reachable={!!running}
             stopping={!!running && stopped === running}
             progress={progress}
             actions={actions}
             readOnly={ended && !active}
+            settings={
+              models.data && (
+                <ModelSettings
+                  agent={agent.provider}
+                  data={models.data}
+                  choice={models.choice}
+                  choose={models.choose}
+                  busy={busy}
+                  onOpen={() => void models.refetch()}
+                />
+              )
+            }
             before={
               history.isLoading && awake && !shown.length ? (
                 <div role="status" aria-label="Loading conversation" className="grid gap-4">

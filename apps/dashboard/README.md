@@ -1555,12 +1555,30 @@ tab, or a URL with another `preview` value, to switch fixtures.
 
 ## Billing usage and cost
 
-Owners can open **Usage** to see **Settled cost**. Opening this tab requests
-the daily series for the last 30 days. Focus the chart and use the left and
-right arrow keys to inspect a day. **List** requests the last 24 hours and
-shows each hour's quota and wallet amounts. The total follows the selected
-window. Switching organizations clears the previous organization's figures
-while the next request loads.
+Owners with a plan see **Subscription** at the top of **Billing → Usage**.
+For a plan with $250 included and $62.50 spent, **Credit Remaining**
+shows $187.50 and **Credit used** shows $62.50. Unused credit expires at the
+end of each cycle. Unlimited plans show **Unlimited** and omit the credit meter.
+
+**Credit cost** appears above **Usage & Cost** so owners see consumed credit
+before the per-Box estimates. **Chart** plots credit use by source for the last
+30 days. Plan uses the theme's primary color, matching the selected plan in
+Billing. Grant stays cyan and Purchase stays gray in both themes. Shading
+fades toward zero. Overlapping fills preserve each source's daily amount.
+Use the left and right arrow keys on the chart to inspect a day. **List** loads
+the last 24 hours and shows each hour's amounts.
+
+| Source | Credit used | Field in `GET /organization/:id/usage/series` (cents) |
+| --- | --- | --- |
+| Plan | Subscription allowance | `creditFromSubscription` |
+| Grant | Grants and coupons | `creditFromGrant` |
+| Purchase | Purchased credit | `creditFromPurchase` |
+
+The total sums these three sources over the selected period. For example,
+$1.00 of plan credit, $0.60 of grants and $1.50 of purchased credit total $3.10.
+Outstanding debt is excluded. Switching organizations clears the previous
+organization's figures while the next request loads. The billing service must
+supply all three fields, including zeros, for the breakdown to load.
 
 The owner’s **Usage & Cost** card labels per-Box costs as estimates at list price.
 It reads resource usage from `GET /organizations/:id/usage/boxes`
@@ -2669,16 +2687,29 @@ the organization list as well.
 
 In **Agents**, choose a program, account and model. Check who pays for model usage,
 describe the task, optionally add a public GitHub repository as `owner/name`, then select **Start**.
-The Dashboard follows setup and opens chat or the program's terminal in its own Box.
+
+The task and settings stay fixed during submission. If setup fails, select **Edit and try again** to revise the task.
+When setup finishes, the Dashboard opens chat or the program's terminal in its own Box.
+
+The **Agents** heading includes an **Agent accounts** link. Use it to set up a provider even when the task has no account picker.
+Use the back arrow on **Agent accounts** to return to **Agents**.
+
+On a phone, the task settings wrap above **Start**. Each agent shows its repository when available, with any request for input and the update time underneath.
+
+Inside a conversation, the view controls and Box link share a row. Long drafts, queued messages and attachments scroll within the reply area so you can keep reading the conversation.
+
+Expand a command or file change to read the full command or path. To scroll a large results table, press Tab to focus it, then use the arrow keys.
 
 Where a personal sign-in is available inside the Box, the task is optional. Choose **Open** and sign in
 in the terminal. After a stop, the Box keeps your files but you need to sign in there again.
 
 ### Choose who pays
 
-From **Account → Manage agent accounts**, select **Add named key**. Choose a provider, name the key
+Open **Agent accounts** from **Agents** or the profile menu. You can also choose **Manage agent accounts** in the task's account picker.
+Select **Add named key**. Choose a provider, name the key
 and enter the provider's settings. Available programs and models depend on what the server enables for that account.
 
+For Microsoft Foundry, enter the resource name and at least one OpenAI or Claude deployment name.
 For an OpenAI-compatible server, choose **Chat Completions** or
 **Responses**. For Ollama, leave the server blank for Ollama Cloud or enter an HTTPS address ending in
 `/v1`.
@@ -2760,18 +2791,47 @@ When a status read fails, the agent stays in its last known group until a read w
 
 | While the agent | Control | Effect |
 | --- | --- | --- |
-| Works | **Queue** (Enter) | Sends the message when the turn ends |
+| Works | **Queue** | Sends the message when the turn ends |
 | Works | **Send now** | The agent reads the message at its next step |
-| Works | **Stop** | Ends the turn; the conversation stays |
+| Works | The menu beside the button | Makes Enter queue (the default) or send now; Alt+Enter does the other one |
+| Works | **Stop** | Ends the turn; the conversation and the queued messages stay |
+| Has queued messages | **Edit**, **Remove**, **Send now** | Moves the text back above your draft, drops it, or hands it over |
 | Waits for you | **Allow once**, **Deny**, or an answer | Carries on from there |
 | Sleeps | A message, or **Wake** | Starts the Box |
 
 - A reply appears while the agent writes it. The saved copy replaces it once the reply is complete.
 - A message that cannot be sent returns to the message field.
-- **Send now** marks a message **At the next step**. After a reload it shows **Next** until the agent reads it.
 - **Terminal** and **Preview** stay open while you switch views.
 - Codex has no queue and never asks for approval, so its commands run without one, with [every right of the Box user](../../docs/reference/agents.md#what-a-codex-agent-can-do-in-its-box).
 - Codex does not save a reply you stop. It stays on the page until the next turn or a reload.
+
+Queued messages:
+
+- **Send now** marks a message **At the next step**. After a reload it shows **Next** until the agent reads it.
+- **Edit** and **Remove** only reach a message that still waits. One that started runs on, and the page says so.
+- **Edit** is offered up to 20 KB, because the agent can list a longer message shortened.
+- After **Stop**, queued messages show **Waiting** and the agent is idle. **Send now** starts one; a new message runs after them.
+- The browser keeps the Enter choice for every agent (`AgentFollowUps`).
+
+### Change the model
+
+The message field shows the agent's model and effort. `src/components/agents/ModelSettings.tsx` draws both pickers.
+
+- A new choice goes with the next message and [stays for later ones](../../docs/reference/agents.md#models-and-effort).
+- While the agent works or messages wait, both show what is in use and cannot change.
+- A message that fails keeps your choice.
+- The model shows only when there are two or more, and the effort only for a model that has levels.
+- An agent whose models cannot be read shows neither. Older Boxes are one such case.
+
+### Attach files
+
+Pick, drop or paste up to 10 files of 20 MB each. `src/components/agents/files.ts` holds the limits.
+
+- Each file goes to `/home/boxlite/uploads/<message>/<name>` in the Box, outside the repository.
+- The message lists the paths, and the agent opens the files with its own tools. Whether it can read an image depends on the model.
+- Names lose path separators and control characters. A repeated name gets a number, such as `shot-2.png`.
+- A failed upload keeps the message and its files in the message field.
+- Pasted spreadsheet cells and rich text stay text, although the clipboard also holds a picture of them.
 
 ### When a Box stops
 
@@ -2783,7 +2843,7 @@ An idle or waiting agent's Box can therefore stop by itself, and the agent then 
 
 ### Read an agent
 
-The page uses two [public reads](../../docs/reference/agents.md) and never sees a record in the agent's own format:
+The page follows an agent with two [public reads](../../docs/reference/agents.md) and never sees a record in the agent's own format:
 
 | Read                           | Tells                                                 | How often                                                 |
 | ------------------------------ | ----------------------------------------------------- | --------------------------------------------------------- |

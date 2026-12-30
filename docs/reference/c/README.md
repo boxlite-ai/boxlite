@@ -1223,6 +1223,19 @@ contains typed `CPublishedPort` entries with `guest_port`, `host_ip`,
 `host_port`, and `protocol` fields. These nested values are borrowed from
 `CBoxInfo` and must not be freed separately.
 
+`CNetworkInfo` stores outbound exclusions directly in `deny_net` and
+`deny_net_count`. These fields belong to the enclosing `CBoxInfo`.
+Use `boxlite_free_box_info()` to release a single result.
+
+`boxlite_options_add_network_deny(opts, host)` appends one exclusion.
+Passing `NULL` for `host` initializes a missing list and preserves existing
+entries. Denials take precedence over allows.
+
+When replacing a policy with `boxlite_network_update_outbound`, include
+active denials or send `"deny_net":[]` to clear them explicitly. For example,
+`{"mode":"enabled","allow_net":["example.org"],"deny_net":[]}` keeps the
+specified allowlist and clears denials.
+
 Because info resolution is asynchronous, the implementation may perform backend
 I/O before posting the callback. Keep the runtime and any callback `user_data`
 alive until the completion has been drained.
@@ -1660,6 +1673,9 @@ if (code != Ok) {
 | `boxlite_create_box()` | Create box |
 | `boxlite_start_box()` | Start/restart box |
 | `boxlite_stop_box()` | Stop box |
+| `boxlite_box_resize()` | Resize box CPU, memory, and/or root disk (JSON callback returning `BoxResources`) |
+| `boxlite_box_mount_add_with_subpath()` | Attach a host directory mount with an optional relative `sub_path` |
+| `boxlite_volume_create_with_backend()` | Create a managed volume with an explicit cloud `storage_backend` |
 | `boxlite_remove()` | Remove box |
 | `boxlite_get()` | Reattach to box |
 | `boxlite_box_id()` | Get box ID |

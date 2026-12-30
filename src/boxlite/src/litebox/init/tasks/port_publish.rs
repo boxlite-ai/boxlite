@@ -527,7 +527,7 @@ mod tests {
             NetworkBackendSpec {
                 outbound_disabled: false,
                 socket_path: PathBuf::from("/tmp/mock-net.sock"),
-                allow_net: Vec::new(),
+                allow_net: Default::default(),
                 secrets: Vec::new(),
                 ca_cert_pem: None,
                 ca_key_pem: None,

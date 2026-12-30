@@ -7,7 +7,6 @@
 import { BadRequestException, Logger } from '@nestjs/common'
 import { Transform, Type, plainToInstance } from 'class-transformer'
 import {
-  ArrayMaxSize,
   ArrayNotEmpty,
   IsDefined,
   IsNotEmpty,
@@ -18,6 +17,7 @@ import {
   IsBoolean,
   IsObject,
   IsArray,
+  Max,
   Min,
   IsIn,
   MaxLength,
@@ -34,7 +34,6 @@ import {
   DISABLED_OUTBOUND_RULES_ERROR,
   hasDisabledOutboundRules,
   isValidNetworkAllowEntry,
-  MAX_NETWORK_ALLOW_LIST_ENTRIES,
 } from '../../box/utils/network-validation.util'
 
 const logger = new Logger('CreateBoxDto')
@@ -68,7 +67,7 @@ class IsNetworkAllowEntryConstraint implements ValidatorConstraintInterface {
   }
 
   defaultMessage(): string {
-    return 'each allow_net entry must be an IPv4 address, IPv4 CIDR, hostname, or wildcard hostname'
+    return 'each rule must be an IP, CIDR or hostname with an optional port'
   }
 }
 
@@ -87,13 +86,18 @@ export class OutboundNetworkSpecDto {
   @IsIn(['enabled', 'disabled'])
   mode: 'enabled' | 'disabled'
 
-  @IsOptional()
+  @ValidateIf((_, value) => value !== undefined)
   @IsArray()
-  @ArrayMaxSize(MAX_NETWORK_ALLOW_LIST_ENTRIES)
   @IsString({ each: true })
   @Validate(IsNetworkAllowEntryConstraint, { each: true })
   @Validate(IsOutboundPolicyCombinationConstraint)
   allow_net?: string[]
+
+  @ValidateIf((_, value) => value !== undefined)
+  @IsArray()
+  @IsString({ each: true })
+  @Validate(IsNetworkAllowEntryConstraint, { each: true })
+  deny_net?: string[]
 }
 
 // Rejects any non-empty inbound allowlist: no layer enforces it yet (the
@@ -301,15 +305,15 @@ export class CreateBoxDto {
   cpus?: number
 
   @IsOptional()
-  @IsNumber()
   @IsInt()
   @Min(128)
+  @Max(2147483647)
   memory_mib?: number
 
   @IsOptional()
-  @IsNumber()
   @IsInt()
   @Min(1)
+  @Max(2147483647)
   disk_size_gb?: number
 
   @IsOptional()

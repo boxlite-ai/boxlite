@@ -70,6 +70,12 @@ export class BoxResponseDto {
   memory_mib: number
 
   @ApiPropertyOptional({
+    description: 'Allocated root disk size in GiB',
+    example: 10,
+  })
+  disk_size_gb?: number
+
+  @ApiPropertyOptional({
     description: 'Persisted guest privilege mode; absent means unknown, not false',
   })
   privileged?: boolean

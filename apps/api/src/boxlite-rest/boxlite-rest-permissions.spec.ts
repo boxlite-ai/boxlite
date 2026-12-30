@@ -20,7 +20,7 @@ jest.mock('http-proxy-middleware', () => ({
   fixRequestBody: jest.fn(),
 }))
 
-const { WRITE_BOXES, DELETE_BOXES } = OrganizationResourcePermission
+const { WRITE_BOXES, DELETE_BOXES, READ_VOLUMES, WRITE_VOLUMES } = OrganizationResourcePermission
 const reflector = new Reflector()
 
 // GHSA-2qqv-7cwv-mj8h / POL-845: every mutating REST box and proxy route must
@@ -42,12 +42,18 @@ const EXPECTED: Record<string, OrganizationResourcePermission[] | null> = {
   stopBox: [WRITE_BOXES],
   updateInboundNetwork: [WRITE_BOXES],
   updateOutboundNetwork: [WRITE_BOXES],
+  resizeBox: [WRITE_BOXES],
+  listMounts: null,
+  addMount: [WRITE_BOXES, READ_VOLUMES, WRITE_VOLUMES],
+  getMountByTarget: null,
+  removeMountByTarget: [WRITE_BOXES],
   // proxy controller
   createAgent: [WRITE_BOXES],
   listAgents: [WRITE_BOXES],
   getAgent: [WRITE_BOXES],
   getAgentState: [WRITE_BOXES],
   listAgentItems: [WRITE_BOXES],
+  listAgentModels: [WRITE_BOXES],
   closeAgent: [WRITE_BOXES],
   sendAgentTurn: [WRITE_BOXES],
   getAgentTurn: [WRITE_BOXES],
@@ -57,6 +63,7 @@ const EXPECTED: Record<string, OrganizationResourcePermission[] | null> = {
   interruptAgentTurn: [WRITE_BOXES],
   renameAgent: [WRITE_BOXES],
   promoteAgentTurn: [WRITE_BOXES],
+  removeQueuedAgentTurn: [WRITE_BOXES],
   proxyExec: [WRITE_BOXES],
   proxyExecSignal: [WRITE_BOXES],
   proxyExecResize: [WRITE_BOXES],

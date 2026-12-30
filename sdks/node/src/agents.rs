@@ -272,6 +272,8 @@ impl JsAgent {
             .transpose()
             .map_err(|e| invalid(&e.to_string()))?;
         let idempotency_key = optional_string(options.remove("idempotencyKey"), "idempotencyKey")?;
+        let model = optional_string(options.remove("model"), "model")?;
+        let reasoning = optional_string(options.remove("reasoning"), "reasoning")?;
         no_unknown(options)?;
         let turn = self
             .agent
@@ -281,6 +283,8 @@ impl JsAgent {
                     mode,
                     data,
                     idempotency_key,
+                    model,
+                    reasoning,
                 },
             )
             .await
@@ -309,6 +313,12 @@ impl JsAgent {
     pub async fn get_state(&self) -> Result<Value> {
         let state = self.agent.get_state().await.map_err(map_err)?;
         checked_record(records::agent_state(&state))
+    }
+
+    #[napi]
+    pub async fn models(&self) -> Result<Value> {
+        let models = self.agent.models().await.map_err(map_err)?;
+        checked_record(records::models(&models))
     }
 
     #[napi]

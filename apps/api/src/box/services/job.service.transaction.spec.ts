@@ -86,6 +86,19 @@ describe('JobService rejected direct job failure', () => {
 })
 
 describe('JobService recovery listing', () => {
+  it('keeps assigned IPv6 checkpoint imports visible while the Runner probe is down', async () => {
+    const job = makeJob(JobStatus.IN_PROGRESS)
+    job.type = JobType.IMPORT_CHECKPOINT
+    job.createdAt = new Date()
+    job.payload = JSON.stringify({ outbound: { mode: 'enabled', allow_net: ['2001:db8::1'], deny_net: [] } })
+    const find = jest.fn().mockResolvedValue([job])
+    const service = new JobService({ find } as any, {} as any, {} as any, {} as any)
+
+    const capabilities = ['extended-outbound']
+    const page = await service.findJobsForRunner('runner-1', JobStatus.IN_PROGRESS, 1, 1, undefined, capabilities)
+    expect(page.items.map((item) => item.id)).toEqual([job.id])
+  })
+
   it('excludes direct-dispatching rows from the IN_PROGRESS startup listing', async () => {
     const findAndCount = jest.fn().mockResolvedValue([[], 0])
     const service = new JobService({ findAndCount } as any, {} as any, {} as any, {} as any)

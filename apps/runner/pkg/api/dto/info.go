@@ -5,19 +5,28 @@
 package dto
 
 const (
+	ExtendedOutboundCapability   = "extended-outbound"
 	VolumeMountOptionsCapability = "volume-mount-options"
 	SyncExecCapability           = "sync-exec"
+	BoxResizeCapability          = "box-resize"
+	RuntimeMountsCapability      = "runtime-mounts"
 )
 
 const DirectCreateCapability = "direct-create-v1"
 
-// CompiledCapabilities lists what this binary supports regardless of runtime
-// state: filestore NFS mounting, the atomic readOnly/subpath contract,
-// synchronous exec, direct create, and checkpoint migration. All are compiled
-// in, so the first heartbeat after an upgrade already advertises them — and a
-// rolled-back binary stops advertising on its first poll and heartbeat alike.
+// CompiledCapabilities lists the features this binary can advertise independently
+// of its current network configuration. LiveCapabilities adds runtime checks.
 func CompiledCapabilities() []string {
-	return []string{"filestore", DirectCreateCapability, VolumeMountOptionsCapability, SyncExecCapability, "checkpoint-migration"}
+	return []string{
+		"filestore",
+		DirectCreateCapability,
+		VolumeMountOptionsCapability,
+		SyncExecCapability,
+		"checkpoint-migration",
+		ExtendedOutboundCapability,
+		BoxResizeCapability,
+		RuntimeMountsCapability,
+	}
 }
 
 type RunnerMetrics struct {

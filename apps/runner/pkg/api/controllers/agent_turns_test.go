@@ -175,6 +175,7 @@ func TestAgentTurnForwardingThroughSDK(t *testing.T) {
 		"requests":[{"id":"q","turn_id":"t+/1","kind":{"type":"question","text":"","schema":null}},{"id":"p","turn_id":"t+/1","kind":{"type":"permission","tool":"tool","arguments":{"n":0}}}],
 		"steering":[{"id":"s","turn_id":"t+/1","status":"applied"}]}`
 	const send = `{"text":"","options":{"mode":"reject","data":{"n":9007199254740993,"child":null}}}`
+	const chosen = `{"text":"hi","options":{"model":"p/m","reasoning":"high"}}`
 	const failed = `{"id":"t+/1","agent_id":"session","status":"failed","cursor":null,
 		"result":{"turn_id":"t+/1","status":"failed","outcome":null,"text":null,"error":"timeout","data":null,"usage":null,"artifacts":[]},
 		"requests":[],"steering":[]}`
@@ -186,6 +187,7 @@ func TestAgentTurnForwardingThroughSDK(t *testing.T) {
 	}{
 		{"send", "POST", turns, send, send, queued, location, 201},
 		{"default send", "POST", turns, `{"text":"hello"}`, `{"text":"hello"}`, queued, location, 201},
+		{"send with a model", "POST", turns, chosen, chosen, queued, location, 201},
 		{"get escaped turn", "GET", location, "", "", finished, "", 200},
 		{"present empty result text", "GET", location, "", "", strings.Replace(finished, `"text":"done"`, `"text":""`, 1), "", 200},
 		{"present empty cursor on send", "POST", turns, send, send, strings.Replace(queued, `"cursor":null`, `"cursor":""`, 1), location, 201},
@@ -311,7 +313,7 @@ func TestAgentTurnInputRejectedBeforeSDK(t *testing.T) {
 		return nil, nil
 	})
 	for path, bodies := range map[string][]string{
-		"/turns":              {`{}`, `{"Text":"x"}`, `{"text":null}`, `{"text":"x"}{}`, `{"text":"x","options":null}`, `{"text":"x","options":{"mode":""}}`, `{"text":"x","options":{"mode":null}}`, `{"text":"x","options":{"other":0}}`},
+		"/turns":              {`{}`, `{"Text":"x"}`, `{"text":null}`, `{"text":"x"}{}`, `{"text":"x","options":null}`, `{"text":"x","options":{"model":""}}`, `{"text":"x","options":{"model":null}}`, `{"text":"x","options":{"reasoning":1}}`, `{"text":"x","options":{"mode":""}}`, `{"text":"x","options":{"mode":null}}`, `{"text":"x","options":{"other":0}}`},
 		"/requests/r/respond": {`{"response":null}`, `{"response":{"type":"answer","text":"yes","approved":true}}`, `{"response":{"type":"permission"}}`, `{"response":{"type":"permission","approved":null}}`, `{"response":{"type":"permission","approved":false,"approved":true}}`, `{"response":{"type":"permission","approved":false,"data":null}}`, `{"response":{"type":"other"}}`},
 	} {
 		for _, body := range bodies {

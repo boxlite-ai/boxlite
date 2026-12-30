@@ -16,7 +16,6 @@ import { BoxCreationLimitExceededError } from '../box/errors/box-creation-limit.
 import { BoxCreationAdmissionUnavailableError } from '../box/errors/box-creation-limit.error'
 import { BoxEvents } from '../box/constants/box-events.constants'
 import { BoxCreatedEvent } from '../box/events/box-create.event'
-import { assertWithinPerBoxLimits } from '../box/services/per-box-limits'
 import { SpeculativeAdmissionWork } from '../box/services/box.service'
 import { TypedConfigService } from '../config/typed-config.service'
 
@@ -66,10 +65,8 @@ export class SpeculativeCreateAdmissionService {
     // Read the limits as a creation does: a spec only Commerce could verify is
     // refused as unavailable when Commerce cannot be asked, not as exceeded.
     const resourceLimits = this.organizationBoxLimits.resolve(organization, { forCreation: true })
-    // Both reads race the Redis admission below. A rejection landing before the
-    // controller attaches its handlers would surface as an unhandledRejection
-    // and take the process down; mark them handled here — finalize still
-    // awaits the original promises and observes the rejection.
+    // Both reads can reject before Redis admission finishes. Creation awaits
+    // the resource grant before dispatch, and finalize awaits the Box count.
     void maxCreatedBoxes.catch(() => undefined)
     void resourceLimits.catch(() => undefined)
     const token = randomUUID()
@@ -90,27 +87,14 @@ export class SpeculativeCreateAdmissionService {
   async finalize(
     box: Pick<Box, 'id' | 'organizationId'>,
     work: SpeculativeAdmissionWork,
-    requested: { cpu: number; mem: number; disk: number },
     signal?: AbortSignal,
   ): Promise<Box> {
     let reserved = false
     let transitionStarted = false
     try {
       signal?.throwIfAborted()
-      // A fast startup failure aborts this signal while the Commerce reads are
-      // still in flight; observe the abort as soon as it fires instead of
-      // after the reads settle, so a slow Commerce round-trip does not hold
-      // the rejection (and its reject() record) hostage.
-      const reads = Promise.all([work.maxCreatedBoxes, work.resourceLimits])
-      // The abort path may abandon this aggregate mid-flight; the underlying
-      // promises are already marked handled in start(), and this keeps the
-      // aggregate itself from reporting its own late rejection.
-      reads.catch(() => undefined)
-      const [maxCreatedBoxes, limits] = await this.raceAbort(signal, reads)
-      // A startup failure may settle while slow Commerce work is in flight.
-      // Never reserve or commit admission after that failure is observed.
+      const maxCreatedBoxes = await this.raceAbort(signal, work.maxCreatedBoxes)
       signal?.throwIfAborted()
-      assertWithinPerBoxLimits(requested.cpu, requested.mem, requested.disk, limits)
       if (maxCreatedBoxes !== undefined) {
         await this.creationQuota.reserveExisting(box.organizationId, box.id, maxCreatedBoxes)
         reserved = true

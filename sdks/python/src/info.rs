@@ -74,6 +74,8 @@ pub(crate) struct PyOutboundNetworkInfo {
     pub(crate) mode: String,
     #[pyo3(get)]
     pub(crate) allow_net: Vec<String>,
+    #[pyo3(get)]
+    pub(crate) deny_net: Option<Vec<String>>,
 }
 
 impl From<OutboundNetworkInfo> for PyOutboundNetworkInfo {
@@ -81,16 +83,21 @@ impl From<OutboundNetworkInfo> for PyOutboundNetworkInfo {
         Self {
             mode: network_mode_to_string(direction.mode),
             allow_net: direction.allow_net,
+            deny_net: direction.deny_net,
         }
     }
 }
 
 impl PyOutboundNetworkInfo {
     fn json_value(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut value = serde_json::json!({
             "mode": self.mode,
             "allow_net": self.allow_net,
-        })
+        });
+        if let Some(rules) = &self.deny_net {
+            value["deny_net"] = serde_json::json!(rules);
+        }
+        value
     }
 }
 
@@ -388,6 +395,8 @@ pub(crate) struct PyBoxInfo {
     #[pyo3(get)]
     pub(crate) memory_mib: u32,
     #[pyo3(get)]
+    pub(crate) disk_size_gb: Option<u64>,
+    #[pyo3(get)]
     pub(crate) privileged: Option<bool>,
     #[pyo3(get)]
     pub(crate) vmm: Option<String>,
@@ -420,6 +429,7 @@ impl PyBoxInfo {
             "cpus": boxlite::runtime::cpu_count::serialize(&self.cpus, serde_json::value::Serializer)
                 .unwrap_or(serde_json::Value::Null),
             "memory_mib": self.memory_mib,
+            "disk_size_gb": self.disk_size_gb,
             "privileged": self.privileged,
             "vmm": self.vmm,
             "network": network,
@@ -458,6 +468,7 @@ impl From<BoxInfo> for PyBoxInfo {
             image: info.image,
             cpus: info.cpus,
             memory_mib: info.memory_mib,
+            disk_size_gb: info.disk_size_gb,
             privileged: info.privileged,
             vmm: info.vmm.map(|v| v.as_str().to_string()),
             network: info.network.map(PyNetworkInfo::from),
@@ -493,6 +504,7 @@ mod tests {
             image: "alpine:latest".to_string(),
             cpus: 2.0,
             memory_mib: 512,
+            disk_size_gb: None,
             privileged: None,
             vmm: None,
             network,
@@ -548,6 +560,7 @@ mod tests {
     fn box_info_conversion_preserves_network_and_publication_state() {
         let resolved = PyBoxInfo::from(core_info(Some(NetworkInfo::new(
             OutboundNetworkInfo {
+                deny_net: None,
                 mode: NetworkMode::Enabled,
                 allow_net: vec!["api.example.com".to_string()],
             },
@@ -576,6 +589,7 @@ mod tests {
 
         let resolved_empty = PyBoxInfo::from(core_info(Some(NetworkInfo::new(
             OutboundNetworkInfo {
+                deny_net: None,
                 mode: NetworkMode::Disabled,
                 allow_net: Vec::new(),
             },
@@ -596,6 +610,7 @@ mod tests {
 
         let unresolved = PyBoxInfo::from(core_info(Some(NetworkInfo::new(
             OutboundNetworkInfo {
+                deny_net: None,
                 mode: NetworkMode::Enabled,
                 allow_net: Vec::new(),
             },

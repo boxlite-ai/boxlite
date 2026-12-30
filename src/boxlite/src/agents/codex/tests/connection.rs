@@ -82,6 +82,7 @@ impl BoxBackend for Guest {
             image: "debian".into(),
             cpus: 1.,
             memory_mib: 1024,
+            disk_size_gb: None,
             privileged: None,
             vmm: None,
             network: None,
@@ -117,7 +118,7 @@ impl BoxBackend for Guest {
             None,
         ))
     }
-    async fn start(&self) -> BoxliteResult<()> {
+    async fn start(&self, _: Option<crate::litebox::state::BootLimits>) -> BoxliteResult<()> {
         unreachable!()
     }
     async fn stop(&self) -> BoxliteResult<()> {

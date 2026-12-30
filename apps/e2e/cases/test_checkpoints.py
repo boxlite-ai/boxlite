@@ -22,6 +22,7 @@ from conftest import (
     wait_for_box_state,
 )
 from e2e_auth import request_json
+from test_network_egress import REACHABLE_HOST, REACHABLE_URL, _reaches
 
 import boxlite
 
@@ -116,6 +117,9 @@ async def test_checkpoint_archive_survives_source_deletion_and_creates_boxes(
         "mkdir -p /workspace; "
         "printf '%s' \"$CHECKPOINT_E2E\" > /workspace/checkpoint-e2e.txt; sync",
     )
+    assert await _reaches(source, REACHABLE_URL)
+    await source.network.update_outbound(boxlite.OutboundNetworkSpec(deny_net=[REACHABLE_HOST]))
+    assert not await _reaches(source, REACHABLE_URL)
     checkpoint = await capture(
         rt, source, names["archive"], options=boxlite.CheckpointOptions(kind="disk")
     )
@@ -133,6 +137,7 @@ async def test_checkpoint_archive_survives_source_deletion_and_creates_boxes(
     assert copy.id != source.id
     copy_info = await rt.get_info(copy.id)
     assert copy_info is not None
+    assert copy_info.network.outbound.deny_net == [REACHABLE_HOST]
     assert copy_info.auto_stop == E2E_AUTO_STOP_SECONDS
     assert copy_info.auto_delete == E2E_AUTO_DELETE_SECONDS
     read_captured = (
@@ -140,6 +145,10 @@ async def test_checkpoint_archive_survives_source_deletion_and_creates_boxes(
         "cat /workspace/checkpoint-e2e.txt"
     )
     assert await shell(copy, read_captured) == f"{marker}\n{copy.id}\n{marker}"
+
+    assert not await _reaches(copy, REACHABLE_URL)
+    await copy.network.update_outbound(boxlite.OutboundNetworkSpec(deny_net=[]))
+    assert await _reaches(copy, REACHABLE_URL)
 
     await rt.checkpoints.remove(checkpoint.id)
     with pytest.raises(boxlite.NotFoundError):
@@ -389,8 +398,9 @@ async def test_provider_sibling_restores(rt, image, checkpoint_resources):
 @pytest.mark.e2e
 @pytest.mark.asyncio
 @pytest.mark.timeout(360)
+@pytest.mark.parametrize("policy_source", ["ordinary", "create", "update"])
 async def test_full_memory_checkpoint_preserves_live_state_on_restore(
-    rt, image, checkpoint_resources
+    rt, image, checkpoint_resources, policy_source
 ):
     status, config = await asyncio.to_thread(request_json, "GET", "/v1/config")
     assert status == 200 and isinstance(config, dict), (
@@ -416,12 +426,17 @@ async def test_full_memory_checkpoint_preserves_live_state_on_restore(
     token = uuid.uuid4().hex
     disk_marker = f"disk-{token}"
     mem_marker = f"mem-{token}"
+    options = {}
+    blocked = boxlite.OutboundNetworkSpec(deny_net=[REACHABLE_HOST])
+    if policy_source == "create":
+        options["network"] = boxlite.NetworkSpec(outbound=blocked)
     source = await rt.create(
         boxlite.BoxOptions(
             image=image,
             cpus=1,
             memory_mib=512,
             env=[("CHECKPOINT_FULL_E2E", token)],
+            **options,
         ),
         name=names["source"],
     )
@@ -455,6 +470,11 @@ async def test_full_memory_checkpoint_preserves_live_state_on_restore(
     await wait_for_box_state(
         rt, source.id, "running", timeout=LIFECYCLE_TIMEOUT_SECONDS
     )
+    if policy_source == "update":
+        assert await _reaches(source, REACHABLE_URL)
+        await source.network.update_outbound(blocked)
+    if policy_source != "ordinary":
+        assert not await _reaches(source, REACHABLE_URL)
     created = await rt.checkpoints.create(
         source.id, names["archive"], options=boxlite.CheckpointOptions(kind="full")
     )
@@ -501,3 +521,9 @@ async def test_full_memory_checkpoint_preserves_live_state_on_restore(
     )
     assert live_state == f"{token}\n{mem_marker}\n{disk_marker}"
     assert (await shell(copy, "printf ok")).strip() == "ok"
+    if policy_source != "ordinary":
+        assert copy_info.network.outbound.deny_net == [REACHABLE_HOST]
+        assert not await _reaches(copy, REACHABLE_URL)
+        reopened = await rt.get(copy.id)
+        await reopened.network.update_outbound(boxlite.OutboundNetworkSpec(deny_net=[]))
+        assert await _reaches(copy, REACHABLE_URL)

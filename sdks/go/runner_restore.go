@@ -5,6 +5,8 @@ package boxlite
 /*
 #include "bridge.h"
 #include <stdlib.h>
+extern enum BoxliteErrorCode boxlite_internal_runner_start(
+    CBoxHandle*, uint8_t, uint32_t, CBoxStartBoxCb, void*, CBoxliteError*);
 extern enum BoxliteErrorCode boxlite_internal_runner_create(
     CBoxliteRuntime*, CBoxliteOptions*, const char*, CBoxCreateBoxCb, void*, CBoxliteError*);
 extern enum BoxliteErrorCode boxlite_internal_runner_restore(
@@ -17,6 +19,16 @@ import (
 	"runtime/cgo"
 	"unsafe"
 )
+
+// StartWithLimits reserves capacity on cold boot. Zero selects the local default.
+func (b *Box) StartWithLimits(ctx context.Context, cpus uint8, memoryMiB uint32) error {
+	if cpus == 0 && memoryMiB == 0 {
+		return b.Start(ctx)
+	}
+	return b.start(ctx, func(handle *C.CBoxHandle, data unsafe.Pointer, err *C.CBoxliteError) C.enum_BoxliteErrorCode {
+		return C.boxlite_internal_runner_start(handle, C.uint8_t(cpus), C.uint32_t(memoryMiB), C.cbStartBox(), data, err)
+	})
+}
 
 // RunnerCreate persists the replacement key with a fresh native Box.
 func (r *Runtime) RunnerCreate(ctx context.Context, image, key string, opts ...BoxOption) (*Box, error) {

@@ -410,7 +410,7 @@ Configuration options for creating a box.
 **Parameters:**
 
 - `image: str` - OCI image URI (default: `"python:slim"`)
-- `cpus: float` - CPU allocation (default: 1, range: 0.125–16, step: 0.001); fractions require a Linux execution host
+- `cpus: float` - CPU allocation (default: 1, minimum: 0.125, step: 0.001); fractions require a Linux execution host
 - `memory_mib: int` - Memory in MiB (default: 512, range: 128-65536)
 - `disk_size_gb: int | None` - Container disk size in GB, never smaller than the image (default: None, the image size)
 - `working_dir: str | None` - Defaults to `None`, which uses the image's `WORKDIR` or `/` if the image specifies none.
@@ -454,7 +454,11 @@ open. A host matched by a configured `Secret` is additionally reachable on port
 connection is dialed by name, and under a non-empty `allow_net` an answer in a
 private, loopback or CGNAT range is refused unless an IP or CIDR rule covers it.
 
-`mode="disabled"` removes the guest network interface entirely.
+Set `OutboundNetworkSpec(deny_net=["api.example.org:443"])` to deny a destination even when an allow rule or secret grants it.
+Pass `deny_net=[]` to clear denials explicitly.
+Read the saved list from `(await box.info()).network.outbound.deny_net`.
+
+Creating a Box with `mode="disabled"` omits the network interface. Disabling a running Box suspends the existing interface.
 
 **Example:**
 

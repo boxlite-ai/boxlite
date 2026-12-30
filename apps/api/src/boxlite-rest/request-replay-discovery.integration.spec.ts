@@ -79,6 +79,7 @@ describe('hosted replay discovery and production requests', () => {
       'getAgentTurn',
       'interruptAgentTurn',
       'listAgentItems',
+      'listAgentModels',
       'listAgents',
       'respondAgentRequest',
       'sendAgentTurn',

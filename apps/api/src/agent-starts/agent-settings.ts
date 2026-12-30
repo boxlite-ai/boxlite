@@ -42,10 +42,10 @@ export function settingsFiles(
     url,
     account,
     fields = {},
-    model,
+    models,
     api,
     cwd,
-  }: { key: string; url: string; account: string; fields?: Fields; model: string; api: string; cwd: string },
+  }: { key: string; url: string; account: string; fields?: Fields; models: string[]; api: string; cwd: string },
 ): Record<string, string> {
   const text = JSON.stringify
   if (agent === 'codex')
@@ -70,17 +70,22 @@ command = "cat"
 args = ["/home/boxlite/${KEY_FILE}"]
 `,
     }
-  const format = keyProvider(account)?.speaks?.(model, fields)
   const local = account === 'openai' && api !== OPENAI_API
-  // OpenCode looks up what a model can do. It has to be told for a server it does not know.
-  const limit = (format && { context: 131_072, output: 32_000 }) || (local && { context: 65536, output: 8192 })
+  const entry = (model: string) => {
+    const format = keyProvider(account)?.speaks?.(model, fields)
+    // OpenCode looks up what a model can do. It has to be told for a server it does not know.
+    const limit = (format && { context: 131_072, output: 32_000 }) || (local && { context: 65536, output: 8192 })
+    return {
+      name: model,
+      ...(format && { package: PACKAGES[format] }),
+      ...(limit && { capabilities: { tools: true }, limit }),
+    }
+  }
   const provider = {
-    ...(format && { package: PACKAGES[format] }),
     settings: { baseURL: url, apiKey: `{file:/home/boxlite/${KEY_FILE}}` },
-    // Naming the model lets OpenCode use one it has not heard of, such as one that came out today.
-    ...((limit || keyProvider(account)) && {
-      models: { [model]: { name: model, ...(limit && { capabilities: { tools: true }, limit }) } },
-    }),
+    // Listing a model lets the agent switch to it, even to one OpenCode has not heard of, such as one from today.
+    // It already knows how to call the models of OpenAI itself.
+    ...((local || keyProvider(account)) && { models: Object.fromEntries(models.map((id) => [id, entry(id)])) }),
   }
   return {
     [KEY_FILE]: key,

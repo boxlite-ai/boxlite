@@ -9,13 +9,17 @@ from urllib.parse import urlsplit
 from lib.e2e_auth import api_key_permissions, credentials_path, discover_path_prefix
 
 
+def validate_api_url(url: str) -> None:
+    target = urlsplit(url)
+    if (target.scheme != "https" or not target.hostname or target.username is not None or
+            "?" in url or "#" in url or "\\" in url or any(c.isspace() for c in url)):
+        raise RuntimeError("API_URL must be an HTTPS API base URL without credentials, query or fragment")
+
+
 def configure(stage: str, url: str, environment, destination: Path) -> None:
     if stage not in ("dev", "stage", "prod"):
         raise RuntimeError("stage must be dev, stage or prod")
-    target = urlsplit(url)
-    if (target.scheme != "https" or not target.hostname or target.username or
-            target.password or target.query or target.fragment):
-        raise RuntimeError("API_URL must be an HTTPS API base URL without credentials, query or fragment")
+    validate_api_url(url)
     names = {"p1": f"BOXLITE_{stage.upper()}_API_KEY"}
     if stage in ("dev", "stage"):
         names.update(p2=f"BOXLITE_{stage.upper()}_P2_API_KEY", p2_readonly=f"BOXLITE_{stage.upper()}_P2_READONLY_API_KEY")

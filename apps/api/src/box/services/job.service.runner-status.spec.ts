@@ -48,15 +48,18 @@ function updateRunnerJobStatus(
 }
 
 function makeService(returnedRows: Array<Partial<Job> & { previousStatus?: JobStatus }>, storedJob: Job | null) {
+  const query = jest.fn().mockResolvedValue([returnedRows, returnedRows.length])
   const entityManager = {
+    query,
     findOne: jest.fn().mockResolvedValue(storedJob),
     save: jest.fn(async (_entity: unknown, job: Job) => job),
   }
   const jobRepository = {
-    query: jest.fn().mockResolvedValue([returnedRows, returnedRows.length]),
+    query,
     findOneBy: jest.fn().mockResolvedValue(storedJob),
     findBy: jest.fn().mockResolvedValue(storedJob ? [storedJob] : []),
     manager: {
+      query,
       transaction: jest.fn(async (callback: (manager: typeof entityManager) => Promise<unknown>) =>
         callback(entityManager),
       ),
@@ -153,7 +156,7 @@ describe('JobService.updateRunnerJobStatus', () => {
         now: expect.any(String),
       },
     ])
-    expect(jobRepository.manager.transaction).not.toHaveBeenCalled()
+    expect(jobRepository.manager.transaction).toHaveBeenCalledTimes(1)
     expect(jobRepository.findBy).not.toHaveBeenCalled()
     expect(entityManager.findOne).not.toHaveBeenCalled()
     expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledWith(updated)
@@ -330,7 +333,7 @@ describe('JobService.updateRunnerJobStatus', () => {
     expect(jobRepository.query).toHaveBeenCalledTimes(1)
     expect(jobRepository.findBy).toHaveBeenCalledWith({ id: In([storedJob.id]) })
     expect(jobRepository.findBy).toHaveBeenCalledTimes(1)
-    expect(jobRepository.manager.transaction).not.toHaveBeenCalled()
+    expect(jobRepository.manager.transaction).toHaveBeenCalledTimes(1)
     expect(jobStateHandlerService.handleJobCompletion).not.toHaveBeenCalled()
   })
 

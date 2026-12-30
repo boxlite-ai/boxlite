@@ -482,14 +482,42 @@ describe('BoxService stale runner state reports', () => {
     const service = Object.create(BoxService.prototype) as BoxService
     const updateWhere = jest.fn()
     const update = jest.fn()
+    const emit = jest.fn()
     Object.assign(service as any, {
       boxRepository: { findOne: jest.fn().mockResolvedValue(box), updateWhere, update },
+      eventEmitter: { emit },
       logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
       imageRegistrarService: { onBoxStarted: jest.fn().mockResolvedValue(undefined) },
       imagePullFailureService: passThroughPullFailures(),
     })
-    return { service, updateWhere, update, box }
+    return { service, updateWhere, update, box, emit }
   }
+
+  it('applies a stopped runner report only while the box is idle on that runner', async () => {
+    const { service, updateWhere, box, emit } = makeLifecycleService()
+    Object.assign(box, stoppedBox, { runnerId: 'runner-1', cpu: 2, memoryMib: 2048, disk: 10 })
+    const resources = { cpu: 3, memoryMib: 4096, disk: 20 }
+    const updated = { ...box, ...resources, mem: 4 }
+    updateWhere.mockResolvedValue(updated)
+
+    await service.updateState(box.id, BoxState.STOPPED, false, undefined, undefined, undefined, resources)
+
+    expect(updateWhere).toHaveBeenCalledWith(box.id, {
+      updateData: { ...resources, mem: 4 },
+      whereCondition: { pending: false, state: BoxState.STOPPED, runnerId: 'runner-1' },
+    })
+    expect(emit).toHaveBeenCalledWith(BoxEvents.RESOURCES_UPDATED, expect.objectContaining({ box: updated }))
+  })
+
+  it('leaves a stopped box with a pending operation untouched', async () => {
+    const { service, updateWhere, box, emit } = makeLifecycleService()
+    Object.assign(box, stoppedBox, { pending: true, disk: 10 })
+
+    await service.updateState(box.id, BoxState.STOPPED, false, undefined, undefined, undefined, { disk: 20 })
+
+    expect(updateWhere).not.toHaveBeenCalled()
+    expect(emit).not.toHaveBeenCalled()
+  })
 
   /**
    * A stale runner snapshot can say a box that is already up is still creating
@@ -682,13 +710,13 @@ describe('BoxService inbound defaults', () => {
   function pendingAdmission() {
     return {
       maxCreatedBoxes: new Promise<never>(() => undefined),
-      resourceLimits: new Promise<never>(() => undefined),
+      resourceLimits: Promise.resolve({ maxCpuPerBox: 32, maxMemoryPerBox: 96, maxDiskPerBox: 200 }),
       persistedAdmission: BoxCreationAdmission.PENDING,
       done: jest.fn(),
     }
   }
 
-  it('defers commercial reads and persists speculative creation as pending admission', async () => {
+  it('defers the Box count check and reuses the speculative resource grant', async () => {
     const { service, boxRepository } = makeCreateService()
     const organizationBoxLimits = service['organizationBoxLimits']
     const work = pendingAdmission()
@@ -708,8 +736,21 @@ describe('BoxService inbound defaults', () => {
     )
   })
 
+  it('persists a speculative Box within a large organization grant', async () => {
+    const { service, boxRepository } = makeCreateService()
+    const size = { cpu: 32, memory: 96, disk: 200 }
+    const request = plainToInstance(CreateBoxDto, { image: 'quay.io/acme/app:v1', ...size })
+    await service.create(request, activeOrg, Context.user(), {
+      speculativeAdmission: pendingAdmission(),
+    })
+    expect(boxRepository.insert).toHaveBeenCalledWith(
+      expect.objectContaining({ cpu: 32, mem: 96, disk: 200 }),
+      undefined,
+    )
+  })
+
   it.each([{ cpu: 999 }, { memory: 999999 }, { disk: 999999 }])(
-    'rejects speculative creation above the platform limit %p before persisting',
+    'rejects speculative creation above the organization limit %p before persisting',
     async (size) => {
       const { service, boxRepository } = makeCreateService()
       await expect(
@@ -1863,6 +1904,19 @@ describe('BoxService inbound defaults', () => {
 
       expect(redis.eval).toHaveBeenCalledTimes(1)
     })
+  })
+
+  it('rejects an oversized policy before reserving a warm or new box', async () => {
+    const { service, boxRepository, warmPoolService } = makeCreateService()
+    await expect(
+      service.create(
+        { name: 'large', image: 'base', outboundDenyNet: Array(5000).fill('blocked.example') } as any,
+        { id: 'org-1' } as any,
+        Context.user(),
+      ),
+    ).rejects.toThrow('Outbound policy is too large')
+    expect(boxRepository.insert).not.toHaveBeenCalled()
+    expect(warmPoolService.fetchWarmPoolBox).not.toHaveBeenCalled()
   })
 
   it.each([

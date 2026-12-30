@@ -425,7 +425,11 @@ async fn a_volume_request_is_checked_before_anything_is_declared() {
             ..request.clone()
         },
         MountOptions {
-            sub_path: Some("team".into()),
+            sub_path: Some(String::new()),
+            ..fx.request()
+        },
+        MountOptions {
+            sub_path: Some("../escape".into()),
             ..fx.request()
         },
         MountOptions {
@@ -575,7 +579,91 @@ async fn a_volume_sub_path_validates_symlinks_existence_and_promotes_legacy_boot
 }
 
 #[tokio::test]
-async fn a_sub_path_mount_cannot_boot_beside_a_cloud_volume_of_a_legacy_box() {
+async fn cloud_overlap_uses_the_export_root_even_when_the_sub_path_is_missing() {
+    let cloud = tempfile::tempdir_in("/tmp").unwrap();
+    let fx = Fixture::with_legacy_volumes(
+        BoxStatus::Stopped,
+        vec![VolumeSpec::cloud_bind_mount(
+            cloud.path().to_str().unwrap(),
+            "/cloud",
+            "missing",
+            false,
+        )],
+    );
+    let bx = fx.handle();
+    let sibling = cloud.path().join("sibling");
+    std::fs::create_dir(&sibling).unwrap();
+    let request = MountOptions {
+        source: sibling,
+        ..fx.request()
+    };
+    assert!(matches!(
+        bx.mount_add(request).await,
+        Err(BoxliteError::InvalidState(_))
+    ));
+    bx.mount_add(fx.request()).await.unwrap();
+}
+
+#[tokio::test]
+async fn host_sub_path_requires_removing_typed_creation_mounts_first() {
+    let data = tempfile::tempdir_in("/tmp").unwrap();
+    let fx = Fixture::with_mounts(
+        BoxStatus::Stopped,
+        vec![MountSpec::bind_mount(
+            data.path().to_str().unwrap(),
+            "/data",
+        )],
+    );
+    let bx = fx.handle();
+    let request = MountOptions {
+        sub_path: Some("team".into()),
+        ..fx.request()
+    };
+    assert!(matches!(
+        bx.mount_add(request.clone()).await,
+        Err(BoxliteError::InvalidState(_))
+    ));
+    assert_eq!(next_options(&fx).unwrap().mounts[0].target, "/data");
+    bx.mount_remove(Path::new("/data")).await.unwrap();
+    bx.mount_add(request).await.unwrap();
+    assert_eq!(next_options(&fx).unwrap().volumes[0].guest_path, WORK);
+}
+
+#[tokio::test]
+async fn host_and_managed_sub_paths_are_rejected_in_either_order() {
+    for host_first in [true, false] {
+        let fx = Fixture::new(BoxStatus::Stopped);
+        let volumes = &fx.runtime.local_volume_store;
+        let volume = volumes.create(Some("data")).unwrap();
+        std::fs::create_dir(volumes.payload_dir(&volume.id).join("team")).unwrap();
+        let host = MountOptions {
+            sub_path: Some("team".into()),
+            ..fx.request()
+        };
+        let managed = MountOptions {
+            sub_path: Some("team".into()),
+            ..volume_request("data", "/data")
+        };
+        let (first, second) = if host_first {
+            (host, managed)
+        } else {
+            (managed, host)
+        };
+        let bx = fx.handle();
+        let added = bx.mount_add(first).await.unwrap();
+        assert!(matches!(
+            bx.mount_add(second).await,
+            Err(BoxliteError::InvalidState(_))
+        ));
+        assert_eq!(
+            fx.reopened().mounts(fx.id.as_str()).unwrap().visible(),
+            [added]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_managed_sub_path_is_rejected_before_saving_beside_a_cloud_volume() {
     let cloud_root = tempfile::tempdir_in("/tmp").unwrap();
     let fx = Fixture::with_legacy_volumes(
         BoxStatus::Stopped,
@@ -594,18 +682,11 @@ async fn a_sub_path_mount_cannot_boot_beside_a_cloud_volume_of_a_legacy_box() {
         sub_path: Some("team/backend".into()),
         ..volume_request("data", WORK)
     };
-    bx.mount_add(request.clone()).await.unwrap();
-
-    // Typed mounts cannot deliver a cloud volume: the next start refuses
-    // rather than promote the cloud bind into a mount of the volume "".
-    let refused = next_options(&fx).unwrap_err();
-    assert!(
-        matches!(refused, BoxliteError::InvalidState(_)),
-        "{refused}"
-    );
-
-    // Removing the saved mount leaves the cloud bind as the box was created.
-    bx.mount_remove(Path::new(WORK)).await.unwrap();
+    assert!(matches!(
+        bx.mount_add(request.clone()).await,
+        Err(BoxliteError::InvalidState(_))
+    ));
+    assert_eq!(bx.mount_get(Path::new(WORK)).await.unwrap(), None);
     let boot = next_options(&fx).unwrap();
     assert!(boot.mounts.is_empty());
     assert_eq!(boot.volumes.len(), 1);
@@ -613,13 +694,113 @@ async fn a_sub_path_mount_cannot_boot_beside_a_cloud_volume_of_a_legacy_box() {
     assert_eq!(boot.volumes[0].guest_path, "/cloud");
     assert_eq!(boot.volumes[0].sub_path.as_deref(), Some("team"));
 
-    // Removing the cloud bind instead leaves nothing that needs the legacy format.
-    bx.mount_add(request).await.unwrap();
     bx.mount_remove(Path::new("/cloud")).await.unwrap();
+    bx.mount_add(request).await.unwrap();
     let boot = next_options(&fx).unwrap();
     assert!(boot.volumes.is_empty());
     assert_eq!(boot.mounts.len(), 1);
     assert_eq!(boot.mounts[0].mount_type, MountType::Volume);
     assert_eq!(boot.mounts[0].source.as_deref(), Some(volume.id.as_str()));
     assert_eq!(boot.mounts[0].sub_path.as_deref(), Some("team/backend"));
+}
+
+#[tokio::test]
+async fn host_bind_mount_supports_sub_path_and_cloud_creation_round_trips() {
+    let cloud_root = tempfile::tempdir_in("/tmp").unwrap();
+    let fx = Fixture::with_legacy_volumes(
+        BoxStatus::Stopped,
+        vec![VolumeSpec::cloud_bind_mount(
+            cloud_root.path().to_str().unwrap(),
+            "/cloud",
+            "initial/sub",
+            true,
+        )],
+    );
+    let bx = fx.handle();
+
+    // Creation-time cloud bind mount is exposed as a host directory mount with sub_path,
+    // never misclassified as a managed volume with an empty ID.
+    let listed = bx.mount_list().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].managed_volume, None);
+    assert_eq!(listed[0].source, cloud_root.path());
+    assert_eq!(listed[0].target, Path::new("/cloud"));
+    assert_eq!(listed[0].sub_path.as_deref(), Some("initial/sub"));
+    assert!(listed[0].read_only);
+
+    // Runtime host bind mount with sub_path: RW creates missing subpath, RO rejects missing subpath.
+    let second_root = tempfile::tempdir_in("/tmp").unwrap();
+    let ro_missing = MountOptions {
+        source: second_root.path().to_path_buf(),
+        managed_volume: None,
+        sub_path: Some("missing/dir".into()),
+        target: PathBuf::from("/ro-missing"),
+        read_only: true,
+    };
+    assert!(matches!(
+        bx.mount_add(ro_missing).await,
+        Err(BoxliteError::NotFound(_))
+    ));
+    assert!(!second_root.path().join("missing").exists());
+
+    let rw_create = MountOptions {
+        source: second_root.path().to_path_buf(),
+        managed_volume: None,
+        sub_path: Some("team/app".into()),
+        target: PathBuf::from(WORK),
+        read_only: false,
+    };
+    let added = bx.mount_add(rw_create).await.unwrap();
+    assert_eq!(added.managed_volume, None);
+    assert_eq!(added.sub_path.as_deref(), Some("team/app"));
+    assert!(second_root.path().join("team/app").is_dir());
+
+    // Only the creation mount uses the cloud backend.
+    let boot = next_options(&fx).unwrap();
+    assert!(boot.mounts.is_empty());
+    assert_eq!(boot.volumes.len(), 2);
+    let work_vol = boot.volumes.iter().find(|v| v.guest_path == WORK).unwrap();
+    assert!(!work_vol.cloud_volume);
+    assert_eq!(work_vol.managed_volume, None);
+    assert_eq!(work_vol.sub_path.as_deref(), Some("team/app"));
+}
+
+#[tokio::test]
+async fn sibling_host_sub_paths_boot_as_separate_local_directories() {
+    let fx = Fixture::new(BoxStatus::Stopped);
+    let bx = fx.handle();
+    let siblings = [("a", "/first", false), ("b", "/second", true)];
+    for (sub_path, target, read_only) in siblings {
+        std::fs::create_dir(fx.source.join(sub_path)).unwrap();
+        bx.mount_add(MountOptions {
+            target: target.into(),
+            sub_path: Some(sub_path.into()),
+            read_only,
+            ..fx.request()
+        })
+        .await
+        .unwrap();
+    }
+
+    let state = fx.runtime.box_manager.update_box(&fx.id).unwrap();
+    let (_, ctx) =
+        crate::litebox::init::BoxBuilder::new(fx.runtime.clone(), fx.config, state, None)
+            .unwrap()
+            .prepare_context()
+            .unwrap();
+    let options = &ctx.config.options;
+    assert!(options.mounts.is_empty());
+    assert_eq!(options.volumes.len(), 2);
+    for (sub_path, target, read_only) in siblings {
+        let bind = options
+            .volumes
+            .iter()
+            .find(|v| v.guest_path == target)
+            .unwrap();
+        assert!(!bind.cloud_volume);
+        assert_eq!(bind.managed_volume, None);
+        assert_eq!(Path::new(&bind.host_path), fx.source);
+        assert_eq!(bind.sub_path.as_deref(), Some(sub_path));
+        assert_eq!(bind.read_only, read_only);
+    }
 }

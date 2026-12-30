@@ -18,8 +18,10 @@ import {
   readAgentEvents,
   type AgentAccount,
   type AgentEntry,
+  type AgentModels,
   type AgentNow,
   type AgentsApi,
+  type SendOptions,
 } from '@/api/agents'
 import { BoxliteError } from '@/api/errors'
 import { useApi } from './useApi'
@@ -36,6 +38,7 @@ export const agentKeys = {
   statuses: (org: string) => ['agent-statuses', org] as const,
   accounts: (org: string) => ['agent-accounts', org] as const,
   conversation: (org: string, id: string) => ['agent', org, id] as const,
+  models: (org: string, id: string) => ['agent-models', org, id] as const,
   /** What a new agent was asked, shown until its saved conversation is read. */
   task: (org: string, id: string) => ['agent-task', org, id] as const,
 }
@@ -100,6 +103,40 @@ export function useSessionKey(agent: ListedAgent) {
   })
 }
 
+/** Fails for an agent in a Box from before models could be listed, which then offers no choice. */
+export function useAgentModels({ box_id, agent_id, box_state }: ListedAgent) {
+  const { api, org } = useAgentsApi()
+  const cache = useQueryClient()
+  const queryKey = agentKeys.models(org, agent_id)
+  const { data, refetch } = useQuery({
+    queryKey,
+    queryFn: ({ signal }) => api.models(box_id, agent_id, signal),
+    enabled: !!org && box_state === 'started',
+    refetchOnMount: 'always',
+    retry: false,
+  })
+  /** What the person picked for the next message. */
+  const [choice, choose] = useState<SendOptions>()
+  /** Sends a message with the choice, which then is what the agent uses. */
+  const apply = async (send: (options?: SendOptions) => Promise<void>) => {
+    if (!choice) return send()
+    // A read that began before would bring back the old model.
+    await cache.cancelQueries({ queryKey })
+    choose(undefined)
+    cache.setQueryData<AgentModels>(queryKey, (held) => held && { ...held, current: choice })
+    try {
+      await send(choice)
+    } catch (error) {
+      choose(choice)
+      throw error
+    } finally {
+      // The agent fills in what the choice left open. It can also have changed its model before it failed.
+      void refetch()
+    }
+  }
+  return { data, refetch, choice, choose, apply }
+}
+
 export function useAgentAccounts(poll?: number) {
   const { api, org } = useAgentsApi()
   return useQuery({
@@ -139,7 +176,9 @@ export function useConversation(boxId: string, agentId: string, awake: boolean, 
   })
   /** What the agent does, once enough is read to tell. */
   const nowWith = (held?: History): AgentNow | undefined =>
-    state.data && (held || isBusy(state.data)) ? { state: state.data, latest: held && latestTurn(held) } : undefined
+    state.data && (held || (isBusy(state.data) && !state.data.resting))
+      ? { state: state.data, latest: held && latestTurn(held) }
+      : undefined
   const isWorking = (now?: AgentNow) => agentStatus(awake ? 'started' : 'stopped', now).status === 'working'
   const history = useQuery({
     queryKey: historyKey,

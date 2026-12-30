@@ -23,9 +23,13 @@ export interface OutboundNetworkSpec {
      */
     'mode': NetworkMode;
     /**
-     * Outbound allowlist in force; empty means unrestricted egress
+     * Allowed destinations. An empty list still honors exclusions.
      */
     'allow_net': Array<string>;
+    /**
+     * Denied destinations take precedence over allowed ones.
+     */
+    'deny_net'?: Array<string>;
 }
 
 

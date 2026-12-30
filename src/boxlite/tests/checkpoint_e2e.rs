@@ -1017,6 +1017,18 @@ async fn full_checkpoint_rebinds_shared_and_user_virtiofs_volumes() {
 #[tokio::test]
 #[ignore = "requires Linux x86_64 with /dev/kvm, VMM_KERNEL and a boxlite-shim built with native"]
 async fn full_checkpoint_network_roundtrips_with_fresh_gvproxy_after_source_removed() {
+    restore_network_after_removal(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Linux x86_64 with /dev/kvm, VMM_KERNEL and a boxlite-shim built with native"]
+async fn full_checkpoint_network_preserves_hot_denial_until_explicit_clear() {
+    restore_network_after_removal(true).await;
+}
+
+async fn restore_network_after_removal(deny: bool) {
+    use boxlite::runtime::options::OutboundNetworkConfig;
+
     let home = PerTestBoxHome::isolated();
     let runtime = native_runtime(&home);
 
@@ -1080,6 +1092,20 @@ async fn full_checkpoint_network_roundtrips_with_fresh_gvproxy_after_source_remo
     )
     .await;
     assert_eq!(out_a.trim(), "host-ack:hello-box-a");
+    let rule = format!("192.168.127.254:{host_port}");
+    let blocked_probe =
+        format!("(printf 'probe\\n'; sleep 0.5) | nc -w 2 192.168.127.254 {host_port} || true");
+    if deny {
+        source
+            .network()
+            .update_outbound(OutboundNetworkConfig {
+                deny_net: Some(vec![rule.clone()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(shell_output(&source, &blocked_probe).await.is_empty());
+    }
 
     // Export full checkpoint, then stop and completely remove Box A before starting Box B.
     let export_dir = TempDir::new_in("/tmp").expect("create export dir");
@@ -1106,6 +1132,30 @@ async fn full_checkpoint_network_roundtrips_with_fresh_gvproxy_after_source_remo
         .await
         .expect("import full checkpoint with virtio-net");
     start_box_or_panic(&home, &restored, "net restored box").await;
+
+    if deny {
+        let reopened = runtime.get(restored.id().as_str()).await.unwrap().unwrap();
+        assert_eq!(
+            reopened
+                .info()
+                .await
+                .unwrap()
+                .network
+                .unwrap()
+                .outbound
+                .deny_net,
+            Some(vec![rule])
+        );
+        assert!(shell_output(&reopened, &blocked_probe).await.is_empty());
+        reopened
+            .network()
+            .update_outbound(OutboundNetworkConfig {
+                deny_net: Some(vec![]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
 
     shell_output(&restored, "printf 'box-b' > /tmp/net_tag").await;
     let out_b = shell_output(

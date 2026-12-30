@@ -481,6 +481,19 @@ fn configured_box_reuses_disk_only_when_rootfs_initialized_is_explicitly_true() 
         (false, false, true)
     );
 
+    for status in [BoxStatus::Configured, BoxStatus::Stopped, BoxStatus::Failed] {
+        let mut app_restoring = BoxState::new();
+        app_restoring.status = status;
+        app_restoring.started_at = None;
+        app_restoring.rootfs_initialized = Some(true);
+        app_restoring.pending_app_restore = true;
+        assert_eq!(
+            BoxBuilder::resolve_init_flags(&app_restoring, true),
+            (false, false, false),
+            "uncommitted app restore in {status} must not reuse disk"
+        );
+    }
+
     // Also verify prepare_context checks disk existence for Configured + Some(true).
     let home = tempfile::tempdir().unwrap();
     let runtime = crate::runtime::rt_impl::RuntimeImpl::new_for_test(BoxliteOptions {

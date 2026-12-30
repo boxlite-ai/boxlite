@@ -234,7 +234,7 @@ func TestChunkedHTTPRealVM(t *testing.T) {
 		t.Fatal(err)
 	}
 	do("POST", "", 0, []byte(`{"path":"/root/stopped"}`), 409)
-	if _, err := c.Start(ctx, name, nil, nil); err != nil {
+	if _, err := c.Start(ctx, name, dto.StartBoxOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if boot == guest("uname -a; cat /proc/sys/kernel/random/boot_id") {

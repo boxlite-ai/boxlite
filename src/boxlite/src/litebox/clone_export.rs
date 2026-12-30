@@ -25,12 +25,15 @@ impl BoxImpl {
         let runtime = Arc::clone(&self.runtime);
         let id = self.id().clone();
         let mut options = self.config.options.clone();
-        let caps = crate::vmm::VmHandle::engine_capabilities(self.config.engine_kind);
+        let engine_kind = self.config.engine_kind;
+        let caps = crate::vmm::VmHandle::engine_capabilities(engine_kind);
         tokio::task::spawn_blocking(move || {
             let state = runtime.box_manager.update_box(&id)?;
             options.disk_size_gb = state.disk_size_gb.or(options.disk_size_gb);
-            state.apply_cpu_allocation(&mut options)?;
-            if let Some(policy) = state.outbound_policy {
+            state.apply_cpu_allocation(&mut options, engine_kind)?;
+            state.apply_memory_override(&mut options);
+            if let Some(mut policy) = state.outbound_policy {
+                options.deny_net = policy.deny_net.take();
                 options.network = policy.try_into()?;
             }
             if caps.persisted_mounts {
@@ -327,12 +330,11 @@ impl BoxImpl {
         // Runtime egress blocks belong in `outbound_disabled`, not `box_options.network`,
         // because removing the NIC breaks saved device state. Derive `config_options.network`
         // from the policy captured under admission (or creation network when unset).
-        match &captured.outbound_policy {
-            Some(policy) if policy.mode == NetworkMode::Enabled => {
-                config_options.network = policy.clone().try_into()?;
-            }
-            Some(_) | None => {
-                config_options.network = self.config.options.network.clone();
+        config_options.network = self.config.options.network.clone();
+        if let Some(mut policy) = captured.outbound_policy.clone() {
+            config_options.deny_net = policy.deny_net.take();
+            if policy.mode == NetworkMode::Enabled {
+                config_options.network = policy.try_into()?;
             }
         }
         let box_id_str = self.id().to_string();

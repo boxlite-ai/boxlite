@@ -2,15 +2,16 @@
 // Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
 import { act, Fragment, StrictMode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import axios from 'axios'
 import { delay, http, HttpResponse } from 'msw'
 import { setupServer } from 'msw/node'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import { BoxliteError } from '@/api/errors'
+import { LocalStorageKey } from '@/enums/LocalStorageKey'
 import { RoutePath } from '@/enums/RoutePath'
-import type { AgentItem, AgentRequest } from '@/api/agents'
+import type { AgentItem, AgentRequest, SendOptions } from '@/api/agents'
 import { mockItem, type MockTurn } from '@/mocks/agent-fixtures'
 import { createAgentHandlers, itemsOf, stateOf } from '@/mocks/agent-handlers'
 import Agent from './Agent'
@@ -155,6 +156,18 @@ it('groups agents by what they need', async () => {
   expect(groups).toEqual(['Needs input1', 'Idle1'])
 })
 
+it('opens Agent accounts from the page even when there is no account picker', async () => {
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items: [] }), { once: true }))
+  await open(RoutePath.AGENTS)
+  await sees('Approval needed')
+  expect(button('Account: ChatGPT')).toBeUndefined()
+  expect(button('Start')).toHaveProperty('disabled', true)
+  await click('Agent accounts')
+  expect(where()).toBe(RoutePath.AGENT_ACCOUNTS)
+  await click('Back to agents')
+  expect(where()).toBe(RoutePath.AGENTS)
+})
+
 it('starts an agent with the chosen account and opens it', async () => {
   await open(RoutePath.AGENTS)
   await until(() => expect(button('Account: ChatGPT')).toBeTruthy())
@@ -276,9 +289,12 @@ it('answers an approval and carries on', async () => {
   await sees('Working')
 })
 
-async function pick(picker: string, option: string) {
+async function openPicker(picker: string) {
   await until(() => expect(button(picker), picker).toBeTruthy())
   await act(async () => button(picker)?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
+}
+async function pick(picker: string, option: string) {
+  await openPicker(picker)
   const find = () => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((e) => nameOf(e) === option)
   await until(() => expect(find(), option).toBeTruthy())
   await act(async () => find()?.click())
@@ -433,11 +449,20 @@ it.each([
 })
 
 it('keeps the task when the server cannot start agents yet', async () => {
-  server.use(http.post(url('/agent-starts'), () => HttpResponse.json({ message: 'Not Found' }, { status: 404 })))
+  const start = Promise.withResolvers<void>()
+  server.use(
+    http.post(url('/agent-starts'), async () => {
+      await start.promise
+      return HttpResponse.json({ message: 'Not Found' }, { status: 404 })
+    }),
+  )
   await open(RoutePath.AGENTS)
   await type('Task', 'Fix the tests')
   await click('Start')
+  await until(() => expect(document.querySelector('textarea')?.readOnly).toBe(true))
+  start.resolve()
   await until(() => expect(document.querySelector('[role="alert"]')).toBeTruthy())
+  expect(document.querySelector('textarea')?.readOnly).toBe(false)
   expect(document.querySelector('textarea')?.value).toBe('Fix the tests')
 })
 
@@ -504,14 +529,15 @@ it('stops the turn that is running', async () => {
   expect(button('Stopping…')).toHaveProperty('disabled', true)
 })
 
-const press = (key: string) =>
+const press = (key: string, held: KeyboardEventInit = {}) =>
   act(async () =>
     document
       .querySelector('textarea[aria-label="Message"]')
-      ?.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })),
+      ?.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...held })),
   )
 
 it.each(['opencode', 'codex'])('sends %s nothing for the turn before the one a message starts', async (provider) => {
+  localStorage.setItem(LocalStorageKey.AgentFollowUps, 'steer')
   const asked = serveAgent({ status: 'completed', provider })
   await open(AGENT)
   await until(() => expect(button('Send')).toBeTruthy())
@@ -553,6 +579,232 @@ it('moves a queued message into the running turn', async () => {
   await sees('Then add docs')
   await click('Send now')
   await until(() => expect(asked).toEqual([['/agents/a/turns/m1/promote', undefined]]))
+})
+
+it.each([
+  ['Edit message', 'Then add docs\n\nAnd tests'],
+  ['Remove message', 'And tests'],
+])('takes a queued message back with %s', async (control, left) => {
+  const queue = [{ id: 'm1', text: 'Then add docs' }]
+  const asked = serveAgent({ queue })
+  server.use(
+    http.post(url('/boxes/b/agents/a/turns/m1/remove'), () => {
+      queue.pop()
+      return HttpResponse.json({ id: 'm1', status: 'removed' })
+    }),
+  )
+  await open(AGENT)
+  await sees('Then add docs')
+  await type('Message', 'And tests')
+  await click(control)
+  await until(() => expect(document.querySelector('[aria-label="Queued messages"]')).toBeNull())
+  await until(() => expect(field('Message')).toBe(left))
+  expect(document.activeElement).toBe(document.querySelector('textarea[aria-label="Message"]'))
+  expect(asked).toEqual([])
+})
+
+it.each([
+  [409, 'status code 409'],
+  [404, 'Messages cannot be taken back in this Box yet.'],
+])('leaves a message with the agent when taking it back answers %s', async (status, says) => {
+  serveAgent({ queue: [{ id: 'm1', text: 'Then add docs' }] })
+  server.use(http.post(url('/boxes/b/agents/a/turns/m1/remove'), () => HttpResponse.json({}, { status })))
+  await open(AGENT)
+  await sees('Then add docs')
+  await click('Edit message')
+  await until(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain(says))
+  expect(field('Message')).toBe('')
+})
+
+it.each([
+  ['neither waits nor started', [], 'Then add docs'],
+  ['still waits', [{ id: 'm1', text: 'Then add docs' }], ''],
+])('after a lost answer, looks for the message: it %s', async (_, after, left) => {
+  let queue = [{ id: 'm1', text: 'Then add docs' }]
+  serveAgent({})
+  server.use(
+    ...serveSaved(
+      () => ({ turns: [{ id: 't', status: 'running', items: [said('t', 'Go')] }], queue }),
+      '/boxes/b/agents/a',
+    ),
+    http.post(url('/boxes/b/agents/a/turns/m1/remove'), () => {
+      queue = after
+      return HttpResponse.json({}, { status: 504 })
+    }),
+  )
+  await open(AGENT)
+  await sees('Then add docs')
+  await click('Edit message')
+  if (left) await until(() => expect(field('Message')).toBe(left))
+  else await until(() => expect(document.querySelector('[role="alert"]')).toBeTruthy())
+  expect(field('Message')).toBe(left)
+  expect(!!button('Edit message')).toBe(!left)
+})
+
+it('shows an agent that was stopped with messages waiting as idle, and starts it again', async () => {
+  const queue = [{ id: 'm1', text: 'Then add docs' }]
+  const asked = serveAgent({ status: 'cancelled', queue })
+  await open(AGENT)
+  await sees('Waiting')
+  await until(() => expect(button('Send')).toBeTruthy())
+  expect(page()).toContain('Idle')
+  expect(button('Stop')).toBeUndefined()
+  await click('Send now')
+  await until(() => expect(asked).toEqual([['/agents/a/turns/m1/promote', undefined]]))
+})
+
+it('does not take a message that was just sent for one that waits after a stop', async () => {
+  serveAgent({ status: 'cancelled' })
+  let reads = 0
+  const waits = { status: 'busy', active_turn_id: null, queued_turn_ids: ['m1'], requests: [] }
+  server.use(
+    http.get(url('/boxes/b/agents/a/state'), () =>
+      HttpResponse.json(reads++ % 2 ? { ...waits, active_turn_id: 'm1', queued_turn_ids: [] } : waits),
+    ),
+  )
+  await open(AGENT)
+  await until(() => expect(button('Stop')).toBeTruthy())
+  expect(page()).not.toContain('Idle')
+})
+
+it.each([
+  ['queue', {}, 'turns'],
+  ['queue', { altKey: true }, 'steer'],
+  ['steer', {}, 'steer'],
+  ['steer', { altKey: true }, 'turns'],
+])('with Enter set to %s, %o asks for %s', async (choice, held, path) => {
+  localStorage.setItem(LocalStorageKey.AgentFollowUps, choice)
+  const asked = serveAgent({})
+  await open(AGENT)
+  await until(() => expect(button('Stop')).toHaveProperty('disabled', false))
+  await type('Message', 'In English')
+  await press('Enter', held)
+  await until(() => expect(asked).toHaveLength(1))
+  expect(asked[0]).toEqual([path === 'steer' ? '/agents/a/turns/t/steer' : '/agents/a/turns', { text: 'In English' }])
+})
+
+/** Records each upload, and answers it with `status`. */
+function takeUploads(status = 204) {
+  const uploads: { path: string; content: string }[] = []
+  server.use(
+    http.put(url('/boxes/b/files'), async ({ request }) => {
+      const archive = new TextDecoder().decode(await request.arrayBuffer())
+      uploads.push({
+        path: new URL(request.url).searchParams.get('path') ?? '',
+        content: archive.slice(512, 512 + parseInt(archive.slice(124, 135), 8)),
+      })
+      return new HttpResponse(null, { status })
+    }),
+  )
+  return uploads
+}
+/** Drops or pastes files, with what the clipboard holds beside them. Returns whether the page left it to the browser. */
+const give = (event: 'drop' | 'paste', files: File[], beside: Record<string, string> = {}) =>
+  act(async () => {
+    const at = document.querySelector('textarea[aria-label="Message"]')
+    const from = event === 'drop' ? 'dataTransfer' : 'clipboardData'
+    const data = { files, getData: (type: string) => beside[type] ?? '' }
+    return at?.dispatchEvent(Object.assign(new Event(event, { bubbles: true, cancelable: true }), { [from]: data }))
+  })
+
+it.each(['drop', 'paste'] as const)('puts files in the Box after a %s, and their paths in the message', async (way) => {
+  const asked = serveAgent({ status: 'completed' })
+  const uploads = takeUploads()
+  await open(AGENT)
+  await until(() => expect(button('Send')).toBeTruthy())
+  await type('Message', 'Match these')
+  await give(way, [new File(['one'], 'shot.png'), new File(['two'], 'shot.png')])
+  await click('Send')
+  await until(() => expect(asked).toHaveLength(1))
+  expect(uploads.map(({ content }) => content)).toEqual(['one', 'two'])
+  const paths = uploads.map(({ path }) => path)
+  expect(paths[0]).toMatch(/^\/home\/boxlite\/uploads\/[0-9a-f]{8}\/shot\.png$/)
+  expect(paths[1]).toBe(paths[0].replace('shot.png', 'shot-2.png'))
+  expect(asked[0]).toEqual([
+    '/agents/a/turns',
+    { text: `Match these\n\nAttached files:\n- ${paths[0]}\n- ${paths[1]}` },
+  ])
+  expect(button('Remove shot.png')).toBeUndefined()
+})
+
+it.each([
+  ['spreadsheet cells as text', { 'text/plain': '1\t2', 'text/html': '<table></table>' }, false],
+  ['a copied file, whose name comes as text', { 'text/plain': 'shot.png' }, true],
+  ['a copied picture, which comes with its tag', { 'text/html': '<img>' }, true],
+])('pastes %s', async (_, beside, attaches) => {
+  serveAgent({ status: 'completed' })
+  await open(AGENT)
+  await until(() => expect(button('Send')).toBeTruthy())
+  expect(await give('paste', [new File(['one'], 'shot.png')], beside)).toBe(!attaches)
+  expect(!!button('Remove shot.png')).toBe(attaches)
+})
+
+it('sends a file without any text', async () => {
+  const asked = serveAgent({ status: 'completed' })
+  const [uploads] = [takeUploads()]
+  await open(AGENT)
+  await until(() => expect(button('Send')).toHaveProperty('disabled', true))
+  await give('drop', [new File(['one'], 'shot.png')])
+  await press('Enter')
+  await until(() => expect(asked).toEqual([['/agents/a/turns', { text: 'Attached files:\n- ' + uploads[0]?.path }]]))
+})
+
+it('keeps the message and its files when an upload fails', async () => {
+  const asked = serveAgent({ status: 'completed' })
+  takeUploads(500)
+  await open(AGENT)
+  await until(() => expect(button('Send')).toBeTruthy())
+  await type('Message', 'Match this')
+  await give('drop', [new File(['one'], 'shot.png')])
+  await click('Send')
+  await until(() => expect(button('Remove shot.png')).toBeTruthy())
+  expect(field('Message')).toBe('Match this')
+  expect(asked).toEqual([])
+})
+
+const files = (count: number) => Array.from({ length: count }, (_, i) => new File(['x'], `${i}.txt`))
+const attached = () => document.querySelectorAll('[aria-label="Attached files"] li').length
+
+it('does not send more files than a message takes after a failed upload returned some', async () => {
+  serveAgent({ status: 'completed' })
+  let uploads = 0
+  let fail = () => {}
+  const failed = new Promise<void>((resolve) => (fail = resolve))
+  server.use(
+    http.put(url('/boxes/b/files'), async () => {
+      uploads++
+      await failed
+      return new HttpResponse(null, { status: 500 })
+    }),
+  )
+  await open(AGENT)
+  await until(() => expect(button('Send')).toBeTruthy())
+  await give('drop', files(10))
+  await click('Send')
+  await until(() => expect(uploads).toBe(1))
+  await give('drop', files(1))
+  fail()
+  await until(() => expect(attached()).toBe(11))
+  await click('Send')
+  await sees('A message takes up to 10 files of 20 MB each.')
+  expect(attached()).toBe(11)
+  expect(uploads).toBe(1)
+})
+
+it('refuses more files than a message takes, and keeps the ones it has', async () => {
+  serveAgent({ status: 'completed' })
+  await open(AGENT)
+  await until(() => expect(button('Send')).toBeTruthy())
+  await give('drop', files(10))
+  expect(attached()).toBe(10)
+  await give('drop', files(1))
+  await sees('A message takes up to 10 files of 20 MB each.')
+  expect(attached()).toBe(10)
+  await click('Remove 0.txt')
+  const large = Object.defineProperty(new File([], 'large.bin'), 'size', { value: 20 * 1024 * 1024 + 1 })
+  await give('drop', [large])
+  await sees('A message takes up to 10 files of 20 MB each.')
+  expect(attached()).toBe(9)
 })
 
 it.each([
@@ -1191,6 +1443,23 @@ it('asks to try again when the accounts could not be loaded', async () => {
   expect(document.querySelector('[role="alert"]')).toBeNull()
 })
 
+it.each(['Add named key', 'Connect OpenAI API key', 'Remove ChatGPT subscription'])(
+  'returns focus to %s when the dialog is dismissed',
+  async (name) => {
+    await open(RoutePath.AGENT_ACCOUNTS)
+    await until(() => expect(button(name)).toBeTruthy())
+    const trigger = button(name)
+    trigger?.focus()
+    await click(name)
+    const dialog = document.querySelector('[role="dialog"], [role="alertdialog"]')
+    await until(() => expect(dialog?.contains(document.activeElement)).toBe(true))
+    await act(async () =>
+      document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
+    )
+    await until(() => expect(document.activeElement === trigger).toBe(true), 800)
+  },
+)
+
 it('tests and removes an account, and says which are not available', async () => {
   await open(RoutePath.AGENT_ACCOUNTS)
   await sees('Used by 1 agent')
@@ -1218,11 +1487,13 @@ it('says so when the provider did not confirm the end of a removed sign-in', asy
 
 it('connects an API key, and keeps it out of everything but that one request', async () => {
   const keys: unknown[] = []
+  const check = Promise.withResolvers<void>()
   let status = 'none'
   server.use(
     http.get(url('/agent-accounts'), () => HttpResponse.json({ items: [{ provider: 'openai', status, models: {} }] })),
     http.post(url('/agent-accounts/openai/connect'), async ({ request }) => {
       keys.push(await request.json())
+      await check.promise
       if (keys.length === 1) return HttpResponse.json({ message: 'OpenAI did not accept this key.' }, { status: 400 })
       status = 'connected'
       return HttpResponse.json({})
@@ -1241,7 +1512,12 @@ it('connects an API key, and keeps it out of everything but that one request', a
   expect(button('Connect')).toHaveProperty('disabled', true)
   await enter('sk-wrong')
   await click('Connect')
+  await sees('Checking…')
+  expect(input.matches(':disabled')).toBe(true)
+  check.resolve()
   await sees('status code 400')
+  expect(input.matches(':disabled')).toBe(false)
+  expect(input.value).toBe('sk-wrong')
   await enter(' sk-secret ')
   expect(document.querySelector('[role="alert"]')).toBeNull()
   await click('Connect')
@@ -1291,16 +1567,21 @@ it('does not say that a new sign-in works because the last one did', async () =>
 })
 
 it('asks only for approval when the provider needs no code', async () => {
+  const link = Promise.withResolvers<void>()
   server.use(
     http.get(url('/agent-accounts'), () =>
       HttpResponse.json({ items: [{ provider: 'chatgpt', status: 'none', models: {} }] }),
     ),
-    http.post(url('/agent-accounts/chatgpt/connect'), () =>
-      HttpResponse.json({ url: 'https://provider.test/approve' }),
-    ),
+    http.post(url('/agent-accounts/chatgpt/connect'), async () => {
+      await link.promise
+      return HttpResponse.json({ url: 'https://provider.test/approve' })
+    }),
   )
   await open(RoutePath.AGENT_ACCOUNTS)
   await click('Connect ChatGPT subscription')
+  await sees('Connect your ChatGPT')
+  expect(page()).not.toContain('Copy this code')
+  link.resolve()
   await sees('Open ChatGPT and approve.')
   expect(document.querySelector('a[href="https://provider.test/approve"]')).toBeTruthy()
   expect(page()).not.toContain('Copy this code')
@@ -1516,6 +1797,171 @@ it('finds a model by a part of its name when an account has many', async () => {
       expect.objectContaining({ agent: 'opencode', account: 'openrouter', model: 'openrouter/other/tiny:free' }),
     ]),
   )
+})
+
+/** An agent that can switch between two models, of which only the first has effort levels. It answers at once. */
+function serveModels({
+  status = 'completed',
+  models = ['openai/big', 'openai/small'],
+  queue = [] as Saved['queue'],
+} = {}) {
+  let current: SendOptions = { model: models[0], reasoning: 'default' }
+  const turns: MockTurn[] = [{ id: 't', status, items: [said('t', 'Go')] }]
+  const sent: { text: string; options?: SendOptions }[] = []
+  serveAgent({})
+  server.use(
+    ...serveSaved(() => ({ turns, queue }), '/boxes/b/agents/a'),
+    http.get(url('/boxes/b/agents/a'), () => HttpResponse.json({ config: current })),
+    http.get(url('/boxes/b/agents/a/models'), () =>
+      HttpResponse.json({
+        models: models.map((id) => ({
+          id,
+          name: id,
+          reasoning_levels: id.endsWith('big') ? ['default', 'xhigh'] : [],
+        })),
+      }),
+    ),
+    http.post(url('/boxes/b/agents/a/turns'), async ({ request }) => {
+      const message = (await request.json()) as (typeof sent)[number]
+      sent.push(message)
+      if (status === 'running') return HttpResponse.json({ id: 'waits' })
+      const id = `t${sent.length}`
+      turns.push({ id, status, items: [said(id, message.text), wrote(id, 'Done')] })
+      current = message.options ?? current
+      return HttpResponse.json({ id })
+    }),
+  )
+  return sent
+}
+
+it('sends the picked model and effort once, and then shows them as the ones of the agent', async () => {
+  const sent = serveModels()
+  await open(AGENT)
+  await pick('Effort: Default', 'Extra high')
+  await type('Message', 'Think hard')
+  await click('Send')
+  await until(() => expect(button('Effort: Extra high')).toHaveProperty('disabled', false))
+  await pick('Model: big', 'small')
+  expect(button('Effort: Extra high')).toBeUndefined()
+  await type('Message', 'Now quick')
+  await click('Send')
+  await until(() => expect(button('Model: small')).toHaveProperty('disabled', false))
+  await type('Message', 'Thanks')
+  await click('Send')
+  await until(() =>
+    expect(sent).toEqual([
+      { text: 'Think hard', options: { model: 'openai/big', reasoning: 'xhigh' } },
+      { text: 'Now quick', options: { model: 'openai/small' } },
+      { text: 'Thanks' },
+    ]),
+  )
+})
+
+it('does not go back to the old model when a read from before the message ends after it', async () => {
+  serveModels()
+  await open(AGENT)
+  await until(() => expect(button('Model: big')).toBeTruthy())
+  let answer = () => {}
+  const held = new Promise<void>((resolve) => (answer = resolve))
+  server.use(
+    http.get(
+      url('/boxes/b/agents/a'),
+      async () => {
+        await held
+        return HttpResponse.json({ config: { model: 'openai/big', reasoning: 'default' } })
+      },
+      { once: true },
+    ),
+    http.post(url('/boxes/b/agents/a/turns'), async () => void (await delay('infinite'))),
+  )
+  // Opening the picker reads the list again.
+  await pick('Model: big', 'small')
+  await type('Message', 'Go on')
+  await click('Send')
+  answer()
+  await act(() => delay(200))
+  expect(button('Model: small')).toBeTruthy()
+})
+
+it('keeps the picked model when its message was refused, and names the old one when the person goes back', async () => {
+  const sent = serveModels()
+  server.use(http.post(url('/boxes/b/agents/a/turns'), () => new HttpResponse(null, { status: 400 }), { once: true }))
+  await open(AGENT)
+  await pick('Model: big', 'small')
+  await type('Message', 'Go on')
+  await click('Send')
+  await until(() => expect(document.querySelector('[role="alert"]')).toBeTruthy())
+  await until(() => expect(button('Model: small')).toHaveProperty('disabled', false))
+  expect(field('Message')).toBe('Go on')
+  await pick('Model: small', 'big')
+  await openPicker('Effort: Default')
+  await until(() =>
+    expect(document.querySelector('[aria-label="Selected"]')?.parentElement?.textContent).toBe('Default'),
+  )
+  await act(async () =>
+    document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
+  )
+  await click('Send')
+  // The refused message may have switched the agent, so the old model is sent too.
+  const options = { model: 'openai/big', reasoning: 'default' }
+  await until(() => expect(sent).toEqual([{ text: 'Go on', options }]))
+})
+
+it('still sends a picked model after a refused message whose follow-up read failed too', async () => {
+  const sent = serveModels()
+  await open(AGENT)
+  await pick('Model: big', 'small')
+  server.use(
+    http.post(url('/boxes/b/agents/a/turns'), () => new HttpResponse(null, { status: 400 }), { once: true }),
+    http.get(url('/boxes/b/agents/a/models'), () => new HttpResponse(null, { status: 503 })),
+  )
+  await type('Message', 'Go on')
+  await click('Send')
+  await until(() => expect(document.querySelector('[role="alert"]')).toBeTruthy())
+  await until(() => expect(button('Model: small')).toHaveProperty('disabled', false))
+  await pick('Model: small', 'big')
+  await pick('Model: big', 'small')
+  await click('Send')
+  await until(() => expect(sent).toEqual([{ text: 'Go on', options: { model: 'openai/small' } }]))
+})
+
+it('cannot change the model while the agent works, and says why', async () => {
+  const sent = serveModels({ status: 'running' })
+  await open(AGENT)
+  await until(() => expect(button('Model: big')).toHaveProperty('disabled', true))
+  expect(button('Effort: Default')).toHaveProperty('disabled', true)
+  expect(button('Model: big')?.title).toBe('You can change this when the agent is done')
+  await type('Message', 'Then add docs')
+  await click('Queue')
+  await until(() => expect(sent).toEqual([{ text: 'Then add docs' }]))
+})
+
+it('says that waiting messages keep the model as it is', async () => {
+  serveModels({ status: 'cancelled', queue: [{ id: 'm1', text: 'Then add docs' }] })
+  await open(AGENT)
+  await sees('Waiting')
+  await until(() => expect(button('Model: big')?.title).toBe('Send or remove the waiting messages first'))
+  expect(button('Model: big')).toHaveProperty('disabled', true)
+})
+
+it('offers no choice where there is none', async () => {
+  serveModels({ models: ['openai/small'] })
+  await open(AGENT)
+  await until(() => expect(client.getQueryData(['agent-models', 'org-1', 'a'])).toBeTruthy())
+  await until(() => expect(button('Send')).toBeTruthy())
+  expect(document.querySelector('[aria-label^="Model"], [aria-label^="Effort"]')).toBeNull()
+})
+
+it('sends to an agent whose models cannot be listed', async () => {
+  const calls = serveAgent({ status: 'completed' })
+  server.use(http.get(url('/boxes/b/agents/a/models'), () => new HttpResponse(null, { status: 404 })))
+  await open(AGENT)
+  await until(() => expect(button('Send')).toBeTruthy())
+  await type('Message', 'Go on')
+  await click('Send')
+  await until(() => expect(calls).toEqual([['/agents/a/turns', { text: 'Go on' }]]))
+  expect(document.querySelector('[aria-label^="Model"]')).toBeNull()
+  expect(document.querySelector('[role="alert"]')).toBeNull()
 })
 
 const TERMINAL_ENTRY = {
@@ -1967,6 +2413,98 @@ it('hides fallback when no server eligibility list is available', async () => {
   expect(page()).not.toContain('Fallback')
 })
 
+it.each([
+  ['ChatGPT subscription', '/agent-accounts/chatgpt'],
+  ['Platform · Organization · Bedrock', '/agent-keys/team'],
+])('returns to the page while removal of %s waits for a connection', async (name, path) => {
+  let requests = 0
+  const items = [namedKey, { provider: 'chatgpt', status: 'connected', models: {} }]
+  server.use(
+    http.get(url('/agent-accounts'), () => HttpResponse.json({ items, can_manage: true })),
+    http.delete(url(path), () => {
+      requests++
+      return HttpResponse.json({})
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  const action = 'Remove ' + name
+  await click(action)
+  const trigger = button(action)
+  onlineManager.setOnline(false)
+  try {
+    await click('Remove')
+    await until(() => expect(document.querySelector('[role="alertdialog"]')).toBeNull(), 800)
+    expect(trigger?.matches(':disabled')).toBe(true)
+    expect(requests).toBe(0)
+  } finally {
+    onlineManager.setOnline(true)
+  }
+  await until(() => expect(requests).toBe(1))
+  await until(() => expect(trigger?.matches(':disabled')).toBe(false))
+})
+
+it('keeps focus on the accounts page when the last named key disappears', async () => {
+  let items = [namedKey]
+  server.use(
+    http.get(url('/agent-accounts'), () => HttpResponse.json({ items, can_manage: true })),
+    http.delete(url('/agent-keys/team'), () => {
+      items = []
+      return HttpResponse.json({})
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  const name = 'Remove Platform · Organization · Bedrock'
+  await until(() => expect(button(name)).toBeTruthy())
+  button(name)?.focus()
+  await click(name)
+  await click('Remove')
+  await until(() => expect(button(name)).toBeUndefined())
+  await until(() => expect(document.querySelector('main')?.contains(document.activeElement)).toBe(true), 800)
+})
+
+it('reports a named key validation error without blaming the password', async () => {
+  server.use(http.post(url('/agent-keys'), () => HttpResponse.json({ message: 'Unknown model' }, { status: 422 })))
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Add named key')
+  await enterValue('Key name', 'Team')
+  await enterValue('Allowed models', 'unknown')
+  await enterValue('API key', 'sample-test-key')
+  await click('Connect')
+  await until(() => expect(document.getElementById('agent-key-problem')?.textContent).toBeTruthy())
+  expect(inputFor('API key').getAttribute('aria-invalid')).not.toBe('true')
+})
+
+it('keeps the provider fixed while a named key is saving', async () => {
+  const save = Promise.withResolvers<void>()
+  server.use(
+    http.post(url('/agent-keys'), async () => {
+      await save.promise
+      return HttpResponse.json({}, { status: 422 })
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Add named key')
+  await enterValue('Key name', 'Team')
+  await enterValue('API key', 'sample-test-key')
+  await click('Connect')
+  await sees('Checking…')
+  const provider = document.querySelector('[role="dialog"] select')
+  expect(provider?.matches(':disabled')).toBe(true)
+  save.resolve()
+  await until(() => expect(provider?.matches(':disabled')).toBe(false))
+})
+
+it.each(['OpenAI deployments', 'Claude deployments'])('accepts %s alone for Foundry', async (label) => {
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Connect Microsoft Foundry key')
+  await enterValue('Resource name', 'my-resource')
+  await enterValue('API key', 'sample-test-key')
+  await enterValue(label, '  , , ')
+  expect(button('Connect')).toHaveProperty('disabled', true)
+  await enterValue(label, 'my-deployment')
+  expect(button('Connect')).toHaveProperty('disabled', false)
+})
+
 it('replaces a named key by ID without changing its scope or allowed models', async () => {
   const body: unknown[] = []
   const items = [{ ...namedKey, allowed_models: ['sonnet'] }]
@@ -1982,6 +2520,8 @@ it('replaces a named key by ID without changing its scope or allowed models', as
   expect(inputFor('Key name').readOnly).toBe(true)
   expect(inputFor('Share with the organization').disabled).toBe(true)
   expect(inputFor('Allowed models').readOnly).toBe(true)
+  expect(page()).not.toContain('Separate provider model IDs')
+  expect(document.activeElement === inputFor('Key name')).toBe(false)
   await enterValue('Region', 'us-east-1')
   await enterValue('Bedrock API key', 'replacement')
   await click('Replace')

@@ -278,6 +278,7 @@ impl BoxStore {
                       ELSE json_set(?3, '$.outbound_control', json -> '$.outbound_control') END, \
                  '$.outbound_policy', json_extract(json, '$.outbound_policy'), \
                  '$.disk_size_gb', json_extract(json, '$.disk_size_gb'), \
+                 '$.memory_mib', json_extract(json, '$.memory_mib'), \
                  '$.memory_resize', json_extract(json, '$.memory_resize'), \
                  '$.cpu_allocation', json_extract(json, '$.cpu_allocation'), \
                  '$.mounts', coalesce(json(?5), json(coalesce(json_extract(json, '$.mounts'), '{}')))) \
@@ -363,6 +364,48 @@ impl BoxStore {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn update_cpu_resize_offline(
+        &self,
+        box_id: &str,
+        allocation: crate::runtime::cpu_count::CpuCount,
+    ) -> BoxliteResult<()> {
+        let changed = self.db.try_operation(|conn| {
+            conn.execute(
+                "UPDATE box_state SET json=json_set(json,'$.cpu_allocation',?1)
+                 WHERE id=?2 AND status IN ('configured', 'stopped')",
+                params![allocation.cores(), box_id],
+            )
+        })?;
+        if changed == 0 {
+            return Err(BoxliteError::InvalidState(
+                "CPU offline resize requires a configured or stopped box".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn update_memory_resize_offline(
+        &self,
+        box_id: &str,
+        memory_mib: u32,
+    ) -> BoxliteResult<()> {
+        let changed = self.db.try_operation(|conn| {
+            conn.execute(
+                "UPDATE box_state SET json=json_set(json_remove(json,'$.memory_resize'),'$.memory_mib',?1)
+                 WHERE id=?2 AND status IN ('configured', 'stopped')",
+                params![memory_mib, box_id],
+            )
+        })?;
+        if changed == 0 {
+            return Err(BoxliteError::InvalidState(
+                "memory offline resize requires a configured or stopped box".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn update_memory_resize(
         &self,
         box_id: &str,
@@ -427,6 +470,73 @@ impl BoxStore {
                 params![box_id],
             ))?,
         };
+        if changed == 0 {
+            return Err(BoxliteError::NotFound(box_id.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Atomically persist or clear the active container ID override in box state
+    /// without modifying lifecycle columns (`status`, `pid`) or unrelated fields.
+    pub fn set_container_id(
+        &self,
+        box_id: &str,
+        container_id: Option<&crate::runtime::types::ContainerID>,
+    ) -> BoxliteResult<()> {
+        let changed = match container_id {
+            Some(cid) => db_err!(self.db.conn().execute(
+                "UPDATE box_state SET json = json_set(json, '$.container_id', ?1) WHERE id = ?2",
+                params![cid.as_str(), box_id],
+            ))?,
+            None => db_err!(self.db.conn().execute(
+                "UPDATE box_state SET json = json_set(json, '$.container_id', json('null')) WHERE id = ?1",
+                params![box_id],
+            ))?,
+        };
+        if changed == 0 {
+            return Err(BoxliteError::NotFound(box_id.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Atomically record app-snapshot restore launch metadata (`container_id`,
+    /// `rootfs_initialized = true`, and `resolved_image` when present) before
+    /// launching the detached restore shim.
+    pub fn record_app_restore_launch(
+        &self,
+        box_id: &str,
+        container_id: &crate::runtime::types::ContainerID,
+        resolved_image: Option<&crate::images::ResolvedImage>,
+    ) -> BoxliteResult<()> {
+        let changed = match resolved_image {
+            Some(img) => {
+                let image_json = serde_json::to_string(img).map_err(|e| {
+                    BoxliteError::Database(format!("Failed to serialize resolved_image: {e}"))
+                })?;
+                db_err!(self.db.conn().execute(
+                    "UPDATE box_state SET json = json_set(json, '$.container_id', ?1, '$.rootfs_initialized', json('true'), '$.resolved_image', json(?2), '$.pending_app_restore', json('true')) WHERE id = ?3",
+                    params![container_id.as_str(), image_json, box_id],
+                ))?
+            }
+            None => db_err!(self.db.conn().execute(
+                "UPDATE box_state SET json = json_set(json, '$.container_id', ?1, '$.rootfs_initialized', json('true'), '$.pending_app_restore', json('true')) WHERE id = ?2",
+                params![container_id.as_str(), box_id],
+            ))?,
+        };
+        if changed == 0 {
+            return Err(BoxliteError::NotFound(box_id.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Atomically reset app-snapshot restore launch metadata (`container_id`,
+    /// `rootfs_initialized`, and `resolved_image`) after confirmed stop and
+    /// disk removal ahead of cold-boot fallback.
+    pub fn clear_app_restore_launch(&self, box_id: &str) -> BoxliteResult<()> {
+        let changed = db_err!(self.db.conn().execute(
+            "UPDATE box_state SET json = json_set(json, '$.container_id', json('null'), '$.rootfs_initialized', json('false'), '$.resolved_image', json('null'), '$.pending_app_restore', json('false')) WHERE id = ?1",
+            params![box_id],
+        ))?;
         if changed == 0 {
             return Err(BoxliteError::NotFound(box_id.to_string()));
         }
@@ -1101,6 +1211,7 @@ mod tests {
         let mut stale = BoxState::new();
         store.save(&config, &stale).unwrap();
         let policy = OutboundNetworkConfig {
+            deny_net: None,
             mode: NetworkMode::Enabled,
             allow_net: vec!["example.com".into()],
         };

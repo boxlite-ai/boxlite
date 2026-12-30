@@ -28,14 +28,16 @@ func TestAgentReadsForwarding(t *testing.T) {
 	const state = `{"id":"ses_1","status":"busy","cursor":null,"active_turn_id":"msg_1","queued_turn_ids":["msg_2"],"requests":[],"steering":[]}`
 	const list = `{"agents":[{"id":"ses_1","agent":"opencode","title":null}],"next_page_token":"more"}`
 	const items = `{"items":[{"id":"msg_2:c","turn_id":"msg_1","parent_id":null,"type":"tool_call","status":"in_progress","text":null,"tool":{"name":"edit","kind":"edit","title":"a<b","input":{"n":9007199254740993},"output":null,"changes":[{"kind":"modify","path":"a","old_path":null,"patch":"@@"}]},"plan":null,"error":null,"truncated":false},{"id":"msg_2:p","turn_id":null,"parent_id":null,"type":"plan","status":"failed","text":null,"tool":null,"plan":[{"content":"x","status":"pending"}],"error":{"message":"m"},"truncated":true}],"turns":[{"id":"msg_3","status":"queued","text":"a<b","error":null},{"id":"msg_1","status":"failed","text":null,"error":"m"}],"next_page_token":null}`
+	const models = `{"models":[{"id":"p/m","name":"M","reasoning_levels":["low"]},{"id":"p/n","name":"N","reasoning_levels":[]}]}`
 	upstream := map[string]string{
 		box:    strings.Replace(sdkBoxRecord, `"configured"`, `"running"`, 1),
-		member: resource, member + "/state": state,
+		member: resource, member + "/state": state, member + "/models": models,
 		agents + "?agent=opencode&pageSize=2&pageToken=a%2Bb": list,
 		member + "/items?pageSize=100":                        items,
 	}
 	for path, want := range map[string]string{
-		member + "/state": state,
+		member + "/state":  state,
+		member + "/models": models,
 		agents + "?pageToken=a%2Bb&agent=opencode&pageSize=2": list,
 		member + "/items?pageSize=100":                        items,
 	} {
@@ -65,8 +67,8 @@ func TestAgentReadsNeverReachAStoppedBox(t *testing.T) {
 	const box = "/v1/boxes/box1"
 	const codex = "/agents/codex_01950123-4567-7890-aaaa-0123456789ab"
 	for _, path := range []string{
-		"/agents?agent=opencode", "/agents?agent=codex", "/agents/ses_1/state", "/agents/ses_1/items",
-		codex + "/state", codex + "/items",
+		"/agents?agent=opencode", "/agents?agent=codex", "/agents/ses_1/state", "/agents/ses_1/items", "/agents/ses_1/models",
+		codex + "/state", codex + "/items", codex + "/models",
 	} {
 		t.Run(path, func(t *testing.T) {
 			router, group, lookup, _ := agentSDKTestGroup(t, func(w http.ResponseWriter, r *http.Request) {

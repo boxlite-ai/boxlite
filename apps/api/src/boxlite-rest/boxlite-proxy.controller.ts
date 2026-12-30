@@ -6,6 +6,7 @@
 
 import axios from 'axios'
 import { AgentIndex, requireConsole } from './agent-console'
+import { BoxModels, narrow } from '../agent-model/box-models.service'
 import type { Agent } from 'node:http'
 import { BillingAdmissionGuard } from '../box/guards/billing-admission.guard'
 import { billingAdmission } from '../box/services/billing-admission'
@@ -25,6 +26,7 @@ import {
   UseGuards,
   Logger,
   ConflictException,
+  type RawBodyRequest,
   InternalServerErrorException,
   NotFoundException,
   NotImplementedException,
@@ -73,7 +75,7 @@ import { recordBusinessEvent, recordOutcomes } from '../common/utils/business-ev
 import { noEffect } from '../common/replay-no-effect'
 import { ReplayParseIntPipe, ReplayValidationPipe } from '../common/replay-validation.pipe'
 import { trackReplayUpstream } from './request-replay-response'
-import { AgentRoute, createAgentProxy } from './agent-proxy'
+import { AgentRoute, createAgentProxy, runnerUnavailable } from './agent-proxy'
 import { startTimedOperation, TimedOperation, withResponseInstrumentation } from '../common/decorators/otel.decorator'
 import { BoxReadinessError } from '../box/errors/box-readiness.error'
 import { RunnerErrorBody } from './runner-error-body'
@@ -462,6 +464,7 @@ export class BoxliteProxyController {
     private readonly organizationService: OrganizationService,
     @Optional() private readonly agentIndex?: AgentIndex,
     @Optional() private readonly config?: TypedConfigService,
+    @Optional() private readonly boxModels?: BoxModels,
   ) {}
 
   @AgentRoute(Post, '', AuditAction.CREATE_AGENT)
@@ -482,6 +485,11 @@ export class BoxliteProxyController {
 
   @AgentRoute(Get, '/:agentId/items')
   listAgentItems(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    return this.proxyAgent(req, res, next, { policy: OBSERVATION_ONLY, admit: requireRunning })
+  }
+
+  @AgentRoute(Get, '/:agentId/models')
+  listAgentModels(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
     return this.proxyAgent(req, res, next, { policy: OBSERVATION_ONLY, admit: requireRunning })
   }
 
@@ -539,6 +547,13 @@ export class BoxliteProxyController {
   promoteAgentTurn(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
     requireConsole()
     return this.proxyAgent(req, res, next, { policy: GUEST_WORK })
+  }
+
+  /** Takes back a message that still waits. It never stops a turn, so a restricted account can use it too. */
+  @AgentRoute(Post, '/:agentId/turns/:turnId/remove', AuditAction.INTERRUPT_AGENT_TURN)
+  removeQueuedAgentTurn(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    requireConsole()
+    return this.proxyAgent(req, res, next)
   }
 
   private proxyAgent(
@@ -1162,6 +1177,7 @@ export class BoxliteProxyController {
         }
         this.agentIndex?.observe(request, res, route.boxId)
       }
+      if (await this.answerModels(request, res)) return
       this.agentProxy ??= createAgentProxy()
       return this.agentProxy(request, res, next, request[RUNNER_ROUTE])
     }
@@ -1174,6 +1190,38 @@ export class BoxliteProxyController {
     }
     const proxy = opts?.upload === 'create' ? this.uploadCreateProxy : this.runnerProxy
     return context.with(parentContext, () => proxy(request, res, next))
+  }
+
+  /** Applies what the Box's key allows. Returns whether that answered the request, so that nothing is left to forward. */
+  private async answerModels(req: RawBodyRequest<RunnerProxyRequest>, res: Response): Promise<boolean> {
+    const { boxId, target, path, apiKey, agent } = req[RUNNER_ROUTE]
+    const agentId = String(req.params.agentId)
+    const route: string = req.route.path
+    if (req.method === 'POST' && route.endsWith('/turns')) {
+      await this.boxModels?.check(boxId, agentId, req.rawBody && req.body)
+      return false
+    }
+    if (!route.endsWith('/agents/:agentId/models')) return false
+    const offered = await this.boxModels?.offered(boxId, agentId)
+    if (!offered) return false
+    const answer = await axios
+      .get(target.replace(/\/$/, '') + path, {
+        headers: { Authorization: 'Bearer ' + apiKey },
+        httpAgent: agent,
+        httpsAgent: agent,
+        proxy: false,
+        maxRedirects: 0,
+        timeout: 65_000,
+        validateStatus: () => true,
+      })
+      .catch(() => undefined)
+    if (!answer) {
+      runnerUnavailable(req, res)
+      return true
+    }
+    const { status, data } = answer
+    res.status(status).json(status === 200 ? { models: narrow(agentId, data.models, offered) } : data)
+    return true
   }
 
   private async prepareRunnerProxy(

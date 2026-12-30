@@ -974,6 +974,14 @@ a non-`NULL` list with `count == 0` means there are no active publications, and
 a populated list contains typed `CPublishedPort` entries with `guest_port`,
 `host_ip`, `host_port`, and `protocol`.
 
+Call `boxlite_options_add_network_deny(opts, "private.example.com:443")` to
+add an exclusion. A denial takes precedence over an allow. Read the saved
+exclusions from `info->network->deny_net` and `info->network->deny_net_count`.
+
+For `boxlite_network_update_outbound`, include active denials or explicitly
+clear both lists with `{"mode":"enabled","allow_net":[],"deny_net":[]}`.
+Omitting `allow_net` also clears the allowlist.
+
 The network pointer and every nested array and string are borrowed from their
 enclosing `CBoxInfo`; do not free them separately. Info callbacks own their
 result and must call `boxlite_free_box_info()` or
@@ -1307,6 +1315,10 @@ Callbacks are invoked on the **calling thread**. Do not block in callbacks.
 ## Migration Guide
 
 ### Unreleased
+
+**Breaking change for agents:** `CAgentSendOptions` gains `model` and `reasoning`
+at its end, changing the struct layout. Recompile any consumer that passes it,
+and set both to `NULL` to keep the agent's model.
 
 **Breaking Changes:**
 

@@ -148,10 +148,15 @@ export class BillingApiClient {
     to: Date,
   ): Promise<UsageFundingBucket[]> {
     const params = new URLSearchParams({ granularity, from: from.toISOString(), to: to.toISOString() })
-    const response = await this.axiosInstance.get(`/organization/${organizationId}/usage/series?${params}`)
-    return (
-      response.data as Array<{ from: string; to: string; quotaCoveredCents: number; fromWalletCents: number }>
-    ).map((bucket) => ({ ...bucket, from: new Date(bucket.from), to: new Date(bucket.to) }))
+    const { data } = await this.axiosInstance.get<UsageFundingBucket<string>[]>(
+      `/organization/${organizationId}/usage/series?${params}`,
+    )
+    return data.map(({ from, to, creditFromSubscription, creditFromGrant, creditFromPurchase }) => {
+      if (![creditFromSubscription, creditFromGrant, creditFromPurchase].every(Number.isSafeInteger)) {
+        throw new BoxliteError('Usage series requires credit amounts for all three sources')
+      }
+      return { from: new Date(from), to: new Date(to), creditFromSubscription, creditFromGrant, creditFromPurchase }
+    })
   }
 
   /**

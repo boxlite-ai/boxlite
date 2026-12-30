@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps/e2e"))
 import configure_cloud_profiles as cloud
+import sweep
 from lib import e2e_auth
 
 
@@ -146,7 +147,8 @@ class CloudProfilesTest(unittest.TestCase):
 
     def test_invalid_targets_are_rejected_before_credentials_are_sent(self):
         for stage, url in [("typo", "https://api.example"), ("dev", "http://api.example"),
-                           ("dev", "https://user:password@api.example"), ("dev", "https://api.example?x=1")]:
+                           ("dev", "https://user:password@api.example"), ("dev", "https://api.example?x=1"),
+                           ("dev", "https://api.example?"), ("dev", "https://api.example#")]:
             with self.subTest(stage=stage, url=url), self.assertRaises(RuntimeError):
                 self.configure(stage, url)
         self.assertEqual(self.requests, [])
@@ -187,7 +189,7 @@ class CloudProfilesTest(unittest.TestCase):
                 e2e_auth.discover_path_prefix("https://api.example", "secret")
         self.assertNotIn("secret", str(raised.exception))
 
-    def test_metadata_redirect_does_not_forward_credentials(self):
+    def test_metadata_and_sweep_redirects_do_not_forward_credentials(self):
         requests = []
 
         class Handler(BaseHTTPRequestHandler):
@@ -204,10 +206,17 @@ class CloudProfilesTest(unittest.TestCase):
         worker = threading.Thread(target=server.serve_forever)
         worker.start()
         try:
+            url = f"http://127.0.0.1:{server.server_port}"
             with patch.object(e2e_auth.urllib.request, "_opener", None):
                 with self.assertRaisesRegex(RuntimeError, "HTTP 302"):
-                    e2e_auth.discover_path_prefix(f"http://127.0.0.1:{server.server_port}", "secret")
-            self.assertEqual(requests, ["/v1/me"])
+                    e2e_auth.discover_path_prefix(url, "secret")
+                with patch.dict(cloud.os.environ, {"BOXLITE_E2E_API_URL": url, "BOXLITE_E2E_PREFIX": "org",
+                                                   "BOXLITE_E2E_API_KEY": "secret", "BOXLITE_E2E_AUTH": "api-key"}):
+                    sweep.auth_context.cache_clear()
+                    self.addCleanup(sweep.auth_context.cache_clear)
+                    with self.assertRaisesRegex(SystemExit, "HTTP 302"):
+                        sweep._list_boxes()
+            self.assertEqual(requests, ["/v1/me", "/v1/org/boxes"])
         finally:
             server.shutdown()
             server.server_close()

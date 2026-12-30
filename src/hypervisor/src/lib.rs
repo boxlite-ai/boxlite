@@ -25,13 +25,18 @@ pub use arm64::{Arm64BootRegisters, Arm64Vcpu, CpuOnResult};
 
 #[cfg(target_arch = "x86_64")]
 mod x86;
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub use x86::{
+    MAX_NESTED_STATE_BYTES, NESTED_STATE_FLAG_GUEST_MODE, NESTED_STATE_FLAG_RUN_PENDING,
+    NESTED_STATE_FORMAT_SVM, NESTED_STATE_FORMAT_VMX, NESTED_STATE_HEADER_BYTES,
+    NESTED_STATE_VMCS_BYTES, X86IrqchipState, X86NestedState, X86RestoreOptions, X86VcpuState,
+    X86VmState, x86_vcpu_core_serde,
+};
 #[cfg(target_arch = "x86_64")]
 pub use x86::{
     VcpuDetach, X86BootRegisters, X86CpuidEntry, X86DetachedVcpu, X86Msr, X86Segment, X86Vcpu,
     X86Vm,
 };
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-pub use x86::{X86IrqchipState, X86RestoreOptions, X86VcpuState, X86VmState};
 
 pub use error::{Error, Result};
 pub use exit::{IoCompletion, VcpuExit};

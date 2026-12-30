@@ -13,9 +13,7 @@ use super::state::{BoxResources, MemoryResizeState};
 use crate::portal::GuestSession;
 use crate::runtime::constants::vm_defaults::DEFAULT_MEMORY_MIB;
 use crate::runtime::layout::BoxFilesystemLayout;
-use crate::runtime::options::{
-    DEFAULT_MEMORY_CEILING_CAP_MIB, MEMORY_RESIZE_INCREMENT_MIB, default_hotplug_mib,
-};
+use crate::runtime::options::MEMORY_RESIZE_INCREMENT_MIB;
 use crate::util::{PidFileReader, PidRecord};
 use crate::vmm::{VmHandle, VmmError, VmmKind};
 
@@ -42,6 +40,7 @@ impl MemorySample {
 struct MemoryResize<'a> {
     manager: &'a BoxManager,
     config: &'a BoxConfig,
+    container_id: &'a str,
     vm: &'a VmHandle,
     guest: &'a GuestSession,
     boot_mib: u32,
@@ -53,6 +52,7 @@ impl<'a> MemoryResize<'a> {
     fn new(
         manager: &'a BoxManager,
         config: &'a BoxConfig,
+        container_id: &'a str,
         vm: &'a VmHandle,
         guest: &'a GuestSession,
         startup: bool,
@@ -61,13 +61,14 @@ impl<'a> MemoryResize<'a> {
             return None;
         }
         let boot_mib = config.options.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB);
-        let hotplug_mib = default_hotplug_mib(boot_mib);
+        let hotplug_mib = config.options.native_hotplug_mib(config.engine_kind);
         if hotplug_mib == 0 {
             return None;
         }
         Some(Self {
             manager,
             config,
+            container_id,
             vm,
             guest,
             boot_mib,
@@ -77,20 +78,23 @@ impl<'a> MemoryResize<'a> {
     }
 
     fn added_mib(&self, target: u32) -> BoxliteResult<u32> {
-        target
-            .checked_sub(self.boot_mib)
-            .filter(|added| {
-                target <= self.ceiling_mib && added.is_multiple_of(MEMORY_RESIZE_INCREMENT_MIB)
-            })
-            .ok_or_else(|| {
-                BoxliteError::InvalidArgument(format!(
-                    "memory target {target} MiB must be between {} and {} MiB in {MEMORY_RESIZE_INCREMENT_MIB} MiB increments from boot RAM (default online resize ceiling: {} MiB)",
-                    self.boot_mib, self.ceiling_mib, self.ceiling_mib
-                ))
-            })
+        if !(self.boot_mib..=self.ceiling_mib).contains(&target) {
+            return Err(BoxliteError::InvalidState(format!(
+                "memory target {target} MiB is outside the online range {}–{} MiB. Stop the box before resizing.",
+                self.boot_mib, self.ceiling_mib
+            )));
+        }
+        let added = target - self.boot_mib;
+        if !added.is_multiple_of(MEMORY_RESIZE_INCREMENT_MIB) {
+            return Err(BoxliteError::InvalidArgument(format!(
+                "memory target must use {MEMORY_RESIZE_INCREMENT_MIB} MiB increments from {} MiB",
+                self.boot_mib
+            )));
+        }
+        Ok(added)
     }
 
-    async fn observe(&self) -> BoxliteResult<MemorySample> {
+    async fn observe_vmm(&self) -> BoxliteResult<(u32, u32, u32)> {
         let vmm = self
             .vm
             .memory_status(RESIZE_TIMEOUT)
@@ -101,10 +105,28 @@ impl<'a> MemoryResize<'a> {
             .checked_add(vmm.requested_mib)
             .filter(|&total| total <= self.ceiling_mib)
             .ok_or_else(|| BoxliteError::Engine("invalid VMM memory target".into()))?;
+        Ok((requested_mib, vmm.plugged_mib, vmm.retained_empty_mib))
+    }
+
+    async fn observe_with_guest_bytes(
+        &self,
+        guest_managed_bytes: u64,
+    ) -> BoxliteResult<MemorySample> {
+        let (requested_mib, plugged_hotplug_mib, retained_empty_mib) = self.observe_vmm().await?;
         Ok(MemorySample {
             requested_mib,
-            plugged_hotplug_mib: vmm.plugged_mib,
-            retained_empty_mib: vmm.retained_empty_mib,
+            plugged_hotplug_mib,
+            retained_empty_mib,
+            guest_managed_bytes,
+        })
+    }
+
+    async fn observe(&self) -> BoxliteResult<MemorySample> {
+        let (requested_mib, plugged_hotplug_mib, retained_empty_mib) = self.observe_vmm().await?;
+        Ok(MemorySample {
+            requested_mib,
+            plugged_hotplug_mib,
+            retained_empty_mib,
             guest_managed_bytes: self
                 .guest
                 .guest()
@@ -142,10 +164,7 @@ impl<'a> MemoryResize<'a> {
             self.guest
                 .guest()
                 .await?
-                .set_container_memory_limit(
-                    self.config.container.id.as_str(),
-                    u64::from(target_mib) << 20,
-                )
+                .set_container_memory_limit(self.container_id, u64::from(target_mib) << 20)
                 .await?;
         }
         let completed = MemoryResizeState {
@@ -268,14 +287,21 @@ pub(super) async fn restore(
     vm: &VmHandle,
     guest: &GuestSession,
 ) -> BoxliteResult<Option<u32>> {
-    let Some(resize) = MemoryResize::new(manager, config, vm, guest, true) else {
+    let Some(resize) = MemoryResize::new(
+        manager,
+        config,
+        config.container.id.as_str(),
+        vm,
+        guest,
+        true,
+    ) else {
         if config.engine_kind == VmmKind::Native {
             let boot_mib = config.options.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB);
             if let Some(state) = manager.memory_resize_for_startup(&config.id)?
                 && state.completed_mib != boot_mib
             {
                 return Err(BoxliteError::InvalidState(format!(
-                    "cannot restore persisted memory target {} MiB: boot RAM ({boot_mib} MiB) has no default hotplug headroom below the {DEFAULT_MEMORY_CEILING_CAP_MIB} MiB resize ceiling",
+                    "cannot restore persisted memory target {} MiB: boot RAM ({boot_mib} MiB) has no hotplug headroom",
                     state.completed_mib
                 )));
             }
@@ -308,7 +334,8 @@ pub(super) async fn restore(
             pending_mib: None,
         };
         // Check the shim and device even when there is no completed resize to restore.
-        let observed = resize.observe().await?;
+        // Reuse the freshly captured baseline bytes instead of repeating the guest RPC.
+        let observed = resize.observe_with_guest_bytes(baseline_bytes).await?;
         if !converged(&observed, resize.boot_mib, 0, baseline_bytes) {
             return Err(BoxliteError::Engine(
                 "hotplug window is not empty on fresh boot".into(),
@@ -337,7 +364,14 @@ pub(super) async fn adopt_restored(
     vm: &VmHandle,
     guest: &GuestSession,
 ) -> BoxliteResult<Option<u32>> {
-    let Some(resize) = MemoryResize::new(manager, config, vm, guest, true) else {
+    let Some(resize) = MemoryResize::new(
+        manager,
+        config,
+        config.container.id.as_str(),
+        vm,
+        guest,
+        true,
+    ) else {
         return Ok(None);
     };
     let shim = verified_shim(&layout.pid_file_path())?;
@@ -419,7 +453,7 @@ pub(super) async fn ensure_checkpoint_ready(
         return Ok(());
     }
     let boot_mib = config.options.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB);
-    let hotplug_mib = default_hotplug_mib(boot_mib);
+    let hotplug_mib = config.options.native_hotplug_mib(config.engine_kind);
     if hotplug_mib == 0 {
         return Ok(());
     }
@@ -473,78 +507,133 @@ pub(super) async fn ensure_checkpoint_ready(
 impl BoxImpl {
     pub(super) async fn resize_memory(
         &self,
+        boot_config: &BoxConfig,
         vm: &VmHandle,
         guest: &GuestSession,
         target: Option<u32>,
         resources: &mut BoxResources,
     ) -> BoxliteResult<()> {
-        let Some(resize) =
-            MemoryResize::new(&self.runtime.box_manager, &self.config, vm, guest, false)
-        else {
-            return if target.is_some() {
-                let boot_mib = self.config.options.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB);
-                let message = if boot_mib >= DEFAULT_MEMORY_CEILING_CAP_MIB {
-                    format!(
-                        "online memory resize is unavailable: boot RAM ({boot_mib} MiB) is already at or above the {DEFAULT_MEMORY_CEILING_CAP_MIB} MiB default resize ceiling"
-                    )
-                } else {
-                    format!(
-                        "online memory resize is unavailable: boot RAM ({boot_mib} MiB) leaves less than {MEMORY_RESIZE_INCREMENT_MIB} MiB headroom below the {DEFAULT_MEMORY_CEILING_CAP_MIB} MiB default resize ceiling"
-                    )
-                };
-                Err(BoxliteError::InvalidArgument(message))
-            } else {
-                Ok(())
-            };
+        let Some(resize) = MemoryResize::new(
+            &self.runtime.box_manager,
+            boot_config,
+            self.container_id(),
+            vm,
+            guest,
+            false,
+        ) else {
+            let boot_mib = boot_config.options.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB);
+            if target.is_some_and(|mib| mib != boot_mib) {
+                return Err(BoxliteError::InvalidState(format!(
+                    "online memory is fixed at {boot_mib} MiB. Stop the box before resizing."
+                )));
+            }
+            resources.memory_mib = Some(boot_mib);
+            return Ok(());
         };
         if let Some(target) = target {
             resize.added_mib(target)?;
         }
         let shim = verified_shim(&self.layout.pid_file_path())?;
-        let Some(state) = self
-            .runtime
-            .box_manager
-            .memory_resize(&self.config.id)?
-            .filter(|state| state.shim == shim)
-        else {
-            match tokio::time::timeout(RESIZE_TIMEOUT, async {
-                guest.guest().await?.managed_memory_bytes(true).await
-            })
-            .await
-            .map_err(|_| BoxliteError::Engine("memory status query timed out".into()))?
-            {
-                Err(BoxliteError::Unsupported(msg)) => {
-                    return if target.is_some() {
-                        Err(BoxliteError::Unsupported(msg))
-                    } else {
-                        Ok(())
-                    };
+        let deadline = tokio::time::Instant::now() + RESIZE_TIMEOUT;
+        let unsupported = |msg| {
+            if target.is_some() {
+                Err(BoxliteError::Unsupported(msg))
+            } else {
+                Ok(())
+            }
+        };
+        let (observed, state) = match self.runtime.box_manager.memory_resize(&self.config.id)? {
+            Some(state) if state.shim == shim => match target {
+                Some(target) => {
+                    tokio::time::timeout_at(deadline, resize.apply(state, target, true))
+                        .await
+                        .map_err(|_| incomplete(target))??
                 }
-                Ok(_) => {
+                None => {
+                    let observed = match tokio::time::timeout_at(deadline, resize.observe())
+                        .await
+                        .map_err(|_| {
+                        BoxliteError::Engine("memory status query timed out".into())
+                    })? {
+                        Ok(observed) => observed,
+                        Err(BoxliteError::Unsupported(_)) => return Ok(()),
+                        Err(err) => return Err(err),
+                    };
+                    (observed, state)
+                }
+            },
+            Some(_) => {
+                // Stale shim identity: stay fail-closed instead of overwriting
+                // persisted resize history from a different shim instance.
+                match tokio::time::timeout_at(deadline, async {
+                    guest.guest().await?.managed_memory_bytes(true).await
+                })
+                .await
+                .map_err(|_| BoxliteError::Engine("memory status query timed out".into()))?
+                {
+                    Err(BoxliteError::Unsupported(msg)) => return unsupported(msg),
+                    Ok(_) => {
+                        return Err(BoxliteError::InvalidState(
+                            "missing memory baseline for the live shim; restart the Box".into(),
+                        ));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            None => {
+                // No persisted baseline (such as a warm app-snapshot boot that
+                // skipped guest_init restore). Capture lazily only when the live
+                // hotplug window is converged and empty.
+                let guest_managed_bytes = match tokio::time::timeout_at(deadline, async {
+                    guest.guest().await?.managed_memory_bytes(true).await
+                })
+                .await
+                .map_err(|_| BoxliteError::Engine("memory status query timed out".into()))?
+                {
+                    Ok(bytes) => bytes,
+                    Err(BoxliteError::Unsupported(msg)) => return unsupported(msg),
+                    Err(err) => return Err(err),
+                };
+                let observed = match tokio::time::timeout_at(
+                    deadline,
+                    resize.observe_with_guest_bytes(guest_managed_bytes),
+                )
+                .await
+                .map_err(|_| BoxliteError::Engine("memory status query timed out".into()))?
+                {
+                    Ok(observed) => observed,
+                    Err(BoxliteError::Unsupported(msg)) => return unsupported(msg),
+                    Err(err) => return Err(err),
+                };
+                if observed.requested_mib != resize.boot_mib
+                    || observed.plugged_hotplug_mib != 0
+                    || observed.retained_empty_mib != 0
+                {
                     return Err(BoxliteError::InvalidState(
                         "missing memory baseline for the live shim; restart the Box".into(),
                     ));
                 }
-                Err(err) => return Err(err),
-            }
-        };
-        let (observed, state) = match target {
-            Some(target) => tokio::time::timeout(RESIZE_TIMEOUT, resize.apply(state, target, true))
-                .await
-                .map_err(|_| incomplete(target))??,
-            None => {
-                let observed = match tokio::time::timeout(RESIZE_TIMEOUT, resize.observe())
-                    .await
-                    .map_err(|_| BoxliteError::Engine("memory status query timed out".into()))?
-                {
-                    Ok(observed) => observed,
-                    Err(BoxliteError::Unsupported(_)) => return Ok(()),
-                    Err(err) => return Err(err),
+                let state = MemoryResizeState {
+                    shim,
+                    completed_mib: resize.boot_mib,
+                    baseline_bytes: guest_managed_bytes,
+                    pending_mib: None,
                 };
-                (observed, state)
+                resize.save(state)?;
+                match target {
+                    Some(target) => {
+                        tokio::time::timeout_at(deadline, resize.apply(state, target, true))
+                            .await
+                            .map_err(|_| incomplete(target))??
+                    }
+                    None => (observed, state),
+                }
             }
         };
         observed.populate(state, resources);
+        self.state.write().memory_resize = Some(super::state::MemoryResizeSummary {
+            completed_mib: state.completed_mib,
+        });
         Ok(())
     }
 }

@@ -67,7 +67,7 @@ class SyncNetworkHandle:
         self._owner._sync(self._owner._box.network.update_inbound(spec))
 
     def update_outbound(self, spec: "OutboundNetworkSpec") -> None:
-        """Replace outbound policy. Enabled with an empty list clears restrictions."""
+        """Replace outbound policy. Pass deny_net=[] to clear denials."""
         self._owner._sync(self._owner._box.network.update_outbound(spec))
 
     def tunnel(
