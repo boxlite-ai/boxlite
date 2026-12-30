@@ -36,6 +36,7 @@ fn fields(value: redis::Value, names: &[&str]) -> Option<cp_contracts::redis::Fi
 #[derive(Clone)]
 pub(crate) struct Cache {
     db: Arc<Valkey>,
+    credentials: Arc<std::sync::Mutex<accounts::LocalCredentials>>,
     invalidations: tokio_util::task::TaskTracker,
     pub env: String,
     pub region: String,
@@ -47,6 +48,7 @@ impl Cache {
         Key::Directory(&region).name(&env).map_err(|_| INVALID)?;
         Ok(Self {
             db,
+            credentials: Default::default(),
             invalidations: tokio_util::task::TaskTracker::new(),
             env,
             region,

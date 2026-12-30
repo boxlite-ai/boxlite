@@ -159,7 +159,7 @@ its four direct children on a successful dispatch:
 
 | Span | Time included |
 | --- | --- |
-| `api.authenticate` | Look up the credential in Redis and fall back to PostgreSQL on a miss |
+| `api.authenticate` | Check this replica's credential cache, then Valkey, then PostgreSQL on a miss |
 | `api.schedule` | Select a Runner, check quota, wait for capacity and save the reservation |
 | `api.runner_rpc` | Submit through the shared session and poll for the result, including [Runner admission and execution](../runner/README.md#reading-a-create-trace) |
 | `api.commit_result` | Reconcile capacity, commit the creation in PostgreSQL and save the reply in Redis |
@@ -270,7 +270,7 @@ only fill the credential on the first request. It learns the route key too
 late to compare generations safely. The next request reads that generation
 before querying the primary and can fill the route.
 
-Names, administrators, cross-organisation requests and requests with an
+Names, cross-organisation requests and requests with an
 `Idempotency-Key` use the primary. System administrators can select another
 active organisation. GET can reuse the credential but reads the full Box
 response from the primary. A stopped Box requires `auto_resume`; otherwise
@@ -598,17 +598,28 @@ The API hashes the bearer with SHA-256. The primary must confirm an
 unexpired key, membership and an active organisation. Members may read
 their organisation's Boxes. Create, Start, Stop and exec require `write:boxes`.
 Delete requires `delete:boxes`. Administrators retain both permissions.
-Credential and per-Box limit entries are valid for at most 30 seconds
-from the start of the primary query. A key's expiry shortens that interval.
-GET and exec share the member's actual permissions with the lifecycle API.
+
+For Create, Start, Stop and Delete, each API replica keeps up to 16,384
+verified identities by key digest, including administrators.
+A local hit skips Valkey and PostgreSQL. The two-minute deadline starts
+before the primary query. Reading a shared entry or hitting the local cache
+preserves that deadline. A key's own expiry always takes precedence.
 An unavailable primary on a miss fails closed.
+
+Valkey uses the same 120-second deadline for home-organisation credentials.
+Per-Box limits retain their 30-second TTL; routes retain their 10-second TTL.
+GET and exec keep their joint credential and Box lookup.
+They can populate the shared entry for Create.
+An administrator selecting another organisation always goes to the primary.
 
 This API reads the account tables. The service that changes a key, role,
 membership or organisation must call `Boxes::invalidate_api_key` after
 commit for each affected SHA-256 digest. Capture the digests before deleting
-the keys. The call replaces the shared value with a version marker so a
-delayed query cannot restore access. External account writers that do not
-deliver this notification leave a revocation window of up to 30 seconds.
+the keys. The call evicts the local identity and replaces the shared value
+with a version marker. Generation checks prevent an in-flight read from
+refilling the invalidated local cache. The call does not broadcast to peers.
+A replica missing invalidation can honour previous permissions, including
+administrator permissions, until the original two-minute deadline.
 The API checks the embedded deadline even if the physical key lives longer.
 
 A cache hit keeps its original expiry, so wait until then to check a

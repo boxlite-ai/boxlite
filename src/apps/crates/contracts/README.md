@@ -11,7 +11,7 @@ healthy and unavailable hosts, a queue and its quota grant.
 | RunnerLedger | API capacity hash with contiguous event progress |
 | CreateOperation | API operation hash in the quota slice |
 | OrganizationQuota | API combines Commerce entitlement, slice and queue counters |
-| `Key::Credential` | API string scoped by environment and key digest. A member's organisation, caller and permissions are valid until key expiry or 30 seconds, whichever comes first |
+| `Key::Credential` | API string scoped by environment and key digest. A verified home-organisation identity, including administrators, is valid until key expiry or 120 seconds from the primary query, whichever comes first. Local cache hits preserve this deadline |
 | `Key::Route(org, region, id)` | API hash scoped by environment, organisation, region and exact Box ID. `BoxRoute` binds a running instance to its Runner and committed allocation for up to 10 seconds |
 | `Key::BoxLimits` | API string scoped by environment and organisation. Caches administrator limits for up to 30 seconds |
 | ResourceReservation | API hold hash in the selected host slot |

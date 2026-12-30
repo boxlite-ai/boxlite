@@ -86,6 +86,118 @@ async fn shares_catalog_and_entitlements_but_keeps_admin_overrides_local() -> Re
 }
 
 #[tokio::test]
+async fn concurrent_failures_are_shared_only_until_the_read_finishes() -> Result<()> {
+    let catalogs = Arc::new(AtomicUsize::new(0));
+    let grants = Arc::new(AtomicUsize::new(0));
+    let (plans, subscriptions) = (catalogs.clone(), grants.clone());
+    let server = Server::start(move |req| {
+        if req.uri().path() == "/api/plan" {
+            return reply(
+                200,
+                if plans.fetch_add(1, Ordering::SeqCst) == 0 {
+                    "[]"
+                } else {
+                    CATALOG
+                },
+            );
+        }
+        reply(
+            200,
+            if subscriptions.fetch_add(1, Ordering::SeqCst) == 0 {
+                "[]"
+            } else {
+                SUBSCRIPTION
+            },
+        )
+    })
+    .await;
+    let api = client(&server);
+    let (a, b) = tokio::join!(api.plans(), api.plans());
+    assert_eq!(catalogs.load(Ordering::SeqCst), 1);
+    assert_eq!(a.unwrap_err().kind(), Kind::Permanent);
+    assert_eq!(b.unwrap_err().kind(), Kind::Permanent);
+    api.plans().await?;
+    let read = || api.entitlements("one", 4, Default::default());
+    let (a, b) = tokio::join!(read(), read());
+    assert_eq!(grants.load(Ordering::SeqCst), 1);
+    assert_eq!(a.unwrap_err().kind(), Kind::Permanent);
+    assert_eq!(b.unwrap_err().kind(), Kind::Permanent);
+    assert_eq!(read().await?.org_limit, Some(7));
+    assert_eq!(catalogs.load(Ordering::SeqCst), 2);
+    assert_eq!(grants.load(Ordering::SeqCst), 2);
+    api.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_a_catalog_reader_lets_a_waiter_finish_the_http_read() -> Result<()> {
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+        time::{Duration, timeout},
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let prepared = Arc::new(AtomicUsize::new(0));
+    let count = prepared.clone();
+    let api = Commerce::new(
+        &url,
+        &url,
+        Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok("local-token".into())
+        }),
+        Default::default(),
+    )?;
+    let mut first = Box::pin(api.plans());
+    let abandoned = tokio::select! {
+        _ = &mut first => panic!("reader finished without a response"),
+        accepted = listener.accept() => accepted?.0,
+    };
+    let mut next = Box::pin(api.plans());
+    let mut last = Box::pin(api.plans());
+    assert!(futures::poll!(&mut next).is_pending());
+    assert!(futures::poll!(&mut last).is_pending());
+    assert_eq!(prepared.load(Ordering::SeqCst), 1);
+    drop(first);
+    drop(abandoned);
+    let respond = async {
+        let (socket, _) = listener.accept().await?;
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).await?;
+        assert_eq!(line, "GET /plan HTTP/1.1\r\n");
+        while line != "\r\n" {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).await?, 0);
+        }
+        reader
+            .into_inner()
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{CATALOG}",
+                    CATALOG.len()
+                )
+                .as_bytes(),
+            )
+            .await?;
+        Result::Ok(())
+    };
+    let (next, last, response) = timeout(Duration::from_secs(3), async {
+        tokio::join!(next, last, respond)
+    })
+    .await?;
+    response?;
+    assert_eq!(next?, last?);
+    assert_eq!(prepared.load(Ordering::SeqCst), 2);
+    api.close().await?;
+    // A successful local hit does not prepare another request.
+    assert_eq!(api.plans().await?.len(), 3);
+    assert_eq!(prepared.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+#[tokio::test]
 async fn refreshes_once_then_fails_closed_on_unknown_plan() {
     let count = Arc::new(AtomicUsize::new(0));
     let catalogs = count.clone();

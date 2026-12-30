@@ -32,8 +32,16 @@ the available grant.
 
 A subscription and the public catalog share a deadline of at most 30 seconds
 across [the process and Valkey](src/commerce.rs). Concurrent requests share
-one loader per organisation in each API. A missing active plan triggers one
-catalog refresh.
+one subscription loader per organisation and one catalog loader per API.
+Valid local hits return before joining a pending load. Only the loader
+prepares Valkey and HTTP requests, after releasing the cache mutex.
+Waiters recheck the version and deadline before applying their own
+administrator limits. A missing active plan triggers one catalog refresh.
+
+Concurrent callers requesting the same version and read mode share the
+failure category. Catalog callers share failures only for the same refresh
+mode. The API does not cache failures. A later call can retry immediately,
+and a waiting caller can take over if the loader is cancelled.
 
 An empty subscription or a suspended plan uses the first
 catalog entry for the Box count. Only an explicit `concurrencyLimit: null`

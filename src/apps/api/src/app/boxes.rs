@@ -205,11 +205,23 @@ pub(crate) struct Core {
 impl Boxes {
     /// Use the Pod UID listed by the Autoscaler for this API replica.
     pub fn new(
-        mut cfg: Settings,
+        cfg: Settings,
         pod_uid: Uuid,
         db: Database,
         valkey: Arc<Valkey>,
         access: Arc<dyn Access>,
+        commerce: Commerce,
+    ) -> ResultOf<Self> {
+        Self::with_access(cfg, pod_uid, db, valkey, |_| access, commerce)
+    }
+
+    // The native verifier and invalidate_api_key must share one local cache.
+    pub(crate) fn with_access(
+        mut cfg: Settings,
+        pod_uid: Uuid,
+        db: Database,
+        valkey: Arc<Valkey>,
+        verifier: impl FnOnce(Cache) -> Arc<dyn Access>,
         commerce: Commerce,
     ) -> ResultOf<Self> {
         if pod_uid.is_nil()
@@ -235,6 +247,7 @@ impl Boxes {
             cfg.region.clone(),
             cfg.ledger_epoch,
         )?;
+        let access = verifier(cache.clone());
         let lifecycle = LifecycleStore::new(db.clone(), cache.clone(), cfg.rpc.pending_items)?;
         let (exits, pending_exits) = tokio::sync::mpsc::channel(cfg.rpc.pending_items);
         let runners = RunnerStore {
