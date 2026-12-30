@@ -391,6 +391,9 @@ impl Images {
             Some(d) if valid_digest(&d) && tag.is_some() => (format!("{name}@{d}"), None),
             Some(d) if valid_digest(&d) => (requested.to_owned(), None),
             Some(_) => return Err(UNAVAILABLE),
+            // Until a binding is visible, even a version tag can resolve to
+            // different builds across Creates. Use repo@sha256:… in hot-path
+            // tests to skip tag resolution during this window.
             None => (requested.to_owned(), tag),
         };
         let image = Image {
