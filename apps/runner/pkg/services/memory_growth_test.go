@@ -17,8 +17,8 @@ import (
 )
 
 type memoryGrowthRuntimeStub struct {
-	delta    int
 	target   int
+	before   int
 	calls    int
 	info     sdkboxlite.BoxInfo
 	err      error
@@ -49,13 +49,14 @@ func (s *memoryGrowthRuntimeStub) ShrinkMemoryTo(_ context.Context, _ string, ta
 	return s.info, s.err
 }
 
-func (s *memoryGrowthRuntimeStub) GrowMemoryBy(_ context.Context, _ string, deltaMiB int) (sdkboxlite.BoxInfo, error) {
+func (s *memoryGrowthRuntimeStub) GrowMemoryTo(_ context.Context, _ string, targetMiB int) (blclient.MemoryGrowthResult, error) {
 	s.calls++
-	s.delta = deltaMiB
+	s.target = targetMiB
+	result := blclient.MemoryGrowthResult{BeforeMiB: s.before, MemoryMiB: s.info.MemoryMiB}
 	if s.calls <= len(s.failures) {
-		return s.info, s.failures[s.calls-1]
+		return result, s.failures[s.calls-1]
 	}
-	return s.info, s.err
+	return result, s.err
 }
 
 func (s *memoryGrowthRuntimeStub) RunningBoxMetrics(context.Context, string) (*sdkboxlite.BoxInfo, *sdkboxlite.BoxMetrics, error) {
@@ -75,8 +76,8 @@ func TestMemoryGrowthRequestHasNoSingleResizeCap(t *testing.T) {
 		request: guestMessage{RequestID: 1, DeltaMiB: 5 * 1024},
 	}
 	response := server.processResize(job)
-	if !response.OK || runtime.delta != 5*1024 {
-		t.Fatalf("response = %#v, applied delta = %d MiB", response, runtime.delta)
+	if !response.OK || runtime.target != 5*1024 {
+		t.Fatalf("response = %#v, applied target = %d MiB", response, runtime.target)
 	}
 	if got := <-server.audit; got.boxID != "box-1" || got.operation != "expand" || !got.operationSucceeded {
 		t.Fatalf("audit queue event = %#v", got)
@@ -424,5 +425,74 @@ func TestResizeFailureReturnsCapacityErrorCode(t *testing.T) {
 	})
 	if response.ErrorCode != "CAPACITY_REACHED" {
 		t.Fatalf("response = %#v", response)
+	}
+}
+
+func TestMemoryGrowthAfterHostShrinkUsesLiveBaselineAndSkipsReplayAudit(t *testing.T) {
+	runtime := &memoryGrowthRuntimeStub{before: 1024, info: sdkboxlite.BoxInfo{MemoryMiB: 2048}}
+	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
+	job := resizeJob{
+		ctx:     context.Background(),
+		session: &guestSession{boxID: "box-1", memoryMiB: 4096},
+		request: guestMessage{Type: "expand", RequestID: 1, BaseMemoryMiB: 1024, TargetMemoryMiB: 2048},
+	}
+	if response := server.processResize(job); !response.OK || runtime.target != 2048 || response.MemoryMiB != 2048 {
+		t.Fatalf("growth after host shrink = %#v, target = %d", response, runtime.target)
+	}
+	if len(server.audit) != 1 || (<-server.audit).beforeMemoryMiB != 1024 {
+		t.Fatal("growth audit did not use the live pre-resize allocation")
+	}
+	runtime.before = 2048
+	job.request.RequestID++
+	if response := server.processResize(job); !response.OK || len(server.audit) != 0 {
+		t.Fatalf("replay = %#v, unexpected audit count = %d", response, len(server.audit))
+	}
+}
+
+func TestMemoryShrinkAuditUsesEffectiveSize(t *testing.T) {
+	runtime := &memoryGrowthRuntimeStub{used: 700 * 1024 * 1024}
+	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
+	server.auditResize(context.Background(), resizeAuditEvent{
+		boxID: "box-1", operation: "shrink", requestIDs: []uint64{1, 2, 3},
+		targetMemoryMiB: 1024, resultMemoryMiB: 2048, operationSucceeded: true,
+	})
+	if server.guard.Blocked("box-1", time.Now()) {
+		t.Fatal("a safe shrink raised by the usage guard must not count as a mismatch")
+	}
+}
+
+func TestResizeSessionOwnsSlotUntilAcceptedQueueDrains(t *testing.T) {
+	runtime := &memoryGrowthRuntimeStub{before: 1024, info: sdkboxlite.BoxInfo{MemoryMiB: 2048}}
+	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime, Authenticator: memoryGrowthAuthStub{}})
+	host, guest := net.Pipe()
+	defer guest.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		server.serveGuest(context.Background(), host)
+	}()
+	for _, message := range []guestMessage{
+		{Type: "hello", BoxID: "box-1", Token: testMemoryGrowthToken},
+		{Type: "expand", BoxID: "box-1", RequestID: 1, BaseMemoryMiB: 1024, TargetMemoryMiB: 2048},
+	} {
+		if err := json.NewEncoder(guest).Encode(message); err != nil {
+			t.Fatal(err)
+		}
+		if ack := readGuestMessage(t, guest); !ack.OK {
+			t.Fatalf("request rejected: %#v", ack)
+		}
+	}
+	_ = guest.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("disconnected session did not finish reading")
+	}
+	if !server.sessionExists("box-1") || len(server.jobs) != 1 {
+		t.Fatal("released the Box slot with accepted work outstanding")
+	}
+	server.processSessionResizeQueue(context.Background(), (<-server.jobs).session)
+	if server.sessionExists("box-1") || runtime.calls != 1 {
+		t.Fatalf("Box slot not released after draining, calls = %d", runtime.calls)
 	}
 }

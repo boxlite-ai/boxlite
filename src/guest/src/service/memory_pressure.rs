@@ -17,7 +17,7 @@ mod enabled {
     use std::os::fd::{AsRawFd, RawFd};
     use std::sync::Mutex;
     use tokio::io::unix::AsyncFd;
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, watch};
     use tracing::{debug, info, warn};
 
     // Match the BPF map value layout without relying on compiler padding.
@@ -43,7 +43,7 @@ mod enabled {
     }
 
     pub(crate) struct Wakeups {
-        calibration: mpsc::Sender<MemoryObservation>,
+        calibration: watch::Sender<Option<MemoryObservation>>,
         events: mpsc::UnboundedReceiver<MemoryPressureEvent>,
     }
 
@@ -80,7 +80,7 @@ mod enabled {
                 inner: Mutex::new(events),
             })
             .map_err(|error| error.to_string())?;
-            let (calibration, mut samples) = mpsc::channel(1);
+            let (calibration, mut samples) = watch::channel(None);
             let (wakeups, wake_rx) = mpsc::unbounded_channel();
 
             tokio::spawn(async move {
@@ -88,10 +88,12 @@ mod enabled {
                 let mut low_initialized = false;
                 loop {
                     tokio::select! {
-                        sample = samples.recv() => {
-                            let Some(sample) = sample else { break };
+                        changed = samples.changed() => {
+                            if changed.is_err() { break; }
+                            let Some(sample) = *samples.borrow_and_update() else { continue };
                             if write_calibration(&mut usage, sample, &mut low_initialized).is_err() {
                                 warn!("memory pressure BPF calibration failed");
+                                break;
                             }
                         }
                         ready = events.readable() => {
@@ -156,7 +158,7 @@ mod enabled {
         }
 
         pub(crate) fn calibrate(&self, sample: MemoryObservation) {
-            let _ = self.calibration.try_send(sample);
+            self.calibration.send_replace(Some(sample));
         }
 
         pub(crate) async fn next(&mut self) -> Option<MemoryPressureEvent> {
@@ -189,7 +191,9 @@ mod enabled {
         // emitting High when usage later crossed 60 percent.
         let high_usage = u128::from(sample.working_set_bytes) * 100;
         let total_usage = u128::from(sample.total_bytes);
-        let high_armed = if high_usage < total_usage * 50 {
+        let high_armed = if high_usage < total_usage * 50
+            || (initial_sample && high_usage <= total_usage * 60)
+        {
             true
         } else if high_usage > total_usage * 60 {
             false
@@ -201,11 +205,7 @@ mod enabled {
             info!(
                 working_set_bytes = sample.working_set_bytes,
                 total_bytes = sample.total_bytes,
-                usage_percent = if total_usage == 0 {
-                    0
-                } else {
-                    high_usage / total_usage
-                },
+                usage_percent = high_usage.checked_div(total_usage).unwrap_or(0),
                 previous_high_armed = current_high_armed,
                 high_armed,
                 "seeded eBPF memory pressure calibration"

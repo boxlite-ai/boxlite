@@ -172,6 +172,27 @@ Cloud enforces the same 128 MiB minimum and its organization quotas.
 Upgrade Runners before Cloud starts sending fractional-GiB quotas; older Runners
 decode this field as an integer and reject them.
 
+### Guest memory auto-resize
+
+The Guest connects to Runner over VSOCK port 2697 using the public Box ID and
+a token issued by that Runner. A restored Box gets a new token for its
+destination. Runner keeps the Box slot until accepted work drains, even if
+the connection closes. An `accepted` response acknowledges queueing. The final
+`result` reports the outcome and the memory visible to the Guest on success.
+
+A high eBPF event above 60% starts growth if the Guest recheck exceeds 50%.
+The Guest checks every 20 ms until usage drops below 50%. When eBPF is
+unavailable, only growth uses a 100 ms sampling fallback. Shrink monitoring
+requires a low eBPF event below 35% and a Guest recheck below 40%. Ten
+consecutive one-second samples below 35% start shrink checks every 5 ms.
+Usage above 40% stops shrinking.
+
+Growth requests specify an absolute guest memory target. Runner checks the
+live allocation and guest-agent metrics on every attempt, including retries.
+The VMM accepts 128 MiB increments relative to boot RAM. Shrinking preserves
+that floor and enough memory for the current working set at 40% utilization.
+The resize protocol supports up to 32 GiB, subject to the VMM's online range.
+
 ## Managed OpenCode
 
 On [provisioned Runners](../infra/docs/runners.md#managed-opencode-on-gcp),

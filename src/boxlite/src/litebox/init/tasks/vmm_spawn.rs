@@ -676,32 +676,39 @@ fn build_guest_entrypoint(
     builder.with_arg("--notify");
     builder.with_arg(&ready_notify_uri);
 
-    // Debug vars first (prioritized - guaranteed space)
+    // The Runner appends its public Box ID and matching token after user env.
+    // Standalone SDK boxes use the native ID. Reserve space before optional flags.
+    let configured = |name: &str| {
+        options
+            .env
+            .iter()
+            .rev()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    let token = configured("BOXLITE_MEMORY_GROWTH_TOKEN");
+    let guest_id = token
+        .and_then(|_| configured("BOXLITE_BOX_ID"))
+        .unwrap_or(box_id.as_str());
+    let min_memory_mib = options
+        .memory_mib
+        .unwrap_or(crate::runtime::constants::vm_defaults::DEFAULT_MEMORY_MIB)
+        .to_string();
+    if !builder.with_env("BOXLITE_BOX_ID", guest_id)
+        || !builder.with_env("BOXLITE_MIN_MEMORY_MIB", &min_memory_mib)
+        || token.is_some_and(|value| !builder.with_env("BOXLITE_MEMORY_GROWTH_TOKEN", value))
+    {
+        return Err(BoxliteError::InvalidArgument(
+            "guest memory resize configuration exceeds the kernel command-line budget".into(),
+        ));
+    }
+
     if let Ok(v) = std::env::var("RUST_LOG") {
         builder.with_env("RUST_LOG", &v);
     }
     if let Ok(v) = std::env::var("RUST_BACKTRACE") {
         builder.with_env("RUST_BACKTRACE", &v);
     }
-
-    // Reserve the Box identity before user/image entries can fill the kernel
-    // command-line budget. The guest memory client uses these values for its
-    // VSOCK session and to keep the configured boot RAM as the shrink floor.
-    // Callers must not override either runtime-owned value.
-    builder.with_env("BOXLITE_BOX_ID", box_id.as_str());
-    if let Some((_, token)) = options
-        .env
-        .iter()
-        .rev()
-        .find(|(key, _)| key == "BOXLITE_MEMORY_GROWTH_TOKEN")
-    {
-        builder.with_env("BOXLITE_MEMORY_GROWTH_TOKEN", token);
-    }
-    let min_memory_mib = options
-        .memory_mib
-        .unwrap_or(crate::runtime::constants::vm_defaults::DEFAULT_MEMORY_MIB)
-        .to_string();
-    builder.with_env("BOXLITE_MIN_MEMORY_MIB", &min_memory_mib);
 
     // FILO order: image → user (later overrides earlier)
     if let Some(guest_rootfs) = guest_rootfs {
@@ -886,6 +893,37 @@ mod tests {
 
     tokio::task_local! {
         pub(super) static START_VM: fn(&InstanceSpec) -> BoxliteResult<()>;
+    }
+
+    #[test]
+    fn memory_growth_uses_the_runner_identity_with_its_token() {
+        let native_id = crate::BoxIDMint::mint();
+        let options = BoxOptions {
+            env: vec![
+                ("BOXLITE_BOX_ID".into(), "stale".into()),
+                ("BOXLITE_BOX_ID".into(), "public-id".into()),
+                ("BOXLITE_MEMORY_GROWTH_TOKEN".into(), "token".into()),
+                ("BOXLITE_MIN_MEMORY_MIB".into(), "1".into()),
+            ],
+            memory_mib: Some(600),
+            ..Default::default()
+        };
+        let entry = build_guest_entrypoint(
+            &native_id,
+            &BoxTransport::vsock(1000),
+            &BoxTransport::vsock(1001),
+            None,
+            &options,
+        )
+        .unwrap();
+        assert_eq!(
+            &entry.env[..3],
+            &[
+                ("BOXLITE_BOX_ID".into(), "public-id".into()),
+                ("BOXLITE_MIN_MEMORY_MIB".into(), "600".into()),
+                ("BOXLITE_MEMORY_GROWTH_TOKEN".into(), "token".into()),
+            ]
+        );
     }
 
     #[tokio::test(start_paused = true)]

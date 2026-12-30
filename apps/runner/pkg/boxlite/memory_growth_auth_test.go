@@ -41,3 +41,27 @@ func TestMemoryGrowthAuthKeyPersistsAndTokensAreBoxBound(t *testing.T) {
 		t.Fatalf("auth key permissions = %o, want 600", info.Mode().Perm())
 	}
 }
+
+func TestMemoryGrowthConcurrentKeyPublication(t *testing.T) {
+	home := t.TempDir()
+	const readers = 16
+	results := make(chan [32]byte, readers)
+	start := make(chan struct{})
+	for range readers {
+		go func() {
+			<-start
+			key, err := loadMemoryGrowthAuthKey(home)
+			if err != nil {
+				t.Errorf("load key: %v", err)
+			}
+			results <- key
+		}()
+	}
+	close(start)
+	first := <-results
+	for range readers - 1 {
+		if key := <-results; key != first {
+			t.Fatal("concurrent Runners observed different keys")
+		}
+	}
+}

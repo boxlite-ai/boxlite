@@ -23,7 +23,7 @@ import (
 func TestCheckpointImportManifestReplacesOnlyCloudIdentity(t *testing.T) {
 	source := []byte(`{"version":6,"image":"example/app:old","container_disk_checksum":"original","future":"keep","box_options":{"rootfs":{"Image":"example/app:old"},"cpus":1.5,"env":[["APP_MODE","captured"],["BOXLITE_BOX_ID","source"],["BOXLITE_TRACEPARENT","old"],["BOXLITE_MEMORY_GROWTH_TOKEN","old-token"]]}}`)
 	image := "example/app:old@sha256:" + strings.Repeat("a", 64)
-	env := map[string]string{"BOXLITE_BOX_ID": "target", "BOXLITE_ORGANIZATION_ID": "org", "BOXLITE_MEMORY_GROWTH_TOKEN": "new-token"}
+	env := map[string]string{"BOXLITE_BOX_ID": "target", "BOXLITE_ORGANIZATION_ID": "org"}
 	var client Client
 	artifact := checkpoint.Artifact{PinnedImage: image}
 	data, err := client.checkpointImportManifest(source, artifact, env)
@@ -51,8 +51,8 @@ func TestCheckpointImportManifestReplacesOnlyCloudIdentity(t *testing.T) {
 	for _, pair := range manifest.Options.Env {
 		variables[pair[0]] = pair[1]
 	}
-	if len(variables) != 4 || variables["APP_MODE"] != "captured" || variables["BOXLITE_BOX_ID"] != "target" || variables["BOXLITE_ORGANIZATION_ID"] != "org" || variables["BOXLITE_MEMORY_GROWTH_TOKEN"] != "new-token" {
-		t.Fatalf("source identity survived: %#v", variables)
+	if len(variables) != 4 || variables["APP_MODE"] != "captured" || variables["BOXLITE_BOX_ID"] != "target" || variables["BOXLITE_ORGANIZATION_ID"] != "org" || !client.VerifyMemoryGrowthToken("target", variables["BOXLITE_MEMORY_GROWTH_TOKEN"]) {
+		t.Fatal("archive did not receive the destination identity and matching token")
 	}
 	for _, candidate := range []map[string]string{{}, {"BOXLITE_BOX_ID": "target", "USER_CONFIG": "override"}, {"BOXLITE_BOX_ID": "target\x00invalid"}} {
 		if _, err := client.checkpointImportManifest(source, artifact, candidate); err == nil {

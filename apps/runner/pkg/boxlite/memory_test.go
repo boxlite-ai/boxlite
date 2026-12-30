@@ -42,7 +42,7 @@ func TestInvalidMemoryBeforeRuntime(t *testing.T) {
 }
 
 func TestMemoryShrinkUsageBoundaryAndSafeTarget(t *testing.T) {
-	const fiveMiB = uint32(5)
+	const fiveMiB = 5 * 1024 * 1024
 	if memoryUsageAboveShrinkLimit(2*1024*1024, fiveMiB) {
 		t.Fatal("exactly 40 percent usage should still allow a shrink request")
 	}
@@ -54,5 +54,19 @@ func TestMemoryShrinkUsageBoundaryAndSafeTarget(t *testing.T) {
 	}
 	if got := memoryShrinkTargetForUsageMiB(2 * 1024 * 1024); got != 5 {
 		t.Fatalf("fractional usage-based safe target = %d MiB, want 5 MiB", got)
+	}
+}
+
+func TestGrowthAllocationUsesLiveGuestSizeAndHostGrid(t *testing.T) {
+	for _, tc := range []struct{ host, guest, target, want int }{
+		{4096, 3989, 6144, 6272},
+		{6272, 6165, 6144, 6272}, // Lost response, same target.
+		{600, 547, 769, 856},
+		{32640, 32500, 32768, 32768},
+		{32768, 32600, 32768, 32768},
+	} {
+		if got := growthAllocationMiB(tc.host, tc.guest, tc.target); got != tc.want {
+			t.Errorf("growthAllocationMiB(%d, %d, %d) = %d, want %d", tc.host, tc.guest, tc.target, got, tc.want)
+		}
 	}
 }

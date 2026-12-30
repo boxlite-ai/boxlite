@@ -118,10 +118,7 @@ pub fn memory_shrink_target_mib(
     }
     let needed_bytes = (u128::from(sample.working_set_bytes) * 5).div_ceil(2);
     let needed_mib = u64::try_from(needed_bytes.div_ceil(u128::from(MIB))).unwrap_or(u64::MAX);
-    needed_mib
-        .max(min_memory_mib)
-        .div_ceil(increment_mib)
-        .saturating_mul(increment_mib)
+    align_growth_target_mib(min_memory_mib, needed_mib, increment_mib).unwrap_or(u64::MAX)
 }
 
 /// Parses the two Linux `/proc/meminfo` fields that define reclaim-resistant
@@ -369,11 +366,13 @@ mod tests {
             total_bytes: 1_024 * MIB,
         };
         assert_eq!(memory_shrink_target_mib(at_floor, 512, 128), 512);
+        assert_eq!(memory_shrink_target_mib(at_floor, 600, 128), 600);
 
         let aligned_up = MemoryObservation {
             working_set_bytes: 700 * MIB,
             total_bytes: 2_048 * MIB,
         };
         assert_eq!(memory_shrink_target_mib(aligned_up, 512, 128), 1_792);
+        assert_eq!(memory_shrink_target_mib(aligned_up, 600, 128), 1_752);
     }
 }

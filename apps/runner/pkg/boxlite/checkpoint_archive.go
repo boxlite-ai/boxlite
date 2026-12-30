@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -313,6 +314,9 @@ func (c *Client) checkpointImportManifest(data []byte, artifact checkpoint.Artif
 			return nil, fmt.Errorf("checkpoint platform environment accepts only reserved runtime keys")
 		}
 	}
+	// A restored guest authenticates against the destination Runner's key.
+	env = maps.Clone(env)
+	env["BOXLITE_MEMORY_GROWTH_TOKEN"] = memoryGrowthToken(c.memoryGrowthAuthKey, env["BOXLITE_BOX_ID"])
 	var manifest map[string]json.RawMessage
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		return nil, err

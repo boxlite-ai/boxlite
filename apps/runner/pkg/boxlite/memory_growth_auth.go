@@ -21,35 +21,32 @@ func loadMemoryGrowthAuthKey(homeDir string) ([sha256.Size]byte, error) {
 	var key [sha256.Size]byte
 	path := filepath.Join(homeDir, memoryGrowthAuthKeyFile)
 
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err == nil {
-		if _, err := io.ReadFull(rand.Reader, key[:]); err != nil {
-			file.Close()
-			_ = os.Remove(path)
-			return key, fmt.Errorf("generate Guest memory auth key: %w", err)
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		// Publish only a complete key. Concurrent Runners all read the winner.
+		file, err := os.CreateTemp(homeDir, ".memory-growth-*")
+		if err != nil {
+			return key, fmt.Errorf("create Guest memory auth key: %w", err)
 		}
-		if _, err := file.Write(key[:]); err != nil {
-			file.Close()
-			_ = os.Remove(path)
+		defer os.Remove(file.Name())
+		_, err = io.CopyN(file, rand.Reader, int64(len(key)))
+		if err == nil {
+			err = file.Sync()
+		}
+		if closeErr := file.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
 			return key, fmt.Errorf("write Guest memory auth key: %w", err)
 		}
-		if err := file.Sync(); err != nil {
-			file.Close()
-			_ = os.Remove(path)
-			return key, fmt.Errorf("sync Guest memory auth key: %w", err)
+		if err := os.Link(file.Name(), path); err != nil && !errors.Is(err, os.ErrExist) {
+			return key, fmt.Errorf("publish Guest memory auth key: %w", err)
 		}
-		if err := file.Close(); err != nil {
-			_ = os.Remove(path)
-			return key, fmt.Errorf("close Guest memory auth key: %w", err)
+		info, err = os.Lstat(path)
+		if err != nil {
+			return key, fmt.Errorf("inspect new Guest memory auth key: %w", err)
 		}
-		return key, nil
-	}
-	if !errors.Is(err, os.ErrExist) {
-		return key, fmt.Errorf("create Guest memory auth key: %w", err)
-	}
-
-	info, err := os.Lstat(path)
-	if err != nil {
+	} else if err != nil {
 		return key, fmt.Errorf("inspect Guest memory auth key: %w", err)
 	}
 	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0o077 != 0 {
@@ -60,7 +57,7 @@ func loadMemoryGrowthAuthKey(homeDir string) ([sha256.Size]byte, error) {
 		return key, fmt.Errorf("read Guest memory auth key: %w", err)
 	}
 	if len(data) != len(key) {
-		return key, fmt.Errorf("Guest memory auth key has invalid length: got %d, want %d", len(data), len(key))
+		return key, fmt.Errorf("Guest memory auth key %s has invalid length: got %d, want %d", path, len(data), len(key))
 	}
 	copy(key[:], data)
 	return key, nil

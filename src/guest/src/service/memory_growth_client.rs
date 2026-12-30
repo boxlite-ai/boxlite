@@ -1,8 +1,6 @@
 //! Guest initiated memory resizing over its host VSOCK connection.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 use boxlite_shared::memory_growth::{
@@ -11,11 +9,13 @@ use boxlite_shared::memory_growth::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, WriteHalf};
-use tokio::sync::Mutex;
 use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{debug, info, warn};
 
 const RUNNER_VSOCK_PORT: u32 = 2697;
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const HIGH_PERCENT: u128 = 60;
+const DEGRADED_SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
 const GROWTH_RECHECK_PERCENT: u128 = 50;
 const STOP_PERCENT: u128 = 50;
 const MAX_TOTAL_MEMORY_MIB: u64 = 32 * 1024;
@@ -64,9 +64,39 @@ struct RunnerResponse {
     memory_mib: u64,
 }
 
-struct TimedRunnerResponse {
-    response: RunnerResponse,
-    received_at: Instant,
+// Desired sizes outlive a connection. Request IDs and pending responses do not.
+#[derive(Default)]
+struct ResizeDemand {
+    growth_target: Option<u64>,
+    shrink_target: Option<u64>,
+    shrinking: bool,
+    low_monitoring: bool,
+    min_memory_mib: u64,
+    last_total_mib: Option<u64>,
+    retry: GrowthRetry,
+}
+
+#[derive(Default)]
+struct GrowthRetry {
+    blocked_until: Option<Instant>,
+    delay: Duration,
+    at_capacity: bool,
+}
+
+impl GrowthRetry {
+    fn failed(&mut self, code: &str) {
+        if code == "CAPACITY_REACHED" {
+            // Wait for a capacity change or a new pressure cycle.
+            self.at_capacity = true;
+        } else {
+            self.delay = (self.delay * 2).clamp(Duration::from_millis(250), Duration::from_secs(5));
+            self.blocked_until = Some(Instant::now() + self.delay);
+        }
+    }
+
+    fn ready(&self) -> bool {
+        !self.at_capacity && self.blocked_until.is_none_or(|time| Instant::now() >= time)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -79,9 +109,7 @@ async fn wait_for_wakeup(
     wakeups: &mut Option<super::memory_pressure::Wakeups>,
 ) -> Option<super::memory_pressure::MemoryPressureEvent> {
     if let Some(wakeups) = wakeups {
-        if let Some(event) = wakeups.next().await {
-            return Some(event);
-        }
+        return wakeups.next().await;
     }
     std::future::pending::<Option<super::memory_pressure::MemoryPressureEvent>>().await
 }
@@ -100,11 +128,12 @@ enum Wake {
     GrowthTick,
     LowUsageTick,
     ShrinkTick,
-    Response(Option<TimedRunnerResponse>),
+    Response(RunnerResponse),
+    Probe,
 }
 
-fn observe_guest() -> std::io::Result<MemoryObservation> {
-    let content = std::fs::read_to_string("/proc/meminfo")?;
+async fn observe_guest() -> std::io::Result<MemoryObservation> {
+    let content = tokio::fs::read_to_string("/proc/meminfo").await?;
     parse_proc_meminfo(&content).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -133,76 +162,38 @@ pub(crate) async fn run() -> Result<(), String> {
             return Ok(());
         }
     };
-    let (writer, mut reader) = connect_runner(&box_id, &token).await?;
-    let request_id = Arc::new(AtomicU64::new(0));
-    let (responses_tx, mut responses) = tokio::sync::mpsc::unbounded_channel();
-    let _response_reader = tokio::spawn(async move {
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match reader.read_line(&mut line).await {
-                Ok(0) => break,
-                Ok(_) => match serde_json::from_str::<RunnerResponse>(&line) {
-                    Ok(response) if response.r#type == "accepted" => {
-                        debug!(
-                            request_id = response.request_id,
-                            "runner accepted guest memory resize request"
-                        );
-                        let _ = responses_tx.send(TimedRunnerResponse {
-                            response,
-                            received_at: Instant::now(),
-                        });
-                    }
-                    Ok(response) if response.r#type == "result" && response.ok => {
-                        debug!(
-                            request_id = response.request_id,
-                            memory_mib = response.memory_mib,
-                            "runner completed guest memory resize"
-                        );
-                        let _ = responses_tx.send(TimedRunnerResponse {
-                            response,
-                            received_at: Instant::now(),
-                        });
-                    }
-                    Ok(response) if response.r#type == "result" => {
-                        warn!(request_id = response.request_id, code = %response.error_code, error = %response.error, "runner rejected guest memory resize");
-                        let _ = responses_tx.send(TimedRunnerResponse {
-                            response,
-                            received_at: Instant::now(),
-                        });
-                    }
-                    Ok(_) => {}
-                    Err(error) => warn!(%error, "could not parse runner memory growth response"),
-                },
-                Err(error) => {
-                    warn!(%error, "memory growth VSOCK response stream ended");
-                    break;
-                }
-            }
-        }
-    });
-
-    let mut wakeups = match super::memory_pressure::Wakeups::start() {
-        Ok(wakeups) => Some(wakeups),
-        Err(reason) => {
-            warn!(%reason, "eBPF memory pressure wakeups unavailable; low-memory shrink detection is disabled");
-            None
-        }
+    let mut demand = ResizeDemand {
+        min_memory_mib: std::env::var("BOXLITE_MIN_MEMORY_MIB")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0),
+        ..Default::default()
     };
-    // Seed the BPF usage map before waiting for ring-buffer events. Without
-    // this first sample, the BPF program has no capacity threshold and cannot
-    // emit the first High event that would otherwise trigger calibration.
-    let mut last_observed_total_mib = None;
-    if let Some(wakeups) = wakeups.as_ref() {
-        match observe_guest() {
-            Ok(sample) if sample.total_bytes > 0 => {
-                wakeups.calibrate(sample);
-                last_observed_total_mib = Some(sample.total_bytes.div_ceil(MIB));
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let start = Instant::now();
+        if let Err(error) = run_session(&box_id, &token, &mut demand).await {
+            if start.elapsed() >= Duration::from_secs(60) {
+                backoff = Duration::from_secs(1);
             }
-            Ok(_) => warn!("initial guest memory sample was empty; eBPF calibration was skipped"),
-            Err(error) => warn!(%error, "could not seed eBPF memory pressure calibration"),
+            warn!(%error, ?backoff, "reconnecting guest memory resize session");
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(60));
         }
     }
+}
+
+async fn run_session(box_id: &str, token: &str, demand: &mut ResizeDemand) -> Result<(), String> {
+    let (mut writer, reader) = tokio::time::timeout(IO_TIMEOUT, connect_runner(box_id, token))
+        .await
+        .map_err(|_| "Runner VSOCK handshake timed out")??;
+    let mut responses = reader.lines();
+    let mut request_id = 0_u64;
+    let mut wakeups = None;
+    let mut next_attach = Instant::now();
+    let mut calibrated = false;
+    let mut probe = tokio::time::interval(DEGRADED_SAMPLE_INTERVAL);
+    probe.set_missed_tick_behavior(MissedTickBehavior::Skip);
     // The growth ticker exists only while the last observed usage is at least
     // 50 percent. A high BPF event starts growth immediately and arms its next
     // periodic check 20 ms later; a sample below 50 percent removes the timer.
@@ -217,54 +208,60 @@ pub(crate) async fn run() -> Result<(), String> {
     shrink_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut active = false;
     let mut last_log = Instant::now();
-    let mut last_send_error_log = Instant::now() - Duration::from_secs(1);
-    let mut low_monitoring = false;
     let mut low_usage_tracker = MemoryShrinkTracker::default();
-    let mut shrink_active = false;
     let mut pending_shrink: Option<u64> = None;
     let mut pending_shrink_requests = HashSet::new();
-    // Preserve the absolute target across failed sends and failed Runner
-    // results. Successful results advance a confirmed floor for deduplication.
-    let mut expand_mem_target_mib: Option<u64> = None;
-    let mut confirmed_expand_target_mib = 0_u64;
     let mut pending_expand_targets = HashMap::new();
     let mut pending_expand_timing: HashMap<u64, PendingExpansionTiming> = HashMap::new();
-    // While one VMM resize is in flight, keep the most aggressive absolute
-    // target requested by the 5 ms checks. The next call coalesces this target
-    // with a fresh usage calculation instead of queueing 128 MiB steps.
-    let mut pending_shrink_target_mib: Option<u64> = None;
-    let mut response_channel_open = true;
-    let mut min_memory_mib = std::env::var("BOXLITE_MIN_MEMORY_MIB")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(0);
 
     loop {
         let wake = tokio::select! {
             event = wait_for_wakeup(&mut wakeups) => Wake::Bpf(event),
             _ = wait_for_growth_tick(&mut growth_ticker) => Wake::GrowthTick,
-            _ = low_ticker.tick(), if low_monitoring => Wake::LowUsageTick,
-            _ = shrink_ticker.tick(), if shrink_active => Wake::ShrinkTick,
-            response = responses.recv(), if response_channel_open => Wake::Response(response),
+            _ = low_ticker.tick(), if demand.low_monitoring => Wake::LowUsageTick,
+            _ = shrink_ticker.tick(), if demand.shrinking => Wake::ShrinkTick,
+            // Only growth may start from a sample when eBPF is unavailable.
+            _ = probe.tick(), if !calibrated => Wake::Probe,
+            line = responses.next_line() => {
+                let line = line.map_err(|error| format!("read VSOCK response: {error}"))?
+                    .ok_or("Runner closed memory resize session")?;
+                Wake::Response(serde_json::from_str(&line)
+                    .map_err(|error| format!("decode VSOCK response: {error}"))?)
+            }
         };
+        let probe_growth = matches!(wake, Wake::Probe);
         let (bpf_event, growth_tick, low_tick, shrink_tick) = match wake {
+            Wake::Probe => {
+                if wakeups.is_none() && Instant::now() >= next_attach {
+                    match super::memory_pressure::Wakeups::start() {
+                        Ok(tracker) => wakeups = Some(tracker),
+                        Err(reason) => {
+                            warn!(%reason, "eBPF unavailable, sampling for growth only");
+                            next_attach = Instant::now() + Duration::from_secs(30);
+                        }
+                    }
+                }
+                (None, false, false, false)
+            }
+            Wake::Bpf(None) => {
+                warn!("memory pressure ring closed, restarting tracking");
+                next_attach = Instant::now() + Duration::from_secs(1);
+                wakeups = None;
+                calibrated = false;
+                probe.reset_immediately();
+                continue;
+            }
             Wake::Bpf(event) => (event, false, false, false),
             Wake::GrowthTick => (None, true, false, false),
             Wake::LowUsageTick => (None, false, true, false),
             Wake::ShrinkTick => (None, false, false, true),
-            Wake::Response(Some(timed_response)) => {
-                let response = timed_response.response;
-                let response_dispatch_ms = Instant::now()
-                    .duration_since(timed_response.received_at)
-                    .as_millis() as u64;
+            Wake::Response(response) => {
                 if let Some(pending) = pending_expand_timing.get(&response.request_id) {
                     info!(
                         request_id = response.request_id,
                         response_type = %response.r#type,
-                        guest_send_to_response_ms = timed_response.received_at
-                            .duration_since(pending.sent_at)
+                        guest_send_to_response_ms = pending.sent_at.elapsed()
                             .as_millis() as u64,
-                        response_dispatch_ms,
                         target_memory_mib = pending.target_mib,
                         "guest received Runner resize response"
                     );
@@ -273,36 +270,29 @@ pub(crate) async fn run() -> Result<(), String> {
                 if response.r#type == "accepted" {
                     if pending_shrink == Some(response.request_id) {
                         pending_shrink = None;
-                        run_queued_shrink = shrink_active && pending_shrink_target_mib.is_some();
+                        run_queued_shrink = demand.shrinking && demand.shrink_target.is_some();
                     }
                 } else if response.r#type == "result"
                     && pending_shrink_requests.remove(&response.request_id)
                 {
                     if pending_shrink == Some(response.request_id) {
                         pending_shrink = None;
-                        run_queued_shrink = shrink_active && pending_shrink_target_mib.is_some();
+                        run_queued_shrink = demand.shrinking && demand.shrink_target.is_some();
                     }
                     if !response.ok {
-                        shrink_active = false;
-                        pending_shrink_target_mib = None;
+                        demand.shrinking = false;
+                        demand.shrink_target = None;
                         low_usage_tracker.reset();
-                        low_monitoring = response.error_code != "USAGE_TOO_HIGH";
-                        if low_monitoring {
+                        demand.low_monitoring = response.error_code != "USAGE_TOO_HIGH";
+                        if demand.low_monitoring {
                             low_ticker.reset_at(Instant::now() + LOW_SAMPLE_INTERVAL);
                         }
-                    } else if response.memory_mib > 0 {
-                        // A completed shrink changes the absolute baseline.
-                        // Discard the old growth high-water mark so a later
-                        // growth cycle can request memory above this size.
-                        expand_mem_target_mib = Some(response.memory_mib);
-                        confirmed_expand_target_mib = response.memory_mib;
                     }
                 }
                 if response.r#type == "result" {
                     if let Some(target_mib) = pending_expand_targets.remove(&response.request_id) {
                         if response.ok {
-                            confirmed_expand_target_mib =
-                                confirmed_expand_target_mib.max(response.memory_mib);
+                            demand.retry = GrowthRetry::default();
                             debug!(
                                 request_id = response.request_id,
                                 target_mib,
@@ -310,6 +300,7 @@ pub(crate) async fn run() -> Result<(), String> {
                                 "runner confirmed guest memory growth target"
                             );
                         } else {
+                            demand.retry.failed(&response.error_code);
                             pending_expand_timing.remove(&response.request_id);
                             warn!(
                                 request_id = response.request_id,
@@ -322,31 +313,31 @@ pub(crate) async fn run() -> Result<(), String> {
                 }
                 (None, false, false, run_queued_shrink)
             }
-            Wake::Response(None) => {
-                response_channel_open = false;
-                // A lost result must not leave its absolute target permanently
-                // marked in-flight. Replaying it on a later wakeup is safe
-                // because Runner treats the target as an idempotent desired size.
-                pending_expand_targets.clear();
-                pending_expand_timing.clear();
-                (None, false, false, false)
-            }
         };
-        let sample = match observe_guest() {
+        let sample = match observe_guest().await {
             Ok(sample) => sample,
             Err(error) => {
                 warn!(%error, "memory growth client could not read guest memory");
+                calibrated = false;
                 continue;
             }
         };
         if let Some(wakeups) = wakeups.as_ref() {
             wakeups.calibrate(sample);
+            calibrated = true;
         }
         if sample.total_bytes == 0 {
             continue;
         }
         let observed_total_mib = sample.total_bytes.div_ceil(MIB);
-        if let Some(previous_total_mib) = last_observed_total_mib {
+        if let Some(previous_total_mib) = demand.last_total_mib {
+            if observed_total_mib != previous_total_mib {
+                demand.retry = GrowthRetry::default();
+            }
+            if observed_total_mib < previous_total_mib {
+                // A host-initiated shrink also invalidates the old growth baseline.
+                demand.growth_target = None;
+            }
             if observed_total_mib > previous_total_mib {
                 let observed_at = Instant::now();
                 let mut matching_requests = pending_expand_timing
@@ -393,11 +384,12 @@ pub(crate) async fn run() -> Result<(), String> {
                 }
             }
         }
-        last_observed_total_mib = Some(observed_total_mib);
-        if min_memory_mib == 0 {
-            min_memory_mib = sample.total_bytes.div_ceil(MIB);
+        pending_expand_timing.retain(|id, _| pending_expand_targets.contains_key(id));
+        demand.last_total_mib = Some(observed_total_mib);
+        if demand.min_memory_mib == 0 {
+            demand.min_memory_mib = sample.total_bytes.div_ceil(MIB);
             info!(
-                min_memory_mib,
+                min_memory_mib = demand.min_memory_mib,
                 "recorded guest boot memory as the shrink floor"
             );
         }
@@ -407,7 +399,9 @@ pub(crate) async fn run() -> Result<(), String> {
         let high_event = matches!(
             bpf_event,
             Some(super::memory_pressure::MemoryPressureEvent::High)
-        );
+        ) || (probe_growth
+            && !active
+            && (demand.growth_target.is_some() || above_high_threshold(sample)));
         if should_activate_growth_monitoring(high_event, active, sample) {
             active = true;
             let mut ticker =
@@ -416,7 +410,7 @@ pub(crate) async fn run() -> Result<(), String> {
             growth_ticker = Some(ticker);
             info!(
                 usage_percent,
-                "guest memory growth monitoring activated above 50 percent after BPF high event"
+                "guest memory growth monitoring activated above 50 percent"
             );
         } else if high_event && !active {
             debug!(
@@ -436,6 +430,8 @@ pub(crate) async fn run() -> Result<(), String> {
             }
             active = false;
             growth_ticker = None;
+            demand.growth_target = None;
+            demand.retry = GrowthRetry::default();
         }
 
         if should_activate_low_monitoring(
@@ -445,17 +441,17 @@ pub(crate) async fn run() -> Result<(), String> {
             ),
             sample,
         ) {
-            low_monitoring = true;
+            demand.low_monitoring = true;
             low_usage_tracker.reset();
             low_ticker.reset_at(Instant::now() + LOW_SAMPLE_INTERVAL);
             info!(usage_percent, "guest low memory usage monitoring activated");
         }
 
-        if low_tick && low_monitoring {
+        if low_tick && demand.low_monitoring {
             match low_usage_tracker.observe(sample) {
                 MemoryShrinkDecision::StartShrink => {
-                    low_monitoring = false;
-                    shrink_active = true;
+                    demand.low_monitoring = false;
+                    demand.shrinking = true;
                     shrink_ticker.reset_at(Instant::now() + SHRINK_SAMPLE_INTERVAL);
                     info!(
                         usage_percent,
@@ -463,7 +459,7 @@ pub(crate) async fn run() -> Result<(), String> {
                     );
                 }
                 MemoryShrinkDecision::CancelMonitoring => {
-                    low_monitoring = false;
+                    demand.low_monitoring = false;
                     info!(
                         usage_percent,
                         "guest low memory usage monitoring stopped after ten one-second samples above 35 percent"
@@ -473,59 +469,55 @@ pub(crate) async fn run() -> Result<(), String> {
             }
         }
 
-        if shrink_tick && shrink_active {
+        if shrink_tick && demand.shrinking {
             if u128::from(sample.working_set_bytes) * 100
                 > u128::from(sample.total_bytes) * SHRINK_STOP_PERCENT
             {
-                shrink_active = false;
-                low_monitoring = false;
-                pending_shrink_target_mib = None;
+                demand.shrinking = false;
+                demand.low_monitoring = false;
+                demand.shrink_target = None;
                 info!(
                     usage_percent,
                     "guest memory shrink monitoring stopped above 40 percent"
                 );
             } else {
-                let current_mib = sample
-                    .total_bytes
-                    .div_ceil(MIB)
-                    .div_ceil(SHRINK_ALIGNMENT_MIB)
-                    * SHRINK_ALIGNMENT_MIB;
+                let current_mib = observed_total_mib;
                 let target_mib =
-                    memory_shrink_target_mib(sample, min_memory_mib, SHRINK_ALIGNMENT_MIB);
+                    memory_shrink_target_mib(sample, demand.min_memory_mib, SHRINK_ALIGNMENT_MIB);
                 if pending_shrink.is_some() {
-                    let accumulated =
-                        accumulate_shrink_target(pending_shrink_target_mib, target_mib);
-                    if pending_shrink_target_mib != Some(accumulated) {
+                    let accumulated = accumulate_shrink_target(demand.shrink_target, target_mib);
+                    if demand.shrink_target != Some(accumulated) {
                         debug!(
                             current_mib,
                             target_memory_mib = accumulated,
                             "accumulated guest memory shrink target while prior resize is pending"
                         );
                     }
-                    pending_shrink_target_mib = Some(accumulated);
+                    demand.shrink_target = Some(accumulated);
                 } else {
                     // The queued target is absolute, so keep the lowest target
                     // accumulated during the prior request. Runner independently
                     // raises it if its fresh usage sample requires more memory.
                     let target_mib =
-                        accumulate_shrink_target(pending_shrink_target_mib.take(), target_mib);
+                        accumulate_shrink_target(demand.shrink_target.take(), target_mib);
                     if target_mib >= current_mib {
-                        shrink_active = false;
-                        pending_shrink_target_mib = None;
+                        demand.shrinking = false;
+                        demand.shrink_target = None;
                         info!(
                             current_mib,
                             target_mib, "guest memory reached the calculated shrink target"
                         );
                     } else {
-                        let id = request_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                        request_id += 1;
+                        let id = request_id;
                         let message = GuestRequest::Shrink {
-                            box_id: &box_id,
+                            box_id,
                             request_id: id,
                             target_memory_mib: target_mib,
                             base_memory_mib: current_mib,
                         };
-                        let mut writer = writer.lock().await;
-                        if let Err(error) = send_request(&mut *writer, &message).await {
+                        if let Err(error) = send_request(&mut writer, &message).await {
+                            demand.shrink_target = Some(target_mib);
                             return Err(format!("send memory shrink request {id}: {error}"));
                         }
                         pending_shrink = Some(id);
@@ -547,8 +539,8 @@ pub(crate) async fn run() -> Result<(), String> {
             if delta_mib > 0 {
                 let current_mib = sample.total_bytes.div_ceil(MIB);
                 let target_mib =
-                    accumulate_growth_target_mib(expand_mem_target_mib, sample, delta_mib);
-                expand_mem_target_mib = Some(target_mib);
+                    accumulate_growth_target_mib(demand.growth_target, sample, delta_mib);
+                demand.growth_target = Some(target_mib);
 
                 // Keep sending the newest accumulated absolute target while
                 // older requests remain queued. Avoid duplicate requests when
@@ -556,52 +548,42 @@ pub(crate) async fn run() -> Result<(), String> {
                 let already_in_flight = pending_expand_targets
                     .values()
                     .any(|pending_target| *pending_target >= target_mib);
-                let already_confirmed = target_mib <= confirmed_expand_target_mib;
-                if target_mib > current_mib && !already_in_flight && !already_confirmed {
-                    let id = request_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                if target_mib > current_mib && !already_in_flight && demand.retry.ready() {
+                    request_id += 1;
+                    let id = request_id;
                     let message = GuestRequest::Expand {
-                        box_id: &box_id,
+                        box_id,
                         request_id: id,
                         target_memory_mib: target_mib,
                         base_memory_mib: current_mib,
                     };
-                    let lock_started_at = Instant::now();
-                    let mut writer = writer.lock().await;
                     let send_started_at = Instant::now();
-                    if let Err(error) = send_request(&mut *writer, &message).await {
-                        // Do not discard accumulated growth when the write
-                        // fails; a later 20 ms wakeup can retry this target.
-                        if last_send_error_log.elapsed() >= Duration::from_secs(1) {
-                            warn!(request_id = id, %error, target_mib, "could not send guest memory growth request; retaining target");
-                            last_send_error_log = Instant::now();
-                        }
-                    } else {
-                        pending_expand_targets.insert(id, target_mib);
-                        pending_expand_timing.insert(
-                            id,
-                            PendingExpansionTiming {
-                                target_mib,
-                                sent_at: send_started_at,
-                            },
-                        );
-                        info!(
+                    send_request(&mut writer, &message)
+                        .await
+                        .map_err(|error| format!("send memory growth request {id}: {error}"))?;
+                    pending_expand_targets.insert(id, target_mib);
+                    pending_expand_timing.insert(
+                        id,
+                        PendingExpansionTiming {
+                            target_mib,
+                            sent_at: send_started_at,
+                        },
+                    );
+                    info!(
+                        request_id = id,
+                        target_memory_mib = target_mib,
+                        guest_send_write_ms = send_started_at.elapsed().as_millis() as u64,
+                        "guest sent memory expansion request"
+                    );
+                    if last_log.elapsed() >= Duration::from_secs(1) {
+                        debug!(
                             request_id = id,
-                            target_memory_mib = target_mib,
-                            writer_lock_wait_ms =
-                                send_started_at.duration_since(lock_started_at).as_millis() as u64,
-                            guest_send_write_ms = send_started_at.elapsed().as_millis() as u64,
-                            "guest sent memory expansion request"
+                            usage_percent,
+                            delta_mib,
+                            target_mib,
+                            "sent accumulated guest memory growth target"
                         );
-                        if last_log.elapsed() >= Duration::from_secs(1) {
-                            debug!(
-                                request_id = id,
-                                usage_percent,
-                                delta_mib,
-                                target_mib,
-                                "sent accumulated guest memory growth target"
-                            );
-                            last_log = Instant::now();
-                        }
+                        last_log = Instant::now();
                     }
                 }
             }
@@ -614,43 +596,36 @@ async fn connect_runner(
     token: &str,
 ) -> Result<
     (
-        Arc<Mutex<WriteHalf<tokio_vsock::VsockStream>>>,
+        WriteHalf<tokio_vsock::VsockStream>,
         BufReader<tokio::io::ReadHalf<tokio_vsock::VsockStream>>,
     ),
     String,
 > {
     use tokio_vsock::{VsockAddr, VsockStream, VMADDR_CID_HOST};
 
-    loop {
-        match VsockStream::connect(VsockAddr::new(VMADDR_CID_HOST, RUNNER_VSOCK_PORT)).await {
-            Ok(stream) => {
-                let (read_half, mut write_half) = tokio::io::split(stream);
-                send_request(&mut write_half, &GuestRequest::Hello { box_id, token })
-                    .await
-                    .map_err(|error| format!("send VSOCK hello: {error}"))?;
-                let mut reader = BufReader::new(read_half);
-                let mut line = String::new();
-                reader
-                    .read_line(&mut line)
-                    .await
-                    .map_err(|error| format!("read VSOCK hello response: {error}"))?;
-                let response: RunnerResponse = serde_json::from_str(&line)
-                    .map_err(|error| format!("decode VSOCK hello response: {error}"))?;
-                if !response.ok {
-                    return Err(format!(
-                        "Runner rejected VSOCK session: {} {}",
-                        response.error_code, response.error
-                    ));
-                }
-                info!(box_id, "connected guest memory growth client to Runner");
-                return Ok((Arc::new(Mutex::new(write_half)), reader));
-            }
-            Err(error) => {
-                warn!(%error, "Runner memory growth VSOCK not ready; retrying");
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
-        }
+    let stream = VsockStream::connect(VsockAddr::new(VMADDR_CID_HOST, RUNNER_VSOCK_PORT))
+        .await
+        .map_err(|error| format!("connect Runner VSOCK: {error}"))?;
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    send_request(&mut write_half, &GuestRequest::Hello { box_id, token })
+        .await
+        .map_err(|error| format!("send VSOCK hello: {error}"))?;
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .await
+        .map_err(|error| format!("read VSOCK hello response: {error}"))?;
+    let response: RunnerResponse = serde_json::from_str(&line)
+        .map_err(|error| format!("decode VSOCK hello response: {error}"))?;
+    if response.r#type != "hello_ack" || !response.ok {
+        return Err(format!(
+            "Runner rejected VSOCK session: {} {}",
+            response.error_code, response.error
+        ));
     }
+    info!(box_id, "connected guest memory growth client to Runner");
+    Ok((write_half, reader))
 }
 
 async fn send_request<W: AsyncWrite + Unpin, T: Serialize>(
@@ -660,11 +635,12 @@ async fn send_request<W: AsyncWrite + Unpin, T: Serialize>(
     let mut bytes = serde_json::to_vec(request)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     bytes.push(b'\n');
-    // Writes are serialized only long enough to keep JSON-lines intact. They
-    // do not wait for any prior resize response, so multiple requests can
-    // remain in flight while growth monitoring is active.
-    writer.write_all(&bytes).await?;
-    writer.flush().await
+    // One writer frames the stream without waiting for earlier resize results.
+    tokio::time::timeout(IO_TIMEOUT, async {
+        writer.write_all(&bytes).await?;
+        writer.flush().await
+    })
+    .await?
 }
 
 /// Computes ΔM = M * max(0, 2u - 1), rounded up to the VMM's 128 MiB
@@ -681,6 +657,10 @@ pub(crate) fn calculate_growth_delta_mib(sample: MemoryObservation) -> u64 {
     }
     raw.div_ceil(GROWTH_ALIGNMENT_MIB)
         .saturating_mul(GROWTH_ALIGNMENT_MIB)
+}
+
+fn above_high_threshold(sample: MemoryObservation) -> bool {
+    u128::from(sample.working_set_bytes) * 100 > u128::from(sample.total_bytes) * HIGH_PERCENT
 }
 
 fn should_activate_growth_monitoring(
@@ -739,6 +719,34 @@ fn accumulate_shrink_target(pending_target_mib: Option<u64>, requested_target_mi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_pressure_requires_more_than_sixty_percent_and_cannot_start_shrink() {
+        let sample = |working_set_bytes| MemoryObservation {
+            total_bytes: 100,
+            working_set_bytes,
+        };
+        assert!(!above_high_threshold(sample(60)));
+        assert!(above_high_threshold(sample(61)));
+        assert!(!should_activate_low_monitoring(false, sample(20)));
+    }
+
+    #[test]
+    fn failed_growth_backs_off_and_capacity_stops_retries() {
+        let mut retry = GrowthRetry::default();
+        assert!(retry.ready());
+        retry.failed("RESIZE_FAILED");
+        assert!(!retry.ready());
+        assert_eq!(retry.delay, Duration::from_millis(250));
+        for _ in 0..10 {
+            retry.failed("QUEUE_FULL");
+        }
+        assert_eq!(retry.delay, Duration::from_secs(5));
+        retry.blocked_until = Some(Instant::now());
+        assert!(retry.ready());
+        retry.failed("CAPACITY_REACHED");
+        assert!(!retry.ready());
+    }
 
     #[test]
     fn growth_formula_rounds_up_without_a_single_request_cap() {

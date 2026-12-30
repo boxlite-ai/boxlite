@@ -23,7 +23,7 @@ import (
 
 const (
 	MemoryGrowthVsockPort          = 2697
-	maxMemorySpecMiB               = 32 * 1024
+	maxMemorySpecMiB               = blclient.MaxMemorySpecMiB
 	defaultResizeBatch             = 5
 	blacklistTTL                   = time.Minute
 	maxGuestMessageBytes           = 16 * 1024
@@ -31,6 +31,7 @@ const (
 	maxPendingResizeRequestsPerBox = 16_384
 	maxActiveGuestConnections      = 4096
 	guestHelloTimeout              = 5 * time.Second
+	guestWriteTimeout              = 3 * time.Second
 	connectionBurst                = 5
 	connectionRefillInterval       = 12 * time.Second
 	connectionCircuitWindow        = 10 * time.Second
@@ -60,7 +61,7 @@ type MemoryGrowthAuthenticator interface {
 }
 
 type MemoryGrowthRuntime interface {
-	GrowMemoryBy(ctx context.Context, boxID string, deltaMiB int) (sdkboxlite.BoxInfo, error)
+	GrowMemoryTo(ctx context.Context, boxID string, targetMiB int) (blclient.MemoryGrowthResult, error)
 	ShrinkMemoryTo(ctx context.Context, boxID string, targetMiB int) (sdkboxlite.BoxInfo, error)
 	RunningBoxMetrics(ctx context.Context, boxID string) (*sdkboxlite.BoxInfo, *sdkboxlite.BoxMetrics, error)
 }
@@ -116,6 +117,7 @@ type guestSession struct {
 	resizeQueue        []resizeBatch
 	queuedRequests     int
 	resizeWorkerQueued bool
+	disconnected       bool
 	lastRequestID      uint64
 }
 
@@ -299,12 +301,11 @@ func (s *MemoryGrowthServer) serveGuest(ctx context.Context, conn net.Conn) {
 	s.sessionsMu.Unlock()
 	s.log.InfoContext(ctx, "Guest memory resize session connected", "boxId", hello.BoxID, "slotId", session.slotID)
 	defer func() {
-		s.sessionsMu.Lock()
-		if current := s.sessions[hello.BoxID]; current == session && current.slotID == session.slotID {
-			delete(s.sessions, hello.BoxID)
-		}
-		s.sessionsMu.Unlock()
 		_ = conn.Close()
+		session.resizeQueueMu.Lock()
+		session.disconnected = true
+		session.resizeQueueMu.Unlock()
+		s.releaseIdleSession(session)
 	}()
 	if info, _, err := s.boxlite.RunningBoxMetrics(ctx, hello.BoxID); err == nil && info != nil && info.MemoryMiB > 0 {
 		session.memoryMiB = uint32(info.MemoryMiB)
@@ -331,7 +332,7 @@ func (s *MemoryGrowthServer) serveGuest(ctx context.Context, conn net.Conn) {
 			continue
 		}
 		if request.Type == "shrink" && request.TargetMemoryMiB <= 0 {
-			_ = writeGuestResponse(conn, session, guestResponse{Type: "result", ErrorCode: "INVALID_TARGET", Error: "target_memory_mib must be positive"})
+			_ = writeGuestResponse(conn, session, guestResponse{Type: "result", RequestID: request.RequestID, ErrorCode: "INVALID_TARGET", Error: "target_memory_mib must be positive"})
 			continue
 		}
 		if request.BaseMemoryMiB == 0 || request.BaseMemoryMiB > maxMemorySpecMiB {
@@ -372,6 +373,21 @@ func (s *MemoryGrowthServer) serveGuest(ctx context.Context, conn net.Conn) {
 	}
 	if err := scanner.Err(); err != nil && ctx.Err() == nil && !errors.Is(err, io.EOF) {
 		s.log.WarnContext(ctx, "Guest memory growth session ended", "boxId", hello.BoxID, "error", err)
+	}
+}
+
+// Keep the Box slot until every accepted resize has finished, even on EOF.
+func (s *MemoryGrowthServer) releaseIdleSession(session *guestSession) {
+	session.resizeQueueMu.Lock()
+	idle := session.disconnected && !session.resizeWorkerQueued
+	session.resizeQueueMu.Unlock()
+	if !idle {
+		return
+	}
+	s.sessionsMu.Lock()
+	defer s.sessionsMu.Unlock()
+	if s.sessions[session.boxID] == session {
+		delete(s.sessions, session.boxID)
 	}
 }
 
@@ -546,7 +562,7 @@ func (s *MemoryGrowthServer) acceptResize(ctx context.Context, session *guestSes
 	}
 	session.lastRequestID = request.RequestID
 	responseWriteStartedAt := time.Now()
-	err := json.NewEncoder(session.conn).Encode(guestResponse{
+	err := encodeGuestResponse(session.conn, guestResponse{
 		Type:      "accepted",
 		RequestID: request.RequestID,
 		OK:        true,
@@ -565,6 +581,7 @@ func (s *MemoryGrowthServer) acceptResize(ctx context.Context, session *guestSes
 }
 
 func (s *MemoryGrowthServer) processSessionResizeQueue(ctx context.Context, session *guestSession) {
+	defer s.releaseIdleSession(session)
 	session.resizeMu.Lock()
 	defer session.resizeMu.Unlock()
 
@@ -699,7 +716,7 @@ func (s *MemoryGrowthServer) processResizeLocked(job resizeJob) guestResponse {
 			job.session.memoryMiB = job.request.BaseMemoryMiB
 		}
 		// Absolute expansion targets remain useful even when their base sample
-		// is stale: Runner applies the target against its current session size.
+		// is stale: Runner checks the live allocation on every attempt.
 		// Keep stale-base suppression for legacy delta requests and for shrinks.
 		staleLegacyExpansion := operation == "expand" && job.request.TargetMemoryMiB == 0
 		if job.session.memoryMiB > 0 && job.request.BaseMemoryMiB < job.session.memoryMiB &&
@@ -730,69 +747,22 @@ func (s *MemoryGrowthServer) processResizeLocked(job resizeJob) guestResponse {
 		s.enqueueResizeAudit(job, beforeMemoryMiB, info.MemoryMiB, "", true)
 		return guestResponse{Type: "result", RequestID: job.request.RequestID, OK: true, MemoryMiB: info.MemoryMiB}
 	}
-	if job.request.TargetMemoryMiB > 0 {
-		currentMemoryMiB := int(job.session.memoryMiB)
-		targetMemoryMiB := job.request.TargetMemoryMiB
-		if targetMemoryMiB <= currentMemoryMiB {
-			return guestResponse{
-				Type:      "result",
-				RequestID: job.request.RequestID,
-				OK:        true,
-				MemoryMiB: currentMemoryMiB,
-			}
+	// Translate legacy deltas once, before any retries. Never suppress an
+	// absolute request using a session baseline that a host resize can stale.
+	if job.request.TargetMemoryMiB == 0 {
+		remaining := maxMemorySpecMiB - beforeMemoryMiB
+		if remaining <= 0 {
+			return guestResponse{Type: "result", RequestID: job.request.RequestID, OK: true, MemoryMiB: beforeMemoryMiB}
 		}
-		deltaMiB := targetMemoryMiB - currentMemoryMiB
-		job.request.TargetMemoryMiB = targetMemoryMiB
-		job.request.DeltaMiB = deltaMiB
-		vmmStartedAt := time.Now()
-		s.log.DebugContext(job.ctx, "Runner started BoxLite memory growth",
-			"boxId", boxID,
-			"slotId", job.session.slotID,
-			"requestIds", job.requestIDs,
-			"beforeMemoryMiB", currentMemoryMiB,
-			"targetMemoryMiB", targetMemoryMiB,
-			"deltaMiB", deltaMiB,
-		)
-		info, err := s.growMemoryWithRetry(job.ctx, boxID, deltaMiB)
-		vmmDurationMs := time.Since(vmmStartedAt).Milliseconds()
-		s.log.DebugContext(job.ctx, "Runner BoxLite memory growth call completed",
-			"boxId", boxID,
-			"slotId", job.session.slotID,
-			"requestIds", job.requestIDs,
-			"duration_ms", vmmDurationMs,
-			"success", err == nil,
-			"resultMemoryMiB", info.MemoryMiB,
-		)
-		if err != nil {
-			code := "RESIZE_FAILED"
-			if errors.Is(err, blclient.ErrMemoryCapacityReached) {
-				code = "CAPACITY_REACHED"
-			}
-			s.enqueueResizeAudit(job, beforeMemoryMiB, info.MemoryMiB, code, false)
-			return guestResponse{Type: "result", RequestID: job.request.RequestID, ErrorCode: code, Error: err.Error()}
-		}
-		if info.MemoryMiB > 0 && uint64(info.MemoryMiB) <= uint64(^uint32(0)) {
-			job.session.memoryMiB = uint32(info.MemoryMiB)
-		}
-		s.log.DebugContext(job.ctx, "Guest memory growth completed", "boxId", boxID, "requestId", job.request.RequestID, "baseMemoryMiB", job.request.BaseMemoryMiB, "targetMemoryMiB", targetMemoryMiB, "deltaMiB", deltaMiB, "memoryMiB", info.MemoryMiB)
-		s.enqueueResizeAudit(job, beforeMemoryMiB, info.MemoryMiB, "", true)
-		return guestResponse{
-			Type:      "result",
-			RequestID: job.request.RequestID,
-			OK:        true,
-			MemoryMiB: info.MemoryMiB,
-		}
+		job.request.TargetMemoryMiB = beforeMemoryMiB + min(job.request.DeltaMiB, remaining)
 	}
-
-	deltaMiB := job.request.DeltaMiB
-	remainingMemoryMiB := maxMemorySpecMiB - beforeMemoryMiB
-	if remainingMemoryMiB <= 0 {
-		return guestResponse{Type: "result", RequestID: job.request.RequestID, OK: true, MemoryMiB: beforeMemoryMiB}
-	}
-	if deltaMiB > remainingMemoryMiB {
-		deltaMiB = remainingMemoryMiB
-	}
-	info, err := s.growMemoryWithRetry(job.ctx, boxID, deltaMiB)
+	started := time.Now()
+	info, err := s.growMemoryWithRetry(job.ctx, boxID, job.request.TargetMemoryMiB)
+	beforeMemoryMiB = info.BeforeMiB
+	s.log.DebugContext(job.ctx, "Runner BoxLite memory growth call completed",
+		"boxId", boxID, "slotId", job.session.slotID, "requestIds", job.requestIDs,
+		"targetMemoryMiB", job.request.TargetMemoryMiB, "duration_ms", time.Since(started).Milliseconds(),
+		"success", err == nil, "resultMemoryMiB", info.MemoryMiB)
 	if err != nil {
 		code := "RESIZE_FAILED"
 		if errors.Is(err, blclient.ErrMemoryCapacityReached) {
@@ -805,7 +775,10 @@ func (s *MemoryGrowthServer) processResizeLocked(job resizeJob) guestResponse {
 		job.session.memoryMiB = uint32(info.MemoryMiB)
 	}
 	s.log.DebugContext(job.ctx, "Guest memory growth completed", "boxId", boxID, "requestId", job.request.RequestID, "baseMemoryMiB", job.request.BaseMemoryMiB, "memoryMiB", info.MemoryMiB)
-	s.enqueueResizeAudit(job, beforeMemoryMiB, info.MemoryMiB, "", true)
+	// A replay that was already satisfied must not count as another growth.
+	if info.MemoryMiB > beforeMemoryMiB {
+		s.enqueueResizeAudit(job, beforeMemoryMiB, info.MemoryMiB, "", true)
+	}
 
 	return guestResponse{
 		Type:      "result",
@@ -863,12 +836,12 @@ func (s *MemoryGrowthServer) shrinkMemoryWithRetry(ctx context.Context, boxID st
 	return info, err
 }
 
-func (s *MemoryGrowthServer) growMemoryWithRetry(ctx context.Context, boxID string, deltaMiB int) (sdkboxlite.BoxInfo, error) {
-	var info sdkboxlite.BoxInfo
+func (s *MemoryGrowthServer) growMemoryWithRetry(ctx context.Context, boxID string, targetMiB int) (blclient.MemoryGrowthResult, error) {
+	var info blclient.MemoryGrowthResult
 	var err error
 	backoff := 25 * time.Millisecond
 	for attempt := 0; attempt <= maxResizeBusyRetries; attempt++ {
-		info, err = s.boxlite.GrowMemoryBy(ctx, boxID, deltaMiB)
+		info, err = s.boxlite.GrowMemoryTo(ctx, boxID, targetMiB)
 		if err == nil || !strings.Contains(err.Error(), resizeDatabaseBusyMessage) || attempt == maxResizeBusyRetries {
 			return info, err
 		}
@@ -876,7 +849,7 @@ func (s *MemoryGrowthServer) growMemoryWithRetry(ctx context.Context, boxID stri
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return sdkboxlite.BoxInfo{}, ctx.Err()
+			return blclient.MemoryGrowthResult{}, ctx.Err()
 		case <-timer.C:
 		}
 		backoff = min(backoff*2, 400*time.Millisecond)
@@ -889,7 +862,19 @@ func writeGuestResponse(conn net.Conn, session *guestSession, response guestResp
 		session.mu.Lock()
 		defer session.mu.Unlock()
 	}
-	return json.NewEncoder(conn).Encode(response)
+	return encodeGuestResponse(conn, response)
+}
+
+// The caller holds session.mu for all writes on an authenticated connection.
+func encodeGuestResponse(conn net.Conn, response guestResponse) error {
+	err := conn.SetWriteDeadline(time.Now().Add(guestWriteTimeout))
+	if err == nil {
+		err = json.NewEncoder(conn).Encode(response)
+	}
+	if err != nil {
+		_ = conn.Close()
+	}
+	return err
 }
 
 func (s *MemoryGrowthServer) auditWorker(ctx context.Context) {
@@ -922,14 +907,17 @@ func (s *MemoryGrowthServer) auditResize(ctx context.Context, event resizeAuditE
 		// make a healthy expansion look like low utilization by construction.
 		denominatorMiB = event.beforeMemoryMiB
 	}
+	if event.operation == "shrink" && event.operationSucceeded && event.resultMemoryMiB > 0 {
+		denominatorMiB = event.resultMemoryMiB
+	}
 	usage := float64(metrics.MemoryBytes) / float64(denominatorMiB*1024*1024)
 	mismatch := false
 	switch event.operation {
 	case "expand":
 		mismatch = event.operationSucceeded && usage < minExpansionAuditUsage
 	case "shrink":
-		if event.operationSucceeded && event.targetMemoryMiB > 0 {
-			mismatch = float64(metrics.MemoryBytes)/float64(event.targetMemoryMiB*1024*1024) > maxShrinkAuditUsage
+		if event.operationSucceeded {
+			mismatch = usage > maxShrinkAuditUsage
 		} else if event.errorCode == "USAGE_TOO_HIGH" {
 			mismatch = usage > severeShrinkAuditUsage
 		}
