@@ -62,29 +62,45 @@ export class CiNativeWorkers {
     if (!this.store.app) return { items: [], total: 0, page, totalPages: 0 }
     const { rows, total } = await this.store.transaction(async (tx, state) => {
       await this.store.root(state)
-      // Old markers can lack a tenant. Always verify ownership against the immutable scope.
-      // The Box and its ledger commit together, before the worker can record the Box ID.
-      // The fixed worker prefix lets PostgreSQL estimate the size of the per-scope ranges.
-      const orgBoxes = `WITH active_scopes AS MATERIALIZED (
+      // Table-wide NULL statistics include historical rows. Spell out both index ranges
+      // so PostgreSQL can cost the tagged and untagged probes separately.
+      const orgBoxes = `WITH markers AS MATERIALIZED (
+        SELECT record_key FROM ci_listener_state
+        WHERE namespace=$1 AND record_key LIKE 'active-scope/%'
+          AND active_scope_organization IS NOT NULL AND active_scope_organization=$5::uuid::text
+        UNION ALL
+        (SELECT record_key FROM ci_listener_state
+         WHERE namespace=$1 AND record_key LIKE 'active-scope/%' AND active_scope_organization IS NULL
+         -- Seek the NULL group in index order. Every untagged marker ties for first place.
+         ORDER BY active_scope_organization FETCH FIRST 1 ROW WITH TIES)
+      ), active_scopes AS MATERIALIZED (
         SELECT 'scope/' || split_part(a.record_key,'/',2) AS scope_key,
                'active-worker/' || split_part(a.record_key,'/',2) || '/' AS prefix
-        FROM ci_listener_state a
-        WHERE a.namespace=$1 AND a.record_key LIKE 'active-scope/%'
-          AND (a.active_scope_organization=$5::uuid::text OR a.active_scope_organization IS NULL)
-          AND (SELECT s.payload->'scope'->>'organization' FROM ci_listener_state s
+        FROM markers a
+        WHERE (SELECT s.payload->'scope'->>'organization' FROM ci_listener_state s
                WHERE s.namespace=$1 AND s.record_key='scope/' || split_part(a.record_key,'/',2))=$5::uuid::text
       ), active_workers AS MATERIALIZED (
         SELECT s.scope_key, 'box-native/' || split_part(w.record_key,'/',3) AS ledger_key
-        FROM active_scopes s JOIN ci_listener_state w
-          ON w.namespace=$1 AND w.record_key LIKE 'active-worker/%'
+        FROM active_scopes s CROSS JOIN LATERAL (
+          SELECT w.record_key FROM ci_listener_state w
+          WHERE w.namespace=$1 AND w.record_key LIKE 'active-worker/%'
             AND w.record_key>=s.prefix AND w.record_key<s.prefix || chr(127)
+          -- Prevent PostgreSQL from flattening the per-scope range into a namespace-wide join.
+          OFFSET 0
+        ) w
       ), org_boxes AS MATERIALIZED (
-        SELECT (SELECT l.payload->>'box' FROM ci_listener_state l
-                WHERE l.namespace=$1 AND l.record_key=w.ledger_key AND l.schema_version=1
-                  AND l.payload->>'scope'=w.scope_key) AS id
+        SELECT DISTINCT (
+          SELECT l.payload->>'box' FROM ci_listener_state l
+          WHERE l.namespace=$1 AND l.record_key=w.ledger_key AND l.schema_version=1
+            AND l.payload->>'scope'=w.scope_key
+        ) AS id
         FROM active_workers w)`
-      const matchingBoxes = `FROM box b
-        WHERE b."organizationId"=$2 AND b.state<>$3 AND b.id IN (SELECT id FROM org_boxes)
+      // Probe each distinct ledger ID once. LIMIT 1 reflects the unique Box key and keeps
+      // PostgreSQL from scanning all Boxes when it overestimates the worker count.
+      const matchingBoxes = `FROM org_boxes o CROSS JOIN LATERAL (
+          SELECT b.* FROM box b WHERE b.id=o.id LIMIT 1
+        ) b
+        WHERE b."organizationId"=$2 AND b.state<>$3
         AND strpos(lower(b.name),lower($4))>0`
       // $2 is the Box organization (uuid column); $5 rebinds the same value for
       // the ledger's text comparison. One shared parameter would let PostgreSQL

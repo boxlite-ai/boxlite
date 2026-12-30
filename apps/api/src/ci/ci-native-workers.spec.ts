@@ -229,9 +229,9 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     journal = new ExecutionJournal(store.state)
     lease = (await store.state.acquire(randomUUID(), workerTestTimeoutMs))!
   })
-  async function prepared() {
-    await store.applications().define(lease, scope(), app)
-    const allocation = await journal.reserve(lease, scopeKey(scope()), null, testCapacity({ account: 4, tenant: 4 }), {
+  async function prepared(target = scope()) {
+    await store.applications().define(lease, target, app)
+    const allocation = await journal.reserve(lease, scopeKey(target), null, testCapacity({ account: 4, tenant: 4 }), {
       labels: ['boxlite'],
       scaleSet: 9,
     })
@@ -241,7 +241,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
       effect: { id: randomUUID(), kind: 'box-create' },
     })
     const config = { name: row.value.name, image: 'runner:test', cpus: 2, memoryMiB: 2048, entrypoint: ['/runner'] }
-    return { row, config, host: workers.open(scope(), lease) }
+    return { row, config, host: workers.open(target, lease) }
   }
   async function created() {
     const value = await prepared(),
@@ -891,15 +891,30 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     'keeps old active markers visible without writing them from the list (%j)',
     async (payload) => {
       const { box } = await created()
-      const key = 'active-' + scopeKey(scope())
-      const [marker] = await store.state.read([key])
-      const [untagged] = await store.state.commit(lease, [{ key, expected: marker.version, payload }])
-      expect(await workers.list(org, 1, 25)).toMatchObject({ items: [{ id: box.box_id }], total: 1 })
-      expect(await store.state.read([key])).toEqual([untagged])
+      // Both generations can have outstanding Boxes during recovery.
+      const next = { ...scope(), generation: 2 }
+      await db.query('UPDATE ci_installation_binding SET generation=2')
+      const { host, config } = await prepared(next)
+      const second = await host.create(config)
+      const keys = [scope(), next].map((s) => 'active-' + scopeKey(s))
+      const markers = await store.state.read(keys)
+      const untagged = await store.state.commit(
+        lease,
+        markers.map(({ key, version }) => ({ key, expected: version, payload })),
+      )
+      const expected = {
+        items: expect.arrayContaining([box, second].map((b) => expect.objectContaining({ id: b.box_id }))),
+        total: 2,
+      }
+      expect(await workers.list(org, 1, 25)).toMatchObject(expected)
+      expect(new Set(await store.state.read(keys))).toEqual(new Set(untagged))
       await journal.activeScopes(lease)
-      const [repaired] = await store.state.read([key])
-      expect(repaired.payload).toEqual({ active: 1, organization: org })
-      expect(await workers.list(org, 1, 25)).toMatchObject({ items: [{ id: box.box_id }], total: 1 })
+      const repaired = await store.state.read(keys)
+      expect(repaired.map((marker) => marker.payload)).toEqual([
+        { active: 1, organization: org },
+        { active: 1, organization: org },
+      ])
+      expect(await workers.list(org, 1, 25)).toMatchObject(expected)
     },
   )
   it('checks the original scope even if the marker and the Box point to a different organization', async () => {
@@ -912,7 +927,10 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     await db.getRepository(Box).update(box.box_id, { organizationId: foreign })
     expect(await workers.list(foreign, 1, 25)).toMatchObject({ items: [], total: 0 })
   })
-  it('bounds runner page and count reads by organization while the Box ID is still pending in the journal', async () => {
+  it.each([
+    { scopes: 3000, history: 10000 },
+    { scopes: 500, history: 100000 },
+  ])('bounds runner page and count reads ($scopes scopes, $history retired)', async ({ scopes, history }) => {
     const { host, config } = await prepared()
     const box = await host.create(config)
     // Overestimating the active workers can make PostgreSQL scan the organization's entire Box inventory.
@@ -928,19 +946,20 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
       `INSERT INTO ci_listener_state(namespace,record_key,record_version,schema_version,payload)
        SELECT namespace,'box-native/'||md5(n::text),gen_random_uuid(),schema_version,
               payload||jsonb_build_object('box',left(md5(n::text),12))
-       FROM ci_listener_state CROSS JOIN generate_series(1,10000) n
+       FROM ci_listener_state CROSS JOIN generate_series(1,$3::int) n
        WHERE namespace=$1 AND record_key=$2`,
-      [store.namespace, 'box-native/' + config.name.slice(7)],
+      [store.namespace, 'box-native/' + config.name.slice(7), history],
     )
-    // Other organizations share the namespace. Their tagged scopes should need no ownership lookups.
+    // Each allocation creates both a scope marker and a worker. Their ratio to history affects both plans.
     await db.query(
       `INSERT INTO ci_listener_state(namespace,record_key,record_version,schema_version,payload,active_scope_organization)
-       SELECT $1,k,gen_random_uuid(),1,p,organization FROM generate_series(1,3000) n
+       SELECT $1,k,gen_random_uuid(),1,p,organization FROM generate_series(1,$3::int) n
        CROSS JOIN LATERAL (VALUES
          ('active-scope/'||md5(n::text),jsonb_build_object('active',1,'organization',$2::text),$2::text),
+         ('active-worker/'||md5(n::text)||'/'||md5('w'||n),jsonb_build_object('worker','worker/'||md5('w'||n)),NULL),
          ('scope/'||md5(n::text),jsonb_build_object('scope',jsonb_build_object('organization',$2::text)),NULL)
        ) AS other(k,p,organization)`,
-      [store.namespace, randomUUID()],
+      [store.namespace, randomUUID(), scopes],
     )
     await db.query('ANALYZE ci_listener_state')
     await db.query('ANALYZE box')

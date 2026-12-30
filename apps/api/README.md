@@ -4124,15 +4124,22 @@ transaction validates scope and allocation records without borrowing a leader le
 broken references or provider failures return errors rather than a zero/unlimited guess.
 Owner writes retain the existing PATCH settings endpoint and authority checks.
 
-The list uses a [partial index](src/migrations/README.md#hosted-ci-runner-inventory)
-to find active scopes in the hosted namespace for the requested BoxLite
-organization. It also checks markers with a null `active_scope_organization` until
+The list probes the [partial index](src/migrations/README.md#hosted-ci-runner-inventory)
+separately for the requested BoxLite organization and for untagged markers in the
+hosted namespace. Historical rows skew the table-wide null fraction.
+
+Ordering the null branch by `active_scope_organization` lets PostgreSQL seek that
+group directly. Every null ties, so `WITH TIES` keeps all untagged markers until
 the [Listener fills them](../libs/ci-listener/README.md#conditional-admission-writes).
 
 The read-only list verifies each candidate's original scope
 before reading the worker range through the `(namespace, record_key)` primary key.
 The fixed `active-worker/%` prefix helps PostgreSQL estimate the number of workers.
 The lower and upper bounds select only workers in the verified scope.
+
+The query keeps each worker range tied to its scope and looks up each distinct
+ledger Box ID by primary key. This avoids scanning unrelated Boxes when other
+organizations have many active workers.
 
 ```text
 active-scope/<scope> (organization or NULL) → scope/<scope> → check original organization
