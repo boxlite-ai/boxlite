@@ -21,13 +21,17 @@ function evaluate(expression: string, context: any): any {
     .replace(/\.([a-zA-Z_][\w]*-[\w-]+)/g, '["$1"]'), context, { timeout: 1000 })
 }
 
-function context(event: string, draft = false, selected = true) {
+const macosOptionalJobs = ['rust-macos-optional', 'go-darwin-arm64-optional', 'python-macos-optional', 'node-macos-optional']
+
+function context(event: string, draft = false, selected = true, release = false) {
   const github = { event_name: event, event: { pull_request: { draft } }, ref: 'refs/pull/42/merge' }
   const filter = Object.fromEntries([...sdkSuites, 'api', 'setup', 'infra'].map((suite) => [suite, String(selected)]))
   const spec = workflow().jobs.changes.outputs
   const outputs = Object.fromEntries([...sdkSuites, 'api', 'setup'].map((suite) => [suite,
     String(evaluate(spec[suite], { github, steps: { filter: { outputs: filter } } }))]))
   outputs.infra = String(selected)
+  outputs['macos-optional'] = String(evaluate(spec['macos-optional'],
+    { github, steps: { release: { outputs: { 'is-release': event === 'pull_request' ? String(release) : '' } } } }))
   return { github, cancelled: () => false, needs: { changes: { result: 'success', outputs } } }
 }
 
@@ -107,7 +111,11 @@ test('Go and Rust selection follows the artifacts each suite uses', () => {
   ctx.needs.changes.outputs.rust = 'false'
   const native = Object.entries<any>(jobs).filter(([id]) => id.startsWith('build-test-') || id === 'go' || id.startsWith('go-'))
   for (const [id, job] of native) {
-    assert.equal(evaluate(job.if, ctx), true, id)
+    assert.equal(evaluate(job.if, ctx), id !== 'go-darwin-arm64', id)
+  }
+  const release = context('pull_request', false, true, true)
+  for (const [id, job] of native) {
+    assert.equal(evaluate(job.if, release), id !== 'go-darwin-arm64-optional', id)
   }
   ctx.needs.changes.outputs.rust = 'true'
   ctx.needs.changes.outputs.go = 'false'
@@ -219,6 +227,53 @@ test('the required conclusion propagates infrastructure regression failures', ()
     const run = spawnSync('bash', ['-eo', 'pipefail', '-c', script], { encoding: 'utf8', timeout: 10_000 })
     assert.equal(run.error, undefined)
     assert.equal(run.status === 0, result === 'success' || result === 'skipped', run.stderr)
+  }
+})
+
+test('an ordinary PR runs macOS tests outside the required conclusion', () => {
+  const { jobs } = workflow()
+  const gated = { 'rust-macos': 'rust-macos-optional', 'go-darwin-arm64': 'go-darwin-arm64-optional',
+    python: 'python-macos-optional', node: 'node-macos-optional' }
+  assert.deepEqual(Object.values(gated), macosOptionalJobs)
+  const needs = (id: string) => [jobs[id].needs].flat()
+  for (const [required, optional] of Object.entries(gated)) {
+    assert.ok(jobs['test-conclusion'].needs.includes(required), required)
+    assert.ok(!jobs['test-conclusion'].needs.includes(optional), optional + ' must not gate')
+    assert.deepEqual(jobs[optional].steps, jobs[required].steps, optional)
+    assert.deepEqual(needs(optional), needs(required), optional)
+    assert.equal(jobs[optional]['continue-on-error'], undefined, optional + ' must report its own failure')
+    assert.match(jobs[optional].name, /, optional\)$/)
+  }
+  const selected = (id: string, ctx: object) => evaluate(jobs[id].if, ctx)
+  const ordinary = context('pull_request')
+  for (const id of macosOptionalJobs) assert.equal(selected(id, ordinary), true, id)
+  for (const id of ['rust-macos', 'go-darwin-arm64']) assert.equal(selected(id, ordinary), false, id)
+  const unselected = context('pull_request', false, false)
+  for (const id of macosOptionalJobs) assert.equal(selected(id, unselected), false, id + ' follows the path filter')
+  const cases = [context('pull_request', false, true, true), context('push'), context('schedule'), context('workflow_dispatch')]
+  for (const ctx of cases) {
+    for (const id of macosOptionalJobs) assert.equal(selected(id, ctx), false, id + ' ' + ctx.github.event_name)
+    for (const id of ['rust-macos', 'go-darwin-arm64']) assert.equal(selected(id, ctx), true, id + ' ' + ctx.github.event_name)
+  }
+  const queue = context('merge_group')
+  for (const id of macosOptionalJobs) assert.equal(selected(id, queue), false, id + ' in the queue')
+})
+
+test('the PR release classifier decides whether macOS tests gate', () => {
+  const { changes } = workflow().jobs
+  const ids = changes.steps.map((step: any) => step.id)
+  const classify = changes.steps[ids.indexOf('release')]
+  assert.equal(classify.uses, './.github/actions/is-release-pr')
+  assert.ok(ids.indexOf('release') < ids.indexOf('queue'), 'steps after queue follow the queue plan')
+  for (const [event, runs] of [['pull_request', true], ['merge_group', false], ['push', false]] as const) {
+    assert.equal(evaluate(classify.if, { github: { event_name: event } }), runs, event)
+  }
+  for (const [event, release, optional] of [
+    ['pull_request', 'false', true], ['pull_request', 'true', false],
+    ['merge_group', '', false], ['push', '', false], ['schedule', '', false], ['workflow_dispatch', '', false],
+  ] as const) {
+    const ctx = { github: { event_name: event }, steps: { release: { outputs: { 'is-release': release } } } }
+    assert.equal(evaluate(changes.outputs['macos-optional'], ctx), optional, event + ' ' + release)
   }
 })
 

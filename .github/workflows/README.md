@@ -315,6 +315,28 @@ Keep the direct rule unless GitHub can enforce the trusted workflow source.
 Missing or failing CodeRabbit results must still block entry even if another job with
 the same name succeeds.
 
+### macOS tests on pull requests
+
+macOS tests gate a release PR and only report on every other PR.
+
+| Run | macOS test jobs | In `Test (conclusion)` |
+| --- | --- | --- |
+| Ordinary ready PR | `Rust`, `Go`, `Python` and `Node.js Tests (…, optional)` | No |
+| Release PR, its own runs and its queue entry | The regular jobs | Yes |
+| Main push, weekly and manual runs | The regular jobs | Yes |
+
+The `changes` job reads the PR title with the [release classifier](../actions/is-release-pr/action.yml) and sets `macos-optional` for an ordinary PR.
+The optional jobs then run the same steps as the regular macOS jobs, which skip.
+`Test (conclusion)` does not list the optional jobs, so it neither waits for a macOS runner nor fails with a macOS job.
+
+For example, a failed `Go Tests (darwin-arm64, optional)` shows red on the PR while `Test (conclusion)` stays green.
+A PR can therefore merge with a macOS failure, or before its macOS jobs finish.
+Check the optional jobs before merging a change that touches macOS behavior; the next main push or release PR is the gate.
+
+A title edit alone does not rerun Test. A PR retitled as a release keeps its last classification until its next push.
+The merge queue classifies the entry again and requires macOS for a release.
+macOS Clippy in Lint stays required on every PR.
+
 ### CI sampling in the merge queue
 
 All PRs enter the merge queue. Test and Lint share a [queue CI planner](../actions/plan-merge-queue-ci/action.yml).
@@ -501,7 +523,7 @@ Linux ARM64 and macOS ARM64 Go jobs download the same ARM64 guest and build thei
 Rerunning either Go job rebuilds those local inputs and reuses the guest artifact.
 
 If the x64 guest fails, both ARM64 hosts can still build and test using the shared ARM64 guest.
-The required Test conclusion includes each producer and test job.
+The required Test conclusion includes each producer and test job, except the [optional macOS jobs](#macos-tests-on-pull-requests) of an ordinary PR.
 
 When Rust is selected, the unit matrix and the Linux x64 guest build can start together.
 

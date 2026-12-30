@@ -39,13 +39,15 @@ test('Go tests wait for matching native inputs and the Rust matrix starts after 
   const targets = []
   for (const [id, job] of goJobs) {
     const target = platform(id)
-    targets.push(target)
+    const optional = id.endsWith('-optional')
+    if (!optional) targets.push(target)
     const x64 = target === 'linux-x64-gnu'
     const guest = x64 ? 'build-test-guest' : 'build-test-guest-arm64'
     assert.deepEqual(job.needs, ['changes', x64 ? 'build-test-runtime' : guest], target)
     assert.equal(jobs[guest].needs, 'changes')
     assert.equal(platform(guest), target === 'darwin-arm64' ? 'linux-arm64-gnu' : target)
-    for (const required of [id, guest]) assert.ok(jobs['test-conclusion'].needs.includes(required), required)
+    assert.equal(jobs['test-conclusion'].needs.includes(id), !optional, id)
+    assert.ok(jobs['test-conclusion'].needs.includes(guest), guest)
     if (!x64) {
       const transfers = job.steps.filter((step: any) => /actions\/(upload|download)-artifact@/.test(step.uses ?? ''))
       const sharedGuest = jobs[guest].steps.find((step: any) => step.uses?.startsWith('actions/upload-artifact@'))

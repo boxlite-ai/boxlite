@@ -120,6 +120,8 @@ jobs:
     outputs:
       run-ci: &run-ci ${{ github.event_name != 'merge_group' || steps.queue.outputs.run-queue-ci != 'false' }}
       is-release: ${{ steps.queue.outputs.is-release }}
+      # macOS tests report on an ordinary PR without gating `Test (conclusion)`.
+      macos-optional: &macos-optional ${{ github.event_name == 'pull_request' && steps.release.outputs.is-release != 'true' }}
       linux-platforms: ${{ steps.native.outputs.linux-platforms }}
       linux-x64: ${{ steps.native.outputs.linux-x64-gnu }}
       linux-arm64: ${{ steps.native.outputs.linux-arm64-gnu }}
@@ -128,6 +130,8 @@ jobs:
       artifact-retention-days: ${{ steps.config.outputs.artifact-retention-days }}
       python-test-matrix: ${{ steps.native.outputs.python-test-matrix }}
       node-test-matrix: ${{ steps.native.outputs.node-test-matrix }}
+      python-macos-matrix: ${{ steps.native.outputs.python-macos-matrix }}
+      node-macos-matrix: ${{ steps.native.outputs.node-macos-matrix }}
       rust: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.rust == 'true' }}
       python: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.python == 'true' }}
       node: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.node == 'true' }}
@@ -144,6 +148,9 @@ jobs:
       nix: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.nix == 'true' }}
     steps:
       - uses: actions/checkout@v5
+      - id: release
+        if: github.event_name == 'pull_request'
+        uses: ./.github/actions/is-release-pr
       - id: queue
         if: github.event_name == 'merge_group'
         uses: ./.github/actions/plan-merge-queue-ci
@@ -410,15 +417,20 @@ jobs:
           PYTHON_MATRIX: ${{ steps.config.outputs.python-test-matrix }}
           NODE_MATRIX: ${{ steps.config.outputs.node-test-matrix }}
           IS_RELEASE: ${{ steps.queue.outputs.is-release }}
+          MACOS_OPTIONAL: *macos-optional
         run: |
           jq -nr '
             def linux: .target | startswith("linux-");
-            def sdk: fromjson | if env.IS_RELEASE == "false" then map(select(.platform | linux)) else . end;
+            def gated: env.IS_RELEASE == "false" or env.MACOS_OPTIONAL == "true";
+            def sdk: fromjson | if gated then map(select(.platform | linux)) else . end;
+            def macos: fromjson | if env.MACOS_OPTIONAL == "true" then map(select(.platform | linux | not)) else [] end;
             (env.PLATFORMS | fromjson) as $platforms |
             ($platforms[] | "\(.target)=\([.] | tojson)"),
             "linux-platforms=\($platforms | map(select(linux)) | tojson)",
             "python-test-matrix=\(env.PYTHON_MATRIX | sdk | tojson)",
-            "node-test-matrix=\(env.NODE_MATRIX | sdk | tojson)"
+            "node-test-matrix=\(env.NODE_MATRIX | sdk | tojson)",
+            "python-macos-matrix=\(env.PYTHON_MATRIX | macos | tojson)",
+            "node-macos-matrix=\(env.NODE_MATRIX | macos | tojson)"
           ' >> "$GITHUB_OUTPUT"
 
   infra:
@@ -785,11 +797,23 @@ jobs:
     needs: changes
     if: >-
       ${{ needs.changes.outputs.is-release == 'true' ||
-          (github.event_name != 'merge_group' && needs.changes.outputs.rust == 'true') }}
+          (github.event_name != 'merge_group' && needs.changes.outputs.rust == 'true' &&
+           needs.changes.outputs.macos-optional != 'true') }}
     runs-on: ${{ matrix.platform.os }}
-    strategy:
+    strategy: &darwin-arm64-platform
       matrix:
         platform: ${{ fromJSON(needs.changes.outputs.darwin-arm64) }}
+    permissions: *coverage-permissions
+    steps: *rust-test-steps
+
+  # The optional macOS jobs run the gated jobs' steps on an ordinary PR.
+  # `Test (conclusion)` leaves them out, so it neither waits for them nor fails with them.
+  rust-macos-optional:
+    name: Rust Tests (darwin-arm64, optional)
+    needs: changes
+    if: ${{ needs.changes.outputs.rust == 'true' && needs.changes.outputs.macos-optional == 'true' }}
+    runs-on: ${{ matrix.platform.os }}
+    strategy: *darwin-arm64-platform
     permissions: *coverage-permissions
     steps: *rust-test-steps
 
@@ -888,10 +912,8 @@ jobs:
       matrix:
         include: ${{ fromJson(needs.changes.outputs.python-test-matrix) }}
 
-    permissions:
-      contents: read
-      id-token: write
-    steps:
+    permissions: *coverage-permissions
+    steps: &python-test-steps
       - name: Checkout code
         uses: actions/checkout@v5
 
@@ -914,6 +936,18 @@ jobs:
           disable_search: true
           fail_ci_if_error: true
 
+  python-macos-optional:
+    name: Python Tests (${{ matrix.platform.target }} / Python ${{ matrix.python-version }}, optional)
+    needs: changes
+    if: ${{ needs.changes.outputs.python == 'true' && needs.changes.outputs.macos-optional == 'true' }}
+    runs-on: ${{ matrix.platform.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.changes.outputs.python-macos-matrix) }}
+    permissions: *coverage-permissions
+    steps: *python-test-steps
+
   # Node.js SDK unit tests
   node:
     name: Node.js Tests (${{ matrix.platform.target }} / Node ${{ matrix.node-version }})
@@ -925,10 +959,8 @@ jobs:
       matrix:
         include: ${{ fromJson(needs.changes.outputs.node-test-matrix) }}
 
-    permissions:
-      contents: read
-      id-token: write
-    steps:
+    permissions: *coverage-permissions
+    steps: &node-test-steps
       - name: Checkout code
         uses: actions/checkout@v5
 
@@ -974,6 +1006,18 @@ jobs:
           use_oidc: true
           disable_search: true
           fail_ci_if_error: true
+
+  node-macos-optional:
+    name: Node.js Tests (${{ matrix.platform.target }} / Node ${{ matrix.node-version }}, optional)
+    needs: changes
+    if: ${{ needs.changes.outputs.node == 'true' && needs.changes.outputs.macos-optional == 'true' }}
+    runs-on: ${{ matrix.platform.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.changes.outputs.node-macos-matrix) }}
+    permissions: *coverage-permissions
+    steps: *node-test-steps
 
   secret-server-postgres:
     name: Secret Server PostgreSQL integration
@@ -1132,12 +1176,20 @@ jobs:
     name: Go Tests (darwin-arm64)
     needs: [changes, build-test-guest-arm64]
     if: >-
-      ${{ needs.changes.outputs.go == 'true' &&
+      ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.macos-optional != 'true' &&
           (github.event_name != 'merge_group' || needs.changes.outputs.is-release == 'true') }}
     runs-on: ${{ matrix.platform.os }}
-    strategy:
-      matrix:
-        platform: ${{ fromJSON(needs.changes.outputs.darwin-arm64) }}
+    strategy: *darwin-arm64-platform
+    permissions: *coverage-permissions
+    env: *firmware-cache
+    steps: *arm-go-steps
+
+  go-darwin-arm64-optional:
+    name: Go Tests (darwin-arm64, optional)
+    needs: [changes, build-test-guest-arm64]
+    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.macos-optional == 'true' }}
+    runs-on: ${{ matrix.platform.os }}
+    strategy: *darwin-arm64-platform
     permissions: *coverage-permissions
     env: *firmware-cache
     steps: *arm-go-steps
@@ -1570,6 +1622,7 @@ jobs:
   # Single required status check for branch protection / merge queue.
   # Report queue cancellations and require successful macOS tests for release entries.
   # NOTE: keep `needs` in sync with the jobs above when adding/removing jobs.
+  # The `*-optional` macOS jobs stay out, so an ordinary PR never waits for them.
   test-conclusion:
     # GitHub may display the raw expression when skipping this job.
     # The required check name is published only when tests are eligible to run.
