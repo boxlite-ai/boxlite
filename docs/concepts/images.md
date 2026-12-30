@@ -118,6 +118,18 @@ flight, and a completed flight does not change how later requests use the cache.
   manifest share that parsed config. Local OCI bundles read their config from
   the bundle instead.
 
+For a new disk using a full reference such as
+`docker.io/library/alpine@sha256:<64 hex digits>`, an exact verified-cache hit
+uses a nonblocking read before parsing the reference or preparing a shared pull.
+It retrieves the manifest and blob storage together, then builds the image
+handle after releasing the lock. A busy lock or cache miss follows the usual
+resolution path, including its cache recheck inside the shared pull.
+Short references still follow registry search order, and tags still refresh.
+
+Verified manifests are immutable shared `Arc` values. The cache, waiting pulls,
+and image handles reuse their layer metadata, DiffIDs and strings without deep
+copies. Warm reads still update the existing 128-entry cache's LRU order.
+
 Through the image store, removing or replacing an index entry invalidates its
 in-memory entry and any cached references that depend on it as a digest alias.
 When a cached layer is missing or fails verification during a lookup or pull,

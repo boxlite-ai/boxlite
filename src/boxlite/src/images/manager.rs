@@ -147,7 +147,17 @@ impl ImageManager {
         &self.store
     }
 
-    async fn image_object(&self, image_ref: &str, manifest: ImageManifest) -> ImageObject {
+    /// Read an exact, verified fixed reference without preparing a pull.
+    pub(crate) fn verified_fixed(&self, image_ref: &str) -> Option<ImageObject> {
+        let (manifest, storage) = self.store.verified_fixed(image_ref)?;
+        Some(ImageObject::new(
+            image_ref.to_owned(),
+            manifest,
+            BlobSource::Store(StoreBlobSource::new(storage)),
+        ))
+    }
+
+    async fn image_object(&self, image_ref: &str, manifest: Arc<ImageManifest>) -> ImageObject {
         let storage = self.store.storage().await;
         let blob_source = BlobSource::Store(StoreBlobSource::new(storage));
         ImageObject::new(image_ref.to_string(), manifest, blob_source)

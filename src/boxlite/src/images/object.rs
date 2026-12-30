@@ -32,7 +32,7 @@ pub struct ImageObject {
     reference: String,
 
     /// Manifest with layer information
-    manifest: ImageManifest,
+    manifest: Arc<ImageManifest>,
 
     /// Source of blobs with source-specific caching
     blob_source: BlobSource,
@@ -53,10 +53,14 @@ pub struct ResolvedImage {
 
 impl ImageObject {
     /// Create new ImageObject (internal use only)
-    pub(super) fn new(reference: String, manifest: ImageManifest, blob_source: BlobSource) -> Self {
+    pub(super) fn new(
+        reference: String,
+        manifest: impl Into<Arc<ImageManifest>>,
+        blob_source: BlobSource,
+    ) -> Self {
         Self {
             reference,
-            manifest,
+            manifest: manifest.into(),
             blob_source,
         }
     }
