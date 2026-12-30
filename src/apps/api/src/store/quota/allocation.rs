@@ -56,9 +56,10 @@ impl Rounds {
             return Ok(Refresh::Authorization);
         }
         let epoch = round.parse::<u64>().map_err(|_| unavailable())?;
-        self.0
-            .run((control[0].clone(), version, epoch), complete(epoch))
-            .await
+        // Pass only a reference through Flights and OnceCell. The size of this
+        // future also affects lifecycle calls that skip redistribution.
+        let work = std::pin::pin!(complete(epoch));
+        self.0.run((control[0].clone(), version, epoch), work).await
     }
 }
 
