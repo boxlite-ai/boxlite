@@ -367,7 +367,7 @@ async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failur
             .push_bind(row.image_size)
             .push_unseparated("::bigint");
     });
-    // Register images in (org_id, image_name) order in overlapping batches.
+    // The statement trigger groups only the inserts that won their operation ID.
     insert.push(
         ") AS v(box_id,org_id,operation_id)
          ORDER BY v.org_id, 25, v.operation_id
@@ -382,9 +382,9 @@ async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failur
                 if error
                     .as_database_error()
                     .and_then(|e| e.code())
-                    // A new name can also need the organization's quota lock.
-                    // Retry an aborted mixed batch as independent rows.
-                    .is_some_and(|c| c.starts_with("23") || c == "40P01")
+                    // Retry an aborted mixed batch as independent rows if
+                    // a deletion raced its catalog snapshot.
+                    .is_some_and(|c| c.starts_with("23") || c == "40P01" || c == "40001")
                 {
                     Failure::RejectedRow
                 } else {

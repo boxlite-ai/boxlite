@@ -330,6 +330,19 @@ async fn catalog_upgrade_preserves_live_references_and_waits_for_real_digests() 
             "docker.io/acme/app"
         ]
     );
+    sqlx::raw_sql(
+        r#"INSERT INTO image ("organizationId",name)
+           SELECT org_id,image_name FROM box_lifecycle WHERE box_id='a';
+           INSERT INTO box_lifecycle (box_id,org_id,state,image_ref,image_name,image_tag)
+           SELECT 'f',org_id,'STARTED',image_ref,image_name,'latest' FROM box_lifecycle WHERE box_id='a';"#,
+    )
+    .execute(&mut *tx).await?;
+    let (protected, versions): (bool, i64) = sqlx::query_as(
+        "SELECT xmax::text=pg_current_xact_id()::text,(SELECT count(*) FROM image_version) FROM image",
+    )
+    .fetch_one(&mut *tx).await?;
+    assert!(protected);
+    assert_eq!(versions, 0);
     tx.rollback().await?;
     store.close().await;
     Ok(())

@@ -588,7 +588,9 @@ notifies other replicas in the background. An older query cannot repopulate
 the new generation. Expiry queries PostgreSQL;
 the registry is consulted for a tag only when the directory has no pin.
 
-The lifecycle write registers the winning Create in its transaction. The migration
+The lifecycle write groups successful inserts by organization, name and
+digest, updating each version once per batch. An existing image is
+protected against deletion even before its digest arrives. The migration
 recovers live references from the original Create responses, treating
 pre-catalog names as the literal repositories sent to the Runner. It
 does not infer historical tags or sizes. A late digest report must match
@@ -597,9 +599,13 @@ digest. A run that exits immediately retains its launch metadata. Failed launche
 and duplicate reports add no history. An existing name consumes no extra
 quota. Concurrent first pulls can pass admission together; the registrar
 checks `organization.image_count_limit` under lock and keeps any excess
-Box running without registering another name. Standalone pools without
-account tables use the Dashboard default of 20. A stopped Box still blocks
+Box running without registering another name. A stopped Box still blocks
 deletion of its image.
+
+**POC only:** When the `organization` table is absent, `catalog_limit`
+defaults to 20 images per organization and uses a transaction-scoped
+advisory lock per organization when registering new names. Revisit this
+fallback before production.
 
 Curated images do not consume organization quota. After scheduling, the
 API looks up the selected Runner's first successful digest for the exact

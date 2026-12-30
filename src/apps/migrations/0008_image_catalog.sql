@@ -53,11 +53,12 @@ BEGIN
     END IF;
 END $$;
 
--- Account tables belong to the Dashboard and can be absent in local fixtures.
 CREATE FUNCTION catalog_limit(org uuid, lock_org boolean) RETURNS integer
 LANGUAGE plpgsql AS $$
 DECLARE max_images integer;
 BEGIN
+    -- POC only: pools without the Dashboard organization table have no row
+    -- to protect the 20-image quota. Revisit this fallback before production.
     IF to_regclass('organization') IS NULL THEN
         IF lock_org THEN
             PERFORM pg_advisory_xact_lock(hashtextextended(org::text, 1));
@@ -104,59 +105,119 @@ FROM names n WHERE n.box_id=b.box_id AND length(n.normalized) BETWEEN 1 AND 255;
 CREATE INDEX box_live_image ON box_lifecycle (org_id, image_name, box_id)
     WHERE image_name IS NOT NULL AND state NOT IN ('DESTROYED', 'FAILED');
 
--- Register only committed winners. An insert that lost the operation ID
--- race, a failed launch and an identical late report cannot seed an alias.
-CREATE FUNCTION record_box_image() RETURNS trigger LANGUAGE plpgsql AS $$
+-- Only the successful inserts in a statement contribute to a batch.
+CREATE TYPE catalog_boot AS (
+    org uuid, name text, ref text, tag text, digest text, bytes bigint, op text
+);
+
+CREATE FUNCTION record_box_images(boots catalog_boot[]) RETURNS void LANGUAGE plpgsql AS $$
 DECLARE
+    boot catalog_boot;
+    current_org uuid;
+    current_name text;
+    current_digest text;
     img uuid;
     ver uuid;
     max_images integer;
     used timestamptz := statement_timestamp();
 BEGIN
-    IF TG_OP = 'UPDATE' AND OLD.image_digest IS NOT DISTINCT FROM NEW.image_digest THEN
-        RETURN NULL;
-    END IF;
-    SELECT id INTO img FROM image
-        WHERE "organizationId"=NEW.org_id AND name=NEW.image_name AND "deletedAt" IS NULL FOR NO KEY UPDATE;
-    IF img IS NULL THEN
-        max_images := catalog_limit(NEW.org_id, true);
-        SELECT id INTO img FROM image
-            WHERE "organizationId"=NEW.org_id AND name=NEW.image_name AND "deletedAt" IS NULL FOR NO KEY UPDATE;
-        IF img IS NULL THEN
-            -- Concurrent first pulls may have spent the last slot. Keep the
-            -- running Box, as the Dashboard registrar does, without overbooking.
-            IF (SELECT count(*) FROM image WHERE "organizationId"=NEW.org_id AND "deletedAt" IS NULL) >= max_images THEN
-                RETURN NULL;
+    -- Take the organization row before any of its images, and only if
+    -- some resolved name needs a slot. Never go back for it after an image.
+    FOR boot IN
+        -- Preserve the first operation's alias even when another digest
+        -- sorts before it. Every distinct version still gets recorded.
+        SELECT DISTINCT ON (org,name,digest,binding)
+            org,name,ref,binding,digest,bytes,op
+        FROM (SELECT b.*, CASE WHEN row_number() OVER
+                  (PARTITION BY org,name,tag ORDER BY digest IS NULL,op)=1 THEN tag END AS binding
+              FROM unnest(boots) b) versions
+        ORDER BY org,name,digest,binding,op
+    LOOP
+        IF current_org IS DISTINCT FROM boot.org THEN
+            current_org := boot.org;
+            current_name := NULL;
+            max_images := NULL;
+            IF cardinality(boots) > 1 AND EXISTS (SELECT FROM unnest(boots) b
+                WHERE b.org=current_org AND b.digest IS NOT NULL
+                AND NOT EXISTS (SELECT FROM image i WHERE i."organizationId"=b.org
+                    AND i.name=b.name AND i."deletedAt" IS NULL)) THEN
+                max_images := catalog_limit(current_org, true);
             END IF;
-            INSERT INTO image ("organizationId", name, "lastUsedAt")
-                VALUES (NEW.org_id, NEW.image_name, used) RETURNING id INTO img;
         END IF;
-    END IF;
-    UPDATE image SET "lastUsedAt"=used, "updatedAt"=used
-        WHERE id=img AND ("lastUsedAt" IS NULL OR "lastUsedAt"<used);
-    INSERT INTO image_version ("imageId", digest, "sizeBytes", "sourceKind", "sourceSpec", "storageRef", "lastUsedAt")
-        VALUES (img, NEW.image_digest, NEW.image_size_bytes, 'pull',
-                jsonb_build_object('sourceRef', NEW.image_ref), NEW.image_name || '@' || NEW.image_digest, used)
-        ON CONFLICT ("imageId",digest) DO UPDATE
-            SET "lastUsedAt"=excluded."lastUsedAt"
-            WHERE image_version."lastUsedAt" IS NULL OR image_version."lastUsedAt" < excluded."lastUsedAt"
-        RETURNING id INTO ver;
-    IF NEW.image_tag IS NOT NULL THEN
-        -- Multiple Boxes in a batch share a timestamp. Only the first
-        -- updates the version, but each unbound tag still needs its ID.
+        IF current_name IS DISTINCT FROM boot.name THEN
+            current_name := boot.name;
+            current_digest := NULL;
+            -- Also protect a live reference with no digest against Dashboard
+            -- deletion. NULL digests sort last and never seed a version.
+            SELECT id INTO img FROM image WHERE "organizationId"=current_org
+                AND name=current_name AND "deletedAt" IS NULL FOR NO KEY UPDATE;
+            IF img IS NULL AND boot.digest IS NOT NULL THEN
+                IF cardinality(boots) = 1 THEN
+                    -- No prior image row is held on a single-name miss.
+                    max_images := catalog_limit(current_org, true);
+                    SELECT id INTO img FROM image WHERE "organizationId"=current_org
+                        AND name=current_name AND "deletedAt" IS NULL FOR NO KEY UPDATE;
+                ELSIF max_images IS NULL THEN
+                    -- A concurrent delete won after the quota precheck.
+                    -- Restart the mixed batch from fresh snapshots.
+                    RAISE EXCEPTION 'catalog changed during registration' USING ERRCODE='40001';
+                END IF;
+                IF img IS NULL AND (SELECT count(*) FROM image WHERE "organizationId"=current_org
+                    AND "deletedAt" IS NULL) < max_images THEN
+                    INSERT INTO image ("organizationId", name, "lastUsedAt")
+                        VALUES (current_org, current_name, used) RETURNING id INTO img;
+                END IF;
+            END IF;
+            IF img IS NOT NULL AND boot.digest IS NOT NULL THEN
+                UPDATE image SET "lastUsedAt"=used, "updatedAt"=used
+                    WHERE id=img AND ("lastUsedAt" IS NULL OR "lastUsedAt"<used);
+            END IF;
+        END IF;
+        CONTINUE WHEN img IS NULL OR boot.digest IS NULL;
+        IF current_digest IS DISTINCT FROM boot.digest THEN
+            current_digest := boot.digest;
+            INSERT INTO image_version ("imageId",digest,"sizeBytes","sourceKind","sourceSpec","storageRef","lastUsedAt")
+                VALUES (img, boot.digest, boot.bytes, 'pull', jsonb_build_object('sourceRef',boot.ref),
+                        current_name || '@' || boot.digest, used)
+                ON CONFLICT ("imageId",digest) DO UPDATE SET "lastUsedAt"=excluded."lastUsedAt"
+                WHERE image_version."lastUsedAt" IS NULL OR image_version."lastUsedAt" < excluded."lastUsedAt"
+                RETURNING id INTO ver;
+        END IF;
+        CONTINUE WHEN boot.tag IS NULL;
         IF ver IS NULL THEN
-            SELECT id INTO ver FROM image_version WHERE "imageId"=img AND digest=NEW.image_digest;
+            SELECT id INTO ver FROM image_version WHERE "imageId"=img AND digest=boot.digest;
         END IF;
-        INSERT INTO image_tag ("imageId", name, "versionId") VALUES (img, NEW.image_tag, ver)
+        INSERT INTO image_tag ("imageId", name, "versionId") VALUES (img, boot.tag, ver)
             ON CONFLICT ("imageId", name) DO NOTHING;
         IF FOUND THEN
             INSERT INTO image_tag_event ("imageId","tagName","toVersionId")
-                VALUES (img, NEW.image_tag, ver);
+                VALUES (img, boot.tag, ver);
         END IF;
+    END LOOP;
+END $$;
+
+CREATE FUNCTION record_created_images() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE boots catalog_boot[];
+BEGIN
+    SELECT array_agg((org_id,image_name,image_ref,image_tag,
+        CASE WHEN image_digest ~ '^sha256:[0-9a-f]{64}$' AND image_size_bytes >= 0
+             THEN image_digest END, image_size_bytes,operation_id)::catalog_boot)
+        INTO boots FROM created WHERE state='STARTED' AND image_name IS NOT NULL;
+    IF boots IS NOT NULL THEN
+        PERFORM record_box_images(boots);
     END IF;
     RETURN NULL;
 END $$;
-CREATE TRIGGER record_box_image AFTER INSERT OR UPDATE OF image_digest ON box_lifecycle
-    FOR EACH ROW WHEN (NEW.state='STARTED' AND NEW.image_name IS NOT NULL
+CREATE TRIGGER record_created_images AFTER INSERT ON box_lifecycle
+    REFERENCING NEW TABLE AS created FOR EACH STATEMENT EXECUTE FUNCTION record_created_images();
+
+CREATE FUNCTION record_late_image() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM record_box_images(ARRAY[(NEW.org_id,NEW.image_name,NEW.image_ref,NEW.image_tag,
+        NEW.image_digest,NEW.image_size_bytes,NEW.operation_id)::catalog_boot]);
+    RETURN NULL;
+END $$;
+CREATE TRIGGER record_late_image AFTER UPDATE OF image_digest ON box_lifecycle
+    FOR EACH ROW WHEN (OLD.image_digest IS NULL AND NEW.state='STARTED' AND NEW.image_name IS NOT NULL
         AND NEW.image_digest ~ '^sha256:[0-9a-f]{64}$' AND NEW.image_size_bytes >= 0)
-    EXECUTE FUNCTION record_box_image();
+    EXECUTE FUNCTION record_late_image();
