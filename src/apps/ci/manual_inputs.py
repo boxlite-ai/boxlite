@@ -1,5 +1,6 @@
 """Transport only public Linux build outputs between branch CI and a private publisher."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import shutil
@@ -135,10 +136,11 @@ def retrieve(item, dest):
                        stderr=subprocess.DEVNULL, timeout=600, check=True)
 
 
-def artifact(sha, kind, run_id, attempt, jobs, artifacts):
+def artifact(sha, kind, run_id, attempt, jobs, artifacts, *, part=None):
     job = "management" if kind == "management" else "manual-" + kind
     ultra_tag.require_job(jobs, job, run_id, sha)
-    item, = [a for a in artifacts if a["name"] == f"cp-{job}-{sha}-{attempt}"]
+    label = "input-" + part if part else job
+    item, = [a for a in artifacts if a["name"] == f"cp-{label}-{sha}-{attempt}"]
     if (item["expired"] is not False or item["workflow_run"]["id"] != run_id
             or item["workflow_run"]["head_sha"] != sha or not 0 < item["size_in_bytes"] <= LIMIT):
         raise ValueError("missing verified manual build")
@@ -157,13 +159,63 @@ def recheck(sha, run_id, attempt):
         raise ValueError("workflow changed")
 
 
-def fetch(sha, output, *, private=False):
+def unpack_part(archive, digest, output, part, sha):
+    """Read only a service executable or the public Runtime inventory."""
+    kind = "runtime" if part == "runtime" else "services"
+    index = kind + ".json"
+    names = {index}
+    if kind == "services":
+        names.add(builder.PROGRAMS[part])
+    extract(archive, digest, output, names)
+    record = state.read(output / index)
+    pins = {}
+    for name in FILES[kind]:
+        value = record["files"][name]
+        pins[name] = candidate.match(candidate.HASH, value["sha256"] if kind == "services" else value)
+    if len(set(pins.values())) != len(pins) or record != inventory(kind, sha, pins):
+        raise ValueError("inconsistent component inventory")
+    if kind == "runtime":
+        return pins
+    path = output / builder.PROGRAMS[part]
+    native_image.check_elf(path)
+    if candidate.digest(path) != pins[part]:
+        raise ValueError("component checksum mismatch")
+    path.chmod(0o700)
+    return {part: pins[part]}
+
+
+def download(sha, kind, item, work, output, *, part=None):
+    archive = work / ((part or kind) + ".zip")
+    retrieve(item, archive)
+    if part:
+        return unpack_part(archive, item["digest"], output, part, sha)
+    return unpack(archive, item["digest"], output, kind, sha)
+
+
+def parts_available(artifacts):
+    # A workflow run has one source commit. Never silently fall back on a
+    # partial upload, mismatched attempt, or corrupt component archive.
+    return any(a["name"].startswith("cp-input-") for a in artifacts)
+
+
+def fetch(sha, output, *, private=False, component=None):
+    if component is not None and component not in candidate.COMPONENTS:
+        raise ValueError("unsupported release component")
     check_tool(sha)
     pin = build_profile.approved_pin()
     if not pin and (private or "CP_MANUAL_PROFILE" in os.environ):
         raise ValueError("missing approved build profile SHA-256")
     run_id, attempt, jobs = ultra_tag.evidence(sha)
     artifacts = artifacts_for(run_id)
+    # Retain both full-archive gates for all clients, including compact reads.
+    items = {kind: artifact(sha, kind, run_id, attempt, jobs, artifacts) for kind in FILES}
+    parts = {}
+    if component and parts_available(artifacts):
+        parts = {"runtime": "runtime"}
+        if component in builder.PROGRAMS:
+            parts["services"] = component
+        items = {kind: artifact(sha, kind, run_id, attempt, jobs, artifacts, part=part)
+                 for kind, part in parts.items()}
     if (output.exists() or output.is_symlink() or not output.is_absolute() or output.resolve() != output
             or any((p / ".git").exists() for p in output.parents)):
         raise ValueError("use a new absolute directory")
@@ -174,13 +226,11 @@ def fetch(sha, output, *, private=False):
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         stage = Path(tmp) / "inputs"
         stage.mkdir(mode=0o700)
-        pins = {}
-        for kind in FILES:
-            item = artifact(sha, kind, run_id, attempt, jobs, artifacts)
-            archive = Path(tmp) / (kind + ".zip")
-            retrieve(item, archive)
-            pins[kind] = unpack(archive, item["digest"], stage / kind, kind, sha)
-        values = dict(programs={k: dict(commit=sha, sha256=v) for k, v in pins["services"].items()},
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            tasks = {kind: pool.submit(download, sha, kind, item, Path(tmp), stage / kind, part=parts.get(kind))
+                     for kind, item in items.items()}
+            pins = {kind: task.result() for kind, task in tasks.items()}
+        values = dict(programs={k: dict(commit=sha, sha256=v) for k, v in pins.get("services", {}).items()},
                       native=pins["runtime"])
         state.publish(stage / "pins.json", values)
         if profile:

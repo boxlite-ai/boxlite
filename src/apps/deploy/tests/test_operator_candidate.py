@@ -41,9 +41,10 @@ class CandidateFlow(TestCase):
         self.enterContext(patch.object(job, "_fetch_source"))
         self.account = self.enterContext(patch.object(workstation, "account", return_value="one@example.org"))
 
-    def inputs(self, sha, directory, *, private):
+    def inputs(self, sha, directory, *, private, component):
         c = self.cloud
         self.assertTrue(private)
+        self.assertIn(component, candidate.COMPONENTS)
         directory.mkdir(mode=0o700)
         shutil.copytree(c.root / "trust", directory / "trust")
         services = directory / "services"
@@ -66,6 +67,7 @@ class CandidateFlow(TestCase):
                             self.base["tag"], self.base["sha256"], location)
         self.assertFalse(check["published"])
         self.assertEqual(check["scope"], component + "-only")
+        self.assertEqual(self.fetch.call_args.kwargs["component"], component)
         self.assertEqual(os.environ, before)
         self.assertEqual(c.writes, [])
         return path
@@ -102,6 +104,41 @@ class CandidateFlow(TestCase):
                 extra = {"api": ["docker"], "autoscaler": ["docker"], "runner": ["runner-next.tar.gz"]}
                 self.assertEqual(self.cloud.writes, ["build-claim.json", *extra.get(component, []),
                                                      "release-candidate.json"])
+
+    def test_single_service_reuses_unchanged_package_but_verification_redownloads(self):
+        for component in ("api", "autoscaler"):
+            with self.subTest(component=component):
+                images.execute.reset_mock()
+                self.cloud.writes.clear()
+                path = self.prepare(component)
+                result = job.publish(path)
+                self.assertEqual(result["status"], "VERIFIED")
+
+                def downloads():
+                    return [c.args[-2] for c in images.execute.call_args_list
+                            if c.args[:3] == ("gcloud", "storage", "cp") and "--if-generation-match=0" not in c.args]
+
+                only, = downloads()
+                self.assertTrue(only.endswith("runner-next.tar.gz#17"))
+                self.assertEqual(job.recover(path), result)
+                self.assertEqual(downloads(), [only, only.split("#")[0]])
+
+    def test_corrupt_local_runner_package_is_replaced_before_submission(self):
+        path = self.prepare("api")
+        cached, = (path / "inputs/.runner-cache").iterdir()
+        self.assertEqual(cached.stat().st_mode & 0o777, 0o600)
+        expected = candidate.digest(cached)
+        cached.write_bytes(b"corrupted")
+        self.assertEqual(job.publish(path)["status"], "VERIFIED")
+        self.assertEqual(candidate.digest(cached), expected)
+
+    def test_overwritten_remote_generation_cannot_reuse_an_older_package(self):
+        path = self.prepare("autoscaler")
+        package, = [uri for uri in self.cloud.objects if uri.endswith("runner-next.tar.gz")]
+        self.cloud.objects[package] += b"changed"
+        with patch("release.package_cache.image_import._generation", return_value="18"):
+            self.assertEqual(job.publish(path)["status"], "UNKNOWN")
+        self.assertEqual(self.cloud.writes, [])
 
     def test_partial_claim_stays_unknown_and_final_upload_can_be_recovered(self):
         for failed, outcome in (("build-claim.json", "UNKNOWN"), ("runner-next.tar.gz", "UNKNOWN"),

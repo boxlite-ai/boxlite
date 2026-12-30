@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 from types import SimpleNamespace
 import uuid
 
@@ -99,16 +100,22 @@ def prepare(directory, component, commit, version, base_tag, base_sha256, data_l
                location="us" if data_location == "us" else None)
     operator_progress.checkpoint("source")
     _fetch_source(commit)
-    inputs = directory / "inputs"
-    operator_progress.checkpoint("inputs")
-    ci = _run("fetch-inputs", req, output_dir=inputs)
-    if ci["status"] != "VERIFIED" or ci["sha"] != commit or ci["profile_verified"] is not True:
-        raise ValueError("unverified build inputs")
-    req["spec_sha256"] = candidate.digest(inputs / "spec.json")
-    operator_progress.checkpoint("preflight")
-    result = _build(directory, req, preflight=True)
-    _identity(result, req, False)
-    state.publish(directory / "prepared.json", req)
+    # Commit inputs and their provenance together. A failed preflight leaves
+    # the request empty, and rename cannot replace a nonempty submission.
+    with tempfile.TemporaryDirectory(dir=directory.parent) as scratch:
+        stage = Path(scratch)
+        inputs = stage / "inputs"
+        operator_progress.checkpoint("inputs")
+        ci = _run("fetch-inputs", req, output_dir=inputs, component=component)
+        if ci["status"] != "VERIFIED" or ci["sha"] != commit or ci["profile_verified"] is not True:
+            raise ValueError("unverified build inputs")
+        req["spec_sha256"] = candidate.digest(inputs / "spec.json")
+        operator_progress.checkpoint("preflight")
+        result = _build(stage, req, preflight=True)
+        _identity(result, req, False)
+        state.publish(stage / "prepared.json", req)
+        stage.rename(directory)
+        state.sync(directory.parent)
     return dict(result, run_id=ci["run_id"], attempt=ci["attempt"])
 
 

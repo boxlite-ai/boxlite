@@ -1,4 +1,5 @@
 """One-shot native publication on an operator's trusted Linux builder."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,7 @@ import tempfile
 import zipfile
 
 from ci import candidate as builder
-from release import candidate, disk_pack, image_import, images, native_image, state
+from release import candidate, disk_pack, image_import, images, native_image, package_cache, state
 
 VERSION = r"manual-v[0-9]+(?:\.[0-9]+){2}(?:-rc\.[1-9][0-9]*)?"
 TOOLS = ("docker", "gcloud", "guestfish", "tar", "mkfs.ext4", "dumpe2fs", "e2fsck", "modinfo")
@@ -82,7 +83,13 @@ def check_disk(image, registry, *, system=False, location=None):
                              location or image_import.location(registry), system)
 
 
-def verified_manifest(tag, bucket, registry, checksum, *, legacy=None, full=False):
+def check_container(ref):
+    digest = cloud_value("artifacts", "docker", "images", "describe", ref, field="image_summary.digest")
+    if digest != ref.split("@")[1]:
+        raise ValueError("container digest mismatch")
+
+
+def verified_manifest(tag, bucket, registry, checksum, *, legacy=None, full=False, cache=None):
     # Always fetch into an empty directory. A receipt is never proof of a completed upload.
     with tempfile.TemporaryDirectory() as tmp:
         _, manifest = candidate.download(tag, checksum, tmp, environment="ultra", bucket=bucket)
@@ -120,25 +127,24 @@ def verified_manifest(tag, bucket, registry, checksum, *, legacy=None, full=Fals
             raise ValueError("unexpected base data image location")
         if runner["package_uri"] != f"gs://{bucket}/releases/{origin}/runner-next.tar.gz":
             raise ValueError("unexpected Runner package location")
-        for key in ("api", "autoscaler"):
-            ref = manifest["images"][key]
+        refs = {key: manifest["images"][key] for key in ("api", "autoscaler")}
+        for key, ref in refs.items():
             if not ref.startswith(f"{registry}/{key}@sha256:"):
                 raise ValueError("unexpected application registry")
-            digest = cloud_value("artifacts", "docker", "images", "describe", ref, field="image_summary.digest")
-            if digest != ref.split("@")[1]:
-                raise ValueError("container digest mismatch")
-        check_disk(runner["system_image"], registry, system=True)
-        check_disk(runner["data_image"], registry, location=legacy)
-        archive = Path(tmp) / "runner-next.tar.gz"
-        images.execute("gcloud", "storage", "cp", runner["package_uri"], archive)
-        if (candidate.digest(archive) != runner["package_sha256"]
-                or images.archive_digest(archive) != runner["binary_digest"]):
-            raise ValueError("Runner package or binary digest mismatch")
+        # These independent reads share no mutable destination. Join every
+        # worker before proceeding to the write-once build claim.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            checks = [pool.submit(package_cache.verify, runner, cache),
+                      pool.submit(check_disk, runner["system_image"], registry, system=True),
+                      pool.submit(check_disk, runner["data_image"], registry, location=legacy)]
+            checks.extend(pool.submit(check_container, ref) for ref in refs.values())
+            for check in checks:
+                check.result()
     return manifest
 
 
-def readback(tag, sha, bucket, registry, checksum, *, legacy=None):
-    manifest = verified_manifest(tag, bucket, registry, checksum, legacy=legacy)
+def readback(tag, sha, bucket, registry, checksum, *, legacy=None, cache=None):
+    manifest = verified_manifest(tag, bucket, registry, checksum, legacy=legacy, cache=cache)
     if manifest["sha"] != sha:
         raise ValueError("manual candidate identity mismatch")
     return dict(status="VERIFIED", tag=tag, sha=sha, sha256=checksum, published=True)
@@ -157,12 +163,18 @@ def publish_component(args, tag, sha, bucket, registry):
     builder.native_inputs(spec, "manual-" + component)
     if spec["registry"] != registry:
         raise ValueError("unexpected component registry")
+    cache = None
+    if getattr(args, "source_commit", None) and component in ("api", "autoscaler"):
+        from cpctrl import workstation
+        from release import build_profile
+        build_profile.private_path(args.spec)
+        cache = workstation.private(workstation.private(args.spec.parent) / ".runner-cache")
     with tempfile.TemporaryDirectory() as tmp:
         programs = component_build.prepare(component, args, sha, tmp, spec)
         if component in ("api", "autoscaler"):
             builder_ready(packed=True)
         check_destination(bucket, registry)
-        previous = verified_manifest(base, bucket, registry, pin, legacy=args.base_data_location, full=True)
+        previous = verified_manifest(base, bucket, registry, pin, legacy=args.base_data_location, full=True, cache=cache)
         configs, migrations = component_build.verify_inputs(component, previous, spec)
         evidence = component_build.evidence(component, sha, base, pin, args.base_data_location, previous,
                                             spec, programs, os.environ["CP_OPS_SHA256"], os.environ["CP_OPS_COMMIT"])
@@ -173,7 +185,7 @@ def publish_component(args, tag, sha, bucket, registry):
             checksum = builder.publish(tag, sha, spec, previous, programs, args.output_dir,
                                        configs, migrations, evidence, reserved=True,
                                        runner_builder=images.package_builder(previous, require_change=True))
-            return readback(tag, sha, bucket, registry, checksum)
+            return readback(tag, sha, bucket, registry, checksum, cache=cache)
         except (ValueError, RuntimeError, OSError, LookupError, TypeError, AttributeError, subprocess.SubprocessError):
             return dict(status="UNKNOWN", tag=tag, sha=sha, reason="inspect receipts before retrying with a new version")
 
@@ -216,7 +228,7 @@ def run(args):
     if args.verb == "fetch-inputs":
         from ci import manual_inputs
         try:
-            return manual_inputs.fetch(sha, args.output_dir, private=True)
+            return manual_inputs.fetch(sha, args.output_dir, private=True, component=getattr(args, "component", None))
         except zipfile.BadZipFile:
             raise ValueError("invalid CI archive") from None
     if args.verb == "export-profile":

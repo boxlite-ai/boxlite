@@ -1,5 +1,6 @@
 """Restore public Linux binaries only from a fully admitted ancestor workflow."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 from pathlib import Path
@@ -144,11 +145,24 @@ def verify(kind):
     sha = manual.hosted()
     run_id, attempt = int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"])
     jobs = ultra_tag.page(ultra_tag.api(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"), "jobs")
-    item = manual.artifact(sha, kind, run_id, attempt, jobs, manual.artifacts_for(run_id))
+    artifacts = manual.artifacts_for(run_id)
+    item = manual.artifact(sha, kind, run_id, attempt, jobs, artifacts)
     with tempfile.TemporaryDirectory() as tmp:
-        archive = Path(tmp) / "input.zip"
-        manual.retrieve(item, archive)
-        manual.unpack(archive, item["digest"], Path(tmp) / "payload", kind, sha)
+        work = Path(tmp)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            full = pool.submit(manual.download, sha, kind, item, work, work / "payload")
+            checks = {}
+            if manual.parts_available(artifacts):
+                (work / "payloads").mkdir()
+                for part in sorted(SERVICES) if kind == "services" else ["runtime"]:
+                    compact = manual.artifact(sha, kind, run_id, attempt, jobs, artifacts, part=part)
+                    checks[part] = pool.submit(manual.download, sha, kind, compact,
+                                               work / "payloads", work / part, part=part)
+            expected = full.result()
+            for part, result in checks.items():
+                if (result.result() != (expected if part == "runtime" else {part: expected[part]})
+                        or state.read(work / part / (kind + ".json")) != manual.inventory(kind, sha, expected)):
+                    raise ValueError("component and full CI archives differ")
 
 
 if __name__ == "__main__":

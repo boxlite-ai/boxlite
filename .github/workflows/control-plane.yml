@@ -245,6 +245,42 @@ jobs:
           path: target/cp-manual-${{ matrix.kind }}/
           if-no-files-found: error
           retention-days: 3
+      # Keep the full archives for old clients and host builds. Single-component
+      # releases only need their tested ELF and the two public inventories.
+      - uses: actions/upload-artifact@v4
+        if: matrix.kind == 'services'
+        with:
+          name: cp-input-api-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            target/cp-manual-services/cp-api
+            target/cp-manual-services/services.json
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: matrix.kind == 'services'
+        with:
+          name: cp-input-runner-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            target/cp-manual-services/cp-runner
+            target/cp-manual-services/services.json
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: matrix.kind == 'services'
+        with:
+          name: cp-input-autoscaler-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            target/cp-manual-services/autoscaler-next
+            target/cp-manual-services/services.json
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: matrix.kind == 'runtime'
+        with:
+          name: cp-input-runtime-${{ github.sha }}-${{ github.run_attempt }}
+          path: target/cp-manual-runtime/runtime.json
+          if-no-files-found: error
+          retention-days: 3
 
   native-services:
     needs: manual-inputs
