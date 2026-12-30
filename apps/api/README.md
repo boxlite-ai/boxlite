@@ -613,6 +613,17 @@ Who can do what:
 - Managed sessions stop after 30 minutes without activity. A message wakes them. Terminal sessions use the eight-hour idle window below.
 - **Analytics:** the job's calls have `client.source` `dashboard`, not `mcp`.
 
+#### Repeated shell calls in Anthropic-compatible Messages
+
+New OpenCode Boxes using an `anthropic-compatible` account or named key run a shell command at most once per uninterrupted
+assistant reply. A managed plugin compares the exact command, supplied working directory, background mode and effective timeout.
+Each repeated call gets its own tool error, even if the first call is still running or fails.
+
+For example, `printf X >> marker`, `pwd`, then the same append in one reply adds one `X`.
+This applies to reads too. To repeat a command intentionally, use a loop or ask again in a later reply.
+
+The plugin keeps its reservations in memory. If OpenCode restarts during a reply, recovery can repeat an interrupted command.
+
 #### Models of a running agent
 
 The agent page can switch the model between turns. [`BoxModels`](src/agent-model/box-models.service.ts) decides what it may choose:
