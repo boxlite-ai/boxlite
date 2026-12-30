@@ -231,7 +231,7 @@ async fn shim_controller_jailed_restore_keeps_permit_requirement_and_platform_ga
     let controller =
         ShimController::new(binary_path, VmmKind::Native, box_id, options, layout).unwrap();
     let err = controller
-        .spawn_inner(&spec, None)
+        .spawn_inner(&spec, None, None)
         .await
         .err()
         .expect("jailed restore without permit must fail closed");
@@ -240,7 +240,13 @@ async fn shim_controller_jailed_restore_keeps_permit_requirement_and_platform_ga
     #[cfg(not(target_os = "linux"))]
     {
         let err = controller
-            .spawn_inner(&spec, Some(Box::new(|_| Ok(()))))
+            .spawn_inner(
+                &spec,
+                Some(crate::vmm::controller::spawn::BeforeWrite::Inline(
+                    Box::new(|_| Ok(())),
+                )),
+                None,
+            )
             .await
             .err()
             .expect("jailed restore must fail closed on non-Linux");

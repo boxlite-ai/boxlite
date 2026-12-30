@@ -19,7 +19,8 @@ use crate::runtime::options::{BoxOptions, NetworkSpec};
 use crate::runtime::rt_impl::SharedRuntimeImpl;
 use crate::runtime::types::ContainerID;
 use crate::util::find_binary;
-use crate::vmm::controller::ShimController;
+use crate::vmm::controller::{ManagedStart, ShimController};
+use crate::vmm::shim_launch::Launch;
 use crate::vmm::{Entrypoint, InstanceSpec, PreparedKernel, VmHandle, VmmKind};
 use crate::volumes::{
     ContainerMount, ContainerVolumeManager, GuestVolumeManager, stage_single_file,
@@ -50,7 +51,14 @@ impl VmmSpawnTask {
     }
 }
 
+struct ManagedBoot {
+    launch: Launch,
+    pin: Option<std::sync::Arc<parking_lot::Mutex<crate::db::proxy::Pin>>>,
+    admission: InitCtx,
+}
+
 struct VmmSpawnInputs {
+    managed: Option<ManagedBoot>,
     outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
     options: BoxOptions,
     layout: BoxFilesystemLayout,
@@ -69,6 +77,27 @@ struct VmmSpawnInputs {
     persisted_disk_resized: bool,
     auto_start: bool,
     skip_app_snapshot: bool,
+}
+
+impl ManagedBoot {
+    // Each shim gets the current network, including a cold retry after a failed restore.
+    fn start(&self, id: &BoxID, runtime: &SharedRuntimeImpl) -> ManagedStart<'_> {
+        let admission = self.admission.clone();
+        let pin = self.pin.clone();
+        let store = runtime.box_manager.store().clone();
+        let id = id.clone();
+        ManagedStart {
+            launch: &self.launch,
+            record: Box::new(move |pid| {
+                // Cancellation must not release lifecycle admission during the SQLite write.
+                let _admission = admission;
+                if let Some(pin) = pin {
+                    store.record_proxy_child(id.as_str(), &mut pin.lock(), pid)?;
+                }
+                Ok(())
+            }),
+        }
+    }
 }
 
 impl VmmSpawnInputs {
@@ -107,6 +136,7 @@ impl VmmSpawnInputs {
             };
 
         Ok(Self {
+            managed: None,
             outbound_policy: ctx.outbound_policy.clone(),
             options: ctx.config.options.clone(),
             layout,
@@ -137,8 +167,24 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
 
         // Gather all inputs from previous tasks, and the declared directories of this start
         let (inputs, declared) = {
-            let mut ctx = ctx.lock().await;
-            (VmmSpawnInputs::from_context(&ctx)?, ctx.declared.take())
+            let mut state = ctx.lock().await;
+            let mut inputs = VmmSpawnInputs::from_context(&state)?;
+            if let Some(boot) = state.proxy_boot.take() {
+                let pin = state.proxy_pin.take();
+                if inputs.checkpoint_restore
+                    || matches!(boot.launch, Launch::Bound { .. }) != pin.is_some()
+                {
+                    return Err(BoxliteError::InvalidState(
+                        "Invalid managed launch grant".into(),
+                    ));
+                }
+                inputs.managed = Some(ManagedBoot {
+                    launch: boot.launch,
+                    pin: pin.map(|p| std::sync::Arc::new(parking_lot::Mutex::new(p))),
+                    admission: ctx.clone(),
+                });
+            }
+            (inputs, state.declared.take())
         };
         let declared_mounts_eligible = declared
             .as_ref()
@@ -219,7 +265,7 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
             // Never introduce a cancellation point between receiving the handle
             // and giving cleanup authority to the guard.
             let mut ctx = ctx.lock().await;
-            let vm = VmHandle::start_restore(&controller, instance_spec, |pid| {
+            let vm = VmHandle::start_restore(&controller, instance_spec, None, |pid| {
                 deliver_restore_permit(
                     &inputs.runtime,
                     &box_id,
@@ -297,8 +343,6 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
             let vm = spawn_vm(&box_id, instance_spec, &inputs)
                 .await
                 .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
-            // Never introduce a cancellation point between receiving the handle
-            // and giving cleanup authority to the guard.
             let ctx = ctx.lock().await;
             (ready_listener, vm, ctx)
         };
@@ -384,6 +428,7 @@ async fn build_config(
     std::collections::BTreeMap<String, crate::litebox::mounts::MountProgress>,
 )> {
     let VmmSpawnInputs {
+        managed: _,
         outbound_policy,
         options,
         layout,
@@ -1999,8 +2044,15 @@ async fn try_restore_from_app_template(
     let mut before_write_ran = false;
     let vm = {
         let mut ctx_guard = spawn.ctx.lock().await;
-        let result =
-            VmHandle::start_restore(&controller, clone_instance_spec(instance_spec), |pid| {
+        let result = VmHandle::start_restore(
+            &controller,
+            clone_instance_spec(instance_spec),
+            spawn
+                .inputs
+                .managed
+                .as_ref()
+                .map(|boot| boot.start(spawn.box_id, &spawn.inputs.runtime)),
+            |pid| {
                 before_write_ran = true;
                 ctx_guard.guard.mark_preserve_unstopped_vm_on_stop_failure();
                 if jailer_enabled {
@@ -2013,8 +2065,9 @@ async fn try_restore_from_app_template(
                     spawn.base_disk.resolved_image.as_ref(),
                 )?;
                 Ok(())
-            })
-            .await;
+            },
+        )
+        .await;
         finish_app_restore_start_with_reap(
             &spawn.inputs.runtime.box_manager,
             spawn.box_id,
@@ -2249,8 +2302,7 @@ async fn spawn_with_app_snapshot(
     spawn_cold_from_base_disk(ctx, box_id, task_name, base_disk, instance_spec, inputs).await
 }
 
-/// Spawn the VM subprocess and return its handle. Both engines start through
-/// `VmHandle::start`, which records the identity stop and recovery verify.
+/// Cold boot and template fallback share the same launch and network admission.
 async fn spawn_vm(
     box_id: &BoxID,
     config: InstanceSpec,
@@ -2280,6 +2332,14 @@ async fn spawn_vm(
 
     let controller = build_controller(box_id, inputs)?;
 
+    if let Some(boot) = inputs.managed.as_ref() {
+        // Hand the child to rollback before the caller can suspend again.
+        let mut state = boot.admission.lock().await;
+        let start = boot.start(box_id, &inputs.runtime);
+        let vm = VmHandle::start_managed(&controller, config, start).await?;
+        state.guard.set_vm(vm.clone());
+        return Ok(vm);
+    }
     Ok(VmHandle::start(&controller, config).await?)
 }
 
@@ -3544,6 +3604,7 @@ mod tests {
         let disk_path = cold_layout.disk_path();
         std::fs::write(&disk_path, b"cold-disk").unwrap();
         let inputs = VmmSpawnInputs {
+            managed: None,
             outbound_policy: None,
             options: cold_config.options.clone(),
             layout: cold_layout.clone(),
@@ -4156,6 +4217,7 @@ mod tests {
         let ctx = std::sync::Arc::new(tokio::sync::Mutex::new(init_ctx));
         let disk_path = layout.disk_path();
         let inputs = VmmSpawnInputs {
+            managed: None,
             outbound_policy: None,
             options: BoxOptions::default(),
             layout: layout.clone(),
@@ -4394,6 +4456,7 @@ mod tests {
             spec.guest_rootfs = None;
             spec.guest_entrypoint.env = build_guest_env(None, &options);
             let inputs = VmmSpawnInputs {
+                managed: None,
                 outbound_policy: None,
                 options,
                 layout,
@@ -4577,6 +4640,7 @@ mod tests {
         let ctx = std::sync::Arc::new(tokio::sync::Mutex::new(init_ctx));
         let disk_path = dir.path().join("disk.qcow2");
         let inputs = VmmSpawnInputs {
+            managed: None,
             outbound_policy: None,
             options: BoxOptions::default(),
             layout: layout.clone(),

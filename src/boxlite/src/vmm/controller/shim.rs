@@ -19,6 +19,7 @@ use super::{
     VmmController, VmmHandler as VmmHandlerTrait,
     spawn::{ShimSpawner, SpawnedChild, SpawnedShim},
 };
+use crate::vmm::shim_launch::Launch;
 
 // ============================================================================
 // SHIM HANDLER - Runtime operations on running VM
@@ -701,10 +702,15 @@ fn classify_post_spawn_stop(
     }
 }
 
+pub(crate) struct ManagedStart<'a> {
+    pub launch: &'a Launch,
+    pub record: super::spawn::ChildRecorder,
+}
+
 impl VmHandle {
     /// A successful spawn does not imply guest readiness.
     pub async fn start(ctx: &ShimController, spec: InstanceSpec) -> VmmResult<Self> {
-        Self::start_inner(ctx, spec, None)
+        Self::start_inner(ctx, spec, None, None)
             .await
             .map_err(StartError::into_vmm_error)
     }
@@ -712,16 +718,43 @@ impl VmHandle {
     pub(crate) async fn start_restore(
         ctx: &ShimController,
         spec: InstanceSpec,
+        managed: Option<ManagedStart<'_>>,
         permit: impl FnOnce(u32) -> BoxliteResult<()> + Send,
     ) -> Result<Self, StartError> {
-        Self::start_inner(ctx, spec, Some(Box::new(permit))).await
+        Self::start_inner(ctx, spec, Some(Box::new(permit)), managed).await
+    }
+
+    pub(crate) async fn start_managed(
+        ctx: &ShimController,
+        spec: InstanceSpec,
+        managed: ManagedStart<'_>,
+    ) -> VmmResult<Self> {
+        Self::start_inner(ctx, spec, None, Some(managed))
+            .await
+            .map_err(StartError::into_vmm_error)
     }
 
     async fn start_inner(
         ctx: &ShimController,
         spec: InstanceSpec,
-        permit: Option<super::spawn::BeforeWrite<'_>>,
+        restore: Option<super::spawn::RestorePermit<'_>>,
+        managed: Option<ManagedStart<'_>>,
     ) -> Result<Self, StartError> {
+        use super::spawn::BeforeWrite;
+        if spec.checkpoint_restore.is_some() != restore.is_some() {
+            return Err(StartError::Stopped(
+                BoxliteError::InvalidState("restore requires a matching permit".into()).into(),
+            ));
+        }
+        let launch = managed.as_ref().map(|start| start.launch);
+        let permit = match managed {
+            Some(ManagedStart {
+                launch: Launch::Bound { .. },
+                record,
+            }) => Some(BeforeWrite::RecordChild { restore, record }),
+            Some(start) => Some(BeforeWrite::Inline(restore.unwrap_or(start.record))),
+            None => restore.map(BeforeWrite::Inline),
+        };
         if spec.box_id != ctx.box_id.as_str() || spec.engine != ctx.engine_type {
             return Err(StartError::Stopped(
                 BoxliteError::InvalidArgument("invalid instance identity".into()).into(),
@@ -729,7 +762,7 @@ impl VmHandle {
         }
         spec.validate_capabilities().map_err(StartError::Stopped)?;
         let mut handler = ctx
-            .spawn_inner(&spec, permit)
+            .spawn_inner(&spec, permit, launch)
             .await
             .map_err(|e| StartError::Stopped(e.into()))?;
         let pid = handler.pid();
@@ -768,13 +801,14 @@ impl VmmController for ShimController {
 
 impl ShimController {
     async fn spawn(&self, config: &InstanceSpec) -> BoxliteResult<ShimHandler> {
-        self.spawn_inner(config, None).await
+        self.spawn_inner(config, None, None).await
     }
 
     async fn spawn_inner(
         &self,
         config: &InstanceSpec,
         permit: Option<super::spawn::BeforeWrite<'_>>,
+        launch: Option<&Launch>,
     ) -> BoxliteResult<ShimHandler> {
         if config.checkpoint_restore.is_some() {
             self.engine_type
@@ -787,7 +821,7 @@ impl ShimController {
             if self.options.advanced.security.jailer_enabled {
                 crate::jailer::verify_jailed_restore_ready(&self.box_id)?;
             }
-        } else if permit.is_some() {
+        } else if permit.is_some() && launch.is_none() {
             return Err(BoxliteError::InvalidState(
                 "missing checkpoint restore spec".into(),
             ));
@@ -820,8 +854,11 @@ impl ShimController {
         );
 
         // Serialize the config for passing to subprocess
-        let config_json = serde_json::to_string(&serializable_config)
-            .map_err(|e| BoxliteError::Engine(format!("Failed to serialize config: {}", e)))?;
+        let config_json = match launch {
+            Some(net) => net.encode(&serializable_config)?,
+            None => serde_json::to_string(&serializable_config)
+                .map_err(|e| BoxliteError::Engine(format!("Failed to serialize config: {}", e)))?,
+        };
 
         // Clean up stale socket file if it exists (defense in depth)
         // Only relevant for Unix sockets
@@ -839,7 +876,9 @@ impl ShimController {
             "Starting Box subprocess"
         );
         tracing::debug!(binary = %self.binary_path.display(), "Box runner binary");
-        emit_redacted_box_config_trace(self.engine_type, self.box_id.as_str(), &config_json);
+        if launch.is_none() {
+            emit_redacted_box_config_trace(self.engine_type, self.box_id.as_str(), &config_json);
+        }
 
         // Measure subprocess spawn time
         let shim_spawn_start = Instant::now();
@@ -876,7 +915,12 @@ impl ShimController {
         .with_extra_ro_paths(collect_extra_ro_paths(config));
         let spawned = if permit.is_some() {
             spawner
-                .spawn_with_permit(&config_json, config.detach, permit)
+                .spawn_with_permit(
+                    &config_json,
+                    config.detach,
+                    permit,
+                    config.checkpoint_restore.is_some(),
+                )
                 .await?
         } else {
             spawner.spawn_async(&config_json, config.detach).await?

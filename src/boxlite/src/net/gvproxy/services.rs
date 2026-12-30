@@ -120,7 +120,7 @@ impl GvproxyBackend {
     }
 
     /// One-shot HTTP/1.1 request to the services socket. Returns `(status, body)`.
-    async fn request(
+    pub(super) async fn request(
         &self,
         method: Method,
         path: &str,
@@ -186,11 +186,12 @@ impl GvproxyBackend {
             // A rejection is definitive even if reading its error body fails.
             *unconfirmed = resp.status().is_success();
             let body = resp.into_body();
-            let collected = if matches!(path, "/network/outbound" | "/network/guest-link") {
-                Limited::new(body, limit).collect().await
-            } else {
-                body.collect().await.map_err(Into::into)
-            };
+            let collected =
+                if path.starts_with("/network/outbound") || path == "/network/guest-link" {
+                    Limited::new(body, limit).collect().await
+                } else {
+                    body.collect().await.map_err(Into::into)
+                };
             let bytes = collected
                 .map_err(|e| {
                     BoxliteError::Network(format!("gvproxy services read {path} failed: {e}"))

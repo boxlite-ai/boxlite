@@ -8,6 +8,7 @@
 
 pub(crate) mod mounts;
 pub(crate) mod outbound;
+pub(crate) mod proxy;
 
 use chrono::Utc;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -276,6 +277,8 @@ impl BoxStore {
              json = json_set( \
                  CASE WHEN json_type(json, '$.outbound_control') IS NULL THEN ?3 \
                       ELSE json_set(?3, '$.outbound_control', json -> '$.outbound_control') END, \
+                 '$.protected_boot', json_extract(json, '$.protected_boot'), \
+                 '$.proxy_abort', json_extract(json, '$.proxy_abort'), \
                  '$.outbound_policy', json_extract(json, '$.outbound_policy'), \
                  '$.disk_size_gb', json_extract(json, '$.disk_size_gb'), \
                  '$.memory_mib', json_extract(json, '$.memory_mib'), \
@@ -995,6 +998,77 @@ mod tests {
     use crate::vmm::VmmKind;
     use std::path::PathBuf;
     use tempfile::tempdir;
+
+    #[test]
+    fn managed_bridge_pending_pin_survives_stale_lifecycle_write_and_reopen() {
+        use crate::net::gvproxy::managed::{ManagedProxyIdentity, ManagedRecoveryGateId, ProxyUdp};
+        let (store, dir) = create_test_db();
+        let stale = BoxState::new();
+        store.save(&create_test_config(TEST_ID_1), &stale).unwrap();
+        let op = proxy::Operation {
+            organization: "org".into(),
+            runner: "runner".into(),
+            gate: ManagedRecoveryGateId {
+                epoch: "boot".into(),
+                generation: "start".into(),
+            },
+            attempt: "bind".into(),
+            udp: Some(ProxyUdp::Blocked),
+            binding: Some(ManagedProxyIdentity {
+                epoch: "boot".into(),
+                registration_id: "a".into(),
+            }),
+        };
+        let pin = store
+            .begin_proxy(
+                TEST_ID_1,
+                None,
+                op.clone(),
+                Some("start".into()),
+                Default::default(),
+            )
+            .unwrap();
+        store.update_state(TEST_ID_1, &stale).unwrap();
+        let other = BoxStore::new(Database::open(&dir.path().join("test.db")).unwrap());
+        assert_eq!(other.proxy_pin(TEST_ID_1).unwrap().as_ref(), Some(&pin));
+        assert!(
+            other
+                .save_policy(TEST_ID_1, &Default::default(), None)
+                .is_err()
+        );
+        assert!(
+            other
+                .begin_proxy(TEST_ID_1, None, op, None, Default::default())
+                .is_err()
+        );
+        assert_eq!(other.proxy_pin(TEST_ID_1).unwrap().as_ref(), Some(&pin));
+
+        // The failed template child must be gone before a cold retry can own this pin.
+        let mut pending = pin.clone();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        store
+            .record_proxy_child(TEST_ID_1, &mut pending, pid)
+            .unwrap();
+        let mut stale = pin;
+        let live = std::process::id();
+        assert!(
+            other
+                .record_proxy_child(TEST_ID_1, &mut stale, live)
+                .is_err()
+        );
+        store
+            .record_proxy_child(TEST_ID_1, &mut pending, live)
+            .expect("cold fallback");
+        assert!(
+            store
+                .record_proxy_child(TEST_ID_1, &mut pending, pid)
+                .is_err()
+        );
+        assert!(matches!(other.proxy_pin(TEST_ID_1).unwrap(),
+            Some(proxy::Pin::Preparing {child: Some(record), ..}) if record.pid == live));
+    }
 
     #[test]
     fn stale_lifecycle_writer_preserves_directory_mounts() {

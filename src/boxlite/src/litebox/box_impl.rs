@@ -48,6 +48,8 @@ mod host_cpu;
 pub(super) mod mounts;
 mod operations;
 mod outbound;
+#[cfg(any(feature = "runner-internal", all(test, feature = "gvproxy")))]
+mod proxy;
 pub(crate) use operations::{BoxEvent, BoxRun};
 use operations::{StopCommit, StopReason};
 
@@ -481,7 +483,15 @@ impl BoxImpl {
         &self,
         limits: Option<super::state::BootLimits>,
     ) -> BoxliteResult<()> {
-        self.start_with_mode(limits, false).await
+        self.start_with_network(limits, None).await
+    }
+
+    async fn start_with_network(
+        &self,
+        limits: Option<super::state::BootLimits>,
+        boot: Option<Box<super::init::ProxyBoot>>,
+    ) -> BoxliteResult<()> {
+        self.start_with_mode(limits, false, boot).await
     }
 
     #[cfg_attr(
@@ -492,16 +502,17 @@ impl BoxImpl {
         &self,
         limits: Option<super::state::BootLimits>,
     ) -> BoxliteResult<()> {
-        self.start_with_mode(limits, true).await
+        self.start_with_mode(limits, true, None).await
     }
 
     async fn start_with_mode(
         &self,
         limits: Option<super::state::BootLimits>,
         skip_app_snapshot: bool,
+        boot: Option<Box<super::init::ProxyBoot>>,
     ) -> BoxliteResult<()> {
         let t0 = Instant::now();
-        match self.start_inner(t0, limits, skip_app_snapshot).await {
+        match self.start_inner(t0, limits, skip_app_snapshot, boot).await {
             Ok(bootstrapped) => {
                 if bootstrapped {
                     for listener in &self.event_listeners {
@@ -531,6 +542,7 @@ impl BoxImpl {
         t0: Instant,
         limits: Option<super::state::BootLimits>,
         skip_app_snapshot: bool,
+        boot: Option<Box<super::init::ProxyBoot>>,
     ) -> BoxliteResult<bool> {
         let op_lock = self.enter_operation().await?;
         // Check if already shutdown (via stop() or runtime shutdown)
@@ -553,6 +565,11 @@ impl BoxImpl {
             )));
         }
 
+        if boot.is_some() && (status == BoxStatus::Running || self.live.initialized()) {
+            return Err(BoxliteError::InvalidState(
+                "Managed launch requires a fresh VM run".into(),
+            ));
+        }
         if status != BoxStatus::Running && self.config.engine_kind == crate::vmm::VmmKind::Native {
             let mut state = self.state.write();
             if !state.pending_memory_restore {
@@ -566,7 +583,7 @@ impl BoxImpl {
         // background start check completes; on build failure or cancellation
         // `CleanupGuard`/`CleanupPayload` retains it until rollback finishes.
         let (live, started_here, _op_lock) = self
-            .ensure_booted_with_start_locked(true, skip_app_snapshot, op_lock)
+            .ensure_booted_with_start_locked(true, skip_app_snapshot, op_lock, boot)
             .await?;
         if started_here || self.is_started() {
             return Ok(started_here);
@@ -1031,7 +1048,9 @@ impl BoxImpl {
         }
         self.live
             .get_or_try_init(|| async {
-                let (live, _, _) = self.init_live_state(false, false, false, None).await?;
+                let (live, _, _) = self
+                    .init_live_state(false, false, false, None, None)
+                    .await?;
                 Ok(live)
             })
             .await
@@ -1864,7 +1883,7 @@ impl BoxImpl {
             let op_lock = self.enter_implicit_boot(check_exec_token).await?;
             self.ensure_usable_without_rerunning_main("use")?;
             let (live, _, _op_lock) = self
-                .ensure_booted_with_start_locked(true, false, op_lock)
+                .ensure_booted_with_start_locked(true, false, op_lock, None)
                 .await?;
             live
         };
@@ -1888,7 +1907,7 @@ impl BoxImpl {
     async fn ensure_booted(&self) -> BoxliteResult<&LiveState> {
         let op_lock = self.enter_implicit_boot(true).await?;
         let (live, _, _op_lock) = self
-            .ensure_booted_with_start_locked(false, false, op_lock)
+            .ensure_booted_with_start_locked(false, false, op_lock, None)
             .await?;
         Ok(live)
     }
@@ -1914,6 +1933,7 @@ impl BoxImpl {
         start_container: bool,
         skip_app_snapshot: bool,
         op_lock: OwnedLockGuard,
+        boot: Option<Box<super::init::ProxyBoot>>,
     ) -> BoxliteResult<(&LiveState, bool, Option<OwnedLockGuard>)> {
         if self.live.initialized() && self.state.read().status != BoxStatus::Running {
             return Err(BoxliteError::Stopped(format!(
@@ -1931,7 +1951,13 @@ impl BoxImpl {
             .live
             .get_or_try_init(|| async {
                 let (live, container_started, returned_lock) = self
-                    .init_live_state(true, start_container, skip_app_snapshot, op_lock.take())
+                    .init_live_state(
+                        true,
+                        start_container,
+                        skip_app_snapshot,
+                        op_lock.take(),
+                        boot,
+                    )
                     .await?;
                 started_here = container_started;
                 op_lock = returned_lock;
@@ -2114,6 +2140,7 @@ impl BoxImpl {
         start_container: bool,
         skip_app_snapshot: bool,
         operation_lock: Option<OwnedLockGuard>,
+        boot: Option<Box<super::init::ProxyBoot>>,
     ) -> BoxliteResult<(LiveState, bool, Option<OwnedLockGuard>)> {
         let state = self.state.read().clone();
         if !allow_start && state.status != BoxStatus::Running {
@@ -2130,6 +2157,7 @@ impl BoxImpl {
                 start_container,
                 skip_app_snapshot,
                 operation_lock,
+                boot,
             )
             .await;
         if result.is_err() {
@@ -2150,6 +2178,7 @@ impl BoxImpl {
         start_container: bool,
         skip_app_snapshot: bool,
         operation_lock: Option<OwnedLockGuard>,
+        boot: Option<Box<super::init::ProxyBoot>>,
     ) -> BoxliteResult<(LiveState, bool, Option<OwnedLockGuard>)> {
         use super::BoxBuilder;
         use std::sync::Arc;
@@ -2183,6 +2212,7 @@ impl BoxImpl {
             builder = builder.with_operation_lock(op_lock);
         }
         builder = builder.with_skip_app_snapshot(skip_app_snapshot);
+        builder.proxy_boot = boot;
         let auto_start = start_container && !self.has_user_main_command();
         let built = builder
             .build(auto_start, self.bootstrap_shutdown_token())
@@ -2659,9 +2689,16 @@ impl BoxImpl {
         let (persisted_state, _) = {
             let store = self.runtime.box_manager.store().clone();
             let id = self.id().to_string();
-            tokio::task::spawn_blocking(move || store.prepare_outbound(&id, false))
-                .await
-                .map_err(|e| BoxliteError::Internal(format!("outbound state read failed: {e}")))??
+            tokio::task::spawn_blocking(move || {
+                if store.proxy_pin(&id)?.is_some() {
+                    return Err(BoxliteError::Unsupported(
+                        "Full memory capture requires a settled direct Box".into(),
+                    ));
+                }
+                store.prepare_outbound(&id, false)
+            })
+            .await
+            .map_err(|e| BoxliteError::Internal(format!("outbound state read failed: {e}")))??
         };
         let outbound_policy = persisted_state.outbound_policy;
         let outbound_disabled = outbound_policy

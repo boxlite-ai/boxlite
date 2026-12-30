@@ -224,6 +224,10 @@ The [address examples](../../../tests/fixtures/outbound/proxy-contract-v1.json) 
 
 Use HTTPS when sending credentials.
 HTTP CONNECT and SOCKS5 username/password authentication expose recoverable credentials on the connection from the host to the proxy.
+
+Keep decrypted proxy credentials in host memory only. Never persist them in
+Runner or Runtime state, guest storage, checkpoints, logs or traces.
+
 The host returns only route identity, policy, gate state and bounded diagnostics in its receipt.
 
 ### DNS and UDP
@@ -551,13 +555,15 @@ Public records expose only a credential presence flag.
 A running Box keeps its installed configuration until rebind or restart.
 
 The [storage schema](platform/schema.md#outbound_proxy_registration-and-outbound_proxy_key) binds each Box to a registration in its own organization.
-A Box or retained checkpoint prevents deletion of that registration.
+A bound Box, unfinished proxy Job or retained checkpoint prevents deletion of that registration.
+
+Hold a shared lock on the registration through checkpoint insertion.
 The bridge checks registration ID and boot identity independently of password changes.
 
 ### Concurrent credential edits
 
 Each replacement supplies a registration ID, endpoint and login.
-Clearing a login or editing only the URL targets the current owner of the name.
+Clearing a login, changing only the URL and deleting the proxy also require the original registration ID.
 An authenticated endpoint change requires an explicit replacement or clear.
 
 ```mermaid
@@ -628,3 +634,99 @@ A per-organization request limit cannot establish the total.
 
 Choose a rotation date that keeps the worst-case total below the cap through the maximum cutover delay.
 If the bound is unknown or rotation may run late, operators must pause credential writes and re-encryption while keeping readers available.
+
+### Proxy Job ownership
+
+The Box stores the confirmed registration ID and UDP choice.
+An internal Job reserves one operation on the assigned V2 Runner.
+
+Lock the Box before checking the Job and registration.
+Keep the previous installation receipt until its replacement or verified teardown.
+The pending Job protects the new target during a switch and the old registration while an unbind awaits proof.
+
+The API commits the binding and policy before authorizing direct traffic or a new UDP relay.
+If the response is lost, the assigned Runner retries the same operation against the primary database.
+The API checks the boot, registration, operation, policy and relay before accepting the receipt.
+
+For example, a lost reply during unbind keeps direct traffic blocked until the Runner recovers the grant.
+
+For a live update, the API keeps the registration reserved until it can
+account for the grant. The proxy job store and Runtime alone cannot reconcile
+expired grants. The [V2 Runner integration](https://github.com/boxlite-ai/boxlite/pull/4055)
+connects them through the job poller.
+
+With that integration, the assigned Runner holds the Box lock from authorization
+through execution and confirmation. While draining, it can reconcile an expired
+grant but cannot receive fresh credentials.
+
+| Update at expiry | Runner and Runtime action | API release condition |
+| --- | --- | --- |
+| Reserved without a grant | No route change authorized | Recheck the reservation under the Box lock |
+| Granted but undelivered | Inspect the running Box without changing its route | Match the previous attempt, boot and full policy |
+| Granted and installed | Stop the matching Box and restore its previous binding and policy | Verify the stop receipt for the exact attempt and predecessor |
+
+If the stop receipt is lost, the Runtime can confirm the same abort again.
+Saving a stopped Box's directory mounts preserves that receipt.
+Replacing the proxy pin clears it.
+
+The Runtime restores the previous local binding if gvproxy rejects the request
+before changing routes. A lost reply leaves the operation pending for inspection.
+An explicit empty deny list clears previous denials on the wire, while the
+receipt and SQLite use the same stored policy representation.
+
+```mermaid
+sequenceDiagram
+    participant R as V2 Runner
+    participant A as API
+    participant D as PostgreSQL
+    R->>A: Report removal with direct traffic held
+    A->>D: Commit unbind and retain the pending Job
+    A--xR: Settlement reply lost
+    R->>A: Retry the same ticket
+    A->>D: Check assignment and committed phase
+    A-->>R: Authorize direct traffic
+    R->>A: Confirm settlement
+    A->>D: Release the old reference
+```
+
+### Application templates on V2
+
+Both direct and proxy-bound starts use the [Native template eligibility rules](../../guides/native-vmm.md#prerequisites-and-eligibility).
+The template supplies guest state. Each new shim starts its own gvproxy with the current network settings before the guest runs.
+A direct start carries no proxy credentials and supports a later live bind.
+
+For a bound start, the assigned Runner keeps traffic blocked until the API authorizes release.
+The shim lane below represents the current child. A [permitted cold retry](../../guides/native-vmm.md#hit-restore-fallback) starts a new child.
+
+```mermaid
+sequenceDiagram
+    participant A as API
+    participant R as V2 Runner
+    participant H as Host Runtime
+    participant S as Shim
+    A->>R: Authorize bound boot
+    R->>H: Start with current binding
+    H->>H: Record restore, then pin child PID
+    H->>S: Deliver route with traffic blocked
+    opt Restore fails after launch and retry is safe
+        H->>S: Stop restore child
+        H->>H: Verify exit and jailed cgroup drain
+        H->>H: Replace exact pending pin with new child PID
+        H->>S: Deliver same blocked route for cold boot
+    end
+    H-->>R: Return binding proof
+    R->>A: Confirm boot and request release
+    A-->>R: Authorize release
+    R->>H: Open the matching traffic gate
+```
+
+This applies to fresh Boxes created from application templates. A bound Box cannot resume from a user memory checkpoint.
+
+### Stopped disks
+
+Capture a bound Box only as a stopped disk.
+Store the organization, registration ID and UDP preference in trusted checkpoint metadata.
+At startup, resolve current credentials by ID in the original organization.
+
+Migration preserves the public Box ID.
+Commit placement with the imported disk identity, then match the native ID and restore key on the destination before boot.
