@@ -2,7 +2,7 @@ use super::{
     operation::Operation,
     runner::{Host, RunnerStore},
 };
-use crate::{Action, INVALID, ResultOf, UNKNOWN, now};
+use crate::{Action, INVALID, ResultOf, UNKNOWN, middleware::ScheduleStep::BindRunner, now};
 use cp_contracts::{
     dispatch::{
         CapacityEvent, CapacityEventKind, CapacityPosition, ExecutionOutcome, ExecutionResult,
@@ -160,8 +160,9 @@ impl CapacityStore {
         }
         let r = &t.runner;
         let db = &self.runners.cache;
-        let (code, through): (i32, u64) = db
-            .eval(
+        let bind = BindRunner.child("api.capacity_bind");
+        let result = db
+            .eval::<(i32, u64)>(
                 concat!(
                     include_str!("../backend/core.lua"),
                     "\n",
@@ -211,14 +212,16 @@ impl CapacityStore {
                     &t.control_rev.to_string(),
                 ],
             )
-            .await?;
-        if code < 0 {
-            return Err(UNKNOWN);
-        }
-        if code == 1 && op.action == Action::Create {
+            .await;
+        let through = bind.finish(result.and_then(|(code, through)| match code {
+            code if code < 0 => Err(UNKNOWN),
+            1 => Ok(Some(through)),
+            _ => Ok(None),
+        }))?;
+        if through.is_some() && op.action == Action::Create {
             self.runners.notify(r).await;
         }
-        Ok((code == 1).then_some(through))
+        Ok(through)
     }
 
     pub async fn recorded(

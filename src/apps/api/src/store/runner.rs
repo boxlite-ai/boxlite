@@ -3,7 +3,7 @@ mod registration;
 mod tests;
 
 use super::Cache;
-use crate::{Overcommit, ResultOf, UNAVAILABLE};
+use crate::{Overcommit, ResultOf, UNAVAILABLE, middleware::ScheduleStep::BindRunner};
 use cp_contracts::{
     dispatch::{CapacityPosition, ControlState},
     redis::{Fields, Key},
@@ -251,7 +251,10 @@ impl RunnerStore {
                     cmds.push(redis::cmd("HGETALL").arg(self.cache.key(key)?).clone());
                 }
             }
-            let mut fields = self.cache.batch::<Fields>(cmds).await?.into_iter();
+            let mut fields = BindRunner
+                .child("api.read_host")
+                .finish(self.cache.batch::<Fields>(cmds).await)?
+                .into_iter();
             for id in batch {
                 let mut registration = fields.next().ok_or(UNAVAILABLE)?;
                 let sample = fields.next().ok_or(UNAVAILABLE)?;
@@ -283,13 +286,14 @@ impl RunnerStore {
         }
         let now = crate::now();
         let id = &host.id;
-        let expiry: u64 = self.cache.eval(
+        let renew = BindRunner.child("api.renew_route");
+        let expiry: u64 = renew.finish(self.cache.eval(
             concat!(include_str!("route.lua"), "\n",
                     "if redis.call('hget',KEYS[2],'heartbeat_seq') ~= ARGV[6] then return 0 end\n",
                     "return route(KEYS[1],KEYS[2],ARGV[1],ARGV[2],ARGV[3],ARGV[4],ARGV[7],tonumber(ARGV[5]))"),
             &[self.cache.key(Key::Registration(id))?,self.cache.key(Key::Snapshot(id))?],
             &[&host.process,&host.position.stream_epoch.to_string(),id,&self.cache.region,&now.to_string(),seq,&host.position.ledger_epoch.to_string()],
-        ).await?;
+        ).await)?;
         if expiry > 0 {
             reg.insert("route_until_ms".into(), expiry.to_string());
             reg.insert("last_heartbeat".into(), seq.clone());
@@ -343,7 +347,11 @@ impl RunnerStore {
     /// Host state and the regional feed live in different slots. Replicas
     /// also check known hosts' versions to repair a missed publication.
     pub async fn notify(&self, id: &str) {
-        if self.publish(id).await.is_err() {
+        if BindRunner
+            .child("api.capacity_notify")
+            .finish(self.publish(id).await)
+            .is_err()
+        {
             tracing::warn!(runner = id, "runner change hint lost");
         }
     }

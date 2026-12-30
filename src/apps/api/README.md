@@ -169,15 +169,32 @@ included in the parent, including Runner time under `api.runner_rpc`.
 
 | Parent | Child | Time included |
 | --- | --- | --- |
-| `api.schedule` | `api.quota` | Check quota and persist the operation or resolve a replay in Redis |
+| `api.schedule` | `api.select_candidates` | Read the scheduler's local view and rank eligible Runners |
+| | `api.quota` | Check quota and persist the operation or resolve a replay in Redis |
 | | `api.bind_runner` | Reserve Runner capacity, read the lease and save dispatch state in Redis |
+| | `api.replica_refresh` | Wait for the local Runner view to refresh before a second selection pass |
+| | `api.queue_wait` | Wait for a view change or the next queue check |
+| `api.quota` | `api.box_limits` | Read the organisation's per-Box limits, including any PostgreSQL fallback |
+| | `api.entitlement` | Resolve plan limits, including cache contention and Commerce calls |
+| | `api.check_balance` | Check the local balance view, waiting for its first snapshot if necessary |
+| | `api.quota_transition` | Attempt one operation and quota update in Redis, including replay detection |
+| | `api.quota_allocate` | Check exhaustion or redistribute grants across slices, including any rebuild during allocation |
+| | `api.quota_repair` | Repair a slice when the operation script reports inconsistent receipts |
+| `api.bind_runner` | `api.capacity_bind` | Check Runner capacity and reserve resources in Redis |
+| | `api.capacity_notify` | Publish the reservation to the regional change stream |
+| | `api.read_host` | Read registration, heartbeat and ledger in one pipeline |
+| | `api.renew_route` | Extend the lease when the read finds a newer heartbeat |
+| | `api.save_dispatched` | Persist dispatch authorisation in Redis |
 | `api.commit_result` | `api.sync_capacity` | Apply capacity events and wait for Redis to confirm them, including poll delays |
 | | `api.pg_write` | Wait for the batched PostgreSQL writer, including queue time |
 | | `api.pg_recheck` | Read the stored result after a failed launch, conflict or uncertain commit. [Confirmed new successes](#when-create-becomes-final) skip this read |
 | | `api.save_reply` | Save the reply and settle quota in Redis |
 
-Scheduling can repeat for another candidate. Time waiting for candidates
-stays in `api.schedule`. Replays can skip dispatch entirely.
+Only executed steps appear. Group repeated spans by `ParentSpanId`: two
+`api.quota_transition` spans around `api.quota_allocate` show a retry
+within one quota check. Another candidate gets a separate `api.quota`.
+Replays can skip dispatch entirely. A failed notification can appear in
+a successful binding because the scheduler also checks Runner versions.
 
 For a short local session without ClickHouse, start the loopback receiver
 from the repository root with a new file name:
