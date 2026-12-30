@@ -4,13 +4,15 @@ import os
 from pathlib import Path
 import shutil
 import secrets
+import subprocess
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 import zipfile
 
 from ci import manual_inputs as manual
-from cpctrl import publisher
+from cpctrl import publisher, workstation
+from infra import isolation
 from release import build_profile, candidate, engine, state
 from test_native_preflight import NativeInputs
 
@@ -19,6 +21,9 @@ class ManualInputs(NativeInputs, TestCase):
     def setUp(self):
         super().setUp()
         self.root = self.root.resolve()
+        self.enterContext(patch.dict(os.environ, HOME=str(self.root)))
+        for setting in ("CP_MANUAL_PROFILE", "CP_MANUAL_PROFILE_SHA256", "CP_MANAGEMENT_SHA256"):
+            os.environ.pop(setting, None)
         self.output = self.root / "verified"
         self.sha = self.args.sha
         shutil.copyfile(self.api, self.release / "cp-api")
@@ -94,7 +99,7 @@ class ManualInputs(NativeInputs, TestCase):
         self.assertFalse((self.root / "extra").exists())
         self.assertFalse(self.output.exists())
 
-    def test_private_handoff_rebinds_only_to_verified_ci_files(self):
+    def private_profile(self):
         self.enterContext(patch.dict(os.environ, CP_ULTRA_REGISTRY=self.spec["registry"]))
         os.environ.pop("GITHUB_ACTIONS", None)
         password = self.root / "password"
@@ -118,6 +123,10 @@ class ManualInputs(NativeInputs, TestCase):
             build_profile.export(self.args.spec, profile, self.spec["registry"])
         os.environ.pop("CP_RUNNER_TRUST_DIR")
         os.environ.pop("CP_BASE_RAW")
+        return profile, result
+
+    def test_private_handoff_rebinds_only_to_verified_ci_files(self):
+        profile, result = self.private_profile()
         os.environ.update(CP_MANUAL_PROFILE=str(profile), CP_MANUAL_PROFILE_SHA256="0"*64)
         with self.assertRaises(ValueError):
             manual.fetch(self.sha, self.output)
@@ -129,6 +138,53 @@ class ManualInputs(NativeInputs, TestCase):
         self.assertEqual(spec["programs"], pins["programs"])
         self.assertEqual(spec["native"], dict(pins["native"], profile=self.spec["native"]["profile"]))
         self.assertEqual({p.name for p in (self.output / "trust").iterdir()}, set(build_profile.TRUST))
+        self.assertFalse((self.output / "base.raw").exists())
+
+    def test_workstation_fetches_exact_object_under_personal_identity(self):
+        profile, result = self.private_profile()
+        pin = result["sha256"]
+        os.environ.update(CP_OPS_ISOLATED="1", CP_OPS_SHA256="d"*64, CP_OPS_COMMIT=self.sha)
+        self.enterContext(patch.object(isolation, "PROJECT", "example-ultra"))
+        args = SimpleNamespace(verb="fetch-inputs", env="ultra", managed_ultra=False,
+                               local_ultra=False, region=None, output_dir=self.output)
+        original = subprocess.check_output
+        calls = []
+
+        def read(cmd, **kwargs):
+            if cmd[0] != "gcloud":
+                return original(cmd, **kwargs)
+            calls.append(cmd)
+            return profile.read_bytes()
+
+        self.enterContext(patch.object(subprocess, "check_output", side_effect=read))
+        identity = self.enterContext(patch.object(workstation, "account", return_value="test@example.invalid"))
+        with self.assertRaises(ValueError):
+            publisher.run(args)
+        identity.assert_not_called()
+        local = self.root / ".boxlite-cpctrl/ultra-profile.sha256"
+        local.parent.mkdir(mode=0o700)
+        local.write_text(pin + "\n")
+        local.chmod(0o644)
+        with self.assertRaises(ValueError):
+            publisher.run(args)
+        identity.assert_not_called()
+        local.chmod(0o600)
+        with patch.dict(os.environ, CP_MANUAL_PROFILE_SHA256="0"*64), self.assertRaises(ValueError):
+            publisher.run(args)
+        self.assertFalse(self.output.exists())
+        with patch.object(workstation, "account", side_effect=ValueError), self.assertRaises(ValueError):
+            publisher.run(args)
+        self.assertFalse(self.output.exists())
+        with patch.object(subprocess, "check_output", side_effect=subprocess.CalledProcessError(1, "gcloud")):
+            with self.assertRaisesRegex(ValueError, "object access"):
+                publisher.run(args)
+        self.assertFalse(self.output.exists())
+        self.assertTrue(publisher.run(args)["profile_verified"])
+        self.assertEqual(calls[-1], ["gcloud", "storage", "cat", f"gs://ultra-builds/build-profiles/{pin}.json",
+                                    "--range=0-131072", "--project", "example-ultra",
+                                    "--account", "test@example.invalid", "--quiet"])
+        self.assertEqual(state.read(self.output / "spec.json")["programs"],
+                         state.read(self.output / "pins.json")["programs"])
         self.assertFalse((self.output / "base.raw").exists())
 
     def test_public_job_has_no_cloud_or_private_inputs(self):

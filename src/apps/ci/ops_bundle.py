@@ -19,6 +19,7 @@ OUTPUT = Path("target/cp-ops")
 ARCHIVE = "cpctrl.tar.gz"
 LAUNCHER = b'#!/bin/sh\nexec python3 -IB src/apps/ci/ops_bundle.py run "$@"\n'
 PATTERNS = (
+    "ci/manual_inputs.py", "ci/privacy.py", "ci/ultra_tag.py",
     "ci/candidate.py", "Cargo.lock", "runner/src/next/store/schema.sql", "deploy/runner-image/Dockerfile",
     "ci/ops_bundle.py", "deploy/cpctrl/*.py", "deploy/jobs/*.py", "deploy/release/*.py",
     "deploy/kubernetes/*.py", "deploy/certificates/*.py", "deploy/commerce/*.py",

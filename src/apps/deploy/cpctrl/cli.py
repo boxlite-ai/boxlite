@@ -88,6 +88,9 @@ def parser():
     approval.add_argument("--expires", type=int, required=True)
     releases = commands.add_parser("release").add_subparsers(dest="verb", required=True)
     releases.add_parser("inspect").add_argument("release_id")
+    fetch = releases.add_parser("fetch-inputs", allow_abbrev=False,
+                                help="verify branch CI files and the approved private pool profile")
+    fetch.add_argument("--output-dir", type=Path, required=True)
     profile = releases.add_parser("export-profile", allow_abbrev=False,
                                   help="prepare a private ultra build profile for other operators")
     profile.add_argument("--spec", type=Path, required=True)
@@ -219,7 +222,8 @@ def invoke(args):
                                        passphrase_file=Path(os.environ["CP_CERT_PASSPHRASE_FILE"]))
         if not args.managed_ultra:
             return engine.certificates(args.env, args.verb, args.directory, pin=args.trust_pub_sha256)
-    if args.command == "release" and args.verb in ("pack", "publish", "publish-api", "verify", "export-profile"):
+    if args.command == "release" and args.verb in (
+            "pack", "publish", "publish-api", "verify", "export-profile", "fetch-inputs"):
         from cpctrl import publisher
         return publisher.run(args)
     if args.managed_ultra:

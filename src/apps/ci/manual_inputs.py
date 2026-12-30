@@ -100,7 +100,12 @@ def retrieve(item, dest):
                        stderr=subprocess.DEVNULL, timeout=600, check=True)
 
 
-def fetch(sha, output):
+def fetch(sha, output, *, private=False):
+    if head() != sha:
+        raise ValueError("checkout differs from tool commit")
+    pin = build_profile.approved_pin()
+    if not pin and (private or "CP_MANUAL_PROFILE" in os.environ):
+        raise ValueError("missing approved build profile SHA-256")
     run_id = ultra_tag.check_ci(sha)
     run = ultra_tag.api(f"actions/runs/{run_id}")
     attempt = int(run["run_attempt"])
@@ -111,6 +116,10 @@ def fetch(sha, output):
     if (output.exists() or output.is_symlink() or not output.is_absolute() or output.resolve() != output
             or any((p / ".git").exists() for p in output.parents)):
         raise ValueError("use a new absolute directory")
+    profile = None
+    if pin:
+        from cpctrl import workstation
+        profile = build_profile.read_profile(pin, workstation.account)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         stage = Path(tmp) / "inputs"
         stage.mkdir(mode=0o700)
@@ -128,13 +137,12 @@ def fetch(sha, output):
         values = dict(programs={k: dict(commit=sha, sha256=v) for k, v in pins["services"].items()},
                       native=pins["runtime"])
         state.publish(stage / "pins.json", values)
-        if "CP_MANUAL_PROFILE" in os.environ or "CP_MANUAL_PROFILE_SHA256" in os.environ:
-            build_profile.restore(Path(os.environ["CP_MANUAL_PROFILE"]),
-                                  os.environ["CP_MANUAL_PROFILE_SHA256"], stage, values)
+        if profile:
+            build_profile.restore(profile, stage, values)
         if head() != sha:
             raise ValueError("checkout changed")
         stage.rename(output)
-    print(f"Verified {sha} from Actions run {run_id}, attempt {attempt}")
+    return dict(status="VERIFIED", sha=sha, run_id=run_id, attempt=attempt, profile_verified=bool(profile))
 
 
 if __name__ == "__main__":
@@ -143,8 +151,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         if args.command == "fetch":
-            fetch(head(), Path(os.environ["CP_MANUAL_DIR"]))
+            result = fetch(head(), Path(os.environ["CP_MANUAL_DIR"]))
+            print(f"Verified {result['sha']} from Actions run {result['run_id']}, attempt {result['attempt']}")
         else:
             pack(args.command)
     except (OSError, LookupError, TypeError, ValueError, subprocess.SubprocessError, zipfile.BadZipFile):
-        sys.exit("Manual inputs blocked. Check the branch CI, its two unexpired artifacts and fresh destination.")
+        sys.exit("Manual inputs blocked. Check branch CI, both artifacts, a fresh destination and any private profile settings.")

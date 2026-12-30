@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import zipfile
 
 from ci import candidate as builder
 from release import candidate, disk_pack, image_import, images, native_image, state
@@ -33,7 +34,7 @@ def pins(args):
     candidate.match(candidate.HASH, os.getenv("CP_OPS_SHA256"))
     sha = candidate.match("[a-f0-9]{40}", os.getenv("CP_OPS_COMMIT"))
     tag = None
-    if args.verb != "export-profile":
+    if args.verb not in ("export-profile", "fetch-inputs"):
         tag = candidate.match(VERSION, candidate.match(candidate.TAG, args.version))
         if any(len(part) > 63 for part in tag.split(".")):
             raise ValueError("version segment exceeds Autoscaler limit")
@@ -195,6 +196,12 @@ def builder_ready(*, pack=False, packed=False):
 
 def run(args):
     tag, sha, bucket, registry = pins(args)
+    if args.verb == "fetch-inputs":
+        from ci import manual_inputs
+        try:
+            return manual_inputs.fetch(sha, args.output_dir, private=True)
+        except zipfile.BadZipFile:
+            raise ValueError("invalid CI archive") from None
     if args.verb == "export-profile":
         from release import build_profile
         return build_profile.export(args.spec, args.profile_file, registry)
