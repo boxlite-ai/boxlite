@@ -2126,8 +2126,15 @@ Set `draining` to `false` to cancel. If the API already dispatched the import,
 it still accepts a verified success. A failed import after cancellation
 triggers rollback.
 
-Deleting X or starting it on A after canceling drain invalidates a pending
-switch. A stop already queued can still finish after cancellation.
+Deleting X or requesting a start on A after canceling drain invalidates a
+pending switch. A stop already queued can still finish after cancellation.
+
+If A has an outstanding export, a manual start or proxy wake records the
+intent and leaves X stopped. The API waits for source rollback to release
+the disk before dispatching the start on a subsequent sync. A failed
+rollback keeps the request pending. If the start request times out, check
+the Box state before retrying. If B already owns X, it can start while
+A cleans up its copy.
 
 After a successful switch, A stays available until it reclaims the old disk
 and archive.

@@ -59,6 +59,7 @@ function lifecycle() {
   jest.spyOn(repo as any, 'updateWithLastActivity').mockResolvedValue(undefined)
   jest.spyOn(repo as any, 'withCreationAdmission').mockResolvedValue(undefined)
   jest.spyOn(repo, 'requestDestroy').mockImplementation(async () => Object.assign(box, Box.getSoftDeleteUpdate(box)))
+  jest.spyOn(repo, 'hasPendingSourceExport').mockResolvedValue(false)
   jest
     .spyOn(repo, 'conditionalStartForProxy')
     .mockImplementation(async () => Object.assign(box, { desiredState: BoxDesiredState.STARTED, pending: true }))

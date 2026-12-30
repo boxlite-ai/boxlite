@@ -1211,6 +1211,11 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     return updatedBox
   }
 
+  // Export sets the path before dispatch. A successful source rollback clears it.
+  hasPendingSourceExport(boxId: string, sourceRunnerId: string): Promise<boolean> {
+    return this.manager.existsBy(BoxMigration, { boxId, sourceRunnerId, arcPath: Not('') })
+  }
+
   private async isDraining(manager: EntityManager, runnerId?: string | null): Promise<boolean> {
     if (!runnerId) return false
     const runner = await manager.findOne(Runner, {
