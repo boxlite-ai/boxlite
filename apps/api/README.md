@@ -4124,10 +4124,38 @@ transaction validates scope and allocation records without borrowing a leader le
 broken references or provider failures return errors rather than a zero/unlimited guess.
 Owner writes retain the existing PATCH settings endpoint and authority checks.
 
-The list drives from the hosted CI ledger's per-Box records through the namespace
-primary-key range, so one read touches only that organization's CI Boxes. One
-statement returns the page and the exact total together. A page past the end
-counts the same small set once instead.
+The list probes the [partial index](src/migrations/README.md#hosted-ci-runner-inventory)
+separately for the requested BoxLite organization and for untagged markers in the
+hosted namespace. Historical rows skew the table-wide null fraction.
+
+Ordering the null branch by `active_scope_organization` lets PostgreSQL seek that
+group directly. Every null ties, so `WITH TIES` keeps all untagged markers until
+the [Listener fills them](../libs/ci-listener/README.md#conditional-admission-writes).
+
+The read-only list verifies each candidate's original scope
+before reading the worker range through the `(namespace, record_key)` primary key.
+The fixed `active-worker/%` prefix helps PostgreSQL estimate the number of workers.
+The lower and upper bounds select only workers in the verified scope.
+
+The query keeps each worker range tied to its scope and looks up each distinct
+ledger Box ID by primary key. This avoids scanning unrelated Boxes when other
+organizations have many active workers.
+
+```text
+active-scope/<scope> (organization or NULL) → scope/<scope> → check original organization
+  → active-worker/<scope>/<worker> → box-native/<worker> → check scope
+  → Box by original ID → check current organization and state → filter and page
+```
+
+The Box and its ledger entry commit together, so the list can show the Box
+before the worker journal records its ID. A reservation alone has no row.
+
+The page query returns the exact total. A page past the end counts the same
+active candidates again. Historical ledger entries remain available for recovery.
+
+Before rollout, compare visible Box IDs from the full ledger and the active
+memberships in the same snapshot for each organization. Investigate any ID
+missing from either set and repeat the check before deploying.
 
 `PATCH /api/v1/{organization-prefix}/ci/connections/{bindingId}` accepts only
 `{ "allow_private_repositories": boolean }`, with the same owner and Box write/delete
@@ -4203,18 +4231,18 @@ promised. Deployment and dev data reset remain operator actions.
      'AddCiListenerState1793700000000',
      'AddCiWebConnect1793786400000',
      'AddCiAccountSelection1793894400000',
-     'AddCiWebTarget1794000000000'
+     'AddCiWebTarget1794000000000',
+     'AddCiActiveScopeOrganizationIndex1798620000000',
+     'AddCiActiveScopeOrganizationIndex1798621000000'
    );
    COMMIT;
    ```
 
 3. Before starting the new API, run the complete
    [pre-deploy migration set](src/migrations/README.md#migration-scripts) with the same `DB_*` settings.
-   The five entries above restore the connection tables, Listener journal, web OAuth
-   fields, account-selection state and web target, respectively.
-   Other tables and migration records remain intact; retained CI history would
-   incorrectly make these migrations appear already applied.
-   Match exact names, since unrelated migrations can share a timestamp.
+   These entries restore the connection tables, Listener journal, web OAuth
+   fields, account selection, web target and active-scope index.
+   Match exact names, including the dev expression-index migration, to preserve unrelated migrations with the same timestamp.
 4. For standalone state, move the cleaned old `CI_STATE_DIR` aside and start with
    an empty private state directory; PostgreSQL reset steps do not apply to SQLite.
 5. Restart the configured hosts and reconnect the GitHub installations.
