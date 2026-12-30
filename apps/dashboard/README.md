@@ -2800,6 +2800,16 @@ Queued messages:
 - After **Stop**, queued messages show **Waiting** and the agent is idle. **Send now** starts one; a new message runs after them.
 - The browser keeps the Enter choice for every agent (`AgentFollowUps`).
 
+### Change the model
+
+The message field shows the agent's model and effort. `src/components/agents/ModelSettings.tsx` draws both pickers.
+
+- A new choice goes with the next message and [stays for later ones](../../docs/reference/agents.md#models-and-effort).
+- While the agent works or messages wait, both show what is in use and cannot change.
+- A message that fails keeps your choice.
+- The model shows only when there are two or more, and the effort only for a model that has levels.
+- An agent whose models cannot be read shows neither. Older Boxes are one such case.
+
 ### Attach files
 
 Pick, drop or paste up to 10 files of 20 MB each. `src/components/agents/files.ts` holds the limits.
@@ -2820,7 +2830,7 @@ An idle or waiting agent's Box can therefore stop by itself, and the agent then 
 
 ### Read an agent
 
-The page uses two [public reads](../../docs/reference/agents.md) and never sees a record in the agent's own format:
+The page follows an agent with two [public reads](../../docs/reference/agents.md) and never sees a record in the agent's own format:
 
 | Read                           | Tells                                                 | How often                                                 |
 | ------------------------------ | ----------------------------------------------------- | --------------------------------------------------------- |

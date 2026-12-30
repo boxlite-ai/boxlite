@@ -53,6 +53,7 @@ const EXPECTED: Record<string, OrganizationResourcePermission[] | null> = {
   getAgent: [WRITE_BOXES],
   getAgentState: [WRITE_BOXES],
   listAgentItems: [WRITE_BOXES],
+  listAgentModels: [WRITE_BOXES],
   closeAgent: [WRITE_BOXES],
   sendAgentTurn: [WRITE_BOXES],
   getAgentTurn: [WRITE_BOXES],

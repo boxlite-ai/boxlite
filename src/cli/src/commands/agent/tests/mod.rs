@@ -65,6 +65,7 @@ fn agents_send_defaults_to_queue_and_accepts_reject_and_json() {
     assert_eq!(options.mode, SendMode::Queue);
     assert!(options.data.is_none());
     assert_eq!(options.control.idempotency_key, None);
+    assert_eq!((&options.model, &options.reasoning), (&None, &None));
 
     let AgentCommand::Send {
         target,
@@ -82,6 +83,10 @@ fn agents_send_defaults_to_queue_and_accepts_reject_and_json() {
         r#"{"values": [9007199254740993, 1e400]}"#,
         "--idempotency-key",
         "retry",
+        "--model",
+        "fake/other",
+        "--reasoning",
+        "high",
     ])
     else {
         panic!("expected send")
@@ -91,10 +96,13 @@ fn agents_send_defaults_to_queue_and_accepts_reject_and_json() {
     assert_eq!(text, "hello");
     assert_eq!(options.mode, SendMode::Reject);
     assert_eq!(
-        options.data.unwrap().get(),
+        options.data.as_ref().unwrap().get(),
         r#"{"values": [9007199254740993, 1e400]}"#
     );
     assert_eq!(options.control.idempotency_key.as_deref(), Some("retry"));
+    let options = options.into_core();
+    assert_eq!(options.model.as_deref(), Some("fake/other"));
+    assert_eq!(options.reasoning.as_deref(), Some("high"));
 }
 
 #[test]

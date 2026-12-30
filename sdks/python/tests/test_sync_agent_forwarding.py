@@ -11,6 +11,7 @@ from boxlite.agents import (
     AgentCreateOptions,
     AgentPageOptions,
     Agents,
+    AgentSendOptions,
 )
 from boxlite.sync_api import SyncBoxlite, SyncSimpleBox
 
@@ -46,6 +47,7 @@ def test_sync_agent_calls_and_streams_forward_to_async_handles():
         requests=AsyncMock(return_value=json.dumps([{"id": "request"}])),
         read_state=AsyncMock(return_value=json.dumps({"status": "busy"})),
         items=AsyncMock(return_value=json.dumps(page)),
+        models=AsyncMock(return_value=json.dumps({"models": [{"id": "m"}]})),
         respond=AsyncMock(return_value=native_turn),
         events=AsyncMock(return_value=native_stream),
     )
@@ -75,7 +77,8 @@ def test_sync_agent_calls_and_streams_forward_to_async_handles():
         assert box.agents.list("codex") == {"agents": [{"id": "agent"}]}
         native_agents.list.assert_awaited_once_with("codex", None, None)
         assert box.agents.get("agent").state == {"id": "agent"}
-        turn = agent.send("hello")
+        assert agent.models() == [{"id": "m"}]
+        turn = agent.send("hello", AgentSendOptions(model="m", reasoning="high"))
         assert turn.state == {"id": "turn", "status": "completed"}
         assert turn.wait() == {"status": "completed", "data": payload}
         assert agent.get_turn("turn").state["id"] == "turn"
@@ -102,7 +105,9 @@ def test_sync_agent_calls_and_streams_forward_to_async_handles():
         "opencode", None, '{"model": "m"}', None
     )
     native_agents.get.assert_awaited_once_with("agent")
-    native_agent.send.assert_awaited_once_with("hello", "queue", "null", None)
+    native_agent.send.assert_awaited_once_with(
+        "hello", "queue", "null", None, "m", "high"
+    )
     native_agent.respond.assert_awaited_once()
     native_turn.steer.assert_awaited_once_with("continue", "key")
     native_turn.interrupt.assert_awaited_once_with("key")
