@@ -1,5 +1,5 @@
 /**
- * Integration tests for JsBox.execSync and SimpleBox.exec(..., { sync: true }) over a REST transport.
+ * Integration tests for sync commands through JsBox.exec and SimpleBox.exec over a REST transport.
  *
  * No VM is needed: a local loopback HTTP server answers box, config, and exec
  * routes so the native napi-rs binding, Rust REST client, and TypeScript wrapper
@@ -16,6 +16,7 @@ import {
   errorCode,
   type Boxlite,
 } from "../lib/index.js";
+import type { SyncExecResult } from "../lib/exec.js";
 import type { JsBox } from "../lib/native-contracts.js";
 
 const BOX = "sync-exec-box";
@@ -121,8 +122,21 @@ async function nativeBox(): Promise<JsBox> {
   return box!;
 }
 
-describe("execSync over REST transport", () => {
-  test("JsBox.execSync sends sync wire request and decodes truncation and errorMessage", async () => {
+function runSync(box: JsBox, command: string): Promise<SyncExecResult> {
+  return box.exec(
+    command,
+    [],
+    undefined,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    true,
+  );
+}
+
+describe("sync exec over REST transport", () => {
+  test("JsBox.exec with sync sends one request and decodes truncation and errorMessage", async () => {
     const box = await nativeBox();
     requests = [];
     configReplies = [
@@ -147,13 +161,15 @@ describe("execSync over REST transport", () => {
       },
     ];
 
-    const result = await box.execSync(
+    const result: SyncExecResult = await box.exec(
       "echo",
       ["hi"],
       [["K", "V"]],
+      false,
       "1000:1000",
       1.5,
       "/tmp",
+      true,
       2048,
     );
 
@@ -264,26 +280,43 @@ describe("execSync over REST transport", () => {
       10_485_761,
     ]) {
       const err = await rejectionOf(() =>
-        box.execSync(
+        box.exec(
           "true",
           [],
           undefined,
+          false,
           undefined,
           undefined,
           undefined,
+          true,
           badLimit,
         ),
       );
       expect(errorCode(err)).toBe("invalid_argument");
     }
 
-    const emptyCmdErr = await rejectionOf(() => box.execSync(""));
+    const emptyCmdErr = await rejectionOf(() => runSync(box, ""));
     expect(errorCode(emptyCmdErr)).toBe("invalid_argument");
 
     const badTimeoutErr = await rejectionOf(() =>
-      box.execSync("true", [], undefined, undefined, 0.05),
+      box.exec("true", [], undefined, false, undefined, 0.05, undefined, true),
     );
     expect(errorCode(badTimeoutErr)).toBe("invalid_argument");
+
+    // Untyped callers can still send combinations that the overloads reject.
+    const untyped = box.exec.bind(box) as (
+      ...args: unknown[]
+    ) => Promise<unknown>;
+    const rest = [undefined, undefined, undefined];
+    const limitWithoutSync = await rejectionOf(() =>
+      untyped("true", [], undefined, false, ...rest, false, 4096),
+    );
+    expect(errorCode(limitWithoutSync)).toBe("invalid_argument");
+    expect(limitWithoutSync.message).toContain("requires sync: true");
+    const ttyWithSync = await rejectionOf(() =>
+      untyped("true", [], undefined, true, ...rest, true),
+    );
+    expect(errorCode(ttyWithSync)).toBe("invalid_argument");
 
     expect(requests.filter((r) => r.url.endsWith("/exec"))).toHaveLength(0);
   });
@@ -303,7 +336,7 @@ describe("execSync over REST transport", () => {
       },
     ];
 
-    const err = await rejectionOf(() => box!.execSync("true"));
+    const err = await rejectionOf(() => runSync(box!, "true"));
     expect(errorCode(err)).toBe("unsupported");
     expect(requests.filter((r) => r.url.endsWith("/exec"))).toHaveLength(0);
     rt.close();
@@ -336,7 +369,7 @@ describe("execSync over REST transport", () => {
       },
     ];
 
-    const err = await rejectionOf(() => box!.execSync("true"));
+    const err = await rejectionOf(() => runSync(box!, "true"));
     expect(errorCode(err)).toBe("internal");
     expect(err.message).toContain("server timed out: execution timed out");
     rt.close();
@@ -363,7 +396,7 @@ describe("execSync over REST transport", () => {
       },
     ];
 
-    const err = await rejectionOf(() => box!.execSync("true"));
+    const err = await rejectionOf(() => runSync(box!, "true"));
     expect(err.message).toContain("201 Created");
     expect(err.message).toContain("started an asynchronous execution");
     expect(err.message).toContain("exec-123");

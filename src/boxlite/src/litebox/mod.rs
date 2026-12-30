@@ -36,7 +36,8 @@ pub use exec::{
     BoxCommand, DEFAULT_SYNC_EXEC_MAX_OUTPUT_BYTES, DEFAULT_SYNC_EXEC_TIMEOUT_SECS, ExecResult,
     ExecStderr, ExecStdin, ExecStdout, Execution, ExecutionId, ExecutionInfo,
     MAX_SYNC_EXEC_MAX_OUTPUT_BYTES, MAX_SYNC_EXEC_TIMEOUT_SECS, MIN_SYNC_EXEC_MAX_OUTPUT_BYTES,
-    MIN_SYNC_EXEC_TIMEOUT_SECS, SyncExecResult, collect_sync_execution, validate_sync_exec,
+    MIN_SYNC_EXEC_TIMEOUT_SECS, SyncCommand, SyncExecResult, collect_sync_execution,
+    validate_sync_exec,
 };
 pub use executions::ExecutionsHandle;
 pub(crate) use manager::BoxManager;
@@ -210,33 +211,6 @@ impl LiteBox {
         self.usage.count(&keys);
         execution.usage = self.usage.clone();
         Ok(execution)
-    }
-
-    /// Run a non-interactive command to completion with a 1 MiB capture limit per stream.
-    /// The command timeout defaults to 30 seconds.
-    pub async fn exec_sync(&self, command: BoxCommand) -> BoxliteResult<SyncExecResult> {
-        self.run_sync(command, None).await
-    }
-
-    /// Run a non-interactive command with a custom capture limit per stream.
-    /// The limit must be between 1 KiB and 10 MiB, inclusive.
-    pub async fn exec_sync_with_limit(
-        &self,
-        command: BoxCommand,
-        max_output_bytes: usize,
-    ) -> BoxliteResult<SyncExecResult> {
-        self.run_sync(command, Some(max_output_bytes)).await
-    }
-
-    async fn run_sync(
-        &self,
-        command: BoxCommand,
-        limit: Option<usize>,
-    ) -> BoxliteResult<SyncExecResult> {
-        let keys = usage_options::exec(&command, true, limit.is_some());
-        let result = self.box_backend.exec_sync(command, limit).await?;
-        self.usage.count(&keys);
-        Ok(result)
     }
 
     /// Get the live execution namespace without starting the box.

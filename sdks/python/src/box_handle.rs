@@ -140,7 +140,9 @@ impl PyBox {
         PyMountHandle(self.handle.mount())
     }
 
-    #[pyo3(signature = (command, args=None, env=None, tty=false, user=None, timeout_secs=None, cwd=None))]
+    /// Run a command. Returns a live `Execution`, or a finished `SyncExecResult`
+    /// when `sync=True`. `max_output_bytes` requires `sync=True`.
+    #[pyo3(signature = (command, args=None, env=None, tty=false, user=None, timeout_secs=None, cwd=None, sync=false, max_output_bytes=None))]
     #[allow(clippy::too_many_arguments)]
     fn exec<'a>(
         &self,
@@ -152,46 +154,37 @@ impl PyBox {
         user: Option<String>,
         timeout_secs: Option<f64>,
         cwd: Option<String>,
-    ) -> PyResult<Bound<'a, PyAny>> {
-        let handle = Arc::clone(&self.handle);
-        let args = args.unwrap_or_default();
-
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let cmd = build_box_command(command, args, env, tty, user, timeout_secs, cwd)?;
-            let execution = handle.exec(cmd).await.map_err(map_err)?;
-
-            Ok(PyExecution {
-                execution: Arc::new(execution),
-            })
-        })
-    }
-
-    #[pyo3(signature = (command, args=None, env=None, user=None, timeout_secs=None, cwd=None, max_output_bytes=None))]
-    #[allow(clippy::too_many_arguments)]
-    fn exec_sync<'a>(
-        &self,
-        py: Python<'a>,
-        command: String,
-        args: Option<Vec<String>>,
-        env: Option<Vec<(String, String)>>,
-        user: Option<String>,
-        timeout_secs: Option<f64>,
-        cwd: Option<String>,
+        sync: bool,
         max_output_bytes: Option<i64>,
     ) -> PyResult<Bound<'a, PyAny>> {
+        if !sync && max_output_bytes.is_some() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "max_output_bytes requires sync=True",
+            ));
+        }
         let handle = Arc::clone(&self.handle);
         let args = args.unwrap_or_default();
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let max_output_bytes = parse_max_output_bytes(max_output_bytes)?;
-            let cmd = build_box_command(command, args, env, false, user, timeout_secs, cwd)?;
-            let result = match max_output_bytes {
-                Some(limit) => handle.exec_sync_with_limit(cmd, limit).await,
-                None => handle.exec_sync(cmd).await,
+            let limit = parse_max_output_bytes(max_output_bytes)?;
+            let cmd = build_box_command(command, args, env, tty, user, timeout_secs, cwd)?;
+            if sync {
+                let mut cmd = cmd.sync();
+                if let Some(limit) = limit {
+                    cmd = cmd.max_output_bytes(limit);
+                }
+                let result = cmd.run(&handle).await.map_err(map_err)?;
+                return Python::attach(|py| {
+                    Ok(Py::new(py, PySyncExecResult::from(result))?.into_any())
+                });
             }
-            .map_err(map_err)?;
-
-            Ok(PySyncExecResult::from(result))
+            let execution = handle.exec(cmd).await.map_err(map_err)?;
+            Python::attach(|py| {
+                let execution = PyExecution {
+                    execution: Arc::new(execution),
+                };
+                Ok(Py::new(py, execution)?.into_any())
+            })
         })
     }
 

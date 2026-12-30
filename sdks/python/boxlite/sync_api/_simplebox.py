@@ -218,13 +218,14 @@ class SyncSimpleBox:
         if sync:
             if not self._started or self._box is None:
                 raise RuntimeError("SimpleBox is not running")
-            res = self._box.exec_sync(
+            res = self._box.exec(
                 cmd,
                 args=arg_list,
                 env=env_list,
                 user=user,
                 timeout_secs=timeout,
                 cwd=cwd,
+                sync=True,
                 max_output_bytes=max_output_bytes,
             )
             return ExecResult(

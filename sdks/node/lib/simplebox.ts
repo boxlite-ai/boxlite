@@ -994,13 +994,15 @@ export class SimpleBox {
     // Ensure box is created, then execute via Rust
     const box = await this._ensureBox();
     if (sync) {
-      const res = await box.execSync(
+      const res = await box.exec(
         cmd,
         args,
         envArray,
+        false,
         user,
         timeoutSecs,
         cwd,
+        true,
         maxOutputBytes,
       );
       return {
