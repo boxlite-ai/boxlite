@@ -55,11 +55,21 @@ secret = k8s.core.v1.Secret("credentials", metadata={"name": "cp-clickhouse", "n
                                additional_secret_outputs=["data", "stringData"])))
 labels = {"app": "clickhouse"}
 meta = {"name": "clickhouse", "namespace": namespace}
+ingress = [{"from": [{"podSelector": {"matchLabels": {"app": client}}}],
+            "ports": [{"protocol": "TCP", "port": port}]}
+           for client, port in (("otel-collector", 9000), ("hyperdx", 8123))]
+mounts = [{"name": "data", "mountPath": "/var/lib/clickhouse"}]
+volumes = [{"name": "data", "persistentVolumeClaim": {"claimName": claim.metadata.name}}]
+if env == "ultra" and cfg.get_bool("ckReader") is True:
+    from infra.observability import reader
+    if bucket.startswith("ultra-mock-"):
+        raise ValueError("reader requires native ultra")
+    management_ip = os.environ["CP_ULTRA_MANAGEMENT_IP"]
+    reader.attach(ingress, mounts, volumes, cfg.require("ckReaderSecret"),
+                  net["cidr"].apply(lambda cidr: reader.management_cidr(management_ip, cidr)))
 k8s.networking.v1.NetworkPolicy("telemetry", metadata=meta, spec={
     "podSelector": {"matchLabels": labels}, "policyTypes": ["Ingress"],
-    "ingress": [{"from": [{"podSelector": {"matchLabels": {"app": client}}}],
-                 "ports": [{"protocol": "TCP", "port": port}]}
-                for client, port in (("otel-collector", 9000), ("hyperdx", 8123))],
+    "ingress": ingress,
 }, opts=k)
 k8s.core.v1.Service("clickhouse", metadata=meta, spec={
     "selector": labels, "ports": [{"name": "http", "port": 8123}, {"name": "native", "port": 9000}]
@@ -76,8 +86,8 @@ k8s.apps.v1.StatefulSet("clickhouse", metadata=meta, spec={
                 "cpu": (cfg.get("cpu") or "1") if env == "ultra" else "1",
                 "memory": (cfg.get("memory") or "2Gi") if env == "ultra" else "2Gi"}},
             "readinessProbe": {"httpGet": {"path": "/ping", "port": 8123}},
-            "volumeMounts": [{"name": "data", "mountPath": "/var/lib/clickhouse"}]}],
-        "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": claim.metadata.name}}],
+            "volumeMounts": mounts}],
+        "volumes": volumes,
     }},
 }, opts=k)
 otlp = endpoint(provider, net, "otel", "otel-collector", 4318, "http")

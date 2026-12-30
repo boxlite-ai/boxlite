@@ -63,6 +63,7 @@ from pathlib import Path
 os.umask(0o077)
 try:
     root = Path({str(root)!r})
+    os.environ['CP_OPERATOR_CWD'] = os.getcwd()
     os.chdir(root)
     os.environ['PATH'] = {str(Path(sys.executable).parent)!r} + ':/opt/homebrew/bin:/opt/homebrew/share/google-cloud-sdk/bin:/usr/local/bin:/usr/bin:/bin'
     loader = dict(__name__='operator_loader')

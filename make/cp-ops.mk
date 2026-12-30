@@ -74,3 +74,10 @@ cp-operator-test: export CP_ULTRA_PROJECT := example-ultra
 cp-operator-test:
 	PYTHONPATH=src/apps:src/apps/deploy:src/apps/deploy/tests python3 -B -m unittest -v test_install_operator test_sdk
 	PYTHONPATH=src/apps:src/apps/deploy python3 -B -m unittest discover -v -s src/apps/deploy/tests -p 'test_operator*.py'
+
+.PHONY: cp-ck-test cp-ck-prepare
+cp-ck-test:
+	PYTHONPATH=src/apps:src/apps/deploy:src/apps/local python3 -B src/apps/deploy/tests/live_ck.py
+
+cp-ck-prepare:
+	@PYTHONPATH=src/apps:src/apps/deploy python3 -B src/apps/deploy/management/prepare_ck.py $(CP_CK_ARGS)

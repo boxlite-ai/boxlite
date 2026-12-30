@@ -1,5 +1,126 @@
 # Private ultra management VM
 
+## Look up a Create trace from macOS
+
+Use [ck-trace.sh](../scripts/ck-trace.sh) from the repo root with Bash,
+gcloud, gke-gcloud-auth-plugin, kubectl, jq, nc and OpenSSH. Obtain the
+project, management zone and independent SSH ED25519 SHA256 fingerprint
+from the private connection card. Use a personal Google login, the matching
+active project and an existing verified OS Login key and known host from
+your first IAP connection. No release credentials are required.
+
+```bash
+read -rp 'Project > ' CP_ULTRA_PROJECT
+read -rp 'Management zone > ' ZONE
+read -rp 'Approved SSH fingerprint (SHA256:...) > ' HOST_KEY
+export CP_ULTRA_PROJECT ZONE HOST_KEY
+bash src/apps/deploy/scripts/ck-trace.sh
+```
+
+Paste the 32-character lowercase `x-trace-id` from the Create response.
+The script uses a private temporary kubeconfig, forwards only the private
+GKE API via IAP and verifies its certificate. It uses port 19443 locally
+(set CK_TUNNEL_PORT to another free port in 10000–59999 if needed).
+It needs Pod get and existing exec access on ultra/clickhouse-0.
+If the check says no, stop and request read-only access from the operator.
+Never self-grant exec or secret access for this. A project IAM role alone
+does not establish query access.
+
+The TSV covers up to 300 spans in the last seven days. The elapsed_ms
+for api.create includes api.runner_rpc, which includes runner.operation.
+Check the parent IDs before comparing retries. Zero rows can mean an
+unsampled, unexported or expired trace. The tunnel closes on exit.
+
+## Query ClickHouse with cpctrl
+
+The operator commands require matching management and Mac bundles, the
+private connection profile from [the release guide](../README.md), and
+separate reader access. No Docker, GKE exec, Kubernetes Secret access or
+release permissions are required for a query. Use a personal OS Login
+session. The management launcher verifies its VM and the Linux login UID
+on each request. Queries do not take the release lock.
+
+```sh
+cpctrl ck query 'SELECT ServiceName, count() FROM otel.otel_traces WHERE Timestamp >= now() - INTERVAL 5 MINUTE GROUP BY ServiceName'
+cpctrl ck query --file timing.sql
+cpctrl --output json ck query --file - < timing.sql
+cpctrl ck shell
+```
+
+Use one statement per request. In the shell, end a line with a semicolon
+or enter `\g` on its own line. Use `\r` to clear pending input and `\q`
+to exit. Each statement uses a new connection. The file option accepts
+UTF-8 regular files relative to the caller's directory. Prefer files or
+stdin for sensitive filters. Inline SQL can appear in local shell history.
+Keep credentials out of SQL and protect query exports.
+
+The server accepts arbitrary read queries within its grants, including
+joins, subqueries and window functions. Leave the default JSONCompact
+format in SQL. Text output has tab-separated names and values, with the
+query ID and elapsed time on stderr. JSON output contains columns and
+rows. Standard cpctrl redaction applies. The 64 KiB input limit, 5,000
+rows, 2 MiB response, 256 MiB server memory and ten-second server time
+budget are designed for interactive diagnosis. Restrict the time window
+before increasing the result size. A failed or cancelled query is never
+automatically retried.
+
+### Enable the reader on native ultra only
+
+Disabled by default. Prepare offline on a trusted admin machine. Protect
+the output directory outside Git. Supply the verified VM private source
+address, numeric VM ID and individual POSIX login UIDs. The helper
+generates a fresh password, a 90-day TLS server certificate and a new
+immutable Secret manifest. It makes no cloud changes.
+
+```sh
+make cp-ck-prepare CP_CK_ARGS="--output $NEW_PRIVATE_DIRECTORY --source $MANAGER_IP --instance $INSTANCE_ID --uid $FIRST_UID --uid $SECOND_UID"
+```
+
+1. In an approved change window, verify the target cluster, take the
+   usual backup and create the generated `secret.json` in ultra using an
+   administrator. The Pod mounts this Secret. Keep the separate
+   `manager.json` off Kubernetes and never give either file to operators.
+2. Set `cp:ckReader` to true and `cp:ckReaderSecret` to the generated
+   name in the private ultra observability stack. Preview the change.
+   The existing ClickHouse StatefulSet will restart its single Pod.
+   Confirm the original volume, existing ingress rules and a single
+   additional TCP 8443 rule for the management host /32. Check that the
+   private route and VPC firewall already permit this flow and preserve
+   the source IP. Resolve any missing network permissions separately.
+   No public endpoint or automatic project IAM grant is provisioned.
+3. Inspect the Ready clickhouse-0 Pod and set the manager file's `ip`
+   to its verified private IPv4 address. On the management VM install
+   this file as `/etc/boxlite-ck.json`, owner root, group cpctrl, mode
+   0640. The client validates the certificate against the dedicated CA
+   and service name. Recheck and refresh this address after a Pod
+   replacement. A stale IP or certificate must fail closed.
+4. For a query-only operator, permit only the exact sudo invocation
+   `sudo -n -u cpctrl -H /usr/local/bin/cpctrl --output json ck serve`.
+   The sudoers command specification must match the executable and
+   arguments exactly. Keep the launcher root-owned. Do not grant shell
+   access as cpctrl. The SQL travels on SSH stdin. Verify a scoped query,
+   denial on an ungranted table, and rejection for an unlisted UID.
+5. The manager writes query ID, operator UID, SQL digest, time, row
+   count and outcome to
+   `/var/lib/boxlite-management/home/ck-audit.jsonl`. Restrict and rotate
+   this file. Revoke a reader by removing the UID and corresponding
+   launcher permission. Rotate certificates and credentials with a new
+   versioned Secret before expiry. To disable access, remove the
+   manager file first and revert the opt-in stack configuration in an
+   approved window. Verify recovery and telemetry ingestion before
+   retiring the old material.
+
+Only the logs, traces and five metric tables in otel receive explicit
+SELECT grants. No writer credentials are used. The reader can see data
+across the authorized tables, so grant it only to approved telemetry
+operators. No tenant-level filtering is applied.
+
+Run `make cp-ck-test` with a local Docker engine to exercise the generated
+profile, TLS verification, SQL capabilities and denied actions against
+the ClickHouse version pinned by the local integration stack.
+
+## Prepare the management host
+
 This procedure uses one Ubuntu 24.04 x86_64 `e2-standard-2` with an attached
 `ultra-management` service account, a 20 GB boot disk and an 80 GB work disk.
 It has no public address or Rust toolchain and lives outside the six Pulumi stacks.

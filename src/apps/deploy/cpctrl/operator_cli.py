@@ -9,6 +9,8 @@ COMPONENTS = [*SERVICES, "runner", "migrate"]
 
 
 def add_commands(commands):
+    from cpctrl import ck_cli
+    ck_cli.add(commands)
     init = commands.add_parser("init", allow_abbrev=False, help="bind private ultra settings on this Mac")
     init.add_argument("environment", choices=["ultra"])
     init.add_argument("--zone", required=True)
@@ -50,7 +52,7 @@ def add_release_commands(commands):
 
 
 def selected(args):
-    return (args.command in {"init", "doctor", "deploy", "rollback", "sdk"}
+    return (args.command in {"init", "doctor", "deploy", "rollback", "sdk", "ck"}
             or args.command == "status" and args.environment
             or args.command == "release" and args.verb in ("status", "resume"))
 
@@ -70,6 +72,9 @@ def invoke(args):
             or any(os.getenv(k, v) != v for k, v in profile.environment().items())):
         raise ValueError("private profile override or incorrect project")
     os.environ.update(profile.environment())
+    if args.command == "ck":
+        from cpctrl import ck_cli
+        return ck_cli.run(args, profile)
     if args.command == "sdk":
         return sdk.run(args, profile)
     from release import operator_flow

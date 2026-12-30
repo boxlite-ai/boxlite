@@ -229,6 +229,11 @@ def inspect_release(ctx, release_id):
 
 def invoke(args):
     from cpctrl import operator_cli
+    if args.command == "ck" and args.managed_ultra:
+        if args.verb != "serve" or args.output != "json" or args.region:
+            raise ValueError("expected the managed query transport")
+        from release import ck
+        return ck.serve(sys.stdin.buffer)
     if operator_cli.selected(args):
         return operator_cli.invoke(args)
     if args.command == "operator-view" and not args.managed_ultra:
@@ -382,6 +387,10 @@ def main(argv=None):
         result = dict(status="BLOCKED", reason=type(error).__name__)
         if args.command in ("apply", "resume", "operation"):
             result["status"] = "UNKNOWN"
+    if args.command == "ck" and args.verb == "query" and args.output == "text" and result["status"] == "VERIFIED":
+        from cpctrl import ck_cli
+        ck_cli.display(result)
+        return 0
     return emit(result, args, start)
 
 

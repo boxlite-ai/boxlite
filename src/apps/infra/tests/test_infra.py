@@ -79,6 +79,13 @@ class Infra(TestCase):
             with self.assertRaisesRegex(ValueError, "ultra release bucket"):
                 self.check_stack("ultra", "observability")
 
+    def test_optional_reader_is_private_and_only_for_native_ultra(self):
+        with patch.dict(os.environ, dict(environment("ultra"), CP_ULTRA_MANAGEMENT_IP="10.0.0.2")):
+            with self.assertRaisesRegex(ValueError, "native ultra"):
+                self.check_stack("ultra", "observability", reader=True)
+            with patch.dict(os.environ, CP_RELEASE_BUCKET="ultra-artifacts"):
+                self.check_stack("ultra", "observability", reader=True)
+
     def test_metadata_volume_only_belongs_to_the_ultra_observability_claim(self):
         urn = "urn:pulumi:ultra::cp-observability::kubernetes:core/v1:PersistentVolume::hyperdx-mongo"
 
@@ -102,12 +109,14 @@ class Infra(TestCase):
                 self.check_stack("ultra", "gke", issuer=True)
             self.check_stack("ultra", "gke", dispatch=50052, issuer=True)
 
-    def check_stack(self, env, module, dispatch=None, issuer=False):
+    def check_stack(self, env, module, dispatch=None, issuer=False, reader=False):
         folder = run.ROOT / module
         self.assertIn(f"name: cp-{module}\n", (folder / "Pulumi.yaml").read_text())
         values = dict(line.strip()[3:].split(": ", 1)
                       for line in (folder / f"Pulumi.{env}.yaml").read_text().splitlines()[1:])
         self.assertEqual(values["environment"], env)
+        if reader:
+            values.update(ckReader="true", ckReaderSecret="ultra-ck-reader-" + "1"*16)
         p, gcp, k = MagicMock(), MagicMock(), MagicMock()
         p.get_stack.return_value = env
         p.get_project.return_value = "cp-" + module
@@ -226,6 +235,14 @@ class Infra(TestCase):
 
             rules = by_name(k.networking.v1.NetworkPolicy)
             ingress = rules["telemetry"]["spec"]["ingress"]
+            if reader:
+                self.assertEqual(len(ingress), 3)
+                self.assertEqual(ingress[-1]["ports"], [{"protocol": "TCP", "port": 8443}])
+                self.assertEqual(set(ingress[-1]["from"][0]), {"ipBlock"})
+                spec = by_name(k.apps.v1.StatefulSet)["clickhouse"]["spec"]["template"]["spec"]
+                self.assertEqual(spec["volumes"][-1]["secret"]["secretName"], values["ckReaderSecret"])
+                self.assertEqual(len(spec["containers"][0]["volumeMounts"]), 5)
+                ingress = ingress[:-1]
             self.assertEqual([(rule["from"][0]["podSelector"]["matchLabels"]["app"],
                                rule["ports"][0]["port"]) for rule in ingress],
                              [("otel-collector", 9000), ("hyperdx", 8123)])
