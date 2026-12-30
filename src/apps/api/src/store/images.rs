@@ -465,6 +465,10 @@ impl Images {
             return;
         }
         if image.name.is_some() {
+            // This callback can replay, so it only invalidates the tenant catalog.
+            // TODO: Define how delayed registration batches interact with Delete
+            // and Unpin. An older boot could recreate a deleted image or rebind
+            // a tag the user has since unpinned.
             self.catalog(org).local.lock().unwrap().invalidate();
             let key = format!("image:catalog-epoch:{org}");
             let cache = self.cache.clone();
