@@ -366,7 +366,27 @@ impl SnapshotManager {
     }
 
     pub(crate) fn copy_disk(mut copy: SnapshotCopy) -> BoxliteResult<SnapshotCopy> {
-        copy.info.disk_info = crate::disk::copy_qcow2(&copy.source, copy.info.disk_info.as_path())?;
+        let destination = copy.info.disk_info.as_path().to_path_buf();
+        let file_name = destination.file_name().ok_or_else(|| {
+            BoxliteError::Storage(format!(
+                "Snapshot disk path has no filename: {}",
+                destination.display()
+            ))
+        })?;
+        let staging =
+            destination.with_file_name(format!(".{}.copying", file_name.to_string_lossy()));
+
+        // Keep incomplete copies out of the final `.qcow2` path. Startup can
+        // cancel the final-path intent and remove this unpublished directory
+        // after a crash without parsing a truncated QCOW2 header.
+        let mut disk_info = crate::disk::copy_qcow2(&copy.source, &staging)?;
+        File::open(&staging)?.sync_all()?;
+        fs::rename(&staging, &destination)?;
+        if let Some(parent) = destination.parent() {
+            File::open(parent)?.sync_all()?;
+        }
+        disk_info.base_path = destination.to_string_lossy().into_owned();
+        copy.info.disk_info = disk_info;
         Ok(copy)
     }
 
@@ -821,6 +841,54 @@ mod tests {
             !manager.dependencies.has_dependents(&base).unwrap(),
             "failed snapshot publication left an intent protecting its backing"
         );
+    }
+
+    #[test]
+    fn interrupted_online_snapshot_copy_recovers_from_unpublished_staging_file() {
+        let home = tempfile::tempdir().unwrap();
+        let boxes = home.path().join("boxes");
+        let bases = home.path().join("bases");
+        let box_home = boxes.join("box");
+        let source = box_home.join("disks").join(disk_filenames::CONTAINER_DISK);
+        let backing = bases.join("base.qcow2");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::create_dir_all(&bases).unwrap();
+        let base = Qcow2Helper::create_disk(&backing, true).unwrap();
+        let virtual_size = base.virtual_size();
+        base.leak();
+        Qcow2Helper::create_cow_child_disk(&backing, BackingFormat::Qcow2, &source, virtual_size)
+            .unwrap()
+            .leak();
+
+        let db = crate::db::Database::open(&home.path().join("boxlite.db")).unwrap();
+        let manager = SnapshotManager::new(SnapshotStore::new(db));
+        manager
+            .dependencies
+            .initialize_from_filesystem(&boxes, &bases)
+            .unwrap();
+        let mut copy = manager
+            .prepare_copy(&box_home, "interrupted", "box")
+            .unwrap();
+        let final_disk = copy.info.disk_info.to_path_buf();
+        let staging_disk = final_disk.with_file_name(".disk.qcow2.copying");
+        fs::write(&staging_disk, b"QFI\xfb").unwrap();
+        let snapshot_dir = copy.directory.take().unwrap().keep();
+        drop(copy);
+
+        // Startup sees no final QCOW2 child, so it can cancel the intent
+        // without parsing the truncated staging file.
+        manager
+            .dependencies
+            .initialize_from_filesystem(&boxes, &bases)
+            .unwrap();
+        assert_eq!(
+            manager.dependencies.backing_for_child(&final_disk).unwrap(),
+            None
+        );
+        manager
+            .recover_orphan_snapshot_dirs("box", &box_home)
+            .unwrap();
+        assert!(!snapshot_dir.exists());
     }
 
     #[test]

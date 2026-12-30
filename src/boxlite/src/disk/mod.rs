@@ -475,7 +475,17 @@ pub(crate) fn fork_qcow2_tracked(
     dest: &Path,
 ) -> BoxliteResult<Disk> {
     let moved_edge = dependencies.begin_from_disk(dest, source)?;
-    let child_edge = dependencies.begin(source, dest)?;
+    let child_edge = match dependencies.begin(source, dest) {
+        Ok(intent) => intent,
+        Err(error) => {
+            if let Some(intent) = moved_edge
+                && let Err(cancel_error) = dependencies.cancel(intent)
+            {
+                tracing::warn!(%cancel_error, "Could not cancel moved backing intent after fork setup failed");
+            }
+            return Err(error);
+        }
+    };
     let disk = match fork_qcow2(source, dest) {
         Ok(disk) => disk,
         Err(DiskMutationError::PersistenceUncertain(error)) => {
@@ -532,8 +542,27 @@ pub(crate) fn copy_qcow2_tracked(
             return Err(error);
         }
     };
-    if let Some(intent) = intent {
-        dependencies.commit(intent)?;
+    if let Some(intent) = intent
+        && let Err(error) = dependencies.commit(intent)
+    {
+        match std::fs::remove_file(dest) {
+            Ok(()) => {
+                if let Err(cleanup_error) = dependencies.remove_child(dest) {
+                    tracing::warn!(path = %dest.display(), %cleanup_error, "Could not clear backing dependency after failed QCOW2 copy publication");
+                }
+            }
+            Err(cleanup_error) if cleanup_error.kind() == std::io::ErrorKind::NotFound => {
+                if let Err(index_error) = dependencies.remove_child(dest) {
+                    tracing::warn!(path = %dest.display(), %index_error, "Could not clear backing dependency after missing QCOW2 copy");
+                }
+            }
+            Err(cleanup_error) => tracing::warn!(
+                path = %dest.display(),
+                %cleanup_error,
+                "Keeping backing dependency after failed QCOW2 copy publication cleanup"
+            ),
+        }
+        return Err(error);
     }
     Ok(info)
 }
@@ -541,6 +570,31 @@ pub(crate) fn copy_qcow2_tracked(
 #[cfg(test)]
 mod staged_disk_tests {
     use super::*;
+    use crate::db::{BackingDependencyStore, Database};
+
+    fn backed_source(directory: &tempfile::TempDir) -> (BackingDependencyStore, PathBuf, PathBuf) {
+        let boxes = directory.path().join("boxes");
+        let bases = directory.path().join("bases");
+        let source_dir = boxes.join("box-1/disks");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        std::fs::create_dir_all(&bases).unwrap();
+
+        let backing = bases.join("backing.qcow2");
+        let disk = Qcow2Helper::create_disk(&backing, true).unwrap();
+        let virtual_size = disk.virtual_size();
+        disk.leak();
+        let source = source_dir.join(crate::disk::constants::filenames::CONTAINER_DISK);
+        Qcow2Helper::create_cow_child_disk(&backing, BackingFormat::Qcow2, &source, virtual_size)
+            .unwrap()
+            .leak();
+
+        let db = Database::open(&directory.path().join("boxlite.db")).unwrap();
+        let dependencies = BackingDependencyStore::new(db);
+        dependencies
+            .initialize_from_filesystem(&boxes, &bases)
+            .unwrap();
+        (dependencies, source, backing)
+    }
 
     #[test]
     fn failed_fork_cleanup_removes_unpublished_base() {
@@ -578,5 +632,51 @@ mod staged_disk_tests {
                 .to_string_lossy()
                 .starts_with(".boxlite-restore-child-")
         }));
+    }
+
+    #[test]
+    fn failed_fork_setup_cancels_the_first_backing_intent() {
+        let directory = tempfile::tempdir().unwrap();
+        let (dependencies, source, _) = backed_source(&directory);
+        let dest = directory.path().join("bases/fork.qcow2");
+        let source_key = source
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .replace('\'', "''");
+        let db = Database::open(&directory.path().join("boxlite.db")).unwrap();
+        let conn = db.conn();
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER reject_source_intent BEFORE INSERT ON backing_dependency
+             WHEN NEW.child_path = '{source_key}'
+             BEGIN SELECT RAISE(ABORT, 'injected child intent failure'); END;"
+        ))
+        .unwrap();
+        drop(conn);
+
+        assert!(fork_qcow2_tracked(&dependencies, &source, &dest).is_err());
+        assert!(source.is_file());
+        assert!(!dest.exists());
+        assert_eq!(dependencies.backing_for_child(&dest).unwrap(), None);
+    }
+
+    #[test]
+    fn failed_copy_commit_removes_the_copy_and_its_backing_edge() {
+        let directory = tempfile::tempdir().unwrap();
+        let (dependencies, source, _) = backed_source(&directory);
+        let dest = directory.path().join("bases/copy.qcow2");
+        let db = Database::open(&directory.path().join("boxlite.db")).unwrap();
+        let conn = db.conn();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_dependency_commit BEFORE UPDATE OF state ON backing_dependency
+             WHEN NEW.state = 'committed'
+             BEGIN SELECT RAISE(ABORT, 'injected dependency commit failure'); END;",
+        )
+        .unwrap();
+        drop(conn);
+
+        assert!(copy_qcow2_tracked(&dependencies, &source, &dest).is_err());
+        assert!(!dest.exists());
+        assert_eq!(dependencies.backing_for_child(&dest).unwrap(), None);
     }
 }
