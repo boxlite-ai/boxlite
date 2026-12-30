@@ -160,8 +160,9 @@ public trust files under `trust/`. The release bucket must match the one
 selected at installation. Do not send credential files or private keys.
 
 The work disk keeps the clean Runner host base keyed by `base_raw_sha256`.
-Keep the original on the Mac for publisher verification. On a cache hit,
-send only the release inputs. The builder verifies the cached bytes and
+Keep the original with the maintainer for cache misses. On a cache hit,
+operators using direct job transfer only need the [private profile and CI files](../README.md#handing-off-an-existing-ultra-pool).
+The builder verifies the cached bytes and
 installs into a separate copy. A new base digest requires a full upload.
 This cache contains no guest Box images or per-host credentials.
 

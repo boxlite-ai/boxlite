@@ -17,10 +17,11 @@ current checkout on every invocation. Keep the checkout, launcher, interpreter
 and PATH read-only to operators. Run from the root with `target/cp-ops` and the
 matching `cp-scaler` on PATH. Keep the approved checkout for recovery.
 
-### Optional public Linux inputs for manual publication
+### Public Linux inputs for manual publication
 
-Include `[cp-manual]` in the reviewed commit message on a push to
-`milion-boxes` that triggers Control plane CI. The two opt-in hosted jobs
+Each push to `milion-boxes` that triggers Control plane CI automatically
+produces both archives. A rerun of an older workflow uses its original
+rules. Use the new commit and its matching management bundle. The hosted jobs
 build and scan only three service executables, five runtime ELFs and their
 public inventories. Artifacts are public for three days. The jobs have no
 cloud identity. Never include private inputs in this checkout. Ordinary
@@ -48,6 +49,42 @@ Use `pins.json` from that directory for the private spec's `programs` and
 five `native` digests. Keep the approved `native.profile` including the
 trust pin. Supply `CP_RUNNER_TRUST_DIR` separately for first enrollment.
 The private spec, base image and trust files never go through Actions.
+
+### Handing off an existing ultra pool
+
+Once per reviewed pool configuration, the maintainer uses the standalone
+bundle with the private project, registry, release bucket and trust directory
+already selected. Keep the output outside Git. Distribute the profile privately
+to release operators and deliver the printed SHA-256 separately.
+
+```bash
+cpctrl --env ultra --output json release export-profile \
+  --spec "$REVIEWED_SPEC" --profile-file "$PRIVATE/ultra-profile.json"
+```
+
+On the receiving Mac, use the same private destination settings and personal
+IAM login. Set these variables **before** the `make cp-manual-fetch` above.
+
+```bash
+export CP_MANUAL_PROFILE="$PRIVATE/ultra-profile.json"
+export CP_MANUAL_PROFILE_SHA256="${APPROVED_PROFILE_SHA256:?}"
+export CP_MANUAL_DIR="$PRIVATE/linux-$(git rev-parse HEAD)"
+make cp-manual-fetch
+export INPUT="$CP_MANUAL_DIR"
+export CP_NATIVE_RUNTIME_DIR="$INPUT/runtime" CP_RUNNER_TRUST_DIR="$INPUT/trust"
+```
+
+The fetcher checks the profile digest and signed roots, then writes
+`spec.json` with this run's three program pins and five runtime digests.
+Review the new pins. Use the [management pack job](management/README.md#offline-disk-assembly)
+with the same commit. A verified cache hit and direct job transfer need no
+local raw disk. On a cache miss, stop and have the maintainer seed the
+approved base. A standalone build still needs the full verified raw disk.
+
+Only for a reviewed, existing US multi-region data image in the us-east5
+pool, pass `--base-data-location us` to full `publish` (including preflight)
+and `verify`. The image ID and path must still match. New system disks always
+use the registry region. Do not share the full settings directory or CA keys.
 Review the pins before continuing. The Mac can download and verify these
 inputs and publish them after offline disk assembly on Linux x86_64.
 

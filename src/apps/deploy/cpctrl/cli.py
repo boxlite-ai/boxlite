@@ -88,6 +88,10 @@ def parser():
     approval.add_argument("--expires", type=int, required=True)
     releases = commands.add_parser("release").add_subparsers(dest="verb", required=True)
     releases.add_parser("inspect").add_argument("release_id")
+    profile = releases.add_parser("export-profile", allow_abbrev=False,
+                                  help="prepare a private ultra build profile for other operators")
+    profile.add_argument("--spec", type=Path, required=True)
+    profile.add_argument("--profile-file", type=Path, required=True)
     pack = releases.add_parser("pack", allow_abbrev=False, help="assemble native disks offline on Linux")
     publish = releases.add_parser("publish", allow_abbrev=False, help="publish prebuilt native ultra artifacts")
     api = releases.add_parser("publish-api", allow_abbrev=False, help="build only API against a pinned native release")
@@ -99,6 +103,7 @@ def parser():
     api.add_argument("--output-dir", type=Path)
     api.add_argument("--preflight", action="store_true", help="check inputs and read the base without publishing")
     api.add_argument("--base-data-location", choices=["us"], help="explicitly pin a legacy US data image")
+    publish.add_argument("--base-data-location", choices=["us"], help="pin an existing legacy US data image")
     for task in (pack, publish):
         task.add_argument("--version", required=True, help="unused manual-vMAJOR.MINOR.PATCH version")
         task.add_argument("--spec", type=Path, required=True)
@@ -116,6 +121,7 @@ def parser():
     verify = releases.add_parser("verify", allow_abbrev=False, help="read back a manual publication without writing")
     verify.add_argument("--version", required=True)
     verify.add_argument("--sha256", required=True)
+    verify.add_argument("--base-data-location", choices=["us"], help="pin a legacy US data image on readback")
     query = commands.add_parser("operation").add_subparsers(dest="verb", required=True).add_parser("get")
     query.add_argument("request_id")
     query.add_argument("--watch", action="store_true")
@@ -213,7 +219,7 @@ def invoke(args):
                                        passphrase_file=Path(os.environ["CP_CERT_PASSPHRASE_FILE"]))
         if not args.managed_ultra:
             return engine.certificates(args.env, args.verb, args.directory, pin=args.trust_pub_sha256)
-    if args.command == "release" and args.verb in ("pack", "publish", "publish-api", "verify"):
+    if args.command == "release" and args.verb in ("pack", "publish", "publish-api", "verify", "export-profile"):
         from cpctrl import publisher
         return publisher.run(args)
     if args.managed_ultra:

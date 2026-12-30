@@ -14,7 +14,7 @@ if __name__ == "__main__":
     sys.path[:0] = [str(apps), str(apps / "deploy")]
 
 from ci import candidate as builder, privacy, ultra_tag
-from release import candidate, native_image, state
+from release import build_profile, candidate, native_image, state
 
 WORKFLOW = ".github/workflows/control-plane.yml"
 FILES = {"services": builder.PROGRAMS, "runtime": {
@@ -128,6 +128,9 @@ def fetch(sha, output):
         values = dict(programs={k: dict(commit=sha, sha256=v) for k, v in pins["services"].items()},
                       native=pins["runtime"])
         state.publish(stage / "pins.json", values)
+        if "CP_MANUAL_PROFILE" in os.environ or "CP_MANUAL_PROFILE_SHA256" in os.environ:
+            build_profile.restore(Path(os.environ["CP_MANUAL_PROFILE"]),
+                                  os.environ["CP_MANUAL_PROFILE_SHA256"], stage, values)
         if head() != sha:
             raise ValueError("checkout changed")
         stage.rename(output)

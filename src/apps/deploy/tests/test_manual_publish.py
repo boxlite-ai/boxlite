@@ -190,6 +190,30 @@ class Manual(NativeInputs, TestCase):
         self.publish(5)
         self.assertEqual(self.writes, ["build-claim.json"])
 
+    def test_legacy_location_is_explicit_and_never_applies_to_the_system_disk(self):
+        image = self.image
+
+        def legacy(name):
+            info = image(name)
+            if name == "ultra-data":
+                info["storageLocations"] = ["us"]
+            return info
+
+        with patch.object(self, "image", side_effect=legacy):
+            args = [*self.inputs, "--base-data-location", "us"]
+            self.invoke([*self.inputs, "--preflight"], 3)
+            self.invoke([*args, "--preflight"])
+            with patch.dict(self.spec["data_image"], id="99"):
+                self.invoke([*args, "--preflight"], 3)
+            with patch.dict(self.spec, data_image=None):
+                self.invoke([*args, "--preflight"], 3)
+            self.assertFalse(self.writes)
+            result = self.invoke([*args, "--output-dir", str(self.root / "legacy")])
+            self.assertTrue(result["published"])
+            verify = ["verify", "--version", self.version, "--sha256", result["sha256"]]
+            self.invoke(verify, 3)
+            self.assertTrue(self.invoke([*verify, "--base-data-location", "us"])["published"])
+
     def test_management_job_import_uses_only_the_verified_cloud_generation(self):
         folder = self.root / "assembled"
         result = self.invoke(["pack", *self.inputs[1:], "--output-dir", str(folder)])
@@ -199,6 +223,11 @@ class Manual(NativeInputs, TestCase):
         with patch("release.direct_pack.ManagementJob") as job:
             job.return_value.receipt.return_value = receipt
             self.invoke([*args, "--preflight"])
+            os.environ.pop("CP_BASE_RAW")
+            self.invoke([*self.inputs, "--check-only"], 3)
+            self.invoke([*args, "--preflight"])
+            with patch.dict(self.spec, base_raw_sha256="f"*64):
+                self.invoke([*args, "--preflight"], 3)
             job.return_value.transfer.assert_not_called()
             self.assertFalse(self.writes)
             job.return_value.receipt.return_value = receipt + b" "

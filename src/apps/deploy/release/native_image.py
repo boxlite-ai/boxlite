@@ -37,7 +37,7 @@ def trust_directory():
     return Path(os.environ["CP_NATIVE_RUNTIME_DIR"]) / "trust"
 
 
-def manifest(spec):
+def manifest(spec, *, trust=None):
     native = spec.get("native")
     if not isinstance(native, dict) or set(native) != {*INPUTS, "profile"}:
         raise ValueError("expected a Native Runner profile and five runtime checksums")
@@ -49,7 +49,7 @@ def manifest(spec):
     pin = native["profile"].get("trust_pub_sha256")
     if pin:
         try:
-            trusted = boot["trust_digests"](trust_directory(), pin)
+            trusted = boot["trust_digests"](trust or trust_directory(), pin)
         except (KeyError, OSError, subprocess.SubprocessError):
             raise ValueError("invalid or missing Runner issuer trust inputs") from None
         files.update({"/opt/boxlite/trust/" + name: sha for name, sha in trusted.items()})
@@ -107,7 +107,7 @@ def check_elf(path):
     raise ValueError("missing executable ELF segment")
 
 
-def preflight(spec):
+def preflight(spec, *, require_base=True):
     """Check the builder's inputs before any upload. Installation rechecks staged bytes."""
     try:
         runtime = Path(os.environ.get("CP_NATIVE_RUNTIME_DIR") or "")
@@ -118,6 +118,10 @@ def preflight(spec):
             check_elf(path)
             if digest(path) != match(HASH, spec["native"][key]):
                 raise ValueError(f"Native Runner checksum mismatch for {key}")
+        if not require_base:
+            # Only a separately pinned management job may supply the disk proof.
+            match(HASH, spec["base_raw_sha256"])
+            return
         base = Path(os.environ.get("CP_BASE_RAW") or "")
         if (base.is_symlink() or not base.is_file() or base.stat().st_size == 0
                 or digest(base) != match(HASH, spec["base_raw_sha256"])):

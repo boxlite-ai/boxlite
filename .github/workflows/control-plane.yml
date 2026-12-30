@@ -187,7 +187,7 @@ jobs:
   manual-inputs:
     if: >-
       github.repository == 'boxlite-ai/boxlite' && github.ref == 'refs/heads/milion-boxes' &&
-      github.event_name == 'push' && contains(github.event.head_commit.message, '[cp-manual]')
+      github.event_name == 'push'
     name: manual-${{ matrix.kind }}
     strategy:
       fail-fast: false

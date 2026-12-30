@@ -22,7 +22,9 @@ def pins(args):
         raise ValueError("use a verified standalone cpctrl bundle with --env ultra")
     required = ["CP_OPS_SHA256", "CP_OPS_COMMIT", "CP_ULTRA_RELEASE_BUCKET", "CP_ULTRA_REGISTRY"]
     if args.verb in ("pack", "publish"):
-        required.extend(("CP_BASE_RAW", "CP_NATIVE_RUNTIME_DIR"))
+        required.append("CP_NATIVE_RUNTIME_DIR")
+        if not getattr(args, "pack_job", None):
+            required.append("CP_BASE_RAW")
     missing = [key for key in required if not os.getenv(key)]
     if not candidate.ULTRA_PROJECT:
         missing.append("CP_ULTRA_PROJECT")
@@ -30,9 +32,11 @@ def pins(args):
         raise ValueError("missing settings " + ", ".join(missing))
     candidate.match(candidate.HASH, os.getenv("CP_OPS_SHA256"))
     sha = candidate.match("[a-f0-9]{40}", os.getenv("CP_OPS_COMMIT"))
-    tag = candidate.match(VERSION, candidate.match(candidate.TAG, args.version))
-    if any(len(part) > 63 for part in tag.split(".")):
-        raise ValueError("version segment exceeds Autoscaler limit")
+    tag = None
+    if args.verb != "export-profile":
+        tag = candidate.match(VERSION, candidate.match(candidate.TAG, args.version))
+        if any(len(part) > 63 for part in tag.split(".")):
+            raise ValueError("version segment exceeds Autoscaler limit")
     project = candidate.match("[a-z][a-z0-9-]{4,28}[a-z0-9]", candidate.ULTRA_PROJECT)
     bucket = candidate.match("ultra-(?!mock-)[a-z0-9][a-z0-9-]{0,56}", os.getenv("CP_ULTRA_RELEASE_BUCKET"))
     registry = candidate.match(rf"[a-z0-9-]+-docker\.pkg\.dev/{re.escape(project)}/ultra-(?!mock-)[a-z0-9-]+",
@@ -111,8 +115,8 @@ def verified_manifest(tag, bucket, registry, checksum, *, legacy=None, full=Fals
     return manifest
 
 
-def readback(tag, sha, bucket, registry, checksum):
-    manifest = verified_manifest(tag, bucket, registry, checksum)
+def readback(tag, sha, bucket, registry, checksum, *, legacy=None):
+    manifest = verified_manifest(tag, bucket, registry, checksum, legacy=legacy)
     if manifest["sha"] != sha:
         raise ValueError("manual candidate identity mismatch")
     return dict(status="VERIFIED", tag=tag, sha=sha, sha256=checksum, published=True)
@@ -157,12 +161,12 @@ def publish_api(args, tag, sha, bucket, registry):
             return dict(status="UNKNOWN", tag=tag, sha=sha, reason="inspect receipts before retrying with a new version")
 
 
-def prepare(args, sha, registry, stage):
+def prepare(args, sha, registry, stage, *, management_job=False):
     spec = state.read(args.spec)
     builder.native_inputs(spec, "manual")
     if spec["registry"] != registry or set(spec["programs"]) != set(builder.PROGRAMS):
         raise ValueError("expected the pinned ultra registry and three program pins")
-    native_image.preflight(spec)
+    native_image.preflight(spec, require_base=not management_job)
     inventory = state.read(Path(os.environ["CP_NATIVE_RUNTIME_DIR"]) / "runtime.json")
     expected = {key: spec["native"][key] for key in native_image.INPUTS}
     if inventory != dict(commit=sha, files=expected):
@@ -191,12 +195,15 @@ def builder_ready(*, pack=False, packed=False):
 
 def run(args):
     tag, sha, bucket, registry = pins(args)
+    if args.verb == "export-profile":
+        from release import build_profile
+        return build_profile.export(args.spec, args.profile_file, registry)
     if args.verb == "publish-api":
         return publish_api(args, tag, sha, bucket, registry)
     if args.verb == "verify":
         candidate.match(candidate.HASH, args.sha256)
         check_destination(bucket, registry)
-        return readback(tag, sha, bucket, registry, args.sha256)
+        return readback(tag, sha, bucket, registry, args.sha256, legacy=args.base_data_location)
     if args.verb == "pack":
         builder_ready(pack=True)
         with tempfile.TemporaryDirectory() as tmp:
@@ -211,7 +218,10 @@ def run(args):
     if not (args.check_only or args.preflight or args.output_dir):
         raise ValueError("a new --output-dir is required for publication receipts")
     with tempfile.TemporaryDirectory() as tmp:
-        spec, programs, evidence = prepare(args, sha, registry, Path(tmp))
+        spec, programs, evidence = prepare(args, sha, registry, Path(tmp), management_job=direct is not None)
+        legacy = args.base_data_location
+        if legacy and (not spec.get("data_image") or image_import.location(registry) != "us-east5"):
+            raise ValueError("legacy location requires a pinned data image in the ultra deployment")
         configs, migrations = candidate.snapshots()
         if not migrations or not (candidate.APPS / "Cargo.lock").is_file():
             raise ValueError("incomplete control-plane snapshots")
@@ -226,7 +236,7 @@ def run(args):
         builder_ready(packed=packed is not None)
         check_destination(bucket, registry)
         if spec.get("data_image"):
-            check_disk(spec["data_image"], registry)
+            check_disk(spec["data_image"], registry, location=legacy)
         if args.preflight:
             return dict(status="VERIFIED", tag=tag, sha=sha, published=False, scope="read-only-destinations")
         folder = args.output_dir
@@ -234,7 +244,7 @@ def run(args):
         try:
             checksum = builder.publish(tag, sha, spec, {}, programs, folder, configs, migrations,
                                        evidence, reserved=True, runner_builder=packed)
-            return readback(tag, sha, bucket, registry, checksum)
+            return readback(tag, sha, bucket, registry, checksum, legacy=legacy)
         except (ValueError, RuntimeError, OSError, LookupError, TypeError, AttributeError, subprocess.SubprocessError):
             return dict(status="UNKNOWN", tag=tag, sha=sha,
                         reason="inspect private receipt and artifacts before retrying; never reuse this version")

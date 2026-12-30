@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import secrets
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
@@ -10,7 +11,7 @@ import zipfile
 
 from ci import manual_inputs as manual
 from cpctrl import publisher
-from release import candidate, state
+from release import build_profile, candidate, engine, state
 from test_native_preflight import NativeInputs
 
 
@@ -93,10 +94,50 @@ class ManualInputs(NativeInputs, TestCase):
         self.assertFalse((self.root / "extra").exists())
         self.assertFalse(self.output.exists())
 
+    def test_private_handoff_rebinds_only_to_verified_ci_files(self):
+        self.enterContext(patch.dict(os.environ, CP_ULTRA_REGISTRY=self.spec["registry"]))
+        os.environ.pop("GITHUB_ACTIONS", None)
+        password = self.root / "password"
+        password.write_text(secrets.token_hex(24))
+        password.chmod(0o600)
+        deploy = self.root / "deploy"
+        cert = engine.certificates("ultra", "init", deploy, offline=self.root / "offline",
+                                   passphrase_file=password)
+        trust = deploy / "trust"
+        os.environ["CP_RUNNER_TRUST_DIR"] = str(trust)
+        self.spec["native"]["profile"]["trust_pub_sha256"] = cert["trust_pub_sha256"]
+        self.spec["data_image"] = dict(path="projects/example-ultra/global/images/ultra-data", id="12")
+        self.spec["operator"] = "must-not-leak"
+        self.args.spec.write_text(json.dumps(self.spec))
+        profile = self.root / "handoff.json"
+        result = build_profile.export(self.args.spec, profile, self.spec["registry"])
+        self.assertEqual(profile.stat().st_mode & 0o077, 0)
+        self.assertNotIn("must-not-leak", profile.read_text())
+        self.assertNotIn("programs", profile.read_text())
+        with self.assertRaises(FileExistsError):
+            build_profile.export(self.args.spec, profile, self.spec["registry"])
+        os.environ.pop("CP_RUNNER_TRUST_DIR")
+        os.environ.pop("CP_BASE_RAW")
+        os.environ.update(CP_MANUAL_PROFILE=str(profile), CP_MANUAL_PROFILE_SHA256="0"*64)
+        with self.assertRaises(ValueError):
+            manual.fetch(self.sha, self.output)
+        self.assertFalse(self.output.exists())
+        os.environ["CP_MANUAL_PROFILE_SHA256"] = result["sha256"]
+        manual.fetch(self.sha, self.output)
+        spec = state.read(self.output / "spec.json")
+        pins = state.read(self.output / "pins.json")
+        self.assertEqual(spec["programs"], pins["programs"])
+        self.assertEqual(spec["native"], dict(pins["native"], profile=self.spec["native"]["profile"]))
+        self.assertEqual({p.name for p in (self.output / "trust").iterdir()}, set(build_profile.TRUST))
+        self.assertFalse((self.output / "base.raw").exists())
+
     def test_public_job_has_no_cloud_or_private_inputs(self):
         source = (Path(__file__).resolve().parents[4] / manual.WORKFLOW).read_text()
         job = source.split("\n  manual-inputs:\n")[1].split("\n  native-services:")[0]
-        for token in ("contents: read", "milion-boxes", "[cp-manual]", "ubuntu-24.04",
+        self.assertEqual(" ".join(job.split("if: >-")[1].split("name:")[0].split()),
+                         "github.repository == 'boxlite-ai/boxlite' && "
+                         "github.ref == 'refs/heads/milion-boxes' && github.event_name == 'push'")
+        for token in ("contents: read", "kind: [services, runtime]", "ubuntu-24.04",
                       "make cp-native-linux-test", "make cp-native-runtime", "retention-days: 3"):
             self.assertIn(token, job)
         for token in ("secrets.", "vars.", "self-hosted", "id-token:", "gcloud", "CP_BASE_RAW", "--push"):
