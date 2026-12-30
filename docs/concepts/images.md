@@ -124,6 +124,11 @@ flight, and a completed flight does not change how later requests use the cache.
   manifest share that parsed config. Local OCI bundles read their config from
   the bundle instead.
 
+During a registry pull, the store saves manifests and reads and verifies a
+downloaded config outside the index lock. These files are addressed by digest.
+The store checks the layer eviction counter before publishing a verified entry,
+so a pull cannot restore a cached result invalidated during verification.
+
 Through the image store, removing or replacing an index entry invalidates its
 in-memory entry and any cached references that depend on it as a digest alias.
 When a cached layer is missing or fails verification during a lookup or pull,

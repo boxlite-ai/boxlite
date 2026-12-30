@@ -102,15 +102,15 @@ impl BoxStore {
     pub fn load_config(&self, box_id: &str) -> BoxliteResult<Option<BoxConfig>> {
         #[cfg(any(test, feature = "test-support"))]
         self.config_reads.fetch_add(1, Ordering::Relaxed);
-        let conn = self.db.conn();
-
         let json: Option<String> = db_err!(
-            conn.query_row(
-                "SELECT json FROM box_config WHERE id = ?1",
-                params![box_id],
-                |row| row.get(0),
-            )
-            .optional()
+            self.db
+                .conn()
+                .query_row(
+                    "SELECT json FROM box_config WHERE id = ?1",
+                    params![box_id],
+                    |row| row.get(0),
+                )
+                .optional()
         )?;
 
         match json {
@@ -140,15 +140,15 @@ impl BoxStore {
     pub fn load_state(&self, box_id: &str) -> BoxliteResult<Option<BoxState>> {
         #[cfg(any(test, feature = "test-support"))]
         self.state_reads.fetch_add(1, Ordering::Relaxed);
-        let conn = self.db.conn();
-
         let json: Option<String> = db_err!(
-            conn.query_row(
-                "SELECT json FROM box_state WHERE id = ?1",
-                params![box_id],
-                |row| row.get(0),
-            )
-            .optional()
+            self.db
+                .conn()
+                .query_row(
+                    "SELECT json FROM box_state WHERE id = ?1",
+                    params![box_id],
+                    |row| row.get(0),
+                )
+                .optional()
         )?;
 
         match json {
@@ -167,7 +167,8 @@ impl BoxStore {
     /// Updates queryable columns and JSON while preserving runtime overrides from the row.
     /// Returns error if box doesn't exist (Podman pattern: verify RowsAffected).
     pub fn update_state(&self, box_id: &str, state: &BoxState) -> BoxliteResult<()> {
-        Self::write_state(&self.db.conn(), box_id, state, None)
+        let json = Self::state_json(state)?;
+        Self::write_state(&self.db.conn(), box_id, state, &json, None)
     }
 
     /// Caller holds lifecycle admission and has refreshed the prior epoch.
@@ -204,7 +205,12 @@ impl BoxStore {
         ))?;
         db_err!(conn.busy_timeout(std::time::Duration::ZERO))?;
         db_err!(conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;"))?;
-        Self::write_state(&conn, box_id, state, None)
+        Self::write_state(&conn, box_id, state, &Self::state_json(state)?, None)
+    }
+
+    fn state_json(state: &BoxState) -> BoxliteResult<String> {
+        serde_json::to_string(state)
+            .map_err(|e| BoxliteError::Database(format!("Failed to serialize state: {}", e)))
     }
 
     /// Write the lifecycle state, keeping what the row holds besides it: the
@@ -215,11 +221,9 @@ impl BoxStore {
         conn: &rusqlite::Connection,
         box_id: &str,
         state: &BoxState,
+        json: &str,
         mounts: Option<&str>,
     ) -> BoxliteResult<()> {
-        let json = serde_json::to_string(state)
-            .map_err(|e| BoxliteError::Database(format!("Failed to serialize state: {}", e)))?;
-
         let rows_affected = db_err!(conn.execute(
             "UPDATE box_state SET status = ?1, pid = ?2, \
              json = json_set( \
@@ -282,16 +286,12 @@ impl BoxStore {
         state: &BoxState,
         base_disk_id: Option<&BaseDiskID>,
     ) -> BoxliteResult<()> {
-        let mut conn = self.db.conn();
-        let tx = db_err!(conn.transaction())?;
-
-        // Serialize config
         let config_json = serde_json::to_string(config)
             .map_err(|e| BoxliteError::Database(format!("Failed to serialize config: {}", e)))?;
+        let state_json = Self::state_json(state)?;
 
-        // Serialize state
-        let state_json = serde_json::to_string(state)
-            .map_err(|e| BoxliteError::Database(format!("Failed to serialize state: {}", e)))?;
+        let mut conn = self.db.conn();
+        let tx = db_err!(conn.transaction())?;
 
         // Insert config (name has UNIQUE constraint, will fail on duplicate)
         db_err!(tx.execute(

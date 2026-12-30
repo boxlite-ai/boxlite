@@ -1211,7 +1211,7 @@ impl ImageStore {
         if let Some(config) = inner.cached_verified_config(manifest_digest, config_digest) {
             return Ok(config);
         }
-        Self::read_verified_config(inner, config_digest).map(Arc::new)
+        Self::read_verified_config(&inner.storage, config_digest).map(Arc::new)
     }
 
     /// Read and digest-verify the image config blob on disk before parsing.
@@ -1220,12 +1220,12 @@ impl ImageStore {
     /// check, or can't be parsed so downstream DiffID verification never
     /// mistakes a corrupt/untrusted config for one that declares no DiffIDs.
     fn read_verified_config(
-        inner: &ImageStoreInner,
+        storage: &ImageStorage,
         config_digest: &str,
     ) -> BoxliteResult<ImageConfiguration> {
         use sha2::{Digest, Sha256};
 
-        let config_path = inner.storage.config_path(config_digest);
+        let config_path = storage.config_path(config_digest);
         let config_bytes = std::fs::read(&config_path).map_err(|e| {
             BoxliteError::Storage(format!(
                 "failed to read image config {} for diff_ids: {}",
@@ -1271,7 +1271,7 @@ impl ImageStore {
         inner: &ImageStoreInner,
         config_digest: &str,
     ) -> BoxliteResult<Vec<String>> {
-        Self::read_verified_config(inner, config_digest)
+        Self::read_verified_config(&inner.storage, config_digest)
             .map(|config| Self::config_diff_ids(&config))
     }
 
@@ -1328,13 +1328,9 @@ impl ImageStore {
             .await
             .map_err(|e| RegistryPullError::from_registry("manifest", e))?;
 
-        // Step 2: Save manifest (quick write lock)
-        {
-            let inner = self.inner.read().await;
-            inner
-                .storage
-                .save_manifest(&manifest, &manifest_digest_str)?;
-        }
+        // Digest-addressed blobs can be written independently of the index.
+        let storage = self.storage().await;
+        storage.save_manifest(&manifest, &manifest_digest_str)?;
 
         // Step 3: Extract image manifest (may pull platform-specific manifest for multi-platform images)
         let mut image_manifest = self
@@ -1354,13 +1350,18 @@ impl ImageStore {
 
         // Step 5b: Verify and parse once, for both DiffID verification and startup.
         {
-            let inner = self.inner.read().await;
-            let config = self.verified_config(
-                &inner,
+            let cached = self.inner.read().await.cached_verified_config(
                 &image_manifest.manifest_digest,
                 &image_manifest.config_digest,
-                None,
-            )?;
+            );
+            let _verify = boot_span!("image.verify_config").entered();
+            let config = match cached {
+                Some(config) => config,
+                None => Arc::new(Self::read_verified_config(
+                    &storage,
+                    &image_manifest.config_digest,
+                )?),
+            };
             image_manifest.diff_ids = Self::config_diff_ids(&config);
             image_manifest.verified_config = Some(config);
         }
@@ -1658,13 +1659,9 @@ impl ImageStore {
             .await
             .map_err(|e| RegistryPullError::from_registry("platform manifest", e))?;
 
-        // Save platform manifest (quick lock)
-        {
-            let inner = self.inner.read().await;
-            inner
-                .storage
-                .save_manifest(&platform_image, &platform_digest)?;
-        }
+        self.storage()
+            .await
+            .save_manifest(&platform_image, &platform_digest)?;
 
         match platform_image {
             oci_client::manifest::OciManifest::Image(img) => {

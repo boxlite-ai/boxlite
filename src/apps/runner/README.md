@@ -345,6 +345,10 @@ reserve space for receipts and results first. Two events with 5 MiB
 hold IDs need separate reports with the default 8 MiB frame. A Create
 whose event exceeds the single-report budget returns `Malformed`.
 
+An ordinary poll that attaches events starts a 20 ms cooldown. Polls carrying
+a release bypass the cooldown mutex and leave the deadline unchanged. They use
+the same frame budget, and the journal orders updates to `last_attached_seq`.
+
 After a disconnect, a new connection starts with an empty queue. Query
 `QueryOperationProgress` for a specific attempt. When heartbeats show
 `pending_results`, page through `ListUnconfirmedResults` and confirm
