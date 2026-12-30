@@ -171,6 +171,38 @@ async fn one_transaction_for_backlog_and_readback_only_for_conflicts() {
 
 #[tokio::test]
 #[ignore = "requires isolated CP_DATABASE_URL"]
+async fn pending_stop_does_not_replace_a_confirmed_batch_reply() {
+    let db = Database::connect(support::local_url().as_str(), &Config::default())
+        .await
+        .unwrap();
+    let writer = Writer::new(db.clone(), BatchPolicy::default(), 4).unwrap();
+    let org = Uuid::new_v4().to_string();
+    let box_id = id();
+    let create = Request::new(&org, "create", &box_id);
+    let reply = create.send(&writer).await.unwrap();
+    sqlx::query(
+        "INSERT INTO box_lifecycle_intent
+         (org_id,box_id,operation_id,creation_operation_id,desired_state,target_version)
+         VALUES ($1::text::uuid,$2,'stop','create','STOPPED',2)",
+    )
+    .bind(&org)
+    .bind(&box_id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(lookup(&db, &create.0).await.unwrap(), Some(reply.clone()));
+    assert_eq!(create.send(&writer).await.unwrap(), reply);
+    writer.close().await;
+    sqlx::query("DELETE FROM box_lifecycle_intent WHERE org_id=$1::text::uuid")
+        .bind(&org)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    clean(&db, &org, 1).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated CP_DATABASE_URL"]
 async fn lost_batch_ack_reconnects_and_verifies_each_primary_result() {
     let mut url = support::local_url();
     let primary = SocketAddr::from(([127, 0, 0, 1], url.port().unwrap()));
