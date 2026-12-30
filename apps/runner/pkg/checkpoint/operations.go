@@ -165,13 +165,18 @@ func (o Operations) Resolve(target string) (string, error) {
 // Bindings maps public names to native IDs. An empty ID reserves a name
 // without exposing a disk through ListInfo or BoxSync.
 func (o Operations) Bindings() (map[string]string, error) {
-	paths, err := filepath.Glob(filepath.Join(o.Root, "*.json"))
-	if err != nil {
+	// A failed directory listing must not look like an empty inventory
+	// when the Runner decides which public volume references to prune.
+	entries, err := os.ReadDir(o.Root)
+	if err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
 	bindings := make(map[string]string)
-	for _, path := range paths {
-		data, err := os.ReadFile(path)
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(o.Root, entry.Name()))
 		if err != nil {
 			return nil, err
 		}

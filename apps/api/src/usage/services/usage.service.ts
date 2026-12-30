@@ -11,10 +11,14 @@ import { metrics, type Counter } from '@opentelemetry/api'
 import { BoxUsagePeriod } from '../entities/box-usage-period.entity'
 import { OnEvent } from '@nestjs/event-emitter'
 import { BoxStateUpdatedEvent } from '../../box/events/box-state-updated.event'
+import { PlatformReason } from '../../common/context/platform-reason.enum'
 import { BoxResourcesUpdatedEvent } from '../../box/events/box-resources-updated.event'
 import { BoxDesiredStateUpdatedEvent } from '../../box/events/box-desired-state-updated.event'
 import { BoxCreatedEvent } from '../../box/events/box-create.event'
 import { BoxState } from '../../box/enums/box-state.enum'
+import { JobStatus } from '../../box/enums/job-status.enum'
+import { JobType } from '../../box/enums/job-type.enum'
+import { ResourceType } from '../../box/enums/resource-type.enum'
 import { isBoxCommerciallyAdmitted } from '../../box/utils/box-admission.util'
 import { BoxDesiredState } from '../../box/enums/box-desired-state.enum'
 import { BoxEvents } from './../../box/constants/box-events.constants'
@@ -171,6 +175,12 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
       lease,
       async (signal) => {
         signal.throwIfAborted()
+        const drainJobId = event.cause?.reason === PlatformReason.RUNNER_DRAIN && event.cause.drainStopJobId
+        if (drainJobId) {
+          await this.accountForDrainStop(event, drainJobId, signal)
+          signal.throwIfAborted()
+          return
+        }
         switch (event.newState) {
           case BoxState.STARTED: {
             // A speculative Box can reach STARTED while finalize is still
@@ -238,6 +248,45 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
       },
       `box ${event.box.id}`,
     )
+  }
+
+  private async accountForDrainStop(event: BoxStateUpdatedEvent, jobId: string, signal: AbortSignal) {
+    // A skip can arrive before STOPPING takes the usage lease. Neither
+    // delayed event can supersede a later stop or a change of owner.
+    const { id, organizationId, runnerId, region } = event.box
+    const live = await this.boxRepository.findOne({ where: { id, organizationId, runnerId, region } })
+    signal.throwIfAborted()
+    if (
+      !live ||
+      live.state !== event.newState ||
+      live.desiredState !== event.box.desiredState ||
+      !isBoxCommerciallyAdmitted(live)
+    )
+      return
+
+    if (event.newState === BoxState.STOPPING) {
+      // One statement gives both periods the same boundary. The server's
+      // stop job UUID identifies just this provisional disk period.
+      await this.boxUsagePeriodRepository.query(
+        `WITH closed AS (
+          UPDATE box_usage_periods SET "endAt" = GREATEST("startAt", date_trunc('milliseconds', clock_timestamp()))
+          WHERE "boxId" = $1 AND "organizationId" = $2 AND region = $3 AND "endAt" IS NULL AND cpu > 0
+            AND EXISTS (SELECT 1 FROM job WHERE id = $4 AND status IN ($5, $6))
+          RETURNING "boxId", "organizationId", region, "endAt", disk
+        )
+        INSERT INTO box_usage_periods (id, "boxId", "organizationId", region, "startAt", cpu, gpu, mem, disk)
+        SELECT $4, "boxId", "organizationId", region, "endAt", 0, 0, 0, disk FROM closed`,
+        [id, organizationId, region, jobId, JobStatus.PENDING, JobStatus.IN_PROGRESS],
+      )
+    } else if (event.oldState === BoxState.STOPPING && event.newState === BoxState.STARTED) {
+      // Only a confirmed skip carries the job ID on the return to STARTED.
+      const shape = expectedOpenPeriod(event.box)
+      if (!shape) return
+      await this.boxUsagePeriodRepository.update(
+        { id: jobId, boxId: id, organizationId, region, cpu: 0, gpu: 0, mem: 0, endAt: IsNull() },
+        shape,
+      )
+    }
   }
 
   @OnEvent(BoxEvents.RESOURCES_UPDATED)
@@ -424,6 +473,15 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
                   return
                 }
 
+                // A rollover must neither preempt the stop listener nor
+                // archive its provisional period before the Runner answers.
+                if (
+                  box?.state === BoxState.STOPPING &&
+                  box.pending &&
+                  (await this.pendingDrainStop(transactionalEntityManager, box))
+                )
+                  return
+
                 const closeTime = new Date()
                 currentUsagePeriod.endAt = closeTime
                 await transactionalEntityManager.save(currentUsagePeriod)
@@ -502,6 +560,23 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
         }
       },
       lockKey,
+    )
+  }
+
+  private async pendingDrainStop(manager: EntityManager, box: Box): Promise<boolean> {
+    const [latest] = await manager.query(
+      `SELECT "runnerId", status, payload::jsonb->>'reason' AS reason,
+        "resultMetadata"::jsonb->'drainSkipped' AS skipped
+       FROM job WHERE "resourceType" = $1 AND "resourceId" = $2 AND type = $3
+       ORDER BY "createdAt" DESC LIMIT 1`,
+      [ResourceType.BOX, box.id, JobType.STOP_BOX],
+    )
+    return (
+      latest?.runnerId === box.runnerId &&
+      latest?.reason === PlatformReason.RUNNER_DRAIN &&
+      (latest.status === JobStatus.PENDING ||
+        latest.status === JobStatus.IN_PROGRESS ||
+        (latest.status === JobStatus.FAILED && latest.skipped === true))
     )
   }
 

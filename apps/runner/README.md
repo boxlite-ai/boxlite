@@ -1196,9 +1196,11 @@ read-only mount cannot create the volume directory.
   no longer exists would wedge the instance's reclaim forever. Startup removes
   that state once, before the runner can dispatch anything: records naming no
   local Box are pruned and the orphan cleanup that follows reclaims the mounts
-  they kept mounted, honoring the cleanup's dry-run mode. A refused runtime
-  listing keeps every record, and the prune never runs mid-flight, where a
-  record could belong to a create that has not reached the runtime yet.
+  they kept mounted, honoring the cleanup's dry-run mode. A checkpoint keeps
+  its native candidate name. The Runner also retains the public Box ID's
+  record while the published native ID exists in the runtime or on disk.
+  If the runtime listing or checkpoint journal is unreadable, the Runner
+  skips pruning. Pruning only runs before dispatch.
 
 ### Runner/API version skew
 
@@ -1236,8 +1238,8 @@ secrets, authorization headers, SQL parameters or job payloads.
 ### Troubleshooting
 
 Start returns Filestore preparation errors, including target mismatches, before
-starting the box, and the `START_BOX` job reports that failure. Object-storage-
-only boxes retain the existing fallback: mount replay failures are logged and
+starting the box, and the `START_BOX` job reports that failure. For an
+object-storage-only Box that has never migrated, mount replay failures are logged and
 Start proceeds, so a box started while object storage is unreachable can show an
 empty guest directory; stop it, restore connectivity, and start it again. NFS
 `hard` mounts block I/O while the network is down.
@@ -1698,10 +1700,15 @@ secrets through the private native restore call. The restore journal
 records the authorized bindings and operation identity. Only the local
 runtime receives the secret values.
 
-The destination checks the volume roots, permissions and subpaths before
-accepting a candidate and on replay. Start requires the original bindings
-and a working mount, including for object storage. The API can refresh the
-server address of the same Filestore instance.
+Import and replay check the original bindings. On start and subsequent
+migrations, the Runner compares the API's current volume list with the
+native disk's committed mounts, including directories added after creation.
+For example, after removing the last volume the API omits the list. The
+Runner rejects that omission if the disk still declares a volume.
+
+Start checks the volume roots, permissions and subpaths, including for
+object storage. The API can refresh the server address of the same
+Filestore instance. Mount changes leave the original import journal intact.
 
 Failure retains the disk for retry. Rollback and source discard
 release the matching Box's mount

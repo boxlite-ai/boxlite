@@ -540,7 +540,11 @@ export class JobStateHandlerService {
         updateData.runnerReported = runnerReported
       }
 
-      await this.boxRepository.update(boxId, { updateData, entity: box })
+      const cause =
+        updateData.state === BoxState.STARTED
+          ? { reason: PlatformReason.RUNNER_DRAIN, drainStopJobId: job.id }
+          : undefined
+      await this.boxRepository.update(boxId, { updateData, entity: box, cause })
       recordBoxJobOutcome('box.stop', job.status, box, job)
     } catch (error) {
       this.logger.error(`Error handling STOP_BOX job completion for box ${boxId}:`, error)

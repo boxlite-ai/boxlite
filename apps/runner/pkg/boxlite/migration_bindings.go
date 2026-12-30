@@ -97,26 +97,51 @@ func (v migrationBind) matchesVolume(want volumeMount) bool {
 		(v.SubPath != nil) == (want.subPath != "") && (v.SubPath == nil || *v.SubPath == want.subPath)
 }
 
-// The API may refresh a Filestore server address for this instance at start.
-// All disk-visible bindings must still match the import and the native Box.
-func (c *Client) prepareMigratedVolumes(ctx context.Context, req *checkpoint.RestoreRequest, metadata map[string]string) error {
-	want, err := c.migrationVolumes(req.Bindings)
+// Start checks the API's current declarations against this disk. The immutable
+// import request still identifies the disk and authorizes only import replay.
+func (c *Client) prepareMigratedVolumes(ctx context.Context, bx *sdk.Box, req *checkpoint.RestoreRequest, metadata map[string]string) error {
+	if !bx.RunnerMatchesRestore(req.RestoreKey()) {
+		return fmt.Errorf("cannot verify migration target %s for this restore", bx.ID())
+	}
+	var current checkpoint.MigrationBindings
+	if req.Bindings != nil {
+		current = *req.Bindings
+		current.Volumes = nil
+	}
+	if raw, ok := metadata["volumes"]; ok && (json.Unmarshal([]byte(raw), &current.Volumes) != nil || current.Volumes == nil) {
+		return checkpoint.ErrMigrationMounts
+	}
+	if current.VolumeBackend == "" && slices.ContainsFunc(current.Volumes, func(v dto.VolumeDTO) bool { return v.Filestore == nil }) {
+		if err := c.checkAddedObjectVolumes(req.Target, current.Volumes); err != nil {
+			return err
+		}
+		current.VolumeBackend = c.volumeBackend
+	}
+	backend := nativeCheckpointRecovery{client: c, target: req.Target, bindings: &current,
+		requiresAgents: req.Archive.RequiresAgents, restartPin: req.Archive.PinnedImage}
+	return backend.verifyMigrationDisk(ctx, bx, true, req.Bindings != nil)
+}
+
+// GCS and S3 use the same root names. For a Box imported without an object
+// store, MountVolume's local record identifies which backend owns each root.
+func (c *Client) checkAddedObjectVolumes(id string, volumes []dto.VolumeDTO) error {
+	record, err := c.readBoxVolumeMountRecord(id)
 	if err != nil {
 		return err
 	}
-	current := *req.Bindings
-	current.Volumes = nil
-	if json.Unmarshal([]byte(metadata["volumes"]), &current.Volumes) != nil {
-		return checkpoint.ErrMigrationMounts
+	for _, v := range volumes {
+		if v.Filestore != nil {
+			continue
+		}
+		if validateVolumeDTOShape(v) != nil {
+			return checkpoint.ErrMigrationMounts
+		}
+		root := normalizeVolumePath(filepath.Join(getVolumeMountBasePath(), volumeMountPrefix+v.VolumeId))
+		if record.BoxID != id || !slices.Contains(record.Entries, boxVolumeMountEntry{Backend: c.volumeBackend, RootPath: root}) {
+			return checkpoint.ErrMigrationMounts
+		}
 	}
-	got, err := c.migrationVolumes(&current)
-	if err != nil || !slices.Equal(got, want) {
-		return checkpoint.ErrMigrationMounts
-	}
-	backend := nativeCheckpointRecovery{client: c, target: req.Target, migration: true, bindings: &current,
-		requiresAgents: req.Archive.RequiresAgents, restartPin: req.Archive.PinnedImage, restoreKey: req.RestoreKey()}
-	_, err = backend.Lookup(ctx, req.Target, "")
-	return err
+	return nil
 }
 
 func (c *Client) CheckMigrationTarget(ctx context.Context, agents bool, pin string, bindings *checkpoint.MigrationBindings) error {

@@ -15,12 +15,14 @@ import { BoxMigration } from '../entities/box-migration.entity'
 import { Runner } from '../entities/runner.entity'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import { BoxEvents } from '../constants/box-events.constants'
+import { BoxStateUpdatedEvent } from '../events/box-state-updated.event'
 import { RunnerState } from '../enums/runner-state.enum'
 import { JobStatus } from '../enums/job-status.enum'
 import { BoxMigrationJobReceiver } from '../services/box-migration-job-receiver.service'
 import { BoxRepository } from '../repositories/box.repository'
 import { BoxMigrationService } from '../services/box-migration.service'
 import { BoxService } from '../services/box.service'
+import { UsageService } from '../../usage/services/usage.service'
 import { BoxUsagePeriod } from '../../usage/entities/box-usage-period.entity'
 import { BoxUsagePeriodArchive } from '../../usage/entities/box-usage-period-archive.entity'
 import { RunnerService } from '../services/runner.service'
@@ -611,30 +613,82 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     expect(await exports()).toBe(1)
   })
 
-  it('returns a skipped drain stop to preflight when the native disk changes', async () => {
-    const box = await running()
-    await recordRun(box, 90)
-    const service = drainService()
-    await service.markBoxesOnDrainingRunners()
-    await confirmImage(box)
-    await service.markBoxesOnDrainingRunners()
-    const stop = await jobs.findOneByOrFail({ type: JobType.STOP_BOX })
-    stop.status = JobStatus.FAILED
-    stop.completedAt = new Date()
-    stop.resultMetadata = JSON.stringify({ drainSkipped: true })
-    await jobs.save(stop)
-    const handler = new JobStateHandlerService(repository(), {} as any, {} as any, {} as any, {} as any)
-    await handler.handleJobCompletion(stop)
-    expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({
-      state: BoxState.STARTED,
-      desiredState: BoxDesiredState.STARTED,
-      pending: false,
-      runnerId: drainingRunnerId,
-    })
-    await service.markBoxesOnDrainingRunners()
-    expect(await jobs.countBy({ type: JobType.EXPORT_BOX, status: JobStatus.PENDING })).toBe(1)
-    expect(await migrations.count()).toBe(0)
-  })
+  it.each(['skipped', 'repeated stopping', 'delayed stopping', 'rollover first', 'archived', 'superseded', 'stopped'])(
+    'accounts for a drain stop when %s',
+    async (outcome) => {
+      const box = await running()
+      await recordRun(box, 90)
+      const service = drainService()
+      const events: BoxStateUpdatedEvent[] = []
+      const repo = repository(
+        jest.fn((name, event) => {
+          if (name === BoxEvents.STATE_UPDATED) events.push(event)
+        }),
+      )
+      service.boxRepository = repo
+      const periods = dataSource.getRepository(BoxUsagePeriod)
+      const lease = async () => ({ signal: new AbortController().signal, release: async () => {} })
+      const usage = new UsageService(
+        periods,
+        { waitForLease: lease, acquireLease: lease } as any,
+        repo,
+        { enqueue: jest.fn() } as any,
+        dataSource.getRepository(Runner),
+      )
+      const ledger = () => periods.find({ where: { boxId: box.id }, order: { startAt: 'ASC' } })
+      await service.markBoxesOnDrainingRunners()
+      await confirmImage(box)
+      await service.markBoxesOnDrainingRunners()
+      const stop = await jobs.findOneByOrFail({ type: JobType.STOP_BOX })
+      const [stopping] = events
+      expect(stopping.newState).toBe(BoxState.STOPPING)
+      if (outcome === 'rollover first') await usage.closeAndReopenUsagePeriods()
+      if (outcome !== 'delayed stopping') {
+        await usage.handleBoxStateUpdate(stopping)
+        if (outcome === 'repeated stopping') {
+          await usage.handleBoxStateUpdate(stopping)
+          expect(await ledger()).toHaveLength(2)
+        }
+        expect((await ledger()).at(-1)).toMatchObject({ cpu: 0, endAt: null })
+      }
+      stop.status = outcome === 'stopped' ? JobStatus.COMPLETED : JobStatus.FAILED
+      stop.completedAt = new Date()
+      if (stop.status === JobStatus.FAILED) stop.resultMetadata = JSON.stringify({ drainSkipped: true })
+      await jobs.save(stop)
+      const handler = new JobStateHandlerService(repo, {} as any, {} as any, {} as any, {} as any)
+      await handler.handleJobCompletion(stop)
+      const completed = events[1]
+      if (outcome === 'superseded') {
+        await boxes.update(box.id, { state: BoxState.STOPPED, desiredState: BoxDesiredState.STOPPED })
+      }
+      await usage.handleBoxStateUpdate(completed)
+      if (outcome === 'stopped' || outcome === 'superseded') {
+        expect((await ledger()).at(-1)).toMatchObject({ cpu: 0, endAt: null })
+        return
+      }
+      if (outcome === 'delayed stopping') await usage.handleBoxStateUpdate(stopping)
+      expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({
+        state: BoxState.STARTED,
+        desiredState: BoxDesiredState.STARTED,
+        pending: false,
+        runnerId: drainingRunnerId,
+      })
+      const rows = await ledger()
+      expect(rows.at(-1)).toMatchObject({ cpu: box.cpu, endAt: null })
+      if (outcome === 'archived') {
+        await usage.archiveUsagePeriods()
+        expect(await ledger()).toHaveLength(1)
+      } else {
+        for (const [i, row] of rows.slice(1).entries()) {
+          expect(row.startAt).toEqual(rows[i].endAt)
+          expect(row).toMatchObject({ cpu: box.cpu, mem: box.mem, disk: box.disk })
+        }
+      }
+      await service.markBoxesOnDrainingRunners()
+      expect(await jobs.countBy({ type: JobType.EXPORT_BOX, status: JobStatus.PENDING })).toBe(1)
+      expect(await migrations.count()).toBe(0)
+    },
+  )
 
   it('rechecks a target that starts draining after selection and retries after it returns', async () => {
     const box = await running()

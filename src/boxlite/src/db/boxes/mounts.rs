@@ -396,11 +396,7 @@ impl Mounts {
         Ok(Some(MountType::Bind))
     }
 
-    /// Apply committed changes to the in-memory options for the next boot.
-    pub(crate) fn apply_to_boot(&self, options: &mut BoxOptions) -> BoxliteResult<()> {
-        if self.changes.is_empty() {
-            return Ok(());
-        }
+    fn remove_changed_targets(&self, options: &mut BoxOptions) {
         let changed = |target: &str| {
             normalize_target(target).is_some_and(|key| self.changes.contains_key(&key))
         };
@@ -408,6 +404,43 @@ impl Mounts {
             .volumes
             .retain(|volume| !changed(&volume.guest_path));
         options.mounts.retain(|mount| !changed(&mount.target));
+    }
+
+    /// Present committed directory changes in the same format the Runner
+    /// inspects at creation. The Runner must still match each host root,
+    /// guest target, subpath and access mode to an authorized volume.
+    #[cfg(feature = "runner-internal")]
+    pub(crate) fn apply_to_migration(&self, options: &mut BoxOptions) -> BoxliteResult<()> {
+        self.remove_changed_targets(options);
+        for request in self.changes.values().flatten() {
+            if request.managed_volume.is_some() {
+                return Err(BoxliteError::Unsupported(
+                    "a local managed volume cannot migrate between Runners".into(),
+                ));
+            }
+            let source = request.source.to_string_lossy();
+            let target = request.target.to_string_lossy();
+            let bind = if request.read_only || request.sub_path.is_some() {
+                VolumeSpec::cloud_bind_mount(
+                    source,
+                    target,
+                    request.sub_path.as_deref().unwrap_or_default(),
+                    request.read_only,
+                )
+            } else {
+                VolumeSpec::bind_mount(source, target)
+            };
+            options.volumes.push(bind);
+        }
+        Ok(())
+    }
+
+    /// Apply committed changes to the in-memory options for the next boot.
+    pub(crate) fn apply_to_boot(&self, options: &mut BoxOptions) -> BoxliteResult<()> {
+        if self.changes.is_empty() {
+            return Ok(());
+        }
+        self.remove_changed_targets(options);
         let cloud = options
             .volumes
             .iter()

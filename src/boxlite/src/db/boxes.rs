@@ -929,6 +929,60 @@ mod tests {
     use std::path::PathBuf;
     use tempfile::tempdir;
 
+    #[cfg(feature = "runner-internal")]
+    #[test]
+    fn migration_inspects_committed_directory_changes_after_reopen() {
+        use crate::runtime::options::VolumeSpec;
+
+        for (read_only, sub_path) in [(false, None), (true, None), (false, Some("reports"))] {
+            let (store, dir) = create_test_db();
+            let mut config = create_test_config(TEST_ID_1);
+            let root = dir.path().to_str().unwrap();
+            config.options.volumes = vec![VolumeSpec::bind_mount(root, "/removed")];
+            store.save(&config, &BoxState::new()).unwrap();
+            store
+                .update_mounts(TEST_ID_1, |mounts| {
+                    mounts.forget("/removed");
+                    mounts.declare(crate::MountOptions {
+                        source: root.into(),
+                        target: "/added".into(),
+                        read_only,
+                        managed_volume: None,
+                        sub_path: sub_path.map(str::to_owned),
+                    });
+                    Ok(())
+                })
+                .unwrap();
+
+            let reopened = BoxStore::new(Database::open(&dir.path().join("test.db")).unwrap());
+            let mut options = config.options;
+            reopened
+                .mounts(TEST_ID_1)
+                .unwrap()
+                .apply_to_migration(&mut options)
+                .unwrap();
+            let expected = if read_only || sub_path.is_some() {
+                VolumeSpec::cloud_bind_mount(
+                    root,
+                    "/added",
+                    sub_path.unwrap_or_default(),
+                    read_only,
+                )
+            } else {
+                VolumeSpec::bind_mount(root, "/added")
+            };
+            assert!(
+                options.mounts.is_empty(),
+                "unexpected typed mounts: {:?}",
+                options.mounts
+            );
+            assert_eq!(
+                serde_json::to_value(options.volumes).unwrap(),
+                serde_json::json!([expected])
+            );
+        }
+    }
+
     #[test]
     fn stale_lifecycle_writer_preserves_directory_mounts() {
         let (store, dir) = create_test_db();

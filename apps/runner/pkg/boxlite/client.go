@@ -1028,18 +1028,16 @@ func (c *Client) Start(ctx context.Context, boxId string, opts dto.StartBoxOptio
 	if err != nil {
 		return "", err
 	}
-	if migration != nil && migration.Bindings != nil && len(migration.Bindings.Volumes) != 0 {
-		if err := c.prepareMigratedVolumes(ctx, migration, opts.Metadata); err != nil {
-			return "", err
+	if migration == nil {
+		if err := c.ensureVolumeMountsFromMetadata(ctx, boxId, opts.Metadata); err != nil {
+			if isFilestoreVolumePreparationError(err) {
+				return "", err
+			}
+			// Other preparation failures must not block the native box lookup: the
+			// recovery path logs what it could not re-establish and lets the box's
+			// own mount configuration decide the outcome.
+			c.logger.ErrorContext(ctx, "failed to ensure volume mounts", "box", boxId, "error", err)
 		}
-	} else if err := c.ensureVolumeMountsFromMetadata(ctx, boxId, opts.Metadata); err != nil {
-		if isFilestoreVolumePreparationError(err) {
-			return "", err
-		}
-		// Other preparation failures must not block the native box lookup: the
-		// recovery path logs what it could not re-establish and lets the box's
-		// own mount configuration decide the outcome.
-		c.logger.ErrorContext(ctx, "failed to ensure volume mounts", "box", boxId, "error", err)
 	}
 
 	bx, err := c.getOrFetchBox(ctx, boxId)

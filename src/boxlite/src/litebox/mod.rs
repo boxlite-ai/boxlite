@@ -101,7 +101,9 @@ impl LiteBox {
     #[doc(hidden)]
     pub async fn runner_migration_source(&self) -> BoxliteResult<serde_json::Value> {
         let local = self.migration_box()?;
-        let options = local.options_for_copy().await?;
+        let options = local
+            .options_with_mounts(crate::db::Mounts::apply_to_migration)
+            .await?;
         let mut fields = serde_json::json!({
             "volumes": options.volumes,
             "mounts": options.mounts,

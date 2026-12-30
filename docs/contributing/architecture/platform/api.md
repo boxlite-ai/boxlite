@@ -1913,6 +1913,12 @@ The scan ignores inverted intervals and never counts them toward uptime.
 Any gap in the last 72 hours prevents a forced stop. Activity, label edits and
 the time drain began do not reset this clock.
 
+When drain requests a stop, the API switches to disk usage at the end of
+the compute period. The stop job ID identifies that open disk period.
+If the Runner confirms it skipped the stop and the Box is still running
+on the same Runner, the API restores compute for that period. The next
+scan can retry immediately. A completed stop keeps disk billing.
+
 The API requires both Runners to advertise `checkpoint-migration-v2`. It
 checks archive storage, active checkpoint and migration work, and target
 capacity before forcing a stop.

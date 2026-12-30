@@ -1974,6 +1974,146 @@ func assertMigrationBindingChecks(t *testing.T, a *Client, fields map[string]jso
 	}
 }
 
+func TestMigrationStartWithUpdatedVolumes(t *testing.T) {
+	if os.Getenv("BOXLITE_TEST_MIGRATION_VM") != "1" {
+		t.Skip("requires a virtualization-capable host")
+	}
+	ctx := t.Context()
+	id := uuid.NewString()
+	a := migrationRunner(t)
+	liveMounts := runtime.GOOS == "linux" && runtime.GOARCH == "amd64"
+	options := []sdk.BoxOption{sdk.WithName(id), sdk.WithAutoRemove(false), sdk.WithCmd("sleep", "240")}
+	if liveMounts {
+		advanced, err := sdk.NewAdvancedBoxOptions()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer advanced.Close()
+		if err := advanced.SetVmm(sdk.VmmNative); err != nil {
+			t.Fatal(err)
+		}
+		options = append(options, sdk.WithAdvancedOptions(advanced))
+	}
+	bx, err := a.runtime.Create(ctx, migrationGuestImage(), options...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bx.Close()
+	if err := bx.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := bx.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ref := checkpoint.Reference{CheckpointID: uuid.NewString(), ExportJobID: uuid.NewString(), SourceBoxID: id, ArcPath: "gs://fixture/migrations/" + uuid.NewString() + "/archive.boxlite"}
+	artifacts := checkpoint.Artifacts{Root: t.TempDir()}
+	record, err := artifacts.Export(ctx, ref, func(ctx context.Context, dir string) (checkpoint.CaptureResult, error) {
+		return a.ExportMigration(ctx, id, dir, nil)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &migrationArchiveStore{}
+	if _, err := artifacts.Upload(ctx, record, store); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, change := range []string{"first volume", "last volume removed", "replacement"} {
+		t.Run(change, func(t *testing.T) {
+			b := migrationRunner(t)
+			base, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			useVolumeMountBasePath(t, base)
+			path := os.Getenv("PATH")
+			installFakeMountpoint(t, 0)
+			t.Setenv("PATH", os.Getenv("PATH")+string(os.PathListSeparator)+path)
+			b.volumeBackend = volumeBackendGCS
+			b.volumeCleanup.dryRun = true
+			b.volumeMutexes = make(map[string]*sync.Mutex)
+			b.testProbeRunner = func(context.Context, string) (bool, error) { return true, nil }
+			bind := func() *checkpoint.MigrationBindings {
+				vol := dto.VolumeDTO{VolumeId: uuid.NewString(), MountPath: "/data", ReadOnly: true}
+				if err := os.MkdirAll(filepath.Join(base, volumeMountPrefix+vol.VolumeId), 0755); err != nil {
+					t.Fatal(err)
+				}
+				return &checkpoint.MigrationBindings{Volumes: []dto.VolumeDTO{vol}, VolumeBackend: b.volumeBackend}
+			}
+			previous, current := bind(), bind()
+			if change == "first volume" {
+				previous = nil
+			}
+			if change == "last volume removed" {
+				current = nil
+			}
+			req := checkpoint.RestoreRequest{OperationID: ref.CheckpointID, Sequence: 1, Mode: "create", Target: id, Archive: record, Bindings: previous, PlatformEnv: map[string]string{"BOXLITE_BOX_ID": id}}
+			work := checkpoint.Artifacts{Root: t.TempDir()}
+			// The journal always holds the import request. On hosts without live
+			// directory changes, construct the effective native disk at restore.
+			native := current
+			if liveMounts {
+				native = previous
+			}
+			restorer := checkpoint.Restorer{Operations: b.checkpointOperations(), Artifacts: work, Store: store,
+				Backend: nativeCheckpointRecovery{client: b, target: id, migration: true, bindings: native, restartPin: record.PinnedImage, restoreKey: req.RestoreKey()}}
+			if _, err := restorer.Restore(ctx, req, uuid.NewString()); err != nil {
+				t.Fatal(err)
+			}
+			if liveMounts {
+				if previous != nil {
+					if err := b.UnmountVolume(ctx, id, "/data"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if current != nil {
+					if _, err := b.MountVolume(ctx, id, current.Volumes[0]); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			start := func(bindings *checkpoint.MigrationBindings) error {
+				var opts dto.StartBoxOptions
+				if bindings != nil {
+					raw, err := json.Marshal(bindings.Volumes)
+					if err != nil {
+						t.Fatal(err)
+					}
+					opts.Metadata = map[string]string{"volumes": string(raw)}
+				}
+				_, err := b.Start(ctx, id, opts)
+				return err
+			}
+			if previous == nil {
+				b.volumeBackend = volumeBackendS3
+				if err := start(current); !errors.Is(err, checkpoint.ErrMigrationMounts) {
+					t.Fatalf("accepted a changed backend for a newly attached volume: %v", err)
+				}
+				b.volumeBackend = volumeBackendGCS
+			}
+			if err := start(previous); !errors.Is(err, checkpoint.ErrMigrationMounts) {
+				t.Fatalf("stale start declaration: %v", err)
+			}
+			if err := start(current); err != nil {
+				t.Fatalf("start after authorized change: %v", err)
+			}
+			if err := b.Stop(ctx, id, false); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := b.RestoreCheckpoint(ctx, req, uuid.NewString(), work, store); !errors.Is(err, checkpoint.ErrMigrationMounts) {
+				t.Fatalf("replay with stale bindings: %v", err)
+			}
+			capture, err := b.ExportMigration(ctx, id, t.TempDir(), current)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(migrationManifest(t, capture.ArchivePath), []byte(base)) {
+				t.Fatal("second export leaked a mount root")
+			}
+		})
+	}
+}
+
 func TestDrainVolumeRoundTrip(t *testing.T) {
 	if os.Getenv("BOXLITE_TEST_MIGRATION_VM") != "1" {
 		t.Skip("requires a virtualization-capable host")
@@ -2081,6 +2221,10 @@ func drainVolumeRoundTrip(t *testing.T, backend string) {
 	again, err := b.RestoreCheckpoint(ctx, req, uuid.NewString(), work, store)
 	if err != nil || again.NativeID == "" {
 		t.Fatalf("could not verify existing candidate: %v", err)
+	}
+	b.RecoverVolumeMounts(ctx)
+	if record, err := b.readBoxVolumeMountRecord(id); err != nil || len(record.Entries) != len(volumes) {
+		t.Fatalf("startup lost the published Box's volume references: %v %v", record, err)
 	}
 	start := func(vols []dto.VolumeDTO) error {
 		raw, err := json.Marshal(vols)
