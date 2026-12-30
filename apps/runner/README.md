@@ -1921,6 +1921,17 @@ BOXLITE_HOME_DIR=/var/lib/boxlite \
 Optional features are toggled by env vars:
 
 - `BOXLITE_API_VERSION=2` — spawn the long-poll + healthcheck loops.
+- `BOXLITE_APP_SNAPSHOTS` — configure default app-snapshot prewarm templates as JSON.
+  When unset at Runner startup, the Runner injects a built-in default template for
+  `ghcr.io/boxlite-ai/boxlite-agent-node:v0.1.0` (`1` CPU, `256` MiB memory, `10` GiB
+  disk, `max_cpus: 4`, `boot_memory_limit_mib: 8192`, `network_enabled: true`).
+  `kernel` is omitted so the runtime automatically falls back to
+  `BOXLITE_NATIVE_KERNEL_PATH`, and `security_enabled` is omitted so the runtime keeps
+  its default (`true`). Any explicitly set value is preserved untouched: provide custom
+  JSON to override the template, or set `""`, `off`, `false`, or `0` to disable it.
+  Template preparation runs lazily on the first Box creation (serialized and fail-open,
+  without blocking Runner startup) and is skipped on platforms without Linux `x86_64`
+  native VMM support.
 - `BOXLITE_MAX_SESSION_LIFETIME`, `BOXLITE_RECONNECT_GRACE`,
   `BOXLITE_SHUTDOWN_GRACE` — exec reaping timers.
 - `REGISTRY_PROXY_HOST`, `REGISTRY_PROXY_USERNAME`, `REGISTRY_PROXY_PASSWORD` —

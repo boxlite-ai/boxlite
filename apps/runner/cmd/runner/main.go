@@ -107,6 +107,16 @@ func run() int {
 		defer telemetry.ShutdownTracer(logger, tp)
 	}
 
+	applied, err := config.ApplyDefaultAppSnapshotsEnv()
+	if err != nil {
+		logger.Warn("Failed to apply default app snapshot prewarm configuration", "error", err)
+	} else if applied {
+		logger.Info("Applied default app snapshot prewarm configuration",
+			"env", config.AppSnapshotsEnvVar,
+			"image", config.DefaultAppSnapshotImage,
+		)
+	}
+
 	boxliteClient, err := blclient.NewClient(ctx, buildBoxliteClientConfig(cfg, logger))
 	if err != nil {
 		logger.Error("Error creating BoxLite client", "error", err)
