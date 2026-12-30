@@ -516,55 +516,77 @@ pub(crate) fn fork_qcow2_tracked(
 pub(crate) fn copy_qcow2_tracked(
     dependencies: &crate::db::BackingDependencyStore,
     source: &Path,
+    staging_dest: &Path,
     dest: &Path,
 ) -> BoxliteResult<DiskInfo> {
     let intent = dependencies.begin_from_disk(dest, source)?;
-    let info = match copy_qcow2(source, dest) {
+    let mut info = match copy_qcow2(source, staging_dest) {
         Ok(info) => info,
         Err(error) => {
-            match std::fs::remove_file(dest) {
-                Ok(()) => {
-                    if let Some(intent) = intent {
-                        let _ = dependencies.cancel(intent);
-                    }
-                }
-                Err(cleanup_error) if cleanup_error.kind() == std::io::ErrorKind::NotFound => {
-                    if let Some(intent) = intent {
-                        let _ = dependencies.cancel(intent);
-                    }
-                }
-                Err(cleanup_error) => tracing::warn!(
-                    path = %dest.display(),
-                    %cleanup_error,
-                    "Keeping backing intent after failed QCOW2 copy cleanup"
-                ),
-            }
+            let _ = std::fs::remove_file(staging_dest);
+            cancel_copy_intent(dependencies, intent, staging_dest);
             return Err(error);
         }
     };
+    if let Err(error) = std::fs::File::open(staging_dest).and_then(|file| file.sync_all()) {
+        let _ = std::fs::remove_file(staging_dest);
+        cancel_copy_intent(dependencies, intent, staging_dest);
+        return Err(error.into());
+    }
+    // `rename` replaces an existing path on macOS and Unix. Linking within
+    // the same directory publishes atomically but fails if the minted ID
+    // already belongs to an existing base disk.
+    if let Err(error) = std::fs::hard_link(staging_dest, dest) {
+        let _ = std::fs::remove_file(staging_dest);
+        cancel_copy_intent(dependencies, intent, staging_dest);
+        return Err(error.into());
+    }
+    if let Err(error) = std::fs::remove_file(staging_dest) {
+        tracing::warn!(path = %staging_dest.display(), %error, "Could not remove staging link after QCOW2 copy publication");
+    }
+    if let Some(parent) = dest.parent()
+        && let Err(error) = std::fs::File::open(parent).and_then(|directory| directory.sync_all())
+    {
+        remove_copied_disk_and_edge(dependencies, dest);
+        return Err(error.into());
+    }
+    info.base_path = dest.to_string_lossy().into_owned();
     if let Some(intent) = intent
         && let Err(error) = dependencies.commit(intent)
     {
-        match std::fs::remove_file(dest) {
-            Ok(()) => {
-                if let Err(cleanup_error) = dependencies.remove_child(dest) {
-                    tracing::warn!(path = %dest.display(), %cleanup_error, "Could not clear backing dependency after failed QCOW2 copy publication");
-                }
-            }
-            Err(cleanup_error) if cleanup_error.kind() == std::io::ErrorKind::NotFound => {
-                if let Err(index_error) = dependencies.remove_child(dest) {
-                    tracing::warn!(path = %dest.display(), %index_error, "Could not clear backing dependency after missing QCOW2 copy");
-                }
-            }
-            Err(cleanup_error) => tracing::warn!(
-                path = %dest.display(),
-                %cleanup_error,
-                "Keeping backing dependency after failed QCOW2 copy publication cleanup"
-            ),
-        }
+        remove_copied_disk_and_edge(dependencies, dest);
         return Err(error);
     }
     Ok(info)
+}
+
+fn cancel_copy_intent(
+    dependencies: &crate::db::BackingDependencyStore,
+    intent: Option<crate::db::BackingIntent>,
+    staging_path: &Path,
+) {
+    if let Some(intent) = intent
+        && let Err(error) = dependencies.cancel(intent)
+    {
+        tracing::warn!(path = %staging_path.display(), %error, "Could not cancel backing intent after unpublished QCOW2 copy");
+    }
+}
+
+fn remove_copied_disk_and_edge(
+    dependencies: &crate::db::BackingDependencyStore,
+    destination: &Path,
+) {
+    match std::fs::remove_file(destination) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(path = %destination.display(), %error, "Keeping backing dependency after failed QCOW2 copy publication cleanup");
+            return;
+        }
+    }
+    if let Err(error) = dependencies.remove_child(destination) {
+        tracing::warn!(path = %destination.display(), %error, "Could not clear backing dependency after QCOW2 copy cleanup");
+    }
 }
 
 #[cfg(test)]
@@ -665,6 +687,7 @@ mod staged_disk_tests {
         let directory = tempfile::tempdir().unwrap();
         let (dependencies, source, _) = backed_source(&directory);
         let dest = directory.path().join("bases/copy.qcow2");
+        let staging_dest = directory.path().join("bases/.boxlite-fork-base-copy.tmp");
         let db = Database::open(&directory.path().join("boxlite.db")).unwrap();
         let conn = db.conn();
         conn.execute_batch(
@@ -675,8 +698,34 @@ mod staged_disk_tests {
         .unwrap();
         drop(conn);
 
-        assert!(copy_qcow2_tracked(&dependencies, &source, &dest).is_err());
+        assert!(copy_qcow2_tracked(&dependencies, &source, &staging_dest, &dest).is_err());
         assert!(!dest.exists());
+        assert!(!staging_dest.exists());
         assert_eq!(dependencies.backing_for_child(&dest).unwrap(), None);
+    }
+
+    #[test]
+    fn copy_publication_does_not_replace_an_existing_base_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let (dependencies, source, backing) = backed_source(&directory);
+        let dest = directory.path().join("bases/copy.qcow2");
+        let staging_dest = directory.path().join("bases/.boxlite-fork-base-copy.tmp");
+        let existing_contents = b"existing base must survive an ID collision";
+        std::fs::write(&dest, existing_contents).unwrap();
+        let existing_intent = dependencies.begin(&dest, &backing).unwrap();
+        dependencies.commit(existing_intent).unwrap();
+
+        assert!(copy_qcow2_tracked(&dependencies, &source, &staging_dest, &dest).is_err());
+
+        assert_eq!(std::fs::read(&dest).unwrap(), existing_contents);
+        assert!(!staging_dest.exists());
+        let recorded_backing = dependencies
+            .backing_for_child(&dest)
+            .unwrap()
+            .map(PathBuf::from)
+            .unwrap()
+            .canonicalize()
+            .unwrap();
+        assert_eq!(recorded_backing, backing.canonicalize().unwrap());
     }
 }

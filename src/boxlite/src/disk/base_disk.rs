@@ -165,9 +165,10 @@ impl BaseDiskManager {
         &self,
     ) -> BoxliteResult<(BaseDiskID, tempfile::NamedTempFile)> {
         let id = BaseDiskIDMint::mint();
+        let prefix = format!(".boxlite-fork-base-{id}");
         let file = tempfile::Builder::new()
-            .prefix(id.as_str())
-            .suffix(".qcow2")
+            .prefix(&prefix)
+            .suffix(".tmp")
             .rand_bytes(0)
             .tempfile_in(&self.bases_dir)?;
         Ok((id, file))
@@ -180,26 +181,23 @@ impl BaseDiskManager {
         disk_info: super::DiskInfo,
         source_box_id: &str,
     ) -> BoxliteResult<BaseDisk> {
+        let path = disk_info.as_path().to_path_buf();
         if let Err(error) = file
             .as_file()
             .sync_all()
             .and_then(|()| fs::File::open(&self.bases_dir)?.sync_all())
         {
-            cleanup_unpublished_clone_base_file(file, &self.dependencies, "clone base sync failed");
+            drop(file);
+            cleanup_unpublished_clone_base_path(
+                &path,
+                &self.dependencies,
+                "clone base sync failed",
+            );
             return Err(error.into());
         }
-        let (_, path) = match file.keep() {
-            Ok(published) => published,
-            Err(error) => {
-                let persist_error = error.error;
-                cleanup_unpublished_clone_base_file(
-                    error.file,
-                    &self.dependencies,
-                    "clone base keep failed",
-                );
-                return Err(persist_error.into());
-            }
-        };
+        // `copy_qcow2_tracked` atomically moved the synced staging file to
+        // `path`; dropping the reservation only cleans its now-missing `.tmp` name.
+        drop(file);
         let base = BaseDisk {
             id,
             source_box_id: source_box_id.to_owned(),
@@ -533,16 +531,6 @@ impl BaseDiskManager {
     }
 }
 
-fn cleanup_unpublished_clone_base_file(
-    file: tempfile::NamedTempFile,
-    dependencies: &crate::db::BackingDependencyStore,
-    reason: &str,
-) {
-    let path = file.path().to_path_buf();
-    drop(file);
-    cleanup_unpublished_clone_base_path(&path, dependencies, reason);
-}
-
 fn cleanup_unpublished_clone_base_path(
     path: &Path,
     dependencies: &crate::db::BackingDependencyStore,
@@ -615,7 +603,8 @@ mod tests {
         let backing = manager.bases_dir.join("parent.qcow2");
         write_qcow2_with_backing(&backing, None);
         let (_, file) = manager.reserve_clone_base().unwrap();
-        let child = file.path().to_path_buf();
+        let child = manager.bases_dir.join("clone.qcow2");
+        std::fs::rename(file.path(), &child).unwrap();
         let backing_name = backing.to_string_lossy();
         write_qcow2_with_backing(&child, Some(&backing_name));
 
@@ -623,14 +612,41 @@ mod tests {
         manager.dependencies.commit(intent).unwrap();
         assert!(manager.dependencies.has_dependents(&backing).unwrap());
 
-        cleanup_unpublished_clone_base_file(
-            file,
+        drop(file);
+        cleanup_unpublished_clone_base_path(
+            &child,
             &manager.dependencies,
             "injected clone base publication failure",
         );
 
         assert!(!child.exists());
         assert!(!manager.dependencies.has_dependents(&backing).unwrap());
+    }
+
+    #[test]
+    fn interrupted_clone_copy_is_removed_before_intent_recovery() {
+        let (dir, manager) = setup();
+        let boxes_dir = dir.path().join("boxes");
+        let backing = manager.bases_dir.join("parent.qcow2");
+        write_qcow2_with_backing(&backing, None);
+        let destination = manager.bases_dir.join("crash-copy.qcow2");
+        let staging_path = manager.bases_dir.join(".boxlite-fork-base-crash.tmp");
+        std::fs::write(&staging_path, b"partial qcow2 header").unwrap();
+        let _intent = manager.dependencies.begin(&destination, &backing).unwrap();
+        // Simulate startup after a crash during copy: the final path was never
+        // published, while the staging file and durable intent both remain.
+        assert_eq!(manager.cleanup_interrupted_fork_staging(&boxes_dir), 1);
+        manager.initialize_backing_dependencies(&boxes_dir).unwrap();
+
+        assert!(!staging_path.exists());
+        assert!(
+            manager
+                .dependencies
+                .backing_for_child(&destination)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!destination.exists());
     }
 
     fn refresh_dependencies(dir: &TempDir, mgr: &BaseDiskManager) -> BoxliteResult<()> {

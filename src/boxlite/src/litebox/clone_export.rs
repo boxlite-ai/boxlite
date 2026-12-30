@@ -202,12 +202,14 @@ impl BoxImpl {
                         BoxStatus::Running => {
                             let (id, file) = base_manager.reserve_clone_base()?;
                             let dependencies = base_manager.dependencies().clone();
+                            let final_path = base_manager.bases_dir().join(format!("{}.qcow2", id));
                             let disk_info = self
                                 .copy_with_quiesce(|| {
                                     crate::disk::copy_qcow2_tracked(
                                         &dependencies,
                                         &src_container,
                                         file.path(),
+                                        &final_path,
                                     )
                                 })
                                 .await?;
