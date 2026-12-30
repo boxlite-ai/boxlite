@@ -24,6 +24,13 @@ pub(crate) mod test_support {
 
     pub(crate) use super::store::tests::{registry_answering, registry_serving};
 
+    pub(crate) fn resolve_attempts(images: &ImageManager) -> u64 {
+        images
+            .store()
+            .resolve_attempts
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Put a build in `images`' cache under `image_ref`, as a pull leaves it.
     pub(crate) async fn seed_cached_build(images: &ImageManager, image_ref: &str, digest: &str) {
         super::store::tests::seed_cached_build(images.store(), image_ref, digest).await;

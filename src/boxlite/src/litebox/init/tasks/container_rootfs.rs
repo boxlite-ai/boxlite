@@ -337,6 +337,9 @@ async fn image_for_new_disk(
     images: &ImageManager,
     image_ref: &str,
 ) -> BoxliteResult<crate::images::ImageObject> {
+    if let Some(image) = images.verified_fixed(image_ref) {
+        return Ok(image);
+    }
     if names_one_build(image_ref) {
         images.pull(image_ref).await
     } else {
@@ -499,7 +502,9 @@ mod tests {
         records_resolved_image, run_container_rootfs,
     };
     use crate::db::Database;
-    use crate::images::test_support::{registry_answering, registry_serving, seed_cached_build};
+    use crate::images::test_support::{
+        registry_answering, registry_serving, resolve_attempts, seed_cached_build,
+    };
     use crate::images::{ContainerImageConfig, ImageManager, ResolvedImage};
     use crate::runtime::layout::{BoxFilesystemLayout, FsLayoutConfig};
     use crate::runtime::options::{BoxliteOptions, ImageRegistry, RootfsSpec};
@@ -610,6 +615,7 @@ mod tests {
         let answer = image_for_new_disk(&images, &tag).await;
 
         assert!(answer.is_err(), "the registry's 404 must reach the caller");
+        assert_eq!(resolve_attempts(&images), 1);
     }
 
     #[tokio::test]
@@ -621,6 +627,27 @@ mod tests {
         let image = image_for_new_disk(&images, &pinned).await.unwrap();
 
         assert_eq!(image.manifest_digest(), FIRST);
+        assert_eq!(
+            resolve_attempts(&images),
+            1,
+            "a cold memory cache uses the existing pull path"
+        );
+        let concurrent =
+            futures::future::try_join_all((0..32).map(|_| image_for_new_disk(&images, &pinned)))
+                .await
+                .unwrap();
+        for warm in concurrent {
+            assert!(std::ptr::eq(
+                image.manifest_digest(),
+                warm.manifest_digest()
+            ));
+            assert!(std::ptr::eq(image.config_digest(), warm.config_digest()));
+        }
+        assert_eq!(
+            resolve_attempts(&images),
+            1,
+            "warm new disks must not prepare a flight or parse references"
+        );
     }
 
     /// The tag's entry names another build; the restart reads its own.

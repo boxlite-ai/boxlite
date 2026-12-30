@@ -60,7 +60,7 @@ struct ImageStoreInner {
 }
 
 struct VerifiedCachedImage {
-    manifest: ImageManifest,
+    manifest: Arc<ImageManifest>,
     /// This index entry must exist for restarts pinned to the build.
     digest_ref: String,
 }
@@ -76,7 +76,7 @@ enum DiskCacheLookup {
 }
 
 enum VerifiedRecheck {
-    Published(ImageManifest),
+    Published(Arc<ImageManifest>),
     Retry,
     Removed,
     Valid,
@@ -471,6 +471,8 @@ pub struct ImageStore {
     /// Mutable state protected by RwLock
     inner: RwLock<ImageStoreInner>,
     in_flight: Mutex<HashMap<ResolveKey, ResolveReceiver>>,
+    #[cfg(test)]
+    pub(super) resolve_attempts: AtomicU64,
     /// Per-host clients so registry TLS settings and auth state stay isolated.
     registry_clients: Mutex<RegistryClientCache>,
     /// Registry host names to search for unqualified image references.
@@ -509,6 +511,8 @@ impl ImageStore {
         Ok(Self {
             inner: RwLock::new(inner),
             in_flight: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            resolve_attempts: AtomicU64::new(0),
             registry_clients: Mutex::new(RegistryClientCache::new(MAX_REGISTRY_CLIENTS)),
             registries,
             image_registries,
@@ -553,7 +557,7 @@ impl ImageStore {
     ///
     /// Thread-safe: Multiple concurrent pulls of the same image will only
     /// download once; others will get the cached result.
-    pub async fn pull(&self, image_ref: &str) -> BoxliteResult<ImageManifest> {
+    pub async fn pull(&self, image_ref: &str) -> BoxliteResult<Arc<ImageManifest>> {
         self.resolve(image_ref, CacheUse::First).await
     }
 
@@ -566,11 +570,13 @@ impl ImageStore {
     /// what changed. The cache stands in only for a registry that did not
     /// answer — see [`RegistryPullError`] — never for one that said the image
     /// is gone or not this caller's to read.
-    pub async fn refresh(&self, image_ref: &str) -> BoxliteResult<ImageManifest> {
+    pub async fn refresh(&self, image_ref: &str) -> BoxliteResult<Arc<ImageManifest>> {
         self.resolve(image_ref, CacheUse::Fallback).await
     }
 
-    async fn resolve(&self, image_ref: &str, cache: CacheUse) -> BoxliteResult<ImageManifest> {
+    async fn resolve(&self, image_ref: &str, cache: CacheUse) -> BoxliteResult<Arc<ImageManifest>> {
+        #[cfg(test)]
+        self.resolve_attempts.fetch_add(1, AtomicOrdering::Relaxed);
         let key = (image_ref.to_owned(), cache);
         loop {
             let (mut receiver, sender) = match self.in_flight.lock().entry(key.clone()) {
@@ -614,7 +620,11 @@ impl ImageStore {
         }
     }
 
-    async fn resolve_once(&self, image_ref: &str, cache: CacheUse) -> BoxliteResult<ImageManifest> {
+    async fn resolve_once(
+        &self,
+        image_ref: &str,
+        cache: CacheUse,
+    ) -> BoxliteResult<Arc<ImageManifest>> {
         use super::ReferenceIter;
 
         tracing::debug!(
@@ -930,6 +940,24 @@ impl ImageStore {
     // INTERNAL: Cache Operations
     // ========================================================================
 
+    /// The caller supplies the original string, before parsing or flight preparation.
+    /// Only exact qualified digest keys can bypass registry search and tag refresh.
+    pub(super) fn verified_fixed(
+        &self,
+        image_ref: &str,
+    ) -> Option<(Arc<ImageManifest>, Arc<ImageStorage>)> {
+        let (name, digest) = image_ref.rsplit_once("@sha256:")?;
+        if !super::is_fully_qualified(name)
+            || digest.len() != 64
+            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        let inner = self.inner.try_read().ok()?;
+        let entry = inner.verified.get(image_ref)?;
+        Some((Arc::clone(&entry.manifest), Arc::clone(&inner.storage)))
+    }
+
     /// Look up a verified local image without querying SQLite or reading blobs
     /// on a memory hit. On a miss, read the disk snapshot under a read lock,
     /// verify layers outside the lock, and either publish under a write lock
@@ -945,7 +973,7 @@ impl ImageStore {
         &self,
         reference: &Reference,
         image_ref: &str,
-    ) -> BoxliteResult<Option<ImageManifest>> {
+    ) -> BoxliteResult<Option<Arc<ImageManifest>>> {
         loop {
             let (snapshot_gen, snapshot_evict_gen, storage, mut manifest) = {
                 let inner = self.inner.read().await;
@@ -1010,7 +1038,7 @@ impl ImageStore {
                                     || inner.has_valid_digest_alias(&digest_ref, &manifest)?)
                             {
                                 inner.dedup_verified_config(&mut manifest);
-                                return Ok(Some(manifest));
+                                return Ok(Some(Arc::new(manifest)));
                             }
                             drop(inner);
                             self.inner.write().await
@@ -1032,6 +1060,7 @@ impl ImageStore {
                 inner.upsert(&digest_ref, &manifest)?;
             }
             inner.dedup_verified_config(&mut manifest);
+            let manifest = Arc::new(manifest);
             inner.verified.insert(
                 image_ref.to_owned(),
                 VerifiedCachedImage {
@@ -1270,7 +1299,7 @@ impl ImageStore {
     async fn pull_from_registry(
         &self,
         reference: &Reference,
-    ) -> Result<ImageManifest, RegistryPullError> {
+    ) -> Result<Arc<ImageManifest>, RegistryPullError> {
         let client = self
             .client_for(reference)
             .instrument(boot_span!("registry.get_client"))
@@ -1332,13 +1361,10 @@ impl ImageStore {
         }
 
         // Step 6: Index it under the ref it was pulled by and the digest it resolved to
-        if let Some(config) = self
-            .record_in_index(reference, &image_manifest, verified_evict_gen)
+        let image_manifest = self
+            .record_in_index(reference, image_manifest, verified_evict_gen)
             .instrument(boot_span!("image.update_index"))
-            .await?
-        {
-            image_manifest.verified_config = Some(config);
-        }
+            .await?;
 
         Ok(image_manifest)
     }
@@ -1356,11 +1382,11 @@ impl ImageStore {
     async fn record_in_index(
         &self,
         reference: &Reference,
-        manifest: &ImageManifest,
+        manifest: ImageManifest,
         verified_evict_gen: u64,
-    ) -> BoxliteResult<Option<Arc<ImageConfiguration>>> {
+    ) -> BoxliteResult<Arc<ImageManifest>> {
         let by_ref = reference.whole();
-        let by_digest = digest_key(reference, manifest);
+        let by_digest = digest_key(reference, &manifest);
 
         loop {
             let mut saw_verified_hit = false;
@@ -1373,7 +1399,7 @@ impl ImageStore {
                         saw_verified_hit = true;
                         None
                     } else {
-                        match self.load_cached_from_disk(&inner, &by_ref, Some(manifest)) {
+                        match self.load_cached_from_disk(&inner, &by_ref, Some(&manifest)) {
                             Ok(DiskCacheLookup::Hit(first)) => {
                                 Some((inner.layer_eviction_gen, Arc::clone(&inner.storage), first))
                             }
@@ -1397,14 +1423,14 @@ impl ImageStore {
                             Err(err) => {
                                 drop(inner);
                                 let mut inner = self.inner.write().await;
-                                inner.upsert(&by_digest, manifest)?;
+                                inner.upsert(&by_digest, &manifest)?;
                                 if manifest.verified_config.is_some()
                                     && inner.layer_eviction_gen == verified_evict_gen
                                 {
-                                    let mut manifest_to_cache = manifest.clone();
+                                    let mut manifest_to_cache = manifest;
                                     inner.dedup_verified_config(&mut manifest_to_cache);
                                     let digest_entry = VerifiedCachedImage {
-                                        manifest: manifest_to_cache,
+                                        manifest: Arc::new(manifest_to_cache),
                                         digest_ref: by_digest.clone(),
                                     };
                                     inner.verified.insert(by_digest, digest_entry);
@@ -1483,10 +1509,10 @@ impl ImageStore {
             };
 
             if by_digest != by_ref {
-                inner.upsert(&by_digest, manifest)?;
+                inner.upsert(&by_digest, &manifest)?;
             }
             if !keep_first {
-                inner.upsert(&by_ref, manifest)?;
+                inner.upsert(&by_ref, &manifest)?;
             }
             if let Some(mut first_manifest) = verified_first_to_cache
                 && first_manifest.verified_config.is_some()
@@ -1499,18 +1525,20 @@ impl ImageStore {
                     inner.verified.insert(
                         by_ref.clone(),
                         VerifiedCachedImage {
-                            manifest: first_manifest,
+                            manifest: Arc::new(first_manifest),
                             digest_ref: first_digest_ref,
                         },
                     );
                 }
             }
-            let mut returned_config = None;
-            if manifest.verified_config.is_some() && inner.layer_eviction_gen == verified_evict_gen
-            {
-                let mut manifest_to_cache = manifest.clone();
+            let mut manifest_to_cache = manifest;
+            if manifest_to_cache.verified_config.is_some() {
                 inner.dedup_verified_config(&mut manifest_to_cache);
-                returned_config = manifest_to_cache.verified_config.clone();
+            }
+            let manifest_to_cache = Arc::new(manifest_to_cache);
+            if manifest_to_cache.verified_config.is_some()
+                && inner.layer_eviction_gen == verified_evict_gen
+            {
                 let entry = || VerifiedCachedImage {
                     manifest: manifest_to_cache.clone(),
                     digest_ref: by_digest.clone(),
@@ -1520,11 +1548,8 @@ impl ImageStore {
                 }
                 let digest_entry = entry();
                 inner.verified.insert(by_digest, digest_entry);
-            } else if manifest.verified_config.is_some() {
-                returned_config = inner
-                    .cached_verified_config(&manifest.manifest_digest, &manifest.config_digest);
             }
-            return Ok(returned_config);
+            return Ok(manifest_to_cache);
         }
     }
 
@@ -2141,7 +2166,7 @@ fn digest_key(reference: &Reference, manifest: &ImageManifest) -> String {
 }
 
 type ResolveKey = (String, CacheUse);
-type ResolveReceiver = watch::Receiver<Option<BoxliteResult<ImageManifest>>>;
+type ResolveReceiver = watch::Receiver<Option<BoxliteResult<Arc<ImageManifest>>>>;
 
 struct ResolveFlight<'a> {
     store: &'a ImageStore,
@@ -3664,7 +3689,7 @@ pub(super) mod tests {
 
         let evict_gen = store.inner.read().await.layer_eviction_gen;
         store
-            .record_in_index(&reference, &seeded, evict_gen)
+            .record_in_index(&reference, seeded.clone(), evict_gen)
             .await
             .unwrap();
 
@@ -3689,7 +3714,7 @@ pub(super) mod tests {
 
         let evict_gen = store.inner.read().await.layer_eviction_gen;
         store
-            .record_in_index(&reference, &newer, evict_gen)
+            .record_in_index(&reference, newer.clone(), evict_gen)
             .await
             .unwrap();
 
@@ -5989,7 +6014,8 @@ pub(super) mod tests {
         let reference: Reference = image_ref.parse().unwrap();
 
         let evict_gen = store.inner.read().await.layer_eviction_gen;
-        let mut record = std::pin::pin!(store.record_in_index(&reference, &newer, evict_gen));
+        let mut record =
+            std::pin::pin!(store.record_in_index(&reference, newer.clone(), evict_gen));
         // First poll loads `first` from disk, drops the read lock, and suspends inside
         // async `verify_cached_layers`.
         assert!(futures::poll!(&mut record).is_pending());
@@ -6028,7 +6054,8 @@ pub(super) mod tests {
         let reference: Reference = image_ref.parse().unwrap();
 
         let evict_gen = store.inner.read().await.layer_eviction_gen;
-        let mut record = std::pin::pin!(store.record_in_index(&reference, &newer, evict_gen));
+        let mut record =
+            std::pin::pin!(store.record_in_index(&reference, newer.clone(), evict_gen));
         // First poll sees `inner.verified[&by_ref]` is warm and yields before acquiring write lock.
         assert!(futures::poll!(&mut record).is_pending());
 
@@ -6065,7 +6092,8 @@ pub(super) mod tests {
         let reference: Reference = image_ref.parse().unwrap();
 
         let evict_gen = store.inner.read().await.layer_eviction_gen;
-        let mut record = std::pin::pin!(store.record_in_index(&reference, &newer, evict_gen));
+        let mut record =
+            std::pin::pin!(store.record_in_index(&reference, newer.clone(), evict_gen));
         assert!(futures::poll!(&mut record).is_pending());
 
         // Delete only A's digest alias, which also invalidates the warm tag in `inner.verified`.
@@ -6113,7 +6141,8 @@ pub(super) mod tests {
         let reference: Reference = image_ref.parse().unwrap();
 
         let evict_gen = store.inner.read().await.layer_eviction_gen;
-        let mut record = std::pin::pin!(store.record_in_index(&reference, &newer, evict_gen));
+        let mut record =
+            std::pin::pin!(store.record_in_index(&reference, newer.clone(), evict_gen));
         assert!(futures::poll!(&mut record).is_pending());
 
         // Delete the tag itself between the read and write locks.
@@ -6144,7 +6173,8 @@ pub(super) mod tests {
             seed_cached_build(&store, "127.0.0.1:1/acme/app:seed-newer", newer_digest).await;
 
         let evict_gen = store.inner.read().await.layer_eviction_gen;
-        let mut record = std::pin::pin!(store.record_in_index(&reference, &newer, evict_gen));
+        let mut record =
+            std::pin::pin!(store.record_in_index(&reference, newer.clone(), evict_gen));
         // First poll observes cold miss for `image_ref` and yields before acquiring write lock.
         assert!(futures::poll!(&mut record).is_pending());
 
@@ -6189,7 +6219,7 @@ pub(super) mod tests {
         let evict_gen = store.inner.read().await.layer_eviction_gen;
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            store.record_in_index(&reference, &newer, evict_gen),
+            store.record_in_index(&reference, newer.clone(), evict_gen),
         )
         .await
         .expect("record_in_index must not spin when disk manifest is missing")
@@ -6827,7 +6857,8 @@ pub(super) mod tests {
         let reference: Reference = image_ref.parse().unwrap();
 
         let evict_gen = store.inner.read().await.layer_eviction_gen;
-        let mut record = std::pin::pin!(store.record_in_index(&reference, &newer, evict_gen));
+        let mut record =
+            std::pin::pin!(store.record_in_index(&reference, newer.clone(), evict_gen));
         // First poll observes Hit(A) on disk and yields before acquiring write lock.
         assert!(futures::poll!(&mut record).is_pending());
 
@@ -6875,7 +6906,8 @@ pub(super) mod tests {
         std::fs::remove_file(&layer_path).unwrap();
 
         let evict_gen = store.inner.read().await.layer_eviction_gen;
-        let mut record = std::pin::pin!(store.record_in_index(&reference, &newer, evict_gen));
+        let mut record =
+            std::pin::pin!(store.record_in_index(&reference, newer.clone(), evict_gen));
         assert!(futures::poll!(&mut record).is_pending());
 
         // Restore the shared layer file (since `seed_cached_build` uses the same empty layer)
@@ -6946,7 +6978,8 @@ pub(super) mod tests {
         std::fs::write(&layer_a_path, b"corrupt").unwrap();
 
         let evict_gen = store.inner.read().await.layer_eviction_gen;
-        let mut record = std::pin::pin!(store.record_in_index(&reference, &newer, evict_gen));
+        let mut record =
+            std::pin::pin!(store.record_in_index(&reference, newer.clone(), evict_gen));
         assert!(futures::poll!(&mut record).is_pending());
 
         // Replace A with C in the index while `record_in_index` is in flight; A's layer remains bad.
@@ -7105,7 +7138,7 @@ pub(super) mod tests {
         let evict_gen = store.inner.read().await.layer_eviction_gen;
         let record_err = tokio::time::timeout(
             Duration::from_secs(2),
-            store.record_in_index(&reference, &newer, evict_gen),
+            store.record_in_index(&reference, newer.clone(), evict_gen),
         )
         .await
         .expect("record_in_index must not spin on index/manifest config_digest mismatch")
@@ -7142,25 +7175,106 @@ pub(super) mod tests {
         // Simulate a concurrent registry pull by digest that already parsed its own distinct Arc.
         let distinct_arc = Arc::new((**warm_tag.verified_config.as_ref().unwrap()).clone());
         assert!(!Arc::ptr_eq(&warm_arc, &distinct_arc));
-        let mut pulled_by_digest = warm_tag.clone();
+        let mut pulled_by_digest = (*warm_tag).clone();
         pulled_by_digest.verified_config = Some(Arc::clone(&distinct_arc));
 
         let digest_ref: Reference = digest_ref_str.parse().unwrap();
         let evict_gen = store.inner.read().await.layer_eviction_gen;
-        let returned_arc = store
-            .record_in_index(&digest_ref, &pulled_by_digest, evict_gen)
+        let returned_manifest = store
+            .record_in_index(&digest_ref, pulled_by_digest, evict_gen)
             .await
-            .unwrap()
-            .expect("record_in_index must return the cached config Arc");
+            .unwrap();
+        let returned_arc = returned_manifest.verified_config.as_ref().unwrap();
 
-        assert!(Arc::ptr_eq(&returned_arc, &warm_arc));
-        assert!(!Arc::ptr_eq(&returned_arc, &distinct_arc));
+        assert!(Arc::ptr_eq(returned_arc, &warm_arc));
+        assert!(!Arc::ptr_eq(returned_arc, &distinct_arc));
 
         let cached_digest = store.pull(&digest_ref_str).await.unwrap();
+        assert!(Arc::ptr_eq(&returned_manifest, &cached_digest));
         assert!(Arc::ptr_eq(
-            &returned_arc,
+            returned_arc,
             cached_digest.verified_config.as_ref().unwrap(),
         ));
+    }
+
+    #[tokio::test]
+    async fn verified_fixed_shares_manifest_and_storage_and_touches_lru() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, tag, seeded) = store_with_cached_image(&dir, "127.0.0.1:1").await;
+        let pinned = format!("127.0.0.1:1/acme/app@{}", seeded.manifest_digest);
+        assert!(store.verified_fixed(&pinned).is_none());
+        store.pull(&tag).await.unwrap();
+        let manifest = store.pull(&pinned).await.unwrap();
+        let storage = store.storage().await;
+        // Touch another entry: reading the already-most-recent entry coalesces ticks.
+        store.pull(&tag).await.unwrap();
+        let tick = store
+            .inner
+            .read()
+            .await
+            .verified
+            .access_tick
+            .load(AtomicOrdering::Relaxed);
+        let attempts = store.resolve_attempts.load(AtomicOrdering::Relaxed);
+        let (cached, cached_storage) = store.verified_fixed(&pinned).unwrap();
+        assert!(Arc::ptr_eq(&manifest, &cached));
+        assert!(Arc::ptr_eq(&storage, &cached_storage));
+        assert!(
+            store
+                .inner
+                .read()
+                .await
+                .verified
+                .access_tick
+                .load(AtomicOrdering::Relaxed)
+                > tick
+        );
+        assert_eq!(
+            store.resolve_attempts.load(AtomicOrdering::Relaxed),
+            attempts
+        );
+        for rejected in [
+            tag,
+            format!("acme/app@{}", seeded.manifest_digest),
+            format!("127.0.0.1:1/acme/missing@{}", seeded.manifest_digest),
+            "127.0.0.1:1/acme/app@sha256:short".into(),
+            format!("127.0.0.1:1/acme/app@sha256:{}", "g".repeat(64)),
+        ] {
+            assert!(store.verified_fixed(&rejected).is_none(), "{rejected}");
+        }
+        store
+            .inner
+            .write()
+            .await
+            .invalidate_verified(|reference| reference == pinned);
+        assert!(store.verified_fixed(&pinned).is_none());
+        let reloaded = store.pull(&pinned).await.unwrap();
+        assert_eq!(reloaded.manifest_digest, manifest.manifest_digest);
+        assert!(!Arc::ptr_eq(&manifest, &reloaded));
+    }
+
+    #[tokio::test]
+    async fn verified_fixed_busy_lock_falls_back_to_the_flight_cache_recheck() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, tag, seeded) = store_with_cached_image(&dir, "127.0.0.1:1").await;
+        let pinned = format!("127.0.0.1:1/acme/app@{}", seeded.manifest_digest);
+        store.pull(&tag).await.unwrap();
+        let manifest = store.pull(&pinned).await.unwrap();
+        let locked = store.inner.write().await;
+        assert!(
+            store.verified_fixed(&pinned).is_none(),
+            "try_read must not wait"
+        );
+        let mut fallback = std::pin::pin!(store.pull(&pinned));
+        assert!(futures::poll!(&mut fallback).is_pending());
+        assert_eq!(store.in_flight.lock().len(), 1);
+        drop(locked);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), fallback)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&result, &manifest));
+        assert!(store.in_flight.lock().is_empty());
     }
 
     #[tokio::test]
@@ -7245,7 +7359,7 @@ pub(super) mod tests {
             };
             let evict_gen = store.inner.read().await.layer_eviction_gen;
             store
-                .record_in_index(&tag_reference, &manifest, evict_gen)
+                .record_in_index(&tag_reference, manifest.clone(), evict_gen)
                 .await
                 .unwrap();
             digests.push(manifest_digest);
@@ -7446,13 +7560,13 @@ pub(super) mod tests {
     #[test]
     fn verified_manifest_cache_bounds_capacity_touches_and_retains() {
         let make_entry = |digest: &str| VerifiedCachedImage {
-            manifest: ImageManifest {
+            manifest: Arc::new(ImageManifest {
                 manifest_digest: digest.to_string(),
                 layers: Vec::new(),
                 config_digest: format!("sha256:{}", "c".repeat(64)),
                 verified_config: None,
                 diff_ids: Vec::new(),
-            },
+            }),
             digest_ref: format!("example.com/acme/app@{digest}"),
         };
 
@@ -7492,13 +7606,13 @@ pub(super) mod tests {
         let make_entry = |seq: usize| {
             let digest = format!("sha256:{seq:064x}");
             VerifiedCachedImage {
-                manifest: ImageManifest {
+                manifest: Arc::new(ImageManifest {
                     manifest_digest: digest.clone(),
                     layers: Vec::new(),
                     config_digest: format!("sha256:{}", "c".repeat(64)),
                     verified_config: None,
                     diff_ids: Vec::new(),
-                },
+                }),
                 digest_ref: format!("example.com/acme/app@{digest}"),
             }
         };
@@ -7612,7 +7726,8 @@ pub(super) mod tests {
             (inner.generation, inner.layer_eviction_gen)
         };
 
-        let mut record = std::pin::pin!(store.record_in_index(&reference, &newer, evict_gen));
+        let mut record =
+            std::pin::pin!(store.record_in_index(&reference, newer.clone(), evict_gen));
         // First poll sees `inner.verified.contains_key(&by_ref)` and yields before write lock.
         assert!(futures::poll!(&mut record).is_pending());
 
@@ -8485,7 +8600,7 @@ pub(super) mod tests {
             inner.verified.insert(
                 extra_ref_str.clone(),
                 VerifiedCachedImage {
-                    manifest: published_manifest,
+                    manifest: Arc::new(published_manifest),
                     digest_ref: extra_ref_str.clone(),
                 },
             );
