@@ -2,7 +2,7 @@
 // Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
 import { act, Fragment, StrictMode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import axios from 'axios'
 import { delay, http, HttpResponse } from 'msw'
 import { setupServer } from 'msw/node'
@@ -449,11 +449,20 @@ it.each([
 })
 
 it('keeps the task when the server cannot start agents yet', async () => {
-  server.use(http.post(url('/agent-starts'), () => HttpResponse.json({ message: 'Not Found' }, { status: 404 })))
+  const start = Promise.withResolvers<void>()
+  server.use(
+    http.post(url('/agent-starts'), async () => {
+      await start.promise
+      return HttpResponse.json({ message: 'Not Found' }, { status: 404 })
+    }),
+  )
   await open(RoutePath.AGENTS)
   await type('Task', 'Fix the tests')
   await click('Start')
+  await until(() => expect(document.querySelector('textarea')?.readOnly).toBe(true))
+  start.resolve()
   await until(() => expect(document.querySelector('[role="alert"]')).toBeTruthy())
+  expect(document.querySelector('textarea')?.readOnly).toBe(false)
   expect(document.querySelector('textarea')?.value).toBe('Fix the tests')
 })
 
@@ -1434,6 +1443,23 @@ it('asks to try again when the accounts could not be loaded', async () => {
   expect(document.querySelector('[role="alert"]')).toBeNull()
 })
 
+it.each(['Add named key', 'Connect OpenAI API key', 'Remove ChatGPT subscription'])(
+  'returns focus to %s when the dialog is dismissed',
+  async (name) => {
+    await open(RoutePath.AGENT_ACCOUNTS)
+    await until(() => expect(button(name)).toBeTruthy())
+    const trigger = button(name)
+    trigger?.focus()
+    await click(name)
+    const dialog = document.querySelector('[role="dialog"], [role="alertdialog"]')
+    await until(() => expect(dialog?.contains(document.activeElement)).toBe(true))
+    await act(async () =>
+      document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
+    )
+    await until(() => expect(document.activeElement === trigger).toBe(true), 800)
+  },
+)
+
 it('tests and removes an account, and says which are not available', async () => {
   await open(RoutePath.AGENT_ACCOUNTS)
   await sees('Used by 1 agent')
@@ -1461,11 +1487,13 @@ it('says so when the provider did not confirm the end of a removed sign-in', asy
 
 it('connects an API key, and keeps it out of everything but that one request', async () => {
   const keys: unknown[] = []
+  const check = Promise.withResolvers<void>()
   let status = 'none'
   server.use(
     http.get(url('/agent-accounts'), () => HttpResponse.json({ items: [{ provider: 'openai', status, models: {} }] })),
     http.post(url('/agent-accounts/openai/connect'), async ({ request }) => {
       keys.push(await request.json())
+      await check.promise
       if (keys.length === 1) return HttpResponse.json({ message: 'OpenAI did not accept this key.' }, { status: 400 })
       status = 'connected'
       return HttpResponse.json({})
@@ -1484,7 +1512,12 @@ it('connects an API key, and keeps it out of everything but that one request', a
   expect(button('Connect')).toHaveProperty('disabled', true)
   await enter('sk-wrong')
   await click('Connect')
+  await sees('Checking…')
+  expect(input.matches(':disabled')).toBe(true)
+  check.resolve()
   await sees('status code 400')
+  expect(input.matches(':disabled')).toBe(false)
+  expect(input.value).toBe('sk-wrong')
   await enter(' sk-secret ')
   expect(document.querySelector('[role="alert"]')).toBeNull()
   await click('Connect')
@@ -1534,16 +1567,21 @@ it('does not say that a new sign-in works because the last one did', async () =>
 })
 
 it('asks only for approval when the provider needs no code', async () => {
+  const link = Promise.withResolvers<void>()
   server.use(
     http.get(url('/agent-accounts'), () =>
       HttpResponse.json({ items: [{ provider: 'chatgpt', status: 'none', models: {} }] }),
     ),
-    http.post(url('/agent-accounts/chatgpt/connect'), () =>
-      HttpResponse.json({ url: 'https://provider.test/approve' }),
-    ),
+    http.post(url('/agent-accounts/chatgpt/connect'), async () => {
+      await link.promise
+      return HttpResponse.json({ url: 'https://provider.test/approve' })
+    }),
   )
   await open(RoutePath.AGENT_ACCOUNTS)
   await click('Connect ChatGPT subscription')
+  await sees('Connect your ChatGPT')
+  expect(page()).not.toContain('Copy this code')
+  link.resolve()
   await sees('Open ChatGPT and approve.')
   expect(document.querySelector('a[href="https://provider.test/approve"]')).toBeTruthy()
   expect(page()).not.toContain('Copy this code')
@@ -2375,6 +2413,98 @@ it('hides fallback when no server eligibility list is available', async () => {
   expect(page()).not.toContain('Fallback')
 })
 
+it.each([
+  ['ChatGPT subscription', '/agent-accounts/chatgpt'],
+  ['Platform · Organization · Bedrock', '/agent-keys/team'],
+])('returns to the page while removal of %s waits for a connection', async (name, path) => {
+  let requests = 0
+  const items = [namedKey, { provider: 'chatgpt', status: 'connected', models: {} }]
+  server.use(
+    http.get(url('/agent-accounts'), () => HttpResponse.json({ items, can_manage: true })),
+    http.delete(url(path), () => {
+      requests++
+      return HttpResponse.json({})
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  const action = 'Remove ' + name
+  await click(action)
+  const trigger = button(action)
+  onlineManager.setOnline(false)
+  try {
+    await click('Remove')
+    await until(() => expect(document.querySelector('[role="alertdialog"]')).toBeNull(), 800)
+    expect(trigger?.matches(':disabled')).toBe(true)
+    expect(requests).toBe(0)
+  } finally {
+    onlineManager.setOnline(true)
+  }
+  await until(() => expect(requests).toBe(1))
+  await until(() => expect(trigger?.matches(':disabled')).toBe(false))
+})
+
+it('keeps focus on the accounts page when the last named key disappears', async () => {
+  let items = [namedKey]
+  server.use(
+    http.get(url('/agent-accounts'), () => HttpResponse.json({ items, can_manage: true })),
+    http.delete(url('/agent-keys/team'), () => {
+      items = []
+      return HttpResponse.json({})
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  const name = 'Remove Platform · Organization · Bedrock'
+  await until(() => expect(button(name)).toBeTruthy())
+  button(name)?.focus()
+  await click(name)
+  await click('Remove')
+  await until(() => expect(button(name)).toBeUndefined())
+  await until(() => expect(document.querySelector('main')?.contains(document.activeElement)).toBe(true), 800)
+})
+
+it('reports a named key validation error without blaming the password', async () => {
+  server.use(http.post(url('/agent-keys'), () => HttpResponse.json({ message: 'Unknown model' }, { status: 422 })))
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Add named key')
+  await enterValue('Key name', 'Team')
+  await enterValue('Allowed models', 'unknown')
+  await enterValue('API key', 'sample-test-key')
+  await click('Connect')
+  await until(() => expect(document.getElementById('agent-key-problem')?.textContent).toBeTruthy())
+  expect(inputFor('API key').getAttribute('aria-invalid')).not.toBe('true')
+})
+
+it('keeps the provider fixed while a named key is saving', async () => {
+  const save = Promise.withResolvers<void>()
+  server.use(
+    http.post(url('/agent-keys'), async () => {
+      await save.promise
+      return HttpResponse.json({}, { status: 422 })
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Add named key')
+  await enterValue('Key name', 'Team')
+  await enterValue('API key', 'sample-test-key')
+  await click('Connect')
+  await sees('Checking…')
+  const provider = document.querySelector('[role="dialog"] select')
+  expect(provider?.matches(':disabled')).toBe(true)
+  save.resolve()
+  await until(() => expect(provider?.matches(':disabled')).toBe(false))
+})
+
+it.each(['OpenAI deployments', 'Claude deployments'])('accepts %s alone for Foundry', async (label) => {
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Connect Microsoft Foundry key')
+  await enterValue('Resource name', 'my-resource')
+  await enterValue('API key', 'sample-test-key')
+  await enterValue(label, '  , , ')
+  expect(button('Connect')).toHaveProperty('disabled', true)
+  await enterValue(label, 'my-deployment')
+  expect(button('Connect')).toHaveProperty('disabled', false)
+})
+
 it('replaces a named key by ID without changing its scope or allowed models', async () => {
   const body: unknown[] = []
   const items = [{ ...namedKey, allowed_models: ['sonnet'] }]
@@ -2390,6 +2520,8 @@ it('replaces a named key by ID without changing its scope or allowed models', as
   expect(inputFor('Key name').readOnly).toBe(true)
   expect(inputFor('Share with the organization').disabled).toBe(true)
   expect(inputFor('Allowed models').readOnly).toBe(true)
+  expect(page()).not.toContain('Separate provider model IDs')
+  expect(document.activeElement === inputFor('Key name')).toBe(false)
   await enterValue('Region', 'us-east-1')
   await enterValue('Bedrock API key', 'replacement')
   await click('Replace')

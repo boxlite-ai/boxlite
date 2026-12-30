@@ -4,7 +4,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Link, useSearchParams } from 'react-router-dom'
 import type { AgentAccount, SignInAnswer } from '@/api/agents'
 import { accountId, day, payer, problem, provider, usageText } from '@/components/agents/catalog'
-import { ConnectAccountDialog, NamedKeyDialog } from '@/components/agents/ConnectAccountDialog'
+import { ConnectAccountDialog, NamedKeyDialog, useAccountDialogFocus } from '@/components/agents/ConnectAccountDialog'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -51,6 +51,8 @@ function AccountRow({
   const { Mark, name: kind, short, use, key } = provider(account.provider, account.name)
   const name = account.id ? `${payer(account)} · ${short}` : kind
   const [removing, setRemoving] = useState(false)
+  const { focus, forgetTrigger } = useAccountDialogFocus()
+  const description = describe(account, use, used)
   const test = useMutation({
     mutationFn: () => (account.id ? api.testKey(account.id) : api.test(account.provider)),
     onSettled: () => (account.id ? cache.invalidateQueries({ queryKey: agentKeys.accounts(org) }) : undefined),
@@ -77,9 +79,12 @@ function AccountRow({
         <h3 className="text-body font-semibold">{name}</h3>
         <p className="text-meta text-muted-foreground">
           {account.status === 'expired' && (
-            <span className="text-warning-foreground">{key ? 'Key stopped working' : 'Sign-in expired'} · </span>
+            <span className="text-warning-foreground">
+              {key ? 'Key stopped working' : 'Sign-in expired'}
+              {description && ' · '}
+            </span>
           )}
-          {describe(account, use, used)}
+          {description}
         </p>
         {account.status === 'connected' && !Object.values(account.models).some((models) => models.length) && (
           <p className="text-meta text-warning-foreground">
@@ -99,7 +104,11 @@ function AccountRow({
       </div>
       {!readOnly &&
         (saved ? (
-          <div className="col-start-2 flex flex-wrap items-center gap-2 sm:col-start-3">
+          <fieldset
+            disabled={remove.isPending}
+            aria-label={name}
+            className="col-start-2 flex min-w-0 flex-wrap items-center gap-2 sm:col-start-3"
+          >
             {test.isSuccess && (
               <span role="status" className="inline-flex items-center gap-1 text-meta text-success-foreground">
                 <Check aria-hidden className="size-4" />
@@ -129,9 +138,9 @@ function AccountRow({
               )
             )}
             <Button size="sm" variant="quiet-danger" aria-label={'Remove ' + name} onClick={() => setRemoving(true)}>
-              Remove
+              {remove.isPending ? 'Removing…' : 'Remove'}
             </Button>
-          </div>
+          </fieldset>
         ) : (
           account.status === 'none' && (
             <Button
@@ -146,7 +155,7 @@ function AccountRow({
           )
         ))}
       <AlertDialog open={removing} onOpenChange={setRemoving}>
-        <AlertDialogContent className="sm:max-w-md">
+        <AlertDialogContent className="sm:max-w-md" {...focus}>
           <AlertDialogHeader>
             <AlertDialogTitle className="[overflow-wrap:anywhere]">Remove {name}?</AlertDialogTitle>
             <AlertDialogDescription>
@@ -157,7 +166,14 @@ function AccountRow({
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Keep it</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" onClick={() => remove.mutate()}>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={() => {
+                // The row can disappear after the dialog closes.
+                forgetTrigger()
+                remove.mutate()
+              }}
+            >
               Remove
             </AlertDialogAction>
           </AlertDialogFooter>
@@ -212,6 +228,7 @@ function answerIn(query: URLSearchParams): SignInAnswer | { error: string } | un
 
 export default function AgentAccounts() {
   usePageTitle('Agent accounts')
+  const title = useRef<HTMLHeadingElement>(null)
   const accounts = useAgentAccounts()
   const { agents } = useAgentList()
   const [connecting, setConnecting] = useState<string | null>(null)
@@ -237,7 +254,9 @@ export default function AgentAccounts() {
             <ArrowLeft />
           </Link>
         </Button>
-        <h1 className="resource-title">Agent accounts</h1>
+        <h1 className="resource-title" ref={title} tabIndex={-1}>
+          Agent accounts
+        </h1>
         {!!providers.length && accounts.data?.can_manage !== undefined && (
           <Button size="sm" onClick={() => setEditing('new')}>
             <Plus aria-hidden />
@@ -254,7 +273,14 @@ export default function AgentAccounts() {
       {accounts.isError && !managed ? (
         <div role="alert" className="flex flex-wrap items-center gap-3 text-body">
           <p className="text-destructive-foreground">{problem(accounts.error)}</p>
-          <Button size="sm" variant="outline" onClick={() => accounts.refetch()}>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              title.current?.focus()
+              void accounts.refetch()
+            }}
+          >
             Try again
           </Button>
         </div>

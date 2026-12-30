@@ -26,6 +26,18 @@ const safeUrl = (url: string) => (/^(https?|mailto):/i.test(url) ? url : '')
 const PLUGINS = { code }
 const CONTROLS = { table: false, code: { copy: true, download: false } }
 const COMPONENTS = {
+  table: ({ children }: { children?: ReactNode }) => (
+    <div data-streamdown="table-wrapper">
+      <div
+        role="region"
+        aria-label="Table"
+        tabIndex={0}
+        className="max-h-80 overflow-auto focus-visible:-outline-offset-4"
+      >
+        <table className="w-full">{children}</table>
+      </div>
+    </div>
+  ),
   // An image address could carry conversation text to another site, so show its description instead.
   img: ({ alt }: { alt?: string }) => alt ?? null,
   // Agents also link files in the Box, which have no address here.
@@ -118,7 +130,9 @@ function Patch({ kind, path, oldPath, patch }: Extract<Block, { type: 'patch' }>
     >
       <summary className="flex cursor-pointer items-center gap-2 bg-card px-3 py-2.5 font-mono hover:bg-control-hover focus-visible:-outline-offset-4">
         <Code2 aria-hidden className="size-4 shrink-0 text-muted-foreground" />
-        <span className="min-w-0 flex-1 truncate">{oldPath ? `${oldPath} → ${path}` : path}</span>
+        <span className="min-w-0 flex-1 truncate group-open:whitespace-normal">
+          {oldPath ? `${oldPath} → ${path}` : path}
+        </span>
         {added > 0 && <span className="shrink-0 text-success-foreground">+{added}</span>}
         {removed > 0 && <span className="shrink-0 text-destructive-foreground">−{removed}</span>}
         <Fold />
@@ -151,7 +165,10 @@ function Run({ title, detail, state }: Omit<Extract<Block, { type: 'run' }>, 'ty
   const heading = (
     <>
       <SquareTerminal aria-hidden className="size-4 shrink-0 text-muted-foreground" />
-      <span className="line-clamp-2 min-w-0 flex-1 font-mono [overflow-wrap:anywhere]" title={title}>
+      <span
+        className={cn('min-w-0 flex-1 font-mono', detail && 'line-clamp-2 group-open:line-clamp-none')}
+        title={title}
+      >
         {title}
       </span>
       {state !== 'done' && <span className={cn('shrink-0', RUN_STATE[state].tone)}>{RUN_STATE[state].label}</span>}
@@ -217,7 +234,8 @@ function Approval({ request, tool, detail }: Extract<Block, { type: 'approval' }
     </Ask>
   )
 }
-const answerBox = 'min-w-0 rounded-control border border-border bg-background px-3 py-1.5 text-body'
+const answerBox =
+  'min-w-0 rounded-control border border-border bg-background px-3 py-1.5 text-body placeholder:text-muted-foreground'
 
 function Question({ request, text, fields }: Extract<Block, { type: 'question' }>) {
   const { respond } = useContext(Responding)
@@ -321,7 +339,7 @@ function QuestionForm({
               const chosen = picked[field.key] ?? []
               const on = chosen.includes(option.value)
               return (
-                <label key={option.value} className="flex cursor-pointer items-start gap-2">
+                <label key={option.value} className="flex min-h-6 cursor-pointer items-start gap-2">
                   <input
                     type={field.several ? 'checkbox' : 'radio'}
                     name={`${field.key}-choice`}

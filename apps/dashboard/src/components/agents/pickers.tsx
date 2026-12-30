@@ -108,11 +108,15 @@ function ModelSearch({ agent, model, models, onOpen, pick, ...button }: ModelCho
       <PopoverTrigger asChild>
         <PickerButton {...button} label="Model" value={modelName(model, agent) || 'Default'} />
       </PopoverTrigger>
-      <PopoverContent align="start" className="w-96 max-w-[calc(100vw-2rem)] p-0">
-        <Command defaultValue={model}>
+      <PopoverContent align="start" collisionPadding={8} className="w-96 max-w-[calc(100vw-2rem)] p-0">
+        <Command defaultValue={model} className="max-h-[calc(var(--radix-popover-content-available-height)-2px)]">
           <CommandInput placeholder="Search models" aria-label="Search models" />
           <CommandList>
-            <CommandEmpty>No model has this name.</CommandEmpty>
+            <CommandEmpty>
+              <span role="option" aria-disabled="true" aria-selected="false">
+                No model has this name.
+              </span>
+            </CommandEmpty>
             {models.map((item) => (
               <CommandItem
                 key={item}

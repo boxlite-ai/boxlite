@@ -9,6 +9,31 @@ import { Input } from '@/components/ui/input'
 import { agentKeys, useAgentAccounts, useAgentsApi } from '@/hooks/useAgents'
 import { type KeyForm, problem, provider } from './catalog'
 
+// These dialogs open from several controls and have no single Radix trigger.
+export function useAccountDialogFocus() {
+  const trigger = useRef<HTMLElement | null>(null)
+  const page = useRef<Element | null>(null)
+  const focus = {
+    onOpenAutoFocus() {
+      const active = document.activeElement
+      trigger.current = active instanceof HTMLElement ? active : null
+      page.current = active?.closest('main') ?? null
+    },
+    onCloseAutoFocus(event: Event) {
+      event.preventDefault()
+      const button = trigger.current
+      if (button?.isConnected && !button.matches(':disabled')) button.focus()
+      else page.current?.querySelector<HTMLElement>('h1[tabindex], a[href], button:enabled')?.focus()
+    },
+  }
+  return {
+    focus,
+    forgetTrigger() {
+      trigger.current = null
+    },
+  }
+}
+
 function DeviceCode({ id, connected }: { id: string; connected: () => void }) {
   const { api, org } = useAgentsApi()
   const { short } = provider(id)
@@ -39,12 +64,16 @@ function DeviceCode({ id, connected }: { id: string; connected: () => void }) {
         </Button>
       </div>
     )
-  const code = device.data?.code
-  // Some providers only need the person to approve on their page.
-  const steps = !device.data || code
+  if (!device.data)
+    return (
+      <p role="status" className="text-body text-muted-foreground">
+        Preparing sign-in…
+      </p>
+    )
+  const { code, url } = device.data
   return (
     <>
-      {steps ? (
+      {code ? (
         <ol className="grid list-decimal gap-4 pl-5 text-body">
           <li>
             Copy this code
@@ -53,15 +82,14 @@ function DeviceCode({ id, connected }: { id: string; connected: () => void }) {
                 className="min-w-0 flex-1 font-mono text-section tracking-wide [overflow-wrap:anywhere] sm:text-page"
                 aria-label="One-time code"
               >
-                {code ?? <span className="text-muted-foreground">Getting a code…</span>}
+                {code}
               </code>
               <Button
                 size="icon-sm"
                 variant="quiet"
-                disabled={!code}
                 aria-label={copied ? 'Copied' : 'Copy code'}
                 onClick={async () => {
-                  await navigator.clipboard.writeText(code ?? '')
+                  await navigator.clipboard.writeText(code)
                   setCopied(true)
                 }}
               >
@@ -75,20 +103,14 @@ function DeviceCode({ id, connected }: { id: string; connected: () => void }) {
         <p className="text-body">Open {short} and approve.</p>
       )}
       <div className="mt-2 flex flex-wrap items-center gap-3">
-        {device.data ? (
-          <Button asChild>
-            <a href={device.data.url} target="_blank" rel="noreferrer">
-              Open {short}
-            </a>
-          </Button>
-        ) : (
-          <Button disabled>Open {short}</Button>
-        )}
-        {device.data && (
-          <span role="status" className="text-meta text-muted-foreground">
-            Waiting for your approval…
-          </span>
-        )}
+        <Button asChild>
+          <a href={url} target="_blank" rel="noreferrer">
+            Open {short}
+          </a>
+        </Button>
+        <span role="status" className="text-meta text-muted-foreground">
+          Waiting for your approval…
+        </span>
       </div>
     </>
   )
@@ -108,10 +130,12 @@ export function NamedKeyDialog({
   close,
 }: Named & { providers: string[]; close: () => void }) {
   const [id, setId] = useState(account?.provider ?? providers[0])
+  const { focus } = useAccountDialogFocus()
+  const [saving, setSaving] = useState(false)
   const form = provider(id).key
   return (
     <Dialog open onOpenChange={(open) => !open && close()}>
-      <DialogContent className={dialogClass}>
+      <DialogContent className={dialogClass} {...focus}>
         <DialogTitle className={titleClass}>
           <KeyRound aria-hidden className="size-5 shrink-0" />
           {account ? 'Replace ' + account.label : 'Add named key'}
@@ -121,19 +145,23 @@ export function NamedKeyDialog({
             ? 'Use the same provider settings. Agents using this key will use its replacement.'
             : 'Choose this key by name when starting an agent. Teammates with Box access can spend on it.'}
         </DialogDescription>
-        {!account && (
-          <label className="grid grid-cols-1 gap-1.5 text-body">
-            Provider
-            <select className={selectClass} value={id} onChange={(event) => setId(event.target.value)}>
-              {providers.map((item) => (
-                <option key={item} value={item}>
-                  {provider(item).name}
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
-        {form && <KeyFields key={id} id={id} form={form} named={{ account, canManage }} connected={close} />}
+        <fieldset className="contents" disabled={saving}>
+          {!account && (
+            <label className="grid grid-cols-1 gap-1.5 text-body">
+              Provider
+              <select className={selectClass} value={id} onChange={(event) => setId(event.target.value)}>
+                {providers.map((item) => (
+                  <option key={item} value={item}>
+                    {provider(item).name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          {form && (
+            <KeyFields key={id} id={id} form={form} named={{ account, canManage, setSaving }} connected={close} />
+          )}
+        </fieldset>
       </DialogContent>
     </Dialog>
   )
@@ -148,7 +176,7 @@ function KeyFields({
   id: string
   form: KeyForm
   connected: () => void
-  named?: Named
+  named?: Named & { setSaving: (saving: boolean) => void }
 }) {
   const { api, org } = useAgentsApi()
   const cache = useQueryClient()
@@ -180,16 +208,16 @@ function KeyFields({
             allowed_models: allowedModels.length ? allowedModels : undefined,
           })
         : api.connectKey(id, key.trim(), values),
-    onSuccess: async () => {
-      await cache.invalidateQueries({ queryKey: agentKeys.accounts(org) })
-      connected()
-    },
+    onMutate: () => named?.setSaving(true),
+    onSettled: () => named?.setSaving(false),
+    onSuccess: () => cache.invalidateQueries({ queryKey: agentKeys.accounts(org) }),
   })
   const complete =
     !!key.trim() &&
     (!shared || canShare) &&
     (!named || !!name.trim()) &&
     (!allowed.trim() || !!allowedModels.length) &&
+    (id !== 'foundry' || [values?.deployments, values?.claude].some((names) => names?.match(/[^,\s]/))) &&
     fields.every(({ name, optional }) => optional || entered[name]?.trim())
   const problemId = save.isError ? 'agent-key-problem' : undefined
   return (
@@ -198,7 +226,7 @@ function KeyFields({
       onChange={() => save.isError && save.reset()}
       onSubmit={(event) => {
         event.preventDefault()
-        if (complete && !save.isPending) save.mutate()
+        if (complete && !save.isPending) save.mutate(undefined, { onSuccess: connected })
       }}
     >
       {named && (
@@ -209,6 +237,8 @@ function KeyFields({
               required
               maxLength={80}
               readOnly={!!named.account}
+              tabIndex={named.account ? -1 : undefined}
+              className="read-only:bg-muted read-only:text-muted-foreground"
               value={name}
               onChange={(event) => setName(event.target.value)}
               placeholder="Builds"
@@ -230,18 +260,23 @@ function KeyFields({
             <input type="checkbox" checked={preferred} onChange={(event) => setPreferred(event.target.checked)} />
             {shared ? 'Set as organization default' : 'Set as my default'}
           </label>
-          <label className="grid gap-1.5">
-            Allowed models (optional)
+          <div className="grid gap-1.5">
+            <label htmlFor="agent-allowed-models">Allowed models{!named.account && ' (optional)'}</label>
             <Input
+              id="agent-allowed-models"
               readOnly={!!named.account}
+              className="read-only:bg-muted read-only:text-muted-foreground"
+              placeholder={named.account ? 'All models' : undefined}
               value={allowed}
               onChange={(event) => setAllowed(event.target.value)}
-              aria-describedby="allowed-help"
+              aria-describedby={named.account ? undefined : 'allowed-help'}
             />
-            <span id="allowed-help" className="text-meta text-muted-foreground">
-              Separate provider model IDs with commas. Leave blank for all models.
-            </span>
-          </label>
+            {!named.account && (
+              <span id="allowed-help" className="text-meta text-muted-foreground">
+                Separate provider model IDs with commas. Leave blank for all models.
+              </span>
+            )}
+          </div>
         </>
       )}
       {id === 'openai-compatible' && (
@@ -249,6 +284,7 @@ function KeyFields({
           API format
           <select
             className={selectClass}
+            disabled={save.isPending}
             value={entered.format ?? ''}
             onChange={(event) => setEntered({ ...entered, format: event.target.value })}
           >
@@ -265,6 +301,7 @@ function KeyFields({
           </label>
           <Input
             id={'agent-key-' + name}
+            disabled={save.isPending}
             autoComplete="off"
             autoCapitalize="none"
             spellCheck={false}
@@ -291,11 +328,12 @@ function KeyFields({
         {label}
         <Input
           type="password"
+          disabled={save.isPending}
           autoComplete="off"
           value={key}
           aria-required
           // With more fields, any of them can be the wrong one.
-          aria-invalid={save.isError && !fields.length}
+          aria-invalid={save.isError && !named && !fields.length}
           aria-describedby={problemId}
           onChange={(event) => {
             setKey(event.target.value)
@@ -335,6 +373,7 @@ export function ConnectAccountDialog({
   next?: string
 }) {
   const [done, setDone] = useState(false)
+  const { focus } = useAccountDialogFocus()
   // Keeps the name in the dialog while it fades out.
   const last = useRef(account)
   if (account) last.current = account
@@ -352,7 +391,7 @@ export function ConnectAccountDialog({
   }, [done])
   return (
     <Dialog open={!!account} onOpenChange={(open) => !open && !done && close()}>
-      <DialogContent className={dialogClass}>
+      <DialogContent className={dialogClass} {...focus}>
         <DialogTitle className={titleClass}>
           <Mark aria-hidden className="size-5 shrink-0" />
           Connect your {name}

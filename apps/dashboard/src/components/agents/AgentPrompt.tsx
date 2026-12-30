@@ -261,6 +261,7 @@ export function AgentPrompt() {
         <textarea
           rows={3}
           aria-label="Task"
+          readOnly={disabled}
           value={task}
           placeholder={inBox ? 'Task (optional)' : 'What should your agent work on?'}
           className="block max-h-80 min-h-20 w-full resize-none bg-transparent px-1.5 py-1 text-em leading-relaxed [field-sizing:content] placeholder:text-muted-foreground focus:outline-none"
@@ -358,7 +359,9 @@ export function AgentPrompt() {
         {account && shown && (ready || inBox) && !account.name && (
           <p className="px-1.5 pt-2 text-meta text-muted-foreground [overflow-wrap:anywhere]">
             Model usage · {payer(account)} · {shown.short}
-            {accounts?.shared && !inBox && ' Members with Box access can spend on this key.'}
+            {accounts?.shared && !inBox && (
+              <span className="block">Members with Box access can spend on this key.</span>
+            )}
           </p>
         )}
         <FallbackKeys

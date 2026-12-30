@@ -1,4 +1,4 @@
-/* Streamdown draws code and tables as a frame inside a frame. The Console uses one rounded border.
+/* Keep a single rounded border around code and tables.
    Hooks are the data-streamdown attributes of streamdown 2.8. */
 .agent-markdown :is([data-streamdown='code-block'], [data-streamdown='table-wrapper']) {
   gap: 0;
@@ -34,11 +34,14 @@
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
-.agent-markdown [data-streamdown='table-wrapper'] > div {
-  @apply rounded-none border-0;
+.agent-markdown [data-streamdown='table-wrapper'] th {
+  overflow-wrap: normal;
+}
+.agent-markdown [data-streamdown='table-wrapper'] td {
+  min-width: 4.25rem;
+  overflow-wrap: anywhere;
 }
 .agent-markdown [data-streamdown='table-wrapper'] :is(th, td) {
-  overflow-wrap: break-word;
   white-space: normal;
   @apply px-2 py-2 text-left align-top text-body sm:px-3;
 }

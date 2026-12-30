@@ -66,7 +66,7 @@ function Frame({
   usePageTitle(title)
   const details = about?.filter(Boolean).join(' · ')
   return (
-    <main className="flex h-[var(--app-content-height)] min-h-0 flex-col">
+    <main className="flex h-[var(--app-content-height)] min-h-0 flex-col [overflow-wrap:anywhere]">
       <header className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-border bg-card px-3 py-2.5 sm:px-4">
         <Button asChild variant="quiet" size="icon-sm">
           <Link to={RoutePath.AGENTS} aria-label="Back to agents">
