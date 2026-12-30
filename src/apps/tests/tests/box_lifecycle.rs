@@ -89,6 +89,38 @@ async fn generated_names_can_be_looked_up_and_explicitly_reused() -> Test {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn start_supplies_the_first_curated_digest() -> Test {
+    let rig = Rig::start(
+        Resources {
+            cpu_milli: 4000,
+            mem_mib: 8192,
+            disk_bytes: 64 << 30,
+        },
+        Duration::from_secs(5),
+    )
+    .await?;
+    let create = || rig.post("").json(&json!({"image":"base"}));
+    rig.runtime.hide_image.store(true, Ordering::Release);
+    let first = response(create(), 201).await?;
+    let id = first["box_id"].as_str().unwrap();
+    response(rig.post(&format!("/{id}/stop")), 200).await?;
+    rig.runtime.hide_image.store(false, Ordering::Release);
+    response(rig.post(&format!("/{id}/start")), 200).await?;
+    response(create(), 201).await?;
+    let images = rig.runtime.images.lock().unwrap().clone();
+    assert_eq!(
+        images[1],
+        format!(
+            "{}@sha256:{}",
+            images[0].rsplit_once(':').unwrap().0,
+            "a".repeat(64)
+        )
+    );
+    rig.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn image_catalog_pins_the_second_dispatch_and_excludes_curated_images() -> Test {
     let rig = Rig::start(
         Resources {

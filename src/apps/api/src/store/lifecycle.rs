@@ -39,6 +39,7 @@ pub(crate) struct LifecycleStore {
 }
 
 pub(crate) struct Owner {
+    pub pending_image: Option<Box<super::images::Image>>,
     pub creation: String,
     pub runner: String,
     pub instance: String,
@@ -155,6 +156,9 @@ impl LifecycleStore {
             "SELECT done.request_hash, done.response, done.terminal, done.box_id,
                 b.operation_id, b.runner_id::text, b.instance_id, b.box_op_seq, b.owner_version,
                 b.run_epoch, b.state, b.creation_response,
+                CASE WHEN b.image_digest IS NULL THEN b.image_ref END AS image_ref,
+                CASE WHEN b.image_digest IS NULL THEN b.image_name END AS image_name,
+                CASE WHEN b.image_digest IS NULL THEN b.image_tag END AS image_tag,
                 to_char(b.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS updated,
                 (SELECT i.operation_id FROM box_lifecycle_intent i
                     WHERE i.org_id=b.org_id AND i.box_id=b.box_id AND i.target_box_op_seq>b.box_op_seq
@@ -194,6 +198,7 @@ impl LifecycleStore {
         .into();
         body["updated_at"] = Value::String(row.get("updated"));
         Ok(Some(Owner {
+            pending_image: Self::image(row).map(Box::new),
             creation,
             runner: row.get("runner_id"),
             instance: row
@@ -466,12 +471,17 @@ impl LifecycleStore {
         ).bind(&r.runner_id).bind(&r.org_id).bind(&r.instance_id).bind(number(r.run_epoch)?).bind(&r.operation_id)
             .bind(&r.image_digest).bind(i64::from(r.attempt_no)).bind(r.image_size_bytes)
             .fetch_optional(self.db.pool()).await.map_err(|_|UNKNOWN)?.ok_or(NOT_FOUND)?;
-        Ok(changed
+        Ok(Self::image(&changed))
+    }
+
+    fn image(changed: &PgRow) -> Option<super::images::Image> {
+        changed
             .get::<Option<String>, _>("image_ref")
             .map(|reference| super::images::Image {
                 reference,
                 name: changed.get("image_name"),
                 tag: changed.get("image_tag"),
-            }))
+                registered: false,
+            })
     }
 }

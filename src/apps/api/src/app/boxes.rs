@@ -373,8 +373,7 @@ impl Core {
                 }
                 if let Some(image) = self.lifecycle.digest(&r).await? {
                     self.images
-                        .recorded(&r.org_id, &r.runner_id, &image, &r.image_digest)
-                        .await?;
+                        .recorded(&r.org_id, &r.runner_id, &image, &r.image_digest);
                 }
                 Ok(Reply::ReportImageDigest(ReportImageDigestResponse {
                     runner_id: r.runner_id,
@@ -443,6 +442,9 @@ impl Core {
     }
 
     pub(crate) fn pin(op: &mut Operation, owner: Owner) {
+        if op.action == Action::Start {
+            op.image = owner.pending_image.map(|image| *image);
+        }
         op.runner = owner.runner;
         op.creation = owner.creation;
         op.owner = owner.owner;

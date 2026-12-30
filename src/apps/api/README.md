@@ -578,14 +578,22 @@ to the Runner. An unqualified repository means `latest`. A digest supplied
 by the caller creates no alias. A pull can seed a missing alias once;
 only an explicit unpin allows another version to take its place.
 
-The API caches catalog hits for ten minutes and misses for one minute.
+The API caches catalog hits for ten minutes and missing tags or versions
+of an existing image for one minute. It never caches permission to spend a
+free slot on an unregistered name. Concurrent lookups share a query only
+for the same organization, reference and cache generation.
 Every active organization checks its shared counter at most once per second
-on reads. A change discards that organization's cached lookups. A local
-registration of a tag clears them immediately. Expiry queries PostgreSQL;
+on reads. A local registration clears cached lookups immediately and
+notifies other replicas in the background. An older query cannot repopulate
+the new generation. Expiry queries PostgreSQL;
 the registry is consulted for a tag only when the directory has no pin.
 
-The lifecycle write registers the winning Create in its transaction. A
-late digest report must match the live instance and run. Failed launches
+The lifecycle write registers the winning Create in its transaction. The migration
+recovers live references from the original Create responses, treating
+pre-catalog names as the literal repositories sent to the Runner. It
+does not infer historical tags or sizes. A late digest report must match
+the live instance and run. A successful Start can also supply the first
+digest. A run that exits immediately retains its launch metadata. Failed launches
 and duplicate reports add no history. An existing name consumes no extra
 quota. Concurrent first pulls can pass admission together; the registrar
 checks `organization.image_count_limit` under lock and keeps any excess
@@ -597,6 +605,9 @@ Curated images do not consume organization quota. After scheduling, the
 API looks up the selected Runner's first successful digest for the exact
 configured reference. The shared pin is first-write-wins. Each replica
 caches positive results for six hours; a miss sends the configured tag.
+Pin writes and catalog notifications drain on shutdown. Neither delays a
+committed reply. Until a write succeeds, another Create can still send the
+tag and query the registry.
 Rotate the reference to select another build. Prewarming alone never pins.
 
 ### Prepare the pool

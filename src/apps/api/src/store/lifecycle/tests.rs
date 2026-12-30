@@ -124,6 +124,9 @@ async fn catalog_handles_concurrent_first_boot_late_reports_quota_and_alias_chan
         .execute(pool)
         .await?;
     let first = images.resolve(&op.org, "alpine").await?;
+    // A failed first boot spends no quota. Its admission cannot outlive
+    // another replica filling the last slot.
+    peer.resolve(&op.org, "busybox").await?;
     assert_eq!(first.tag.as_deref(), Some("latest"));
     op.image = Some(first.clone());
     let a = format!("sha256:{}", "a".repeat(64));
@@ -146,12 +149,29 @@ async fn catalog_handles_concurrent_first_boot_late_reports_quota_and_alias_chan
         store.commit_creation(&op, &started),
         store.commit_creation(&next, &second)
     )?;
-    images
-        .recorded(&op.org, &started.runner_id, &first, &a)
-        .await?;
+    images.recorded(&op.org, &started.runner_id, &first, &a);
     let winner = images.resolve(&op.org, "alpine").await?;
+    assert_eq!(
+        peer.resolve(&op.org, "busybox").await.unwrap_err().status,
+        403
+    );
     let pinned = |digest: &str| format!("docker.io/library/alpine@{digest}");
     assert!(winner.reference == pinned(&a) || winner.reference == pinned(&b));
+    // Hold the fixture's only connection. A pending miss must not block a
+    // different cached reference in this organization.
+    let connection = pool.acquire().await?;
+    let mut miss = Box::pin(images.resolve(&op.org, "other"));
+    assert!(futures::poll!(&mut miss).is_pending());
+    assert_eq!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            images.resolve(&op.org, "alpine")
+        )
+        .await??,
+        winner
+    );
+    drop(connection);
+    assert_eq!(miss.await.unwrap_err().status, 403);
     assert_eq!(images.resolve(&other, "alpine").await?, first);
     assert_eq!(
         images.resolve(&op.org, "busybox").await.unwrap_err().status,
@@ -212,17 +232,106 @@ async fn catalog_handles_concurrent_first_boot_late_reports_quota_and_alias_chan
     assert_eq!(store.digest(&late_report).await.unwrap_err().status, 404);
     late_report.run_epoch = 1;
     let image = store.digest(&late_report).await?.unwrap();
-    peer.recorded(&op.org, &empty.runner_id, &image, &a).await?;
+    peer.recorded(&op.org, &empty.runner_id, &image, &a);
     assert_eq!(peer.resolve(&op.org, "alpine").await?.reference, pinned(&a));
     sqlx::query(r#"UPDATE image SET "deletedAt"=now() WHERE "organizationId"=$1::text::uuid"#)
         .bind(&op.org)
         .execute(pool)
         .await?;
-    peer.recorded(&op.org, &empty.runner_id, &image, &a).await?;
+    peer.recorded(&op.org, &empty.runner_id, &image, &a);
     tokio::time::sleep(std::time::Duration::from_millis(1010)).await;
     assert_eq!(images.resolve(&op.org, "alpine").await?, first);
     store.close().await;
     kv.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Redis"]
+async fn explicit_digest_spends_the_last_slot_and_invalidates_once() -> Test {
+    use crate::store::{Cache, images::Images};
+    let (store, mut op, mut started) = fixture().await?;
+    let url = std::env::var("CP_VALKEY_URL")?;
+    assert_eq!(url::Url::parse(&url)?.host_str(), Some("127.0.0.1"));
+    let kv = std::sync::Arc::new(cp_valkey::Valkey::connect(&url, &Default::default()).await?);
+    let cache = Cache::new(
+        kv.clone(),
+        Uuid::new_v4().simple().to_string(),
+        "local".into(),
+        1,
+    )?;
+    let images = Images::new(store.db.clone(), cache.clone(), vec![]);
+    sqlx::query("CREATE TEMP TABLE organization(id uuid PRIMARY KEY, image_count_limit int)")
+        .execute(store.db.pool())
+        .await?;
+    sqlx::query("INSERT INTO organization VALUES ($1::text::uuid,1)")
+        .bind(&op.org)
+        .execute(store.db.pool())
+        .await?;
+    images.resolve(&op.org, "busybox").await?;
+    started.image_digest = format!("sha256:{}", "a".repeat(64));
+    let reference = format!("alpine@{}", started.image_digest);
+    let first = images.resolve(&op.org, &reference).await?;
+    op.image = Some(first.clone());
+    store.commit_creation(&op, &started).await?;
+    images.recorded(&op.org, &started.runner_id, &first, &started.image_digest);
+    assert_eq!(
+        images.resolve(&op.org, "busybox").await.unwrap_err().status,
+        403
+    );
+    let known = images.resolve(&op.org, &reference).await?;
+    images.recorded(&op.org, &started.runner_id, &known, &started.image_digest);
+    cache.invalidations.close();
+    cache.invalidations.wait().await;
+    let epoch: i64 = cache
+        .read(redis::cmd("GET").arg(format!("image:catalog-epoch:{}", op.org)))
+        .await?;
+    assert_eq!(epoch, 1);
+    store.close().await;
+    kv.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated CP_DATABASE_URL"]
+async fn catalog_upgrade_preserves_live_references_and_waits_for_real_digests() -> Test {
+    let (store, _, _) = fixture().await?;
+    let mut tx = store.db.begin().await?;
+    sqlx::raw_sql(
+        r#"CREATE SCHEMA catalog_upgrade_test;
+        SET LOCAL search_path = catalog_upgrade_test;
+        CREATE TABLE box_lifecycle (
+            org_id uuid DEFAULT gen_random_uuid(), box_id text, state text,
+            creation_response bytea, operation_id text, image_digest text
+        );
+        INSERT INTO box_lifecycle (box_id,state,creation_response)
+        SELECT id,state,convert_to(json_build_object('body',json_build_object('image',ref))::text,'UTF8')
+        FROM (VALUES ('a','STARTED','python'),('b','STOPPED','localhost:5000/team/app:v2'),
+                     ('c','PENDING_VERIFY','acme/app@sha256:'||repeat('a',64)),
+                     ('d','DESTROYED','old'),('e','FAILED','failed')) AS f(id,state,ref);"#,
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::raw_sql(include_str!(
+        "../../../../migrations/0008_image_catalog.sql"
+    ))
+    .execute(&mut *tx)
+    .await?;
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT image_name FROM box_lifecycle WHERE image_name IS NOT NULL ORDER BY box_id",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    assert_eq!(
+        names,
+        [
+            "docker.io/library/python",
+            "localhost:5000/team/app",
+            "docker.io/acme/app"
+        ]
+    );
+    tx.rollback().await?;
+    store.close().await;
     Ok(())
 }
 

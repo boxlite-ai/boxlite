@@ -28,6 +28,7 @@ fn image() -> boxlite_rest::ResolvedImage {
 
 #[derive(Clone)]
 struct MockInstance {
+    hide_image: Arc<AtomicBool>,
     id: String,
     state: Arc<AtomicU8>,
     epoch: Arc<AtomicU64>,
@@ -49,6 +50,16 @@ impl RunControl for MockInstance {
     }
     fn resize(&self, _: u32, _: u32) -> BoxFuture<'_, boxlite_rest::BoxliteResult<()>> {
         Box::pin(async { Err(boxlite_rest::BoxliteError::Unsupported("resize".into())) })
+    }
+}
+
+impl MockInstance {
+    fn boot_image(&self) -> boxlite_rest::ResolvedImage {
+        let mut resolved = image();
+        if self.hide_image.load(Ordering::Acquire) {
+            resolved.manifest_digest.clear();
+        }
+        resolved
     }
 }
 
@@ -157,7 +168,7 @@ impl Instance for MockInstance {
             }
             Ok(match self.state.load(Ordering::Acquire) {
                 0 => Observation::Configured,
-                1 => Observation::Running(image()),
+                1 => Observation::Running(self.boot_image()),
                 _ => Observation::Stopped,
             })
         })
@@ -168,8 +179,8 @@ impl Instance for MockInstance {
             let seen = self.epoch.load(Ordering::Acquire);
             Ok(match self.state.load(Ordering::Acquire) {
                 0 | 2 if seen < epoch => Launch::Unattempted,
-                1 if seen == epoch => Launch::Started(image()),
-                2 if seen == epoch => Launch::Exited(image()),
+                1 if seen == epoch => Launch::Started(self.boot_image()),
+                2 if seen == epoch => Launch::Exited(self.boot_image()),
                 _ => Launch::Unknown,
             })
         })
@@ -212,6 +223,7 @@ type Command = (
 );
 
 pub struct MockRuntime {
+    pub hide_image: Arc<AtomicBool>,
     pub images: std::sync::Mutex<Vec<String>>,
     tx: mpsc::Sender<Command>,
     pub blocked: watch::Sender<bool>,
@@ -243,6 +255,8 @@ impl MockRuntime {
         let diagnostic = exec_diagnostic.clone();
         let lose_stop_observation = Arc::new(AtomicBool::new(false));
         let loss = lose_stop_observation.clone();
+        let hide_image = Arc::new(AtomicBool::new(false));
+        let hide = hide_image.clone();
         tokio::spawn(async move {
             let mut guests = HashMap::new();
             while let Some((request, id, reply)) = rx.recv().await {
@@ -252,6 +266,7 @@ impl MockRuntime {
                         guests
                             .entry(id.clone())
                             .or_insert_with(|| MockInstance {
+                                hide_image: hide.clone(),
                                 id,
                                 state: Arc::new(AtomicU8::new(0)),
                                 epoch: Arc::new(AtomicU64::new(0)),
@@ -272,6 +287,7 @@ impl MockRuntime {
             }
         });
         Arc::new(Self {
+            hide_image,
             images: Default::default(),
             tx,
             blocked,

@@ -46,6 +46,7 @@ struct Peer {
     fail_before_spawn: AtomicBool,
     fail_after_spawn: AtomicBool,
     panic_after_start: AtomicBool,
+    exit_at_start: AtomicBool,
     starts: AtomicUsize,
     exec_started: AtomicUsize,
     exec_resume: Notify,
@@ -214,6 +215,10 @@ impl Instance for Arc<Vm> {
                 return Err(RuntimeError::Unknown);
             }
             self.status.store(1, Ordering::SeqCst);
+            if p.exit_at_start.load(Ordering::SeqCst) {
+                *self.digest.lock().unwrap() = format!("sha256:{}", "a".repeat(64));
+                self.status.store(2, Ordering::SeqCst);
+            }
             assert!(
                 !p.panic_after_start.swap(false, Ordering::SeqCst),
                 "injected panic after launch"
@@ -944,6 +949,18 @@ async fn blocked_start_allows_stop_elsewhere_and_close_waiter() {
     assert!(replies[0].original.as_ref().unwrap().result.is_some());
     assert_eq!(replies[1].reason(), Reject::InputConflict);
     assert_eq!(peer.starts.load(Ordering::SeqCst), 3);
+    r.shutdown().await;
+}
+
+#[tokio::test]
+async fn immediate_exit_preserves_the_boot_image() {
+    let dir = TempDir::new().unwrap();
+    let peer = Arc::new(Peer::default());
+    peer.exit_at_start.store(true, Ordering::SeqCst);
+    let r = open(cfg(&dir), &peer).await;
+    let result = run(&r, create("a")).await;
+    assert_eq!(result.image_digest, format!("sha256:{}", "a".repeat(64)));
+    assert_eq!(result.image_size_bytes, 1234);
     r.shutdown().await;
 }
 

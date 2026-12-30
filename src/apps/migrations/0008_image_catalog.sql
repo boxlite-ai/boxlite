@@ -79,6 +79,28 @@ ALTER TABLE box_lifecycle
     ADD COLUMN image_name varchar(255),
     ADD COLUMN image_tag varchar(128),
     ADD COLUMN image_size_bytes bigint;
+
+-- Before catalog support, the API sent body.image verbatim to the Runner.
+-- Even "python" meant the public repository, not today's curated selector.
+-- Restore ownership only: there is no evidence of an alias or a layer size.
+WITH refs AS (
+    SELECT box_id, convert_from(creation_response,'UTF8')::json #>> '{body,image}' AS ref
+    FROM box_lifecycle WHERE state NOT IN ('DESTROYED','FAILED')
+), repos AS (
+    SELECT box_id, ref, regexp_replace(split_part(ref,'@',1), ':[^/]*$', '') AS repo
+    FROM refs WHERE ref IS NOT NULL
+), names AS (
+    SELECT box_id, ref, CASE
+        WHEN repo NOT LIKE '%/%' THEN 'docker.io/library/' || repo
+        WHEN repo ~ '^(index\.)?docker\.io/[^/]+$' THEN 'docker.io/library/' || split_part(repo,'/',2)
+        WHEN repo LIKE 'index.docker.io/%' THEN substr(repo,7)
+        WHEN repo ~ '^(localhost|[^/]*[.:][^/]*)/' THEN repo
+        ELSE 'docker.io/' || repo END AS normalized
+    FROM repos
+)
+UPDATE box_lifecycle b SET image_ref=n.ref, image_name=n.normalized
+FROM names n WHERE n.box_id=b.box_id AND length(n.normalized) BETWEEN 1 AND 255;
+
 CREATE INDEX box_live_image ON box_lifecycle (org_id, image_name, box_id)
     WHERE image_name IS NOT NULL AND state NOT IN ('DESTROYED', 'FAILED');
 

@@ -373,13 +373,12 @@ impl Core {
         superseded: bool,
     ) -> ResultOf<Value> {
         // Recovery also reaches this point after a lost commit reply.
-        if op.action == Action::Create
+        if matches!(op.action, Action::Create | Action::Start)
             && result.outcome() == ExecutionOutcome::Succeeded
             && let Some(image) = &op.image
         {
             self.images
-                .recorded(&op.org, &result.runner_id, image, &result.image_digest)
-                .await?;
+                .recorded(&op.org, &result.runner_id, image, &result.image_digest);
         }
         op.result_version = result.result_version;
         // A failed launch leaves no owner. The waiting Stop or Delete must

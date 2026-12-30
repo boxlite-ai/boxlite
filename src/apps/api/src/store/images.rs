@@ -1,6 +1,6 @@
 //! Tenant aliases come from the Dashboard catalog. A curated tag instead
 //! names the first build the selected Runner successfully booted.
-use super::Cache;
+use super::{Cache, flights::Flights};
 use crate::{ApiError, INVALID, ResultOf, UNAVAILABLE, now};
 use cp_contracts::redis::Key;
 use cp_database::Database;
@@ -16,6 +16,8 @@ pub(crate) struct Image {
     pub reference: String,
     pub name: Option<String>,
     pub tag: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub registered: bool,
 }
 
 pub(crate) fn valid_digest(digest: &str) -> bool {
@@ -92,14 +94,17 @@ async fn curated_pins_survive_replica_changes_and_never_cross_runners()
     let a = format!("sha256:{}", "a".repeat(64));
     let b = format!("sha256:{}", "b".repeat(64));
     assert_eq!(second.for_runner("one", &image).await?, image.reference);
-    first.recorded("tenant-a", "one", &image, &a).await?;
-    second.recorded("tenant-b", "one", &image, &b).await?;
+    first.recorded("tenant-a", "one", &image, &a);
+    first.cache.invalidations.close();
+    first.cache.invalidations.wait().await;
+    second.recorded("tenant-b", "one", &image, &b);
     assert_eq!(
         second.for_runner("one", &image).await?,
         format!("example.com/team/tools@{a}")
     );
     assert_eq!(second.for_runner("two", &image).await?, image.reference);
-    second.recorded("tenant-b", "two", &image, &b).await?;
+    second.recorded("tenant-b", "two", &image, &b);
+    second.cache.invalidations.wait().await;
     assert_eq!(
         first.for_runner("two", &image).await?,
         format!("example.com/team/tools@{b}")
@@ -107,6 +112,8 @@ async fn curated_pins_survive_replica_changes_and_never_cross_runners()
     let rotated = replica("v2").resolve("tenant-a", "tools").await?;
     assert_eq!(second.for_runner("one", &rotated).await?, rotated.reference);
     valkey.close().await?;
+    first.recorded("tenant-a", "offline", &image, &a);
+    first.cache.invalidations.wait().await;
     assert_eq!(
         second.for_runner("one", &image).await?,
         format!("example.com/team/tools@{a}")
@@ -115,8 +122,7 @@ async fn curated_pins_survive_replica_changes_and_never_cross_runners()
     Ok(())
 }
 
-// Bounded FIFO. The per-organization lock also fences a late fill against
-// invalidation and coalesces checks of the shared Dashboard epoch.
+// Bounded FIFO.
 struct Entries<T> {
     keys: VecDeque<String>,
     values: HashMap<String, T>,
@@ -145,19 +151,35 @@ impl<T> Entries<T> {
 
 #[derive(Default)]
 struct Catalog {
+    generation: u64,
     epoch: Option<i64>,
     check_at: u64,
     aliases: Entries<(u64, Image)>,
 }
 
-type SharedCatalog = Arc<tokio::sync::Mutex<Catalog>>;
+impl Catalog {
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.aliases = Entries::default();
+    }
+}
+
+#[derive(Default)]
+struct Organization {
+    local: Mutex<Catalog>,
+    checks: Flights<u64, ()>,
+    lookups: Flights<(u64, String), Image>,
+}
+
+type SharedCatalog = Arc<Organization>;
+type Pins = Arc<Mutex<Entries<(u64, String)>>>;
 
 pub(crate) struct Images {
     db: Database,
     cache: Cache,
     curated: Vec<(String, String)>,
     catalogs: Mutex<Entries<SharedCatalog>>,
-    pins: Mutex<Entries<(u64, String)>>,
+    pins: Pins,
 }
 
 impl Images {
@@ -196,62 +218,112 @@ impl Images {
                 reference: reference.clone(),
                 name: None,
                 tag: None,
+                registered: false,
             });
         }
         let (name, tag) = parse(requested)?;
         let catalog = self.catalog(org);
-        let mut local = catalog.lock().await;
         let at = now();
-        if local.check_at <= at {
-            let epoch = self
-                .cache
-                .read::<Option<i64>>(redis::cmd("GET").arg(format!("image:catalog-epoch:{org}")))
+        let check = {
+            let local = catalog.local.lock().unwrap();
+            (local.check_at <= at).then_some(local.generation)
+        };
+        if let Some(generation) = check {
+            catalog
+                .checks
+                .run(generation, async {
+                    let epoch = self
+                        .cache
+                        .read::<Option<i64>>(
+                            redis::cmd("GET").arg(format!("image:catalog-epoch:{org}")),
+                        )
+                        .await?;
+                    let mut local = catalog.local.lock().unwrap();
+                    if local.generation == generation {
+                        if epoch != local.epoch {
+                            local.invalidate();
+                            local.epoch = epoch;
+                        }
+                        local.check_at = at + 1000;
+                    }
+                    Ok(())
+                })
                 .await?;
-            if epoch != local.epoch {
-                local.aliases = Entries::default();
-                local.epoch = epoch;
+        }
+        let generation = {
+            let local = catalog.local.lock().unwrap();
+            if let Some((end, image)) = local.aliases.values.get(requested)
+                && at < *end
+            {
+                return Ok(image.clone());
             }
-            local.check_at = at + 1000;
-        }
-        if let Some((end, image)) = local.aliases.values.get(requested)
-            && at < *end
-        {
-            return Ok(image.clone());
-        }
-        let (room, digest): (bool, Option<String>) = sqlx::query_as(
+            local.generation
+        };
+        catalog
+            .lookups
+            .run((generation, requested.into()), async {
+                let (held, image) = self.lookup(org, requested, name, tag).await?;
+                // Never reuse permission to spend a free slot. Another replica
+                // may have taken it even if we have not seen its epoch bump.
+                if held {
+                    let mut local = catalog.local.lock().unwrap();
+                    if local.generation == generation {
+                        let ttl = if image.registered { 600_000 } else { 60_000 };
+                        local
+                            .aliases
+                            .put(requested.into(), (at + ttl, image.clone()), 64);
+                    }
+                }
+                Ok(image)
+            })
+            .await
+    }
+
+    async fn lookup(
+        &self,
+        org: &str,
+        requested: &str,
+        name: String,
+        tag: Option<String>,
+    ) -> ResultOf<(bool, Image)> {
+        let (held, room, digest): (bool, bool, Option<String>) = sqlx::query_as(
             r#"
             WITH held AS (SELECT id FROM image WHERE "organizationId"=$1::text::uuid
                 AND "deletedAt" IS NULL AND name=$2)
-            SELECT CASE WHEN EXISTS(SELECT FROM held) THEN true ELSE
+            SELECT EXISTS(SELECT FROM held), CASE WHEN EXISTS(SELECT FROM held) THEN true ELSE
                 (SELECT count(*) FROM image WHERE "organizationId"=$1::text::uuid
                     AND "deletedAt" IS NULL) < catalog_limit($1::text::uuid,false) END,
-                (SELECT v.digest FROM held i JOIN image_tag t ON t."imageId"=i.id
+                CASE WHEN $3::text IS NULL THEN
+                (SELECT v.digest FROM held i JOIN image_version v ON v."imageId"=i.id
+                 WHERE v.digest=$4 AND v.state='ready')
+                ELSE (SELECT v.digest FROM held i JOIN image_tag t ON t."imageId"=i.id
                  JOIN image_version v ON v.id=t."versionId" AND v."imageId"=i.id
-                 WHERE t.name=$3 AND v.state='ready')"#,
+                 WHERE t.name=$3 AND v.state='ready') END"#,
         )
         .bind(org)
         .bind(&name)
         .bind(&tag)
+        .bind(requested.rsplit_once('@').map(|(_, d)| d))
         .fetch_one(self.db.pool())
         .await
         .map_err(|_| UNAVAILABLE)?;
         if !room {
             return Err(ApiError::new(403, "image_limit_reached"));
         }
-        let (reference, tag, ttl) = match digest {
-            Some(d) if valid_digest(&d) => (format!("{name}@{d}"), None, 600_000),
+        let registered = digest.is_some();
+        let (reference, tag) = match digest {
+            Some(d) if valid_digest(&d) && tag.is_some() => (format!("{name}@{d}"), None),
+            Some(d) if valid_digest(&d) => (requested.to_owned(), None),
             Some(_) => return Err(UNAVAILABLE),
-            None => (requested.to_owned(), tag, 60_000),
+            None => (requested.to_owned(), tag),
         };
         let image = Image {
             reference,
             name: Some(name),
             tag,
+            registered,
         };
-        local
-            .aliases
-            .put(requested.into(), (at + ttl, image.clone()), 64);
-        Ok(image)
+        Ok((held, image))
     }
 
     fn pin(&self, key: &str) -> Option<String> {
@@ -281,54 +353,61 @@ impl Images {
             else {
                 return Ok(r.clone());
             };
-            self.cache_pin(key, &d)?;
+            Self::cache_pin(&self.pins, key, &d)?;
             d
         };
         Ok(format!("{}@{digest}", parse(r)?.0))
     }
 
-    fn cache_pin(&self, key: String, digest: &str) -> ResultOf<()> {
+    fn cache_pin(pins: &Pins, key: String, digest: &str) -> ResultOf<()> {
         if !valid_digest(digest) {
             return Err(UNAVAILABLE);
         }
-        self.pins
-            .lock()
+        pins.lock()
             .unwrap()
             .put(key, (now() + 21_600_000, digest.into()), 10_000);
         Ok(())
     }
 
-    pub async fn recorded(
-        &self,
-        org: &str,
-        runner: &str,
-        image: &Image,
-        digest: &str,
-    ) -> ResultOf<()> {
-        if !valid_digest(digest) || image.reference.contains('@') {
-            return Ok(());
+    pub fn recorded(&self, org: &str, runner: &str, image: &Image, digest: &str) {
+        if !valid_digest(digest) || image.registered {
+            return;
         }
+        let cache = self.cache.clone();
         if image.name.is_some() {
-            // Use the very same counter as ImageResolverService.
-            let mut catalog = self.catalog(org).lock_owned().await;
-            *catalog = Catalog::default();
-            self.cache
-                .eval::<i64>(
-                    "return redis.call('incr',KEYS[1])",
-                    &[format!("image:catalog-epoch:{org}")],
-                    &[],
-                )
-                .await?;
-            return Ok(());
+            self.catalog(org).local.lock().unwrap().invalidate();
+            let key = format!("image:catalog-epoch:{org}");
+            self.cache.invalidations.spawn(async move {
+                if cache
+                    .eval::<i64>("return redis.call('incr',KEYS[1])", &[key], &[])
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("could not invalidate image catalog");
+                }
+            });
+            return;
+        }
+        if image.reference.contains('@') {
+            return;
         }
         let key = format!("{runner}\n{}", image.reference);
-        if self.pin(&key).is_none() {
-            let pins = self.cache.key(Key::CuratedPins(runner))?;
-            let winner = self.cache.eval::<String>(
-                "redis.call('hsetnx',KEYS[1],ARGV[1],ARGV[2]); return redis.call('hget',KEYS[1],ARGV[1])",
-                &[pins], &[&image.reference, digest]).await?;
-            self.cache_pin(key, &winner)?;
+        if self.pin(&key).is_some() {
+            return;
         }
-        Ok(())
+        let Ok(pins) = self.cache.key(Key::CuratedPins(runner)) else {
+            return;
+        };
+        let reference = image.reference.clone();
+        let digest = digest.to_owned();
+        let local = self.pins.clone();
+        self.cache.invalidations.spawn(async move {
+            let winner = cache.eval::<String>(
+                "redis.call('hsetnx',KEYS[1],ARGV[1],ARGV[2]); return redis.call('hget',KEYS[1],ARGV[1])",
+                &[pins], &[&reference, &digest]).await;
+            if winner.and_then(|d| Self::cache_pin(&local, key, &d)).is_err() {
+                tracing::warn!("could not save Runner image pin");
+            }
+        });
     }
 }

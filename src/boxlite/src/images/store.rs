@@ -202,7 +202,14 @@ type RegistryClientCell = Arc<OnceCell<Arc<oci_client::Client>>>;
 
 // Token bytes stay in oci-client. Only the deadline for skipping explicit
 // pull authentication is shared between tags of the same repository.
-type PullAuth = Arc<tokio::sync::Mutex<Option<u64>>>;
+type PullAuth = Arc<Mutex<PullToken>>;
+
+#[derive(Default)]
+struct PullToken {
+    generation: u64,
+    deadline: Option<u64>,
+    pending: Option<watch::Receiver<Option<Result<(), RegistryPullError>>>>,
+}
 
 struct RegistryClientEntry {
     host: String,
@@ -1294,14 +1301,14 @@ impl ImageStore {
 
         // A cold exchange must stay explicit: implicit auth swallows token
         // service failures and can turn throttling into a manifest 401.
-        let reused = authenticate_pull(&client, reference, &auth, &pull_auth, false).await?;
+        let reused = authenticate_pull(&client, reference, &auth, &pull_auth, None).await?;
         let result = self.pull_authenticated(&client, reference, &auth).await;
-        if !reused || !matches!(result, Err(RegistryPullError::Unauthorized(_))) {
+        if reused.is_none() || !matches!(result, Err(RegistryPullError::Unauthorized(_))) {
             return result;
         }
         // Even a blob can reject a previously valid token. Never turn an
         // explicit refusal into offline fallback if the retry fails.
-        authenticate_pull(&client, reference, &auth, &pull_auth, true)
+        authenticate_pull(&client, reference, &auth, &pull_auth, reused)
             .await
             .map_err(|e| RegistryPullError::Failed(e.into_error()))?;
         self.pull_authenticated(&client, reference, &auth)
@@ -1833,8 +1840,19 @@ impl ImageStore {
 
         let results = join_all(download_futures).await;
 
-        for result in results {
-            result?;
+        // All layers finished. A refusal must survive an earlier outage;
+        // a warm 401 must reach the single token refresh above.
+        if let Some(error) = results
+            .into_iter()
+            .filter_map(Result::err)
+            .max_by_key(|e| match e {
+                RegistryPullError::Unauthorized(_) => 3,
+                RegistryPullError::Failed(_) => 2,
+                RegistryPullError::Throttled(_) => 1,
+                RegistryPullError::Unanswered(_) => 0,
+            })
+        {
+            return Err(error);
         }
 
         Ok(verified_evict_gen)
@@ -2207,7 +2225,7 @@ enum CacheUse {
 /// Only a registry that gave no answer may be covered for. A 401 or a 404 is
 /// the registry's answer, and serving the cached build over it would hide that
 /// the image is gone or no longer this caller's to read.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum RegistryPullError {
     Unauthorized(BoxliteError),
     /// Nothing reached the registry — its host did not resolve, resolved to an
@@ -2362,23 +2380,53 @@ async fn authenticate_pull(
     reference: &Reference,
     auth: &OciRegistryAuth,
     state: &PullAuth,
-    force: bool,
-) -> Result<bool, RegistryPullError> {
-    let mut deadline = state.lock().await;
-    let now = chrono::Utc::now().timestamp() as u64;
-    if !force && deadline.is_some_and(|end| now < end) {
-        return Ok(true);
-    }
-    *deadline = None;
+    rejected: Option<u64>,
+) -> Result<Option<u64>, RegistryPullError> {
+    // Dropping the sender on cancellation lets a waiter take over. A late
+    // 401 for a previous generation cannot retire a newer token.
+    let (sender, now) = loop {
+        let now = chrono::Utc::now().timestamp() as u64;
+        let mut pending = {
+            let mut token = state.lock();
+            if rejected != Some(token.generation) && token.deadline.is_some_and(|end| now < end) {
+                return Ok(Some(token.generation));
+            }
+            match &token.pending {
+                Some(rx) if rx.has_changed().is_ok() => rx.clone(),
+                _ => {
+                    let (tx, rx) = watch::channel(None);
+                    token.pending = Some(rx);
+                    token.deadline = None;
+                    break (tx, now);
+                }
+            }
+        };
+        if pending.changed().await.is_ok() {
+            pending
+                .borrow()
+                .clone()
+                .expect("completed token exchange")?;
+            return Ok(None);
+        }
+    };
     let token = client
         .auth(reference, auth, oci_client::RegistryOperation::Pull)
         .instrument(boot_span!("registry.auth"))
         .await
-        .map_err(|e| RegistryPullError::from_token_exchange(e, auth))?;
-    if !matches!(auth, OciRegistryAuth::Bearer(_)) {
-        *deadline = token.as_deref().and_then(|t| token_deadline(t, now));
+        .map_err(|e| RegistryPullError::from_token_exchange(e, auth));
+    let deadline = match &token {
+        Ok(Some(t)) if !matches!(auth, OciRegistryAuth::Bearer(_)) => token_deadline(t, now),
+        _ => None,
+    };
+    {
+        let mut state = state.lock();
+        state.pending = None;
+        state.generation = state.generation.wrapping_add(1);
+        state.deadline = deadline;
     }
-    Ok(false)
+    let result = token.map(|_| ());
+    let _ = sender.send(Some(result.clone()));
+    result.map(|_| None)
 }
 
 // The claim only schedules a refresh. The OCI client checks its own cache
@@ -4210,8 +4258,17 @@ pub(super) mod tests {
     /// cached one still stands in.
     #[tokio::test]
     async fn refresh_uses_the_cache_when_a_layer_gets_no_answer() {
+        layer_failure(false).await;
+    }
+
+    #[tokio::test]
+    async fn layer_refusal_prevents_fallback_after_an_earlier_503() {
+        layer_failure(true).await;
+    }
+
+    async fn layer_failure(refusal: bool) {
         let layer = format!("sha256:{}", "b".repeat(64));
-        let manifest = serde_json::json!({
+        let mut manifest = serde_json::json!({
             "schemaVersion": 2,
             "mediaType": "application/vnd.oci.image.manifest.v1+json",
             "config": {
@@ -4225,7 +4282,19 @@ pub(super) mod tests {
                 "size": 10,
             }],
         });
+        let denied = format!("sha256:{}", "d".repeat(64));
+        if refusal {
+            let mut second = manifest["layers"][0].clone();
+            second["digest"] = denied.clone().into();
+            manifest["layers"].as_array_mut().unwrap().push(second);
+        }
         let host = registry_serving(vec![
+            (
+                format!("/v2/acme/app/blobs/{denied}"),
+                401,
+                "text/plain",
+                Vec::new(),
+            ),
             ("/v2/".into(), 200, "application/json", b"{}".to_vec()),
             (
                 "/v2/acme/app/manifests/v1".into(),
@@ -4244,6 +4313,11 @@ pub(super) mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let (store, image_ref, seeded) = store_with_cached_image(&temp_dir, &host).await;
 
+        if refusal {
+            let error = store.refresh(&image_ref).await.unwrap_err();
+            assert!(error.to_string().contains("401"), "{error}");
+            return;
+        }
         let refreshed = store
             .refresh(&image_ref)
             .await
@@ -5782,13 +5856,24 @@ pub(super) mod tests {
         assert!(error.to_string().contains("UNAUTHORIZED"));
         assert_eq!(exchanges.load(Ordering::Relaxed), 4);
         assert_eq!(manifests.load(Ordering::Relaxed), 6);
-        let (_, auth) = store1
+        let (client, auth) = store1
             .registry_client(&ref_a1.parse().unwrap())
             .await
             .unwrap();
-        *auth.lock().await = Some(0);
+        auth.lock().deadline = Some(0);
         store1.refresh(&ref_a1).await.unwrap();
         assert_eq!(exchanges.load(Ordering::Relaxed), 5);
+
+        // Multiple tags can reject the same token. They share one exchange,
+        // including a late rejection after it completes.
+        let generation = auth.lock().generation;
+        let reference = ref_a1.parse().unwrap();
+        let credentials = registry_auth_for(&host_a, &store1.image_registries);
+        let refresh =
+            || authenticate_pull(&client, &reference, &credentials, &auth, Some(generation));
+        tokio::try_join!(refresh(), refresh(), refresh()).unwrap();
+        assert!(refresh().await.unwrap().is_some());
+        assert_eq!(exchanges.load(Ordering::Relaxed), 6);
 
         // A second ImageStore for host_a with wrong credentials does not reuse store1's client.
         let dir2 = tempfile::tempdir().unwrap();

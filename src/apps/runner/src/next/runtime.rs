@@ -817,8 +817,8 @@ impl State {
             .await;
         drop(permit);
         if started.is_ok() {
-            let digest = match self.timed(bx.info()).await {
-                Ok(Observation::Running(d)) => d,
+            let digest = match self.timed(bx.launch_info(w.epoch)).await {
+                Ok(Launch::Started(d) | Launch::Exited(d)) => d,
                 _ => boxlite::ResolvedImage {
                     manifest_digest: String::new(),
                     total_layer_size: 0,
