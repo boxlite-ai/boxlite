@@ -17,10 +17,11 @@ current checkout on every invocation. Keep the checkout, launcher, interpreter
 and PATH read-only to operators. Run from the root with `target/cp-ops` and the
 matching `cp-scaler` on PATH. Keep the approved checkout for recovery.
 
-### Optional public Linux inputs for manual publication
+### Public Linux inputs for manual publication
 
-Include `[cp-manual]` in the reviewed commit message on a push to
-`milion-boxes` that triggers Control plane CI. The two opt-in hosted jobs
+Each push to `milion-boxes` that triggers Control plane CI automatically
+produces both archives. A rerun of an older workflow uses its original
+rules. Use the new commit and its matching management bundle. The hosted jobs
 build and scan only three service executables, five runtime ELFs and their
 public inventories. Artifacts are public for three days. The jobs have no
 cloud identity. Never include private inputs in this checkout. Ordinary
@@ -48,8 +49,55 @@ Use `pins.json` from that directory for the private spec's `programs` and
 five `native` digests. Keep the approved `native.profile` including the
 trust pin. Supply `CP_RUNNER_TRUST_DIR` separately for first enrollment.
 The private spec, base image and trust files never go through Actions.
-Review the pins before continuing. The Mac can download and verify these
-inputs and publish them after offline disk assembly on Linux x86_64.
+
+### Automatic inputs for an existing ultra pool
+
+Once per reviewed pool configuration, the maintainer uses the standalone
+bundle with the private project, registry, release bucket and trust directory
+already selected. Keep the output outside Git. After approval, store the
+profile once in the existing private bucket with public access prevention
+and uniform bucket-level access. Keep the digest in independent operator
+configuration. Never take the expected digest from the download.
+
+```bash
+set -euo pipefail
+umask 077
+PROFILE="$PRIVATE/ultra-profile.json"
+PIN=$(cpctrl --env ultra --output json release export-profile \
+  --spec "$REVIEWED_SPEC" --profile-file "$PROFILE" | jq -er '.sha256')
+gcloud storage cp --if-generation-match=0 "$PROFILE" \
+  "gs://$CP_ULTRA_RELEASE_BUCKET/build-profiles/$PIN.json"
+```
+
+On each Mac configure the approved project, registry, release bucket and
+personal gcloud login. Save the independently reviewed digest once as
+`~/.boxlite-cpctrl/ultra-profile.sha256` (owner-only, mode 0600), or set
+`CP_MANUAL_PROFILE_SHA256` in private operator settings. Reading the profile
+only requires object read access. The tool never lists objects or grants IAM.
+
+Run the following with the verified standalone bundle from the target commit.
+The existing `make cp-manual-fetch` entry also fetches the profile automatically
+when a pin is configured. Use one entry point per fresh output directory.
+
+```bash
+export INPUT="$PRIVATE/linux-$(git rev-parse HEAD)"
+cpctrl --env ultra release fetch-inputs --output-dir "$INPUT"
+export CP_NATIVE_RUNTIME_DIR="$INPUT/runtime" CP_RUNNER_TRUST_DIR="$INPUT/trust"
+```
+
+For offline profile transfer only, set `CP_MANUAL_PROFILE` to the reviewed
+file while retaining the same independent pin. No automatic fallback occurs
+if GCS access or verification fails. The fetcher checks the profile digest and signed roots, then writes
+`spec.json` with this run's three program pins and five runtime digests.
+Review the new pins. Use the [management pack job](management/README.md#offline-disk-assembly)
+with the same commit. A verified cache hit and direct job transfer need no
+local raw disk. On a cache miss, stop and have the maintainer seed the
+approved base. A standalone build still needs the full verified raw disk.
+
+Only for a reviewed, existing US multi-region data image in the us-east5
+pool, pass `--base-data-location us` to full `publish` (including preflight)
+and `verify`. The image ID and path must still match. New system disks always
+use the registry region. Do not share the full settings directory or CA keys.
 
 ### Manual native publication for ultra
 

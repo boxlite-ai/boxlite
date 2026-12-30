@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from release import candidate, host_disk, image_import, runner_clients
 
@@ -17,18 +17,21 @@ class Driver(TestCase):
         self.info = "name: gve\nvermagic: 6.8.1 SMP\nsigner: image CA\nsig_id: PKCS#7\nsignature: 42:AB"
 
     def run_check(self):
-        def execute(command, *args, **kwargs):
-            if command == "modinfo":
-                self.assertEqual(args[0].read_bytes(), b"driver")
-                return SimpleNamespace(stdout=self.info)
-            self.assertEqual((command, args[0]), ("guestfish", "--ro"))
-            for line in kwargs["input"].splitlines():
+        def execute(command, path, **kwargs):
+            self.assertEqual(command, "modinfo")
+            self.assertEqual(path.read_bytes(), b"driver")
+            return SimpleNamespace(stdout=self.info)
+
+        def read(commands):
+            if commands.startswith("is-file "):
+                return "true\n" * len(commands.splitlines())
+            for line in commands.splitlines():
                 _, path, name = line.split()
                 self.assertIn("6.8.1", path)
                 (self.work / name).write_text({"host.config": self.config, "host.alias": self.alias,
                                                "host.dep": self.dep, "gve.ko.zst": "driver"}[name])
-            return SimpleNamespace(stdout="")
-        host_disk.check_driver(self.work, "6.8.1", execute)
+            return ""
+        host_disk.check_driver(self.work, "6.8.1", execute, read)
 
     def test_reject_missing_abi_alias_driver_or_signature(self):
         self.run_check()
@@ -43,17 +46,36 @@ class Driver(TestCase):
             with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "type"):
                 host_disk.check_files(f"st_mode: {mode}\nst_uid: 0\nst_gid: 0", [0o644])
 
+    def test_special_module_files_block_download_and_modinfo(self):
+        execute = Mock()
+        for bad in ("modules.dep", "modules.alias", "/boot/config-6.8.1", "gve.ko.zst"):
+            def read(commands):
+                result = []
+                for line in commands.splitlines():
+                    op, path, *dest = line.split()
+                    if op == "is-file":
+                        result.append(str(not path.endswith(bad)).lower())
+                    else:
+                        self.assertEqual(op, "download")
+                        self.assertFalse(path.endswith(bad))
+                        (self.work / dest[0]).write_text({"host.config": self.config, "host.alias": self.alias,
+                                                         "host.dep": self.dep}[dest[0]])
+                return "\n".join(result)
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "regular"):
+                host_disk.check_driver(self.work, "6.8.1", execute, read)
+        execute.assert_not_called()
+
     def test_missing_efi_or_ambiguous_kernel_blocks_import(self):
         for invalid in ("no esp", "bad gpt", "missing efi", "multiple kernels"):
-            def execute(*args, **kwargs):
-                command = kwargs["input"].split()[0]
+            def read(commands):
+                command = commands.split()[0]
                 layout = "/dev/sda1: /\n" + ("" if invalid == "no esp" else "/dev/sda15: /boot/efi")
                 boot = ("msdos" if invalid == "bad gpt" else "gpt") + "\n" + host_disk.ESP + "\n"
                 boot += "ASCII" if invalid == "missing efi" else "EFI application x86-64"
-                return SimpleNamespace(stdout={"mountpoints": layout, "part-get-parttype": boot,
-                                               "glob-expand": "/boot/vmlinuz-1\n/boot/vmlinuz-2"}[command])
+                return {"mountpoints": layout, "part-get-parttype": boot, "is-file": "true",
+                        "glob-expand": "/boot/vmlinuz-1\n/boot/vmlinuz-2"}[command]
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
-                host_disk.verify(self.work, execute)
+                host_disk.verify(self.work, None, read)
 
 
 class Import(TestCase):

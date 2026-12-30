@@ -2,11 +2,12 @@
 name = "cp-autoscaler"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.94"
 license.workspace = true
 publish = false
 
 [dependencies]
+const_format.workspace = true
 cp-contracts.workspace = true
 cp-common.workspace = true
 cp-database.workspace = true

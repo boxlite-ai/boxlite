@@ -114,6 +114,17 @@ def managed_network(env):
     return validate(env, "network", json.loads(os.environ["CP_BOUND_NETWORK"]))
 
 
+def stack_reads(modules, inspect):
+    """Run independent reads in a managed session, preserving its identity."""
+    ordered = sorted(modules)
+    if len(ordered) < 2 or not isolation.managed():
+        return {key: inspect(key) for key in ordered}
+    # Limit simultaneous Pulumi processes on the two-core management VM.
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        jobs = {key: executor.submit(copy_context().run, inspect, key) for key in ordered}
+        return {key: job.result() for key, job in jobs.items()}
+
+
 def outputs(environment: str, modules=None) -> dict:
     selected = ({key for env, key in discover() if env == environment}
                 if modules is None else set(modules))
@@ -121,7 +132,7 @@ def outputs(environment: str, modules=None) -> dict:
         raise ValueError("no Stack declarations for environment")
     for key in selected:
         scope(environment, key)
-    return {module: read(environment, module) for module in sorted(selected)}
+    return stack_reads(selected, lambda key: read(environment, key))
 
 
 def digest(value):

@@ -1,7 +1,7 @@
 //! Read the immutable Create result separately from mutable lifecycle state.
 //! A retry can have a different Box ID, reservation and even a different host.
 use super::{LifecycleStore, Operation, ResultOf, UNAVAILABLE, UNKNOWN, route::Route};
-use crate::{middleware::trace_create_io, store::operation::Recovery};
+use crate::{middleware::CreateIo, store::operation::Recovery};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cp_contracts::{
     dispatch::{ExecutionOutcome, ExecutionResult},
@@ -27,9 +27,23 @@ struct Proof {
 pub(crate) struct Creation {
     pub result: ExecutionResult,
     pub superseded: bool,
-    running: bool,
     hash: String,
     proof: Proof,
+}
+
+fn valid_result(result: &ExecutionResult, body: &Value) -> bool {
+    let success = result.outcome() == ExecutionOutcome::Succeeded;
+    result.wire_version == 1
+        && result.result_version != 0
+        && result.box_version == 1
+        && result.run_epoch == 1
+        && result.outcome() != ExecutionOutcome::Unspecified
+        && success == result.error_code.is_empty()
+        && if success {
+            !result.instance_id.is_empty() && body["box_id"] == result.box_id
+        } else {
+            body.is_null()
+        }
 }
 
 impl Creation {
@@ -102,7 +116,6 @@ impl LifecycleStore {
             || r.runner_id == op.target()?.runner
             || r.instance_id == op.instance
             || op.instance.is_empty()
-            || saved.superseded
             || saved.proof.amount != op.amount
         {
             return Err(UNKNOWN);
@@ -140,63 +153,62 @@ impl LifecycleStore {
         Ok(())
     }
 
+    /// A fresh success needs no read. Return the stored winner only when
+    /// the caller must reconcile a conflict, a failed launch or a lost reply.
     pub async fn commit_creation(
         &self,
         op: &Operation,
         result: &ExecutionResult,
-    ) -> ResultOf<Creation> {
-        // Overlap the generation read with persistence. A slow cache must
-        // never delay the write, the recheck or the lifecycle reply.
-        let record = trace_create_io("api.pg_write", self.writer.record(op, result, &self.region));
-        tokio::pin!(record);
-        let (written, observed) = if let Some(cache) = &self.cache
-            && result.outcome() == ExecutionOutcome::Succeeded
+    ) -> ResultOf<Option<Creation>> {
+        // Check the same identity and proof required for recovery before
+        // allowing a committed insert to bypass the primary read.
+        let target = op.target()?;
+        if !valid_result(result, &op.body)
+            || result.org_id != op.org
+            || result.operation_id != op.id
+            || result.box_id != op.box_id
+            || result.box_version != op.version
+            || result.attempt_no != op.attempt
+            || result.runner_id != target.runner
+            || target.hold.is_empty()
+            || target.process.is_empty()
+            || target.stream == 0
+            || target.ledger == 0
         {
-            tokio::select! {
-                version = Route::observe(cache, &op.org, &op.box_id) => (record.await, version),
-                outcome = &mut record => (outcome, None),
+            return Err(UNKNOWN);
+        }
+        let started = crate::now();
+        let write = CreateIo::start("api.pg_write");
+        match write.finish(self.writer.record(op, result, &self.region).await) {
+            Ok(()) if result.outcome() == ExecutionOutcome::Succeeded => {
+                if let Some(cache) = &self.cache {
+                    Route::warm_new(cache, result, started);
+                }
+                return Ok(None);
             }
-        } else {
-            (record.await, None)
-        };
-        match written {
-            Ok(_) => {}
+            Ok(()) => {}
             Err(e) if matches!(e.code, "stale_box_version" | "creation_result_unknown") => {}
             Err(e) => return Err(e),
         }
-        // Recheck even a successful RETURNING. A later intent may have committed
-        // before the writer delivered its reply.
-        let started = crate::now();
-        let saved = trace_create_io("api.pg_recheck", self.creation(op))
-            .await?
+        let saved = CreateIo::start("api.pg_recheck")
+            .finish(self.creation(op).await)?
             .ok_or(UNKNOWN)?;
         if saved.matches(op)? && (saved.result != *result || saved.response() != &op.body) {
             return Err(UNKNOWN);
         }
-        if saved.running
-            && !saved.superseded
-            && saved.result.box_id == op.box_id
-            && let (Some(route), Some(cache)) = (observed, &self.cache)
-        {
-            route.warm(cache, &saved.result, started);
-        }
-        Ok(saved)
+        Ok(Some(saved))
     }
 
     pub async fn creation(&self, op: &Operation) -> ResultOf<Option<Creation>> {
-        // An early intent stays authoritative even after its target commits.
-        // Later pending changes gate live delivery, not a different Box's retry.
+        // Only rows predating the decision column need to infer the outcome
+        // from intents. Live access and cleanup check current state separately.
         let row = sqlx::query(
             "SELECT request_hash, creation_response, creation_result_hash, creation_result_id,
-                box_id, attempt_no, runner_id::text, instance_id,
-                (state='STARTED' AND NOT delete_requested AND owner_version=1 AND box_version=1
-                  AND run_epoch=1 AND usage_start_ms IS NOT NULL AND usage_epoch=run_epoch
-                  AND NOT EXISTS(SELECT FROM box_lifecycle_intent i WHERE i.org_id=b.org_id
-                      AND i.box_id=b.box_id AND i.target_version>b.box_version)) IS TRUE AS running,
-                EXISTS(SELECT FROM box_lifecycle_intent i
+                box_id, attempt_no, runner_id::text,
+                COALESCE(b.creation_superseded, EXISTS(SELECT FROM box_lifecycle_intent i
                     WHERE i.org_id=b.org_id AND i.box_id=b.box_id AND i.creation_operation_id=b.operation_id
                       AND ((i.precedes_creation AND i.target_version=2)
-                        OR (b.box_id=$4 AND i.target_version>b.box_version))) AS superseded
+                        OR (b.box_id=$4 AND i.target_version>b.box_version)))) AS superseded
              FROM box_lifecycle b WHERE org_id=$1::text::uuid AND operation_id=$2 AND region_id=$3"
         ).bind(&op.org).bind(&op.id).bind(&self.region).bind(&op.box_id)
             .fetch_optional(self.db.pool()).await.map_err(|_| UNAVAILABLE)?;
@@ -208,21 +220,13 @@ impl LifecycleStore {
             return Err(UNKNOWN);
         }
         let result = ExecutionResult::decode(raw.as_slice()).map_err(|_| UNKNOWN)?;
-        let success = result.outcome() == ExecutionOutcome::Succeeded;
-        if result.org_id != op.org
+        if !valid_result(&result, &proof.body)
+            || result.org_id != op.org
             || result.operation_id != op.id
             || result.box_id != row.get::<&str, _>("box_id")
             || result.result_id != row.get::<&str, _>("creation_result_id")
             || result.runner_id != row.get::<&str, _>("runner_id")
             || i64::from(result.attempt_no) != row.get::<i64, _>("attempt_no")
-            || result.wire_version != 1
-            || result.result_version == 0
-            || result.box_version != 1
-            || result.run_epoch != 1
-            || result.outcome() == ExecutionOutcome::Unspecified
-            || success != result.error_code.is_empty()
-            || (success && (result.instance_id.is_empty() || proof.body["box_id"] != result.box_id))
-            || (!success && !proof.body.is_null())
             || proof.hold.is_empty()
             || proof.process.is_empty()
             || proof.stream == 0
@@ -233,9 +237,6 @@ impl LifecycleStore {
         Ok(Some(Creation {
             hash: row.get("request_hash"),
             superseded: row.get("superseded"),
-            running: success
-                && row.get::<bool, _>("running")
-                && row.get::<Option<&str>, _>("instance_id") == Some(&result.instance_id),
             result,
             proof,
         }))

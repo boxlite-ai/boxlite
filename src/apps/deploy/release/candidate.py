@@ -168,6 +168,22 @@ def validate_managed(manifest, bucket):
         raise ValueError("mixed application repositories")
 
 
+def check_api_base(manifest, previous):
+    """Only an API image can differ from the digest-pinned full release."""
+    validate(previous)
+    evidence = manifest["evidence"]
+    origin = previous["evidence"]
+    if (manifest["tag"] == previous["tag"] or evidence["api_base"]["tag"] != previous["tag"]
+            or "api_base" in origin or evidence["source"] != "cpctrl" or origin["source"] != "cpctrl"
+            or origin["commit"] != previous["sha"] or evidence["commit"] != manifest["sha"]
+            or "native_sha256" not in previous["runner_next"]
+            or any(manifest[key] != previous[key] for key in
+                   ("runner_next", "runner", "dependencies", "configs", "migrations", "compatibility"))
+            or manifest["images"] != dict(previous["images"], api=manifest["images"]["api"])
+            or any(evidence["programs"][k] != origin["programs"][k] for k in ("runner", "autoscaler"))):
+        raise ValueError("API publication changed a pinned dependency")
+
+
 def snapshots():
     return ({name: digest(APPS / "deploy" / path) for name, path in CONFIG.items()},
             {path.name: digest(path) for path in sorted((APPS / "migrations").glob("*.sql"))})

@@ -89,10 +89,23 @@ If the Create reply expires before the [waiting operation resumes](../tests/test
 the API checks PostgreSQL for a failed launch of that same Box and Create.
 A missing owner alone cannot settle the waiting operation.
 
-The [intent](src/store/lifecycle.rs) records whether the creation row was
-absent at admission. An early Stop or forced Delete still blocks a delayed
-success after version 2 commits, even after reply loss or cache expiry.
-A later Stop keeps the original 201.
+### When Create becomes final
+
+The [batch writer](src/backend/lifecycle/writer.rs) records whether a Stop
+or forced Delete holds version 2 when PostgreSQL commits the creation.
+An [early claim or cancellation](src/store/lifecycle.rs) takes the same
+per-Box transaction lock before checking the owner. Cancelling before the
+commit releases the claim. Later changes leave the original reply intact,
+even if the client is still waiting for it. Use GET for the current state.
+
+For a confirmed new success, the API proceeds directly to quota settlement
+and reply storage in Redis. Conflicts, duplicate candidates and ambiguous
+commits still require [primary evidence](src/store/lifecycle/creation.rs).
+
+Apply [0006_creation_outcome.sql](../migrations/0006_creation_outcome.sql)
+before starting the new API. Existing rows have a null decision and retain
+intent-based recovery. Drain older API writers before serving traffic with
+the new version: they do not serialize early claims with Create.
 
 ### Trace a Create request
 
@@ -121,7 +134,7 @@ included in the parent, including Runner time under `api.runner_rpc`.
 | | `api.bind_runner` | Reserve Runner capacity, read the lease and save dispatch state in Redis |
 | `api.commit_result` | `api.sync_capacity` | Apply capacity events and wait for Redis to confirm them, including poll delays |
 | | `api.pg_write` | Wait for the batched PostgreSQL writer, including queue time |
-| | `api.pg_recheck` | Read back the creation and check for a later lifecycle operation |
+| | `api.pg_recheck` | Read the stored result after a failed launch, conflict or uncertain commit. [Confirmed new successes](#when-create-becomes-final) skip this read |
 | | `api.save_reply` | Save the reply and settle quota in Redis |
 
 Scheduling can repeat for another candidate. Time waiting for candidates
@@ -212,7 +225,9 @@ The [route](src/store/lifecycle/route.rs) is valid for at most ten seconds
 from the primary read. Only a running Box with no pending transition or
 deletion and a committed allocation for that run qualifies. The API still
 checks the organisation's balance. Exec consumes no additional Box grant.
-Create can warm the route after confirming the committed assignment.
+Only a confirmed new Create can warm an empty route generation. The ten
+seconds start before the write enters the batch queue. A delayed fill
+cannot overwrite a generation left by a later change.
 Lifecycle changes invalidate it asynchronously after intent, cancellation,
 completion and state correction. A late fill must match the generation
 observed before the primary read.

@@ -2,7 +2,7 @@
 name = "cp-integration-tests"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.94"
 license.workspace = true
 publish = false
 

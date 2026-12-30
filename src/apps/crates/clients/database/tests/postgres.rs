@@ -3,6 +3,7 @@ use cp_database::{Config, Database, Error};
 use sqlx::Row;
 use std::{net::SocketAddr, time::Duration};
 use tokio::net::TcpListener;
+mod cancelled_begin;
 mod support;
 use support::{drop_commit_ack, local_url};
 
@@ -33,9 +34,10 @@ async fn lost_commit_ack_pool_limits_and_targeted_conflicts() {
         db.begin().await,
         Err(Error::Unavailable(sqlx::Error::PoolTimedOut))
     ));
-    sqlx::raw_sql(&format!(
+    // Identifiers cannot be bound. The schema suffix is the numeric process ID.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE SCHEMA {schema}; SET LOCAL search_path TO {schema};"
-    ))
+    )))
     .execute(&mut *tx)
     .await
     .unwrap();
@@ -57,8 +59,12 @@ async fn lost_commit_ack_pool_limits_and_targeted_conflicts() {
     let fault = tokio::spawn(async move { drop_commit_ack(&listener, primary).await });
     let through_proxy = Database::connect(broken.as_str(), &config).await.unwrap();
     let mut tx = through_proxy.begin().await.unwrap();
-    let search = format!("SET LOCAL search_path TO {schema}");
-    sqlx::query(&search).execute(&mut *tx).await.unwrap();
+    let search = "SELECT set_config('search_path', $1, true)";
+    sqlx::query(search)
+        .bind(&schema)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
     let originals = ["Ab12Cd34Ef56"];
     let first = sqlx::query(INSERT)
         .bind(originals.as_slice())
@@ -77,7 +83,11 @@ async fn lost_commit_ack_pool_limits_and_targeted_conflicts() {
     through_proxy.close().await.unwrap();
 
     let mut tx = db.begin().await.unwrap();
-    sqlx::query(&search).execute(&mut *tx).await.unwrap();
+    sqlx::query(search)
+        .bind(&schema)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
     let read = "SELECT box_id,request_hash,creation_response FROM box_lifecycle
         WHERE org_id='00000000-0000-4000-8000-000000000001' AND operation_id=$1";
     let row = sqlx::query(read)
@@ -110,7 +120,11 @@ async fn lost_commit_ack_pool_limits_and_targeted_conflicts() {
     db.commit(tx).await.unwrap();
 
     let mut tx = db.begin().await.unwrap();
-    sqlx::query(&search).execute(&mut *tx).await.unwrap();
+    sqlx::query(search)
+        .bind(&schema)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
     let bad = sqlx::query(INSERT)
         .bind(originals.as_slice())
         .bind(["third"].as_slice())
@@ -142,7 +156,7 @@ async fn lost_commit_ack_pool_limits_and_targeted_conflicts() {
         .await
         .unwrap();
     assert_ne!(old_pid, new_pid);
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(db.pool())
         .await
         .unwrap();

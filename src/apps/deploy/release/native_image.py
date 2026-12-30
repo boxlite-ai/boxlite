@@ -37,7 +37,7 @@ def trust_directory():
     return Path(os.environ["CP_NATIVE_RUNTIME_DIR"]) / "trust"
 
 
-def manifest(spec):
+def manifest(spec, *, trust=None):
     native = spec.get("native")
     if not isinstance(native, dict) or set(native) != {*INPUTS, "profile"}:
         raise ValueError("expected a Native Runner profile and five runtime checksums")
@@ -49,7 +49,7 @@ def manifest(spec):
     pin = native["profile"].get("trust_pub_sha256")
     if pin:
         try:
-            trusted = boot["trust_digests"](trust_directory(), pin)
+            trusted = boot["trust_digests"](trust or trust_directory(), pin)
         except (KeyError, OSError, subprocess.SubprocessError):
             raise ValueError("invalid or missing Runner issuer trust inputs") from None
         files.update({"/opt/boxlite/trust/" + name: sha for name, sha in trusted.items()})
@@ -107,7 +107,7 @@ def check_elf(path):
     raise ValueError("missing executable ELF segment")
 
 
-def preflight(spec):
+def preflight(spec, *, require_base=True):
     """Check the builder's inputs before any upload. Installation rechecks staged bytes."""
     try:
         runtime = Path(os.environ.get("CP_NATIVE_RUNTIME_DIR") or "")
@@ -118,6 +118,10 @@ def preflight(spec):
             check_elf(path)
             if digest(path) != match(HASH, spec["native"][key]):
                 raise ValueError(f"Native Runner checksum mismatch for {key}")
+        if not require_base:
+            # Only a separately pinned management job may supply the disk proof.
+            match(HASH, spec["base_raw_sha256"])
+            return
         base = Path(os.environ.get("CP_BASE_RAW") or "")
         if (base.is_symlink() or not base.is_file() or base.stat().st_size == 0
                 or digest(base) != match(HASH, spec["base_raw_sha256"])):
@@ -127,12 +131,14 @@ def preflight(spec):
 
 
 def install(work, raw, execute):
-    """Validate staged bytes, write the guest, then reopen read-only for verification."""
+    """Stage all pinned inputs before opening the guest for writing."""
     runtime = Path(os.environ["CP_NATIVE_RUNTIME_DIR"])
     profile = json.loads(raw)
     files = dict(profile["files"])
     for name, dest in INPUTS.items():
         local = work / Path(dest).name
+        if (runtime / local.name).is_symlink() or not (runtime / local.name).is_file():
+            raise ValueError("expected a regular Native Runner input")
         shutil.copyfile(runtime / local.name, local)
         check_elf(local)
         if name in profile:
@@ -145,8 +151,8 @@ def install(work, raw, execute):
             shutil.copyfile(trust_directory() / name, work / name)
     (work / "native.json").write_bytes(raw)
     files["/opt/boxlite/native.json"] = hashlib.sha256(raw).hexdigest()
-    files["/opt/boxlite/bin/runner-next"] = digest(work / "runner-next")
     check_elf(work / "runner-next")
+    files["/opt/boxlite/bin/runner-next"] = digest(work / "runner-next")
 
     commands = ["mkdir-p /var/lib/boxlite", "mkdir-p /etc/systemd/system/multi-user.target.wants"]
     for directory in sorted({Path(dest).parent for dest in files}):
@@ -162,19 +168,28 @@ def install(work, raw, execute):
         commands.extend([f"upload {filename} {dest}", f"chown 0 0 {dest}", f"chmod {mode} {dest}"])
     commands.extend([f"ln-sf {UNIT} /etc/systemd/system/multi-user.target.wants/runner-next.service",
                      "sync"])
-    execute("guestfish", "--rw", "-a", "disk.raw", "-i", cwd=work, input="\n".join(commands) + "\n")
-    attrs = execute("guestfish", "--ro", "-a", "disk.raw", "-i", cwd=work,
-                    input="".join(f"lstatns {path}\n" for path in files), stdout=subprocess.PIPE)
-    host_disk.check_files(attrs.stdout, modes.values())
+    with execute("guestfish", "--rw", cwd=work, session=True) as write:
+        # Never upload through an existing link or into a special device.
+        checks = "".join(f"is-symlink {p}\nexists {p}\nis-file {p}\n" for p in files)
+        results = write(checks).splitlines()
+        if len(results) != 3 * len(files) or any(results[i:i+3] not in (
+                ["false", "false", "false"], ["false", "true", "true"]) for i in range(0, len(results), 3)):
+            raise ValueError("unsafe Native Runner upload destination")
+        write("\n".join(commands) + "\n")
+    return files, modes
+
+
+def verify(read, files, modes):
+    attrs = read("".join(f"lstatns {path}\n" for path in files))
+    host_disk.check_files(attrs, modes.values())
     # Per-host credentials must never be cloned into another Runner.
     absent = ["/etc/boxlite/tls/rpc.key", "/etc/boxlite/tls/rpc.crt", "/etc/boxlite/tls/rpc-ca.crt",
               "/etc/boxlite/tls/rpc-issue.json",
               "/opt/boxlite/bin/mock-runner-env", "/var/lib/boxlite-native.binding",
               "/var/lib/boxlite/runner.sqlite", "/var/lib/boxlite/runner.disk"]
     required = ["/usr/bin/openssl", "/usr/sbin/mke2fs", "/usr/sbin/debugfs", "/usr/sbin/resize2fs"]
-    checks = [f"exists {path}" for path in absent + required]
-    checks.extend(f"checksum sha256 {dest}" for dest in files)
-    result = execute("guestfish", "--ro", "-a", "disk.raw", "-i", cwd=work,
-                     input="\n".join(checks) + "\n", stdout=subprocess.PIPE)
-    if result.stdout.splitlines() != ["false"] * len(absent) + ["true"] * len(required) + list(files.values()):
+    checks = [f"exists {path}" for path in absent] + [f"is-file {path}" for path in required]
+    if read("\n".join(checks)).splitlines() != ["false"] * len(absent) + ["true"] * len(required):
         raise ValueError("Native Runner image readback failed, missing host tools or unclean base disk")
+    if read("".join(f"checksum sha256 {dest}\n" for dest in files)).splitlines() != list(files.values()):
+        raise ValueError("Native Runner image readback failed, incorrect file contents")

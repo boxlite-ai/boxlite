@@ -75,6 +75,8 @@ def verify(archive, installed):
 
 
 def execute(*args, **kwargs):
+    if args[0] == "guestfish" and kwargs.pop("session", False):
+        return host_disk.session(args[1], kwargs["cwd"])
     if args[0] not in ("gcloud", "docker"):
         return subprocess.run(args, check=True, timeout=3600, text=True, **kwargs)
     # The CLI echoes registry, project and bucket identifiers, even on success.
@@ -136,6 +138,9 @@ sync
 
 
 def build(binary, folder, spec, tag, sha, *, offline=False):
+    base = Path(os.environ["CP_BASE_RAW"])
+    if base.is_symlink() or not base.is_file() or binary.is_symlink() or not binary.is_file():
+        raise ValueError("expected regular disk and Runner inputs")
     project = match("[a-z0-9-]+", spec["image_project"])
     prefix = "gs://" + match("[a-z0-9.-]+", spec["bucket"]) + "/releases/" + tag
     mock = "mock_tag" in spec
@@ -152,7 +157,6 @@ def build(binary, folder, spec, tag, sha, *, offline=False):
         # Runtime pins can change with an unchanged Runner binary.
         key = native_image.encode([tag, sha, digest(binary), extra["build_sha256"]])
         suffix = hashlib.sha256(key).hexdigest()[:20]
-    base = Path(os.environ["CP_BASE_RAW"])
     archive = folder / "runner-next.tar.gz"
     package(binary, archive)
     with tempfile.TemporaryDirectory(dir=folder) as work:
@@ -163,14 +167,17 @@ def build(binary, folder, spec, tag, sha, *, offline=False):
         shutil.copyfile(binary, raw.parent / "runner-next")
         if mock:
             install_mock(raw.parent, project)
+            execute("guestfish", "--ro", "-a", "disk.raw", "-i", "download",
+                    "/opt/boxlite/bin/runner-next", "verified", cwd=work)
+            binary_digest = verify(archive, raw.parent / "verified")
         else:
-            native_image.install(raw.parent, manifest, execute)
-        execute("guestfish", "--ro", "-a", "disk.raw", "-i", "download",
-                "/opt/boxlite/bin/runner-next", "verified", cwd=work)
-        binary_digest = verify(archive, raw.parent / "verified")
-        if options:
-            host_disk.verify(raw.parent, execute)
-        if not mock:
+            files, modes = native_image.install(raw.parent, manifest, execute)
+            with execute("guestfish", "--ro", cwd=raw.parent, session=True) as read:
+                native_image.verify(read, files, modes)
+                read("download /opt/boxlite/bin/runner-next verified")
+                binary_digest = verify(archive, raw.parent / "verified")
+                if options:
+                    host_disk.verify(raw.parent, execute, read)
             extra["image_digest"] = "sha256:" + digest(raw)
         if offline:
             execute("tar", "-Sczf", folder / "system.tar.gz", "-C", raw.parent, "disk.raw")

@@ -2,11 +2,12 @@
 name = "cp-api"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.94"
 license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+const_format.workspace = true
 cp-gce.workspace = true
 cp-contracts.workspace = true
 cp-common.workspace = true

@@ -205,6 +205,31 @@ class Management(TestCase):
                 with self.assertRaises(ValueError):
                     management.login_uid()
 
+    def test_parallel_reads_propagate_identity_and_do_not_cache_failures(self):
+        from threading import Barrier
+        from types import SimpleNamespace
+        args = SimpleNamespace(env="ultra", region=None, command="status", component=None)
+        self.attach()
+        with patch.dict(os.environ, self.env), management.session(args) as (ctx, _):
+            barrier = Barrier(2, timeout=5)
+
+            def inspect(key):
+                self.assertTrue(isolation.managed())
+                self.assertEqual(isolation.management.get(), ctx.actor)
+                barrier.wait()
+                return key
+
+            keys = ["gke", "network"]
+            self.assertEqual(run.stack_reads(keys, inspect), {k: k for k in keys})
+            with self.assertRaisesRegex(ValueError, "stack drift"):
+                run.stack_reads(keys, self.fail_read)
+            self.assertEqual(run.stack_reads(keys, inspect), {k: k for k in keys})
+
+    @staticmethod
+    def fail_read(key):
+        if key == "gke":
+            raise ValueError("stack drift")
+
     def test_engine_uses_gke_impersonation_and_holds_initial_candidate(self):
         from release import engine, targets
         self.attach()
@@ -215,7 +240,9 @@ class Management(TestCase):
         def inspect(req, client, folder):
             self.assertEqual(client.env, "ultra")
             self.assertEqual(run.read("ultra", "network")["network_id"], f"projects/{mac.PROJECT}/global/networks/ultra")
-            config = json.loads(Path(os.environ["KUBECONFIG"]).read_text())
+            kube = Path(os.environ["KUBECONFIG"])
+            self.assertEqual(kube.parent, Path(os.environ["CLOUDSDK_CONFIG"]))
+            config = json.loads(kube.read_text())
             plugin = config["users"][0]["user"]["exec"]
             self.assertEqual(plugin["command"], "gke-gcloud-auth-plugin")
             self.assertEqual(plugin["env"], [dict(name="CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT",

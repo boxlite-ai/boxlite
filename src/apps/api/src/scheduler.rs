@@ -5,7 +5,7 @@ mod score;
 
 use crate::{
     Action, ResultOf,
-    middleware::trace_create_io,
+    middleware::CreateIo,
     now,
     store::{
         capacity::CapacityStore,
@@ -125,7 +125,7 @@ impl Scheduler {
         if let Some(saved) = self.operations.schedule(op, Some(target)).await? {
             return Ok(Placement::Replay(saved.replay(&op.org, &op.hash)));
         }
-        trace_create_io("api.bind_runner", self.bind_runner(op)).await
+        CreateIo::start("api.bind_runner").finish(self.bind_runner(op).await)
     }
 
     async fn bind_runner(&self, op: &mut Operation) -> ResultOf<Placement> {

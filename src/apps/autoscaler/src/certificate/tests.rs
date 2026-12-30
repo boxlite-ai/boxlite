@@ -183,7 +183,8 @@ async fn bootstrap() -> Result<()> {
     );
     let admin = Database::connect(&url, &Default::default()).await?;
     let schema = format!("issuer_{}", Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+    // Schema identifiers cannot be bound. The suffix is a local UUID in hex.
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(admin.pool())
         .await?;
     local
@@ -291,7 +292,7 @@ async fn bootstrap() -> Result<()> {
     assert!(matches!(issue(&second).await, Err(Status::FORBIDDEN)));
     db.close().await?;
     second.close().await?;
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(admin.pool())
         .await?;
     admin.close().await?;

@@ -89,6 +89,21 @@ def _finish(get, claim, op, receipt):
 
 def publish(archive, project, name, uri, region, folder, execute, upload):
     """Guard both the Linux builder and the separate packed-disk publisher."""
+    checksum = candidate.digest(archive)
+
+    def transfer():
+        try:
+            upload(archive, uri)
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            # The upload might have completed. Require exact content before proceeding.
+            pass
+        return _verify_source(execute, uri, checksum)
+
+    return import_verified(project, name, uri, region, folder, execute, checksum, transfer)
+
+
+def import_verified(project, name, uri, region, folder, execute, checksum, transfer):
+    """Claim the upload before transfer and pin the verified generation before insert."""
     if (project != candidate.ULTRA_PROJECT or not re.fullmatch(r"ultra-runner-(next|data)-[a-f0-9]{20}", name)
             or not re.fullmatch(r"gs://ultra-(?!mock-)[a-z0-9-]+/releases/[a-zA-Z0-9.-]+/" + name + r"\.tar\.gz", uri)):
         raise ValueError("unexpected ultra image destination")
@@ -96,7 +111,7 @@ def publish(archive, project, name, uri, region, folder, execute, upload):
     source = "https://storage.googleapis.com/" + uri.removeprefix("gs://")
     target = f"projects/{project}/global/images/{name}"
     root = f"https://compute.googleapis.com/compute/v1/projects/{project}/global/"
-    checksum = candidate.digest(archive)
+    candidate.match(candidate.HASH, checksum)
     system = name.startswith("ultra-runner-next-")
     body = dict(name=name, sourceType="RAW", rawDisk=dict(source=source), storageLocations=[region])
     if system:
@@ -104,12 +119,7 @@ def publish(archive, project, name, uri, region, folder, execute, upload):
     claim = dict(request=str(uuid.uuid4()), target=target, source=source, checksum=checksum, body=body)
     _save(folder / (name + ".upload.json"), claim)
 
-    try:
-        upload(archive, uri)
-    except (OSError, RuntimeError, subprocess.SubprocessError):
-        # The upload might have completed. Require exact content before proceeding.
-        pass
-    claim["generation"] = _verify_source(execute, uri, checksum)
+    claim["generation"] = candidate.match("[1-9][0-9]*", transfer())
     _save(folder / (name + ".insert.json"), claim)
     token = runner_clients.access_token()
 

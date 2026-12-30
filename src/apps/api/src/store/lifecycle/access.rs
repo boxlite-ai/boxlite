@@ -72,9 +72,13 @@ impl LifecycleStore {
         id: &str,
         write: bool,
     ) -> ResultOf<Authorization> {
-        let (principal, key, org, verified) = match credential {
+        let (query, key, org, verified) = match credential {
             BoxCredential::ApiKeyDigest(hash) => (
-                format!("WITH requested AS (SELECT $5::text::uuid AS org), {PRINCIPAL}"),
+                const_format::concatcp!(
+                    "WITH requested AS (SELECT $5::text::uuid AS org), ",
+                    PRINCIPAL,
+                    LOOKUP
+                ),
                 hash,
                 org,
                 None,
@@ -86,7 +90,7 @@ impl LifecycleStore {
                 }
                 who.org_id = current.to_string();
                 (
-                    VERIFIED.to_owned(),
+                    const_format::concatcp!(VERIFIED, LOOKUP),
                     who.caller_id.clone(),
                     Some(current),
                     Some(who),
@@ -94,7 +98,7 @@ impl LifecycleStore {
             }
         };
         let deadline = Accounts::deadline();
-        let rows = sqlx::query(&format!("{principal}{LOOKUP}"))
+        let rows = sqlx::query(query)
             .bind(key)
             .bind(id)
             .bind(&self.region)

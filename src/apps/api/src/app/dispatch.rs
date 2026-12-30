@@ -1,7 +1,7 @@
 use super::boxes::Core;
 use crate::{
     Action, ApiError, INVALID, ResultOf, UNKNOWN,
-    middleware::{create_stage, finish_stage, trace_create_io, trace_stage},
+    middleware::{CreateIo, create_stage, finish_stage, trace_stage},
     now,
     scheduler::Placement,
     store::{
@@ -17,7 +17,7 @@ use cp_contracts::dispatch::{
     operation_submission::Payload,
 };
 use serde_json::Value;
-use std::time::Duration;
+use std::{pin::pin, time::Duration};
 
 impl Operation {
     pub(super) fn submit(
@@ -160,7 +160,9 @@ impl Core {
     ) -> ResultOf<Value> {
         let budget = Duration::from_millis(op.deadline.saturating_sub(now()));
         let run = async {
-            let host = match trace_stage("api.schedule", self.scheduler.bind(op)).await {
+            // Keep large futures in place as they enter the tracing scope.
+            let placement = trace_stage("api.schedule", pin!(self.scheduler.bind(op))).await;
+            let host = match placement {
                 Ok(Placement::Bound(host)) => host,
                 Ok(Placement::Replay(reply)) => return reply,
                 Ok(Placement::Unavailable) => return self.reject_unplaced(op, NO_CAPACITY).await,
@@ -192,7 +194,7 @@ impl Core {
             }
             trace_stage(
                 "api.commit_result",
-                self.complete(op, &host, delivery.progress, &delivery.events, true),
+                pin!(self.complete(op, &host, delivery.progress, &delivery.events, true)),
             )
             .await
         };
@@ -324,20 +326,21 @@ impl Core {
         events: &[CapacityEvent],
         wait: bool,
     ) -> ResultOf<Value> {
-        let result = trace_create_io(
-            "api.sync_capacity",
-            self.account(op, host, progress, events, wait),
-        )
-        .await?;
+        let result = CreateIo::start("api.sync_capacity")
+            .finish(self.account(op, host, progress, events, wait).await)?;
         op.set_response(&result)?;
-        let superseded = if op.action == Action::Create {
-            let saved = self.lifecycle.commit_creation(op, &result).await?;
+        let saved = if op.action == Action::Create {
+            self.lifecycle.commit_creation(op, &result).await?
+        } else {
+            self.lifecycle.commit_change(op, &result).await?;
+            None
+        };
+        let superseded = if let Some(saved) = saved {
             if saved.result.box_id != op.box_id {
                 return self.quarantine(op, saved, &result).await;
             }
             saved.superseded
         } else {
-            self.lifecycle.commit_change(op, &result).await?;
             false
         };
         self.deliver(op, &result, superseded).await
@@ -365,7 +368,7 @@ impl Core {
         if op.status == 204 {
             self.ops.release(op).await?;
         }
-        trace_create_io("api.save_reply", self.ops.save(op, Phase::Confirming)).await?;
+        CreateIo::start("api.save_reply").finish(self.ops.save(op, Phase::Confirming).await)?;
         op.replay(&op.org, &op.hash)
     }
 }

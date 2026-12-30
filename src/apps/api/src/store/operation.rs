@@ -3,8 +3,7 @@ use super::{
     quota::{Denial, Quota, Refresh, Settlement},
 };
 use crate::{
-    Action, ApiError, CONFLICT, INVALID, ResultOf, UNAVAILABLE, UNKNOWN,
-    middleware::trace_create_io, now,
+    Action, ApiError, CONFLICT, INVALID, ResultOf, UNAVAILABLE, UNKNOWN, middleware::CreateIo, now,
 };
 use cp_contracts::{
     redis::{HashRecord, Key},
@@ -357,7 +356,7 @@ impl OperationStore {
                 .await
                 .map_err(Denial::error)?;
         }
-        trace_create_io("api.quota", self.persist(op, phase, target)).await
+        CreateIo::start("api.quota").finish(self.persist(op, phase, target).await)
     }
 
     pub async fn save(&self, op: &mut Operation, phase: Phase) -> ResultOf<()> {

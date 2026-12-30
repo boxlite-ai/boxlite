@@ -84,20 +84,25 @@ pub(crate) async fn trace_stage<T>(
     finish_stage(scoped.take_value().flatten(), result)
 }
 
-pub(crate) async fn trace_create_io<T>(
-    name: &'static str,
-    work: impl Future<Output = ResultOf<T>>,
-) -> ResultOf<T> {
-    let span = create_stage(name);
-    let result = work.await;
-    if let Some(span) = span {
-        span.finish(
-            result
-                .as_ref()
-                .map_or_else(|e| http_outcome(e.status), |_| Outcome::Ok),
-        );
+// Keep the I/O future in its caller. Wrapping it in another async function
+// grows the shared lifecycle request stack even when tracing is off.
+pub(crate) struct CreateIo(Option<Span>);
+
+impl CreateIo {
+    pub(crate) fn start(name: &'static str) -> Self {
+        Self(create_stage(name))
     }
-    result
+
+    pub(crate) fn finish<T>(self, result: ResultOf<T>) -> ResultOf<T> {
+        if let Some(span) = self.0 {
+            span.finish(
+                result
+                    .as_ref()
+                    .map_or_else(|e| http_outcome(e.status), |_| Outcome::Ok),
+            );
+        }
+        result
+    }
 }
 
 fn http_outcome(status: u16) -> Outcome {
@@ -229,11 +234,8 @@ async fn dispatch<B: Backend>(
         .and_then(|v| v.strip_prefix("Bearer "))
         .filter(|v| !v.is_empty() && !v.contains(char::is_whitespace) && headers.next().is_none())
         .ok_or(ApiError::new(401, "unauthorized"))?;
-    let who = trace_create_io(
-        "api.authenticate",
-        state.backend.authenticate(token.to_owned()),
-    )
-    .await?;
+    let who = CreateIo::start("api.authenticate")
+        .finish(state.backend.authenticate(token.to_owned()).await)?;
     if who.org_id.is_empty() || who.caller_id.is_empty() {
         return Err(ApiError::new(403, "forbidden"));
     }

@@ -119,6 +119,46 @@ class Manual(NativeInputs, TestCase):
     def publish(self, expected=0, folder="receipt"):
         return self.invoke(self.inputs + ["--output-dir", str(self.root / folder)], expected)
 
+    def api_only(self):
+        base = self.publish()
+        self.version = "manual-v1.2.4"
+        self.writes.clear()
+        self.spec["programs"] = {"api": self.spec["programs"]["api"]}
+        os.environ.pop("CP_BASE_RAW")
+        os.environ.pop("CP_NATIVE_RUNTIME_DIR")
+        return ["publish-api", "--version", self.version, "--base-version", base["tag"],
+                "--base-sha256", base["sha256"], "--spec", str(self.args.spec),
+                "--api", str(self.api), "--output-dir", str(self.root / "api-only")]
+
+    def test_api_only_keeps_the_runner_package_and_needs_no_disk_inputs(self):
+        args = self.api_only()
+        with patch.object(images, "build", side_effect=AssertionError("unexpected disk build")):
+            self.assertFalse(self.invoke([*args, "--preflight"])["published"])
+            self.assertFalse(self.writes)
+            result = self.invoke(args)
+        self.assertEqual(self.writes, ["build-claim.json", "docker", "release-candidate.json"])
+        new = json.loads((self.root / "api-only/release-candidate.json").read_bytes())
+        old = json.loads((self.root / "receipt/release-candidate.json").read_bytes())
+        self.assertEqual(old["runner_next"], new["runner_next"])
+        self.assertEqual(old["images"]["autoscaler"], new["images"]["autoscaler"])
+        self.assertTrue(self.invoke(["verify", "--version", self.version, "--sha256", result["sha256"]])["published"])
+        new["runner_next"]["system_image"]["id"] = "23"
+        with self.assertRaises(ValueError):
+            candidate.check_api_base(new, old)
+
+    def test_api_only_blocks_drift_before_claim(self):
+        args = self.api_only()
+        for key, value in [("template_version", "new"), ("runtime", "v2"),
+                           ("compatibility", {"minimum": "v3"}), ("base_raw_sha256", "a"*64)]:
+            with patch.dict(self.spec, {key: value}):
+                self.invoke(args, 3)
+        self.invoke([*args, "--base-data-location", "us"], 3)
+        self.invoke([*args, "--base-sha256", "f"*64], 3)
+        with patch.object(candidate, "snapshots", return_value=({}, {})):
+            self.invoke(args, 3)
+        self.assertFalse(self.writes)
+        self.assertFalse((self.root / "api-only").exists())
+
     def test_publish_then_managed_download_and_duplicate_rejection(self):
         result = self.publish()
         self.assertTrue(result["published"])
@@ -149,6 +189,59 @@ class Manual(NativeInputs, TestCase):
         self.timeout = "build-claim.json"
         self.publish(5)
         self.assertEqual(self.writes, ["build-claim.json"])
+
+    def test_legacy_location_is_explicit_and_never_applies_to_the_system_disk(self):
+        image = self.image
+
+        def legacy(name):
+            info = image(name)
+            if name == "ultra-data":
+                info["storageLocations"] = ["us"]
+            return info
+
+        with patch.object(self, "image", side_effect=legacy):
+            args = [*self.inputs, "--base-data-location", "us"]
+            self.invoke([*self.inputs, "--preflight"], 3)
+            self.invoke([*args, "--preflight"])
+            with patch.dict(self.spec["data_image"], id="99"):
+                self.invoke([*args, "--preflight"], 3)
+            with patch.dict(self.spec, data_image=None):
+                self.invoke([*args, "--preflight"], 3)
+            self.assertFalse(self.writes)
+            result = self.invoke([*args, "--output-dir", str(self.root / "legacy")])
+            self.assertTrue(result["published"])
+            verify = ["verify", "--version", self.version, "--sha256", result["sha256"]]
+            self.invoke(verify, 3)
+            self.assertTrue(self.invoke([*verify, "--base-data-location", "us"])["published"])
+
+    def test_management_job_import_uses_only_the_verified_cloud_generation(self):
+        folder = self.root / "assembled"
+        result = self.invoke(["pack", *self.inputs[1:], "--output-dir", str(folder)])
+        receipt = (folder / "pack.json").read_bytes()
+        args = self.inputs + ["--pack-job", "job", "--management-generation", "generation",
+                              "--pack-sha256", result["sha256"]]
+        with patch("release.direct_pack.ManagementJob") as job:
+            job.return_value.receipt.return_value = receipt
+            self.invoke([*args, "--preflight"])
+            os.environ.pop("CP_BASE_RAW")
+            self.invoke([*self.inputs, "--check-only"], 3)
+            self.invoke([*args, "--preflight"])
+            with patch.dict(self.spec, base_raw_sha256="f"*64):
+                self.invoke([*args, "--preflight"], 3)
+            job.return_value.transfer.assert_not_called()
+            self.assertFalse(self.writes)
+            job.return_value.receipt.return_value = receipt + b" "
+            self.invoke([*args, "--preflight"], 3)
+            self.assertFalse(self.writes)
+            job.return_value.receipt.return_value = receipt
+            job.return_value.transfer.return_value = "17"
+            self.assertTrue(self.invoke([*args, "--output-dir", str(self.root / "direct")])["published"])
+            job.return_value.transfer.assert_called_once()
+            uri, metadata, digest = job.return_value.transfer.call_args.args
+            self.assertEqual(metadata, receipt)
+            self.assertEqual(digest, candidate.digest(folder / "system.tar.gz"))
+            self.assertNotIn(uri, self.objects)
+            self.assertEqual(self.writes.count("runner-next.tar.gz"), 1)
 
     def test_offline_management_pack_then_workstation_publish(self):
         for reuse in (True, False):

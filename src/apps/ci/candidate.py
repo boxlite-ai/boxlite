@@ -103,7 +103,7 @@ def git(*args):
     return subprocess.check_output(["git", *args], text=True).strip()
 
 
-def ultra_native(spec):
+def ultra_native(spec, *, trust=None):
     """Constrain all write destinations before building or pushing the first image."""
     project = candidate.match(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", candidate.ULTRA_PROJECT)
     bucket = candidate.match(r"ultra-(?!mock-)[a-z0-9](?:[a-z0-9-]{0,55}[a-z0-9])?",
@@ -115,11 +115,11 @@ def ultra_native(spec):
     if spec.get("data_image"):
         candidate.match(rf"projects/{re.escape(project)}/global/images/ultra-(?!mock-)[a-z0-9-]+",
                         spec["data_image"]["path"])
-    native_image.manifest(spec)
+    native_image.manifest(spec, trust=trust)
 
 
-def native_inputs(spec, evidence):
-    ultra_native(spec)
+def native_inputs(spec, evidence, *, trust=None):
+    ultra_native(spec, trust=trust)
     if "mock_tag" in spec or set(spec["upstream_images"]) != {"envoy", "otel-collector", "hyperdx"}:
         raise ValueError("unexpected native image inputs")
     candidate.match(r"[a-z0-9-]+", spec["template_version"])
