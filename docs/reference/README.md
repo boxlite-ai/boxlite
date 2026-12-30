@@ -109,6 +109,10 @@ await box.exec_sync("ls", ["-l"], None, "nobody", 10.0)
 await box.exec("ls", ["-l"], None, user="nobody", timeout_secs=10.0, sync=True)
 ```
 
+**The first argument of `SyncBox` is named `cmd`.** Replace
+`box.exec_sync(command="ls")` with `box.exec(cmd="ls", sync=True)`, or pass it
+by position. The async `Box` keeps `command`.
+
 Limits, defaults, results and error codes stay the same. See
 [C synchronous execution](c/README.md#synchronous-execution) for the C handle's
 rules.

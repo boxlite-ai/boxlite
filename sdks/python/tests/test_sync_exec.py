@@ -747,3 +747,39 @@ class TestSyncExecOverRest:
             req for req in requests if req[0] == "POST" and req[1].endswith("/exec")
         ]
         assert exec_requests == []
+
+    @pytest.mark.parametrize(
+        ("options", "expected"),
+        [
+            ({}, {}),
+            (
+                {"user": "1000", "timeout_secs": 2.5, "cwd": "/srv"},
+                {"user": "1000", "timeout_seconds": 2.5, "working_dir": "/srv"},
+            ),
+        ],
+    )
+    def test_sync_box_exec_streams_and_sends_only_the_options_given(
+        self, rest_server, options, expected
+    ):
+        pytest.importorskip("greenlet")
+        from boxlite.sync_api._execution import SyncExecution
+
+        url, replies, requests = rest_server
+        replies[("POST", f"/v1/boxes/{BOX_ID}/exec")] = (
+            201,
+            {"execution_id": "exec-stream-1"},
+        )
+
+        with boxlite.SyncBoxlite.rest(boxlite.BoxliteRestOptions(url=url)) as rt:
+            sync_box = rt.get(BOX_ID)
+            assert sync_box is not None
+            execution = sync_box.exec("ls", ["-l"], [("K", "V")], **options)
+
+        assert isinstance(execution, SyncExecution)
+        bodies = [
+            json.loads(body)
+            for method, path, body in requests
+            if method == "POST" and path.endswith("/exec")
+        ]
+        base = {"command": "ls", "args": ["-l"], "env": {"K": "V"}, "tty": False}
+        assert bodies == [{**base, **expected}]
