@@ -75,6 +75,7 @@ fn catalog_keys_match_the_dashboard() {
 #[ignore = "requires isolated PostgreSQL and Redis"]
 async fn curated_pins_survive_replica_changes_and_never_cross_runners()
 -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::atomic::Ordering::Relaxed;
     let url = std::env::var("CP_DATABASE_URL")?;
     let kv = std::env::var("CP_VALKEY_URL")?;
     for endpoint in [&url, &kv] {
@@ -100,24 +101,70 @@ async fn curated_pins_survive_replica_changes_and_never_cross_runners()
     let image = first.resolve("tenant-a", "tools").await?;
     let a = format!("sha256:{}", "a".repeat(64));
     let b = format!("sha256:{}", "b".repeat(64));
-    assert_eq!(second.for_runner("one", &image).await?, image.reference);
+    let read = || second.for_runner("one", &image);
+    let (left, right) = tokio::try_join!(read(), read())?;
+    assert_eq!(left, image.reference);
+    assert_eq!(right, image.reference);
+    assert_eq!(second.pin_reads.load(Relaxed), 1);
     first.recorded("tenant-a", "one", &image, &a);
     first.cache.invalidations.close();
     first.cache.invalidations.wait().await;
-    second.recorded("tenant-b", "one", &image, &b);
-    assert_eq!(
-        second.for_runner("one", &image).await?,
-        format!("example.com/team/tools@{a}")
-    );
-    assert_eq!(second.for_runner("two", &image).await?, image.reference);
+    // A miss has no negative TTL. The pair shares a fresh read while another
+    // Runner and a rotated reference each need their own.
+    let rotated = replica("v2").resolve("tenant-a", "tools").await?;
+    let (left, right, other, new_tag) = tokio::try_join!(
+        read(),
+        read(),
+        second.for_runner("two", &image),
+        second.for_runner("one", &rotated)
+    )?;
+    assert_eq!(left, format!("example.com/team/tools@{a}"));
+    assert_eq!(right, left);
+    assert_eq!(other, image.reference);
+    assert_eq!(new_tag, rotated.reference);
+    assert_eq!(second.pin_reads.load(Relaxed), 4);
+    let peer = replica("v1");
+    peer.recorded("tenant-b", "one", &image, &b);
+    peer.cache.invalidations.wait().await;
+    assert_eq!(peer.for_runner("one", &image).await?, left);
+
+    // A background publication during a cancelled lookup wins before the
+    // waiter takes over. No additional HGET is needed.
+    let key = format!("two\n{}", image.reference);
+    let mut pending = Box::pin(second.pin_lookups.run(key, std::future::pending()));
+    assert!(futures::poll!(&mut pending).is_pending());
+    let mut waiter = Box::pin(second.for_runner("two", &image));
+    assert!(futures::poll!(&mut waiter).is_pending());
     second.recorded("tenant-b", "two", &image, &b);
     second.cache.invalidations.wait().await;
+    drop(pending);
+    assert_eq!(waiter.await?, format!("example.com/team/tools@{b}"));
+    assert_eq!(second.pin_reads.load(Relaxed), 4);
     assert_eq!(
         first.for_runner("two", &image).await?,
         format!("example.com/team/tools@{b}")
     );
-    let rotated = replica("v2").resolve("tenant-a", "tools").await?;
-    assert_eq!(second.for_runner("one", &rotated).await?, rotated.reference);
+    let pins = cache.key(Key::CuratedPins("one"))?;
+    let put = |digest: &str| {
+        redis::cmd("HSET")
+            .arg(&pins)
+            .arg(&rotated.reference)
+            .arg(digest)
+            .clone()
+    };
+    valkey
+        .pipeline(vec![put("invalid")], cp_valkey::Effect::Write)
+        .await?;
+    let retry = || second.for_runner("one", &rotated);
+    let (left, right) = tokio::join!(retry(), retry());
+    assert_eq!(left.unwrap_err().status, 503);
+    assert_eq!(right.unwrap_err().status, 503);
+    assert_eq!(second.pin_reads.load(Relaxed), 5);
+    valkey
+        .pipeline(vec![put(&b)], cp_valkey::Effect::Write)
+        .await?;
+    assert_eq!(retry().await?, format!("example.com/team/tools@{b}"));
+    assert_eq!(second.pin_reads.load(Relaxed), 6);
     valkey.close().await?;
     first.recorded("tenant-a", "offline", &image, &a);
     first.cache.invalidations.wait().await;
@@ -125,6 +172,7 @@ async fn curated_pins_survive_replica_changes_and_never_cross_runners()
         second.for_runner("one", &image).await?,
         format!("example.com/team/tools@{a}")
     );
+    assert_eq!(second.pin_reads.load(Relaxed), 6);
     db.close().await?;
     Ok(())
 }
@@ -199,6 +247,9 @@ pub(crate) struct Images {
     curated: Vec<(String, String)>,
     catalogs: Mutex<Entries<SharedCatalog>>,
     pins: Pins,
+    pin_lookups: Flights<String, Option<String>>,
+    #[cfg(test)]
+    pin_reads: std::sync::atomic::AtomicUsize,
 }
 
 impl Images {
@@ -209,6 +260,9 @@ impl Images {
             curated,
             catalogs: Default::default(),
             pins: Default::default(),
+            pin_lookups: Default::default(),
+            #[cfg(test)]
+            pin_reads: Default::default(),
         }
     }
 
@@ -358,15 +412,31 @@ impl Images {
         let digest = if let Some(pin) = pin {
             pin
         } else {
-            let pins = self.cache.key(Key::CuratedPins(runner))?;
-            let Some(d) = self
-                .cache
-                .read::<Option<String>>(redis::cmd("HGET").arg(pins).arg(r))
-                .await?
-            else {
+            let digest = self
+                .pin_lookups
+                .run(key.clone(), async {
+                    // A previous reader or the asynchronous first-write-wins
+                    // callback may have filled the cache before we took over.
+                    if let Some(pin) = self.pins.lock().unwrap().pin(&key) {
+                        return Ok(Some(pin.clone()));
+                    }
+                    let pins = self.cache.key(Key::CuratedPins(runner))?;
+                    #[cfg(test)]
+                    self.pin_reads
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let digest = self
+                        .cache
+                        .read::<Option<String>>(redis::cmd("HGET").arg(pins).arg(r))
+                        .await?;
+                    if let Some(d) = &digest {
+                        Self::cache_pin(&self.pins, key, d)?;
+                    }
+                    Ok(digest)
+                })
+                .await?;
+            let Some(d) = digest else {
                 return Ok(r.clone());
             };
-            Self::cache_pin(&self.pins, key, &d)?;
             d
         };
         let parsed = parse(r)?;

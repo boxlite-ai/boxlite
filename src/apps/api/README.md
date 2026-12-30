@@ -613,6 +613,9 @@ Curated images do not consume organization quota. After scheduling, the
 API looks up the selected Runner's first successful digest for the exact
 configured reference. The shared pin is first-write-wins. Each replica
 caches positive results for six hours; a miss sends the configured tag.
+Concurrent local misses for the same Runner and exact reference share one
+Valkey read. An empty result or error is shared only during that read.
+If the reader is cancelled, a waiter rechecks the local pin before retrying.
 Pin writes and catalog notifications drain on shutdown. Neither delays a
 committed reply. Until a write succeeds, another Create can still send the
 tag and query the registry.
