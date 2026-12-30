@@ -2043,6 +2043,19 @@ Only after both cleanups succeed can the next drain cycle start a fresh
 operation. It prefers compatible Runners that have not recently rolled back
 this Box version. If B is the only candidate, it can be selected again.
 
+Set `MAX_CONCURRENT_MIGRATIONS_PER_RUNNER` to the same positive integer on
+every API dispatcher (default 2). Each Runner shares its limit across
+pending and in-progress disk exports and imports. With two exports on A,
+a third waits in its migration row without a job or a running timeout.
+An unassigned import can use another eligible target. A retry waits for its
+pinned target. Probes, rollback, discard and ordinary jobs bypass this limit.
+
+Stop events and scheduled scans use the same admission check. Only migration
+dispatchers take the per-Runner advisory lock. If busy, they defer the transfer.
+The transaction releases the lock before Runner notification. A terminal job
+frees capacity even if a timed-out transfer is still doing physical I/O.
+Verify all dispatchers have upgraded before relying on the limit.
+
 The migration worker checks pending exports and imports every ten seconds.
 It skips retries for one minute when a source cannot start capture, no
 compatible target is available, or all target checks are in backoff.

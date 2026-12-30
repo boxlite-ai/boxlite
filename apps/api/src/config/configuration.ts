@@ -847,6 +847,11 @@ const configuration = {
   },
   cronTimeZone: process.env.CRON_TIMEZONE,
   maxConcurrentBackupsPerRunner: parseInt(process.env.MAX_CONCURRENT_BACKUPS_PER_RUNNER || '6', 10),
+  maxConcurrentMigrationsPerRunner: requiredCount(
+    process.env.MAX_CONCURRENT_MIGRATIONS_PER_RUNNER,
+    2,
+    'MAX_CONCURRENT_MIGRATIONS_PER_RUNNER',
+  ),
   webhook: {
     authToken: process.env.SVIX_AUTH_TOKEN?.trim(),
     serverUrl: process.env.SVIX_SERVER_URL,

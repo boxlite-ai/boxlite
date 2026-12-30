@@ -54,6 +54,7 @@ import {
 } from '../utils/runner-migration'
 
 const NO_TARGET = 'No compatible target runner'
+const TRANSFER_BUSY = 'Waiting for migration capacity on the runner'
 
 interface Dispatch {
   type: JobType
@@ -98,6 +99,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
     const state = In([State.PENDING_EXPORT, State.PENDING_IMPORT])
     await this.sweep([
       { state, blockReason: IsNull() },
+      { state: State.PENDING_EXPORT, blockReason: TRANSFER_BUSY },
       { state, checkedAt: LessThanOrEqual(new Date(Date.now() - 60_000)) },
       { state: State.PENDING_EXPORT, exportJobId: Not(IsNull()) },
       { state: State.PENDING_IMPORT, blockReason: Not(In([NO_TARGET, AGENT_BLOCK])) },
@@ -125,6 +127,30 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
         this.logger.error(`Migration ${row.operationId} for Box ${row.boxId} could not advance`, error)
       }
     }
+  }
+
+  private async fullRunners(em: EntityManager, ids: string[]): Promise<Set<string>> {
+    // Probes use the same job types but never own a migration's active job.
+    const rows = await em.query<{ runnerId: string }[]>(
+      `SELECT j."runnerId" FROM job j
+       JOIN box_migration m ON m."boxId" = j."resourceId" AND m."activeJobId" = j.id
+       WHERE j."runnerId" = ANY($1::varchar[]) AND j."resourceType" = 'BACKUP'
+         AND j.type IN ('EXPORT_BOX', 'IMPORT_BOX') AND j.status IN ('PENDING', 'IN_PROGRESS')
+       GROUP BY j."runnerId" HAVING count(*) >= $2`,
+      [ids, this.config.get('maxConcurrentMigrationsPerRunner')],
+    )
+    return new Set(rows.map((row) => row.runnerId))
+  }
+
+  private async admitTransfer(em: EntityManager, m: BoxMigration, runnerId: string): Promise<boolean> {
+    const [lock] = await em.query<{ acquired: boolean }[]>(
+      'SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS acquired',
+      [`migration-dispatch:${runnerId}`],
+    )
+    // A separate READ COMMITTED statement sees the previous dispatcher's commit.
+    if (lock.acquired && !(await this.fullRunners(em, [runnerId])).has(runnerId)) return true
+    m.blockReason = TRANSFER_BUSY
+    return false
   }
 
   private async chooseTarget(row: BoxMigration, runners: Runner[]): Promise<string | null> {
@@ -219,11 +245,20 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
     // opening the transaction, then recheck the chosen runner under its lock.
     let candidates: string[] = []
     if (!row.activeJobId && !row.runnerId && row.state === State.PENDING_IMPORT && row.box) {
-      const runners = await this.runnerService.findAvailableRunners(migrationTargets(row.box))
+      let runners = await this.runnerService.findAvailableRunners(migrationTargets(row.box))
+      if (runners.length > 1) {
+        const full = await this.fullRunners(
+          this.dataSource.manager,
+          runners.map((runner) => runner.id),
+        )
+        // Keep probes eligible when every destination is busy. Admission rechecks capacity.
+        const available = runners.filter((runner) => !full.has(runner.id))
+        if (available.length) runners = available
+      }
       const preferred = await this.chooseTarget(row, runners)
       if (preferred) candidates = [preferred, ...runners.map((r) => r.id).filter((id) => id !== preferred)]
     }
-    const next = await this.dataSource.transaction(async (em) => {
+    const next = await this.dataSource.transaction('READ COMMITTED', async (em) => {
       const locked = await lockMigration(em, row.boxId, 'skip_locked')
       if (!locked || locked.migration.operationId !== row.operationId || locked.migration.state !== row.state) return
       const { box, migration: m, undisturbed } = locked
@@ -324,6 +359,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
       const prefix = this.config.get('checkpoint.archivePrefix')
       m.blockReason = exportBlockReason(box, source, prefix)
       if (!m.blockReason) {
+        if (!(await this.admitTransfer(em, m, m.sourceRunnerId))) return null
         m.arcPath = `${prefix}migrations/${box.organizationId}/${m.operationId}/archive.boxlite`
         return {
           type: JobType.EXPORT_BOX,
@@ -375,6 +411,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
         },
       }
     }
+    if (!(await this.admitTransfer(em, m, pinned))) return null
     if (!m.runnerId) {
       const checkpoint =
         (await em.findOneBy(BoxCheckpointState, { boxId: box.id })) ?? em.create(BoxCheckpointState, { boxId: box.id })

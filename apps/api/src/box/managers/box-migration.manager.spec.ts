@@ -38,7 +38,7 @@ function sourceBox() {
   const em = {
     findOne: async (type: unknown) => (type === Box ? box : type === Runner ? source : m),
     createQueryBuilder: () => builder,
-    query: jest.fn(),
+    query: jest.fn(async (sql: string) => (sql.includes('pg_try_advisory_xact_lock') ? [{ acquired: true }] : [])),
     save: jest.fn(),
     delete: jest.fn(),
     update: jest.fn(),
@@ -46,7 +46,7 @@ function sourceBox() {
   }
   const db = {
     getRepository: () => ({ find: async () => [m] }),
-    transaction: <T>(run: (manager: typeof em) => Promise<T>) => run(em),
+    transaction: <T>(_isolation: string, run: (manager: typeof em) => Promise<T>) => run(em),
   }
   const jobs = { createJob: jest.fn(async () => ({ id: 'export', runnerId: 'a' })), notifyRunner: jest.fn() }
   const receiver = { handleJobCompletion: jest.fn() }

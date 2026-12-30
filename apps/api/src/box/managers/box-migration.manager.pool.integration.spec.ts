@@ -35,6 +35,7 @@ import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxMigrationState } from '../enums/box-migration-state.enum'
 import { BoxState } from '../enums/box-state.enum'
 import { JobType } from '../enums/job-type.enum'
+import { ResourceType } from '../enums/resource-type.enum'
 import { expireMigrationProbes } from '../utils/runner-migration'
 import { BoxMigrationManager } from './box-migration.manager'
 
@@ -110,7 +111,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     boxes = dataSource.getRepository(Box)
     migrations = dataSource.getRepository(BoxMigration)
     jobs = dataSource.getRepository(Job)
-    observer = await new DataSource({ ...dataSource.options, entities: [] } as any).initialize()
+    observer = await new DataSource(dataSource.options).initialize()
   })
 
   afterAll(async () => {
@@ -274,17 +275,21 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
    * `RunnerService.getRandomAvailableRunner` does), and the real JobService writes
    * through that transaction. An independent observer checks notification visibility.
    */
-  function makeManager(settings: Record<string, unknown> = {}): BoxMigrationManager {
+  function makeManager(settings: Record<string, unknown> = {}, db = dataSource): BoxMigrationManager {
     const runnerService = {
       findAvailableRunners: async () =>
-        dataSource.getRepository(Runner).find({ where: { draining: false }, order: { id: 'ASC' } }),
+        db.getRepository(Runner).find({ where: { draining: false }, order: { id: 'ASC' } }),
     } as any
     const jobService = makeJobService()
     const configService = {
-      get: (key: string) => (key === 'checkpoint.archivePrefix' ? 'gs://test-bucket/checkpoints/' : settings[key]),
+      get: (key: string) => {
+        if (key === 'checkpoint.archivePrefix') return 'gs://test-bucket/checkpoints/'
+        if (key === 'maxConcurrentMigrationsPerRunner') return settings[key] ?? 2
+        return settings[key]
+      },
     } as any
-    const receiver = new BoxMigrationJobReceiver(dataSource, { invalidateAndWait: jest.fn() } as any)
-    return new BoxMigrationManager(dataSource, runnerService, jobService, receiver, configService, {
+    const receiver = new BoxMigrationJobReceiver(db, { invalidateAndWait: jest.fn() } as any)
+    return new BoxMigrationManager(db, runnerService, jobService, receiver, configService, {
       resolve: async () => ({ server: '10.0.0.7', export: '/vol1' }),
     } as any)
   }
@@ -294,6 +299,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
       jobs,
       { find: async () => [] } as any,
       {
+        del: jest.fn(),
         lpush: async (_queue: string, id: string) => {
           const [row] = await observer.query('SELECT EXISTS (SELECT 1 FROM job WHERE id=$1) AS visible', [id])
           notifications.push(row.visible)
@@ -755,6 +761,137 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
       }
     },
   )
+
+  describe('migration transfer capacity', () => {
+    it('bounds claimed and queued exports across events and scans while ordinary jobs and cleanup proceed', async () => {
+      const manager = makeManager()
+      const service = makeJobService()
+      const first = await parked('claimed')
+      await manager.submitStoppedBox(first.id)
+      const [claimed] = await service.pollJobs(drainingRunnerId, 1, 1, undefined, ['checkpoint-migration-v2'])
+      expect(claimed.type).toBe(JobType.EXPORT_BOX)
+      await manager.submitStoppedBox((await parked('queued')).id)
+      const waiting = await parked('waiting')
+      await manager.submitStoppedBox(waiting.id)
+      await manager.submitMigrationJobs()
+      expect(await migrations.findOneBy({ boxId: waiting.id })).toMatchObject({
+        state: BoxMigrationState.PENDING_EXPORT,
+        arcPath: '',
+        activeJobId: null,
+        exportJobId: null,
+      })
+      expect(await jobs.count()).toBe(2)
+      const normal = await service.createJob(null, JobType.STOP_BOX, drainingRunnerId, ResourceType.BOX, randomUUID())
+      expect(await service.pollJobs(drainingRunnerId, 1, 1)).toMatchObject([{ id: normal.id }])
+
+      await jobs.update(claimed.id, { status: JobStatus.FAILED, completedAt: new Date() })
+      await manager.submitMigrationJobs()
+      expect(await jobs.countBy({ type: JobType.EXPORT_BOX, status: JobStatus.PENDING })).toBe(2)
+      expect(await jobs.findOneBy({ resourceId: waiting.id })).toMatchObject({ type: JobType.EXPORT_BOX })
+      await manager.submitRollbackJobs()
+      expect(await jobs.countBy({ type: JobType.ROLLBACK_EXPORT_BOX })).toBe(1)
+    })
+
+    it(
+      'defers a second dispatcher while the last slot is uncommitted',
+      async () => {
+        const first = await parked('first')
+        const second = await parked('second')
+        const settings = { maxConcurrentMigrationsPerRunner: 1 }
+        const competing = makeManager(settings, observer)
+        const beforeInsert = jest.fn(() => competing.submitStoppedBox(second.id))
+        dataSource.subscribers.push({ listenTo: () => Job, beforeInsert })
+        try {
+          await makeManager(settings).submitStoppedBox(first.id)
+        } finally {
+          dataSource.subscribers.pop()
+        }
+        expect(beforeInsert).toHaveBeenCalledTimes(1)
+        expect((await jobs.find()).map((job) => job.resourceId)).toEqual([first.id])
+        await dataSource.getRepository(Runner).update(drainingRunnerId, { draining: false })
+        await competing.submitMigrationJobs()
+        expect(await migrations.count()).toBe(0)
+      },
+      SUBMIT_BUDGET_MS,
+    )
+
+    it('shares capacity with a claimed import when the destination starts draining', async () => {
+      const manager = makeManager({ maxConcurrentMigrationsPerRunner: 1 })
+      await exportBox(manager, await parked('inbound'))
+      await manager.submitMigrationJobs()
+      const [claimed] = await makeJobService().pollJobs(targetRunnerId, 1, 1, undefined, ['checkpoint-migration-v2'])
+      expect(claimed.type).toBe(JobType.IMPORT_BOX)
+      await dataSource.getRepository(Runner).update(targetRunnerId, { draining: true })
+      const local = await parked('outbound', { runnerId: targetRunnerId })
+      await repository().markParkedBoxesForExport([targetRunnerId])
+      await manager.submitStoppedBox(local.id)
+      expect(await migrations.findOneByOrFail({ boxId: local.id })).toMatchObject({ activeJobId: null, arcPath: '' })
+      await jobs.update(claimed.id, { status: JobStatus.FAILED, completedAt: new Date() })
+      await manager.submitMigrationJobs()
+      expect(await jobs.findOneBy({ resourceId: local.id })).toMatchObject({ type: JobType.EXPORT_BOX })
+    })
+
+    it('waits before assigning the target sequence and can select another free target', async () => {
+      const manager = makeManager({ maxConcurrentMigrationsPerRunner: 1 })
+      await exportBox(manager, await parked('one'))
+      await manager.submitMigrationJobs()
+      const second = await parked('two')
+      await exportBox(manager, second)
+      await manager.submitMigrationJobs()
+      expect(await migrations.findOneBy({ boxId: second.id })).toMatchObject({
+        state: BoxMigrationState.PENDING_IMPORT,
+        runnerId: null,
+        targetSequence: 0,
+        activeJobId: null,
+      })
+      expect(await dataSource.getRepository(BoxCheckpointState).findOneBy({ boxId: second.id })).toBeNull()
+      const runners = dataSource.getRepository(Runner)
+      const target = await runners.findOneByOrFail({ id: targetRunnerId })
+      const alternative = '00000000-0000-4000-8000-00000000000c'
+      await runners.insert({ ...target, id: alternative, name: alternative, apiKey: alternative })
+      await manager.submitMigrationJobs()
+      expect(await migrations.findOneBy({ boxId: second.id })).toMatchObject({
+        runnerId: alternative,
+        targetSequence: 1,
+      })
+    })
+
+    it('keeps a retry pinned while another import uses its slot and still dispatches probes', async () => {
+      const manager = makeManager({ maxConcurrentMigrationsPerRunner: 1 })
+      const runningBox = await running()
+      await recordRun(runningBox, 90)
+      await drainService().markBoxesOnDrainingRunners()
+      expect(await jobs.findOneBy({ resourceId: runningBox.id })).toMatchObject({ type: JobType.EXPORT_BOX })
+      const first = await parked('retry')
+      await exportBox(manager, first)
+      await manager.submitMigrationJobs()
+      const original = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX, resourceId: first.id })
+      const other = await parked('other')
+      await exportBox(manager, other)
+      await jobs.update(original.id, { status: JobStatus.FAILED, completedAt: new Date() })
+      await manager.submitMigrationJobs()
+      const active = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX, resourceId: other.id })
+      const probe = await parked('probe')
+      await exportBox(manager, probe, true)
+      await manager.submitMigrationJobs()
+      expect(
+        (await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX, resourceId: probe.id })).getPayload().checkAgentsFor,
+      ).toBeTruthy()
+      expect(await migrations.findOneBy({ boxId: first.id })).toMatchObject({
+        runnerId: original.runnerId,
+        targetSequence: original.getPayload().targetSequence,
+        activeJobId: null,
+      })
+      await jobs.update(active.id, { status: JobStatus.FAILED, completedAt: new Date() })
+      await manager.submitMigrationJobs()
+      const retry = await jobs.findOneByOrFail({
+        type: JobType.IMPORT_BOX,
+        resourceId: first.id,
+        status: JobStatus.PENDING,
+      })
+      expect(retry.getPayload()).toEqual(original.getPayload())
+    })
+  })
 
   async function exportBox(manager: BoxMigrationManager, box: Box, requiresAgents = false, requiresImage = false) {
     await manager.submitMigrationJobs()
