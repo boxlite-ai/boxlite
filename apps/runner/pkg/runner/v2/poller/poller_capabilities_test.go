@@ -71,17 +71,6 @@ func TestPollDeclaresCompiledCapabilities(t *testing.T) {
 	}
 	declared := make(chan string, 2)
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/jobs" {
-			declared <- r.URL.Query().Get("capabilities")
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}, "total": 0, "page": 1, "totalPages": 0})
-			return
-		}
-		if r.URL.Path == "/jobs/active" {
-			declared <- r.Header.Get("X-BoxLite-Runner-Capabilities")
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
 		if r.URL.Path != "/jobs/poll" {
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -111,7 +100,7 @@ func TestPollDeclaresCompiledCapabilities(t *testing.T) {
 		t.Fatalf("jobs = %v, want none", jobs)
 	}
 
-	const want = "filestore,direct-create-v1,volume-mount-options,sync-exec,checkpoint-migration,extended-outbound,box-resize,runtime-mounts"
+	const want = "filestore,direct-create-v1,volume-mount-options,sync-exec,checkpoint-migration-v2,extended-outbound,box-resize,runtime-mounts"
 	if got := <-declared; got != want {
 		t.Fatalf("poll capabilities = %q, want %q", got, want)
 	}

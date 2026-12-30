@@ -44,8 +44,8 @@ func TestStartupRecoveryReadFailures(t *testing.T) {
 		{"shutdown during job lookup failure", []reply{listed, {"/jobs/worker", 503, nil}}, nil},
 		{"invalid pages retry the same cursor", []reply{{"/jobs", 200, nil}, {"/jobs", 200, page(*job, *job)}, {"/jobs", 200, page()}, poll}, nil},
 		{"invalid job reads retry and a deleted job is skipped", []reply{listed, {"/jobs/worker", 200, nil}, {"/jobs/worker", 200, wrong}, {"/jobs/worker", 404, nil}, poll}, nil},
-		{"stale dual stack", []reply{listed, {"/jobs/worker", 404, nil}, poll}, []string{"extended-outbound", "extended_dual_stack"}},
-		{"capable startup reads", []reply{listed, {"/jobs/worker", 404, nil}, poll}, []string{"extended-outbound"}},
+		{"stale dual stack", []reply{listed, {"/jobs/worker", 404, nil}, poll}, []string{"extended-outbound", "checkpoint-migration-v2", "extended_dual_stack"}},
+		{"capable startup reads", []reply{listed, {"/jobs/worker", 404, nil}, poll}, []string{"extended-outbound", "checkpoint-migration-v2"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("BOXLITE_GCP_NETWORK", "")
@@ -71,7 +71,7 @@ func TestStartupRecoveryReadFailures(t *testing.T) {
 					if query.Has("capabilities") {
 						t.Errorf("unexpected capabilities: %s", r.URL)
 					}
-				} else if query.Get("capabilities") != "extended-outbound" {
+				} else if query.Get("capabilities") != "extended-outbound,checkpoint-migration-v2" {
 					t.Errorf("missing live capability: %s", r.URL)
 				}
 				if r.URL.Path != response.path {
@@ -91,7 +91,7 @@ func TestStartupRecoveryReadFailures(t *testing.T) {
 						want.Set("page", "1")
 					}
 					if len(tc.capabilities) > 0 {
-						want.Set("capabilities", "extended-outbound")
+						want.Set("capabilities", "extended-outbound,checkpoint-migration-v2")
 					}
 					if query.Encode() != want.Encode() {
 						t.Errorf("GET %s: want query %s", r.URL, want.Encode())

@@ -1044,6 +1044,11 @@ func (c *Client) Start(ctx context.Context, boxId string, opts dto.StartBoxOptio
 	if err != nil {
 		return "", err
 	}
+	if migration != nil {
+		if err := c.prepareMigratedVolumes(ctx, bx, migration, opts.Metadata); err != nil {
+			return "", err
+		}
+	}
 	observation := dto.StartupObservationFrom(ctx)
 	if err := observation.Before(ctx, bx); err != nil {
 		return "", err

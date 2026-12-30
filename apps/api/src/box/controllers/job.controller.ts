@@ -4,19 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import {
-  Controller,
-  Get,
-  Post,
-  Body,
-  Param,
-  Query,
-  UseGuards,
-  Logger,
-  Req,
-  NotFoundException,
-  Headers,
-} from '@nestjs/common'
+import { Controller, Get, Post, Body, Param, Query, UseGuards, Logger, Req, NotFoundException } from '@nestjs/common'
 import { Request } from 'express'
 import { ApiOAuth2, ApiTags, ApiOperation, ApiBearerAuth, ApiResponse, ApiParam, ApiQuery } from '@nestjs/swagger'
 import { RunnerAuthGuard } from '../../auth/runner-auth.guard'
@@ -33,7 +21,7 @@ import {
 import { JobService } from '../services/job.service'
 import { JobAccessGuard } from '../guards/job-access.guard'
 import { claimableOutbound, hasExtendedOutbound } from '../utils/extended-outbound'
-import { migrationJobs, MIGRATION_CAPABILITY } from '../utils/runner-migration'
+import { canRunMigrationJob } from '../utils/runner-migration'
 
 function declaredRunnerCapabilities(value: string): string[] {
   return value
@@ -214,11 +202,11 @@ export class JobController {
     this.logger.log(`Runner ${runnerContext.runnerId} fetching job ${jobId}`)
 
     const job = await this.jobService.findOne(jobId)
-    const declared = capabilities === undefined ? undefined : declaredRunnerCapabilities(capabilities)
+    const declared = declaredRunnerCapabilities(capabilities ?? '')
     if (
       !job ||
-      (declared && migrationJobs.has(job.type) && !declared.includes(MIGRATION_CAPABILITY)) ||
-      !claimableOutbound(job, declared ?? []) ||
+      ((job.status === JobStatus.IN_PROGRESS || capabilities !== undefined) && !canRunMigrationJob(job, declared)) ||
+      !claimableOutbound(job, declared) ||
       (hasExtendedOutbound(job) && !(await this.jobService.ownsStartup(job)))
     ) {
       throw new NotFoundException(`Job ${jobId} not found`)

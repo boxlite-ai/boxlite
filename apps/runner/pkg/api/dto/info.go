@@ -5,6 +5,7 @@
 package dto
 
 const (
+	MigrationCapability          = "checkpoint-migration-v2"
 	ExtendedOutboundCapability   = "extended-outbound"
 	VolumeMountOptionsCapability = "volume-mount-options"
 	SyncExecCapability           = "sync-exec"
@@ -22,7 +23,7 @@ func CompiledCapabilities() []string {
 		DirectCreateCapability,
 		VolumeMountOptionsCapability,
 		SyncExecCapability,
-		"checkpoint-migration",
+		MigrationCapability,
 		ExtendedOutboundCapability,
 		BoxResizeCapability,
 		RuntimeMountsCapability,

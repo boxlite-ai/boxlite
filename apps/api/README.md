@@ -3605,9 +3605,11 @@ capabilities. Extended jobs require `extended-outbound`. Applying a native
 IPv6 rule also requires current dual-stack support, while exporting a source
 archive only preserves the policy.
 
-Workers declaring capabilities must include `checkpoint-migration` for
-migration jobs. Older workers that omit the declaration can still retrieve
-ordinary jobs. Unacknowledged startups expire through the sweep.
+To claim a migration or drain stop, the Runner must declare
+`checkpoint-migration-v2` and the capabilities required by the mounted volumes.
+The API checks these again when the Runner fetches an in-progress job by ID.
+Workers that omit the declaration can still retrieve ordinary jobs.
+Unacknowledged startups expire through the sweep.
 
 A restarted Runner fails an acknowledged attempt if it cannot confirm the
 outcome. See [Extended startup attempts](#extended-startup-attempts).
