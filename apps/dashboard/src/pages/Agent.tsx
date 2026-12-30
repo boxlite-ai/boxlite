@@ -301,8 +301,22 @@ function TerminalAgent({ agent }: { agent: ListedAgent }) {
   )
 }
 
+/**
+ * The first match retires a follow-up even if it starts or leaves the queue between reads.
+ *
+ * Dashboard sends → OpenCode returns ID → Dashboard reads that turn
+ * Dashboard sends → Dashboard reads turn and keeps its ID in seen → OpenCode returns ID
+ */
+type Delivery = {
+  sent: Sending
+  receipt?: string
+  seen?: ReadonlySet<string>
+  hidden?: boolean
+}
+
 function OpenAgent({ agent }: { agent: ListedAgent }) {
   const { box_id: boxId, agent_id: agentId } = agent
+  const { queues } = harness(agent.provider)
   const { api, org } = useAgentsApi()
   const cache = useQueryClient()
   const [view, setView] = useState<View>('Chat')
@@ -329,8 +343,8 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
     ])
   const wake = useMutation({ mutationFn: () => api.wake(boxId), onSettled: refreshAll })
   const act = useMutation({ mutationFn: (work: () => Promise<unknown>) => work(), onSettled: refreshAll })
-  // Shown until the saved history has it.
-  const [sent, setSending] = useState<Sending>()
+  const [delivery, setDelivery] = useState<Delivery>()
+  const { sent, receipt, seen } = delivery ?? {}
 
   /** The messages this page sent on to the running turn while they waited. */
   const [steered, setSteered] = useState<ReadonlySet<string>>(new Set())
@@ -353,7 +367,17 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
   const running = active && state.data ? (state.data.active_turn_id ?? unendedId(latest)) : undefined
   // An agent can accept a message seconds before it saves it. A turn that ended has saved all it will.
   const over = !act.isPending && !active && (sent?.as !== 'message' || sent.turn !== current)
-  const sending = sent && !over && !hasArrived(sent, messages, saved) ? sent : undefined
+  // Text can hide a duplicate while waiting, but only the same ID confirms delivery.
+  const arrived = receipt ? held.turns.some((turn) => turn.id === receipt) : sent && hasArrived(sent, messages, saved)
+  if (receipt && arrived) setDelivery(undefined)
+  if (sent && seen && held.turns.some((turn) => !seen.has(turn.id))) {
+    setDelivery({
+      sent,
+      seen: new Set([...seen, ...held.turns.map((turn) => turn.id)]),
+      hidden: delivery?.hidden || arrived,
+    })
+  }
+  const sending = !over && !arrived && !delivery?.hidden ? sent : undefined
   // A new agent opens before its first records and status are read.
   const opening = !!task && !(messages.length && state.data) && !history.error && !state.error
   const working = status === 'working' || (sent?.as === 'message' && (act.isPending || !!sending)) || opening
@@ -375,13 +399,23 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
     return !turns.some((turn) => turn.id === id) && !items.some((item) => item.turn_id === id)
   }
   // The mutation shows the error; the composer takes the text back.
-  const deliver = async (text: string, as: Sending['as'], work: () => Promise<unknown>) => {
-    setSending({ text, as, before: saidIds(messages, saved), turn: current })
+  const deliver = async (text: string, as: Sending['as'], work: () => Promise<{ id: string }>) => {
+    const message = { text, as, before: saidIds(messages, saved), turn: current }
+    const followUp = queues && as !== 'message'
+    setDelivery({ sent: message, seen: followUp ? new Set() : undefined })
     if (as === 'message') expectReply()
     try {
-      await act.mutateAsync(work)
+      await act.mutateAsync(async () => {
+        const { id } = await work()
+        if (followUp) {
+          setDelivery((pending) => {
+            if (pending?.sent !== message) return pending
+            return pending.seen?.has(id) ? undefined : { sent: message, receipt: id }
+          })
+        }
+      })
     } catch (error) {
-      setSending(undefined)
+      setDelivery((pending) => (pending?.sent === message ? undefined : pending))
       if (as === 'message') expectNoReply()
       throw error
     }
@@ -392,7 +426,7 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
         deliver(text, active || parked ? 'queued' : 'message', async () => {
           if (!awake) await api.wake(boxId)
           await upload(files)
-          await api.send(boxId, agentId, text, options)
+          return api.send(boxId, agentId, text, options)
         })
       // The agent keeps its model until it is idle, so a message that waits does not change it.
       return busy ? work() : models.apply(work)
@@ -401,7 +435,9 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
       if (!running) throw new Error('No turn is running')
       await deliver(text, 'steering', async () => {
         await upload(files)
-        steer((await api.steer(boxId, agentId, running, text)).id)
+        const receipt = await api.steer(boxId, agentId, running, text)
+        steer(receipt.id)
+        return receipt
       })
     },
     promote: (id) =>
@@ -504,7 +540,7 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
         >
           <AgentChat
             messages={shown}
-            queues={harness(agent.provider).queues}
+            queues={queues}
             queue={queue}
             working={active || working}
             waiting={parked && !sending}

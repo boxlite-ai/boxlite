@@ -2694,6 +2694,9 @@ When setup finishes, the Dashboard opens chat or the program's terminal in its o
 The **Agents** heading includes an **Agent accounts** link. Use it to set up a provider even when the task has no account picker.
 Use the back arrow on **Agent accounts** to return to **Agents**.
 
+In the **Account** menu, use Home and End to reach the first and last entries. Arrow keys move between entries.
+Escape closes the menu and returns focus to the account button.
+
 On a phone, the task settings wrap above **Start**. Each agent shows its repository when available, with any request for input and the update time underneath.
 
 Inside a conversation, the view controls and Box link share a row. Long drafts, queued messages and attachments scroll within the reply area so you can keep reading the conversation.
@@ -2809,6 +2812,8 @@ Queued messages:
 
 - **Send now** marks a message **At the next step**. After a reload it shows **Next** until the agent reads it.
 - **Edit** and **Remove** only reach a message that still waits. One that started runs on, and the page says so.
+- **Edit** puts the selected message above your draft. **Remove** leaves your draft untouched.
+  If two messages have identical text, the other one keeps its place in the queue.
 - **Edit** is offered up to 20 KB, because the agent can list a longer message shortened.
 - After **Stop**, queued messages show **Waiting** and the agent is idle. **Send now** starts one; a new message runs after them.
 - The browser keeps the Enter choice for every agent (`AgentFollowUps`).

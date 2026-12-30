@@ -36,7 +36,8 @@ export function Picker({ children, onOpen, ...button }: Trigger & { onOpen?: () 
       <DropdownMenuTrigger asChild disabled={button.disabled}>
         <PickerButton {...button} />
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="min-w-60 max-w-[calc(100vw-2rem)]">
+      {/* Scrolling under a stationary pointer can leave every option out of the Tab order. */}
+      <DropdownMenuContent align="start" tabIndex={0} className="min-w-60 max-w-[calc(100vw-2rem)]">
         <DropdownMenuLabel>{button.label}</DropdownMenuLabel>
         {children}
       </DropdownMenuContent>
