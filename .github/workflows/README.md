@@ -337,6 +337,14 @@ A title edit alone does not rerun Test. A PR retitled as a release keeps its las
 The merge queue classifies the entry again and requires macOS for a release.
 macOS Clippy in Lint stays required on every PR.
 
+To make macOS tests gate every PR again, set a repository variable; delete it to return to optional:
+
+```bash
+gh variable set BOXLITE_CI_MACOS_REQUIRED --repo boxlite-ai/boxlite --body true
+```
+
+The switch applies to runs that start after the change.
+
 ### CI sampling in the merge queue
 
 All PRs enter the merge queue. Test and Lint share a [queue CI planner](../actions/plan-merge-queue-ci/action.yml).

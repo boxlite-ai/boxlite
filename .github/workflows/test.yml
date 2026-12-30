@@ -121,7 +121,10 @@ jobs:
       run-ci: &run-ci ${{ github.event_name != 'merge_group' || steps.queue.outputs.run-queue-ci != 'false' }}
       is-release: ${{ steps.queue.outputs.is-release }}
       # macOS tests report on an ordinary PR without gating `Test (conclusion)`.
-      macos-optional: &macos-optional ${{ github.event_name == 'pull_request' && steps.release.outputs.is-release != 'true' }}
+      # Setting the BOXLITE_CI_MACOS_REQUIRED variable to true makes them gate every PR.
+      macos-optional: &macos-optional >-
+        ${{ github.event_name == 'pull_request' && vars.BOXLITE_CI_MACOS_REQUIRED != 'true' &&
+            steps.release.outputs.is-release != 'true' }}
       linux-platforms: ${{ steps.native.outputs.linux-platforms }}
       linux-x64: ${{ steps.native.outputs.linux-x64-gnu }}
       linux-arm64: ${{ steps.native.outputs.linux-arm64-gnu }}
