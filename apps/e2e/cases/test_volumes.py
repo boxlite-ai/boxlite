@@ -29,6 +29,7 @@ from conftest import (
 )
 from e2e_auth import auth_context, request_json
 from filestore import check_filestore_create
+from native_vmm import skip_unless_native_vmm
 
 import boxlite
 
@@ -807,14 +808,15 @@ async def test_runtime_mount_and_unmount_managed_volume(rt, managed_volume):
     volume_id = managed_volume["id"]
     target = "/mnt/runtime-dynamic"
     async with _mounted_box(rt, mounts=[]) as box:
-        added = await box.mount.add(
-            boxlite.MountOptions(
-                managed_volume=volume_id,
-                target=target,
-                sub_path="dynamic/app",
-                read_only=False,
+        with skip_unless_native_vmm(remote=STAGE_IS_REMOTE):
+            added = await box.mount.add(
+                boxlite.MountOptions(
+                    managed_volume=volume_id,
+                    target=target,
+                    sub_path="dynamic/app",
+                    read_only=False,
+                )
             )
-        )
         assert added.managed_volume == volume_id
         assert added.target == target
 
