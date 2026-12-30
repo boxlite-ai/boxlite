@@ -106,6 +106,12 @@ flight, and a completed flight does not change how later requests use the cache.
   use continue unaffected. This reuses connections while keeping registry TLS
   settings, proxy configuration, and auth state separate across hosts and across
   image stores.
+- **Pull tokens** are reused across tags in one repository on the same
+  client. A cold pull explicitly authenticates so it can report token service
+  errors. A warm pull skips the exchange until the token expires (60 seconds
+  for opaque tokens). If the registry returns 401 during that pull, the store
+  authenticates again and retries once. A failed retry cannot serve a cached
+  image over the denial.
 - **Verified manifests and parsed image configs** are cached in memory per
   image store in a bounded LRU cache (up to 128 entries, tracking warm reads as
   well as writes). On a ref-cache hit, image resolution skips the on-disk index,

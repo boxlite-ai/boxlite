@@ -133,7 +133,7 @@ impl LifecycleStore {
         proof: &VerifiedRemoval,
     ) -> ResultOf<()> {
         let terminal = serde_json::to_vec(proof).map_err(|_| UNKNOWN)?;
-        self.write_change(cleanup, "DESTROYED", cleanup.epoch, "", &terminal)
+        self.write_change(cleanup, "DESTROYED", cleanup.epoch, "", 0, &terminal)
             .await
     }
 }

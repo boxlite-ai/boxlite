@@ -11,7 +11,7 @@ use tracing::Instrument;
 
 pub enum Observation {
     Configured,
-    Running(String),
+    Running(boxlite::ResolvedImage),
     Stopped,
     Failed,
     Unknown,
@@ -20,8 +20,8 @@ pub enum Observation {
 pub enum Launch {
     /// For epoch one, only a configured, never-launched reservation qualifies.
     Unattempted,
-    Started(String),
-    Exited(String),
+    Started(boxlite::ResolvedImage),
+    Exited(boxlite::ResolvedImage),
     LiveUnconfirmed,
     NotSpawned,
     Failed,
@@ -262,16 +262,15 @@ fn launch(
     }
 }
 
-fn digest(info: boxlite::BoxInfo) -> String {
-    let digest = info
-        .resolved_image
-        .map(|x| x.manifest_digest)
-        .unwrap_or(info.image);
-    if digest.starts_with("sha256:") {
-        digest
-    } else {
-        String::new()
+fn digest(info: boxlite::BoxInfo) -> boxlite::ResolvedImage {
+    let mut image = info.resolved_image.unwrap_or(boxlite::ResolvedImage {
+        manifest_digest: info.image,
+        total_layer_size: 0,
+    });
+    if !image.manifest_digest.starts_with("sha256:") {
+        image.manifest_digest.clear();
     }
+    image
 }
 
 fn observe(info: boxlite::BoxInfo) -> Observation {
@@ -820,7 +819,10 @@ impl State {
         if started.is_ok() {
             let digest = match self.timed(bx.info()).await {
                 Ok(Observation::Running(d)) => d,
-                _ => String::new(),
+                _ => boxlite::ResolvedImage {
+                    manifest_digest: String::new(),
+                    total_layer_size: 0,
+                },
             };
             return Some(Finish::Running(digest));
         }

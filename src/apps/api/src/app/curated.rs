@@ -1,4 +1,4 @@
-//! Operator-selected public images for Runner startup. Create always uses its own image.
+//! Operator-selected images for both Runner startup and Create.
 use super::spec::valid_image;
 use std::env::{self, VarError};
 
@@ -17,14 +17,14 @@ const BUILTINS: [(&str, &str); 3] = [
     ),
 ];
 
-pub(super) fn from_env() -> Vec<String> {
+pub(super) fn from_env() -> Vec<(String, String)> {
     parse(|key| env::var(key)).unwrap_or_else(|| {
         tracing::warn!("invalid curated image configuration; skipping Runner prewarm");
         Vec::new()
     })
 }
 
-fn parse(read: impl Fn(&str) -> Result<String, VarError>) -> Option<Vec<String>> {
+fn parse(read: impl Fn(&str) -> Result<String, VarError>) -> Option<Vec<(String, String)>> {
     let get = |key: &str| match read(key) {
         Ok(value) => Some(value),
         Err(VarError::NotPresent) => Some(String::new()),
@@ -33,18 +33,18 @@ fn parse(read: impl Fn(&str) -> Result<String, VarError>) -> Option<Vec<String>>
     // Leave room for the identity, ledger and control fields in a 64 KiB Runner frame.
     let mut remaining = 32 * 1024usize;
     let mut refs = Vec::new();
-    let mut add = |image: &str| {
+    let mut add = |name: &str, image: &str| {
         if !valid_image(image) {
             return None;
         }
         // Field 9 takes one key byte and at most two length bytes for a 512-byte ref.
         remaining = remaining.checked_sub(image.len() + 3)?;
-        refs.push(image.to_owned());
+        refs.push((name.to_owned(), image.to_owned()));
         Some(())
     };
-    for (key, default) in BUILTINS {
+    for ((key, default), name) in BUILTINS.into_iter().zip(["base", "python", "node"]) {
         let value = get(key)?;
-        add(if value.is_empty() { default } else { &value })?;
+        add(name, if value.is_empty() { default } else { &value })?;
     }
     let extra = get("BOXLITE_SYSTEM_IMAGES")?;
     for entry in extra.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -52,7 +52,7 @@ fn parse(read: impl Fn(&str) -> Result<String, VarError>) -> Option<Vec<String>>
         if name.trim().is_empty() {
             return None;
         }
-        add(image.trim())?;
+        add(name.trim(), image.trim())?;
     }
     Some(refs)
 }
@@ -65,7 +65,7 @@ mod tests {
     fn registration_carries_defaults_overrides_and_additions_in_order() {
         let defaults = parse(|_| Err(VarError::NotPresent)).unwrap();
         assert_eq!(
-            defaults,
+            defaults.iter().map(|(_, r)| r.as_str()).collect::<Vec<_>>(),
             [
                 "ghcr.io/boxlite-ai/boxlite-agent-base:v0.1.0",
                 "ghcr.io/boxlite-ai/boxlite-agent-python:v0.1.0",
@@ -84,11 +84,11 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            refs,
+            refs.iter().map(|(_, r)| r.as_str()).collect::<Vec<_>>(),
             [
-                defaults[0].as_str(),
+                defaults[0].1.as_str(),
                 "example.org/python:2",
-                defaults[2].as_str(),
+                defaults[2].1.as_str(),
                 "example.org/tool:v1",
                 "example.org/cli:2"
             ]

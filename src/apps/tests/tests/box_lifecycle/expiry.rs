@@ -66,6 +66,34 @@ pub(super) async fn expire_operation(rig: &Rig, id: &str) -> Test<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn image_quota_cannot_replace_a_committed_create_reply() -> Test {
+    let rig = Rig::start(ONE_SLOT, TIMEOUT).await?;
+    let key = Uuid::new_v4().to_string();
+    let first = response(create(&rig, &key, "alpine"), 201).await?;
+    sqlx::query(
+        r#"INSERT INTO image ("organizationId",name)
+        SELECT $1::text::uuid, 'example.com/example/app' || i FROM generate_series(1,19) i"#,
+    )
+    .bind(&rig.inventory.org)
+    .execute(rig.db.pool())
+    .await?;
+    response(rig.post("").json(&json!({"image":"busybox"})), 403).await?;
+    for expired in [false, true] {
+        if expired {
+            expire(&rig, &key).await?;
+        }
+        assert_eq!(
+            response(create(&rig, &key, "busybox"), 409).await?["code"],
+            "idempotency_request_mismatch"
+        );
+    }
+    assert_eq!(response(create(&rig, &key, "alpine"), 201).await?, first);
+    assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), 1);
+    rig.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn no_spare_capacity_still_replays_the_original_create() -> Test {
     let a = Rig::start(ONE_SLOT, TIMEOUT).await?;
     let key = Uuid::new_v4().to_string();

@@ -27,6 +27,7 @@ describe('ImageController routing', () => {
   let app: INestApplication
   let catalog: {
     list: jest.Mock
+    nativeReferences: jest.Mock
     get: jest.Mock
     createAlias: jest.Mock
     deleteAlias: jest.Mock
@@ -42,6 +43,7 @@ describe('ImageController routing', () => {
     }
     catalog = {
       list: jest.fn().mockResolvedValue([]),
+      nativeReferences: jest.fn().mockResolvedValue([]),
       get: jest.fn().mockResolvedValue({ name: 'quay.io/acme/app' }),
       createAlias: jest.fn().mockResolvedValue({ name: 'quay.io/acme/app' }),
       deleteAlias: jest.fn().mockResolvedValue(undefined),
@@ -106,6 +108,12 @@ describe('ImageController routing', () => {
     expect(await response.json()).toEqual({ count: 1, limit: 20, knownBytes: 42 })
     expect(catalog.usage).toHaveBeenCalledWith(ORGANIZATION)
     expect(catalog.get).not.toHaveBeenCalled()
+  })
+
+  it('scopes native Box references to the authenticated organization', async () => {
+    const response = await request('GET', '/api/images/references/native')
+    expect(response.status).toBe(200)
+    expect(catalog.nativeReferences).toHaveBeenCalledWith(ORGANIZATION)
   })
 
   it('accepts a catalog id as :idOrRef', async () => {
@@ -227,6 +235,7 @@ describe('ImageController permissions', () => {
 
   it.each([
     ['listImages', OrganizationResourcePermission.READ_IMAGES],
+    ['nativeReferences', OrganizationResourcePermission.READ_IMAGES],
     ['getImageUsage', OrganizationResourcePermission.READ_IMAGES],
     ['getImage', OrganizationResourcePermission.READ_IMAGES],
     ['createImageAlias', OrganizationResourcePermission.WRITE_IMAGES],

@@ -159,7 +159,7 @@ its four direct children on a successful dispatch:
 
 | Span | Time included |
 | --- | --- |
-| `api.authenticate` | Look up the credential in Redis and fall back to PostgreSQL on a miss |
+| `api.authenticate` | Check this replica's credential cache, then Valkey, then PostgreSQL on a miss |
 | `api.schedule` | Select a Runner, check quota, wait for capacity and save the reservation |
 | `api.runner_rpc` | Submit through the shared session and poll for the result, including [Runner admission and execution](../runner/README.md#reading-a-create-trace) |
 | `api.commit_result` | Reconcile capacity, commit the creation in PostgreSQL and save the reply in Redis |
@@ -270,7 +270,7 @@ only fill the credential on the first request. It learns the route key too
 late to compare generations safely. The next request reads that generation
 before querying the primary and can fill the route.
 
-Names, administrators, cross-organisation requests and requests with an
+Names, cross-organisation requests and requests with an
 `Idempotency-Key` use the primary. System administrators can select another
 active organisation. GET can reuse the credential but reads the full Box
 response from the primary. A stopped Box requires `auto_resume`; otherwise
@@ -550,11 +550,54 @@ Create still requires an explicit image reference.
 
 Empty overrides keep the defaults. `BOXLITE_SYSTEM_IMAGES` appends
 comma-separated pairs, for example `tools=example.org/tools:v2,cli=example.org/cli:v1`.
-Names label entries only; they do not create aliases for Box requests.
+Create accepts the short names `base`, `python`, `node` and configured
+names, as well as the exact configured references.
 Malformed pairs, invalid image syntax or a list exceeding the 32 KiB budget
 (reference bytes plus three bytes per entry) produce a warning and an empty
 list. Registration still succeeds. Changes take effect on the next Runner
 registration against an API started with the updated environment.
+
+### Image selection and registration
+
+Apply [0008_image_catalog.sql](../migrations/0008_image_catalog.sql)
+before starting the API. For a Dashboard installation, apply its account
+and image migrations first. Both APIs must see the same PostgreSQL tables
+(`image`, `image_version`, `image_tag`, `image_tag_event`, `organization`
+and `box_lifecycle`) and the same `image:catalog-epoch:<org>` counter in
+Valkey. The migration creates the catalog for standalone pools that have
+none. The Dashboard API continues to serve image management and `/v1/images`.
+Its organization-scoped `GET /images/references/native` supplies the
+Dashboard with native Box names, IDs, states and creation times. The UI
+shows up to 200 references per image. A native ID has no link to the
+legacy Box detail page. Deletion checks all live owners in both pools.
+
+For example, the first successful `acme/app:v1` boot registers the
+Runner's manifest digest and declared layer bytes under `docker.io/acme/app`.
+The next Create in that organization sends `docker.io/acme/app@sha256:…`
+to the Runner. An unqualified repository means `latest`. A digest supplied
+by the caller creates no alias. A pull can seed a missing alias once;
+only an explicit unpin allows another version to take its place.
+
+The API caches catalog hits for ten minutes and misses for one minute.
+Every active organization checks its shared counter at most once per second
+on reads. A change discards that organization's cached lookups. A local
+registration of a tag clears them immediately. Expiry queries PostgreSQL;
+the registry is consulted for a tag only when the directory has no pin.
+
+The lifecycle write registers the winning Create in its transaction. A
+late digest report must match the live instance and run. Failed launches
+and duplicate reports add no history. An existing name consumes no extra
+quota. Concurrent first pulls can pass admission together; the registrar
+checks `organization.image_count_limit` under lock and keeps any excess
+Box running without registering another name. Standalone pools without
+account tables use the Dashboard default of 20. A stopped Box still blocks
+deletion of its image.
+
+Curated images do not consume organization quota. After scheduling, the
+API looks up the selected Runner's first successful digest for the exact
+configured reference. The shared pin is first-write-wins. Each replica
+caches positive results for six hours; a miss sends the configured tag.
+Rotate the reference to select another build. Prewarming alone never pins.
 
 ### Prepare the pool
 
@@ -598,18 +641,26 @@ The API hashes the bearer with SHA-256. The primary must confirm an
 unexpired key, membership and an active organisation. Members may read
 their organisation's Boxes. Create, Start, Stop and exec require `write:boxes`.
 Delete requires `delete:boxes`. Administrators retain both permissions.
-Credential and per-Box limit entries are valid for at most 30 seconds
-from the start of the primary query. A key's expiry shortens that interval.
-GET and exec share the member's actual permissions with the lifecycle API.
-An unavailable primary on a miss fails closed.
+
+For Create, Start, Stop and Delete, each API replica keeps up to 16,384
+verified identities by key digest, including administrators. A local hit skips Valkey and
+PostgreSQL. The two-minute deadline starts before the primary query.
+Reading a shared entry or hitting the local cache preserves that deadline.
+A key's own expiry always takes precedence. An unavailable primary on a miss fails closed.
+
+Valkey uses the same 120-second deadline for home-organization credentials.
+Per-Box limits retain their 30-second TTL. GET and exec keep their joint
+credential and Box lookup. They can populate the shared entry for Create.
+An administrator selecting another organization always goes to the primary.
 
 This API reads the account tables. The service that changes a key, role,
 membership or organisation must call `Boxes::invalidate_api_key` after
 commit for each affected SHA-256 digest. Capture the digests before deleting
-the keys. The call replaces the shared value with a version marker so a
-delayed query cannot restore access. External account writers that do not
-deliver this notification leave a revocation window of up to 30 seconds.
-The API checks the embedded deadline even if the physical key lives longer.
+the keys. The call evicts the local identity and replaces the shared value
+with a version marker. A delayed query cannot refill the local cache on
+that replica. The call does not broadcast to peers. Until Commerce delivers
+invalidations to every replica, a replica that missed a revocation can
+honour the old permissions for up to two minutes from verification.
 
 A cache hit keeps its original expiry, so wait until then to check a
 changed permission or limit. A successful cached read alone cannot

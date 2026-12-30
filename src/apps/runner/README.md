@@ -141,6 +141,12 @@ third. A Box can pull missing layers as usual. A concurrent tag refresh can
 download the same layers, and unused images occupy space on the data disk.
 See [API image configuration](../api/README.md#runner-prewarm-images).
 
+On a successful boot, Runner sends the resolved manifest digest and declared
+layer size in the execution result or a later report for the same run.
+The [API catalog](../api/README.md#image-selection-and-registration) can
+then dispatch an immutable reference. A complete local digest hit avoids
+both the registry manifest request and authentication.
+
 ### Synchronous execution
 
 The [API](../api/README.md#synchronous-execution) sends one command at a time

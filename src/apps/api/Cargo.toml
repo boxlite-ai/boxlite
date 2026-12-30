@@ -41,6 +41,7 @@ flate2 = "1"
 percent-encoding = "2"
 base64.workspace = true
 url.workspace = true
+oci-spec = { version = "0.8.4", default-features = false, features = ["distribution"] }
 
 [dev-dependencies]
 jsonwebtoken.workspace = true

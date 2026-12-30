@@ -216,14 +216,14 @@ struct Deadline {
     physical: u64,
 }
 
-async fn deadline(cache: &Valkey, key: &str) -> Test<Deadline> {
+async fn deadline(cache: &Valkey, key: &str, max_ms: u64) -> Test<Deadline> {
     let bytes: Vec<u8> = read(cache, redis::cmd("GET").arg(key)).await?;
     let expiry = serde_json::from_slice::<Value>(&bytes)?["expires"]
         .as_u64()
         .unwrap();
-    assert!((1..=30_000).contains(&expiry.saturating_sub(crate::now())));
+    assert!((1..=max_ms).contains(&expiry.saturating_sub(crate::now())));
     let (now, remaining) = cache_time_and_ttl(cache, key).await?;
-    assert!((1..=30_000).contains(&remaining));
+    assert!((1..=max_ms as i64).contains(&remaining));
     // Compare the embedded deadline on the API clock and physical expiry
     // on the shard clock. A cache entry can outlive its usable value.
     Ok(Deadline {
@@ -247,11 +247,11 @@ async fn check_credential_fill(cache: &Valkey, key: &str, start: u64, end: u64) 
     let (shard, remaining) = cache_time_and_ttl(cache, key).await?;
     assert!(remaining > 0);
     let expires = shard + remaining as u64;
-    assert!((start + 30_000..=end + 30_000).contains(&expires));
+    assert!((start + 120_000..=end + 120_000).contains(&expires));
     if shard < end {
         timeout(Wait::from_secs(1), sleep(Wait::from_millis(end - shard))).await?;
     }
-    let entry = deadline(cache, key).await?;
+    let entry = deadline(cache, key, 120_000).await?;
     assert_eq!(entry.embedded, expires);
     Ok(())
 }
@@ -460,7 +460,8 @@ async fn account_reader_requires_key_and_limit_column_access() -> Test {
 #[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     let ca = Issuer::new()?;
-    let dir = ca.api(120, 120)?;
+    // Both certificates must survive the full 120-second credential window.
+    let dir = ca.api(240, 240)?;
     let mut cfg = local(dir.path())?;
     let namespace = Uuid::new_v4().simple().to_string();
     cfg.pool.env = namespace.clone();
@@ -689,11 +690,10 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     check_credential_fill(&clients.cache, &credential, started, finished).await?;
     let key_ttl = ttl(&clients.cache, &credential).await?;
     let limit_ttl = ttl(&clients.cache, &limits).await?;
-    let reader_expiry = deadline(&clients.cache, &credential).await?;
-    let limit_expiry = deadline(&clients.cache, &limits).await?;
-    for remaining in [key_ttl, limit_ttl] {
-        assert!((1..=30_000).contains(&remaining));
-    }
+    let reader_expiry = deadline(&clients.cache, &credential, 120_000).await?;
+    let limit_expiry = deadline(&clients.cache, &limits, 30_000).await?;
+    assert!((1..=120_000).contains(&key_ttl));
+    assert!((1..=30_000).contains(&limit_ttl));
     let original_expiry = Instant::now() + Wait::from_millis(key_ttl.max(limit_ttl) as u64 + 25);
     sqlx::query(r#"DELETE FROM api_key WHERE "keyHash"=$1"#)
         .bind(digest)
@@ -710,7 +710,7 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     expect_error(delete("delayed"), 403, "forbidden").await?;
     assert_eq!(config("delayed").send().await?.status(), 200);
     let delayed = credential_key(&namespace, "delayed")?;
-    let delayed_expiry = deadline(&clients.cache, &delayed).await?;
+    let delayed_expiry = deadline(&clients.cache, &delayed, 3_000).await?;
     let extend = redis::cmd("PEXPIRE").arg(&delayed).arg(15_000).clone();
     let extended = clients.cache.pipeline(vec![extend], Effect::Write).await?;
     assert_eq!(redis::from_redis_value::<i64>(&extended[0])?, 1);
@@ -725,7 +725,7 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     .bind(&short_hash)
     .fetch_one(db)
     .await?;
-    let short_expiry = deadline(&clients.cache, &short).await?;
+    let short_expiry = deadline(&clients.cache, &short, 3_000).await?;
     assert_eq!(short_expiry.embedded, u64::try_from(primary_expiry)?);
     let short_ttl = ttl(&clients.cache, &short).await?;
     assert!((1..=3000).contains(&short_ttl));
@@ -737,7 +737,7 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
         assert_eq!(config(key).send().await?.status(), 200);
     }
     assert_eq!(
-        deadline(&clients.cache, &short).await?.embedded,
+        deadline(&clients.cache, &short, 3_000).await?.embedded,
         short_expiry.embedded
     );
     assert!((1..short_ttl).contains(&ttl(&clients.cache, &short).await?));
@@ -746,11 +746,13 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     let key_left = ttl(&clients.cache, &credential).await?;
     let limit_left = ttl(&clients.cache, &limits).await?;
     assert_eq!(
-        deadline(&clients.cache, &credential).await?.embedded,
+        deadline(&clients.cache, &credential, 120_000)
+            .await?
+            .embedded,
         reader_expiry.embedded
     );
     assert_eq!(
-        deadline(&clients.cache, &limits).await?.embedded,
+        deadline(&clients.cache, &limits, 30_000).await?.embedded,
         limit_expiry.embedded
     );
     assert!((1..key_ttl).contains(&key_left));
@@ -782,7 +784,7 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
         assert_eq!(queued.memory_mib, u64::from(memory));
         assert_eq!(queued.disk_bytes, disk << 30);
         assert_eq!(
-            deadline(&clients.cache, &limits).await?.embedded,
+            deadline(&clients.cache, &limits, 30_000).await?.embedded,
             limit_expiry.embedded
         );
     }
@@ -837,7 +839,6 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     let cold = credential_key(&namespace, "cold")?;
     assert_eq!(ttl(&clients.cache, &cold).await?, -2);
     clients.db.close().await?;
-    expect_error(delete(writer), 403, "forbidden").await?;
     assert_eq!(config(writer).send().await?.status(), 200);
     expect_error(create("cold"), 503, "scheduler_unavailable").await?;
     assert_eq!(ttl(&clients.cache, &cold).await?, -2);
@@ -846,7 +847,9 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     assert_eq!(calls.hold.load(Ordering::Relaxed), 0);
     assert_eq!(calls.submit.load(Ordering::Relaxed), 0);
     clients.cache.close().await?;
-    expect_error(delete(writer), 503, "scheduler_unavailable").await?;
+    // A local hit still enforces permissions when both clients are closed.
+    expect_error(delete(writer), 403, "forbidden").await?;
+    expect_error(delete("cold"), 503, "scheduler_unavailable").await?;
     drop(servers);
     boxes.shutdown().await;
     // Each outbound handle shares its own shutdown state with the process owner.
@@ -892,7 +895,7 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
             200
         );
         check_credential_fill(&clients.cache, &credential, started, finished).await?;
-        assert!((1..=30_000).contains(&ttl(&clients.cache, &credential).await?));
+        assert!((1..=120_000).contains(&ttl(&clients.cache, &credential).await?));
     }
     drop(servers);
     boxes.shutdown().await;

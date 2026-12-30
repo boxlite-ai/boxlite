@@ -57,7 +57,7 @@ async fn primary(rig: &Rig) -> Test<Database> {
     sqlx::raw_sql(
         r#"
         CREATE TEMP TABLE "user"(id text PRIMARY KEY, role text);
-        CREATE TEMP TABLE organization(id uuid PRIMARY KEY, suspended bool);
+        CREATE TEMP TABLE organization(id uuid PRIMARY KEY, suspended bool, image_count_limit int DEFAULT 20);
         CREATE TEMP TABLE organization_user("organizationId" uuid, "userId" text);
         CREATE TEMP TABLE api_key("organizationId" uuid, "userId" text, "keyHash" text UNIQUE,
                                   permissions text[], "expiresAt" timestamp);
@@ -902,7 +902,7 @@ async fn revocation_on_a_peer_fences_the_late_credential_fill() -> Test {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires isolated PostgreSQL and Envoy; observes the 30 second deadline"]
+#[ignore = "requires isolated PostgreSQL and Envoy; observes the 120 second deadline"]
 async fn lost_revocation_and_extended_redis_ttls_cannot_extend_access() -> Test {
     let (rig, id) = setup().await?;
     let db = primary(&rig).await?;
@@ -922,7 +922,7 @@ async fn lost_revocation_and_extended_redis_ttls_cannot_extend_access() -> Test 
     let end = serde_json::from_str::<Value>(&stored)?["expires"]
         .as_u64()
         .unwrap();
-    assert!((started + 30_000..=finished + 30_000).contains(&end));
+    assert!((started + 120_000..=finished + 120_000).contains(&end));
     let physical: u64 = redis::cmd("EVAL")
         .arg(
             "local t = redis.call('TIME')
@@ -943,12 +943,12 @@ async fn lost_revocation_and_extended_redis_ttls_cannot_extend_access() -> Test 
     let ttl: u64 = redis.pttl(&cred).await?;
     let short: u64 = redis.pttl(&key).await?;
     assert!(
-        (1..=30000).contains(&ttl) && (1..=10000).contains(&short),
+        (115_000..=120_000).contains(&ttl) && (1..=10000).contains(&short),
         "credential TTL {ttl} ms, route TTL {short} ms"
     );
     // Model proxy delay or stale data restored after failover. Leave
     // the original values intact, with a longer physical Redis lifetime.
-    redis.pexpire::<_, ()>(&cred, 60000).await?;
+    redis.pexpire::<_, ()>(&cred, 180_000).await?;
     redis.pexpire::<_, ()>(&key, 60000).await?;
     let before = queries(&db).await?;
     tokio::time::sleep(Duration::from_millis(short + 50)).await;

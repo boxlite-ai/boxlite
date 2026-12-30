@@ -22,6 +22,7 @@ async fn fixture() -> Test<(LifecycleStore, Operation, ExecutionResult)> {
     let org = Uuid::new_v4().to_string();
     let id = Uuid::new_v4().simple().to_string()[..12].to_string();
     let op = Operation {
+        image: None,
         org: org.clone(),
         id: "create".into(),
         hash: "create-hash".into(),
@@ -94,6 +95,135 @@ fn follow(create: &Operation, action: Action) -> Operation {
     op.id = "follow".into();
     op.box_op_seq = 2;
     op
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Redis"]
+async fn catalog_handles_concurrent_first_boot_late_reports_quota_and_alias_changes() -> Test {
+    use crate::store::{Cache, images::Images};
+    let (store, mut op, mut started) = fixture().await?;
+    let url = std::env::var("CP_VALKEY_URL")?;
+    assert_eq!(url::Url::parse(&url)?.host_str(), Some("127.0.0.1"));
+    let kv = std::sync::Arc::new(cp_valkey::Valkey::connect(&url, &Default::default()).await?);
+    let cache = Cache::new(
+        kv.clone(),
+        Uuid::new_v4().simple().to_string(),
+        "local".into(),
+        1,
+    )?;
+    let images = Images::new(store.db.clone(), cache.clone(), vec![]);
+    let peer = Images::new(store.db.clone(), cache, vec![]);
+    let pool = store.db.pool();
+    sqlx::query("CREATE TEMP TABLE organization(id uuid PRIMARY KEY, image_count_limit int)")
+        .execute(pool)
+        .await?;
+    let other = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO organization VALUES ($1::text::uuid,1),($2::text::uuid,1)")
+        .bind(&op.org)
+        .bind(&other)
+        .execute(pool)
+        .await?;
+    let first = images.resolve(&op.org, "alpine").await?;
+    assert_eq!(first.tag.as_deref(), Some("latest"));
+    op.image = Some(first.clone());
+    let a = format!("sha256:{}", "a".repeat(64));
+    let b = format!("sha256:{}", "b".repeat(64));
+    started.image_digest = a.clone();
+    started.image_size_bytes = 38;
+    let mut next = op.clone();
+    next.id = "next".into();
+    next.box_id = Uuid::new_v4().simple().to_string()[..12].into();
+    next.body["box_id"] = next.box_id.clone().into();
+    let second = ExecutionResult {
+        operation_id: next.id.clone(),
+        box_id: next.box_id.clone(),
+        instance_id: "second".into(),
+        result_id: "second".into(),
+        image_digest: b.clone(),
+        ..started.clone()
+    };
+    tokio::try_join!(
+        store.commit_creation(&op, &started),
+        store.commit_creation(&next, &second)
+    )?;
+    images
+        .recorded(&op.org, &started.runner_id, &first, &a)
+        .await?;
+    let winner = images.resolve(&op.org, "alpine").await?;
+    let pinned = |digest: &str| format!("docker.io/library/alpine@{digest}");
+    assert!(winner.reference == pinned(&a) || winner.reference == pinned(&b));
+    assert_eq!(images.resolve(&other, "alpine").await?, first);
+    assert_eq!(
+        images.resolve(&op.org, "busybox").await.unwrap_err().status,
+        403
+    );
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        r#"SELECT
+        (SELECT count(*) FROM image_version WHERE "imageId"=i.id),
+        (SELECT count(*) FROM image_tag WHERE "imageId"=i.id),
+        (SELECT count(*) FROM image_tag_event WHERE "imageId"=i.id)
+        FROM image i WHERE "organizationId"=$1::text::uuid"#,
+    )
+    .bind(&op.org)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(counts, (2, 1, 1));
+    sqlx::query(
+        r#"DELETE FROM image_tag USING image i
+        WHERE "imageId"=i.id AND i."organizationId"=$1::text::uuid"#,
+    )
+    .bind(&op.org)
+    .execute(pool)
+    .await?;
+    // Neither replay nor a delayed duplicate digest may resurrect an unpinned alias.
+    store.commit_creation(&op, &started).await?;
+    let report = ReportImageDigestRequest {
+        runner_id: started.runner_id.clone(),
+        org_id: op.org.clone(),
+        operation_id: op.id.clone(),
+        attempt_no: 1,
+        instance_id: started.instance_id.clone(),
+        run_epoch: 1,
+        image_digest: a.clone(),
+        image_size_bytes: 38,
+        ..Default::default()
+    };
+    assert_eq!(store.digest(&report).await?, Some(first.clone()));
+    assert_eq!(peer.resolve(&op.org, "alpine").await?, first);
+    let mut late = op.clone();
+    late.id = "late".into();
+    late.box_id = Uuid::new_v4().simple().to_string()[..12].into();
+    late.body["box_id"] = late.box_id.clone().into();
+    let empty = ExecutionResult {
+        operation_id: late.id.clone(),
+        box_id: late.box_id.clone(),
+        instance_id: "late".into(),
+        result_id: "late".into(),
+        image_digest: String::new(),
+        ..started
+    };
+    store.commit_creation(&late, &empty).await?;
+    let mut late_report = ReportImageDigestRequest {
+        operation_id: late.id,
+        instance_id: empty.instance_id,
+        run_epoch: 2,
+        ..report
+    };
+    assert_eq!(store.digest(&late_report).await.unwrap_err().status, 404);
+    late_report.run_epoch = 1;
+    let image = store.digest(&late_report).await?.unwrap();
+    peer.recorded(&op.org, &empty.runner_id, &image, &a).await?;
+    assert_eq!(peer.resolve(&op.org, "alpine").await?.reference, pinned(&a));
+    sqlx::query(r#"UPDATE image SET "deletedAt"=now() WHERE "organizationId"=$1::text::uuid"#)
+        .bind(&op.org)
+        .execute(pool)
+        .await?;
+    peer.recorded(&op.org, &empty.runner_id, &image, &a).await?;
+    tokio::time::sleep(std::time::Duration::from_millis(1010)).await;
+    assert_eq!(images.resolve(&op.org, "alpine").await?, first);
+    store.close().await;
+    kv.close().await?;
+    Ok(())
 }
 
 #[tokio::test]

@@ -476,10 +476,11 @@ impl State {
             let Ok(Observation::Running(digest)) = self.timed(bx.info()).await else {
                 continue;
             };
-            if digest.is_empty() {
+            if digest.manifest_digest.is_empty() {
                 continue;
             }
-            d.image_digest = digest;
+            d.image_digest = digest.manifest_digest;
+            d.image_size_bytes = digest.total_layer_size;
             let target = d.clone();
             if !self.db.run(false, move |tx| tx.current(&target)).await? {
                 continue;

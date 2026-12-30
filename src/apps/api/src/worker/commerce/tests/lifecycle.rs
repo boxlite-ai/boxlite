@@ -24,6 +24,7 @@ pub(super) async fn transition_at(
         .fetch_one(f.db.pool())
         .await?;
     let op = Operation {
+        image: None,
         org,
         id: Uuid::new_v4().to_string(),
         hash: "hash".into(),

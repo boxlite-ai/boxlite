@@ -82,7 +82,7 @@ impl Reads {
         auth: &Authorization,
         started: u64,
     ) {
-        let Some(principal) = auth.principal.as_ref().filter(|p| p.ordinary()) else {
+        let Some(principal) = auth.principal.as_ref().filter(|p| p.cacheable()) else {
             return;
         };
         let org = &principal.who.org_id;
@@ -205,7 +205,7 @@ impl LifecycleStore {
                         .and_then(|v| Route::read(cache, &who.org_id, id, v));
                 }
                 if let Some(mut target) = prefetch.route.as_mut().and_then(|r| r.target.take()) {
-                    if !principal.ordinary() {
+                    if !principal.cacheable() {
                         return Err(UNAUTHENTICATED);
                     }
                     self.reads
@@ -263,7 +263,7 @@ impl LifecycleStore {
             return Err(UNAUTHENTICATED);
         }
         // Waiters share the primary result, never another request's prefetch.
-        if result.principal.as_ref().is_some_and(|p| p.ordinary())
+        if result.principal.as_ref().is_some_and(|p| p.cacheable())
             && let Ok(target) = &mut result.target
             && target.binding.box_id == id
             && let Some(route) = prefetch.route

@@ -75,7 +75,7 @@ export function ImageCatalog() {
   const { data: inventory, error: imagesError, isFetching, refetch } = useImagesQuery()
   const images = inventory ?? []
   const { data: usage, error: usageError } = useImageUsageQuery()
-  const { byImage, byId, truncated } = useBoxesByImageQuery()
+  const { byImage, byId, truncated, incomplete } = useBoxesByImageQuery()
   const deleteImage = useDeleteImageMutation()
 
   const canDelete = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.DELETE_IMAGES)
@@ -197,8 +197,8 @@ export function ImageCatalog() {
           <span>Image</span>
           <span>Tags</span>
           <span>Size</span>
-          <span title={truncated ? `Counted over the first ${byId.size} boxes` : undefined}>
-            Boxes{truncated ? '*' : ''}
+          <span title={truncated || incomplete ? 'Box counts may be incomplete' : undefined}>
+            Boxes{truncated || incomplete ? '*' : ''}
           </span>
           <span>Last started</span>
           <span className="text-right">Actions</span>

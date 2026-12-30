@@ -49,7 +49,7 @@ def fixtures():
     print(f"""
         CREATE TABLE "user" (id text PRIMARY KEY, role text);
         CREATE TABLE organization (id uuid PRIMARY KEY, suspended bool, max_cpu_per_box int,
-          max_memory_per_box int, max_disk_per_box int);
+          max_memory_per_box int, max_disk_per_box int, image_count_limit int DEFAULT 20);
         CREATE TABLE organization_user ("organizationId" uuid, "userId" text);
         CREATE TABLE api_key ("organizationId" uuid, "userId" text, "keyHash" text UNIQUE,
           permissions text[], "expiresAt" timestamp);

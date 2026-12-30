@@ -265,6 +265,8 @@ pub struct ExecutionResult {
     pub wire_version: u32,
     #[prost(string, tag = "18")]
     pub image_digest: String,
+    #[prost(int64, tag = "19")]
+    pub image_size_bytes: i64,
 }
 
 #[derive(Clone, PartialEq, Eq, Message)]
@@ -572,6 +574,8 @@ pub struct ReportImageDigestRequest {
     pub run_epoch: u64,
     #[prost(string, tag = "8")]
     pub image_digest: String,
+    #[prost(int64, tag = "9")]
+    pub image_size_bytes: i64,
 }
 
 #[derive(Clone, PartialEq, Eq, Message)]

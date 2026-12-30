@@ -57,6 +57,7 @@ impl Fixture {
             include_str!("../../../../../migrations/0003_box_operations.sql"),
             include_str!("../../../../../migrations/0004_commerce.sql"),
             include_str!("../../../../../migrations/0007_box_op_seq.sql"),
+            include_str!("../../../../../migrations/0008_image_catalog.sql"),
         ))
         .execute(db.pool())
         .await?;

@@ -21,6 +21,7 @@ const MIGRATION: &str = concat!(
     include_str!("../../migrations/0005_box_names.sql"),
     include_str!("../../migrations/0006_creation_outcome.sql"),
     include_str!("../../migrations/0007_box_op_seq.sql"),
+    include_str!("../../migrations/0008_image_catalog.sql"),
 );
 struct Request(Item, Event, Value);
 

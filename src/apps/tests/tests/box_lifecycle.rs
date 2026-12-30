@@ -89,6 +89,51 @@ async fn generated_names_can_be_looked_up_and_explicitly_reused() -> Test {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn image_catalog_pins_the_second_dispatch_and_excludes_curated_images() -> Test {
+    let rig = Rig::start(
+        Resources {
+            cpu_milli: 8000,
+            mem_mib: 16384,
+            disk_bytes: 64 << 30,
+        },
+        Duration::from_secs(5),
+    )
+    .await?;
+    let create = |image: &str| rig.post("").json(&json!({"image":image}));
+    let first = response(create("acme/app:v1"), 201).await?;
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let pinned = format!("docker.io/acme/app@{digest}");
+    let second = response(create("docker.io/acme/app:v1"), 201).await?;
+    assert_eq!(second["image"], pinned);
+    let curated = response(create("base"), 201).await?;
+    let reference = curated["image"].as_str().unwrap();
+    response(create(reference), 201).await?;
+    let actual = rig.runtime.images.lock().unwrap().clone();
+    assert_eq!(actual[0], "acme/app:v1");
+    assert_eq!(actual[1], pinned);
+    assert_eq!(actual[2], reference);
+    assert_eq!(
+        actual[3],
+        format!("{}@{digest}", reference.rsplit_once(':').unwrap().0)
+    );
+    let data: (i64, i64, i64, String) = sqlx::query_as(
+        r#"
+        SELECT (SELECT count(*) FROM image WHERE "organizationId"=b.org_id),
+            (SELECT count(*) FROM image_tag_event WHERE "imageId"=i.id),
+            v."sizeBytes",b.image_digest
+        FROM box_lifecycle b JOIN image i ON i."organizationId"=b.org_id AND i.name=b.image_name
+        JOIN image_version v ON v."imageId"=i.id AND v.digest=b.image_digest
+        WHERE b.box_id=$1"#,
+    )
+    .bind(first["box_id"].as_str().unwrap())
+    .fetch_one(rig.db.pool())
+    .await?;
+    assert_eq!(data, (1, 1, 1234, digest));
+    rig.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn create_stop_start_delete_uses_one_journal_and_one_owner() -> Test {
     let rig = Rig::start(
         Resources {

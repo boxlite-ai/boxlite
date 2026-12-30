@@ -155,7 +155,7 @@ impl Core {
     pub(crate) async fn execute(
         &self,
         op: &mut Operation,
-        runtime: Option<Vec<u8>>,
+        runtime: Option<Value>,
         trace: String,
     ) -> ResultOf<Value> {
         let budget = Duration::from_millis(op.deadline.saturating_sub(now()));
@@ -179,6 +179,14 @@ impl Core {
                     return self.reject_unplaced(op, e).await;
                 }
                 Err(e) => return Err(e),
+            };
+            let runtime = if let Some(mut spec) = runtime {
+                let image = op.image.as_ref().ok_or(INVALID)?;
+                let reference = self.images.for_runner(&host.id, image).await?;
+                spec["rootfs"]["Image"] = reference.into();
+                Some(serde_json::to_vec(&spec).map_err(|_| INVALID)?)
+            } else {
+                None
             };
             let rpc = create_stage("api.runner_rpc");
             let parent = rpc.as_ref().map(Span::traceparent).unwrap_or(trace);
@@ -364,6 +372,15 @@ impl Core {
         result: &ExecutionResult,
         superseded: bool,
     ) -> ResultOf<Value> {
+        // Recovery also reaches this point after a lost commit reply.
+        if op.action == Action::Create
+            && result.outcome() == ExecutionOutcome::Succeeded
+            && let Some(image) = &op.image
+        {
+            self.images
+                .recorded(&op.org, &result.runner_id, image, &result.image_digest)
+                .await?;
+        }
         op.result_version = result.result_version;
         // A failed launch leaves no owner. The waiting Stop or Delete must
         // see that terminal failure to relinquish its target sequence number.

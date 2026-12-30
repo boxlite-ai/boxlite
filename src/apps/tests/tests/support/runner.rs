@@ -19,6 +19,13 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 type Reply<'a, T> = BoxFuture<'a, Result<T, RuntimeError>>;
 
+fn image() -> boxlite_rest::ResolvedImage {
+    boxlite_rest::ResolvedImage {
+        manifest_digest: format!("sha256:{}", "a".repeat(64)),
+        total_layer_size: 1234,
+    }
+}
+
 #[derive(Clone)]
 struct MockInstance {
     id: String,
@@ -150,7 +157,7 @@ impl Instance for MockInstance {
             }
             Ok(match self.state.load(Ordering::Acquire) {
                 0 => Observation::Configured,
-                1 => Observation::Running(format!("sha256:{}", "a".repeat(64))),
+                1 => Observation::Running(image()),
                 _ => Observation::Stopped,
             })
         })
@@ -161,8 +168,8 @@ impl Instance for MockInstance {
             let seen = self.epoch.load(Ordering::Acquire);
             Ok(match self.state.load(Ordering::Acquire) {
                 0 | 2 if seen < epoch => Launch::Unattempted,
-                1 if seen == epoch => Launch::Started(format!("sha256:{}", "a".repeat(64))),
-                2 if seen == epoch => Launch::Exited(format!("sha256:{}", "a".repeat(64))),
+                1 if seen == epoch => Launch::Started(image()),
+                2 if seen == epoch => Launch::Exited(image()),
                 _ => Launch::Unknown,
             })
         })
@@ -205,6 +212,7 @@ type Command = (
 );
 
 pub struct MockRuntime {
+    pub images: std::sync::Mutex<Vec<String>>,
     tx: mpsc::Sender<Command>,
     pub blocked: watch::Sender<bool>,
     pub reject: AtomicBool,
@@ -264,6 +272,7 @@ impl MockRuntime {
             }
         });
         Arc::new(Self {
+            images: Default::default(),
             tx,
             blocked,
             starts,
@@ -315,6 +324,9 @@ impl InstanceRuntime for MockRuntime {
                 return Err(RuntimeError::InvalidInput);
             }
             assert_eq!(id, self.mint_id(&name));
+            if let boxlite_rest::RootfsSpec::Image(reference) = options.rootfs {
+                self.images.lock().unwrap().push(reference);
+            }
             let (guest, new) = self.send(Request::Create, id).await?;
             Ok((Box::new(guest.unwrap()) as Box<dyn Instance>, new))
         })

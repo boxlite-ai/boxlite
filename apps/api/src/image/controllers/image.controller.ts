@@ -4,7 +4,16 @@
  */
 
 import { Body, Controller, Delete, Get, HttpCode, Param, Post, UseGuards } from '@nestjs/common'
-import { ApiBearerAuth, ApiHeader, ApiOAuth2, ApiOperation, ApiParam, ApiResponse, ApiTags } from '@nestjs/swagger'
+import {
+  ApiBearerAuth,
+  ApiExcludeEndpoint,
+  ApiHeader,
+  ApiOAuth2,
+  ApiOperation,
+  ApiParam,
+  ApiResponse,
+  ApiTags,
+} from '@nestjs/swagger'
 import { Audit, TypedRequest } from '../../audit/decorators/audit.decorator'
 import { AuditAction } from '../../audit/enums/audit-action.enum'
 import { AuditTarget } from '../../audit/enums/audit-target.enum'
@@ -66,6 +75,13 @@ export class ImageController {
   @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.READ_IMAGES])
   async getImageUsage(@AuthContext() authContext: OrganizationAuthContext): Promise<ImageUsageDto> {
     return this.imageCatalogService.usage(authContext.organization)
+  }
+
+  @Get('references/native')
+  @ApiExcludeEndpoint()
+  @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.READ_IMAGES])
+  async nativeReferences(@AuthContext() authContext: OrganizationAuthContext) {
+    return this.imageCatalogService.nativeReferences(authContext.organization)
   }
 
   @Get(':idOrRef')
