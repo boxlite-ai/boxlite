@@ -181,8 +181,8 @@ def invoke(args):
             # window closes. Scope is checked against the local generation.
             return execute(args, ctx)
         if args.command == "operator-view" and (args.doctor or args.component):
-            from release import release_access
-            failures = release_access.inspect(ctx, args.component)
+            from release import release_permissions
+            failures = release_permissions.inspect(ctx, args.component)
             if failures:
                 return dict(status="BLOCKED", reasons=["RELEASE_IAM_UNCONFIRMED"],
                             identity="ultra-release", access=failures)

@@ -9,7 +9,7 @@ from unittest import TestCase
 from unittest.mock import patch
 from uuid import uuid4
 
-from release import release_access as access, service_versions as versions, state
+from release import release_permissions as access, service_versions as versions, state
 
 
 class Access(TestCase):

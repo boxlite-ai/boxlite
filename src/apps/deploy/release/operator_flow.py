@@ -112,10 +112,10 @@ def diagnostics(args, profile, command):
                     local_checks=checks, local_us=timings)
     if (args.command == "doctor" and args.component == "runner" and result.get("status") == "VERIFIED"
             and result["observed"].get("native_replacement") is True):
-        from release import release_access
+        from release import release_permissions
         pool = result["observed"]
         base = dict(tag=pool["stable_candidate_tag"], sha256=pool["stable_manifest_sha256"])
-        failures = release_access.personal(workstation.operator(workstation.account()), base, profile.bucket)
+        failures = release_permissions.personal(workstation.operator(workstation.account()), base, profile.bucket)
         if failures:
             result.update(status="BLOCKED", access=failures, reasons=["PERSONAL_IAM_UNCONFIRMED"])
     if any(v != "VERIFIED" for v in checks.values()):
@@ -222,8 +222,8 @@ class Flow:
         options = view["components"][r["component"]]["options"] if r["component"] in candidate.CONFIG else {}
         if r["component"] == "runner":
             if pool.get("native_replacement") is True:
-                from release import release_access
-                failures = release_access.personal(r["operator"], base, self.profile.bucket)
+                from release import release_permissions
+                failures = release_permissions.personal(r["operator"], base, self.profile.bucket)
                 if failures:
                     self.save(access=failures, reasons=["PERSONAL_IAM_UNCONFIRMED"])
                     raise ValueError("unconfirmed personal delivery permissions")
