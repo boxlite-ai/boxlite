@@ -76,7 +76,7 @@ Public consent into Private consent.
 
 For existing dev state, finish resource
 cleanup with the old version, stop its Listeners, and follow that reset procedure:
-recreate the CI tables and journal, remove only their five migration-history
+recreate the CI tables and journal, remove only the listed migration-history
 entries, then rerun the complete CI migration chain. Replaying only the initial
 connect migration omits OAuth and account-selection fields; deleting rows alone
 retains the old schema. Shared scope
@@ -104,8 +104,18 @@ adds one shared controller table, `ci_listener_state`:
 | `payload`, `updated_at`                  | JSON facts and actual database update clock      | Required JSONB and timestamptz                                 |
 
 The native API namespace is `ci:<App client ID>`. `@anchor` and `@owner` are permanent
-initialization roots. `backend/native` fixes the configured App; `catalog/scopes`
-indexes immutable `scope/<digest>` records. `worker/<allocation-id>` contains the
+initialization roots. `backend/native` fixes the configured App.
+
+Each immutable `scope/<digest>` records the original BoxLite organization.
+`active-scope/<digest>` stores the count in `payload.active` and its owner in `payload.organization`.
+`active-worker/<digest>/<allocation-id>` identifies each outstanding worker.
+
+The [`ci_active_scope_organization_idx` partial index](../../../../apps/api/src/migrations/README.md#hosted-ci-runner-inventory)
+covers only `active-scope/%` keys by namespace and organization.
+Untagged markers qualify until recovery fills them. The [runner list](../../../../apps/api/README.md#hosted-ci-management)
+checks the immutable scope and the current Box before returning a result.
+
+`worker/<allocation-id>` contains the
 original job identity, resource phases/IDs, one external operation intent and quota
 ownership. `box-native/<allocation-id>` stores the platform-confirmed Box ID and
 JIT delivery claim. Those ledger writes commit in the Box creation transaction.
