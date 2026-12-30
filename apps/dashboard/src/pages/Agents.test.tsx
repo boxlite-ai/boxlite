@@ -300,6 +300,16 @@ async function pick(picker: string, option: string) {
   await act(async () => find()?.click())
 }
 
+it('keeps a keyboard target when the account menu opens by pointer', async () => {
+  await open(RoutePath.AGENTS)
+  await until(() => expect(button('Account: ChatGPT')).toBeTruthy())
+  const down = new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 })
+  await act(async () => button('Account: ChatGPT')?.dispatchEvent(down))
+  const menu = document.querySelector<HTMLElement>('[role="menu"]')
+  expect(menu).toBeTruthy()
+  expect(menu?.tabIndex).toBe(0)
+})
+
 it('takes a message while an approval waits', async () => {
   await open(OPENCODE)
   await until(() => expect(button('Allow once')).toBeTruthy())
@@ -309,6 +319,22 @@ it('takes a message while an approval waits', async () => {
     expect(document.querySelector('[aria-label="Queued messages"]')?.textContent).toContain('Use the staging table'),
   )
   expect(button('Allow once')).toBeTruthy()
+})
+
+it.each([
+  ['Edit message', 'Then add docs\n\nAnd tests'],
+  ['Remove message', 'And tests'],
+])('retires a newly queued reply after %s', async (control, draft) => {
+  await open(OPENCODE)
+  await sees('Allow this command?')
+  await type('Message', 'Then add docs')
+  await click('Queue')
+  await until(() => expect(button(control)).toHaveProperty('disabled', false))
+  await type('Message', 'And tests')
+  await click(control)
+  await until(() => expect(client.isMutating()).toBe(0))
+  await until(() => expect(field('Message')).toBe(draft))
+  expect(document.querySelector('[aria-label="Queued messages"]')?.textContent).toBeUndefined()
 })
 
 it('starts Codex with its own name for the chosen model', async () => {
@@ -571,6 +597,92 @@ it('cannot stop or steer an agent before it has read the turn', async () => {
   await press('Enter')
   await act(() => delay(100))
   expect(asked).toEqual([])
+})
+
+it('keeps the pending reply when a different turn has identical text', async () => {
+  const queue: { id: string; text: string }[] = []
+  serveAgent({ queue })
+  server.use(
+    http.post(url('/boxes/b/agents/a/turns'), () => {
+      queue.push({ id: 'other', text: 'Repeat' })
+      return HttpResponse.json({ id: 'mine' })
+    }),
+  )
+  await open(AGENT)
+  await until(() => expect(button('Queue')).toBeTruthy())
+  await type('Message', 'Repeat')
+  await click('Queue')
+  await until(() => expect(button('Edit message')).toBeTruthy())
+  const rows = () => document.querySelectorAll('[aria-label="Queued messages"] li')
+  expect(rows()).toHaveLength(2)
+  expect(rows()[1].querySelector('button')?.disabled).toBe(true)
+  queue.push({ id: 'mine', text: 'Repeat' })
+  await act(() => client.invalidateQueries())
+  await until(() => expect(rows()[1]?.querySelector('button')?.disabled).toBe(false))
+  expect(rows()).toHaveLength(2)
+})
+
+it.each(['running', 'queued'])('remembers a %s turn that disappeared before the send response', async (status) => {
+  const answer = Promise.withResolvers<void>()
+  const turns: MockTurn[] = [{ id: 't', status: 'running', items: [said('t', 'Go')] }]
+  const queue: { id: string; text: string }[] = []
+  serveAgent({})
+  server.use(
+    ...serveSaved(() => ({ turns, queue }), '/boxes/b/agents/a'),
+    http.post(url('/boxes/b/agents/a/turns'), async () => {
+      await answer.promise
+      return HttpResponse.json({ id: 'm' })
+    }),
+    http.post(url('/boxes/b/agents/a/turns/m/remove'), () => {
+      queue.pop()
+      return HttpResponse.json({ id: 'm', status: 'removed' })
+    }),
+  )
+  await open(AGENT)
+  await until(() => expect(button('Queue')).toBeTruthy())
+  await type('Message', 'Then add docs')
+  await click('Queue')
+  await until(() => expect(button('Remove message')).toHaveProperty('disabled', true))
+  if (status === 'queued') queue.push({ id: 'm', text: 'Then add docs' })
+  else turns[0] = { id: 'm', status: 'running', items: [said('m', 'Then add docs')] }
+  await act(() => client.invalidateQueries())
+  if (status === 'queued') {
+    await click('Edit message')
+    await until(() => expect(field('Message')).toBe('Then add docs'))
+  } else {
+    await until(() => expect(button('Remove message')).toBeUndefined())
+    turns[0] = { id: 'other', status: 'running', items: [said('other', 'Next task')] }
+    await act(() => client.invalidateQueries())
+    await sees('Next task')
+  }
+  answer.resolve()
+  await until(() => expect(client.isMutating()).toBe(0))
+  await act(() => client.invalidateQueries())
+  expect(document.querySelector('[aria-label="Queued messages"]')?.textContent).toBeUndefined()
+})
+
+it('keeps the newer pending reply when an earlier send fails', async () => {
+  const first = Promise.withResolvers<void>()
+  serveAgent({})
+  let calls = 0
+  server.use(
+    http.post(url('/boxes/b/agents/a/turns'), async () => {
+      if (++calls === 2) return HttpResponse.json({ id: 'later' })
+      await first.promise
+      return HttpResponse.json({}, { status: 504 })
+    }),
+  )
+  await open(AGENT)
+  await until(() => expect(button('Queue')).toBeTruthy())
+  for (const text of ['First reply', 'Second reply']) {
+    await type('Message', text)
+    await click('Queue')
+    await until(() => expect(field('Message')).toBe(''))
+  }
+  await until(() => expect(calls).toBe(2))
+  first.resolve()
+  await until(() => expect(field('Message')).toBe('First reply'))
+  expect(document.querySelector('[aria-label="Queued messages"]')?.textContent ?? '').toContain('Second reply')
 })
 
 it('moves a queued message into the running turn', async () => {
