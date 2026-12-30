@@ -993,7 +993,8 @@ apps/e2e/
 ├── run.sh                   # bootstrap + fixture_setup + pytest
 ├── sweep.py                 # Reclaim boxes earlier runs stranded (cloud)
 ├── computesdk/tti.mjs       # ComputeSDK's startup case for perf-cloud.yml, without its packages
-├── computesdk/http2.mjs     # Pooled HTTP/2 transport that sends the case's requests
+├── computesdk/http2.mjs     # ComputeSDK's provider HTTP/2 transport, copied by sync-http2.sh
+├── computesdk/sync-http2.sh # Regenerate http2.mjs from a ComputeSDK commit
 ├── two_sided.sh             # Validates that test catches bug + PR fixes it
 ├── pytest.ini
 ├── lib/
@@ -1091,15 +1092,20 @@ with Node alone, so no third-party package runs with the stage's key. It keeps:
 - the limits: 120 seconds to create, 30 for the command and 15 to delete
 - the statistics: successful boxes only, with 5% dropped from each end
 
-The case sends every request through `computesdk/http2.mjs`: for an HTTPS API, a pool of
-`node:http2` sessions, so the 100 creates leave the runner on one connection. `fetch` opens one
-TCP connection per concurrent request, and each connection pays DNS, TCP and TLS before its
-request reaches the API. In the [first Stage run with `fetch`](https://github.com/boxlite-ai/boxlite/actions/runs/52625931125)
+The case sends every request through `computesdk/http2.mjs`, ComputeSDK's own provider transport
+([computesdk/computesdk#1592](https://github.com/computesdk/computesdk/pull/1592)) with its types
+stripped: for an HTTPS API, a pool of `node:http2` sessions, so the 100 creates leave the runner
+on one connection. `fetch` opens one TCP connection per concurrent request, and each connection
+pays DNS, TCP and TLS before its request reaches the API. In the [first Stage run with `fetch`](https://github.com/boxlite-ai/boxlite/actions/runs/52625931125)
 the per-box times spread from 618 to 1793 ms, while a local run of the same case shows `fetch`
 opening 100 connections for 100 requests where the pool opens one. An API that does not negotiate
-HTTP/2, or a plain `http://` URL, goes through `fetch` as before. A request whose session died
-before the request was sent, or that the server refused before processing it, is sent once more;
-a request that may have reached the API is never replayed. See
+HTTP/2, or a plain `http://` URL, goes through `fetch` as before. Each limit below is the
+request's inactivity bound; a request whose session died before it was sent, or that the server
+refused before processing it, is sent once more, and one that may have reached the API is never
+replayed.
+
+The file is generated, not edited. After an upstream change, run
+`apps/e2e/computesdk/sync-http2.sh <computesdk commit>` and commit the result. See
 [Client transport](../../docs/reference/README.md#client-transport).
 
 If ComputeSDK changes its case, update the script and the commit linked here and in it by hand.

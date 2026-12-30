@@ -92,13 +92,13 @@ pooled connection and multiplex over it:
   before the burst starts.
 - **Node.js:** use `node:http2` with a session pool, not `fetch` (undici), which speaks HTTP/1.1
   and opens one connection per concurrent request.
-  [`apps/e2e/computesdk/http2.mjs`](../../apps/e2e/computesdk/http2.mjs) is a complete transport to
-  copy: sessions dial on demand with Happy Eyeballs and take the smallest stream limit any
-  SETTINGS announced, idle sessions are destroyed, `AbortSignal` cancels the stream, a stream
-  that receives nothing for 310 s is cancelled, redirects are returned rather than followed, and
-  only a request that provably never reached the server is sent again. Python's `httpx` with
-  `http2=True` and a shared `AsyncClient`, and Go's `net/http` with a shared `Transport`, pool
-  and multiplex by default.
+  [`apps/e2e/computesdk/http2.mjs`](../../apps/e2e/computesdk/http2.mjs) is a copy of ComputeSDK's
+  provider transport to take as is: sessions dial on demand with Happy Eyeballs and take the
+  smallest stream limit any SETTINGS announced, idle sessions are destroyed, a stream that
+  receives nothing for the given bound (310 s by default) is cancelled, redirects are returned
+  rather than followed, and only a request that provably never reached the server is sent again.
+  Python's `httpx` with `http2=True` and a shared `AsyncClient`, and Go's `net/http` with a shared
+  `Transport`, pool and multiplex by default.
 - **Bound each request with a deadline above the server's own.** `sync` exec accepts up to 300 s;
   a client timeout below that fails requests the server would have answered. A create that times
   out may still have succeeded: read the box list before retrying it.

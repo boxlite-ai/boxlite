@@ -6,11 +6,12 @@
 //
 //   BOXLITE_API_URL=… BOXLITE_API_KEY=… node tti.mjs <boxes> <result.json>
 //
-// Requests go through http2.mjs: a pool of HTTP/2 sessions, so the burst leaves the runner on
-// one connection instead of one per box.
+// Requests go through http2.mjs, a copy of ComputeSDK's provider transport: a pool of HTTP/2
+// sessions, so the burst leaves the runner on one connection instead of one per box.
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, realpathSync, writeFileSync } from 'node:fs'
-import { createTransport } from './http2.mjs'
+import http2 from 'node:http2'
+import { requestHttp2 } from './http2.mjs'
 
 const BOX = { image: 'node:22-alpine', cpus: 1, memory_mib: 128 }
 const COMMAND = { command: 'sh', args: ['-c', 'node -v'], sync: true, timeout_seconds: 30 }
@@ -27,49 +28,81 @@ export function summarize(times) {
   return { median, p95: rank(95), p99: rank(99), slowest: sorted.at(-1) }
 }
 
-async function call(transport, method, path, { body, signal } = {}) {
-  const { status, ok, text } = await transport.request(method, path, {
-    headers: { Authorization: `Bearer ${process.env.BOXLITE_API_KEY}` },
-    body,
-    signal,
-  })
+/**
+ * One request. HTTPS goes through the pooled HTTP/2 transport; a `null` from it means the origin
+ * did not negotiate HTTP/2 and `fetch` sends the request instead. `timeoutMs` bounds the request.
+ */
+async function call(method, path, { body, timeoutMs } = {}) {
+  const url = new URL(process.env.BOXLITE_API_URL.replace(/\/+$/, '') + path)
+  const payload = body === undefined ? undefined : JSON.stringify(body)
+  const headers = {
+    Authorization: `Bearer ${process.env.BOXLITE_API_KEY}`,
+    ...(payload !== undefined && { 'Content-Type': 'application/json' }),
+  }
+  let status
+  let ok
+  let text
+  if (url.protocol === 'https:') {
+    const response = await requestHttp2(
+      http2,
+      url.origin,
+      url.pathname + url.search,
+      method,
+      headers,
+      payload,
+      true,
+      timeoutMs,
+    )
+    if (response) ({ status, ok, text } = response)
+  }
+  if (text === undefined) {
+    const response = await fetch(url, {
+      method,
+      redirect: 'error',
+      signal: AbortSignal.timeout(timeoutMs),
+      headers,
+      body: payload,
+    })
+    ;({ status, ok } = response)
+    text = await response.text()
+  }
   if (!ok) throw new Error(`${method} returned HTTP ${status}: ${text.slice(0, 200)}`)
   return { status, data: text ? JSON.parse(text) : null }
 }
 
-async function runNode(transport, box) {
-  const signal = AbortSignal.timeout(LIMITS.command)
-  const { status, data } = await call(transport, 'POST', `${box}/exec`, { body: COMMAND, signal })
+async function runNode(box) {
+  const { status, data } = await call('POST', `${box}/exec`, { body: COMMAND, timeoutMs: LIMITS.command })
   let result = data
   // An older API ignores `sync` and returns an execution to poll.
   while (status === 201) {
-    result = (await call(transport, 'GET', `${box}/executions/${encodeURIComponent(data.execution_id)}`, { signal }))
-      .data
+    result = (
+      await call('GET', `${box}/executions/${encodeURIComponent(data.execution_id)}`, { timeoutMs: LIMITS.command })
+    ).data
     if (['completed', 'killed', 'timed_out'].includes(result.status)) break
     await new Promise((resolve) => setTimeout(resolve, 250))
   }
   if (result.exit_code !== 0) throw new Error(`node -v exited with ${result.exit_code}: ${result.stderr ?? ''}`)
 }
 
-async function timeBox(transport, boxesPath, createLimit) {
+async function timeBox(boxesPath, createLimit) {
   const started = performance.now()
   let box
   try {
     const root = await boxesPath()
     // The prefix is how sweep.py finds a box that outlived its run.
     const body = { ...BOX, name: `perf-cloud-${randomUUID()}` }
-    const { data } = await call(transport, 'POST', root, { body, signal: createLimit })
+    const { data } = await call('POST', root, { body, timeoutMs: createLimit })
     if (typeof data?.box_id !== 'string' || !data.box_id.trim()) throw new Error('Invalid box_id in create response')
     box = `${root}/${encodeURIComponent(data.box_id)}`
-    await runNode(transport, box)
+    await runNode(box)
     return { ttiMs: performance.now() - started }
   } catch (error) {
     // fetch hides a network failure's reason in its cause; http2 reports it as `code`.
     return { error: [error.message, error.cause?.code ?? error.code].filter(Boolean).join(': ') }
   } finally {
     if (box) {
-      await call(transport, 'DELETE', `${box}?force=true`, { signal: AbortSignal.timeout(LIMITS.destroy) }).catch(
-        (error) => console.warn(`Could not delete a box: ${error.message}`),
+      await call('DELETE', `${box}?force=true`, { timeoutMs: LIMITS.destroy }).catch((error) =>
+        console.warn(`Could not delete a box: ${error.message}`),
       )
     }
   }
@@ -79,17 +112,15 @@ async function main([count, file]) {
   const expected = Number(count)
   if (!file || !Number.isInteger(expected) || expected < 1) throw new Error('usage: node tti.mjs <boxes> <result.json>')
   // As in the original, one shared lookup of the organization's path is part of every box's time.
-  // All boxes start together, so one limit covers the lookup and every create.
-  const createLimit = AbortSignal.timeout(LIMITS.create)
-  // The lookup also connects the first session, so the burst itself does not wait for a dial.
-  const transport = createTransport(process.env.BOXLITE_API_URL)
+  // Every create gets the same limit. The lookup also connects the first session, so the burst
+  // itself does not wait for a dial.
+  const createLimit = LIMITS.create
   let lookup
   const boxesPath = () =>
-    (lookup ??= call(transport, 'GET', '/v1/me', { signal: createLimit }).then(({ data }) =>
+    (lookup ??= call('GET', '/v1/me', { timeoutMs: createLimit }).then(({ data }) =>
       ['/v1', data.path_prefix?.replace(/^\/+|\/+$/g, ''), 'boxes'].filter(Boolean).join('/'),
     ))
-  const boxes = await Promise.all(Array.from({ length: expected }, () => timeBox(transport, boxesPath, createLimit)))
-  await transport.close()
+  const boxes = await Promise.all(Array.from({ length: expected }, () => timeBox(boxesPath, createLimit)))
 
   const times = boxes.flatMap(({ ttiMs }) => ttiMs ?? [])
   const summary = summarize(times)
