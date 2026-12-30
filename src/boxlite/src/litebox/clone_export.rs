@@ -295,6 +295,11 @@ impl BoxImpl {
             // Flatten reads live qcow2 chains and must see consistent disk state.
             let flatten_result = self
                 .with_quiesce_async(async {
+                    if migration && self.state.read().pending_app_restore {
+                        return Err(BoxliteError::InvalidState(
+                            "cannot migrate during a pending app snapshot restore".into(),
+                        ));
+                    }
                     let bh = box_home.clone();
                     let rl = runtime_layout.clone();
                     tokio::task::spawn_blocking(move || do_export_flatten(&bh, &rl))

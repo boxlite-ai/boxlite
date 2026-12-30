@@ -1672,6 +1672,7 @@ check expiry. Stopped Boxes go directly to export.
 
 | Source evidence | Runner action |
 | --- | --- |
+| Pending App Snapshot restore | Keep the source even if its disk is marked initialized. Complete recovery before retrying migration |
 | Recorded image digest or pinned reference | Keep the original pin even if the local tag points to a different build |
 | Tag and verified local restart configuration | Pin the cached build without looking up the tag remotely |
 | Pin without local configuration | Probe the destination for that exact build and require it before import |

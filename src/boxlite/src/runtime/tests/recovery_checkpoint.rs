@@ -35,6 +35,33 @@ fn write_mismatched_pid_file(pid_file: &std::path::Path, pid: u32) {
     std::fs::write(pid_file, format!("{pid}\n{wrong_start}\n")).unwrap();
 }
 
+#[cfg(feature = "runner-internal")]
+#[tokio::test]
+async fn migration_rejects_uncommitted_app_restore_even_with_initialized_disk() {
+    let (runtime, _home) = create_test_runtime();
+    let bx = runtime.create(BoxOptions::default(), None).await.unwrap();
+    let id = bx.id().clone();
+    drop(bx);
+    let layout = runtime.layout.box_layout(id.as_str(), false).unwrap();
+    crate::disk::Qcow2Helper::create_disk(&layout.disk_path(), true).unwrap();
+    let mut state = runtime.box_manager.update_box(&id).unwrap();
+    state.status = BoxStatus::Stopped;
+    state.rootfs_initialized = Some(true);
+    runtime.box_manager.save_box(&id, &state).unwrap();
+    let bx = runtime.get(id.as_str()).await.unwrap().unwrap();
+
+    // The restore begins after the Runner obtained its handle.
+    state.pending_app_restore = true;
+    runtime.box_manager.save_box(&id, &state).unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let error = bx.runner_export(dest.path()).await.unwrap_err();
+    assert!(
+        error.to_string().contains("app snapshot restore"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 0);
+}
+
 #[test]
 fn adopt_recovered_shim_clears_pending_memory_restore() {
     let mut state = BoxState::new();
