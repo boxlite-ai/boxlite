@@ -80,7 +80,7 @@ fn command(name: &str, args: impl redis::ToRedisArgs) -> Cmd {
 struct Run {
     org: String,
     owner: u64,
-    version: u64,
+    box_op_seq: u64,
     probe: bool,
     instance: String,
     epoch: u64,
@@ -157,7 +157,7 @@ impl Activity {
             || r.instance != instance
             || r.epoch != epoch
             || target.is_some_and(|t| {
-                t.org_id != r.org || r.version != t.box_version || r.owner != t.owner_version
+                t.org_id != r.org || r.box_op_seq != t.box_op_seq || r.owner != t.owner_version
             })
         {
             return Err("invalid_state");
@@ -194,7 +194,7 @@ impl Activity {
             } else {
                 w.item.owner_version
             },
-            version: w.item.box_version,
+            box_op_seq: w.item.box_op_seq,
             probe: false,
             instance: w.id.clone(),
             epoch: w.epoch,
@@ -204,7 +204,7 @@ impl Activity {
             users: 0,
             reconnect: 0,
         });
-        r.version = w.item.box_version;
+        r.box_op_seq = w.item.box_op_seq;
         r.blocked = false;
         index.refresh(id);
     }

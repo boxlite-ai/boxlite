@@ -381,7 +381,7 @@ impl Core {
             amount: Default::default(),
             creation: String::new(),
             owner: 1,
-            version: 1,
+            box_op_seq: 1,
             required_caps: if matches!(action, Action::Start | Action::Create) {
                 self.cfg.required_capabilities.clone()
             } else {
@@ -405,7 +405,7 @@ impl Core {
         op.runner = owner.runner;
         op.creation = owner.creation;
         op.owner = owner.owner;
-        op.version = owner.version + 1;
+        op.box_op_seq = owner.box_op_seq + 1;
         op.epoch = owner.epoch;
         op.instance = owner.instance;
         op.body = owner.body;
@@ -468,7 +468,7 @@ impl Core {
                 return Err(ApiError::new(409, "box_running"));
             }
             op.creation = create.id;
-            op.version = 2;
+            op.box_op_seq = 2;
         }
         self.ops.save(&mut op, Phase::Waiting).await?;
         if let Err(error) = self.lifecycle.intend(&op).await {

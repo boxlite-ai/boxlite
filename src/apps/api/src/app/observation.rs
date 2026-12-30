@@ -38,7 +38,7 @@ impl Core {
             || current.runner != owner.runner
             || current.instance != owner.instance
             || current.owner != owner.owner
-            || current.version != owner.version
+            || current.box_op_seq != owner.box_op_seq
             || current.epoch != owner.epoch
             || current.state != "STOPPED"
         {

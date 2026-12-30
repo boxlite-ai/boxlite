@@ -15,9 +15,9 @@ pub(super) async fn transition_at(
     id: i64,
 ) -> Test<(Operation, ExecutionResult)> {
     let box_id = format!("{id:012x}");
-    let (org, runner, epoch, version, instance): (String, String, i64, i64, String) =
+    let (org, runner, epoch, box_op_seq, instance): (String, String, i64, i64, String) =
         sqlx::query_as(
-            "SELECT org_id::text,runner_id::text,run_epoch,box_version,instance_id
+            "SELECT org_id::text,runner_id::text,run_epoch,box_op_seq,instance_id
          FROM box_lifecycle WHERE box_id=$1",
         )
         .bind(&box_id)
@@ -42,7 +42,7 @@ pub(super) async fn transition_at(
         creation: format!("a{id}"),
         owner: 1,
         runner,
-        version: version as u64 + 1,
+        box_op_seq: box_op_seq as u64 + 1,
         instance,
         epoch: epoch as u64,
         body: Value::Null,
@@ -65,7 +65,7 @@ pub(super) async fn transition_at(
         result_id: Uuid::new_v4().to_string(),
         wire_version: 1,
         result_version: 1,
-        box_version: op.version,
+        box_op_seq: op.box_op_seq,
         outcome: ExecutionOutcome::Succeeded as i32,
         ..Default::default()
     };
@@ -180,7 +180,7 @@ pub(super) async fn daily_in_progress(
         "CREATE FUNCTION delay_rollover() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN PERFORM pg_sleep(0.25); RETURN NEW; END $$;
          CREATE TRIGGER slow_rollover BEFORE UPDATE ON box_lifecycle
-            FOR EACH ROW WHEN (NEW.box_version=OLD.box_version)
+            FOR EACH ROW WHEN (NEW.box_op_seq=OLD.box_op_seq)
             EXECUTE FUNCTION delay_rollover();",
     )
     .execute(f.db.pool())
@@ -225,7 +225,7 @@ async fn overlap(action: Action, id: i64, region: &str, state: &str) -> Test {
     assert_eq!(intervals.len(), 2);
     assert_eq!(intervals[0].1, intervals[1].0);
     let current: (Option<i64>, String, i64) =
-        sqlx::query_as("SELECT usage_start_ms,state,box_version FROM box_lifecycle")
+        sqlx::query_as("SELECT usage_start_ms,state,box_op_seq FROM box_lifecycle")
             .fetch_one(f.db.pool())
             .await?;
     assert_eq!(
@@ -260,7 +260,7 @@ async fn an_outbox_rejection_rolls_back_the_transition_and_a_gap_blocks_retireme
         .await?;
     assert!(lifecycle.commit_change(&stop, &result).await.is_err());
     assert!(lifecycle.has_intent(&stop).await?);
-    let row: (String, i64) = sqlx::query_as("SELECT state,box_version FROM box_lifecycle")
+    let row: (String, i64) = sqlx::query_as("SELECT state,box_op_seq FROM box_lifecycle")
         .fetch_one(f.db.pool())
         .await?;
     assert_eq!(row, ("STARTED".into(), 1));
@@ -334,7 +334,7 @@ async fn lifecycle_latency_alongside_due_batches() -> Test {
           AND floor(extract(epoch FROM b.created_at)*1000)::bigint=u.first_ms
           AND u.duration=u.last_ms-u.first_ms) FROM box_lifecycle b
          JOIN (SELECT box_id,min(start_ms) AS first_ms,max(end_ms) AS last_ms,sum(end_ms-start_ms) AS duration
-               FROM usage_outbox GROUP BY box_id) u USING(box_id) WHERE b.box_version=2"
+               FROM usage_outbox GROUP BY box_id) u USING(box_id) WHERE b.box_op_seq=2"
     ).fetch_one(f.db.pool()).await?;
     assert_eq!(verified, (2 * rounds, 2 * rounds));
     lifecycle.close().await;

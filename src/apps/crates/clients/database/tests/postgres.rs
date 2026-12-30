@@ -11,7 +11,7 @@ const INSERT: &str = "
     INSERT INTO box_lifecycle
     (box_id, org_id, operation_id, request_hash, attempt_no, creation_result_id,
      creation_result_hash, creation_response, region_id, runner_id, owner_version,
-     box_version, run_epoch, instance_id, state, created_at, updated_at)
+     box_op_seq, run_epoch, instance_id, state, created_at, updated_at)
     SELECT id, '00000000-0000-4000-8000-000000000001', operation, $3, 1, id, 'digest',
            $4, 'us-east5', '00000000-0000-4000-8000-000000000002', 1,
            1, 1, id, 'STARTED', now(), now()
@@ -41,8 +41,9 @@ async fn lost_commit_ack_pool_limits_and_targeted_conflicts() {
     .execute(&mut *tx)
     .await
     .unwrap();
-    sqlx::raw_sql(include_str!(
-        "../../../../migrations/0001_control_plane.sql"
+    sqlx::raw_sql(concat!(
+        include_str!("../../../../migrations/0001_control_plane.sql"),
+        include_str!("../../../../migrations/0007_box_op_seq.sql"),
     ))
     .execute(&mut *tx)
     .await

@@ -488,7 +488,7 @@ impl<R: InstanceRuntime + 'static> Rig<R> {
 
     pub async fn record(&self, id: &str) -> Test<(String, i64, i64, String)> {
         Ok(sqlx::query_as(
-            "SELECT state,box_version,run_epoch,instance_id FROM box_lifecycle
+            "SELECT state,box_op_seq,run_epoch,instance_id FROM box_lifecycle
              WHERE box_id=$1 AND org_id=$2::text::uuid",
         )
         .bind(id)

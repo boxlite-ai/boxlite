@@ -178,8 +178,8 @@ async fn reject_launches(host: &Host) {
 async fn stop_and_destroy(host: &Host) {
     let r = &host.runner;
     let before = r.progress().event_seq;
-    for (kind, version) in [(Kind::Stop, 2), (Kind::Destroy, 3)] {
-        let op = target("box", kind, version, 1);
+    for (kind, box_op_seq) in [(Kind::Stop, 2), (Kind::Destroy, 3)] {
+        let op = target("box", kind, box_op_seq, 1);
         let api = host.connect();
         assert_eq!(
             api.submit_one(&op).await.outcome(),

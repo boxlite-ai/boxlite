@@ -27,7 +27,7 @@ impl ApiMock {
             box_id: bx.box_id.clone(),
             instance_id: bx.instance_id.clone(),
             owner_version: 1,
-            box_version: bx.box_version,
+            box_op_seq: bx.box_op_seq,
             run_epoch: bx.run_epoch,
             accept_until_ms: now() + 5000,
             command: Some(cmd),
@@ -69,7 +69,7 @@ impl ApiMock {
                 2 => wrong.org_id.push('x'),
                 3 => wrong.instance_id.push('x'),
                 4 => wrong.owner_version += 1,
-                5 => wrong.box_version += 1,
+                5 => wrong.box_op_seq += 1,
                 6 => wrong.run_epoch += 1,
                 _ => wrong.accept_until_ms = now() - 1,
             }
@@ -135,7 +135,7 @@ async fn cancellation_before_and_after_runner_handoff() {
         box_id: bx.box_id,
         instance_id: bx.instance_id,
         owner_version: 1,
-        box_version: bx.box_version,
+        box_op_seq: bx.box_op_seq,
         run_epoch: bx.run_epoch,
         accept_until_ms: now() + 5000,
         command: Some(command("true")),
@@ -198,13 +198,13 @@ async fn recovered_exec_uses_current_binding_and_probes_guest_before_idle_stop()
         instance_id: bx.instance_id,
         run_epoch: bx.run_epoch,
         owner_version: 1,
-        box_version: bx.box_version,
+        box_op_seq: bx.box_op_seq,
         accept_until_ms: now() + 5000,
         command: Some(command("true")),
         traceparent: String::new(),
     };
     assert_eq!(runner.0.exec(request.clone()).await.error, "invalid_state");
-    request.box_version = stop.box_version;
+    request.box_op_seq = stop.box_op_seq;
     // This mock VM returns Unsupported only after entering Instance::exec.
     assert_eq!(runner.0.exec(request).await.error, "unsupported");
     assert_eq!(peer.exec_started.load(Ordering::SeqCst), 1);

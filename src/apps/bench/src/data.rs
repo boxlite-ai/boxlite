@@ -53,7 +53,7 @@ impl Pg {
             .collect();
         let result=sqlx::query("INSERT INTO box_lifecycle
         (box_id,org_id,operation_id,request_hash,attempt_no,creation_result_id,creation_result_hash,
-         creation_response,region_id,runner_id,owner_version,box_version,run_epoch,state,created_at,updated_at)
+         creation_response,region_id,runner_id,owner_version,box_op_seq,run_epoch,state,created_at,updated_at)
         SELECT id,$1::text::uuid,id,'request',1,id,'hash',$2,'local',$1::text::uuid,1,1,1,'STARTED',now(),now()
         FROM unnest($3::text[]) id").bind(&self.org).bind(vec![1u8;128]).bind(&ids).execute(&mut *tx).await?;
         if result.rows_affected() != self.batch as u64 {

@@ -182,7 +182,7 @@ async fn pending_stop_does_not_replace_a_confirmed_batch_reply() {
     let reply = create.send(&writer).await.unwrap();
     sqlx::query(
         "INSERT INTO box_lifecycle_intent
-         (org_id,box_id,operation_id,creation_operation_id,desired_state,target_version)
+         (org_id,box_id,operation_id,creation_operation_id,desired_state,target_box_op_seq)
          VALUES ($1::text::uuid,$2,'stop','create','STOPPED',2)",
     )
     .bind(&org)

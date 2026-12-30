@@ -4,7 +4,7 @@ SELECT NOT EXISTS (
         b.state NOT IN ('FAILED','DESTROYED') OR b.usage_start_ms IS NOT NULL
         OR EXISTS (SELECT FROM box_lifecycle_intent i
                    WHERE i.org_id=b.org_id AND i.box_id=b.box_id
-                     AND i.terminal IS NULL AND i.target_version IS NOT NULL)
+                     AND i.terminal IS NULL AND i.target_box_op_seq IS NOT NULL)
         OR (b.state='DESTROYED' AND (
             b.usage_closed_ms IS NULL
             OR coalesce((SELECT max(end_ms) FROM usage_outbox WHERE box_id=b.box_id),

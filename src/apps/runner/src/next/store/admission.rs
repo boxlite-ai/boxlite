@@ -99,7 +99,7 @@ impl Tx<'_> {
             let binding=self.conn.query_row("SELECT state,run_epoch,auto_stop_idle_ms,spec_cpu_milli,spec_mem_mib,
                 allocated_cpu_milli,allocated_mem_mib,allocated_disk_bytes FROM instance
                 WHERE box_id=? AND instance_id=? AND org_id=? AND owner_version=? AND box_version<?",
-                params![i.box_id,id,i.org_id,i.owner_version,i.box_version],
+                params![i.box_id,id,i.org_id,i.owner_version,i.box_op_seq],
                 |r|Ok((r.get::<_,String>(0)?,r.get::<_,u64>(1)?,r.get(2)?,resources(r,5)?,Resources{cpu_milli:r.get(3)?,mem_mib:r.get(4)?,disk_bytes:0}))).optional()?;
             if let Some((old, run, idle, current, spec)) = binding {
                 before = old;
@@ -108,7 +108,7 @@ impl Tx<'_> {
                 amount = current;
                 match kind {
                     Kind::Start => {
-                        // A newer Box version can still target an earlier run
+                        // A higher Box operation sequence number can still target an earlier run
                         // of this instance. Check before charging the next run.
                         if run != t.run_epoch {
                             return reject(Reject::VersionMismatch);
@@ -136,7 +136,7 @@ impl Tx<'_> {
                     WHERE c.box_id=? AND c.org_id=? AND c.instance_id=? AND c.state!='DONE' AND o.owner_version=? AND o.box_version<?
                     AND NOT EXISTS(SELECT 1 FROM instance WHERE box_id=c.box_id)
                     AND NOT EXISTS(SELECT 1 FROM operation newer WHERE newer.box_id=c.box_id AND newer.box_version>=?5)
-                    ORDER BY c.rowid LIMIT 1",params![i.box_id,i.org_id,id,i.owner_version,i.box_version],|r|Ok((r.get(0)?,resources(r,1)?))).optional()?;
+                    ORDER BY c.rowid LIMIT 1",params![i.box_id,i.org_id,id,i.owner_version,i.box_op_seq],|r|Ok((r.get(0)?,resources(r,1)?))).optional()?;
                 let Some((run, residual)) = pending else {
                     return reject(Reject::VersionMismatch);
                 };
@@ -190,7 +190,7 @@ impl Tx<'_> {
             reserved_mem_mib=excluded.reserved_mem_mib,reserved_disk_bytes=excluded.reserved_disk_bytes,
             accepted_attempt_no=excluded.accepted_attempt_no,accepted_seq=excluded.accepted_seq,accepted_at_ms=excluded.accepted_at_ms,
             run_epoch=excluded.run_epoch,instance_id=excluded.instance_id,prior_state=excluded.prior_state",
-            params![i.org_id,i.operation_id,name,i.box_id,i.box_version,owner,fingerprint(&i),i.encode_to_vec(),
+            params![i.org_id,i.operation_id,name,i.box_id,i.box_op_seq,owner,fingerprint(&i),i.encode_to_vec(),
                 i.dispatch_token,i.hold_id,amount.cpu_milli,amount.mem_mib,amount.disk_bytes,i.attempt_no,seq,now(),epoch,id,before])?;
         self.stats.inflight += 1;
         if before == "STARTED" {
@@ -205,7 +205,7 @@ impl Tx<'_> {
             self.conn.execute("UPDATE instance SET state=?1,box_version=?2,run_epoch=?3,updated_at_ms=?4,
                 allocated_cpu_milli=CASE WHEN ?1='STARTING' THEN spec_cpu_milli ELSE allocated_cpu_milli END,
                 allocated_mem_mib=CASE WHEN ?1='STARTING' THEN spec_mem_mib ELSE allocated_mem_mib END WHERE box_id=?5",
-                params![state,i.box_version,epoch,now(),i.box_id])?;
+                params![state,i.box_op_seq,epoch,now(),i.box_id])?;
         }
         let work = Work {
             item: i,

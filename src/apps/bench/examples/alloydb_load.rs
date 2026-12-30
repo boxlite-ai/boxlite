@@ -14,7 +14,14 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::{process::ExitCode, time::Duration};
 use uuid::Uuid;
-const MIGRATION: &str = include_str!("../../migrations/0001_control_plane.sql");
+const MIGRATION: &str = concat!(
+    include_str!("../../migrations/0001_control_plane.sql"),
+    include_str!("../../migrations/0003_box_operations.sql"),
+    include_str!("../../migrations/0004_commerce.sql"),
+    include_str!("../../migrations/0005_box_names.sql"),
+    include_str!("../../migrations/0006_creation_outcome.sql"),
+    include_str!("../../migrations/0007_box_op_seq.sql"),
+);
 struct Request(Item, Event, Value);
 
 impl Request {
@@ -97,7 +104,7 @@ async fn migrate(db: &Database, schema: &str, database: &str) -> Check {
     sqlx::raw_sql(MIGRATION)
         .execute(&mut *tx)
         .await
-        .map_err(|_| "migration 0001 failed")?;
+        .map_err(|_| "lifecycle migration failed")?;
     let valid: bool = sqlx::query_scalar(
         "SELECT
           (SELECT count(*)=3 FROM information_schema.tables WHERE table_schema=$1

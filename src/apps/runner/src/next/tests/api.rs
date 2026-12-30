@@ -308,7 +308,7 @@ impl ApiMock {
             disk_bytes: all.disk_bytes,
             ..Default::default()
         };
-        for (kind, version, epoch, resources, state, allocated) in [
+        for (kind, box_op_seq, epoch, resources, state, allocated) in [
             (
                 Kind::Stop,
                 2,
@@ -327,7 +327,7 @@ impl ApiMock {
             ),
             (Kind::Destroy, 4, 2, all, None, Resources::default()),
         ] {
-            let mut op = target(&first.box_id, kind, version, epoch);
+            let mut op = target(&first.box_id, kind, box_op_seq, epoch);
             op.payload = Some(Payload::Target(InstanceTarget {
                 instance_id: first.instance_id.clone(),
                 run_epoch: epoch,
@@ -494,9 +494,9 @@ async fn check_destroy_epoch(residual: bool) {
     api.execute(target("box", Kind::Stop, 2, 1), compute).await;
     let second = api.execute(target("box", Kind::Start, 3, 1), compute).await;
     assert_eq!(first.instance_id, second.instance_id);
-    assert_eq!((second.box_version, second.run_epoch), (3, 2));
+    assert_eq!((second.box_op_seq, second.run_epoch), (3, 2));
 
-    let version = if residual {
+    let box_op_seq = if residual {
         peer.remaining_disk.store(true, Ordering::SeqCst);
         let partial = run(&runner, target("box", Kind::Destroy, 4, 2)).await;
         assert_eq!(partial.released, Some(compute));
@@ -523,7 +523,7 @@ async fn check_destroy_epoch(residual: bool) {
     let expected = if residual { (None, 1) } else { (Some(3), 0) };
     assert_eq!(journal(), expected);
     for epoch in [1, 3, cp_contracts::types::MAX_LUA] {
-        let mut wrong = target("box", Kind::Destroy, version, epoch);
+        let mut wrong = target("box", Kind::Destroy, box_op_seq, epoch);
         wrong.operation_id = format!("wrong-{epoch}");
         api.queue(wrong.clone()).await;
         let receipt = api.poll(None).await.receipts.pop().unwrap();
@@ -545,7 +545,7 @@ async fn check_destroy_epoch(residual: bool) {
     }
 
     peer.remaining_disk.store(false, Ordering::SeqCst);
-    let current = target("box", Kind::Destroy, version, 2);
+    let current = target("box", Kind::Destroy, box_op_seq, 2);
     let result = run(&runner, current.clone()).await;
     assert_eq!(result.outcome(), ExecutionOutcome::Succeeded);
     assert_eq!(result.released, Some(stats.allocated));

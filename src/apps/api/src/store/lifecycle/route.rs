@@ -20,7 +20,7 @@ const COLUMNS: &[&str] = &[
     "runner_id",
     "instance_id",
     "owner_version",
-    "box_version",
+    "box_op_seq",
     "run_epoch",
     "state",
     "usage_epoch",
@@ -41,7 +41,7 @@ impl Target {
             && !self.binding.instance_id.is_empty()
             && self.binding.run_epoch != 0
             && self.binding.owner_version != 0
-            && self.binding.box_version != 0
+            && self.binding.box_op_seq != 0
     }
 }
 
@@ -63,7 +63,7 @@ impl Route {
             runner_id: result.runner_id.clone(),
             instance_id: result.instance_id.clone(),
             owner_version: 1,
-            box_version: result.box_version,
+            box_op_seq: result.box_op_seq,
             run_epoch: result.run_epoch,
             ..Default::default()
         };
@@ -97,7 +97,7 @@ impl Route {
                     && r.run_epoch != 0
                     && r.usage_epoch == r.run_epoch
                     && r.owner_version != 0
-                    && r.box_version != 0
+                    && r.box_op_seq != 0
                     && r.instance_id.as_ref().is_some_and(|s| !s.is_empty())
                     && Uuid::parse_str(&r.runner_id).is_ok()
                     && Uuid::parse_str(&generation).is_ok()
@@ -111,7 +111,7 @@ impl Route {
                     runner_id: r.runner_id,
                     instance_id: r.instance_id.unwrap_or_default(),
                     owner_version: r.owner_version,
-                    box_version: r.box_version,
+                    box_op_seq: r.box_op_seq,
                     run_epoch: r.run_epoch,
                     ..Default::default()
                 },
@@ -150,7 +150,7 @@ impl Route {
             runner_id: b.runner_id.clone(),
             instance_id: Some(b.instance_id.clone()),
             owner_version: b.owner_version,
-            box_version: b.box_version,
+            box_op_seq: b.box_op_seq,
             run_epoch: b.run_epoch,
             state: "STARTED".into(),
             usage_epoch: b.run_epoch,

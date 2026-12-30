@@ -35,7 +35,7 @@ fn valid_result(result: &ExecutionResult, body: &Value) -> bool {
     let success = result.outcome() == ExecutionOutcome::Succeeded;
     result.wire_version == 1
         && result.result_version != 0
-        && result.box_version == 1
+        && result.box_op_seq == 1
         && result.run_epoch == 1
         && result.outcome() != ExecutionOutcome::Unspecified
         && success == result.error_code.is_empty()
@@ -59,7 +59,7 @@ impl Creation {
         if self.hash != op.hash
             || self.result.attempt_no != op.attempt
             || self.result.runner_id != t.runner
-            || self.result.box_version != op.version
+            || self.result.box_op_seq != op.box_op_seq
             || self.proof.amount != op.amount
             || self.proof.hold != t.hold
             || self.proof.process != t.process
@@ -125,13 +125,13 @@ impl LifecycleStore {
                 SELECT FROM box_lifecycle b
                 WHERE b.org_id=$1::text::uuid AND b.operation_id=$2 AND b.request_hash=$3
                     AND b.box_id=$4 AND b.creation_result_id=$5 AND b.runner_id=$6::text::uuid
-                    AND b.owner_version=1 AND b.run_epoch=1 AND b.box_version=1
+                    AND b.owner_version=1 AND b.run_epoch=1 AND b.box_op_seq=1
                     AND b.instance_id IS NOT DISTINCT FROM $7 AND b.state IN ('STARTED','FAILED')
                     AND NOT b.delete_requested AND b.region_id=$8
                     AND NOT EXISTS (SELECT FROM box_lifecycle
                         WHERE box_id=$9 OR (runner_id=$10::text::uuid AND instance_id=$11))
                     AND NOT EXISTS (SELECT FROM box_lifecycle_intent
-                        WHERE org_id=b.org_id AND box_id IN ($4,$9) AND target_version>1))",
+                        WHERE org_id=b.org_id AND box_id IN ($4,$9) AND target_box_op_seq>1))",
         )
         .bind(&op.org)
         .bind(&op.id)
@@ -167,7 +167,7 @@ impl LifecycleStore {
             || result.org_id != op.org
             || result.operation_id != op.id
             || result.box_id != op.box_id
-            || result.box_version != op.version
+            || result.box_op_seq != op.box_op_seq
             || result.attempt_no != op.attempt
             || result.runner_id != target.runner
             || target.hold.is_empty()
@@ -186,7 +186,7 @@ impl LifecycleStore {
                 return Ok(None);
             }
             Ok(()) => {}
-            Err(e) if matches!(e.code, "stale_box_version" | "creation_result_unknown") => {}
+            Err(e) if matches!(e.code, "stale_box_op_seq" | "creation_result_unknown") => {}
             Err(e) => return Err(e),
         }
         let saved = self.creation(op).await?.ok_or(UNKNOWN)?;
@@ -204,8 +204,8 @@ impl LifecycleStore {
                 box_id, attempt_no, runner_id::text,
                 COALESCE(b.creation_superseded, EXISTS(SELECT FROM box_lifecycle_intent i
                     WHERE i.org_id=b.org_id AND i.box_id=b.box_id AND i.creation_operation_id=b.operation_id
-                      AND ((i.precedes_creation AND i.target_version=2)
-                        OR (b.box_id=$4 AND i.target_version>b.box_version)))) AS superseded
+                      AND ((i.precedes_creation AND i.target_box_op_seq=2)
+                        OR (b.box_id=$4 AND i.target_box_op_seq>b.box_op_seq)))) AS superseded
              FROM box_lifecycle b WHERE org_id=$1::text::uuid AND operation_id=$2 AND region_id=$3"
         ).bind(&op.org).bind(&op.id).bind(&self.region).bind(&op.box_id)
             .fetch_optional(self.db.pool()).await.map_err(|_| UNAVAILABLE)?;

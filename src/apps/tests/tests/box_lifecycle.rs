@@ -72,8 +72,8 @@ async fn create_stop_start_delete_uses_one_journal_and_one_owner() -> Test {
     assert_eq!(ledger["held_disk_bytes"], "0");
     assert_eq!(ledger["applied_through"], "1");
     let record = || rig.record(id);
-    let (state, version, epoch, instance) = record().await?;
-    assert_eq!((state.as_str(), version, epoch), ("STARTED", 1, 1));
+    let (state, box_op_seq, epoch, instance) = record().await?;
+    assert_eq!((state.as_str(), box_op_seq, epoch), ("STARTED", 1, 1));
     assert_eq!(response(create(), 201).await?, first);
     response(
         rig.post("")
@@ -283,7 +283,7 @@ async fn occupied_prefix_waits_for_result_and_later_stop_wins() -> Test {
     assert_eq!(response(read(), 200).await?["status"], "stopped");
     response(create(), 409).await?;
     expiry::expire(&rig, &key).await?;
-    assert_eq!(response(create(), 409).await?["code"], "stale_box_version");
+    assert_eq!(response(create(), 409).await?["code"], "stale_box_op_seq");
     assert_eq!(rig.runner.progress().event_seq, 2);
     assert_eq!(rig.ledger().await?["allocated_cpu_milli"], "0");
     rig.shutdown().await
@@ -458,7 +458,7 @@ async fn recover_create_after_stop(early: bool) -> Test {
         let stop = tokio::spawn(response(rig.post(&format!("/{id}/stop")), 200));
         tokio::time::timeout(Duration::from_secs(2), async {
             while !sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT FROM box_lifecycle_intent WHERE box_id=$1 AND target_version=2)",
+                "SELECT EXISTS (SELECT FROM box_lifecycle_intent WHERE box_id=$1 AND target_box_op_seq=2)",
             )
             .bind(&id)
             .fetch_one(rig.db.pool())
@@ -476,7 +476,7 @@ async fn recover_create_after_stop(early: bool) -> Test {
     resume.send_replace(false);
     let first = job.await??;
     if early {
-        assert_eq!(first["code"], "stale_box_version");
+        assert_eq!(first["code"], "stale_box_op_seq");
     } else {
         let id = first["box_id"].as_str().unwrap();
         response(rig.post(&format!("/{id}/stop")), 200).await?;
@@ -958,7 +958,7 @@ async fn failed_startup_resolves_early_stop_and_releases_the_target() -> Test {
     let stopping = tokio::spawn(stop().send());
     let pending = || {
         sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT FROM box_lifecycle_intent WHERE box_id=$1 AND target_version=2 AND terminal IS NULL)"
+        "SELECT EXISTS(SELECT FROM box_lifecycle_intent WHERE box_id=$1 AND target_box_op_seq=2 AND terminal IS NULL)"
     ).bind(&id).fetch_one(rig.db.pool())
     };
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -1088,7 +1088,7 @@ async fn force_delete_after_guest_exit_releases_only_the_disk() -> Test {
     .await?;
     assert_eq!(rig.runner.progress().allocated, Resources::default());
     let row: (String, i64, i64) = sqlx::query_as(
-        "SELECT state,box_version,(SELECT count(*) FROM box_lifecycle_intent WHERE box_id=$1 AND terminal IS NULL)
+        "SELECT state,box_op_seq,(SELECT count(*) FROM box_lifecycle_intent WHERE box_id=$1 AND terminal IS NULL)
          FROM box_lifecycle WHERE box_id=$1"
     ).bind(id).fetch_one(rig.db.pool()).await?;
     assert_eq!(row, ("DESTROYED".into(), 4, 0));

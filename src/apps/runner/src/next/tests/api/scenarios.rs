@@ -135,7 +135,7 @@ impl ApiMock {
                 operation_id: op.operation_id.clone(),
                 attempt_no: op.attempt_no,
                 runner_process_id: self.process(),
-                box_version: op.box_version,
+                box_op_seq: op.box_op_seq,
                 control: None,
             }))
             .await

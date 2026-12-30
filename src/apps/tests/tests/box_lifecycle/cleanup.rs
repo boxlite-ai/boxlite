@@ -28,11 +28,11 @@ async fn fail_delete(rig: &Rig, id: &str, key: &str) -> Test {
     Ok(())
 }
 
-async fn check_cleanup(rig: &Rig, id: &str, version: i64, state: &str) -> Test {
+async fn check_cleanup(rig: &Rig, id: &str, box_op_seq: i64, state: &str) -> Test {
     let deadline = tokio::time::Instant::now() + WAIT * 2;
     loop {
         let row: (String, bool, i64, i64) = sqlx::query_as(
-            "SELECT state,delete_requested,box_version,
+            "SELECT state,delete_requested,box_op_seq,
                 (SELECT count(*) FROM box_lifecycle_intent i WHERE i.box_id=b.box_id
                  AND i.desired_state='DESTROYED' AND terminal IS NOT NULL)
              FROM box_lifecycle b WHERE b.org_id=$1::text::uuid AND b.box_id=$2",
@@ -44,7 +44,7 @@ async fn check_cleanup(rig: &Rig, id: &str, version: i64, state: &str) -> Test {
         if row.3 == 2 || tokio::time::Instant::now() >= deadline {
             assert_eq!(
                 row,
-                (state.into(), true, version, 2),
+                (state.into(), true, box_op_seq, 2),
                 "both outcomes must be durable without losing the deletion target"
             );
             return Ok(());
@@ -66,13 +66,13 @@ async fn cleanup_preserves_the_failed_delete_and_allows_retirement() -> Test {
     assert_ne!(running["box_id"], stopped["box_id"]);
     let other = stopped["box_id"].as_str().unwrap();
     response(rig.post(&format!("/{other}/stop")), 200).await?;
-    for (id, version) in [(running["box_id"].as_str().unwrap(), 3), (other, 4)] {
+    for (id, box_op_seq) in [(running["box_id"].as_str().unwrap(), 3), (other, 4)] {
         let key = Uuid::new_v4().to_string();
         fail_delete(&rig, id, &key).await?;
-        check_cleanup(&rig, id, version, "DESTROYED").await?;
+        check_cleanup(&rig, id, box_op_seq, "DESTROYED").await?;
         let results: Vec<Vec<u8>> = sqlx::query_scalar(
             "SELECT terminal FROM box_lifecycle_intent WHERE box_id=$1 AND desired_state='DESTROYED'
-             ORDER BY target_version"
+             ORDER BY target_box_op_seq"
         ).bind(id).fetch_all(rig.db.pool()).await?;
         let mut decoded = Vec::new();
         for bytes in results {
@@ -93,7 +93,7 @@ async fn cleanup_preserves_the_failed_delete_and_allows_retirement() -> Test {
         assert_ne!(z.operation_id, y.operation_id);
         assert_eq!(z.instance_id, y.instance_id);
         assert_eq!(z.run_epoch, y.run_epoch);
-        assert_eq!(z.box_version, y.box_version + 1);
+        assert_eq!(z.box_op_seq, y.box_op_seq + 1);
         let url = format!("http://{}/v1/boxes/{id}?force=true", http.addr());
         let replay = || {
             rig.client
@@ -115,7 +115,7 @@ async fn cleanup_preserves_the_failed_delete_and_allows_retirement() -> Test {
         .await??;
         db.del::<_, ()>(&cache_key).await?;
         response(replay(), 502).await?;
-        if version == 3 {
+        if box_op_seq == 3 {
             let get = rig
                 .client
                 .get(format!("{}/{other}", rig.url()))
@@ -152,7 +152,7 @@ async fn cleanup_preserves_the_failed_delete_and_allows_retirement() -> Test {
 
 // A second Destroy cannot reach this process. Restart recovery gets the
 // first opportunity to clean the original instance on the same journal.
-pub(super) async fn delay_cleanup(rig: &mut Rig, delete_version: u64) -> Test {
+pub(super) async fn delay_cleanup(rig: &mut Rig, delete_box_op_seq: u64) -> Test {
     let listener = rig.server.take().unwrap();
     let addr = listener.addr();
     listener.shutdown().await?;
@@ -165,7 +165,7 @@ pub(super) async fn delay_cleanup(rig: &mut Rig, delete_version: u64) -> Test {
                 async move {
                     if let Some(Request::Submit(request)) = &r.msg
                         && request.items.iter().any(|i| {
-                            i.kind() == OperationKind::Destroy && i.box_version > delete_version
+                            i.kind() == OperationKind::Destroy && i.box_op_seq > delete_box_op_seq
                         })
                     {
                         return Ok(RunnerResponse {
@@ -312,7 +312,7 @@ async fn cleanup_after_restart_needs_the_original_release_before_closing() -> Te
     check_cleanup(&rig, id, 3, "DESTROYED").await?;
     assert_eq!(checks.load(Ordering::Relaxed), 4);
     let terminal: Vec<u8> = sqlx::query_scalar(
-        "SELECT terminal FROM box_lifecycle_intent WHERE box_id=$1 AND target_version=3",
+        "SELECT terminal FROM box_lifecycle_intent WHERE box_id=$1 AND target_box_op_seq=3",
     )
     .bind(id)
     .fetch_one(rig.db.pool())
@@ -375,7 +375,7 @@ async fn cleanup_rechecks_the_original_owner_before_dispatch() -> Test {
                             .iter()
                             .filter(|i| i.kind() == OperationKind::Destroy)
                         {
-                            if item.box_version == 2 {
+                            if item.box_op_seq == 2 {
                                 deleted.send_replace(item.operation_id.clone());
                             } else {
                                 arrival.send_replace(2);

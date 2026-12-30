@@ -257,7 +257,7 @@ impl RunnerClient {
             org_id: op.org.clone(),
             operation_id: op.id.clone(),
             attempt_no: op.attempt,
-            box_version: op.version,
+            box_op_seq: op.box_op_seq,
             control: Some(host.control),
         });
         match self.call(host, req).await? {

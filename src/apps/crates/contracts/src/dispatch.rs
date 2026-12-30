@@ -116,7 +116,7 @@ pub struct OperationSubmission {
     #[prost(string, tag = "5")]
     pub box_id: String,
     #[prost(uint64, tag = "6")]
-    pub box_version: u64,
+    pub box_op_seq: u64,
     #[prost(uint64, tag = "7")]
     pub owner_version: u64,
     #[prost(string, tag = "8")]
@@ -238,7 +238,7 @@ pub struct ExecutionResult {
     #[prost(string, tag = "4")]
     pub box_id: String,
     #[prost(uint64, tag = "5")]
-    pub box_version: u64,
+    pub box_op_seq: u64,
     #[prost(string, tag = "6")]
     pub result_id: String,
     #[prost(uint64, tag = "7")]
@@ -335,7 +335,7 @@ pub struct CloseAttemptRequest {
     #[prost(uint32, tag = "3")]
     pub attempt_no: u32,
     #[prost(uint64, tag = "4")]
-    pub box_version: u64,
+    pub box_op_seq: u64,
     #[prost(string, tag = "5")]
     pub runner_process_id: String,
     #[prost(message, optional, tag = "6")]

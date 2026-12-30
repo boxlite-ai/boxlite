@@ -88,7 +88,7 @@ impl Failure {
         // Start has its own operation ID. A conflict here belongs to the
         // Box transition, not to the caller's Idempotency-Key.
         match error.code {
-            "idempotency_in_progress" | "stale_box_version" => Self::pending(id),
+            "idempotency_in_progress" | "stale_box_op_seq" => Self::pending(id),
             "startup_failed" | "runner_operation_failed" => {
                 Self::readiness(ApiError::new(503, "engine_unavailable"))
             }

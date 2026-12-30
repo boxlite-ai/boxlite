@@ -266,7 +266,7 @@ impl Tx<'_> {
                             box_id: r.get(3)?,
                             hold_id: r.get(12)?,
                             owner_version: r.get(13)?,
-                            box_version: r.get(14)?,
+                            box_op_seq: r.get(14)?,
                             ..Default::default()
                         },
                         id: r.get(4)?,

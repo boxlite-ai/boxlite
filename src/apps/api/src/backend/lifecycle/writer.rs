@@ -246,10 +246,10 @@ pub(super) async fn readback(
         .map(|r| (r.org_id.as_str(), r.operation_id.as_str()))
         .unzip();
     let rows=sqlx::query("SELECT org_id::text,operation_id,box_id,request_hash,attempt_no,creation_result_id,creation_result_hash,
-        creation_response,runner_id::text,owner_version,box_version,instance_id,run_epoch,state,
+        creation_response,runner_id::text,owner_version,box_op_seq,instance_id,run_epoch,state,
         COALESCE(b.creation_superseded, EXISTS(SELECT FROM box_lifecycle_intent i WHERE i.org_id=b.org_id AND i.box_id=b.box_id
-            AND (i.target_version>b.box_version OR
-                (i.precedes_creation AND i.target_version=2 AND i.creation_operation_id=b.operation_id)))) AS superseded
+            AND (i.target_box_op_seq>b.box_op_seq OR
+                (i.precedes_creation AND i.target_box_op_seq=2 AND i.creation_operation_id=b.operation_id)))) AS superseded
         FROM box_lifecycle b WHERE (org_id,operation_id) IN
             (SELECT org::uuid,op FROM unnest($1::text[],$2::text[]) AS wanted(org,op))")
         .bind(orgs).bind(ops).fetch_all(db.pool()).await.map_err(|_|UNAVAILABLE)?;
@@ -303,12 +303,12 @@ async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failur
     .map_err(|_| Failure::Unavailable)?;
     let mut insert=QueryBuilder::<Postgres>::new("INSERT INTO box_lifecycle
         (box_id,org_id,operation_id,request_hash,attempt_no,creation_result_id,creation_result_hash,
-         creation_response,region_id,runner_id,owner_version,box_version,run_epoch,instance_id,state,
+         creation_response,region_id,runner_id,owner_version,box_op_seq,run_epoch,instance_id,state,
          created_at,updated_at,name,usage_start_ms,usage_epoch,spec_cpu_milli,spec_mem_mib,spec_disk_bytes,
          creation_superseded)
          SELECT v.*, EXISTS(SELECT FROM box_lifecycle_intent i
              WHERE i.org_id=v.org_id AND i.box_id=v.box_id
-               AND i.creation_operation_id=v.operation_id AND i.target_version=2)
+               AND i.creation_operation_id=v.operation_id AND i.target_box_op_seq=2)
          FROM (");
     insert.push_values(rows, |mut values, row| {
         let r = &row.binding;

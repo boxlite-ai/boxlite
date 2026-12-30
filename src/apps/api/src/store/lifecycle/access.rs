@@ -51,10 +51,10 @@ const LOOKUP: &str = r#"
     LIMIT 2
 )
 SELECT p.*, p.org::text AS account_org, b.box_id, b.state,
-       b.runner_id::text, b.instance_id, b.owner_version, b.box_version, b.run_epoch,
+       b.runner_id::text, b.instance_id, b.owner_version, b.box_op_seq, b.run_epoch,
        (b.usage_start_ms IS NOT NULL AND b.usage_epoch=b.run_epoch) IS TRUE AS admitted,
        EXISTS(SELECT FROM box_lifecycle_intent i WHERE i.org_id=p.org
-              AND i.box_id=b.box_id AND i.target_version>b.box_version) AS pending,
+              AND i.box_id=b.box_id AND i.target_box_op_seq>b.box_op_seq) AS pending,
        CASE WHEN NOT $4 OR b.state IN ('STOPPED','FAILED') THEN b.creation_response END AS proof,
        CASE WHEN NOT $4 THEN to_char(b.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') END AS updated
 FROM principal p LEFT JOIN matches m ON true
@@ -205,7 +205,7 @@ fn target(row: &PgRow, who: &Identity, write: bool) -> ResultOf<Target> {
                 .get::<Option<String>, _>("instance_id")
                 .unwrap_or_default(),
             owner_version: row.get::<i64, _>("owner_version") as u64,
-            box_version: row.get::<i64, _>("box_version") as u64,
+            box_op_seq: row.get::<i64, _>("box_op_seq") as u64,
             run_epoch: row.get::<i64, _>("run_epoch") as u64,
             ..Default::default()
         },

@@ -104,7 +104,7 @@ fn valid(i: &OperationSubmission) -> bool {
         || !identifier(&i.operation_id)
         || !identifier(&i.box_id)
         || i.attempt_no == 0
-        || !number(i.box_version)
+        || !number(i.box_op_seq)
         || i.auto_stop && i.kind() != Kind::Stop
         || i.required_caps.iter().any(String::is_empty)
     {

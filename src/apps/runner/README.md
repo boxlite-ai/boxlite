@@ -84,11 +84,18 @@ while Stop releases capacity. This keeps both operations inside their respective
 for the report. Keep the periodic interval at 300 seconds so a periodic report
 cannot hide a missed cooldown report.
 
+### Box operation sequence
+
 Create sends `owner_version = 0` because the Box has no owner yet.
 The first local binding uses version 1, including for cleanup after a
 failed Create. Stop, Start and Destroy must match the binding and advance
-`box_version`. For example, a Stop after the initial Create uses owner
-version 1, Box version 2 and run epoch 1.
+`box_op_seq`. For example, a Stop after the initial Create uses owner
+version 1, operation sequence number 2 and run epoch 1.
+
+The [dispatch messages](../crates/contracts/src/dispatch.rs) keep their
+protobuf tags. The v3 SQLite journal and the published `RouteRef` contract
+store the same number as `box_version`. Keeping those names preserves
+the journal format and the existing RPC field assignments.
 
 Start, Stop and Destroy require a positive `run_epoch`. Stop and Destroy
 accept values through `MAX_LUA`. Start accepts at most `MAX_LUA - 1` so
@@ -97,15 +104,15 @@ lookup. A valid retry of an accepted Start returns the original progress,
 even after the epoch advances.
 
 For a new Start, Runner compares the requested epoch with the stopped or
-exited instance in the admission transaction. For example, if Box version 4
-is stopped at run 2, a Start for version 5 targeting run 1 returns
-`VersionMismatch`. It consumes neither the version nor capacity. A Start
-targeting run 2 can still use version 5 and launch run 3.
+exited instance in the admission transaction. For example, if a Box with
+`box_op_seq = 4` is stopped at run 2, a Start for sequence number 5 targeting
+run 1 returns `VersionMismatch`. A Start targeting run 2 can still use
+number 5 and launch run 3.
 
 Before accepting a new Destroy, Runner compares the target epoch with the
 local instance or, for residual cleanup, the operation that owns the
 remaining resources.
-After Stop and Start, a Destroy at Box version 4 targeting run 1 returns
+After Stop and Start, a Destroy at `box_op_seq = 4` targeting run 1 returns
 `VersionMismatch` if the same instance is running again at epoch 2.
 The rejection leaves the journal, VM and capacity unchanged.
 
@@ -142,8 +149,8 @@ Only execution replies have a 24 MiB frame limit. The default request and
 lifecycle reply limit stays 8 MiB.
 
 [Admission](src/next/exec.rs) checks the Runner process, organisation, Box,
-instance, owner version, Box version and run epoch. An execution uses the
-current versions and creates no lifecycle or capacity event. Runner allows
+instance, owner version, `box_op_seq` and run epoch. An execution uses the
+current binding and creates no lifecycle or capacity event. Runner allows
 up to 64 commands per host and eight active users per Box for this path.
 Output reservations can reduce these limits.
 

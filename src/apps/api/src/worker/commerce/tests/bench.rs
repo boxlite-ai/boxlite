@@ -98,7 +98,7 @@ async fn concurrent_rollover_and_outbox_throughput() -> Test {
     }
     let verified: (i64,i64) = sqlx::query_as(
         "SELECT count(*),count(*) FILTER (WHERE u.end_ms=b.usage_start_ms AND u.delivered_at IS NOT NULL AND u.available_at IS NULL
-           AND b.box_version=1 AND u.run_epoch=b.usage_epoch AND u.attempts=1)
+           AND b.box_op_seq=1 AND u.run_epoch=b.usage_epoch AND u.attempts=1)
          FROM box_lifecycle b JOIN usage_outbox u USING (box_id)"
     ).fetch_one(f.db.pool()).await?;
     assert_eq!(verified, (total, total));

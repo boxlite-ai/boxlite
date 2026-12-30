@@ -87,7 +87,7 @@ async fn failed_force_delete_settles_the_original_grant_after_cleanup() -> Test 
     let (original, terminal): (String, Vec<u8>) = sqlx::query_as(
         "SELECT y.operation_id,z.terminal FROM box_lifecycle_intent y
          JOIN box_lifecycle_intent z USING (org_id,box_id)
-         WHERE y.box_id=$1 AND y.target_version=2 AND z.target_version=3",
+         WHERE y.box_id=$1 AND y.target_box_op_seq=2 AND z.target_box_op_seq=3",
     )
     .bind(id)
     .fetch_one(rig.db.pool())
@@ -181,7 +181,7 @@ async fn runner_cleanup_before_redispatch_preserves_the_stopped_allocation() -> 
     let peer_url = format!("http://{}/v1/boxes", http.addr());
     response(delete(&rig, &peer_url), 502).await?;
     let terminal: Vec<u8> = sqlx::query_scalar(
-        "SELECT terminal FROM box_lifecycle_intent WHERE box_id=$1 AND target_version=4",
+        "SELECT terminal FROM box_lifecycle_intent WHERE box_id=$1 AND target_box_op_seq=4",
     )
     .bind(id)
     .fetch_one(rig.db.pool())

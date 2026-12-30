@@ -57,7 +57,7 @@ async fn start_epoch_must_leave_room_for_the_next_run() {
 }
 
 #[tokio::test]
-async fn start_epoch_must_match_even_with_a_newer_box_version() {
+async fn start_epoch_must_match_even_with_a_newer_box_op_seq() {
     let dir = TempDir::new().unwrap();
     let peer = Arc::new(Peer::default());
     let host = Host::start(&dir, &peer).await;
