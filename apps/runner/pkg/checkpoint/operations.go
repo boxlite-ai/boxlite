@@ -31,6 +31,11 @@ type TargetLease struct {
 	target string
 }
 
+func targetKey(target string) string {
+	digest := sha256.Sum256([]byte(target))
+	return hex.EncodeToString(digest[:])
+}
+
 func (o Operations) Lock(ctx context.Context, target string) (*TargetLease, error) {
 	if o.Root == "" {
 		return nil, fmt.Errorf("checkpoint operation requires a work directory")
@@ -47,8 +52,7 @@ func (o Operations) Lock(ctx context.Context, target string) (*TargetLease, erro
 	if err := privateDirectory(o.Root); err != nil {
 		return nil, err
 	}
-	digest := sha256.Sum256([]byte(target))
-	key := hex.EncodeToString(digest[:])
+	key := targetKey(target)
 	file, err := os.OpenFile(filepath.Join(o.Root, key+".lock"), os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0600)
 	if err != nil {
 		return nil, err
@@ -143,8 +147,7 @@ type restoreRecord struct {
 // lease; lifecycle callers may already hold it. An absent journal uses the
 // original native name, so boxes created before checkpoints remain unchanged.
 func (o Operations) Resolve(target string) (string, error) {
-	digest := sha256.Sum256([]byte(target))
-	lease := TargetLease{path: filepath.Join(o.Root, hex.EncodeToString(digest[:])+".json"), target: target}
+	lease := TargetLease{path: filepath.Join(o.Root, targetKey(target)+".json"), target: target}
 	record, err := lease.read()
 	if err != nil {
 		return "", err
@@ -183,6 +186,9 @@ func (o Operations) Bindings() (map[string]string, error) {
 		var record restoreRecord
 		if err := json.Unmarshal(data, &record); err != nil {
 			return nil, err
+		}
+		if record.Request.Target == "" || entry.Name() != targetKey(record.Request.Target)+".json" {
+			return nil, fmt.Errorf("checkpoint operation target does not match its journal")
 		}
 		id, err := o.Resolve(record.Request.Target)
 		if err != nil {

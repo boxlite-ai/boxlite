@@ -28,7 +28,7 @@ func TestCheckpointJournalReadersRejectCorruptionWithoutLosingTheRecord(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, scenario := range []string{"malformed", "oversized", "version", "stage", "retired"} {
+	for _, scenario := range []string{"malformed", "oversized", "version", "stage", "retired", "missing target", "wrong target"} {
 		t.Run(scenario, func(t *testing.T) {
 			var record restoreRecord
 			if err := json.Unmarshal(original, &record); err != nil {
@@ -46,6 +46,10 @@ func TestCheckpointJournalReadersRejectCorruptionWithoutLosingTheRecord(t *testi
 				record.Stage = "unknown"
 			case "retired":
 				record.Retired = true
+			case "missing target":
+				record.Request.Target = ""
+			case "wrong target":
+				record.Request.Target = uuid.NewString()
 			}
 			if scenario != "malformed" && scenario != "oversized" {
 				data, err = json.Marshal(record)
