@@ -8,7 +8,7 @@ import uuid
 
 from ci import candidate as builder, ultra_tag
 from cpctrl import publisher, workstation
-from release import build_profile, candidate, plan, state
+from release import build_profile, candidate, operator_progress, plan, state
 
 
 def version(request_id):
@@ -97,20 +97,24 @@ def prepare(directory, component, commit, version, base_tag, base_sha256, data_l
                tag=candidate.match(publisher.VERSION, version), base_tag=candidate.match(publisher.VERSION, base_tag),
                base_sha256=candidate.match(candidate.HASH, base_sha256),
                location="us" if data_location == "us" else None)
+    operator_progress.checkpoint("source")
     _fetch_source(commit)
     inputs = directory / "inputs"
+    operator_progress.checkpoint("inputs")
     ci = _run("fetch-inputs", req, output_dir=inputs)
     if ci["status"] != "VERIFIED" or ci["sha"] != commit or ci["profile_verified"] is not True:
         raise ValueError("unverified build inputs")
     req["spec_sha256"] = candidate.digest(inputs / "spec.json")
+    operator_progress.checkpoint("preflight")
     result = _build(directory, req, preflight=True)
     _identity(result, req, False)
     state.publish(directory / "prepared.json", req)
     return dict(result, run_id=ci["run_id"], attempt=ci["attempt"])
 
 
-def _unknown(req):
+def _unknown(req, exc):
     return dict(status="UNKNOWN", tag=req["tag"], sha=req["sha"], sha256=None,
+                issue=operator_progress.diagnosis(exc),
                 reason="candidate submission unconfirmed; inspect the original request, do not republish")
 
 
@@ -133,6 +137,7 @@ def _receipt(directory, req):
 
 def recover(directory):
     """Read only. Neither a cloud tag nor a local sidecar alone proves success."""
+    operator_progress.checkpoint("readback")
     directory = Path(directory)
     scope = _scope(directory)
     req = state.read(directory / "prepared.json")
@@ -145,8 +150,8 @@ def recover(directory):
         if result["sha256"] != checksum:
             raise ValueError("wrong candidate digest")
         return result
-    except (ValueError, RuntimeError, OSError, LookupError, TypeError, subprocess.SubprocessError):
-        return _unknown(req)
+    except (ValueError, RuntimeError, OSError, LookupError, TypeError, subprocess.SubprocessError) as exc:
+        return _unknown(req, exc)
 
 
 def publish(directory):
@@ -167,5 +172,5 @@ def publish(directory):
         if result["sha256"] != _receipt(directory, req):
             raise ValueError("wrong candidate digest")
         return result
-    except (ValueError, RuntimeError, OSError, LookupError, TypeError, subprocess.SubprocessError):
-        return _unknown(req)
+    except (ValueError, RuntimeError, OSError, LookupError, TypeError, subprocess.SubprocessError) as exc:
+        return _unknown(req, exc)

@@ -10,20 +10,35 @@ import uuid
 
 from cpctrl import workstation
 from release import build_profile, candidate, operator_candidate, operator_profile, plan, state
+from release import operator_progress as progress
 from release.rollout import write_record
 
 
+ERRORS = (OSError, ValueError, RuntimeError, LookupError, TypeError, subprocess.SubprocessError)
 HINTS = {
     "host": "Check personal OS Login, pinned host key, IAP and the management launcher.",
     "profile": "Check private profile hash and object read access.",
     "ci": "Check GitHub login, build evidence and the approved tool commit.",
     "inspect": "Check the release identity, pool, target resources and generation.",
     "prepare": "Check green CI artifacts, current template, base pins and registry access.",
+    "source": "Verify Git access and that the requested commit is on the release branch.",
+    "inputs": "Check GitHub login, CI completion, artifact expiry and private build profile access.",
+    "preflight": "Check component compatibility, registry access, base image pins and build tools.",
     "publish": "Inspect the original candidate receipt. Never upload an unknown submission again.",
     "plan": "Check compatibility, migration order and target permissions.",
     "apply": "Inspect the original request. Do not repeat the write.",
     "resume": "Use the original request and ensure the previous writer has exited.",
     "observe": "Verify the original intent, operation owner and receipt.",
+    "readback": "Reconcile the original upload receipt. Do not create another candidate.",
+    "RELEASE_IAM_UNCONFIRMED": "Verify the scoped release identity and target permissions with the administrator.",
+    "ENVIRONMENT_BUSY": "Inspect the active release and wait for its owner. Never delete an active lock.",
+    "POOL_NOT_VERIFIED": "Check pause ownership, pool reconciliation and stable candidate pins.",
+    "HOST_KEY_MISMATCH": "Verify the host fingerprint with the administrator. Do not bypass SSH checks.",
+    "RATE_LIMITED": "Check personal login and API quota before continuing with the same request.",
+    "LOGIN_REQUIRED": "Refresh your personal login and verify the selected account.",
+    "LOCAL_KEY_REQUIRED": "Complete initial IAP login and verify the SSH key is private and owned by you.",
+    "TRANSPORT_FAILED": "Check IAP access, the management host and your OS Login identity.",
+    "TOOL_MISMATCH": "Check the approved client and management versions against your connection card.",
 }
 
 
@@ -32,7 +47,7 @@ def remote(command, *args):
     proc = subprocess.run([*command, shlex.join(argv)], stdin=subprocess.DEVNULL, capture_output=True,
                           timeout=1800 if args[0] in ("apply", "resume") else 300)
     if proc.returncode not in (0, 3, 4, 5, 6):
-        raise RuntimeError("management command failed")
+        raise subprocess.CalledProcessError(proc.returncode, "ssh", stderr=proc.stderr)
     data = json.loads(proc.stdout, object_pairs_hook=candidate.distinct)
     if not isinstance(data, dict) or data.get("status") != {
             0: "PLANNED" if args[0] == "plan" else "VERIFIED",
@@ -43,7 +58,8 @@ def remote(command, *args):
 
 def check_identity(view, profile):
     if (view.get("management") != profile.management_sha256
-            or view.get("tool") != os.environ["CP_OPS_SHA256"] or type(view.get("uid")) is not int
+            or view.get("tool") != (profile.management_ops_sha256 or os.environ["CP_OPS_SHA256"])
+            or type(view.get("uid")) is not int
             or view["uid"] <= 0):
         raise ValueError("unverified management tool or OS Login UID")
     return dict(generation=state.identifier(view["generation"]), uid=view["uid"],
@@ -72,11 +88,17 @@ def diagnostics(args, profile, command):
                        "--target-sha256", candidate.match(candidate.HASH, args.target_sha256)]
         check("ci", lambda: operator_profile.output("gh", "auth", "status"))
         check("profile", lambda: build_profile.read_profile(profile.build_sha256, workstation.account))
-    result = remote(command, *params)
-    if "management" in result:
-        check_identity(result, profile)
-    elif result["status"] == "VERIFIED":
-        raise ValueError("missing management identity")
+    try:
+        with progress.reporting("inspect"):
+            result = remote(command, *params)
+            if "management" in result:
+                check_identity(result, profile)
+            elif result["status"] == "VERIFIED":
+                raise ValueError("missing management identity")
+    except ERRORS as exc:
+        issue = progress.diagnosis(exc)
+        return dict(status="BLOCKED", stage="inspect", issue=issue, hint=HINTS.get(issue, HINTS["inspect"]),
+                    local_checks=checks, local_us=timings)
     if any(v != "VERIFIED" for v in checks.values()):
         result["status"] = "BLOCKED"
     return dict(result, local_checks=checks, local_us=timings)
@@ -91,12 +113,24 @@ def confirm(prompt, token):
 
 def summary(record):
     fields = ("request_id", "release_id", "action", "component", "commit", "tag", "sha256",
-              "plan_id", "digest", "status", "stage", "events", "result", "error", "reasons")
+              "plan_id", "digest", "status", "stage", "step", "active_stage_us",
+              "events", "result", "error", "issue", "reasons")
     value = {k: record[k] for k in fields if k in record}
-    if value["status"] not in ("VERIFIED", "FAILED"):
-        action = "status" if record.get("dispatched") and record["stage"] != "observe" else "resume"
+    value["stage_total_us"] = sum(event["elapsed_us"] for event in record["events"])
+    if value["status"] != "VERIFIED":
+        reasons = [reason for reason in record.get("reasons", []) if isinstance(reason, str)]
+        for key in (*reasons, record.get("issue"), record.get("step"), record["stage"]):
+            if key in HINTS:
+                value["hint"] = HINTS[key]
+                break
+        if value["status"] == "FAILED":
+            value["hint"] = "Inspect the failed operation and rollback eligibility before starting a new release."
+            return value
+        awaiting_receipt = record.get("dispatched") and (
+            record["stage"] != "observe" or "INTENT_UNCONFIRMED" in reasons or "issue" in record)
+        action = "status" if awaiting_receipt else "resume"
         value["next"] = "cpctrl release " + action + " " + record["request_id"]
-        value["hint"] = HINTS.get(record["stage"], "Review the original request before continuing.")
+        value.setdefault("hint", "Review the original request before continuing.")
     return value
 
 
@@ -122,12 +156,15 @@ class Flow:
     @contextmanager
     def stage(self, name):
         start = time.monotonic_ns()
-        self.record.pop("error", None)
-        self.record.pop("reasons", None)
-        self.save(stage=name, status="UNKNOWN" if name in ("apply", "resume", "publish") else "BLOCKED")
+        for key in ("error", "issue", "reasons", "step"):
+            self.record.pop(key, None)
+        self.save(stage=name, stage_started_ns=time.time_ns(),
+                  status="UNKNOWN" if name in ("apply", "resume", "publish") else "BLOCKED")
         try:
-            yield
+            with progress.reporting(name, self.save):
+                yield
         finally:
+            self.record.pop("stage_started_ns", None)
             self.record["events"].append(dict(stage=name, elapsed_us=(time.monotonic_ns() - start) // 1000))
             self.save()
 
@@ -174,13 +211,16 @@ class Flow:
         if any(prepared[k] != v for k, v in expected.items()):
             raise ValueError("prepared candidate does not match original request")
         submitted = (path / "submitted.json").exists()
-        if not submitted and not confirm(f"Upload private candidate {r['component']} {r['tag']}?", "upload"):
+        if not submitted:
+            r.pop("step", None)
             self.save(status="BLOCKED", stage="confirm-upload")
-            return False
+            if not confirm(f"Upload private candidate {r['component']} {r['tag']}?", "upload"):
+                return False
         with self.stage("publish"):
             proof = operator_candidate.recover(path) if submitted else operator_candidate.publish(path)
             if (proof.get("status") != "VERIFIED" or proof.get("tag") != r["tag"]
                     or proof.get("sha") != r["commit"] or proof.get("published") is not True):
+                self.save(issue=proof.get("issue", "UNVERIFIED_CANDIDATE"))
                 return False
             self.save(sha256=candidate.match(candidate.HASH, proof["sha256"]))
         return True
@@ -224,6 +264,7 @@ class Flow:
         detail = dict(component=r["component"], action=r["action"], tag=r["tag"], sha256=r["sha256"],
                       plan_id=r["plan_id"], digest=r["digest"], reason=r["reason"], target=r["target"])
         token = r["request_id"] if r["component"] in ("runner", "migrate") else verb
+        self.save(stage="confirm-" + verb)
         if not confirm(json.dumps(detail, ensure_ascii=False, sort_keys=True), token):
             return
         with self.stage(verb):
@@ -267,18 +308,63 @@ class Flow:
             self.write("apply")
 
 
+def read_request(directory, account, profile):
+    record = state.read(directory / "request.json")
+    if (record["request_id"] != directory.name or record["operator"] != account
+            or record["profile"] != plan.digest(profile.environment())
+            or record["tool"] != profile.management_sha256
+            or record.get("client", record["tool"]) != os.environ["CP_TOOL_MANIFEST"]):
+        raise ValueError("owner, profile or tool changed")
+    return record
+
+
+def inspect_request(directory, account, profile, *, watch):
+    record, busy = progress.follow(directory, lambda: read_request(directory, account, profile), watch)
+    if busy:
+        return dict(summary(record), status="ACCEPTED", writer_active=True,
+                    next="cpctrl release watch " + record["request_id"],
+                    hint="The local writer is active. Follow its progress without resubmitting.")
+    if not record.get("dispatched"):
+        return summary(record)
+    # No write lock or re-dispatch: a lost receipt can only be resolved by
+    # inspecting the identity-bound remote intent and result.
+    current = dict(record, status="UNKNOWN", stage="observe")
+    for key in ("reasons", "issue", "error", "result"):
+        current.pop(key, None)
+    try:
+        with progress.reporting("observe"):
+            proof = Flow(profile, operator_profile.ssh(profile), directory, record).observe()
+    except ERRORS as exc:
+        return summary(dict(current, error=type(exc).__name__, issue=progress.diagnosis(exc)))
+    if proof:
+        return dict(summary(dict(current, status=proof["status"])), observed=proof)
+    return summary(dict(current, reasons=["INTENT_UNCONFIRMED"]))
+
+
 def run(args, profile):
     root = workstation.private(operator_profile.home() / "requests")
     if args.command == "release" and not args.request_id:
         return history(root)
-    account = workstation.operator(workstation.account())
-    command = operator_profile.ssh(profile)
+    reading = args.command == "release" and args.verb in ("status", "watch")
+    try:
+        with progress.reporting("host"):
+            account = workstation.operator(workstation.account())
+            if not reading:
+                command = operator_profile.ssh(profile)
+    except ERRORS as exc:
+        issue = progress.diagnosis(exc)
+        return dict(status="BLOCKED", stage="host", issue=issue, hint=HINTS.get(issue, HINTS["host"]))
     if args.command in ("doctor", "status"):
         return diagnostics(args, profile, command)
     if args.command == "release":
         rid = state.identifier(args.request_id)
     else:
         rid = str(uuid.uuid4())
+    if reading:
+        directory = root / rid
+        if directory.resolve() != directory or not (directory / "request.json").is_file():
+            raise ValueError("unknown local request, list request IDs with cpctrl release status")
+        return inspect_request(directory, account, profile, watch=args.verb == "watch")
     directory = workstation.private(root / rid)
     with state.locked(directory):
         if args.command != "release":
@@ -289,6 +375,7 @@ def run(args, profile):
             request = dict(request_id=rid, release_id=str(uuid.uuid4()), action=args.command,
                            component=args.component, reason=reason, operator=account, events=[],
                            profile=plan.digest(profile.environment()), tool=profile.management_sha256,
+                           client=os.environ["CP_TOOL_MANIFEST"],
                            stage="start", status="BLOCKED")
             if args.command == "deploy":
                 request.update(commit=candidate.match("[0-9a-f]{40}", args.commit),
@@ -298,23 +385,12 @@ def run(args, profile):
                                sha256=candidate.match(candidate.HASH, args.sha256))
             state.publish(directory / "request.json", request)
             print("cpctrl request " + rid, file=sys.stderr, flush=True)
-        record = state.read(directory / "request.json")
-        if (record["request_id"] != rid or record["operator"] != account
-                or record["profile"] != plan.digest(profile.environment()) or record["tool"] != profile.management_sha256):
-            raise ValueError("owner, profile or tool changed")
+        record = read_request(directory, account, profile)
         flow = Flow(profile, command, directory, record)
         try:
-            if args.command == "release" and args.verb == "status":
-                if record.get("dispatched"):
-                    proof = flow.observe()
-                    if proof:
-                        return dict(summary(dict(record, status=proof["status"], stage="observe")), observed=proof)
-                    return dict(summary(record), status="UNKNOWN", reasons=["INTENT_UNCONFIRMED"])
-                return summary(record)
             flow.proceed(plan_only=getattr(args, "plan_only", False))
-        except (OSError, ValueError, RuntimeError, LookupError, TypeError, subprocess.SubprocessError) as exc:
-            if args.command == "release" and args.verb == "status":
-                return dict(summary(record), status="UNKNOWN", error=type(exc).__name__)
-            flow.save(error=type(exc).__name__, status="UNKNOWN" if record.get("dispatched")
-                      or record["stage"] == "publish" else "BLOCKED")
+        except ERRORS as exc:
+            uncertain = record.get("dispatched") or record["stage"] == "publish"
+            flow.save(error=type(exc).__name__, issue=progress.diagnosis(exc),
+                      status="UNKNOWN" if uncertain else "BLOCKED")
         return summary(record)

@@ -17,7 +17,81 @@ current checkout on every invocation. Keep the checkout, launcher, interpreter
 and PATH read-only to operators. Run from the root with `target/cp-ops` and the
 matching `cp-scaler` on PATH. Keep the approved checkout for recovery.
 
-### Install the Mac operator for ultra
+### Install the portable operator
+
+The control-plane workflow runs privacy checks, builds the management
+bundle, then runs operator tests and publishes a separate client. The
+operator job can finish while API, Runner and runtime tests are still
+running. Business releases still require the complete CI evidence.
+The client artifact is retained for 30 days. Keep the approved installer
+for recovery. Use a trusted private directory outside a Git checkout.
+
+On macOS or Linux use Python 3.11 or later. Get the approved run, commit,
+attempt and **installer** SHA-256 from your release administrator. Use a
+trusted channel independent of the downloaded file. An already distributed
+copy of cpctrl.pyz needs no gh, Git, Make, Rust or local Linux build.
+
+```bash
+gh run download "${RUN_ID:?}" -R boxlite-ai/boxlite \
+  -n "cpctrl-installer-${TOOL_REV:?}-${ATTEMPT:?}" -D .
+printf '%s  cpctrl.pyz\n' "${INSTALLER_SHA256:?}" | shasum -a 256 -c - &&
+  python3 -IB cpctrl.pyz
+export PATH="$HOME/.local/bin:$PATH"
+cpctrl version
+```
+
+If the installer recognizes a legacy launcher, use `--keep-legacy` on the
+verified installer to keep it as cpctrl-legacy. For subsequent updates,
+first finish outstanding requests and verify the new installer digest.
+
+```bash
+cpctrl update --package ./cpctrl.pyz --sha256 "${INSTALLER_SHA256:?}"
+```
+
+The initial command for a new operator uses a private connection card.
+Select the intended gcloud project and personal account. Complete the
+first OS Login and IAP connection with an existing verified SSH key.
+Obtain the card and its independently approved SHA-256 from the operator
+responsible for the environment. The card contains private deployment
+identifiers and public trust material. Keep it out of Git and shared logs.
+
+```bash
+chmod 600 ultra.json
+cpctrl login ultra --card ./ultra.json --sha256 "${CARD_SHA256:?}"
+cpctrl login ultra
+cpctrl ck query 'SELECT 1 AS ok'
+```
+
+An existing digest-addressed private object is also supported with
+`--card "gs://$BUCKET/operator-cards/$CARD_SHA256.json"`. The caller needs
+read access to that object. Login verifies the personal UID and host key
+before saving a new binding. Check any mismatch before using `--replace`.
+Login does not grant roles. Follow the [management guide](management/README.md)
+for role management and address discovery.
+
+From a verified, already initialized workstation matching the management
+build, the maintainer can export a fresh card outside any Git checkout.
+
+```bash
+cpctrl login ultra --export-card "$PRIVATE_DIR/ultra.json"
+```
+
+By default both endpoints use the same release. For reviewed protocol 1
+combinations, add `--for-client "$CLIENT_MANIFEST_SHA256"` to authorize
+one other client in the exported card. This is the digest of that client's
+management.json. The card binds the server manifest and its actual tool
+digest independently. Access administration always requires an exact
+match. Changing either endpoint during recovery is not supported.
+
+For ordinary commands, personal SSH sessions can reuse a private control
+socket with a 40-second idle timeout. The account, project, host key,
+target, versions and local key identity scope the socket. The SDK tunnel,
+login and access administration always use separate connections. Queries
+show manager time and SSH round trip separately. A failed transport never
+causes an automatic replay.
+
+### Source installation and first administrator setup
+
 
 Use the operator commands below only after the matching management bundle has
 been installed. The existing low-level management commands remain available.
@@ -71,6 +145,7 @@ A healthy inventory alone cannot authorize retirement.
 cpctrl deploy api --commit "$FULL_SOURCE_COMMIT" --plan-only
 cpctrl release status
 cpctrl release status "$REQUEST_ID"
+cpctrl release watch "$REQUEST_ID"
 cpctrl release resume "$REQUEST_ID"
 cpctrl rollback api --tag "$OLD_TAG" --sha256 "$OLD_DIGEST"
 ```
@@ -95,7 +170,11 @@ history. With an ID it checks the original management receipt after dispatch.
 For ACCEPTED, wait for the prior writer to exit and check the original ID
 before resuming. For UNKNOWN, retain the request and reconcile the original
 operation. Never submit a second write to diagnose a missing receipt.
-Stage times, lock wait and recheck durations are in microseconds.
+Progress and ten-second wait notices go to stderr. Watch follows the
+writer on the same workstation until it exits and checks the original
+receipt after dispatch. Closing watch does not stop the writer. It cannot
+observe another computer's local steps. Stage times, lock wait and recheck
+durations are in microseconds.
 
 ### Check a personal SDK connection
 

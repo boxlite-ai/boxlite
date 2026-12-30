@@ -81,3 +81,7 @@ cp-ck-test:
 
 cp-ck-prepare:
 	@PYTHONPATH=src/apps:src/apps/deploy python3 -B src/apps/deploy/management/prepare_ck.py $(CP_CK_ARGS)
+
+.PHONY: cp-operator-bundle
+cp-operator-bundle:
+	python3 -IB src/apps/ci/operator_package.py

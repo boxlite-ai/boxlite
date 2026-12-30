@@ -13,7 +13,7 @@ def emit(result, args, started):
     value = sanitize(dict(result, command_us=(time.monotonic_ns() - started) // 1000))
     req = value.get("request", value)
     if "request_id" in req and (args.command in ("deploy", "rollback") or
-                                args.command == "release" and args.verb in ("status", "resume")):
+                                args.command == "release" and args.verb in ("status", "resume", "watch")):
         value["next_query"] = "cpctrl release status " + req["request_id"]
     elif "request_id" in req:
         value["next_query"] = (f"cpctrl --env {args.env} --region {args.region} operation get "

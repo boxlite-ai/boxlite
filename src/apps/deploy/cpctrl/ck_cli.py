@@ -5,10 +5,22 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+import time
 
 from release import candidate, ck, operator_profile, plan, state
 
 REMOTE = "sudo -n -u cpctrl -H /usr/local/bin/cpctrl --output json ck serve"
+HINTS = {
+    "READER_NOT_CONFIGURED": "Ask the administrator to verify the reader configuration.",
+    "READER_ACCESS_DENIED": "Run cpctrl login ultra and check your personal reader UID grant.",
+    "READER_CONNECTION_FAILED": "Check the Ready Pod, private route and TLS. Preview cpctrl access refresh-ck.",
+    "INVALID_QUERY_REQUEST": "Check cpctrl version, the approved management manifest and the SQL encoding.",
+    "RESULT_TOO_LARGE": "Select fewer columns, narrow the time range or add LIMIT.",
+    "INVALID_RESULT_USE_DEFAULT_FORMAT": "Remove FORMAT and use the default JSONCompact response.",
+    "AUDIT_UNAVAILABLE": "Ask the administrator to verify the audit directory and available space.",
+    "ACCESS_DENIED": "Use only the approved telemetry tables.",
+    "SYNTAX_ERROR": "Submit one statement at a time and check the SQL syntax.",
+}
 
 
 def add(commands):
@@ -41,8 +53,14 @@ def statement(args):
 
 def submit(command, manifest, sql):
     data = dict(manifest=manifest, sql=ck.validate_sql(sql))
-    proc = subprocess.run([*command, REMOTE], input=json.dumps(data, ensure_ascii=False).encode(),
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    start = time.monotonic_ns()
+    try:
+        proc = subprocess.run([*command, REMOTE], input=json.dumps(data, ensure_ascii=False).encode(),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise ValueError("SSH query timed out. The submitted query may still be running.") from None
+    if proc.returncode == 255:
+        raise ValueError("SSH failed. Check IAP and OS Login using cpctrl login ultra.")
     if proc.returncode not in (0, 3) or len(proc.stdout) > 8 * ck.MAX_RESULT:
         raise ValueError("check IAP, the matching management version and the restricted ck serve launcher")
     result = json.loads(proc.stdout, object_pairs_hook=candidate.distinct)
@@ -55,6 +73,9 @@ def submit(command, manifest, sql):
                 or any(not isinstance(row, list) or len(row) != len(result["columns"])
                        for row in result["rows"])):
             raise ValueError("invalid query result")
+    elif result.get("reason") in HINTS:
+        result["hint"] = HINTS[result["reason"]]
+    result["roundtrip_us"] = (time.monotonic_ns() - start) // 1000
     return result
 
 
@@ -68,7 +89,8 @@ def display(result):
     for row in [value["columns"], *value["rows"]]:
         text = "\t".join(cell(field) for field in row)
         print("".join(c if c.isprintable() or c == "\t" else ascii(c)[1:-1] for c in text))
-    print(f'{len(value["rows"])} rows | {value["elapsed_us"] / 1000:.1f} ms | {value["query_id"]}',
+    trip = f' | SSH round trip {value["roundtrip_us"] / 1000:.1f} ms' if "roundtrip_us" in value else ""
+    print(f'{len(value["rows"])} rows | manager {value["elapsed_us"] / 1000:.1f} ms{trip} | {value["query_id"]}',
           file=sys.stderr)
 
 

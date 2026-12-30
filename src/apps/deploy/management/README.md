@@ -601,3 +601,48 @@ clear a claim to retry. A verified delivery covers the VM, labels and both disk
 identities. Wait for controller confirmation of registration and
 readiness before using the capacity. The mock retirement command rejects
 Native hosts.
+
+## Manage individual operator roles
+
+Use the matching operator bundle, an existing personal OS Login account
+and a separately authorized administrator. Only trusted access
+administrators can run the exact root launcher
+`sudo -n /usr/local/bin/cpctrl access-admin`. Do not delegate root access
+to publishers or readers. No command here grants Google IAM, IAP, OS Login,
+Kubernetes RBAC, service account delegation or business API permissions.
+
+Obtain the intended operator's POSIX name and numeric UID independently.
+Check their mapping against OS Login. Review the default preview before
+adding `--apply` to the exact same command.
+
+```bash
+cpctrl access list
+cpctrl access grant "$LOGIN_NAME" --uid "$LOGIN_UID" --role telemetry-reader
+cpctrl access grant "$LOGIN_NAME" --uid "$LOGIN_UID" --role publisher
+cpctrl access revoke "$LOGIN_NAME" --uid "$LOGIN_UID" --role telemetry-reader
+```
+
+Only select approved roles. The reader role requires the existing private
+reader configuration. Publisher rules use sudo 1.9.10 or later and permit
+the scoped operator view and component release commands. Reviewed plans
+retain the original UID requirements and shared environment lock. Local
+rule changes are audited. The list does not enumerate inherited permissions.
+External grants are never removed. For an incomplete change or UNKNOWN,
+inspect the current state and audit before reconciling the original action.
+
+### Recover a changed ClickHouse Pod address
+
+After the Pod is Ready, the administrator can look up its private address
+over IAP with their personal GKE access. Verify the preview first.
+
+```bash
+cpctrl access refresh-ck
+cpctrl access refresh-ck --apply
+```
+
+The management host validates TLS before persisting the address. To enable
+automatic discovery on subsequent queries, preview with `--auto` and repeat
+with `--auto --apply`. This requires preexisting management identity access
+to the ultra cluster description and get on the named clickhouse-0 Pod.
+When automatic discovery cannot establish the endpoint, no SQL is sent.
+The standard refresh without --auto restores the verified fixed address.

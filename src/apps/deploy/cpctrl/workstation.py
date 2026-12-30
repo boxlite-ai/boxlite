@@ -25,8 +25,9 @@ def private(path):
     return path
 
 
-def account():
-    candidate.match(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", isolation.PROJECT)
+def account(*, project=None):
+    project = isolation.PROJECT if project is None else project
+    candidate.match(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project)
     if any(k.startswith(("CLOUDSDK_", "BOTO_CONFIG", "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
                          "GOOGLE_", "GCLOUD_", "GCP_", "PULUMI_")) and v
            for k, v in os.environ.items()):
@@ -37,7 +38,7 @@ def account():
     ], stderr=subprocess.PIPE, timeout=20)
     config = json.loads(raw)
     core = config.get("core", {})
-    if core.get("project") != isolation.PROJECT or any(config.get("auth", {}).values()) or config.get("api_endpoint_overrides"):
+    if core.get("project") != project or any(config.get("auth", {}).values()) or config.get("api_endpoint_overrides"):
         raise ValueError("select the ultra project and a direct gcloud login")
     email = candidate.match(plan.PRINCIPAL, core.get("account"))
     if "@" not in email or email.endswith(".gserviceaccount.com"):

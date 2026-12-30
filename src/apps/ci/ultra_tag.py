@@ -37,7 +37,7 @@ def require_job(jobs, name, run_id, sha):
         raise ValueError(f"missing or unsuccessful CI job {name}")
 
 
-def evidence(sha):
+def evidence(sha, *, operator_only=False):
     if not re.fullmatch("[a-f0-9]{40}", sha):
         raise ValueError("expected an immutable commit")
     data = api(f"actions/runs?branch={BRANCH}&event=push&head_sha={sha}&per_page=100")
@@ -47,12 +47,20 @@ def evidence(sha):
     run = runs[0]
     if (run["event"] != "push" or run["head_branch"] != BRANCH or run["head_sha"] != sha
             or run["repository"]["full_name"] != REPO or run["head_repository"]["full_name"] != REPO
-            or not successful(run)):
+            or not operator_only and not successful(run)):
         raise ValueError("branch CI is not green for the selected commit")
     run_id, attempt = int(run["id"]), int(run["run_attempt"])
     if run_id <= 0 or attempt <= 0:
         raise ValueError("invalid run identity")
     jobs = page(api(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"), "jobs")
+    if operator_only and any(job["name"] == "operator" for job in jobs):
+        # This is the Mac tool gate only. Business candidates and tags still
+        # require successful(run) and every member of CHECKS.
+        for name in ("privacy", "management", "operator"):
+            require_job(jobs, name, run_id, sha)
+        return run_id, attempt, jobs
+    if not successful(run):
+        raise ValueError("operator build pending or missing; check the approved workflow")
     for name in CHECKS:
         require_job(jobs, name, run_id, sha)
     return run_id, attempt, jobs

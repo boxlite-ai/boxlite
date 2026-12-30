@@ -162,9 +162,13 @@ def unpack(content):
     return files
 
 
-def portable(root, commit, pin):
-    """Use the admitted Python sources on a Mac without repacking the Linux archive."""
+def operator_payload(root, commit, pin):
+    """Verify the entire immutable tool before running it on an operator machine."""
     output = root / OUTPUT
+    for name in ("management.json", ARCHIVE):
+        path = output / name
+        if path.resolve() != path or not path.is_file():
+            raise ValueError("unsafe operator payload path")
     raw = (output / "management.json").read_bytes()
     if not re.fullmatch("[a-f0-9]{64}", pin) or sha256(raw) != pin:
         raise ValueError("untrusted management manifest")
@@ -176,15 +180,85 @@ def portable(root, commit, pin):
         raise ValueError("operator tool identity mismatch")
     files = unpack(content)
     manifest = json.loads(files["ops.json"])
+    if (manifest["commit"] != commit or manifest["format"] != 1 or manifest["python"] != release["python"]
+            or manifest["files"] != {k: sha256(v) for k, v in files.items() if k != "ops.json"}
+            or files["cpctrl"] != LAUNCHER):
+        raise ValueError("operator bundle differs from the approved source")
+    return files, dict(manifest, python=platform.python_version()), release["files"][ARCHIVE]
+
+
+def verify_source(root, commit, files):
     local, source = snapshot(root)
     # Python and Pulumi versions describe the CI host. Compare the entire source
     # inventory, including launcher and loader, independently of those versions.
-    if (source["commit"] != commit or manifest["commit"] != commit
-            or manifest["format"] != 1 or manifest["python"] != release["python"]
-            or source["files"] != manifest["files"] or set(files) != set(local)
+    if (source["commit"] != commit or set(files) != set(local)
             or any(files[name] != local[name] for name in source["files"])):
         raise ValueError("operator checkout or bundle differs from the approved source")
-    return files, dict(manifest, python=platform.python_version()), release["files"][ARCHIVE]
+
+
+def portable(root, commit, pin):
+    """Retain the original checkout comparison for source installations."""
+    result = operator_payload(root, commit, pin)
+    verify_source(root, commit, result[0])
+    return result
+
+
+def checkout_tool(dest, commit):
+    def git(*args):
+        subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *args],
+                       check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=300)
+
+    git("clone", "--single-branch", "--branch", "milion-boxes", "--no-tags",
+        "--no-checkout", "https://github.com/boxlite-ai/boxlite.git", str(dest))
+    git("-C", str(dest), "merge-base", "--is-ancestor", commit, "HEAD")
+    git("-C", str(dest), "checkout", "--detach", commit)
+
+
+def publication_source(root, commit, files, argv):
+    """Only publishers need the detached checkout for candidate provenance."""
+    while argv and argv[0].startswith("-"):
+        argv = argv[2:] if argv[0] in ("--output", "--region", "--env") else argv[1:]
+    if (not argv or "--help" in argv or "-h" in argv or argv[0] not in ("deploy", "release")
+            or argv[:1] == ["release"] and argv[1:2] in (["status"], ["watch"], ["inspect"])):
+        return root
+    import fcntl
+    dest = root / "source"
+    with os.fdopen(os.open(root / "checkout.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "r+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if dest.is_symlink():
+            raise ValueError("unsafe checkout path")
+        if not dest.exists():
+            with tempfile.TemporaryDirectory(dir=root) as tmp:
+                checkout = Path(tmp) / "repo"
+                try:
+                    checkout_tool(checkout, commit)
+                except (OSError, subprocess.SubprocessError):
+                    sys.exit("cpctrl: cannot prepare publisher checkout; check Git, network and branch ancestry")
+                verify_source(checkout, commit, files)
+                checkout.rename(dest)
+        else:
+            verify_source(dest, commit, files)
+    return dest
+
+
+def update_operator(argv):
+    import argparse
+    parser = argparse.ArgumentParser(prog="cpctrl update", allow_abbrev=False)
+    parser.add_argument("--package", type=Path, required=True)
+    parser.add_argument("--sha256", required=True, help="independently approved cpctrl.pyz digest")
+    args = parser.parse_args(argv)
+    path = args.package
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 16 * 1024 * 1024:
+        parser.error("expected a regular cpctrl.pyz file")
+    raw = path.read_bytes()
+    if sha256(raw) != args.sha256:
+        parser.error("installer digest mismatch; retain the previous tool")
+    # Execute the exact verified bytes even if the download path changes.
+    with tempfile.TemporaryDirectory() as tmp:
+        installer = Path(tmp) / "cpctrl.pyz"
+        installer.write_bytes(raw)
+        sys.exit(subprocess.run([sys.executable, "-IB", str(installer)]).returncode)
 
 
 def run(root, files, manifest):

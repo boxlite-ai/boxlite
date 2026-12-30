@@ -280,6 +280,8 @@ jobs:
 
   management:
     needs: privacy
+    outputs:
+      manifest: ${{ steps.bundle.outputs.manifest }}
     if: github.repository == 'boxlite-ai/boxlite' && github.ref == 'refs/heads/milion-boxes' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     permissions:
       contents: read
@@ -295,6 +297,7 @@ jobs:
         run: make cp-manual-reuse-management
       - *scanner
       - name: Build checked management tools without cloud credentials
+        id: bundle
         env:
           CARGO_PROFILE_RELEASE_STRIP: symbols
           CP_REUSED: ${{ steps.prior.outputs.reused }}
@@ -306,6 +309,7 @@ jobs:
           source "$RUNNER_TEMP/management/bin/activate"
           python3 -m pip install -r src/apps/infra/requirements.txt
           make cp-management-bundle
+          echo "manifest=$(cat target/cp-management/management.sha256)" >> "$GITHUB_OUTPUT"
           echo "CP_MANAGEMENT_SHA256=$(cat target/cp-management/management.sha256)" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
@@ -317,6 +321,38 @@ jobs:
             target/cp-management/cp-scaler
           if-no-files-found: error
           retention-days: 7
+
+  # Reuse the management build, but give operators an independent admission
+  # gate. Neither this job nor its artifacts authorize a service release.
+  operator:
+    needs: management
+    if: github.repository == 'boxlite-ai/boxlite' && github.ref == 'refs/heads/milion-boxes'
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - *scanner
+      - uses: actions/download-artifact@v4
+        with:
+          name: cp-management-${{ github.sha }}-${{ github.run_attempt }}
+          path: target/cp-management
+      - name: Test the operator and package the verified Python client
+        env:
+          CP_TOOL_MANIFEST: ${{ needs.management.outputs.manifest }}
+        run: |
+          set -euo pipefail
+          env -u CP_TOOL_MANIFEST make cp-operator-test
+          make cp-operator-bundle
+          echo "CP_INSTALLER_SHA256=$(sha256sum target/cp-operator/cpctrl.pyz | cut -d' ' -f1)" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cpctrl-installer-${{ github.sha }}-${{ github.run_attempt }}
+          path: target/cp-operator/cpctrl.pyz
+          retention-days: 30
+          if-no-files-found: error
 
   build-candidate:
     needs: [check, management]

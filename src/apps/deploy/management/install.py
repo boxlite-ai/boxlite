@@ -299,7 +299,38 @@ def audit_pack(root, args):
         os.fsync(stream.fileno())
 
 
+def admin():
+    """Run only the installed access handler, under an existing personal root sudo grant."""
+    require(os.getuid() == 0 and os.geteuid() == 0)
+    uid = os.environ["SUDO_UID"]
+    os.environ.clear()
+    os.environ.update(PATH=BASE, HOME="/root", LANG="C.UTF-8")
+    os.umask(0o077)
+    host_lock(True)
+    root = LAUNCH.resolve(strict=True).parent
+    require(root.parent == ROOT and root.stat().st_uid == 0 and not root.stat().st_mode & 0o022)
+    pins = json.loads((root / "pins.json").read_bytes())
+    require(root.name == pins["CP_MANAGEMENT_SHA256"] and re.fullmatch("[a-f0-9]{64}", root.name))
+    scope = context()
+    instance = metadata("instance/id")
+    attached(metadata("instance/attributes/cp-pack-generation"), instance,
+             scope["CP_ULTRA_PROJECT"], pins["CP_RELEASE_BUCKET"])
+    archive = root / "target/cp-ops/cpctrl.tar.gz"
+    import io
+    with tarfile.open(fileobj=io.BytesIO(checked(archive.read_bytes(), pins["CP_OPS_SHA256"])), mode="r:gz") as data:
+        def load(name):
+            member = data.getmember("src/apps/deploy/release/" + name + ".py")
+            require(member.isfile() and member.size < 65536)
+            handler = {"__name__": name}
+            exec(compile(data.extractfile(member).read(), member.name, "exec"), handler)
+            return handler
+        access, discover = load("management_roles"), load("ck_discovery")
+    access["admin"](root.name, instance, uid, lambda: discover["managed"](scope["CP_ULTRA_PROJECT"]))
+
+
 def launch(*, packing=False):
+    if not packing and sys.argv[1:] == ["access-admin"]:
+        return admin()
     os.umask(0o077)
     require(os.getuid() == (0 if packing else pwd.getpwnam("cpctrl").pw_uid))
     if packing or LOCK.exists():

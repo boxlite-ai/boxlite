@@ -1,7 +1,6 @@
 """One bounded HTTPS request under a dedicated ClickHouse reader per OS Login query."""
 import hashlib
 import http.client
-import ipaddress
 import json
 import os
 from pathlib import Path
@@ -13,6 +12,7 @@ import time
 import uuid
 
 from release import candidate, plan
+from release.ck_discovery import private_ip
 
 CONFIG = Path("/etc/boxlite-ck.json")
 AUDIT = Path("/var/lib/boxlite-management/home/ck-audit.jsonl")
@@ -32,13 +32,6 @@ def validate_sql(sql):
     return sql
 
 
-def private_ip(value):
-    ip = ipaddress.IPv4Address(value)
-    if not any(ip in ipaddress.ip_network(block) for block in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
-        raise ValueError("private endpoint required")
-    return str(ip)
-
-
 def config(uid, instance):
     with os.fdopen(os.open(CONFIG, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
         info = os.fstat(f.fileno())
@@ -46,7 +39,8 @@ def config(uid, instance):
                 or stat.S_IMODE(info.st_mode) != 0o640 or info.st_size > 16384):
             raise ValueError("unsafe reader configuration")
         doc = json.load(f, object_pairs_hook=candidate.distinct)
-    if (set(doc) != {"instance", "ip", "ca", "password", "uids"} or doc["instance"] != instance
+    if (set(doc) - {"auto"} != {"instance", "ip", "ca", "password", "uids"} or doc["instance"] != instance
+            or type(doc.get("auto", False)) is not bool
             or not re.fullmatch(r"[1-9][0-9]{0,19}", instance)
             or not re.fullmatch("[a-f0-9]{64}", doc["password"])
             or not isinstance(doc["uids"], list) or uid not in doc["uids"]
@@ -146,6 +140,10 @@ def serve(source):
             raise ValueError("management tool changed")
         sql = validate_sql(request["sql"])
         event.update(sql_sha256=hashlib.sha256(sql.encode()).hexdigest())
+        if settings.get("auto"):
+            from release import ck_discovery
+            stage = "READER_DISCOVERY_FAILED"
+            settings = dict(settings, ip=ck_discovery.managed(os.environ["CP_ULTRA_PROJECT"]))
         stage = "AUDIT_UNAVAILABLE"
         audit(**event, outcome="STARTED")
         stage = "READER_CONNECTION_FAILED"

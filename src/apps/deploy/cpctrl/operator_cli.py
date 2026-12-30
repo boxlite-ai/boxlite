@@ -9,7 +9,10 @@ COMPONENTS = [*SERVICES, "runner", "migrate"]
 
 
 def add_commands(commands):
-    from cpctrl import ck_cli
+    from cpctrl import ck_cli, roles
+    from release import connection_card
+    roles.add(commands)
+    connection_card.add(commands)
     ck_cli.add(commands)
     init = commands.add_parser("init", allow_abbrev=False, help="bind private ultra settings on this Mac")
     init.add_argument("environment", choices=["ultra"])
@@ -45,6 +48,8 @@ def add_commands(commands):
 
 
 def add_release_commands(commands):
+    watch = commands.add_parser("watch", help="follow one local writer without resubmitting")
+    watch.add_argument("request_id")
     status = commands.add_parser("status", help="observe local history or one request without resubmitting")
     status.add_argument("request_id", nargs="?")
     resume = commands.add_parser("resume", help="continue the exact original release")
@@ -52,9 +57,9 @@ def add_release_commands(commands):
 
 
 def selected(args):
-    return (args.command in {"init", "doctor", "deploy", "rollback", "sdk", "ck"}
+    return (args.command in {"init", "login", "version", "access", "doctor", "deploy", "rollback", "sdk", "ck"}
             or args.command == "status" and args.environment
-            or args.command == "release" and args.verb in ("status", "resume"))
+            or args.command == "release" and args.verb in ("status", "resume", "watch"))
 
 
 def invoke(args):
@@ -67,11 +72,19 @@ def invoke(args):
         raise ValueError("install the verified Mac operator bundle first")
     if args.command == "init":
         return operator_profile.initialize(args)
+    if args.command in ("login", "version"):
+        from release import connection_card
+        return connection_card.run(args)
     profile = operator_profile.load()
     if (profile.project != candidate.ULTRA_PROJECT or os.getenv("CP_MANUAL_PROFILE")
             or any(os.getenv(k, v) != v for k, v in profile.environment().items())):
         raise ValueError("private profile override or incorrect project")
     os.environ.update(profile.environment())
+    if args.command == "access":
+        if profile.management_sha256 != os.environ["CP_TOOL_MANIFEST"]:
+            raise ValueError("Access administration requires the exact management version.")
+        from cpctrl import roles
+        return roles.run(args, profile)
     if args.command == "ck":
         from cpctrl import ck_cli
         return ck_cli.run(args, profile)
