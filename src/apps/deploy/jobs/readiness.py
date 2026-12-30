@@ -1,7 +1,9 @@
 """Compare one phase of redacted evidence. Nothing here authorizes live operations."""
 from collections import Counter
 from graphlib import TopologicalSorter
+from itertools import chain
 import json
+import os
 import re
 import sys
 
@@ -78,6 +80,10 @@ class Report:
             row.update(diff or dict.fromkeys(DIFF_FIELDS))
         self.rows.append(row)
 
+    def register(self, obj, *sources):
+        for source in sources:
+            self.unused.discard((self.batch, self.phase, obj, source))
+
     def evidence(self, obj, *sources):
         registered, checks = [], []
         for source in sources:
@@ -86,7 +92,6 @@ class Report:
             if proof is None:
                 checks.append(None)
                 continue
-            self.unused.discard(ref)
             registered.append(source)
             checks.append(proof["mapped"])
             if not proof["at"] <= self.root["asOf"] < proof["until"]:
@@ -108,10 +113,11 @@ class Report:
         scope = self.root["scope"]
         selected = set(scope["modules"])
         try:
-            declared = set(run.discover(strict=True))
+            declared = set(run.discover(selected=selected))
         except ValueError:
+            declared = set()
+        if any(("ultra", module) not in declared for module in selected):
             self.emit(2, "scope", "UNVERIFIED")
-            return
         if self.observed.keys() - selected:
             self.emit(2, "scope", "MISMATCH")
         verified = set()
@@ -134,19 +140,28 @@ class Report:
                 refs.append(item["source"])
                 checks.extend([item["project"] == scope["project"], item["region"] == scope["region"],
                                set(item["upstream"]) == upstream])
+            self.register(module, *refs)
             sources, mapped = self.evidence(module, *refs)
             if self.compare(2, module, sources, checks + mapped, "SCOPE_MATCH"):
                 verified.add(module)
 
+    def submitted_rows(self):
+        yield from self.root["pool"]["rows"]
+        yield from self.root["api"]["rows"]
+        for item in self.root["scalers"]:
+            yield from item["rows"]
+        yield from self.root.get("runners", ())
+
     def inventory(self):
         expected = self.root["expected"]
+        self.register(expected["pool"], expected["source"])
         sources, checks = self.evidence(expected["pool"], expected["source"])
         # The proof key has no role field. The inventory needs its own proof
         # before any of the pool rows or slice lists can be evaluated.
         pool = self.root["pool"]
         source = expected["source"]
         checks.extend([all(source not in (row["approved"], row["observed"])
-                           for row in pool["rows"] if row["object"] == expected["pool"]),
+                           for row in self.submitted_rows() if row["object"] == expected["pool"]),
                        all(source != pool[link]["source"] for link in schema.POOL_LISTS),
                        expected["batch"] == self.batch, expected["phase"] == self.phase,
                        bool(expected["api"]), len(expected["scalers"]) == 2])
@@ -157,6 +172,25 @@ class Report:
         else:
             checks.append(not expected["orgs"])
         return self.compare(1, "expected", sources, checks)
+
+    def register_objects(self):
+        # An authorized row cites its own sources even under the wrong replica
+        # or version. Only the subsequent comparisons can establish a match.
+        expected = self.root["expected"]
+        allowed = {"template", expected["pool"], *expected["api"], *expected["scalers"], *expected["runners"]}
+        allowed.update(grant["object"] for grant in expected["orgs"])
+        for row in chain(self.submitted_rows(), self.root.get("queues", ())):
+            if row["object"] in allowed:
+                self.register(row["object"], row["approved"], row["observed"])
+        for item in self.root["api"]["bindings"]:
+            if item["object"] in allowed:
+                self.register(item["object"], item["source"])
+        for link in schema.POOL_LISTS:
+            self.register(expected["pool"], self.root["pool"][link]["source"])
+        for item in self.root["scalers"]:
+            if item["object"] in expected["scalers"]:
+                for link in schema.SCALER_LISTS:
+                    self.register(item["object"], item[link]["source"])
 
     def compare_rows(self, group, values, objects, keys):
         owner = "Autoscaler 与平台" if group == "scalers" else None
@@ -285,6 +319,7 @@ class Report:
             else:
                 bound = self.inventory()
                 if bound:
+                    self.register_objects()
                     self.objects()
         if self.unused and (self.phase == "scope" or bound):
             self.emit(1, "evidence", "MISMATCH")
@@ -313,12 +348,29 @@ def main(stream, output):
         code = 2
     try:
         for row in rows:
-            output.write((json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+            line = json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
+            pending = memoryview(line.encode("utf-8"))
+            while pending:
+                written = output.write(pending)
+                if type(written) is not int or not 0 < written <= len(pending):
+                    return 2
+                pending = pending[written:]
         output.flush()
-    except OSError:
+    except Exception:
+        # A caller-supplied stream may raise its own exception after accepting bytes.
+        # Never write a diagnostic or completion record to a failed stream.
         return 2
     return code
 
 
+def cli():
+    # Leave no buffered report bytes for a second flush during interpreter shutdown.
+    try:
+        with os.fdopen(sys.stdout.fileno(), "wb", buffering=0, closefd=False) as output:
+            return main(sys.stdin.buffer, output)
+    except Exception:
+        return 2
+
+
 if __name__ == "__main__":
-    sys.exit(main(sys.stdin.buffer, sys.stdout.buffer))
+    sys.exit(cli())

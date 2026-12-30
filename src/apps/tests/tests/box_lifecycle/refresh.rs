@@ -107,15 +107,24 @@ async fn an_ineligible_new_heartbeat_prevents_submission() -> Test {
 }
 
 async fn change_before_reservation(change: Change, expected: u16) -> Test {
-    let rig = Rig::start(
-        Resources {
-            cpu_milli: 2000,
-            mem_mib: 4096,
-            disk_bytes: 8 << 30,
-        },
-        Duration::from_secs(5),
-    )
-    .await?;
+    let physical = Resources {
+        cpu_milli: 2000,
+        mem_mib: 4096,
+        disk_bytes: 8 << 30,
+    };
+    // A newer sample can repair these two fields before the reservation reads them.
+    let missing = match change {
+        Change::MissingEstimate => Some("held_estimate_cpu_milli"),
+        Change::MissingPolicy => Some("policy_version"),
+        _ => None,
+    };
+    let rig = if let Some(field) = missing {
+        let rig = ledger::controlled_with_capacity(physical).await?;
+        assert!(rig.ledger().await?.contains_key(field));
+        rig
+    } else {
+        Rig::start(physical, Duration::from_secs(5)).await?
+    };
     let listener = TcpListener::bind(support::LOCAL).await?;
     let proxy = format!("redis://{}", listener.local_addr()?);
     let mut db = rig.redis.clone();
@@ -138,13 +147,10 @@ async fn change_before_reservation(change: Change, expected: u16) -> Test {
                     .await?;
             } else if matches!(change, Change::PolicyVersion) {
                 db.hset::<_, _, _, ()>(&ledger, "policy_version", 9).await?;
-            } else if matches!(change, Change::MissingPolicy) {
-                db.hdel::<_, _, ()>(&ledger, "policy_version").await?;
+            } else if let Some(field) = missing {
+                db.hdel::<_, _, ()>(&ledger, field).await?;
             } else if matches!(change, Change::MissingEncoding) {
                 db.hdel::<_, _, ()>(&registration, "supported_wire_formats")
-                    .await?;
-            } else if matches!(change, Change::MissingEstimate) {
-                db.hdel::<_, _, ()>(&ledger, "held_estimate_cpu_milli")
                     .await?;
             } else {
                 let seq = db.hget::<_, _, u64>(&snapshot, "heartbeat_seq").await? + 1;
@@ -243,7 +249,11 @@ async fn change_before_reservation(change: Change, expected: u16) -> Test {
         assert!(saved["attempt"].as_u64().unwrap() > 0);
         assert_eq!(rig.runner.progress().event_seq, 0);
     }
-    assert_eq!(rig.ledger().await?["holds"], "0");
+    let final_ledger = rig.ledger().await?;
+    assert_eq!(final_ledger["holds"], "0");
+    if let Some(field) = missing {
+        assert!(!final_ledger.contains_key(field));
+    }
     http.shutdown().await?;
     api.shutdown().await;
     cache.close().await?;

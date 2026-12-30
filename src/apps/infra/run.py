@@ -38,35 +38,32 @@ def _directory(name, *children, parent=None):
         yield parent
 
 
-def _regular_stack_files(folder, name):
-    stack = os.stat(name, dir_fd=folder, follow_symlinks=False)
-    try:
-        project = os.stat("Pulumi.yaml", dir_fd=folder, follow_symlinks=False)
-    except FileNotFoundError:
-        return False
-    return stat.S_ISREG(stack.st_mode) and stat.S_ISREG(project.st_mode)
-
-
-def _strict_catalog():
-    # Path.glob skips unreadable directories. Read all metadata before
-    # validating any declaration so an invalid project cannot mask an I/O error.
-    stacks = []
+def _strict_catalog(selected):
+    if not selected or not selected <= DEPENDENCIES.keys():
+        raise ValueError("invalid project selection")
+    required = {"Pulumi.yaml", "Pulumi.ultra.yaml"}
+    declared = []
     with _directory(REPOSITORY, *ROOT.relative_to(REPOSITORY).parts) as root, os.scandir(root) as modules:
         for module in modules:
-            if not module.is_dir(follow_symlinks=False):
+            if module.name not in selected or not module.is_dir(follow_symlinks=False):
                 continue
             with _directory(module.name, parent=root) as folder, os.scandir(folder) as files:
+                regular = set()
                 for entry in files:
-                    path = Path(module.name) / entry.name
-                    if path.match("Pulumi.*.yaml"):
-                        stacks.append((path, _regular_stack_files(folder, entry.name)))
-    return stacks
+                    if entry.name in required and stat.S_ISREG(
+                            os.stat(entry.name, dir_fd=folder, follow_symlinks=False).st_mode):
+                        regular.add(entry.name)
+                if regular == required:
+                    declared.append(("ultra", module.name))
+    # A missing declaration must not mask a later I/O failure.
+    return sorted(declared)
 
 
-def discover(*, strict=False):
-    """Read the project catalog. An absent Stack is never provisioned implicitly."""
-    # Only the offline report distinguishes I/O errors from missing declarations.
-    stacks = _strict_catalog() if strict else (
+def discover(*, selected=None):
+    """Discover the release catalog or inspect only authorized ultra declarations."""
+    if selected is not None:
+        return _strict_catalog(selected)
+    stacks = (
         (path, path.with_name("Pulumi.yaml").is_file() and not path.is_symlink())
         for path in ROOT.glob("*/Pulumi.*.yaml")
     )

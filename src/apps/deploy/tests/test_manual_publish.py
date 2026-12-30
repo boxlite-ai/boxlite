@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from ci import candidate as builder, ops_bundle
 from cpctrl import cli, publisher
@@ -138,6 +138,22 @@ class Manual(NativeInputs, TestCase):
             args += ["--" + component, str(self.release / builder.PROGRAMS[component])]
         return args
 
+    def assert_upgrade_only(self, manifest, receipt, component):
+        from release import dispatch
+        reason = "API-only candidate" if component == "api" else "component candidate"
+        for name, action in ((component, "deploy"), ("runner", "bind")):
+            req = dict(component=name, action=action, environment="ultra", tag=self.version,
+                       sha256=receipt["sha256"], options={"bootstrap": True} if action == "deploy" else {})
+            client = Mock()
+            with (self.subTest(component=component, action=action),
+                  patch.object(candidate, "download", return_value=(None, manifest)) as download,
+                  patch.object(dispatch.infra, "outputs", side_effect=AssertionError),
+                  patch.object(dispatch, "runner", side_effect=AssertionError)):
+                with self.assertRaisesRegex(ValueError, reason):
+                    dispatch.perform(req, self.root, client)
+                download.assert_called_once()
+                self.assertFalse(client.mock_calls)
+
     def test_package_host_is_built_once_across_two_runner_versions_and_scaler(self):
         self.spec["program_source"] = "package-v1"
         stable = self.publish()
@@ -163,6 +179,7 @@ class Manual(NativeInputs, TestCase):
                 self.assertEqual(self.writes, ["build-claim.json", "runner-next.tar.gz" if component == "runner"
                                                else "docker", "release-candidate.json"])
                 candidate.check_component_base(output, old)
+                self.assert_upgrade_only(output, published, component)
                 for key in ("system_image", "data_image", "image_digest", "native_sha256", "build_sha256"):
                     self.assertEqual(output["runner_next"][key], old["runner_next"][key])
                 if component == "runner":
@@ -240,10 +257,12 @@ class Manual(NativeInputs, TestCase):
             refs = self.spec["upstream_images"]
             current = {} if component == "migrate" else {component: "example/new@sha256:" + "c"*64}
             with patch.dict(refs, current), patch.object(images, "build", side_effect=AssertionError):
-                self.assertTrue(self.invoke(args)["published"])
+                published = self.invoke(args)
+                self.assertTrue(published["published"])
             self.assertEqual(self.writes, ["build-claim.json", "release-candidate.json"])
             output = json.loads((self.root / str(number) / "release-candidate.json").read_bytes())
             self.assertEqual(output["images"], dict(original["images"], **current))
+            self.assert_upgrade_only(output, published, component)
             req = dict(component=component, action="deploy", options={}, environment="ultra")
             pool = dict(stable_candidate_tag=stable["tag"], stable_manifest_sha256=stable["sha256"])
             client = SimpleNamespace(scaler=lambda _: pool)
@@ -268,6 +287,7 @@ class Manual(NativeInputs, TestCase):
         new = json.loads((self.root / "api-only/release-candidate.json").read_bytes())
         old = json.loads((self.root / "receipt/release-candidate.json").read_bytes())
         self.assertEqual(old["runner_next"], new["runner_next"])
+        self.assert_upgrade_only(new, result, "api")
         self.assertEqual(old["images"]["autoscaler"], new["images"]["autoscaler"])
         self.assertTrue(self.invoke(["verify", "--version", self.version, "--sha256", result["sha256"]])["published"])
         new["runner_next"]["system_image"]["id"] = "23"

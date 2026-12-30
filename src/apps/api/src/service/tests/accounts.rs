@@ -564,7 +564,7 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
         sqlx::query(
             "INSERT INTO box_lifecycle (box_id,org_id,operation_id,request_hash,attempt_no,
              creation_result_id,creation_result_hash,creation_response,region_id,runner_id,
-             owner_version,box_version,run_epoch,instance_id,state,created_at,updated_at)
+             owner_version,box_op_seq,run_epoch,instance_id,state,created_at,updated_at)
              VALUES ($1::text,$2::text::uuid,$1::text,'hash',1,'result','hash',
                $3,$4,gen_random_uuid(),1,1,1,'instance',$5,now(),now())",
         )

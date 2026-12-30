@@ -738,11 +738,21 @@ async fn a_peer_cleans_an_abandoned_waiter_at_its_queue_deadline_without_dispatc
     rig.shutdown().await
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Delay {
     Admission,
     Promotion,
     PeerExpired,
+}
+
+async fn shard_time(db: &mut redis::aio::ConnectionManager, record: &str) -> Test<u64> {
+    let (seconds, micros): (u64, u64) = redis::cmd("EVAL")
+        .arg("return redis.call('time')")
+        .arg(1)
+        .arg(record)
+        .query_async(db)
+        .await?;
+    Ok(seconds * 1_000 + micros / 1_000)
 }
 
 // The admission script uses TIME on the queue's shard. Docker's clock
@@ -753,13 +763,7 @@ pub(super) async fn wait_for_shard_deadline(
     due: u64,
 ) -> Test {
     loop {
-        let (seconds, micros): (u64, u64) = redis::cmd("EVAL")
-            .arg("return redis.call('time')")
-            .arg(1)
-            .arg(record)
-            .query_async(db)
-            .await?;
-        let at = seconds * 1_000 + micros / 1_000;
+        let at = shard_time(db, record).await?;
         if at >= due {
             return Ok(());
         }
@@ -770,127 +774,20 @@ pub(super) async fn wait_for_shard_deadline(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn delayed_queue_admission_does_not_record_an_expired_request() -> Test {
-    delayed_queue_write(Delay::Admission).await
+    delayed::exercise(Delay::Admission).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn delayed_queue_promotion_cannot_spend_the_execution_reserve() -> Test {
-    delayed_queue_write(Delay::Promotion).await
+    delayed::exercise(Delay::Promotion).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn delayed_queue_promotion_replays_expiry_by_another_api() -> Test {
-    delayed_queue_write(Delay::PeerExpired).await
+    delayed::exercise(Delay::PeerExpired).await
 }
 
-async fn delayed_queue_write(delay: Delay) -> Test {
-    let mut rig = Rig::start(
-        Resources {
-            cpu_milli: 1500,
-            mem_mib: 1536,
-            disk_bytes: 8 << 30,
-        },
-        Duration::from_secs(6),
-    )
-    .await?;
-    let spec = json!({"image":"alpine"});
-    let first = response(rig.post("").json(&spec), 201).await?;
-    let id = first["box_id"].as_str().unwrap();
-    rig.cfg.execution_reserve = Duration::from_millis(4850);
-    let key = Uuid::new_v4().to_string();
-    let op = operation_id(&rig.inventory.org, "owner", Some(&key))?;
-    let bucket = &operation_slice(&op);
-    let record = Key::Operation(bucket, &op).name(&rig.cfg.environment)?;
-    let limit = grant(&rig, bucket, 0).await?;
-    let listener = TcpListener::bind(support::LOCAL).await?;
-    let proxy = format!("redis://{}", listener.local_addr()?);
-    let delayed = match delay {
-        Delay::Admission => "Waiting",
-        _ => "Binding",
-    };
-    let (hit, paused) = tokio::sync::oneshot::channel();
-    let (resume, checked) = tokio::sync::oneshot::channel();
-    let mut hit = Some((hit, checked));
-    let mut observer = rig.redis.clone();
-    let watched = record.clone();
-    let task = tokio::spawn(intercept_writes(listener, async move |write: Value| {
-        if write["phase"] == delayed
-            && let Some((hit, checked)) = hit.take()
-        {
-            let due = write["queue_deadline"].as_u64().unwrap();
-            let now = chrono::Utc::now().timestamp_millis() as u64;
-            assert!(due > now);
-            tokio::time::sleep(Duration::from_millis(due - now)).await;
-            wait_for_shard_deadline(&mut observer, &watched, due).await?;
-            if matches!(delay, Delay::PeerExpired) {
-                while observer.pttl::<_, i64>(&watched).await? <= 0 {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }
-            let _ = hit.send(write);
-            if matches!(delay, Delay::Promotion) {
-                checked.await?;
-            }
-        }
-        Ok(true)
-    }));
-    let (cache, peer, http) = api_via(&rig, &proxy).await?;
-    let request = || {
-        rig.client
-            .post(format!("http://{}/v1/boxes", http.addr()))
-            .bearer_auth("owner")
-            .header("Idempotency-Key", &key)
-            .json(&spec)
-    };
-    let waiter = tokio::spawn(request().send());
-    let mut db = rig.redis.clone();
-    if !matches!(delay, Delay::Admission) {
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while db.hget::<_, _, u64>(&limit, "queued_count").await? == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            Test::Ok(())
-        })
-        .await??;
-        response(rig.post(&format!("/{id}/stop")), 200).await?;
-        if matches!(delay, Delay::Promotion) {
-            // No peer can expire the waiter while the owner's write is in flight.
-            rig.api.shutdown().await;
-        }
-    }
-    let write = tokio::time::timeout(Duration::from_secs(3), paused).await??;
-    let pod = write["pod"].as_str().unwrap();
-    let queue = Key::Queue(bucket, pod).name(&rig.cfg.environment)?;
-    if matches!(delay, Delay::Promotion) {
-        // The shard clock passed the deadline. The exit write is still paused.
-        let deadline = write["queue_deadline"].as_u64().unwrap();
-        assert_eq!(db.zscore::<_, _, u64>(&queue, &op).await?, deadline);
-        assert_eq!(db.hget::<_, _, u64>(&limit, "queued_count").await?, 1);
-        native::assert_expired_waiter(&rig, &op, pod, deadline).await?;
-        resume.send(()).unwrap();
-    }
-    let reply = waiter.await??;
-    assert_eq!(reply.status().as_u16(), 503);
-    let body = reply.json::<Value>().await?;
-    assert_eq!(body["code"], "no_capacity");
-    if matches!(delay, Delay::Admission) {
-        assert!(!db.exists::<_, bool>(&record).await?);
-    } else {
-        assert_eq!(response(request(), 503).await?, body);
-        let data: String = db.hget(&record, "data").await?;
-        let saved: Value = serde_json::from_str(&data)?;
-        assert_eq!(saved["phase"], "Done");
-        assert_eq!(saved["attempt"], 0);
-    }
-    assert_eq!(db.zcard::<_, u64>(&queue).await?, 0);
-    assert_eq!(db.hget::<_, _, u64>(&limit, "queued_count").await?, 0);
-    assert_eq!(rig.ledger().await?["holds"], "0");
-    assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), 1);
-    http.shutdown().await?;
-    peer.shutdown().await;
-    cache.close().await?;
-    task.abort();
-    rig.shutdown().await
-}
+#[path = "queue/delayed.rs"]
+mod delayed;

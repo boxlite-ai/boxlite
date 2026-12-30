@@ -541,11 +541,18 @@ registration against an API started with the updated environment.
 
 ### Prepare the pool
 
+For initial native ultra setup follow the [pool initialization sequence](../deploy/README.md#environment-selection-and-recovery).
+Verify all three OTLP signals before migrating the primary and both Envoy
+entries before publishing the directory. The following checks cover the
+API's prerequisites within that sequence.
+
 The [service](src/service/config.rs) gives the account reader and the Box
 lifecycle store the same primary database pool and cache client. Check both
 data sets through the API's database role and schema search path.
 
-1. Apply the [control-plane migrations](../migrations/) to the API primary.
+1. Verify the [full migration set](../migrations/) and ledger on the API
+   primary, including both `0005` files, the nullable creation outcome
+   and the [operation sequence columns](#box-operation-sequence).
    Supply the [account tables](src/store/accounts.rs) separately. Verify
    access to `api_key`, `user`, `organization_user` and `organization`,
    including per-Box CPU, memory and disk limits.
@@ -621,7 +628,11 @@ sequenceDiagram
 
 ## Embed the service
 
-1. Apply the [control-plane migrations](../migrations) in order. Create one
+For an initial native ultra installation, use the
+[pool procedure](#prepare-the-pool) before embedding the API.
+
+1. Verify that the [control-plane migrations](../migrations) have been
+   applied in order. Create one
    `cp_database::Database` and one shared `Arc<cp_valkey::Valkey>` per process.
 2. Implement [`Access`](src/app/boxes.rs) for authentication, permissions
    and inventory. Read administrator limits from the verified organisation
@@ -849,8 +860,11 @@ in the same HTTP request. Queue grants are independent of Commerce.
 3. The API reserves time for execution and caps queueing at 120 seconds.
    The queue script checks the deadline against both the request timestamp
    and the slot's clock at execution.
-4. A late admission creates no queue record. A late promotion returns
-   `503 no_capacity` without reserving a host.
+4. A late admission creates no queue record, and a late promotion
+   returns `503 no_capacity` without reserving a host. If a peer already
+   expired the waiter, the stale write conflicts and the API replays
+   the saved result. Check the [script reply and durable state](../local/README.md#delayed-queue-writes)
+   independently of the HTTP status.
 5. Trying another candidate preserves the deadline. If the Pod exits,
    [a peer removes the expired waiter](../tests/tests/box_lifecycle/queue.rs)
    without dispatching it.

@@ -1,10 +1,13 @@
 """Exercise the offline reader with generated resources and synthetic attestations."""
+from contextlib import nullcontext
 from copy import deepcopy
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -235,6 +238,18 @@ def encode(root):
     return json.dumps(root, ensure_ascii=False).encode()
 
 
+def stream_cases():
+    good = request("scope")
+    good.update(batch="B1")
+    good["scope"]["source"], good["observed"][0]["source"] = "A1", "O1"
+    for item in good["evidence"]:
+        item.update(batch="B1", source=item["source"] + "1")
+    pending = request()
+    pending.update(batch="B2", observed=[], evidence=[dict(proof(pending, "Pool", "Inventory"), batch="B2")])
+    pending["expected"]["batch"] = "B2"
+    return [(encode(good), 0), (encode(pending), 1), (b"{}", 2)]
+
+
 class Readiness(TestCase):
     def assert_outcome(self, result):
         ac, obj, reason = result["ac"], result["object"], result["reason"]
@@ -260,15 +275,26 @@ class Readiness(TestCase):
               patch("subprocess.Popen", side_effect=AssertionError)):
             code = readiness.main(stream, output)
         self.assertEqual(code, expected)
-        self.assertNotIn(SENTINEL.encode(), output.getvalue())
-        records = list(map(json.loads, output.getvalue().splitlines()))
+        return self.received(root, code, output.getvalue())
+
+    def received(self, root, code, raw):
+        self.assertNotIn(SENTINEL.encode(), raw)
+        self.assertTrue(raw.endswith(b"\n"))
+        records = [json.loads(line.decode("utf-8"), object_pairs_hook=readiness_input.distinct,
+                              parse_constant=readiness_input.reject_number) for line in raw[:-1].split(b"\n")]
+        self.assertIs(type(code), int)
         if code == 2:
             self.assertEqual(records, [dict(batch=None, phase=None, ac="AC1", object="input", layer="离线",
                                             owner="平台", status="无效", reason="INPUT_INVALID",
                                             sources=[], next="重建输入")])
             return records
+        self.assertIn(code, (0, 1))
         source = json.loads(root) if isinstance(root, bytes) else root
         end = records.pop()
+        self.assertEqual(list(end), ["batch", "complete", "rows", "code"])
+        self.assertIs(end["complete"], True)
+        self.assertIs(type(end["code"]), int)
+        self.assertIs(type(end["rows"]), int)
         self.assertEqual(end, dict(batch=source["batch"], complete=True, rows=len(records), code=code))
         self.assertEqual({r["ac"] for r in records}, {f"AC{i}" for i in range(1, 19)})
         order = []
@@ -276,6 +302,9 @@ class Readiness(TestCase):
             self.assertEqual((r["batch"], r["phase"]), (source["batch"], source["phase"]))
             extra = {"AC4": ["key", "index"], "AC14": list(DIFF)}.get(r["ac"], [])
             self.assertEqual(list(r), COMMON + extra)
+            self.assertTrue(all(isinstance(r[k], str) for k in COMMON if k != "sources"))
+            self.assertIn(r["layer"], ("离线", "实地"))
+            self.assertTrue(all(isinstance(s, str) for s in r["sources"]))
             self.assertEqual(r["sources"], sorted(set(r["sources"])))
             self.assert_outcome(r)
             if r["ac"] == "AC14":
@@ -284,12 +313,17 @@ class Readiness(TestCase):
                 for key in DIFF:
                     if computed:
                         self.assertIsInstance(r[key], list)
+                        kind = int if key == "invalidIndexes" else str
+                        self.assertTrue(all(type(value) is kind for value in r[key]))
                     else:
                         self.assertIsNone(r[key])
             if r["ac"] == "AC4" and not r["reason"].startswith("API_BINDING_"):
                 self.assertEqual((r["key"], r["index"]), (None, None))
+            if r["ac"] == "AC4":
+                self.assertTrue(r["index"] is None or type(r["index"]) is int)
+                self.assertIn(r["key"], (None, *manifests.API_SETTINGS))
             order.append((int(r["ac"][2:]), r["object"], r["layer"], r["reason"], r["sources"],
-                          r.get("key") or "", -1 if r.get("index") is None else r["index"], r["owner"]))
+                          r.get("key") or "", -1 if r.get("index") is None else r["index"], r["owner"], r["next"]))
         self.assertEqual(order, sorted(order))
         return records
 
@@ -348,6 +382,209 @@ class Readiness(TestCase):
         self.assertEqual(readiness.main(io.BytesIO(raw), replay), 0)
         self.assertEqual(good.getvalue(), replay.getvalue())
 
+    def complete_report(self, raw, code):
+        out = io.BytesIO()
+        self.assertEqual(readiness.main(io.BytesIO(raw), out), code)
+        self.received(raw, code, out.getvalue())
+        return out.getvalue()
+
+    def test_short_writes_and_stream_failures(self):
+        for raw, code in stream_cases():
+            expected = self.complete_report(raw, code)
+            for size in (1, 5, None):
+                with self.subTest(code=code, limit=size):
+                    data = io.BytesIO()
+
+                    def short(chunk):
+                        limit = size or max(1, len(chunk) // 2)
+                        return data.write(chunk[:limit])
+
+                    out = Mock(write=short)
+                    self.assertEqual(readiness.main(io.BytesIO(raw), out), code)
+                    self.assertEqual(data.getvalue(), expected)
+                    out.flush.assert_called_once_with()
+                    out.close.assert_not_called()
+
+            for offset in (0, 5, len(expected) // 2, len(expected) - 1):
+                for failure in (0, None, -1, True, 1.5, len(expected) + 1, BrokenPipeError(SENTINEL),
+                                BlockingIOError(SENTINEL), ValueError(SENTINEL), RuntimeError(SENTINEL)):
+                    with self.subTest(code=code, offset=offset, failure=failure):
+                        data = io.BytesIO()
+                        failures = 0
+
+                        def interrupt(chunk):
+                            nonlocal failures
+                            remaining = offset - data.tell()
+                            if remaining:
+                                return data.write(chunk[:remaining])
+                            failures += 1
+                            if isinstance(failure, Exception):
+                                raise failure
+                            return failure
+
+                        out = Mock(write=interrupt)
+                        self.assertEqual(readiness.main(io.BytesIO(raw), out), 2)
+                        self.assertEqual(failures, 1)
+                        out.flush.assert_not_called()
+                        self.assertEqual(data.getvalue(), expected[:offset])
+                        self.assertEqual(self.complete_report(raw, code), expected)
+            for failure in (BrokenPipeError(SENTINEL), ValueError(SENTINEL), RuntimeError(SENTINEL)):
+                with self.subTest(code=code, flush=failure):
+                    data = io.BytesIO()
+                    out = Mock(write=data.write, flush=Mock(side_effect=failure))
+                    self.assertEqual(readiness.main(io.BytesIO(raw), out), 2)
+                    out.flush.assert_called_once_with()
+                    self.assertEqual(data.getvalue(), expected)
+                    self.assertEqual(self.complete_report(raw, code), expected)
+
+    def test_completion_requires_eof_and_matching_process_status(self):
+        for raw, code in stream_cases()[:2]:
+            report = self.complete_report(raw, code)
+            lines = report.splitlines(keepends=True)
+            self.assertEqual(len(lines) - 1, 23 + code)
+            for status in (None, False, 1 - code, 2, 120, -13):
+                with self.subTest(status=status), self.assertRaises(AssertionError):
+                    self.received(raw, status, report)
+            body, end = b"".join(lines[:-1]), lines[-1]
+            invalid = [body, report[:-1], report + end, report + b"x\n", report + b"\xff\n",
+                       lines[1] + lines[0] + b"".join(lines[2:]),
+                       report.replace(b'"ac"', b'"ac":"AC1","ac"', 1),
+                       report.replace(b'"phase":"scope"', b'"phase":"bound"', 1)
+                       if code == 0 else report.replace(b'"phase":"bootstrap"', b'"phase":"bound"', 1)]
+            for change in [dict(batch="Other"), dict(rows=0), dict(rows=float(len(lines)-1)),
+                           dict(code=1-code), dict(code=bool(code)), dict(complete=1), dict(extra=True)]:
+                invalid.append(body + encode(dict(json.loads(end), **change)) + b"\n")
+            for i, data in enumerate(invalid):
+                with self.subTest(code=code, case=i), self.assertRaises((AssertionError, ValueError)):
+                    self.received(raw, code, data)
+
+    def test_cli_and_make_reject_a_closed_pipe_without_retry(self):
+        root = Path(__file__).resolve().parents[4]
+        env = dict(os.environ, PYTHONPATH="src/apps:src/apps/deploy", LC_ALL="C")
+        cli = [sys.executable, "-B", "-m", "jobs.readiness"]
+        commands = [cli, ["make", "--no-print-directory", "cp-pool-readiness"]]
+        if shutil.which("gmake"):
+            commands.append(["gmake", "--no-print-directory", "cp-pool-readiness"])
+        for raw, code in stream_cases():
+            expected = self.complete_report(raw, code)
+            for command in commands:
+                with self.subTest(code=code, command=command[0]):
+                    reader, writer = os.pipe()
+                    os.close(reader)
+                    with os.fdopen(writer, "wb") as closed:
+                        proc = subprocess.run(command, cwd=root, env=env, input=raw, stdout=closed,
+                                              stderr=subprocess.PIPE, timeout=15)
+                    if command == cli:
+                        self.assertEqual((proc.returncode, proc.stderr), (2, b""))
+                    else:
+                        self.assertNotEqual(proc.returncode, 0)
+                        self.assertIn(b"Error 2", proc.stderr)
+                        for text in (b"120", b"BrokenPipe", b"Traceback", SENTINEL.encode()):
+                            self.assertNotIn(text, proc.stderr)
+                    replay = subprocess.run(command, cwd=root, env=env, input=raw, capture_output=True, timeout=15)
+                    if command == cli:
+                        self.assertEqual((replay.returncode, replay.stderr), (code, b""))
+                    else:
+                        self.assertEqual(replay.returncode == 0, code == 0)
+                    self.assertEqual(replay.stdout, expected)
+
+    def assert_orphan_delta(self, root, code=1):
+        before = self.check(root, code)
+        self.assertFalse(any(r["object"] == "evidence" for r in before))
+        extra = dict(root["evidence"][0], source=SENTINEL)
+        root["evidence"].append(extra)
+        after = self.check(root, 1)
+        orphan = self.find(after, "evidence", "MISMATCH")
+        self.assertEqual((orphan["ac"], orphan["sources"]), ("AC1", []))
+        after.remove(orphan)
+        self.assertEqual(after, before)
+        root["evidence"].pop()
+        self.assertEqual(self.check(root, code), before)
+        return before
+
+    def test_partial_scope_only_probes_selected_ultra_files(self):
+        root = request("scope")
+        expected = self.complete_report(encode(root), 0)
+        with (TemporaryDirectory() as tmp, patch.object(run, "REPOSITORY", Path(tmp)),
+              patch.object(run, "ROOT", Path(tmp) / "infra")):
+            run.ROOT.mkdir()
+            network = run.ROOT / "network"
+
+            def missing():
+                rows = self.assert_orphan_delta(root)
+                self.find(rows, "scope", "UNVERIFIED")
+                self.assertFalse(any(r["reason"] == "SCOPE_MATCH" for r in rows))
+
+            with self.subTest(missing="selected"):
+                missing()
+            network.mkdir()
+            for name in ("Pulumi.yaml", "Pulumi.ultra.yaml"):
+                (network / name).touch()
+            with self.subTest(missing="unselected"):
+                self.assertEqual(self.complete_report(encode(root), 0), expected)
+                self.assertEqual(len(self.assert_orphan_delta(root, 0)), 23)
+            gke = run.ROOT / "gke"
+            gke.mkdir()
+            (run.ROOT / SENTINEL).mkdir()
+            (network / "Pulumi.stage.yaml").symlink_to("missing")
+            for name in ("Pulumi.yaml", "Pulumi.ultra.yaml"):
+                (gke / name).symlink_to("missing")
+                with self.subTest(unselected_link=name):
+                    self.assertEqual(self.complete_report(encode(root), 0), expected)
+                (gke / name).unlink()
+                (gke / name).touch()
+                target = network / name
+                target.unlink()
+                with self.subTest(missing=name):
+                    missing()
+                target.mkdir()
+                with self.subTest(directory=name):
+                    missing()
+                target.rmdir()
+                target.touch()
+
+            scan, stat, opened = os.scandir, os.stat, os.open
+            identity = gke.stat()
+
+            def guard(operation):
+                def checked(path, *args, **kwargs):
+                    if path in ("gke", SENTINEL, "Pulumi.stage.yaml"):
+                        raise PermissionError(SENTINEL)
+                    return operation(path, *args, **kwargs)
+                return checked
+
+            def guarded_scan(directory):
+                if os.path.samestat(os.fstat(directory), identity):
+                    raise PermissionError(SENTINEL)
+                if not os.path.samestat(os.fstat(directory), stat(run.ROOT)):
+                    return scan(directory)
+                with scan(directory) as entries:
+                    values = list(entries)
+                for i, entry in enumerate(values):
+                    if entry.name != "network":
+                        blocked = Mock(is_dir=Mock(side_effect=AssertionError))
+                        blocked.name = entry.name
+                        values[i] = blocked
+                return nullcontext(values)
+
+            with (patch("os.stat", guard(stat)), patch("os.open", guard(opened)),
+                  patch("os.scandir", guarded_scan)):
+                self.assertEqual(self.complete_report(encode(root), 0), expected)
+
+            (network / "Pulumi.yaml").unlink()
+            for change in [dict(object="gke"), dict(batch="Other"), dict(phase="trial"), dict(source="Other")]:
+                with self.subTest(change=change), patch.dict(root["evidence"][1], change):
+                    rows = self.check(root, 1)
+                    self.find(rows, "evidence", "MISMATCH")
+                    self.find(rows, "network", "UNVERIFIED")
+            root["observed"].append(dict(root["observed"][0], module="gke", upstream=["network"]))
+            root["evidence"].append(dict(root["evidence"][1], object="gke"))
+            root["evidence"][1]["mapped"] = False
+            rows = self.check(root, 1)
+            for obj in ("scope", "network", "evidence"):
+                self.find(rows, obj, "MISMATCH")
+            self.find(rows, "scope", "UNVERIFIED")
+
     def test_catalogue_read_errors_precede_invalid_declarations(self):
         raw = encode(request("scope"))
         self.check(raw, 0)
@@ -394,14 +631,26 @@ class Readiness(TestCase):
             stack.unlink()
             stack.touch()
             # Exchange faults so the outcome is independent of directory order.
+            both = request("scope")
+            both["scope"]["modules"].append("gke")
+            both["observed"].append(dict(both["observed"][0], module="gke", upstream=["network"]))
+            both["evidence"].extend(dict(item, object="gke") for item in both["evidence"][:2])
+            self.find(self.check(both, 0), "gke", "SCOPE_MATCH")
             for missing, peer in [("network", "gke"), ("gke", "network")]:
                 manifest = run.ROOT / missing / "Pulumi.yaml"
                 manifest.unlink()
-                self.find(self.check(raw, 1), "scope", "UNVERIFIED")
+                rows = self.assert_orphan_delta(both)
+                self.find(rows, "scope", "UNVERIFIED")
+                if missing == "network":
+                    self.find(rows, "gke", "UNVERIFIED")
+                else:
+                    self.find(rows, "network", "SCOPE_MATCH")
                 denied = run.ROOT / peer / "Pulumi.yaml"
                 with self.subTest(missing=missing), patch("os.stat", project_stat):
-                    self.check(raw, 2)
+                    self.check(both, 2)
                 manifest.touch()
+                with patch("os.stat", project_stat):
+                    self.check(raw, 0 if peer == "gke" else 2)
             self.check(raw, 0)
             module = run.ROOT / "network"
             with TemporaryDirectory() as outside:
@@ -515,6 +764,22 @@ class Readiness(TestCase):
                 self.assertFalse(any(r["object"] == "expected" and r["reason"] == "MATCH" for r in records))
                 self.assertEqual({r["ac"] for r in records if r["layer"] == "离线"}, {"AC1", "AC2"})
                 self.assertFalse(any(r["reason"].startswith("SLICES_") for r in records))
+        # A misplaced Row still names its own object. Check both sides of the
+        # evidence pair before the group comparison can discard that Row.
+        root = request("trial", machines=["M1"])
+        for group, submitted in (("api", root["api"]["rows"]), ("scalers", root["scalers"][1]["rows"]),
+                                 ("runners", root["runners"])):
+            misplaced = dict(submitted[0], object=root["expected"]["pool"])
+            submitted.append(misplaced)
+            records = self.check(root, 1)
+            self.find(records, "expected", "MATCH")
+            self.find(records, group, "MISMATCH")
+            for field in ("approved", "observed"):
+                with self.subTest(group=group, field=field), patch.dict(misplaced, {field: root["expected"]["source"]}):
+                    records = self.check(root, 1)
+                    self.find(records, "expected", "MISMATCH")
+                    self.assertEqual({r["ac"] for r in records if r["layer"] == "离线"}, {"AC1", "AC2"})
+            submitted.pop()
         # An identical label on another object has its own proof.
         independent = deepcopy(base)
         proof(independent, "Pool", "Inventory")["source"] = "Map"
@@ -581,7 +846,94 @@ class Readiness(TestCase):
         self.find(records, "M3.identity", "UNVERIFIED")
         self.find(records, "runners", "MISMATCH")
 
+    def test_submitted_references_survive_version_and_replica_conflicts(self):
+        base = request("trial", machines=["M1"])
+        self.assertEqual(len(base["queues"]), 32)
+
+        def dedicate(root, item):
+            for role in ("approved", "observed"):
+                original = proof(root, item["object"], item[role])
+                item[role] += "Single"
+                root["evidence"].append(dict(original, source=item[role]))
+
+        for shared in (True, False):
+            for case in ("matching", "wrong", "moved", "mixed"):
+                for receipt, first in ([(v, f) for v in (True, False, None) for f in (True, False)]
+                                       if case == "mixed" else [(True, False)]):
+                    with self.subTest(shared=shared, case=case, receipt=receipt, first=first):
+                        root = deepcopy(base)
+                        left, right = root["scalers"]
+                        target = root["queues"][0]
+                        if case == "moved":
+                            target = row(left["rows"], "identity")
+                            left["rows"].remove(target)
+                            right["rows"].append(target)
+                        if case == "mixed":
+                            target["receipt"] = receipt
+                            target = dict(target, version="V2", receipt=True)
+                            root["queues"].insert(0 if first else len(root["queues"]), target)
+                        if case == "wrong":
+                            target["version"] = "V2"
+                        if not shared:
+                            dedicate(root, target)
+                        rows = self.assert_orphan_delta(root, int(case != "matching"))
+                        self.assertEqual(len(rows), 119 + int(case in ("wrong", "moved") or receipt is None))
+                        for other in ("Q1.01", "Q2.00", "S2.identity"):
+                            self.find(rows, other, "MATCH")
+                        if case == "moved":
+                            self.find(rows, "scalers", "MISMATCH")
+                            self.find(rows, "S1.identity", "UNVERIFIED")
+                            left["rows"].append(target)
+                            self.check(root, 2)
+                        reasons = ["MATCH"] if case in ("matching", "moved") else ["MISMATCH"]
+                        if case == "wrong" or receipt is None:
+                            reasons.append("UNVERIFIED")
+                        self.assertEqual([r["reason"] for r in rows if r["object"] == "Q1.00"], reasons)
+                        expected = [] if case == "wrong" else (
+                            ["ASingle", "OSingle"] if not shared and case == "matching" else ["A", "O"])
+                        self.assertEqual(self.find(rows, "Q1.00", reasons[0])["sources"], expected)
+
+        root = deepcopy(base)
+        item = root["queues"][0]
+        dedicate(root, item)
+        item["version"] = "V2"
+        observed = proof(root, "Q1", item["observed"])
+        for change in [dict(batch="Other"), dict(phase="scope"), dict(object="Q2"), dict(source="Other")]:
+            with self.subTest(change=change), patch.dict(observed, change):
+                self.find(self.check(root, 1), "evidence", "MISMATCH")
+        with patch.dict(observed, until=root["asOf"]):
+            self.find(self.assert_orphan_delta(root), "scope", "UNVERIFIED")
+        item["version"] = "V1"
+        with patch.dict(item, observed=item["approved"]):
+            rows = self.check(root, 1)
+            self.find(rows, "evidence", "MISMATCH")
+            self.find(rows, "Q1.00", "MISMATCH")
+        approved = proof(root, "Q1", item["approved"])
+        item["object"] = approved["object"] = observed["object"] = SENTINEL
+        rows = self.check(root, 1)
+        self.find(rows, "queues", "MISMATCH")
+        self.find(rows, "evidence", "MISMATCH")
+        root["expected"]["batch"] = "Other"
+        rows = self.check(root, 1)
+        self.find(rows, "expected", "MISMATCH")
+        self.assertFalse(any(r["object"] in ("queues", "evidence", "Q1.00") for r in rows))
+
     def test_first_binding_history_and_migration_proofs(self):
+        # Each later step attests to both its result and its order relative to the previous one.
+        bootstrap = request()
+        for group, key in ((bootstrap["pool"], "telemetry"), (bootstrap["pool"], "migration"),
+                           (bootstrap["pool"], "proxy"), (bootstrap["pool"], "directory"),
+                           (bootstrap["api"], "loaded"), *((s, "loaded") for s in bootstrap["scalers"])):
+            item = row(group["rows"], key)
+            target = item["object"] + "." + key
+            for field in ("valid", "present"):
+                for value, reason in [(False, "MISMATCH"), (None, "UNVERIFIED")]:
+                    with self.subTest(target=target, field=field, value=value), patch.dict(item, {field: value}):
+                        self.find(self.check(bootstrap, 1), target, reason)
+                with self.subTest(target=target, missing=field), patch.dict(item):
+                    del item[field]
+                    self.check(bootstrap, 2)
+
         for plans, reason in [([], "MATCH"), (["floor"], "MISMATCH"), (["takeover"], "MISMATCH"),
                               (None, "UNVERIFIED")]:
             root = request()
@@ -609,8 +961,7 @@ class Readiness(TestCase):
         for phase, key, field in [("bootstrap", "plans", "valid"), ("bootstrap", "inventory", "same"),
                                   ("bound", "binding", "same"), ("updated", "binding", "valid"),
                                   ("updated", "transition", "same"), ("updated", "inventory", "present"),
-                                  ("bootstrap", "migration", "present"), ("bootstrap", "migration", "same"),
-                                  ("bootstrap", "migration", "valid"), ("updated", "active", "same")]:
+                                  ("bootstrap", "migration", "same"), ("updated", "active", "same")]:
             root = request(phase)
             item = row(root["pool"]["rows"], key)
             for value, reason in [(False, "MISMATCH"), (None, "UNVERIFIED")]:

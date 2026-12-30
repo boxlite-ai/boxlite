@@ -459,27 +459,81 @@ database and telemetry credentials separately. The management host uses
 `CP_SCALER_RELEASE_TOKEN` over ephemeral Kubernetes port forwards. No
 external listener or persistent tunnel is needed.
 
-Use the following pattern in the VM's private terminal. Retain one release
-UUID and one tag and manifest digest for all first installs. Each plan
-receives its own request ID. Inspect the plan before applying it.
+Follow the [initialization sequence](../README.md#environment-selection-and-recovery).
+Check the [full native candidate](../README.md#native-rollout) before
+the first component and again before binding. An API-only build, a
+single-component build (including migrations) or an unknown candidate
+cannot initialize or bind a pool.
 
-```bash
-operate() { sudo -n -u cpctrl -H /usr/local/bin/cpctrl --output json "$@"; }
-operate plan migrate deploy --tag "$TAG" --sha256 "$MANIFEST_SHA256" \
-  --release-id "$RELEASE_ID" --options '{"bootstrap":true}'
-operate apply "$PLAN_ID" --digest "$PLAN_SHA256" --reason "initial ultra migration"
-```
+Confirm the attached generation, six ready stacks, approved scope and
+no completed initialization. Retain one release UUID, candidate tag and
+manifest digest throughout initialization. Give every component its own
+request ID.
 
-1. Apply migrations, then deploy Envoy and the telemetry components.
-2. Deploy `regions` with `bootstrap`, `expected_version` set to zero and a
-   positive `config_version`. Deploy API and Autoscaler with the same pins.
-3. Verify both consumers and an empty observe-mode pool. Plan and apply
-   `runner bind` using the same artifact pins without the bootstrap option.
-4. Use individual plans for later deploy, scale, resize or rollback actions.
-   Roll back a finalized Runner version by deploying the previous verified
-   binary through a new rollout. Never roll back database schema automatically.
-   An interrupted operation retains its request ID, plan and digest. Inspect
-   it with `operation get` before using `resume`.
+Review and authorize each plan, then check its ID, digest and result
+before proceeding.
+
+1. In the VM's private terminal, bring up observability and check the
+   Collector. Use the reviewed plan's own ID and digest for each apply.
+
+   ```bash
+   operate() { sudo -n -u cpctrl -H /usr/local/bin/cpctrl --output json "$@"; }
+   operate plan otel-collector deploy --tag "$TAG" --sha256 "$MANIFEST_SHA256" \
+     --release-id "$RELEASE_ID" --options '{"bootstrap":true}'
+   operate apply "$OTEL_PLAN_ID" --digest "$OTEL_PLAN_SHA256" --reason "initial ultra telemetry"
+   ```
+
+2. Require OTLP logs, traces and metrics to each return HTTP 200 with
+   no rejection or partial error. Only then plan the primary migration.
+
+   ```bash
+   operate plan migrate deploy --tag "$TAG" --sha256 "$MANIFEST_SHA256" \
+     --release-id "$RELEASE_ID" --options '{"bootstrap":true}'
+   operate apply "$DB_PLAN_ID" --digest "$DB_PLAN_SHA256" --reason "initial ultra migration"
+   ```
+
+3. Check the entire candidate SQL set in sorted filename order, including
+   both `0005` files, `0006` and `0007` in this eight-file checkout.
+   Verify raw-byte SHA-256 values, pool initialization, ledger readback and
+   commit on the selected primary with enrollment enabled or disabled.
+   Deploy Envoy and verify both write and cross-entry read directions.
+4. Verify an empty directory and no active configuration. Deploy `regions`
+   with `bootstrap`, `expected_version` zero and a positive `config_version`.
+   Check the immutable snapshot, active configuration and directory readback.
+5. Start API and both Autoscaler replicas in observe mode. Check the
+   loaded settings on every Pod. Stop if any receipt is missing, belongs
+   to a different request or cannot establish the order.
+
+#### Verify the first binding
+
+Recheck the full candidate and [empty pool conditions](../README.md#native-rollout),
+including active control, verified inventory, empty open-plan snapshot
+and empty stable pointer. Plan and authorize `runner bind` separately
+with the same pins and empty options.
+
+Before applying, check the request ID, release UUID and expected revision
+against the approved plan. The [managed ticket check](../release/lifecycle.py)
+compares the candidate tag and digest during binding. Verify the release
+UUID independently.
+
+On a verified bind, the [release engine](../release/engine.py) marks
+the generation initialized before writing the receipt. Check the receipt
+against the original request and release. Confirm that the revision
+increased by one and read back both stable pointer fields.
+
+Recovery can find matching pointers without proving the revision change.
+Stop if evidence is incomplete. Require separate approval for a higher
+configuration version.
+
+#### Recover an operation or plan the next release
+
+An interrupted operation retains its request ID, plan and digest. Inspect
+it with `operation get` before using `resume`. Never repeat a write probe,
+migration or binding solely to replace a lost receipt.
+
+Use individual plans for later deploy, scale, resize or rollback actions.
+Roll back a finalized Runner version by deploying the previous verified
+binary through a new rollout. Never roll back database schema automatically.
 
 ### Check workload access before enabling capacity changes
 

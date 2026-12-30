@@ -460,6 +460,18 @@ async fn await_peer_completion(rig: &Rig, slice: &str, write: &Value) -> Test<Va
     .map_err(|_| "1500ms waiting for the peer's Done after the queue slot was released")?
 }
 
+// Seed the same two-seat slice for the real and delayed waiter checks.
+pub(super) async fn waiter_keys(rig: &Rig, slice: &str) -> Test<(String, String, String)> {
+    let org = &rig.inventory.org;
+    let mut keys = commerce::keys(rig, slice);
+    let seed = keys.next().ok_or("no first key")?;
+    let key = keys.next().ok_or("no second key")?;
+    drop(keys);
+    let id = operation_id(org, "owner", Some(&key))?;
+    commerce::plan(rig, slice, 2).await?;
+    Ok((seed, key, id))
+}
+
 async fn observe_waiter(
     rig: &Rig,
     slice: &str,
@@ -474,12 +486,7 @@ async fn observe_waiter(
 
     let spec = json!({"image":"alpine","cpus":1,"memory_mib":1024,"disk_size_gb":10});
     let org = &rig.inventory.org;
-    let mut keys = commerce::keys(rig, slice);
-    let seed = keys.next().unwrap();
-    let key = keys.next().unwrap();
-    drop(keys);
-    let id = operation_id(org, "owner", Some(&key))?;
-    commerce::plan(rig, slice, 2).await?;
+    let (seed, key, id) = waiter_keys(rig, slice).await?;
     let create = |key: &str| {
         rig.client
             .post(&url)

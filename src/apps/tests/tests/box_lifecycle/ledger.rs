@@ -22,13 +22,18 @@ impl HeartbeatSink for Heartbeats {
 }
 
 pub(super) async fn controlled() -> Test<Rig> {
+    controlled_with_capacity(Resources {
+        cpu_milli: 6000,
+        mem_mib: 8192,
+        disk_bytes: 80 << 30,
+    })
+    .await
+}
+
+pub(super) async fn controlled_with_capacity(physical: Resources) -> Test<Rig> {
     let paused = Arc::new(AtomicBool::new(false));
     let rig = Rig::with_sink(
-        Resources {
-            cpu_milli: 6000,
-            mem_mib: 8192,
-            disk_bytes: 80 << 30,
-        },
+        physical,
         Duration::from_secs(5),
         Uuid::new_v4().simple().to_string(),
         Uuid::new_v4().to_string(),

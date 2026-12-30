@@ -86,7 +86,28 @@ class PackageBoot(TestCase):
         host.verify.return_value = profile() | PACKAGE
         (host.work / "bin").mkdir()
         host.attrs.update(self.attrs)
-        boot.configure(host.attrs.__getitem__)
+        install = boot.ensure_program
+
+        def program(*args):
+            install(*args)
+            host.startup.append("verified")
+
+        with (patch.object(boot, "ensure_program", side_effect=program) as verify,
+              patch.object(boot, "ensure_rpc_cert", wraps=boot.ensure_rpc_cert) as cert):
+            with patch.dict(host.attrs, {PREFIX + "binary-digest": "bad"}), self.assertRaises(ValueError):
+                boot.configure(host.attrs.__getitem__)
+            verify.assert_called_once()
+            cert.assert_not_called()
+            boot.mount_data.assert_not_called()
+            self.assertFalse(boot.BOOT_BINDING.exists())
+            self.assertFalse(boot.RUN.exists())
+            verify.reset_mock()
+            boot.configure(host.attrs.__getitem__)
+            verify.assert_called_once()
+            cert.assert_called_once()
+            boot.mount_data.assert_called_once()
+        self.assertEqual([step[0] if isinstance(step, tuple) else step for step in host.startup],
+                         ["verified", "installed", "mount"])
         self.assertEqual((host.work / "bin/runner-next").read_bytes(), self.initial)
         config = json.loads((boot.RUN / "runner.json").read_bytes())
         self.assertEqual(config["image_digest"], host.attrs["instance/attributes/boxlite-image-digest"])
