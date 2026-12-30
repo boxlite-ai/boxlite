@@ -7,16 +7,21 @@ package boxlite
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	sdk "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
+	"github.com/boxlite-ai/runner/pkg/checkpoint"
 	"github.com/google/uuid"
 )
 
@@ -62,6 +67,171 @@ func nativeProxyFixture(t *testing.T, restartMetadata map[string]string) (contex
 	create := &dto.CreateBoxDTO{Id: ticket.Box, Image: "alpine:3.21", CpuQuota: cpuQuota(1), MemoryQuota: 1, StorageQuota: 2,
 		Entrypoint: []string{"sleep"}, Cmd: []string{"infinity"}, OutboundEnabled: boolPtr(true)}
 	return ctx, c, &ticket, create, issue
+}
+
+func TestProxyNativeJournalWriteFailure(t *testing.T) {
+	ctx, c, ticket, create, issue := nativeProxyFixture(t, nil)
+	useVolumeMountBasePath(t, t.TempDir())
+	ticket.Attempt = uuid.NewString()
+	epoch := uuid.NewString()
+	create.SkipStart = boolPtr(true)
+	digest := sha256.Sum256([]byte(ticket.Box))
+	path := filepath.Join(c.checkpointOperations().Root, hex.EncodeToString(digest[:])+".json.boot")
+	if err := os.MkdirAll(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	launch := &v2Launch{owner: checkpoint.ProxyBoot{Box: ticket.Box, Runner: ticket.Runner, Attempt: ticket.Attempt, Epoch: epoch}}
+	id, _, err := c.Create(context.WithValue(ctx, v2LaunchKey{}, launch), *create)
+	if err == nil || id == "" || id != launch.owner.Native {
+		t.Fatalf("expected an unclaimed native allocation, got %q: %v", id, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	c.forgetBox(ticket.Box)
+	owner := proxyObject{"runner": ticket.Runner, "organization": ticket.Organization, "attempt": ticket.Attempt,
+		"gate": proxyObject{"epoch": epoch, "generation": ticket.Attempt}}
+	if issue(proxyObject{"operation": "retire", "owner": owner}, nil)["removed"] != true {
+		t.Fatal("allocation after journal failure not retired")
+	}
+	if _, err := c.runtime.GetInfo(ctx, id); !sdk.IsNotFound(err) {
+		t.Fatalf("expected confirmed absence, got %v", err)
+	}
+}
+
+func TestProxyNativeAllocationWithoutJournal(t *testing.T) {
+	ctx, c, ticket, create, issue := nativeProxyFixture(t, nil)
+	useVolumeMountBasePath(t, t.TempDir())
+	ticket.Attempt = uuid.NewString()
+	epoch := uuid.NewString()
+	create.SkipStart = boolPtr(true)
+	launch := &v2Launch{owner: checkpoint.ProxyBoot{Box: ticket.Box, Runner: ticket.Runner, Attempt: ticket.Attempt, Epoch: epoch}}
+	id, _, err := c.Create(context.WithValue(ctx, v2LaunchKey{}, launch), *create)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate loss of the independent journal between allocation and claim.
+	files, err := filepath.Glob(filepath.Join(c.checkpointOperations().Root, "*.boot"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("expected one boot record, got %v: %v", files, err)
+	}
+	if err := os.Remove(files[0]); err != nil {
+		t.Fatal(err)
+	}
+	c.forgetBox(ticket.Box)
+	owner := proxyObject{"runner": ticket.Runner, "organization": ticket.Organization, "attempt": ticket.Attempt,
+		"gate": proxyObject{"epoch": epoch, "generation": ticket.Attempt}}
+	retire := proxyObject{"operation": "retire", "owner": owner}
+	raw, _ := json.Marshal(retire)
+	other := *ticket
+	other.Runner = uuid.NewString()
+	owner["runner"] = other.Runner
+	foreign, _ := json.Marshal(retire)
+	if _, err = c.RunProxy(ctx, other, foreign, nil, nil); err == nil {
+		t.Fatal("another runner retired this allocation")
+	}
+	owner["runner"] = ticket.Runner
+	if issue(retire, nil)["removed"] != true {
+		t.Fatal("unclaimed disk not retired")
+	}
+	if _, err = c.runtime.GetInfo(ctx, id); err == nil {
+		t.Fatal("retired disk still present")
+	}
+	replacement, _, err := c.Create(ctx, *create)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = c.RunProxy(ctx, *ticket, raw, nil, nil)
+	if _, err = c.runtime.GetInfo(ctx, replacement); err != nil {
+		t.Fatal("retirement replay removed a replacement")
+	}
+}
+
+func TestProxyNativeDisabledDirect(t *testing.T) {
+	ctx, c, ticket, create, _ := nativeProxyFixture(t, nil)
+	create.OutboundEnabled = boolPtr(false)
+	if _, _, err := c.Create(DirectV2(ctx), *create); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Stop(ctx, ticket.Box, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Start(DirectV2(ctx), ticket.Box, dto.StartBoxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ProxyProof(ctx, ticket.Box); err == nil {
+		t.Fatal("disabled networking exposed a managed proxy route")
+	}
+}
+
+func TestProxyNativeReplayRunningDirect(t *testing.T) {
+	ctx, c, ticket, create, issue := nativeProxyFixture(t, nil)
+	if _, _, err := c.Create(DirectV2(ctx), *create); err != nil {
+		t.Fatal(err)
+	}
+	ticket.Attempt = uuid.NewString()
+	live := issue(proxyObject{"operation": "inspect"}, nil)
+	c.forgetBox(ticket.Box)
+	if _, err := c.Start(DirectV2(ctx), ticket.Box, dto.StartBoxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(live, issue(proxyObject{"operation": "inspect"}, nil)) {
+		t.Fatal("direct replay changed the original run")
+	}
+}
+
+func TestProxyNativeAbortUndeliveredFirstBind(t *testing.T) {
+	ctx, c, ticket, create, issue := nativeProxyFixture(t, nil)
+	if _, _, err := c.Create(DirectV2(ctx), *create); err != nil {
+		t.Fatal(err)
+	}
+	ticket.Attempt = uuid.NewString()
+	live := issue(proxyObject{"operation": "inspect"}, nil)
+	gate := live["recovery_gate"].(proxyObject)
+	owner := proxyObject{"runner": ticket.Runner, "organization": ticket.Organization, "attempt": ticket.Attempt,
+		"binding": proxyObject{"epoch": gate["epoch"], "registration_id": uuid.NewString()}, "udp": "blocked",
+		"gate": proxyObject{"epoch": gate["epoch"], "generation": gate["generation"]}}
+	abort := proxyObject{"operation": "abort_update", "owner": owner, "previous": live["attempt"],
+		"expected": live["policy"], "predecessor": nil}
+	if err := c.Stop(ctx, ticket.Box, false); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if issue(abort, nil)["outcome"] != "aborted" {
+			t.Fatal("stopped direct predecessor was not recognized")
+		}
+	}
+}
+
+func TestProxyNativeRetireBeforeAllocation(t *testing.T) {
+	ctx, c, ticket, _, issue := nativeProxyFixture(t, nil)
+	useVolumeMountBasePath(t, t.TempDir())
+	ticket.Attempt = uuid.NewString()
+	owner := proxyObject{"runner": ticket.Runner, "organization": ticket.Organization, "attempt": ticket.Attempt,
+		"gate": proxyObject{"epoch": uuid.NewString(), "generation": ticket.Attempt}}
+	retire := proxyObject{"operation": "retire", "owner": owner}
+	raw, _ := json.Marshal(retire)
+	dir := getVolumeMountRecordDir()
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, ticket.Box+".json")
+	for _, data := range []string{`{"paths":["/mounted"]}`, `{"boxId":"foreign"}`, "{invalid"} {
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.RunProxy(ctx, *ticket, raw, nil, nil); err == nil {
+			t.Fatal("uncertain mount ownership allowed retirement")
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if proof := issue(retire, nil); proof["removed"] != true || proof["volumes_removed"] != true {
+			t.Fatal("missing cleanup proof for lost grant")
+		}
+	}
 }
 
 func TestProxyNativeRestartAfterLostAcknowledgement(t *testing.T) {
@@ -168,9 +338,20 @@ func checkProxyRestart(t *testing.T, withVolume bool) {
 		}
 		// The primary committed, but both response deliveries were lost.
 		// Its subsequent stop grant carries the same verified boot identity.
+		check := object{"operation": "verify_exit", "owner": owner}
+		rawCheck, _ := json.Marshal(check)
+		if _, err := c.RunProxy(ctx, *ticket, rawCheck, nil, nil); err == nil {
+			t.Fatal("a stale report proved exit of a live Box")
+		}
+		if live := issue(object{"operation": "inspect"}, nil); live["attempt"] != ticket.Attempt {
+			t.Fatal("exit verification interrupted a live boot")
+		}
 		stopped := issue(object{"operation": "stop", "owner": owner}, nil)
 		if stopped["outcome"] != "stopped" {
 			t.Fatal("missing stop proof")
+		}
+		if issue(check, nil)["outcome"] != "exited" {
+			t.Fatal("missing independent exit proof")
 		}
 		evidence, err := json.Marshal([]any{info, closed, opened, stopped, env.Stdout})
 		if err != nil {
@@ -212,6 +393,15 @@ func checkProxyRestart(t *testing.T, withVolume bool) {
 }
 
 func TestProxyNativeAbortRevokedBinding(t *testing.T) {
+	checkProxyAbort(t, false)
+}
+
+func TestProxyNativeAbortAfterFailedExit(t *testing.T) {
+	checkProxyAbort(t, true)
+}
+
+func checkProxyAbort(t *testing.T, failed bool) {
+	t.Helper()
 	ctx, c, ticket, create, issue := nativeProxyFixture(t, nil)
 	if _, _, err := c.Create(DirectV2(ctx), *create); err != nil {
 		t.Fatal(err)
@@ -235,6 +425,18 @@ func TestProxyNativeAbortRevokedBinding(t *testing.T) {
 		"doh_url": "https://dns.google/dns-query", "doh_address": "8.8.8.8:443"}
 	issue(object{"operation": "apply", "owner": owner, "previous": live["attempt"], "expected": live["policy"],
 		"policy": object{"mode": "enabled", "allow_net": []string{}, "udp": "blocked"}, "route": route}, nil)
+	if failed {
+		if err := c.Stop(ctx, ticket.Box, false); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate crash recovery after a real stop, keeping the exact native pin.
+		query := `UPDATE box_state SET status='failed', json=json_set(json,'$.status','failed')
+			WHERE pid IS NULL AND json_extract(json,'$.protected_boot') IS NOT NULL; SELECT changes();`
+		out, err := exec.Command("sqlite3", filepath.Join(c.homeDir, "db", "boxlite.db"), query).CombinedOutput()
+		if err != nil || strings.TrimSpace(string(out)) != "1" {
+			t.Fatalf("could not model exited shim: %s %v", out, err)
+		}
+	}
 	for range 2 {
 		result := issue(abort, nil)
 		if result["outcome"] != "aborted" || !reflect.DeepEqual(result["owner"], owner) {
@@ -244,9 +446,51 @@ func TestProxyNativeAbortRevokedBinding(t *testing.T) {
 	if _, err := c.ProxyProof(ctx, ticket.Box); err == nil {
 		t.Fatal("unconfirmed route survived revocation")
 	}
+	if failed {
+		return
+	}
+	// A new direct boot of the same disk must not inherit the abort receipt.
+	c.forgetBox(ticket.Box)
+	if _, err := c.Start(DirectV2(ctx), ticket.Box, dto.StartBoxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	restarted := issue(object{"operation": "inspect"}, nil)
+	if err := c.Stop(ctx, ticket.Box, false); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(abort)
+	if _, err := c.RunProxy(ctx, *ticket, raw, nil, nil); err == nil {
+		t.Error("previous boot retained its abort authority")
+	}
+	next := restarted["recovery_gate"].(object)
+	ticket.Attempt = uuid.NewString()
+	owner["attempt"] = ticket.Attempt
+	owner["gate"] = object{"epoch": next["epoch"], "generation": next["generation"]}
+	binding["epoch"] = next["epoch"]
+	abort["previous"], abort["expected"] = restarted["attempt"], restarted["policy"]
+	for range 2 {
+		if issue(abort, nil)["outcome"] != "aborted" {
+			t.Fatal("new boot could not prove its undelivered bind")
+		}
+	}
 }
 
 func TestProxyNativeBindAndRelease(t *testing.T) {
+	checkProxyRelease(t, "settle")
+}
+
+func TestProxyNativeExitAfterRelease(t *testing.T) {
+	checkProxyRelease(t, "exit")
+}
+
+func TestProxyNativeLatePutAfterRelease(t *testing.T) {
+	for _, scenario := range []string{"exit after PUT", "stop during retry"} {
+		t.Run(scenario, func(t *testing.T) { checkProxyRelease(t, scenario) })
+	}
+}
+
+func checkProxyRelease(t *testing.T, scenario string) {
+	t.Helper()
 	ctx, c, ticket, create, issue := nativeProxyFixture(t, nil)
 	if _, _, err := c.Create(DirectV2(ctx), *create); err != nil {
 		t.Fatal(err)
@@ -283,9 +527,82 @@ func TestProxyNativeBindAndRelease(t *testing.T) {
 			if installed["recovery_gate"].(object)["unbind_pending"] != true {
 				t.Fatal("unbind opened without commit")
 			}
+			previous := live["attempt"]
 			live = issue(object{"operation": "gate", "action": "settle_unbind", "owner": owner}, nil)
 			if live["binding"] != nil || live["recovery_gate"].(object)["unbind_pending"] != false {
 				t.Fatal("did not settle unbind")
+			}
+			abort := object{"operation": "abort_update", "owner": owner, "previous": previous,
+				"predecessor": nil, "expected": direct}
+			// Lose this acknowledgement and deliver an old direct PUT first.
+			if scenario != "exit" {
+				late := sdk.OutboundNetworkSpec{Mode: sdk.NetworkModeEnabled, DenyNet: []string{"1.1.1.1:443"}}
+				if err := c.SetOutboundNetwork(ctx, ticket.Box, late); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario != "settle" {
+				if scenario != "stop during retry" {
+					if err := c.Stop(ctx, ticket.Box, false); err != nil {
+						t.Fatal(err)
+					}
+					c.forgetBox(ticket.Box)
+				}
+				for _, key := range []string{"expected", "attempt", "gate"} {
+					original := owner[key]
+					switch key {
+					case "attempt":
+						ticket.Attempt = uuid.NewString()
+						owner[key] = ticket.Attempt
+					case "gate":
+						owner[key] = object{"epoch": uuid.NewString(), "generation": gate["generation"]}
+					case "expected":
+						abort[key] = object{"mode": "enabled", "allow_net": []string{"invalid.example.org"}}
+					}
+					raw, _ := json.Marshal(abort)
+					if _, err := c.RunProxy(ctx, *ticket, raw, nil, nil); err == nil {
+						t.Fatalf("accepted changed %s", key)
+					}
+					if key == "expected" {
+						abort[key] = direct
+					} else {
+						owner[key] = original
+					}
+					ticket.Attempt = owner["attempt"].(string)
+				}
+				if scenario == "stop during retry" {
+					if !reflect.DeepEqual(issue(abort, nil)["policy"], direct) {
+						t.Fatal("stop retry returned stale direct rules")
+					}
+					return
+				}
+				for range 2 {
+					if issue(abort, nil)["outcome"] != "aborted" {
+						t.Fatal("missing settled release proof")
+					}
+				}
+				if _, err := c.Start(DirectV2(ctx), ticket.Box, dto.StartBoxOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(issue(object{"operation": "inspect"}, nil)["policy"], direct) {
+					t.Fatal("restart used stale direct rules")
+				}
+				return
+			}
+			changed := issue(object{"operation": "inspect"}, nil)
+			if reflect.DeepEqual(changed["policy"], direct) {
+				t.Fatal("late PUT did not change the policy")
+			}
+			retry := object{"operation": "gate", "action": "settle_unbind", "owner": owner, "policy": direct}
+			owner["gate"] = object{"epoch": uuid.NewString(), "generation": gate["generation"]}
+			issue(retry, nil)
+			if !reflect.DeepEqual(issue(object{"operation": "inspect"}, nil)["policy"], changed["policy"]) {
+				t.Fatal("another boot changed direct rules")
+			}
+			owner["gate"] = gate
+			issue(retry, nil)
+			if !reflect.DeepEqual(issue(object{"operation": "inspect"}, nil)["policy"], direct) {
+				t.Fatal("lost unbind reply left stale direct rules")
 			}
 		} else {
 			relay := installed["proxy_udp"].(object)

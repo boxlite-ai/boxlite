@@ -75,8 +75,11 @@ export class ApiKeyService {
     return recordOutcomes(
       { name: 'api_key.create', organizationId, correlationId: randomUUID(), ctx },
       () => {
+        const adminSession =
+          ctx.actorKind === ActorKind.ADMIN && ctx.actor?.authMethod === 'jwt' && ctx.actor.userId === userId && !parent
         const delegated =
-          permissions.includes(OrganizationResourcePermission.WRITE_BOXES) || permissions.some(isProxyPermission)
+          permissions.some(isProxyPermission) ||
+          (!adminSession && permissions.includes(OrganizationResourcePermission.WRITE_BOXES))
         if (!delegated || ctx.actorKind === ActorKind.PLATFORM)
           return this.persistApiKey(organizationId, userId, name, permissions, expiresAt, apiKeyValue)
         if (ctx.actor?.userId !== userId || (ctx.actor.authMethod === 'api_key') !== Boolean(parent))

@@ -28,6 +28,11 @@ export async function checkProxyAuthority(
   const { organizationId, userId, apiKey } = actor
   if (!organizationId || !userId || (apiKey && !/^[a-f0-9]{64}$/.test(apiKey.keyHash))) throw denied()
   const ids = [organizationId, userId]
+  // Role edits hold the organization lock before changing assignments or grants.
+  const [org] = await tx.query('SELECT app_hosting_permissions FROM organization WHERE id=$1 FOR SHARE', [
+    organizationId,
+  ])
+  if (!org) throw denied()
   const [user] = await tx.query('SELECT id FROM "user" WHERE id=$1 FOR SHARE', [userId])
   const [member] = await tx.query(
     'SELECT role FROM organization_user WHERE "organizationId"=$1 AND "userId"=$2 FOR SHARE',
@@ -43,10 +48,7 @@ export async function checkProxyAuthority(
      WHERE ("organizationId"=$1 OR "isGlobal") AND id=ANY($2::uuid[]) ORDER BY id FOR SHARE`,
     [organizationId, assignments.map(({ roleId }) => roleId)],
   )
-  const [org] = await tx.query('SELECT app_hosting_permissions FROM organization WHERE id=$1 FOR SHARE', [
-    organizationId,
-  ])
-  if (!org || roles.length !== assignments.length) throw denied()
+  if (roles.length !== assignments.length) throw denied()
   const grants = new Set(roles.flatMap(({ permissions }) => permissions))
   const owner = member.role === OrganizationMemberRole.OWNER
   for (const permission of requested) {

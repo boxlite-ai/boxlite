@@ -31,6 +31,7 @@ type proxyClient struct {
 	http     *http.Client
 	executor proxyExecutor
 	slots    chan struct{}
+	inflight sync.Map // bl.ProxyTicket -> struct{}
 	active   sync.WaitGroup
 }
 
@@ -89,12 +90,17 @@ func (p *proxyClient) dispatch(ctx context.Context, value any) {
 	if ticket.Box == "" || ticket.Runner == "" || ticket.Organization == "" || ticket.Attempt == "" {
 		return
 	}
+	if _, duplicate := p.inflight.LoadOrStore(ticket, struct{}{}); duplicate {
+		return
+	}
 	select {
 	case p.slots <- struct{}{}:
 	default:
+		p.inflight.Delete(ticket)
 		return
 	}
 	p.active.Go(func() {
+		defer p.inflight.Delete(ticket)
 		defer func() { <-p.slots }()
 		_ = p.executor.ProxyWork(ctx, ticket, func(request, response any) error { return p.post(ctx, request, response) })
 	})

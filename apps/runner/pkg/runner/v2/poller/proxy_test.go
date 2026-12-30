@@ -126,6 +126,34 @@ func TestProxyPollRejectsRedirectAndInsecureConfig(t *testing.T) {
 	}
 }
 
+func TestProxyPollCoalescesOnlyInFlightTickets(t *testing.T) {
+	release := make(chan struct{})
+	var calls atomic.Int32
+	worker := proxyWorkerFunc(func(context.Context, bl.ProxyTicket, func(any, any) error) error {
+		calls.Add(1)
+		<-release
+		return errProxyExchange
+	})
+	p := newProxyClient(proxyTestAPI("https://example.org", uuid.NewString()), worker)
+	ticket := map[string]any{"boxId": "first", "attempt": uuid.NewString(), "runnerId": uuid.NewString(), "organizationId": uuid.NewString()}
+	for range cap(p.slots) {
+		p.dispatch(t.Context(), ticket)
+	}
+	occupied := len(p.slots)
+	ticket["boxId"] = "second"
+	p.dispatch(t.Context(), ticket)
+	close(release)
+	p.active.Wait()
+	if occupied != 1 || calls.Load() != 2 {
+		t.Fatalf("one ticket occupied %d slots, two tickets ran %d times", occupied, calls.Load())
+	}
+	p.dispatch(t.Context(), ticket)
+	p.active.Wait()
+	if calls.Load() != 3 {
+		t.Fatal("failed delivery was not retryable")
+	}
+}
+
 func TestProxyPollBusyStillClaimsOrdinaryJobs(t *testing.T) {
 	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()

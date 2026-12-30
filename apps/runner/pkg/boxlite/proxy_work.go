@@ -17,6 +17,13 @@ import (
 type v2LaunchKey struct{}
 type v2Launch struct{ owner checkpoint.ProxyBoot }
 
+// RunnerCreate stores this identity in the same transaction as the disk.
+// A crash before the lease journal is written must not orphan the allocation.
+func allocationKey(owner checkpoint.ProxyBoot) string {
+	data, _ := json.Marshal([4]string{owner.Box, owner.Runner, owner.Epoch, owner.Attempt})
+	return "proxy/" + string(data)
+}
+
 // Only the V2 executor opts into managed direct networking. Neither JSON
 // request bodies nor public metadata can select the native start method.
 func DirectV2(ctx context.Context) context.Context {
@@ -204,12 +211,16 @@ func (c *Client) RunProxy(ctx context.Context, t ProxyTicket, raw json.RawMessag
 				return nil, err
 			}
 		}
-	case "stop":
+	case "stop", "verify_exit":
 		if _, err = bx.RunnerProxy(ctx, raw); err != nil {
 			return nil, err
 		}
 		c.evictBox(t.Box, bx)
-		return json.Marshal(map[string]any{"box_id": t.Box, "owner": cmd.Owner, "outcome": "stopped"})
+		outcome := "stopped"
+		if cmd.Operation == "verify_exit" {
+			outcome = "exited"
+		}
+		return json.Marshal(map[string]any{"box_id": t.Box, "owner": cmd.Owner, "outcome": outcome})
 	case "inspect", "apply", "gate":
 	default:
 		return nil, checkpoint.ErrProxyOwner
@@ -233,13 +244,27 @@ func (c *Client) retireProxy(ctx context.Context, l *checkpoint.TargetLease, t P
 		result["volumes_removed"] = true
 	}
 	if errors.Is(err, os.ErrNotExist) && !cmd.Preserve {
-		if _, lookup := c.nativeBoxInfo(ctx, t.Box); !sdk.IsNotFound(lookup) {
+		disk, lookup := (nativeCheckpointRecovery{client: c}).Lookup(ctx, t.Box, allocationKey(owner))
+		if lookup != nil {
 			return nil, checkpoint.ErrProxyOwner
 		}
-		if mounts, e := c.readBoxVolumeMountRecord(t.Box); e != nil || mounts != nil {
+		if disk == nil {
+			if _, lookup := c.nativeBoxInfo(ctx, t.Box); !sdk.IsNotFound(lookup) {
+				return nil, checkpoint.ErrProxyOwner
+			}
+			if mounts, e := c.readBoxVolumeMountRecord(t.Box); e != nil || mounts.BoxID != t.Box || len(mounts.Entries) != 0 {
+				return nil, checkpoint.ErrProxyOwner
+			}
+			return json.Marshal(result)
+		}
+		if disk.State != string(sdk.StateConfigured) || disk.PID != 0 {
 			return nil, checkpoint.ErrProxyOwner
 		}
-		return json.Marshal(result)
+		owner.Native = disk.ID
+		if err = l.ClaimProxyBoot(owner); err != nil {
+			return nil, err
+		}
+		record = owner
 	}
 	if cmd.Preserve && (errors.Is(err, os.ErrNotExist) || errors.Is(err, checkpoint.ErrProxyOwner)) {
 		// A lost grant leaves the previous boot record in place. Prove the

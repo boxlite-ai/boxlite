@@ -134,6 +134,7 @@ async function reserve(
   registration: RegistrationRow,
   intent: ProxyAttempt,
   boot: boolean,
+  previousPin?: string,
 ): Promise<Ticket> {
   const { key } = intent
   await tx.query(
@@ -146,6 +147,7 @@ async function reserve(
       {
         purpose: boot ? 'bootstrap' : 'update',
         pin: registration.id,
+        previousPin,
         udp: key.udp ?? 'blocked',
         intent: storedAttempt(intent),
       },
@@ -342,6 +344,7 @@ export class ProxyWorkStore {
           ...(!('proxy' in change) && { keepRoute: true as const }),
         },
         false,
+        current?.id,
       )
     })
   }
@@ -361,6 +364,20 @@ export class ProxyWorkStore {
       [boxId, destroyRunner ?? null],
     )
     return rows.length > 0
+  }
+
+  // Ordinary snapshots can be stale. Ask the current owner to prove exit,
+  // without changing desired state or sending a stop command.
+  async requestExitCheck(box: Box) {
+    await this.db.query(
+      `UPDATE job SET payload=jsonb_set(payload::jsonb,'{verifyExit}','true')::text,
+         "updatedAt"=clock_timestamp()-interval '2 seconds'
+       WHERE "resourceId"=$1 AND "runnerId"=$2 AND "resourceType"='BOX' AND type='OUTBOUND_PROXY'
+         AND "completedAt" IS NOT NULL AND "resultMetadata"::jsonb->>'phase'='running'
+         AND "resultMetadata"::jsonb #>> '{key,organization}'=$3
+         AND NOT (payload::jsonb ? 'verifyExit')`,
+      [box.id, box.runnerId, box.organizationId],
+    )
   }
 
   async ownsLifecycle(candidate: Box) {
@@ -424,7 +441,8 @@ export class ProxyWorkStore {
           WHERE j."resourceType"='BOX' AND j.type='OUTBOUND_PROXY' AND j."runnerId"=$1 AND b."runnerId"::text=$1
           AND (j."updatedAt" <= clock_timestamp()-interval '2 seconds' OR j."updatedAt" <= j."completedAt")
           AND (j."completedAt" IS NULL OR (
-            b."desiredState" IN ('stopped','destroyed') AND b.state IN ('started','stopping')
+            (b."desiredState" IN ('stopped','destroyed') OR j.payload::jsonb->>'verifyExit'='true')
+            AND b.state IN ('started','stopping')
             AND j."resultMetadata"::jsonb->>'phase'='running'
             AND NOT EXISTS (SELECT 1 FROM job q WHERE q."resourceId"=b.id AND q."resourceType"='BOX' AND q.type='OUTBOUND_PROXY' AND q."completedAt" IS NULL)
           ))
@@ -541,7 +559,7 @@ export class ProxyWorkStore {
       if (!token) throw denied()
       const locked = await lockBox(tx, ticket)
       const pins = await references(tx, locked)
-      if ([BoxDesiredState.STOPPED, BoxDesiredState.DESTROYED].includes(locked.desiredState)) {
+      if (stopping(locked) || pins[0]?.verifyExit) {
         const pin = pins[0]
         if (
           pins.length === 1 &&
@@ -553,6 +571,10 @@ export class ProxyWorkStore {
           [BoxState.STARTED, BoxState.STOPPING].includes(locked.state)
         ) {
           await runnerFor(tx, ticket.runnerId, token, true)
+          if (!stopping(locked)) {
+            await tx.query(`UPDATE job SET payload=(payload::jsonb-'verifyExit')::text WHERE id=$1`, [ticket.attempt])
+            return { operation: 'verify_exit', owner: pin.intent.key }
+          }
           return { operation: 'stop', owner: pin.intent.key }
         }
       }
@@ -599,6 +621,7 @@ export class ProxyWorkStore {
           operation: 'gate',
           owner: key,
           action: phase,
+          policy: phase === 'settle_unbind' ? policy : undefined,
           relay: phase === 'release_udp' ? intent.relay : undefined,
         }
       if (phase !== 'reserved' && phase !== 'granted') throw changed()
@@ -839,14 +862,19 @@ export class ProxyWorkStore {
       const rows = await references(tx, box)
       const [pin] = rows
       const settling = pin?.kind === 'pending' && pin.purpose === 'update' && pin.intent.phase === 'release_udp'
+      const spontaneous = !settling && box.state === BoxState.STARTED && box.desiredState === BoxDesiredState.STARTED
       if (
         (!settling && (rows.length !== 1 || pin.kind !== 'committed' || pin.intent.phase !== 'running')) ||
         pin.runner !== target.runnerId ||
         pin.attempt !== target.attempt ||
         !pin.intent.key.binding ||
         pin.intent.key.organization !== target.organizationId ||
-        !stopping(box) ||
-        !isDeepStrictEqual(proof, { box_id: box.id, owner: pin.intent.key, outcome: 'stopped' })
+        (!spontaneous && !stopping(box)) ||
+        !isDeepStrictEqual(proof, {
+          box_id: box.id,
+          owner: pin.intent.key,
+          outcome: spontaneous ? 'exited' : 'stopped',
+        })
       )
         throw changed()
       if (settling) {

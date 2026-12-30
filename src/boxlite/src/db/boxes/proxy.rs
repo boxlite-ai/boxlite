@@ -25,6 +25,14 @@ pub(crate) struct Operation {
 
 #[cfg(any(feature = "runner-internal", all(test, feature = "gvproxy")))]
 impl Operation {
+    fn update_receipt(
+        &self,
+        restored: Option<&Pin>,
+        policy: &OutboundNetworkConfig,
+    ) -> BoxliteResult<String> {
+        serde_json::to_string(&(self, restored, policy)).map_err(|_| conflict())
+    }
+
     pub(crate) fn matches(&self, receipt: &RouteReceipt) -> bool {
         self.gate == receipt.recovery_gate.id
             && self.attempt == receipt.attempt
@@ -228,7 +236,9 @@ impl BoxStore {
         {
             return Err(conflict());
         }
-        self.replace_pin(id, Some(installed), None, None)
+        // If the release reply is lost and the guest exits, a stop retry
+        // must still prove the exact operation that opened the direct route.
+        self.finish_update(id, installed, None, &receipt.policy.ordinary())
     }
 
     #[cfg(any(feature = "runner-internal", all(test, feature = "gvproxy")))]
@@ -259,6 +269,38 @@ impl BoxStore {
         self.replace_pin(id, pin.as_ref(), stopped.as_ref(), None)
     }
 
+    /// A first bind can be granted but never delivered. Save only the direct
+    /// run identity observed before reservation, never a second policy copy.
+    #[cfg(any(feature = "runner-internal", all(test, feature = "gvproxy")))]
+    pub(crate) fn observe_direct(&self, id: &str, live: &RouteReceipt) -> BoxliteResult<()> {
+        let evidence = serde_json::to_string(&(&live.recovery_gate.id, &live.attempt))
+            .map_err(|_| conflict())?;
+        db_err!(self.db.conn().execute(
+            "UPDATE box_state SET json=json_set(json,'$.proxy_direct',?2)
+             WHERE id=?1 AND json_extract(json,'$.protected_boot') IS NULL
+             AND json_extract(json,'$.proxy_direct') IS NOT ?2",
+            params![id, evidence],
+        ))?;
+        Ok(())
+    }
+
+    /// The bridge carries the attempt, but only the saved release proves
+    /// the committed rules after a delayed direct PUT.
+    #[cfg(any(feature = "runner-internal", all(test, feature = "gvproxy")))]
+    pub(crate) fn verify_direct_release(
+        &self,
+        id: &str,
+        owner: &Operation,
+        policy: &OutboundNetworkConfig,
+    ) -> BoxliteResult<()> {
+        let matches: bool = db_err!(self.db.conn().query_row(
+            "SELECT json_extract(json,'$.proxy_abort') IS ?2 FROM box_state WHERE id=?1",
+            params![id, owner.update_receipt(None, policy)?],
+            |row| row.get(0)
+        ))?;
+        if matches { Ok(()) } else { Err(conflict()) }
+    }
+
     /// A stopped first bind has no predecessor pin. Keep the exact abort
     /// receipt with the restored rules until the next route change.
     #[cfg(any(feature = "runner-internal", all(test, feature = "gvproxy")))]
@@ -266,6 +308,7 @@ impl BoxStore {
         &self,
         id: &str,
         owner: &Operation,
+        previous: &str,
         predecessor: Option<Operation>,
         policy: &OutboundNetworkConfig,
     ) -> BoxliteResult<()> {
@@ -274,20 +317,53 @@ impl BoxStore {
             operation,
             relay: None,
         });
-        let receipt = serde_json::to_string(&(owner, &restored, policy)).map_err(|_| conflict())?;
-        let conn = self.db.conn();
         if current == restored {
-            let matches: bool = db_err!(conn.query_row(
-                "SELECT json_extract(json,'$.proxy_abort') IS ?2 FROM box_state WHERE id=?1",
-                params![id, receipt],
+            let receipt = owner.update_receipt(restored.as_ref(), policy)?;
+            if current.is_none() && owner.binding.is_none() {
+                // A delayed direct PUT can land between release and exit.
+                // Repair only the policy proved by this boot's exact receipt.
+                let rows = db_err!(self.db.conn().execute(
+                    "UPDATE box_state SET json=json_set(json,'$.outbound_policy',json(?3))
+                     WHERE id=?1 AND pid IS NULL AND json_extract(json,'$.protected_boot') IS NULL
+                     AND json_extract(json,'$.proxy_abort') IS ?2",
+                    params![
+                        id,
+                        receipt,
+                        serde_json::to_string(policy).map_err(|_| conflict())?
+                    ],
+                ))?;
+                return if rows == 1 { Ok(()) } else { Err(conflict()) };
+            }
+            let direct = serde_json::to_string(&(&owner.gate, previous)).map_err(|_| conflict())?;
+            // Only an undelivered first bind can rely on the inspected direct
+            // predecessor. A release needs its own exact settlement receipt.
+            let first_bind = current.is_none() && owner.binding.is_some();
+            let matches: bool = db_err!(self.db.conn().query_row(
+                "SELECT json_extract(json,'$.proxy_abort') IS ?2 OR
+                 (?3 AND json_extract(json,'$.proxy_direct') IS ?4)
+                 FROM box_state WHERE id=?1",
+                params![id, receipt, first_bind, direct],
                 |row| row.get(0)
             ))?;
             return if matches { Ok(()) } else { Err(conflict()) };
         }
-        if current.as_ref().map(Pin::operation) != Some(owner) {
+        let current = current.as_ref().ok_or_else(conflict)?;
+        if current.operation() != owner {
             return Err(conflict());
         }
-        let rows = db_err!(conn.execute(
+        self.finish_update(id, current, restored.as_ref(), policy)
+    }
+
+    #[cfg(any(feature = "runner-internal", all(test, feature = "gvproxy")))]
+    fn finish_update(
+        &self,
+        id: &str,
+        current: &Pin,
+        restored: Option<&Pin>,
+        policy: &OutboundNetworkConfig,
+    ) -> BoxliteResult<()> {
+        let receipt = current.operation().update_receipt(restored, policy)?;
+        let rows = db_err!(self.db.conn().execute(
             "UPDATE box_state SET json=json_set(
                CASE WHEN ?3 IS NULL THEN json_remove(json,'$.protected_boot')
                     ELSE json_set(json,'$.protected_boot',json(?3)) END,
@@ -295,8 +371,8 @@ impl BoxStore {
              WHERE id=?1 AND json_extract(json,'$.protected_boot') IS ?2",
             params![
                 id,
-                encode_pin(current.as_ref())?,
-                encode_pin(restored.as_ref())?,
+                encode_pin(Some(current))?,
+                encode_pin(restored)?,
                 serde_json::to_string(policy).map_err(|_| conflict())?,
                 receipt
             ],
@@ -319,7 +395,7 @@ impl BoxStore {
             "UPDATE box_state SET json=json_remove(CASE
                WHEN ?3 IS NULL THEN json_remove(json,'$.protected_boot')
                WHEN ?4 IS NULL THEN json_set(json,'$.protected_boot',json(?3))
-               ELSE json_set(json,'$.protected_boot',json(?3),'$.outbound_policy',json(?4)) END, '$.proxy_abort')
+               ELSE json_set(json,'$.protected_boot',json(?3),'$.outbound_policy',json(?4)) END, '$.proxy_abort', '$.proxy_direct')
              WHERE id=?1 AND json_extract(json,'$.protected_boot') IS ?2",
             params![id, encode_pin(before)?, encode_pin(next)?, policy],
         ))?;

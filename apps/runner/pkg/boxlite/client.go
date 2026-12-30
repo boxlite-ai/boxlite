@@ -778,6 +778,7 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		if _, existing := c.nativeBoxInfo(ctx, boxDto.Id); existing == nil || !boxlite.IsNotFound(existing) {
 			return "", "", errors.New("proxy creation requires a fresh Box")
 		}
+		replacementKey = allocationKey(launch.owner)
 	}
 	if boxDto.RequireExisting || id != boxDto.Id {
 		bx, err = c.getResolvedBox(ctx, boxDto.Id, id)

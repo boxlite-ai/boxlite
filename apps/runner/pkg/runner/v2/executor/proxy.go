@@ -84,7 +84,7 @@ func (e *Executor) ProxyWork(ctx context.Context, t bl.ProxyTicket, post func(an
 		switch cmd.Operation {
 		case "retire":
 			request.Action = "retired"
-		case "stop":
+		case "stop", "verify_exit":
 			request.Action = "stopped"
 		}
 		var ack struct{ Status string }

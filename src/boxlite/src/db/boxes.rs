@@ -278,7 +278,8 @@ impl BoxStore {
                  CASE WHEN json_type(json, '$.outbound_control') IS NULL THEN ?3 \
                       ELSE json_set(?3, '$.outbound_control', json -> '$.outbound_control') END, \
                  '$.protected_boot', json_extract(json, '$.protected_boot'), \
-                 '$.proxy_abort', json_extract(json, '$.proxy_abort'), \
+                 '$.proxy_abort', CASE WHEN ?2 IS NULL OR pid IS ?2 THEN json_extract(json, '$.proxy_abort') END, \
+                 '$.proxy_direct', CASE WHEN ?2 IS NULL OR pid IS ?2 THEN json_extract(json, '$.proxy_direct') END, \
                  '$.outbound_policy', json_extract(json, '$.outbound_policy'), \
                  '$.disk_size_gb', json_extract(json, '$.disk_size_gb'), \
                  '$.memory_mib', json_extract(json, '$.memory_mib'), \

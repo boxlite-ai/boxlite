@@ -2287,7 +2287,12 @@ export class BoxService {
       return
     }
 
-    if (await this.proxyBoots?.blocksOrdinaryLifecycle(boxId)) return
+    if (await this.proxyBoots?.blocksOrdinaryLifecycle(boxId)) {
+      if (box.state === BoxState.STARTED && [BoxState.STOPPED, BoxState.ERROR].includes(newState)) {
+        await this.proxyBoots.requestExitCheck(box)
+      }
+      return
+    }
 
     // A stale runner snapshot can say a box that is already up is still
     // creating: a configured-but-never-booted local record folds into

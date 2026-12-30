@@ -13,6 +13,7 @@ import axios from 'axios'
 import { DataSource, Repository } from 'typeorm'
 import { ApiKey } from '../../api-key/api-key.entity'
 import { ApiKeyService } from '../../api-key/api-key.service'
+import { Context } from '../../common/context/context'
 import { AuthenticatedRateLimitGuard } from '../../common/guards/authenticated-rate-limit.guard'
 import { apiKeyRevokedCacheKey } from '../../common/utils/api-key'
 import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
@@ -157,6 +158,57 @@ describeWithDatabase('Organization role authorization (HTTP and Postgres)', () =
       { organizationId: orgA.id, userId: 'member-a', role: OrganizationMemberRole.MEMBER },
       { organizationId: orgB.id, userId: 'owner-b', role: OrganizationMemberRole.OWNER },
     ])
+  })
+
+  it('keeps ordinary admin session grants outside membership without granting proxy rights', async () => {
+    const service = app.get(ApiKeyService)
+    const issue = (permissions: Permission[], delegated = false) =>
+      service.createApiKey(
+        orgB.id,
+        'owner-a',
+        randomUUID(),
+        permissions,
+        Context.admin({ userId: 'owner-a', authMethod: delegated ? 'api_key' : 'jwt' }),
+        undefined,
+        randomUUID(),
+        delegated ? { keyHash: 'a'.repeat(64) } : undefined,
+      )
+    await expect(issue([Permission.WRITE_BOXES, Permission.WRITE_PROXIES])).rejects.toMatchObject({ status: 403 })
+    await expect(issue([Permission.WRITE_BOXES], true)).rejects.toMatchObject({ status: 403 })
+    await expect(issue([Permission.WRITE_BOXES])).resolves.toMatchObject({
+      apiKey: { organizationId: orgB.id, permissions: [Permission.WRITE_BOXES] },
+    })
+  })
+
+  it('serializes key issuance behind a concurrent removal of the assigned permission', async () => {
+    await memberships.save({ organizationId: orgA.id, userId: 'member-a', assignedRoles: [roleA] })
+    const edit = db.createQueryRunner()
+    await edit.connect()
+    await edit.startTransaction()
+    let issue: Promise<unknown> | undefined
+    try {
+      await edit.query('SELECT id FROM organization WHERE id=$1 FOR NO KEY UPDATE', [orgA.id])
+      const actor = { organizationId: orgA.id, userId: 'member-a' }
+      issue = db
+        .transaction((tx) => checkProxyAuthority(tx, actor, [Permission.WRITE_BOXES], 'issue'))
+        .catch((err) => err)
+      const until = Date.now() + 2500
+      for (;;) {
+        const [waiting] = await edit.query(
+          'SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)) LIMIT 1',
+        )
+        if (waiting) break
+        if (Date.now() >= until) throw new Error('issuer did not wait for role edit')
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      await edit.query("UPDATE organization_role SET permissions='{}' WHERE id=$1", [roleA.id])
+      await edit.commitTransaction()
+      await expect(issue).resolves.toMatchObject({ status: 403 })
+    } finally {
+      if (edit.isTransactionActive) await edit.rollbackTransaction()
+      await edit.release()
+      await issue
+    }
   })
 
   function path(roleId?: string) {
