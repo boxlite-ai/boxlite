@@ -41,6 +41,8 @@ import { JobType } from '../enums/job-type.enum'
 import { ResourceType } from '../enums/resource-type.enum'
 import { expireMigrationProbes } from '../utils/runner-migration'
 import { BoxMigrationManager } from './box-migration.manager'
+import { BoxManager } from './box.manager'
+import { DONT_SYNC_AGAIN } from './box-actions/box.action'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
 const schemaName = `box_migrate_pool_${process.pid}_${randomUUID().replaceAll('-', '')}`
@@ -1779,6 +1781,11 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
       })
       await makeManager().submitMigrationJobs()
       expect((await boxes.findOneByOrFail({ id: box.id })).runnerId).toBe(targetRunnerId)
+      await repository().conditionalStartForProxy(box.id, organizationId)
+      const start = startReconciler()
+      await start.sync(box.id)
+      expect(start.run).toHaveBeenCalledTimes(1)
+      expect(start.run.mock.calls[0][0].runnerId).toBe(targetRunnerId)
       await manager.submitRollbackJobs()
       const discard = await jobs.findOneByOrFail({ type: JobType.DISCARD_EXPORTED_BOX })
       expect(discard.runnerId).toBe(drainingRunnerId)
@@ -2300,7 +2307,54 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     expect(await jobs.countBy({ type: JobType.EXPORT_BOX, status: JobStatus.COMPLETED })).toBe(1)
   })
 
-  it('keeps a restarted source and reclaims B then the archive after a valid import receipt', async () => {
+  function startReconciler() {
+    const run = jest.fn().mockResolvedValue(DONT_SYNC_AGAIN)
+    const locks = { lock: async () => true, releaseLease: jest.fn() }
+    const unused = {} as never
+    const manager = new BoxManager(
+      repository(),
+      unused,
+      unused,
+      locks as never,
+      { run } as never,
+      unused,
+      unused,
+      unused,
+      unused,
+    )
+    return { run, sync: (id: string) => manager.syncInstanceState(id) }
+  }
+
+  it('defers a proxy wake until source rollback succeeds after drain cancellation', async () => {
+    const box = await parked()
+    const manager = makeManager()
+    await exportBox(manager, box)
+    await dataSource.getRepository(Runner).update(drainingRunnerId, { draining: false })
+    const wake = await repository().conditionalStartForProxy(box.id, organizationId)
+    expect(wake).toMatchObject({ pending: true, desiredState: BoxDesiredState.STARTED })
+    const start = startReconciler()
+    await start.sync(box.id)
+    expect(start.run).not.toHaveBeenCalled()
+    await manager.submitMigrationJobs()
+    for (const status of [JobStatus.FAILED, JobStatus.COMPLETED]) {
+      await manager.submitRollbackJobs()
+      const undo = await jobs.findOneByOrFail({ type: JobType.ROLLBACK_EXPORT_BOX, status: JobStatus.PENDING })
+      await start.sync(box.id)
+      expect(start.run).not.toHaveBeenCalled()
+      await jobs.update(undo.id, { status, completedAt: new Date() })
+      await manager.submitRollbackJobs()
+    }
+    await start.sync(box.id)
+    expect(start.run).toHaveBeenCalledTimes(1)
+    expect(start.run.mock.calls[0][0]).toMatchObject({
+      runnerId: drainingRunnerId,
+      state: BoxState.STOPPED,
+      desiredState: BoxDesiredState.STARTED,
+      pending: true,
+    })
+  })
+
+  it('keeps a manual start pending and reclaims B then the archive after a valid import receipt', async () => {
     const box = await parked()
     const manager = makeManager()
     await exportBox(manager, box)
@@ -2321,6 +2375,9 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
       updatedAt: started.updatedAt,
     }
     expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject(source)
+    const start = startReconciler()
+    await start.sync(box.id)
+    expect(start.run).not.toHaveBeenCalled()
     const { operationId, targetSequence } = job.getPayload()
     expect(operationId).toBeTruthy()
     expect(targetSequence).toBeGreaterThan(0)
@@ -2342,12 +2399,16 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
       await manager.submitRollbackJobs()
       const undo = await jobs.findOneByOrFail({ type, resourceId: box.id, status: JobStatus.PENDING })
       expect(undo.runnerId).toEqual(runnerId)
+      await start.sync(box.id)
+      expect(start.run).not.toHaveBeenCalled()
       await jobs.update(undo.id, { status: JobStatus.COMPLETED, completedAt: new Date() })
       await manager.submitRollbackJobs()
     }
     await manager.submitRollbackJobs()
     expect(await migrations.findOneBy({ boxId: box.id })).toBeNull()
     expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject(source)
+    await start.sync(box.id)
+    expect(start.run).toHaveBeenCalledTimes(1)
   })
 
   it('keeps an actual capture out of probe expiry', async () => {

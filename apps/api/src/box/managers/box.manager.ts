@@ -421,6 +421,16 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
           continue
         }
 
+        // Canceling drain admits starts before rollback releases the source disk.
+        // Keep the intent pending for the next sync without dispatching a doomed start.
+        if (
+          box.state === BoxState.STOPPED &&
+          box.desiredState === BoxDesiredState.STARTED &&
+          box.runnerId &&
+          (await this.boxRepository.hasPendingSourceExport(box.id, box.runnerId))
+        )
+          return
+
         // Rely on the box action to return SYNC_AGAIN or DONT_SYNC_AGAIN to continue/break the sync loop.
         let actionResult: SyncState | BoxActionResult = DONT_SYNC_AGAIN
 
