@@ -157,12 +157,13 @@ impl JsBoxlite {
     /// Returns an object with `box` (the box handle) and `created` (true if
     /// newly created, false if an existing box was found).
     ///
-    /// When an existing box is returned, general options are ignored. The
-    /// local runtime additionally refuses to adopt a box whose capability
-    /// policy differs from the requested one.
+    /// Reuse leaves the existing box unchanged. If the request includes
+    /// `denyNet` (even empty), ports, IPv6 or more than ten allow rules,
+    /// the reported outbound policy must match. Cloud can return cached
+    /// details for up to 10 seconds. Local reuse also checks capabilities.
     ///
     /// # Arguments
-    /// * `options` - Box configuration (used only if creating a new box)
+    /// * `options` - Configuration for creation and policy checks on reuse
     /// * `name` - Name to look up or assign to the new box
     ///
     /// # Example

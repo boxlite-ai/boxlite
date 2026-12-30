@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -34,16 +35,21 @@ func TestStartupRecoveryReadFailures(t *testing.T) {
 	listed := reply{"/jobs", 200, page(*job)}
 	poll := reply{"/jobs/poll", 200, map[string]any{"jobs": []any{}}}
 	for _, tc := range []struct {
-		name    string
-		replies []reply
+		name         string
+		replies      []reply
+		capabilities []string
 	}{
-		{"already stopped", nil},
-		{"shutdown during list failure", []reply{{"/jobs", 503, nil}}},
-		{"shutdown during job lookup failure", []reply{listed, {"/jobs/worker", 503, nil}}},
-		{"invalid pages retry the same cursor", []reply{{"/jobs", 200, nil}, {"/jobs", 200, page(*job, *job)}, {"/jobs", 200, page()}, poll}},
-		{"invalid job reads retry and a deleted job is skipped", []reply{listed, {"/jobs/worker", 200, nil}, {"/jobs/worker", 200, wrong}, {"/jobs/worker", 404, nil}, poll}},
+		{"already stopped", nil, nil},
+		{"shutdown during list failure", []reply{{"/jobs", 503, nil}}, nil},
+		{"shutdown during job lookup failure", []reply{listed, {"/jobs/worker", 503, nil}}, nil},
+		{"invalid pages retry the same cursor", []reply{{"/jobs", 200, nil}, {"/jobs", 200, page(*job, *job)}, {"/jobs", 200, page()}, poll}, nil},
+		{"invalid job reads retry and a deleted job is skipped", []reply{listed, {"/jobs/worker", 200, nil}, {"/jobs/worker", 200, wrong}, {"/jobs/worker", 404, nil}, poll}, nil},
+		{"stale dual stack", []reply{listed, {"/jobs/worker", 404, nil}, poll}, []string{"extended-outbound", "extended_dual_stack"}},
+		{"capable startup reads", []reply{listed, {"/jobs/worker", 404, nil}, poll}, []string{"extended-outbound"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("BOXLITE_GCP_NETWORK", "")
+			t.Setenv("BOXLITE_GUEST_DUAL_STACK", "")
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			intake, stopIntake := context.WithCancel(ctx)
@@ -57,13 +63,39 @@ func TestStartupRecoveryReadFailures(t *testing.T) {
 					return
 				}
 				response := tc.replies[next-1]
+				query := r.URL.Query()
+				if r.Method != "GET" || r.ContentLength > 0 {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+				}
+				if len(tc.capabilities) == 0 {
+					if query.Has("capabilities") {
+						t.Errorf("unexpected capabilities: %s", r.URL)
+					}
+				} else if query.Get("capabilities") != "extended-outbound" {
+					t.Errorf("missing live capability: %s", r.URL)
+				}
 				if r.URL.Path != response.path {
 					t.Errorf("request %d path = %q, want %q", next, r.URL.Path, response.path)
 					stopIntake()
 					return
 				}
-				if r.URL.Path == "/jobs" && r.URL.Query().Get("afterId") != "00000000-0000-0000-0000-000000000000" {
-					t.Errorf("advanced past an invalid page: %s", r.URL)
+				if response.path != "/jobs/poll" {
+					if r.Header.Get("Accept") != "application/json" {
+						t.Errorf("unexpected Accept on %s: %q", r.URL, r.Header.Get("Accept"))
+					}
+					want := url.Values{}
+					if response.path == "/jobs" {
+						want.Set("afterId", "00000000-0000-0000-0000-000000000000")
+						want.Set("status", "IN_PROGRESS")
+						want.Set("limit", "100")
+						want.Set("page", "1")
+					}
+					if len(tc.capabilities) > 0 {
+						want.Set("capabilities", "extended-outbound")
+					}
+					if query.Encode() != want.Encode() {
+						t.Errorf("GET %s: want query %s", r.URL, want.Encode())
+					}
 				}
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(response.status)
@@ -76,7 +108,7 @@ func TestStartupRecoveryReadFailures(t *testing.T) {
 			}))
 			cfg := apiclient.NewConfiguration()
 			cfg.Servers = apiclient.ServerConfigurations{{URL: server.URL}}
-			service := &Service{log: slog.New(slog.NewTextHandler(io.Discard, nil)), client: apiclient.NewAPIClient(cfg)}
+			service := &Service{capabilities: tc.capabilities, log: slog.New(slog.NewTextHandler(io.Discard, nil)), client: apiclient.NewAPIClient(cfg)}
 			if len(tc.replies) == 0 {
 				stopIntake()
 			}

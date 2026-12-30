@@ -144,6 +144,11 @@ form.form { display: flex; flex-direction: column; gap: 20px; max-width: 560px; 
 .field { display: flex; flex-direction: column; gap: 8px; }
 .field > label, .field > .label { font-size: 12px; color: var(--muted); }
 .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.policy { max-width: 760px; border: 0; padding: 0; margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.policy .clear-rules { display: flex; gap: 6px; align-items: center; min-height: 32px; }
+@media (max-width: 900px) {
+  .grid2.policy { grid-template-columns: minmax(0, 1fr); }
+}
 .input { height: 36px; padding: 0 10px; border: 1px solid var(--line); background: var(--field); min-width: 0; }
 .input.mono { font-size: 13px; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }

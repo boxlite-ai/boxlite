@@ -157,6 +157,7 @@ func main() {
 			Outbound: boxlite.OutboundNetworkSpec{
 				Mode:     boxlite.NetworkModeEnabled,
 				AllowNet: []string{"api.openai.com"},
+				DenyNet:  []string{"api.openai.com:80"},
 			},
 		}),
 		boxlite.WithSecret(boxlite.Secret{
@@ -513,6 +514,8 @@ Use the C SDK library and header shipped with the matching Go SDK version.
 The same route workflow works with local and remote runtimes:
 
 - `box.Network() (*Network, error)` returns box-scoped network operations.
+- `network.UpdateOutbound(ctx, spec)` replaces the outbound policy. Use keyed `OutboundNetworkSpec` literals and set `DenyNet` to override allows. Read saved exclusions from `info.Network.Outbound.DenyNet` when `info.Network != nil`.
+- A nil `DenyNet` omits the field and can fail if denials are active. Send `DenyNet: []string{}` to clear them explicitly. Include `AllowNet` to keep an existing allowlist.
 - `network.Tunnel(ctx, target, opts) (*BoxTunnel, error)` prepares a tunnel. `target` has the concrete standard-library type `*net.TCPAddr` whose IP is localhost or the guest IP for now; an empty IP means localhost. `boxlite.DefaultTunnelOptions()` is public, and `boxlite.TunnelOptions{IsPublic: false}` (also the zero value) requests private cloud access. `tunnel.URI()` and `tunnel.Descriptor()` stay readable after `Connect` or `Forward`.
 - `tunnel.Descriptor()` returns `URI`, `IsPublic`, and `Token` (full once, masked on later preparations).
 - `network.RevokeTunnel(ctx, port) error` withdraws the port's tunnel. It

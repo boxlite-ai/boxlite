@@ -9,6 +9,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -60,6 +63,12 @@ func TestReplacementRunnerSkipsUnsupportedJobs(t *testing.T) {
 // outlive the binary that wrote it — a same-ID rollback keeps the report
 // capable while the polling binary no longer is.
 func TestPollDeclaresCompiledCapabilities(t *testing.T) {
+	t.Setenv("GCP_PROJECT_ID", "")
+	t.Setenv("BOXLITE_GUEST_DUAL_STACK", "")
+	t.Setenv("BOXLITE_GCP_NETWORK", "")
+	if err := os.Unsetenv("BOXLITE_GCP_NETWORK"); err != nil {
+		t.Fatal(err)
+	}
 	declared := make(chan string, 2)
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/jobs/poll" {
@@ -91,10 +100,19 @@ func TestPollDeclaresCompiledCapabilities(t *testing.T) {
 		t.Fatalf("jobs = %v, want none", jobs)
 	}
 
-	close(declared)
-	const want = "filestore,direct-create-v1,volume-mount-options,sync-exec,checkpoint-migration,box-resize,runtime-mounts"
+	const want = "filestore,direct-create-v1,volume-mount-options,sync-exec,checkpoint-migration,extended-outbound,box-resize,runtime-mounts"
 	if got := <-declared; got != want {
 		t.Fatalf("poll capabilities = %q, want %q", got, want)
+	}
+	for _, enabled := range []string{"1", "0", "1"} {
+		t.Setenv("BOXLITE_GUEST_DUAL_STACK", enabled)
+		if _, err := service.pollJobs(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		got := strings.Split(<-declared, ",")
+		if slices.Contains(got, "extended_dual_stack") != (enabled == "1") {
+			t.Fatalf("live capability did not follow %s: %v", enabled, got)
+		}
 	}
 }
 

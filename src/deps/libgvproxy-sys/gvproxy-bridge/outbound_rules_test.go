@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"gvisor.dev/gvisor/pkg/tcpip"
 )
 
 func TestOutboundAddressRules(t *testing.T) {
@@ -43,8 +45,82 @@ func TestOutboundAddressRules(t *testing.T) {
 			rules[i] = "203.0.113.1:443"
 		}
 		for _, p := range []outboundPolicy{{Mode: "enabled", AllowNet: rules}, {Mode: "enabled", DenyNet: rules}} {
-			if _, err := p.filter(true); (err == nil) != (n <= 64) {
+			if _, err := p.filter(true); err != nil {
 				t.Errorf("%d rules: %v", n, err)
+			}
+		}
+	}
+}
+
+func TestLongOutboundLists(t *testing.T) {
+	p := outboundPolicy{Mode: "enabled", DenyNet: ruleList{}}
+	for range 128 {
+		p.AllowNet = append(p.AllowNet, "192.0.2.1")
+		p.DenyNet = append(p.DenyNet, "192.0.2.2")
+	}
+	p.AllowNet = append(p.AllowNet, "203.0.113.7")
+	p.DenyNet = append(p.DenyNet, "203.0.113.7:443")
+	for _, replace := range []bool{false, true} {
+		f, err := p.filter(replace)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ip := net.ParseIP("203.0.113.7")
+		if !f.admitsAddress(ip, 443) || !f.deniesAddress(ip, 443) || f.deniesAddress(ip, 80) {
+			t.Fatal("lost final address or port rule")
+		}
+		bad := p
+		bad.DenyNet = append(bad.DenyNet, "*.")
+		if _, err := bad.filter(replace); err == nil {
+			t.Fatal("accepted invalid final rule")
+		}
+	}
+}
+
+func BenchmarkOutboundScan(b *testing.B) {
+	for _, target := range []struct{ kind, filler, last string }{
+		{"TLS", "a", "b"},
+		{"TCP", "::1", "::2"},
+		{"UDP", "::1", "::2"},
+	} {
+		for _, full := range []bool{false, true} {
+			p := outboundPolicy{Mode: "enabled", AllowNet: ruleList{}, DenyNet: ruleList{}}
+			n := 64
+			if full {
+				empty, _ := json.Marshal(p)
+				n = ((64 << 10) - len(empty) + 2) / (2 * (len(target.filler) + 3))
+			}
+			for range n {
+				p.AllowNet = append(p.AllowNet, target.filler)
+				p.DenyNet = append(p.DenyNet, target.filler)
+			}
+			for _, hit := range []bool{false, true} {
+				if hit {
+					p.AllowNet[n-1] = target.last
+				}
+				f, err := p.filter(true)
+				if err != nil {
+					b.Fatal(err)
+				}
+				b.Run(fmt.Sprintf("%s/%d/hit=%t", target.kind, n, hit), func(b *testing.B) {
+					ip := net.ParseIP(target.last)
+					dest := tcpip.AddrFromSlice(ip)
+					name := observedName{name: target.last, tls: true}
+					for b.Loop() {
+						var ok bool
+						switch target.kind {
+						case "TLS":
+							ok = !f.policy.deny.hostname(name, 443, true) && f.permitsName(name, 443)
+						case "TCP":
+							ok = decideTCPRoute(ip, 443, f, nil) == tcpRouteStandardForward
+						case "UDP":
+							ok = udpDestinationAllowed(dest, 443, f)
+						}
+						if ok != hit {
+							b.Fatal("incorrect policy decision")
+						}
+					}
+				})
 			}
 		}
 	}

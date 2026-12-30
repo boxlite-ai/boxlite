@@ -178,7 +178,7 @@ export class CheckpointRecoverService {
       !runner ||
       runner.state !== RunnerState.READY ||
       runner.apiVersion !== '2' ||
-      (requiresExtendedOutbound(env) && (!supportsExtendedOutbound(runner, env) || checkpoint.kind === 'full')) ||
+      (requiresExtendedOutbound(env) && !supportsExtendedOutbound(runner, env)) ||
       runner.draining ||
       runner.unschedulable ||
       (checkpoint.kind === 'full' && !runner.capabilities?.includes('memory_checkpoint')) ||

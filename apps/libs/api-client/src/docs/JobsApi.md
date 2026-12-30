@@ -12,6 +12,7 @@ All URIs are relative to *http://localhost:3000*
 # **getJob**
 > Job getJob()
 
+Pass worker capabilities as a comma-separated string in options.params.capabilities.
 
 ### Example
 

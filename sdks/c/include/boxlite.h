@@ -660,6 +660,9 @@ typedef struct CNetworkInfo {
   struct CPublishedPortList *published_ports;
   struct COutboundNetworkInfo outbound;
   struct CInboundNetworkInfo inbound;
+  // Owned outbound exclusions. A present empty list marks extended allows.
+  char **deny_net;
+  int deny_net_count;
 } CNetworkInfo;
 
 typedef struct CBoxInfo {
@@ -1928,7 +1931,9 @@ enum BoxliteErrorCode boxlite_network_update_inbound(CBoxNetworkHandle *network,
                                                      CBoxliteError *out_error);
 
 // Replace outbound policy from {"mode":"enabled","allow_net":["example.com"]}.
-// An empty enabled allowlist clears restrictions. Blocks until applied or rejected.
+// An empty allowlist removes only the allowlist restriction. Include active
+// denials in deny_net or pass deny_net: [] to clear them explicitly.
+// Blocks until applied or rejected.
 enum BoxliteErrorCode boxlite_network_update_outbound(CBoxNetworkHandle *network,
                                                       const char *policy_json,
                                                       CBoxliteError *out_error);
@@ -2128,6 +2133,9 @@ void boxlite_options_set_network_disabled(CBoxliteOptions *opts);
 // and under a non-empty allowlist an answer in a private, loopback or CGNAT
 // range is refused unless an IP or CIDR rule covers it.
 void boxlite_options_add_network_allow(CBoxliteOptions *opts, const char *host);
+
+// Adds a destination exclusion. Pass NULL for host to initialize an empty list.
+void boxlite_options_add_network_deny(CBoxliteOptions *opts, const char *host);
 
 // Enables exposed services subject to each tunnel's access policy.
 // Mirrors `boxlite_options_set_network_enabled` for the inbound direction.

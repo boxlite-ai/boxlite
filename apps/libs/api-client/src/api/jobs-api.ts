@@ -37,7 +37,7 @@ import type { UpdateJobStatus } from '../models';
 export const JobsApiAxiosParamCreator = function (configuration?: Configuration) {
     return {
         /**
-         * 
+         * Pass worker capabilities as a comma-separated string in options.params.capabilities.
          * @summary Get job details
          * @param {string} jobId ID of the job
          * @param {*} [options] Override http request option.
@@ -256,7 +256,7 @@ export const JobsApiFp = function(configuration?: Configuration) {
     const localVarAxiosParamCreator = JobsApiAxiosParamCreator(configuration)
     return {
         /**
-         * 
+         * Pass worker capabilities as a comma-separated string in options.params.capabilities.
          * @summary Get job details
          * @param {string} jobId ID of the job
          * @param {*} [options] Override http request option.
@@ -325,7 +325,7 @@ export const JobsApiFactory = function (configuration?: Configuration, basePath?
     const localVarFp = JobsApiFp(configuration)
     return {
         /**
-         * 
+         * Pass worker capabilities as a comma-separated string in options.params.capabilities.
          * @summary Get job details
          * @param {string} jobId ID of the job
          * @param {*} [options] Override http request option.
@@ -380,7 +380,7 @@ export const JobsApiFactory = function (configuration?: Configuration, basePath?
  */
 export class JobsApi extends BaseAPI {
     /**
-     * 
+     * Pass worker capabilities as a comma-separated string in options.params.capabilities.
      * @summary Get job details
      * @param {string} jobId ID of the job
      * @param {*} [options] Override http request option.

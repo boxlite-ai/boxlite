@@ -124,7 +124,7 @@ For HTTP/2 fixture concurrency, `http2.Transport` owns connection pooling and st
 Denying `example.org:443` blocks UDP on port 443 even to other destinations, because UDP supplies no hostname.
 It also blocks TCP on that port when inspection cannot establish a name.
 
-On replacement, gvproxy accepts up to 64 rules per list and checks denials before grants, including the port when specified.
+On replacement, gvproxy checks denials before grants, including the port when specified.
 TCP can use TLS SNI or an HTTP Host header as evidence for a hostname rule.
 UDP has no such evidence, so a hostname denial blocks UDP on every port it covers.
 
@@ -166,11 +166,14 @@ native link can still accept IPv4 updates and disable requests. It rejects
 enabled policies containing native IPv6 prefixes. A new dual-stack launch
 requires matching prefixes and Guest confirmation.
 
-A local memory restore checks the installed address and route with a fresh
-Guest ping challenge. Old or mismatched replies leave native IPv6 closed.
-Managed memory restores lack a verified source kernel digest and use IPv4.
+A memory restore uses the ordinary readiness ping for IPv4. On dual-stack
+hosts a separate Guest challenge checks the installed IPv6 address and route.
+The check runs within the restored session.
 
-After a local restore without Guest confirmation, a recovered handle can
+Missing, stale or late replies
+leave native IPv6 closed. This check does not attest the source kernel.
+
+After a restore without Guest confirmation, a recovered handle can
 still replace IPv4 rules, disable networking and re-enable IPv4. The bridge
 checks the active policy and its replacement under the same lock.
 
@@ -302,9 +305,15 @@ Check that both IP families preserve ownership through fragmentation and that qu
 
 ## Configuration boundary
 
-The current policy shape is `{ "mode": "enabled" | "disabled", "allow_net": [...] }`.
-An omitted `allow_net` has the existing empty-list meaning; disabled mode rejects a nonempty allowlist.
-Enabling a dual-stack link leaves this public rule grammar and its limits unchanged.
+Use `mode`, `allow_net` and `deny_net` for [outbound policies](../../guides/networking.md#reading-and-editing-rules).
+An omitted allowlist means empty, and disabled mode rejects nonempty allows.
+
+Node callers must supply arrays when setting `allowNet` or `denyNet`. Passing
+`null` is invalid. Go rejects embedded NUL bytes and invalid UTF-8 in either
+list before converting creation options to C strings.
+
+An update that omits `deny_net` requires confirmation that neither installed nor saved policy has active denials.
+Send an explicit empty list to clear denials. Persist that marker for port or IPv6 allows so startup can distinguish them from historical rules.
 
 Configuration contains user policy only.
 Application status, platform constraints, and proxy authentication material belong outside the public policy object.
@@ -365,7 +374,7 @@ sequenceDiagram
         G-->>B: Success
     else Missing reply after dispatch
         B->>G: Read installed policy once
-        G-->>B: Matching mode and ordered allowlist
+        G-->>B: Matching mode and both ordered rule lists
     end
     B->>S: One autocommit UPDATE
     alt Save confirmed
@@ -390,7 +399,7 @@ sequenceDiagram
 ```
 
 An explicit proxy rejection ends the update. After a lost PUT reply, the client
-checks the installed mode and complete ordered allowlist once. A mismatch,
+checks the installed mode and both ordered rule lists once. A mismatch,
 unavailable response or failed read stops the update before persistence.
 
 Outbound update preflight and persistence run on blocking workers. Box details
@@ -402,9 +411,9 @@ saved override distinct from the request. The run, control evidence and prior
 override must all match to confirm that the write did not take effect.
 
 Confirmed non-application or a failure before statement execution permits one
-attempt to restore the previous live policy. Startup rules may exceed the
-64 KiB write limit or use a spelling outside the write grammar. Reading
-installed rules uses a bound derived from trusted startup configuration.
+attempt to restore the previous live policy. An installed policy that cannot
+be replayed can still be replaced or disabled. If persistence fails after
+such a change, report the live policy as uncertain.
 
 A failed confirmation or ambiguous execution result can leave live and saved
 rules different. A late request or compensation can overwrite another update.
@@ -413,6 +422,52 @@ Do not infer rollback from a timeout or replay a pending write on restart.
 Cloud invalidates lookup keys after success or an unknown commit. Only confirmed
 rows supply timestamps for admission cache updates. A failed cache delete can
 leave old details visible until the 10-second cache entry expires.
+
+On named reuse, REST clients check the returned policy for explicit
+`deny_net` (including `[]`), port or IPv6 rules, or more than ten allows.
+Both ID and name lookups use the same cache settings as other detail requests.
+The check does not lock the Box against a concurrent edit.
+
+```text
+Stale entry   cache denial → clear commits → eviction fails → GET reports denial → reuse accepts denial
+After expiry  GET reports empty list → reuse rejects denial and accepts an empty list
+Racing edit   GET reports denial → clear commits → eviction succeeds → reuse checks the earlier response
+```
+
+### Checkpoint and migration
+
+The Runtime validates the archive and reads its Box options during import.
+A full checkpoint requires a memory-capable Runner. Version 1 stores ordinary
+or extended rules in `BoxOptions` and restores the saved outbound disable flag.
+
+Restore full checkpoints with extended rules only on upgraded Runtimes.
+An older reader can accept version 1 and ignore `deny_net`, allowing traffic
+the saved policy denied.
+
+The Runner records the imported native ID before removing the predecessor.
+If the import reply is lost, the Runner looks up the candidate by name and
+checks its native ID and persisted restore key. The candidate must be stopped,
+have no PID and have a different ID from the predecessor.
+
+This retry reuses the completed import without independently comparing its
+effective outbound policy with the source policy.
+
+```mermaid
+sequenceDiagram
+    participant R as Runner
+    participant B as Runtime
+    participant J as Restore journal
+    R->>B: Import checkpoint
+    B--xR: Import reply lost
+    R->>B: Look up candidate by name on retry
+    B-->>R: Native ID, restore key match, state and PID
+    R->>R: Verify identity, stopped state and no PID
+    R->>J: Publish the verified candidate ID
+    R->>B: Confirm the target resolves to that ID
+    opt Predecessor still matches its recorded ID
+        R->>B: Remove predecessor
+    end
+```
 
 ### Traffic during a change
 
