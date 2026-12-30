@@ -46,20 +46,17 @@ impl Target {
 }
 
 impl Route {
-    pub async fn observe(cache: &Cache, org: &str, id: &str) -> Option<Self> {
-        let key = cache.key(Key::Route(org, &cache.region, id)).ok()?;
-        let generation = cache
-            .read::<Option<String>>(redis::cmd("HGET").arg(&key).arg("generation"))
-            .await
-            .ok()?;
-        Some(Self {
+    // A freshly inserted Box can only fill an absent generation. Never
+    // adopt a generation written by a later Stop, Delete or correction.
+    pub fn warm_new(cache: &Cache, result: &ExecutionResult, started: u64) {
+        let Ok(key) = cache.key(Key::Route(&result.org_id, &cache.region, &result.box_id)) else {
+            return;
+        };
+        let route = Self {
             key,
-            generation: generation.unwrap_or_default(),
+            generation: String::new(),
             target: None,
-        })
-    }
-
-    pub fn warm(self, cache: &Cache, result: &ExecutionResult, started: u64) {
+        };
         let binding = ExecRequest {
             org_id: result.org_id.clone(),
             box_id: result.box_id.clone(),
@@ -72,7 +69,7 @@ impl Route {
         };
         let writer = cache.clone();
         cache.invalidations.spawn(async move {
-            if self.store(&writer, &binding, started).await.is_err() {
+            if route.store(&writer, &binding, started).await.is_err() {
                 tracing::warn!("could not warm Box route");
             }
         });

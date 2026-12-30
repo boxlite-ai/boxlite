@@ -12,7 +12,11 @@ use cp_contracts::{
 use cp_database::{BatchPolicy, Database};
 use prost::Message;
 use serde_json::Value;
-use sqlx::{Row, postgres::PgRow};
+use sqlx::{
+    Postgres, Row,
+    postgres::{PgArguments, PgRow},
+    query::Query,
+};
 
 mod cleanup;
 pub(crate) use cleanup::{CleanupProgress, VerifiedRemoval};
@@ -237,7 +241,11 @@ impl LifecycleStore {
         .map_err(|_| UNAVAILABLE)
     }
 
-    pub async fn intend(&self, op: &Operation) -> ResultOf<()> {
+    async fn write_intent(
+        &self,
+        op: &Operation,
+        query: Query<'_, Postgres, PgArguments>,
+    ) -> ResultOf<u64> {
         // No INSERT can reach the primary until acquisition succeeds. Once
         // execution starts, a lost reply must leave the intent recoverable.
         let mut connection = self.db.pool().acquire().await.map_err(|error| {
@@ -248,7 +256,33 @@ impl LifecycleStore {
             );
             UNAVAILABLE
         })?;
-        let inserted = sqlx::query(
+        // A missing owner lets Stop/Delete claim version 2 before Create.
+        // Use the writer's lock for both the claim and its cancellation.
+        // READ COMMITTED gives the next statement a fresh snapshot after waiting.
+        if op.version == 2
+            && op.instance.is_empty()
+            && matches!(op.action, Action::Stop | Action::Delete)
+        {
+            use sqlx::Connection;
+            let mut tx = connection.begin().await.map_err(|_| UNAVAILABLE)?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+                .bind(format!("{}:{}", op.org, op.box_id))
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| UNAVAILABLE)?;
+            let written = query.execute(&mut *tx).await.map_err(|_| UNKNOWN)?;
+            tx.commit().await.map_err(|_| UNKNOWN)?;
+            return Ok(written.rows_affected());
+        }
+        Ok(query
+            .execute(&mut *connection)
+            .await
+            .map_err(|_| UNKNOWN)?
+            .rows_affected())
+    }
+
+    pub async fn intend(&self, op: &Operation) -> ResultOf<()> {
+        let insert = sqlx::query(
             "INSERT INTO box_lifecycle_intent
                 (org_id,box_id,operation_id,creation_operation_id,desired_state,target_version,request_hash,
                  precedes_creation)
@@ -261,12 +295,10 @@ impl LifecycleStore {
              ON CONFLICT DO NOTHING"
         ).bind(&op.org).bind(&op.box_id).bind(&op.id).bind(&op.creation)
             .bind(desired(op.action)?).bind(number(op.version)?).bind(&op.hash).bind(number(op.owner)?)
-            .bind(op.instance.is_empty() && matches!(op.action,Action::Stop|Action::Delete))
-            .execute(&mut *connection).await.map_err(|_|UNKNOWN)?;
-        if inserted.rows_affected() != 1 {
+            .bind(op.instance.is_empty() && matches!(op.action,Action::Stop|Action::Delete));
+        if self.write_intent(op, insert).await? != 1 {
             return Err(CONFLICT);
         }
-        drop(connection);
         self.invalidate(op);
         Ok(())
     }
@@ -275,7 +307,7 @@ impl LifecycleStore {
     /// A late INSERT must conflict without blocking a different operation.
     pub async fn cancel(&self, op: &Operation) -> ResultOf<()> {
         if op.action != Action::Create {
-            let cancelled = sqlx::query(
+            let cancel = sqlx::query(
                 "INSERT INTO box_lifecycle_intent AS i
                     (org_id,box_id,operation_id,creation_operation_id,desired_state,request_hash,target_version)
                  VALUES ($1::text::uuid,$2,$3,$4,$5,$6,NULL)
@@ -290,11 +322,8 @@ impl LifecycleStore {
             .bind(&op.creation)
             .bind(desired(op.action)?)
             .bind(&op.hash)
-            .bind(number(op.version)?)
-            .execute(self.db.pool())
-            .await
-            .map_err(|_| UNKNOWN)?;
-            if cancelled.rows_affected() != 1 {
+            .bind(number(op.version)?);
+            if self.write_intent(op, cancel).await.map_err(|_| UNKNOWN)? != 1 {
                 return Err(UNKNOWN);
             }
             self.invalidate(op);

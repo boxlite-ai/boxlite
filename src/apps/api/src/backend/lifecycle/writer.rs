@@ -12,7 +12,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, QueryBuilder, Row, postgres::PgRow};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -151,14 +151,14 @@ impl Writer {
         self.enqueue(Creation::new(item, event, body)?).await
     }
 
-    /// Preserve the exact typed evidence. Process UUIDs and journal epochs
-    /// have different lifetimes and are never converted to a host counter.
+    /// Only a confirmed, unique insert can return success. The typed caller
+    /// resolves conflicts and ambiguous commits using the full creation proof.
     pub(crate) async fn record(
         &self,
         op: &Operation,
         result: &ExecutionResult,
         region: &str,
-    ) -> Outcome {
+    ) -> Result<(), ApiError> {
         let t = op.target()?;
         let raw = result.encode_to_vec();
         let success = result.outcome() == ExecutionOutcome::Succeeded;
@@ -197,6 +197,7 @@ impl Writer {
             run_epoch: bigint(result.run_epoch)?,
         })
         .await
+        .map(|_| ())
     }
 
     async fn enqueue(&self, row: Creation) -> Outcome {
@@ -246,9 +247,9 @@ pub(super) async fn readback(
         .unzip();
     let rows=sqlx::query("SELECT org_id::text,operation_id,box_id,request_hash,attempt_no,creation_result_id,creation_result_hash,
         creation_response,runner_id::text,owner_version,box_version,instance_id,run_epoch,state,
-        EXISTS(SELECT FROM box_lifecycle_intent i WHERE i.org_id=b.org_id AND i.box_id=b.box_id
+        COALESCE(b.creation_superseded, EXISTS(SELECT FROM box_lifecycle_intent i WHERE i.org_id=b.org_id AND i.box_id=b.box_id
             AND (i.target_version>b.box_version OR
-                (i.precedes_creation AND i.target_version=2 AND i.creation_operation_id=b.operation_id))) AS superseded
+                (i.precedes_creation AND i.target_version=2 AND i.creation_operation_id=b.operation_id)))) AS superseded
         FROM box_lifecycle b WHERE (org_id,operation_id) IN
             (SELECT org::uuid,op FROM unnest($1::text[],$2::text[]) AS wanted(org,op))")
         .bind(orgs).bind(ops).fetch_all(db.pool()).await.map_err(|_|UNAVAILABLE)?;
@@ -303,7 +304,12 @@ async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failur
     let mut insert=QueryBuilder::<Postgres>::new("INSERT INTO box_lifecycle
         (box_id,org_id,operation_id,request_hash,attempt_no,creation_result_id,creation_result_hash,
          creation_response,region_id,runner_id,owner_version,box_version,run_epoch,instance_id,state,
-         created_at,updated_at,name,usage_start_ms,usage_epoch,spec_cpu_milli,spec_mem_mib,spec_disk_bytes) ");
+         created_at,updated_at,name,usage_start_ms,usage_epoch,spec_cpu_milli,spec_mem_mib,spec_disk_bytes,
+         creation_superseded)
+         SELECT v.*, EXISTS(SELECT FROM box_lifecycle_intent i
+             WHERE i.org_id=v.org_id AND i.box_id=v.box_id
+               AND i.creation_operation_id=v.operation_id AND i.target_version=2)
+         FROM (");
     insert.push_values(rows, |mut values, row| {
         let r = &row.binding;
         values
@@ -336,18 +342,17 @@ async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failur
                 .push_bind(disk);
         } else {
             values
-                .push("NULL")
-                .push("NULL")
-                .push("NULL")
-                .push("NULL")
-                .push("NULL");
+                .push("NULL::bigint")
+                .push("NULL::bigint")
+                .push("NULL::bigint")
+                .push("NULL::bigint")
+                .push("NULL::bigint");
         }
     });
     insert.push(
-        " ON CONFLICT (org_id,operation_id) DO NOTHING
-        RETURNING org_id::text,operation_id, EXISTS(SELECT FROM box_lifecycle_intent i
-            WHERE i.org_id=box_lifecycle.org_id AND i.box_id=box_lifecycle.box_id
-            AND i.target_version>box_lifecycle.box_version) AS superseded",
+        ") AS v(box_id,org_id,operation_id)
+         ON CONFLICT (org_id,operation_id) DO NOTHING
+         RETURNING org_id::text,operation_id,box_id,creation_superseded",
     );
     let inserted = match insert.build().fetch_all(&mut *tx).await {
         Ok(rows) => rows,
@@ -366,28 +371,41 @@ async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failur
             );
         }
     };
-    let mut confirmed: HashMap<Key, bool> = match db.commit(tx).await {
+    let mut confirmed: HashMap<Key, (String, bool)> = match db.commit(tx).await {
         Ok(()) => inserted
             .into_iter()
             .map(|row| {
                 (
                     (row.get("org_id"), row.get("operation_id")),
-                    row.get("superseded"),
+                    (row.get("box_id"), row.get("creation_superseded")),
                 )
             })
             .collect(),
         Err(cp_database::Error::UnknownWrite(_)) => HashMap::new(),
         Err(_) => return Err(Failure::Unavailable),
     };
-    // RETURNING is unordered. Consume each unique winner once; a second copy in this
-    // batch must still compare its own fingerprint with the authoritative row.
+    // RETURNING is unordered. If a key appears twice, neither caller can
+    // assume it won. Verify both against the persisted evidence instead.
+    if confirmed.len() < rows.len() {
+        let mut seen = HashSet::new();
+        for row in rows {
+            if !seen.insert((&row.binding.org_id, &row.binding.operation_id)) {
+                confirmed.remove(&row.key());
+            }
+        }
+    }
     let mut missing = Vec::new();
     let mut replies = Vec::with_capacity(rows.len());
     let mut positions = Vec::new();
     for (index, row) in rows.iter().enumerate() {
-        match confirmed.remove(&row.key()) {
+        let decision = confirmed
+            .remove(&row.key())
+            .and_then(|(id, superseded)| (id == row.binding.box_id).then_some(superseded));
+        match decision {
+            Some(false) if row.typed => replies.push(Ok(Value::Null)),
             Some(false) => replies.push(Ok(row.response.clone())),
             Some(true) => replies.push(Err(STALE)),
+            None if row.typed => replies.push(Err(UNKNOWN)),
             None => {
                 positions.push(index);
                 missing.push(&row.binding);
@@ -404,21 +422,7 @@ async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failur
                 .ok()
                 .and_then(|records| records.get(&row.key()))
                 .ok_or(UNKNOWN)
-                .and_then(|stored| {
-                    if !row.typed {
-                        return verify_stored(stored, &row.binding, &row.hash);
-                    }
-                    if stored.get::<&[u8], _>("creation_response") != row.proof
-                        || stored.get::<&str, _>("request_hash") != row.hash
-                        || stored.get::<&str, _>("creation_result_hash") != row.digest
-                    {
-                        return Err(UNKNOWN);
-                    }
-                    if stored.get::<bool, _>("superseded") {
-                        return Err(STALE);
-                    }
-                    Ok(row.response.clone())
-                });
+                .and_then(|stored| verify_stored(stored, &row.binding, &row.hash));
         }
     }
     Ok(replies)

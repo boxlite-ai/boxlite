@@ -338,14 +338,18 @@ impl Core {
     ) -> ResultOf<Value> {
         let result = self.account(op, host, progress, events, wait).await?;
         op.set_response(&result)?;
-        let superseded = if op.action == Action::Create {
-            let saved = self.lifecycle.commit_creation(op, &result).await?;
+        let saved = if op.action == Action::Create {
+            self.lifecycle.commit_creation(op, &result).await?
+        } else {
+            self.lifecycle.commit_change(op, &result).await?;
+            None
+        };
+        let superseded = if let Some(saved) = saved {
             if saved.result.box_id != op.box_id {
                 return self.quarantine(op, saved, &result).await;
             }
             saved.superseded
         } else {
-            self.lifecycle.commit_change(op, &result).await?;
             false
         };
         self.deliver(op, &result, superseded).await
