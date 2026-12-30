@@ -19,7 +19,7 @@ pub struct ExecRequest {
     #[prost(uint64, tag = "7")]
     pub owner_version: u64,
     #[prost(uint64, tag = "8")]
-    pub box_version: u64,
+    pub box_op_seq: u64,
     #[prost(uint64, tag = "9")]
     pub run_epoch: u64,
     #[prost(uint64, tag = "10")]

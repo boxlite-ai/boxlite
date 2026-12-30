@@ -470,7 +470,7 @@ pub(super) fn create(id: &str) -> OperationSubmission {
         attempt_no: 1,
         kind: Kind::Create as i32,
         box_id: id.into(),
-        box_version: 1,
+        box_op_seq: 1,
         owner_version: 0,
         hold_id: format!("hold-{id}"),
         dispatch_token: "token".into(),
@@ -486,12 +486,12 @@ pub(super) fn create(id: &str) -> OperationSubmission {
         ..Default::default()
     }
 }
-fn target(id: &str, kind: Kind, version: u64, epoch: u64) -> OperationSubmission {
+fn target(id: &str, kind: Kind, box_op_seq: u64, epoch: u64) -> OperationSubmission {
     OperationSubmission {
         kind: kind as i32,
-        operation_id: format!("{kind:?}-{id}-{version}"),
+        operation_id: format!("{kind:?}-{id}-{box_op_seq}"),
         owner_version: 1,
-        box_version: version,
+        box_op_seq,
         reserved: None,
         hold_id: String::new(),
         dispatch_token: String::new(),
@@ -854,10 +854,7 @@ async fn blocked_start_allows_stop_elsewhere_and_close_waiter() {
         dispatch_token: "other".into(),
         ..a.clone()
     };
-    let conflict = OperationSubmission {
-        box_version: 4,
-        ..a
-    };
+    let conflict = OperationSubmission { box_op_seq: 4, ..a };
     let fresh = r.session();
     submit(&r, &fresh, vec![retry, conflict]).await;
     let replies = poll(&r, &fresh, 1000).await.receipts;

@@ -56,6 +56,7 @@ impl Fixture {
             include_str!("../../../../../migrations/0001_control_plane.sql"),
             include_str!("../../../../../migrations/0003_box_operations.sql"),
             include_str!("../../../../../migrations/0004_commerce.sql"),
+            include_str!("../../../../../migrations/0007_box_op_seq.sql"),
         ))
         .execute(db.pool())
         .await?;
@@ -82,7 +83,7 @@ impl Fixture {
         let runner = Uuid::new_v4().to_string();
         sqlx::query(
             "INSERT INTO box_lifecycle(box_id,org_id,operation_id,request_hash,attempt_no,creation_result_id,
-                creation_result_hash,creation_response,region_id,runner_id,owner_version,box_version,
+                creation_result_hash,creation_response,region_id,runner_id,owner_version,box_op_seq,
                 run_epoch,instance_id,state,created_at,updated_at,usage_start_ms,usage_epoch,
                 spec_cpu_milli,spec_mem_mib,spec_disk_bytes)
              SELECT lpad(to_hex(n),12,'0'),$3::text::uuid,'a'||n,'hash',1,'result'||n,'hash','',
@@ -129,7 +130,7 @@ async fn rollover_splits_long_periods_and_an_expired_sender_cannot_ack_a_peer() 
         periods.sort_by_key(|p| p.allocation.start_at_ms);
         assert_eq!(periods.len(), 2);
         let open: (i64, i64) =
-            sqlx::query_as("SELECT usage_start_ms,box_version FROM box_lifecycle WHERE box_id=$1")
+            sqlx::query_as("SELECT usage_start_ms,box_op_seq FROM box_lifecycle WHERE box_id=$1")
                 .bind(&periods[0].allocation.box_id)
                 .fetch_one(f.db.pool())
                 .await?;

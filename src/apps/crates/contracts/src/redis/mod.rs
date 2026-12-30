@@ -309,7 +309,7 @@ hash_record!(BoxRoute {
     region_id,
     runner_id,
     owner_version,
-    box_version,
+    box_op_seq,
     instance_id,
     run_epoch,
     state,

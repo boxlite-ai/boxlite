@@ -56,7 +56,7 @@ async fn fixture() -> Test<(LifecycleStore, Operation, ExecutionResult)> {
         creation: String::new(),
         owner: 1,
         runner: String::new(),
-        version: 1,
+        box_op_seq: 1,
         instance: String::new(),
         epoch: 0,
         body: json!({"box_id":id}),
@@ -80,7 +80,7 @@ async fn fixture() -> Test<(LifecycleStore, Operation, ExecutionResult)> {
         result_id: "started".into(),
         wire_version: 1,
         result_version: 1,
-        box_version: 1,
+        box_op_seq: 1,
         outcome: ExecutionOutcome::Succeeded as i32,
         ..Default::default()
     };
@@ -92,8 +92,22 @@ fn follow(create: &Operation, action: Action) -> Operation {
     op.action = action;
     op.creation = create.id.clone();
     op.id = "follow".into();
-    op.version = 2;
+    op.box_op_seq = 2;
     op
+}
+
+#[tokio::test]
+#[ignore = "requires isolated CP_DATABASE_URL"]
+async fn in_flight_operations_keep_their_sequence_after_upgrade() -> Test {
+    let (store, create, _) = fixture().await?;
+    let stop = follow(&create, Action::Stop);
+    let mut data = serde_json::to_value(&stop)?;
+    assert_eq!(data["box_op_seq"], 2);
+    assert!(data.get("version").is_none());
+    data["version"] = data.as_object_mut().unwrap().remove("box_op_seq").unwrap();
+    assert_eq!(serde_json::from_value::<Operation>(data)?, stop);
+    store.close().await;
+    Ok(())
 }
 
 #[tokio::test]
@@ -290,7 +304,7 @@ async fn early_stop_waits_for_the_create_lock() -> Test {
 
 #[tokio::test]
 #[ignore = "requires isolated CP_DATABASE_URL"]
-async fn cancelling_before_or_after_intent_insert_releases_only_that_version() -> Test {
+async fn cancelling_before_or_after_intent_insert_releases_only_that_sequence_number() -> Test {
     let (store, mut op, started) = fixture().await?;
     let (org, id) = (op.org.clone(), op.box_id.clone());
     store.commit_creation(&op, &started).await?;

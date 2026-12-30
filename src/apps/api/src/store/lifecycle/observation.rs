@@ -1,5 +1,5 @@
 //! A status observation can settle an outstanding run, never replace a
-//! command result. Check the observed version again on write. No database
+//! command result. Check the observed operation sequence number again on write. No database
 //! connection is held during the network call.
 use super::*;
 use crate::store::{
@@ -11,7 +11,7 @@ use cp_contracts::dispatch::{InstanceEntry, InstanceState};
 pub(crate) struct Observed {
     creation: String,
     instance: String,
-    version: i64,
+    box_op_seq: i64,
     state: String,
     last_was_stop: bool,
     operation: String,
@@ -24,7 +24,7 @@ impl Observed {
     pub fn matches_owner(&self, owner: &Owner) -> bool {
         self.creation == owner.creation
             && self.instance == owner.instance
-            && u64::try_from(self.version) == Ok(owner.version)
+            && u64::try_from(self.box_op_seq) == Ok(owner.box_op_seq)
             && self.amount == owner.amount
             && self.state == owner.state
     }
@@ -86,18 +86,18 @@ impl LifecycleStore {
         failed: Option<&Operation>,
     ) -> ResultOf<Option<Observed>> {
         let row=sqlx::query(
-            "SELECT b.operation_id,b.instance_id,b.box_version,b.run_epoch,b.state,b.delete_requested,
+            "SELECT b.operation_id,b.instance_id,b.box_op_seq,b.run_epoch,b.state,b.delete_requested,
                     b.attempt_no,b.creation_response,i.operation_id AS latest,i.terminal,i.desired_state,
                     EXISTS(SELECT FROM box_lifecycle_intent n WHERE n.org_id=b.org_id
-                        AND n.box_id=b.box_id AND n.target_version>b.box_version) AS pending
+                        AND n.box_id=b.box_id AND n.target_box_op_seq>b.box_op_seq) AS pending
              FROM box_lifecycle b LEFT JOIN box_lifecycle_intent i
                ON i.org_id=b.org_id AND i.box_id=b.box_id AND i.creation_operation_id=b.operation_id
-              AND i.target_version=b.box_version
+              AND i.target_box_op_seq=b.box_op_seq
              WHERE b.org_id=$1::text::uuid AND b.box_id=$2 AND b.runner_id=$3::text::uuid
                AND b.owner_version=$4 AND b.region_id=$5"
         ).bind(run.org).bind(run.id).bind(run.runner).bind(number(run.owner)?).bind(&self.region)
             .fetch_optional(self.db.pool()).await.map_err(|_|UNAVAILABLE)?.ok_or(UNKNOWN)?;
-        let version: i64 = row.get("box_version");
+        let box_op_seq: i64 = row.get("box_op_seq");
         let epoch: i64 = row.get("run_epoch");
         let state: String = row.get("state");
         if row.get::<bool, _>("delete_requested")
@@ -120,7 +120,7 @@ impl LifecycleStore {
         {
             return Err(UNKNOWN);
         }
-        let (operation, attempt) = if version == 1 && state == "STARTED" {
+        let (operation, attempt) = if box_op_seq == 1 && state == "STARTED" {
             (
                 creation.clone(),
                 u32::try_from(row.get::<i64, _>("attempt_no")).map_err(|_| UNKNOWN)?,
@@ -133,7 +133,7 @@ impl LifecycleStore {
                 || result.runner_id != run.runner
                 || result.instance_id != instance
                 || result.run_epoch != run.epoch
-                || number(result.box_version)? != version
+                || number(result.box_op_seq)? != box_op_seq
                 || row.get::<Option<&str>, _>("latest") != Some(&result.operation_id)
                 || (state == "PENDING_VERIFY" && result.outcome() != ExecutionOutcome::Failed)
             {
@@ -146,14 +146,14 @@ impl LifecycleStore {
                 || op.attempt != attempt
                 || op.creation != creation
                 || op.instance != instance
-                || number(op.version)? != version)
+                || number(op.box_op_seq)? != box_op_seq)
         {
             return Err(UNKNOWN);
         }
         Ok(Some(Observed {
             creation,
             instance,
-            version,
+            box_op_seq,
             state,
             last_was_stop: row.get::<Option<&str>, _>("desired_state") == Some("STOPPED"),
             operation,
@@ -184,7 +184,7 @@ impl LifecycleStore {
         .bind(number(run.epoch)?)
         .bind(&old.creation)
         .bind(&old.instance)
-        .bind(old.version)
+        .bind(old.box_op_seq)
         .bind(&old.state)
         .bind(state)
         .bind(&self.region)

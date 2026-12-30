@@ -49,7 +49,7 @@ impl Operation {
             attempt_no: self.attempt,
             kind: kind as i32,
             box_id: self.box_id.clone(),
-            box_version: self.version,
+            box_op_seq: self.box_op_seq,
             // The first owner exists only after Create is accepted.
             owner_version: if kind == OperationKind::Create {
                 0
@@ -91,7 +91,7 @@ impl Operation {
             || r.operation_id != self.id
             || r.attempt_no != self.attempt
             || r.box_id != self.box_id
-            || r.box_version != self.version
+            || r.box_op_seq != self.box_op_seq
             || r.runner_id != target.runner
             || host.id != target.runner
             || host.position.ledger_epoch != target.ledger
@@ -249,7 +249,7 @@ impl Core {
                 op.status = NO_CAPACITY.status;
             }
         }
-        // Fence a late dequeue before releasing the durable target version.
+        // Fence a late dequeue before releasing the durable target sequence number.
         if op.phase != Phase::Cancelling {
             self.ops.save(op, Phase::Cancelling).await?;
             if op.phase == Phase::Done {
@@ -363,7 +363,7 @@ impl Core {
     ) -> ResultOf<Value> {
         op.result_version = result.result_version;
         // A failed launch leaves no owner. The waiting Stop or Delete must
-        // see that terminal failure to relinquish its target version.
+        // see that terminal failure to relinquish its target sequence number.
         op.status = match (superseded, result.outcome(), op.action) {
             (_, ExecutionOutcome::Failed, Action::Create) => 503,
             (_, ExecutionOutcome::Failed, _) => 502,

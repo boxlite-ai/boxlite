@@ -101,7 +101,7 @@ impl Tx<'_> {
             self.conn.execute("INSERT INTO instance(box_id,org_id,instance_id,owner_version,box_version,run_epoch,state,
                 spec_cpu_milli,spec_mem_mib,allocated_cpu_milli,allocated_mem_mib,allocated_disk_bytes,auto_stop_idle_ms,updated_at_ms)
                 VALUES(?1,?2,?3,?4,?5,?6,'STARTED',?7,?8,?7,?8,?9,?10,?11)",
-                params![i.box_id,i.org_id,w.id,INITIAL_OWNER_VERSION,i.box_version,w.epoch,r.cpu_milli,r.mem_mib,r.disk_bytes,w.idle_ms,now()])?;
+                params![i.box_id,i.org_id,w.id,INITIAL_OWNER_VERSION,i.box_op_seq,w.epoch,r.cpu_milli,r.mem_mib,r.disk_bytes,w.idle_ms,now()])?;
             self.stats.started += 1;
         } else {
             self.set_state(w, "STARTED")?;
@@ -126,7 +126,7 @@ impl Tx<'_> {
             operation_id: i.operation_id.clone(),
             attempt_no: i.attempt_no,
             box_id: i.box_id.clone(),
-            box_version: i.box_version,
+            box_op_seq: i.box_op_seq,
             result_id: uuid::Uuid::new_v4().to_string(),
             result_version: 1,
             runner_id: host.into(),

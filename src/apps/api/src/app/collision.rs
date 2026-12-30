@@ -101,7 +101,7 @@ impl Core {
         let mut destroy = op.clone();
         destroy.action = Action::Delete;
         destroy.id = format!("discard-{}-{}", op.id, op.box_id);
-        destroy.version = op.version.checked_add(1).ok_or(UNKNOWN)?;
+        destroy.box_op_seq = op.box_op_seq.checked_add(1).ok_or(UNKNOWN)?;
         destroy.epoch = op.epoch.checked_add(1).ok_or(UNKNOWN)?;
         destroy.attempt = 1;
         destroy.required_caps.clear();

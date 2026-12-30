@@ -206,7 +206,7 @@ impl Reconciler {
         };
         if owner.pending.as_deref() != Some(&op.id)
             || owner.creation != op.creation
-            || owner.version + 1 != op.version
+            || owner.box_op_seq + 1 != op.box_op_seq
         {
             return Err(UNKNOWN);
         }

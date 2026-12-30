@@ -13,7 +13,7 @@ pub use writer::{Writer, persist};
 
 const UNKNOWN: ApiError = ApiError::new(422, "creation_result_unknown");
 const UNAVAILABLE: ApiError = ApiError::new(503, "database_unavailable");
-const STALE: ApiError = ApiError::new(409, "stale_box_version");
+const STALE: ApiError = ApiError::new(409, "stale_box_op_seq");
 
 fn bigint(value: u64) -> Result<i64, ApiError> {
     value.try_into().map_err(|_| UNKNOWN)
@@ -75,7 +75,7 @@ fn verify_stored(
     }
     // A later run or a new owner can replace routing fields, never the creation response.
     if row.get::<i64, _>("owner_version") == 1
-        && row.get::<i64, _>("box_version") == 1
+        && row.get::<i64, _>("box_op_seq") == 1
         && (original.runner_id != row.get::<&str, _>("runner_id")
             || original.instance_id != row.get::<Option<String>, _>("instance_id")
             || bigint(original.run_epoch.unwrap_or_default())? != row.get::<i64, _>("run_epoch")
@@ -103,11 +103,11 @@ pub async fn route(
     host_epoch: u64,
 ) -> Result<RouteRef, ApiError> {
     let row = sqlx::query(
-        "SELECT runner_id::text,owner_version,box_version,instance_id,run_epoch
+        "SELECT runner_id::text,owner_version,box_op_seq,instance_id,run_epoch
         FROM box_lifecycle b WHERE org_id=$1::text::uuid AND box_id=$2 AND state='STARTED'
         AND NOT delete_requested AND instance_id IS NOT NULL AND run_epoch>0
         AND NOT EXISTS(SELECT FROM box_lifecycle_intent i WHERE i.org_id=b.org_id
-            AND i.box_id=b.box_id AND i.target_version>b.box_version)",
+            AND i.box_id=b.box_id AND i.target_box_op_seq>b.box_op_seq)",
     )
     .bind(org)
     .bind(id)
@@ -121,7 +121,7 @@ pub async fn route(
         runner_id: row.get("runner_id"),
         host_epoch,
         owner_version: row.get::<i64, _>("owner_version") as u64,
-        box_version: row.get::<i64, _>("box_version") as u64,
+        box_version: row.get::<i64, _>("box_op_seq") as u64,
         run_epoch: row.get::<i64, _>("run_epoch") as u64,
         instance_id: row.get("instance_id"),
         execution_id: None,
@@ -129,9 +129,9 @@ pub async fn route(
 }
 
 pub async fn stopped(db: &Database, route: &RouteRef) -> Result<(), ApiError> {
-    let changed=sqlx::query("UPDATE box_lifecycle SET state='STOPPED',box_version=box_version+1,updated_at=now()
+    let changed=sqlx::query("UPDATE box_lifecycle SET state='STOPPED',box_op_seq=box_op_seq+1,updated_at=now()
         WHERE org_id=$1::text::uuid AND box_id=$2 AND runner_id=$3::text::uuid AND owner_version=$4
-        AND box_version=$5 AND run_epoch=$6 AND instance_id=$7 AND state='STARTED' AND NOT delete_requested")
+        AND box_op_seq=$5 AND run_epoch=$6 AND instance_id=$7 AND state='STARTED' AND NOT delete_requested")
         .bind(&route.org_id).bind(&route.box_id).bind(&route.runner_id)
         .bind(bigint(route.owner_version)?).bind(bigint(route.box_version)?)
         .bind(bigint(route.run_epoch)?).bind(&route.instance_id)

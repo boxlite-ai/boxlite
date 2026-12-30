@@ -259,7 +259,7 @@ async fn concurrent_starts_after_an_exit_launch_only_once() -> Test {
             matches!(
                 (status, code.as_str()),
                 (200, None)
-                    | (409, Some("idempotency_in_progress" | "stale_box_version"))
+                    | (409, Some("idempotency_in_progress" | "stale_box_op_seq"))
                     | (503, Some("scheduler_unavailable"))
             ),
             "unexpected response before dispatch: {replies:?}"
@@ -411,7 +411,7 @@ async fn recover(fault: Fault) -> Test {
     rig.api.shutdown().await;
     commerce::check_counts(&rig, grant, 1, 0).await?;
     let op: String = sqlx::query_scalar(
-        "SELECT operation_id FROM box_lifecycle_intent WHERE box_id=$1 ORDER BY target_version DESC LIMIT 1",
+        "SELECT operation_id FROM box_lifecycle_intent WHERE box_id=$1 ORDER BY target_box_op_seq DESC LIMIT 1",
     )
     .bind(id)
     .fetch_one(rig.db.pool())

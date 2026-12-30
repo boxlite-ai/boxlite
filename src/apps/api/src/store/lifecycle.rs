@@ -42,7 +42,8 @@ pub(crate) struct Owner {
     pub creation: String,
     pub runner: String,
     pub instance: String,
-    pub version: u64,
+    /// Last committed lifecycle operation for this Box.
+    pub box_op_seq: u64,
     pub owner: u64,
     pub epoch: u64,
     pub state: String,
@@ -152,12 +153,12 @@ impl LifecycleStore {
     async fn snapshot(&self, org: &str, id: &str, key: Option<&str>) -> ResultOf<PgRow> {
         sqlx::query(
             "SELECT done.request_hash, done.response, done.terminal, done.box_id,
-                b.operation_id, b.runner_id::text, b.instance_id, b.box_version, b.owner_version,
+                b.operation_id, b.runner_id::text, b.instance_id, b.box_op_seq, b.owner_version,
                 b.run_epoch, b.state, b.creation_response,
                 to_char(b.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS updated,
                 (SELECT i.operation_id FROM box_lifecycle_intent i
-                    WHERE i.org_id=b.org_id AND i.box_id=b.box_id AND i.target_version>b.box_version
-                    ORDER BY i.target_version DESC LIMIT 1) AS pending
+                    WHERE i.org_id=b.org_id AND i.box_id=b.box_id AND i.target_box_op_seq>b.box_op_seq
+                    ORDER BY i.target_box_op_seq DESC LIMIT 1) AS pending
              FROM (VALUES ($1::text::uuid, $2::text)) AS request(org_id, box_id)
              LEFT JOIN box_lifecycle_intent done
                ON done.org_id=request.org_id AND done.operation_id=$4 AND done.terminal IS NOT NULL
@@ -198,7 +199,7 @@ impl LifecycleStore {
             instance: row
                 .get::<Option<String>, _>("instance_id")
                 .ok_or(NOT_FOUND)?,
-            version: row.get::<i64, _>("box_version") as u64,
+            box_op_seq: row.get::<i64, _>("box_op_seq") as u64,
             owner: row.get::<i64, _>("owner_version") as u64,
             epoch: row.get::<i64, _>("run_epoch") as u64,
             state,
@@ -229,13 +230,13 @@ impl LifecycleStore {
         sqlx::query_scalar(
             "SELECT EXISTS (SELECT FROM box_lifecycle_intent
             WHERE org_id=$1::text::uuid AND box_id=$2 AND operation_id=$3
-              AND creation_operation_id=$4 AND target_version=$5 AND terminal IS NULL)",
+              AND creation_operation_id=$4 AND target_box_op_seq=$5 AND terminal IS NULL)",
         )
         .bind(&op.org)
         .bind(&op.box_id)
         .bind(&op.id)
         .bind(&op.creation)
-        .bind(number(op.version)?)
+        .bind(number(op.box_op_seq)?)
         .fetch_one(self.db.pool())
         .await
         .map_err(|_| UNAVAILABLE)
@@ -256,10 +257,10 @@ impl LifecycleStore {
             );
             UNAVAILABLE
         })?;
-        // A missing owner lets Stop/Delete claim version 2 before Create.
+        // A missing owner lets Stop/Delete claim sequence number 2 before Create.
         // Use the writer's lock for both the claim and its cancellation.
         // READ COMMITTED gives the next statement a fresh snapshot after waiting.
-        if op.version == 2
+        if op.box_op_seq == 2
             && op.instance.is_empty()
             && matches!(op.action, Action::Stop | Action::Delete)
         {
@@ -284,17 +285,17 @@ impl LifecycleStore {
     pub async fn intend(&self, op: &Operation) -> ResultOf<()> {
         let insert = sqlx::query(
             "INSERT INTO box_lifecycle_intent
-                (org_id,box_id,operation_id,creation_operation_id,desired_state,target_version,request_hash,
+                (org_id,box_id,operation_id,creation_operation_id,desired_state,target_box_op_seq,request_hash,
                  precedes_creation)
              SELECT $1::text::uuid,t.box_id,$3,$4,$5,$6,$7,b.box_id IS NULL
              FROM (VALUES ($2::text)) AS t(box_id)
              LEFT JOIN box_lifecycle b ON b.box_id=t.box_id
-             WHERE (b.org_id=$1::text::uuid AND b.operation_id=$4 AND b.box_version=$6-1
+             WHERE (b.org_id=$1::text::uuid AND b.operation_id=$4 AND b.box_op_seq=$6-1
                     AND b.owner_version=$8 AND NOT b.delete_requested)
                 OR ($9 AND $6=2 AND b.box_id IS NULL)
              ON CONFLICT DO NOTHING"
         ).bind(&op.org).bind(&op.box_id).bind(&op.id).bind(&op.creation)
-            .bind(desired(op.action)?).bind(number(op.version)?).bind(&op.hash).bind(number(op.owner)?)
+            .bind(desired(op.action)?).bind(number(op.box_op_seq)?).bind(&op.hash).bind(number(op.owner)?)
             .bind(op.instance.is_empty() && matches!(op.action,Action::Stop|Action::Delete));
         if self.write_intent(op, insert).await? != 1 {
             return Err(CONFLICT);
@@ -309,12 +310,12 @@ impl LifecycleStore {
         if op.action != Action::Create {
             let cancel = sqlx::query(
                 "INSERT INTO box_lifecycle_intent AS i
-                    (org_id,box_id,operation_id,creation_operation_id,desired_state,request_hash,target_version)
+                    (org_id,box_id,operation_id,creation_operation_id,desired_state,request_hash,target_box_op_seq)
                  VALUES ($1::text::uuid,$2,$3,$4,$5,$6,NULL)
-                 ON CONFLICT (org_id,operation_id) DO UPDATE SET target_version=NULL
+                 ON CONFLICT (org_id,operation_id) DO UPDATE SET target_box_op_seq=NULL
                  WHERE i.box_id=excluded.box_id AND i.creation_operation_id=excluded.creation_operation_id
                    AND i.desired_state=excluded.desired_state AND i.request_hash=excluded.request_hash
-                   AND (i.target_version=$7 OR i.target_version IS NULL) AND i.terminal IS NULL",
+                   AND (i.target_box_op_seq=$7 OR i.target_box_op_seq IS NULL) AND i.terminal IS NULL",
             )
             .bind(&op.org)
             .bind(&op.box_id)
@@ -322,7 +323,7 @@ impl LifecycleStore {
             .bind(&op.creation)
             .bind(desired(op.action)?)
             .bind(&op.hash)
-            .bind(number(op.version)?);
+            .bind(number(op.box_op_seq)?);
             if self.write_intent(op, cancel).await.map_err(|_| UNKNOWN)? != 1 {
                 return Err(UNKNOWN);
             }
@@ -350,7 +351,7 @@ impl LifecycleStore {
     }
 
     // Cleanup and normal lifecycle outcomes use the very same ownership
-    // and version fence. A lost reply can only replay these exact bytes.
+    // and operation sequence checks. A lost reply can only replay these exact bytes.
     async fn write_change(
         &self,
         op: &Operation,
@@ -370,7 +371,7 @@ impl LifecycleStore {
         .bind(&op.box_id)
         .bind(&op.id)
         .bind(&op.hash)
-        .bind(number(op.version)?)
+        .bind(number(op.box_op_seq)?)
         .bind(&op.runner)
         .bind(number(op.owner)?)
         .bind(&op.instance)
@@ -391,14 +392,14 @@ impl LifecycleStore {
         }
         sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT FROM box_lifecycle_intent WHERE org_id=$1::text::uuid
-              AND operation_id=$2 AND box_id=$3 AND creation_operation_id=$4 AND target_version=$5
+              AND operation_id=$2 AND box_id=$3 AND creation_operation_id=$4 AND target_box_op_seq=$5
               AND request_hash=$6 AND terminal=$7 AND response=$8)",
         )
         .bind(&op.org)
         .bind(&op.id)
         .bind(&op.box_id)
         .bind(&op.creation)
-        .bind(number(op.version)?)
+        .bind(number(op.box_op_seq)?)
         .bind(&op.hash)
         .bind(terminal)
         .bind(&response)
@@ -441,7 +442,7 @@ impl LifecycleStore {
                 && (result.box_id != op.box_id
                     || result.attempt_no != op.attempt
                     || result.runner_id != op.target()?.runner
-                    || result.box_version != op.version))
+                    || result.box_op_seq != op.box_op_seq))
         {
             return Err(UNKNOWN);
         }
@@ -453,7 +454,7 @@ impl LifecycleStore {
             "UPDATE box_lifecycle b SET image_digest=$6 WHERE runner_id=$1::text::uuid AND org_id=$2::text::uuid
              AND instance_id=$3 AND run_epoch=$4 AND state='STARTED' AND (operation_id=$5 AND attempt_no=$7
              OR EXISTS (SELECT FROM box_lifecycle_intent i WHERE i.org_id=b.org_id AND i.box_id=b.box_id
-                AND i.operation_id=$5 AND i.target_version=b.box_version AND terminal IS NOT NULL))"
+                AND i.operation_id=$5 AND i.target_box_op_seq=b.box_op_seq AND terminal IS NOT NULL))"
         ).bind(&r.runner_id).bind(&r.org_id).bind(&r.instance_id).bind(number(r.run_epoch)?).bind(&r.operation_id)
             .bind(&r.image_digest).bind(i64::from(r.attempt_no)).execute(self.db.pool()).await.map_err(|_|UNKNOWN)?;
         if changed.rows_affected() == 1 {

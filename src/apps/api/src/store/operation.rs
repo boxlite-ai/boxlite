@@ -85,7 +85,10 @@ pub(crate) struct Operation {
     pub creation: String,
     pub owner: u64,
     pub runner: String,
-    pub version: u64,
+    /// Target lifecycle sequence number. Redis may hold an in-flight operation
+    /// serialized under the previous field name.
+    #[serde(alias = "version")]
+    pub box_op_seq: u64,
     pub instance: String,
     pub epoch: u64,
     pub body: Value,
@@ -184,7 +187,7 @@ impl Operation {
         }
         let mut cleanup = self.clone();
         cleanup.id = format!("{}-cleanup", self.id);
-        cleanup.version = self.version.checked_add(1).ok_or(UNKNOWN)?;
+        cleanup.box_op_seq = self.box_op_seq.checked_add(1).ok_or(UNKNOWN)?;
         cleanup.phase = Phase::Cleaning;
         cleanup.attempt = 1;
         cleanup.deadline = deadline;
@@ -224,7 +227,7 @@ impl Operation {
                 match original.map_or(self.status, |r| r.status) {
                     200 | 201 | 204 => Ok(original.map_or(&self.body, |r| &r.body).clone()),
                     404 => Err(crate::NOT_FOUND),
-                    409 => Err(ApiError::new(409, "stale_box_version")),
+                    409 => Err(ApiError::new(409, "stale_box_op_seq")),
                     429 => Err(QUEUE_FULL),
                     503 if original.is_some() || self.result_version > 0 => {
                         Err(ApiError::new(503, "startup_failed"))

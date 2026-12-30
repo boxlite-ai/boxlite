@@ -80,7 +80,7 @@ async fn an_early_stop_recovers_after_the_failed_create_expires() -> Test {
     .await?;
     assert_eq!(stopped.status().as_u16(), 404);
     let pending: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM box_lifecycle_intent WHERE box_id=$1 AND target_version=2)",
+        "SELECT EXISTS(SELECT FROM box_lifecycle_intent WHERE box_id=$1 AND target_box_op_seq=2)",
     )
     .bind(&id)
     .fetch_one(rig.db.pool())
@@ -100,7 +100,7 @@ async fn an_early_stop_recovers_after_the_failed_create_expires() -> Test {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
-async fn a_lost_version_race_replays_the_same_terminal_conflict() -> Test {
+async fn a_lost_box_op_seq_race_replays_the_same_terminal_conflict() -> Test {
     let rig = Rig::start(HOST, WAIT).await?;
     let created = response(rig.post("").json(&json!({"image":"alpine"})), 201).await?;
     let id = created["box_id"].as_str().unwrap();
@@ -119,7 +119,7 @@ async fn a_lost_version_race_replays_the_same_terminal_conflict() -> Test {
     let first = lost.json::<Value>().await?;
     let replay = response(stop().header("Idempotency-Key", &key), 409).await?;
     assert_eq!(first, replay);
-    assert_eq!(first["code"], "stale_box_version");
+    assert_eq!(first["code"], "stale_box_op_seq");
     assert_eq!(rig.runner.progress().event_seq, 2);
     rig.shutdown().await
 }
@@ -290,7 +290,7 @@ async fn peer_recovers_an_unsent_start_after_losing_the_terminal_save() -> Test 
     assert_eq!(saved["attempt"], 0);
     assert!(saved["target"].is_null());
     let cancelled: bool = sqlx::query_scalar(
-        "SELECT target_version IS NULL AND terminal IS NULL FROM box_lifecycle_intent
+        "SELECT target_box_op_seq IS NULL AND terminal IS NULL FROM box_lifecycle_intent
          WHERE org_id=$1::text::uuid AND box_id=$2 AND operation_id=$3",
     )
     .bind(&rig.inventory.org)

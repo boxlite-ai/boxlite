@@ -52,7 +52,7 @@ even after Stop or Delete. Distinct unkeyed calls create separate Boxes.
 | 403 `insufficient_balance` | A negative billing state prevents new compute. Stop and Delete remain available |
 | 409 `idempotency_request_mismatch` | Same operation key, different parameters |
 | 409 `idempotency_in_progress` | The first request is still in progress |
-| 409 `stale_box_version` | Another request claimed the target version. The same key replays this terminal conflict |
+| 409 `stale_box_op_seq` | Another request claimed the target sequence number. The same key replays this terminal conflict |
 | 422 `idempotency_outcome_unknown` | A write or a dispatched result is unconfirmed. Keep the key while recovery checks the original operation |
 | 429 `resource_exhausted` | The Box exceeds its effective specification or consumes more than the available organisation grant |
 | 429 `queue_full` | No candidate accepted the request and the organisation's queue grant for this slice is full |
@@ -67,8 +67,28 @@ current owner](src/store/lifecycle.rs) in one PostgreSQL statement. A
 matching reply wins even after deletion. Reusing the key for another
 Box still returns 409.
 
+### Box operation sequence
+
+`box_op_seq` orders lifecycle operations on one Box. Create starts at 1,
+Stop advances to 2 and Start advances to 3. Exec checks the current number
+without advancing it. `owner_version` identifies the ownership binding;
+`run_epoch` identifies the run. Neither counts lifecycle operations.
+
+The [API](src/app/boxes.rs) sets `op.box_op_seq` to the number it wants to
+commit. PostgreSQL stores the claim as `target_box_op_seq` and the committed
+number as `box_op_seq`. The [update](src/store/lifecycle/change.sql)
+requires the current number to be exactly one less than the target.
+Cancelling a pending claim frees its number for another operation.
+
+Drain API processes using the old column names before applying
+[0007_box_op_seq.sql](../migrations/0007_box_op_seq.sql). The migration
+renames both columns in place. Start the matching API before resuming
+traffic. Clients matching `stale_box_version` must switch to
+`stale_box_op_seq`; the HTTP status stays 409. Redis operation records
+accept `version` on read, and old route entries refill on a cache miss.
+
 For a new change, the API registers the operation before writing its target
-version to PostgreSQL. If acquiring a connection for that write fails, the API records
+sequence number to PostgreSQL. If acquiring a connection fails, the API records
 `scheduler_unavailable` immediately. [Other APIs replay the rejection](../tests/tests/box_lifecycle/intent.rs)
 after the pool recovers, so use a new key to retry a confirmed rejection.
 
@@ -77,13 +97,13 @@ initial record remains, a peer fences any late intent at the deadline
 before recording `scheduler_unavailable`. Once SQL has been sent, a
 missing reply alone cannot prove that the write failed.
 
-When Stop claims the next version before creation commits, the launch result
+When Stop claims the next sequence number before creation commits, the launch result
 determines both replies.
 
 | Runner outcome | Create | Waiting Stop |
 | --- | --- | --- |
-| Started, then stopped | 409 `stale_box_version` | 200 with the stopped Box |
-| Startup failed | 503 `startup_failed` | 404 and release the pending version |
+| Started, then stopped | 409 `stale_box_op_seq` | 200 with the stopped Box |
+| Startup failed | 503 `startup_failed` | 404 and release the pending claim |
 
 If the Create reply expires before the [waiting operation resumes](../tests/tests/box_lifecycle/intent.rs),
 the API checks PostgreSQL for a failed launch of that same Box and Create.
@@ -92,7 +112,7 @@ A missing owner alone cannot settle the waiting operation.
 ### When Create becomes final
 
 The [batch writer](src/backend/lifecycle/writer.rs) records whether a Stop
-or forced Delete holds version 2 when PostgreSQL commits the creation.
+or forced Delete holds sequence number 2 when PostgreSQL commits the creation.
 An [early claim or cancellation](src/store/lifecycle.rs) takes the same
 per-Box transaction lock before checking the owner. Cancelling before the
 commit releases the claim. Later changes leave the original reply intact,
@@ -223,7 +243,7 @@ observed before the primary read.
 Between a Stop or Delete intent committing and the Runner accepting it,
 an exec can still succeed if invalidation has not reached Valkey. The
 Runner blocks new commands when it accepts the change and checks the
-instance, owner, Box version and run epoch on each command. The API never
+instance, owner, `box_op_seq` and run epoch on each command. The API never
 resubmits a command to repair a stale route.
 
 The Runner must accept the command within five seconds of the API receiving
@@ -350,18 +370,18 @@ A concurrent operation can still return 409.
 
 For a live Box the API reads replay and ownership together. It releases the
 connection for one `ListInstances` call with a Box cursor and a limit of one.
-The second read verifies the owner, version and last attempt together.
+The second read verifies the owner, `box_op_seq` and last attempt together.
 
 Replays, ordinary Create and Stop, and Start of a stopped Box skip this
 check. Only Create checks spare capacity.
 
 ### Recover a failed forced Delete
 
-If Delete Y fails at version 2, PostgreSQL retains the failure and marks the
+If Delete Y fails at `box_op_seq = 2`, PostgreSQL retains the failure and marks the
 Box for deletion. The pending Box blocks retirement.
 
 Before confirming Y, the [API](src/app/cleanup.rs) records Destroy Z at
-version 3. Every retry targets the original creation, owner, Runner,
+`box_op_seq = 3`. Every retry targets the original creation, owner, Runner,
 instance and run.
 
 | Runner observation | API check | PostgreSQL outcome |
@@ -685,9 +705,9 @@ sequenceDiagram
   A Create OCCUPY waits for its result. A RELEASE must match the allocation's
   owner and run epoch so retries cannot free a later run.
 - [LifecycleStore](src/store/lifecycle.rs) batches creation writes and assigns
-  a unique target version to each change. A higher Stop or Delete intent
-  blocks delivery of a delayed creation. Cancellation releases the version
-  and retains the operation ID to reject late inserts.
+  a unique target sequence number to each pending change. An early Stop
+  or forced Delete can preempt Create at commit. Cancellation releases the
+  number and retains the operation ID to reject late inserts.
 - [Usage delivery](COMMERCE.md#usage-and-recovery) runs in the background.
   Stop retains the organisation grant and starts a disk-only period.
   Confirmed Delete closes the last period and returns the grant.
@@ -836,7 +856,7 @@ free of a pre-dispatch lookup.
 
 1. The worker retries unresolved candidates and warns at the operation deadline.
 2. The API checks ownership before sending Destroy and verifies the returned
-   instance, Box version and run epoch against the target.
+   instance, `box_op_seq` and run epoch against the target.
 3. The ledger returns resources on a contiguous RELEASE. The worker saves
    both result versions before acknowledging either journal result.
 

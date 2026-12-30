@@ -335,7 +335,7 @@ impl Boxes {
             || before.runner_id != after.runner_id
             || before.instance_id != after.instance_id
             || before.run_epoch.checked_add(1) != Some(after.run_epoch)
-            || before.box_version.checked_add(1) != Some(after.box_version)
+            || before.box_op_seq.checked_add(1) != Some(after.box_op_seq)
         {
             return Err(STATE.into());
         }
@@ -590,7 +590,7 @@ impl Core {
             || request.instance_id.is_empty()
             || request.run_epoch == 0
             || request.owner_version == 0
-            || request.box_version == 0
+            || request.box_op_seq == 0
         {
             return Err(STATE.into());
         }

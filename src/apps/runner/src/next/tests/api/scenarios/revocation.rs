@@ -58,8 +58,8 @@ pub(in super::super) async fn revocation() {
     let check = std::panic::AssertUnwindSafe(async {
         let interrupted = api.finished(&pending.item).await;
         api.confirm_result(&interrupted).await;
-        let instance = |kind, version, epoch| {
-            let mut op = target("live", kind, version, epoch);
+        let instance = |kind, box_op_seq, epoch| {
+            let mut op = target("live", kind, box_op_seq, epoch);
             op.payload = Some(Payload::Target(InstanceTarget {
                 instance_id: live.instance_id.clone(),
                 run_epoch: epoch,
