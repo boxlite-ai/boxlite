@@ -1,4 +1,4 @@
-//! Pure-Rust resident `BoxliteRuntime` ComputeSDK Burst TTI benchmark.
+//! Pure-Rust resident `BoxliteRuntime` Burst TTI benchmark.
 //!
 //! Compares Cold boot vs Warm app-snapshot restore (`MAP_PRIVATE` file-backed
 //! by default, or sparse anon-THP when `BOXLITE_VMM_USE_THP=1` and host THP is
@@ -36,18 +36,22 @@ use boxlite::experimental::custom_kernel::{self, KernelFormat, KernelOptions};
 use boxlite::experimental::{ExperimentalFeature, RuntimeBuilder};
 use boxlite::runtime::options::{BoxOptions, BoxliteOptions, NetworkSpec, RootfsSpec};
 use boxlite::{
-    AppSnapshotConfig, AppSnapshotProfile, BoxCommand, BoxMetrics, BoxliteError, BoxliteResult,
-    BoxliteRuntime, LiteBox, PrepareAppSnapshotsOptions, PreparedAppSnapshot, SecurityOptions,
+    BoxCommand, BoxMetrics, BoxliteError, BoxliteResult, BoxliteRuntime, LiteBox, SecurityOptions,
     VmmKind,
 };
 use futures::StreamExt;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::Barrier;
 use tokio::task::JoinSet;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::Layer;
+use tracing_subscriber::layer::{Context, SubscriberExt};
+use tracing_subscriber::util::SubscriberInitExt;
 
 const DEFAULT_IMAGE: &str = "ghcr.io/boxlite-ai/boxlite-agent-node:v0.1.0";
 const DEFAULT_CPUS: u8 = 1;
@@ -89,7 +93,7 @@ impl Mode {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Group {
     Cold,
     Warm,
@@ -102,6 +106,48 @@ impl Group {
             Self::Warm => "WARM",
         }
     }
+}
+
+mod vmm_serde {
+    use super::{VmmKind, parse_vmm};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(vmm: &VmmKind, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(vmm.as_str())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<VmmKind, D::Error> {
+        let raw = String::deserialize(d)?;
+        parse_vmm("vmm", &raw).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChildPhase {
+    Bootstrap,
+    Cold,
+    Warm,
+}
+
+impl ChildPhase {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bootstrap" => Ok(Self::Bootstrap),
+            "cold" => Ok(Self::Cold),
+            "warm" => Ok(Self::Warm),
+            other => Err(format!(
+                "invalid --child-phase {other:?}; expected bootstrap, cold, or warm"
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChildInvocation {
+    phase: ChildPhase,
+    round: Option<usize>,
+    image: Option<String>,
+    result_path: PathBuf,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,6 +167,7 @@ struct CliArgs {
     cmd_vec: Vec<String>,
     serial_baseline: bool,
     sample_smaps: bool,
+    child: Option<ChildInvocation>,
 }
 
 fn parse_bool(flag: &str, raw: &str) -> Result<bool, String> {
@@ -245,6 +292,10 @@ where
     let mut cmd = DEFAULT_CMD.to_string();
     let mut serial_baseline = true;
     let mut sample_smaps = true;
+    let mut child_phase: Option<ChildPhase> = None;
+    let mut child_round: Option<usize> = None;
+    let mut child_image: Option<String> = None;
+    let mut child_result: Option<PathBuf> = None;
 
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
@@ -295,9 +346,41 @@ where
             "--sample-smaps" => {
                 sample_smaps = parse_bool("--sample-smaps", &take_value(&mut iter)?)?;
             }
+            "--child-phase" => {
+                child_phase = Some(ChildPhase::parse(&take_value(&mut iter)?)?);
+            }
+            "--child-round" => {
+                child_round = Some(
+                    take_value(&mut iter)?
+                        .parse::<usize>()
+                        .map_err(|e| format!("invalid --child-round: {e}"))?,
+                );
+            }
+            "--child-image" => child_image = Some(take_value(&mut iter)?),
+            "--child-result" => child_result = Some(PathBuf::from(take_value(&mut iter)?)),
             other => return Err(format!("unknown argument {other:?}\n\n{}", usage_text())),
         }
     }
+
+    let child = match (child_phase, child_result) {
+        (None, None) => {
+            if child_round.is_some() || child_image.is_some() {
+                return Err(
+                    "--child-round/--child-image require --child-phase and --child-result".into(),
+                );
+            }
+            None
+        }
+        (Some(phase), Some(result_path)) => Some(ChildInvocation {
+            phase,
+            round: child_round,
+            image: child_image,
+            result_path,
+        }),
+        _ => {
+            return Err("--child-phase and --child-result must be passed together".into());
+        }
+    };
 
     if image.trim().is_empty() {
         return Err("--image must not be empty".into());
@@ -340,6 +423,7 @@ where
         cmd_vec,
         serial_baseline,
         sample_smaps,
+        child,
     };
 
     if parsed
@@ -417,7 +501,7 @@ fn pin_image_ref(image_ref: &str, manifest_digest: &str) -> Result<String, Strin
     Ok(format!("{repo}@{digest}"))
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct SmapsRollup {
     rss_kb: u64,
     pss_kb: u64,
@@ -613,7 +697,7 @@ fn read_smaps_rollup(_pid: u32) -> Option<SmapsRollup> {
     None
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct BoxMetricsSnapshot {
     image_prepare_ms: Option<f64>,
     filesystem_setup_ms: Option<f64>,
@@ -636,7 +720,7 @@ impl From<BoxMetrics> for BoxMetricsSnapshot {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Sample {
     create_ms: f64,
     start_ms: f64,
@@ -706,16 +790,60 @@ fn compute_score(p50: f64, p95: f64, p99: f64, success_rate: f64) -> f64 {
     100.0 * (1.0 - (0.60 * p50 + 0.25 * p95 + 0.15 * p99) / 10_000.0) * success_rate
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct PhaseSummary {
     label: String,
     group: Group,
+    #[serde(with = "vmm_serde")]
     vmm: VmmKind,
     wall_ms: f64,
     total_attempts: usize,
     ok_count: usize,
+    serial_enabled: bool,
+    serial_ok_count: usize,
+    serial_snapshot_hits: usize,
+    serial_snapshot_fallbacks: usize,
+    serial_snapshot_misses: usize,
+    expected_snapshot_key: Option<String>,
+    snapshot_hits: usize,
+    snapshot_fallbacks: usize,
+    snapshot_misses: usize,
     failures: Vec<String>,
     samples: Vec<Sample>,
+}
+
+fn validate_warm_phase(phase: &PhaseSummary) -> Result<(), String> {
+    let key = phase.expected_snapshot_key.as_deref().unwrap_or("unknown");
+    if phase.serial_enabled
+        && (phase.serial_ok_count == 0
+            || phase.serial_snapshot_hits != phase.serial_ok_count
+            || phase.serial_snapshot_fallbacks > 0
+            || phase.serial_snapshot_misses > 0)
+    {
+        return Err(format!(
+            "{} serial baseline did not achieve 100% app-snapshot template hits: ok={} hits={} fallbacks={} misses={} expected_key={key}",
+            phase.label,
+            phase.serial_ok_count,
+            phase.serial_snapshot_hits,
+            phase.serial_snapshot_fallbacks,
+            phase.serial_snapshot_misses
+        ));
+    }
+    if phase.ok_count == 0
+        || phase.snapshot_hits != phase.ok_count
+        || phase.snapshot_fallbacks > 0
+        || phase.snapshot_misses > 0
+    {
+        return Err(format!(
+            "{} burst did not achieve 100% app-snapshot template hits: ok={} hits={} fallbacks={} misses={} expected_key={key}",
+            phase.label,
+            phase.ok_count,
+            phase.snapshot_hits,
+            phase.snapshot_fallbacks,
+            phase.snapshot_misses
+        ));
+    }
+    Ok(())
 }
 
 impl PhaseSummary {
@@ -728,14 +856,53 @@ impl PhaseSummary {
     }
 }
 
-fn build_runtime(
-    home_dir: &Path,
-    app_snapshots: AppSnapshotConfig,
-    enable_custom_kernel: bool,
-) -> BoxliteResult<BoxliteRuntime> {
+const APP_SNAPSHOTS_ENV: &str = "BOXLITE_APP_SNAPSHOTS";
+
+#[derive(Debug, Clone, Serialize)]
+struct EnvAppSnapshotConfig {
+    enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dir: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kernel: Option<PathBuf>,
+    security_enabled: bool,
+    profiles: Vec<EnvAppSnapshotProfile>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct EnvAppSnapshotProfile {
+    image: String,
+    cpus: u8,
+    memory_mib: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disk_size_gb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_cpus: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    boot_memory_limit_mib: Option<u32>,
+    network_enabled: bool,
+    nested_virtualization: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warmup_cmd: Option<Vec<String>>,
+    warmup_timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PublishedTemplateMeta {
+    key: String,
+    generation_dir: String,
+}
+
+#[derive(Debug, Clone)]
+struct PublishedTemplate {
+    key: String,
+    generation_dir: String,
+    template_dir: PathBuf,
+}
+
+fn build_runtime(home_dir: &Path, enable_custom_kernel: bool) -> BoxliteResult<BoxliteRuntime> {
     let options = BoxliteOptions {
         home_dir: home_dir.to_path_buf(),
-        app_snapshots: Some(app_snapshots),
         ..Default::default()
     };
     let mut builder = RuntimeBuilder::new(options);
@@ -745,29 +912,258 @@ fn build_runtime(
     builder.build()
 }
 
-fn cold_snapshot_config() -> AppSnapshotConfig {
-    AppSnapshotConfig {
-        enabled: false,
-        dir: None,
-        profiles: Vec::new(),
-    }
-}
-
-fn warm_snapshot_config(pinned_image: &str, args: &CliArgs) -> AppSnapshotConfig {
-    AppSnapshotConfig {
+fn warm_snapshot_env_json(pinned_image: &str, args: &CliArgs) -> BoxliteResult<String> {
+    let cfg = EnvAppSnapshotConfig {
         enabled: true,
         dir: None,
-        profiles: vec![AppSnapshotProfile {
+        kernel: args.kernel.clone(),
+        security_enabled: true,
+        profiles: vec![EnvAppSnapshotProfile {
             image: pinned_image.to_string(),
-            cpus: f64::from(args.cpus),
+            cpus: args.cpus,
             memory_mib: args.memory_mib,
             disk_size_gb: None,
+            max_cpus: None,
+            boot_memory_limit_mib: None,
             network_enabled: true,
             nested_virtualization: false,
             warmup_cmd: Some(args.cmd_vec.clone()),
-            warmup_timeout_secs: Some(WARMUP_TIMEOUT_SECS),
+            warmup_timeout_secs: WARMUP_TIMEOUT_SECS,
         }],
+    };
+    serde_json::to_string(&cfg)
+        .map_err(|e| BoxliteError::Config(format!("serialize {APP_SNAPSHOTS_ENV}: {e}")))
+}
+
+#[derive(Debug, Clone)]
+struct ReadyTemplateEvent {
+    image: String,
+    key: String,
+    reused: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestoreOutcome {
+    Hit,
+    Fallback,
+    Miss,
+}
+
+#[derive(Default)]
+struct SnapshotEventState {
+    ready_templates: Vec<ReadyTemplateEvent>,
+    prewarm_failures: Vec<String>,
+    restored_by_box_id: HashMap<String, String>,
+    fallback_box_ids: HashSet<String>,
+}
+
+#[derive(Clone, Default)]
+struct SnapshotEventTracker(Arc<Mutex<SnapshotEventState>>);
+
+impl SnapshotEventTracker {
+    fn clear_prewarm_events(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.ready_templates.clear();
+        state.prewarm_failures.clear();
     }
+
+    fn clear_restore_events(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.restored_by_box_id.clear();
+        state.fallback_box_ids.clear();
+    }
+
+    fn ready_template_for_image(&self, image: &str) -> Result<Option<ReadyTemplateEvent>, String> {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = state.prewarm_failures.first() {
+            return Err(err.clone());
+        }
+        Ok(state
+            .ready_templates
+            .iter()
+            .rev()
+            .find(|ev| ev.image == image)
+            .cloned())
+    }
+
+    fn classify_restore(&self, box_id: &str, expected_key: &str) -> RestoreOutcome {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.fallback_box_ids.contains(box_id) {
+            return RestoreOutcome::Fallback;
+        }
+        if state
+            .restored_by_box_id
+            .get(box_id)
+            .is_some_and(|key| key == expected_key)
+        {
+            return RestoreOutcome::Hit;
+        }
+        RestoreOutcome::Miss
+    }
+}
+
+#[derive(Default)]
+struct SnapshotEventVisitor {
+    message: Option<String>,
+    image: Option<String>,
+    key: Option<String>,
+    reused: Option<bool>,
+    box_id: Option<String>,
+    error: Option<String>,
+}
+
+impl tracing::field::Visit for SnapshotEventVisitor {
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        if field.name() == "reused" {
+            self.reused = Some(value);
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        match field.name() {
+            "message" => self.message = Some(value.to_string()),
+            "image" => self.image = Some(value.to_string()),
+            "key" => self.key = Some(value.to_string()),
+            "box_id" => self.box_id = Some(value.to_string()),
+            "error" => self.error = Some(value.to_string()),
+            _ => {}
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let rendered = format!("{value:?}");
+        let unquoted = rendered
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(&rendered);
+        match field.name() {
+            "message" if self.message.is_none() => self.message = Some(unquoted.to_string()),
+            "image" if self.image.is_none() => self.image = Some(unquoted.to_string()),
+            "key" if self.key.is_none() => self.key = Some(unquoted.to_string()),
+            "box_id" if self.box_id.is_none() => self.box_id = Some(unquoted.to_string()),
+            "error" if self.error.is_none() => self.error = Some(rendered),
+            _ => {}
+        }
+    }
+}
+
+struct SnapshotEventLayer(SnapshotEventTracker);
+
+impl<S: tracing::Subscriber> Layer<S> for SnapshotEventLayer {
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+        let mut visitor = SnapshotEventVisitor::default();
+        event.record(&mut visitor);
+        let Some(message) = visitor.message.as_deref() else {
+            return;
+        };
+        match message {
+            "App snapshot template ready" => {
+                if let (Some(image), Some(key)) = (visitor.image, visitor.key) {
+                    let mut state = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+                    state.ready_templates.push(ReadyTemplateEvent {
+                        image,
+                        key,
+                        reused: visitor.reused.unwrap_or(false),
+                    });
+                }
+            }
+            msg if msg
+                .to_ascii_lowercase()
+                .contains("app snapshot prewarm failed")
+                || msg
+                    .to_ascii_lowercase()
+                    .contains("app snapshot prewarm kernel validation failed") =>
+            {
+                let mut state = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+                let detail = visitor.error.unwrap_or_else(|| msg.to_string());
+                state.prewarm_failures.push(detail);
+            }
+            "App snapshot template restore completed" => {
+                if let (Some(box_id), Some(key)) = (visitor.box_id, visitor.key) {
+                    let mut state = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+                    state.restored_by_box_id.insert(box_id, key);
+                }
+            }
+            "App-level snapshot restore failed; falling back to cold boot" => {
+                if let Some(box_id) = visitor.box_id {
+                    let mut state = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+                    state.fallback_box_ids.insert(box_id);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn validate_published_template(
+    app_snapshots_dir: &Path,
+    expected_key: &str,
+) -> BoxliteResult<PublishedTemplate> {
+    let template_dir = app_snapshots_dir.join(expected_key);
+    let meta_path = template_dir.join("meta.json");
+    let raw = std::fs::read_to_string(&meta_path).map_err(|err| {
+        BoxliteError::Engine(format!("read {} failed: {err}", meta_path.display()))
+    })?;
+    let meta: PublishedTemplateMeta = serde_json::from_str(&raw).map_err(|err| {
+        BoxliteError::Engine(format!("parse {} failed: {err}", meta_path.display()))
+    })?;
+    if meta.key != expected_key {
+        return Err(BoxliteError::Engine(format!(
+            "template key mismatch in {}: expected {expected_key}, got {}",
+            meta_path.display(),
+            meta.key
+        )));
+    }
+    if meta.generation_dir.is_empty() {
+        return Err(BoxliteError::Engine(format!(
+            "empty generation_dir in {}",
+            meta_path.display()
+        )));
+    }
+    let gen_path = app_snapshots_dir.join("roots").join(&meta.generation_dir);
+    if !gen_path.is_dir() {
+        return Err(BoxliteError::Engine(format!(
+            "missing generation dir {} referenced by {}",
+            gen_path.display(),
+            meta_path.display()
+        )));
+    }
+    Ok(PublishedTemplate {
+        key: meta.key,
+        generation_dir: meta.generation_dir,
+        template_dir,
+    })
+}
+
+fn verify_prewarmed_template(
+    home_dir: &Path,
+    expected_image: &str,
+    elapsed_ms: f64,
+    tracker: &SnapshotEventTracker,
+) -> BoxliteResult<PublishedTemplate> {
+    let event = match tracker.ready_template_for_image(expected_image) {
+        Ok(Some(event)) => event,
+        Ok(None) => {
+            return Err(BoxliteError::Engine(format!(
+                "no app snapshot ready event emitted during synchronous runtime startup for image {expected_image}"
+            )));
+        }
+        Err(err) => {
+            return Err(BoxliteError::Engine(format!(
+                "app snapshot prewarm failed for {expected_image}: {err}"
+            )));
+        }
+    };
+    let template = validate_published_template(&home_dir.join("app-snapshots"), &event.key)?;
+    print_prepared_snapshot(elapsed_ms, expected_image, &template, event.reused);
+    Ok(template)
+}
+
+fn new_tokio_runtime() -> BoxliteResult<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| BoxliteError::Internal(format!("build tokio runtime failed: {err}")))
 }
 
 fn build_box_options(
@@ -1072,6 +1468,32 @@ fn print_phase_report(summary: &PhaseSummary) {
         success_rate * 100.0,
         summary.wall_ms
     );
+    if summary.group == Group::Warm {
+        if summary.serial_enabled {
+            println!(
+                "  serial_snapshot:  hits={}/{} fallbacks={} misses={} (expected_key={})",
+                summary.serial_snapshot_hits,
+                summary.serial_ok_count,
+                summary.serial_snapshot_fallbacks,
+                summary.serial_snapshot_misses,
+                summary
+                    .expected_snapshot_key
+                    .as_deref()
+                    .unwrap_or("unknown")
+            );
+        }
+        println!(
+            "  snapshot_restore: hits={}/{} fallbacks={} misses={} (expected_key={})",
+            summary.snapshot_hits,
+            summary.ok_count,
+            summary.snapshot_fallbacks,
+            summary.snapshot_misses,
+            summary
+                .expected_snapshot_key
+                .as_deref()
+                .unwrap_or("unknown")
+        );
+    }
 
     if !summary.samples.is_empty() {
         let create_raw: Vec<f64> = summary.samples.iter().map(|s| s.create_ms).collect();
@@ -1192,6 +1614,15 @@ fn pool_summaries(
         wall_ms: 0.0,
         total_attempts: 0,
         ok_count: 0,
+        serial_enabled: phases.iter().any(|p| p.serial_enabled),
+        serial_ok_count: 0,
+        serial_snapshot_hits: 0,
+        serial_snapshot_fallbacks: 0,
+        serial_snapshot_misses: 0,
+        expected_snapshot_key: phases.first().and_then(|p| p.expected_snapshot_key.clone()),
+        snapshot_hits: 0,
+        snapshot_fallbacks: 0,
+        snapshot_misses: 0,
         failures: Vec::new(),
         samples: Vec::new(),
     };
@@ -1199,6 +1630,13 @@ fn pool_summaries(
         pooled.wall_ms += p.wall_ms;
         pooled.total_attempts += p.total_attempts;
         pooled.ok_count += p.ok_count;
+        pooled.serial_ok_count += p.serial_ok_count;
+        pooled.serial_snapshot_hits += p.serial_snapshot_hits;
+        pooled.serial_snapshot_fallbacks += p.serial_snapshot_fallbacks;
+        pooled.serial_snapshot_misses += p.serial_snapshot_misses;
+        pooled.snapshot_hits += p.snapshot_hits;
+        pooled.snapshot_fallbacks += p.snapshot_fallbacks;
+        pooled.snapshot_misses += p.snapshot_misses;
         pooled.failures.extend(p.failures.iter().cloned());
         pooled.samples.extend(p.samples.iter().cloned());
     }
@@ -1285,31 +1723,44 @@ fn print_comparison(cold: &PhaseSummary, warm: &PhaseSummary) {
     print!("{out}");
 }
 
-fn print_prepared_snapshots(elapsed_ms: f64, prepared: &[PreparedAppSnapshot]) {
+fn print_prepared_snapshot(
+    elapsed_ms: f64,
+    image: &str,
+    template: &PublishedTemplate,
+    reused: bool,
+) {
     println!(
-        "[prepare_app_snapshots] elapsed={:.1} ms count={}",
+        "[app_snapshots] elapsed={:.1} ms image={} key={} reused={} generation_dir={} template_dir={}",
         elapsed_ms,
-        prepared.len()
+        image,
+        template.key,
+        reused,
+        template.generation_dir,
+        template.template_dir.display()
     );
-    for item in prepared {
-        println!(
-            "  image={} key={} reused={} template_dir={}",
-            item.image,
-            item.key,
-            item.reused,
-            item.template_dir.display()
-        );
-    }
+}
+
+struct PhaseSpec<'a> {
+    group: Group,
+    vmm: VmmKind,
+    round: usize,
+    expected_snapshot_key: Option<&'a str>,
 }
 
 async fn run_phase(
     runtime: Arc<BoxliteRuntime>,
     args: &CliArgs,
     pinned_image: &str,
-    group: Group,
-    vmm: VmmKind,
-    round: usize,
+    spec: PhaseSpec<'_>,
+    tracker: &SnapshotEventTracker,
 ) -> PhaseSummary {
+    let PhaseSpec {
+        group,
+        vmm,
+        round,
+        expected_snapshot_key,
+    } = spec;
+    tracker.clear_restore_events();
     let label = format!("{group_lbl} R{round}", group_lbl = group.label());
     let kernel = if vmm == VmmKind::Native {
         args.kernel.as_deref()
@@ -1318,6 +1769,10 @@ async fn run_phase(
     };
     let box_opts = build_box_options(pinned_image, vmm, kernel, args.cpus, args.memory_mib);
 
+    let mut serial_ok_count = 0usize;
+    let mut serial_snapshot_hits = 0usize;
+    let mut serial_snapshot_fallbacks = 0usize;
+    let mut serial_snapshot_misses = 0usize;
     if args.serial_baseline {
         let name = format!("tti-{}-r{round}-1c", group.label().to_ascii_lowercase());
         let outcome = run_single_box(
@@ -1330,13 +1785,33 @@ async fn run_phase(
         .await;
         match outcome.result {
             Ok(mut sample) => {
+                serial_ok_count = 1;
+                let restore_tag = match (group, expected_snapshot_key, outcome.bx.as_ref()) {
+                    (Group::Warm, Some(key), Some(bx)) => {
+                        match tracker.classify_restore(bx.id().as_str(), key) {
+                            RestoreOutcome::Hit => {
+                                serial_snapshot_hits = 1;
+                                " snapshot=HIT"
+                            }
+                            RestoreOutcome::Fallback => {
+                                serial_snapshot_fallbacks = 1;
+                                " snapshot=FALLBACK"
+                            }
+                            RestoreOutcome::Miss => {
+                                serial_snapshot_misses = 1;
+                                " snapshot=MISS"
+                            }
+                        }
+                    }
+                    _ => "",
+                };
                 if args.sample_smaps
                     && let Some(bx) = outcome.bx.as_ref()
                 {
                     sample.smaps = sample_box_smaps(bx).await;
                 }
                 println!(
-                    "[{label} 1c serial] create={:.1} start={:.1} exec={:.1} tti={:.1} ms (img_prep={:?} fs={:?} spawn={:?} guest_boot={:?} ctr_init={:?} total_create={:?})",
+                    "[{label} 1c serial]{restore_tag} create={:.1} start={:.1} exec={:.1} tti={:.1} ms (img_prep={:?} fs={:?} spawn={:?} guest_boot={:?} ctr_init={:?} total_create={:?})",
                     sample.create_ms,
                     sample.start_ms,
                     sample.exec_ms,
@@ -1361,6 +1836,7 @@ async fn run_phase(
         }
     }
 
+    tracker.clear_restore_events();
     let barrier = Arc::new(Barrier::new(args.concurrency));
     let mut set = JoinSet::new();
     let wall_begin = Instant::now();
@@ -1404,6 +1880,24 @@ async fn run_phase(
     }
     let wall_ms = wall_begin.elapsed().as_secs_f64() * 1000.0;
 
+    let mut snapshot_hits = 0usize;
+    let mut snapshot_fallbacks = 0usize;
+    let mut snapshot_misses = 0usize;
+    if group == Group::Warm
+        && let Some(key) = expected_snapshot_key
+    {
+        for (sample_idx, bx) in &box_entries {
+            if sample_idx.is_none() {
+                continue;
+            }
+            match tracker.classify_restore(bx.id().as_str(), key) {
+                RestoreOutcome::Hit => snapshot_hits += 1,
+                RestoreOutcome::Fallback => snapshot_fallbacks += 1,
+                RestoreOutcome::Miss => snapshot_misses += 1,
+            }
+        }
+    }
+
     if args.sample_smaps {
         for (sample_idx, bx) in &box_entries {
             if let Some(idx) = sample_idx {
@@ -1424,26 +1918,18 @@ async fn run_phase(
         wall_ms,
         total_attempts: args.concurrency,
         ok_count,
+        serial_enabled: args.serial_baseline,
+        serial_ok_count,
+        serial_snapshot_hits,
+        serial_snapshot_fallbacks,
+        serial_snapshot_misses,
+        expected_snapshot_key: expected_snapshot_key.map(str::to_owned),
+        snapshot_hits,
+        snapshot_fallbacks,
+        snapshot_misses,
         failures,
         samples,
     }
-}
-
-async fn prepare_warm_templates(
-    runtime: &BoxliteRuntime,
-    args: &CliArgs,
-) -> BoxliteResult<Vec<PreparedAppSnapshot>> {
-    let mut prep_opts =
-        PrepareAppSnapshotsOptions::default().with_security(SecurityOptions::default());
-    if let Some(kernel) = args.kernel.as_deref() {
-        prep_opts = prep_opts.with_kernel(kernel);
-    }
-    let t0 = Instant::now();
-    let prepared = runtime
-        .prepare_app_snapshots_with_options(prep_opts)
-        .await?;
-    print_prepared_snapshots(t0.elapsed().as_secs_f64() * 1000.0, &prepared);
-    Ok(prepared)
 }
 
 async fn pre_pull_and_pin(
@@ -1468,7 +1954,220 @@ async fn pre_pull_and_pin(
     Ok(pinned)
 }
 
-async fn run(args: CliArgs) -> BoxliteResult<()> {
+fn child_base_args(args: &CliArgs, home_dir: &Path) -> Vec<String> {
+    let mut cmd_args = vec![
+        "--mode".to_string(),
+        args.mode.as_str().to_string(),
+        "--vmm".to_string(),
+        args.vmm.as_str().to_string(),
+        "--cold-vmm".to_string(),
+        args.cold_vmm.as_str().to_string(),
+        "--home".to_string(),
+        home_dir.display().to_string(),
+        "--image".to_string(),
+        args.image.clone(),
+        "--pin-digest".to_string(),
+        args.pin_digest.to_string(),
+        "--cpus".to_string(),
+        args.cpus.to_string(),
+        "--memory".to_string(),
+        args.memory_mib.to_string(),
+        "--concurrency".to_string(),
+        args.concurrency.to_string(),
+        "--rounds".to_string(),
+        args.rounds.to_string(),
+        "--cmd".to_string(),
+        args.cmd.clone(),
+        "--serial-baseline".to_string(),
+        args.serial_baseline.to_string(),
+        "--sample-smaps".to_string(),
+        args.sample_smaps.to_string(),
+    ];
+    if let Some(kernel) = &args.kernel {
+        cmd_args.push("--kernel".to_string());
+        cmd_args.push(kernel.display().to_string());
+    }
+    cmd_args
+}
+
+fn spawn_child_phase<T: serde::de::DeserializeOwned>(
+    args: &CliArgs,
+    home_dir: &Path,
+    phase: &str,
+    round: Option<usize>,
+    image: Option<&str>,
+    result_path: &Path,
+    app_snapshots_json: Option<&str>,
+) -> BoxliteResult<T> {
+    let exe = std::env::current_exe()
+        .map_err(|err| BoxliteError::Internal(format!("resolve current executable: {err}")))?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(child_base_args(args, home_dir))
+        .arg("--child-phase")
+        .arg(phase)
+        .arg("--child-result")
+        .arg(result_path)
+        .env_remove("BOXLITE_NATIVE_KERNEL_PATH");
+    if let Some(r) = round {
+        cmd.arg("--child-round").arg(r.to_string());
+    }
+    if let Some(img) = image {
+        cmd.arg("--child-image").arg(img);
+    }
+    match app_snapshots_json {
+        Some(json) => {
+            cmd.env(APP_SNAPSHOTS_ENV, json);
+        }
+        None => {
+            cmd.env_remove(APP_SNAPSHOTS_ENV);
+        }
+    }
+    let status = cmd
+        .status()
+        .map_err(|err| BoxliteError::Internal(format!("spawn child phase {phase}: {err}")))?;
+    if !status.success() {
+        return Err(BoxliteError::Engine(format!(
+            "child phase {phase} failed with status {status}"
+        )));
+    }
+    let raw = std::fs::read_to_string(result_path).map_err(|err| {
+        BoxliteError::Internal(format!(
+            "read child phase result {}: {err}",
+            result_path.display()
+        ))
+    })?;
+    serde_json::from_str(&raw).map_err(|err| {
+        BoxliteError::Internal(format!(
+            "parse child phase result {}: {err}",
+            result_path.display()
+        ))
+    })
+}
+
+fn write_json_result<T: Serialize>(path: &Path, value: &T) -> BoxliteResult<()> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|err| BoxliteError::Internal(format!("serialize child phase result: {err}")))?;
+    std::fs::write(path, bytes).map_err(|err| {
+        BoxliteError::Internal(format!(
+            "write child phase result {}: {err}",
+            path.display()
+        ))
+    })
+}
+
+fn run_child(
+    args: &CliArgs,
+    child: &ChildInvocation,
+    tracker: SnapshotEventTracker,
+) -> BoxliteResult<()> {
+    let home_dir = args
+        .home
+        .clone()
+        .unwrap_or_else(|| BoxliteOptions::default().home_dir);
+    let enable_custom_kernel = args.kernel.is_some();
+
+    match child.phase {
+        ChildPhase::Bootstrap => {
+            let rt = build_runtime(&home_dir, enable_custom_kernel)?;
+            let tokio_rt = new_tokio_runtime()?;
+            let pinned = tokio_rt.block_on(async {
+                let res = pre_pull_and_pin(&rt, &args.image, true).await;
+                let _ = rt.shutdown(None).await;
+                res
+            })?;
+            write_json_result(&child.result_path, &pinned)?;
+            Ok(())
+        }
+        ChildPhase::Cold => {
+            let image = child.image.as_deref().unwrap_or(args.image.as_str());
+            let rt = Arc::new(build_runtime(&home_dir, enable_custom_kernel)?);
+            let tokio_rt = new_tokio_runtime()?;
+            let rounds: Vec<usize> = match child.round {
+                Some(r) => vec![r],
+                None => (1..=args.rounds).collect(),
+            };
+            let summaries = tokio_rt.block_on(async {
+                let mut out = Vec::with_capacity(rounds.len());
+                for round in rounds {
+                    let summary = run_phase(
+                        Arc::clone(&rt),
+                        args,
+                        image,
+                        PhaseSpec {
+                            group: Group::Cold,
+                            vmm: args.cold_vmm,
+                            round,
+                            expected_snapshot_key: None,
+                        },
+                        &tracker,
+                    )
+                    .await;
+                    print_phase_report(&summary);
+                    out.push(summary);
+                }
+                let _ = rt.shutdown(None).await;
+                out
+            });
+            write_json_result(&child.result_path, &summaries)?;
+            Ok(())
+        }
+        ChildPhase::Warm => {
+            let image = child.image.as_deref().unwrap_or(args.image.as_str());
+            tracker.clear_prewarm_events();
+            let rt = Arc::new(build_runtime(&home_dir, enable_custom_kernel)?);
+            let tokio_rt = new_tokio_runtime()?;
+            let rounds: Vec<usize> = match child.round {
+                Some(r) => vec![r],
+                None => (1..=args.rounds).collect(),
+            };
+            let summaries = tokio_rt.block_on(async {
+                // Trigger `OnceCell` lazy prewarm via an untimed create/remove before timing starts.
+                let prewarm_t0 = Instant::now();
+                let trigger_opts = build_box_options(
+                    image,
+                    args.vmm,
+                    args.kernel.as_deref(),
+                    args.cpus,
+                    args.memory_mib,
+                );
+                let trigger = rt
+                    .create(trigger_opts, Some("tti-prewarm-trigger".into()))
+                    .await?;
+                let trigger_id = trigger.id().as_str().to_owned();
+                rt.remove(&trigger_id, true).await?;
+                let prewarm_ms = prewarm_t0.elapsed().as_secs_f64() * 1000.0;
+                let template = verify_prewarmed_template(&home_dir, image, prewarm_ms, &tracker)?;
+                let mut out = Vec::with_capacity(rounds.len());
+                for round in rounds {
+                    let summary = run_phase(
+                        Arc::clone(&rt),
+                        args,
+                        image,
+                        PhaseSpec {
+                            group: Group::Warm,
+                            vmm: args.vmm,
+                            round,
+                            expected_snapshot_key: Some(&template.key),
+                        },
+                        &tracker,
+                    )
+                    .await;
+                    print_phase_report(&summary);
+                    out.push(summary);
+                }
+                let _ = rt.shutdown(None).await;
+                Ok::<Vec<PhaseSummary>, BoxliteError>(out)
+            })?;
+            write_json_result(&child.result_path, &summaries)?;
+            for phase in &summaries {
+                validate_warm_phase(phase).map_err(BoxliteError::Engine)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn run(args: CliArgs, tracker: SnapshotEventTracker) -> BoxliteResult<()> {
     if let Some(kernel) = args.kernel.as_deref()
         && !kernel.is_file()
     {
@@ -1476,6 +2175,9 @@ async fn run(args: CliArgs) -> BoxliteResult<()> {
             "--kernel path does not exist or is not a regular file: {}",
             kernel.display()
         )));
+    }
+    if let Some(child) = &args.child {
+        return run_child(&args, child, tracker);
     }
 
     let home_dir = match &args.home {
@@ -1486,7 +2188,8 @@ async fn run(args: CliArgs) -> BoxliteResult<()> {
         None => BoxliteOptions::default().home_dir,
     };
     let security = SecurityOptions::default();
-    let enable_custom_kernel = args.kernel.is_some();
+    let ipc_dir = tempfile::TempDir::new()
+        .map_err(|err| BoxliteError::Internal(format!("create child IPC temp dir: {err}")))?;
 
     println!("=== app_snapshot_burst_tti ===");
     println!("  home_dir:         {}", home_dir.display());
@@ -1519,13 +2222,19 @@ async fn run(args: CliArgs) -> BoxliteResult<()> {
     println!("  serial_baseline:  {}", args.serial_baseline);
     println!("  sample_smaps:     {}", args.sample_smaps);
 
-    // Pre-pull once on the shared home_dir so Cold and Warm both use the exact same hot image.
+    // Every runtime runs in a dedicated child process configured strictly via child Command::env /
+    // Command::env_remove so this process never mutates process environment variables.
     let pinned_image = if args.pin_digest {
-        let bootstrap_rt = build_runtime(&home_dir, cold_snapshot_config(), enable_custom_kernel)?;
-        let pinned = pre_pull_and_pin(&bootstrap_rt, &args.image, true).await;
-        let _ = bootstrap_rt.shutdown(None).await;
-        drop(bootstrap_rt);
-        pinned?
+        let result_path = ipc_dir.path().join("bootstrap.json");
+        spawn_child_phase::<String>(
+            &args,
+            &home_dir,
+            "bootstrap",
+            None,
+            None,
+            &result_path,
+            None,
+        )?
     } else {
         args.image.clone()
     };
@@ -1536,89 +2245,56 @@ async fn run(args: CliArgs) -> BoxliteResult<()> {
 
     match args.mode {
         Mode::Cold => {
-            let rt = Arc::new(build_runtime(
+            let result_path = ipc_dir.path().join("cold.json");
+            cold_phases = spawn_child_phase::<Vec<PhaseSummary>>(
+                &args,
                 &home_dir,
-                cold_snapshot_config(),
-                enable_custom_kernel,
-            )?);
-            for round in 1..=args.rounds {
-                let summary = run_phase(
-                    Arc::clone(&rt),
-                    &args,
-                    &pinned_image,
-                    Group::Cold,
-                    args.cold_vmm,
-                    round,
-                )
-                .await;
-                print_phase_report(&summary);
-                cold_phases.push(summary);
-            }
-            let _ = rt.shutdown(None).await;
+                "cold",
+                None,
+                Some(&pinned_image),
+                &result_path,
+                None,
+            )?;
         }
         Mode::Warm => {
-            let rt = Arc::new(build_runtime(
+            let warm_json = warm_snapshot_env_json(&pinned_image, &args)?;
+            let result_path = ipc_dir.path().join("warm.json");
+            warm_phases = spawn_child_phase::<Vec<PhaseSummary>>(
+                &args,
                 &home_dir,
-                warm_snapshot_config(&pinned_image, &args),
-                enable_custom_kernel,
-            )?);
-            prepare_warm_templates(&rt, &args).await?;
-            for round in 1..=args.rounds {
-                let summary = run_phase(
-                    Arc::clone(&rt),
-                    &args,
-                    &pinned_image,
-                    Group::Warm,
-                    args.vmm,
-                    round,
-                )
-                .await;
-                print_phase_report(&summary);
-                warm_phases.push(summary);
-            }
-            let _ = rt.shutdown(None).await;
+                "warm",
+                None,
+                Some(&pinned_image),
+                &result_path,
+                Some(&warm_json),
+            )?;
         }
         Mode::Ab => {
-            // Interleave A1/B1/A2/B2 while honoring Boxlite's exclusive RuntimeLock on home_dir.
+            let warm_json = warm_snapshot_env_json(&pinned_image, &args)?;
             for round in 1..=args.rounds {
-                let cold_rt = Arc::new(build_runtime(
-                    &home_dir,
-                    cold_snapshot_config(),
-                    enable_custom_kernel,
-                )?);
-                let cold_summary = run_phase(
-                    Arc::clone(&cold_rt),
+                let cold_path = ipc_dir.path().join(format!("cold-r{round}.json"));
+                let mut cold = spawn_child_phase::<Vec<PhaseSummary>>(
                     &args,
-                    &pinned_image,
-                    Group::Cold,
-                    args.cold_vmm,
-                    round,
-                )
-                .await;
-                print_phase_report(&cold_summary);
-                cold_phases.push(cold_summary);
-                let _ = cold_rt.shutdown(None).await;
-                drop(cold_rt);
+                    &home_dir,
+                    "cold",
+                    Some(round),
+                    Some(&pinned_image),
+                    &cold_path,
+                    None,
+                )?;
+                cold_phases.append(&mut cold);
 
-                let warm_rt = Arc::new(build_runtime(
-                    &home_dir,
-                    warm_snapshot_config(&pinned_image, &args),
-                    enable_custom_kernel,
-                )?);
-                prepare_warm_templates(&warm_rt, &args).await?;
-                let warm_summary = run_phase(
-                    Arc::clone(&warm_rt),
+                let warm_path = ipc_dir.path().join(format!("warm-r{round}.json"));
+                let mut warm = spawn_child_phase::<Vec<PhaseSummary>>(
                     &args,
-                    &pinned_image,
-                    Group::Warm,
-                    args.vmm,
-                    round,
-                )
-                .await;
-                print_phase_report(&warm_summary);
-                warm_phases.push(warm_summary);
-                let _ = warm_rt.shutdown(None).await;
-                drop(warm_rt);
+                    &home_dir,
+                    "warm",
+                    Some(round),
+                    Some(&pinned_image),
+                    &warm_path,
+                    Some(&warm_json),
+                )?;
+                warm_phases.append(&mut warm);
             }
         }
     }
@@ -1640,16 +2316,23 @@ async fn run(args: CliArgs) -> BoxliteResult<()> {
         print_comparison(&cold_all, &warm_all);
     }
 
+    for phase in &warm_phases {
+        validate_warm_phase(phase).map_err(BoxliteError::Engine)?;
+    }
+
     Ok(())
 }
 
-#[tokio::main(flavor = "multi_thread")]
-async fn main() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
+fn main() {
+    let tracker = SnapshotEventTracker::default();
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+    let _ = tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_filter(env_filter),
         )
-        .with_ansi(false)
+        .with(SnapshotEventLayer(tracker.clone()))
         .try_init();
 
     let args = match parse_args_from(std::env::args().skip(1)) {
@@ -1664,7 +2347,7 @@ async fn main() {
         }
     };
 
-    if let Err(err) = run(args).await {
+    if let Err(err) = run(args, tracker) {
         eprintln!("fatal: {err}");
         std::process::exit(1);
     }
@@ -1721,7 +2404,7 @@ mod tests {
     }
 
     #[test]
-    fn compute_score_matches_computesdk_formula() {
+    fn compute_score_matches_expected_formula() {
         let s = compute_score(1000.0, 2000.0, 3000.0, 1.0);
         // weighted = 600 + 500 + 450 = 1550 -> 100 * (1 - 0.155) = 84.5
         assert!((s - 84.5).abs() < 1e-9);
@@ -1951,5 +2634,62 @@ AnonHugePages:      2048 kB
         assert!(warm_smaps_check_label(2, false).starts_with("WARNING"));
         assert!(warm_smaps_check_label(2, true).starts_with("OK"));
         assert!(warm_smaps_check_label(0, true).starts_with("INFO"));
+    }
+
+    fn warm_phase_fixture(
+        serial_enabled: bool,
+        serial_ok: usize,
+        serial_hits: usize,
+        serial_fallbacks: usize,
+        burst_ok: usize,
+        burst_hits: usize,
+        burst_fallbacks: usize,
+    ) -> PhaseSummary {
+        PhaseSummary {
+            label: "WARM R1".into(),
+            group: Group::Warm,
+            vmm: VmmKind::Native,
+            wall_ms: 100.0,
+            total_attempts: 4,
+            ok_count: burst_ok,
+            serial_enabled,
+            serial_ok_count: serial_ok,
+            serial_snapshot_hits: serial_hits,
+            serial_snapshot_fallbacks: serial_fallbacks,
+            serial_snapshot_misses: serial_ok.saturating_sub(serial_hits + serial_fallbacks),
+            expected_snapshot_key: Some("app-v1-testkey".into()),
+            snapshot_hits: burst_hits,
+            snapshot_fallbacks: burst_fallbacks,
+            snapshot_misses: burst_ok.saturating_sub(burst_hits + burst_fallbacks),
+            failures: Vec::new(),
+            samples: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn validate_warm_phase_rejects_zero_burst_successes() {
+        let phase = warm_phase_fixture(true, 1, 1, 0, 0, 0, 0);
+        let err = validate_warm_phase(&phase).expect_err("0/0 burst must fail");
+        assert!(err.contains("burst"), "{err}");
+    }
+
+    #[test]
+    fn validate_warm_phase_rejects_serial_fallback_or_failure() {
+        let fallback = warm_phase_fixture(true, 1, 0, 1, 4, 4, 0);
+        let err = validate_warm_phase(&fallback).expect_err("serial fallback must fail");
+        assert!(err.contains("serial"), "{err}");
+
+        let failed = warm_phase_fixture(true, 0, 0, 0, 4, 4, 0);
+        let err = validate_warm_phase(&failed).expect_err("serial failure must fail");
+        assert!(err.contains("serial"), "{err}");
+    }
+
+    #[test]
+    fn validate_warm_phase_accepts_full_serial_and_burst_hits() {
+        let both = warm_phase_fixture(true, 1, 1, 0, 4, 4, 0);
+        assert!(validate_warm_phase(&both).is_ok());
+
+        let burst_only = warm_phase_fixture(false, 0, 0, 0, 4, 4, 0);
+        assert!(validate_warm_phase(&burst_only).is_ok());
     }
 }

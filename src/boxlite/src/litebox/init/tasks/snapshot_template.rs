@@ -60,10 +60,10 @@ fn plain_volumes_only(volumes: &[crate::runtime::options::VolumeSpec]) -> bool {
     })
 }
 
-/// Returns the matching [`AppSnapshotProfile`] when a box satisfies all
+/// Returns all matching [`AppSnapshotProfile`] candidates when a box satisfies
 /// platform-independent eligibility rules for an application-level snapshot template.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn match_eligible_app_snapshot_profile_core<'a>(
+pub(crate) fn match_eligible_app_snapshot_profiles_core<'a>(
     app_snapshots: &'a AppSnapshotConfig,
     search_registries: &[String],
     spec: &InstanceSpec,
@@ -73,39 +73,33 @@ pub(crate) fn match_eligible_app_snapshot_profile_core<'a>(
     reuse_rootfs: bool,
     auto_start: bool,
     declared_mounts_eligible: bool,
-) -> Option<&'a AppSnapshotProfile> {
-    if options.max_cpus.is_some()
-        || options.advanced.boot_memory_limit_mib.is_some()
-        || AppSnapshotConfig::has_container_overrides(options)
-    {
-        return None;
+) -> Vec<&'a AppSnapshotProfile> {
+    if AppSnapshotConfig::has_container_overrides(options) {
+        return Vec::new();
     }
-    let profile = app_snapshots.find_matching_profile(options, search_registries)?;
     if spec.engine != VmmKind::Native {
-        return None;
+        return Vec::new();
     }
     if reuse_rootfs || !auto_start || !declared_mounts_eligible {
-        return None;
+        return Vec::new();
     }
-    if spec.checkpoint_restore.is_some()
-        || spec.nested_virtualization != profile.nested_virtualization
-    {
-        return None;
+    if spec.checkpoint_restore.is_some() {
+        return Vec::new();
     }
     if !matches!(options.rootfs, RootfsSpec::Image(_)) {
-        return None;
+        return Vec::new();
     }
     if matches!(&spec.kernel, Some(kernel) if kernel.format != KernelFormat::Elf) {
-        return None;
+        return Vec::new();
     }
     if !matches!(
         rootfs_init,
         ContainerRootfsInitConfig::DiskImage { device, .. } if device == "/dev/vda"
     ) {
-        return None;
+        return Vec::new();
     }
     if spec.guest_rootfs.is_some() {
-        return None;
+        return Vec::new();
     }
     let devices = spec.block_devices.devices();
     let valid_devices = devices.len() == 1
@@ -113,16 +107,50 @@ pub(crate) fn match_eligible_app_snapshot_profile_core<'a>(
         && devices[0].format == DiskFormat::Qcow2
         && !devices[0].read_only;
     if !valid_devices {
-        return None;
+        return Vec::new();
     }
     if !plain_volumes_only(&options.volumes)
         || !options.mounts.is_empty()
         || !options.ports.is_empty()
         || !options.secrets.is_empty()
     {
-        return None;
+        return Vec::new();
     }
-    Some(profile)
+    app_snapshots
+        .find_matching_profiles(options, search_registries)
+        .into_iter()
+        .filter(|profile| spec.nested_virtualization == profile.nested_virtualization)
+        .collect()
+}
+
+/// Returns the first matching [`AppSnapshotProfile`] when a box satisfies all
+/// platform-independent eligibility rules for an application-level snapshot template.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn match_eligible_app_snapshot_profile_core<'a>(
+    app_snapshots: &'a AppSnapshotConfig,
+    search_registries: &[String],
+    spec: &InstanceSpec,
+    options: &BoxOptions,
+    outbound_policy: Option<&OutboundNetworkConfig>,
+    rootfs_init: &ContainerRootfsInitConfig,
+    reuse_rootfs: bool,
+    auto_start: bool,
+    declared_mounts_eligible: bool,
+) -> Option<&'a AppSnapshotProfile> {
+    match_eligible_app_snapshot_profiles_core(
+        app_snapshots,
+        search_registries,
+        spec,
+        options,
+        outbound_policy,
+        rootfs_init,
+        reuse_rootfs,
+        auto_start,
+        declared_mounts_eligible,
+    )
+    .into_iter()
+    .next()
 }
 
 /// Checks platform-independent preconditions shared by Stage 2 tasks
@@ -142,8 +170,6 @@ pub(crate) fn app_snapshot_preflight_eligible_core(
         && ctx.config.engine_kind == VmmKind::Native
         && ctx.auto_start
         && !ctx.checkpoint_restore
-        && ctx.config.options.max_cpus.is_none()
-        && ctx.config.options.advanced.boot_memory_limit_mib.is_none()
         && ctx
             .declared
             .as_ref()
@@ -168,7 +194,51 @@ pub(crate) fn app_snapshot_preflight_eligible(
 }
 
 /// Checks platform, jailer readiness, and pure eligibility rules and returns
-/// the matching [`AppSnapshotProfile`] for application-level snapshot reuse.
+/// all matching [`AppSnapshotProfile`] candidates for application-level snapshot reuse.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn find_eligible_app_snapshot_profiles<'a>(
+    app_snapshots: &'a AppSnapshotConfig,
+    search_registries: &[String],
+    box_id: &BoxID,
+    spec: &InstanceSpec,
+    options: &BoxOptions,
+    outbound_policy: Option<&OutboundNetworkConfig>,
+    rootfs_init: &ContainerRootfsInitConfig,
+    reuse_rootfs: bool,
+    auto_start: bool,
+    declared_mounts_eligible: bool,
+) -> Vec<&'a AppSnapshotProfile> {
+    if !cfg!(all(
+        feature = "native",
+        target_os = "linux",
+        target_arch = "x86_64"
+    )) {
+        return Vec::new();
+    }
+    if options.advanced.security.jailer_enabled
+        && crate::jailer::verify_jailed_restore_ready(box_id).is_err()
+    {
+        return Vec::new();
+    }
+    match_eligible_app_snapshot_profiles_core(
+        app_snapshots,
+        search_registries,
+        spec,
+        options,
+        outbound_policy,
+        rootfs_init,
+        reuse_rootfs,
+        auto_start,
+        declared_mounts_eligible,
+    )
+}
+
+/// Checks platform, jailer readiness, and pure eligibility rules and returns
+/// the first matching [`AppSnapshotProfile`] for application-level snapshot reuse.
+#[cfg(all(
+    test,
+    not(all(feature = "native", target_os = "linux", target_arch = "x86_64"))
+))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn find_eligible_app_snapshot_profile<'a>(
     app_snapshots: &'a AppSnapshotConfig,
@@ -182,21 +252,10 @@ pub(crate) fn find_eligible_app_snapshot_profile<'a>(
     auto_start: bool,
     declared_mounts_eligible: bool,
 ) -> Option<&'a AppSnapshotProfile> {
-    if !cfg!(all(
-        feature = "native",
-        target_os = "linux",
-        target_arch = "x86_64"
-    )) {
-        return None;
-    }
-    if options.advanced.security.jailer_enabled
-        && crate::jailer::verify_jailed_restore_ready(box_id).is_err()
-    {
-        return None;
-    }
-    match_eligible_app_snapshot_profile_core(
+    find_eligible_app_snapshot_profiles(
         app_snapshots,
         search_registries,
+        box_id,
         spec,
         options,
         outbound_policy,
@@ -205,6 +264,8 @@ pub(crate) fn find_eligible_app_snapshot_profile<'a>(
         auto_start,
         declared_mounts_eligible,
     )
+    .into_iter()
+    .next()
 }
 
 /// Canonical inputs hashed into an application-level template key.

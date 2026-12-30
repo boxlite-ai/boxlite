@@ -477,6 +477,9 @@ pub struct RuntimeImpl {
     pub(crate) app_snapshots: AppSnapshotConfig,
     /// Search registry hosts extracted from `BoxliteOptions::image_registries`.
     pub(crate) app_snapshot_search_registries: Vec<String>,
+    /// Lazy single-flight guard ensuring configured app snapshot templates are
+    /// prepared at most once on the first user-facing `create()` / `get_or_create()`.
+    app_snapshot_prepared: OnceCell<()>,
 
     /// Base disk manager for clone base lifecycle and ref-count tracking.
     pub(crate) base_disk_mgr: crate::disk::BaseDiskManager,
@@ -580,6 +583,27 @@ impl RuntimeImpl {
         &self.app_snapshot_search_registries
     }
 
+    /// Lazily prepare all configured application snapshot templates once on the
+    /// first user-facing `create()` / `get_or_create()` call.
+    ///
+    /// Never invoke from `create_box_impl_inner`, since template preparation
+    /// itself creates builder boxes through that internal path.
+    async fn ensure_app_snapshots_prepared(self: &Arc<Self>) {
+        if !self.app_snapshots.enabled || self.app_snapshots.profiles.is_empty() {
+            return;
+        }
+        self.app_snapshot_prepared
+            .get_or_init(|| async {
+                super::app_snapshot_prepare::prepare_configured_profiles_fail_open(self).await;
+            })
+            .await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn app_snapshot_prepared_initialized(&self) -> bool {
+        self.app_snapshot_prepared.initialized()
+    }
+
     fn cleanup_handle(
         &self,
         config: &BoxConfig,
@@ -636,24 +660,70 @@ impl RuntimeImpl {
 
     /// Build a runtime without host validation, so unit tests also run on hosts
     /// without usable virtualization, such as CI runners. Tests using this must
-    /// not exercise VM or hypervisor operations.
+    /// not exercise VM or hypervisor operations. App snapshots are disabled by
+    /// default so unrelated tests never inherit host `BOXLITE_APP_SNAPSHOTS`.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn new_for_test(options: BoxliteOptions) -> BoxliteResult<SharedRuntimeImpl> {
-        Self::initialize(options, ExperimentalFeatures::default())
+        Self::initialize_inner(options, ExperimentalFeatures::default(), None, true)
+    }
+
+    /// Build a test runtime with an injected `AppSnapshotConfig`, avoiding
+    /// global environment mutation across parallel unit tests.
+    #[cfg(test)]
+    pub(crate) fn new_for_test_with_app_snapshots(
+        options: BoxliteOptions,
+        app_snapshots: Option<AppSnapshotConfig>,
+    ) -> BoxliteResult<SharedRuntimeImpl> {
+        Self::initialize_with_app_snapshots_for_test(
+            options,
+            ExperimentalFeatures::default(),
+            app_snapshots,
+        )
     }
 
     /// Like [`Self::new_for_test`], with explicit experimental opt-ins.
-    #[cfg(all(test, feature = "native", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn new_for_test_with_features(
         options: BoxliteOptions,
         experimental_features: ExperimentalFeatures,
     ) -> BoxliteResult<SharedRuntimeImpl> {
-        Self::initialize(options, experimental_features)
+        Self::initialize_inner(options, experimental_features, None, true)
     }
 
     pub(super) fn initialize(
         options: BoxliteOptions,
         experimental_features: ExperimentalFeatures,
+    ) -> BoxliteResult<SharedRuntimeImpl> {
+        Self::initialize_inner(options, experimental_features, None, false)
+    }
+
+    #[cfg(test)]
+    pub(super) fn initialize_with_app_snapshots_for_test(
+        options: BoxliteOptions,
+        experimental_features: ExperimentalFeatures,
+        app_snapshots: Option<AppSnapshotConfig>,
+    ) -> BoxliteResult<SharedRuntimeImpl> {
+        Self::initialize_inner(options, experimental_features, app_snapshots, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn initialize_with_app_snapshots_fail_open_for_test(
+        options: BoxliteOptions,
+        app_snapshots: AppSnapshotConfig,
+    ) -> BoxliteResult<SharedRuntimeImpl> {
+        Self::initialize_inner(
+            options,
+            ExperimentalFeatures::default(),
+            Some(app_snapshots),
+            false,
+        )
+    }
+
+    fn initialize_inner(
+        options: BoxliteOptions,
+        experimental_features: ExperimentalFeatures,
+        app_snapshots_override: Option<AppSnapshotConfig>,
+        strict_app_snapshot_errors: bool,
     ) -> BoxliteResult<SharedRuntimeImpl> {
         // Validate Early: Check preconditions before expensive work
         if !options.home_dir.is_absolute() {
@@ -666,14 +736,45 @@ impl RuntimeImpl {
         if let Some(proxy) = &options.image_registry_proxy {
             crate::images::image_registry_proxy::validate(proxy)?;
         }
-        let app_snapshots = AppSnapshotConfig::resolve(options.app_snapshots)?;
+        let mut app_snapshots = match app_snapshots_override {
+            #[cfg(test)]
+            Some(override_cfg) => {
+                if strict_app_snapshot_errors {
+                    AppSnapshotConfig::resolve(Some(override_cfg))?
+                } else {
+                    override_cfg
+                }
+            }
+            #[cfg(not(test))]
+            Some(_) => AppSnapshotConfig::from_env(),
+            None => {
+                if strict_app_snapshot_errors {
+                    AppSnapshotConfig::default()
+                } else {
+                    AppSnapshotConfig::from_env()
+                }
+            }
+        };
         let mut app_snapshot_search_registries: Vec<String> = Vec::new();
         for registry in options.image_registries.iter().filter(|r| r.search) {
             if !app_snapshot_search_registries.contains(&registry.host) {
                 app_snapshot_search_registries.push(registry.host.clone());
             }
         }
-        app_snapshots.validate_unique_profiles(&app_snapshot_search_registries)?;
+        if app_snapshots.enabled
+            && let Err(err) =
+                app_snapshots.validate_unique_profiles(&app_snapshot_search_registries)
+        {
+            if strict_app_snapshot_errors {
+                return Err(err);
+            }
+            tracing::warn!(
+                env = crate::runtime::app_snapshot::BOXLITE_APP_SNAPSHOTS,
+                error = %err,
+                "Invalid BOXLITE_APP_SNAPSHOTS profile uniqueness; disabling app snapshots (fail-open)"
+            );
+            app_snapshots = AppSnapshotConfig::default();
+        }
 
         // Configure bind mount support based on platform
         #[cfg(target_os = "linux")]
@@ -682,7 +783,17 @@ impl RuntimeImpl {
         let fs_config = FsLayoutConfig::without_bind_mount();
 
         let layout = FilesystemLayout::new(options.home_dir.clone(), fs_config);
-        app_snapshots.validate_against_layout(&layout)?;
+        if let Err(err) = app_snapshots.validate_against_layout(&layout) {
+            if strict_app_snapshot_errors {
+                return Err(err);
+            }
+            tracing::warn!(
+                env = crate::runtime::app_snapshot::BOXLITE_APP_SNAPSHOTS,
+                error = %err,
+                "Invalid BOXLITE_APP_SNAPSHOTS directory layout; disabling app snapshots (fail-open)"
+            );
+            app_snapshots = AppSnapshotConfig::default();
+        }
 
         layout.prepare().map_err(|e| {
             BoxliteError::Storage(format!(
@@ -804,6 +915,7 @@ impl RuntimeImpl {
             experimental_features,
             app_snapshots,
             app_snapshot_search_registries,
+            app_snapshot_prepared: OnceCell::new(),
             base_disk_mgr,
             snapshot_mgr,
             lock_manager,
@@ -844,6 +956,7 @@ impl RuntimeImpl {
         options: BoxOptions,
         name: Option<String>,
     ) -> BoxliteResult<LiteBox> {
+        self.ensure_app_snapshots_prepared().await;
         let (litebox, _created) = self
             .create_inner(options, name, false, None, |_| std::future::ready(()))
             .await?;
@@ -880,6 +993,7 @@ impl RuntimeImpl {
         options: BoxOptions,
         name: Option<String>,
     ) -> BoxliteResult<(LiteBox, bool)> {
+        self.ensure_app_snapshots_prepared().await;
         self.create_inner(options, name, true, None, |_| std::future::ready(()))
             .await
     }
@@ -903,7 +1017,10 @@ impl RuntimeImpl {
 
     /// Create an unnamed local box and return its internal `BoxImpl` handle.
     #[cfg_attr(
-        not(all(feature = "native", target_os = "linux", target_arch = "x86_64")),
+        not(any(
+            test,
+            all(feature = "native", target_os = "linux", target_arch = "x86_64")
+        )),
         allow(dead_code)
     )]
     pub(crate) async fn create_box_impl(
@@ -1453,7 +1570,7 @@ impl RuntimeImpl {
         PendingRollbackGuard(Arc::clone(&self.pending_rollbacks))
     }
 
-    async fn wait_pending_rollbacks_async(
+    pub(crate) async fn wait_pending_rollbacks_async(
         &self,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<(), ()> {
@@ -3717,6 +3834,7 @@ impl super::backend::RuntimeBackend for LocalRuntime {
         name: Option<String>,
         key: String,
     ) -> BoxliteResult<LiteBox> {
+        self.0.ensure_app_snapshots_prepared().await;
         let options =
             sanitize_local_options(&self.0.experimental_features, options.try_into()?).await?;
         let (bx, _) = self
@@ -3770,13 +3888,6 @@ impl super::backend::RuntimeBackend for LocalRuntime {
         name: Option<String>,
     ) -> BoxliteResult<LiteBox> {
         self.0.import_box(archive, name).await
-    }
-
-    async fn prepare_app_snapshots(
-        &self,
-        options: crate::runtime::app_snapshot::PrepareAppSnapshotsOptions,
-    ) -> BoxliteResult<Vec<crate::runtime::app_snapshot::PreparedAppSnapshot>> {
-        super::app_snapshot_prepare::prepare_app_snapshots_with_options(&self.0, options).await
     }
 
     fn shutdown_sync(&self) {

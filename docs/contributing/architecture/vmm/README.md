@@ -39,7 +39,9 @@ With bubblewrap enabled, `BwrapSandbox` passes `KRUN_USE_THP=1` to
 `1` in the host launcher environment is forwarded; unset or other values are
 omitted. `KRUN_USE_THP=1` only takes effect on **Linux x86_64 (non-TEE)** hosts,
 and THP backing depends on the host kernel (on managed hosts, pairing it with
-`transparent_hugepage/defrag=defer` or `never` is recommended). For the native VMM, `BwrapSandbox` forwards `BOXLITE_VMM_USE_THP=1` and read-only
+`transparent_hugepage/defrag=defer` or `never` is recommended).
+
+For the native VMM, `BwrapSandbox` forwards `BOXLITE_VMM_USE_THP=1` and read-only
 bind-mounts `/sys/kernel/mm/transparent_hugepage/enabled` only when that host
 file reports `[always]` or `[madvise]`; inside the sandbox, Linux treats that
 file as the single source of truth, applies `MADV_HUGEPAGE` to cold guest RAM,

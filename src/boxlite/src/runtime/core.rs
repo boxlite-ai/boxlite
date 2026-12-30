@@ -142,7 +142,7 @@ impl BoxliteRuntime {
         options: BoxliteOptions,
         features: ExperimentalFeatures,
     ) -> BoxliteResult<Self> {
-        let local = LocalRuntime(RuntimeImpl::initialize(options, features)?);
+        let local = LocalRuntime(RuntimeImpl::new_for_test_with_features(options, features)?);
         Ok(Self::from_local(local, Usage::default()))
     }
 
@@ -511,41 +511,6 @@ impl BoxliteRuntime {
         Ok(bx.with_usage(&self.usage))
     }
 
-    /// Explicitly prepare all configured application snapshot templates.
-    ///
-    /// On local runtimes, returns `Ok(Vec::new())` when `app_snapshots.enabled`
-    /// is `false`, and returns `BoxliteError::Unsupported` only when
-    /// `app_snapshots.enabled` is `true` on non-Linux-x86_64 hosts or builds
-    /// without the `native` feature. REST runtimes always return
-    /// `BoxliteError::Unsupported`. Uses the built-in kernel ELF and initramfs
-    /// by default; use [`Self::prepare_app_snapshots_with_options`] to supply a
-    /// custom ELF kernel or security options.
-    pub async fn prepare_app_snapshots(
-        &self,
-    ) -> BoxliteResult<Vec<crate::runtime::app_snapshot::PreparedAppSnapshot>> {
-        self.prepare_app_snapshots_with_options(
-            crate::runtime::app_snapshot::PrepareAppSnapshotsOptions::default(),
-        )
-        .await
-    }
-
-    /// Explicitly prepare all configured application snapshot templates using
-    /// the supplied builder kernel and security options.
-    ///
-    /// On local runtimes, returns `Ok(Vec::new())` when `app_snapshots.enabled`
-    /// is `false`, and returns `BoxliteError::Unsupported` only when
-    /// `app_snapshots.enabled` is `true` on non-Linux-x86_64 hosts or builds
-    /// without the `native` feature. REST runtimes always return
-    /// `BoxliteError::Unsupported`. When `options.kernel` is `None`, the
-    /// built-in kernel ELF and initramfs is used; pass a custom ELF kernel via
-    /// `PrepareAppSnapshotsOptions::with_kernel(...)` to override it.
-    pub async fn prepare_app_snapshots_with_options(
-        &self,
-        options: crate::runtime::app_snapshot::PrepareAppSnapshotsOptions,
-    ) -> BoxliteResult<Vec<crate::runtime::app_snapshot::PreparedAppSnapshot>> {
-        self.backend.prepare_app_snapshots(options).await
-    }
-
     /// REST-managed disk checkpoints. Operations return Unsupported on local runtimes.
     pub fn checkpoints(&self) -> CheckpointHandle {
         CheckpointHandle::new(
@@ -782,6 +747,18 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    #[test]
+    fn runtime_builder_build_for_test_disables_app_snapshots() {
+        let temp_dir = TempDir::new_in("/tmp").expect("temp dir");
+        let rt = crate::experimental::RuntimeBuilder::new(BoxliteOptions {
+            home_dir: temp_dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .build_for_test()
+        .expect("build_for_test");
+        assert!(!rt.local_impl.as_ref().unwrap().app_snapshots().enabled);
+    }
+
     fn local_runtime() -> (BoxliteRuntime, TempDir) {
         let temp_dir = TempDir::new_in("/tmp").expect("temp dir");
         let runtime = BoxliteRuntime::new_for_test(BoxliteOptions {
@@ -797,13 +774,10 @@ mod tests {
         home: &TempDir,
         receiver: &crate::telemetry::receiver::Receiver,
     ) -> BoxliteRuntime {
-        let local = RuntimeImpl::initialize(
-            BoxliteOptions {
-                home_dir: home.path().into(),
-                ..Default::default()
-            },
-            ExperimentalFeatures::default(),
-        )
+        let local = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: home.path().into(),
+            ..Default::default()
+        })
         .unwrap();
         BoxliteRuntime::from_local(
             LocalRuntime(local),

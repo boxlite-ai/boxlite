@@ -34,11 +34,14 @@ fn enabled_config(image: &str) -> AppSnapshotConfig {
             cpus: f64::from(crate::runtime::constants::vm_defaults::DEFAULT_CPUS),
             memory_mib: crate::runtime::constants::vm_defaults::DEFAULT_MEMORY_MIB,
             disk_size_gb: None,
+            max_cpus: None,
+            boot_memory_limit_mib: None,
             network_enabled: false,
             nested_virtualization: false,
             warmup_cmd: None,
             warmup_timeout_secs: None,
         }],
+        ..Default::default()
     }
 }
 
@@ -227,6 +230,65 @@ fn eligibility_core_accepts_valid_image_backed_native_box() {
         )
         .is_none()
     );
+
+    // Profile with matching BootLimits is eligible; mismatched limits are rejected.
+    let mut limited_cfg = enabled_config("alpine:latest");
+    limited_cfg.profiles[0].max_cpus = Some(4);
+    limited_cfg.profiles[0].boot_memory_limit_mib = Some(2048);
+    assert!(
+        match_eligible_app_snapshot_profile_core(
+            &limited_cfg,
+            &[],
+            &spec,
+            &options,
+            None,
+            &rootfs,
+            false,
+            true,
+            true,
+        )
+        .is_none()
+    );
+    let mut matching_limits = options.clone();
+    matching_limits.max_cpus = Some(4);
+    matching_limits.advanced.boot_memory_limit_mib = Some(2048);
+    assert_eq!(
+        match_eligible_app_snapshot_profile_core(
+            &limited_cfg,
+            &[],
+            &spec,
+            &matching_limits,
+            None,
+            &rootfs,
+            false,
+            true,
+            true,
+        ),
+        Some(&limited_cfg.profiles[0])
+    );
+
+    // `@sha256:` pinned request returns same-repo candidates in exact-first order.
+    const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let mut multi_cfg = enabled_config("alpine:latest");
+    let mut exact_digest_profile = multi_cfg.profiles[0].clone();
+    exact_digest_profile.image = format!("docker.io/library/alpine@{DIGEST}");
+    multi_cfg.profiles.push(exact_digest_profile.clone());
+    let mut pinned_opts = options;
+    pinned_opts.rootfs = RootfsSpec::Image(format!("docker.io/library/alpine@{DIGEST}"));
+    let candidates = match_eligible_app_snapshot_profiles_core(
+        &multi_cfg,
+        &[],
+        &spec,
+        &pinned_opts,
+        None,
+        &rootfs,
+        false,
+        true,
+        true,
+    );
+    assert_eq!(candidates.len(), 2);
+    assert_eq!(candidates[0], &exact_digest_profile);
+    assert_eq!(candidates[1], &multi_cfg.profiles[0]);
 }
 
 #[test]

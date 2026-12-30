@@ -36,9 +36,12 @@ use crate::litebox::init::tasks::snapshot_template::{
 use crate::litebox::init::tasks::{build_guest_env, resolve_native_hotplug_mib, target_disk_size};
 use crate::rootfs::guest::Strategy;
 use crate::runtime::advanced_options::AdvancedBoxOptions;
-use crate::runtime::app_snapshot::{
-    AppSnapshotProfile, PrepareAppSnapshotsOptions, PreparedAppSnapshot,
-};
+#[cfg(any(
+    test,
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+use crate::runtime::app_snapshot::PreparedAppSnapshot;
+use crate::runtime::app_snapshot::{AppSnapshotProfile, PrepareAppSnapshotsOptions};
 use crate::runtime::constants::vm_defaults;
 use crate::runtime::id::BoxID;
 use crate::runtime::options::{BoxOptions, NetworkSpec, RootfsSpec};
@@ -46,6 +49,7 @@ use crate::runtime::rt_impl::SharedRuntimeImpl;
 use crate::vmm::{PreparedKernel, VmmKind};
 
 /// Explicitly prepare all configured application snapshot templates.
+#[cfg(test)]
 pub(crate) async fn prepare_app_snapshots_with_options(
     runtime: &SharedRuntimeImpl,
     options: PrepareAppSnapshotsOptions,
@@ -86,6 +90,99 @@ pub(crate) async fn prepare_app_snapshots_with_options(
             );
         }
         Ok(prepared)
+    }
+}
+
+/// Lazily prepare all configured application snapshot templates on the first
+/// user-facing `create()` / `get_or_create()` call (serialized by `OnceCell`).
+///
+/// Fail-open: logs and continues on unsupported platforms, invalid kernels, or
+/// individual profile failures, and drains pending builder cleanup rollbacks
+/// before returning.
+pub(crate) async fn prepare_configured_profiles_fail_open(runtime: &SharedRuntimeImpl) {
+    if !runtime.app_snapshots.enabled || runtime.app_snapshots.profiles.is_empty() {
+        return;
+    }
+    if runtime.shutdown_token.is_cancelled() {
+        return;
+    }
+
+    #[cfg(not(all(feature = "native", target_os = "linux", target_arch = "x86_64")))]
+    {
+        let _ = runtime;
+        tracing::info!(
+            "Skipping app snapshot prewarm: requires Linux x86_64 with the native VMM feature"
+        );
+    }
+
+    #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+    {
+        // Drain any rollbacks left by an earlier cancelled `OnceCell` attempt
+        // before retrying or returning early on kernel validation failure.
+        if runtime.wait_pending_rollbacks_async(None).await.is_err() {
+            tracing::warn!("Timed out draining prior app snapshot builder rollbacks");
+        }
+        let options = runtime.app_snapshots.effective_prepare_options();
+        let kernel = match validate_and_resolve_kernel(runtime, options.kernel.as_deref()) {
+            Ok(kernel) => kernel,
+            Err(err) => {
+                tracing::warn!(
+                    error = %truncate_error_for_log(&err),
+                    "App snapshot prewarm kernel validation failed (fail-open)"
+                );
+                return;
+            }
+        };
+        let template_root = runtime.app_snapshots.template_root(&runtime.layout);
+        for profile in &runtime.app_snapshots.profiles {
+            if runtime.shutdown_token.is_cancelled() {
+                break;
+            }
+            match prepare_single_profile(
+                runtime,
+                profile,
+                &options,
+                kernel.as_ref(),
+                &template_root,
+            )
+            .await
+            {
+                Ok(prepared) => {
+                    tracing::info!(
+                        image = %prepared.image,
+                        key = %prepared.key,
+                        reused = prepared.reused,
+                        template_dir = %prepared.template_dir.display(),
+                        "App snapshot template ready"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        image = %profile.image,
+                        error = %truncate_error_for_log(&err),
+                        "App snapshot prewarm failed for profile (fail-open)"
+                    );
+                }
+            }
+        }
+        // Drain any cleanup tasks queued by failed builder guards before
+        // returning from the `OnceCell` initializer.
+        if runtime.wait_pending_rollbacks_async(None).await.is_err() {
+            tracing::warn!("Timed out waiting for app snapshot builder cleanup rollbacks");
+        }
+    }
+}
+
+#[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+fn truncate_error_for_log(err: &BoxliteError) -> String {
+    const MAX_LOG_CHARS: usize = 512;
+    let raw = err.to_string();
+    let mut chars = raw.chars();
+    let truncated: String = chars.by_ref().take(MAX_LOG_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{truncated}...")
+    } else {
+        truncated
     }
 }
 
@@ -173,12 +270,14 @@ pub(crate) fn build_builder_box_options(
     let mut advanced = AdvancedBoxOptions::default();
     advanced.vmm = Some(VmmKind::Native);
     advanced.security = opts.security.clone();
+    advanced.boot_memory_limit_mib = profile.boot_memory_limit_mib;
     advanced.nested_virtualization = profile.nested_virtualization;
     advanced.kernel =
         resolved_kernel.map(|kernel| KernelOptions::new(&kernel.path).with_format(kernel.format));
 
     BoxOptions {
         cpus: Some(profile.cpus),
+        max_cpus: profile.max_cpus,
         memory_mib: Some(profile.memory_mib),
         disk_size_gb: profile.disk_size_gb,
         rootfs: RootfsSpec::Image(image_ref),
@@ -734,6 +833,27 @@ fn verify_staged_boot_assets_match_expected(
     Ok(())
 }
 
+/// Build `BootLimits` preserving `max_cpus` and `boot_memory_limit_mib`
+/// across database reload (since `boot_memory_limit_mib` is `#[serde(skip)]`).
+#[cfg_attr(
+    not(any(
+        test,
+        all(feature = "native", target_os = "linux", target_arch = "x86_64")
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn builder_boot_limits(
+    profile: &AppSnapshotProfile,
+) -> Option<crate::litebox::state::BootLimits> {
+    if profile.max_cpus.is_none() && profile.boot_memory_limit_mib.is_none() {
+        return None;
+    }
+    Some(crate::litebox::state::BootLimits {
+        cpus: profile.max_cpus.unwrap_or(0),
+        memory_mib: profile.boot_memory_limit_mib.unwrap_or(0),
+    })
+}
+
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 async fn prepare_single_profile(
     runtime: &SharedRuntimeImpl,
@@ -799,9 +919,10 @@ async fn prepare_single_profile(
     let (builder_box, cleanup) = create_builder_box_guarded(runtime, builder_options).await?;
     let box_id = builder_box.id().clone();
 
+    let builder_limits = builder_boot_limits(profile);
     let (start_result, builder_box, cleanup) =
-        run_guarded_builder_start(builder_box, cleanup, |bx| async move {
-            bx.start_cold_without_app_snapshot().await
+        run_guarded_builder_start(builder_box, cleanup, move |bx| async move {
+            bx.start_cold_without_app_snapshot(builder_limits).await
         })
         .await?;
 
@@ -889,7 +1010,6 @@ mod tests {
     use crate::experimental::ExperimentalFeatures;
     use crate::litebox::init::tasks::container_resources;
     use crate::runtime::app_snapshot::AppSnapshotConfig;
-    use crate::runtime::backend::RuntimeBackend;
     use crate::runtime::options::BoxliteOptions;
     use crate::runtime::rt_impl::RuntimeImpl;
     use std::path::PathBuf;
@@ -900,14 +1020,14 @@ mod tests {
         features: ExperimentalFeatures,
     ) -> (SharedRuntimeImpl, TempDir) {
         let temp_dir = TempDir::new_in("/tmp").expect("temp dir");
-        let rt = RuntimeImpl::initialize(
+        let rt = RuntimeImpl::initialize_with_app_snapshots_for_test(
             BoxliteOptions {
                 home_dir: temp_dir.path().to_path_buf(),
                 image_registries: vec![],
-                app_snapshots,
                 ..Default::default()
             },
             features,
+            app_snapshots,
         )
         .expect("runtime init");
         (rt, temp_dir)
@@ -919,6 +1039,8 @@ mod tests {
             cpus: f64::from(vm_defaults::DEFAULT_CPUS),
             memory_mib: vm_defaults::DEFAULT_MEMORY_MIB,
             disk_size_gb: None,
+            max_cpus: None,
+            boot_memory_limit_mib: None,
             network_enabled: false,
             nested_virtualization: false,
             warmup_cmd: None,
@@ -1172,6 +1294,30 @@ mod tests {
                 use_long_env: false,
             },
             Case {
+                name: "boot_limits_1c_256mib_10gib",
+                profile: AppSnapshotProfile {
+                    cpus: 1.0,
+                    memory_mib: 256,
+                    disk_size_gb: Some(10),
+                    max_cpus: Some(4),
+                    boot_memory_limit_mib: Some(8192),
+                    network_enabled: true,
+                    ..base_profile("alpine:latest")
+                },
+                box_options: {
+                    let mut opts = make_box(
+                        Some(1.0),
+                        Some(256),
+                        Some(10),
+                        NetworkSpec::Enabled { allow_net: vec![] },
+                    );
+                    opts.max_cpus = Some(4);
+                    opts.advanced.boot_memory_limit_mib = Some(8192);
+                    opts
+                },
+                use_long_env: false,
+            },
+            Case {
                 name: "long_rust_log_downgrades_hotplug",
                 profile: AppSnapshotProfile {
                     network_enabled: true,
@@ -1394,6 +1540,7 @@ mod tests {
             enabled: true,
             dir: None,
             profiles: vec![base_profile("alpine:latest")],
+            ..Default::default()
         };
         let (rt, _dir) = make_runtime(Some(cfg), ExperimentalFeatures::default());
         let err = prepare_app_snapshots_with_options(&rt, PrepareAppSnapshotsOptions::default())
@@ -1402,60 +1549,106 @@ mod tests {
         assert!(matches!(err, BoxliteError::Unsupported(_)), "{err:?}");
     }
 
+    #[test]
+    fn builder_boot_limits_survive_serde_round_trip() {
+        let profile = AppSnapshotProfile {
+            cpus: 1.0,
+            memory_mib: 256,
+            disk_size_gb: Some(10),
+            max_cpus: Some(4),
+            boot_memory_limit_mib: Some(8192),
+            network_enabled: true,
+            ..base_profile("alpine:latest")
+        };
+        let opts = PrepareAppSnapshotsOptions::default();
+        let builder_opts = build_builder_box_options(&profile, &opts, None, None);
+
+        // Simulate DB persistence where `#[serde(skip)] boot_memory_limit_mib` is dropped.
+        let json = serde_json::to_string(&builder_opts).expect("serialize builder options");
+        let mut reloaded: BoxOptions =
+            serde_json::from_str(&json).expect("deserialize builder options");
+        assert_eq!(reloaded.advanced.boot_memory_limit_mib, None);
+
+        let limits = builder_boot_limits(&profile).expect("expected BootLimits");
+        let current_mib = reloaded
+            .memory_mib
+            .unwrap_or(vm_defaults::DEFAULT_MEMORY_MIB);
+        limits
+            .apply(&mut reloaded, current_mib)
+            .expect("apply BootLimits");
+        assert_eq!(reloaded.max_cpus, Some(4));
+        assert_eq!(reloaded.advanced.boot_memory_limit_mib, Some(8192));
+
+        // Partial limit (memory-only) leaves max_cpus unset.
+        let mem_only = AppSnapshotProfile {
+            max_cpus: None,
+            boot_memory_limit_mib: Some(4096),
+            ..profile
+        };
+        let mut reloaded_mem_only = build_builder_box_options(&mem_only, &opts, None, None);
+        reloaded_mem_only.advanced.boot_memory_limit_mib = None;
+        builder_boot_limits(&mem_only)
+            .expect("mem-only BootLimits")
+            .apply(&mut reloaded_mem_only, 256)
+            .expect("apply mem-only BootLimits");
+        assert_eq!(reloaded_mem_only.max_cpus, None);
+        assert_eq!(reloaded_mem_only.advanced.boot_memory_limit_mib, Some(4096));
+    }
+
     #[tokio::test]
-    async fn default_runtime_backend_returns_unsupported() {
-        struct StubBackend;
+    async fn create_once_cell_prepares_lazily_and_fails_open() {
+        let cfg = AppSnapshotConfig {
+            enabled: true,
+            dir: None,
+            profiles: vec![base_profile("alpine:latest")],
+            ..Default::default()
+        };
 
-        #[async_trait::async_trait]
-        impl RuntimeBackend for StubBackend {
-            async fn create(
-                &self,
-                _options: crate::CreateBoxOptions,
-                _name: Option<String>,
-            ) -> BoxliteResult<crate::litebox::LiteBox> {
-                unimplemented!()
-            }
-            async fn get_or_create(
-                &self,
-                _options: crate::CreateBoxOptions,
-                _name: Option<String>,
-            ) -> BoxliteResult<(crate::litebox::LiteBox, bool)> {
-                unimplemented!()
-            }
-            async fn get(
-                &self,
-                _id_or_name: &str,
-            ) -> BoxliteResult<Option<crate::litebox::LiteBox>> {
-                unimplemented!()
-            }
-            async fn get_info(
-                &self,
-                _id_or_name: &str,
-            ) -> BoxliteResult<Option<crate::runtime::types::BoxInfo>> {
-                unimplemented!()
-            }
-            async fn list_info(&self) -> BoxliteResult<Vec<crate::runtime::types::BoxInfo>> {
-                unimplemented!()
-            }
-            async fn exists(&self, _id_or_name: &str) -> BoxliteResult<bool> {
-                unimplemented!()
-            }
-            async fn metrics(&self) -> BoxliteResult<crate::metrics::RuntimeMetrics> {
-                unimplemented!()
-            }
-            async fn remove(&self, _id_or_name: &str, _force: bool) -> BoxliteResult<()> {
-                unimplemented!()
-            }
-            async fn shutdown(&self, _timeout: Option<i32>) -> BoxliteResult<()> {
-                unimplemented!()
-            }
+        // Constructing a runtime does not run preparation.
+        let (rt, _dir) = make_runtime(Some(cfg.clone()), ExperimentalFeatures::default());
+        assert!(!rt.app_snapshot_prepared_initialized());
+
+        // Concurrent `create()` callers coalesce onto a single OnceCell init
+        // and fail-open without blocking box creation.
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let rt_clone = Arc::clone(&rt);
+            handles.push(tokio::spawn(async move {
+                rt_clone
+                    .create(
+                        BoxOptions {
+                            rootfs: RootfsSpec::Image("alpine:latest".into()),
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .await
+                    .expect("create must succeed fail-open")
+            }));
         }
+        for handle in handles {
+            let _ = handle.await.expect("join create");
+        }
+        assert!(rt.app_snapshot_prepared_initialized());
 
-        let err = StubBackend
-            .prepare_app_snapshots(PrepareAppSnapshotsOptions::default())
+        // Disabled config leaves OnceCell untouched even after `create()`.
+        let (rt_disabled, _d2) = make_runtime(None, ExperimentalFeatures::default());
+        let _ = rt_disabled
+            .create(
+                BoxOptions {
+                    rootfs: RootfsSpec::Image("alpine:latest".into()),
+                    ..Default::default()
+                },
+                None,
+            )
             .await
-            .expect_err("default backend must return Unsupported");
-        assert!(matches!(err, BoxliteError::Unsupported(_)), "{err:?}");
+            .expect("create disabled");
+        assert!(!rt_disabled.app_snapshot_prepared_initialized());
+
+        // Direct call on a cancelled runtime returns immediately (fail-open).
+        let (rt_cancelled, _d3) = make_runtime(Some(cfg), ExperimentalFeatures::default());
+        rt_cancelled.shutdown_token.cancel();
+        prepare_configured_profiles_fail_open(&rt_cancelled).await;
     }
 
     #[test]
@@ -1566,15 +1759,16 @@ mod tests {
                 base_profile("alpine"),
                 base_profile("docker.io/library/alpine:latest"),
             ],
+            ..Default::default()
         };
-        let err = RuntimeImpl::initialize(
+        let err = RuntimeImpl::initialize_with_app_snapshots_for_test(
             BoxliteOptions {
                 home_dir: dir.path().to_path_buf(),
                 image_registries: vec![],
-                app_snapshots: Some(cfg),
                 ..Default::default()
             },
             ExperimentalFeatures::default(),
+            Some(cfg),
         )
         .expect_err("duplicate profiles must fail initialize");
         assert!(matches!(err, BoxliteError::Config(_)), "{err:?}");

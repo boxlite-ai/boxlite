@@ -10,7 +10,6 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use crate::runtime::advanced_options::AdvancedBoxOptions;
-use crate::runtime::app_snapshot::AppSnapshotConfig;
 use crate::runtime::constants::vm_defaults::MAX_CPUS;
 use std::fmt;
 
@@ -56,12 +55,6 @@ pub struct BoxliteOptions {
     /// and `NO_PROXY` from the process environment. Box traffic never uses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_registry_proxy: Option<ImageRegistryProxy>,
-    /// Application snapshot pre-configuration.
-    ///
-    /// Sole configuration entry point for application snapshots. `None` (default)
-    /// disables application snapshots.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub app_snapshots: Option<AppSnapshotConfig>,
 }
 
 /// Proxy settings for the registry requests made while pulling images.
@@ -223,7 +216,6 @@ impl Default for BoxliteOptions {
             home_dir: default_home_dir(),
             image_registries: Vec::new(),
             image_registry_proxy: None,
-            app_snapshots: None,
         }
     }
 }

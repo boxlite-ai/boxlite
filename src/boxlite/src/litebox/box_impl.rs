@@ -488,8 +488,11 @@ impl BoxImpl {
         not(all(feature = "native", target_os = "linux", target_arch = "x86_64")),
         allow(dead_code)
     )]
-    pub(crate) async fn start_cold_without_app_snapshot(&self) -> BoxliteResult<()> {
-        self.start_with_mode(None, true).await
+    pub(crate) async fn start_cold_without_app_snapshot(
+        &self,
+        limits: Option<super::state::BootLimits>,
+    ) -> BoxliteResult<()> {
+        self.start_with_mode(limits, true).await
     }
 
     async fn start_with_mode(

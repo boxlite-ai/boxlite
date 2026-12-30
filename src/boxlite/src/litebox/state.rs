@@ -485,7 +485,7 @@ pub(crate) struct BootLimits {
 }
 
 impl BootLimits {
-    pub(super) fn apply(
+    pub(crate) fn apply(
         self,
         options: &mut crate::BoxOptions,
         current_mib: u32,

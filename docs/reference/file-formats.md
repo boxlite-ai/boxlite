@@ -29,7 +29,7 @@ BoxLite keeps boxes, images, and its database under its home directory, `~/.boxl
 │       └── .complete         # BoxLite version and build profile on separate lines
 ├── bases/                     # Immutable clone bases and guest rootfs cache
 ├── app-snapshots/             # Application snapshot templates (default root), mode 0700
-│   ├── .{key}.lock            # Cross-process flock lock for explicit preparation
+│   ├── .{key}.lock            # Cross-process flock lock for lazy pre-warming
 │   ├── roots/                 # Immutable per-generation directories, mode 0700
 │   │   └── {key}-{gen_uuid}/  # Isolated per-generation directory, mode 0700
 │   │       ├── root.qcow2     # mode 0400, template container COW disk
@@ -87,15 +87,14 @@ local data directory: `~/Library/Application Support` on macOS, `~/.local/share`
 
 ## Application snapshot templates
 
-When application snapshots are enabled (see
-[Configuration](configuration.md#app_snapshots)), templates are published
-exclusively by explicit
-`BoxliteRuntime::prepare_app_snapshots()` or
-`BoxliteRuntime::prepare_app_snapshots_with_options(...)` calls (using the
+When application snapshots are enabled via the internal `BOXLITE_APP_SNAPSHOTS`
+environment variable (see
+[Configuration](configuration.md#boxlite_app_snapshots)), templates are published
+exclusively during lazy pre-warming on the runtime's first `create()` / `get_or_create()` call via `tokio::sync::OnceCell` (using the
 built-in embedded kernel and initramfs by default, or an optional ELF kernel
-override via `PrepareAppSnapshotsOptions::with_kernel(...)`) and stored under
+override from `kernel` or `BOXLITE_NATIVE_KERNEL_PATH`) and stored under
 `{BOXLITE_HOME}/app-snapshots` by default, or under
-the absolute path set in `AppSnapshotConfig.dir`. Regular box startup opens published templates
+the absolute path set in `dir` (`<app_snapshots_dir>`). Regular box startup opens published templates
 read-only and never acquires `.{key}.lock` or writes to this directory.
 
 Each template directory is named `app-v1-<sha256[..32]>` and created with mode
@@ -105,9 +104,10 @@ non-symlink directories with no group or other access (`mode & 0o077 == 0`,
 created as `0700`) and, on Unix, owned by the current effective UID
 (`uid == geteuid()`). This ownership and permission check applies only to
 BoxLite's private template directories and files, never to shared parent
-directories such as `/tmp`. The key hashes the effective boot, image, resource, `nested_virtualization`,
-environment (`RUST_LOG`, `RUST_BACKTRACE`, `isolate_mounts`), and `warmup_cmd`
-inputs; `warmup_timeout_secs`, `options.volumes`, `options.env`, and
+directories such as `/tmp`. The key hashes the effective boot, image, resource (including `max_cpus` and the
+hotplug memory ceiling derived from `boot_memory_limit_mib`),
+`nested_virtualization`, environment (`RUST_LOG`, `RUST_BACKTRACE`,
+`isolate_mounts`), and `warmup_cmd` inputs; `warmup_timeout_secs`, `options.volumes`, `options.env`, and
 `outbound_policy` are excluded from the key. Dynamic volumes are appended as
 extra `fs_shares` exports (`uservol0..N`) during `AggregateFs::restore`
 (`rebind_root == true`), and dynamic volumes and `env` are applied after
@@ -116,7 +116,7 @@ restore via `Container.PostRestore` (merged `env` applies to post-restore
 Changing `warmup_cmd` produces a new key directory while leaving existing
 templates and `roots/` generation directories intact.
 
-Concurrent preparation calls for the same key serialize on `.{key}.lock` (an
+Concurrent pre-warming runs for the same key serialize on `.{key}.lock` (an
 in-process mutex plus cross-process `flock`) and double-check template validity
 after acquiring the lock, reusing a valid template published by another caller
 instead of rebuilding.

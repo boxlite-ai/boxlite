@@ -65,7 +65,7 @@ pub mod dirs {
     pub const CHECKPOINT_DIR: &str = "checkpoint";
 
     /// Subdirectory for published application snapshot templates.
-    pub const APP_SNAPSHOTS_DIR: &str = "app-snapshots";
+    pub(crate) const APP_SNAPSHOTS_DIR: &str = "app-snapshots";
 }
 
 /// Configuration for filesystem layout behavior.
@@ -262,7 +262,7 @@ impl FilesystemLayout {
     }
 
     /// Default root directory for published application snapshot templates: ~/.boxlite/app-snapshots
-    pub fn app_snapshots_dir(&self) -> PathBuf {
+    pub(crate) fn app_snapshots_dir(&self) -> PathBuf {
         self.home_dir.join(dirs::APP_SNAPSHOTS_DIR)
     }
 

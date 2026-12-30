@@ -234,23 +234,23 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
             .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
             (None, vm, ctx)
         } else if let Some(base_disk) = inputs.container_base_disk.as_ref() {
-            let matched_profile = (!inputs.skip_app_snapshot)
-                .then(|| {
-                    super::snapshot_template::find_eligible_app_snapshot_profile(
-                        inputs.runtime.app_snapshots(),
-                        inputs.runtime.app_snapshot_search_registries(),
-                        &box_id,
-                        &instance_spec,
-                        &inputs.options,
-                        inputs.outbound_policy.as_ref(),
-                        &rootfs_init,
-                        inputs.reuse_rootfs,
-                        inputs.auto_start,
-                        declared_mounts_eligible,
-                    )
-                })
-                .flatten();
-            let outcome = if let Some(matched_profile) = matched_profile {
+            let candidate_profiles = if !inputs.skip_app_snapshot {
+                super::snapshot_template::find_eligible_app_snapshot_profiles(
+                    inputs.runtime.app_snapshots(),
+                    inputs.runtime.app_snapshot_search_registries(),
+                    &box_id,
+                    &instance_spec,
+                    &inputs.options,
+                    inputs.outbound_policy.as_ref(),
+                    &rootfs_init,
+                    inputs.reuse_rootfs,
+                    inputs.auto_start,
+                    declared_mounts_eligible,
+                )
+            } else {
+                Vec::new()
+            };
+            let outcome = if !candidate_profiles.is_empty() {
                 spawn_with_app_snapshot(
                     &ctx,
                     &box_id,
@@ -259,7 +259,7 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
                     &mut instance_spec,
                     &inputs,
                     &container_mounts,
-                    matched_profile.warmup_cmd.clone(),
+                    &candidate_profiles,
                 )
                 .await?
             } else {
@@ -2168,41 +2168,12 @@ async fn spawn_with_app_snapshot(
     instance_spec: &mut InstanceSpec,
     inputs: &VmmSpawnInputs,
     container_mounts: &[ContainerMount],
-    warmup_cmd: Option<Vec<String>>,
+    candidate_profiles: &[&crate::runtime::app_snapshot::AppSnapshotProfile],
 ) -> BoxliteResult<AppSpawnOutcome> {
     let template_root = inputs
         .runtime
         .app_snapshots()
         .template_root(&inputs.runtime.layout);
-
-    let key = match compute_app_template_key(
-        base_disk,
-        instance_spec,
-        inputs,
-        warmup_cmd,
-        #[cfg(test)]
-        None,
-    )
-    .await
-    {
-        Ok(key) => key,
-        Err(err) => {
-            tracing::warn!(
-                box_id = %box_id,
-                error = %err,
-                "Failed to compute app snapshot template key; falling back to cold boot"
-            );
-            return spawn_cold_from_base_disk(
-                ctx,
-                box_id,
-                task_name,
-                base_disk,
-                instance_spec,
-                inputs,
-            )
-            .await;
-        }
-    };
 
     let spawn = AppSpawnContext {
         ctx,
@@ -2210,39 +2181,69 @@ async fn spawn_with_app_snapshot(
         base_disk,
         inputs,
     };
-    let template_dir = template_root.join(&key);
-    if let Some(validated) = super::snapshot_template::validate_app_template_dir(
-        &template_root,
-        &template_dir,
-        &key,
-        &base_disk.base_disk_path,
-    ) {
-        return match try_restore_from_app_template(
-            &spawn,
-            &template_root,
-            &template_dir,
-            &validated.meta,
-            &validated.checkpoint_files,
+    let mut seen_warmup_cmds: Vec<&Option<Vec<String>>> = Vec::new();
+    for profile in candidate_profiles {
+        if seen_warmup_cmds.contains(&&profile.warmup_cmd) {
+            continue;
+        }
+        seen_warmup_cmds.push(&profile.warmup_cmd);
+
+        let key = match compute_app_template_key(
+            base_disk,
             instance_spec,
-            container_mounts,
+            inputs,
+            profile.warmup_cmd.clone(),
+            #[cfg(test)]
+            None,
         )
         .await
         {
-            Ok(outcome) => Ok(outcome),
-            Err(RestoreFailure::CanFallback(err)) => {
-                fallback_from_failed_restore(&spawn, task_name, &key, &err, instance_spec).await
-            }
-            Err(RestoreFailure::PostRestoreFailed(err)) => {
+            Ok(key) => key,
+            Err(err) => {
                 tracing::warn!(
-                    box_id = %spawn.box_id,
-                    key = %key,
+                    box_id = %box_id,
+                    profile_image = %profile.image,
                     error = %err,
-                    "App-level snapshot PostRestore failed with writable host mounts; aborting without cold-boot fallback"
+                    "Failed to compute app snapshot template key; trying next candidate"
                 );
-                Err(err)
+                continue;
             }
-            Err(RestoreFailure::StopFailed(err)) => Err(err),
         };
+
+        let template_dir = template_root.join(&key);
+        if let Some(validated) = super::snapshot_template::validate_app_template_dir(
+            &template_root,
+            &template_dir,
+            &key,
+            &base_disk.base_disk_path,
+        ) {
+            return match try_restore_from_app_template(
+                &spawn,
+                &template_root,
+                &template_dir,
+                &validated.meta,
+                &validated.checkpoint_files,
+                instance_spec,
+                container_mounts,
+            )
+            .await
+            {
+                Ok(outcome) => Ok(outcome),
+                Err(RestoreFailure::CanFallback(err)) => {
+                    fallback_from_failed_restore(&spawn, task_name, &key, &err, instance_spec).await
+                }
+                Err(RestoreFailure::PostRestoreFailed(err)) => {
+                    tracing::warn!(
+                        box_id = %spawn.box_id,
+                        key = %key,
+                        error = %err,
+                        "App-level snapshot PostRestore failed with writable host mounts; aborting without cold-boot fallback"
+                    );
+                    Err(err)
+                }
+                Err(RestoreFailure::StopFailed(err)) => Err(err),
+            };
+        }
     }
 
     spawn_cold_from_base_disk(ctx, box_id, task_name, base_disk, instance_spec, inputs).await

@@ -149,16 +149,21 @@ guest.
 
 ## Application-level snapshot fast create
 
-On Linux x86_64 with the Native VMM, BoxLite supports an explicit-prepare,
-read-only-hit fast-create model. Callers explicitly pre-warm templates via
-`runtime.prepare_app_snapshots()` (or `runtime.prepare_app_snapshots_with_options(...)`
-to pass custom `SecurityOptions` or an optional `CustomKernel` ELF override).
-Subsequent matching boxes (`start()`) read the published template and
+On Linux x86_64 with the Native VMM, BoxLite supports lazy template
+pre-warming and read-only-hit fast-create driven by the internal
+`BOXLITE_APP_SNAPSHOTS` environment variable. `BoxliteRuntime::new()` only
+parses and validates the configuration and template directory path (without
+pulling images, booting VMs, building templates, or spawning extra threads).
+On the runtime's first `create()` or `get_or_create()` call, a
+`tokio::sync::OnceCell` lazily pre-warms all configured profiles and atomically
+publishes templates under `<app_snapshots_dir>/<key>/meta.json` before
+returning. Concurrent initial `create()` calls coalesce onto that single
+initialization. Matching boxes (`start()`) then read the published template and
 fast-restore instead of running a full cold boot. Creating a box (`create()`)
 only persists it in `Configured` state; template lookup and restore happen
 during startup.
 
-When a matching template is absent or preparation has not succeeded, regular
+When a matching template is absent or pre-warming has not succeeded, regular
 boxes perform a plain cold boot directly—they never run `warmup_cmd`, never
 acquire a template creation lock, and never implicitly capture a template.
 
@@ -168,11 +173,12 @@ A regular box is eligible for read-only application-level snapshot restore
 when all of the following hold:
 
 - Linux x86_64 host running with the `native` feature and `VmmKind::Native`.
-- Application snapshots enabled via `BoxliteOptions.app_snapshots` (see
-  [Configuration](../reference/configuration.md#app_snapshots)), with a unique
-  exact match against one configured `AppSnapshotProfile` (`image`, `cpus`,
-  `memory_mib`, `disk_size_gb`, `network_enabled`, and
-  `nested_virtualization`).
+- Application snapshots enabled via `BOXLITE_APP_SNAPSHOTS` (see
+  [Configuration](../reference/configuration.md#boxlite_app_snapshots)), matching
+  a configured profile on `image` (exact, normalized OCI reference, or
+  same-repository `@sha256:` candidate verified through the 32-field template
+  key), `cpus`, `memory_mib`, `disk_size_gb`, `max_cpus`,
+  `boot_memory_limit_mib`, `network_enabled`, and `nested_virtualization`.
 - Built-in pinned ELF64 kernel and uncompressed `newc` cpio initramfs embedded
   in `boxlite-shim` (or an optional direct-boot ELF override via
   `options.advanced.kernel` with `KernelFormat::Elf`), with no guest rootfs
@@ -208,95 +214,94 @@ when all of the following hold:
 
 Boxes that do not satisfy these conditions follow the standard cold-boot path.
 
-### Configuration and explicit preparation
+### Configuration and lazy pre-warming
 
-Configure fixed profiles via `BoxliteOptions.app_snapshots` (or in the CLI
-`--config` file). Every profile requires `image`, `cpus`, and `memory_mib`;
-`disk_size_gb` matches strictly (`None` matches only `None`), and
-`network_enabled` and `nested_virtualization` default to `false`.
+Configure fixed profiles via the internal `BOXLITE_APP_SNAPSHOTS` JSON
+environment variable. Every profile requires `image`, `cpus`, and `memory_mib`;
+`disk_size_gb`, `max_cpus`, and `boot_memory_limit_mib` match strictly (`None`
+matches only `None`). Multiple profiles sharing the same base spec can coexist
+with distinct `(max_cpus, boot_memory_limit_mib)` boot limits.
 
 By default, templates are stored in `{BOXLITE_HOME}/app-snapshots`. Set `dir`
-to an absolute path to store them elsewhere.
+to an absolute path to store them elsewhere. Leave `kernel` as `null` to use
+the built-in embedded kernel and initramfs, or to inherit a trimmed non-empty
+`BOXLITE_NATIVE_KERNEL_PATH` from the process environment when present. Set
+`security_enabled` to `true` (default) for full jailer defaults, or `false`
+in environments without bubblewrap permissions.
 
-When `app_snapshots.enabled` is `true`, call `prepare_app_snapshots()` to use
-the built-in embedded kernel and initramfs (no `CustomKernel` feature needed),
-or call `prepare_app_snapshots_with_options(...)` to pass `SecurityOptions` or
-an optional ELF kernel override via `.with_kernel(...)` (requiring
-`ExperimentalFeature::CustomKernel`):
-
-```rust
-use boxlite::{
-    AppSnapshotConfig, AppSnapshotProfile, BoxliteOptions, PrepareAppSnapshotsOptions,
-    SecurityOptions, BoxliteRuntime,
-};
-
-let opts = BoxliteOptions {
-    app_snapshots: Some(AppSnapshotConfig {
-        enabled: true,
-        dir: None,
-        profiles: vec![AppSnapshotProfile {
-            image: "python:3.12-slim".into(),
-            cpus: 1.0,
-            memory_mib: 1024,
-            disk_size_gb: None,
-            network_enabled: false,
-            nested_virtualization: false,
-            warmup_cmd: Some(vec!["python3".into(), "-c".into(), "import json".into()]),
-            warmup_timeout_secs: Some(30),
-        }],
-    }),
-    ..Default::default()
-};
-
-let runtime = BoxliteRuntime::new(opts)?;
-
-// Uses the built-in kernel and initramfs by default; call `.with_kernel(...)`
-// only when overriding with a custom ELF kernel.
-let prepared = runtime
-    .prepare_app_snapshots_with_options(
-        PrepareAppSnapshotsOptions::default()
-            .with_security(SecurityOptions::default()),
-    )
-    .await?;
-
-for entry in prepared {
-    println!("{} -> {} (reused={})", entry.image, entry.key, entry.reused);
+```json
+{
+  "enabled": true,
+  "dir": null,
+  "kernel": null,
+  "security_enabled": true,
+  "profiles": [
+    {
+      "image": "ghcr.io/boxlite-ai/boxlite-agent-node:v0.1.0",
+      "cpus": 1,
+      "memory_mib": 256,
+      "disk_size_gb": 10,
+      "max_cpus": 4,
+      "boot_memory_limit_mib": 8192,
+      "network_enabled": true,
+      "nested_virtualization": false,
+      "warmup_cmd": null,
+      "warmup_timeout_secs": 60
+    }
+  ]
 }
 ```
 
-On local runtimes, `prepare_app_snapshots()` and
-`prepare_app_snapshots_with_options(...)` return `Ok(Vec::new())` when
-`app_snapshots.enabled` is `false`, and return `BoxliteError::Unsupported` only
-when `app_snapshots.enabled` is `true` on non-Linux-x86_64 hosts or builds
-without the `native` feature. REST runtimes always return
-`BoxliteError::Unsupported`. When enabled on local Linux x86_64 native runtimes,
-omitting `with_kernel(...)` uses the built-in embedded kernel and initramfs
-(anchored by the `boxlite-shim` fingerprint); supplying a kernel path checks
-`ExperimentalFeature::CustomKernel`, `KernelOptions::sanitize()`, and the
-`\x7fELF` magic header.
+Parsing and pre-warming are fail-open:
 
-### Prepare and hit restore flow
+- Invalid JSON or failed field/directory validation logs `tracing::warn!` and
+  disables application snapshots without failing `BoxliteRuntime::new()`.
+- On non-Linux-x86_64 hosts or builds without the `native` feature, pre-warming
+  logs and returns without blocking runtime initialization or box creation.
+- When `BOXLITE_APP_SNAPSHOTS` is valid and enabled, `BoxliteRuntime::new()`
+  validates the template directory path and stores the configuration without
+  pulling images, booting VMs, building templates, or spawning threads.
+- On the first `create()` or `get_or_create()` call, `tokio::sync::OnceCell`
+  runs sequential pre-warming for all configured profiles once per runtime.
+  Concurrent initial calls wait on the same initialization; subsequent calls
+  skip initialization immediately.
+- Before completing initialization, BoxLite checks `shutdown_token` between
+  profiles and drains pending rollback cleanup so any failed builder box is
+  completely torn down. Once initialization completes, every successfully
+  prepared template is atomically published at
+  `<app_snapshots_dir>/<key>/meta.json`.
+- Per-profile success (new or reused) is logged via `tracing::info!` (with
+  `image`, `key`, `reused`, and `template_dir`). Per-profile failures log
+  `tracing::warn!` and continue pre-warming remaining profiles without blocking
+  regular cold boots.
+- Supplying a custom kernel path (via `kernel` or `BOXLITE_NATIVE_KERNEL_PATH`)
+  checks `ExperimentalFeature::CustomKernel`, `KernelOptions::sanitize()`, and
+  the `\x7fELF` magic header; omitting it uses the built-in embedded kernel and
+  initramfs anchored by the `boxlite-shim` fingerprint.
 
-1. **Explicit preparation (`prepare_app_snapshots*()`):**
-   - For each profile, BoxLite pins the image manifest digest and computes the
-     deterministic template key (`app-v1-<sha256[..32]>`), which includes
-     `warmup_cmd` (and excludes `warmup_timeout_secs`). For the default
-     built-in kernel and initramfs, the `boxlite-shim` binary fingerprint
-     anchors both embedded assets without requiring a separate guest rootfs
-     disk.
+### Pre-warm and hit restore flow
+
+1. **Lazy pre-warming (`BOXLITE_APP_SNAPSHOTS`):**
+   - For each profile, BoxLite pins the image manifest digest, applies
+     `profile.max_cpus` and `profile.boot_memory_limit_mib` to the builder
+     options, and computes the deterministic 32-field template key
+     (`app-v1-<sha256[..32]>`), which includes `max_cpus`, the derived hotplug
+     memory ceiling, and `warmup_cmd` (and excludes `warmup_timeout_secs`). For
+     the default built-in kernel and initramfs, the `boxlite-shim` binary
+     fingerprint anchors both embedded assets without requiring a separate guest
+     rootfs disk.
    - BoxLite acquires the per-key in-process mutex and cross-process `flock`
      (`.{key}.lock`), then double-checks whether a valid template already
-     exists; if so, it returns `PreparedAppSnapshot { reused: true, .. }`
-     without spawning a builder box.
+     exists; if so, it logs `reused = true` without spawning a builder box.
    - On a template miss, BoxLite creates an isolated temporary builder box
      with `auto_delete: Some(0)`, `detach: false`, `inbound_network: Disabled`,
-     `vmm: Some(VmmKind::Native)`, the profile's fixed resources, and the
-     optional `kernel` override and `security` options, then cold-boots it
-     with application snapshot lookup skipped.
+     `vmm: Some(VmmKind::Native)`, the profile's fixed resources and boot
+     limits, and the optional `kernel` override and `security_enabled` setting,
+     then cold-boots it with application snapshot lookup skipped.
    - After verifying the resolved manifest digest matches the pinned digest,
      BoxLite runs `warmup_cmd` (if configured) under `warmup_timeout_secs`
-     (default `DEFAULT_WARMUP_TIMEOUT_SECS = 60`), making a best-effort kill on
-     timeout and failing preparation on timeout or non-zero exit.
+     (default `60`), making a best-effort kill on timeout and failing
+     preparation on timeout or non-zero exit.
    - Matching the full-memory checkpoint sequence, BoxLite resets the guest
      session (waiting `20 ms` to drain vsock) and runs
      `pause -> save -> copy disk.qcow2 -> resume` (10 s pause/resume timeouts,
@@ -317,7 +322,14 @@ omitting `with_kernel(...)` uses the built-in embedded kernel and initramfs
      scheduled for best-effort background teardown on future cancellation or
      panic.
 2. **Matching box hit (fast restore):**
-   - BoxLite computes the template key and validates `{key}/meta.json` along
+   - Requests carrying an `@sha256:` digest match same-repository tag profiles
+     as preflight candidates; during spawn, BoxLite computes the full 32-field
+     template key using the resolved `image_manifest_digest` for each matching
+     candidate profile (including exact `max_cpus` and `boot_memory_limit_mib`
+     boot limits) and hits only when all 32 fields match and the on-disk
+     template passes validation. Different digests or boot limits miss cleanly
+     and fall back to cold boot.
+   - BoxLite validates `{key}/meta.json` along
      with the exclusive generation directory `roots/{generation_dir}/` (real
      non-symlink directory, `mode & 0o077 == 0`, Unix `uid == geteuid()`) and
      its three immutable files (`root.qcow2`, `state`, and `memory`: regular
@@ -366,7 +378,7 @@ omitting `with_kernel(...)` uses the built-in embedded kernel and initramfs
      without falling back to cold boot so irreversible host writes are never
      re-executed.
    - **Post-bootstrap boundary:** `app_post_bootstrap` templates capture a
-     container whose PID 1 already started during preparation. Merged
+     container whose PID 1 already started during pre-warming. Merged
      `options.env` therefore applies to all subsequent `exec` invocations
      (including SSH workloads) and does not modify the already-running PID 1
      startup environment. Dynamic volumes are mounted before restore returns,
@@ -401,10 +413,10 @@ If `vm.stop()` fails after a readiness failure, BoxLite leaves the persistent
 disk intact and returns an error without attempting a cold-boot fallback
 (fail-closed).
 
-During explicit preparation, if `resume` fails after `pause` (or cannot
+During lazy pre-warming, if `resume` fails after `pause` (or cannot
 confirm the builder VM is running after an ambiguous pause), BoxLite fences
 the builder box as `Paused`, cleans up staging artifacts, tears down the
-builder box, and returns an error without publishing a template.
+builder box, and logs a warning without publishing a template.
 
 ### Multi-instance isolation
 

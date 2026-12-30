@@ -807,10 +807,13 @@ mod tests {
         use crate::runtime::constants::vm_defaults;
 
         let home = tempfile::tempdir().unwrap();
-        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
-            home_dir: home.path().join("runtime"),
-            image_registries: vec![],
-            app_snapshots: Some(AppSnapshotConfig {
+        let runtime = RuntimeImpl::new_for_test_with_app_snapshots(
+            BoxliteOptions {
+                home_dir: home.path().join("runtime"),
+                image_registries: vec![],
+                ..Default::default()
+            },
+            Some(AppSnapshotConfig {
                 enabled: true,
                 dir: None,
                 profiles: vec![AppSnapshotProfile {
@@ -818,14 +821,16 @@ mod tests {
                     cpus: f64::from(vm_defaults::DEFAULT_CPUS),
                     memory_mib: vm_defaults::DEFAULT_MEMORY_MIB,
                     disk_size_gb: None,
+                    max_cpus: None,
+                    boot_memory_limit_mib: None,
                     network_enabled: false,
                     nested_virtualization: false,
                     warmup_cmd: None,
                     warmup_timeout_secs: None,
                 }],
+                ..Default::default()
             }),
-            ..Default::default()
-        })
+        )
         .unwrap();
         let layout = BoxFilesystemLayout::new(
             home.path().join("box"),
@@ -902,10 +907,13 @@ mod tests {
             "nested box must not match non-nested profile"
         );
         let nested_home = tempfile::tempdir().unwrap();
-        let nested_runtime = RuntimeImpl::new_for_test(BoxliteOptions {
-            home_dir: nested_home.path().join("runtime"),
-            image_registries: vec![],
-            app_snapshots: Some(AppSnapshotConfig {
+        let nested_runtime = RuntimeImpl::new_for_test_with_app_snapshots(
+            BoxliteOptions {
+                home_dir: nested_home.path().join("runtime"),
+                image_registries: vec![],
+                ..Default::default()
+            },
+            Some(AppSnapshotConfig {
                 enabled: true,
                 dir: None,
                 profiles: vec![AppSnapshotProfile {
@@ -913,14 +921,16 @@ mod tests {
                     cpus: f64::from(vm_defaults::DEFAULT_CPUS),
                     memory_mib: vm_defaults::DEFAULT_MEMORY_MIB,
                     disk_size_gb: None,
+                    max_cpus: None,
+                    boot_memory_limit_mib: None,
                     network_enabled: false,
                     nested_virtualization: true,
                     warmup_cmd: None,
                     warmup_timeout_secs: None,
                 }],
+                ..Default::default()
             }),
-            ..Default::default()
-        })
+        )
         .unwrap();
         let mut nested_ctx = base_ctx();
         nested_ctx.runtime = std::sync::Arc::clone(&nested_runtime);
@@ -933,6 +943,54 @@ mod tests {
             app_snapshot_preflight_eligible_core(&nested_ctx),
             "nested box must pass preflight when matching nested profile"
         );
+
+        // Same-repo `@sha256:` pinned request passes preflight for a tag profile.
+        let mut pinned_same_repo = base_ctx();
+        pinned_same_repo.config.options.rootfs = RootfsSpec::Image(
+            "docker.io/library/alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+        );
+        assert!(app_snapshot_preflight_eligible_core(&pinned_same_repo));
+
+        let mut pinned_other_repo = base_ctx();
+        pinned_other_repo.config.options.rootfs = RootfsSpec::Image(
+            "docker.io/library/busybox@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+        );
+        assert!(!app_snapshot_preflight_eligible_core(&pinned_other_repo));
+
+        // BootLimits must match strictly: profile with None/None rejects Some(_),
+        // while profile with matching limits passes preflight.
+        let limits_home = tempfile::tempdir().unwrap();
+        let limits_runtime = RuntimeImpl::new_for_test_with_app_snapshots(
+            BoxliteOptions {
+                home_dir: limits_home.path().join("runtime"),
+                image_registries: vec![],
+                ..Default::default()
+            },
+            Some(AppSnapshotConfig {
+                enabled: true,
+                dir: None,
+                profiles: vec![AppSnapshotProfile {
+                    image: "alpine:latest".into(),
+                    cpus: f64::from(vm_defaults::DEFAULT_CPUS),
+                    memory_mib: vm_defaults::DEFAULT_MEMORY_MIB,
+                    disk_size_gb: None,
+                    max_cpus: Some(4),
+                    boot_memory_limit_mib: Some(2048),
+                    network_enabled: false,
+                    nested_virtualization: false,
+                    warmup_cmd: None,
+                    warmup_timeout_secs: None,
+                }],
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let mut limits_ctx = base_ctx();
+        limits_ctx.runtime = limits_runtime;
+        assert!(!app_snapshot_preflight_eligible_core(&limits_ctx));
+        limits_ctx.config.options.max_cpus = Some(4);
+        limits_ctx.config.options.advanced.boot_memory_limit_mib = Some(2048);
+        assert!(app_snapshot_preflight_eligible_core(&limits_ctx));
 
         let mut with_outbound = base_ctx();
         with_outbound.outbound_policy =

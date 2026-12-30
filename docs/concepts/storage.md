@@ -79,8 +79,11 @@ boxes/{box-id}/disks/disk.qcow2                     # Per-box writable COW layer
 ```
 
 - The immutable intermediate layer `app-snapshots/roots/{key}-{gen_uuid}/root.qcow2`
-  is captured and published only by explicit template preparation
-  (`prepare_app_snapshots*()`). After a temporary builder box completes cold
+  is captured and published only by lazy template pre-warming on the runtime's
+  first `create()` / `get_or_create()` call, configured via
+  `BOXLITE_APP_SNAPSHOTS` (see
+  [Configuration](../reference/configuration.md#boxlite_app_snapshots)). After a
+  temporary builder box completes cold
   boot and any configured `warmup_cmd` succeeds, BoxLite resets the guest
   session (20 ms drain) and runs `pause -> save -> copy disk.qcow2 -> resume`
   (copying the builder's `disk.qcow2` to a staging file in the builder's temp

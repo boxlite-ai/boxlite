@@ -1,5 +1,5 @@
 pub mod advanced_options;
-pub mod app_snapshot;
+pub(crate) mod app_snapshot;
 pub mod auth;
 pub(crate) mod backend;
 pub mod checkpoints;
