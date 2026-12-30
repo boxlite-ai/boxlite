@@ -244,6 +244,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
     // Scheduling uses its own repository connection. Resolve candidates before
     // opening the transaction, then recheck the chosen runner under its lock.
     let candidates: string[] = []
+    let busy: string[] = []
     if (!row.activeJobId && !row.runnerId && row.state === State.PENDING_IMPORT && row.box) {
       let runners = await this.runnerService.findAvailableRunners(migrationTargets(row.box))
       if (runners.length > 1) {
@@ -251,9 +252,11 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
           this.dataSource.manager,
           runners.map((runner) => runner.id),
         )
-        // Keep probes eligible when every destination is busy. Admission rechecks capacity.
         const available = runners.filter((runner) => !full.has(runner.id))
-        if (available.length) runners = available
+        if (available.length) {
+          busy = runners.map((runner) => runner.id).filter((id) => full.has(id))
+          runners = available
+        }
       }
       const preferred = await this.chooseTarget(row, runners)
       if (preferred) candidates = [preferred, ...runners.map((r) => r.id).filter((id) => id !== preferred)]
@@ -275,7 +278,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
         await em.update(BoxMigration, m.boxId, { checkedAt: m.checkedAt, blockReason: m.blockReason })
         return { receipt }
       }
-      const action = await this.nextAction(em, m, box, undisturbed, candidates, bindings)
+      const action = await this.nextAction(em, m, box, undisturbed, { candidates, busy }, bindings)
       if (!action && m.state === State.PENDING_ROLLBACK && !m.arcPath && !m.runnerId) {
         await em.delete(BoxMigration, m.boxId)
         return
@@ -310,7 +313,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
     m: BoxMigration,
     box: Box,
     undisturbed: boolean,
-    candidates: string[],
+    { candidates, busy }: { candidates: string[]; busy: string[] },
     bindings: MigrationBindings | string | undefined,
   ): Promise<Dispatch | null> {
     const ref = {
@@ -386,7 +389,12 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
     let probe = false
     let expiresAt: number | undefined
     if (!m.runnerId && (m.archive.requiresAgents || m.archive.requiresImage || bindings) && candidates.length) {
-      const check = await migrationAgentTarget(em, box.id, candidates, m.archive.exportJobId, bindings)
+      let check = await migrationAgentTarget(em, box.id, candidates, m.archive.exportJobId, bindings)
+      // A busy Runner can still verify its bindings while free targets are in backoff.
+      if (check.state === 'wait' && busy.length) {
+        const other = await migrationAgentTarget(em, box.id, busy, m.archive.exportJobId, bindings)
+        if (other.state !== 'wait' || other.reason !== AGENT_BLOCK) check = other
+      }
       m.blockReason = check.reason
       if (check.state === 'wait') return null
       pinned = check.id

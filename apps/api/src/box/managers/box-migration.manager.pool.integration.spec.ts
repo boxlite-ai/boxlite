@@ -856,6 +856,27 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
       })
     })
 
+    it('probes a full target when the free target failed its readiness check', async () => {
+      const manager = makeManager({ maxConcurrentMigrationsPerRunner: 1 })
+      await exportBox(manager, await parked('busy'))
+      await manager.submitMigrationJobs()
+      const runners = dataSource.getRepository(Runner)
+      const target = await runners.findOneByOrFail({ id: targetRunnerId })
+      const alternative = '00000000-0000-4000-8000-00000000000c'
+      await runners.insert({ ...target, id: alternative, name: alternative, apiKey: alternative })
+      const box = await parked('checks')
+      await exportBox(manager, box, true)
+      await manager.submitMigrationJobs()
+      const probe = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX, resourceId: box.id })
+      expect(probe.runnerId).toBe(alternative)
+      await jobs.update(probe.id, { status: JobStatus.FAILED, completedAt: new Date() })
+      await manager.submitMigrationJobs()
+      const next = await jobs.findOneBy({ resourceId: box.id, status: JobStatus.PENDING })
+      expect(next?.runnerId).toBe(targetRunnerId)
+      expect(next?.getPayload().checkAgentsFor).toBeTruthy()
+      expect(await migrations.findOneBy({ boxId: box.id })).toMatchObject({ runnerId: null, targetSequence: 0 })
+    })
+
     it('keeps a retry pinned while another import uses its slot and still dispatches probes', async () => {
       const manager = makeManager({ maxConcurrentMigrationsPerRunner: 1 })
       const runningBox = await running()
