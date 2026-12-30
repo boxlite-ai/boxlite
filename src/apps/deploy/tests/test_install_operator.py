@@ -9,9 +9,48 @@ from unittest import TestCase
 from unittest.mock import patch
 import zipfile
 
-from ci import install_operator as installer, manual_inputs, ops_bundle as bundle, ultra_tag
+from ci import install_local, install_operator as installer, manual_inputs, ops_bundle as bundle, ultra_tag
 
 ROOT = Path(__file__).resolve().parents[4]
+
+
+class MacLauncherPath(TestCase):
+    def test_lookup_prefers_builtin_tools_then_absolute_caller_directories(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        sdk = home / "custom SDK"
+        sdk.mkdir()
+        for name, body in (("cpctrl-test-sdk", "echo found"), ("true", "exit 1")):
+            command = sdk / name
+            command.write_text(f"#!/bin/sh\n{body}\n")
+            command.chmod(0o700)
+        binding = home / ".boxlite-cpctrl/operator.json"
+        binding.parent.mkdir()
+        binding.write_text('{"project":"example-ultra"}')
+        loader = b"""
+import os, subprocess
+def portable(*args):
+    return {}, {}, ''
+def run(*args):
+    print(os.environ['PATH'], flush=True)
+    subprocess.run(['true'], check=True)
+    subprocess.run(['cpctrl-test-sdk'], check=True)
+if __name__ == '__main__':
+    run()
+"""
+        portable = installer._launcher(home, loader, "a"*40, "b"*64)
+        local = install_local.launcher(bundle.sha256(binding.read_bytes()), "b"*64, loader, ("", ""), ("", ""))
+        for name, script in (("portable", portable), ("local", local.encode())):
+            with self.subTest(launcher=name):
+                launcher = home / name
+                launcher.write_bytes(script)
+                launcher.chmod(0o700)
+                result = subprocess.run([launcher], capture_output=True, text=True,
+                                        env=dict(HOME=str(home), PATH=f":.:relative:{sdk}:/extra:"))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                path, output = result.stdout.splitlines()
+                self.assertEqual(output, "found")
+                self.assertEqual(path.split(os.pathsep)[-2:], [str(sdk), "/extra"])
+                self.assertTrue(all(os.path.isabs(p) for p in path.split(os.pathsep)))
 
 
 class OperatorInstall(TestCase):

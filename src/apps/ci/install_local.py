@@ -10,6 +10,7 @@ ROOT = Path.cwd()
 APPS = ROOT / "src/apps"
 sys.path[:0] = [str(APPS), str(APPS / "deploy")]
 from ci import ops_bundle as bundle, privacy
+from ci.mac_launcher import PATH_SETUP
 from cpctrl import workstation as mac
 
 MARKER = "# cpctrl local ultra launcher v1"
@@ -36,7 +37,7 @@ import hashlib, json, os, sys
 from pathlib import Path
 os.umask(0o077)
 os.chdir({str(ROOT)!r})
-os.environ['PATH'] = {str(Path(sys.executable).parent)!r} + ':/opt/homebrew/bin:/opt/homebrew/share/google-cloud-sdk/bin:/usr/local/bin:/usr/bin:/bin'
+{PATH_SETUP}
 try:
     data = (Path.home() / '.boxlite-cpctrl/operator.json').read_bytes()
     if hashlib.sha256(data).hexdigest() != {binding_hash!r}:
