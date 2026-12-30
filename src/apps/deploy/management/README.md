@@ -145,7 +145,12 @@ for the outcome. An attempt alone does not prove success.
 
 ## Offline disk assembly
 
-Use the same tested commit for the installed bundle and Linux programs.
+Use the approved tool bundle for the entire operation. The workstation
+can select a [compatible business commit](../README.md#publish-one-component-without-disk-assembly).
+The offline job uses the Runner commit in the verified inputs. The workstation
+rechecks that commit and all pack hashes before publication. For a package-only
+Runner update, skip disk assembly and keep the current management generation.
+Finish or recover any active publication before switching generations.
 The Mac retains the operator credentials. The VM runs `cpctrl release pack`
 as the separate `cppack` user inside an isolated network namespace. The job
 has no access to the metadata service, managed configuration or deployment

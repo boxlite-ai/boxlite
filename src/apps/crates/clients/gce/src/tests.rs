@@ -146,3 +146,42 @@ async fn issuer_requires_a_dedicated_csr_bound_audience_and_the_live_vm() {
         Error::Denied
     );
 }
+
+#[test]
+fn live_package_requires_all_boot_pins_and_keeps_upgrade_identity_separate() {
+    let mut value = instance();
+    let items = value["metadata"]["items"].as_array_mut().unwrap();
+    items.extend([
+        json!({"key":"boxlite-native-package-uri","value":"gs://ultra-releases/releases/v1/runner-next.tar.gz"}),
+        json!({"key":"boxlite-native-package-sha256","value":"d".repeat(64)}),
+        json!({"key":"boxlite-native-binary-digest","value":format!("sha256:{}", "e".repeat(64))}),
+    ]);
+    let r = registration();
+    let observed = inspect(&r, value.clone()).unwrap().program.unwrap();
+    // API decides whether the new process is an accepted upgrade.
+    assert_ne!(observed.binary_digest, r.binary_digest);
+    assert_eq!(observed.image, r.image_digest);
+    assert_eq!(observed.sha256, "d".repeat(64));
+    for index in 0..6 {
+        let mut bad = value.clone();
+        bad["metadata"]["items"]
+            .as_array_mut()
+            .unwrap()
+            .remove(index);
+        assert_eq!(live(bad).unwrap_err(), Error::Denied);
+        let mut duplicate = value.clone();
+        let items = duplicate["metadata"]["items"].as_array_mut().unwrap();
+        items.push(items[index].clone());
+        assert_eq!(live(duplicate).unwrap_err(), Error::Denied);
+    }
+    for bad in [
+        "gs://ultra-mock-test/releases/v1/runner-next.tar.gz",
+        "gs://ultra-releases/releases/mock-v1/runner-next.tar.gz",
+        "gs://ultra-releases/releases/%2f/runner-next.tar.gz",
+        "gs://ultra-releases/releases/a/runner-next.tar.gz?sig=token",
+        "gs://ultra-releases/releases/../runner-next.tar.gz",
+    ] {
+        value["metadata"]["items"][3]["value"] = json!(bad);
+        assert_eq!(live(value.clone()).unwrap_err(), Error::Denied);
+    }
+}

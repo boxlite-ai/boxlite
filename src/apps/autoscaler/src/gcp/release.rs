@@ -1,4 +1,6 @@
 use super::*;
+use cp_contracts::runner::valid_binary_digest;
+use cp_gce::BootProgram;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -10,6 +12,7 @@ pub struct Image {
 
 #[derive(Debug, Deserialize)]
 struct CandidateManifest {
+    #[serde(default, deserialize_with = "pin")]
     mock_environment: Option<String>,
     tag: String,
     sha: String,
@@ -32,25 +35,81 @@ struct Artifact {
     build_sha256: Option<String>,
     #[serde(default, deserialize_with = "pin")]
     image_digest: Option<String>,
+    #[serde(default, deserialize_with = "pin")]
+    program_source: Option<String>,
 }
 
-fn pin<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
-    String::deserialize(d).map(Some)
+fn pin<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+const PACKAGE_IMAGE: &str = "ultra-runner-next-pkg1-";
+
+fn check_program_image(project: &str, system: &Image, data: &Image, package: bool) -> Result<()> {
+    let reserved = |image: &Image| {
+        image
+            .path
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.starts_with(PACKAGE_IMAGE))
+    };
+    let prefix = format!("projects/{project}/global/images/");
+    if reserved(data)
+        || reserved(system) != package
+        || package
+            && (!system
+                .path
+                .strip_prefix(&prefix)
+                .and_then(|name| name.strip_prefix(PACKAGE_IMAGE))
+                .is_some_and(|id| hex(id, 20))
+                || !data.path.strip_prefix(&prefix).is_some_and(|s| {
+                    name(s) && s.starts_with("ultra-") && !s.starts_with("ultra-mock-")
+                })
+                || !identity(&system.id)
+                || !identity(&data.id)
+                || system.id == data.id)
+    {
+        return Err("Runner program and system image disagree".into());
+    }
+    Ok(())
 }
 
 impl Artifact {
     fn native(&self, c: &Config) -> Result<Option<Native>> {
+        let program = match self.program_source.as_deref() {
+            None => None,
+            Some(source @ "package-v1")
+                if c.environment == "ultra"
+                    && BootProgram::bucket(&self.package_uri) == Some(&c.bucket) =>
+            {
+                Some(Program {
+                    source: source.into(),
+                    uri: self.package_uri.clone(),
+                    sha256: self.package_sha256.clone(),
+                })
+            }
+            _ => return Err("invalid native Runner program source".into()),
+        };
+        check_program_image(
+            &c.project,
+            &self.system_image,
+            &self.data_image,
+            program.is_some(),
+        )?;
         match (&self.native_sha256, &self.build_sha256, &self.image_digest) {
-            (None, None, None) => Ok(None),
+            (None, None, None) if program.is_none() => Ok(None),
             (Some(runtime), Some(build), Some(image))
                 if !c.is_mock_pool()
                     && hex(runtime, 64)
                     && hex(build, 64)
-                    && image.strip_prefix("sha256:").is_some_and(|s| hex(s, 64)) =>
+                    && valid_binary_digest(image) =>
             {
                 Ok(Some(Native {
                     runtime: runtime.clone(),
                     image: image.clone(),
+                    program,
                 }))
             }
             _ => Err("invalid or incomplete native Runner release".into()),
@@ -59,18 +118,41 @@ impl Artifact {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Program {
+    source: String,
+    uri: String,
+    sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Native {
     pub runtime: String,
     pub image: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "pin"
+    )]
+    program: Option<Program>,
 }
 
 impl Native {
-    fn metadata<'a>(&'a self, c: &'a Config) -> [(&'static str, &'a str); 3] {
-        [
+    fn metadata<'a>(&'a self, env: &'a str, binary: &'a str) -> Vec<(&'static str, &'a str)> {
+        let mut items: Vec<(&str, &str)> = vec![
             ("boxlite-native-sha256", &self.runtime),
             ("boxlite-image-digest", &self.image),
-            ("boxlite-environment", &c.environment),
-        ]
+            ("boxlite-environment", env),
+        ];
+        if let Some(p) = &self.program {
+            items.extend([
+                ("boxlite-native-package-uri", p.uri.as_str()),
+                ("boxlite-native-package-sha256", p.sha256.as_str()),
+                ("boxlite-native-binary-digest", binary),
+            ]);
+        }
+        items
     }
 }
 
@@ -100,7 +182,11 @@ pub struct Batch {
     pub tag: String,
     pub manifest_sha256: String,
     pub binary_digest: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "pin"
+    )]
     pub(crate) native: Option<Native>,
     pub system_image: Image,
     pub data_image: Image,
@@ -160,10 +246,7 @@ impl Cloud {
             || a.pool != "next"
             || a.template_version != c.template_version
             || !hex(&a.package_sha256, 64)
-            || !a
-                .binary_digest
-                .strip_prefix("sha256:")
-                .is_some_and(|s| hex(s, 64))
+            || !valid_binary_digest(&a.binary_digest)
             || !a
                 .package_uri
                 .strip_prefix(&format!("gs://{}/releases/", c.bucket))
@@ -232,6 +315,24 @@ impl Cloud {
     }
 }
 
+fn metadata_key(key: &str) -> Result<String> {
+    let lower = key.to_ascii_lowercase();
+    if [
+        "password",
+        "token",
+        "secret",
+        "private-key",
+        "ssh-keys",
+        "credential",
+    ]
+    .iter()
+    .any(|s| lower.contains(s) && lower != "block-project-ssh-keys")
+    {
+        return Err("sensitive template metadata cannot be frozen in a plan".into());
+    }
+    Ok(lower)
+}
+
 fn properties(c: &Config, p: &Value, a: &Artifact) -> Result<Value> {
     let [nic] = array(&p["networkInterfaces"])?.as_slice() else {
         return Err("expected single private NIC".into());
@@ -272,20 +373,7 @@ fn properties(c: &Config, p: &Value, a: &Artifact) -> Result<Value> {
     let mut keys = HashSet::new();
     for item in &items {
         let key = item["key"].as_str().ok_or("template metadata key")?;
-        let lower = key.to_ascii_lowercase();
-        if [
-            "password",
-            "token",
-            "secret",
-            "private-key",
-            "ssh-keys",
-            "credential",
-        ]
-        .iter()
-        .any(|s| lower.contains(s) && lower != "block-project-ssh-keys")
-        {
-            return Err("sensitive template metadata cannot be frozen in a plan".into());
-        }
+        let lower = metadata_key(key)?;
         if !keys.insert(lower.clone())
             || matches!(
                 lower.as_str(),
@@ -321,7 +409,7 @@ fn properties(c: &Config, p: &Value, a: &Artifact) -> Result<Value> {
         }
     }
     if let Some(native) = a.native(c)? {
-        for (key, value) in native.metadata(c) {
+        for (key, value) in native.metadata(&c.environment, &a.binary_digest) {
             items.push(json!({"key":key,"value":value}));
         }
     }
@@ -516,30 +604,109 @@ impl Batch {
                 .is_none_or(|n| info.image_digest == n.image)
     }
 
-    pub(super) fn check_native(&self, c: &Config) -> Result<()> {
-        let items = array(&self.body["instanceProperties"]["metadata"]["items"])?;
-        let Some(n) = &self.native else {
-            if items
-                .iter()
-                .any(|item| item["key"] == "boxlite-native-sha256")
+    pub(crate) fn boot_program(&self) -> Option<BootProgram> {
+        let n = self.native.as_ref()?;
+        let p = n.program.as_ref()?;
+        Some(BootProgram {
+            uri: p.uri.clone(),
+            sha256: p.sha256.clone(),
+            binary_digest: self.binary_digest.clone(),
+            runtime: n.runtime.clone(),
+            image: n.image.clone(),
+        })
+    }
+
+    pub(crate) fn matches_issuance(&self, vm: &cp_gce::Instance, env: &str) -> bool {
+        self.native
+            .as_ref()
+            .is_some_and(|n| n.runtime == vm.runtime && n.image == vm.image_digest)
+            && self.boot_program() == vm.program
+            && self.check_program(env).is_ok()
+    }
+
+    fn check_program(&self, env: &str) -> Result<()> {
+        let program = self.boot_program();
+        check_program_image(
+            &self.project,
+            &self.system_image,
+            &self.data_image,
+            program.is_some(),
+        )?;
+        let properties = &self.body["instanceProperties"];
+        if self.body.get("perInstanceProperties").is_some()
+            || BootProgram::read(env, properties).map_err(|_| "invalid native program metadata")?
+                != program
+        {
+            return Err("native program metadata changed after planning".into());
+        }
+        if let Some(p) = self.native.as_ref().and_then(|n| n.program.as_ref())
+            && (p.source != "package-v1"
+                || self.tag.starts_with("mock-")
+                || !self.tag.split('.').all(name)
+                || self.tag.len() > 128
+                || !hex(&self.manifest_sha256, 64))
+        {
+            return Err("inconsistent package boot request".into());
+        }
+        if program.is_some() || properties.get("disks").is_some() {
+            let disks = array(&properties["disks"])?;
+            if disks.len() != 2
+                || disks
+                    .iter()
+                    .zip([&self.system_image, &self.data_image])
+                    .any(|(disk, image)| {
+                        disk.get("source").is_some()
+                            || disk["initializeParams"].get("sourceSnapshot").is_some()
+                            || disk["initializeParams"]["sourceImage"] != image.path
+                    })
             {
-                return Err("missing frozen native Runner identity".into());
+                return Err("Runner images changed after planning".into());
             }
-            return Ok(());
-        };
-        if c.is_mock_pool()
-            || !hex(&n.runtime, 64)
-            || !n.image.strip_prefix("sha256:").is_some_and(|s| hex(s, 64))
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_native(&self, c: &Config) -> Result<()> {
+        self.check_program(&c.environment)?;
+        if let Some(n) = &self.native
+            && (c.is_mock_pool()
+                || !hex(&n.runtime, 64)
+                || !valid_binary_digest(&n.image)
+                || !valid_binary_digest(&self.binary_digest)
+                || n.program
+                    .as_ref()
+                    .is_some_and(|p| BootProgram::bucket(&p.uri) != Some(&c.bucket)))
         {
             return Err("invalid frozen native Runner identity".into());
         }
-        for (key, value) in n.metadata(c) {
-            let mut matches = items.iter().filter(|item| item["key"] == key);
-            if !matches.next().is_some_and(|item| item["value"] == value)
-                || matches.next().is_some()
+        let items = array(&self.body["instanceProperties"]["metadata"]["items"])?;
+        let mut expected = self
+            .native
+            .as_ref()
+            .map(|n| n.metadata(&c.environment, &self.binary_digest))
+            .unwrap_or_default()
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        let mut keys = HashSet::new();
+        for item in items {
+            let key = item["key"].as_str().ok_or("missing metadata key")?;
+            let lower = metadata_key(key)?;
+            if (lower.starts_with("boxlite-native-")
+                || matches!(
+                    lower.as_str(),
+                    "boxlite-environment" | "boxlite-image-digest"
+                ))
+                && !expected
+                    .remove(key)
+                    .is_some_and(|value| item["value"] == value)
+                || !c.is_mock_pool() && lower.starts_with("boxlite-mock-")
+                || !keys.insert(lower)
             {
-                return Err("native Runner metadata changed after planning".into());
+                return Err("unexpected native Runner metadata".into());
             }
+        }
+        if !expected.is_empty() {
+            return Err("native Runner metadata missing after planning".into());
         }
         Ok(())
     }

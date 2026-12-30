@@ -49,7 +49,7 @@ fn isolated(value: Value) -> (Cloud, String) {
                 .into_bytes());
         }
         Ok(serde_json::to_vec(
-            &json!({"diskSizeGb":"20","status":"READY","id":if path.ends_with("-system"){"1234"}else{"1235"}}),
+            &json!({"diskSizeGb":"20","status":"READY","id":if path.ends_with("-system") || path.contains("ultra-runner-next-pkg1-") {"1234"}else{"1235"}}),
         )?)
     }));
     (c, sha)
@@ -313,8 +313,7 @@ async fn one_rehearsal_request_covers_each_approved_zone() {
     assert!(release.rehearsal_batch("p2", REQUEST, &budget).is_err());
 }
 
-#[tokio::test]
-async fn delegated_native_insert_requires_unique_qualified_capacity() {
+fn native_manifest() -> Value {
     let mut value = manifest();
     value.as_object_mut().unwrap().remove("mock_environment");
     value["tag"] = json!(TAG);
@@ -329,7 +328,12 @@ async fn delegated_native_insert_requires_unique_qualified_capacity() {
     runner["native_sha256"] = json!("a".repeat(64));
     runner["build_sha256"] = json!("b".repeat(64));
     runner["image_digest"] = json!(format!("sha256:{}", "c".repeat(64)));
-    let (mut c, sha) = isolated(value);
+    value
+}
+
+#[tokio::test]
+async fn delegated_native_insert_requires_unique_qualified_capacity() {
+    let (mut c, sha) = isolated(native_manifest());
     c.config.bucket = "ultra-releases".into();
     assert!(!c.config.native_delivery_shape());
     c.config.machines.retain(|m| m.machine == "n4-standard-32");
@@ -375,5 +379,217 @@ async fn delegated_controller_can_verify_but_never_mutate_cloud() {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("read-only"));
+    }
+}
+
+fn packaged() -> Value {
+    let mut value = native_manifest();
+    let r = &mut value["runner_next"];
+    r["program_source"] = json!("package-v1");
+    r["system_image"]["path"] =
+        json!("projects/example-ultra/global/images/ultra-runner-next-pkg1-0123456789abcdefabcd");
+    // The stable tag may reuse a previously published program unchanged.
+    r["package_uri"] = json!("gs://ultra-releases/releases/origin-v1/runner-next.tar.gz");
+    value
+}
+
+async fn package_batch(value: Value) -> Result<(Cloud, Batch)> {
+    let (mut c, sha) = isolated(value);
+    c.config.bucket = "ultra-releases".into();
+    c.config.machines.retain(|m| m.machine == "n4-standard-32");
+    c.config.validate()?;
+    let release = c.prepare(TAG, &sha).await?;
+    let mut budget = cloud().capacity(NOW).await?;
+    budget.candidates.retain(|m| m.machine == "n4-standard-32");
+    let b = release.delegated_batch("p1", REQUEST, &budget, "us-east5-a")?;
+    Ok((c, b))
+}
+
+#[tokio::test]
+async fn package_requires_full_native_pins_matching_image_and_release_bucket() {
+    for (key, value) in [
+        ("program_source", Value::Null),
+        ("program_source", json!("package-v2")),
+        ("program_source", json!({"package-v1":null})),
+        (
+            "system_image",
+            native_manifest()["runner_next"]["system_image"].clone(),
+        ),
+        (
+            "package_uri",
+            json!("gs://ultra-other/releases/v1/runner-next.tar.gz"),
+        ),
+        (
+            "package_uri",
+            json!("gs://ultra-releases/releases/mock-v1/runner-next.tar.gz"),
+        ),
+        (
+            "package_uri",
+            json!("gs://ultra-releases/releases/../runner-next.tar.gz"),
+        ),
+        (
+            "package_uri",
+            json!("gs://ultra-releases/releases/a/runner-next.tar.gz?token=secret"),
+        ),
+        ("package_sha256", json!("A".repeat(64))),
+        ("binary_digest", json!("a".repeat(64))),
+    ] {
+        let mut bad = packaged();
+        bad["runner_next"][key] = value;
+        assert!(package_batch(bad).await.is_err(), "{key}");
+    }
+    for key in [
+        "program_source",
+        "native_sha256",
+        "build_sha256",
+        "image_digest",
+    ] {
+        let mut bad = packaged();
+        bad["runner_next"].as_object_mut().unwrap().remove(key);
+        assert!(package_batch(bad).await.is_err(), "{key}");
+    }
+    let mut bad = manifest();
+    bad["runner_next"]["program_source"] = json!("package-v1");
+    let (mock, sha) = isolated(bad);
+    assert!(mock.prepare(MOCK, &sha).await.is_err());
+}
+
+#[tokio::test]
+async fn same_image_can_deliver_different_programs_with_exact_recovery_pins() {
+    use cp_contracts::samples::{State, native_host};
+    let (c, b) = package_batch(packaged()).await.unwrap();
+    let raw = serde_json::to_value(&b).unwrap();
+    let saved: Batch = serde_json::from_value(raw.clone()).unwrap();
+    assert_eq!(saved, b);
+    saved.check_native(&c.config).unwrap();
+    let r = &packaged()["runner_next"];
+    assert_eq!(
+        raw["native"]["program"],
+        json!({
+            "source":"package-v1", "uri":r["package_uri"], "sha256":r["package_sha256"]
+        })
+    );
+    let props = &b.body["instanceProperties"];
+    let items = props["metadata"]["items"].as_array().unwrap();
+    for (key, field) in [
+        ("boxlite-native-package-uri", "package_uri"),
+        ("boxlite-native-package-sha256", "package_sha256"),
+        ("boxlite-native-binary-digest", "binary_digest"),
+        ("boxlite-native-sha256", "native_sha256"),
+        ("boxlite-image-digest", "image_digest"),
+    ] {
+        assert_eq!(
+            items
+                .iter()
+                .filter(|v| v["key"] == key && v["value"] == r[field])
+                .count(),
+            1
+        );
+    }
+    let mut next = packaged();
+    next["runner_next"]["binary_digest"] = json!(format!("sha256:{}", "9".repeat(64)));
+    next["runner_next"]["package_sha256"] = json!("8".repeat(64));
+    next["runner_next"]["package_uri"] = native_manifest()["runner_next"]["package_uri"].clone();
+    let (_, other) = package_batch(next).await.unwrap();
+    assert_eq!(b.system_image, other.system_image);
+    assert_eq!(b.data_image, other.data_image);
+    assert_ne!(b.boot_program(), other.boot_program());
+    let (mut info, _, _) = native_host(NOW, State::Ready);
+    info.binary_digest = b.binary_digest.clone();
+    info.image_digest = b.native.as_ref().unwrap().image.clone();
+    assert!(b.matches_registration(&info));
+    assert!(!other.matches_registration(&info));
+}
+
+#[tokio::test]
+async fn live_program_must_match_before_issuance_and_recovery() {
+    let (mut c, saved) = package_batch(packaged()).await.unwrap();
+    let props = &saved.body["instanceProperties"];
+    let raw = serde_json::to_value(&saved).unwrap();
+    let (_, legacy) = package_batch(native_manifest()).await.unwrap();
+
+    let mut vm: Value = serde_json::from_str(
+        &vm(1)
+            .to_string()
+            .replace("next-p1", "ultra-next-p1")
+            .replace("example-next", "example-ultra"),
+    )
+    .unwrap();
+    vm["labels"] = props["labels"].clone();
+    vm["metadata"] = props["metadata"].clone();
+    vm["networkInterfaces"] = json!([{"network":"projects/example-ultra/global/networks/ultra","subnetwork":"projects/example-ultra/regions/us-east5/subnetworks/ultra"}]);
+    vm["serviceAccounts"] = json!([{"email":"ultra-runner@example-ultra.iam.gserviceaccount.com"}]);
+    let inventory = [Vm::parse(&c.config, &vm).unwrap()];
+    assert_eq!(
+        saved.report(&inventory, None, &[]).unwrap().delivered,
+        inventory
+    );
+    assert!(legacy.report(&inventory, None, &[]).is_err());
+    let mut evidence = cp_gce::Instance {
+        runner_id: "test".into(),
+        zone: inventory[0].zone.clone(),
+        id: "1".into(),
+        name: inventory[0].name.clone(),
+        plan: saved.plan_id.clone(),
+        private_ip: "10.0.0.2".parse().unwrap(),
+        boot_disk: "boot".into(),
+        disk: "data".into(),
+        disk_bytes: 640 << 30,
+        machine: saved.candidate.machine.clone(),
+        image_digest: saved.native.as_ref().unwrap().image.clone(),
+        runtime: saved.native.as_ref().unwrap().runtime.clone(),
+        program: inventory[0].program.clone(),
+    };
+    assert!(saved.matches_issuance(&evidence, "ultra"));
+    assert!(!legacy.matches_issuance(&evidence, "ultra"));
+    evidence.program.as_mut().unwrap().sha256 = "7".repeat(64);
+    assert!(!saved.matches_issuance(&evidence, "ultra"));
+    evidence.program = None;
+    assert!(!saved.matches_issuance(&evidence, "ultra"));
+    assert!(legacy.matches_issuance(&evidence, "ultra"));
+    vm["metadata"] = json!({"items":[]});
+    assert!(
+        saved
+            .report(&[Vm::parse(&c.config, &vm).unwrap()], None, &[])
+            .is_err()
+    );
+
+    c.transport.mock = Some(Arc::new(|_, _, _, _| {
+        panic!("unverified request reached GCE")
+    }));
+    for (key, value) in [
+        ("/native/program", Value::Null),
+        ("/native/program/source", json!("package-v2")),
+        ("/native/program/source", json!({"package-v1":null})),
+        ("/native/program/sha256", json!("0".repeat(64))),
+        (
+            "/binary_digest",
+            json!(format!("sha256:{}", "9".repeat(64))),
+        ),
+        ("/body/instanceProperties/metadata/items", json!([])),
+        (
+            "/body/instanceProperties/disks/0/initializeParams/sourceImage",
+            json!("legacy"),
+        ),
+    ] {
+        let mut changed = raw.clone();
+        *changed.pointer_mut(key).unwrap() = value;
+        if let Ok(bad) = serde_json::from_value::<Batch>(changed) {
+            assert!(c.submit(&bad).await.is_err(), "{key}");
+            assert!(c.reconcile(&bad, None, &inventory).await.is_err(), "{key}");
+        }
+    }
+    for key in [
+        "BoxLite-native-package-uri",
+        "boxlite-native-binary-digest",
+        "boxlite-mock-tag",
+        "service-token",
+    ] {
+        let mut bad = saved.clone();
+        bad.body["instanceProperties"]["metadata"]["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"key":key,"value":"extra"}));
+        assert!(bad.check_native(&c.config).is_err(), "{key}");
     }
 }

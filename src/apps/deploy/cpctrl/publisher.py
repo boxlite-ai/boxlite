@@ -24,7 +24,7 @@ def pins(args):
     required = ["CP_OPS_SHA256", "CP_OPS_COMMIT", "CP_ULTRA_RELEASE_BUCKET", "CP_ULTRA_REGISTRY"]
     if args.verb in ("pack", "publish"):
         required.append("CP_NATIVE_RUNTIME_DIR")
-        if not getattr(args, "pack_job", None):
+        if not getattr(args, "pack_job", None) and not getattr(args, "base_version", None):
             required.append("CP_BASE_RAW")
     missing = [key for key in required if not os.getenv(key)]
     if not candidate.ULTRA_PROJECT:
@@ -33,6 +33,16 @@ def pins(args):
         raise ValueError("missing settings " + ", ".join(missing))
     candidate.match(candidate.HASH, os.getenv("CP_OPS_SHA256"))
     sha = candidate.match("[a-f0-9]{40}", os.getenv("CP_OPS_COMMIT"))
+    source = getattr(args, "source_commit", None)
+    if source is not None:
+        sha = candidate.match("[a-f0-9]{40}", source)
+        from ci import manual_inputs
+        manual_inputs.check_tool(sha)
+    elif args.verb == "pack" and os.getenv("CP_MANAGEMENT_SHA256"):
+        # The management VM is offline. Pin the input revision independently
+        # of its tool revision. The publisher recomputes the entire receipt.
+        spec = state.read(args.spec)
+        sha = candidate.match("[a-f0-9]{40}", spec["programs"]["runner"]["commit"])
     tag = None
     if args.verb not in ("export-profile", "fetch-inputs"):
         tag = candidate.match(VERSION, candidate.match(candidate.TAG, args.version))
@@ -86,7 +96,18 @@ def verified_manifest(tag, bucket, registry, checksum, *, legacy=None, full=Fals
         for digest in evidence["programs"].values():
             candidate.match(candidate.HASH, digest)
         origin = tag
-        if "api_base" in evidence:
+        if "component_base" in evidence:
+            base = evidence["component_base"]
+            if "api_base" in evidence or (full and base["component"] != "runner"):
+                raise ValueError("only a stable Runner release can serve as base")
+            previous_tag = candidate.match(VERSION, base["tag"])
+            legacy = base["data_location"]
+            _, previous = candidate.download(previous_tag, candidate.match(candidate.HASH, base["sha256"]),
+                                             Path(tmp) / "base", environment="ultra", bucket=bucket)
+            candidate.check_component_base(manifest, previous)
+            if base["component"] != "runner":
+                origin = previous_tag
+        elif "api_base" in evidence:
             if full:
                 raise ValueError("use the original full native release as base")
             base = evidence["api_base"]
@@ -123,51 +144,46 @@ def readback(tag, sha, bucket, registry, checksum, *, legacy=None):
     return dict(status="VERIFIED", tag=tag, sha=sha, sha256=checksum, published=True)
 
 
-def publish_api(args, tag, sha, bucket, registry):
-    """Only the API binary changes. Reuse immutable artifacts, never credentials."""
+def publish_component(args, tag, sha, bucket, registry):
+    """Publish one component without access to the host disk builder."""
+    from release import component_build
+
+    component = args.verb.removeprefix("publish-")
     base = candidate.match(VERSION, candidate.match(candidate.TAG, args.base_version))
     pin = candidate.match(candidate.HASH, args.base_sha256)
     if base == tag or not (args.preflight or args.output_dir):
         raise ValueError("a new version and private output directory are required")
     spec = state.read(args.spec)
-    builder.native_inputs(spec, "manual-api")
-    if spec["registry"] != registry or set(spec["programs"]) not in ({"api"}, set(builder.PROGRAMS)):
-        raise ValueError("unexpected API source or registry")
+    builder.native_inputs(spec, "manual-" + component)
+    if spec["registry"] != registry:
+        raise ValueError("unexpected component registry")
     with tempfile.TemporaryDirectory() as tmp:
-        api = builder.binary("api", sha, spec, stage=Path(tmp), prebuilt=args.api)
-        builder_ready(packed=True)
+        programs = component_build.prepare(component, args, sha, tmp, spec)
+        if component in ("api", "autoscaler"):
+            builder_ready(packed=True)
         check_destination(bucket, registry)
         previous = verified_manifest(base, bucket, registry, pin, legacy=args.base_data_location, full=True)
-        configs, migrations = candidate.snapshots()
-        if (not builder.reusable_runner(previous, spec) or previous["configs"] != configs
-                or previous["migrations"] != migrations or previous["compatibility"] != spec["compatibility"]
-                or previous["runner"] != spec["runner"] or previous["dependencies"] != {
-                    "runtime": spec["runtime"], "cargo_lock": candidate.digest(builder.APPS / "Cargo.lock")}
-                or any(previous["images"][k] != v for k, v in spec["upstream_images"].items())):
-            raise ValueError("dependencies changed, use a full release")
-        programs = dict(previous["evidence"]["programs"], api=candidate.digest(api))
-        if len(set(programs.values())) != len(programs) or any(
-                value["sha256"] != programs[k] for k, value in spec["programs"].items()):
-            raise ValueError("program pins do not match API-only scope")
-        evidence = dict(source="cpctrl", commit=sha, tool=os.environ["CP_OPS_SHA256"], programs=programs,
-                        api_base=dict(tag=base, sha256=pin, data_location=args.base_data_location))
+        configs, migrations = component_build.verify_inputs(component, previous, spec)
+        evidence = component_build.evidence(component, sha, base, pin, args.base_data_location, previous,
+                                            spec, programs, os.environ["CP_OPS_SHA256"], os.environ["CP_OPS_COMMIT"])
         if args.preflight:
-            return dict(status="VERIFIED", tag=tag, sha=sha, published=False, scope="api-only")
+            return dict(status="VERIFIED", tag=tag, sha=sha, published=False, scope=component + "-only")
         args.output_dir.mkdir(mode=0o700, exist_ok=False)
         try:
-            checksum = builder.publish(tag, sha, spec, previous, {"api": api}, args.output_dir,
-                                       configs, migrations, evidence, reserved=True)
+            checksum = builder.publish(tag, sha, spec, previous, programs, args.output_dir,
+                                       configs, migrations, evidence, reserved=True,
+                                       runner_builder=images.package_builder(previous, require_change=True))
             return readback(tag, sha, bucket, registry, checksum)
         except (ValueError, RuntimeError, OSError, LookupError, TypeError, AttributeError, subprocess.SubprocessError):
             return dict(status="UNKNOWN", tag=tag, sha=sha, reason="inspect receipts before retrying with a new version")
 
 
-def prepare(args, sha, registry, stage, *, management_job=False):
+def prepare(args, sha, registry, stage, *, require_base=True):
     spec = state.read(args.spec)
     builder.native_inputs(spec, "manual")
     if spec["registry"] != registry or set(spec["programs"]) != set(builder.PROGRAMS):
         raise ValueError("expected the pinned ultra registry and three program pins")
-    native_image.preflight(spec, require_base=not management_job)
+    native_image.preflight(spec, require_base=require_base)
     inventory = state.read(Path(os.environ["CP_NATIVE_RUNTIME_DIR"]) / "runtime.json")
     expected = {key: spec["native"][key] for key in native_image.INPUTS}
     if inventory != dict(commit=sha, files=expected):
@@ -177,7 +193,8 @@ def prepare(args, sha, registry, stage, *, management_job=False):
     hashes = {key: spec["programs"][key]["sha256"] for key in programs}
     if len(set(hashes.values())) != len(hashes):
         raise ValueError("duplicate service binaries")
-    evidence = dict(source="cpctrl", commit=sha, programs=hashes, tool=os.environ["CP_OPS_SHA256"])
+    evidence = dict(source="cpctrl", commit=sha, programs=hashes, tool=os.environ["CP_OPS_SHA256"],
+                    tool_commit=os.environ["CP_OPS_COMMIT"])
     return spec, programs, evidence
 
 
@@ -205,8 +222,8 @@ def run(args):
     if args.verb == "export-profile":
         from release import build_profile
         return build_profile.export(args.spec, args.profile_file, registry)
-    if args.verb == "publish-api":
-        return publish_api(args, tag, sha, bucket, registry)
+    if args.verb.startswith("publish-"):
+        return publish_component(args, tag, sha, bucket, registry)
     if args.verb == "verify":
         candidate.match(candidate.HASH, args.sha256)
         check_destination(bucket, registry)
@@ -218,6 +235,14 @@ def run(args):
             return disk_pack.assemble(programs["runner"], args.output_dir, spec, tag, sha)
     direct = getattr(args, "pack_job", None)
     generation = getattr(args, "management_generation", None)
+    reuse = getattr(args, "base_version", None)
+    if (reuse is None) != (getattr(args, "base_sha256", None) is None):
+        raise ValueError("supply both base version and digest")
+    if reuse is not None:
+        candidate.match(VERSION, candidate.match(candidate.TAG, reuse))
+        candidate.match(candidate.HASH, args.base_sha256)
+        if reuse == tag or args.check_only:
+            raise ValueError("use a distinct base version and --preflight for host reuse")
     if ((direct is None) != (generation is None)
             or (direct is not None and (args.check_only or args.packed_dir is not None))
             or (direct is None and args.packed_dir is None) != (args.pack_sha256 is None)):
@@ -225,7 +250,7 @@ def run(args):
     if not (args.check_only or args.preflight or args.output_dir):
         raise ValueError("a new --output-dir is required for publication receipts")
     with tempfile.TemporaryDirectory() as tmp:
-        spec, programs, evidence = prepare(args, sha, registry, Path(tmp), management_job=direct is not None)
+        spec, programs, evidence = prepare(args, sha, registry, Path(tmp), require_base=direct is None and reuse is None)
         legacy = args.base_data_location
         if legacy and (not spec.get("data_image") or image_import.location(registry) != "us-east5"):
             raise ValueError("legacy location requires a pinned data image in the ultra deployment")
@@ -240,9 +265,13 @@ def run(args):
                   if args.pack_sha256 is not None else None)
         if args.check_only:
             return dict(status="VERIFIED", tag=tag, sha=sha, published=False, scope="offline-inputs")
-        builder_ready(packed=packed is not None)
+        builder_ready(packed=packed is not None or reuse is not None)
         check_destination(bucket, registry)
-        if spec.get("data_image"):
+        if reuse is not None:
+            previous = verified_manifest(reuse, bucket, registry, args.base_sha256, legacy=legacy, full=True)
+            packed = builder.reuse_host(previous, spec)
+            evidence["host_base"] = dict(tag=reuse, sha256=args.base_sha256)
+        elif spec.get("data_image"):
             check_disk(spec["data_image"], registry, location=legacy)
         if args.preflight:
             return dict(status="VERIFIED", tag=tag, sha=sha, published=False, scope="read-only-destinations")

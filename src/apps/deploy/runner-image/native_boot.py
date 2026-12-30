@@ -1,8 +1,9 @@
 #!/usr/bin/python3
-"""Prepare a native Runner on a private GCE VM. Never install or replace a binary."""
+"""Prepare a native Runner on a private GCE VM and verify its pinned program."""
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
 import fcntl
+import gzip
 import hashlib
 import http.client
 import ipaddress
@@ -16,7 +17,9 @@ import socket
 import sqlite3
 import ssl
 import stat
+import struct
 import subprocess
+import tarfile
 import tempfile
 import time
 from urllib.parse import urlencode
@@ -44,6 +47,9 @@ FILES = {UNIT, "/opt/boxlite/bin/native_boot.py", "/opt/boxlite/bin/install-runn
          "/opt/boxlite/runtime/guest-mke2fs", "/opt/boxlite/runtime/guest-resize2fs"}
 ARTIFACTS = {"shim": "/opt/boxlite/runtime/boxlite-shim", "guest": "/opt/boxlite/runtime/boxlite-guest",
              "kernel": "/opt/boxlite/kernel/vmlinux"}
+MAX_PROGRAM = 256 << 20
+MAX_PACKAGE = MAX_PROGRAM + (1 << 20)
+BLOCK = 1 << 20
 
 
 def require(ok, reason):
@@ -123,6 +129,14 @@ def trust_digests(directory, pin):
     return hashes
 
 
+def file_digest(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as src:
+        for chunk in iter(lambda: src.read(BLOCK), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def verify_runtime(pin=None):
     descriptor = ROOT / "native.json"
     trusted(descriptor)
@@ -130,7 +144,14 @@ def verify_runtime(pin=None):
     if pin is not None:
         require(hashlib.sha256(raw).hexdigest() == pin, "wrong native image configuration")
     config = json.loads(raw)
-    fields(config, {"schema", "journal", "compatibility_sha256", "profile", "files", *ARTIFACTS})
+    extra = {}
+    if "program_source" in config:
+        require(config["program_source"] == "package-v1", "unknown Runner program source")
+        bucket = config.get("release_bucket")
+        require(isinstance(bucket, str) and re.fullmatch(
+            r"ultra-(?!mock-)[a-z0-9](?:[a-z0-9-]{0,55}[a-z0-9])?", bucket), "invalid release bucket")
+        extra = dict(program_source="package-v1", release_bucket=bucket)
+    fields(config, {"schema", "journal", "compatibility_sha256", "profile", "files", *ARTIFACTS, *extra})
     require(re.fullmatch("[0-9a-f]{64}", config["compatibility_sha256"]), "invalid host compatibility pin")
     require(type(config["schema"]) is int and config["schema"] == 1
             and type(config["journal"]) is int and config["journal"] == 3,
@@ -142,12 +163,8 @@ def verify_runtime(pin=None):
     for name, checksum in (hashes | config["files"]).items():
         path = Path(name)
         trusted(path, name not in (UNIT, ARTIFACTS["kernel"]) and name not in trust)
-        digest = hashlib.sha256()
-        with path.open("rb") as src:
-            for chunk in iter(lambda: src.read(1024 * 1024), b""):
-                digest.update(chunk)
-        require(digest.hexdigest() == checksum, "native runtime checksum mismatch " + path.name)
-    return config["profile"]
+        require(file_digest(path) == checksum, "native runtime checksum mismatch " + path.name)
+    return config["profile"] | extra
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -165,6 +182,101 @@ def metadata(path):
         raw = response.read(16385)
         require(0 < len(raw) <= 16384, "invalid GCE metadata length")
         return raw.decode("ascii")
+
+
+def check_elf(path):
+    """Shared by the image builder and the on-host Runner installer."""
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("expected a regular ELF file")
+    size = path.stat().st_size
+    with path.open("rb") as stream:
+        header = stream.read(64)
+        if (len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01"
+                or header[7] not in (0, 3) or header[16:18] not in (b"\x02\0", b"\x03\0")
+                or header[18:20] != b"\x3e\0" or struct.unpack_from("<I", header, 20)[0] != 1
+                or struct.unpack_from("<H", header, 52)[0] != 64):
+            raise ValueError("expected x86_64 ELF")
+        offset = struct.unpack_from("<Q", header, 32)[0]
+        stride, count = struct.unpack_from("<HH", header, 54)
+        if offset >= 64 and stride == 56 and offset + stride * count <= size:
+            stream.seek(offset)
+            executable = False
+            for _ in range(count):
+                kind, flags, start, _, _, length, memory, _ = struct.unpack("<IIQQQQQQ", stream.read(56))
+                if kind == 1:
+                    if length > memory or (length and start + length > size):
+                        raise ValueError("invalid loadable ELF segment")
+                    if flags & 1 and length:
+                        executable = True
+            if executable:
+                return
+    raise ValueError("missing executable ELF segment")
+
+
+def package_reference(bucket, uri, checksum, digest):
+    prefix = f"gs://{bucket}/releases/"
+    suffix = "/runner-next.tar.gz"
+    tag = uri.removeprefix(prefix).removesuffix(suffix)
+    require(uri == prefix + tag + suffix and not tag.startswith("mock-") and len(tag) <= 128
+            and all(re.fullmatch("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part) for part in tag.split(".")),
+            "invalid native Runner release URI")
+    require(re.fullmatch("[a-f0-9]{64}", checksum) and re.fullmatch("sha256:[a-f0-9]{64}", digest),
+            "invalid native Runner release pins")
+    return dict(uri=uri, checksum=checksum, digest=digest)
+
+
+def download_package(package, read, output):
+    # Fixed HTTPS authority, no proxies or redirects. Neither tokens nor error
+    # bodies may reach systemd, the command line or the filesystem.
+    try:
+        credentials = json.loads(read("instance/service-accounts/default/token"))
+        token = credentials["access_token"]
+        require(credentials["token_type"] == "Bearer" and re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token),
+                "invalid access token")
+        with closing(http.client.HTTPSConnection("storage.googleapis.com", timeout=30)) as conn:
+            conn.request("GET", "/" + package["uri"].removeprefix("gs://"),
+                         headers={"Authorization": "Bearer " + token})
+            with conn.getresponse() as response:
+                require(response.status == 200, "unexpected storage response")
+                for block in iter(lambda: response.read(BLOCK), b""):
+                    require(output.tell() + len(block) <= MAX_PACKAGE, "oversized Runner package")
+                    output.write(block)
+    except (KeyError, TypeError, ValueError, OSError, http.client.HTTPException):
+        raise ConnectionError("native Runner package download failed") from None
+
+
+def unpack_program(archive, path):
+    # The publisher emits one short-name header, then the ELF and zero
+    # padding. Bound even extended headers and trailing decompression.
+    with gzip.open(archive, "rb") as src:
+        info = tarfile.TarInfo.frombuf(src.read(512), "ascii", "strict")
+        require(info.name == "runner-next" and info.type in (tarfile.REGTYPE, tarfile.AREGTYPE)
+                and info.mode == 0o755 and 0 < info.size <= MAX_PROGRAM, "invalid Runner archive member")
+        with path.open("xb") as dest:
+            remaining = info.size
+            while remaining:
+                chunk = src.read(min(remaining, BLOCK))
+                require(chunk, "truncated Runner archive")
+                dest.write(chunk)
+                remaining -= len(chunk)
+            tail = src.read(2 * tarfile.RECORDSIZE + 1)
+            require(1024 + (-info.size % 512) <= len(tail) <= 2 * tarfile.RECORDSIZE
+                    and (info.size + len(tail)) % 512 == 0 and not any(tail), "unexpected Runner archive content")
+            os.fchmod(dest.fileno(), 0o755)
+            dest.flush()
+            os.fsync(dest.fileno())
+
+
+def stage_package(package, path, read=metadata):
+    with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+        archive = Path(folder) / "package"
+        with archive.open("xb") as output:
+            download_package(package, read, output)
+        require(file_digest(archive) == package["checksum"], "Runner package checksum mismatch")
+        unpack_program(archive, path)
+        trusted(path, executable=True)
+        check_elf(path)
+        require("sha256:" + file_digest(path) == package["digest"], "Runner binary digest mismatch")
 
 
 def private_ip(address):
@@ -452,7 +564,7 @@ def prepare_cgroup():
         raise ValueError(reason) from error
 
 
-def check_host():
+def check_host(*, embedded=True):
     require(platform.system() == "Linux" and platform.machine() == "x86_64", "Linux x86_64 required")
     with open("/dev/kvm", "r+b", buffering=0) as kvm:
         require(fcntl.ioctl(kvm, 0xAE00) == 12, "KVM API unavailable")
@@ -460,7 +572,8 @@ def check_host():
     for path in (CGROUP / "cpu.stat", CGROUP / "memory.current",
                  Path("/proc/pressure/cpu"), Path("/proc/pressure/memory")):
         require(path.read_text().strip(), "missing Runner sampling counters")
-    trusted(ROOT / "bin/runner-next", executable=True)
+    if embedded:
+        trusted(ROOT / "bin/runner-next", executable=True)
     check_disk_tools()
 
 
@@ -489,6 +602,98 @@ def sync_directory(directory):
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+@contextmanager
+def program_lock():
+    # OS Config holds its own lock across systemctl restart. Take this shorter
+    # lock only while publishing or verifying the executable and its receipt.
+    directory = ROOT / "bin"
+    info = directory.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == ROOT_UID and not info.st_mode & 0o022,
+            "untrusted Runner program directory")
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield directory / "runner-next", directory / "runner-next.identity"
+    finally:
+        os.close(fd)
+
+
+def save_program(receipt, identity, current, pending=None):
+    state = dict(identity=identity, current=current, pending=pending)
+    with tempfile.TemporaryDirectory(dir=receipt.parent) as work:
+        tmp = Path(work) / receipt.name
+        synced_create(tmp, json.dumps(state).encode("ascii"))
+        os.replace(tmp, receipt)
+        sync_directory(receipt.parent)
+
+
+def installed_program(path, receipt):
+    trusted(receipt)
+    state = json.loads(receipt.read_bytes())
+    fields(state, {"identity", "current", "pending"})
+    for key in ("current", "pending"):
+        digest = state[key]
+        if key == "pending" and digest is None:
+            continue
+        require(isinstance(digest, str) and re.fullmatch("sha256:[a-f0-9]{64}", digest),
+                "invalid installed Runner digest")
+    trusted(path, executable=True)
+    require(path.stat().st_size <= MAX_PROGRAM, "oversized installed Runner")
+    actual = "sha256:" + file_digest(path)
+    require(actual in (state["current"], state["pending"]), "unknown installed Runner digest")
+    if state["pending"] is not None:
+        # An interrupted rename can leave either verified inode. Finalize
+        # the one on disk, never copy the previous program over it.
+        sync_directory(path.parent)
+        save_program(receipt, state["identity"], actual)
+    return state["identity"], actual
+
+
+def replace_program(source, target, staged):
+    """Called by the installer after revalidating the stopped incarnation."""
+    with program_lock() as (path, receipt):
+        identity, actual = installed_program(path, receipt)
+        require(actual == source and target != source, "wrong Runner replacement source")
+        trusted(staged, executable=True)
+        check_elf(staged)
+        require(staged.stat().st_size <= MAX_PROGRAM and "sha256:" + file_digest(staged) == target,
+                "wrong Runner replacement target")
+        with staged.open("rb") as file:
+            os.fsync(file.fileno())
+        save_program(receipt, identity, source, target)
+        os.replace(staged, path)
+        sync_directory(path.parent)
+        save_program(receipt, identity, target)
+
+
+def ensure_program(profile, config, read):
+    def attribute(key):
+        return read("instance/attributes/boxlite-native-" + key)
+
+    require(config["environment"] == "ultra", "unexpected native Runner package environment")
+    package = package_reference(profile["release_bucket"], attribute("package-uri"),
+                                attribute("package-sha256"), attribute("binary-digest"))
+    identity = dict(runner_id=config["runner_id"], image_digest=config["image_digest"], initial=package)
+    with program_lock() as (path, receipt):
+        if os.path.lexists(path):
+            saved, actual = installed_program(path, receipt)
+            require(saved == identity, "changed Runner bootstrap identity")
+            require(os.path.lexists(BOOT_BINDING) or actual == package["digest"],
+                    "unexpected preinstalled Runner")
+            return
+        require(not os.path.lexists(BOOT_BINDING), "missing installed Runner on bound host")
+        if os.path.lexists(receipt):
+            trusted(receipt)
+            require(json.loads(receipt.read_bytes()) == dict(identity=identity, current=package["digest"],
+                                                            pending=None), "changed Runner bootstrap identity")
+        with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+            staged = Path(folder) / path.name
+            stage_package(package, staged, read)
+            save_program(receipt, identity, package["digest"])
+            os.link(staged, path)
+            sync_directory(path.parent)
 
 
 def inspect_disk(identity):
@@ -536,8 +741,10 @@ def capacity():
 
 def configure(read=metadata):
     profile = verify_runtime(read("instance/attributes/boxlite-native-sha256"))
-    check_host()
+    check_host(embedded="program_source" not in profile)
     config, env = machine(read, profile)
+    if "program_source" in profile:
+        ensure_program(profile, config, read)
     ensure_rpc_cert(config["runner_id"], config["environment"], profile, read)
     mount_data()
     disk_id = inspect_disk(config["runner_id"])
@@ -562,15 +769,28 @@ def configure(read=metadata):
             os.replace(tmp, RUN / name)
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser()
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--verify-runtime", action="store_true")
     mode.add_argument("--request-rpc-cert", action="store_true")
+    mode.add_argument("--stage-package", nargs=4, metavar=("URI", "SHA256", "DIGEST", "OUTPUT"))
+    mode.add_argument("--replace-package", nargs=3, metavar=("SOURCE", "TARGET", "STAGED"))
     args = parser.parse_args()
     if args.verify_runtime:
         verify_runtime()
     elif args.request_rpc_cert:
         print(request_rpc_cert(), end="")
+    elif args.stage_package:
+        uri, checksum, digest, output = args.stage_package
+        bucket = verify_runtime()["release_bucket"]
+        stage_package(package_reference(bucket, uri, checksum, digest), Path(output))
+    elif args.replace_package:
+        source, target, staged = args.replace_package
+        replace_program(source, target, Path(staged))
     else:
         configure()
+
+
+if __name__ == "__main__":
+    main()

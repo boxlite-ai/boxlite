@@ -27,6 +27,7 @@ fn machine(id: &str) -> Instance {
         disk_bytes: 1 << 30,
         machine: "small".into(),
         runtime: "a".repeat(64),
+        program: None,
         image_digest: format!("sha256:{}", "b".repeat(64)),
     }
 }

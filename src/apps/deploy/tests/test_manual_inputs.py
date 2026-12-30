@@ -17,12 +17,13 @@ from release import build_profile, candidate, engine, state
 from test_native_preflight import NativeInputs
 
 
-class ManualInputs(NativeInputs, TestCase):
+class ManualFixture(NativeInputs):
     def setUp(self):
         super().setUp()
         self.root = self.root.resolve()
         self.enterContext(patch.dict(os.environ, HOME=str(self.root)))
-        for setting in ("CP_MANUAL_PROFILE", "CP_MANUAL_PROFILE_SHA256", "CP_MANAGEMENT_SHA256"):
+        for setting in ("CP_MANUAL_PROFILE", "CP_MANUAL_PROFILE_SHA256", "CP_MANAGEMENT_SHA256",
+                        "CP_OPS_COMMIT", "CP_OPS_ISOLATED"):
             os.environ.pop(setting, None)
         self.output = self.root / "verified"
         self.sha = self.args.sha
@@ -46,18 +47,29 @@ class ManualInputs(NativeInputs, TestCase):
                                        workflow_run=dict(id=12, head_sha=self.sha), size_in_bytes=package.stat().st_size,
                                        digest="sha256:" + candidate.digest(package)))
         self.enterContext(patch.object(manual, "head", return_value=self.sha))
-        self.enterContext(patch.object(manual.ultra_tag, "check_ci", return_value=12))
+        for job in manual.ultra_tag.CHECKS:
+            self.jobs.append(dict(name=job, head_sha=self.sha, run_id=12, status="completed", conclusion="success"))
+        self.run_info = dict(id=12, head_sha=self.sha, status="completed", conclusion="success", run_attempt=1,
+                             head_branch=manual.ultra_tag.BRANCH, path=manual.WORKFLOW, event="push",
+                             repository=dict(full_name=manual.ultra_tag.REPO),
+                             head_repository=dict(full_name=manual.ultra_tag.REPO))
         self.enterContext(patch.object(manual.ultra_tag, "api", side_effect=self.api_response))
         self.enterContext(patch.object(manual, "retrieve", side_effect=lambda item, p:
                                       shutil.copyfile(self.packages[item["id"]], p)))
 
     def api_response(self, path):
+        branch = manual.ultra_tag.BRANCH
         return {
-            "actions/runs/12": dict(id=12, head_sha=self.sha, status="completed", conclusion="success", run_attempt=1),
-            "actions/runs/12/attempts/1/jobs?per_page=100": dict(total_count=len(self.jobs), jobs=self.jobs),
+            f"actions/runs?branch={branch}&event=push&head_sha={self.sha}&per_page=100":
+                dict(total_count=1, workflow_runs=[self.run_info]),
+            "actions/runs/12": self.run_info,
+            f"actions/runs/12/attempts/{self.run_info['run_attempt']}/jobs?per_page=100":
+                dict(total_count=len(self.jobs), jobs=self.jobs),
             "actions/runs/12/artifacts?per_page=100": dict(total_count=len(self.artifacts), artifacts=self.artifacts)
         }[path]
 
+
+class ManualInputs(ManualFixture, TestCase):
     def test_only_approved_elf_bytes_reach_manual_publisher(self):
         self.assertEqual(self.scan.call_count, 10)
         services = state.read(self.root / "services/public/services.json")
@@ -69,16 +81,34 @@ class ManualInputs(NativeInputs, TestCase):
         self.args.spec.write_text(json.dumps(self.spec))
         args = SimpleNamespace(spec=self.args.spec, **{
             key: self.output / "services" / name for key, name in manual.FILES["services"].items()})
-        with patch.dict(os.environ, CP_NATIVE_RUNTIME_DIR=str(self.output / "runtime"), CP_OPS_SHA256="d"*64):
+        with patch.dict(os.environ, CP_NATIVE_RUNTIME_DIR=str(self.output / "runtime"),
+                        CP_OPS_SHA256="d"*64, CP_OPS_COMMIT=self.sha):
             _, programs, evidence = publisher.prepare(args, self.sha, self.spec["registry"], self.root)
         self.assertEqual(set(programs), {"api", "autoscaler", "runner"})
         self.assertEqual(evidence["commit"], self.sha)
+        self.assertEqual(evidence["tool_commit"], self.sha)
         self.assertFalse((self.output / "runtime/private-build-disk").exists())
         with self.assertRaises(ValueError):
             manual.fetch(self.sha, self.output)
 
+    def test_compatible_tool_accepts_only_the_selected_source_run(self):
+        tool = "d"*40
+        manual.head.return_value = tool
+        with patch.dict(os.environ, CP_OPS_COMMIT=tool, CP_OPS_ISOLATED="1"), \
+                patch.object(manual.privacy, "git", side_effect=lambda *a: b"commit" if "cat-file" in a else b""):
+            with patch.dict(self.run_info, head_sha=tool), self.assertRaises(ValueError):
+                manual.fetch(self.sha, self.output)
+            self.assertFalse(self.output.exists())
+            result = manual.fetch(self.sha, self.output)
+        self.assertEqual(result["sha"], self.sha)
+        self.assertEqual(state.read(self.output / "runtime/runtime.json")["commit"], self.sha)
+        for item in state.read(self.output / "pins.json")["programs"].values():
+            self.assertEqual(item["commit"], self.sha)
+
     def test_reject_mixed_runs_failed_jobs_and_modified_second_archive(self):
         for obj, change in [(self.artifacts[1], dict(expired=True)),
+                            (self.run_info, dict(head_repository=dict(full_name="example/fork"))),
+                            (self.run_info, dict(run_attempt=2)),
                             (self.artifacts[1]["workflow_run"], dict(id=15)),
                             (self.jobs[0], dict(conclusion="skipped")),
                             (self.artifacts[1], dict(digest="sha256:" + "0"*64)),
@@ -124,6 +154,22 @@ class ManualInputs(NativeInputs, TestCase):
         os.environ.pop("CP_RUNNER_TRUST_DIR")
         os.environ.pop("CP_BASE_RAW")
         return profile, result
+
+    def test_package_boot_profile_requires_explicit_version_and_digest(self):
+        self.spec["program_source"] = "package-v1"
+        profile, result = self.private_profile()
+        self.assertEqual(state.read(profile)["format"], 2)
+        os.environ.update(CP_MANUAL_PROFILE=str(profile), CP_MANUAL_PROFILE_SHA256=result["sha256"])
+        manual.fetch(self.sha, self.output)
+        self.assertEqual(state.read(self.output / "spec.json")["program_source"], "package-v1")
+        for version, source in ((1, "package-v1"), (2, "unknown"), (2, None)):
+            record = state.read(profile)
+            record["format"] = version
+            record["settings"]["program_source"] = source
+            raw = json.dumps(record).encode()
+            profile.write_bytes(raw)
+            with self.assertRaises(ValueError):
+                build_profile.read_profile(candidate.digest(profile), lambda: "unused")
 
     def test_private_handoff_rebinds_only_to_verified_ci_files(self):
         profile, result = self.private_profile()
@@ -209,12 +255,13 @@ class ManualInputs(NativeInputs, TestCase):
         self.assertEqual(" ".join(job.split("if: >-")[1].split("name:")[0].split()),
                          "github.repository == 'boxlite-ai/boxlite' && "
                          "github.ref == 'refs/heads/milion-boxes' && github.event_name == 'push'")
-        for token in ("contents: read", "kind: [services, runtime]", "ubuntu-24.04",
+        for token in ("needs: privacy", "contents: read", "actions: read", "kind: [services, runtime]", "ubuntu-24.04",
                       "make cp-native-linux-test", "make cp-native-runtime", "retention-days: 3"):
             self.assertIn(token, job)
         for token in ("secrets.", "vars.", "self-hosted", "id-token:", "gcloud", "CP_BASE_RAW", "--push"):
             self.assertNotIn(token, job)
-        self.assertLess(job.index("make cp-manual-"), job.index("actions/upload-artifact"))
+        self.assertLess(job.index("make cp-manual-reuse-"), job.index("make cp-native-linux-test"))
+        self.assertLess(job.index("make cp-manual-${{ matrix.kind }}"), job.index("actions/upload-artifact"))
         with patch.dict(os.environ, GITHUB_REPOSITORY="example/fork", GITHUB_SHA=self.sha):
             with self.assertRaises(ValueError):
                 manual.pack("runtime")

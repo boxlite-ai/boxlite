@@ -52,6 +52,9 @@ async fn reject_partial_pins_and_prebound_boot_configuration() {
     }
     for key in [
         "boxlite-native-sha256",
+        "boxlite-native-package-uri",
+        "BoxLite-native-package-sha256",
+        "boxlite-native-binary-digest",
         "boxlite-mock-binary",
         "boxlite-image-digest",
         "BoxLite-Environment",
@@ -66,6 +69,11 @@ async fn native_batch_binds_initial_image_and_program_independently() {
     let shape = c.capacity(NOW).await.unwrap().candidates.remove(1);
     let release = prepare(native(), None).await.unwrap();
     let b = release.batch("p1", REQUEST, &shape, 2).unwrap();
+    assert!(
+        serde_json::to_value(&b).unwrap()["native"]
+            .get("program")
+            .is_none()
+    );
     let mut saved: Batch = serde_json::from_slice(&serde_json::to_vec(&b).unwrap()).unwrap();
     saved.check_native(&c.config).unwrap();
     let p = &saved.body["instanceProperties"];
@@ -83,6 +91,11 @@ async fn native_batch_binds_initial_image_and_program_independently() {
     );
     assert_eq!(attrs["boxlite-environment"], c.config.environment);
     assert!(!attrs.keys().any(|k| k.starts_with("boxlite-mock-")));
+    assert!(
+        !attrs
+            .keys()
+            .any(|k| k.starts_with("boxlite-native-") && *k != "boxlite-native-sha256")
+    );
     let boot = std::process::Command::new("python3")
         .args(["-B", "../deploy/tests/native_launch.py"])
         .arg(serde_json::to_string(&attrs).unwrap())

@@ -11,6 +11,9 @@ on:
       - 'src/boxlite/**'
       - 'src/shared/**'
       - 'src/guest/**'
+      - 'src/shim/**'
+      - 'src/hypervisor/**'
+      - 'libs/**'
       - 'src/vmm/**'
       - 'src/deps/**'
       - '**/Cargo.toml'
@@ -20,6 +23,10 @@ on:
       - 'Makefile'
       - 'make/**'
       - 'scripts/ci/**'
+      - 'scripts/setup/**'
+      - 'scripts/build/**'
+      - '.gitmodules'
+      - '.github/actions/**'
       - '.github/workflows/control-plane.yml'
       - '.github/workflows/cp-*.yml'
   pull_request:
@@ -185,6 +192,7 @@ jobs:
           [[ "$RESULTS" =~ ^success(,success)*$ ]]
 
   manual-inputs:
+    needs: privacy
     if: >-
       github.repository == 'boxlite-ai/boxlite' && github.ref == 'refs/heads/milion-boxes' &&
       github.event_name == 'push'
@@ -195,38 +203,42 @@ jobs:
         kind: [services, runtime]
     permissions:
       contents: read
+      actions: read
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-          fetch-depth: 0
+      - *checkout
+      - name: Restore verified binaries with identical build inputs
+        id: prior
+        env: &read-artifacts
+          GH_TOKEN: ${{ github.token }}
+          CP_BUILDER_CONTEXT: ${{ runner.environment }}
+        run: make cp-manual-reuse-${{ matrix.kind }}
       - uses: ./.github/actions/setup-go
-        if: matrix.kind == 'runtime'
+        if: matrix.kind == 'runtime' && steps.prior.outputs.reused != 'runtime'
         with:
           cache: 'false'
       - name: Build public service programs and check startup
         if: matrix.kind == 'services'
+        env:
+          CP_REUSED: ${{ steps.prior.outputs.reused }}
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends protobuf-compiler e2fsprogs
           make cp-native-linux-test
+          git diff --exit-code -- src/apps/Cargo.lock
       - name: Build public Native Runtime
-        if: matrix.kind == 'runtime'
+        if: matrix.kind == 'runtime' && steps.prior.outputs.reused != 'runtime'
         run: |
           make setup:submodules setup:build
           sudo apt-get install -y bc bison flex libelf-dev gcc-x86-64-linux-gnu binutils-x86-64-linux-gnu gperf
           make cp-native-runtime
+          git diff --exit-code -- Cargo.lock
+      - *scanner
       - name: Stage only the checked Linux executables and public inventory
         env:
           CP_BUILDER_CONTEXT: ${{ runner.environment }}
-        run: |
-          set -euo pipefail
-          curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$RUNNER_TEMP/scanner.tgz"
-          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/scanner.tgz" | sha256sum --check
-          tar xzf "$RUNNER_TEMP/scanner.tgz" -C "$RUNNER_TEMP" gitleaks
-          PATH="$RUNNER_TEMP:$PATH" make cp-manual-${{ matrix.kind }}
+        run: make cp-manual-${{ matrix.kind }}
       - uses: actions/upload-artifact@v4
         with:
           name: cp-manual-${{ matrix.kind }}-${{ github.sha }}-${{ github.run_attempt }}
@@ -235,73 +247,57 @@ jobs:
           retention-days: 3
 
   native-services:
+    needs: manual-inputs
     if: github.repository == 'boxlite-ai/boxlite' && github.ref == 'refs/heads/milion-boxes' && github.event_name == 'push'
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 15
     permissions:
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - name: Verify release binaries, upgrade package, data disk and local Autoscaler image
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends protobuf-compiler e2fsprogs
-          make cp-native-linux-test
-          git diff --exit-code -- src/apps/Cargo.lock
+      - name: Read back the tested service executables and verify their inventory
+        env: *read-artifacts
+        run: make cp-manual-verify-services
 
   native-runtime:
+    needs: manual-inputs
     if: github.repository == 'boxlite-ai/boxlite' && github.ref == 'refs/heads/milion-boxes' && github.event_name == 'push'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 15
     permissions:
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-          fetch-depth: 0
-      - name: Check for changes to native inputs
-        id: inputs
-        env:
-          BEFORE: ${{ github.event.before }}
-        run: |
-          set -eu
-          if git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
-            git diff --quiet "$BEFORE" HEAD -- Cargo.lock Cargo.toml rust-toolchain.toml .cargo \
-              src/boxlite src/shared src/guest src/shim src/vmm src/deps scripts/build scripts/setup \
-              make/build.mk make/cp-ops.mk src/apps/ci/native_release.py src/apps/deploy/release/native_image.py \
-              .github/workflows/control-plane.yml && exit 0
-          fi
-          echo "build=true" >> "$GITHUB_OUTPUT"
-      - uses: ./.github/actions/setup-go
-        if: steps.inputs.outputs.build == 'true'
-        with:
-          cache: 'false'
-      - name: Build and verify the five native runtime files without publishing them
-        if: steps.inputs.outputs.build == 'true'
-        run: |
-          make setup:submodules setup:build
-          sudo apt-get install -y bc bison flex libelf-dev gcc-x86-64-linux-gnu binutils-x86-64-linux-gnu gperf
-          make cp-native-runtime
-          git diff --exit-code -- Cargo.lock
+      - name: Read back and verify all five runtime files and their inventory
+        env: *read-artifacts
+        run: make cp-manual-verify-runtime
 
   management:
-    needs: check
+    needs: privacy
     if: github.repository == 'boxlite-ai/boxlite' && github.ref == 'refs/heads/milion-boxes' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     permissions:
       contents: read
+      actions: read
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
+      - *checkout
+      - name: Restore verified cp-scaler when its build inputs match
+        if: github.event_name == 'push'
+        id: prior
+        env: *read-artifacts
+        run: make cp-manual-reuse-management
+      - *scanner
       - name: Build checked management tools without cloud credentials
         env:
           CARGO_PROFILE_RELEASE_STRIP: symbols
+          CP_REUSED: ${{ steps.prior.outputs.reused }}
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -309,10 +305,6 @@ jobs:
           /usr/bin/python3 -m venv "$RUNNER_TEMP/management"
           source "$RUNNER_TEMP/management/bin/activate"
           python3 -m pip install -r src/apps/infra/requirements.txt
-          curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$RUNNER_TEMP/scanner.tgz"
-          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/scanner.tgz" | sha256sum --check
-          tar xzf "$RUNNER_TEMP/scanner.tgz" -C "$RUNNER_TEMP" gitleaks
-          export PATH="$RUNNER_TEMP:$PATH"
           make cp-management-bundle
           echo "CP_MANAGEMENT_SHA256=$(cat target/cp-management/management.sha256)" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
@@ -327,8 +319,12 @@ jobs:
           retention-days: 7
 
   build-candidate:
-    if: github.event_name == 'workflow_dispatch' && inputs.build_tag != '' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/milion-boxes')
-    needs: check
+    needs: [check, management]
+    if: >-
+      !cancelled() && needs.check.result == 'success' &&
+      github.event_name == 'workflow_dispatch' && inputs.build_tag != '' &&
+      (github.ref == 'refs/heads/main' ||
+       (github.ref == 'refs/heads/milion-boxes' && needs.management.result == 'success'))
     permissions:
       contents: read
       actions: read

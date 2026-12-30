@@ -1,5 +1,6 @@
 use super::{DENIED, Identity, Pool, RegisterRunnerRequest, ResultOf, name};
 use cp_contracts::runner::valid_binary_digest;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use uuid::Uuid;
@@ -18,6 +19,90 @@ pub struct Instance {
     pub disk_bytes: u64,
     pub machine: String,
     pub runtime: String,
+    pub program: Option<BootProgram>,
+}
+
+/// Immutable first-boot metadata. An in-place upgrade can change the running
+/// binary without changing these pins.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BootProgram {
+    pub uri: String,
+    pub sha256: String,
+    pub binary_digest: String,
+    pub runtime: String,
+    pub image: String,
+}
+
+impl BootProgram {
+    pub fn bucket(uri: &str) -> Option<&str> {
+        let (bucket, rest) = uri.strip_prefix("gs://")?.split_once("/releases/")?;
+        let tag = rest.strip_suffix("/runner-next.tar.gz")?;
+        (bucket.starts_with("ultra-")
+            && !bucket.starts_with("ultra--")
+            && !bucket.starts_with("ultra-mock-")
+            && name(bucket)
+            && !bucket.ends_with('-')
+            && tag.len() <= 128
+            && !tag.starts_with("mock-")
+            && tag
+                .split('.')
+                .all(|part| name(part) && !part.starts_with('-') && !part.ends_with('-')))
+        .then_some(bucket)
+    }
+
+    pub fn read(env: &str, vm: &Value) -> ResultOf<Option<Self>> {
+        let Some(items) = vm["metadata"].get("items") else {
+            return Ok(None);
+        };
+        let mut package = false;
+        let mut mock = false;
+        for row in items.as_array().ok_or(DENIED)? {
+            let key = row["key"].as_str().ok_or(DENIED)?;
+            let lower = key.to_ascii_lowercase();
+            mock |= lower.starts_with("boxlite-mock-");
+            if lower.starts_with("boxlite-native-")
+                || matches!(
+                    lower.as_str(),
+                    "boxlite-environment" | "boxlite-image-digest"
+                )
+            {
+                match key {
+                    "boxlite-native-package-uri"
+                    | "boxlite-native-package-sha256"
+                    | "boxlite-native-binary-digest" => package = true,
+                    "boxlite-environment" | "boxlite-image-digest" | "boxlite-native-sha256" => {}
+                    _ => return Err(DENIED),
+                }
+            }
+        }
+        if !package {
+            return Ok(None);
+        }
+        let uri = item(vm, "boxlite-native-package-uri")?;
+        let sha256 = item(vm, "boxlite-native-package-sha256")?;
+        let binary = item(vm, "boxlite-native-binary-digest")?;
+        let runtime = item(vm, "boxlite-native-sha256")?;
+        let image = item(vm, "boxlite-image-digest")?;
+        if env != "ultra"
+            || vm["labels"]["boxlite-channel"] != "release"
+            || mock
+            || item(vm, "boxlite-environment")? != env
+            || Self::bucket(uri).is_none()
+            || !valid_binary_digest(&format!("sha256:{sha256}"))
+            || !valid_binary_digest(&format!("sha256:{runtime}"))
+            || !valid_binary_digest(binary)
+            || !valid_binary_digest(image)
+        {
+            return Err(DENIED);
+        }
+        Ok(Some(Self {
+            uri: uri.into(),
+            sha256: sha256.into(),
+            binary_digest: binary.into(),
+            runtime: runtime.into(),
+            image: image.into(),
+        }))
+    }
 }
 
 fn one<'a>(vm: &'a Value, field: &str) -> ResultOf<&'a Value> {
@@ -154,6 +239,7 @@ impl Instance {
             disk_bytes,
             machine: machine.into(),
             runtime: runtime.into(),
+            program: BootProgram::read(&pool.env, &body)?,
         })
     }
 

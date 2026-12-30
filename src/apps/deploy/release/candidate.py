@@ -44,10 +44,29 @@ def distinct(pairs):
     return data
 
 
+PROGRAM_SOURCE = "package-v1"
+PACKAGE_IMAGE = "ultra-runner-next-pkg1-"
+COMPONENTS = {*CONFIG, "runner", "migrate"}
+
+
+def check_source(image, source):
+    name = image.rsplit("/", 1)[-1]
+    if source is None:
+        if name.startswith(PACKAGE_IMAGE):
+            raise ValueError("package image requires program metadata")
+        return
+    match(PROGRAM_SOURCE, source)
+    match(PACKAGE_IMAGE + "[a-f0-9]{20}", name)
+
+
 def check_native(runner, mock):
     # Pre-native release records remain readable during recovery. A partial
     # new record must never take the legacy path.
     pins = {"native_sha256", "build_sha256", "image_digest"}
+    check_source(runner.get("system_image", {}).get("path", ""), runner.get("program_source"))
+    if "program_source" in runner and (mock or runner["program_source"] != PROGRAM_SOURCE
+                                       or not pins.issubset(runner)):
+        raise ValueError("unverified package host")
     if pins.isdisjoint(runner):
         return
     if mock or not pins.issubset(runner):
@@ -108,6 +127,8 @@ def check_channel(manifest, environment, bucket):
     if environment == "ultra" and not runner["package_uri"].startswith(
             "gs://" + match("ultra-[a-z0-9-]+", bucket) + "/releases/"):
         raise ValueError("ultra requires its own artifact bucket")
+    if "program_source" in runner and environment != "ultra":
+        raise ValueError("package hosts require ultra")
     if environment == "ultra" and not mock:
         for kind in ("system_image", "data_image"):
             match(f"projects/{ULTRA_PROJECT}/global/images/ultra-[a-z0-9-]+", runner[kind]["path"])
@@ -182,6 +203,46 @@ def check_api_base(manifest, previous):
             or manifest["images"] != dict(previous["images"], api=manifest["images"]["api"])
             or any(evidence["programs"][k] != origin["programs"][k] for k in ("runner", "autoscaler"))):
         raise ValueError("API publication changed a pinned dependency")
+
+
+def check_component_base(manifest, previous):
+    """Reconstruct the permitted delta; no unrelated pins may change."""
+    validate(previous)
+    evidence = manifest["evidence"]
+    base = evidence["component_base"]
+    component = base["component"]
+    origin = previous["evidence"]
+    if (component not in COMPONENTS or manifest["tag"] == previous["tag"]
+            or base["tag"] != previous["tag"] or "api_base" in evidence or "api_base" in origin
+            or origin.get("component_base", {}).get("component", "runner") != "runner"
+            or evidence["source"] != "cpctrl" or origin["source"] != "cpctrl"
+            or origin["commit"] != previous["sha"] or evidence["commit"] != manifest["sha"]
+            or "native_sha256" not in previous["runner_next"]
+            or any(manifest[k] != previous[k] for k in ("runner", "compatibility", "dependencies"))):
+        raise ValueError("invalid component release base")
+    programs = dict(origin["programs"])
+    refs, configs = dict(previous["images"]), dict(previous["configs"])
+    migrations = previous["migrations"]
+    runner = dict(previous["runner_next"])
+    if component in programs:
+        programs[component] = match(HASH, evidence["programs"][component])
+    if component in CONFIG:
+        refs[component] = manifest["images"][component]
+        configs[component] = manifest["configs"][component]
+    if component == "migrate":
+        if not migrations.items() <= manifest["migrations"].items():
+            raise ValueError("migration history changed")
+        migrations = manifest["migrations"]
+    if component == "runner":
+        if (runner.get("program_source") != PROGRAM_SOURCE
+                or runner["binary_digest"] == "sha256:" + programs["runner"]):
+            raise ValueError("Runner release requires a compatible package host and a new program")
+        runner.update(binary_digest="sha256:" + programs["runner"],
+                      package_sha256=manifest["runner_next"]["package_sha256"],
+                      package_uri=runner["package_uri"].rsplit("/", 2)[0] + "/" + manifest["tag"] + "/runner-next.tar.gz")
+    if (evidence["programs"] != programs or manifest["images"] != refs or manifest["configs"] != configs
+            or manifest["runner_next"] != runner or manifest["migrations"] != migrations):
+        raise ValueError("component publication changed an unrelated input")
 
 
 def snapshots():

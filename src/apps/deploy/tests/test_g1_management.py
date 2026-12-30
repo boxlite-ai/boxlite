@@ -172,7 +172,15 @@ class BuildScope(TestCase):
     def test_management_job_is_read_only_and_does_not_receive_credentials(self):
         source = (ROOT / ".github/workflows/control-plane.yml").read_text()
         job = source.split("\n  management:\n")[1].split("\n  build-candidate:")[0]
-        self.assertIn("needs: check", job)
+        self.assertIn("needs: privacy", job)
+        self.assertIn("actions: read", job)
+        self.assertLess(job.index("make cp-manual-reuse-management"), job.index("make cp-management-bundle"))
+        admission = source.split("\n  build-candidate:")[1]
+        self.assertIn("needs: [check, management]", admission)
+        self.assertIn("needs.check.result == 'success'", admission)
+        self.assertIn("github.ref == 'refs/heads/milion-boxes' && needs.management.result == 'success'", admission)
+        from ci import ultra_tag
+        self.assertEqual(ultra_tag.CHECKS, {"check", "native-services", "native-runtime", "management"})
         self.assertIn("contents: read", job)
         self.assertIn("github.ref == 'refs/heads/milion-boxes'", job)
         self.assertLess(job.index("make cp-management-bundle"), job.index("upload-artifact"))

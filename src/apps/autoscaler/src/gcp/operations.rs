@@ -89,8 +89,10 @@ impl Batch {
     ) -> Result<Report> {
         let mut delivered = vec![];
         let mut names = BTreeMap::new();
+        let program = self.boot_program();
         for vm in inventory.iter().filter(|v| v.plan_id == self.plan_id) {
             if vm.project != self.project
+                || vm.program != program
                 || vm.machine != self.candidate.machine
                 || !self.zones().any(|zone| zone == vm.zone)
                 || names.insert(vm.name.as_str(), vm).is_some()
@@ -200,13 +202,12 @@ impl Cloud {
         {
             return Err("unexpected Runner batch".into());
         }
-        Ok(())
+        batch.check_native(c)
     }
 
     /// Call only after a durable transition of a newly prepared plan.
     pub async fn submit(&self, batch: &Batch) -> Result<Receipt> {
         self.check_batch(batch)?;
-        batch.check_native(&self.config)?;
         // Older persisted batches used preferences alone. Keep them
         // readable for reconciliation, but never submit an unpinned batch.
         if batch.body["locationPolicy"]

@@ -36,8 +36,11 @@ def compose_spec(group, password, sink_port, seeds):
         services["clickhouse"] = service("clickhouse", 8123, environment={
             "CLICKHOUSE_USER": "cp_test", "CLICKHOUSE_PASSWORD": password,
             "CLICKHOUSE_DB": "otel",
-        }, healthcheck={"test": ["CMD", "wget", "-qO-", "http://127.0.0.1:8123/ping"],
-                         "interval": "2s", "timeout": "2s", "retries": 40})
+        # The initializer briefly answers localhost /ping before the server
+        # exposes the native protocol to the Collector on the Compose network.
+        }, healthcheck={"test": ["CMD", "clickhouse-client", "--host", "clickhouse", "--port", "9000",
+                                 "--user", "cp_test", "--database", "otel", "--query", "SELECT 1"],
+                        "interval": "2s", "timeout": "2s", "retries": 40})
         config = (HERE.parent / "crates/common/examples/clickhouse.yaml").read_text()
         services["otel-db"] = service(
             "collector", 4318,

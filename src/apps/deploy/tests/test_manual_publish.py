@@ -130,6 +130,134 @@ class Manual(NativeInputs, TestCase):
                 "--base-sha256", base["sha256"], "--spec", str(self.args.spec),
                 "--api", str(self.api), "--output-dir", str(self.root / "api-only")]
 
+    def component_args(self, component, base, *, folder="component"):
+        args = ["publish-" + component, "--version", self.version, "--base-version", base["tag"],
+                "--base-sha256", base["sha256"], "--spec", str(self.args.spec),
+                "--output-dir", str(self.root / folder)]
+        if component in builder.PROGRAMS:
+            args += ["--" + component, str(self.release / builder.PROGRAMS[component])]
+        return args
+
+    def test_package_host_is_built_once_across_two_runner_versions_and_scaler(self):
+        self.spec["program_source"] = "package-v1"
+        stable = self.publish()
+        self.assertNotIn("/opt/boxlite/bin/runner-next", self.disk)
+        old = json.loads((self.root / "receipt/release-candidate.json").read_bytes())
+        self.assertEqual(old["runner_next"]["program_source"], "package-v1")
+        self.assertIn("ultra-runner-next-pkg1-", old["runner_next"]["system_image"]["path"])
+        for name in ("CP_BASE_RAW", "CP_NATIVE_RUNTIME_DIR"):
+            os.environ.pop(name)
+        with patch.object(images, "build", side_effect=AssertionError("unexpected disk build")):
+            for number, component in enumerate(("runner", "runner", "autoscaler"), 4):
+                self.writes.clear()
+                self.version = f"manual-v1.2.{number}"
+                binary = self.release / builder.PROGRAMS[component]
+                binary.write_bytes(test_native_image.executable(self.version.encode()))
+                self.spec["programs"][component]["sha256"] = candidate.digest(binary)
+                args = self.component_args(component, stable, folder=str(number))
+                self.assertFalse(self.invoke([*args, "--preflight"])["published"])
+                self.assertFalse(self.writes)
+                published = self.invoke(args)
+                self.assertTrue(published["published"])
+                output = json.loads((self.root / str(number) / "release-candidate.json").read_bytes())
+                self.assertEqual(self.writes, ["build-claim.json", "runner-next.tar.gz" if component == "runner"
+                                               else "docker", "release-candidate.json"])
+                candidate.check_component_base(output, old)
+                for key in ("system_image", "data_image", "image_digest", "native_sha256", "build_sha256"):
+                    self.assertEqual(output["runner_next"][key], old["runner_next"][key])
+                if component == "runner":
+                    self.assertEqual(output["runner_next"]["binary_digest"], "sha256:" + candidate.digest(binary))
+                    self.assertEqual(output["images"], old["images"])
+                else:
+                    self.assertEqual(output["runner_next"], old["runner_next"])
+                stable, old = published, output
+
+    def test_full_publication_can_pin_the_host_without_a_disk_or_fallback(self):
+        self.spec["program_source"] = "package-v1"
+        stable = self.publish()
+        old = json.loads((self.root / "receipt/release-candidate.json").read_bytes())
+        self.version = "manual-v1.2.4"
+        self.writes.clear()
+        os.environ.pop("CP_BASE_RAW")
+        args = list(self.inputs)
+        args[args.index("--version") + 1] = self.version
+        args += ["--base-version", stable["tag"], "--base-sha256", stable["sha256"]]
+        with patch.object(images, "build", side_effect=AssertionError("unexpected disk build")):
+            self.invoke([*args[:-2], "--preflight"], 3)
+            with patch.dict(self.spec, runtime="v2"):
+                self.invoke([*args, "--preflight"], 3)
+            self.assertFalse(self.invoke([*args, "--preflight"])["published"])
+            self.assertFalse(self.writes)
+            self.assertTrue(self.invoke([*args, "--output-dir", str(self.root / "next")])["published"])
+        after = json.loads((self.root / "next/release-candidate.json").read_bytes())
+        self.assertEqual(after["evidence"]["host_base"], dict(tag=stable["tag"], sha256=stable["sha256"]))
+        for key in ("system_image", "data_image", "native_sha256", "build_sha256"):
+            self.assertEqual(old["runner_next"][key], after["runner_next"][key])
+        self.assertEqual(self.writes, ["build-claim.json", "docker", "docker", "runner-next.tar.gz",
+                                       "release-candidate.json"])
+
+    def test_api_preserves_pins_from_an_older_host_and_unrelated_ci_outputs(self):
+        args = self.api_only()
+        old = json.loads((self.root / "receipt/release-candidate.json").read_bytes())
+        configs, migrations = candidate.snapshots()
+        self.spec["upstream_images"]["envoy"] = "example/different@sha256:" + "d"*64
+        for key in ("runner", "autoscaler"):
+            self.spec["programs"][key] = dict(commit=self.args.sha, sha256="a"*64)
+        self.spec["native"]["shim"] = "e"*64
+        newer = dict(configs, envoy="b"*64), dict(migrations, **{"9999_later.sql": "f"*64})
+        with patch.object(candidate, "snapshots", return_value=newer), patch.object(
+                images, "build", side_effect=AssertionError("unexpected disk build")):
+            self.assertTrue(self.invoke(args)["published"])
+        after = json.loads((self.root / "api-only/release-candidate.json").read_bytes())
+        candidate.check_api_base(after, old)
+        self.assertEqual(after["migrations"], migrations)
+        self.assertEqual(after["configs"], configs)
+        self.assertEqual(after["images"]["envoy"], old["images"]["envoy"])
+        self.assertEqual(after["runner_next"], old["runner_next"])
+
+    def test_package_host_drift_and_original_embedded_image_fail_before_claim(self):
+        stable = self.publish()
+        self.writes.clear()
+        self.version = "manual-v1.2.4"
+        binary = self.release / "cp-runner"
+        binary.write_bytes(test_native_image.executable(b"replacement"))
+        self.spec["programs"]["runner"]["sha256"] = candidate.digest(binary)
+        args = self.component_args("runner", stable)
+        self.invoke(args, 3)
+        for change in ({"program_source": "package-v1"}, {"program_source": "invalid"}):
+            with patch.dict(self.spec, change):
+                self.invoke(args, 3)
+        self.assertFalse(self.writes)
+
+    def test_upstream_components_and_migration_never_build_or_publish_another_image(self):
+        from release import dispatch
+        stable = self.publish()
+        original = json.loads((self.root / "receipt/release-candidate.json").read_bytes())
+        for number, component in enumerate(("envoy", "otel-collector", "hyperdx", "migrate"), 4):
+            self.writes.clear()
+            self.version = f"manual-v1.2.{number}"
+            args = self.component_args(component, stable, folder=str(number))
+            refs = self.spec["upstream_images"]
+            current = {} if component == "migrate" else {component: "example/new@sha256:" + "c"*64}
+            with patch.dict(refs, current), patch.object(images, "build", side_effect=AssertionError):
+                self.assertTrue(self.invoke(args)["published"])
+            self.assertEqual(self.writes, ["build-claim.json", "release-candidate.json"])
+            output = json.loads((self.root / str(number) / "release-candidate.json").read_bytes())
+            self.assertEqual(output["images"], dict(original["images"], **current))
+            req = dict(component=component, action="deploy", options={}, environment="ultra")
+            pool = dict(stable_candidate_tag=stable["tag"], stable_manifest_sha256=stable["sha256"])
+            client = SimpleNamespace(scaler=lambda _: pool)
+            with patch.object(candidate, "download", return_value=(None, original)):
+                dispatch.check_component(req, output, self.root, client)
+                for change in ({"component": "runner"}, {"options": {"bootstrap": True}}):
+                    with self.assertRaises(ValueError):
+                        dispatch.check_component(dict(req, **change), output, self.root, client)
+                with patch.dict(pool, stable_candidate_tag="v0"), self.assertRaises(ValueError):
+                    dispatch.check_component(req, output, self.root, client)
+            output["runner_next"]["system_image"]["id"] = "17"
+            with self.assertRaises(ValueError):
+                candidate.check_component_base(output, original)
+
     def test_api_only_keeps_the_runner_package_and_needs_no_disk_inputs(self):
         args = self.api_only()
         with patch.object(images, "build", side_effect=AssertionError("unexpected disk build")):

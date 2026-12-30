@@ -286,6 +286,9 @@ def destination(raw, spec, bucket, project):
             and set(record["files"]) == {"system.tar.gz"})
     key = encode([record["tag"], record["commit"], runner["sha256"], record["build_sha256"]])
     suffix = hashlib.sha256(key).hexdigest()[:20]
+    if "program_source" in spec:
+        require(spec["program_source"] == "package-v1")
+        suffix = "pkg1-" + suffix
     return f"releases/{record['tag']}/ultra-runner-next-{suffix}.tar.gz", record["files"]["system.tar.gz"]
 
 

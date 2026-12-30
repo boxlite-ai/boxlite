@@ -91,6 +91,27 @@ def source():
     return tree, hashlib.sha256(archive).hexdigest()
 
 
+def check_component(request, manifest, work, client):
+    evidence = manifest["evidence"]
+    if not isinstance(evidence, dict) or "component_base" not in evidence:
+        return
+    base = evidence["component_base"]
+    if (request["environment"] != "ultra" or request["options"].get("bootstrap")
+            or request["component"] != base["component"] or request["action"] == "bind"):
+        raise ValueError("component candidate outside approved scope")
+    expected = (base["tag"], base["sha256"])
+    if request["component"] == "runner":
+        options = request["options"]
+        if (options.get("previous_tag"), options.get("previous_sha256")) != expected:
+            raise ValueError("Runner base differs from rollout")
+    else:
+        status = client.scaler("status")
+        if (status["stable_candidate_tag"], status["stable_manifest_sha256"]) != expected:
+            raise ValueError("component base differs from stable Runner release")
+    _, previous = candidate.download(*expected, work / "component-base" / base["tag"], environment="ultra")
+    candidate.check_component_base(manifest, previous)
+
+
 def perform(request, work, client):
     from infra import isolation
     component = request["component"]
@@ -108,6 +129,7 @@ def perform(request, work, client):
     path, manifest = candidate.download(request["tag"], request["sha256"], work / "candidate" / request["tag"],
                                         environment=request["environment"])
     candidate.validate(manifest)
+    check_component(request, manifest, work, client)
     evidence = manifest["evidence"]
     if isinstance(evidence, dict) and "api_base" in evidence:
         if (component != "api" or request["environment"] != "ultra"

@@ -13,10 +13,10 @@ if __name__ == "__main__":
     apps = Path(__file__).resolve().parents[1]
     sys.path[:0] = [str(apps), str(apps / "deploy")]
 
-from ci import candidate as builder, privacy, ultra_tag
+from ci import candidate as builder, ops_bundle, privacy, ultra_tag
 from release import build_profile, candidate, native_image, state
 
-WORKFLOW = ".github/workflows/control-plane.yml"
+WORKFLOW = ultra_tag.WORKFLOW
 FILES = {"services": builder.PROGRAMS, "runtime": {
     key: Path(dest).name for key, dest in native_image.INPUTS.items()}}
 LIMIT = 768 * 1024 * 1024
@@ -24,6 +24,30 @@ LIMIT = 768 * 1024 * 1024
 
 def head():
     return candidate.match("[0-9a-f]{40}", privacy.git("rev-parse", "HEAD").decode().strip())
+
+
+def check_tool(sha):
+    """A different source commit may change programs, never the installed tool inputs."""
+    if not privacy.is_commit_id(sha):
+        raise ValueError("expected a full source commit")
+    tool = head()
+    if tool != os.getenv("CP_OPS_COMMIT", tool):
+        raise ValueError("checkout differs from tool commit")
+    if sha == tool:
+        return
+    if os.getenv("CP_OPS_ISOLATED") != "1" or os.getenv("CP_OPS_COMMIT") != tool:
+        raise ValueError("a verified tool is required for another commit")
+    paths = [":(top,glob)src/apps/" + p for p in ops_bundle.PATTERNS]
+    try:
+        if privacy.git("--no-replace-objects", "cat-file", "-t", sha).strip() != b"commit":
+            raise ValueError("expected a local commit object")
+        for refs in ((tool, sha), (tool,)):
+            privacy.git("--no-replace-objects", "diff", "--quiet", "--no-ext-diff",
+                        "--no-textconv", *refs, "--", *paths)
+        if privacy.git("ls-files", "--others", "--", *paths):
+            raise ValueError("untracked tool sources")
+    except subprocess.CalledProcessError:
+        raise ValueError("source commit unavailable or tool inputs changed") from None
 
 
 def inventory(kind, sha, hashes):
@@ -52,7 +76,7 @@ def export(kind, sha, source, output):
     privacy.artifact(path)
 
 
-def pack(kind):
+def hosted():
     sha = head()
     if (os.environ["GITHUB_REPOSITORY"] != ultra_tag.REPO or os.environ["GITHUB_SHA"] != sha
             or os.environ["GITHUB_EVENT_NAME"] != "push" or os.environ["CP_BUILDER_CONTEXT"] != "github-hosted"
@@ -60,15 +84,22 @@ def pack(kind):
             or os.environ["GITHUB_WORKFLOW_REF"] != f"{ultra_tag.REPO}/{WORKFLOW}@refs/heads/{ultra_tag.BRANCH}"):
         raise ValueError("expected a hosted branch build")
     privacy.git("diff", "--quiet", "HEAD")
-    source = (Path(os.getenv("CARGO_TARGET_DIR") or candidate.APPS / "target") / "release"
-              if kind == "services" else Path("target/cp-native-runtime"))
-    export(kind, sha, source, Path("target/cp-manual-" + kind))
+    return sha
 
 
-def unpack(archive, digest, output, kind, sha):
-    if "sha256:" + candidate.digest(archive) != digest:
+def source_dir(kind):
+    if kind == "runtime":
+        return Path("target/cp-native-runtime")
+    return Path(os.getenv("CARGO_TARGET_DIR") or candidate.APPS / "target") / "release"
+
+
+def pack(kind):
+    export(kind, hosted(), source_dir(kind), Path("target/cp-manual-" + kind))
+
+
+def extract(archive, digest, output, names):
+    if archive.stat().st_size > LIMIT or "sha256:" + candidate.digest(archive) != digest:
         raise ValueError("GitHub artifact checksum mismatch")
-    names = set(FILES[kind].values()) | {kind + ".json"}
     output.mkdir(mode=0o700)
     with zipfile.ZipFile(archive) as package:
         entries = package.infolist()
@@ -81,6 +112,10 @@ def unpack(archive, digest, output, kind, sha):
                 raise ValueError("invalid archive member")
             with package.open(entry) as src, (output / entry.filename).open("xb") as dst:
                 shutil.copyfileobj(src, dst)
+
+
+def unpack(archive, digest, output, kind, sha):
+    extract(archive, digest, output, set(FILES[kind].values()) | {kind + ".json"})
     pins = {}
     for key, name in FILES[kind].items():
         path = output / name
@@ -100,19 +135,35 @@ def retrieve(item, dest):
                        stderr=subprocess.DEVNULL, timeout=600, check=True)
 
 
+def artifact(sha, kind, run_id, attempt, jobs, artifacts):
+    job = "management" if kind == "management" else "manual-" + kind
+    ultra_tag.require_job(jobs, job, run_id, sha)
+    item, = [a for a in artifacts if a["name"] == f"cp-{job}-{sha}-{attempt}"]
+    if (item["expired"] is not False or item["workflow_run"]["id"] != run_id
+            or item["workflow_run"]["head_sha"] != sha or not 0 < item["size_in_bytes"] <= LIMIT):
+        raise ValueError("missing verified manual build")
+    candidate.match("sha256:" + candidate.HASH, item["digest"])
+    return item
+
+
+def artifacts_for(run_id):
+    return ultra_tag.page(ultra_tag.api(f"actions/runs/{run_id}/artifacts?per_page=100"), "artifacts")
+
+
+def recheck(sha, run_id, attempt):
+    run = ultra_tag.api(f"actions/runs/{run_id}")
+    if (run["id"] != run_id or run["head_sha"] != sha or run["run_attempt"] != attempt
+            or not ultra_tag.successful(run)):
+        raise ValueError("workflow changed")
+
+
 def fetch(sha, output, *, private=False):
-    if head() != sha:
-        raise ValueError("checkout differs from tool commit")
+    check_tool(sha)
     pin = build_profile.approved_pin()
     if not pin and (private or "CP_MANUAL_PROFILE" in os.environ):
         raise ValueError("missing approved build profile SHA-256")
-    run_id = ultra_tag.check_ci(sha)
-    run = ultra_tag.api(f"actions/runs/{run_id}")
-    attempt = int(run["run_attempt"])
-    if run["id"] != run_id or run["head_sha"] != sha or not ultra_tag.successful(run):
-        raise ValueError("workflow changed")
-    jobs = ultra_tag.page(ultra_tag.api(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"), "jobs")
-    artifacts = ultra_tag.page(ultra_tag.api(f"actions/runs/{run_id}/artifacts?per_page=100"), "artifacts")
+    run_id, attempt, jobs = ultra_tag.evidence(sha)
+    artifacts = artifacts_for(run_id)
     if (output.exists() or output.is_symlink() or not output.is_absolute() or output.resolve() != output
             or any((p / ".git").exists() for p in output.parents)):
         raise ValueError("use a new absolute directory")
@@ -125,12 +176,7 @@ def fetch(sha, output, *, private=False):
         stage.mkdir(mode=0o700)
         pins = {}
         for kind in FILES:
-            job, = [j for j in jobs if j["name"] == "manual-" + kind]
-            item, = [a for a in artifacts if a["name"] == f"cp-manual-{kind}-{sha}-{attempt}"]
-            if (not ultra_tag.successful(job) or job["run_id"] != run_id or job["head_sha"] != sha
-                    or item["expired"] or item["workflow_run"]["id"] != run_id
-                    or item["workflow_run"]["head_sha"] != sha or not 0 < item["size_in_bytes"] <= LIMIT):
-                raise ValueError("missing verified manual build")
+            item = artifact(sha, kind, run_id, attempt, jobs, artifacts)
             archive = Path(tmp) / (kind + ".zip")
             retrieve(item, archive)
             pins[kind] = unpack(archive, item["digest"], stage / kind, kind, sha)
@@ -139,8 +185,8 @@ def fetch(sha, output, *, private=False):
         state.publish(stage / "pins.json", values)
         if profile:
             build_profile.restore(profile, stage, values)
-        if head() != sha:
-            raise ValueError("checkout changed")
+        recheck(sha, run_id, attempt)
+        check_tool(sha)
         stage.rename(output)
     return dict(status="VERIFIED", sha=sha, run_id=run_id, attempt=attempt, profile_verified=bool(profile))
 

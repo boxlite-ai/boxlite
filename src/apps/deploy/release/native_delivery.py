@@ -42,6 +42,21 @@ def check(batch, cloud):
         "boxlite-environment": "ultra",
         **{"boxlite-" + key: cloud["endpoints"][key] for key in ("api", "envoy", "otlp")},
     }
+    program = native.get("program")
+    candidate.check_source(batch["system_image"]["path"], program["source"] if program is not None else None)
+    if "program" in native:
+        if not program or set(program) != {"source", "uri", "sha256"} or program["source"] != candidate.PROGRAM_SOURCE:
+            raise ValueError("unverified package metadata")
+        tag = candidate.match(candidate.TAG, program["uri"].split("/")[-2])
+        if (tag.startswith("mock-") or program["uri"] != f"gs://{bucket}/releases/{tag}/runner-next.tar.gz"
+                or any(not part or len(part) > 63 or part.startswith("-") or part.endswith("-")
+                       for part in tag.split("."))):
+            raise ValueError("untrusted program location")
+        metadata.update({
+            "boxlite-native-package-uri": program["uri"],
+            "boxlite-native-package-sha256": candidate.match(candidate.HASH, program["sha256"]),
+            "boxlite-native-binary-digest": batch["binary_digest"],
+        })
     body = batch["body"]
     props = body["instanceProperties"]
     items = props["metadata"]["items"]

@@ -74,8 +74,21 @@ Run this target separately from other builds of the debug mock Runner.
 On pushes to `milion-boxes`, the hosted Linux workers use read-only checkout
 access. The service check builds release binaries, exercises the Runner
 archive and starts the API and Autoscaler containers without network access. The
-runtime job rebuilds when its inputs change. Neither publishes business
-artifacts or requires a GCP account.
+runtime job rebuilds when its inputs change. Neither job needs GCP access.
+
+Each hosted push compares Git tree entries with the latest successful branch
+ancestor. Restore only matching service, runtime or cp-scaler inputs from
+that run's admitted attempt after checking its artifact digest, inventory and
+ELF files. Missing, expired or unverifiable evidence triggers a fresh build.
+The job summary records source hashes. Every new upload has a self-contained
+inventory for the current commit. The management bundle is always assembled
+from the current checkout. Consumers still require all admission jobs.
+
+For a protected native tag, a private build spec can pin `host_base` with
+`tag` and `sha256` of a compatible package-v1 candidate. The builder verifies
+its host inputs and uploads the new program without disk assembly. Changing
+the host requires explicitly removing that pin and reviewing the new disk.
+Workflow dispatch cannot supply a previous candidate for reserved tags.
 
 | Command | Inputs and evidence |
 | --- | --- |

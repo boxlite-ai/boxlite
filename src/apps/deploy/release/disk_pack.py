@@ -78,7 +78,8 @@ def verify(directory, pin, stage, spec, tag, sha, *, remote=None):
         suffix = hashlib.sha256(key).hexdigest()[:20]
         project = spec["image_project"]
         options = dict(region=expected["storage_region"], folder=folder)
-        name = "ultra-runner-next-" + suffix
+        source = {"program_source": spec["program_source"]} if "program_source" in spec else {}
+        name = "ultra-runner-next-" + ("pkg1-" if source else "") + suffix
         if remote is None:
             system = images.import_disk(stage / names[0], project, name, prefix, **options)
         else:
@@ -97,5 +98,5 @@ def verify(directory, pin, stage, spec, tag, sha, *, remote=None):
         return dict(pool="next", package_uri=uri, package_sha256=candidate.digest(archive),
                     binary_digest=digest, system_image=system, data_image=data,
                     template_version=spec["template_version"], image_digest=image_digest,
-                    native_sha256=expected["native_sha256"], build_sha256=expected["build_sha256"])
+                    native_sha256=expected["native_sha256"], build_sha256=expected["build_sha256"], **source)
     return publish

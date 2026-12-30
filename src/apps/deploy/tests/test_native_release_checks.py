@@ -76,10 +76,15 @@ Block size:               4096
 
     def test_hosted_checks_cannot_publish_or_request_cloud_credentials(self):
         workflow = (candidate.APPS.parents[1] / ".github/workflows/control-plane.yml").read_text()
+        build = workflow.split("\n  manual-inputs:\n")[1].split("\n\n")[0]
         for job, target in (("native-services", "cp-native-linux-test"), ("native-runtime", "cp-native-runtime")):
             text = workflow.split(f"\n  {job}:\n")[1].split("\n\n")[0]
             self.assertIn("contents: read", text)
             self.assertIn("refs/heads/milion-boxes", text)
-            self.assertIn("make " + target, text)
+            self.assertIn("needs: manual-inputs", text)
+            self.assertIn("actions: read", text)
+            self.assertIn("make cp-manual-verify-" + job.removeprefix("native-"), text)
+            self.assertIn("make " + target, build)
+            self.assertEqual(workflow.count("make " + target), 1)
             for forbidden in ("secrets.", "id-token:", "upload-artifact", "self-hosted", "--push"):
                 self.assertNotIn(forbidden, text)

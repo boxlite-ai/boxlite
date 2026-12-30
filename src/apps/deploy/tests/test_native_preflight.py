@@ -116,6 +116,28 @@ class NativePreflight(NativeInputs, TestCase):
             self.assertEqual(self.build()["tag"], self.args.tag)
             self.assertTrue(self.upload.call_args.args[1].endswith("/release-candidate.json"))
 
+    def test_protected_tag_can_reuse_the_host_pinned_in_its_private_spec(self):
+        self.spec["program_source"] = "package-v1"
+        base = self.runner(self.release / "cp-runner", None, self.spec, "v1", self.args.sha)
+        base["program_source"] = "package-v1"
+        base["system_image"]["path"] = "projects/example-ultra/global/images/ultra-runner-next-pkg1-" + "a"*20
+        configs, migrations = candidate.snapshots()
+        refs = {key: "example/test@sha256:" + "a"*64 for key in candidate.CONFIG}
+        raw, checksum = builder.compose("v1", self.args.sha, self.spec, {}, refs, base,
+                                        configs, migrations, "verified")
+        self.base.unlink()
+        self.args.tag = "ultra-v1.2.4"
+        self.spec["host_base"] = dict(tag="v1", sha256=checksum)
+        with patch.dict(os.environ, GITHUB_EVENT_NAME="push", GITHUB_REF="refs/tags/" + self.args.tag), \
+                patch.object(candidate, "download", return_value=(None, json.loads(raw))) as fetch:
+            with patch.dict(self.spec, runtime="drift"):
+                self.blocked("incompatible")
+            new = self.build()
+        self.assertEqual(fetch.call_args.args[:2], ("v1", checksum))
+        self.assertEqual(new["runner_next"]["system_image"], base["system_image"])
+        self.assertIn(self.args.tag, new["runner_next"]["package_uri"])
+        self.disk.assert_not_called()
+
     def test_first_build_checks_disk_and_each_runtime_before_any_upload(self):
         for key, dest in native_image.INPUTS.items():
             with self.subTest(component=key):

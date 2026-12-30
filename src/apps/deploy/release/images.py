@@ -137,6 +137,22 @@ sync
 """)
 
 
+def package_builder(previous, *, require_change=False):
+    host = previous["runner_next"]
+
+    def build_package(binary, folder, spec, tag, sha):
+        archive = folder / "runner-next.tar.gz"
+        package(binary, archive)
+        uri = f"gs://{spec['bucket']}/releases/{tag}/{archive.name}"
+        result = dict(host, package_uri=uri, package_sha256=digest(archive),
+                      binary_digest=verify(archive, binary))
+        if require_change and result["binary_digest"] == host["binary_digest"]:
+            raise ValueError("unchanged Runner binary")
+        upload(archive, uri)
+        return result
+    return build_package
+
+
 def build(binary, folder, spec, tag, sha, *, offline=False):
     base = Path(os.environ["CP_BASE_RAW"])
     if base.is_symlink() or not base.is_file() or binary.is_symlink() or not binary.is_file():
@@ -164,7 +180,11 @@ def build(binary, folder, spec, tag, sha, *, offline=False):
         shutil.copyfile(base, raw)
         if digest(raw) != match(HASH, spec["base_raw_sha256"]):
             raise ValueError("untrusted base disk")
-        shutil.copyfile(binary, raw.parent / "runner-next")
+        packaged = spec.get("program_source") == "package-v1" and not mock
+        if packaged:
+            extra["program_source"] = "package-v1"
+        else:
+            shutil.copyfile(binary, raw.parent / "runner-next")
         if mock:
             install_mock(raw.parent, project)
             execute("guestfish", "--ro", "-a", "disk.raw", "-i", "download",
@@ -174,15 +194,19 @@ def build(binary, folder, spec, tag, sha, *, offline=False):
             files, modes = native_image.install(raw.parent, manifest, execute)
             with execute("guestfish", "--ro", cwd=raw.parent, session=True) as read:
                 native_image.verify(read, files, modes)
-                read("download /opt/boxlite/bin/runner-next verified")
-                binary_digest = verify(archive, raw.parent / "verified")
+                if packaged:
+                    binary_digest = verify(archive, binary)
+                else:
+                    read("download /opt/boxlite/bin/runner-next verified")
+                    binary_digest = verify(archive, raw.parent / "verified")
                 if options:
                     host_disk.verify(raw.parent, execute, read)
             extra["image_digest"] = "sha256:" + digest(raw)
         if offline:
             execute("tar", "-Sczf", folder / "system.tar.gz", "-C", raw.parent, "disk.raw")
         else:
-            system = publish_disk(raw, project, disk_prefix + "runner-next-" + suffix, prefix, **options)
+            name = disk_prefix + "runner-next-" + ("pkg1-" if packaged else "") + suffix
+            system = publish_disk(raw, project, name, prefix, **options)
     data = spec.get("data_image")
     if not data:
         with tempfile.TemporaryDirectory(dir=folder) as work:

@@ -35,6 +35,8 @@ def rollout_target(manifest, digest):
 def check_native_pair(previous, candidate):
     """The online archive replaces only the executable. A changed host needs a new VM."""
     if "native_sha256" in previous or "native_sha256" in candidate:
+        require(previous.get("program_source") == candidate.get("program_source"),
+                "Runner boot mode changed")
         pin = previous.get("native_sha256")
         require(isinstance(pin, str) and re.fullmatch("[0-9a-f]{64}", pin)
                 and candidate.get("native_sha256") == pin, "Incompatible native runtime or journal")

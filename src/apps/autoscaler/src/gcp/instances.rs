@@ -14,6 +14,8 @@ pub struct Vm {
     pub creation_ms: Option<u64>,
     pub labels: BTreeMap<String, String>,
     pub disks: Vec<Disk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) program: Option<cp_gce::BootProgram>,
     fingerprint: String,
 }
 
@@ -127,6 +129,8 @@ impl Vm {
                 })
                 .transpose()?,
             labels: serde_json::from_value(labels.clone())?,
+            program: cp_gce::BootProgram::read(&c.environment, v)
+                .map_err(|_| "invalid live Runner program metadata")?,
             disks,
             fingerprint: field("labelFingerprint")?.into(),
         })
@@ -212,6 +216,7 @@ impl Cloud {
             || actual.plan_id != vm.plan_id
             || actual.machine != vm.machine
             || actual.disks != vm.disks
+            || actual.program != vm.program
             || actual
                 .labels
                 .get("boxlite-host")

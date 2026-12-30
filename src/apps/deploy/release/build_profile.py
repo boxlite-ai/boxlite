@@ -42,6 +42,9 @@ def export(source, output, registry):
     files = {name: base64.b64encode((trust / name).read_bytes()).decode() for name in TRUST}
     record = dict(format=1, settings={key: spec[key] for key in FIELDS},
                   profile=spec["native"]["profile"], trust=files)
+    if "program_source" in spec:
+        record["format"] = 2
+        record["settings"]["program_source"] = spec["program_source"]
     state.publish(output, record)
     return dict(status="VERIFIED", sha256=candidate.digest(output), published=False)
 
@@ -104,7 +107,14 @@ def read_profile(pin, account):
     if hashlib.sha256(raw).hexdigest() != candidate.match(candidate.HASH, pin):
         raise ValueError("build profile checksum mismatch")
     record = json.loads(raw, object_pairs_hook=candidate.distinct)
-    if (record["format"] != 1 or set(record["settings"]) != set(FIELDS)
+    fields = set(FIELDS)
+    if type(record["format"]) is not int:
+        raise ValueError("invalid build profile format")
+    if record["format"] == 2 and record["settings"].get("program_source") == "package-v1":
+        fields.add("program_source")
+    elif record["format"] != 1:
+        raise ValueError("unsupported build profile")
+    if (set(record["settings"]) != fields
             or set(record["trust"]) != set(TRUST)):
         raise ValueError("unexpected build profile fields")
     return record

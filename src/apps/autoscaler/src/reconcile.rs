@@ -74,6 +74,7 @@ struct Frozen {
     candidate: crate::gcp::Candidate,
     project: String,
     image_digest: Option<String>,
+    program: Option<cp_gce::BootProgram>,
     count: u32,
 }
 
@@ -82,6 +83,7 @@ impl Frozen {
         if self.candidate.zone != vm.zone
             || self.candidate.machine != vm.machine
             || self.project != vm.project
+            || self.program != vm.program
             || count > self.count
         {
             return Err("VM differs from frozen batch".into());
@@ -109,6 +111,7 @@ async fn load_history(
         .collect();
     for p in rt.store.histories(&missing).await? {
         let spec = batch(&p)?;
+        spec.check_native(&rt.settings.gcp)?;
         if spec.pool_id != rt.store.pool_id
             || spec.region != rt.store.region
             || p.spec.action != "create"
@@ -131,6 +134,7 @@ async fn load_history(
             .ok_or("unexpected history")?;
         let project = spec.project.clone();
         let image_digest = spec.native.as_ref().map(|n| n.image.clone());
+        let program = spec.boot_program();
         let candidate = spec.placed(&rt.settings.gcp, zone)?;
         frozen.insert(
             p.spec.plan_id,
@@ -138,6 +142,7 @@ async fn load_history(
                 candidate,
                 project,
                 image_digest,
+                program,
                 count,
             },
         );
@@ -246,6 +251,7 @@ impl Controller {
         let mut known = HashSet::new();
         for plan in state.plans.iter().filter(|p| p.spec.action == "create") {
             let b = batch(plan)?;
+            b.check_native(&rt.settings.gcp)?;
             let mut visible = 0u32;
             let mut ready = 0u32;
             for vm in obs.machines.iter().filter(|vm| vm.plan_id == b.plan_id) {

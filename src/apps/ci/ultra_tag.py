@@ -9,6 +9,7 @@ import sys
 REPO = "boxlite-ai/boxlite"
 BRANCH = "milion-boxes"
 CHECKS = {"check", "native-services", "native-runtime", "management"}
+WORKFLOW = ".github/workflows/control-plane.yml"
 VERSION = r"ultra-v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:-rc\.[1-9][0-9]*)?"
 
 
@@ -29,9 +30,18 @@ def successful(item):
     return item["status"] == "completed" and item["conclusion"] == "success"
 
 
-def check_ci(sha):
+def require_job(jobs, name, run_id, sha):
+    found = [j for j in jobs if j["name"] == name]
+    if (len(found) != 1 or not successful(found[0]) or found[0]["head_sha"] != sha
+            or found[0]["run_id"] != run_id):
+        raise ValueError(f"missing or unsuccessful CI job {name}")
+
+
+def evidence(sha):
+    if not re.fullmatch("[a-f0-9]{40}", sha):
+        raise ValueError("expected an immutable commit")
     data = api(f"actions/runs?branch={BRANCH}&event=push&head_sha={sha}&per_page=100")
-    runs = [r for r in page(data, "workflow_runs") if r["path"] == ".github/workflows/control-plane.yml"]
+    runs = [r for r in page(data, "workflow_runs") if r["path"] == WORKFLOW]
     if len(runs) != 1:
         raise ValueError("expected one branch CI run")
     run = runs[0]
@@ -40,13 +50,16 @@ def check_ci(sha):
             or not successful(run)):
         raise ValueError("branch CI is not green for the selected commit")
     run_id, attempt = int(run["id"]), int(run["run_attempt"])
+    if run_id <= 0 or attempt <= 0:
+        raise ValueError("invalid run identity")
     jobs = page(api(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"), "jobs")
     for name in CHECKS:
-        found = [j for j in jobs if j["name"] == name]
-        if (len(found) != 1 or not successful(found[0]) or found[0]["head_sha"] != sha
-                or found[0]["run_id"] != run_id):
-            raise ValueError(f"missing or unsuccessful CI job {name}")
-    return run_id
+        require_job(jobs, name, run_id, sha)
+    return run_id, attempt, jobs
+
+
+def check_ci(sha):
+    return evidence(sha)[0]
 
 
 def verify(env, event):

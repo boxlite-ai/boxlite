@@ -12,7 +12,7 @@ use std::{
 };
 
 mod instance;
-pub use instance::Instance;
+pub use instance::{BootProgram, Instance};
 
 pub type ResultOf<T> = Result<T, Error>;
 

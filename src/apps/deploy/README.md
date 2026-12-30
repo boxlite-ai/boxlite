@@ -21,7 +21,7 @@ matching `cp-scaler` on PATH. Keep the approved checkout for recovery.
 
 Each push to `milion-boxes` that triggers Control plane CI automatically
 produces both archives. A rerun of an older workflow uses its original
-rules. Use the new commit and its matching management bundle. The hosted jobs
+rules. Keep the approved tool version for compatible source changes. The hosted jobs
 build and scan only three service executables, five runtime ELFs and their
 public inventories. Artifacts are public for three days. The jobs have no
 cloud identity. Never include private inputs in this checkout. Ordinary
@@ -89,8 +89,8 @@ For offline profile transfer only, set `CP_MANUAL_PROFILE` to the reviewed
 file while retaining the same independent pin. No automatic fallback occurs
 if GCS access or verification fails. The fetcher checks the profile digest and signed roots, then writes
 `spec.json` with this run's three program pins and five runtime digests.
-Review the new pins. Use the [management pack job](management/README.md#offline-disk-assembly)
-with the same commit. A verified cache hit and direct job transfer need no
+Review the new pins. For a new host image, use the
+[management pack job](management/README.md#offline-disk-assembly). A verified cache hit and direct job transfer need no
 local raw disk. On a cache miss, stop and have the maintainer seed the
 approved base. A standalone build still needs the full verified raw disk.
 
@@ -179,6 +179,69 @@ writing anything from the same approved checkout.
 If the checksum is unavailable or verification fails, keep the previous
 stable version. Reconcile the private claim, registry and disk operations
 before deciding whether to publish a fresh version. Never reuse a claim.
+
+### Publish one component without disk assembly
+
+Keep the verified tool checkout at its approved commit. Fetch the selected
+business commit into local Git and supply its full SHA to the installed CLI.
+The CLI compares tool inputs in both revisions and the working tree. If they
+differ, install a reviewed matching bundle before making a new plan. Omit
+`--source-commit` when both revisions match. Keep the independently approved
+private profile digest and personal cloud login on the workstation.
+
+```bash
+cli=(target/cp-ops/cpctrl --env ultra --output json release)
+export INPUT="${PRIVATE:?}/linux-${SOURCE_COMMIT:?}"
+"${cli[@]}" fetch-inputs --source-commit "$SOURCE_COMMIT" --output-dir "$INPUT"
+export CP_RUNNER_TRUST_DIR="$INPUT/trust"
+one=(publish-runner --runner "$INPUT/services/cp-runner" --spec "$INPUT/spec.json"
+     --source-commit "$SOURCE_COMMIT" --version "${VERSION:?}"
+     --base-version "${STABLE_TAG:?}" --base-sha256 "${STABLE_SHA256:?}")
+"${cli[@]}" "${one[@]}" --preflight
+"${cli[@]}" "${one[@]}" --output-dir "$PRIVATE/$VERSION"
+```
+
+Use the current stable Runner candidate and raw manifest digest from the
+pool. Use a new private output directory and version. Add
+`--base-data-location us` only for the reviewed legacy data disk. Keep the
+same source SHA for `release verify`. A verified candidate still requires an
+independent deployment plan, operator identity and the environment lock.
+
+| Command | Selected input | Effect |
+| --- | --- | --- |
+| `publish-api` | `--api "$INPUT/services/cp-api"` | Build only the API container |
+| `publish-autoscaler` | `--autoscaler "$INPUT/services/autoscaler-next"` | Build only the Autoscaler container |
+| `publish-runner` | `--runner "$INPUT/services/cp-runner"` | Upload one package against a compatible host |
+| `publish-envoy`, `publish-otel-collector`, `publish-hyperdx` | Pinned upstream image in the spec | Select only the named image and its configuration |
+| `publish-migrate` | Append-only migration files in the tool bundle | Publish migration checksums for a separate migration operation |
+
+The publisher preserves the base candidate's unrelated pins. It records the
+tool commit, tool digest, source commit and selected build's lockfile hash.
+Manage database, cache, storage and node changes through their Infra stacks.
+
+### Migrate an ultra pool to package-based Runner boot
+
+1. Finish any active deployment with its original tool and plan. Install
+   compatible management tools and deploy the package-aware Autoscaler
+   while the embedded Runner image is still stable.
+2. Set `program_source` to `package-v1` in the private build spec, export
+   the format 2 profile and distribute its digest independently. Keep the
+   format 1 profile and original disk for rollback. Build one system image
+   with the verified runtime, bootstrap and trust roots. The image must
+   contain neither a Runner binary nor an installed-program receipt.
+3. Verify that the Runner identity can read the private package. Test a
+   new VM before promotion. The plan fixes the object URI, archive SHA-256
+   and executable digest. Boot verifies all three before registration.
+   A restart checks the installed version so an upgrade survives reboot.
+4. Use `publish-runner` for subsequent binary changes. A full `publish`
+   can also use `--base-version` and `--base-sha256` with the verified
+   runtime directory. Use `--preflight` for this remote read. Omit all pack
+   options. Incompatible host inputs stop publication before the claim.
+
+A base OS, driver, bootstrap, trust root, runtime or journal change can
+require a fresh host image. Existing VMs retain their boot disks. Installing
+a package on a running fleet still requires stop, replacement and rollback
+authorization from the API. An unknown receipt or digest blocks progression.
 
 ### Read-only Mac rehearsal
 

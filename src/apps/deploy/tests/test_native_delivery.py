@@ -77,6 +77,28 @@ class Native(TestCase):
         self.local.mkdir()
         self.ops = []
 
+    def test_program_is_bound_to_frozen_attempt_and_package_image(self):
+        b = self.batch
+        path = f"projects/{PROJECT}/global/images/ultra-runner-next-pkg1-" + "a"*20
+        b["system_image"]["path"] = path
+        props = b["body"]["instanceProperties"]
+        props["disks"][0]["initializeParams"]["sourceImage"] = path
+        with self.assertRaises(ValueError):
+            native.check(b, self.cloud)
+        program = dict(source="package-v1", sha256="a"*64,
+                       uri=f"gs://{self.cloud['bucket']}/releases/manual-v1.2.3/runner-next.tar.gz")
+        b["native"]["program"] = program
+        items = props["metadata"]["items"]
+        for key, value in (("package-uri", program["uri"]), ("package-sha256", program["sha256"]),
+                           ("binary-digest", b["binary_digest"])):
+            items.append(dict(key="boxlite-native-" + key, value=value))
+        native.check(b, self.cloud)
+        with patch.dict(b, binary_digest="sha256:" + "e"*64), self.assertRaises(ValueError):
+            native.check(b, self.cloud)
+        for change in (dict(source="other"), dict(sha256="b"*64), dict(uri=program["uri"].replace("manual-", "mock-"))):
+            with patch.dict(program, change), self.assertRaises(ValueError):
+                native.check(b, self.cloud)
+
     def test_release_cannot_drop_delegation_or_exceed_approved_shape(self):
         options = dict(native_delivery="mac")
         container = dict(env=[dict(name="CP_ULTRA_NATIVE_DELIVERY", value="mac")])

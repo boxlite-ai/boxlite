@@ -50,28 +50,39 @@ if not row or hashlib.sha256(json.dumps(list(map(str, row))).encode()).hexdigest
 PY
 }
 
+program=embedded
 if [[ $# == 6 ]]; then
   verify_source "$4" "$5" "$6"
   echo "${5#sha256:}  $path" | sha256sum -c -
+  program=$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1])).get("program_source","embedded"))' "$native")
+  [[ $program == embedded || $program == package-v1 ]]
 fi
 work=$(mktemp -d /opt/boxlite/bin/.install.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
-token=$(curl -fsS --max-time 10 -H "Metadata-Flavor: Google" \
-  http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token \
-  | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
-printf 'Authorization: Bearer %s\n' "$token" | curl -fsS --max-time 120 --header @- \
-  "https://storage.googleapis.com/${1#gs://}" -o "$work/package"
-echo "$2  $work/package" | sha256sum -c -
-tar -xOzf "$work/package" runner-next > "$work/runner-next"
-echo "${3#sha256:}  $work/runner-next" | sha256sum -c -
-chmod 755 "$work/runner-next"
+if [[ $program == package-v1 ]]; then
+  python3 -I /opt/boxlite/bin/native_boot.py --stage-package "$1" "$2" "$3" "$work/runner-next"
+else
+  token=$(curl -fsS --max-time 10 -H "Metadata-Flavor: Google" \
+    http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token \
+    | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])')
+  printf 'Authorization: Bearer %s\n' "$token" | curl -fsS --max-time 120 --header @- \
+    "https://storage.googleapis.com/${1#gs://}" -o "$work/package"
+  echo "$2  $work/package" | sha256sum -c -
+  tar -xOzf "$work/package" runner-next > "$work/runner-next"
+  echo "${3#sha256:}  $work/runner-next" | sha256sum -c -
+  chmod 755 "$work/runner-next"
+fi
 cp -p "$path" "$work/previous"
 if [[ $# == 6 ]]; then
   echo "${5#sha256:}  $work/previous" | sha256sum -c -
   verify_source "$4" "$5" "$6"
 fi
 mv -f "$work/previous" "$path.previous"
-mv -f "$work/runner-next" "$path"
+if [[ $program == package-v1 ]]; then
+  python3 -I /opt/boxlite/bin/native_boot.py --replace-package "$5" "$3" "$work/runner-next"
+else
+  mv -f "$work/runner-next" "$path"
+fi
 if systemctl restart runner-next.service; then
   for ((i=0; i<30; i++)); do
     if running "$3"; then
@@ -86,6 +97,10 @@ if [[ $# == 6 ]]; then
   echo "${5#sha256:}  $path.previous" | sha256sum -c -
 fi
 cp -p "$path.previous" "$work/restore"
-mv -f "$work/restore" "$path"
+if [[ $program == package-v1 ]]; then
+  python3 -I /opt/boxlite/bin/native_boot.py --replace-package "$3" "$5" "$work/restore"
+else
+  mv -f "$work/restore" "$path"
+fi
 systemctl restart runner-next.service
 exit 1

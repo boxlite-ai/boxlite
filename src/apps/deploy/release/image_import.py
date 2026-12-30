@@ -104,7 +104,7 @@ def publish(archive, project, name, uri, region, folder, execute, upload):
 
 def import_verified(project, name, uri, region, folder, execute, checksum, transfer):
     """Claim the upload before transfer and pin the verified generation before insert."""
-    if (project != candidate.ULTRA_PROJECT or not re.fullmatch(r"ultra-runner-(next|data)-[a-f0-9]{20}", name)
+    if (project != candidate.ULTRA_PROJECT or not re.fullmatch(r"ultra-runner-(next(?:-pkg1)?|data)-[a-f0-9]{20}", name)
             or not re.fullmatch(r"gs://ultra-(?!mock-)[a-z0-9-]+/releases/[a-zA-Z0-9.-]+/" + name + r"\.tar\.gz", uri)):
         raise ValueError("unexpected ultra image destination")
     candidate.match(r"[a-z]+-[a-z]+[0-9]+", region)

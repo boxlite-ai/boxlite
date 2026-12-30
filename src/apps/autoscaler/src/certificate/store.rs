@@ -53,9 +53,7 @@ pub(super) async fn enroll(
         || batch.candidate.machine != vm.machine
         || !(batch.candidate.zone == vm.zone || batch.fallback_zones.contains(&vm.zone))
         || batch.candidate.physical.disk_bytes > vm.disk_bytes
-        || !batch
-            .native
-            .is_some_and(|n| n.runtime == vm.runtime && n.image == vm.image_digest)
+        || !batch.matches_issuance(vm, &pool.env)
         || key.name != format!("{}.runner.{}.internal", vm.runner_id, pool.env)
     {
         return Err(Status::FORBIDDEN);

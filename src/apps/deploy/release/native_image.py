@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 import runpy
 import shutil
-import struct
 import subprocess
 
 from release import host_disk
@@ -63,48 +62,35 @@ def manifest(spec, *, trust=None):
         match(HASH, spec["base_raw_sha256"]), spec["runtime"],
         digest(APPS / "runner/src/next/store/schema.sql"),
     ])).hexdigest()
-    return encode(dict(schema=1, journal=3, compatibility_sha256=compatibility, files=files, shim=native["shim"],
-                       guest=native["guest"], kernel=native["kernel"], profile=native["profile"]))
+    host = dict(schema=1, journal=3, compatibility_sha256=compatibility, files=files, shim=native["shim"],
+                guest=native["guest"], kernel=native["kernel"], profile=native["profile"])
+    if "program_source" in spec:
+        if spec["program_source"] != "package-v1" or "mock_tag" in spec:
+            raise ValueError("unsupported Runner program source")
+        host.update(program_source="package-v1",
+                    release_bucket=match(r"ultra-(?!mock-)[a-z0-9](?:[a-z0-9-]{0,55}[a-z0-9])?", spec["bucket"]))
+    return encode(host)
 
 
 def fingerprints(spec, raw):
     # Private build settings can change independently of git. Never publish the
     # profile, builder paths or local disk configuration in a release manifest.
-    native = hashlib.sha256(raw).hexdigest()
+    return host_pins(spec, hashlib.sha256(raw).hexdigest())
+
+
+def host_pins(spec, native):
+    match(HASH, native)
     inputs = {key: spec[key] for key in (
         "base_raw_sha256", "template_version", "runtime", "image_project", "bucket")}
     inputs.update(native_sha256=native, data_image=spec.get("data_image"))
     return dict(native_sha256=native, build_sha256=hashlib.sha256(encode(inputs)).hexdigest())
 
 
-def check_elf(path):
-    # Reject incompatible guests and compressed kernels before publishing any
-    # disks. Input provenance comes from the independent pins in CP_BUILD_SPEC.
-    if path.is_symlink() or not path.is_file():
-        raise ValueError("expected a regular ELF file")
-    size = path.stat().st_size
-    with path.open("rb") as stream:
-        header = stream.read(64)
-        if (len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01"
-                or header[7] not in (0, 3) or header[16:18] not in (b"\x02\0", b"\x03\0")
-                or header[18:20] != b"\x3e\0" or struct.unpack_from("<I", header, 20)[0] != 1
-                or struct.unpack_from("<H", header, 52)[0] != 64):
-            raise ValueError("expected x86_64 ELF")
-        offset = struct.unpack_from("<Q", header, 32)[0]
-        stride, count = struct.unpack_from("<HH", header, 54)
-        if offset >= 64 and stride == 56 and offset + stride * count <= size:
-            stream.seek(offset)
-            executable = False
-            for _ in range(count):
-                kind, flags, start, _, _, length, memory, _ = struct.unpack("<IIQQQQQQ", stream.read(56))
-                if kind == 1:
-                    if length > memory or (length and start + length > size):
-                        raise ValueError("invalid loadable ELF segment")
-                    if flags & 1 and length:
-                        executable = True
-            if executable:
-                return
-    raise ValueError("missing executable ELF segment")
+def check_elf(path, *, packaged_runner=False):
+    boot = runpy.run_path(str(SOURCE / "native_boot.py"))
+    if packaged_runner and path.stat().st_size > boot["MAX_PROGRAM"]:
+        raise ValueError("oversized Runner binary")
+    boot["check_elf"](path)
 
 
 def preflight(spec, *, require_base=True):
@@ -151,8 +137,9 @@ def install(work, raw, execute):
             shutil.copyfile(trust_directory() / name, work / name)
     (work / "native.json").write_bytes(raw)
     files["/opt/boxlite/native.json"] = hashlib.sha256(raw).hexdigest()
-    check_elf(work / "runner-next")
-    files["/opt/boxlite/bin/runner-next"] = digest(work / "runner-next")
+    if "program_source" not in profile:
+        check_elf(work / "runner-next")
+        files["/opt/boxlite/bin/runner-next"] = digest(work / "runner-next")
 
     commands = ["mkdir-p /var/lib/boxlite", "mkdir-p /etc/systemd/system/multi-user.target.wants"]
     for directory in sorted({Path(dest).parent for dest in files}):
@@ -187,9 +174,12 @@ def verify(read, files, modes):
               "/etc/boxlite/tls/rpc-issue.json",
               "/opt/boxlite/bin/mock-runner-env", "/var/lib/boxlite-native.binding",
               "/var/lib/boxlite/runner.sqlite", "/var/lib/boxlite/runner.disk"]
+    if "/opt/boxlite/bin/runner-next" not in files:
+        absent.extend("/opt/boxlite/bin/runner-next" + suffix for suffix in ("", ".identity", ".previous"))
     required = ["/usr/bin/openssl", "/usr/sbin/mke2fs", "/usr/sbin/debugfs", "/usr/sbin/resize2fs"]
-    checks = [f"exists {path}" for path in absent] + [f"is-file {path}" for path in required]
-    if read("\n".join(checks)).splitlines() != ["false"] * len(absent) + ["true"] * len(required):
+    checks = [f"{op} {path}" for path in absent for op in ("exists", "is-symlink")]
+    checks.extend(f"is-file {path}" for path in required)
+    if read("\n".join(checks)).splitlines() != ["false"] * (2 * len(absent)) + ["true"] * len(required):
         raise ValueError("Native Runner image readback failed, missing host tools or unclean base disk")
     if read("".join(f"checksum sha256 {dest}\n" for dest in files)).splitlines() != list(files.values()):
         raise ValueError("Native Runner image readback failed, incorrect file contents")

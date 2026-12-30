@@ -71,6 +71,9 @@ def _runner(req, client, tmp, directory):
     opts, action = req["options"], req["action"]
     _, manifest = candidate.download(req["tag"], req["sha256"], tmp, environment=client.env)
     candidate.validate(manifest)
+    dispatch.check_component(req, manifest, tmp, client)
+    if isinstance(manifest["evidence"], dict) and "api_base" in manifest["evidence"]:
+        raise ValueError("API-only release cannot deploy a Runner")
     facts = dict(binary_digest=manifest["runner_next"]["binary_digest"])
     if action != "bind":
         _, old = candidate.download(opts["previous_tag"], opts["previous_sha256"], tmp / "previous",

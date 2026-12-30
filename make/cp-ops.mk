@@ -7,7 +7,9 @@ cp-ops-verify:
 
 .PHONY: cp-management-bundle cp-management-bundle-test
 cp-management-bundle:
+ifeq ($(filter management,$(CP_REUSED)),)
 	$(MAKE) cp-build CRATE=cp-autoscaler CP_BUILD_ARGS='--release --bin cp-scaler'
+endif
 	python3 -IB src/apps/ci/management.py
 cp-management-bundle-test:
 	PYTHONPATH=src/apps:src/apps/deploy python3 -B -m unittest discover -v -s src/apps/deploy/tests -p 'test_g1*.py'
@@ -30,14 +32,28 @@ cp-ops-install-local: cp-ops-verify
 cp-manual-services cp-manual-runtime cp-manual-fetch:
 	python3 -IB src/apps/ci/manual_inputs.py $(patsubst cp-manual-%,%,$@)
 
+.PHONY: cp-manual-reuse-services cp-manual-reuse-runtime cp-manual-reuse-management
+cp-manual-reuse-services cp-manual-reuse-runtime cp-manual-reuse-management:
+	python3 -IB src/apps/ci/ci_reuse.py reuse $(patsubst cp-manual-reuse-%,%,$@)
+
+.PHONY: cp-manual-verify-services cp-manual-verify-runtime
+cp-manual-verify-services cp-manual-verify-runtime:
+	python3 -IB src/apps/ci/ci_reuse.py verify $(patsubst cp-manual-verify-%,%,$@)
+
 .PHONY: cp-native-disk-test cp-native-linux-test cp-native-runtime
 cp-native-disk-test:
 	PYTHONPATH=src/apps/deploy python3 -B src/apps/ci/native_release.py disk
 
 cp-native-linux-test: cp-native-disk-test
+ifeq ($(filter api,$(CP_REUSED)),)
 	$(MAKE) cp-build CRATE=cp-api CP_BUILD_ARGS='--release --bin cp-api'
+endif
+ifeq ($(filter runner,$(CP_REUSED)),)
 	$(MAKE) cp-build CRATE=cp-runner CP_BUILD_ARGS='--release --bin cp-runner'
+endif
+ifeq ($(filter autoscaler,$(CP_REUSED)),)
 	$(MAKE) cp-build CRATE=cp-autoscaler CP_BUILD_ARGS='--release --bin autoscaler-next'
+endif
 	PYTHONPATH=src/apps/deploy python3 -B src/apps/ci/native_release.py services
 
 cp-native-runtime:
