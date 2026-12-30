@@ -31,17 +31,25 @@ pub(super) async fn controlled() -> Test<Rig> {
 }
 
 pub(super) async fn controlled_with_capacity(physical: Resources) -> Test<Rig> {
+    let (rig, _) = paused_runner(physical, Uuid::new_v4().simple().to_string()).await?;
+    Ok(rig)
+}
+
+pub(super) async fn paused_runner(
+    physical: Resources,
+    env: String,
+) -> Test<(Rig, Arc<AtomicBool>)> {
     let paused = Arc::new(AtomicBool::new(false));
     let rig = Rig::with_sink(
         physical,
         Duration::from_secs(5),
-        Uuid::new_v4().simple().to_string(),
+        env,
         Uuid::new_v4().to_string(),
         |heartbeat| Arc::new(Heartbeats(heartbeat, paused.clone())),
     )
     .await?;
     paused.store(true, Ordering::Release);
-    Ok(rig)
+    Ok((rig, paused))
 }
 
 pub(super) async fn publish(rig: &Rig, seq: u64, cut: Stats) -> Test {

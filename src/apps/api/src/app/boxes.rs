@@ -35,8 +35,10 @@ use uuid::Uuid;
 
 pub(crate) mod exec;
 mod links;
+mod operations;
 mod retirement;
 pub use links::RunnerLinks;
+pub use operations::{Deletion, DiskCheck, DiskState, RemovalChecks, RunnerAuthority};
 pub use retirement::{RetirementChecks, RetirementReceipt};
 
 pub enum BoxCredential {
@@ -106,6 +108,22 @@ pub trait Access: Send + Sync + 'static {
     /// Verify the VM proof, GCE inventory, approved pool and outstanding plans.
     async fn verify_runner(&self, registration: &RegisterRunnerRequest)
     -> ResultOf<VerifiedRunner>;
+    /// Verify the executor independently of Box credentials. Bind the audience,
+    /// pool, role, action, target and request bytes to a current, unrevoked lease.
+    /// The plan itself cannot establish authority.
+    async fn runner_authority(
+        &self,
+        bearer: &str,
+        operation: &str,
+        body: &[u8],
+    ) -> ResultOf<RunnerAuthority>;
+    /// Query this deletion's original attachments and scoped revocation outcome
+    /// only after the operation and the original VM's absence have been verified.
+    async fn removal_checks(
+        &self,
+        authority: &RunnerAuthority,
+        deletion: &Deletion,
+    ) -> ResultOf<RemovalChecks>;
     /// Check the plan, VM and authority to stop or resume. A resume requires a
     /// cancelled plan, no unresolved deletion and no other stop in force.
     fn authorize_drain(&self, change: &DrainChange) -> ResultOf<()>;
@@ -363,13 +381,31 @@ impl Boxes {
     /// The returned revision identifies the decision. Only a matching heartbeat
     /// confirms execution. Retry the same change if delivery was interrupted.
     pub async fn set_draining(&self, change: &DrainChange) -> ResultOf<u64> {
+        self.apply_drain(change, None).await
+    }
+
+    async fn apply_drain(
+        &self,
+        change: &DrainChange,
+        verified: Option<(&crate::store::runner::Snapshot, u64)>,
+    ) -> ResultOf<u64> {
         if self.core.stop.is_cancelled() {
             return Err(UNAVAILABLE);
         }
         self.core.access.authorize_drain(change)?;
-        let rev = self.core.runners.set_draining(change).await?;
+        let rev = if let Some((row, until_ms)) = verified {
+            let check = crate::store::runner::ControlCheck::Request { row, until_ms };
+            self.core.runners.control(change, Some(check)).await?
+        } else {
+            self.core.runners.set_draining(change).await?
+        };
         let host = self.core.runners.host(&change.runner_id).await?;
-        if host.process != change.runner_process_id || host.control.control_version != rev {
+        if host.process != change.runner_process_id
+            || host.control.control_version != rev
+            || host.control.draining != change.draining
+            || host.control.retiring
+            || verified.is_some_and(|(_, until)| now() >= until)
+        {
             return Err(ApiError::new(409, "runner_control_changed"));
         }
         self.core.client.deliver_control(&host).await?;

@@ -1,4 +1,5 @@
 mod registration;
+pub(crate) use registration::ControlCheck;
 #[cfg(test)]
 mod tests;
 
@@ -278,6 +279,29 @@ impl RunnerStore {
             snapshot.ledger = ledger;
         }
         Ok(())
+    }
+
+    /// An administrative read must never refresh a route or adopt a heartbeat.
+    pub async fn inspect(&self, id: &str) -> ResultOf<Snapshot> {
+        let mut cmds = Vec::new();
+        for key in [Key::Registration(id), Key::Snapshot(id), Key::Ledger(id)] {
+            cmds.push(redis::cmd("HGETALL").arg(self.cache.key(key)?).clone());
+        }
+        let [registration, sample, ledger] = self
+            .cache
+            .batch::<Fields>(cmds)
+            .await?
+            .try_into()
+            .map_err(|_| UNAVAILABLE)?;
+        let host = self
+            .parse_host(id, &registration, &ledger)
+            .ok_or(UNAVAILABLE)?;
+        Ok(Snapshot {
+            host,
+            registration,
+            sample,
+            ledger,
+        })
     }
 
     pub async fn snapshots(&self, ids: &[String]) -> ResultOf<Vec<Snapshot>> {

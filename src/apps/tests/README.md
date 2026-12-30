@@ -46,6 +46,40 @@ the replacement listener starts.
   prepared statement counters distinguish key lookups from Box-only reads.
   The latency test includes loopback HTTP and an in-memory runtime.
 
+#### Private Runner operations
+
+Run `make cp-local-check CP_GROUP=all` for the
+[Runner operations tests](tests/box_lifecycle/runner_operations.rs) with
+Redis and Valkey. The Autoscaler client uses a loopback HTTPS listener,
+a test CA and the service name on its certificate.
+
+The test verifier binds each grant to the allowed request bytes and
+action. The service's default authority remains closed.
+
+A relay drops the encrypted reply after request authorization. A different
+API checks the plan and the same Runner process reports the applied revision.
+After recovery, separate requests start a retained Box and create a new one.
+
+A separate deleting plan tests missing disk and revocation evidence without
+a live registration. Cloud observations, executor grants and the guest
+runtime are synthetic.
+
+The [handoff tests](tests/box_lifecycle/runner_operations/handoff.rs)
+use the Autoscaler plan store and two simulated lease terms. A new stop
+or resume from the old writer must fail.
+
+For an accepted request with a lost reply, the next writer has only
+inspection rights on the Runner API.
+It records the applied revision in PostgreSQL. A separate case cancels
+the plan while an accepted stop is still in flight.
+
+A loopback Compute service accepts one deletion. The writer saves its receipt, exits
+before saving it or loses the connection.
+
+The successor checks the original request UUID and numeric VM ID in all
+three cases. A replacement with the same name blocks confirmation. Missing
+revocation keeps the plan open.
+
 #### Exec cache hits and misses
 
 The wire tests wait for Create confirmation and the capacity report. They

@@ -23,7 +23,7 @@ pub struct RetirementChecks {
 }
 
 impl RetirementChecks {
-    fn clear(&self) -> bool {
+    pub(super) fn clear(&self) -> bool {
         self.prior_dispatches_checked
             && self.migration_settled
             && self.other_stops_cleared
@@ -113,7 +113,8 @@ impl Boxes {
         }
         // Recheck the same process, sample and ledger revision after the
         // independent reads, both when publishing and when confirming.
-        let rev = core.runners.control(stop, Some(&row)).await?;
+        let check = crate::store::runner::ControlCheck::Retire(&row);
+        let rev = core.runners.control(stop, Some(check)).await?;
         if !retiring {
             let host = core.runners.host(&stop.runner_id).await?;
             if host.process != stop.runner_process_id

@@ -7,6 +7,14 @@ use cp_contracts::{
 };
 use std::net::SocketAddr;
 
+pub(crate) enum ControlCheck<'a> {
+    Retire(&'a super::Snapshot),
+    Request {
+        row: &'a super::Snapshot,
+        until_ms: u64,
+    },
+}
+
 impl RunnerStore {
     /// Encode only verified identity and protocol data. Keep the proof out of Redis.
     fn registration_fields(
@@ -164,7 +172,7 @@ impl RunnerStore {
     pub async fn control(
         &self,
         change: &crate::DrainChange,
-        retirement: Option<&super::Snapshot>,
+        check: Option<ControlCheck<'_>>,
     ) -> ResultOf<u64> {
         let id = &change.runner_id;
         if change.plan_id.trim().is_empty() || !(1..MAX_LUA).contains(&change.control_rev) {
@@ -183,11 +191,14 @@ impl RunnerStore {
             change.control_rev.to_string(),
             u8::from(change.draining).to_string(),
         ];
-        if let Some(row) = retirement {
+        if let Some(ControlCheck::Retire(row) | ControlCheck::Request { row, .. }) = &check {
             keys.push(self.cache.key(Key::Snapshot(id))?);
             for fields in [&row.registration, &row.ledger, &row.sample] {
                 args.push(serde_json::to_string(fields).map_err(|_| INVALID)?);
             }
+        }
+        if let Some(ControlCheck::Request { until_ms, .. }) = &check {
+            args.push(until_ms.to_string());
         }
         let version: u64 = self
             .cache
@@ -200,7 +211,7 @@ impl RunnerStore {
         if version == 0 {
             return Err(ApiError::new(409, "runner_control_changed"));
         }
-        if !retirement.is_some_and(|row| row.host.control.retiring) {
+        if !matches!(check, Some(ControlCheck::Retire(row)) if row.host.control.retiring) {
             self.notify(id).await;
         }
         Ok(version)

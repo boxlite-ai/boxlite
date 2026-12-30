@@ -414,8 +414,7 @@ impl Controller {
         {
             let plan_id = Uuid::new_v4().to_string();
             let target = Target::new(&plan_id, &vms[id.as_str()].name, &idx[id.as_str()].0)?;
-            let mut spec = serde_json::to_value(target)?;
-            spec["automatic"] = json!(true);
+            let spec = target.request_spec(cp_contracts::runner::drain::Origin::Automatic)?;
             rt.store
                 .create(
                     g,

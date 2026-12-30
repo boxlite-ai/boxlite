@@ -552,7 +552,7 @@ impl State {
             .valid_until
             .compare_exchange(deadline, until, Ordering::Release, Ordering::Relaxed)
             .map_err(|_| invalid("load invalidated during heartbeat"))?;
-        let accepting = reason.is_empty() && self.accepting();
+        let accepting = reason.is_empty() && self.accepting() && s.has_launch_slot(&self.cfg);
         let mut map = RunnerSnapshot {
             runner_id: r.runner_id.clone(),
             region_id: self.region.clone(),

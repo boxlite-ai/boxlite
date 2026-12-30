@@ -1,3 +1,5 @@
+pub mod drain;
+
 use crate::types::Resources;
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RunnerInfo {

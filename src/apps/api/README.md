@@ -683,10 +683,12 @@ make cp-test CRATE=cp-api \
 
 ### Authenticate callers and Runners
 
-The API hashes the bearer with SHA-256. The primary must confirm an
-unexpired key, membership and an active organisation. Members may read
-their organisation's Boxes. Create, Start, Stop and exec require `write:boxes`.
-Delete requires `delete:boxes`. Administrators retain both permissions.
+For Box requests, the API hashes the bearer with SHA-256. The primary must
+confirm an unexpired key, membership and an active organisation. Members
+may read their organisation's Boxes.
+
+Create, Start, Stop and exec require `write:boxes`. Delete requires
+`delete:boxes`. Administrators retain both permissions.
 
 For Create, Start, Stop and Delete, each API replica keeps up to 16,384
 verified identities by key digest, including administrators.
@@ -807,6 +809,70 @@ Each binding records its policy version. The [host script](src/store/bind.lua)
 rejects stale policy and control versions.
 
 ### Stop, resume and retire
+
+#### Private Runner requests
+
+The built-in [service authority](src/service.rs) denies administrative
+operations. A Box API key grants no Runner control.
+
+An embedding must verify a current executor independently in
+`Access::runner_authority`. Bind the caller, audience, action, pool,
+request and expiry to the same grant.
+The six release actions remain unavailable.
+
+The [drain handler](src/app/boxes/operations.rs) accepts JSON over HTTPS
+at `POST /internal/runner/drain/{action}`. Send the original
+[Target](../crates/contracts/src/runner/drain.rs) for the current phase.
+Keep its `operation_id` field null.
+
+The primary supplies the original policy, current plan, writer term and
+revisions. Inspecting a decision never refreshes a route or sends a
+control message.
+
+When a temporary drain expires, the API rejects new stops and retirements.
+A current executor can still finish cancellation or check an existing
+deletion. Plan expiry never extends the executor's grant.
+
+| Action | Required observation | Result |
+| --- | --- | --- |
+| `stop` | The primary has entered draining with the original target. The Runner accepts work. | Publish the stop before delivery. A later heartbeat confirms application. |
+| `inspect` | The plan owns the observed revision and the process matches. | Return the decision and current acceptance state. |
+| `resume` | The same plan is cancelling with a confirmed stop, no pending deletion, no other stop and settled migration. | Publish once. A fresh heartbeat must confirm both Create and Start before cancellation completes. |
+| `retire` | A stopped Box retains a disk, other work remains or continuous protection is missing. | Reject retirement. This handler cannot authorize deletion. |
+| `removed` | The original operation and instance disappearance are verified. | Check the original disks and revocation independently without contacting the absent Runner. |
+
+```mermaid
+sequenceDiagram
+    participant S as Autoscaler
+    participant A as API
+    participant K as Redis or Valkey
+    participant R as Runner
+    S->>A: stop at 1
+    A->>K: close admission at 2
+    A->>R: deliver 2
+    R->>K: heartbeat at 2, admission closed
+    S->>A: inspect after a lost reply
+    A->>K: read the drain owner and heartbeat
+    A-->>S: same plan, revision 2
+    S->>A: resume after cancellation starts
+    A->>K: publish 3
+    A->>R: deliver 3
+    R->>K: heartbeat at 3, accepting Create and Start
+    S->>A: inspect at 3
+    A->>K: read the control version and heartbeat
+    A-->>S: admission open
+```
+
+| HTTP status | Reason |
+| --- | --- |
+| 401 | The request lacks credentials or repeats them. |
+| 403 | The executor lacks authority. |
+| 409 | The plan or Runner process changed. |
+| 503 | Required evidence is unavailable. |
+
+Keep an uncertain plan open and inspect its original decision.
+
+#### Direct library controls
 
 1. Implement `Access::authorize_drain` to verify the plan and VM. Resume
    requires cancellation of the original plan and no unresolved deletion.

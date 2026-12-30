@@ -161,6 +161,23 @@ impl Access for Authority {
     }
 
     // This entry has no administrative drain or deletion authority.
+    async fn runner_authority(
+        &self,
+        _: &str,
+        _: &str,
+        _: &[u8],
+    ) -> ResultOf<crate::RunnerAuthority> {
+        Err(ApiError::new(403, "plan_forbidden"))
+    }
+
+    async fn removal_checks(
+        &self,
+        _: &crate::RunnerAuthority,
+        _: &crate::Deletion,
+    ) -> ResultOf<crate::RemovalChecks> {
+        Err(ApiError::new(403, "plan_forbidden"))
+    }
+
     fn authorize_drain(&self, _: &DrainChange) -> ResultOf<()> {
         Err(ApiError::new(403, "plan_forbidden"))
     }

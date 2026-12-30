@@ -2,104 +2,14 @@
 //! A successor observing Deleting reconciles the original request instead.
 use crate::observations::idle;
 use crate::{Result, Sample};
-use cp_contracts::redis::native::RunnerInfo;
+pub use cp_contracts::runner::drain::{Stage, Target};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Stage {
-    Planned,
-    Draining,
-    Cancelling,
-    Resuming,
-    Cancelled,
-    Deleting,
-    Deleted,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Target {
-    pub plan_id: String,
-    pub project_id: String,
-    pub zone: String,
-    pub name: String,
-    pub vm_instance_id: String,
-    pub runner_id: String,
-    pub runner_process_id: String,
-    pub data_disk_ref: String,
-    pub control_rev: u64,
-    pub stage: Stage,
-    pub delete_request_id: String,
-    pub operation_id: Option<String>,
-}
-
-impl Target {
-    pub fn new(plan_id: &str, name: &str, info: &RunnerInfo) -> Result<Self> {
-        if [
-            plan_id,
-            name,
-            &info.project_id,
-            &info.zone,
-            &info.vm_instance_id,
-            &info.runner_id,
-            &info.runner_process_id,
-            &info.data_disk_ref,
-        ]
-        .iter()
-        .any(|s| s.trim().is_empty())
-            || info.boot_seq == 0
-            || info.draining
-            || info.control_rev == u64::MAX
-        {
-            return Err("missing scale-in identity or host already fenced".into());
-        }
-        Ok(Self {
-            plan_id: plan_id.to_owned(),
-            project_id: info.project_id.clone(),
-            zone: info.zone.clone(),
-            name: name.to_owned(),
-            vm_instance_id: info.vm_instance_id.clone(),
-            runner_id: info.runner_id.clone(),
-            runner_process_id: info.runner_process_id.clone(),
-            data_disk_ref: info.data_disk_ref.clone(),
-            control_rev: info.control_rev,
-            stage: Stage::Planned,
-            delete_request_id: uuid::Uuid::new_v4().to_string(),
-            operation_id: None,
-        })
-    }
-
-    pub fn settled(
-        &self,
-        original_gone: bool,
-        disks_reconciled: bool,
-        credentials_revoked: bool,
-    ) -> Result<Self> {
-        if self.stage != Stage::Deleting
-            || !original_gone
-            || !disks_reconciled
-            || !credentials_revoked
-        {
-            return Err("incomplete VM retirement evidence".into());
-        }
-        Ok(self.transition(Stage::Deleted, self.control_rev))
-    }
-
-    fn transition(&self, stage: Stage, control_rev: u64) -> Self {
-        let mut next = self.clone();
-        next.stage = stage;
-        next.control_rev = control_rev;
-        next
-    }
-
-    fn matches(&self, info: &RunnerInfo) -> bool {
-        self.vm_instance_id == info.vm_instance_id
-            && self.runner_id == info.runner_id
-            && self.project_id == info.project_id
-            && self.zone == info.zone
-            && self.runner_process_id == info.runner_process_id
-            && self.data_disk_ref == info.data_disk_ref
-    }
+/// Preserve both observations until the controller has checked each one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Removal {
+    pub disks_reconciled: bool,
+    pub credentials_revoked: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,12 +132,18 @@ impl Api {
         advance(self, target, sample, now_ms, intent).await
     }
 
-    pub async fn confirm_removed(&self, target: &Target) -> Result<bool> {
+    pub async fn confirm_removed(&self, target: &Target) -> Result<Removal> {
         if target.stage != Stage::Deleting {
             return Err("no deletion to confirm".into());
         }
         let r = report(self, "removed", target).await?;
-        Ok(r.disks_reconciled && r.credentials_revoked)
+        if r.control_rev != target.control_rev {
+            return Err("stale retirement revision".into());
+        }
+        Ok(Removal {
+            disks_reconciled: r.disks_reconciled,
+            credentials_revoked: r.credentials_revoked,
+        })
     }
 }
 
@@ -310,8 +226,22 @@ async fn advance(
             {
                 return Err("cannot release a fence of unknown ownership".into());
             }
-            // With the same plan key, resume atomically closes a still-undelivered
-            // stop or returns the revision of an already committed resume.
+            // A previous writer may have lost its reply after the Runner
+            // applied the resume. Adopt that decision without another write.
+            if !info.draining {
+                if r.control_rev <= revision
+                    || !r.runner_accepting
+                    || r.reservations_closed
+                    || !info.can_create(snap, ledger, now_ms)
+                    || !snap.accepting_start
+                {
+                    return Err("inconsistent resume evidence".into());
+                }
+                return Ok(target.transition(Stage::Resuming, r.control_rev));
+            }
+            if r.runner_accepting || !r.reservations_closed || !info.drain_confirmed(snap, now_ms) {
+                return Err("waiting for the stopped Runner".into());
+            }
             let resumed = report(api, "resume", target).await?;
             if resumed.control_rev <= revision
                 || resumed.control_rev < r.control_rev

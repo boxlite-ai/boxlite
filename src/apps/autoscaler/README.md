@@ -71,6 +71,56 @@ Only a fresh snapshot with `retiring=1`, `retired=1` and
 ledger and API inventory can advance that plan to deletion. A report for
 42 or a report owned by another plan leaves the VM protected.
 
+## Recover a drain plan
+
+Both manual and automatic plans record `empty_only: true` in the original
+`request_spec`. A manual plan shares its request UUID. An automatic plan
+has two distinct version 4 UUIDs and sets `automatic: true`.
+
+A missing policy or inconsistent origin blocks execution. Keep the policy separate
+from the [HTTP target](../crates/contracts/src/runner/drain.rs).
+
+Delegated replacements carry their release and candidate request UUIDs
+instead of the empty-host policy. Only the delegated executor can submit
+the deletion for those plans.
+
+On takeover, the next writer reads the current plan from PostgreSQL.
+A request accepted before takeover can finish before its result reaches
+the plan. A new request from the old writer is rejected.
+
+After a lost reply, match the plan owner and original instance to the
+current registration and the same process's heartbeat. If the Runner
+already applied the decision, record its revision without resending it.
+
+Completing a resume requires both Create and Start admission. A full
+launch queue closes both until a fresh heartbeat reports room.
+
+If a manual drain expires after the Runner stops, the controller records
+`cancelling` before requesting a resume. It can inspect the applied decision
+in both `cancelling` and `resuming` after the drain deadline.
+
+For a pending deletion, [reconcile](src/reconcile/retire.rs) uses the
+project, zone and original decimal VM ID. Together with the environment,
+these fields determine the [stable Runner UUID](../crates/clients/gce/src/lib.rs).
+Both services recalculate it.
+
+The deletion UUID identifies the request.
+The operation name identifies the receipt. Recovery only reads cloud state.
+
+The saved data attachment must match the original registration. The trusted
+inventory checks the numeric identities and disposition of both disks.
+
+| Observation | Decision |
+| --- | --- |
+| No unique successful delete operation for the request, an inconsistent receipt or a partial page | Keep the plan open. |
+| The original ID still exists, or a different ID occupies the same name | Stop before requesting revocation evidence. |
+| The original ID has disappeared and the matching operation succeeded | Ask the [Runner API](../api/README.md#private-runner-requests) for disk and credential outcomes. |
+| A disk changed identity, a retained disk lacks handoff or revocation remains unverified | Keep the two outcomes separate. Only complete evidence allows settlement. |
+
+For example, if VM `101` is replaced by VM `102` named `runner-a`,
+the original operation must still identify `101`. Reconciliation never
+deletes `102` or sends a second delete for `101`.
+
 ## Fixed-time example
 
 Run `make cp-autoscaler` without endpoint variables for the fixed-time example.

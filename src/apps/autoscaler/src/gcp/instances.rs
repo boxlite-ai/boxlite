@@ -306,72 +306,102 @@ impl Cloud {
         })
     }
 
-    /// Check the original ID, without relying on matching mutable labels or
-    /// attempting a second DELETE. A namesake belongs to a different plan.
-    pub async fn deleted(&self, vm: &Vm) -> Result<bool> {
+    /// A name can be reused. Identify the original incarnation by its numeric
+    /// ID and the one delete request that was committed for it. Never send a
+    /// mutation from reconciliation, even when the first response was lost.
+    pub async fn deleted(
+        &self,
+        vm: &Vm,
+        request_id: &str,
+        saved: Option<&str>,
+    ) -> Result<Option<String>> {
+        let request = uuid::Uuid::parse_str(request_id)?;
         if vm.project != self.config.project
             || !self.config.zone(&vm.zone)
             || !identity(&vm.id)
             || !name(&vm.name)
+            || request.is_nil()
+            || request.to_string() != request_id
         {
             return Err("invalid deletion scope".into());
         }
-        let path = format!(
-            "compute/v1/projects/{}/zones/{}/instances",
-            vm.project, vm.zone
-        );
-        let filter = format!("name = \"{}\"", vm.name);
+        let zone = format!("projects/{}/zones/{}", vm.project, vm.zone);
+        let target = format!("{zone}/instances/{}", vm.name);
+        let path = format!("compute/v1/{zone}/operations");
+        let filter = format!("clientOperationId = \"{request_id}\"");
+        let mut found = None;
         for page in self
             .transport
             .pages(Service::Compute, &path, &[("filter", &filter)])
             .await?
         {
+            if page["kind"] != "compute#operations" {
+                return Err("invalid deletion operation list".into());
+            }
+            let Some(items) = page.get("items") else {
+                continue;
+            };
+            for op in array(items)? {
+                let operation = op["name"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("missing deletion operation ID")?;
+                if found.is_some()
+                    || saved.is_some_and(|s| s != operation)
+                    || op["kind"] != "compute#operation"
+                    || op["operationType"] != "delete"
+                    || op["targetId"] != vm.id
+                    || op["clientOperationId"] != request_id
+                    || !resource(&op["zone"], &zone)
+                    || !resource(&op["targetLink"], &target)
+                    || op["status"] != "DONE"
+                    || op.get("error").is_some()
+                    || op.get("httpErrorStatusCode").is_some()
+                    || op.get("httpErrorMessage").is_some()
+                {
+                    return Err("unverified original deletion operation".into());
+                }
+                found = Some(operation.to_owned());
+            }
+        }
+        let Some(operation) = found else {
+            return Ok(None);
+        };
+        let path = format!("compute/v1/{zone}/instances");
+        // A name filter would miss the original ID under a changed name.
+        // A different ID occupying the old name contradicts continuous protection.
+        for page in self.transport.pages(Service::Compute, &path, &[]).await? {
             if page["kind"] != "compute#instanceList" {
                 return Err("invalid deletion inventory".into());
             }
-            if let Some(items) = page.get("items") {
-                for item in array(items)? {
-                    let id = item["id"]
-                        .as_str()
-                        .filter(|id| identity(id))
-                        .ok_or("instance identity missing")?;
-                    if item["name"] != vm.name || id == vm.id {
-                        return Ok(false);
-                    }
+            let Some(items) = page.get("items") else {
+                continue;
+            };
+            for item in array(items)? {
+                let id = item["id"]
+                    .as_str()
+                    .filter(|id| identity(id))
+                    .ok_or("instance identity missing")?;
+                let instance = item["name"]
+                    .as_str()
+                    .filter(|s| name(s))
+                    .ok_or("instance name missing")?;
+                if id == vm.id || instance == vm.name {
+                    return Ok(None);
                 }
             }
         }
-        for disk in &vm.disks {
-            let path = format!("compute/v1/projects/{}/zones/{}/disks", vm.project, vm.zone);
-            let filter = format!("name = \"{}\"", disk.name);
-            let mut found = false;
-            for page in self
-                .transport
-                .pages(Service::Compute, &path, &[("filter", &filter)])
-                .await?
-            {
-                if page["kind"] != "compute#diskList" {
-                    return Err("invalid disk inventory".into());
-                }
-                if let Some(items) = page.get("items") {
-                    for item in array(items)? {
-                        if item["name"] != disk.name
-                            || item
-                                .get("users")
-                                .is_some_and(|u| !u.as_array().is_some_and(Vec::is_empty))
-                        {
-                            return Ok(false);
-                        }
-                        found = true;
-                    }
-                }
-            }
-            if found == disk.auto_delete {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        // The removed report checks the original disks and credential evidence
+        // separately. An empty VM list attests neither outcome.
+        Ok(Some(operation))
     }
+}
+
+fn resource(value: &Value, path: &str) -> bool {
+    value.as_str().is_some_and(|link| {
+        link.strip_suffix(path)
+            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
+    })
 }
 
 impl Cloud {
