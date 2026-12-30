@@ -37,6 +37,14 @@ pass `CP_KEEP_LEGACY=1`. Installation validates CI evidence, the archive and
 its files against a detached source revision before switching the launcher.
 The Mac uses the verified Python sources without a local Linux rebuild.
 
+Both Mac launchers search the installer's Python directory, Homebrew,
+`/usr/local/bin`, `/usr/bin` and `/bin` first. They then search absolute
+directories in the calling terminal's `PATH`, in order. Use trusted directories
+only. Empty and relative entries are ignored because cpctrl changes directories.
+For a custom Google Cloud SDK install, add its `bin` directory to `PATH` in
+the terminal where you run cpctrl. Regenerate an existing launcher once with
+`make cpctrl-update` and the approved pins above.
+
 Put exactly four literal exports in `~/.boxlite-cpctrl/ultra.env` (0600)
 for `CP_ULTRA_PROJECT`, `CP_ULTRA_RELEASE_BUCKET`, `CP_ULTRA_REGISTRY` and
 `CP_MANUAL_PROFILE_SHA256`. Select the project in gcloud. Verify the OS Login

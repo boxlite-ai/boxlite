@@ -15,6 +15,7 @@ if __name__ == "__main__":
     sys.path[:0] = [str(apps), str(apps / "deploy")]
 
 from ci import manual_inputs, ops_bundle, privacy, ultra_tag
+from ci.mac_launcher import PATH_SETUP
 from cpctrl import workstation
 from release import candidate, state
 
@@ -61,11 +62,11 @@ def _launcher(root, loader, commit, pin):
 import os, sys
 from pathlib import Path
 os.umask(0o077)
+{PATH_SETUP}
 try:
     root = Path({str(root)!r})
     os.environ['CP_OPERATOR_CWD'] = os.getcwd()
     os.chdir(root)
-    os.environ['PATH'] = {str(Path(sys.executable).parent)!r} + ':/opt/homebrew/bin:/opt/homebrew/share/google-cloud-sdk/bin:/usr/local/bin:/usr/bin:/bin'
     loader = dict(__name__='operator_loader')
     exec(compile({loader!r}, 'operator-loader', 'exec'), loader)
     files, manifest, digest = loader['portable'](root, {commit!r}, {pin!r})
