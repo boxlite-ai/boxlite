@@ -11,6 +11,7 @@ from infra import isolation
 from release import candidate, native_image, state
 
 TRUST = ("trust.json", "trust.pub", "trust.sig", "rpc-ca.crt", "https-ca.crt")
+MAX_PROFILE = 128 * 1024
 FIELDS = ("bucket", "image_project", "registry", "template_version", "base_raw_sha256",
           "data_image", "runtime", "compatibility", "runner", "upstream_images")
 
@@ -66,11 +67,25 @@ def download(pin, account):
     bucket = candidate.match(r"ultra-(?!mock-)[a-z0-9][a-z0-9-]{0,56}", os.environ["CP_ULTRA_RELEASE_BUCKET"])
     if os.getenv("GITHUB_ACTIONS") or isolation.PROJECT != project:
         raise ValueError("expected the operator workstation and pinned project")
+    name = f"build-profiles/{pin}.json"
+    uri = f"gs://{bucket}/{name}"
+    flags = ["--project", project, "--account", account(), "--quiet"]
     try:
-        return subprocess.check_output([
-            "gcloud", "storage", "cat", f"gs://{bucket}/build-profiles/{pin}.json",
-            "--range=0-131072", "--project", project, "--account", account(), "--quiet",
+        metadata = json.loads(subprocess.check_output([
+            "gcloud", "storage", "objects", "describe", uri, "--raw", "--format=json", *flags,
+        ], stderr=subprocess.PIPE, timeout=60), object_pairs_hook=candidate.distinct)
+        generation = candidate.match(r"[1-9][0-9]{0,19}", metadata["generation"])
+        size = int(candidate.match(r"[1-9][0-9]{0,5}", metadata["size"]))
+        if metadata["bucket"] != bucket or metadata["name"] != name or size > MAX_PROFILE:
+            raise ValueError("unexpected profile object or size")
+        # gcloud treats a range past EOF as a failed download. Pin the same
+        # generation so replacement cannot change the validated size.
+        raw = subprocess.check_output([
+            "gcloud", "storage", "cat", f"{uri}#{generation}", f"--range=0-{size - 1}", *flags,
         ], stderr=subprocess.PIPE, timeout=60)
+        if len(raw) != size:
+            raise ValueError("incomplete profile download")
+        return raw
     except subprocess.SubprocessError:
         raise ValueError("cannot read pinned profile, check personal gcloud login and object access") from None
 
@@ -79,12 +94,12 @@ def read_profile(pin, account):
     if "CP_MANUAL_PROFILE" in os.environ:
         path = Path(os.environ["CP_MANUAL_PROFILE"])
         private_path(path)
-        if not path.is_file() or path.stat().st_size > 131072:
+        if not path.is_file() or path.stat().st_size > MAX_PROFILE:
             raise ValueError("invalid build profile")
         raw = path.read_bytes()
     else:
         raw = download(pin, account)
-    if len(raw) > 131072:
+    if len(raw) > MAX_PROFILE:
         raise ValueError("oversized build profile")
     if hashlib.sha256(raw).hexdigest() != candidate.match(candidate.HASH, pin):
         raise ValueError("build profile checksum mismatch")

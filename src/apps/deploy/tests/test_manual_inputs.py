@@ -149,11 +149,17 @@ class ManualInputs(NativeInputs, TestCase):
                                local_ultra=False, region=None, output_dir=self.output)
         original = subprocess.check_output
         calls = []
+        size = profile.stat().st_size
+        info = dict(bucket="ultra-builds", generation="42", size=str(size))
 
         def read(cmd, **kwargs):
             if cmd[0] != "gcloud":
                 return original(cmd, **kwargs)
             calls.append(cmd)
+            if cmd[2:4] == ["objects", "describe"]:
+                return json.dumps(dict(name=cmd[4].split("/", 3)[3], **info)).encode()
+            if cmd[4] != f"--range=0-{size - 1}":
+                raise subprocess.CalledProcessError(1, "gcloud", stderr=b"Download not completed")
             return profile.read_bytes()
 
         self.enterContext(patch.object(subprocess, "check_output", side_effect=read))
@@ -179,9 +185,19 @@ class ManualInputs(NativeInputs, TestCase):
             with self.assertRaisesRegex(ValueError, "object access"):
                 publisher.run(args)
         self.assertFalse(self.output.exists())
+        for invalid in ({"size": "0"}, {"size": "131073"}, {"generation": ""}, {"bucket": "other"}):
+            with patch.dict(info, invalid), self.assertRaises(ValueError):
+                publisher.run(args)
+            self.assertEqual(calls[-1][2:4], ["objects", "describe"])
+            self.assertFalse(self.output.exists())
+        with patch.object(subprocess, "check_output", side_effect=[
+            json.dumps(dict(name=f"build-profiles/{pin}.json", **info)).encode(), profile.read_bytes()[:-1]
+        ]), self.assertRaisesRegex(ValueError, "incomplete profile"):
+            publisher.run(args)
+        self.assertFalse(self.output.exists())
         self.assertTrue(publisher.run(args)["profile_verified"])
-        self.assertEqual(calls[-1], ["gcloud", "storage", "cat", f"gs://ultra-builds/build-profiles/{pin}.json",
-                                    "--range=0-131072", "--project", "example-ultra",
+        self.assertEqual(calls[-1], ["gcloud", "storage", "cat", f"gs://ultra-builds/build-profiles/{pin}.json#42",
+                                    f"--range=0-{size - 1}", "--project", "example-ultra",
                                     "--account", "test@example.invalid", "--quiet"])
         self.assertEqual(state.read(self.output / "spec.json")["programs"],
                          state.read(self.output / "pins.json")["programs"])
