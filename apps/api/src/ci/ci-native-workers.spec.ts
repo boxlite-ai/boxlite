@@ -48,7 +48,7 @@ import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
 import { CustomNamingStrategy } from '../common/utils/naming-strategy.util'
 import { AddSecretCredential1794873600000 } from '../migrations/pre-deploy/1794873600000-add-secret-credential-migration'
 import { AddCiListenerState1793700000000 } from '../migrations/pre-deploy/1793700000000-add-ci-listener-state-migration'
-import { AddCiActiveScopeOrganizationIndex1798620000000 } from '../migrations/pre-deploy/1798620000000-add-ci-active-scope-organization-index-migration'
+import { AddCiActiveScopeOrganizationIndex1798621000000 } from '../migrations/pre-deploy/1798621000000-add-ci-active-scope-organization-index-migration'
 
 const integration = process.env.DB_HOST ? describe : describe.skip
 // Native worker tests borrow a lease without running the listener's renewal loop.
@@ -127,7 +127,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     const query = db.createQueryRunner()
     try {
       await new AddCiListenerState1793700000000().up(query)
-      await new AddCiActiveScopeOrganizationIndex1798620000000().up(query)
+      await new AddCiActiveScopeOrganizationIndex1798621000000().up(query)
       await new AddSecretCredential1794873600000().up(query)
     } finally {
       await query.release()
@@ -915,10 +915,13 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
   it('bounds runner page and count reads by organization while the Box ID is still pending in the journal', async () => {
     const { host, config } = await prepared()
     const box = await host.create(config)
-    // An unrelated Box forces an existence check to reach the end of its candidate set.
-    const other = new Box('test-region', 'ci-jit-' + 'e'.repeat(32))
-    Object.assign(other, { organizationId: org, osUser: 'runner', labels: {}, state: BoxState.STARTED })
-    await db.getRepository(Box).save(other)
+    // Overestimating the active workers can make PostgreSQL scan the organization's entire Box inventory.
+    await db.query(
+      `INSERT INTO box(id,"organizationId",name,region,"osUser","authToken",state)
+       SELECT lpad(n::text,12,'0'),$1,'ordinary-'||n,'test-region','runner',gen_random_uuid()::text,$2
+       FROM generate_series(1,12000) n`,
+      [org, BoxState.STARTED],
+    )
     // The Box and its ledger committed, but the worker still has a requested creation.
     // Completed workers leave the same kind of ledger behind after their Boxes are gone.
     await db.query(
@@ -931,12 +934,12 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     )
     // Other organizations share the namespace. Their tagged scopes should need no ownership lookups.
     await db.query(
-      `INSERT INTO ci_listener_state(namespace,record_key,record_version,schema_version,payload)
-       SELECT $1,k,gen_random_uuid(),1,p FROM generate_series(1,3000) n
+      `INSERT INTO ci_listener_state(namespace,record_key,record_version,schema_version,payload,active_scope_organization)
+       SELECT $1,k,gen_random_uuid(),1,p,organization FROM generate_series(1,3000) n
        CROSS JOIN LATERAL (VALUES
-         ('active-scope/'||md5(n::text),jsonb_build_object('active',1,'organization',$2::text)),
-         ('scope/'||md5(n::text),jsonb_build_object('scope',jsonb_build_object('organization',$2::text)))
-       ) AS other(k,p)`,
+         ('active-scope/'||md5(n::text),jsonb_build_object('active',1,'organization',$2::text),$2::text),
+         ('scope/'||md5(n::text),jsonb_build_object('scope',jsonb_build_object('organization',$2::text)),NULL)
+       ) AS other(k,p,organization)`,
       [store.namespace, randomUUID()],
     )
     await db.query('ANALYZE ci_listener_state')

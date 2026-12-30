@@ -4126,10 +4126,13 @@ Owner writes retain the existing PATCH settings endpoint and authority checks.
 
 The list uses a [partial index](src/migrations/README.md#hosted-ci-runner-inventory)
 to find active scopes in the hosted namespace for the requested BoxLite
-organization. It also checks markers with a missing or null organization until
+organization. It also checks markers with a null `active_scope_organization` until
 the [Listener fills them](../libs/ci-listener/README.md#conditional-admission-writes).
+
 The read-only list verifies each candidate's original scope
 before reading the worker range through the `(namespace, record_key)` primary key.
+The fixed `active-worker/%` prefix helps PostgreSQL estimate the number of workers.
+The lower and upper bounds select only workers in the verified scope.
 
 ```text
 active-scope/<scope> (organization or NULL) → scope/<scope> → check original organization
@@ -4222,7 +4225,8 @@ promised. Deployment and dev data reset remain operator actions.
      'AddCiWebConnect1793786400000',
      'AddCiAccountSelection1793894400000',
      'AddCiWebTarget1794000000000',
-     'AddCiActiveScopeOrganizationIndex1798620000000'
+     'AddCiActiveScopeOrganizationIndex1798620000000',
+     'AddCiActiveScopeOrganizationIndex1798621000000'
    );
    COMMIT;
    ```
@@ -4231,7 +4235,7 @@ promised. Deployment and dev data reset remain operator actions.
    [pre-deploy migration set](src/migrations/README.md#migration-scripts) with the same `DB_*` settings.
    These entries restore the connection tables, Listener journal, web OAuth
    fields, account selection, web target and active-scope index.
-   Match exact names to preserve unrelated migrations that share a timestamp.
+   Match exact names, including the dev expression-index migration, to preserve unrelated migrations with the same timestamp.
 4. For standalone state, move the cleaned old `CI_STATE_DIR` aside and start with
    an empty private state directory; PostgreSQL reset steps do not apply to SQLite.
 5. Restart the configured hosts and reconnect the GitHub installations.

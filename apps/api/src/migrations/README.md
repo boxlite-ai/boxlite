@@ -313,13 +313,35 @@ Run `AddCheckpoints` then `CreateOrganizationProxies` through TypeORM's `runMigr
 
 ### Hosted CI runner inventory
 
-Pre-deploy migration `1798620000000` builds `ci_active_scope_organization_idx` concurrently
-on `ci_listener_state`. It indexes `(namespace, (payload->>'organization'))` only for
-`active-scope/%` keys. The build scans the table and may wait for older snapshots.
+Pre-deploy migration `1798621000000` adds nullable text column `active_scope_organization`
+to existing `ci_listener_state` tables without rewriting historical rows.
+Fresh tables include the column.
 
-The Listener fills missing organizations during recovery without rewriting historical records.
-Rerun the migration after an interrupted build to replace an invalid index.
-[Reverting with transaction mode `none`](#reverting-migrations) drops only the index.
+Adding the column takes a brief exclusive table lock with a one-second lock timeout.
+Retry later on lock timeout.
+
+The migration concurrently builds `ci_active_scope_org_idx` on
+`(namespace, active_scope_organization)` for `active-scope/%` keys.
+The build scans the table and may wait for older snapshots.
+
+Keeping `payload` out
+of the index lets lease renewals use heap-only updates when the page has room.
+The Listener fills missing organizations during recovery.
+
+Use a single migration runner and exclude manual schema changes because
+concurrent index drops address indexes by name. On a definition mismatch, inspect
+the conflicting object before retrying. A retry rebuilds only a matching invalid index.
+
+Dev databases that ran migration `1798620000000` keep its history entry.
+The migration verifies the replacement and rechecks the identity and definition of
+`ci_active_scope_organization_idx` before dropping that expression index concurrently.
+
+[Reverting with transaction mode `none`](#reverting-migrations) drops only the matching
+new index. The column remains available to writers.
+
+If dev needs to revert past
+`1798620000000`, use the build containing that migration after the first revert.
+TypeORM stops at the missing migration class if you run a second revert with this build.
 
 ### Concurrent index tests
 

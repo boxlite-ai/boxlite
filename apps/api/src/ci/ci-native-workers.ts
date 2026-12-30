@@ -64,18 +64,20 @@ export class CiNativeWorkers {
       await this.store.root(state)
       // Old markers can lack a tenant. Always verify ownership against the immutable scope.
       // The Box and its ledger commit together, before the worker can record the Box ID.
+      // The fixed worker prefix lets PostgreSQL estimate the size of the per-scope ranges.
       const orgBoxes = `WITH active_scopes AS MATERIALIZED (
         SELECT 'scope/' || split_part(a.record_key,'/',2) AS scope_key,
                'active-worker/' || split_part(a.record_key,'/',2) || '/' AS prefix
         FROM ci_listener_state a
         WHERE a.namespace=$1 AND a.record_key LIKE 'active-scope/%'
-          AND (a.payload->>'organization'=$5::uuid::text OR a.payload->>'organization' IS NULL)
+          AND (a.active_scope_organization=$5::uuid::text OR a.active_scope_organization IS NULL)
           AND (SELECT s.payload->'scope'->>'organization' FROM ci_listener_state s
                WHERE s.namespace=$1 AND s.record_key='scope/' || split_part(a.record_key,'/',2))=$5::uuid::text
       ), active_workers AS MATERIALIZED (
         SELECT s.scope_key, 'box-native/' || split_part(w.record_key,'/',3) AS ledger_key
         FROM active_scopes s JOIN ci_listener_state w
-          ON w.namespace=$1 AND w.record_key>=s.prefix AND w.record_key<s.prefix || chr(127)
+          ON w.namespace=$1 AND w.record_key LIKE 'active-worker/%'
+            AND w.record_key>=s.prefix AND w.record_key<s.prefix || chr(127)
       ), org_boxes AS MATERIALIZED (
         SELECT (SELECT l.payload->>'box' FROM ci_listener_state l
                 WHERE l.namespace=$1 AND l.record_key=w.ledger_key AND l.schema_version=1
