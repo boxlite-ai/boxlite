@@ -36,7 +36,8 @@ pub use exec::{
     BoxCommand, DEFAULT_SYNC_EXEC_MAX_OUTPUT_BYTES, DEFAULT_SYNC_EXEC_TIMEOUT_SECS, ExecResult,
     ExecStderr, ExecStdin, ExecStdout, Execution, ExecutionId, ExecutionInfo,
     MAX_SYNC_EXEC_MAX_OUTPUT_BYTES, MAX_SYNC_EXEC_TIMEOUT_SECS, MIN_SYNC_EXEC_MAX_OUTPUT_BYTES,
-    MIN_SYNC_EXEC_TIMEOUT_SECS, SyncExecResult, collect_sync_execution, validate_sync_exec,
+    MIN_SYNC_EXEC_TIMEOUT_SECS, SyncCommand, SyncExecResult, collect_sync_execution,
+    validate_sync_exec,
 };
 pub use executions::ExecutionsHandle;
 pub(crate) use manager::BoxManager;
@@ -219,7 +220,7 @@ impl LiteBox {
         limit: Option<usize>,
     ) -> BoxliteResult<SyncExecResult> {
         let keys = usage_options::exec(&command, true, limit.is_some());
-        let result = self.box_backend.exec_sync(command, limit).await?;
+        let result = self.box_backend.run_sync(command, limit).await?;
         self.usage.count(&keys);
         Ok(result)
     }

@@ -416,7 +416,7 @@ impl BoxBackend for RestBox {
             None,
         ))
     }
-    async fn exec_sync(
+    async fn run_sync(
         &self,
         command: BoxCommand,
         max_output_bytes: Option<usize>,
@@ -1922,6 +1922,7 @@ mod tests {
     use super::*;
     use crate::rest::client::ApiClient;
     use crate::rest::options::BoxliteRestOptions;
+    use crate::telemetry::{Sdk, usage::Usage};
     use futures::{SinkExt, StreamExt};
     use std::pin::Pin;
     use std::sync::Arc;
@@ -4651,7 +4652,7 @@ mod tests {
             .working_dir("/tmp")
             .timeout(Duration::from_millis(1500));
         assert_eq!(
-            bx.exec_sync(cmd, Some(2048)).await.unwrap(),
+            bx.run_sync(cmd, Some(2048)).await.unwrap(),
             SyncExecResult {
                 exit_code: 7,
                 stdout: "out".into(),
@@ -4672,6 +4673,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sync_command_run_returns_the_finished_result() {
+        for (limit, expected) in [
+            (
+                None,
+                serde_json::json!({"command": "ls", "tty": false, "sync": true}),
+            ),
+            (
+                Some(4096),
+                serde_json::json!({
+                    "command": "ls", "tty": false, "sync": true, "max_output_bytes": 4096,
+                }),
+            ),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let bx = Arc::new(rest_box_for(
+                listener.local_addr().unwrap().port(),
+                "sync-box",
+            ));
+            let home = tempfile::tempdir().unwrap();
+            let usage = Usage::test(home.path(), Sdk::Rust);
+            let litebox = crate::LiteBox::new(bx.clone(), bx.clone(), bx).with_usage(&usage);
+            let server = tokio::spawn(serve_sync_exec_once(listener, 200, SYNC_EXEC_RESULT));
+            let mut command = BoxCommand::new("ls").sync();
+            if let Some(limit) = limit {
+                command = command.max_output_bytes(limit);
+            }
+            let result: SyncExecResult = command.run(&litebox).await.unwrap();
+            assert_eq!(result.exit_code, 0);
+            assert_eq!(server.await.unwrap(), expected);
+            assert_eq!(usage.recorded_count("opt.exec.sync"), 1);
+            assert_eq!(usage.recorded_count("opt.exec.async"), 0);
+            assert_eq!(
+                usage.recorded_count("opt.exec.output_limit"),
+                u64::from(limit.is_some())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn litebox_exec_returns_a_live_execution_for_a_plain_command() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let bx = Arc::new(rest_box_for(
+            listener.local_addr().unwrap().port(),
+            "sync-box",
+        ));
+        let litebox = crate::LiteBox::new(bx.clone(), bx.clone(), bx);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            serve_sync_exec_request(&mut socket, 201, r#"{"execution_id":"exec-1"}"#).await
+        });
+        // The parameter type is concrete, so callers may rely on inference.
+        struct List;
+        impl From<List> for BoxCommand {
+            fn from(_: List) -> Self {
+                BoxCommand::new("ls")
+            }
+        }
+        let execution: Execution = litebox.exec(List.into()).await.unwrap();
+        assert_eq!(execution.id(), "exec-1");
+        assert_eq!(
+            server.await.unwrap(),
+            serde_json::json!({"command": "ls", "tty": false})
+        );
+    }
+
+    #[tokio::test]
     async fn sync_exec_requires_server_advertisement() {
         for config in [
             r#"{"capabilities":{}}"#,
@@ -4681,7 +4748,7 @@ mod tests {
             let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
             let bx = rest_box_for(listener.local_addr().unwrap().port(), "sync-box");
             let (result, posts) = tokio::time::timeout(Duration::from_secs(5), async {
-                let exec = bx.exec_sync(BoxCommand::new("true"), None);
+                let exec = bx.run_sync(BoxCommand::new("true"), None);
                 tokio::pin!(exec);
                 tokio::select! {
                     (mut socket, _) = async {
@@ -4724,7 +4791,7 @@ mod tests {
         let result = tokio::time::timeout(Duration::from_secs(5), async {
             for seconds in [300, 1] {
                 let cmd = BoxCommand::new("true").timeout(Duration::from_secs(seconds));
-                assert_eq!(bx.exec_sync(cmd, None).await.unwrap().exit_code, 0);
+                assert_eq!(bx.run_sync(cmd, None).await.unwrap().exit_code, 0);
             }
             server.await.unwrap();
         })
@@ -4769,7 +4836,7 @@ mod tests {
             408,
             r#"{"error":{"message":"execution timed out","type":"TimeoutError","code":"timeout"}}"#,
         ));
-        assert!(matches!(bx.exec_sync(BoxCommand::new("true"), None).await,
+        assert!(matches!(bx.run_sync(BoxCommand::new("true"), None).await,
             Err(BoxliteError::Internal(msg)) if msg == "server timed out: execution timed out"));
         assert_eq!(
             server.await.unwrap(),
@@ -4794,9 +4861,9 @@ mod tests {
         });
         tokio::time::timeout(Duration::from_secs(5), async {
             let cmd = BoxCommand::new("id").user("1000:1000");
-            assert!(matches!(bx.exec_sync(cmd.clone(), None).await,
+            assert!(matches!(bx.run_sync(cmd.clone(), None).await,
                 Err(BoxliteError::Unsupported(msg)) if msg.contains("per-exec user")));
-            assert_eq!(bx.exec_sync(cmd, None).await.unwrap().exit_code, 0);
+            assert_eq!(bx.run_sync(cmd, None).await.unwrap().exit_code, 0);
             let request = server.await.unwrap();
             assert_eq!(request["user"], "1000:1000");
             assert_eq!(request["sync"], true);
@@ -4815,7 +4882,7 @@ mod tests {
             let bx = rest_box_for(listener.local_addr().unwrap().port(), "sync-box");
             let server = tokio::spawn(serve_sync_exec_once(listener, 201, body));
             let err = bx
-                .exec_sync(BoxCommand::new("true"), None)
+                .run_sync(BoxCommand::new("true"), None)
                 .await
                 .unwrap_err();
             let message = err.to_string();
@@ -4838,7 +4905,7 @@ mod tests {
         let bx = rest_box_for(listener.local_addr().unwrap().port(), "sync-box");
         let result = tokio::time::timeout(
             Duration::from_secs(1),
-            bx.exec_sync(BoxCommand::new("true").tty(true), None),
+            bx.run_sync(BoxCommand::new("true").tty(true), None),
         )
         .await
         .unwrap();

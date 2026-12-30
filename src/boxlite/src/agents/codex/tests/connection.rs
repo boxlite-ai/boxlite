@@ -124,7 +124,7 @@ impl BoxBackend for Guest {
     async fn stop(&self) -> BoxliteResult<()> {
         unreachable!()
     }
-    async fn exec_sync(&self, _: BoxCommand, _: Option<usize>) -> BoxliteResult<SyncExecResult> {
+    async fn run_sync(&self, _: BoxCommand, _: Option<usize>) -> BoxliteResult<SyncExecResult> {
         unreachable!()
     }
     async fn list_executions(&self) -> BoxliteResult<Vec<crate::ExecutionInfo>> {
