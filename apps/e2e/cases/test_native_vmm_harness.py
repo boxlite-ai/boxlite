@@ -119,7 +119,7 @@ async def test_resize_case_gate_and_cleanup(
     monkeypatch.setattr(test_resize, "STAGE_IS_REMOTE", remote)
     if require_env is not None:
         monkeypatch.setenv(native_vmm.REQUIRE_NATIVE_VMM_ENV, require_env)
-    monkeypatch.setattr(boxlite, "BoxOptions", lambda **kwargs: SimpleNamespace(**kwargs), raising=False)
+    monkeypatch.setattr(boxlite, "BoxOptions", SimpleNamespace, raising=False)
 
     async def fake_resize(**kwargs):
         if not kwargs:
@@ -180,7 +180,7 @@ async def test_runtime_mount_case_gate_and_cleanup(
     monkeypatch.setattr(test_volumes, "STAGE_IS_REMOTE", remote)
     if require_env is not None:
         monkeypatch.setenv(native_vmm.REQUIRE_NATIVE_VMM_ENV, require_env)
-    monkeypatch.setattr(boxlite, "MountOptions", lambda **kwargs: SimpleNamespace(**kwargs), raising=False)
+    monkeypatch.setattr(boxlite, "MountOptions", SimpleNamespace, raising=False)
 
     cleaned_up = False
     box = SimpleNamespace(
