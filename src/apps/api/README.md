@@ -98,8 +98,9 @@ initial record remains, a peer fences any late intent at the deadline
 before recording `scheduler_unavailable`. Once SQL has been sent, a
 missing reply alone cannot prove that the write failed.
 
-When Stop claims the next sequence number before creation commits, the launch result
-determines both replies.
+When a Stop claim is visible to the creation INSERT, the launch result
+determines both replies. Stop or Delete overlapping an unfinished Create
+has no guaranteed order or outcome; wait for Create to finish when ordering matters.
 
 | Runner outcome | Create | Waiting Stop |
 | --- | --- | --- |
@@ -130,21 +131,36 @@ Boxes in your organisation and region, GET and command dispatch return
 
 ### When Create becomes final
 
-The [batch writer](src/backend/lifecycle/writer.rs) records whether a Stop
-or forced Delete holds sequence number 2 when PostgreSQL commits the creation.
-An [early claim or cancellation](src/store/lifecycle.rs) takes the same
-per-Box transaction lock before checking the owner. Cancelling before the
-commit releases the claim. Later changes leave the original reply intact,
-even if the client is still waiting for it. Use GET for the current state.
+The [batch writer](src/backend/lifecycle/writer.rs) executes three database
+commands per normal batch: `BEGIN`, `INSERT ... RETURNING`, `COMMIT`.
+Create takes no advisory lock. [Early Stop/Delete claims and cancellations](src/store/lifecycle.rs)
+still share their per-Box transaction lock, but it does not order them against Create.
+
+The INSERT records whether its SQL snapshot sees a Stop or forced Delete
+holding sequence number 2. A cancellation visible to that snapshot releases the claim.
+Later changes leave the stored creation decision intact, even while its client waits
+for a reply. For example, Stop after a successful Create commit preserves the original
+201. Use GET for the current state.
+
+The typed queue keeps the optional name alongside the serialized full creation proof,
+without a separate full JSON response copy. The non-typed persistence interface retains
+its full response because it returns that body to callers.
 
 For a confirmed new success, the API proceeds directly to quota settlement
 and reply storage in Redis. Conflicts, duplicate candidates and ambiguous
 commits still require [primary evidence](src/store/lifecycle/creation.rs).
 
+`ON CONFLICT DO NOTHING` handles both Box ID and operation-key conflicts.
+Concurrent identical Creates recover the same proof. A Box ID collision with
+another operation also requires recovery; absent matching proof, it returns 422
+instead of the 503 produced by a rejected INSERT. No existing row is overwritten.
+
+This retains the [fresh-insert design's](https://github.com/boxlite-ai/boxlite/issues/4113)
+durable decision and targeted readback. Unordered operations during unfinished Create
+do not require its proposed shared lock.
+
 Apply [0006_creation_outcome.sql](../migrations/0006_creation_outcome.sql)
-before starting the new API. Existing rows have a null decision and retain
-intent-based recovery. Drain older API writers before serving traffic with
-the new version: they do not serialize early claims with Create.
+before starting the API. Rows with a null decision retain intent-based recovery.
 
 ### Trace a Create request
 
@@ -831,9 +847,10 @@ sequenceDiagram
   A Create OCCUPY waits for its result. A RELEASE must match the allocation's
   owner and run epoch so retries cannot free a later run.
 - [LifecycleStore](src/store/lifecycle.rs) batches creation writes and assigns
-  a unique target sequence number to each pending change. An early Stop
-  or forced Delete can preempt Create at commit. Cancellation releases the
-  number and retains the operation ID to reject late inserts.
+  a unique target sequence number to each pending change. A Stop or forced Delete
+  visible to the creation INSERT can preempt success; concurrent Create and changes
+  have no guaranteed order. Cancellation releases the number and retains the
+  operation ID to reject late inserts.
 - [Usage delivery](COMMERCE.md#usage-and-recovery) runs in the background.
   Stop retains the organisation grant and starts a disk-only period.
   Confirmed Delete closes the last period and returns the grant.

@@ -26,17 +26,22 @@ type Outcome = Result<Value, ApiError>;
 const BUSY: ApiError = ApiError::new(503, "commit_queue_full");
 const CLOSED: ApiError = ApiError::new(503, "commit_queue_closed");
 
+enum Response {
+    // The typed caller owns its response; the queue only needs the name for INSERT.
+    Typed { name: Option<String> },
+    Full(Value),
+}
+
 struct Creation {
     binding: ReservationRef,
     hash: String,
     result_id: String,
     state: String,
     instance_id: Option<String>,
-    typed: bool,
     allocation: Option<[i64; 3]>,
     digest: String,
     proof: Vec<u8>,
-    response: Value,
+    response: Response,
     run_epoch: i64,
 }
 
@@ -82,11 +87,10 @@ impl Creation {
             result_id: terminal.result_id,
             state: terminal.kind,
             instance_id: terminal.instance_id,
-            typed: false,
             allocation: None,
             digest: format!("{:x}", Sha256::digest(&event.result_bytes)),
             proof,
-            response,
+            response: Response::Full(response),
         })
     }
 
@@ -185,7 +189,6 @@ impl Writer {
             result_id: result.result_id.clone(),
             state: if success { "STARTED" } else { "FAILED" }.into(),
             instance_id: success.then(|| result.instance_id.clone()),
-            typed: true,
             allocation: success.then_some([
                 bigint(op.amount.cpu_milli)?,
                 bigint(op.amount.memory_mib)?,
@@ -193,7 +196,9 @@ impl Writer {
             ]),
             digest: format!("{:x}", Sha256::digest(&raw)),
             proof,
-            response: op.body.clone(),
+            response: Response::Typed {
+                name: op.body["name"].as_str().map(str::to_owned),
+            },
             run_epoch: bigint(result.run_epoch)?,
         })
         .await
@@ -286,21 +291,8 @@ async fn commit(db: &Database, rows: &[&Creation]) -> Vec<Outcome> {
 
 async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failure> {
     let mut tx = db.begin().await.map_err(|_| Failure::Unavailable)?;
-    // Every writer locks the same org/box before checking early Stop/Delete intents.
-    // Sort first so overlapping batches acquire these locks in the same order.
-    let mut locks: Vec<_> = rows
-        .iter()
-        .map(|row| format!("{}:{}", row.binding.org_id, row.binding.box_id))
-        .collect();
-    locks.sort_unstable();
-    locks.dedup();
-    sqlx::query(
-        "SELECT pg_advisory_xact_lock(hashtextextended(k,0)) FROM unnest($1::text[]) AS keys(k)",
-    )
-    .bind(locks)
-    .execute(&mut *tx)
-    .await
-    .map_err(|_| Failure::Unavailable)?;
+    // Persist the intent decision visible to this INSERT's snapshot. Create does
+    // not serialize with concurrent Stop/Delete claims or their cancellations.
     let mut insert=QueryBuilder::<Postgres>::new("INSERT INTO box_lifecycle
         (box_id,org_id,operation_id,request_hash,attempt_no,creation_result_id,creation_result_hash,
          creation_response,region_id,runner_id,owner_version,box_op_seq,run_epoch,instance_id,state,
@@ -332,7 +324,10 @@ async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failur
             .push_bind(&row.state)
             .push("statement_timestamp()")
             .push("statement_timestamp()")
-            .push_bind(row.response["name"].as_str());
+            .push_bind(match &row.response {
+                Response::Typed { name } => name.as_deref(),
+                Response::Full(body) => body["name"].as_str(),
+            });
         if let Some([cpu, mem, disk]) = row.allocation {
             values
                 .push("floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint")
@@ -349,9 +344,11 @@ async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failur
                 .push("NULL::bigint");
         }
     });
+    // Concurrent retries can conflict on either the Box ID or operation key.
+    // Recover skipped rows from their operation proof instead of replacing them.
     insert.push(
         ") AS v(box_id,org_id,operation_id)
-         ON CONFLICT (org_id,operation_id) DO NOTHING
+         ON CONFLICT DO NOTHING
          RETURNING org_id::text,operation_id,box_id,creation_superseded",
     );
     let inserted = match insert.build().fetch_all(&mut *tx).await {
@@ -401,12 +398,12 @@ async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failur
         let decision = confirmed
             .remove(&row.key())
             .and_then(|(id, superseded)| (id == row.binding.box_id).then_some(superseded));
-        match decision {
-            Some(false) if row.typed => replies.push(Ok(Value::Null)),
-            Some(false) => replies.push(Ok(row.response.clone())),
-            Some(true) => replies.push(Err(STALE)),
-            None if row.typed => replies.push(Err(UNKNOWN)),
-            None => {
+        match (decision, &row.response) {
+            (Some(false), Response::Typed { .. }) => replies.push(Ok(Value::Null)),
+            (Some(false), Response::Full(body)) => replies.push(Ok(body.clone())),
+            (Some(true), _) => replies.push(Err(STALE)),
+            (None, Response::Typed { .. }) => replies.push(Err(UNKNOWN)),
+            (None, Response::Full(_)) => {
                 positions.push(index);
                 missing.push(&row.binding);
                 replies.push(Err(UNKNOWN));
