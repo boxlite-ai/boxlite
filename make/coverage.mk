@@ -226,7 +226,7 @@ coverage\:integration: $(if $(SETUP_DONE),,runtime\:debug)
 PHONY_TARGETS += coverage\:managed-bridge
 coverage\:managed-bridge:
 	@cargo llvm-cov nextest --no-report --no-tests=fail --profile vm --retries 0 --status-level pass \
-		-p boxlite --features krun,gvproxy,native --lib -E 'test(managed_bridge_)'
+		-p boxlite --features gvproxy --lib -E 'test(managed_bridge_)'
 
 # Exercise file-copy entry points with a real guest and retain the unit profiles.
 # The serve regression is explicitly ignored by the non-VM unit pass.

@@ -1678,6 +1678,28 @@ async fn managed_bridge_stopped_abort_replays_only_the_exact_restored_policy() {
         recovered.runner_proxy(&abort.to_string()).await.unwrap(),
         r#"{"stopped":true}"#
     );
+    let source = tempfile::tempdir().unwrap();
+    store
+        .update_mounts(id, |mounts| {
+            mounts.declare(crate::litebox::mounts::MountOptions {
+                source: source.path().to_owned(),
+                target: "/data".into(),
+                read_only: true,
+                managed_volume: None,
+                sub_path: None,
+            });
+            Ok(())
+        })
+        .unwrap();
+    assert!(store.mounts(id).unwrap().is_added("/data"));
+    let recovered = reacquire(&recovered);
+    assert_eq!(
+        recovered
+            .runner_proxy(&abort.to_string())
+            .await
+            .expect("a stopped mount change must preserve the abort receipt"),
+        r#"{"stopped":true}"#
+    );
     let mut changed = abort;
     changed["expected"]["allow_net"] = json!([]);
     assert!(recovered.runner_proxy(&changed.to_string()).await.is_err());
