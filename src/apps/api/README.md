@@ -582,6 +582,8 @@ The API caches catalog hits for ten minutes and missing tags or versions
 of an existing image for one minute. It never caches permission to spend a
 free slot on an unregistered name. Concurrent lookups share a query only
 for the same organization, reference and cache generation.
+The API validates the reference before cache access. Only the request
+that queries PostgreSQL builds the normalized repository and tag strings.
 Every active organization checks its shared counter at most once per second
 on reads. A local registration clears cached lookups immediately and
 notifies other replicas in the background. An older query cannot repopulate

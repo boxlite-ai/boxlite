@@ -28,37 +28,44 @@ pub(crate) fn valid_digest(digest: &str) -> bool {
     })
 }
 
-fn parse(reference: &str) -> ResultOf<(String, Option<String>)> {
+fn parse(reference: &str) -> ResultOf<Reference> {
     let r: Reference = reference.parse().map_err(|_| INVALID)?;
-    let name = format!("{}/{}", r.registry(), r.repository());
-    if name.len() > 255 || r.digest().is_some_and(|s| !valid_digest(s)) {
+    if r.registry().len() + 1 + r.repository().len() > 255
+        || r.digest().is_some_and(|s| !valid_digest(s))
+    {
         return Err(INVALID);
     }
+    Ok(r)
+}
+
+fn catalog_key(r: Reference) -> (String, Option<String>) {
+    let name = format!("{}/{}", r.registry(), r.repository());
     let tag = r
         .digest()
         .is_none()
         .then(|| r.tag().unwrap_or("latest").to_owned());
-    Ok((name, tag))
+    (name, tag)
 }
 
 #[test]
 fn catalog_keys_match_the_dashboard() {
     for r in ["alpine", "library/alpine", "docker.io/alpine:latest"] {
         assert_eq!(
-            parse(r).unwrap(),
+            catalog_key(parse(r).unwrap()),
             ("docker.io/library/alpine".into(), Some("latest".into()))
         );
     }
     assert_eq!(
-        parse("localhost:5000/team/app:v2").unwrap(),
+        catalog_key(parse("localhost:5000/team/app:v2").unwrap()),
         ("localhost:5000/team/app".into(), Some("v2".into()))
     );
     assert!(
-        parse(&format!("acme/app@sha256:{}", "f".repeat(64)))
-            .unwrap()
+        catalog_key(parse(&format!("acme/app@sha256:{}", "f".repeat(64))).unwrap())
             .1
             .is_none()
     );
+    assert!(parse(&format!("example.org/{}", "a".repeat(243))).is_ok());
+    assert!(parse(&format!("example.org/{}", "a".repeat(244))).is_err());
     for r in ["../path", "acme/app@sha256:bad", "acme/app:", "repo//app"] {
         assert!(parse(r).is_err(), "{r}");
     }
@@ -149,6 +156,13 @@ impl<T> Entries<T> {
     }
 }
 
+impl Entries<(u64, String)> {
+    fn pin(&self, key: &str) -> Option<&String> {
+        let (end, digest) = self.values.get(key)?;
+        (now() < *end).then_some(digest)
+    }
+}
+
 #[derive(Default)]
 struct Catalog {
     generation: u64,
@@ -158,6 +172,11 @@ struct Catalog {
 }
 
 impl Catalog {
+    fn alias(&self, requested: &str, at: u64) -> Option<&Image> {
+        let (end, image) = self.aliases.values.get(requested)?;
+        (at < *end).then_some(image)
+    }
+
     fn invalidate(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.aliases = Entries::default();
@@ -221,14 +240,18 @@ impl Images {
                 registered: false,
             });
         }
-        let (name, tag) = parse(requested)?;
+        let reference = parse(requested)?;
         let catalog = self.catalog(org);
         let at = now();
-        let check = {
+        let (generation, check) = {
             let local = catalog.local.lock().unwrap();
-            (local.check_at <= at).then_some(local.generation)
+            let check = local.check_at <= at;
+            if !check && let Some(image) = local.alias(requested, at) {
+                return Ok(image.clone());
+            }
+            (local.generation, check)
         };
-        if let Some(generation) = check {
+        let generation = if check {
             catalog
                 .checks
                 .run(generation, async {
@@ -249,19 +272,18 @@ impl Images {
                     Ok(())
                 })
                 .await?;
-        }
-        let generation = {
             let local = catalog.local.lock().unwrap();
-            if let Some((end, image)) = local.aliases.values.get(requested)
-                && at < *end
-            {
+            if let Some(image) = local.alias(requested, at) {
                 return Ok(image.clone());
             }
             local.generation
+        } else {
+            generation
         };
         catalog
             .lookups
             .run((generation, requested.into()), async {
+                let (name, tag) = catalog_key(reference);
                 let (held, image) = self.lookup(org, requested, name, tag).await?;
                 // Never reuse permission to spend a free slot. Another replica
                 // may have taken it even if we have not seen its epoch bump.
@@ -326,23 +348,14 @@ impl Images {
         Ok((held, image))
     }
 
-    fn pin(&self, key: &str) -> Option<String> {
-        self.pins
-            .lock()
-            .unwrap()
-            .values
-            .get(key)
-            .filter(|(end, _)| now() < *end)
-            .map(|(_, d)| d.clone())
-    }
-
     pub async fn for_runner(&self, runner: &str, image: &Image) -> ResultOf<String> {
         let r = &image.reference;
         if image.name.is_some() || r.contains('@') {
             return Ok(r.clone());
         }
         let key = format!("{runner}\n{r}");
-        let digest = if let Some(pin) = self.pin(&key) {
+        let pin = self.pins.lock().unwrap().pin(&key).cloned();
+        let digest = if let Some(pin) = pin {
             pin
         } else {
             let pins = self.cache.key(Key::CuratedPins(runner))?;
@@ -356,7 +369,12 @@ impl Images {
             Self::cache_pin(&self.pins, key, &d)?;
             d
         };
-        Ok(format!("{}@{digest}", parse(r)?.0))
+        let parsed = parse(r)?;
+        Ok(format!(
+            "{}/{}@{digest}",
+            parsed.registry(),
+            parsed.repository()
+        ))
     }
 
     fn cache_pin(pins: &Pins, key: String, digest: &str) -> ResultOf<()> {
@@ -370,13 +388,13 @@ impl Images {
     }
 
     pub fn recorded(&self, org: &str, runner: &str, image: &Image, digest: &str) {
-        if !valid_digest(digest) || image.registered {
+        if image.registered || !valid_digest(digest) {
             return;
         }
-        let cache = self.cache.clone();
         if image.name.is_some() {
             self.catalog(org).local.lock().unwrap().invalidate();
             let key = format!("image:catalog-epoch:{org}");
+            let cache = self.cache.clone();
             self.cache.invalidations.spawn(async move {
                 if cache
                     .eval::<i64>("return redis.call('incr',KEYS[1])", &[key], &[])
@@ -392,7 +410,7 @@ impl Images {
             return;
         }
         let key = format!("{runner}\n{}", image.reference);
-        if self.pin(&key).is_some() {
+        if self.pins.lock().unwrap().pin(&key).is_some() {
             return;
         }
         let Ok(pins) = self.cache.key(Key::CuratedPins(runner)) else {
@@ -401,6 +419,7 @@ impl Images {
         let reference = image.reference.clone();
         let digest = digest.to_owned();
         let local = self.pins.clone();
+        let cache = self.cache.clone();
         self.cache.invalidations.spawn(async move {
             let winner = cache.eval::<String>(
                 "redis.call('hsetnx',KEYS[1],ARGV[1],ARGV[2]); return redis.call('hget',KEYS[1],ARGV[1])",
