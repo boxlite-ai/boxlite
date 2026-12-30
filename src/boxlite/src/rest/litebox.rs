@@ -4909,7 +4909,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(matches!(result, Err(BoxliteError::InvalidArgument(_))));
+        let Err(BoxliteError::InvalidArgument(message)) = result else {
+            panic!("expected an invalid argument");
+        };
+        assert_eq!(message, "sync exec does not support tty");
     }
 
     /// `revoke_tunnel()` withdraws exactly the port `tunnel()` would open:

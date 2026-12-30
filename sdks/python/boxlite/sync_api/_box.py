@@ -4,7 +4,7 @@ SyncBox - Synchronous wrapper for sync-capable Box operations.
 Box metadata is intentionally available only through the async ``Box.info()`` API.
 """
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, overload
 
 from ._agents import SyncAgents
 from ._mounts import SyncMountHandle
@@ -113,13 +113,47 @@ class SyncBox:
         """
         self._sync(self._box.start())
 
+    @overload
     def exec(
         self,
         cmd: str,
         args: list[str] | None = None,
         env: list[tuple[str, str]] | None = None,
         tty: bool = False,
-    ) -> "SyncExecution":
+        user: str | None = None,
+        timeout_secs: float | None = None,
+        cwd: str | None = None,
+        sync: Literal[False] = False,
+        max_output_bytes: None = None,
+    ) -> "SyncExecution": ...
+
+    @overload
+    def exec(
+        self,
+        cmd: str,
+        args: list[str] | None = None,
+        env: list[tuple[str, str]] | None = None,
+        tty: Literal[False] = False,
+        user: str | None = None,
+        timeout_secs: float | None = None,
+        cwd: str | None = None,
+        *,
+        sync: Literal[True],
+        max_output_bytes: int | None = None,
+    ) -> "SyncExecResult": ...
+
+    def exec(
+        self,
+        cmd: str,
+        args: list[str] | None = None,
+        env: list[tuple[str, str]] | None = None,
+        tty: bool = False,
+        user: str | None = None,
+        timeout_secs: float | None = None,
+        cwd: str | None = None,
+        sync: bool = False,
+        max_output_bytes: int | None = None,
+    ) -> "SyncExecution | SyncExecResult":
         """
         Execute a command in the box.
 
@@ -127,10 +161,18 @@ class SyncBox:
             cmd: Command to run (e.g., "echo", "python")
             args: Command arguments as list
             env: Environment variables as list of (key, value) tuples
-            tty: Enable TTY mode for interactive sessions
+            tty: Enable TTY mode for interactive sessions (not with sync=True)
+            user: User to run as (format: <name|uid>[:<group|gid>])
+            timeout_secs: Execution timeout in seconds (default: no timeout, or
+                30.0 in 0.1..=300.0 when sync=True)
+            cwd: Working directory inside the container
+            sync: Wait for the command to finish and return its bounded output
+            max_output_bytes: Per-stream capture limit in bytes when sync=True
+                (1024..=10485760, default: 1 MiB)
 
         Returns:
-            SyncExecution handle for streaming output and waiting for completion.
+            SyncExecution handle for streaming output and waiting for completion,
+            or a finished SyncExecResult when sync=True.
 
         Example:
             execution = box.exec("echo", ["Hello, World!"])
@@ -138,51 +180,31 @@ class SyncBox:
                 print(line)
             result = execution.wait()
             print(f"Exit code: {result.exit_code}")
-        """
-        from ._execution import SyncExecution
 
-        # Run the async exec and get the Execution handle
-        execution = self._sync(self._box.exec(cmd, args, env, tty))
-        return SyncExecution(self._runtime, execution)
-
-    def exec_sync(
-        self,
-        command: str,
-        args: list[str] | None = None,
-        env: list[tuple[str, str]] | None = None,
-        user: str | None = None,
-        timeout_secs: float | None = None,
-        cwd: str | None = None,
-        max_output_bytes: int | None = None,
-    ) -> "SyncExecResult":
-        """
-        Execute a non-interactive command synchronously and return bounded output.
-
-        Args:
-            command: Command to run
-            args: Command arguments as list
-            env: Environment variables as list of (key, value) tuples
-            user: User to run as
-            timeout_secs: Execution timeout in seconds (0.1..=300.0, default: 30.0)
-            cwd: Working directory inside the container
-            max_output_bytes: Per-stream capture limit in bytes (1024..=10485760, default: 1 MiB)
-
-        Returns:
-            SyncExecResult with exit_code, stdout, stderr, truncation flags, and error_message.
+            result = box.exec("echo", ["Hello, World!"], sync=True)
+            print(result.stdout)
         """
 
-        async def _exec_sync():
-            return await self._box.exec_sync(
-                command,
-                args=args,
-                env=env,
+        async def _exec():
+            return await self._box.exec(
+                cmd,
+                args,
+                env,
+                tty,
                 user=user,
                 timeout_secs=timeout_secs,
                 cwd=cwd,
+                sync=sync,
                 max_output_bytes=max_output_bytes,
             )
 
-        return self._sync(_exec_sync())
+        result = self._sync(_exec())
+        if sync:
+            return result
+
+        from ._execution import SyncExecution
+
+        return SyncExecution(self._runtime, result)
 
     def stop(self) -> None:
         """Stop the box (preserves state for potential restart)."""

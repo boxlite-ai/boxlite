@@ -409,13 +409,14 @@ class SimpleBox:
         env_list = list(env.items()) if env else None
 
         if sync:
-            res = await self._box.exec_sync(
+            res = await self._box.exec(
                 cmd,
                 args=arg_list,
                 env=env_list,
                 user=user,
                 timeout_secs=timeout,
                 cwd=cwd,
+                sync=True,
                 max_output_bytes=max_output_bytes,
             )
             return ExecResult(

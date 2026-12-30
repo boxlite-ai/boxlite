@@ -48,7 +48,7 @@ export interface ExecResult {
 }
 
 /**
- * Result of a low-level synchronous command execution (`JsBox.execSync`).
+ * Result of a low-level command run with `sync` set (`JsBox.exec`).
  */
 export interface SyncExecResult {
   /** Process exit code (0 = success, non-zero = error) */

@@ -842,22 +842,26 @@ export interface JsBox {
   executions(): JsExecutionsHandle;
   exec(
     command: string,
+    args: string[] | null | undefined,
+    env: Array<[string, string]> | null | undefined,
+    tty: false | null | undefined,
+    user: string | null | undefined,
+    timeoutSecs: number | null | undefined,
+    workingDir: string | null | undefined,
+    sync: true,
+    maxOutputBytes?: number | null,
+  ): Promise<JsSyncExecResult>;
+  exec(
+    command: string,
     args?: string[] | null,
     env?: Array<[string, string]> | null,
     tty?: boolean | null,
     user?: string | null,
     timeoutSecs?: number | null,
     workingDir?: string | null,
+    sync?: false | null,
+    maxOutputBytes?: null,
   ): Promise<JsExecution>;
-  execSync(
-    command: string,
-    args?: string[] | null,
-    env?: Array<[string, string]> | null,
-    user?: string | null,
-    timeoutSecs?: number | null,
-    workingDir?: string | null,
-    maxOutputBytes?: number | null,
-  ): Promise<JsSyncExecResult>;
   readonly snapshot: JsSnapshotHandle;
   readonly network: JsNetworkHandle;
   readonly ssh: JsSshHandle;
