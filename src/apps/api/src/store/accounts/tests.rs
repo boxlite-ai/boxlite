@@ -66,7 +66,7 @@ async fn key_scope_expiry_and_organization_are_checked_against_the_primary() -> 
         r#"CREATE TEMP TABLE organization_user("organizationId" uuid, "userId" text)"#,
         r#"CREATE TEMP TABLE api_key("organizationId" uuid, "userId" text, "keyHash" text UNIQUE,
            permissions text[], "expiresAt" timestamp)"#,
-        r#"INSERT INTO "user" VALUES('caller','user'), ('outsider','user')"#,
+        r#"INSERT INTO "user" VALUES('caller','user'), ('outsider','user'), ('root','admin')"#,
     ] {
         sqlx::query(ddl).execute(db.pool()).await?;
     }
@@ -78,13 +78,16 @@ async fn key_scope_expiry_and_organization_are_checked_against_the_primary() -> 
             .bind(blocked)
             .execute(db.pool())
             .await?;
-        sqlx::query("INSERT INTO organization_user VALUES($1::text::uuid,'caller')")
-            .bind(id)
-            .execute(db.pool())
-            .await?;
+        sqlx::query(
+            "INSERT INTO organization_user VALUES($1::text::uuid,'caller'),($1::text::uuid,'root')",
+        )
+        .bind(id)
+        .execute(db.pool())
+        .await?;
     }
     for (key, id, user, permission, life) in [
         ("mutate", &org, "caller", "write:boxes", None),
+        ("admin", &org, "root", "read:images", None),
         ("read", &org, "caller", "read:images", None),
         ("remove", &org, "caller", "delete:boxes", None),
         ("expired", &org, "caller", "write:boxes", Some(-60_000i32)),
@@ -117,10 +120,48 @@ async fn key_scope_expiry_and_organization_are_checked_against_the_primary() -> 
     evict(&accounts.cache, Key::BoxLimits(&org)).await?;
     assert_eq!(accounts.limits(&org).await?.max_cpu_per_box, 9);
     assert!(accounts.limits(&suspended).await.is_err());
+    let started = now();
     let owner = accounts.authenticate("mutate").await?;
+    let verified = now();
     let reader = accounts.authenticate("read").await?;
+    assert!(accounts.authenticate("admin").await?.permissions.delete);
     let remover = accounts.authenticate("remove").await?;
     assert_eq!(owner.caller_id, reader.caller_id);
+    let hash = format!("{:x}", Sha256::digest(b"mutate"));
+    let peer = Accounts::new(
+        db.clone(),
+        Cache::new(
+            valkey.clone(),
+            accounts.cache.env.clone(),
+            "local".into(),
+            1,
+        )?,
+    );
+    assert!(peer.authenticate("mutate").await?.permissions.write);
+    assert!(peer.authenticate("admin").await?.permissions.delete);
+    let key = accounts.cache.key(Key::Credential(&hash))?;
+    for token in ["mutate", "admin"] {
+        let digest = format!("{:x}", Sha256::digest(token.as_bytes()));
+        let ttl: i64 = accounts
+            .cache
+            .read(redis::cmd("PTTL").arg(accounts.cache.key(Key::Credential(&digest))?))
+            .await?;
+        assert!((115_000..=120_000).contains(&ttl));
+    }
+    let raw = accounts.cache.read(redis::cmd("GET").arg(&key)).await?;
+    let principal = Credential::read(key, raw).principal.unwrap();
+    let mut local = LocalCredentials::default();
+    let before = local.lookup(&hash, now()).unwrap_err();
+    local.invalidate(&hash);
+    local.remember(hash.clone(), before, &principal);
+    assert!(local.lookup(&hash, now()).is_err());
+    for replica in [&accounts, &peer] {
+        let local = replica.cache.credentials.lock().unwrap();
+        assert!(local.lookup(&hash, started + 119_999).is_ok());
+        assert!(local.lookup(&hash, verified + 120_000).is_err());
+        assert!(local.lookup(&hash, principal.expires - 1).is_ok());
+        assert!(local.lookup(&hash, principal.expires).is_err());
+    }
     for action in [Action::Create, Action::Start, Action::Stop] {
         Accounts::authorize(&owner, action)?;
         assert_eq!(
@@ -141,6 +182,24 @@ async fn key_scope_expiry_and_organization_are_checked_against_the_primary() -> 
     let access = |key: &str, prefix: Option<Uuid>, write| {
         store.authorize(credential(key), prefix, "missing", write)
     };
+    let runners = crate::store::runner::RunnerStore {
+        private_port: None,
+        exits: tokio::sync::mpsc::channel(1).0,
+        catalog: crate::store::catalog::Catalog::new(),
+        cache: accounts.cache.clone(),
+        overcommit: Default::default(),
+        minimum_score: 1,
+    };
+    let cached = |token: &str, prefix, route| {
+        store.cached_access(
+            &runners,
+            format!("{:x}", Sha256::digest(token.as_bytes())),
+            prefix,
+            "000000000001",
+            true,
+            route,
+        )
+    };
     assert_eq!(access("mutate", None, true).await?.who.org_id, org);
     assert_eq!(access("read", None, false).await?.who.org_id, org);
     for (key, status) in [
@@ -156,6 +215,32 @@ async fn key_scope_expiry_and_organization_are_checked_against_the_primary() -> 
         .bind(other_org.to_string())
         .execute(db.pool())
         .await?;
+    for route in [false, true] {
+        // A cached administrator keeps its home identity while a selected
+        // organization is checked independently against the primary.
+        assert_eq!(cached("admin", None, route).await?.who.org_id, org);
+        assert_eq!(
+            cached("admin", Some(other_org), route).await?.who.org_id,
+            other_org.to_string()
+        );
+        assert_eq!(
+            cached("admin", Some(Uuid::parse_str(&suspended)?), route)
+                .await
+                .err()
+                .unwrap()
+                .status,
+            403
+        );
+        assert_eq!(
+            cached("mutate", Some(other_org), route)
+                .await
+                .err()
+                .unwrap()
+                .status,
+            403
+        );
+        assert_eq!(accounts.authenticate("admin").await?.org_id, org);
+    }
     assert_eq!(
         access("mutate", Some(other_org), true)
             .await
@@ -226,8 +311,15 @@ async fn key_scope_expiry_and_organization_are_checked_against_the_primary() -> 
         accounts.authenticate("short").await.unwrap_err().status,
         401
     );
-    let hash = format!("{:x}", Sha256::digest(b"mutate"));
     evict(&accounts.cache, Key::Credential(&hash)).await?;
+    let key = accounts.cache.key(Key::Credential(&hash))?;
+    let raw = accounts.cache.read(redis::cmd("GET").arg(&key)).await?;
+    let delayed = Credential::read(key, raw);
+    // Losing the shared entry must not force a second read on this replica.
+    assert!(accounts.authenticate("mutate").await?.permissions.write);
+    assert!(peer.authenticate("mutate").await?.permissions.write);
+    Accounts::invalidate(&accounts.cache, &hash.to_uppercase()).await?;
+    assert!(!delayed.fill(&accounts.cache, &principal).await?);
     assert_eq!(
         accounts.authenticate("mutate").await.unwrap_err().status,
         401
@@ -240,5 +332,11 @@ async fn key_scope_expiry_and_organization_are_checked_against_the_primary() -> 
     assert!(!accounts.authenticate("read").await?.permissions.write);
     assert_eq!(accounts.limits(&org).await?.max_cpu_per_box, 9);
     valkey.close().await?;
+    assert!(accounts.authenticate("admin").await?.permissions.write);
+    assert!(!accounts.authenticate("read").await?.permissions.write);
+    assert_eq!(
+        accounts.authenticate("missing").await.unwrap_err().status,
+        503
+    );
     Ok(())
 }

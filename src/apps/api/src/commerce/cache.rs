@@ -4,13 +4,81 @@ use cp_contracts::redis::Fields;
 use cp_valkey::Effect;
 use redis::{cmd, from_redis_value};
 use std::collections::HashMap;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
-type Cell = Arc<Mutex<Option<Entitlement>>>;
+type Cell = Arc<Slot<Entitlement, GrantRead>>;
+
+struct Entry<T, K> {
+    value: Option<T>,
+    loading: Option<(K, watch::Receiver<Option<Kind>>)>,
+}
+
+pub(super) struct Slot<T, K>(Mutex<Entry<T, K>>);
+
+impl<T, K> Default for Slot<T, K> {
+    fn default() -> Self {
+        Self(Mutex::new(Entry {
+            value: None,
+            loading: None,
+        }))
+    }
+}
+
+impl<T: Clone, K: Eq> Slot<T, K> {
+    // One publisher per slot prevents an older load from replacing a newer
+    // version. Valid hits bypass it; misses of another mode recheck on wake
+    // rather than inheriting the active read's failure.
+    pub async fn get_or_load(
+        &self,
+        key: K,
+        mut cached: impl FnMut(&mut Option<T>, bool) -> Result<Option<T>, Error>,
+        load: impl AsyncFnOnce() -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let mut refreshed = false;
+        let done = loop {
+            let mut entry = self.0.lock().await;
+            if let Some(hit) = cached(&mut entry.value, refreshed)? {
+                return Ok(hit);
+            }
+            entry
+                .loading
+                .take_if(|(_, pending)| pending.has_changed().is_err());
+            if let Some((active, pending)) = &entry.loading {
+                let same = *active == key;
+                let mut wait = pending.clone();
+                drop(entry);
+                // A cancelled loader drops the only sender without sending.
+                // Waiters then compete to take over and recheck the cache.
+                if wait.changed().await.is_ok() && same {
+                    if let Some(kind) = *wait.borrow() {
+                        return Err(Error::new(kind, "shared Commerce refresh"));
+                    }
+                    refreshed = true;
+                }
+                continue;
+            }
+            let (done, pending) = watch::channel(None);
+            entry.loading = Some((key, pending));
+            break done;
+        };
+
+        let result = load().await;
+        {
+            let mut entry = self.0.lock().await;
+            if let Ok(value) = &result {
+                entry.value = Some(value.clone());
+            }
+            entry.loading = None;
+        }
+        // Detach before waking callers so the next request can retry at once.
+        let _ = done.send(result.as_ref().err().map(Error::kind));
+        result
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Cache {
-    pub catalog: Mutex<Option<Arc<Catalog>>>,
+    pub catalog: Slot<Arc<Catalog>, bool>,
     organizations: Mutex<HashMap<String, Cell>>,
 }
 
@@ -20,7 +88,7 @@ impl Cache {
         if let Some(existing) = cells.get(org) {
             return Ok(existing.clone());
         }
-        // Keep one lock per active organization. No global lock spans network I/O.
+        // A loader or waiter keeps its slot alive even while the mutex is free.
         if cells.len() >= 10_000 {
             let candidate = cells
                 .iter()
@@ -246,3 +314,6 @@ fn number(fields: &Fields, key: &str) -> Result<u64, Error> {
         .filter(|n| *n <= MAX_LUA)
         .ok_or_else(invalid)
 }
+
+#[cfg(test)]
+mod tests;

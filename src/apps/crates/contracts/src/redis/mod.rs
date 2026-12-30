@@ -82,9 +82,8 @@ impl Key<'_> {
         match self {
             Self::Execution(_) => Some(86_400_000),
             Self::Operation(..) if resolved => Some(86_400_000),
-            Self::Plans | Self::Entitlements(_) | Self::Credential(_) | Self::BoxLimits(_) => {
-                Some(30_000)
-            }
+            Self::Credential(_) => Some(120_000),
+            Self::Plans | Self::Entitlements(_) | Self::BoxLimits(_) => Some(30_000),
             Self::Route(..) => Some(10_000),
             _ => None,
         }

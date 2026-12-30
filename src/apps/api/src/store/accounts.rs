@@ -1,6 +1,7 @@
 //! API key resolution. The key hash is unique in the primary. Its cache
 //! entry binds one (organization, caller, permissions) tuple to that key.
 //! Only the verified caller ID, never the credential, scopes idempotency.
+mod local;
 use super::{Cache, flights::Flights};
 use crate::{
     Action, ApiError, BoxPermissions, Identity, ResultOf, UNAVAILABLE, commerce::PerBoxLimits, now,
@@ -8,6 +9,7 @@ use crate::{
 use cp_contracts::redis::Key;
 use cp_database::Database;
 use cp_valkey::Effect;
+pub(super) use local::LocalCredentials;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use sqlx::{Row, postgres::PgRow};
@@ -18,7 +20,7 @@ const UNAUTHORIZED: ApiError = ApiError::new(401, "unauthorized");
 pub(crate) struct Accounts {
     pub db: Database,
     pub cache: Cache,
-    pending: Flights<(String, String), Principal>,
+    pending: Flights<(String, String, u64), Principal>,
 }
 
 // The target organisation is selectable by system administrators only.
@@ -76,11 +78,10 @@ impl Principal {
         }
     }
 
-    pub fn ordinary(&self) -> bool {
+    pub fn cacheable(&self) -> bool {
         self.home
             && self.active
             && self.member
-            && !self.admin
             && !self.who.caller_id.is_empty()
             && self.expires > now()
     }
@@ -103,7 +104,7 @@ impl Credential {
                 v.key == key
                     && v.expires == v.value.expires
                     && v.expires <= Accounts::deadline()
-                    && v.value.ordinary()
+                    && v.value.cacheable()
                     && Uuid::parse_str(&v.value.who.org_id)
                         .is_ok_and(|org| org.to_string() == v.value.who.org_id)
             })
@@ -115,9 +116,9 @@ impl Credential {
         }
     }
 
-    pub async fn fill(&self, cache: &Cache, value: &Principal) -> ResultOf<()> {
-        if self.principal.is_some() || !value.ordinary() {
-            return Ok(());
+    pub async fn fill(&self, cache: &Cache, value: &Principal) -> ResultOf<bool> {
+        if self.principal.is_some() || !value.cacheable() {
+            return Ok(false);
         }
         let data = serde_json::to_string(&Cached {
             key: self.key.clone(),
@@ -125,7 +126,7 @@ impl Credential {
             value,
         })
         .map_err(|_| UNAVAILABLE)?;
-        cache
+        let written = cache
             .eval::<i64>(
                 include_str!("fill.lua"),
                 std::slice::from_ref(&self.key),
@@ -137,7 +138,7 @@ impl Credential {
                 ],
             )
             .await?;
-        Ok(())
+        Ok(written == 1)
     }
 }
 
@@ -166,6 +167,7 @@ impl Accounts {
             return Err(crate::INVALID);
         }
         let digest = digest.to_ascii_lowercase();
+        cache.credentials.lock().unwrap().invalidate(&digest);
         let key = Key::Credential(&digest);
         let cmd = redis::cmd("SET")
             .arg(cache.key(key)?)
@@ -173,10 +175,10 @@ impl Accounts {
             .arg("PX")
             .arg(key.ttl_ms(false).ok_or(UNAVAILABLE)?)
             .clone();
-        cache
-            .db
-            .pipeline(vec![cmd], Effect::Write)
-            .await
+        let result = cache.db.pipeline(vec![cmd], Effect::Write).await;
+        // Discard reads started while the shared marker was in flight.
+        cache.credentials.lock().unwrap().invalidate(&digest);
+        result
             .map_err(|_| UNAVAILABLE)?
             .pop()
             .ok_or(UNAVAILABLE)?
@@ -235,37 +237,56 @@ impl Accounts {
             return Err(UNAUTHORIZED);
         }
         let hash = format!("{:x}", Sha256::digest(bearer.as_bytes()));
-        let key = self.cache.key(Key::Credential(&hash))?;
-        let raw = self.cache.read(redis::cmd("GET").arg(&key)).await?;
-        let entry = Credential::read(key, raw);
-        if let Some(principal) = entry.principal {
-            return Ok(principal.who);
-        }
-        let principal = self
-            .pending
-            .run((hash.clone(), entry.version.clone()), async {
-                let deadline = Self::deadline();
-                let row = sqlx::query(AUTHENTICATION_QUERY)
-                    .bind(&hash)
-                    .fetch_optional(self.db.pool())
-                    .await
-                    .map_err(|_| UNAVAILABLE)?
-                    .ok_or(UNAUTHORIZED)?;
-                let principal = Principal::from_row(&row, deadline);
-                if !principal.member || !principal.active || principal.who.caller_id.is_empty() {
-                    return Err(UNAUTHORIZED);
-                }
-                entry
-                    .fill(&self.cache, &principal)
-                    .await
-                    .map_err(|_| UNAVAILABLE)?;
-                Ok(principal)
-            })
-            .await?;
+        let generation = match self.cache.credentials.lock().unwrap().lookup(&hash, now()) {
+            Ok(who) => return Ok(who),
+            Err(generation) => generation,
+        };
+        let principal = self.resolve(&hash, generation).await?;
         if principal.expires <= now() {
             return Err(UNAUTHORIZED);
         }
         Ok(principal.who)
+    }
+
+    async fn resolve(&self, hash: &str, generation: u64) -> ResultOf<Principal> {
+        let key = self.cache.key(Key::Credential(hash))?;
+        let raw = self.cache.read(redis::cmd("GET").arg(&key)).await?;
+        let entry = Credential::read(key, raw);
+        if let Some(principal) = entry.principal {
+            self.cache.credentials.lock().unwrap().remember(
+                hash.to_owned(),
+                generation,
+                &principal,
+            );
+            return Ok(principal);
+        }
+        self.pending
+            .run(
+                (hash.to_owned(), entry.version.clone(), generation),
+                async {
+                    let deadline = Self::deadline();
+                    let row = sqlx::query(AUTHENTICATION_QUERY)
+                        .bind(hash)
+                        .fetch_optional(self.db.pool())
+                        .await
+                        .map_err(|_| UNAVAILABLE)?
+                        .ok_or(UNAUTHORIZED)?;
+                    let principal = Principal::from_row(&row, deadline);
+                    if !principal.cacheable() {
+                        return Err(UNAUTHORIZED);
+                    }
+                    // A rejected fill may have raced a revocation on another replica.
+                    if entry.fill(&self.cache, &principal).await? {
+                        self.cache.credentials.lock().unwrap().remember(
+                            hash.to_owned(),
+                            generation,
+                            &principal,
+                        );
+                    }
+                    Ok(principal)
+                },
+            )
+            .await
     }
 
     pub fn authorize(who: &Identity, action: Action) -> ResultOf<()> {
