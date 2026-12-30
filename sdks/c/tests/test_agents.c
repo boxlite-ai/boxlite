@@ -285,6 +285,8 @@ int main(void) {
                 "agents.list");
   CHECK_INVALID(boxlite_agent_get_state(NULL, json_cb, NULL, &error),
                 "agent.get_state");
+  CHECK_INVALID(boxlite_agent_models(NULL, json_cb, NULL, &error),
+                "agent.models");
   CHECK_INVALID(boxlite_agent_items(NULL, &page_options, json_cb, NULL, &error),
                 "agent.items");
   CHECK_INVALID(

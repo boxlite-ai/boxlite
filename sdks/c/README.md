@@ -1316,6 +1316,10 @@ Callbacks are invoked on the **calling thread**. Do not block in callbacks.
 
 ### Unreleased
 
+**Breaking change for agents:** `CAgentSendOptions` gains `model` and `reasoning`
+at its end, changing the struct layout. Recompile any consumer that passes it,
+and set both to `NULL` to keep the agent's model.
+
 **Breaking Changes:**
 
 - `boxlite_options_add_volume` is renamed `boxlite_options_add_bind_mount`, and

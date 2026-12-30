@@ -169,6 +169,28 @@ BOXLITE_E2E_REQUIRE_FULL_CHECKPOINT=1 BOXLITE_E2E_SKIP_PATH_VERIFY=1 \
   make test:rest:e2e AUTH=api-key FILTER=full_memory_checkpoint
 ```
 
+### Native VMM features (box resize and runtime mounts)
+
+`cases/test_resize.py::test_online_and_offline_box_resize` and
+`cases/test_volumes.py::test_runtime_mount_and_unmount_managed_volume` require a
+Native Linux `x86_64` VMM (`VmmKind::Native`). Both share `lib/native_vmm.py`:
+
+- On remote stages (`STAGE_IS_REMOTE`), they skip by default **only** when the
+  Runner returns a structured `UnsupportedError` matching the verified
+  non-native VMM rejection contract (`CPU resize requires Native Linux x86_64`,
+  `resize requires the native Linux VMM`, or
+  `runtime directory mounts need the native VMM; box <id> runs <non-Native>`).
+- Generic errors (such as `"server does not support box resize"`), `CAP_SYS_ADMIN`
+  refusals, broken Native builds (`runs Native`), 404s, and 500s always fail.
+- Local stacks (`not STAGE_IS_REMOTE`) never skip.
+- Set `BOXLITE_E2E_REQUIRE_NATIVE_VMM=1` on Native-VMM-enabled remote stages so
+  a non-native VMM rejection fails loudly instead of skipping:
+
+```bash
+BOXLITE_E2E_REQUIRE_NATIVE_VMM=1 BOXLITE_E2E_SKIP_PATH_VERIFY=1 \
+  make test:rest:e2e AUTH=api-key FILTER='test_online_and_offline_box_resize or test_runtime_mount_and_unmount_managed_volume'
+```
+
 ### Agents console rollout
 
 Use a hosted profile with Box write access. Set the expected value independently
@@ -443,6 +465,11 @@ export BOXLITE_E2E_TAG_IMAGE_NEW=docker.io/library/alpine:3.20
 # Only for a stack that predates the image catalog: skip that case instead of
 # failing. Without it a 404 on /images is treated as the regression it is:
 export BOXLITE_E2E_ALLOW_MISSING_CATALOG=1
+
+# On a remote stage whose organization runs Native VMM, turn non-native VMM
+# rejections in box resize and runtime-mount cases into hard failures instead
+# of skips:
+export BOXLITE_E2E_REQUIRE_NATIVE_VMM=1
 
 # The live disk-expansion case (test_disk_expansion.py) runs only with both
 # set, after an operator has already grown the runner's data disk in GCP —
@@ -999,6 +1026,7 @@ apps/e2e/
 │   ├── catalog_boxes.py     # Boxes against the catalog: pull budget, report window
 │   ├── e2e_auth.py          # Auth context: API-key / OIDC, env vars / profile
 │   ├── images.py            # Curated ref derived from apps/box-images/VERSION
+│   ├── native_vmm.py        # Remote non-native VMM skip gate (BOXLITE_E2E_REQUIRE_NATIVE_VMM)
 │   └── path_verification.py # Helpers that prove SDK→API→Runner was the route
 ├── sdks/
 │   ├── node/                # TypeScript drivers (fallback: scripts/test/image.js)

@@ -1,125 +1,21 @@
 // Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
-import { useRef, useState, type ReactNode } from 'react'
+import { useRef, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { generatePath, Link, useLocation, useNavigate } from 'react-router-dom'
 import { isUnanswered, type AgentAccount, type StartInput } from '@/api/agents'
 import { Button } from '@/components/ui/button'
-import { Command, CommandEmpty, CommandInput, CommandItem, CommandList } from '@/components/ui/command'
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu'
-import { Check, ChevronDown, Github } from '@/components/ui/icon'
+import { DropdownMenuItem, DropdownMenuSeparator } from '@/components/ui/dropdown-menu'
+import { ArrowUp, Github, KeyRound } from '@/components/ui/icon'
+import { Input } from '@/components/ui/input'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { RoutePath } from '@/enums/RoutePath'
 import { useAgentAccounts, useAgentsApi } from '@/hooks/useAgents'
 import { ConnectAccountDialog } from './ConnectAccountDialog'
-import { accountId, harness, HARNESSES, type Mark, payer, problem, provider } from './catalog'
+import { accountId, harness, HARNESSES, payer, problem, provider } from './catalog'
+import { modelName, ModelPicker, Option, Picker, PickerButton } from './pickers'
 
 const NO_REPOSITORY = 'No repository'
 
-type Trigger = { label: string; value: string; disabled: boolean; Icon?: Mark }
-function PickerButton({ label, value, Icon, ...props }: Trigger) {
-  return (
-    <Button {...props} type="button" variant="quiet" size="sm" aria-label={`${label}: ${value}`}>
-      {Icon && <Icon aria-hidden className="size-4" />}
-      <span className="max-w-44 truncate">{value}</span>
-      <ChevronDown className="!size-3" />
-    </Button>
-  )
-}
-function Picker({ children, onOpen, ...button }: Trigger & { onOpen?: () => void; children: ReactNode }) {
-  return (
-    <DropdownMenu onOpenChange={(open) => open && onOpen?.()}>
-      <DropdownMenuTrigger asChild disabled={button.disabled}>
-        <PickerButton {...button} />
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="min-w-60 max-w-[calc(100vw-2rem)]">
-        <DropdownMenuLabel>{button.label}</DropdownMenuLabel>
-        {children}
-      </DropdownMenuContent>
-    </DropdownMenu>
-  )
-}
-function Option({
-  on,
-  note,
-  Icon,
-  children,
-  ...props
-}: {
-  on: boolean
-  note?: string
-  Icon?: Mark
-  disabled?: boolean
-  onSelect: () => void
-  children: ReactNode
-}) {
-  return (
-    <DropdownMenuItem {...props}>
-      {Icon && <Icon aria-hidden className="size-4" />}
-      <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{children}</span>
-      {note && <span className="pl-4 text-meta text-muted-foreground">{note}</span>}
-      <Check aria-label={on ? 'Selected' : undefined} className={on ? 'size-4' : 'size-4 opacity-0'} />
-    </DropdownMenuItem>
-  )
-}
-/** For a provider with hundreds of models. */
-function ModelSearch({
-  agent,
-  model,
-  models,
-  disabled,
-  onOpen,
-  pick,
-}: {
-  agent: string
-  model: string
-  models: string[]
-  disabled: boolean
-  onOpen: () => void
-  pick: (model: string) => void
-}) {
-  const [open, setOpen] = useState(false)
-  return (
-    <Popover
-      open={open}
-      onOpenChange={(next) => {
-        if (next) onOpen()
-        setOpen(next)
-      }}
-    >
-      <PopoverTrigger asChild>
-        <PickerButton label="Model" disabled={disabled} value={modelName(model, agent)} />
-      </PopoverTrigger>
-      <PopoverContent align="start" className="w-96 max-w-[calc(100vw-2rem)] p-0">
-        <Command defaultValue={model}>
-          <CommandInput placeholder="Search models" aria-label="Search models" />
-          <CommandList>
-            <CommandEmpty>No model has this name.</CommandEmpty>
-            {models.map((item) => (
-              <CommandItem
-                key={item}
-                value={item}
-                onSelect={() => {
-                  pick(item)
-                  setOpen(false)
-                }}
-              >
-                <span className="flex-1 break-all">{modelName(item, agent)}</span>
-                {item === model && <Check aria-label="Selected" className="size-4" />}
-              </CommandItem>
-            ))}
-          </CommandList>
-        </Command>
-      </PopoverContent>
-    </Popover>
-  )
-}
 function RepositoryPicker({
   value,
   disabled,
@@ -149,7 +45,7 @@ function RepositoryPicker({
             Public GitHub repository
           </label>
           <div className="flex gap-2">
-            <input
+            <Input
               id="agent-repository"
               name="repository"
               defaultValue={value}
@@ -162,11 +58,9 @@ function RepositoryPicker({
               data-lpignore="true"
               data-1p-ignore
               data-bwignore
-              className="min-w-0 flex-1 rounded-control border border-border bg-background px-3 py-1.5 text-body"
+              className="flex-1"
             />
-            <Button type="submit" size="sm">
-              Use
-            </Button>
+            <Button type="submit">Use</Button>
           </div>
           {value && (
             <Button
@@ -195,10 +89,6 @@ const accountNote: Record<AgentAccount['status'], string> = {
   in_box: '',
   unavailable: 'Not available yet',
 }
-/** From here on, finding a model by reading the list takes longer than typing a part of its name. */
-const SEARCHABLE = 12
-const modelName = (model: string, agent: string) => (agent === 'opencode' ? model.slice(model.indexOf('/') + 1) : model)
-
 function choicesFor(agent: string, accounts: AgentAccount[]) {
   const known = accounts.filter((account) => {
     if (account.status === 'connected')
@@ -360,7 +250,7 @@ export function AgentPrompt() {
           event.preventDefault()
           submit()
         }}
-        className="rounded-surface border border-border bg-card p-3 focus-within:border-border-selected"
+        className="agent-composer"
       >
         {inBox && (
           <p className="p-1.5 text-meta text-muted-foreground">
@@ -371,9 +261,10 @@ export function AgentPrompt() {
         <textarea
           rows={3}
           aria-label="Task"
+          readOnly={disabled}
           value={task}
-          placeholder={inBox ? 'Task (optional)' : 'Fix the failing tests in my repo'}
-          className="block max-h-80 w-full resize-none bg-transparent p-1.5 text-em [field-sizing:content] placeholder:text-muted-foreground focus:outline-none"
+          placeholder={inBox ? 'Task (optional)' : 'What should your agent work on?'}
+          className="block max-h-80 min-h-20 w-full resize-none bg-transparent px-1.5 py-1 text-em leading-relaxed [field-sizing:content] placeholder:text-muted-foreground focus:outline-none"
           onChange={(event) => setTask(event.target.value)}
           onKeyDown={(event) => {
             if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return
@@ -381,7 +272,7 @@ export function AgentPrompt() {
             submit()
           }}
         />
-        <div className="mt-2 flex flex-wrap items-center gap-1">
+        <div className="agent-composer-tools">
           <Picker disabled={disabled} label="Agent" value={name} Icon={AgentMark}>
             {Object.entries(HARNESSES).map(([id, item]) => (
               <Option
@@ -437,12 +328,15 @@ export function AgentPrompt() {
               })}
               <DropdownMenuSeparator />
               <DropdownMenuItem asChild>
-                <Link to={RoutePath.AGENT_ACCOUNTS}>Manage agent accounts</Link>
+                <Link to={RoutePath.AGENT_ACCOUNTS}>
+                  <KeyRound aria-hidden />
+                  Manage agent accounts
+                </Link>
               </DropdownMenuItem>
             </Picker>
           )}
-          {model && models.length > SEARCHABLE && (
-            <ModelSearch
+          {model && (
+            <ModelPicker
               agent={agent}
               model={model}
               models={models}
@@ -451,18 +345,10 @@ export function AgentPrompt() {
               pick={(item) => choose(() => pickModel(item))()}
             />
           )}
-          {model && models.length <= SEARCHABLE && (
-            <Picker disabled={disabled} label="Model" value={modelName(model, agent)} onOpen={() => void refetch()}>
-              {models.map((item) => (
-                <Option key={item} on={item === model} onSelect={choose(() => pickModel(item))}>
-                  {modelName(item, agent)}
-                </Option>
-              ))}
-            </Picker>
-          )}
           <RepositoryPicker disabled={disabled} value={repository} pick={setRepository} />
-          <Button type="submit" className="ml-auto" disabled={blocked}>
+          <Button type="submit" className="ml-auto w-full xs:w-auto" disabled={blocked}>
             {inBox ? (start.isPending ? 'Opening…' : 'Open') : start.isPending ? 'Starting…' : 'Start'}
+            <ArrowUp aria-hidden />
           </Button>
         </div>
         {account?.message && (
@@ -473,7 +359,9 @@ export function AgentPrompt() {
         {account && shown && (ready || inBox) && !account.name && (
           <p className="px-1.5 pt-2 text-meta text-muted-foreground [overflow-wrap:anywhere]">
             Model usage · {payer(account)} · {shown.short}
-            {accounts?.shared && !inBox && ' Members with Box access can spend on this key.'}
+            {accounts?.shared && !inBox && (
+              <span className="block">Members with Box access can spend on this key.</span>
+            )}
           </p>
         )}
         <FallbackKeys

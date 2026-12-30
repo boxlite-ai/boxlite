@@ -147,6 +147,342 @@ child vCPU to `KVM_EXIT_HLT`, boot the pinned Linux kernel with two child vCPUs
 restore a jailed V5 checkpoint on cgroup v2, and export/restore an active L2
 guest.
 
+## Application-level snapshot fast create
+
+On Linux x86_64 with the Native VMM, BoxLite supports lazy template
+pre-warming and read-only-hit fast-create driven by the internal
+`BOXLITE_APP_SNAPSHOTS` environment variable. `BoxliteRuntime::new()` only
+parses and validates the configuration and template directory path (without
+pulling images, booting VMs, building templates, or spawning extra threads).
+On the runtime's first `create()` or `get_or_create()` call, a
+`tokio::sync::OnceCell` lazily pre-warms all configured profiles and atomically
+publishes templates under `<app_snapshots_dir>/<key>/meta.json` before
+returning. Concurrent initial `create()` calls coalesce onto that single
+initialization. Matching boxes (`start()`) then read the published template and
+fast-restore instead of running a full cold boot. Creating a box (`create()`)
+only persists it in `Configured` state; template lookup and restore happen
+during startup.
+
+When a matching template is absent or pre-warming has not succeeded, regular
+boxes perform a plain cold boot directly—they never run `warmup_cmd`, never
+acquire a template creation lock, and never implicitly capture a template.
+
+### Prerequisites and eligibility
+
+A regular box is eligible for read-only application-level snapshot restore
+when all of the following hold:
+
+- Linux x86_64 host running with the `native` feature and `VmmKind::Native`.
+- Application snapshots enabled via `BOXLITE_APP_SNAPSHOTS` (see
+  [Configuration](../reference/configuration.md#boxlite_app_snapshots)), matching
+  a configured profile on `image` (exact, normalized OCI reference, or
+  same-repository `@sha256:` candidate verified through the 32-field template
+  key), `cpus`, `memory_mib`, `disk_size_gb`, `max_cpus`,
+  `boot_memory_limit_mib`, `network_enabled`, and `nested_virtualization`.
+- Built-in pinned ELF64 kernel and uncompressed `newc` cpio initramfs embedded
+  in `boxlite-shim` (or an optional direct-boot ELF override via
+  `options.advanced.kernel` with `KernelFormat::Elf`), with no guest rootfs
+  disk (`guest_rootfs: None`) and a single `[vda (Qcow2, rw)]` block layout.
+- `RootfsSpec::Image(_)` started through the standard managed-container path
+  (internal auto-start bootstrap mode), without rootfs reuse or checkpoint
+  restore. Nested virtualization is supported when both the runtime enables
+  `ExperimentalFeature::NestedVirtualization` and the matching profile sets
+  `nested_virtualization: true`; templates are strictly isolated by
+  `nested_virtualization` (never shared across `true` and `false`).
+- No container-level overrides (7 fields): `cmd` (`is_some()`), `entrypoint`
+  (`is_some()`), `working_dir` (`is_some()`), `user` (`is_some()`),
+  `tty: true`, `advanced.privileged: true`, or non-empty
+  `advanced.capabilities`.
+- No `options.mounts`, `ports`, or `secrets`, and mount declarations must
+  contain only plain creation-time host directory or single-file volumes
+  (`Mounts::has_only_plain_creation_volumes()`); managed volumes
+  (`managed_volume`), `sub_path` (`ManagedSubDirectory`), cloud volumes, and
+  runtime mount changes are rejected at preflight and profile matching via
+  `plain_volumes_only`.
+- `options.env`, plain host `options.volumes` (read-only or read-write,
+  directory or single-file), `outbound_policy` (a fresh host-side gvproxy is
+  created per restore), and `inbound_network` (metadata field) are allowed on
+  matching boxes and are excluded from the template key; dynamic volumes and
+  `env` are applied after restore via `Container.PostRestore` (see below).
+  `build_post_restore_mounts` keeps the `ManagedSubDirectory` rejection as
+  defense in depth, and dynamic `PostRestore` mounts do not currently run
+  cold-boot auto-idmap. On warm restore hits, `ctx.confirmed` is cleared so
+  creation-time volumes cannot be removed online with `mount().remove()` and
+  require stopping the box first.
+- For jailed boxes (`jailer_enabled = true`), cgroup v2 must be available and
+  ready for restore; otherwise the box skips application snapshots.
+
+Boxes that do not satisfy these conditions follow the standard cold-boot path.
+
+### Configuration and lazy pre-warming
+
+Configure fixed profiles via the internal `BOXLITE_APP_SNAPSHOTS` JSON
+environment variable. Every profile requires `image`, `cpus`, and `memory_mib`;
+`disk_size_gb`, `max_cpus`, and `boot_memory_limit_mib` match strictly (`None`
+matches only `None`). Multiple profiles sharing the same base spec can coexist
+with distinct `(max_cpus, boot_memory_limit_mib)` boot limits.
+
+By default, templates are stored in `{BOXLITE_HOME}/app-snapshots`. Set `dir`
+to an absolute path to store them elsewhere. Leave `kernel` as `null` to use
+the built-in embedded kernel and initramfs, or to inherit a trimmed non-empty
+`BOXLITE_NATIVE_KERNEL_PATH` from the process environment when present. Set
+`security_enabled` to `true` (default) for full jailer defaults, or `false`
+in environments without bubblewrap permissions.
+
+```json
+{
+  "enabled": true,
+  "dir": null,
+  "kernel": null,
+  "security_enabled": true,
+  "profiles": [
+    {
+      "image": "ghcr.io/boxlite-ai/boxlite-agent-node:v0.1.0",
+      "cpus": 1,
+      "memory_mib": 256,
+      "disk_size_gb": 10,
+      "max_cpus": 4,
+      "boot_memory_limit_mib": 8192,
+      "network_enabled": true,
+      "nested_virtualization": false,
+      "warmup_cmd": null,
+      "warmup_timeout_secs": 60
+    }
+  ]
+}
+```
+
+Parsing and pre-warming are fail-open:
+
+- Invalid JSON or failed field/directory validation logs `tracing::warn!` and
+  disables application snapshots without failing `BoxliteRuntime::new()`.
+- On non-Linux-x86_64 hosts or builds without the `native` feature, pre-warming
+  logs and returns without blocking runtime initialization or box creation.
+- When `BOXLITE_APP_SNAPSHOTS` is valid and enabled, `BoxliteRuntime::new()`
+  validates the template directory path and stores the configuration without
+  pulling images, booting VMs, building templates, or spawning threads.
+- On the first `create()` or `get_or_create()` call, `tokio::sync::OnceCell`
+  runs sequential pre-warming for all configured profiles once per runtime.
+  Concurrent initial calls wait on the same initialization; subsequent calls
+  skip initialization immediately.
+- Before completing initialization, BoxLite checks `shutdown_token` between
+  profiles and drains pending rollback cleanup so any failed builder box is
+  completely torn down. Once initialization completes, every successfully
+  prepared template is atomically published at
+  `<app_snapshots_dir>/<key>/meta.json`.
+- Per-profile success (new or reused) is logged via `tracing::info!` (with
+  `image`, `key`, `reused`, and `template_dir`). Per-profile failures log
+  `tracing::warn!` and continue pre-warming remaining profiles without blocking
+  regular cold boots.
+- Supplying a custom kernel path (via `kernel` or `BOXLITE_NATIVE_KERNEL_PATH`)
+  checks `ExperimentalFeature::CustomKernel`, `KernelOptions::sanitize()`, and
+  the `\x7fELF` magic header; omitting it uses the built-in embedded kernel and
+  initramfs anchored by the `boxlite-shim` fingerprint.
+
+### Pre-warm and hit restore flow
+
+1. **Lazy pre-warming (`BOXLITE_APP_SNAPSHOTS`):**
+   - For each profile, BoxLite pins the image manifest digest, applies
+     `profile.max_cpus` and `profile.boot_memory_limit_mib` to the builder
+     options, and computes the deterministic 32-field template key
+     (`app-v1-<sha256[..32]>`), which includes `max_cpus`, the derived hotplug
+     memory ceiling, and `warmup_cmd` (and excludes `warmup_timeout_secs`). For
+     the default built-in kernel and initramfs, the `boxlite-shim` binary
+     fingerprint anchors both embedded assets without requiring a separate guest
+     rootfs disk.
+   - BoxLite acquires the per-key in-process mutex and cross-process `flock`
+     (`.{key}.lock`), then double-checks whether a valid template already
+     exists; if so, it logs `reused = true` without spawning a builder box.
+   - On a template miss, BoxLite creates an isolated temporary builder box
+     with `auto_delete: Some(0)`, `detach: false`, `inbound_network: Disabled`,
+     `vmm: Some(VmmKind::Native)`, the profile's fixed resources and boot
+     limits, and the optional `kernel` override and `security_enabled` setting,
+     then cold-boots it with application snapshot lookup skipped.
+   - After verifying the resolved manifest digest matches the pinned digest,
+     BoxLite runs `warmup_cmd` (if configured) under `warmup_timeout_secs`
+     (default `60`), making a best-effort kill on timeout and failing
+     preparation on timeout or non-zero exit.
+   - Matching the full-memory checkpoint sequence, BoxLite resets the guest
+     session (waiting `20 ms` to drain vsock) and runs
+     `pause -> save -> copy disk.qcow2 -> resume` (10 s pause/resume timeouts,
+     up to 6 attempts with `50 ms` delay on retryable errors, checking resume
+     on ambiguous pause outcomes), and atomically publishes the three immutable
+     generation artifacts inside an exclusive mode-`0700` directory
+     `roots/{key}-{gen_uuid}/` (`root.qcow2`, `state`, and `memory`, each mode
+     `0400` and synced) before writing, syncing, `chmod 0400`, and atomically
+     replacing `{key}/meta.json` (directory mode `0700`, file mode `0400`) as
+     the generation pointer and releasing the lock. Private template directories
+     and files enforce non-symlink `mode & 0o077 == 0` (created as `0700`) /
+     `0400` permissions and, on Unix, `uid == geteuid()` (never applied to
+     shared parent directories such as `/tmp`). Replacing `{key}/` never
+     modifies or deletes older generation directories under `roots/`.
+   - A `BuilderBoxCleanupGuard` stays armed across the entire builder lifecycle
+     and teardown so the temporary builder box is stopped and force-removed
+     (both its SQLite row and `boxes/{id}` directory) on success or error, and
+     scheduled for best-effort background teardown on future cancellation or
+     panic.
+2. **Matching box hit (fast restore):**
+   - Requests carrying an `@sha256:` digest match same-repository tag profiles
+     as preflight candidates; during spawn, BoxLite computes the full 32-field
+     template key using the resolved `image_manifest_digest` for each matching
+     candidate profile (including exact `max_cpus` and `boot_memory_limit_mib`
+     boot limits) and hits only when all 32 fields match and the on-disk
+     template passes validation. Different digests or boot limits miss cleanly
+     and fall back to cold boot.
+   - BoxLite validates `{key}/meta.json` along
+     with the exclusive generation directory `roots/{generation_dir}/` (real
+     non-symlink directory, `mode & 0o077 == 0`, Unix `uid == geteuid()`) and
+     its three immutable files (`root.qcow2`, `state`, and `memory`: regular
+     non-symlink files, mode `0400`, Unix `uid == geteuid()`, exact file sizes,
+     and the QCOW2 header and backing chain of `root.qcow2`, plus
+     `guest_rootfs_path` only when a disk-backed guest rootfs is recorded).
+     The resolved immutable `state` and `memory` paths are passed directly via
+     `ValidatedAppTemplate.checkpoint_files` into
+     `InstanceSpec.checkpoint_restore` so a concurrent repair replacing
+     `{key}/meta.json` cannot tear a restore across generations.
+   - It prepares the per-box `shared/containers/{restored_cid}` directory,
+     creates a private `disks/disk.qcow2` backed by
+     `roots/{generation_dir}/root.qcow2`, preopens `vda`, and opens the
+     immutable `roots/{generation_dir}/memory` read-only. Because the jailer
+     read-only binds the backing file's parent directory into `bwrap`, each
+     jailed restore exposes only `roots/{generation_dir}/`, isolating other
+     templates and generations. When `options.volumes` are configured,
+     the host appends them as extra `fs_shares` exports (`uservol0..N`); with
+     `rebind_root == true`, `AggregateFs::restore` accepts that superset while
+     still strictly verifying presence and `read_only` consistency for every
+     saved export (`rebind_root == false` keeps exact export-count matching).
+     By default it maps the file
+     `PROT_READ | PROT_WRITE` with `MAP_PRIVATE` (copy-on-write private
+     isolation). On Linux, when `BOXLITE_VMM_USE_THP=1` and host THP is active
+     (`[always]` or `[madvise]` in
+     `/sys/kernel/mm/transparent_hugepage/enabled`), it allocates private
+     anonymous memory, applies `MADV_HUGEPAGE`, and sparsely copies non-hole
+     extents in 2 MiB chunks. When `bwrap` forwards `BOXLITE_VMM_USE_THP=1`, it
+     also read-only bind-mounts that single status file into the sandbox; the
+     VMM fails closed to `MAP_PRIVATE` if it is unreadable or `[never]`.
+   - Once the restored shim signals `ready.sock` (10 s timeout), BoxLite skips
+     redundant guest bootstrap and connects the guest session directly. When the
+     box carries dynamic `options.volumes` or `options.env`, `VmmSpawnTask`
+     calls the lightweight `Container.PostRestore` RPC (15 s timeout) right
+     after `wait_for_guest_ready` (omitted when neither is present). Inside the
+     container mount namespace, `boxlite-guest` applies directory and
+     single-file bind mounts (reusing `open_tree` +
+     `mount_setattr(MOUNT_ATTR_RDONLY)` + `clone3`/`setns`/`move_mount`;
+     cold-boot auto-idmap is not currently applied) and merges `options.env` into
+     the container's default `Container.env` (overriding matching keys and
+     preserving the remaining image defaults). If `Container.PostRestore` fails
+     or times out, BoxLite stops and cleans up the restored VM. When no writable
+     host volume is attached, it falls back cleanly to cold boot
+     (`RestoreFailure::CanFallback`). When at least one writable host volume is
+     attached, BoxLite fails closed (`RestoreFailure::PostRestoreFailed`)
+     without falling back to cold boot so irreversible host writes are never
+     re-executed.
+   - **Post-bootstrap boundary:** `app_post_bootstrap` templates capture a
+     container whose PID 1 already started during pre-warming. Merged
+     `options.env` therefore applies to all subsequent `exec` invocations
+     (including SSH workloads) and does not modify the already-running PID 1
+     startup environment. Dynamic volumes are mounted before restore returns,
+     so subsequent `exec` calls and runtime file access see them immediately.
+3. **Matching box miss (plain cold boot):**
+   - If no valid template exists for the computed key (or key computation
+     fails), the matching box proceeds straight to a standard cold boot without
+     acquiring `.{key}.lock`, running `warmup_cmd`, or publishing a template.
+
+See [File formats](../reference/file-formats.md#application-snapshot-templates)
+for the directory layout.
+
+### Hit restore fallback
+
+A validation miss skips restore and proceeds straight to a standard cold boot
+without calling `vm.stop()`. Pre-launch failures—such as defense-in-depth
+rejection in `build_post_restore_mounts`, `SharedGuestLayout::prepare`,
+COW child disk creation, or socket setup before the shim starts—clean up
+temporary restore artifacts and fall back to cold boot without calling
+`vm.stop()`. Post-launch failures—a `start_restore` error after the `before_write` callback
+has run, a `wait_for_guest_ready` exit or timeout (10 s), or a
+`Container.PostRestore` failure or timeout (15 s)—call `vm.stop()` first (and
+wait up to 2 s for jailed cgroup drain); only after `vm.stop()` and cgroup
+verification succeed does BoxLite remove the temporary template-backed
+`disk.qcow2` and stale exit/PID files. For `Container.PostRestore` failures
+with at least one writable host volume attached, BoxLite returns
+`RestoreFailure::PostRestoreFailed` and does not fall back to cold boot
+(fail-closed to avoid re-executing irreversible host writes); otherwise it falls
+back to cold boot using the base image disk.
+
+If `vm.stop()` fails after a readiness failure, BoxLite leaves the persistent
+disk intact and returns an error without attempting a cold-boot fallback
+(fail-closed).
+
+During lazy pre-warming, if `resume` fails after `pause` (or cannot
+confirm the builder VM is running after an ambiguous pause), BoxLite fences
+the builder box as `Paused`, cleans up staging artifacts, tears down the
+builder box, and logs a warning without publishing a template.
+
+### Multi-instance isolation
+
+- **Storage:** each restored box writes to its own
+  `boxes/{box-id}/disks/disk.qcow2` layered on top of the immutable
+  `app-snapshots/roots/{key}-{gen_uuid}/root.qcow2` (see
+  [Storage](../concepts/storage.md#application-snapshot-cow-chains)). Because
+  each generation lives in its own `0700` subdirectory, jailed `bwrap` restores
+  only `--ro-bind` that single generation directory and cannot read other
+  templates' or generations' disks, state, or memory.
+- **Memory:** published `roots/{key}-{gen_uuid}/memory` files are exported sparsely (4 KiB blocks,
+  skipping all-zero blocks while preserving the exact logical size), are
+  immutable per generation, and are never modified in place. By default each
+  restored box opens the file
+  read-only and maps it `PROT_READ | PROT_WRITE` with `MAP_PRIVATE` for
+  demand-paged clean-page sharing and higher density; on Linux with
+  `BOXLITE_VMM_USE_THP=1` and host THP active (`[always]` or `[madvise]`),
+  each box instead allocates private anonymous memory with `MADV_HUGEPAGE` and
+  sparsely copies non-hole extents for lower concurrent restore latency. Both
+  modes isolate guest writes per box.
+- **virtio-fs:** each box keeps its own host `shared/` directory rebound to the
+  restored container root via `rebind_fs_roots`, so guest writes and
+  `exit.json` reporting remain isolated per box.
+
+### Operational notes
+
+- **Matching `RUST_LOG`, `RUST_BACKTRACE`, and `isolate_mounts`:** guest boot
+  environment entries (`RUST_LOG` and `RUST_BACKTRACE` read from the host
+  process environment) and `advanced.isolate_mounts` are hashed into the
+  template key. Keep `RUST_LOG` and `RUST_BACKTRACE` identical between the
+  preparation process and regular-box processes, and keep
+  `advanced.isolate_mounts` at its default (`false`) on eligible regular boxes
+  to match the builder box configuration.
+- **Cleaning up templates:** remove stopped boxes restored from a template
+  before deleting `{BOXLITE_HOME}/app-snapshots` (or a custom `dir`,
+  especially its `roots/` subdirectory). Changing `warmup_cmd` produces a new
+  `{key}/` directory while leaving existing templates and `roots/` generation
+  directories intact; replacing a corrupted `{key}/` directory only swaps its
+  `meta.json` pointer and never deletes older generation directories
+  (`roots/{key}-{gen_uuid}/` containing `root.qcow2`, `state`, and `memory`),
+  so stopped boxes continue to restart. Manually deleting referenced
+  `roots/{key}-{gen_uuid}/` directories breaks subsequent restarts. Running
+  boxes remain
+  unaffected while their open descriptors and mappings live.
+- **Deferred custom-kernel staging:** when an explicit `CustomKernel` override
+  is configured, warm-restored boxes defer per-box boot asset staging (kernel
+  and optional initramfs copies) until a cold-boot fallback or the first
+  `stop()` -> `start()` restart. Keep the host kernel source file intact
+  until that first materialization; once staged, the box's private copy is
+  permanently independent of the source file. Default built-in kernel boxes
+  require no per-box kernel staging.
+- **Lazy memory-resize baseline:** warm-restored boxes skip startup
+  `memory_resize` baseline probing and capture the baseline lazily on the first
+  `resize()` call (when no baseline is persisted). That capture requires the
+  live hotplug window to be converged and empty (`requested_mib == boot_mib`,
+  `plugged_hotplug_mib == 0`, and `retained_empty_mib == 0`); otherwise
+  `resize()` returns `InvalidState`.
+- **Full checkpoint export:** boxes restored from an application snapshot
+  support full memory checkpoint export (`ExportOptions::full()`). Launch pins
+  and re-verifies the private template generation directory
+  (`roots/{key}-{gen_uuid}/`, mode `0700`, with `0400` `root.qcow2`, `state`,
+  and `memory`), binds the verified generation before `Container.PostRestore`
+  (falling back to cold boot on bind failure), and flattens
+  `top -> root.qcow2 -> base_disk` into a standalone `disk.qcow2` so the
+  exported archive is independent of `app-snapshots/`.
+
 ## Full memory checkpoint E2E tests
 
 Run the ignored Rust KVM E2E test (`src/boxlite/tests/checkpoint_e2e.rs`) with

@@ -3,13 +3,16 @@ use super::*;
 use crate::agents::items::{MAX_ITEM_BYTES, MAX_PAGE_BYTES};
 
 /// Answer each expected request in order. `Err` replies with a JSON-RPC error.
-async fn serve(mut socket: Socket, script: Vec<(&str, Result<Value, &str>)>) -> Vec<Value> {
+pub(super) async fn serve(
+    mut socket: Socket,
+    script: Vec<(&str, Result<Value, &str>)>,
+) -> Vec<Value> {
     let mut params = Vec::new();
     answer(&mut socket, script, &mut params).await;
     params
 }
 
-async fn answer(
+pub(super) async fn answer(
     socket: &mut Socket,
     script: Vec<(&str, Result<Value, &str>)>,
     params: &mut Vec<Value>,
@@ -26,7 +29,7 @@ async fn answer(
     }
 }
 
-fn thread(status: &str) -> Result<Value, &'static str> {
+pub(super) fn thread(status: &str) -> Result<Value, &'static str> {
     Ok(json!({"thread":{"id":THREAD,"status":{"type":status,"activeFlags":[]}}}))
 }
 

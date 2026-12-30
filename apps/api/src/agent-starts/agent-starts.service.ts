@@ -251,8 +251,10 @@ export class AgentStartsService {
     const url = this.config.getOrThrow('agentAccounts.modelUrl')
     const cwd = workspace(repository)
     const model = modelId(input)
+    // A named key allows one model. With a personal account the agent may switch to any other of its models.
+    const models = named ? [model] : await this.accounts.models(who, account)
     const files = managed(program)
-      ? settingsFiles(program, { key, url, account, fields, model, api, cwd })
+      ? settingsFiles(program, { key, url, account, fields, models, api, cwd })
       : await prepareNative(
           {
             agent: program,

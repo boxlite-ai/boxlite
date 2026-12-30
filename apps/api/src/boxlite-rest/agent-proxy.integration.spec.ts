@@ -7,7 +7,7 @@ import { gzipSync, gunzipSync } from 'node:zlib'
 import { createServer, request, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { setTimeout as delay } from 'node:timers/promises'
-import { ExecutionContext, INestApplication, UnauthorizedException } from '@nestjs/common'
+import { ConflictException, ExecutionContext, INestApplication, UnauthorizedException } from '@nestjs/common'
 import { Test } from '@nestjs/testing'
 import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
 import { AUDIT_CONTEXT_KEY } from '../audit/decorators/audit.decorator'
@@ -21,6 +21,7 @@ import { AllExceptionsFilter } from '../filters/all-exceptions.filter'
 import { useApiBodyParsers } from '../mcp/mcp-body'
 import { OrganizationService } from '../organization/services/organization.service'
 import { OrganizationUserService } from '../organization/services/organization-user.service'
+import { BoxModels } from '../agent-model/box-models.service'
 import { AgentConsoleController, AgentIndex } from './agent-console'
 import { BoxliteProxyController } from './boxlite-proxy.controller'
 import { RunnerProxyAgents } from './runner-proxy-agents'
@@ -58,6 +59,7 @@ describe('hosted Agent proxy', () => {
   const lookup = jest.fn()
   const resume = jest.fn()
   const activity = jest.fn().mockResolvedValue(undefined)
+  const boxModels = { check: jest.fn(), offered: jest.fn() }
 
   beforeAll(async () => {
     runner = createServer(async (req, res) => {
@@ -76,6 +78,7 @@ describe('hosted Agent proxy', () => {
       controllers: [AgentConsoleController, BoxliteProxyController],
       providers: [
         RunnerProxyAgents,
+        { provide: BoxModels, useValue: boxModels },
         {
           provide: AgentIndex,
           useValue: {
@@ -133,6 +136,8 @@ describe('hosted Agent proxy', () => {
     calls = 0
     activity.mockClear()
     resume.mockClear()
+    boxModels.check.mockReset()
+    boxModels.offered.mockReset()
     lookup.mockResolvedValue(running)
     reply = (req, res, body) =>
       res.end(JSON.stringify({ method: req.method, url: req.url, headers: req.headers, body }))
@@ -240,6 +245,79 @@ describe('hosted Agent proxy', () => {
       expect(calls).toBe(0)
     },
   )
+
+  describe('models', () => {
+    const reported = [
+      { id: 'p/a', name: 'A', reasoning_levels: ['low'] },
+      { id: 'p/b', name: 'B', reasoning_levels: [] },
+    ]
+    beforeEach(() => {
+      reply = (_req, res) => res.end(JSON.stringify({ models: reported }))
+    })
+
+    it.each([
+      ['ses_1', ['p/b', 'p/new', 'p/a'], [reported[1], reported[0]]],
+      ['codex_1', ['p/new', 'p/a'], [{ id: 'p/new', name: 'p/new', reasoning_levels: [] }, reported[0]]],
+      ['ses_1', [], []],
+    ])('offers %s only what its account has, in the order of the account', async (agent, offered, models) => {
+      boxModels.offered.mockResolvedValue(offered)
+      const result = await fetch(`${base}/${agent}/models`)
+      expect(result.status).toBe(200)
+      expect(await result.json()).toEqual({ models })
+      expect(boxModels.offered).toHaveBeenCalledWith('real-box', agent)
+      expect(activity).not.toHaveBeenCalled()
+    })
+
+    it('forwards the list of an agent whose Box has no key of ours', async () => {
+      const result = await fetch(base + '/ses_1/models')
+      expect(await result.json()).toEqual({ models: reported })
+    })
+
+    it('keeps the failure of the Runner', async () => {
+      boxModels.offered.mockResolvedValue(['p/a'])
+      reply = (_req, res) => res.writeHead(409, { 'content-type': 'application/json' }).end('{"message":"stopped"}')
+      const result = await fetch(base + '/ses_1/models')
+      expect([result.status, await result.json()]).toEqual([409, { message: 'stopped' }])
+    })
+
+    it('reports a Runner that does not answer like the other agent routes', async () => {
+      boxModels.offered.mockResolvedValue(['p/a'])
+      reply = (req) => void req.socket.destroy()
+      const result = await fetch(base + '/ses_1/models')
+      expect(result.status).toBe(503)
+      expect(await result.json()).toMatchObject({
+        error: { code: 'upstream_unavailable', message: 'Runner unavailable' },
+      })
+    })
+
+    it('refuses the list without permission to use Boxes', async () => {
+      const result = await fetch(base + '/ses_1/models', { headers: { 'x-read-only': 'true' } })
+      expect(result.status).toBe(403)
+      expect(calls).toBe(0)
+    })
+
+    it('sends no message with a model that the key of the Box does not allow', async () => {
+      // A body that the API did not read may name any model.
+      boxModels.check.mockImplementation(async (_box, _agent, message) => {
+        if (!message || message.options?.model === 'p/b') throw new ConflictException('no')
+      })
+      const send = (model: string, type = 'application/json') =>
+        fetch(base + '/ses_1/turns', {
+          method: 'POST',
+          headers: { 'Content-Type': type },
+          body: JSON.stringify({ text: 'hi', options: { model } }),
+        })
+      expect((await send('p/b')).status).toBe(409)
+      for (const type of ['text/plain', 'application/vnd.x+json', 'application/x-www-form-urlencoded']) {
+        expect((await send('p/b', type)).status).toBe(409)
+        expect(boxModels.check).toHaveBeenLastCalledWith('real-box', 'ses_1', undefined)
+      }
+      expect(calls).toBe(0)
+      expect((await send('p/a')).status).toBe(200)
+      expect(calls).toBe(1)
+      expect(boxModels.check).toHaveBeenLastCalledWith('real-box', 'ses_1', { text: 'hi', options: { model: 'p/a' } })
+    })
+  })
 
   it('preserves the image failure when Agent work requires a ready Box', async () => {
     lookup.mockResolvedValueOnce({ ...running, state: 'error', failureCode: 'image_pull_failed' })

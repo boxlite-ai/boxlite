@@ -311,6 +311,38 @@ Integration tests that build a Box schema manually must include the proxy column
 Finish concurrent index creation outside a transaction and release the setup query runner.
 Run `AddCheckpoints` then `CreateOrganizationProxies` through TypeORM's `runMigrations()` so the proxy checks see checkpoint data and migration history.
 
+### Hosted CI runner inventory
+
+Pre-deploy migration `1798621000000` adds nullable text column `active_scope_organization`
+to existing `ci_listener_state` tables without rewriting historical rows.
+Fresh tables include the column.
+
+Adding the column takes a brief exclusive table lock with a one-second lock timeout.
+Retry later on lock timeout.
+
+The migration concurrently builds `ci_active_scope_org_idx` on
+`(namespace, active_scope_organization)` for `active-scope/%` keys.
+The build scans the table and may wait for older snapshots.
+
+Keeping `payload` out
+of the index lets lease renewals use heap-only updates when the page has room.
+The Listener fills missing organizations during recovery.
+
+Use a single migration runner and exclude manual schema changes because
+concurrent index drops address indexes by name. On a definition mismatch, inspect
+the conflicting object before retrying. A retry rebuilds only a matching invalid index.
+
+Dev databases that ran migration `1798620000000` keep its history entry.
+The migration verifies the replacement and rechecks the identity and definition of
+`ci_active_scope_organization_idx` before dropping that expression index concurrently.
+
+[Reverting with transaction mode `none`](#reverting-migrations) drops only the matching
+new index. The column remains available to writers.
+
+If dev needs to revert past
+`1798620000000`, use the build containing that migration after the first revert.
+TypeORM stops at the missing migration class if you run a second revert with this build.
+
 ### Concurrent index tests
 
 Run `NX_SKIP_NX_CACHE=true make test:apps:api TEST_FILES=1795737600000-add-api-hot-path-indexes-migration.integration.spec.ts`

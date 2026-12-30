@@ -656,14 +656,23 @@ The API checks the boot, registration, operation, policy and relay before accept
 For example, a lost reply during unbind keeps direct traffic blocked until the Runner recovers the grant.
 
 For a live update, the API keeps the registration reserved until it can
-account for the grant. The assigned Runner can reconcile an expired grant
-while draining, but it cannot receive fresh credentials.
+account for the grant. The proxy job store and Runtime alone cannot reconcile
+expired grants. The [V2 Runner integration](https://github.com/boxlite-ai/boxlite/pull/4055)
+connects them through the job poller.
+
+With that integration, the assigned Runner holds the Box lock from authorization
+through execution and confirmation. While draining, it can reconcile an expired
+grant but cannot receive fresh credentials.
 
 | Update at expiry | Runner and Runtime action | API release condition |
 | --- | --- | --- |
 | Reserved without a grant | No route change authorized | Recheck the reservation under the Box lock |
 | Granted but undelivered | Inspect the running Box without changing its route | Match the previous attempt, boot and full policy |
 | Granted and installed | Stop the matching Box and restore its previous binding and policy | Verify the stop receipt for the exact attempt and predecessor |
+
+If the stop receipt is lost, the Runtime can confirm the same abort again.
+Saving a stopped Box's directory mounts preserves that receipt.
+Replacing the proxy pin clears it.
 
 The Runtime restores the previous local binding if gvproxy rejects the request
 before changing routes. A lost reply leaves the operation pending for inspection.
@@ -696,6 +705,39 @@ Stop deliveries share the Job retry delay so a missing receipt does not monopoli
 If a caller loses access before live confirmation, the assigned Runner receives only cleanup instructions.
 It proves the original route is unchanged or stops the affected boot and restores the previous binding and rules.
 The stopped disk keeps a nonsecret abort receipt for retries until the next proxy change.
+
+### Application templates on V2
+
+Both direct and proxy-bound starts use the [Native template eligibility rules](../../guides/native-vmm.md#prerequisites-and-eligibility).
+The template supplies guest state. Each new shim starts its own gvproxy with the current network settings before the guest runs.
+A direct start carries no proxy credentials and supports a later live bind.
+
+For a bound start, the assigned Runner keeps traffic blocked until the API authorizes release.
+The shim lane below represents the current child. A [permitted cold retry](../../guides/native-vmm.md#hit-restore-fallback) starts a new child.
+
+```mermaid
+sequenceDiagram
+    participant A as API
+    participant R as V2 Runner
+    participant H as Host Runtime
+    participant S as Shim
+    A->>R: Authorize bound boot
+    R->>H: Start with current binding
+    H->>H: Record restore, then pin child PID
+    H->>S: Deliver route with traffic blocked
+    opt Restore fails after launch and retry is safe
+        H->>S: Stop restore child
+        H->>H: Verify exit and jailed cgroup drain
+        H->>H: Replace exact pending pin with new child PID
+        H->>S: Deliver same blocked route for cold boot
+    end
+    H-->>R: Return binding proof
+    R->>A: Confirm boot and request release
+    A-->>R: Authorize release
+    R->>H: Open the matching traffic gate
+```
+
+This applies to fresh Boxes created from application templates. A bound Box cannot resume from a user memory checkpoint.
 
 ### Stopped disks
 

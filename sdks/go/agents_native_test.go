@@ -69,6 +69,10 @@ func TestAgentReadsReachCore(t *testing.T) {
 	if err != nil || state.Status != AgentBusy || state.ActiveTurnID != "turn-1" {
 		t.Fatalf("state=%+v err=%v", state, err)
 	}
+	models, err := agent.Models(ctx)
+	if want := []AgentModel{{"fake/model", "Fake Model", []string{"low", "high"}}}; err != nil || !reflect.DeepEqual(models, want) {
+		t.Fatalf("models=%+v err=%v", models, err)
+	}
 	page, err := agent.Items(ctx, AgentPageOptions{PageSize: 7, PageToken: "token"})
 	if err != nil || len(page.Items) != 2 || *page.NextPageToken != "after-7" {
 		t.Fatalf("items=%+v err=%v", page, err)
@@ -683,6 +687,66 @@ func TestAgentIdentityAdoptionFailureReleasesHandle(t *testing.T) {
 			}
 			runtime.KeepAlive(namespace)
 		})
+	}
+}
+
+func TestAgentSendCarriesTheModelToTheServer(t *testing.T) {
+	const box = "/v1/boxes/box1"
+	const agentPath = box + "/agents/session"
+	const record = `{"id":"session","agent":"opencode","state":null,"config":{"tools":[],"mcp":[]},"capabilities":{"operations":[],"input_kinds":[],"max_queued_turns":null,"max_pending_steering":null,"idempotency_retention_seconds":null}}`
+	bodies := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "GET " + box:
+			io.WriteString(w, testRemoteAgentBox)
+		case "GET " + agentPath:
+			io.WriteString(w, record)
+		case "GET " + agentPath + "/models":
+			io.WriteString(w, `{"models":[{"id":"p/m","name":"M","reasoning_levels":[]}]}`)
+		case "POST " + agentPath + "/turns":
+			body, _ := io.ReadAll(r.Body)
+			bodies <- string(body)
+			io.WriteString(w, `{"id":"t","agent_id":"session","status":"queued","cursor":null,"result":null,"requests":[],"steering":[]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	r, err := NewRest(BoxliteRestOptions{URL: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	remote, err := r.Get(ctx, "box1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent, err := remote.Agents().Get(ctx, "session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		options AgentSendOptions
+		want    string
+	}{
+		{AgentSendOptions{}, `{"text":"hi"}`},
+		{AgentSendOptions{Model: "p/m"}, `{"text":"hi","options":{"model":"p/m"}}`},
+		{AgentSendOptions{Reasoning: "high"}, `{"text":"hi","options":{"reasoning":"high"}}`},
+		{AgentSendOptions{Mode: AgentSendReject, Model: "p/m", Reasoning: "high"}, `{"text":"hi","options":{"mode":"reject","model":"p/m","reasoning":"high"}}`},
+	} {
+		if _, err := agent.Send(ctx, "hi", tc.options); err != nil {
+			t.Fatal(err)
+		}
+		if body := receiveAgent(t, bodies); body != tc.want {
+			t.Errorf("sent %s, want %s", body, tc.want)
+		}
+	}
+	models, err := agent.Models(ctx)
+	if want := []AgentModel{{"p/m", "M", []string{}}}; err != nil || !reflect.DeepEqual(models, want) {
+		t.Fatalf("models=%+v err=%v", models, err)
 	}
 }
 

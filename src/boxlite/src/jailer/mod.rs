@@ -2559,4 +2559,133 @@ mod tests {
         assert!(!verify_called);
         assert!(reaped);
     }
+
+    #[test]
+    fn app_snapshot_restore_isolates_jailer_ro_paths_from_other_templates() {
+        use crate::litebox::archive::{MEMORY_FILENAME, STATE_FILENAME};
+        use crate::litebox::init::tasks::snapshot_template::{
+            TEMPLATE_ROOTS_DIR, publish_app_template, validate_app_template_dir,
+        };
+        use crate::vmm::checkpoint::checkpoint_capture_dir;
+
+        fn write_qcow2(path: &Path, backing_path: &str) {
+            let mut buf = vec![0u8; 1024];
+            buf[0..4].copy_from_slice(&0x514649fbu32.to_be_bytes());
+            buf[4..8].copy_from_slice(&3u32.to_be_bytes());
+            let backing_bytes = backing_path.as_bytes();
+            let backing_offset: u64 = 512;
+            let backing_size = backing_bytes.len() as u32;
+            buf[8..16].copy_from_slice(&backing_offset.to_be_bytes());
+            buf[16..20].copy_from_slice(&backing_size.to_be_bytes());
+            buf[backing_offset as usize..backing_offset as usize + backing_bytes.len()]
+                .copy_from_slice(backing_bytes);
+            std::fs::write(path, &buf).unwrap();
+        }
+
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let template_root = temp.path().join("app-snapshots");
+        let base_dir = temp.path().join("base-images");
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let base_disk = base_dir.join("base.ext4");
+        std::fs::write(&base_disk, b"shared-base-disk").unwrap();
+
+        let publish_one = |key: &str, suffix: &str| {
+            let box_tmp = temp.path().join(format!("box-tmp-{suffix}"));
+            let capture_dir = checkpoint_capture_dir(&box_tmp);
+            std::fs::create_dir_all(&capture_dir).unwrap();
+            std::fs::write(
+                capture_dir.join(STATE_FILENAME),
+                format!("state-{suffix}").as_bytes(),
+            )
+            .unwrap();
+            std::fs::write(
+                capture_dir.join(MEMORY_FILENAME),
+                format!("memory-{suffix}").as_bytes(),
+            )
+            .unwrap();
+            let root_staging = temp.path().join(format!("root-staging-{suffix}.qcow2"));
+            write_qcow2(&root_staging, &base_disk.to_string_lossy());
+            let cid = format!("{suffix}{}", "0".repeat(64 - suffix.len()));
+            publish_app_template(
+                &template_root,
+                key,
+                &box_tmp,
+                &root_staging,
+                &cid,
+                None,
+                &base_disk,
+            )
+            .unwrap()
+        };
+
+        let key_a = "app-v1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let key_b = "app-v1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        publish_one(key_a, "aa");
+        let meta_b = publish_one(key_b, "bb");
+
+        let validated_a = validate_app_template_dir(
+            &template_root,
+            &template_root.join(key_a),
+            key_a,
+            &base_disk,
+        )
+        .expect("template A must validate");
+        let gen_a_dir = validated_a.meta.generation_path(&template_root);
+        let gen_a_root = validated_a.meta.root_qcow2_path(&template_root);
+        let gen_b_dir = meta_b.generation_path(&template_root);
+        let roots_dir = template_root.join(TEMPLATE_ROOTS_DIR);
+
+        assert_eq!(
+            validated_a.checkpoint_files.state_path.parent(),
+            Some(gen_a_dir.as_path())
+        );
+        assert_eq!(
+            validated_a.checkpoint_files.memory_path.parent(),
+            Some(gen_a_dir.as_path())
+        );
+
+        let box_id = crate::runtime::id::BoxIDMint::mint();
+        let box_layout = BoxFilesystemLayout::new(
+            temp.path().join(box_id.as_str()),
+            crate::runtime::layout::FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        struct SocketSymlinkCleanup<'a>(&'a BoxFilesystemLayout);
+        impl Drop for SocketSymlinkCleanup<'_> {
+            fn drop(&mut self) {
+                self.0.sockets().remove();
+            }
+        }
+        let _socket_cleanup = SocketSymlinkCleanup(&box_layout);
+        box_layout.prepare().unwrap();
+        write_qcow2(&box_layout.disk_path(), &gen_a_root.to_string_lossy());
+
+        let access = build_path_access(&box_layout, &[], &[]).unwrap();
+        let ro_paths: Vec<&Path> = access
+            .iter()
+            .filter(|entry| !entry.writable)
+            .map(|entry| entry.path.as_path())
+            .collect();
+
+        assert!(
+            ro_paths.contains(&gen_a_dir.as_path()),
+            "template A gen dir must be granted RO: {ro_paths:?}"
+        );
+        assert!(
+            ro_paths.contains(&gen_a_root.as_path()),
+            "template A root.qcow2 must be granted RO: {ro_paths:?}"
+        );
+        assert!(
+            !ro_paths.contains(&roots_dir.as_path()),
+            "shared roots/ directory must NOT be granted RO: {ro_paths:?}"
+        );
+        assert!(
+            !ro_paths.contains(&template_root.as_path()),
+            "shared template_root must NOT be granted RO: {ro_paths:?}"
+        );
+        assert!(
+            ro_paths.iter().all(|path| !path.starts_with(&gen_b_dir)),
+            "template B artifacts must NOT be exposed to template A: {ro_paths:?}"
+        );
+    }
 }

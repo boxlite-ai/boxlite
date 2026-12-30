@@ -139,21 +139,35 @@ impl BoxStore {
     pub(crate) fn record_proxy_child(
         &self,
         id: &str,
-        pending: &Pin,
+        pending: &mut Pin,
         pid: u32,
     ) -> BoxliteResult<()> {
         let mut started = pending.clone();
         let Pin::Preparing { child, .. } = &mut started else {
             return Err(conflict());
         };
-        if child.is_some() || pid == 0 {
+        if pid == 0 {
             return Err(conflict());
+        }
+        // Cold fallback may replace only the exact, reaped template child.
+        // Permission failures and PID reuse are not evidence of exit.
+        if let Some(previous) = child {
+            let old = i32::try_from(previous.pid).map_err(|_| conflict())?;
+            // SAFETY: signal zero probes a positive PID without signalling it.
+            if old <= 0
+                || unsafe { libc::kill(old, 0) } != -1
+                || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+            {
+                return Err(conflict());
+            }
         }
         *child = Some(crate::util::PidRecord {
             pid,
             start_time: crate::util::process_start_time(pid),
         });
-        self.replace_pin(id, Some(pending), Some(&started), None)
+        self.replace_pin(id, Some(pending), Some(&started), None)?;
+        *pending = started;
+        Ok(())
     }
 
     /// Install the rules and the release identity together. No decision to
