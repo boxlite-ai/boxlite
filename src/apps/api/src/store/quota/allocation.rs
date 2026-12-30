@@ -1,12 +1,13 @@
 //! Changing or redistributing a grant is off the admission path. Close all
 //! slices, count existing obligations, then atomically publish a single plan.
-use super::{Denial, Entitlement, Key, Operation, Quota, ResultOf, bucket};
+use super::{Cache, Denial, Entitlement, Key, Operation, Quota, ResultOf, bucket};
 use crate::{ApiError, now, store::operation::BUCKETS};
 use cp_contracts::{redis::Fields, types::MAX_LUA};
 use tokio::task::JoinSet;
 
 pub(super) const SLICES: usize = BUCKETS.len();
 pub(super) const SLOT: &str = concat!(include_str!("evidence.lua"), "\n", include_str!("slot.lua"));
+const AUTHORIZATION: &str = include_str!("authorization.lua");
 type Counts = [u64; SLICES];
 
 pub(super) fn slice_index(slice: &str) -> ResultOf<usize> {
@@ -23,10 +24,43 @@ pub(super) struct Slot {
     pub repair: bool,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Refresh {
     Authorization,
     Slice,
+}
+
+#[derive(Default)]
+pub(super) struct Rounds(crate::store::flights::Flights<(String, u64, u64), Refresh>);
+
+impl Rounds {
+    async fn join<F: Future<Output = ResultOf<Refresh>>>(
+        &self,
+        cache: &Cache,
+        control: &[String; 1],
+        version: u64,
+        preferred: usize,
+        complete: impl FnOnce(u64) -> F,
+    ) -> ResultOf<Refresh> {
+        // Each caller registers its slice before sharing work and must retry
+        // admission afterwards. The control key identifies the organisation.
+        let request = (1u16 << preferred).to_string();
+        let round: String = cache
+            .eval(
+                AUTHORIZATION,
+                control,
+                &["begin", &version.to_string(), &request],
+            )
+            .await?;
+        if round.is_empty() {
+            return Ok(Refresh::Authorization);
+        }
+        let epoch = round.parse::<u64>().map_err(|_| unavailable())?;
+        // Pass only a reference through Flights and OnceCell. The size of this
+        // future also affects lifecycle calls that skip redistribution.
+        let work = std::pin::pin!(complete(epoch));
+        self.0.run((control[0].clone(), version, epoch), work).await
+    }
 }
 
 pub(super) fn unavailable() -> ApiError {
@@ -180,27 +214,36 @@ impl Quota {
             return Ok(Refresh::Authorization);
         }
         let control = [format!("{}:authorization", keys[0])];
-        let version = grant.quota_version.to_string();
-        let script = include_str!("authorization.lua");
         let preferred = slice_index(bucket(&op.id)?)?;
-        let request = (1u16 << preferred).to_string();
-        let round: String = self
-            .cache
-            .eval(script, &control, &["begin", &version, &request])
-            .await?;
-        if round.is_empty() {
-            return Ok(Refresh::Authorization);
-        }
-        let epoch = round.parse::<u64>().map_err(|_| unavailable())?;
+        self.rounds
+            .join(
+                &self.cache,
+                &control,
+                grant.quota_version,
+                preferred,
+                |epoch| self.complete_round(&op.org, grant, &keys, preferred, epoch, &control),
+            )
+            .await
+    }
+
+    async fn complete_round(
+        &self,
+        org: &str,
+        grant: &Entitlement,
+        keys: &[String],
+        preferred: usize,
+        epoch: u64,
+        control: &[String],
+    ) -> ResultOf<Refresh> {
+        let version = grant.quota_version.to_string();
+        let round = epoch.to_string();
         let Some(mut slots) = self
-            .slots(&op.org, &keys, grant.quota_version, epoch, None)
+            .slots(org, keys, grant.quota_version, epoch, None)
             .await?
         else {
             return Ok(Refresh::Authorization);
         };
-        if slots.iter().any(|s| s.repair)
-            && !self.rebuild(&op.org, &keys, &mut slots, &round).await?
-        {
+        if slots.iter().any(|s| s.repair) && !self.rebuild(org, keys, &mut slots, &round).await? {
             return Ok(Refresh::Slice);
         }
         let counts = slots.map(|s| s.occupied);
@@ -224,7 +267,11 @@ impl Quota {
         let payload = serde_json::to_string(&proposed).map_err(|_| unavailable())?;
         let agreed: String = self
             .cache
-            .eval(script, &control, &["publish", &version, &round, &payload])
+            .eval(
+                AUTHORIZATION,
+                control,
+                &["publish", &version, &round, &payload],
+            )
             .await?;
         if agreed.is_empty() {
             return Ok(Refresh::Authorization);
@@ -238,7 +285,7 @@ impl Quota {
             return Err(unavailable());
         }
         if self
-            .slots(&op.org, &keys, grant.quota_version, epoch, Some(grants))
+            .slots(org, keys, grant.quota_version, epoch, Some(grants))
             .await?
             .is_none()
         {
@@ -246,7 +293,7 @@ impl Quota {
         }
         let ready: String = self
             .cache
-            .eval(script, &control, &["finish", &version, &round])
+            .eval(AUTHORIZATION, control, &["finish", &version, &round])
             .await?;
         Ok(if ready == "ok" {
             Refresh::Slice
@@ -259,6 +306,77 @@ impl Quota {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires isolated Envoy"]
+    async fn concurrent_slices_register_both_requests_but_run_one_distribution()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::sync::oneshot;
+        use uuid::Uuid;
+        let url = std::env::var("CP_VALKEY_URL")?;
+        assert_eq!(url::Url::parse(&url)?.host_str(), Some("127.0.0.1"));
+        let db = cp_valkey::Valkey::connect(&url, &Default::default()).await?;
+        let cache = Cache::new(
+            db.into(),
+            Uuid::new_v4().simple().to_string(),
+            "local".into(),
+            1,
+        )?;
+        let key = || -> ResultOf<_> {
+            let org = Uuid::new_v4().to_string();
+            Ok([format!(
+                "{}:authorization",
+                cache.key(Key::Quota("00", &org))?
+            )])
+        };
+        let control = key()?;
+        let rounds = Rounds::default();
+        let (started, wait) = oneshot::channel::<u64>();
+        let (registered, resume) = oneshot::channel();
+        let leader = rounds.join(&cache, &control, 9, 1, |epoch| async move {
+            started.send(epoch).unwrap();
+            assert_eq!(resume.await.unwrap(), epoch);
+            Ok(Refresh::Slice)
+        });
+        let follower = async {
+            let first = wait.await.unwrap();
+            // Same version and round in a different organisation must not
+            // block behind the leader. Force equal epochs across both keys.
+            let peer = key()?;
+            cache
+                .eval::<u64>(
+                    "return redis.call('hset',KEYS[1],'version',9,'round',ARGV[1],'ready',0)",
+                    &peer,
+                    &[&first.to_string()],
+                )
+                .await?;
+            let other = rounds
+                .join(&cache, &peer, 9, 1, |epoch| async move {
+                    assert_eq!(epoch, first);
+                    Ok(Refresh::Authorization)
+                })
+                .await?;
+            assert_eq!(other, Refresh::Authorization);
+            rounds
+                .join(&cache, &control, 9, 5, |epoch| {
+                    assert_eq!(first, epoch);
+                    registered.send(epoch).unwrap();
+                    async { panic!("duplicate distribution") }
+                })
+                .await
+        };
+        let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::try_join!(leader, follower)
+        })
+        .await??;
+        assert_eq!((a, b), (Refresh::Slice, Refresh::Slice));
+        let requested: u16 = cache
+            .read(redis::cmd("HGET").arg(&control[0]).arg("requested"))
+            .await?;
+        assert_eq!(requested, (1 << 1) | (1 << 5));
+        cache.db.close().await?;
+        Ok(())
+    }
 
     #[test]
     fn the_remainder_serves_the_slices_that_requested_a_grant() {

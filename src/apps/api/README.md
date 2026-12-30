@@ -171,18 +171,18 @@ included in the parent, including Runner time under `api.runner_rpc`.
 | --- | --- | --- |
 | `api.schedule` | `api.select_candidates` | Read the scheduler's local view and rank eligible Runners |
 | | `api.quota` | Check quota and persist the operation or resolve a replay in Redis |
-| | `api.bind_runner` | Reserve Runner capacity, read the lease and save dispatch state in Redis |
+| | `api.bind_runner` | Reserve Runner capacity, validate the lease and save dispatch state in Redis |
 | | `api.replica_refresh` | Wait for the local Runner view to refresh before a second selection pass |
 | | `api.queue_wait` | Wait for a view change or the next queue check |
 | `api.quota` | `api.box_limits` | Read the organisation's per-Box limits, including any PostgreSQL fallback |
 | | `api.entitlement` | Resolve plan limits, including cache contention and Commerce calls |
 | | `api.check_balance` | Check the local balance view, waiting for its first snapshot if necessary |
 | | `api.quota_transition` | Attempt one operation and quota update in Redis, including replay detection |
-| | `api.quota_allocate` | Check exhaustion or redistribute grants across slices, including any rebuild during allocation |
+| | `api.quota_allocate` | Check exhaustion, redistribute grants or wait for a [shared round](COMMERCE.md#changing-the-grant) |
 | | `api.quota_repair` | Repair a slice when the operation script reports inconsistent receipts |
-| `api.bind_runner` | `api.capacity_bind` | Check Runner capacity and reserve resources in Redis |
-| | `api.capacity_notify` | Publish the reservation to the regional change stream |
-| | `api.read_host` | Read registration, heartbeat and ledger in one pipeline |
+| `api.bind_runner` | `api.capacity_bind` | Check capacity, reserve resources and return the route on a fresh Create |
+| | `api.capacity_notify` | Queue a Runner ID, including synchronous publication if the queue is full or closed |
+| | `api.read_host` | Read registration, heartbeat and ledger on reservation replay or when the returned lease cannot cover dispatch |
 | | `api.renew_route` | Extend the lease when the read finds a newer heartbeat |
 | | `api.save_dispatched` | Persist dispatch authorisation in Redis |
 | `api.commit_result` | `api.sync_capacity` | Apply capacity events and wait for Redis to confirm them, including poll delays |
@@ -193,8 +193,8 @@ included in the parent, including Runner time under `api.runner_rpc`.
 Only executed steps appear. Group repeated spans by `ParentSpanId`: two
 `api.quota_transition` spans around `api.quota_allocate` show a retry
 within one quota check. Another candidate gets a separate `api.quota`.
-Replays can skip dispatch entirely. A failed notification can appear in
-a successful binding because the scheduler also checks Runner versions.
+Replays can skip dispatch entirely. `api.capacity_notify` ends at enqueue
+on the normal path. Background publication failures appear in API logs.
 
 For a short local session without ClickHouse, start the loopback receiver
 from the repository root with a new file name:
@@ -821,6 +821,18 @@ sequenceDiagram
 - The [host slot](src/store/bind.lua) rechecks the snapshot and holds CPU
   and memory for Create. Start uses the original Runner without a hold or
   a Create queue position.
+- A fresh Create keeps the ledger prefix acknowledged at reservation so
+  recovery can distinguish earlier admissions from the new hold. The API
+  reuses the verified process and control revision only when the address
+  passes API policy and the lease covers the operation deadline. Otherwise
+  it reads the host again, keeping the prefix even if the address is missing.
+  A restart after binding can surface at submission: the RPC targets the
+  original process and the API reconciles uncertain outcomes.
+- Each scheduler queues up to 1,024 reservation hints. Its worker merges
+  duplicate Runner IDs within batches of up to 64 and drains on shutdown.
+  Delayed hints can leave rankings stale until publication or a version
+  check. The host slot checks capacity on every new reservation.
+  Registration, control changes and releases still publish synchronously.
 
 #### From Runner acceptance to settlement
 

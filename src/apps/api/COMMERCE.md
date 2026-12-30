@@ -86,6 +86,12 @@ for a fresh pool. An operation ID starting with `b` uses slice `11` for
 queueing, allocation and repair, and bit 11 in the request mask.
 The version issuer and the allocator share one authorisation record on slice `00`.
 
+Each request registers its slice in `begin`. Within one API process, callers
+with the same organisation, quota version and round share the work from
+freeze through finish. If the caller doing that work disconnects and its
+task is cancelled, a waiter can resume the round. Each caller retries its
+own admission against the resulting grant.
+
 1. The API [allocates an authorisation version](src/commerce/cache.rs)
    before fetching a subscription. A late loader cannot replace a newer
    publication. The pinned `entitlements` API still requires the requested version.

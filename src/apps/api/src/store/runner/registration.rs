@@ -137,7 +137,7 @@ impl RunnerStore {
             .await?;
         // Warm replicas discover new IDs through the stream. A retry by
         // this process preserves its ledger and can publish the missing ID.
-        self.publish(r).await?;
+        self.publish(&[r]).await?;
         Ok(RegisterRunnerResponse {
             runner_id: req.runner_id,
             runner_process_id: req.runner_process_id,

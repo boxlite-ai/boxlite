@@ -98,6 +98,7 @@ pub(crate) struct Quota {
     commerce: Commerce,
     access: Arc<dyn Access>,
     negative: Balances,
+    rounds: allocation::Rounds,
 }
 
 impl Quota {
@@ -121,6 +122,7 @@ impl Quota {
             commerce,
             access,
             negative,
+            rounds: Default::default(),
         }
     }
 

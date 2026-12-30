@@ -1,6 +1,6 @@
 use super::{
     operation::Operation,
-    runner::{Host, RunnerStore},
+    runner::{Host, Lease, RunnerStore},
 };
 use crate::{Action, INVALID, ResultOf, UNKNOWN, middleware::ScheduleStep::BindRunner, now};
 use cp_contracts::{
@@ -12,6 +12,7 @@ use cp_contracts::{
     types::MAX_LUA,
 };
 use prost::Message;
+use redis::FromRedisValue;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -21,6 +22,11 @@ pub(crate) use exits::{Run, RunBalance};
 #[derive(Clone)]
 pub(crate) struct CapacityStore {
     pub runners: RunnerStore,
+}
+
+pub(crate) struct Reservation {
+    pub through: u64,
+    pub lease: Option<Lease>,
 }
 
 impl CapacityStore {
@@ -136,7 +142,7 @@ impl CapacityStore {
     }
 
     /// A successful bind returns the Runner's contiguous prefix at reservation.
-    pub async fn bind(&self, op: &Operation) -> ResultOf<Option<u64>> {
+    pub async fn bind(&self, op: &Operation) -> ResultOf<Option<Reservation>> {
         self.reservation(op, "bind").await
     }
 
@@ -144,13 +150,16 @@ impl CapacityStore {
     /// CloseAttempt or a verified, immutable admission for a different Box.
     pub async fn close(&self, op: &Operation) -> ResultOf<()> {
         if self.reservation(op, "close").await?.is_some() {
+            if op.action == Action::Create {
+                self.runners.notify(&op.target()?.runner).await;
+            }
             Ok(())
         } else {
             Err(UNKNOWN)
         }
     }
 
-    async fn reservation(&self, op: &Operation, command: &str) -> ResultOf<Option<u64>> {
+    async fn reservation(&self, op: &Operation, command: &str) -> ResultOf<Option<Reservation>> {
         let t = op.target()?;
         if command == "bind"
             && matches!(op.action, Action::Create | Action::Start)
@@ -162,7 +171,7 @@ impl CapacityStore {
         let db = &self.runners.cache;
         let bind = BindRunner.child("api.capacity_bind");
         let result = db
-            .eval::<(i32, u64)>(
+            .eval::<(i32, u64, Option<redis::Value>)>(
                 concat!(
                     include_str!("../backend/core.lua"),
                     "\n",
@@ -213,15 +222,17 @@ impl CapacityStore {
                 ],
             )
             .await;
-        let through = bind.finish(result.and_then(|(code, through)| match code {
+        bind.finish(result.and_then(|(code, through, route)| match code {
             code if code < 0 => Err(UNKNOWN),
-            1 => Ok(Some(through)),
+            1 => {
+                // Recovery needs the reservation ACK even if the route is unusable.
+                let lease = route
+                    .and_then(|value| <(String, u64)>::from_owned_redis_value(value).ok())
+                    .and_then(|(addr, until)| self.runners.bound_lease(t, through, &addr, until));
+                Ok(Some(Reservation { through, lease }))
+            }
             _ => Ok(None),
-        }))?;
-        if through.is_some() && op.action == Action::Create {
-            self.runners.notify(r).await;
-        }
-        Ok(through)
+        }))
     }
 
     pub async fn recorded(

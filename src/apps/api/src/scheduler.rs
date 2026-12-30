@@ -29,6 +29,7 @@ pub(crate) struct Scheduler {
     runners: RunnerStore,
     operations: OperationStore,
     capacity: CapacityStore,
+    hints: tokio::sync::mpsc::Sender<String>,
 }
 
 impl Scheduler {
@@ -39,6 +40,7 @@ impl Scheduler {
         stop: CancellationToken,
     ) -> Self {
         Self {
+            hints: runners.reservation_hints(tasks, stop.clone()),
             queue: queue::QueueReader::new(operations.clone(), tasks, stop.clone()),
             replica: replica::Replica::new(runners.clone(), tasks, stop),
             operations,
@@ -133,14 +135,22 @@ impl Scheduler {
     }
 
     async fn bind_runner(&self, op: &mut Operation) -> ResultOf<Placement> {
-        let Some(through) = self.capacity.bind(op).await? else {
+        let Some(reservation) = self.capacity.bind(op).await? else {
             return Ok(Placement::Unavailable);
         };
         let target = op.target.as_mut().ok_or(crate::UNKNOWN)?;
-        target.acked_before = through;
-        let host = self.runners.host(&target.runner).await?;
+        target.acked_before = reservation.through;
+        if op.action == Action::Create {
+            self.runners
+                .notify_reservation(&self.hints, &target.runner)
+                .await;
+        }
+        let host = match reservation.lease {
+            Some(lease) if lease.covers(&target.runner, op.deadline) => lease.host,
+            _ => self.runners.host(&target.runner).await?,
+        };
         if host.process != target.process
-            || host.position.acked_seq < through
+            || host.position.acked_seq < reservation.through
             || now() >= op.deadline
         {
             return Err(crate::UNKNOWN);
