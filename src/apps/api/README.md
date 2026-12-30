@@ -558,17 +558,30 @@ registration against an API started with the updated environment.
 
 ### Prepare the pool
 
-1. Apply the [control-plane migrations](../migrations/) to the API primary.
-   The [account reader](src/store/accounts.rs) also needs the existing
-   `api_key`, `user`, `organization_user` and `organization` tables.
-   Publish the regional directory and allocation settings for this pool.
-2. Set up the [private dispatch ports and certificates](../deploy/README.md#native-dispatch).
+For initial native ultra setup follow the [pool initialization sequence](../deploy/README.md#environment-selection-and-recovery).
+Verify all three OTLP signals before migrating the primary and both Envoy
+entries before publishing the directory. The following checks cover the
+API's prerequisites within that sequence.
+
+The [service](src/service/config.rs) gives the account reader and the Box
+lifecycle store the same primary database pool and cache client. Check both
+data sets through the API's database role and schema search path.
+
+1. Verify the [full migration set](../migrations/) and ledger on the API
+   primary, including both `0005` files, the nullable creation outcome
+   and the [operation sequence columns](#box-operation-sequence).
+   Supply the [account tables](src/store/accounts.rs) separately. Verify
+   access to `api_key`, `user`, `organization_user` and `organization`,
+   including per-Box CPU, memory and disk limits.
+2. Publish the regional directory and allocation settings for this pool.
+3. Set up the [private dispatch ports and certificates](../deploy/README.md#native-dispatch).
    The API workload needs access to Google signing keys, the GKE metadata
    server and Compute Engine `instances.get` for the Runner project.
-3. Supply the [startup inputs](src/service/config.rs). The native ultra
+4. Supply the [startup inputs](src/service/config.rs). The native ultra
    manifest sets `CP_ENV`, `CP_GCP_PROJECT`, `CP_REGION`, `POD_UID`
    from Pod metadata, `CP_NATIVE_DISPATCH_PORT`, `CP_VALKEY_URL` and
    `OTEL_EXPORTER_OTLP_ENDPOINT`. Provide the remaining values in `ultra-api`.
+5. Check each Pod's loaded version before admitting work.
 
 | Secret keys | Value |
 | --- | --- |
@@ -597,6 +610,11 @@ the keys. The call replaces the shared value with a version marker so a
 delayed query cannot restore access. External account writers that do not
 deliver this notification leave a revocation window of up to 30 seconds.
 The API checks the embedded deadline even if the physical key lives longer.
+
+A cache hit keeps its original expiry, so wait until then to check a
+changed permission or limit. A successful cached read alone cannot
+establish that the primary can answer a fresh lookup.
+The [local HTTPS tests](src/service/tests/accounts.rs) exercise both paths.
 
 At registration the API matches the certificate identity to the Runner ID
 and [verifies the signed GCE identity](src/service/gce.rs). It checks the
@@ -627,7 +645,11 @@ sequenceDiagram
 
 ## Embed the service
 
-1. Apply the [control-plane migrations](../migrations) in order. Create one
+For an initial native ultra installation, use the
+[pool procedure](#prepare-the-pool) before embedding the API.
+
+1. Verify that the [control-plane migrations](../migrations) have been
+   applied in order. Create one
    `cp_database::Database` and one shared `Arc<cp_valkey::Valkey>` per process.
 2. Implement [`Access`](src/app/boxes.rs) for authentication, permissions
    and inventory. Read administrator limits from the verified organisation
@@ -855,8 +877,11 @@ in the same HTTP request. Queue grants are independent of Commerce.
 3. The API reserves time for execution and caps queueing at 120 seconds.
    The queue script checks the deadline against both the request timestamp
    and the slot's clock at execution.
-4. A late admission creates no queue record. A late promotion returns
-   `503 no_capacity` without reserving a host.
+4. A late admission creates no queue record, and a late promotion
+   returns `503 no_capacity` without reserving a host. If a peer already
+   expired the waiter, the stale write conflicts and the API replays
+   the saved result. Check the [script reply and durable state](../local/README.md#delayed-queue-writes)
+   independently of the HTTP status.
 5. Trying another candidate preserves the deadline. If the Pod exits,
    [a peer removes the expired waiter](../tests/tests/box_lifecycle/queue.rs)
    without dispatching it.
@@ -890,7 +915,7 @@ The [reader tests](../tests/tests/box_lifecycle/native.rs) supply Pod UIDs
 and exercise the API's published entitlements and grants. Missing quota data or conflicting queue
 owners make the reading incomplete.
 
-For a fresh pool, configure [Autoscaler slices](../autoscaler/src/service.rs)
+For a native pool, configure [Autoscaler slices](../autoscaler/src/service.rs)
 with all 16 strings from `"00"` through `"15"`. The reader scans only the
 listed names. Redis treats `"7"` and `"07"` as distinct keys.
 
@@ -901,6 +926,24 @@ share the `{o:11}` hash tag.
 
 Keep the same mapping across Pods and retries. Renaming slices in a
 populated pool would hide pending operations.
+
+For example, an eligible Create whose operation ID starts with `d` waits
+on slice `"13"`. Scanning only `["07"]` returns zero for this request.
+Scanning all 16 slices at the same instant counts the same queue entry once.
+
+Verify the [loaded list on each replica](../deploy/README.md#native-rollout)
+separately from queue grants. For each organisation and grant version,
+check all 16 slices against the approved grant, receipts, actual queue
+entries and total. Repeat the comparison if the evidence changes during
+the read.
+
+An eligible request needs spare quota, an allowed region, the owning Pod
+and a future deadline. It holds neither host capacity nor an organisation
+grant. A lower quota can reduce effective demand to zero while the entry
+is still present.
+
+The API rechecks quota when capacity becomes available.
+At the deadline the request stops counting even before cleanup finishes.
 
 ### Recovery across retries and restarts
 

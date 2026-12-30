@@ -908,14 +908,44 @@ async fn lost_revocation_and_extended_redis_ttls_cannot_extend_access() -> Test 
     let db = primary(&rig).await?;
     let (api, http) = peer(&rig, &db, rig.cache.clone(), "local").await?;
     let call = || command(&rig, &http, &id, KEY);
+    let now = || chrono::Utc::now().timestamp_millis() as u64;
+    let started = now();
     response(call(), 200).await?;
     response(call(), 200).await?;
+    let finished = now();
     let mut redis = rig.redis.clone();
     let cred = credential(&rig, KEY);
     let key = route(&rig, &id);
+    // fill.lua uses absolute API deadlines. Check them before waiting for
+    // the shard clocks to catch up to the end of the requests.
+    let stored: String = redis.get(&cred).await?;
+    let end = serde_json::from_str::<Value>(&stored)?["expires"]
+        .as_u64()
+        .unwrap();
+    assert!((started + 30_000..=finished + 30_000).contains(&end));
+    let physical: u64 = redis::cmd("EVAL")
+        .arg(
+            "local t = redis.call('TIME')
+             return t[1] * 1000 + math.floor(t[2] / 1000) + redis.call('PTTL', KEYS[1])",
+        )
+        .arg(1)
+        .arg(&cred)
+        .query_async(&mut redis)
+        .await?;
+    assert_eq!(physical, end);
+    let route_end: u64 = redis.hget(&key, "expires_ms").await?;
+    assert!((1..=10_000).contains(&route_end.saturating_sub(finished)));
+    timeout(Duration::from_secs(1), async {
+        queue::wait_for_shard_deadline(&mut redis, &cred, finished).await?;
+        queue::wait_for_shard_deadline(&mut redis, &key, finished).await
+    })
+    .await??;
     let ttl: u64 = redis.pttl(&cred).await?;
     let short: u64 = redis.pttl(&key).await?;
-    assert!((1..=30000).contains(&ttl) && (1..=10000).contains(&short));
+    assert!(
+        (1..=30000).contains(&ttl) && (1..=10000).contains(&short),
+        "credential TTL {ttl} ms, route TTL {short} ms"
+    );
     // Model proxy delay or stale data restored after failover. Leave
     // the original values intact, with a longer physical Redis lifetime.
     redis.pexpire::<_, ()>(&cred, 60000).await?;
@@ -925,16 +955,13 @@ async fn lost_revocation_and_extended_redis_ttls_cannot_extend_access() -> Test 
     response(call(), 200).await?;
     assert_eq!(queries(&db).await? - before, 1);
     // A Box refill may not reset the credential's original deadline.
-    let stored: String = redis.get(&cred).await?;
+    assert!(redis.get::<_, String>(&cred).await? == stored);
     sqlx::query(r#"DELETE FROM api_key WHERE "keyHash"=$1"#)
         .bind(digest(KEY))
         .execute(db.pool())
         .await?;
     response(call(), 200).await?;
-    let end = serde_json::from_str::<Value>(&stored)?["expires"]
-        .as_u64()
-        .unwrap();
-    let remaining = end.saturating_sub(chrono::Utc::now().timestamp_millis() as u64);
+    let remaining = end.saturating_sub(now());
     assert!(remaining <= ttl - short + 100);
     // A second member key refreshes the route before the original key
     // expires. A Box miss at the deadline could otherwise hide stale auth.
@@ -945,13 +972,10 @@ async fn lost_revocation_and_extended_redis_ttls_cannot_extend_access() -> Test 
     let before = queries(&db).await?;
     response(call(), 200).await?;
     assert_eq!(queries(&db).await?, before);
-    let remaining = end.saturating_sub(chrono::Utc::now().timestamp_millis() as u64);
+    let remaining = end.saturating_sub(now());
     tokio::time::sleep(Duration::from_millis(remaining + 50)).await;
     assert_eq!(redis.get::<_, String>(&cred).await?, stored);
-    assert!(
-        redis.hget::<_, _, u64>(&key, "expires_ms").await?
-            > chrono::Utc::now().timestamp_millis() as u64
-    );
+    assert!(redis.hget::<_, _, u64>(&key, "expires_ms").await? > now());
     response(call(), 401).await?;
     assert_eq!(queries(&db).await?, before + 1);
     assert_eq!(rig.runtime.executions.load(Ordering::SeqCst), 7);

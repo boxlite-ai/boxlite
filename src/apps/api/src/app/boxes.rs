@@ -170,6 +170,19 @@ impl Default for Settings {
 pub struct Boxes {
     core: Arc<Core>,
     _guard: Arc<DropGuard>,
+    #[cfg(test)]
+    pub(crate) test_calls: Arc<TestCalls>,
+    #[cfg(test)]
+    pub(crate) observed: Option<tokio::sync::mpsc::UnboundedSender<Arc<Core>>>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestCalls {
+    pub bind: std::sync::atomic::AtomicUsize,
+    pub schedule: std::sync::atomic::AtomicUsize,
+    pub hold: std::sync::atomic::AtomicUsize,
+    pub submit: std::sync::atomic::AtomicUsize,
 }
 
 pub(crate) struct Core {
@@ -268,9 +281,18 @@ impl Boxes {
         });
         Reconciler::start(&core, &core.tasks, stop.clone(), pending_exits);
         Ok(Self {
+            #[cfg(test)]
+            test_calls: core.ops.calls.clone(),
+            #[cfg(test)]
+            observed: None,
             core,
             _guard: Arc::new(stop.drop_guard()),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_core(&self) -> &Arc<Core> {
+        &self.core
     }
 
     pub fn config_version(&self) -> Option<u64> {
@@ -522,6 +544,10 @@ impl Backend for Boxes {
         }
         // Operation IDs, grants and balance decisions must use the same UUID.
         who.org_id = org.to_string();
+        #[cfg(test)]
+        if let Some(tx) = &self.observed {
+            tx.send(self.core.clone()).unwrap();
+        }
         Ok(who)
     }
 

@@ -1,9 +1,12 @@
 """Provider-independent verification for N5.4 and N5.5."""
+from collections import Counter
 import copy
+import hashlib
+from itertools import product
 import json
 from pathlib import Path
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from jobs import components, migrate, regions
 from kubernetes import manifests
@@ -157,13 +160,135 @@ class Configuration(TestCase):
 
     def test_database_migrations_pinned_before_execution(self):
         data = candidate()
+        paths = sorted((HERE.parent / "migrations").glob("*.sql"))
+        self.assertIn("0005_runner_certificate.sql", data["migrations"])
+        self.assertEqual(data["migrations"], {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                                              for path in paths})
         sql = migrate.script(data, "dev", "us-east5")
+        self.assert_migration_order(sql, paths, data["migrations"], "dev")
+
+    def assert_migration_order(self, sql, paths, pins, env):
+        self.assertLess(sql.index("BEGIN;"), sql.index("pg_advisory_xact_lock"))
         self.assertLess(sql.index("pg_advisory_xact_lock"), sql.index("CREATE TABLE"))
-        self.assertIn("cp_init_next_pool('dev', 'us-east5')", sql)
+        start = sql.index("CREATE TABLE")
+        for path in paths:
+            body = sql.index(path.read_bytes().decode(), start)
+            digest = pins[path.name]
+            start = sql.index(f"INSERT INTO cp_migrations(name,sha256) VALUES ('{path.name}','{digest}')", body)
+        init = sql.index(f"cp_init_next_pool('{env}', 'us-east5')")
+        self.assertLess(start, init)
+        readback = sql.index("SELECT name,sha256 FROM cp_migrations ORDER BY name;", init)
+        self.assertLess(readback, sql.rindex("COMMIT;"))
         self.assertTrue(sql.rstrip().endswith("COMMIT;"))
-        data["migrations"]["0002_scaler.sql"] = "b" * 64
-        with self.assertRaises(ValueError), patch.object(migrate, "apply", side_effect=AssertionError):
-            components.run(request("migrate"), data, self.stacks)
+
+    def test_migration_set_and_digest_must_match_before_apply(self):
+        data = candidate()
+        all_files = data["migrations"]
+        missing = all_files.copy()
+        cert = missing.pop("0005_runner_certificate.sql")
+        extra = {"9999_extra.sql": cert}
+        for case, files, reason in (
+                ("missing", missing, "unexpected migration file set"),
+                ("extra", all_files | extra, "unexpected migration file set"),
+                ("renamed", missing | extra, "unexpected migration file set"),
+                ("changed", all_files | {"0002_scaler.sql": "b" * 64}, "migration digest mismatch"),
+                ("last", all_files | {max(all_files): "0" * 64}, "migration digest mismatch")):
+            with self.subTest(case=case), patch.object(migrate, "apply") as apply:
+                with self.assertRaisesRegex(ValueError, reason):
+                    components.run(request("migrate"), dict(data, migrations=files), self.stacks)
+                apply.assert_not_called()
+
+    def test_native_migrations_include_certificate_schema_in_both_issuer_configurations(self):
+        actual, expected = self.native_migration_matrix()
+        self.assert_matrix(actual, expected)
+
+    def test_native_migration_matrix_rejects_incomplete_coverage(self):
+        actual, expected = self.native_migration_matrix()
+        self.assert_matrix(actual, expected)
+        removed, repeated = list(actual)[:2]
+        missing = actual - Counter([removed])
+        duplicate = Counter([repeated])
+        for fault, counts in (("missing", missing), ("duplicate", actual + duplicate),
+                              ("balanced", missing + duplicate), ("empty", Counter()),
+                              ("no off", Counter({k: n for k, n in actual.items() if k[0]})),
+                              ("no on", Counter({k: n for k, n in actual.items() if not k[0]}))):
+            with self.subTest(fault=fault), self.assertRaises(AssertionError):
+                self.assert_matrix(counts, expected)
+
+    def assert_matrix(self, actual, expected):
+        self.assertTrue(actual)
+        self.assertTrue(actual == expected, "incomplete migration matrix")
+        self.assertEqual(set(actual.values()), {1})
+        count = len({name for _, _, name in expected if name is not None})
+        for enabled in (False, True):
+            self.assertEqual(sum(n for (flag, _, _), n in actual.items() if flag == enabled), 2 + 3 * count)
+        self.assertEqual(sum(actual.values()), 4 + 6 * count)
+
+    def native_migration_matrix(self):
+        paths = sorted((HERE.parent / "migrations").glob("*.sql"))
+        pins = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
+        self.assertTrue(pins)
+        # Pin the ordered filenames of the four baseline migrations, including the final LF.
+        baseline = "".join(name + "\n" for name in sorted(pins)[:4])
+        self.assertEqual(hashlib.sha256(baseline.encode()).hexdigest(),
+                         "b396bf7d02e5bd286de75b53b9ef0d1f38333effbdb32c5e615cb9db87374842")
+        self.assertTrue({"0005_box_names.sql", "0005_runner_certificate.sql", "0006_creation_outcome.sql",
+                         "0007_box_op_seq.sql"} <= pins.keys())
+        flags = (False, True)
+        expected = Counter(product(flags, ("success", "extra"), [None]))
+        expected.update(product(flags, ("missing", "renamed", "digest"), sorted(pins)))
+        actual, complete = Counter(), {}
+        extra = "9999_extra.sql"
+        self.assertNotIn(extra, pins)
+        for enabled in (False, True):
+            cases = [("success", None), ("extra", None)]
+            for name in candidate()["migrations"]:
+                cases.extend([("missing", name), ("renamed", name), ("digest", name)])
+            for case, name in cases:
+                with self.subTest(issuer=enabled, case=case, file=name), patch.object(migrate, "apply") as apply:
+                    data = candidate()
+                    files = data["migrations"]
+                    self.assertTrue(files == pins, "candidate does not match migration files")
+                    inputs = stacks("ultra")
+                    for stack in inputs.values():
+                        stack["project"] = "example-ultra"
+                    inputs["gke"].update(namespace="ultra", cluster="ultra", native_dispatch_port=50052)
+                    if enabled:
+                        inputs["gke"]["runner_issuer"] = "https://autoscaler.ultra.internal:8443"
+                    req = dict(request("migrate"), environment="ultra")
+                    docs = manifests.resources(dict(req, component="autoscaler"), data, inputs)
+                    spec = docs[-1]["spec"]
+                    self.assertEqual(spec["replicas"], 2)
+                    [scaler] = spec["template"]["spec"]["containers"]
+                    env = [v for v in scaler["env"] if v["name"] == "CP_RUNNER_ISSUER"]
+                    self.assertEqual(env, [dict(name="CP_RUNNER_ISSUER", value="1")] if enabled else [])
+                    if case == "success":
+                        sql = migrate.script(data, "ultra", "us-east5")
+                        self.assert_migration_order(sql, paths, pins, "ultra")
+                        components.run(req, data, inputs)
+                        apply.assert_called_once_with(sql, inputs["alloydb"], pins)
+                        complete[bool(env)] = files.copy()
+                    else:
+                        if case == "missing":
+                            del files[name]
+                        elif case == "extra":
+                            files[extra] = pins[paths[0].name]
+                        elif case == "renamed":
+                            files[extra] = files.pop(name)
+                            self.assertEqual(files[extra], pins[name])
+                        else:
+                            files[name] = ("1" if files[name][0] == "0" else "0") + files[name][1:]
+                        self.assertEqual(pins.keys() - files.keys(), {name} if case in ("missing", "renamed") else set())
+                        self.assertEqual(files.keys() - pins.keys(), {extra} if case in ("extra", "renamed") else set())
+                        changed = {k for k in files.keys() & pins.keys() if files[k] != pins[k]}
+                        self.assertEqual(changed, {name} if case == "digest" else set())
+                        reason = "migration digest mismatch" if case == "digest" else "unexpected migration file set"
+                        with self.assertRaisesRegex(ValueError, reason):
+                            components.run(req, data, inputs)
+                        apply.assert_not_called()
+                    actual[bool(env), case, name] += 1
+        self.assertEqual(complete[False], complete[True])
+        return actual, expected
 
 
 class Services(TestCase):
@@ -249,7 +374,15 @@ class Services(TestCase):
             self.assertEqual([c.args[1] for c in calls], ["/v1/logs", "/v1/traces", "/v1/metrics"])
             for call in calls[:2]:
                 self.assertIn(probe["trace_id"], call.kwargs["body"])
-            response.read.return_value = b'{"partialSuccess":{"rejectedLogRecords":"1"}}'
-            with self.assertRaises(RuntimeError):
-                components.telemetry.probe("http://otel.dev.internal:4318", "dev", "image")
-            self.assertEqual(connection.close.call_count, 4)
+            self.assertEqual(connection.close.call_count, 3)
+            for i, rejected in enumerate(("rejectedLogRecords", "rejectedSpans", "rejectedDataPoints")):
+                for partial in (False, True):
+                    with self.subTest(signal=rejected, partial=partial):
+                        connection.reset_mock()
+                        bad = Mock(status=200 if partial else 503)
+                        bad.read.return_value = json.dumps({"partialSuccess": {rejected: "1"}}).encode()
+                        connection.getresponse.side_effect = [response] * i + [bad]
+                        reason = "partially rejected" if partial else "probe failed"
+                        with self.assertRaisesRegex(RuntimeError, reason):
+                            components.telemetry.probe("http://otel.dev.internal:4318", "dev", "image")
+                        self.assertEqual(connection.close.call_count, i + 1)

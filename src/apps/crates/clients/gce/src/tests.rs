@@ -23,6 +23,16 @@ fn inspect(r: &RegisterRunnerRequest, value: Value) -> ResultOf<Instance> {
 fn live_vm_proof_requires_one_internal_interface_and_a_retained_data_disk() {
     let r = registration();
     assert!(inspect(&r, instance()).is_ok());
+    let max_gib = u64::MAX >> 30;
+    let mut vm = instance();
+    vm["disks"][1]["diskSizeGb"] = json!(max_gib.to_string());
+    assert_eq!(inspect(&r, vm).unwrap().disk_bytes, max_gib << 30);
+    // Wrapping these byte counts would yield zero and one GiB respectively.
+    for size in [max_gib + 1, max_gib + 2] {
+        let mut vm = instance();
+        vm["disks"][1]["diskSizeGb"] = json!(size.to_string());
+        assert_eq!(inspect(&r, vm).unwrap_err(), Error::Denied);
+    }
     for (path, bad) in [
         ("/status", json!("TERMINATED")),
         ("/id", json!("13")),

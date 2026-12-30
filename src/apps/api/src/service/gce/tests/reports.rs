@@ -3,10 +3,12 @@ use super::*;
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn runner_certificate_proof_plan_and_reports_must_all_agree() -> crate::service::tests::Test {
+    use crate::recorder::{Server, reply};
     use crate::service::{
         Clients, Listeners,
         tests::{self, API, Issuer},
     };
+    use cp_common::error::Kind;
     use cp_contracts::dispatch::{
         CapacityEvent, CapacityEventKind, ControlPlaneRequest, ReportCapacityEventsRequest,
         ReportImageDigestRequest, control_plane_request::Msg as Q,
@@ -16,37 +18,65 @@ async fn runner_certificate_proof_plan_and_reports_must_all_agree() -> crate::se
     use std::sync::Arc;
     let ca = Issuer::new()?;
     let dir = ca.api(120, 120)?;
-    let config = tests::local(dir.path())?;
+    let mut config = tests::local(dir.path())?;
+    let schema = tests::accounts::isolated_schema(&mut config).await?;
+    let commerce = Server::start(|req| match req.uri().path() {
+        "/plan" => reply(200, r#"[{"id":"basic","concurrencyLimit":32}]"#),
+        "/internal/billing-states" => reply(200, "[]"),
+        _ => reply(404, "{}"),
+    })
+    .await;
+    config.public = commerce.url.clone();
+    config.internal = commerce.url.clone();
     let id = Uuid::new_v4().as_u64_pair().0.to_string();
-    let (mut google, cloud, key, claims) = google(&id).await;
+    let (mut google, port, key, claims) = google_server(&id).await;
+    let (create, mut created) = tokio::sync::mpsc::unbounded_channel();
+    let (inspect, mut inspected) = tokio::sync::mpsc::unbounded_channel();
+    config.cloud_probe = Some(tests::CloudProbe {
+        port,
+        created: create,
+        inspected: inspect,
+    });
     let mut r = registration();
     r.runner_id = runner_id(&config.pool.env, PROJECT, ZONE, &id);
     r.identity_proof = sign(&key, &claims);
-    let mut clients = Clients::connect(&config).await?;
-    clients.cloud = Arc::new(cloud);
-    // Only this private test's randomly named plan is visible to the API.
+    let clients = Clients::connect(&config).await?;
+    let original = created.try_recv()?;
+    assert!(original.ptr_eq(&Arc::downgrade(&clients.cloud)));
+    assert!(created.try_recv().is_err());
+    // Both listeners run against the same isolated schema and unmodified pool.
     let job = Uuid::new_v4().to_string();
-    let scoped_db = cp_database::Database::connect(
-        &config.db,
-        &cp_database::Config {
-            max_connections: 1,
-            ..Default::default()
-        },
-    )
-    .await?;
-    clients.db.close().await?;
-    clients.db = scoped_db;
     let db = clients.db.pool();
-    sqlx::query("CREATE TEMP TABLE scaling_plan (LIKE public.scaling_plan INCLUDING DEFAULTS)")
-        .execute(db)
-        .await?;
     let mut spec = batch(&r);
     spec["request_id"] = json!(job);
     sqlx::query("INSERT INTO scaling_plan(plan_id,request_id,region_id,target_count,status,revision,env,pool_id,action,config_version,request_spec)
         VALUES('job',$1,$2,1,'submitting',1,'ultra',$3,'create',7,$4::text::jsonb)")
         .bind(job).bind(REGION).bind(pool().id()).bind(spec.to_string()).execute(db).await?;
-    let (boxes, ingress) = config.boxes(&clients)?;
+    let mut peer = tests::local(dir.path())?;
+    peer.pod = config.pod;
+    peer.db = config.db.clone();
+    peer.public = config.public.clone();
+    peer.internal = config.internal.clone();
+    assert_eq!(Arc::strong_count(&clients.cloud), 1);
+    let (mut boxes, ingress) = config.boxes(&clients)?;
+    assert_eq!(Arc::strong_count(&clients.cloud), 2);
+    let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    boxes.observed = Some(tx);
     let servers = Listeners::bind(&boxes, ingress).await?;
+    let http = ca.http(servers.https_addr())?;
+    let api = format!("https://{API}:{}/v1", servers.https_addr().port());
+    let request = http
+        .delete(format!("{api}/boxes/000000000001"))
+        .bearer_auth(&schema.writer);
+    tests::accounts::expect_error(request, 403, "forbidden").await?;
+    let https = seen.try_recv()?;
+    assert!(Arc::ptr_eq(&https, boxes.test_core()));
+    let (primary, cache, transport) = https.ops.test_quota().test_clients();
+    assert!(Arc::ptr_eq(
+        &primary.pool().connect_options(),
+        &db.connect_options()
+    ));
+    assert!(Arc::ptr_eq(cache, &clients.cache));
     let connect = |name: &str| -> tests::Test<DispatchClient<ControlPlaneRequest>> {
         Ok(DispatchClient::authenticated(
             servers.reports_addr(),
@@ -74,6 +104,7 @@ async fn runner_certificate_proof_plan_and_reports_must_all_agree() -> crate::se
     mixed.identity_proof = sign(&key, &another);
     let result = client.call(call(Q::RegisterRunner(mixed))).await?.msg;
     assert!(matches!(result,Some(R::Error(ref code)) if code=="runner_forbidden"));
+    assert!(original.ptr_eq(&inspected.try_recv()?));
     assert_eq!(google.next().await.1.uri().path(), "/keys");
     let result = client.call(register()).await?.msg;
     assert!(
@@ -82,6 +113,9 @@ async fn runner_certificate_proof_plan_and_reports_must_all_agree() -> crate::se
     );
     assert_eq!(google.next().await.1.uri().path(), "/keys");
     assert_eq!(google.next().await.1.uri().path(), "/token");
+    assert!(original.ptr_eq(&inspected.try_recv()?));
+    assert!(inspected.try_recv().is_err());
+    assert!(created.try_recv().is_err());
     assert_eq!(
         google.next().await.1.uri().path(),
         "/projects/example-ultra/zones/us-east5-a/instances/ultra-next-job-0001"
@@ -116,6 +150,46 @@ async fn runner_certificate_proof_plan_and_reports_must_all_agree() -> crate::se
     let result = renewed.call(report(&r.runner_id, &r.runner_id)).await?.msg;
     assert!(matches!(result,Some(R::ReportCapacityEvents(response))
         if response.ok && response.position.unwrap().acked_seq==0));
+    let rpc = seen.try_recv()?;
+    assert!(Arc::ptr_eq(&https, &rpc));
+    assert!(std::ptr::eq(&https.scheduler, &rpc.scheduler));
+    assert!(seen.try_recv().is_err());
+    let response = http
+        .get(format!("{api}/config"))
+        .bearer_auth(&schema.writer)
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200);
+    // Equal Pod IDs and access to the same records cannot prove shared ownership.
+    let duplicate = Clients::connect(&peer).await?;
+    assert!(!Arc::ptr_eq(&duplicate.cache, &clients.cache));
+    assert!(!Arc::ptr_eq(&duplicate.cloud, &clients.cloud));
+    assert!(!Arc::ptr_eq(
+        &duplicate.db.pool().connect_options(),
+        &db.connect_options()
+    ));
+    // Identical endpoints and responses must not couple the two owners' shutdown.
+    let independent = duplicate.commerce.client.clone();
+    assert_eq!(independent.plans().await?[0].id, "basic");
+    assert!(independent.billing_states().await?.is_empty());
+    duplicate.shutdown().await?;
+    assert_eq!(
+        independent.plans().await.unwrap_err().kind(),
+        Kind::Rejected
+    );
+    assert_eq!(
+        independent.billing_states().await.unwrap_err().kind(),
+        Kind::Rejected
+    );
+    assert_eq!(transport.plans().await?[0].id, "basic");
+    assert!(transport.billing_states().await?.is_empty());
+    let (second, _) = peer.boxes(&clients)?;
+    assert!(!Arc::ptr_eq(&https, second.test_core()));
+    assert!(!std::ptr::eq(
+        &https.scheduler,
+        &second.test_core().scheduler
+    ));
+    second.shutdown().await;
     let digest = |runner_id: String| {
         call(Q::ReportImageDigest(ReportImageDigestRequest {
             runner_id,
@@ -132,5 +206,6 @@ async fn runner_certificate_proof_plan_and_reports_must_all_agree() -> crate::se
     drop(servers);
     boxes.shutdown().await;
     clients.shutdown().await?;
+    schema.cleanup().await?;
     Ok(())
 }

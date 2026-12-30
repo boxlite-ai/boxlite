@@ -86,6 +86,12 @@ impl Boxes {
                         .control(r)
                         .await
                         .unwrap_or_else(|e| Reply::Error(e.code.into()));
+                    #[cfg(test)]
+                    if matches!(&msg, Reply::ReportCapacityEvents(response) if response.ok)
+                        && let Some(tx) = &boxes.observed
+                    {
+                        tx.send(boxes.core.clone()).unwrap();
+                    }
                     Ok(ControlPlaneResponse { msg: Some(msg) })
                 }
             })

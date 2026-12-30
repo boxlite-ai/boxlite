@@ -260,10 +260,18 @@ pub(super) async fn api_via(
     rig: &Rig,
     proxy: &str,
 ) -> Test<(Arc<cp_valkey::Valkey>, cp_api::Boxes, cp_api::HttpServer)> {
+    api_via_pod(rig, proxy, Uuid::new_v4()).await
+}
+
+pub(super) async fn api_via_pod(
+    rig: &Rig,
+    proxy: &str,
+    pod: Uuid,
+) -> Test<(Arc<cp_valkey::Valkey>, cp_api::Boxes, cp_api::HttpServer)> {
     let cache = Arc::new(cp_valkey::Valkey::connect(proxy, &Default::default()).await?);
     let api = cp_api::Boxes::new(
         rig.cfg.clone(),
-        Uuid::new_v4(),
+        pod,
         rig.db.clone(),
         cache.clone(),
         rig.inventory.clone(),
@@ -300,6 +308,93 @@ pub(super) async fn grant_each_slice(rig: &Rig, occupied: u64) -> Test {
         grant(rig, &slice, occupied).await?;
     }
     Ok(())
+}
+
+pub(super) fn assert_no_submission(rig: &Rig, id: &str) -> Test {
+    let submissions: u64 = rig.sqlite()?.query_row(
+        "SELECT count(*) FROM operation WHERE operation_id=?",
+        [id],
+        |r| r.get(0),
+    )?;
+    assert_eq!(submissions, 0);
+    Ok(())
+}
+
+pub(super) async fn assert_not_admitted(rig: &Rig, key: &str, pod: Uuid, occupied: u64) -> Test {
+    let org = &rig.inventory.org;
+    let id = operation_id(org, "owner", Some(key))?;
+    let slice = operation_slice(&id);
+    assert!(rig.fields(Key::Operation(&slice, &id)).await?.is_empty());
+    let limit = rig.fields(Key::QueueLimit(&slice, org)).await?;
+    assert_eq!(limit["queued_count"], occupied.to_string());
+    let queue = Key::Queue(&slice, &pod.to_string()).name(&rig.cfg.environment)?;
+    let mut db = rig.redis.clone();
+    assert_eq!(db.zcard::<_, u64>(&queue).await?, occupied);
+    assert_eq!(db.zscore::<_, _, Option<u64>>(&queue, &id).await?, None);
+    assert_no_submission(rig, &id)?;
+    assert_eq!(rig.ledger().await?["holds"], "0");
+    assert_eq!(rig.runner.progress().event_seq, 0);
+    assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn zero_or_reduced_queue_grants_reject_new_waiters_without_side_effects() -> Test {
+    let rig = Rig::start(
+        Resources {
+            cpu_milli: 1500,
+            mem_mib: 1536,
+            disk_bytes: 8 << 30,
+        },
+        Duration::from_secs(8),
+    )
+    .await?;
+    let slice = "07";
+    commerce::plan(&rig, slice, 3).await?;
+    let limit = grant(&rig, slice, 0).await?;
+    let mut db = rig.redis.clone();
+    let mut keys = commerce::keys(&rig, slice);
+    let rejected = keys.next().unwrap();
+    let submit = |key: &str| {
+        rig.post("")
+            .header("Idempotency-Key", key)
+            .json(&json!({"image":"alpine","cpus":2}))
+    };
+    let assert_full = async |granted: u64, occupied: u64| -> Test {
+        rig.redis
+            .clone()
+            .hset::<_, _, _, ()>(&limit, "queue_granted", granted)
+            .await?;
+        let quota = Key::Quota(slice, &rig.inventory.org);
+        let before = rig.fields(quota).await?;
+        assert_eq!(
+            response(submit(&rejected), 429).await?["code"],
+            "queue_full"
+        );
+        assert_not_admitted(&rig, &rejected, rig.pod_uid, occupied).await?;
+        assert_eq!(rig.fields(quota).await?, before);
+        commerce::check_counts(&rig, slice, 0, 0).await
+    };
+    assert_full(0, 0).await?;
+    // Admit both requests before lowering the grant below real occupancy.
+    db.hset::<_, _, _, ()>(&limit, "queue_granted", 2).await?;
+    let waiters = [keys.next().unwrap(), keys.next().unwrap()]
+        .map(|key| tokio::spawn(response(submit(&key), 503)));
+    drop(keys);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while db.hget::<_, _, u64>(&limit, "queued_count").await? != 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Test::Ok(())
+    })
+    .await??;
+    assert_full(1, 2).await?;
+    for waiter in waiters {
+        assert_eq!(waiter.await??["code"], "no_capacity");
+    }
+    assert_eq!(db.hget::<_, _, u64>(&limit, "queued_count").await?, 0);
+    rig.shutdown().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -643,135 +738,56 @@ async fn a_peer_cleans_an_abandoned_waiter_at_its_queue_deadline_without_dispatc
     rig.shutdown().await
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Delay {
     Admission,
     Promotion,
     PeerExpired,
 }
 
+async fn shard_time(db: &mut redis::aio::ConnectionManager, record: &str) -> Test<u64> {
+    let (seconds, micros): (u64, u64) = redis::cmd("EVAL")
+        .arg("return redis.call('time')")
+        .arg(1)
+        .arg(record)
+        .query_async(db)
+        .await?;
+    Ok(seconds * 1_000 + micros / 1_000)
+}
+
+// The admission script uses TIME on the queue's shard. Docker's clock
+// can lag the test process by more than a tick.
+pub(super) async fn wait_for_shard_deadline(
+    db: &mut redis::aio::ConnectionManager,
+    record: &str,
+    due: u64,
+) -> Test {
+    loop {
+        let at = shard_time(db, record).await?;
+        if at >= due {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(due - at)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn delayed_queue_admission_does_not_record_an_expired_request() -> Test {
-    delayed_queue_write(Delay::Admission).await
+    delayed::exercise(Delay::Admission).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn delayed_queue_promotion_cannot_spend_the_execution_reserve() -> Test {
-    delayed_queue_write(Delay::Promotion).await
+    delayed::exercise(Delay::Promotion).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn delayed_queue_promotion_replays_expiry_by_another_api() -> Test {
-    delayed_queue_write(Delay::PeerExpired).await
+    delayed::exercise(Delay::PeerExpired).await
 }
 
-async fn delayed_queue_write(delay: Delay) -> Test {
-    let mut rig = Rig::start(
-        Resources {
-            cpu_milli: 1500,
-            mem_mib: 1536,
-            disk_bytes: 8 << 30,
-        },
-        Duration::from_secs(6),
-    )
-    .await?;
-    let spec = json!({"image":"alpine"});
-    let first = response(rig.post("").json(&spec), 201).await?;
-    let id = first["box_id"].as_str().unwrap();
-    rig.cfg.execution_reserve = Duration::from_millis(4850);
-    let key = Uuid::new_v4().to_string();
-    let op = operation_id(&rig.inventory.org, "owner", Some(&key))?;
-    let bucket = &operation_slice(&op);
-    let record = Key::Operation(bucket, &op).name(&rig.cfg.environment)?;
-    let limit = grant(&rig, bucket, 0).await?;
-    let listener = TcpListener::bind(support::LOCAL).await?;
-    let proxy = format!("redis://{}", listener.local_addr()?);
-    let delayed = match delay {
-        Delay::Admission => "Waiting",
-        _ => "Binding",
-    };
-    let (hit, paused) = tokio::sync::oneshot::channel();
-    let mut hit = Some(hit);
-    let mut observer = rig.redis.clone();
-    let watched = record.clone();
-    let task = tokio::spawn(intercept_writes(listener, async move |write: Value| {
-        if write["phase"] == delayed
-            && let Some(hit) = hit.take()
-        {
-            let due = write["queue_deadline"].as_i64().unwrap();
-            let remaining = due - chrono::Utc::now().timestamp_millis();
-            assert!(remaining > 0);
-            // The script compares the deadline with TIME on the queue's own
-            // shard. Docker's clock can lag the test process by more than a tick.
-            let mut wait = remaining;
-            while wait > 0 {
-                tokio::time::sleep(Duration::from_millis(wait as u64)).await;
-                let (seconds, micros): (i64, i64) = redis::cmd("EVAL")
-                    .arg("return redis.call('time')")
-                    .arg(1)
-                    .arg(&watched)
-                    .query_async(&mut observer)
-                    .await?;
-                wait = due - (seconds * 1_000 + micros / 1_000);
-            }
-            if matches!(delay, Delay::PeerExpired) {
-                while observer.pttl::<_, i64>(&watched).await? <= 0 {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }
-            let _ = hit.send(write);
-        }
-        Ok(true)
-    }));
-    let (cache, peer, http) = api_via(&rig, &proxy).await?;
-    let request = || {
-        rig.client
-            .post(format!("http://{}/v1/boxes", http.addr()))
-            .bearer_auth("owner")
-            .header("Idempotency-Key", &key)
-            .json(&spec)
-    };
-    let waiter = tokio::spawn(request().send());
-    let mut db = rig.redis.clone();
-    if !matches!(delay, Delay::Admission) {
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while db.hget::<_, _, u64>(&limit, "queued_count").await? == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            Test::Ok(())
-        })
-        .await??;
-        response(rig.post(&format!("/{id}/stop")), 200).await?;
-        if matches!(delay, Delay::Promotion) {
-            // No peer can expire the waiter while the owner's write is in flight.
-            rig.api.shutdown().await;
-        }
-    }
-    let write = tokio::time::timeout(Duration::from_secs(3), paused).await??;
-    let queue = Key::Queue(bucket, write["pod"].as_str().unwrap()).name(&rig.cfg.environment)?;
-    let reply = waiter.await??;
-    assert_eq!(reply.status().as_u16(), 503);
-    let body = reply.json::<Value>().await?;
-    assert_eq!(body["code"], "no_capacity");
-    if matches!(delay, Delay::Admission) {
-        assert!(!db.exists::<_, bool>(&record).await?);
-    } else {
-        assert_eq!(response(request(), 503).await?, body);
-        let data: String = db.hget(&record, "data").await?;
-        let saved: Value = serde_json::from_str(&data)?;
-        assert_eq!(saved["phase"], "Done");
-        assert_eq!(saved["attempt"], 0);
-    }
-    assert_eq!(db.zcard::<_, u64>(&queue).await?, 0);
-    assert_eq!(db.hget::<_, _, u64>(&limit, "queued_count").await?, 0);
-    assert_eq!(rig.ledger().await?["holds"], "0");
-    assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), 1);
-    http.shutdown().await?;
-    peer.shutdown().await;
-    cache.close().await?;
-    task.abort();
-    rig.shutdown().await
-}
+#[path = "queue/delayed.rs"]
+mod delayed;

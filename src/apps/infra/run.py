@@ -1,5 +1,6 @@
 """Explicitly scoped Pulumi invocation. The release entry point owns the environment lock."""
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack, contextmanager
 from contextvars import copy_context
 from graphlib import TopologicalSorter
 import hashlib
@@ -7,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import tempfile
 
@@ -14,6 +16,7 @@ from infra import isolation
 from infra.isolation import namespace as namespace
 
 ROOT = Path(__file__).resolve().parent
+REPOSITORY = Path(__file__).absolute().parents[3].resolve()
 DEPENDENCIES = {
     "network": (),
     "gke": ("network",),
@@ -24,14 +27,51 @@ DEPENDENCIES = {
 }
 
 
-def discover():
-    """Read the project catalog. An absent Stack is never provisioned implicitly."""
+@contextmanager
+def _directory(name, *children, parent=None):
+    # Pin each directory before reading its children. A path replacement
+    # during enumeration cannot redirect later operations.
+    with ExitStack() as opened:
+        for part in (name, *children):
+            parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            opened.callback(os.close, parent)
+        yield parent
+
+
+def _strict_catalog(selected):
+    if not selected or not selected <= DEPENDENCIES.keys():
+        raise ValueError("invalid project selection")
+    required = {"Pulumi.yaml", "Pulumi.ultra.yaml"}
+    declared = []
+    with _directory(REPOSITORY, *ROOT.relative_to(REPOSITORY).parts) as root, os.scandir(root) as modules:
+        for module in modules:
+            if module.name not in selected or not module.is_dir(follow_symlinks=False):
+                continue
+            with _directory(module.name, parent=root) as folder, os.scandir(folder) as files:
+                regular = set()
+                for entry in files:
+                    if entry.name in required and stat.S_ISREG(
+                            os.stat(entry.name, dir_fd=folder, follow_symlinks=False).st_mode):
+                        regular.add(entry.name)
+                if regular == required:
+                    declared.append(("ultra", module.name))
+    # A missing declaration must not mask a later I/O failure.
+    return sorted(declared)
+
+
+def discover(*, selected=None):
+    """Discover the release catalog or inspect only authorized ultra declarations."""
+    if selected is not None:
+        return _strict_catalog(selected)
+    stacks = (
+        (path, path.with_name("Pulumi.yaml").is_file() and not path.is_symlink())
+        for path in ROOT.glob("*/Pulumi.*.yaml")
+    )
     declared = set()
-    for path in ROOT.glob("*/Pulumi.*.yaml"):
+    for path, valid in stacks:
         module = path.parent.name
         env = path.name.removeprefix("Pulumi.").removesuffix(".yaml")
-        if (not re.fullmatch(r"[a-z][a-z0-9-]*", env) or module not in DEPENDENCIES
-                or not path.with_name("Pulumi.yaml").is_file() or path.is_symlink()):
+        if not re.fullmatch(r"[a-z][a-z0-9-]*", env) or module not in DEPENDENCIES or not valid:
             raise ValueError(f"invalid or unregistered Stack declaration: {path.name}")
         declared.add((env, module))
     if not declared or set(DEPENDENCIES) != {m for _, m in declared}:

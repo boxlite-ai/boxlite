@@ -27,7 +27,7 @@ async fn pool() -> Test<Rig> {
     .await
 }
 
-async fn entitlement(rig: &Rig, version: u64, limit: u64) -> Test {
+pub(super) async fn entitlement(rig: &Rig, version: u64, limit: u64) -> Test {
     let org = &rig.inventory.org;
     let env = &rig.cfg.environment;
     let mut cache = rig.redis.clone();
@@ -95,35 +95,151 @@ pub(super) async fn check_counts(rig: &Rig, bucket: &str, used: u64, held: u64) 
 #[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn two_apis_contend_for_the_last_organization_grant() -> Test {
     let rig = pool().await?;
-    let (other, http) = rig.peer(rig.cfg.clone()).await?;
-    plan(&rig, "10", 1).await?;
-    let mut ids = keys(&rig, "10");
-    let mut request = |url| {
+    let listener = tokio::net::TcpListener::bind(support::LOCAL).await?;
+    let proxy = format!("redis://{}", listener.local_addr()?);
+    let (at_delete, pending) = tokio::sync::oneshot::channel();
+    let (resume, ready) = tokio::sync::oneshot::channel();
+    let mut gate = Some((at_delete, ready));
+    let intercept = queue::intercept_writes(listener, async move |op: Value| {
+        // The primary has saved the intent, but the Runner cannot act yet.
+        if op["action"] == "Delete"
+            && op["phase"] == "Dispatched"
+            && let Some((at_delete, ready)) = gate.take()
+        {
+            at_delete.send(()).unwrap();
+            ready.await?;
+        }
+        Ok(true)
+    });
+    let exercise = async {
+        let (cache, other, http) = queue::api_via(&rig, &proxy).await?;
+        let peer = format!("http://{}/v1/boxes", http.addr());
+        let result = contend_and_delete(&rig, peer, pending, resume).await;
+        http.shutdown().await?;
+        other.shutdown().await;
+        result?;
+        Test::Ok(cache)
+    };
+    // Drive the proxy through HTTP shutdown. Drop it before closing the cache
+    // so the expected client EOF cannot mask an earlier forwarding error.
+    let cache = tokio::select! {
+        biased;
+        result = intercept => {
+            result?;
+            return Err("cache proxy closed early".into());
+        }
+        result = tokio::time::timeout(Duration::from_secs(30), exercise) => result??,
+    };
+    cache.close().await?;
+    rig.shutdown().await
+}
+
+async fn contend_and_delete(
+    rig: &Rig,
+    peer: String,
+    pending: tokio::sync::oneshot::Receiver<()>,
+    resume: tokio::sync::oneshot::Sender<()>,
+) -> Test {
+    plan(rig, "10", 1).await?;
+    let mut ids = keys(rig, "10");
+    let (left, right) = (ids.next().unwrap(), ids.next().unwrap());
+    drop(ids);
+    let request = |url: &str, key: &str| {
         rig.client
             .post(url)
             .bearer_auth("owner")
-            .header("Idempotency-Key", ids.next().unwrap())
+            .header("Idempotency-Key", key)
             .json(&json!({"image":"alpine"}))
     };
     let (a, b) = tokio::try_join!(
-        request(rig.url()).send(),
-        request(format!("http://{}/v1/boxes", http.addr())).send(),
+        request(&rig.url(), &left).send(),
+        request(&peer, &right).send(),
     )?;
-    let mut codes = [a.status().as_u16(), b.status().as_u16()];
-    codes.sort();
+    let (winner, denied, key, denied_key, replay_url) = if a.status() == 201 {
+        (a, b, left, right, peer.clone())
+    } else {
+        (b, a, right, left, rig.url())
+    };
+    assert_eq!(winner.status(), 201);
+    assert_eq!(denied.status(), 429);
+    assert_eq!(denied.json::<Value>().await?["code"], "resource_exhausted");
+    let denied_id = operation_id(&rig.inventory.org, "owner", Some(&denied_key))?;
+    queue::assert_no_submission(rig, &denied_id)?;
+    assert!(
+        rig.fields(Key::Operation("10", &denied_id))
+            .await?
+            .is_empty()
+    );
+    let first = winner.json::<Value>().await?;
+    let id = first["box_id"].as_str().unwrap();
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM box_lifecycle WHERE org_id=$1::text::uuid AND state='STARTED'",
     )
     .bind(&rig.inventory.org)
     .fetch_one(rig.db.pool())
     .await?;
-    assert_eq!((codes, count), ([201, 429], 1));
+    assert_eq!(count, 1);
     assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), 1);
-    check_counts(&rig, "10", 1, 0).await?;
-    http.shutdown().await?;
-    other.shutdown().await;
-    drop(ids);
-    rig.shutdown().await
+    check_counts(rig, "10", 1, 0).await?;
+    let replay = || request(&replay_url, &key);
+    assert_eq!(response(replay(), 201).await?, first);
+    let change = |url: &str, action: &str, key: &str| {
+        rig.client
+            .post(format!("{url}/{id}/{action}"))
+            .bearer_auth("owner")
+            .header("Idempotency-Key", key)
+    };
+    let stop_key = Uuid::new_v4().to_string();
+    let start_key = Uuid::new_v4().to_string();
+    let stopped = response(change(&rig.url(), "stop", &stop_key), 200).await?;
+    assert_eq!(stopped["status"], "stopped");
+    check_counts(rig, "10", 1, 0).await?;
+    let started = response(change(&rig.url(), "start", &start_key), 200).await?;
+    assert_eq!(started["status"], "running");
+    assert_eq!(
+        response(change(&peer, "stop", &stop_key), 200).await?,
+        stopped
+    );
+    assert_eq!(
+        response(change(&peer, "start", &start_key), 200).await?,
+        started
+    );
+    check_counts(rig, "10", 1, 0).await?;
+    let delete_key = Uuid::new_v4().to_string();
+    let delete = |url: &str| {
+        rig.client
+            .delete(format!("{url}/{id}?force=true"))
+            .bearer_auth("owner")
+            .header("Idempotency-Key", &delete_key)
+    };
+    let quota = Key::Quota("10", &rig.inventory.org);
+    let revision = rig.fields(quota).await?["revision"].parse::<u64>()?;
+    let before_dispatch = async {
+        tokio::time::timeout(Duration::from_secs(3), pending).await??;
+        let intent: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM box_lifecycle_intent WHERE box_id=$1
+             AND desired_state='DESTROYED' AND terminal IS NULL)",
+        )
+        .bind(id)
+        .fetch_one(rig.db.pool())
+        .await?;
+        assert!(intent);
+        assert_eq!(rig.record(id).await?.0, "STARTED");
+        check_counts(rig, "10", 1, 0).await?;
+        resume.send(()).unwrap();
+        Test::Ok(())
+    };
+    tokio::try_join!(response(delete(&peer), 204), before_dispatch)?;
+    assert_eq!(rig.record(id).await?.0, "DESTROYED");
+    check_counts(rig, "10", 0, 0).await?;
+    let refunded = rig.fields(quota).await?;
+    assert_eq!(refunded["revision"], (revision + 1).to_string());
+    response(delete(&rig.url()), 204).await?;
+    assert_eq!(rig.fields(quota).await?, refunded);
+    assert_eq!(response(replay(), 201).await?, first);
+    check_counts(rig, "10", 0, 0).await?;
+    assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), 2);
+    rig.assert_lifecycle_settled(id).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -181,18 +297,86 @@ async fn a_stopped_box_keeps_the_grant_until_confirmed_delete() -> Test {
 async fn oversized_box_never_reaches_the_runner() -> Test {
     let rig = pool().await?;
     plan(&rig, "03", 3).await?;
+    queue::grant(&rig, "03", 0).await?;
+    let mut ids = keys(&rig, "03");
+    let create = |key: &str, spec: Value| rig.post("").header("Idempotency-Key", key).json(&spec);
+    for spec in [
+        json!({"image":"alpine","cpus":4.001}),
+        json!({"image":"alpine","memory_mib":8193}),
+        json!({"image":"alpine","disk_size_gb":11}),
+    ] {
+        let key = ids.next().unwrap();
+        let denied = response(create(&key, spec), 429).await?;
+        assert_eq!(denied["code"], "resource_exhausted");
+        check_counts(&rig, "03", 0, 0).await?;
+        queue::assert_not_admitted(&rig, &key, rig.pod_uid, 0).await?;
+    }
+    let limit = json!({"image":"alpine","cpus":4,"memory_mib":8192,"disk_size_gb":10});
+    response(create(&ids.next().unwrap(), limit), 201).await?;
+    check_counts(&rig, "03", 1, 0).await?;
+    assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), 1);
+    drop(ids);
+    rig.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn unavailable_subscription_leaves_the_create_key_free_to_retry() -> Test {
+    let rig = pool().await?;
+    let mut plans = support::recorder::Server::start(|req| match req.uri().path() {
+        "/plan" => support::recorder::reply(200, r#"[{"id":"pro","concurrencyLimit":1}]"#),
+        _ => support::recorder::reply(503, "{}"),
+    })
+    .await;
+    let unavailable = cp_api::commerce::Commerce::new(
+        &plans.url,
+        &rig.plans.url,
+        std::sync::Arc::new(|| Ok("loopback".into())),
+        Default::default(),
+    )?;
+    let pod = Uuid::new_v4();
+    let peer = cp_api::Boxes::new(
+        rig.cfg.clone(),
+        pod,
+        rig.db.clone(),
+        rig.cache.clone(),
+        rig.inventory.clone(),
+        unavailable.clone(),
+    )?;
+    let http = cp_api::HttpServer::bind_with_audit(
+        support::LOCAL,
+        Default::default(),
+        peer.clone(),
+        std::io::sink(),
+    )
+    .await?;
     let key = keys(&rig, "03").next().unwrap();
-    let request = rig
-        .post("")
-        .header("Idempotency-Key", key)
-        .json(&json!({"image":"alpine", "cpus":4.001}));
-    let code = request.send().await?.status().as_u16();
-    assert!(
-        (400..500).contains(&code),
-        "a box over its CPU limit returned {code}"
+    let create = |url: String| {
+        rig.client
+            .post(url)
+            .bearer_auth("owner")
+            .header("Idempotency-Key", &key)
+            .json(&json!({"image":"alpine"}))
+    };
+    queue::grant(&rig, "03", 0).await?;
+    let denied = response(create(format!("http://{}/v1/boxes", http.addr())), 503).await?;
+    assert_eq!(denied["code"], "commerce_unavailable");
+    assert_eq!(plans.next().await.1.uri().path(), "/plan");
+    assert_eq!(
+        plans.next().await.1.uri().path(),
+        format!("/organization/{}/plan", rig.inventory.org)
     );
-    assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), 0);
-    check_counts(&rig, "03", 0, 0).await?;
+    assert!(
+        rig.fields(Key::Quota("03", &rig.inventory.org))
+            .await?
+            .is_empty()
+    );
+    queue::assert_not_admitted(&rig, &key, pod, 0).await?;
+    response(create(rig.url()), 201).await?;
+    check_counts(&rig, "03", 1, 0).await?;
+    http.shutdown().await?;
+    peer.shutdown().await;
+    unavailable.close().await?;
     rig.shutdown().await
 }
 

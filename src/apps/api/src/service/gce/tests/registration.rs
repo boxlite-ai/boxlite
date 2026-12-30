@@ -78,6 +78,41 @@ async fn private_registration_needs_an_approved_batch_and_preserves_a_drain()
             "{field}"
         );
     }
+    // Either the approved capacity or the attached disk can bound the filesystem.
+    let limit = r.physical.unwrap().disk_bytes;
+    let larger = host.disk_bytes;
+    assert!(larger > limit);
+    for (approved, attached) in [(limit, larger), (larger, limit), (limit, limit)] {
+        let mut plan = spec.clone();
+        plan["candidate"]["physical"]["disk_bytes"] = json!(approved);
+        sqlx::query("UPDATE scaling_plan SET request_spec=$1::text::jsonb")
+            .bind(plan.to_string())
+            .execute(db.pool())
+            .await?;
+        for (reported, allowed) in [
+            (0, false),
+            (1, true),
+            (limit - 1, true),
+            (limit, true),
+            (limit + 1, false),
+        ] {
+            let mut disk = vm();
+            disk.disk_bytes = attached;
+            let mut request = r.clone();
+            request.physical.as_mut().unwrap().disk_bytes = reported;
+            let result = store.cache.verify(&db, &pool, disk, &request).await;
+            if allowed {
+                result?;
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    (error.status, error.code),
+                    (403, "runner_forbidden"),
+                    "approved={approved}, attached={attached}, reported={reported}"
+                );
+            }
+        }
+    }
     sqlx::query("UPDATE scaling_plan SET request_spec=$1::text::jsonb,status='cancelled'")
         .bind(spec.to_string())
         .execute(db.pool())
@@ -103,6 +138,31 @@ async fn private_registration_needs_an_approved_batch_and_preserves_a_drain()
     }
     let reply = store.register(r.clone(), verified).await?;
     assert_eq!(reply.runner_process_id, r.runner_process_id);
+    let mut replaced = vm();
+    replaced.disk = "replacement".into();
+    let mut rebound = r.clone();
+    rebound.disk_identity = Uuid::new_v4().to_string();
+    for (observed, request) in [(replaced, &r), (vm(), &rebound)] {
+        let error = store
+            .cache
+            .verify(&db, &pool, observed, request)
+            .await
+            .unwrap_err();
+        assert_eq!((error.status, error.code), (403, "runner_forbidden"));
+    }
+    // Before the first capacity sample a retry must keep the original size.
+    for bytes in [limit - 1, limit + 1] {
+        let mut retry = r.clone();
+        retry.physical.as_mut().unwrap().disk_bytes = bytes;
+        let verified = store.cache.verify(&db, &pool, vm(), &retry).await?;
+        let error = store.register(retry, verified).await.unwrap_err();
+        assert_eq!(
+            (error.status, error.code),
+            (409, "invalid_runner_incarnation")
+        );
+    }
+    let unchanged = store.cache.verify(&db, &pool, vm(), &r).await?;
+    assert_eq!(store.register(r.clone(), unchanged).await?, reply);
     assert!(
         store.host(&r.runner_id).await.is_err(),
         "registration alone must not renew a route"

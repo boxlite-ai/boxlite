@@ -18,6 +18,8 @@ pub(super) struct Config {
     pub pool: Pool,
     pub settings: Settings,
     pub ingress: Ingress,
+    #[cfg(test)]
+    pub cloud_probe: Option<super::tests::CloudProbe>,
 }
 
 pub struct Ingress {
@@ -138,6 +140,8 @@ impl Config {
                 runner_port: runner_port.get(),
             },
             settings,
+            #[cfg(test)]
+            cloud_probe: None,
             ingress: Ingress {
                 https: bind(8443),
                 reports: bind(reports),
@@ -148,6 +152,14 @@ impl Config {
                 limits,
             },
         })
+    }
+
+    pub fn cloud(&self) -> io::Result<super::gce::Cloud> {
+        #[cfg(test)]
+        if let Some(probe) = &self.cloud_probe {
+            return super::gce::Cloud::loopback(probe.port);
+        }
+        super::gce::Cloud::new(self.settings.rpc.timeout)
     }
 
     pub fn boxes(self, clients: &Clients) -> io::Result<(Boxes, Ingress)> {
@@ -165,6 +177,8 @@ impl Config {
             accounts,
             pool: self.pool,
             cloud: clients.cloud.clone(),
+            #[cfg(test)]
+            cloud_probe: self.cloud_probe,
         });
         let boxes = Boxes::new(
             self.settings,

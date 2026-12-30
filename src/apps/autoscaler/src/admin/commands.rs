@@ -249,10 +249,35 @@ mod tests {
                 && !Role::Ops.allows("set-stable")
                 && !Role::Release.allows("scale")
         );
-        assert_eq!(
-            decide("scale", &cmd, &state, Some(&i), 0)?.result["target"],
-            100
-        );
+        for (action, kind) in [("reserve", "floor"), ("scale", "takeover")] {
+            let change = decide(action, &cmd, &state, Some(&i), 0)?;
+            assert_eq!(change.result["target"], 100);
+            let mut snapshot = state.clone();
+            snapshot.plans.push(crate::plan_store::Plan {
+                spec: change.plan.unwrap(),
+                status: "active".into(),
+                summary: change.result,
+                revision: 1,
+            });
+            assert!(!snapshot.has_inflight());
+            assert_eq!(snapshot.plans.len(), 1);
+            // A manual target can expire while the open plan remains in the snapshot.
+            for (now, target) in [(49, Some(100)), (50, None)] {
+                assert_eq!(snapshot.manual(kind, now), target);
+                assert!(decide("set-stable", &cmd, &snapshot, Some(&i), now).is_err());
+                let empty = decide("set-stable", &cmd, &state, Some(&i), now)?;
+                assert_eq!(empty.control.stable_candidate_tag, cmd.tag);
+                assert_eq!(empty.control.stable_manifest_sha256, cmd.sha256);
+            }
+        }
+        for (inflight, ready) in [(1, 0), (0, 1)] {
+            let inventory = Inventory {
+                inflight,
+                ready,
+                ..i.clone()
+            };
+            assert!(decide("set-stable", &cmd, &state, Some(&inventory), 0).is_err());
+        }
         i.instances = 1;
         assert!(decide("set-stable", &cmd, &state, Some(&i), 0).is_err());
         i.instances = 0;

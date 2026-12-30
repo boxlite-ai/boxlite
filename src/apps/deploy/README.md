@@ -650,6 +650,14 @@ individually and projects only the five PEM files above from `ultra-api-tls`.
 Missing keys block the Pod before launch. A successful manifest preview
 does not check that the Secrets exist. Populate them before deployment.
 
+Check the [API template](kubernetes/manifests.py) and each expected API Pod
+for one required `secretKeyRef` per setting, pointing to the same key in
+`ultra-api`. Flag `envFrom`, optional keys and literal overrides.
+Preserve the observed order and duplicates so the
+[offline check](#offline-pool-readiness) can report zero-based positions.
+
+Check each Autoscaler's own settings, role, ports and read-only mounts separately.
+
 #### First registration on a private ultra VM
 
 For automatic first enrollment, follow the [certificate bootstrap guide](certificates/README.md).
@@ -684,7 +692,177 @@ proofs out of build specs, instance attributes and logs. Check the
 [API inputs and workload permissions](../api/README.md#prepare-the-pool)
 before enabling traffic.
 
+### Offline pool readiness
+
+Run `make cp-pool-readiness` from the repository root with one redacted
+JSON document on standard input. The [reader](jobs/readiness.py) compares
+the supplied observations with the [local module catalogue](../infra/run.py)
+and the supplied approvals. It makes no service calls or changes.
+
+Use synthetic labels for projects, regions, objects, batches and sources,
+keeping the mapping outside the report. Never include credentials, certificate
+contents, raw manifests or connection strings. This minimal example checks
+only the network module and its empty dependency list.
+
+```sh
+make cp-pool-readiness <<'JSON'
+{
+  "batch":"B","phase":"scope","asOf":"2026-01-01T00:00:00Z",
+  "scope":{"source":"A","env":"ultra","project":"P","region":"R","modules":["network"]},
+  "observed":[{"source":"O","env":"ultra","project":"P","region":"R","module":"network","upstream":[]}],
+  "evidence":[
+    {"batch":"B","phase":"scope","object":"network","source":"A","mapped":true,
+     "at":"2026-01-01T00:00:00Z","until":"2026-01-01T00:01:00Z"},
+    {"batch":"B","phase":"scope","object":"network","source":"O","mapped":true,
+     "at":"2026-01-01T00:00:00Z","until":"2026-01-01T00:01:00Z"}
+  ]
+}
+JSON
+```
+
+Expect `SCOPE_MATCH` for `network` and `OUT_OF_SCOPE` for the five other
+modules. Only `scope` permits a subset. Include all dependencies of each
+selected module and supply distinct approval and observation sources.
+
+The reader looks for regular `Pulumi.yaml` and `Pulumi.ultra.yaml` files
+only in selected projects. It skips other environments and never adds an
+unapproved dependency. Release commands still discover the entire catalogue.
+
+A module can report `SCOPE_MATCH` only after every dependency passes.
+For example, missing approval for `gke` also leaves `observability`
+`UNVERIFIED`. A region conflict on that dependent module still appears
+as a separate `MISMATCH`.
+
+The [input schema](jobs/readiness_input.py) accepts UTF-8 up to 8 MiB and
+eight nesting levels. Use unique keys, exact fields and no JSON numbers.
+Labels start with an ASCII letter and contain up to 64 ASCII letters or digits.
+
+Bind evidence to one batch, phase, object and source. Use whole UTC seconds
+with `at <= asOf < until`. Use `true` for confirmed, `false` for contradicted
+and `null` for unknown checks.
+
+| Phase | Evidence beyond the scope fields |
+| --- | --- |
+| `bootstrap` | Supply `expected`, `pool`, `api` and `scalers` for all modules, every API Pod and both Autoscalers. Expect an empty Runner inventory. |
+| `bound` | Include the first stable binding and retain evidence that the pool is empty. |
+| `updated` | Add the configuration transition and `runners` observations for each expected Runner. |
+| `trial` | Include Runners and organisations. Supply `queues` for each organisation, approved version and [slice](../api/README.md#how-the-autoscaler-reads-waiting-requests). |
+
+Give the [inventory](tests/test_readiness.py) its own approval record.
+Reusing that source for a slice list or a row naming the pool causes
+`MISMATCH` and stops comparisons that depend on the inventory. This
+also applies to pool rows submitted under the wrong component.
+
+Supply one queue record per organisation and slice at that organisation's
+approved version. A second version for the same slice causes a `MISMATCH`
+even when the approved record is complete. If the approved record or its
+evidence is missing, the report also marks the slice `UNVERIFIED`.
+
+The reader tracks evidence cited by each authorized object. A wrong
+version or a row misplaced under the other Autoscaler still fails the
+comparison. Only uncited evidence produces the separate `evidence`
+discrepancy.
+
+If scope or inventory binding fails, the reader stops before comparing
+downstream objects or inferring unused downstream proofs.
+
+Allow memory for the expanded report as well as the input. A small
+inventory with many missing observations can generate one result for
+every required check on each missing object.
+
+Use `complete`, `partial` or `unknown` for binding and slice coverage.
+Only complete observations establish which entries are missing.
+
+Read standard output as one JSON object per line. Each result has
+`batch`, `phase`, `ac`, `object`, `layer`, `owner`, `status`, `reason`,
+`sources` and `next`. Verify the final record has `complete` set to `true`,
+a matching `batch` and `rows` equal to the number of preceding records.
+
+| Result | Interpretation |
+| --- | --- |
+| Final `code` 0 | The supplied offline checks agree. Field checks can still be pending. |
+| Final `code` 1 | Resolve discrepancies or missing evidence using the affected object's reason and owner. |
+| `INPUT_INVALID` or absent final record | Reject the report. Correct the input or retry after resolving the I/O failure. |
+
+Only codes 0 and 1 produce a completed report. The reader pins each
+selected directory without following symbolic links. A missing declaration,
+a link or a directory in place of a file leaves the scope `UNVERIFIED`
+with code 1.
+
+The reader exits 2 for invalid input such as `{}` or an I/O error while
+reading the catalogue. A read error takes precedence even when another
+selected project has an invalid declaration. The reader emits one `INPUT_INVALID`
+row with null batch and phase and omits the completion record.
+
+Read through EOF and check the final newline. Reject duplicate JSON keys,
+unexpected fields or types, out-of-order rows and mixed batches or phases.
+
+Require exactly one completion record at the end with only `batch`,
+`complete`, `rows` and `code`. Accept a completed result only when the
+program exited with the same integer code as that record.
+
+The reader finishes short writes and exits 2 if a write stalls or a write
+or flush fails. Discard even an apparently complete report after a failure.
+
+Make can collapse different failures into the same status. To capture
+the exact exit code, run the recipe directly in the repository root with
+the same redacted input and capture stdout and stderr separately.
+
+```sh
+PYTHONPATH=src/apps:src/apps/deploy python3 -B -m jobs.readiness
+```
+
+A rerun establishes only its own result.
+
+No offline result authorizes deployment, a configuration change or traffic.
+
 ### Native rollout
+
+Follow [initialization and recovery](#environment-selection-and-recovery)
+and the [management VM procedure](management/README.md#native-release-on-the-management-vm).
+Verify a full native ultra release for the next pool before the first
+component and again before [binding](release/dispatch.py).
+
+- Match the tag, raw manifest SHA-256, source, configuration, channel,
+  template, bucket, images and program pins to the approved build.
+- Check both distinct numeric image IDs and their READY state.
+- Reject mock, unknown, API-only (`api_base`) and single-component
+  (`component_base`) candidates for either step, including migration-only builds.
+
+Check the same pool and revision in one observation window. An unavailable
+probe or a zero in-flight count alone cannot establish an empty pool.
+
+| Check | Required evidence |
+| --- | --- |
+| Control | `pause_state=active`, `observe` mode, a positive configuration version and valid size bounds |
+| Capacity | Verified empty cloud inventory and zero ready, registered and in-flight instances |
+| Plans | `unresolved=false` and an empty snapshot of all open plans, including manual floor and takeover plans |
+| Stable pointer | Both fields empty |
+
+Authorize `runner bind` separately with empty options. Match its request
+and release IDs, the revision increment of one, and the tag and manifest
+digest read back from the stable pointer.
+
+A matching pointer calls for checking the original receipt. Stop on drift,
+a concurrent writer or uncertain readback. Retain the binding history and
+recheck current facts before any separately authorized configuration upgrade.
+
+Compare all eight slice lists independently. The [publisher](jobs/regions.py)
+preserves the supplied list, so a single-slice example can compile while
+omitting live requests.
+
+```text
+Approved list → Compiled settings → Immutable version → Active configuration
+                                                       ├─ Replica A  mounted → loaded
+                                                       └─ Replica B  mounted → loaded
+```
+
+Each list must contain exactly `"00"` through `"15"` once each. Check
+`missingSlices`, `extraSlices`, `duplicateSlices` and `invalidIndexes`.
+Partial and unknown lists have null differences.
+
+The regional directory carries the pool projection. Its version alone
+cannot establish which slices either process loaded.
 
 Set `CP_RELEASE_BUCKET` on release clients to the same private bucket as
 the builder. The workflow uploads only the manifest checksum to Actions.
@@ -728,31 +906,86 @@ request ID under the same release ID. Inspect the existing receipt before
 retrying a disconnected job. Never delete ownership evidence to clear a
 pause. Preview is read-only and independent of the writer lock.
 
-1. For a verified empty environment, provision a protected
-   `ENV/initializing.json` in the state root containing only
-   `environment` and `release_id`. Keep that release ID through bootstrap,
-   using a distinct request UUID per component. The ticket and
-   `{"bootstrap":true}` authorize explicit initialization before Autoscaler
-   is online. An unavailable status probe alone cannot authorize bootstrap.
-2. Use `cp-infra.yml` to preview a module or apply the selected scope.
-   Review dependency outputs. The runtime rejects destructive previews.
-   Supply private credentials for the API, Autoscaler, ClickHouse and
-   HyperDX, TLS material and database access before starting consumers.
-3. Use `cp-deploy.yml` with the candidate tag and exact manifest SHA-256.
-   Run `migrate`, deploy Envoy and observability, and publish `regions` with
-   `{"bootstrap":true,"expected_version":0,"config_version":1}`. Start
-   in observe mode. See [sample settings](jobs/mstage.example.json).
-   Deploy API and Autoscaler and verify the configuration on every replica.
-4. Remove the bootstrap ticket. The first online release seals initialization.
-   Use Runner action `bind` to initialize an empty pool. Once startup evidence
-   is complete, publish a higher version to enable the selected mode.
-   For configuration rollback set `previous_version`, `expected_version`
-   and a strictly higher `config_version`. Database migrations are forward only.
-5. Deploy services individually using immutable images. To revert a service
-   select the previous candidate and matching configuration source. For
-   Runner upgrades use the [rolling procedure](release/ROLLOUT.md).
-   Keep the roster, release state and prior pointer until every instance
-   has been verified and admission is restored.
+### Prepare the environment
+
+An unavailable status probe alone cannot authorize bootstrap. Keep one
+release ID through bootstrap, using a distinct request UUID per component.
+
+- For standalone initialization, verify an empty environment. Provision
+  a protected `ENV/initializing.json` in the state root containing only
+  `environment` and `release_id`.
+  The ticket and `{"bootstrap":true}` authorize explicit initialization
+  before Autoscaler is online.
+- On a management VM, check the [attached generation](management/README.md#native-release-on-the-management-vm)
+  and its candidate. Require all six stacks ready and initialization
+  still pending.
+
+Use `cp-infra.yml` to preview a module or apply the selected scope.
+Review dependency outputs. The runtime rejects destructive previews.
+
+Supply private credentials for the API, Autoscaler, ClickHouse and
+HyperDX, TLS material and database access before starting consumers.
+
+### Start the components in order
+
+Use `cp-deploy.yml` with the candidate tag and exact manifest SHA-256.
+For native ultra, check [candidate eligibility](#native-rollout) and
+follow the [management VM steps](management/README.md#native-release-on-the-management-vm).
+Review each plan separately and verify its receipt before proceeding.
+
+1. Bring up observability. Verify that `otel-collector` accepts OTLP logs,
+   traces and metrics, each with HTTP 200 and no partial failure.
+2. Run `migrate` against the selected primary. Match the entire nonempty
+   [SQL set](../migrations/) by sorted filename and SHA-256 of the raw bytes.
+   Keep the certificate migration even when enrollment is disabled.
+   - This checkout has eight files, including both `0005` files,
+     `0006_creation_outcome.sql` and `0007_box_op_seq.sql`.
+   - Verify pool initialization in the intended environment and region,
+     ledger readback for every file and successful commit.
+3. Verify Envoy writes and cross-entry reads in both directions.
+4. Confirm an empty directory and no active configuration. Publish
+   `regions` with `{"bootstrap":true,"expected_version":0,"config_version":1}`
+   in `observe` mode with all 16 approved slices for native ultra.
+   Read back the immutable and active configuration and their regional projection.
+5. Start API and both Autoscaler replicas. Confirm the version and
+   contents loaded by each Pod. `pending_initial_consumers` means that
+   verification is still outstanding.
+
+The [sample settings](jobs/mstage.example.json) illustrate `observe` mode
+for other environments. They list only `07` and omit the ultra configuration.
+
+Keep the ordered receipts together. Mark a known order violation as
+`valid=false` on the affected [offline observation](#offline-pool-readiness)
+and unknown timing as `null`. Stop on either.
+
+Inspect the original operation after interruption without repeating
+writes to recreate evidence.
+
+### Bind the empty pool
+
+Remove the standalone initialization ticket before the first online
+release seals initialization. For managed ultra, retain the generation
+and candidate through the [separate binding checks](#native-rollout).
+
+Use Runner action `bind` for the empty pool. On a verified bind, the
+[release engine](release/engine.py) marks the managed generation initialized
+before writing the receipt. Check that receipt against the approved plan
+and read back the pointer and revision.
+
+Wait for complete startup evidence and separate approval before publishing
+a higher version to enable the selected mode.
+
+### Recover or upgrade a component
+
+For configuration rollback set `previous_version`, `expected_version`
+and a strictly higher `config_version`. Database migrations are forward only.
+
+Deploy services individually using immutable images. To revert a service
+select the previous candidate and matching configuration source.
+
+For Runner upgrades use the [rolling procedure](release/ROLLOUT.md).
+Keep the roster, release state and prior pointer until every instance
+has been verified and admission is restored.
 
 ## Isolated ultra tests
 
