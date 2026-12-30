@@ -1,5 +1,6 @@
 """Verify the exact Linux payload and standalone launch without contacting a provider."""
 import json
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -37,6 +38,39 @@ class Management(TestCase):
 
     def build(self):
         return management.build(ROOT, self.output, self.binary, self.sha)
+
+    def test_upgrade_checks_idle_host_and_rolls_back_both_links_on_failure(self):
+        from release import managed_network
+        import uuid
+        generation = str(uuid.uuid4())
+        proof = managed_network.receipt(generation, {"a": 1}, "123")
+        directory = self.dir / "ultra"
+        directory.mkdir()
+        record = dict(environment="ultra", id=generation, project="example-ultra", region="us-east5",
+                      network={"a": 1}, bucket="ultra-private", phase="ready", handoff=proof,
+                      owner="management-" + hashlib.sha256(b"123").hexdigest())
+        path = directory / "environment.json"
+        path.write_text(json.dumps(record))
+        launch, pack = self.dir / "cpctrl", self.dir / "cp-pack-job"
+        with patch.multiple(installer, STATE=self.dir, LAUNCH=launch, PACK=pack):
+            args = generation, "123", "example-ultra", "ultra-private"
+            installer.attached(*args)
+            for index in range(4):
+                wrong = list(args)
+                wrong[index] += "1"
+                with self.assertRaises(ValueError):
+                    installer.attached(*wrong)
+            (directory / "active.json").touch()
+            with self.assertRaises(ValueError):
+                installer.attached(*args)
+            old, new = self.dir / "old", self.dir / "new"
+            installer.activate(old, True)
+            pack.with_suffix(".next").touch()
+            with self.assertRaises(FileExistsError):
+                installer.activate(new, True)
+            self.assertEqual(launch.readlink(), old / "cpctrl")
+            self.assertEqual(pack.readlink(), old / "cpctrl")
+            self.assertEqual(json.loads(path.read_bytes()), record)
 
     def install(self):
         pin = self.build()

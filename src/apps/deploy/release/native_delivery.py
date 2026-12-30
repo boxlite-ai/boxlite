@@ -1,4 +1,4 @@
-"""The network owner submits one frozen Native insert. The managed host owns
+"""A publisher submits one frozen Native insert. The managed host owns
 the environment lock, reads the controller plan and records a one-shot claim.
 Neither side writes scaling_plan or arranges for a VM to be retired.
 """
@@ -7,7 +7,10 @@ import os
 import select
 import subprocess
 import sys
+import tempfile
 import time
+import uuid
+from pathlib import Path
 
 from cpctrl.workstation import REGION, private
 from infra import isolation, run
@@ -132,22 +135,71 @@ def respond(command, observed, decision, path, operator):
     # after this durable claim must never result in another insertion.
     proof = dict(plan=decision["batch"]["plan_id"], batch=run.digest(decision["batch"]), operator=operator)
     if path.exists():
-        if state.read(path) != proof:
+        saved = state.read(path)
+        if "fingerprint" in saved:
+            if (saved["plan"] != proof["plan"] or saved["batch"] != proof["batch"]
+                    or saved["config"] != run.digest(observed[0]) or command != "observe"):
+                raise ValueError("different delivery or duplicate Native claim")
+            return dict(observed=observed, decision=dict(decision, fresh=False), claim=saved)
+        if saved != proof:
             raise ValueError("different delivery or operator")
         decision = dict(decision, fresh=False)
     if command == "observe":
         return dict(observed=observed, decision=decision)
+    if isinstance(command, dict) and set(command) == {"claim", "fingerprint"}:
+        proof.update(fingerprint=candidate.match(candidate.HASH, command["fingerprint"]),
+                     config=run.digest(observed[0]))
+        command = command["claim"]
     if (decision["phase"] != "submitting" or decision["fresh"] is not True
             or command != run.digest([observed, decision])):
         raise ValueError("stale or duplicate Native delivery")
+    for previous in path.parent.iterdir():
+        if not previous.is_file():
+            continue
+        old = state.read(previous)
+        if old["plan"] == proof["plan"]:
+            raise ValueError("duplicate Native plan")
+        if "fingerprint" in old and not (path.parent.parent / "native-confirmed" / previous.name).is_file():
+            raise ValueError("unresolved Native claim")
     state.publish(path, proof)
     return dict(claimed=command)
 
 
+def confirm(ctx, base, request, decision, command, fence):
+    batch = decision["batch"]
+    claim = state.read(base / "native-claims" / request)
+    if claim["batch"] != run.digest(batch):
+        raise ValueError("wrong delivery confirmation")
+    path = private(base / "native-confirmed") / request
+    state.sync(base)
+    if decision["phase"] == "failed":
+        failure = decision["failure"]
+        if (not failure or command != dict(failure=failure)
+                or not all(failure[k] for k in ("operation_id", "operation_group_id"))):
+            raise ValueError("unconfirmed Native failure")
+        if not path.exists():
+            fence()
+            state.publish(path, dict(failure=failure, operator=ctx.operator_uid))
+        if state.read(path)["failure"] != failure:
+            raise ValueError("different Native failure")
+        return command
+    if set(command) != {"host", "machine"}:
+        raise ValueError("missing machine confirmation")
+    host = candidate.match("[1-9][0-9]*", command["host"])
+    client = Clients("ultra", isolation.PROJECT, REGION, request)
+    machine = empty_host.snapshot(client, batch, host, channel="release")
+    if command["machine"] != run.digest(machine):
+        raise ValueError("delivery inventory mismatch")
+    fence()
+    if not path.exists():
+        state.publish(path, dict(machine=machine, operator=ctx.operator_uid))
+    if state.read(path)["machine"] != machine:
+        raise ValueError("original Native machine or disks changed")
+    return dict(confirmed=command["machine"])
+
+
 def witness(ctx, plan, request):
-    """Fixed managed launcher. The only input after two UUIDs is an observation
-    request or a digest of a previously witnessed decision.
-    """
+    """Hold the shared lock through observation, one claim and live verification."""
     state.identifier(plan)
     state.identifier(request)
     if not isolation.managed() or not lifecycle.bound(ctx):
@@ -168,8 +220,9 @@ def witness(ctx, plan, request):
         runner = run.read("ultra", "runner-infra")
         database = run.read("ultra", "alloydb")
         claims = private(base / "native-claims")
+        attempts = private(base / "native-attempts")
         state.sync(base)
-        for _ in range(10):
+        for step in range(10):
             frame = read_frame(sys.stdin)
             if set(frame) != {"ticket", "command"} or frame["ticket"] != ticket:
                 raise ValueError("wrong management binding")
@@ -181,7 +234,16 @@ def witness(ctx, plan, request):
             fence()
             if lifecycle.current(ctx) != record or (state.read(active) if active.exists() else None) != owner:
                 raise ValueError("release lock or generation changed")
-            reply = respond(frame["command"], observed, decision, claims / request, ctx.operator_uid)
+            if step == 0:
+                state.publish(attempts / str(uuid.uuid4()), dict(plan=plan, request=request,
+                              operator=ctx.operator_uid, time_ns=time.time_ns(), tool=ctx.tool))
+            command = frame["command"]
+            if isinstance(command, dict) and ("host" in command or "failure" in command):
+                reply = confirm(ctx, base, request, decision, command, fence)
+            else:
+                if command != "observe" and not isinstance(command, dict):
+                    raise ValueError("missing Native claim fingerprint")
+                reply = respond(command, observed, decision, claims / request, ctx.operator_uid)
             print(json.dumps(dict(ticket=ticket, **reply), allow_nan=False), file=sys.stdout, flush=True)
         raise ValueError("excessive witness requests")
 
@@ -192,7 +254,21 @@ def ssh(zone, plan, request):
                f" --plan-id {state.identifier(plan)} --request-id {state.identifier(request)}")
     return ["gcloud", "compute", "ssh", "ultra-management", "--project=" + isolation.PROJECT,
             "--zone=" + zone, "--tunnel-through-iap", "--strict-host-key-checking=yes", "--quiet",
-            "--command=" + command, "--", "-T", "-o", "BatchMode=yes", "-o", "ForwardAgent=no"]
+            "--command=" + command, "--", "-T", "-o", "BatchMode=yes", "-o", "ForwardAgent=no",
+            "-o", "HostKeyAlgorithms=ssh-ed25519"]
+
+
+def publish(ctx, generation, zone, plan, request, check_lock):
+    """Use live evidence without importing another operator's network backend."""
+    state.identifier(generation)
+    if not isolation.personal() or not lifecycle.bound(ctx) or (ctx.directory / "active.json").exists():
+        raise ValueError("idle personal IAM launcher required")
+    cloud = lifecycle.Cloud(lifecycle.token())
+    network = cloud.check_network(generation)
+    instance = managed_network.host(cloud, zone, generation)
+    proof = managed_network.receipt(generation, network, instance)
+    with tempfile.TemporaryDirectory(dir=ctx.directory) as tmp:
+        return deliver(ctx, Path(tmp), zone, proof, plan, request, check_lock)
 
 
 def execute(ctx, record, plan, request, check_lock):
@@ -209,13 +285,39 @@ def execute(ctx, record, plan, request, check_lock):
     if (proof != record["delegated"]["proof"]
             or lifecycle.inventory("network") != record["stacks"]["network"]["inventory"]):
         raise ValueError("management host or network changed")
-    ticket = binding(ctx, proof, plan, request)
     root = private(ctx.directory / record["id"] / "native-deliveries")
+    return deliver(ctx, root, zone, proof, plan, request, check_lock, record)
+
+
+def restore(directory, cloud, batch, claim):
+    if (claim["plan"] != batch["plan_id"] or claim["batch"] != run.digest(batch)
+            or claim["config"] != run.digest(cloud)):
+        raise ValueError("mismatched management claim")
+    private(directory)
+    for name, value in (("config.json", cloud), ("batch.json", batch), ("claimed", {"batch": claim["batch"]})):
+        path = directory / name
+        if not path.exists():
+            state.publish(path, value)
+        if state.read(path) != value:
+            raise ValueError("conflicting local delivery")
+    marker = directory / f".{directory.name}.submitted"
+    fingerprint = bytes.fromhex(candidate.match(candidate.HASH, claim["fingerprint"]))
+    if not marker.exists():
+        with marker.open("xb") as stream:
+            stream.write(fingerprint)
+    if marker.is_symlink() or marker.read_bytes() != fingerprint:
+        raise ValueError("conflicting submission marker")
+
+
+def deliver(ctx, root, zone, proof, plan, request, check_lock, record=None):
+    ticket = binding(ctx, proof, plan, request)
+    directory = root / request
     with subprocess.Popen(ssh(zone, plan, request), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as proc:
         def fence():
             check_lock()
-            if proc.poll() is not None or active.exists() or lifecycle.current(ctx) != record:
+            if (proc.poll() is not None or (ctx.directory / "active.json").exists()
+                    or record is not None and lifecycle.current(ctx) != record):
                 raise ValueError("witness lost or lifecycle changed")
 
         def exchange(command):
@@ -229,19 +331,25 @@ def execute(ctx, record, plan, request, check_lock):
 
         def observe():
             reply = exchange("observe")
+            if "claim" in reply:
+                restore(directory, reply["observed"][0], reply["decision"]["batch"], reply["claim"])
             return reply["observed"], reply["decision"]
 
         def claim(observed, decision):
             digest = run.digest([observed, decision])
-            if exchange(digest) != dict(claimed=digest):
+            command = dict(claim=digest, fingerprint=(directory / "fingerprint").read_text())
+            if exchange(command) != dict(claimed=digest):
                 raise ValueError("delivery not claimed")
             fence()
 
         try:
             result = delivery.dispatch(root, plan, request, observe, fence, claim_native=claim)
+            if result["status"] == "FAILED":
+                command = dict(failure=state.read(directory / "rejected")["operation"])
+                if exchange(command) != command:
+                    raise ValueError("unconfirmed failed insertion")
             if result["status"] == "VERIFIED":
                 client = Clients("ultra", isolation.PROJECT, REGION, request)
-                directory = root / request
                 host = empty_host.snapshot(client, state.read(directory / "batch.json"),
                                            state.read(directory / "confirmed")["host"], channel="release")
                 fence()
@@ -250,6 +358,9 @@ def execute(ctx, record, plan, request, check_lock):
                     state.publish(machine, host)
                 if state.read(machine) != host:
                     raise ValueError("original Native machine or disks changed")
+                digest = run.digest(host)
+                if exchange(dict(host=host["id"], machine=digest)) != dict(confirmed=digest):
+                    raise ValueError("unconfirmed management inventory")
             return result
         finally:
             try:

@@ -116,6 +116,26 @@ class Management(TestCase):
     def attach(self):
         return self.invoke("env", "import-network", "ultra", payload=self.ticket)
 
+    def test_publisher_verifies_handoff_disk_pins_and_preserves_network_owner(self):
+        self.attach()
+        self.uid.write_text("107502")
+        self.meta.update({"instance/attributes/cp-pack-generation": self.ticket["handoff"]["generation"],
+                          "instance/disks/1/device-name": "ultra-management-work"})
+        self.env.update(CP_MANAGEMENT_BOOT_ID="41", CP_MANAGEMENT_WORK_ID="42")
+        original = self.path_vm.read_bytes()
+        result = self.invoke("env", "publisher", "ultra")
+        self.assertEqual(result["generation"], self.ticket["handoff"]["generation"])
+        self.assertEqual(result["disks"], ["41", "42"])
+        self.assertEqual(result["instance"], self.meta["instance/id"])
+        self.assertEqual(self.path_vm.read_bytes(), original)
+        self.invoke("env", "destroy", "ultra", code=3)
+        self.meta["instance/id"] = "11"
+        self.invoke("env", "publisher", "ultra", code=3)
+        self.meta["instance/id"] = "13579"
+        self.meta["instance/attributes/cp-pack-generation"] = str(uuid.uuid4())
+        self.invoke("env", "publisher", "ultra", code=3)
+        self.assertEqual(self.path_vm.read_bytes(), original)
+
     def test_private_issuer_is_opt_in_for_a_native_management_generation(self):
         self.env["CP_RUNNER_ISSUER"] = "1"
         self.attach()

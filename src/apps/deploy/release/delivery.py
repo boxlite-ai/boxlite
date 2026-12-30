@@ -111,7 +111,14 @@ def probe(directory, command, *args, authorize=None):
                           stderr=subprocess.DEVNULL, text=True) as child:
         try:
             ready, _, _ = select.select([child.stdout], [], [], 90)
-            if not ready or child.stdout.readline() != f"ready {directory.name}\n":
+            line = child.stdout.readline() if ready else ""
+            if native and command == "submit":
+                prefix = f"ready {directory.name} "
+                if not line.startswith(prefix):
+                    raise ValueError("missing native adapter fingerprint")
+                marker = candidate.match(candidate.HASH, line[len(prefix):].removesuffix("\n"))
+                (directory / "fingerprint").write_text(marker)
+            elif line != f"ready {directory.name}\n":
                 raise ValueError("adapter not ready")
             authorize()
             raw, _ = child.communicate(f"{command} {directory.name}\n", timeout=90)
@@ -277,12 +284,17 @@ def capacity_owner(directory, owner):
             and receipt["request_id"] == owner["request_id"] and receipt["release_id"] == owner["release_id"])
 
 
-def execute(ctx, plan, request, *, retire=False):
+def execute(ctx, plan, request, *, retire=False, generation=None, zone=None):
     from jobs import runner_ops
     from release import engine, empty_host
     state.identifier(plan)
     state.identifier(request)
     with state.locked(ctx.directory) as check_lock:
+        if generation is not None or zone is not None:
+            from release import native_delivery
+            if retire or not generation or not zone:
+                raise ValueError("both management coordinates required for Native delivery")
+            return native_delivery.publish(ctx, generation, zone, plan, request, check_lock)
         record = lifecycle.current(ctx)
         base = ctx.directory / record["id"]
         if "delegated" in record and not retire and "rehearsal" not in record:

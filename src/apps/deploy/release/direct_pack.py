@@ -1,12 +1,33 @@
 """Send a single create-only upload session over the verified IAP management channel."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
-from release import candidate, image_import, images, runner_clients, state
+from infra import isolation
+from release import candidate, image_import, images, managed_network, plan, runner_clients, state
+from release.mac_cloud import Cloud
+
+
+def publisher_host(project, zone, generation):
+    if project != isolation.PROJECT:
+        raise ValueError("unexpected management project")
+    cloud = Cloud(runner_clients.access_token(), region="us-east5")
+    instance = managed_network.host(cloud, zone, generation)
+    candidate.match("[1-9][0-9]*", instance)
+    base = f"{cloud.compute}/zones/{zone}"
+    disks = []
+    for name, size in (("ultra-management", 20), ("ultra-management-work", 80)):
+        disk = cloud.get(f"{base}/disks/{name}", "id,sizeGb,type,users")
+        if (int(disk["sizeGb"]) != size or not disk["type"].endswith(f"/zones/{zone}/diskTypes/pd-balanced")
+                or len(disk["users"]) != 1 or not disk["users"][0].endswith(
+                    f"/projects/{project}/zones/{zone}/instances/ultra-management")):
+            raise ValueError("unexpected management disk")
+        disks.append(candidate.match("[1-9][0-9]*", disk["id"]))
+    return instance, disks
 
 
 def _session(bucket, name):
@@ -29,12 +50,22 @@ def _session(bucket, name):
 
 
 class ManagementJob:
-    def __init__(self, generation, job, project, bucket, tag):
+    def __init__(self, generation, job, project, bucket, tag, *, zone=None):
         self.generation = state.identifier(generation)
         self.job = state.identifier(job)
         self.project = candidate.match("[a-z][a-z0-9-]{4,28}[a-z0-9]", project)
         self.bucket = candidate.match("ultra-(?!mock-)[a-z0-9-]+", bucket)
         self.tag = candidate.match(candidate.TAG, tag)
+        if zone is not None:
+            self.zone = candidate.match("us-east5-[abc]", zone)
+            self.vm, disks = publisher_host(project, zone, generation)
+            data = json.loads(self._run("publisher"), object_pairs_hook=candidate.distinct)
+            expected = dict(status="VERIFIED", generation=generation, instance=self.vm, zone=zone,
+                            commit=os.environ["CP_OPS_COMMIT"], sha256=os.environ["CP_OPS_SHA256"],
+                            bucket_sha256=plan.digest(bucket), disks=disks)
+            if any(data[k] != v for k, v in expected.items()):
+                raise ValueError("management publisher mismatch")
+            return
         receipt = Path.home() / ".boxlite-cpctrl" / "management" / (self.generation + ".json")
         if receipt.resolve() != receipt or receipt.stat().st_mode & 0o077:
             raise ValueError("expected private management receipt")
@@ -47,11 +78,14 @@ class ManagementJob:
 
     def _run(self, action, payload=None):
         command = f"sudo -n /usr/local/bin/cp-pack-job {self.generation} {self.vm} {action} {self.job}"
+        if action == "publisher":
+            command = "sudo -n -u cpctrl -H /usr/local/bin/cpctrl --output json env publisher ultra"
         # Session URLs are bearer capabilities. Keep them off argv, logs and disk.
         result = subprocess.run(
             ["gcloud", "compute", "ssh", "ultra-management", "--quiet", "--project", self.project,
              "--zone", self.zone, "--tunnel-through-iap", "--strict-host-key-checking=yes",
-             "--command", command, "--", "-T", "-o", "BatchMode=yes", "-o", f"HostKeyAlias=compute.{self.vm}"],
+             "--command", command, "--", "-T", "-o", "BatchMode=yes", "-o", "ForwardAgent=no",
+             "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", f"HostKeyAlias=compute.{self.vm}"],
             input=json.dumps(payload).encode() if payload else b"", stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, timeout=1800)
         if result.returncode or not 0 < len(result.stdout) <= 65536:
