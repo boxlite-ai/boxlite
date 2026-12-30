@@ -143,7 +143,24 @@ def invoke(args):
     from cpctrl.cli import execute
     with session(args) as (ctx, instance):
         if args.command == "env":
+            if args.verb == "publisher":
+                with state.locked(ctx.directory) as fence:
+                    record = lifecycle.current(ctx)
+                    if record["phase"] != "ready" or (ctx.directory / "active.json").exists():
+                        raise ValueError("idle attached generation required")
+                    lifecycle.Cloud(lifecycle.token()).check_network(record["id"], record["network"])
+                    disks = [candidate.match("[1-9][0-9]*", os.environ["CP_MANAGEMENT_" + role + "_ID"])
+                             for role in ("BOOT", "WORK")]
+                    if (disks[0] == disks[1] or metadata("instance/attributes/cp-pack-generation") != record["id"]
+                            or metadata("instance/disks/1/device-name") != "ultra-management-work"):
+                        raise ValueError("management disks or generation changed")
+                    fence()
+                    return dict(status="VERIFIED", generation=record["id"], instance=instance, disks=disks,
+                                zone=metadata("instance/zone").split("/")[-1], commit=ctx.tool["commit"],
+                                sha256=ctx.tool["sha256"], bucket_sha256=plan.digest(record["bucket"]))
             if args.verb == "deliver":
+                if args.management_generation is not None or args.management_zone is not None:
+                    raise ValueError("management coordinates belong on the workstation")
                 from release import native_delivery
                 return native_delivery.witness(ctx, args.plan_id, args.request_id)
             if args.verb == "import-network":

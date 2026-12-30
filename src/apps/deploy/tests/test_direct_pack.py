@@ -1,6 +1,7 @@
 """Cloud upload sessions are confined to the approved job, object and generation."""
 import hashlib
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -83,3 +84,21 @@ class Transfer(TestCase):
             direct_pack.ManagementJob(generation, job, "example-other", bucket, tag)
         with self.assertRaises(ValueError):
             self.link.transfer(self.uri.replace(tag, "manual-v2.0.0"), b"", "a"*64)
+
+    def test_shared_transfer_checks_remote_generation_and_tool_without_local_receipt(self):
+        generation, job, project, bucket, tag = self.args
+        (Path.home() / ".boxlite-cpctrl/management" / (generation + ".json")).unlink()
+        zone = "us-east5-a"
+        with patch.dict(os.environ, CP_OPS_COMMIT="c"*40, CP_OPS_SHA256="d"*64), patch.object(
+                direct_pack, "publisher_host", return_value=("91", ["2", "3"])), patch.object(
+                direct_pack.subprocess, "run") as run:
+            expected = dict(status="VERIFIED", generation=generation, instance="91", zone=zone,
+                            commit="c"*40, sha256="d"*64, bucket_sha256=direct_pack.plan.digest(bucket), disks=["2", "3"])
+            run.return_value = SimpleNamespace(returncode=0, stdout=json.dumps(expected).encode())
+            link = direct_pack.ManagementJob(*self.args, zone=zone)
+            self.assertEqual(link.vm, "91")
+            self.assertIn("env publisher ultra", str(run.call_args.args))
+            for field in expected:
+                run.return_value.stdout = json.dumps(dict(expected, **{field: "wrong"})).encode()
+                with self.assertRaises(ValueError):
+                    direct_pack.ManagementJob(*self.args, zone=zone)

@@ -89,8 +89,9 @@ Omit `--pack-sha256` on legacy hosts. Use the full
 commit SHA. Allow outbound HTTPS to Ubuntu, the Google Cloud SDK repository,
 PyPI and Pulumi's CLI and provider downloads. The installer runs after
 `cloud-init`, installs the signed packages and exact SDK versions, and
-verifies the isolated launch before publishing the symlink. Keep the same
-tools while a generation is active.
+verifies the isolated launch before publishing the symlink. For shared
+publishing include `--disk-ids "$BOOT_ID" "$WORK_ID"` with the numeric
+IDs checked during provisioning.
 
 ```bash
 cloud-init status --wait
@@ -100,6 +101,17 @@ sudo /usr/bin/python3 -IB install.py --source "$HOME/cp-management" \
   --pulumi-sha256 "$PULUMI_SHA256" --bucket "$CP_RELEASE_BUCKET" --apply
 sudo -n -u cpctrl -H /usr/local/bin/cpctrl --help
 ```
+
+For an attached, idle shared host use the current manifest digest in
+`--upgrade-from` in place of `--pulumi-sha256`. Supply both disk IDs and
+the verified pack script. Check for unresolved operations first. The
+installer holds the exclusive host lock, checks the handoff, both launcher
+targets and the existing bucket, and requires unchanged SDK versions.
+It copies the private region configuration and reuses the installed
+Python and Pulumi directories. Keep their original release directory.
+Check both links after a switch or interruption. To revert an idle host,
+restore both links to the original verified launcher under the same
+exclusive `pack.lock`. Recreate plans with the installed tool.
 
 Before deploying components, provision private configuration files with
 owner `root:cpctrl` and mode `0640`. The region config belongs at
@@ -143,6 +155,21 @@ The engine records the planner UID, executing UID, phase, component, action,
 tag and manifest digest in the private audit record. Check the final receipt
 for the outcome. An attempt alone does not prove success.
 
+### Publishing from another workstation
+
+The management VM owns the attached generation and the delivery journal.
+Each publisher uses a personal Google login, an individual OS Login session
+and the same verified tool archive as the VM. The workstation can check a
+generation without importing a Pulumi checkpoint or a host creation receipt.
+Only the original network owner can return the network or remove the VM.
+
+Before packing, check the VM and both numeric disk IDs against the approved
+inventory. Use `operate env publisher ultra` to verify the attached generation
+and network. Compare the returned generation, instance, zone, commit and
+archive digest with the release inputs. Use `--management-zone "$ZONE"`
+with direct publication to repeat the check over strict IAP SSH.
+Keep the original receipt path for initial provisioning before handoff.
+
 ## Offline disk assembly
 
 Use the approved tool bundle for the entire operation. The workstation
@@ -156,6 +183,13 @@ as the separate `cppack` user inside an isolated network namespace. The job
 has no access to the metadata service, managed configuration or deployment
 state. It uses guestfish with software emulation. A host lock excludes
 concurrent deployment while each packing operation runs.
+
+For an attached generation, obtain `VM_ID` from `operate env publisher ultra`
+and verify the two disk IDs against GCE. Before handoff only, use
+`manager verify --apply` and the VM ID from the provisioning receipt.
+Pack attempts are logged with the audit login UID and job ID in
+`/var/lib/boxlite-management/pack-audit.jsonl`. Check the job receipt for
+the result.
 
 After approval, run the following on the Mac. Use a fresh private directory
 for `INPUT`. Place the clean raw disk at `base.raw`, the reviewed manual
@@ -174,12 +208,13 @@ This cache contains no guest Box images or per-host credentials.
 ```bash
 set -euo pipefail
 umask 077
-manager verify --apply
-VM_ID=$(jq -er '.vm | select(test("^[0-9]+$"))' "$HOME/.boxlite-cpctrl/management/$GENERATION.json")
+test -n "$VM_ID"
 JOB_UUID=$(uuidgen | tr '[:upper:]' '[:lower:]')
 pack_remote() {
     gcloud compute ssh ultra-management --project="$CP_ULTRA_PROJECT" --zone="$ZONE" \
-      --tunnel-through-iap --command="sudo -n /usr/local/bin/cp-pack-job $GENERATION $VM_ID $*" -- -T
+      --tunnel-through-iap --strict-host-key-checking=yes \
+      --command="sudo -n /usr/local/bin/cp-pack-job $GENERATION $VM_ID $*" \
+      -- -T -o BatchMode=yes -o ForwardAgent=no -o "HostKeyAlias=compute.$VM_ID"
 }
 # First use only, after separately verifying the new 80 GB work disk.
 # pack_remote prepare initializes its ext4 filesystem.
@@ -201,7 +236,8 @@ PACK_SHA256=$(jq -er '.sha256 | select(test("^[a-f0-9]{64}$"))' "$PRIVATE/$JOB_U
 
 ### Direct transfer for a release reusing a verified data image
 
-Use `--pack-job "$JOB_UUID" --management-generation "$GENERATION"
+For an attached generation use `--pack-job "$JOB_UUID" --management-generation "$GENERATION"
+--management-zone "$ZONE"
 --pack-sha256 "$PACK_SHA256"` with `cpctrl --env ultra release publish`
 on the Mac. Run with `--preflight` first. The original host key must already
 be trusted. Preflight reads the small assembly receipt over IAP and checks
@@ -347,10 +383,10 @@ Neither this command nor the installer grants project-level permissions.
 Real retirement still requires the controller's complete API, heartbeat,
 ledger, stop ownership and VM evidence.
 
-### Delegate one Native Runner insert to the original Mac
+### Delegate one Native Runner insert to an authorized publisher
 
-Use this path only for an initialized ultra generation whose network the
-original Mac delegated to this management VM. Keep the same verified
+Use this path only for an initialized ultra generation attached to this
+management VM. Keep the same verified
 `cpctrl.tar.gz` on both machines and the same private `CP_RELEASE_BUCKET`.
 Install the workstation IAM launcher with the reviewed `ultra_probe` build
 from that commit. The launcher pins the probe digest. Verify the management
@@ -371,20 +407,22 @@ SSH host key separately before using strict host key checking over IAP.
   placements in us-east5 with 100/640 GiB Hyperdisks and a pool limit
   of at most four are accepted. Observe mode cannot issue new inserts.
 
-On the original Mac, use both identifiers from one live Autoscaler create
+On the publisher's Mac, use both identifiers from one live Autoscaler create
 plan. The management host checks the current pool pointer, deployment,
 leader and generation while holding the environment lock.
 
 ```sh
-cpctrl env deliver ultra --plan-id "$PLAN_ID" --request-id "$REQUEST_ID"
+cpctrl env deliver ultra --plan-id "$PLAN_ID" --request-id "$REQUEST_ID" \
+  --management-zone "$ZONE" --management-generation "$GENERATION"
 ```
 
-Retain both machines' private state. An interrupted request can only be
-reconciled with the same identifiers and OS Login identity. A durable
-management claim prevents resubmission even if the Mac loses its local
-receipt. If the claim itself was not acknowledged, stop and reconcile the
-cloud operation and controller state independently. Never clear either
-claim to retry. A verified delivery covers the VM, labels and both disk
+The network owner can omit both management arguments when using the original
+delegated generation. Before granting one insert the VM records the plan,
+request, batch digest, adapter fingerprint and submitting UID under the
+environment lock. A second publisher can use the same IDs to reconcile a
+claimed insert. The adapter checks the operation and exact VM before labeling.
+An unconfirmed claim without a matching operation stays unresolved. Never
+clear a claim to retry. A verified delivery covers the VM, labels and both disk
 identities. Wait for controller confirmation of registration and
 readiness before using the capacity. The mock retirement command rejects
 Native hosts.

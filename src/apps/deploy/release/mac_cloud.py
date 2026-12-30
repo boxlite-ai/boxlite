@@ -50,11 +50,11 @@ def verify_permissions(token, modules, *, creating=False, cleanup=False):
 
 
 class Cloud:
-    def __init__(self, token):
+    def __init__(self, token, *, region=None):
         self.token = token
         self.project = f"projects/{isolation.PROJECT}"
         self.compute = f"https://compute.googleapis.com/compute/v1/{self.project}"
-        self.region = os.environ["CP_REGION"]
+        self.region = region or os.environ["CP_REGION"]
         self.regional = f"{self.compute}/regions/{self.region}"
 
     def get(self, url, fields):

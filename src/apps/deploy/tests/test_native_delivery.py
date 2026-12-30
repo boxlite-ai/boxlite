@@ -175,6 +175,7 @@ class Native(TestCase):
             self.assertEqual(args[-1], self.batch["candidate"]["zone"])
             return self.batch
         if command == "submit":
+            (directory / "fingerprint").write_text("ab"*32)
             authorize()
             self.assertTrue(self.claim.exists())
             self.ops.append(command)
@@ -199,6 +200,31 @@ class Native(TestCase):
         self.assertEqual(self.dispatch(self.grant)["status"], "VERIFIED")
         self.assertEqual(self.ops, ["submit", "label"])
         self.assertEqual(state.read(self.local / self.request / "confirmed")["host"], "1")
+
+    def test_shared_claim_blocks_replay_conflicts_and_other_unresolved_plans(self):
+        path = self.root / "native-claims" / self.request
+        path.parent.mkdir()
+        command = dict(claim=run.digest([self.observed, self.decision]), fingerprint="ab"*32)
+        native.respond(command, self.observed, self.decision, path, 10)
+        with self.assertRaises(ValueError):
+            native.respond(command, self.observed, self.decision, path, 11)
+        observed = native.respond("observe", self.observed, self.decision, path, 11)
+        self.assertFalse(observed["decision"]["fresh"])
+        self.assertEqual(observed["claim"]["operator"], 10)
+        directory = self.local / self.request
+        native.restore(directory, self.cloud, self.batch, observed["claim"])
+        marker = directory / f".{self.request}.submitted"
+        self.assertEqual(marker.read_bytes(), bytes.fromhex(command["fingerprint"]))
+        marker.write_bytes(b"wrong")
+        with self.assertRaises(ValueError):
+            native.restore(directory, self.cloud, self.batch, observed["claim"])
+        other = dict(self.batch, request_id=str(uuid.uuid4()))
+        for pattern in ("duplicate", "unresolved"):
+            decision = dict(self.decision, batch=other)
+            command["claim"] = run.digest([self.observed, decision])
+            with self.assertRaisesRegex(ValueError, pattern):
+                native.respond(command, self.observed, decision, path.parent / other["request_id"], 11)
+            other["plan_id"] = str(uuid.uuid4())
 
     def test_stale_grant_and_lost_management_ack_never_submit(self):
         def stale(observed, decision):
@@ -257,6 +283,12 @@ class Native(TestCase):
         self.assertEqual(guest.writes, [])
 
     def test_original_mac_and_management_host_share_one_claim_over_duplex_channel(self):
+        self.duplex(shared=False)
+
+    def test_fresh_workstations_reconcile_one_insert_across_login_uids(self):
+        self.duplex(shared=True)
+
+    def duplex(self, *, shared):
         generation = str(uuid.uuid4())
         tool = dict(commit="a"*40, sha256="b"*64)
         mac = SimpleNamespace(directory=self.local, tool=tool)
@@ -307,9 +339,35 @@ class Native(TestCase):
         self.enterContext(patch.object(delivery, "probe", side_effect=self.probe))
         self.enterContext(patch.object(native.subprocess, "Popen", side_effect=channel))
         self.claim = manager.directory / generation / "native-claims" / self.request
-        self.assertEqual(delivery.execute(mac, self.plan, self.request)["status"], "UNKNOWN")
+        kwargs = {}
+        if shared:
+            kwargs = dict(generation=generation, zone="us-east5-b")
+            cloud = Mock()
+            cloud.check_network.return_value = network
+            self.enterContext(patch.object(native.lifecycle, "Cloud", return_value=cloud))
+            self.enterContext(patch.object(native.lifecycle, "token", return_value="test"))
+            (mac.directory / generation).rmdir()
+            with state.locked(mac.directory), self.assertRaises(BlockingIOError):
+                delivery.execute(mac, self.plan, self.request, **kwargs)
+            with self.assertRaises(ValueError):
+                delivery.execute(mac, self.plan, self.request, generation=generation)
+        self.assertEqual(delivery.execute(mac, self.plan, self.request, **kwargs)["status"], "UNKNOWN")
         self.assertEqual(state.read(self.claim)["operator"], manager.operator_uid)
-        self.assertEqual(delivery.execute(mac, self.plan, self.request)["status"], "VERIFIED")
+        if shared:
+            manager.operator_uid = 13
+            mac.directory = self.root / "other"
+            mac.directory.mkdir()
+        self.assertEqual(delivery.execute(mac, self.plan, self.request, **kwargs)["status"], "VERIFIED")
+        if shared:
+            self.assertEqual(state.read(self.claim)["operator"], 12)
+            proof = state.read(manager.directory / generation / "native-confirmed" / self.request)
+            self.assertEqual(proof["operator"], 13)
+            attempts = manager.directory / generation / "native-attempts"
+            self.assertEqual(sorted(state.read(p)["operator"] for p in attempts.iterdir()), [12, 13])
+            self.assertEqual(proof["machine"]["native_sha256"], self.batch["native"]["runtime"])
+            self.assertFalse((mac.directory / "environment.json").exists())
+            self.assertEqual(self.ops, ["submit", "label"])
+            return
         machine = mac.directory / generation / "native-deliveries" / self.request / "machine"
         self.assertEqual(state.read(machine)["native_sha256"], self.batch["native"]["runtime"])
         self.assertEqual(self.ops, ["submit", "label"])

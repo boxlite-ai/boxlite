@@ -43,7 +43,7 @@ def parser():
             cert.add_argument("--trust-pub-sha256", required=True, help="approved SHA256 of trust.pub")
     lifecycle = commands.add_parser("env").add_subparsers(dest="verb", required=True)
     for verb in ("create", "destroy", "test", "status", "preview", "recover", "deliver", "retire-mock",
-                 "export-network", "import-network", "reclaim-network"):
+                 "export-network", "import-network", "reclaim-network", "publisher"):
         env = lifecycle.add_parser(verb, allow_abbrev=False)
         env.add_argument("environment", choices=["ultra"])
         if verb == "export-network":
@@ -59,6 +59,9 @@ def parser():
         if verb in ("deliver", "retire-mock"):
             env.add_argument("--plan-id", required=True)
             env.add_argument("--request-id", required=True)
+        if verb == "deliver":
+            env.add_argument("--management-zone")
+            env.add_argument("--management-generation")
         if verb == "recover":
             recovery = env.add_mutually_exclusive_group()
             recovery.add_argument("--complete-telemetry", action="store_true",
@@ -124,6 +127,7 @@ def parser():
     source.add_argument("--packed-dir", type=Path, help="verified offline pack from the ultra management VM")
     source.add_argument("--pack-job", help="transfer this verified management job directly to the private bucket")
     publish.add_argument("--management-generation", help="verified management generation for --pack-job")
+    publish.add_argument("--management-zone", help="check the attached management VM over IAP")
     publish.add_argument("--pack-sha256", help="independent SHA-256 returned by the authenticated pack job")
     checks = publish.add_mutually_exclusive_group()
     checks.add_argument("--check-only", action="store_true", help="validate pinned files offline without uploads")
@@ -261,6 +265,8 @@ def invoke(args):
                 from release import lifecycle
                 stack.callback(isolation.writer.reset, isolation.writer.set(ctx.actor))
                 if args.command == "env":
+                    if args.verb == "publisher":
+                        raise ValueError("use the management launcher")
                     if args.verb in ("export-network", "reclaim-network"):
                         from release import managed_network
                         return managed_network.transfer(ctx, getattr(args, "zone", None))
@@ -269,7 +275,9 @@ def invoke(args):
                         return checks.execute(ctx, args.check, args.jobs or 4, args.plan_sizing)
                     if args.verb in ("deliver", "retire-mock"):
                         from release import delivery
-                        return delivery.execute(ctx, args.plan_id, args.request_id, retire=args.verb == "retire-mock")
+                        return delivery.execute(ctx, args.plan_id, args.request_id, retire=args.verb == "retire-mock",
+                                                generation=getattr(args, "management_generation", None),
+                                                zone=getattr(args, "management_zone", None))
                     return lifecycle.manage(ctx, args.verb, getattr(args, "module", None),
                                             workers=getattr(args, "jobs", None) or 4,
                                             rehearsal_release=getattr(args, "rehearsal_release", None),

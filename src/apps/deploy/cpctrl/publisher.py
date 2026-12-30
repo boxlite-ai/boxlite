@@ -235,6 +235,7 @@ def run(args):
             return disk_pack.assemble(programs["runner"], args.output_dir, spec, tag, sha)
     direct = getattr(args, "pack_job", None)
     generation = getattr(args, "management_generation", None)
+    zone = getattr(args, "management_zone", None)
     reuse = getattr(args, "base_version", None)
     if (reuse is None) != (getattr(args, "base_sha256", None) is None):
         raise ValueError("supply both base version and digest")
@@ -244,6 +245,7 @@ def run(args):
         if reuse == tag or args.check_only:
             raise ValueError("use a distinct base version and --preflight for host reuse")
     if ((direct is None) != (generation is None)
+            or (zone is not None and direct is None)
             or (direct is not None and (args.check_only or args.packed_dir is not None))
             or (direct is None and args.packed_dir is None) != (args.pack_sha256 is None)):
         raise ValueError("supply a pack source and independent digest, use preflight for remote jobs")
@@ -260,7 +262,7 @@ def run(args):
         remote = None
         if direct is not None:
             from release.direct_pack import ManagementJob
-            remote = ManagementJob(generation, direct, candidate.ULTRA_PROJECT, bucket, tag)
+            remote = ManagementJob(generation, direct, candidate.ULTRA_PROJECT, bucket, tag, zone=zone)
         packed = (disk_pack.verify(args.packed_dir, args.pack_sha256, Path(tmp), spec, tag, sha, remote=remote)
                   if args.pack_sha256 is not None else None)
         if args.check_only:

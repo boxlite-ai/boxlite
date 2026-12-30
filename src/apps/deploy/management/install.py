@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 ROOT = Path("/opt/boxlite-management")
@@ -133,12 +134,73 @@ def environment(root, pins, defaults):
                 PATH=f"{root}/venv/bin:{root}/pulumi:{BASE}", CP_STATE_ROOT=str(STATE), **pins, **defaults)
 
 
+def attached(generation, instance, project, bucket):
+    directory = STATE / "ultra"
+    path = directory / "environment.json"
+    require(path.resolve() == path and not (directory / "active.json").exists())
+    record = json.loads(path.read_bytes())
+    host = hashlib.sha256(instance.encode("ascii")).hexdigest()
+    network = json.dumps(record["network"], sort_keys=True, separators=(",", ":")).encode()
+    require(record["id"] == generation and record["environment"] == "ultra"
+            and record["project"] == project and record["region"] == "us-east5"
+            and record["phase"] == "ready" and record["bucket"] == bucket
+            and record["owner"] == "management-" + host
+            and record["handoff"] == dict(stage="attached", generation=generation, host=host,
+                                          network=hashlib.sha256(network).hexdigest()))
+
+
+def reuse(root, previous, deps, pins, scope):
+    """Reuse only matching, root-controlled dependencies under the exclusive host lock."""
+    require(re.fullmatch("[0-9a-f]{64}", previous))
+    old = ROOT / previous
+    require(old.resolve() == old and LAUNCH.resolve(strict=True) == PACK.resolve(strict=True) == old / "cpctrl")
+    before = json.loads((old / "pins.json").read_bytes())
+    require(before["CP_MANAGEMENT_SHA256"] == previous and all(
+        before.get(key, pins[key]) == pins[key] for key in ("CP_MANAGEMENT_BOOT_ID", "CP_MANAGEMENT_WORK_ID")))
+    require(before["CP_RELEASE_BUCKET"] == pins["CP_RELEASE_BUCKET"])
+    attached(metadata("instance/attributes/cp-pack-generation"), metadata("instance/id"),
+             scope["CP_ULTRA_PROJECT"], before["CP_RELEASE_BUCKET"])
+    require(json.loads((old / "target/cp-ops/ops.json").read_bytes())["dependencies"] == deps)
+    for name in ("venv", "pulumi"):
+        source = (old / name).resolve(strict=True)
+        require(source.is_relative_to(ROOT) and source.stat().st_uid == 0 and not source.stat().st_mode & 0o022)
+        (root / name).symlink_to(source)
+    config = old / "apps/infra/.mstage.config.json"
+    info = config.lstat()
+    require(config.resolve() == config and info.st_uid == 0 and not info.st_mode & 0o027)
+    dest = root / config.relative_to(old)
+    with os.fdopen(os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
+        stream.write(config.read_bytes())
+        os.fchown(stream.fileno(), 0, info.st_gid)
+        os.fchmod(stream.fileno(), 0o640)
+
+
+def activate(root, packing):
+    previous = LAUNCH.readlink() if LAUNCH.is_symlink() else None
+    def switch(link, target):
+        staged = link.with_suffix(".next")
+        staged.symlink_to(target)
+        staged.replace(link)
+    switch(LAUNCH, root / "cpctrl")
+    if packing:
+        try:
+            switch(PACK, root / "cpctrl")
+        except Exception:
+            if previous is None:
+                LAUNCH.unlink()
+            else:
+                switch(LAUNCH, previous)
+            raise
+
+
 def install():
     parser = argparse.ArgumentParser()
     parser.add_argument("--source", type=Path, required=True, help="Local CI output directory")
     parser.add_argument("--commit", required=True)
     parser.add_argument("--sha256", required=True)
-    parser.add_argument("--pulumi-sha256", required=True)
+    parser.add_argument("--pulumi-sha256")
+    parser.add_argument("--upgrade-from", help="Current manifest SHA-256 on an idle shared management VM")
+    parser.add_argument("--disk-ids", nargs=2, metavar=("BOOT", "WORK"))
     parser.add_argument("--bucket", required=True)
     parser.add_argument("--pack-sha256", help="Install the checked sibling pack.py on a shared host")
     parser.add_argument("--apply", action="store_true")
@@ -146,7 +208,10 @@ def install():
     if args.pack_sha256:
         pack = checked(Path(__file__).with_name("pack.py").read_bytes(), args.pack_sha256)
     require(re.fullmatch("ultra-(?!mock-)[a-z0-9-]{1,56}[a-z0-9]", args.bucket)
-            and re.fullmatch("[a-f0-9]{64}", args.pulumi_sha256))
+            and (args.upgrade_from or re.fullmatch("[a-f0-9]{64}", args.pulumi_sha256 or "")))
+    if args.disk_ids:
+        require(args.pack_sha256 and len(set(args.disk_ids)) == 2
+                and all(re.fullmatch("[1-9][0-9]{0,19}", v) for v in args.disk_ids))
     if not args.apply:
         print("Preview only. Install verified management tools and configure the ultra launcher.")
         return
@@ -157,7 +222,11 @@ def install():
     os.environ.update(PATH=BASE, HOME="/root", DEBIAN_FRONTEND="noninteractive")
     ROOT.mkdir(mode=0o755, exist_ok=True)
     require(ROOT.resolve() == ROOT and ROOT.stat().st_uid == 0 and not ROOT.stat().st_mode & 0o022)
-    require(not (STATE / "ultra/environment.json").exists())
+    if args.upgrade_from:
+        require(args.disk_ids and (STATE / "ultra/environment.json").is_file())
+        host_lock(True)
+    else:
+        require(not (STATE / "ultra/environment.json").exists())
     root = ROOT / args.sha256
     require(re.fullmatch("[a-f0-9]{64}", args.sha256))
     root.mkdir(mode=0o755)
@@ -165,8 +234,13 @@ def install():
         deps, pins = stage(root, args.source, args.sha256, args.commit)
         pins.update(CP_RELEASE_BUCKET=args.bucket)
         (root / "apps/infra").mkdir(parents=True)
-        system_tools()
-        tools(root, deps, args.pulumi_sha256)
+        if args.disk_ids:
+            pins.update(CP_MANAGEMENT_BOOT_ID=args.disk_ids[0], CP_MANAGEMENT_WORK_ID=args.disk_ids[1])
+        if args.upgrade_from:
+            reuse(root, args.upgrade_from, deps, pins, scope)
+        else:
+            system_tools()
+            tools(root, deps, args.pulumi_sha256)
         if not STATE.exists():
             invoke("useradd", "--system", "--user-group", "--no-create-home", "--home-dir", STATE / "home",
                    "--shell", "/usr/sbin/nologin", "cpctrl")
@@ -177,11 +251,12 @@ def install():
         account = pwd.getpwnam("cpctrl")
         require(STATE.resolve() == STATE and STATE.stat().st_uid == 0 and not STATE.stat().st_mode & 0o022)
         if args.pack_sha256:
-            LOCK.touch(mode=0o644)
             (root / "pack.py").write_bytes(pack)
-            runpy.run_path(str(root / "pack.py"))["tools"](invoke)
+            if not args.upgrade_from:
+                LOCK.touch(mode=0o644)
+                runpy.run_path(str(root / "pack.py"))["tools"](invoke)
         env = environment(root, pins, scope)
-        for name in ("gcp", "random", "kubernetes"):
+        for name in (() if args.upgrade_from else ("gcp", "random", "kubernetes")):
             invoke(root / "pulumi/pulumi", "plugin", "install", "resource", name, "v" + deps["pulumi-" + name],
                    env=env, user=account.pw_uid, group=account.pw_gid, extra_groups=[])
         for command in (["python3", "-IB", "src/apps/ci/ops_bundle.py", "verify"],
@@ -190,15 +265,10 @@ def install():
         (root / "pins.json").write_text(json.dumps(pins))
         shutil.copyfile(__file__, root / "cpctrl")
         (root / "cpctrl").chmod(0o755)
-        link = LAUNCH.with_suffix(".next")
-        link.symlink_to(root / "cpctrl")
-        link.replace(LAUNCH)
-        if args.pack_sha256:
-            link = PACK.with_suffix(".next")
-            link.symlink_to(root / "cpctrl")
-            link.replace(PACK)
+        activate(root, args.pack_sha256)
     except Exception:
-        shutil.rmtree(root)
+        if root / "cpctrl" not in (LAUNCH.resolve(), PACK.resolve()):
+            shutil.rmtree(root)
         raise
     print("Verified management installation")
 
@@ -217,6 +287,18 @@ def host_lock(exclusive):
         raise
 
 
+def audit_pack(root, args):
+    uid = Path("/proc/self/loginuid").read_text().strip()
+    require(uid.isdecimal() and 0 < int(uid) < 2**32 - 1 and str(int(uid)) == uid)
+    event = dict(time_ns=time.time_ns(), operator_uid=int(uid), package=root.name,
+                 generation=args.generation, instance=args.instance, action=args.action, job=args.job)
+    flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW
+    with os.fdopen(os.open(STATE / "pack-audit.jsonl", flags, 0o600), "a") as stream:
+        stream.write(json.dumps(event) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
 def launch(*, packing=False):
     os.umask(0o077)
     require(os.getuid() == (0 if packing else pwd.getpwnam("cpctrl").pw_uid))
@@ -229,7 +311,13 @@ def launch(*, packing=False):
         require(PACK.resolve() == LAUNCH.resolve())
         os.environ.clear()
         os.environ.update(PATH=BASE, HOME="/root", LANG="C.UTF-8")
-        return runpy.run_path(str(root / "pack.py"))["run"](root, pins, context(), metadata)
+        scope = context()
+        if (STATE / "ultra/environment.json").exists():
+            generation = metadata("instance/attributes/cp-pack-generation")
+            instance = metadata("instance/id")
+            attached(generation, instance, scope["CP_ULTRA_PROJECT"], pins["CP_RELEASE_BUCKET"])
+        return runpy.run_path(str(root / "pack.py"))["run"](
+            root, pins, scope, metadata, audit=lambda args: audit_pack(root, args))
     env = environment(root, pins, context())
     if CONFIG.exists():
         info = CONFIG.lstat()

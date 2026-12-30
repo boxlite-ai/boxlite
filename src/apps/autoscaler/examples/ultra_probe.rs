@@ -176,7 +176,13 @@ fn fence(b: &Batch, action: &str, native: bool) -> Result<()> {
         };
     }
     use std::io;
-    println!("ready {}", b.request_id);
+    if native && action == "submit" {
+        // The witness persists the adapter's exact marker before granting POST.
+        let digest = Sha256::digest(serde_json::to_vec(b)?);
+        println!("ready {} {digest:x}", b.request_id);
+    } else {
+        println!("ready {}", b.request_id);
+    }
     io::stdout().flush()?;
     let mut line = String::new();
     io::stdin().read_line(&mut line)?;

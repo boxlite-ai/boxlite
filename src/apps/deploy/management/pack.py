@@ -380,7 +380,7 @@ def drop(account):
     os.setuid(account.pw_uid)
 
 
-def run(root, pins, context, metadata):
+def run(root, pins, context, metadata, *, audit=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("generation")
     parser.add_argument("instance")
@@ -399,6 +399,8 @@ def run(root, pins, context, metadata):
     else:
         require((prepare and args.job is None) or
                 (not prepare and args.job and str(uuid.UUID(args.job)) == args.job))
+    if audit:
+        audit(args)
     mount(args.generation, prepare)
     account = pwd.getpwnam(ACCOUNT)
     require(account.pw_uid > 0 and account.pw_gid > 0)
