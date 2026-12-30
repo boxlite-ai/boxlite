@@ -1097,7 +1097,9 @@ TCP connection per concurrent request, and each connection pays DNS, TCP and TLS
 request reaches the API. In the [first Stage run with `fetch`](https://github.com/boxlite-ai/boxlite/actions/runs/52625931125)
 the per-box times spread from 618 to 1793 ms, while a local run of the same case shows `fetch`
 opening 100 connections for 100 requests where the pool opens one. An API that does not negotiate
-HTTP/2, or a plain `http://` URL, goes through `fetch` as before. See
+HTTP/2, or a plain `http://` URL, goes through `fetch` as before. A request whose session died
+before the request was sent, or that the server refused before processing it, is sent once more;
+a request that may have reached the API is never replayed. See
 [Client transport](../../docs/reference/README.md#client-transport).
 
 If ComputeSDK changes its case, update the script and the commit linked here and in it by hand.

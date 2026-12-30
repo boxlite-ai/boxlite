@@ -26,7 +26,14 @@ const step = (name: string) => {
 const caseUrl = new URL('apps/e2e/computesdk/tti.mjs', root)
 type Reply = [status: number, body?: unknown, delayMs?: number]
 type Call = { method: string; path: string; body: any; key?: string }
-type Tls = { key: Buffer; cert: Buffer; certPath: string; http1Only?: boolean }
+type Tls = {
+  key: Buffer
+  cert: Buffer
+  certPath: string
+  http1Only?: boolean
+  maxConcurrentStreams?: number
+  dropFirstConnection?: boolean
+}
 type Handler = (
   request: http2.Http2ServerRequest | import('node:http').IncomingMessage,
   response: http2.Http2ServerResponse | import('node:http').ServerResponse,
@@ -115,8 +122,27 @@ const runCase = async (
   const server = tls
     ? tls.http1Only
       ? https.createServer({ key: tls.key, cert: tls.cert, ALPNProtocols: ['http/1.1'] }, handler)
-      : http2.createSecureServer({ key: tls.key, cert: tls.cert }, handler).on('session', () => sessions++)
+      : http2
+          .createSecureServer(
+            {
+              key: tls.key,
+              cert: tls.cert,
+              ...(tls.maxConcurrentStreams && { settings: { maxConcurrentStreams: tls.maxConcurrentStreams } }),
+            },
+            handler,
+          )
+          .on('session', () => sessions++)
     : createServer(handler)
+  if (tls?.dropFirstConnection) {
+    let dropped = false
+    // The first TLS socket dies before its handshake: a dial that never carried a request.
+    server.on('connection', (socket) => {
+      if (!dropped) {
+        dropped = true
+        socket.destroy()
+      }
+    })
+  }
   const directory = mkdtempSync(join(tmpdir(), 'perf-cloud-'))
   try {
     await once(server.listen(0, '127.0.0.1'), 'listening')
@@ -211,6 +237,34 @@ test('an HTTPS API that speaks HTTP/2 receives the whole run on one session', as
     assert.deepEqual(protocols, ['2.0'])
     assert.equal(sessions, 1)
     assert.ok(calls.every(({ key }) => key === 'Bearer stage-key'))
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('a server that limits streams per session gets one more session per full one', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'perf-cloud-tls-'))
+  try {
+    const tls = { ...issueCertificate(directory), maxConcurrentStreams: 40 }
+    const { status, result, sessions } = await runCase(100, {}, tls)
+    assert.equal(status, 0)
+    assert.equal(result.boxes.length, 100)
+    // 100 creates over sessions of 40 streams: 40, 40 and 20.
+    assert.equal(sessions, 3)
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('a dial that dies before its handshake is retried once without repeating the request', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'perf-cloud-tls-'))
+  try {
+    const tls = { ...issueCertificate(directory), dropFirstConnection: true }
+    const { status, result, sessions, calls } = await runCase(100, {}, tls)
+    assert.equal(status, 0)
+    assert.equal(result.boxes.length, 100)
+    assert.equal(sessions, 1)
+    assert.equal(calls.filter(({ path }) => path === '/v1/me').length, 1)
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }

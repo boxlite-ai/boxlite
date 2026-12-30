@@ -8,11 +8,13 @@ import http2 from 'node:http2'
 import { createSecureContext } from 'node:tls'
 
 /** An idle session is destroyed after this long without a stream. */
-const IDLE_MS = 30_000
+const IDLE_MS = 120_000
 /** Happy Eyeballs: how long one address family may take before the other is tried. */
 const FAMILY_TIMEOUT_MS = 25
 /** Until the server's SETTINGS arrive, assume it accepts this many streams per session. */
 const DEFAULT_MAX_STREAMS = 100
+/** A stream that receives no frame for this long is cancelled; a sync exec may take 300 s. */
+const STREAM_TIMEOUT_MS = 310_000
 
 /**
  * One transport for `baseUrl`. `request` resolves to `{ status, ok, text }` or rejects with the
@@ -38,6 +40,9 @@ export function createTransport(baseUrl) {
   const sessions = []
   let unsupported = false
   let secureContext
+  // The smallest limit any session's SETTINGS announced; a session still dialing is assumed to
+  // have it, so the pool does not put more streams on it than the server is likely to accept.
+  let knownMaxStreams = DEFAULT_MAX_STREAMS
 
   const evict = (entry) => {
     clearTimeout(entry.idle)
@@ -57,13 +62,14 @@ export function createTransport(baseUrl) {
     const session = http2.connect(origin, {
       secureContext,
       autoSelectFamilyAttemptTimeout: FAMILY_TIMEOUT_MS,
-      settings: { enablePush: false },
+      settings: { enablePush: false, initialWindowSize: 1024 * 1024 },
     })
     // A session alone must not keep the script alive.
     session.unref()
-    const entry = { session, ready: false, inFlight: 0, maxStreams: DEFAULT_MAX_STREAMS, idle: undefined }
+    const entry = { session, ready: false, inFlight: 0, maxStreams: knownMaxStreams, idle: undefined }
     sessions.push(entry)
-    session.on('connect', () => {
+    session.on('connect', (_session, socket) => {
+      socket.setNoDelay(true)
       entry.ready = true
       // Over TLS Node offers only `h2` in ALPN, so a server that negotiates anything else, or
       // nothing, is one this transport cannot use.
@@ -76,6 +82,7 @@ export function createTransport(baseUrl) {
     session.on('remoteSettings', ({ maxConcurrentStreams }) => {
       if (Number.isFinite(maxConcurrentStreams) && maxConcurrentStreams >= 1) {
         entry.maxStreams = Math.min(maxConcurrentStreams, 1024)
+        knownMaxStreams = Math.min(knownMaxStreams, entry.maxStreams)
       }
     })
     session.on('goaway', () => evict(entry))
@@ -100,7 +107,20 @@ export function createTransport(baseUrl) {
     return best ?? open()
   }
 
-  async function request(method, path, options) {
+  /** Whether a failed request provably never left the runner, so replaying it is safe. */
+  const unsent = (entry, stream, error) => {
+    if (stream?.rstCode === http2.constants.NGHTTP2_REFUSED_STREAM) return true
+    if (stream) return error.code === 'ERR_HTTP2_STREAM_CANCEL' && stream.id === undefined
+    const code = error.code
+    // The session died before the stream existed, or was never connected.
+    return (
+      code === 'ERR_HTTP2_GOAWAY_SESSION' ||
+      code === 'ERR_HTTP2_INVALID_SESSION' ||
+      (!entry.ready && code !== 'ERR_SSL_TLSV1_ALERT_NO_APPLICATION_PROTOCOL')
+    )
+  }
+
+  async function request(method, path, options, allowRetry = true) {
     if (unsupported) return viaFetch(method, path, options)
     const entry = acquire()
     if (entry.inFlight === 0 && !entry.session.destroyed) {
@@ -108,12 +128,21 @@ export function createTransport(baseUrl) {
       entry.session.ref()
     }
     entry.inFlight++
+    let stream
     try {
-      return await send(entry, method, path, options)
+      return await send(entry, method, path, options, (opened) => (stream = opened))
     } catch (error) {
-      // The session failed before its handshake completed, so this stream never left the runner
-      // and fetch may send it instead.
-      if (unsupported || !entry.ready) return viaFetch(method, path, options)
+      // A request whose stream never got an ID, or that the server refused before processing,
+      // did not reach the API and is sent once more on a fresh session. A timed-out request may
+      // have reached it and is never replayed. A server without HTTP/2 goes through fetch.
+      if (error.timedOut) throw error
+      if (unsupported) return viaFetch(method, path, options)
+      if (allowRetry && unsent(entry, stream, error)) {
+        // The session stays open for the streams it still carries; the pool just stops using it.
+        evict(entry)
+        return request(method, path, options, false)
+      }
+      if (!entry.ready) return viaFetch(method, path, options)
       throw error
     } finally {
       entry.inFlight--
@@ -132,14 +161,16 @@ export function createTransport(baseUrl) {
   return { request, close }
 }
 
-async function send(entry, method, path, { headers = {}, body, signal }) {
+async function send(entry, method, path, { headers = {}, body, signal }, onStream = () => {}) {
   const payload = body === undefined ? undefined : Buffer.from(JSON.stringify(body))
-  const requestHeaders = { ...headers, ':method': method, ':path': path }
+  const requestHeaders = { ':method': method, ':path': path }
+  for (const [name, value] of Object.entries(headers)) requestHeaders[name.toLowerCase()] = value
   if (payload !== undefined) {
     requestHeaders['content-type'] ??= 'application/json'
     requestHeaders['content-length'] = payload.length
   }
   const stream = entry.session.request(requestHeaders, payload === undefined ? { endStream: true } : undefined)
+  onStream(stream)
   return new Promise((resolve, reject) => {
     let status = 0
     let text = ''
@@ -155,6 +186,14 @@ async function send(entry, method, path, { headers = {}, body, signal }) {
       stream.close(http2.constants.NGHTTP2_CANCEL)
       finish(reject, signal.reason)
     }
+    // Resets on every frame, so a long sync exec keeps flowing; only a stalled stream trips it.
+    stream.setTimeout(STREAM_TIMEOUT_MS, () => {
+      if (settled) return
+      const error = new Error(`HTTP/2 stream received no frame for ${STREAM_TIMEOUT_MS / 1000}s`)
+      error.timedOut = true
+      stream.close(http2.constants.NGHTTP2_CANCEL)
+      finish(reject, error)
+    })
     stream.setEncoding('utf8')
     stream.on('response', (responseHeaders) => (status = Number(responseHeaders[':status'])))
     stream.on('data', (chunk) => (text += chunk))
