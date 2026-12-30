@@ -5,8 +5,12 @@
 // https://github.com/computesdk/benchmarks/tree/f011b92f914a71e3c7b048484b92b164d6fcc434
 //
 //   BOXLITE_API_URL=… BOXLITE_API_KEY=… node tti.mjs <boxes> <result.json>
+//
+// Requests go through http2.mjs: a pool of HTTP/2 sessions, so the burst leaves the runner on
+// one connection instead of one per box.
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { createTransport } from './http2.mjs'
 
 const BOX = { image: 'node:22-alpine', cpus: 1, memory_mib: 128 }
 const COMMAND = { command: 'sh', args: ['-c', 'node -v'], sync: true, timeout_seconds: 30 }
@@ -23,54 +27,49 @@ export function summarize(times) {
   return { median, p95: rank(95), p99: rank(99), slowest: sorted.at(-1) }
 }
 
-async function call(method, path, { body, signal } = {}) {
-  const response = await fetch(process.env.BOXLITE_API_URL.replace(/\/+$/, '') + path, {
-    method,
-    redirect: 'error',
+async function call(transport, method, path, { body, signal } = {}) {
+  const { status, ok, text } = await transport.request(method, path, {
+    headers: { Authorization: `Bearer ${process.env.BOXLITE_API_KEY}` },
+    body,
     signal,
-    headers: {
-      Authorization: `Bearer ${process.env.BOXLITE_API_KEY}`,
-      ...(body && { 'Content-Type': 'application/json' }),
-    },
-    body: body && JSON.stringify(body),
   })
-  const text = await response.text()
-  if (!response.ok) throw new Error(`${method} returned HTTP ${response.status}: ${text.slice(0, 200)}`)
-  return { status: response.status, data: text ? JSON.parse(text) : null }
+  if (!ok) throw new Error(`${method} returned HTTP ${status}: ${text.slice(0, 200)}`)
+  return { status, data: text ? JSON.parse(text) : null }
 }
 
-async function runNode(box) {
+async function runNode(transport, box) {
   const signal = AbortSignal.timeout(LIMITS.command)
-  const { status, data } = await call('POST', `${box}/exec`, { body: COMMAND, signal })
+  const { status, data } = await call(transport, 'POST', `${box}/exec`, { body: COMMAND, signal })
   let result = data
   // An older API ignores `sync` and returns an execution to poll.
   while (status === 201) {
-    result = (await call('GET', `${box}/executions/${encodeURIComponent(data.execution_id)}`, { signal })).data
+    result = (await call(transport, 'GET', `${box}/executions/${encodeURIComponent(data.execution_id)}`, { signal }))
+      .data
     if (['completed', 'killed', 'timed_out'].includes(result.status)) break
     await new Promise((resolve) => setTimeout(resolve, 250))
   }
   if (result.exit_code !== 0) throw new Error(`node -v exited with ${result.exit_code}: ${result.stderr ?? ''}`)
 }
 
-async function timeBox(boxesPath, createLimit) {
+async function timeBox(transport, boxesPath, createLimit) {
   const started = performance.now()
   let box
   try {
     const root = await boxesPath()
     // The prefix is how sweep.py finds a box that outlived its run.
     const body = { ...BOX, name: `perf-cloud-${randomUUID()}` }
-    const { data } = await call('POST', root, { body, signal: createLimit })
+    const { data } = await call(transport, 'POST', root, { body, signal: createLimit })
     if (typeof data?.box_id !== 'string' || !data.box_id.trim()) throw new Error('Invalid box_id in create response')
     box = `${root}/${encodeURIComponent(data.box_id)}`
-    await runNode(box)
+    await runNode(transport, box)
     return { ttiMs: performance.now() - started }
   } catch (error) {
-    // fetch hides a network failure's reason in its cause.
-    return { error: [error.message, error.cause?.code].filter(Boolean).join(': ') }
+    // fetch hides a network failure's reason in its cause; http2 reports it as `code`.
+    return { error: [error.message, error.cause?.code ?? error.code].filter(Boolean).join(': ') }
   } finally {
     if (box) {
-      await call('DELETE', `${box}?force=true`, { signal: AbortSignal.timeout(LIMITS.destroy) }).catch((error) =>
-        console.warn(`Could not delete a box: ${error.message}`),
+      await call(transport, 'DELETE', `${box}?force=true`, { signal: AbortSignal.timeout(LIMITS.destroy) }).catch(
+        (error) => console.warn(`Could not delete a box: ${error.message}`),
       )
     }
   }
@@ -82,12 +81,15 @@ async function main([count, file]) {
   // As in the original, one shared lookup of the organization's path is part of every box's time.
   // All boxes start together, so one limit covers the lookup and every create.
   const createLimit = AbortSignal.timeout(LIMITS.create)
+  // The lookup also connects the first session, so the burst itself does not wait for a dial.
+  const transport = createTransport(process.env.BOXLITE_API_URL)
   let lookup
   const boxesPath = () =>
-    (lookup ??= call('GET', '/v1/me', { signal: createLimit }).then(({ data }) =>
+    (lookup ??= call(transport, 'GET', '/v1/me', { signal: createLimit }).then(({ data }) =>
       ['/v1', data.path_prefix?.replace(/^\/+|\/+$/g, ''), 'boxes'].filter(Boolean).join('/'),
     ))
-  const boxes = await Promise.all(Array.from({ length: expected }, () => timeBox(boxesPath, createLimit)))
+  const boxes = await Promise.all(Array.from({ length: expected }, () => timeBox(transport, boxesPath, createLimit)))
+  await transport.close()
 
   const times = boxes.flatMap(({ ttiMs }) => ttiMs ?? [])
   const summary = summarize(times)

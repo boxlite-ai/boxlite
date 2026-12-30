@@ -77,6 +77,34 @@ both servers serialize it as `prefix` (`serve/handlers/me.rs`,
 client sidesteps discovery altogether and takes `path_prefix` from its own
 options. Treat the segment as server-supplied configuration; never hardcode one.
 
+### Client transport
+
+The hosted API negotiates HTTP/2 (ALPN `h2`) on HTTPS and answers HTTP/1.1 too. A client that
+sends many requests at once — a burst of creates, one exec per box, polling — should keep one
+pooled connection and multiplex over it:
+
+- **Reuse connections.** A new connection pays DNS, TCP and TLS before its first byte. One
+  connection per request turns a burst into a queue of handshakes, and the server then receives
+  the requests spread out over seconds; a per-request timer reports that spread as latency.
+- **Multiplex over HTTP/2.** One session carries concurrent streams up to the server's
+  `SETTINGS_MAX_CONCURRENT_STREAMS`; dial another session only when that is full. Send the first
+  request, such as `GET /v1/me`, on the session the burst will use, so its handshake is done
+  before the burst starts.
+- **Node.js:** use `node:http2` with a session pool, not `fetch` (undici), which speaks HTTP/1.1
+  and opens one connection per concurrent request.
+  [`apps/e2e/computesdk/http2.mjs`](../../apps/e2e/computesdk/http2.mjs) is a complete transport to
+  copy: sessions dial on demand with Happy Eyeballs, idle sessions are destroyed, `AbortSignal`
+  cancels the stream, redirects are returned rather than followed, and a request is never
+  replayed once its stream could have reached the server. Python's `httpx` with `http2=True` and a
+  shared `AsyncClient`, and Go's `net/http` with a shared `Transport`, pool and multiplex by
+  default.
+- **Bound each request with a deadline above the server's own.** `sync` exec accepts up to 300 s;
+  a client timeout below that fails requests the server would have answered. A create that times
+  out may still have succeeded: read the box list before retrying it.
+- **Never replay a request that may have reached the server.** A replayed create makes a second
+  box and a replayed exec runs the command twice. Retry only when the connection failed before
+  the request was written.
+
 A deployed BoxLite platform also runs services of its own — control plane,
 runner, preview proxy, telemetry collector — catalogued separately in
 [service interfaces](../contributing/architecture/platform/api.md). Those are deployment internals, not part of

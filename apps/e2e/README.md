@@ -993,6 +993,7 @@ apps/e2e/
 ├── run.sh                   # bootstrap + fixture_setup + pytest
 ├── sweep.py                 # Reclaim boxes earlier runs stranded (cloud)
 ├── computesdk/tti.mjs       # ComputeSDK's startup case for perf-cloud.yml, without its packages
+├── computesdk/http2.mjs     # Pooled HTTP/2 transport that sends the case's requests
 ├── two_sided.sh             # Validates that test catches bug + PR fixes it
 ├── pytest.ini
 ├── lib/
@@ -1089,6 +1090,15 @@ with Node alone, so no third-party package runs with the stage's key. It keeps:
 - the timing: from the create request until `node -v` succeeds, without the delete
 - the limits: 120 seconds to create, 30 for the command and 15 to delete
 - the statistics: successful boxes only, with 5% dropped from each end
+
+The case sends every request through `computesdk/http2.mjs`: for an HTTPS API, a pool of
+`node:http2` sessions, so the 100 creates leave the runner on one connection. `fetch` opens one
+TCP connection per concurrent request, and each connection pays DNS, TCP and TLS before its
+request reaches the API. In the [first Stage run with `fetch`](https://github.com/boxlite-ai/boxlite/actions/runs/52625931125)
+the per-box times spread from 618 to 1793 ms, while a local run of the same case shows `fetch`
+opening 100 connections for 100 requests where the pool opens one. An API that does not negotiate
+HTTP/2, or a plain `http://` URL, goes through `fetch` as before. See
+[Client transport](../../docs/reference/README.md#client-transport).
 
 If ComputeSDK changes its case, update the script and the commit linked here and in it by hand.
 
