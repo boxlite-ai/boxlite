@@ -46,7 +46,9 @@ env:
 jobs:
   tti:
     name: ComputeSDK TTI (${{ inputs.stage }})
-    runs-on: ubuntu-latest
+    # The load generator's machine and network are part of every measured time: the same
+    # 4 vCPU / 8 GiB worker as the Go CodeQL job, or hosted Ubuntu while BoxLite CI is paused.
+    runs-on: ${{ vars.BOXLITE_CI_DISABLE == 'true' && 'ubuntu-latest' || 'boxlite-4vcpu-8gbmem-30gbdisk' }}
     timeout-minutes: 30
     steps:
       - name: Check the deployed commit label
