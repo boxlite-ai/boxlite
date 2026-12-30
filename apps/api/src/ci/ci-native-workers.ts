@@ -62,13 +62,14 @@ export class CiNativeWorkers {
     if (!this.store.app) return { items: [], total: 0, page, totalPages: 0 }
     const { rows, total } = await this.store.transaction(async (tx, state) => {
       await this.store.root(state)
-      // Restrict the journal to active scopes before expanding their worker key ranges.
+      // Old markers can lack a tenant. Always verify ownership against the immutable scope.
       // The Box and its ledger commit together, before the worker can record the Box ID.
       const orgBoxes = `WITH active_scopes AS MATERIALIZED (
         SELECT 'scope/' || split_part(a.record_key,'/',2) AS scope_key,
                'active-worker/' || split_part(a.record_key,'/',2) || '/' AS prefix
         FROM ci_listener_state a
         WHERE a.namespace=$1 AND a.record_key LIKE 'active-scope/%'
+          AND (a.payload->>'organization'=$5::uuid::text OR a.payload->>'organization' IS NULL)
           AND (SELECT s.payload->'scope'->>'organization' FROM ci_listener_state s
                WHERE s.namespace=$1 AND s.record_key='scope/' || split_part(a.record_key,'/',2))=$5::uuid::text
       ), active_workers AS MATERIALIZED (

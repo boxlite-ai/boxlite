@@ -68,6 +68,8 @@ export function RunnersPanel() {
     return () => {
       disposed = true
       clearTimeout(timer)
+      // Canceling a poll can restore a cached result that predates the event.
+      if (timer !== undefined || reading) void cache.invalidateQueries({ queryKey, refetchType: 'none' })
       events.forEach((event) => notificationSocket.off(event, refresh))
     }
   }, [notificationSocket, cache, organization])

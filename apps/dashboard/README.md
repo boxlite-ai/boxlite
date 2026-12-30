@@ -1837,6 +1837,9 @@ More changes during the read → read settles → wait 500 ms → refresh once
 Other cached pages for the organization become stale and refresh when opened.
 Leaving the panel cancels its timer and aborts reads that have no other subscribers.
 
+If a socket refresh is pending, the panel marks the organization's runner data stale.
+Reopening Runners then refreshes the list immediately, even within ten seconds of the last read.
+
 Transitions poll every three seconds, with a five-second fallback for socket loss or errors.
 Journal-only capacity changes refresh every ten seconds.
 

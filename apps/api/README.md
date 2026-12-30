@@ -4124,12 +4124,15 @@ transaction validates scope and allocation records without borrowing a leader le
 broken references or provider failures return errors rather than a zero/unlimited guess.
 Owner writes retain the existing PATCH settings endpoint and authority checks.
 
-The list starts with the hosted namespace's active scopes. For scopes owned by
-the organization, it reads each active worker range using the existing
-`(namespace, record_key)` primary key.
+The list uses a [partial index](src/migrations/README.md#hosted-ci-runner-inventory)
+to find active scopes in the hosted namespace for the requested BoxLite
+organization. It also checks markers with a missing or null organization until
+the [Listener fills them](../libs/ci-listener/README.md#conditional-admission-writes).
+The read-only list verifies each candidate's original scope
+before reading the worker range through the `(namespace, record_key)` primary key.
 
 ```text
-active-scope/<scope> → scope/<scope> → check original organization
+active-scope/<scope> (organization or NULL) → scope/<scope> → check original organization
   → active-worker/<scope>/<worker> → box-native/<worker> → check scope
   → Box by original ID → check current organization and state → filter and page
 ```
@@ -4218,18 +4221,17 @@ promised. Deployment and dev data reset remain operator actions.
      'AddCiListenerState1793700000000',
      'AddCiWebConnect1793786400000',
      'AddCiAccountSelection1793894400000',
-     'AddCiWebTarget1794000000000'
+     'AddCiWebTarget1794000000000',
+     'AddCiActiveScopeOrganizationIndex1798620000000'
    );
    COMMIT;
    ```
 
 3. Before starting the new API, run the complete
    [pre-deploy migration set](src/migrations/README.md#migration-scripts) with the same `DB_*` settings.
-   The five entries above restore the connection tables, Listener journal, web OAuth
-   fields, account-selection state and web target, respectively.
-   Other tables and migration records remain intact; retained CI history would
-   incorrectly make these migrations appear already applied.
-   Match exact names, since unrelated migrations can share a timestamp.
+   These entries restore the connection tables, Listener journal, web OAuth
+   fields, account selection, web target and active-scope index.
+   Match exact names to preserve unrelated migrations that share a timestamp.
 4. For standalone state, move the cleaned old `CI_STATE_DIR` aside and start with
    an empty private state directory; PostgreSQL reset steps do not apply to SQLite.
 5. Restart the configured hosts and reconnect the GitHub installations.

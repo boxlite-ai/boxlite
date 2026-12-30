@@ -311,6 +311,16 @@ Integration tests that build a Box schema manually must include the proxy column
 Finish concurrent index creation outside a transaction and release the setup query runner.
 Run `AddCheckpoints` then `CreateOrganizationProxies` through TypeORM's `runMigrations()` so the proxy checks see checkpoint data and migration history.
 
+### Hosted CI runner inventory
+
+Pre-deploy migration `1798620000000` builds `ci_active_scope_organization_idx` concurrently
+on `ci_listener_state`. It indexes `(namespace, (payload->>'organization'))` only for
+`active-scope/%` keys. The build scans the table and may wait for older snapshots.
+
+The Listener fills missing organizations during recovery without rewriting historical records.
+Rerun the migration after an interrupted build to replace an invalid index.
+[Reverting with transaction mode `none`](#reverting-migrations) drops only the index.
+
 ### Concurrent index tests
 
 Run `NX_SKIP_NX_CACHE=true make test:apps:api TEST_FILES=1795737600000-add-api-hot-path-indexes-migration.integration.spec.ts`

@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DataSource } from 'typeorm'
-import { StateDatabase, StateConflict, StateCorrupt } from '../state/database'
+import { LeaseLost, StateDatabase, StateConflict, StateCorrupt } from '../state/database'
 import { ListenerState, ExecutionLease } from '../state/store'
 import { SqliteStateDatabase } from '../state/sqlite'
 import { PostgresStateDatabase, postgresStateTable } from '../state/postgres'
@@ -447,6 +447,88 @@ for (const backend of ['sqlite', 'postgres'] as const) {
       expect(injected).toBe(true)
       expect(await state.recover(lease)).toEqual(before)
       expect(await journal.reserve(lease, key, demand, limits)).toBeDefined()
+    })
+    it('keeps the active-scope organization until the final allocation leaves', async () => {
+      const capacity = testCapacity({ account: 2, tenant: 2 })
+      const first = await journal.reserve(lease, key, demand, capacity)
+      const second = await journal.reserve(lease, key, { ...demand, job: 56 }, capacity)
+      if (!first || !second) throw Error('Expected two reservations')
+      const marker = async () => (await journal.scope(lease, key)).index?.payload
+      expect(await marker()).toEqual({ active: 2, organization: definition.organization })
+      await journal.rejectCreation(lease, first.record.key, first.record.version, null)
+      expect(await marker()).toEqual({ active: 1, organization: definition.organization })
+      await journal.rejectCreation(lease, second.record.key, second.record.version, null)
+      expect(await marker()).toBeUndefined()
+    })
+    it('fills missing and null active-scope organizations from each original binding generation in one page', async () => {
+      const capacity = testCapacity({ account: 3, tenant: 3 })
+      for (const [i, organization] of ['tenant-a', 'tenant-b', 'tenant-c'].entries()) {
+        const scope = await journal.define(lease, { ...definition, generation: i + 1, organization })
+        await journal.reserve(lease, scope, { ...demand, job: 55 + i }, capacity)
+      }
+      const [first, second, next] = await state.scan(lease, { prefix: 'active-scope/' })
+      await state.commit(lease, [
+        { key: first.key, expected: first.version, payload: { active: 1, tag: 'retained' } },
+        { key: second.key, expected: second.version, payload: { active: 1, organization: null } },
+      ])
+      const untouched = async () =>
+        (await state.recover(lease)).filter((r) => r.key !== first.key && r.key !== second.key)
+      const before = await untouched()
+      const commit = jest.spyOn(state, 'commit')
+      const page = await journal.activeScopes(lease, '', 2)
+      const stored = await state.read([first.key, second.key], lease)
+      expect(stored.map((row) => row.payload)).toEqual([
+        { active: 1, organization: page.rows[0].scope.organization, tag: 'retained' },
+        { active: 1, organization: page.rows[1].scope.organization },
+      ])
+      expect(page.rows.map((row) => row.index)).toEqual(stored)
+      expect(page.after).toBe(second.key)
+      expect((await journal.activeScopes(lease, page.after, 2)).rows[0].index).toEqual(next)
+      expect(await journal.activeScopes(lease, '', 2)).toEqual(page)
+      expect(commit).toHaveBeenCalledTimes(1)
+      expect(await untouched()).toEqual(before)
+    })
+    it('retries active-scope organization recovery after a concurrent final release without restoring membership', async () => {
+      const [first, last] = [key, await journal.define(lease, { ...definition, generation: 2 })].sort()
+      const capacity = testCapacity({ account: 2, tenant: 2 })
+      await journal.reserve(lease, first, demand, capacity)
+      const retiring = await journal.reserve(lease, last, { ...demand, job: 56 }, capacity)
+      if (!retiring) throw Error('Expected a reservation to release')
+      const indexes = await state.scan(lease, { prefix: 'active-scope/' })
+      const [remaining] = await state.commit(
+        lease,
+        indexes.map(({ key, version }) => ({ key, expected: version, payload: { active: 1 } })),
+      )
+      const read = journal.scope.bind(journal)
+      jest
+        .spyOn(journal, 'scope')
+        .mockImplementationOnce(read)
+        .mockImplementationOnce(async (...args) => {
+          const row = await read(...args)
+          await journal.rejectCreation(lease, retiring.record.key, retiring.record.version, null)
+          return row
+        })
+      expect((await journal.activeScopes(lease)).rows).toHaveLength(2)
+      expect(await state.scan(lease, { prefix: 'active-scope/' })).toEqual([remaining])
+      const retry = await journal.activeScopes(lease)
+      expect(retry.rows).toHaveLength(1)
+      expect(retry.rows[0].index?.payload).toEqual({ active: 1, organization: definition.organization })
+    })
+    it('propagates lease loss between reading and filling an active-scope organization', async () => {
+      await journal.reserve(lease, key, demand, limits)
+      const index = (await journal.scope(lease, key)).index
+      if (!index) throw Error('Expected an active scope')
+      const [original] = await state.commit(lease, [
+        { key: index.key, expected: index.version, payload: { active: 1 } },
+      ])
+      const read = journal.scope.bind(journal)
+      jest.spyOn(journal, 'scope').mockImplementationOnce(async (...args) => {
+        const row = await read(...args)
+        await new ListenerState(db, namespace, 1).activate()
+        return row
+      })
+      await expect(journal.activeScopes(lease)).rejects.toBeInstanceOf(LeaseLost)
+      expect(await state.read([index.key])).toEqual([original])
     })
     it('keeps active membership when final release races a new reservation', async () => {
       let old = (await journal.reserve(lease, key, demand, limits))!

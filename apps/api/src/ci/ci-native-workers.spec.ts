@@ -48,6 +48,7 @@ import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
 import { CustomNamingStrategy } from '../common/utils/naming-strategy.util'
 import { AddSecretCredential1794873600000 } from '../migrations/pre-deploy/1794873600000-add-secret-credential-migration'
 import { AddCiListenerState1793700000000 } from '../migrations/pre-deploy/1793700000000-add-ci-listener-state-migration'
+import { AddCiActiveScopeOrganizationIndex1798620000000 } from '../migrations/pre-deploy/1798620000000-add-ci-active-scope-organization-index-migration'
 
 const integration = process.env.DB_HOST ? describe : describe.skip
 // Native worker tests borrow a lease without running the listener's renewal loop.
@@ -126,6 +127,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     const query = db.createQueryRunner()
     try {
       await new AddCiListenerState1793700000000().up(query)
+      await new AddCiActiveScopeOrganizationIndex1798620000000().up(query)
       await new AddSecretCredential1794873600000().up(query)
     } finally {
       await query.release()
@@ -885,7 +887,32 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     // A past-the-end page still reports the exact total through the fallback count.
     expect(await workers.list(org, 5, 25)).toMatchObject({ items: [], total: 1, totalPages: 1 })
   })
-  it('bounds runner page and count reads by active work while the Box ID is still pending in the journal', async () => {
+  it.each([{ active: 1 }, { active: 1, organization: null }])(
+    'keeps old active markers visible without writing them from the list (%j)',
+    async (payload) => {
+      const { box } = await created()
+      const key = 'active-' + scopeKey(scope())
+      const [marker] = await store.state.read([key])
+      const [untagged] = await store.state.commit(lease, [{ key, expected: marker.version, payload }])
+      expect(await workers.list(org, 1, 25)).toMatchObject({ items: [{ id: box.box_id }], total: 1 })
+      expect(await store.state.read([key])).toEqual([untagged])
+      await journal.activeScopes(lease)
+      const [repaired] = await store.state.read([key])
+      expect(repaired.payload).toEqual({ active: 1, organization: org })
+      expect(await workers.list(org, 1, 25)).toMatchObject({ items: [{ id: box.box_id }], total: 1 })
+    },
+  )
+  it('checks the original scope even if the marker and the Box point to a different organization', async () => {
+    const { box } = await created()
+    const foreign = randomUUID()
+    const [marker] = await store.state.read(['active-' + scopeKey(scope())])
+    await store.state.commit(lease, [
+      { key: marker.key, expected: marker.version, payload: { active: 1, organization: foreign } },
+    ])
+    await db.getRepository(Box).update(box.box_id, { organizationId: foreign })
+    expect(await workers.list(foreign, 1, 25)).toMatchObject({ items: [], total: 0 })
+  })
+  it('bounds runner page and count reads by organization while the Box ID is still pending in the journal', async () => {
     const { host, config } = await prepared()
     const box = await host.create(config)
     // An unrelated Box forces an existence check to reach the end of its candidate set.
@@ -901,6 +928,16 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
        FROM ci_listener_state CROSS JOIN generate_series(1,10000) n
        WHERE namespace=$1 AND record_key=$2`,
       [store.namespace, 'box-native/' + config.name.slice(7)],
+    )
+    // Other organizations share the namespace. Their tagged scopes should need no ownership lookups.
+    await db.query(
+      `INSERT INTO ci_listener_state(namespace,record_key,record_version,schema_version,payload)
+       SELECT $1,k,gen_random_uuid(),1,p FROM generate_series(1,3000) n
+       CROSS JOIN LATERAL (VALUES
+         ('active-scope/'||md5(n::text),jsonb_build_object('active',1,'organization',$2::text)),
+         ('scope/'||md5(n::text),jsonb_build_object('scope',jsonb_build_object('organization',$2::text)))
+       ) AS other(k,p)`,
+      [store.namespace, randomUUID()],
     )
     await db.query('ANALYZE ci_listener_state')
     await db.query('ANALYZE box')

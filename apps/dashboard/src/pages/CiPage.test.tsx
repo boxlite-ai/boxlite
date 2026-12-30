@@ -450,6 +450,55 @@ describe('CI page', () => {
     })
     expect(mocks.api.getCiRunners).toHaveBeenCalledTimes(2)
   })
+  it.each(['first window', 'pending poll', 'follow-up window'])(
+    'shows the latest runners after leaving during the %s and returning before the next poll',
+    async (phase) => {
+      cache.setQueryDefaults(['ci-runners'], { gcTime: Infinity })
+      await render()
+      vi.useFakeTimers()
+      const switchTab = async () => {
+        const tab = document.querySelector('[role="tab"][data-state="inactive"]')
+        if (!tab) throw Error('Missing inactive CI tab')
+        await act(async () => tab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })))
+      }
+      await switchTab()
+      await switchTab()
+      expect(mocks.api.getCiRunners).toHaveBeenCalledTimes(1)
+
+      const page = { items: [runner], total: 1, page: 1, totalPages: 1, capacity }
+      mocks.api.getCiRunners.mockResolvedValue({ ...page, items: [{ ...runner, name: 'ci-jit-latest' }] })
+      let finish!: () => void
+      if (phase !== 'first window') {
+        mocks.api.getCiRunners.mockReturnValueOnce(
+          new Promise((resolve) => {
+            finish = () => resolve(page)
+          }),
+        )
+      }
+      await act(async () => {
+        if (phase === 'pending poll') void cache.refetchQueries({ queryKey: ['ci-runners', 'account-a'] })
+        if (phase === 'follow-up window') {
+          emit('box.created')
+          await vi.advanceTimersByTimeAsync(500)
+        }
+        emit('box.state.updated')
+        if (phase === 'pending poll') await vi.advanceTimersByTimeAsync(500)
+        if (phase === 'follow-up window') finish()
+      })
+      const reads = mocks.api.getCiRunners.mock.calls.length
+      await switchTab()
+      await act(async () => {
+        if (phase === 'pending poll') finish()
+        await vi.advanceTimersByTimeAsync(600)
+      })
+      expect(mocks.api.getCiRunners).toHaveBeenCalledTimes(reads)
+      await switchTab()
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20)
+      })
+      expect(document.querySelector('tbody')?.textContent).toContain('ci-jit-latest')
+    },
+  )
   it.each(['socket refresh', 'poll'])(
     'keeps one trailing runner refresh when events arrive during a %s',
     async (source) => {
