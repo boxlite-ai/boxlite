@@ -484,8 +484,16 @@ may finish and incur a charge.
 
 A complete JSON `402` or `429` refusal with `error.code` equal to
 `insufficient_quota`, `quota_exhausted` or `credits_exhausted` can advance one step.
+For OpenAI, a `429` with [`credit_balance_exhausted`](https://developers.openai.com/api/docs/guides/error-codes/)
+also qualifies. With switching off, the original refusal reaches the agent and the payer shows `quota`.
 Simultaneous refusals on A each retry their own inference on B after rechecking access.
-Throttles, network errors and partial streams never trigger a switch.
+Throttles, spending caps, network errors and streams never trigger a switch.
+
+An OpenAI Responses stream can start with HTTP 200 and end in a failed turn.
+The relay checks complete, uncompressed events up to 64 KiB for the four quota codes above.
+It reads `code` or `error.code` on an `error` event and `response.error.code` on `response.failed`.
+Even if both events arrive, the relay records quota once and forwards the original bytes without replay.
+A new request with a successful `response.completed` can clear the warning. Headers alone cannot.
 
 ```text
 Request 1   A refuses → advance A to B → authorize B → retry request 1
