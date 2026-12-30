@@ -2317,7 +2317,7 @@ func TestMigrationStartWithUpdatedVolumes(t *testing.T) {
 	ref := checkpoint.Reference{CheckpointID: uuid.NewString(), ExportJobID: uuid.NewString(), SourceBoxID: id, ArcPath: "gs://fixture/migrations/" + uuid.NewString() + "/archive.boxlite"}
 	artifacts := checkpoint.Artifacts{Root: t.TempDir()}
 	record, err := artifacts.Export(ctx, ref, func(ctx context.Context, dir string) (checkpoint.CaptureResult, error) {
-		return a.ExportMigration(ctx, id, dir, nil)
+		return a.ExportMigration(ctx, ref, dir, nil)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -2412,7 +2412,7 @@ func TestMigrationStartWithUpdatedVolumes(t *testing.T) {
 			if _, err := b.RestoreCheckpoint(ctx, req, uuid.NewString(), work, store); !errors.Is(err, checkpoint.ErrMigrationMounts) {
 				t.Fatalf("replay with stale bindings: %v", err)
 			}
-			capture, err := b.ExportMigration(ctx, id, t.TempDir(), current)
+			capture, err := b.ExportMigration(ctx, migrationRef(id), t.TempDir(), current)
 			if err != nil {
 				t.Fatal(err)
 			}
