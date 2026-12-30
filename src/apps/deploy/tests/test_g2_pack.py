@@ -222,6 +222,20 @@ class DiskPacking(TestCase):
         self.raw.parent.symlink_to(self.root)
         reject()
 
+    def test_compact_host_preserves_archive_and_scratch_space(self):
+        gib = pack.GIB
+        for size in (4, 10, 16):
+            self.assertEqual(pack.upload_space(size * gib), (22 + 2 * size) * gib)
+        for size in (1, 4 * gib - 1, 4 * gib + 1, 17 * gib):
+            self.assertEqual(pack.upload_space(size), 54 * gib)
+        self.inputs.pop("base.raw")
+        with patch.object(pack, "cached_size", return_value=4 * gib):
+            self.space.return_value.free = 26 * gib
+            pack.upload(self.job, stream(self.inputs.items()))
+            self.space.return_value.free -= 1
+            with self.assertRaises(ValueError):
+                pack.upload(self.job.parent / str(uuid.uuid4()), stream(self.inputs.items()))
+
     def test_available_space_credits_only_verified_cached_bytes(self):
         pack.upload(self.job, stream(self.inputs.items()))
         self.space.return_value.free = 54 * pack.GIB - self.raw.stat().st_size

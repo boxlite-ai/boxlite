@@ -25,6 +25,7 @@ ACCOUNT = "cppack"
 GIB = 1024**3
 MAX_BASE = 16 * GIB
 UPLOAD_SPACE = 54 * GIB
+MIN_BASE = 4 * GIB
 STORAGE = "storage.googleapis.com"
 SHA = "[a-f0-9]{64}"
 INPUTS = {
@@ -123,6 +124,16 @@ def cached_size(folder, pin):
     return info.st_size
 
 
+def reserved_base(size):
+    return size if MIN_BASE <= size <= MAX_BASE and not size % GIB else MAX_BASE
+
+
+def upload_space(size):
+    # Reserve a base and its writable copy at the declared disk size.
+    # Keep the full archive and scratch budget even for compact images.
+    return UPLOAD_SPACE - 2 * (MAX_BASE - reserved_base(size))
+
+
 def unpack(folder, source, free):
     missing = INPUTS.copy()
     digest = hashlib.sha256()
@@ -142,7 +153,7 @@ def unpack(folder, source, free):
             cap = MAX_BASE if base else GIB
             if item.name.endswith((".json", ".txt")) or item.name.startswith("trust/"):
                 cap = 1 << 20
-            require(0 < item.size <= cap and (not base or free >= UPLOAD_SPACE))
+            require(0 < item.size <= cap and (not base or free >= upload_space(item.size)))
             missing.remove(item.name)
             target = folder / item.name
             target.parent.mkdir(exist_ok=True)
@@ -166,7 +177,7 @@ def unpack(folder, source, free):
 
 def upload(job, source):
     free = shutil.disk_usage(job.parent).free
-    require(free >= UPLOAD_SPACE - MAX_BASE and job.parent.resolve() == job.parent)
+    require(free >= upload_space(MIN_BASE) - MIN_BASE and job.parent.resolve() == job.parent)
     job.mkdir(mode=0o700)
     folder = job / "input"
     folder.mkdir()
@@ -176,7 +187,7 @@ def upload(job, source):
     pin = spec.get("base_raw_sha256")
     if uploaded is None:
         size = cached_size(job.parent, pin)
-        require(size and free + size >= UPLOAD_SPACE)
+        require(size and free + size >= upload_space(size))
     else:
         require(uploaded == pin)
         raw = folder / "base.raw"
@@ -195,7 +206,6 @@ def execute(job, root, pins, project):
     src = job / "input"
     spec = json.loads((src / "spec.json").read_bytes())
     require(spec["bucket"] == pins["CP_RELEASE_BUCKET"])
-    require(shutil.disk_usage(job).free >= UPLOAD_SPACE - MAX_BASE)
     # A job uploaded by the previous launcher still has its own base. cpctrl
     # independently checks the input digest and the private writable copy.
     raw = src / "base.raw"
@@ -204,6 +214,9 @@ def execute(job, root, pins, project):
         raw = cache_path(job.parent, spec.get("base_raw_sha256"))
         info = disk_info(raw, cached=True)
     require(info and info.st_size)
+    size = info.st_size
+    reserve = upload_space(size) - reserved_base(size)
+    require(shutil.disk_usage(job).free >= reserve)
     tmp = job / "tmp"
     tmp.mkdir()
     env = dict(PATH=f"{root}/venv/bin:/usr/sbin:/usr/bin:/sbin:/bin", HOME=str(tmp), USER=ACCOUNT,
