@@ -1,6 +1,7 @@
 //! Short, serialized decisions. No pool connection is held across a cloud call.
 //! A lost commit response requires a fresh snapshot, never another POST.
 use crate::{Result, leader_election::Grant};
+use const_format::concatcp;
 use cp_database::Database;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -177,7 +178,7 @@ impl Store {
 
     async fn read(&self, tx: &mut Tx) -> Result<Snapshot> {
         let control = self.control(tx).await?;
-        let rows = sqlx::query(&format!("{PLAN_COLUMNS} AND {OPEN} ORDER BY plan_id"))
+        let rows = sqlx::query(concatcp!(PLAN_COLUMNS, " AND ", OPEN, " ORDER BY plan_id"))
             .bind(&self.env)
             .bind(&self.pool_id)
             .bind(&self.region)
@@ -235,7 +236,7 @@ impl Store {
     }
 
     pub async fn history(&self, plan_id: &str) -> Result<Option<Plan>> {
-        sqlx::query(&format!("{PLAN_COLUMNS} AND plan_id=$4"))
+        sqlx::query(concatcp!(PLAN_COLUMNS, " AND plan_id=$4"))
             .bind(&self.env)
             .bind(&self.pool_id)
             .bind(&self.region)
@@ -248,9 +249,9 @@ impl Store {
 
     pub async fn histories(&self, ids: &[String]) -> Result<Vec<Plan>> {
         let mut result = Vec::with_capacity(ids.len());
-        let sql = format!("{PLAN_COLUMNS} AND plan_id=ANY($4::text[])");
+        let sql = concatcp!(PLAN_COLUMNS, " AND plan_id=ANY($4::text[])");
         for batch in ids.chunks(256) {
-            let rows = sqlx::query(&sql)
+            let rows = sqlx::query(sql)
                 .bind(&self.env)
                 .bind(&self.pool_id)
                 .bind(&self.region)
@@ -281,9 +282,10 @@ impl Store {
             if changed.rows_affected() != 1 {
                 return Err("lost pool control revision".into());
             }
-            sqlx::query(&format!(
+            sqlx::query(concatcp!(
                 "UPDATE scaling_plan SET revision=revision+1,updated_at=now()
-                WHERE env=$1 AND pool_id=$2 AND region_id=$3 AND {OPEN}"
+                WHERE env=$1 AND pool_id=$2 AND region_id=$3 AND ",
+                OPEN
             ))
             .bind(&self.env)
             .bind(&self.pool_id)

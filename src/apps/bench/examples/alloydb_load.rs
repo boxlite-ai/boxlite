@@ -76,7 +76,14 @@ async fn migrate(db: &Database, schema: &str, database: &str) -> Check {
     if name != database || version < 160000 || !writable {
         return Err("need isolated writable PG16+ primary");
     }
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+    // DDL identifiers cannot be bound. Require the generated load schema exactly.
+    if !schema
+        .strip_prefix("cp_load_")
+        .is_some_and(|suffix| suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err("invalid load schema");
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&mut *tx)
         .await
         .map_err(|_| "create isolated schema")?;
@@ -242,7 +249,7 @@ async fn run() -> Check<Value> {
         rows as usize,
     )
     .await;
-    let cleaned = sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+    let cleaned = sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(db.pool())
         .await
         .is_ok();

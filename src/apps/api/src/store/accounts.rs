@@ -239,9 +239,10 @@ impl Accounts {
             .pending
             .run((hash.clone(), entry.version.clone()), async {
                 let deadline = Self::deadline();
-                let row = sqlx::query(&format!(
-                    "WITH requested AS (SELECT NULL::uuid AS org), {PRINCIPAL}
-                SELECT p.*, p.org::text AS account_org FROM principal p"
+                let row = sqlx::query(const_format::concatcp!(
+                    "WITH requested AS (SELECT NULL::uuid AS org), ",
+                    PRINCIPAL,
+                    "SELECT p.*, p.org::text AS account_org FROM principal p"
                 ))
                 .bind(&hash)
                 .fetch_optional(self.db.pool())

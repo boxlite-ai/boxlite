@@ -30,7 +30,8 @@ impl Fixture {
         assert!(url.port().is_some() && url.query().is_none());
         let schema = format!("usage_{}", Uuid::new_v4().simple());
         let admin = Database::connect(url.as_str(), &Default::default()).await?;
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        // Schema identifiers cannot be bound. The suffix is a local UUID in hex.
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(admin.pool())
             .await?;
         admin.close().await?;
@@ -66,9 +67,12 @@ impl Fixture {
     }
 
     async fn finish(self) -> Test {
-        sqlx::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
-            .execute(self.db.pool())
-            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA {} CASCADE",
+            self.schema
+        )))
+        .execute(self.db.pool())
+        .await?;
         self.db.close().await?;
         Ok(())
     }
