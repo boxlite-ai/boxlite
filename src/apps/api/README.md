@@ -821,9 +821,11 @@ sequenceDiagram
 - The [host slot](src/store/bind.lua) rechecks the snapshot and holds CPU
   and memory for Create. Start uses the original Runner without a hold or
   a Create queue position.
-- A fresh Create can reuse the verified process, control revision and
-  ledger prefix when the returned address passes API policy and the lease
-  covers the operation deadline. Otherwise the API reads the host again.
+- A fresh Create keeps the ledger prefix acknowledged at reservation so
+  recovery can distinguish earlier admissions from the new hold. The API
+  reuses the verified process and control revision only when the address
+  passes API policy and the lease covers the operation deadline. Otherwise
+  it reads the host again, keeping the prefix even if the address is missing.
   A restart after binding can surface at submission: the RPC targets the
   original process and the API reconciles uncertain outcomes.
 - Each scheduler queues up to 1,024 reservation hints. Its worker merges

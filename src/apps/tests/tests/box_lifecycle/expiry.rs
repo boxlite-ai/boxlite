@@ -118,16 +118,29 @@ async fn an_expired_create_replays_before_rejecting_a_full_or_missing_grant() ->
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn a_lagging_replica_uses_the_ack_at_reservation_to_exclude_an_old_admission() -> Test {
-    replay_from_lagging_replica(false).await
+    replay_from_lagging_replica(Replay::Normal).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn a_peer_can_prove_an_old_admission_if_the_dispatch_write_is_lost() -> Test {
-    replay_from_lagging_replica(true).await
+    replay_from_lagging_replica(Replay::LostDispatch).await
 }
 
-async fn replay_from_lagging_replica(interrupt: bool) -> Test {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn a_missing_runner_address_preserves_the_reservation_ack_for_recovery() -> Test {
+    replay_from_lagging_replica(Replay::MissingAddress).await
+}
+
+#[derive(Clone, Copy)]
+enum Replay {
+    Normal,
+    LostDispatch,
+    MissingAddress,
+}
+
+async fn replay_from_lagging_replica(replay: Replay) -> Test {
     let rig = Rig::start(TWO_SLOTS, TIMEOUT).await?;
     let listener = tokio::net::TcpListener::bind(support::LOCAL).await?;
     let proxy = format!("redis://{}", listener.local_addr()?);
@@ -143,7 +156,7 @@ async fn replay_from_lagging_replica(interrupt: bool) -> Test {
             let _ = seen.send(op["target"]["acked_before"].clone());
             wait.await?;
         }
-        if interrupt && op["phase"] == "Dispatched" {
+        if matches!(replay, Replay::LostDispatch) && op["phase"] == "Dispatched" {
             let _ = reserved.take().unwrap().send(());
             return std::future::pending().await;
         }
@@ -157,15 +170,31 @@ async fn replay_from_lagging_replica(interrupt: bool) -> Test {
         .bearer_auth("owner")
         .header("Idempotency-Key", &key)
         .json(&json!({"image":"alpine"}));
-    let pending = tokio::spawn(response(retry, if interrupt { 422 } else { 201 }));
+    let interrupted = !matches!(replay, Replay::Normal);
+    let pending = tokio::spawn(response(retry, if interrupted { 422 } else { 201 }));
     // Capture a genuinely older selection. Let another API finish the
     // original request and expire its response before allowing the bind.
     assert_eq!(tokio::time::timeout(TIMEOUT, selected).await??, 0);
     let first = response(create(&rig, &key, "alpine"), 201).await?;
     let record = expire(&rig, &key).await?;
     assert_eq!(rig.ledger().await?["applied_through"], "1");
-    resume.send(()).unwrap();
-    if interrupt {
+    if matches!(replay, Replay::MissingAddress) {
+        // Both the reservation reply and the fallback lookup lack an address.
+        // Recovery must still see the newer ACK once registration is repaired.
+        let reg = Key::Registration(&rig.inventory.runner.runner_id).name(&rig.cfg.environment)?;
+        let mut db = rig.redis.clone();
+        let addr: String = db.hget(&reg, "rpc_addr").await?;
+        assert_eq!(db.hdel::<_, _, u64>(&reg, "rpc_addr").await?, 1);
+        resume.send(()).unwrap();
+        assert_eq!(pending.await??["code"], "idempotency_outcome_unknown");
+        let data: String = db.hget(&record, "data").await?;
+        let op: Value = serde_json::from_str(&data)?;
+        assert_eq!(op["phase"], "Uncertain");
+        assert_eq!(op["target"]["acked_before"], 1);
+        assert_eq!(rig.ledger().await?["holds"], "1");
+        db.hset::<_, _, _, ()>(&reg, "rpc_addr", addr).await?;
+    } else if interrupted {
+        resume.send(()).unwrap();
         tokio::time::timeout(TIMEOUT, ready).await??;
         let data: String = rig.redis.clone().hget(&record, "data").await?;
         assert_eq!(serde_json::from_str::<Value>(&data)?["phase"], "Binding");
@@ -173,13 +202,14 @@ async fn replay_from_lagging_replica(interrupt: bool) -> Test {
         task.abort();
         assert_eq!(pending.await??["code"], "idempotency_outcome_unknown");
     } else {
+        resume.send(()).unwrap();
         assert_eq!(pending.await??, first);
     }
     http.shutdown().await?;
     peer.shutdown().await;
     cache.close().await?;
     task.abort();
-    if interrupt {
+    if interrupted {
         let mut db = rig.redis.clone();
         let until = tokio::time::Instant::now() + TIMEOUT * 2;
         while db.pttl::<_, i64>(&record).await? < 0 && tokio::time::Instant::now() < until {

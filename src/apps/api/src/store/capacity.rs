@@ -12,6 +12,7 @@ use cp_contracts::{
     types::MAX_LUA,
 };
 use prost::Message;
+use redis::FromRedisValue;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -170,7 +171,7 @@ impl CapacityStore {
         let db = &self.runners.cache;
         let bind = BindRunner.child("api.capacity_bind");
         let result = db
-            .eval::<(i32, u64, Option<(String, u64)>)>(
+            .eval::<(i32, u64, Option<redis::Value>)>(
                 concat!(
                     include_str!("../backend/core.lua"),
                     "\n",
@@ -224,7 +225,9 @@ impl CapacityStore {
         bind.finish(result.and_then(|(code, through, route)| match code {
             code if code < 0 => Err(UNKNOWN),
             1 => {
+                // Recovery needs the reservation ACK even if the route is unusable.
                 let lease = route
+                    .and_then(|value| <(String, u64)>::from_owned_redis_value(value).ok())
                     .and_then(|(addr, until)| self.runners.bound_lease(t, through, &addr, until));
                 Ok(Some(Reservation { through, lease }))
             }
