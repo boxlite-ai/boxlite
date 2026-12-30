@@ -739,7 +739,7 @@ pub(crate) fn resolve_native_hotplug_mib(
         network_backend_spec: has_network.then(|| crate::net::NetworkBackendSpec {
             outbound_disabled: false,
             socket_path: PathBuf::new(),
-            allow_net: Vec::new(),
+            allow_net: crate::net::StartupRules::default(),
             secrets: Vec::new(),
             ca_cert_pem: None,
             ca_key_pem: None,
