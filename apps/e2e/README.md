@@ -1082,6 +1082,10 @@ The summary shows the ready count, median, p95, p99 and slowest box. The raw JSO
 kept as an artifact.
 **Logs and results are public**, because this repository is public.
 
+The job runs on a BoxLite CI worker with 4 vCPU and 8 GiB, `boxlite-4vcpu-8gbmem-30gbdisk`,
+or on hosted Ubuntu while `BOXLITE_CI_DISABLE` pauses BoxLite CI. The load generator's machine
+and network are part of every measured time, so compare runs on the same runner.
+
 As specified in the [benchmark design update](https://github.com/boxlite-ai/boxlite/issues/3900#issuecomment-8090201315),
 `computesdk/tti.mjs` reproduces the
 [ComputeSDK case](https://github.com/computesdk/benchmarks/blob/f011b92f914a71e3c7b048484b92b164d6fcc434/benchmarks/sandbox/tti.bench.ts)
