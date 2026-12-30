@@ -2,7 +2,7 @@ mod registration;
 #[cfg(test)]
 mod tests;
 
-use super::Cache;
+use super::{Cache, operation::Target};
 use crate::{Overcommit, ResultOf, UNAVAILABLE, middleware::ScheduleStep::BindRunner};
 use cp_contracts::{
     dispatch::{CapacityPosition, ControlState},
@@ -10,6 +10,8 @@ use cp_contracts::{
     types::MAX_LUA,
 };
 use std::net::SocketAddr;
+use tokio::sync::mpsc;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 #[derive(Debug, Clone)]
 pub(crate) struct Host {
@@ -113,6 +115,42 @@ impl RunnerStore {
 
     pub async fn host(&self, id: &str) -> ResultOf<Host> {
         self.lease(id).await.map(|v| v.host)
+    }
+
+    /// bind.lua matched the target's process, epochs and control revision
+    /// against a live, non-draining registration in the same slot as the hold.
+    pub fn bound_lease(
+        &self,
+        t: &Target,
+        through: u64,
+        address: &str,
+        until: u64,
+    ) -> Option<Lease> {
+        let addr = address.parse().ok()?;
+        if !self.accepts(addr)
+            || t.ledger != self.cache.epoch
+            || !(1..=MAX_LUA).contains(&t.control_rev)
+        {
+            return None;
+        }
+        Some(Lease {
+            until,
+            host: Host {
+                id: t.runner.clone(),
+                process: t.process.clone(),
+                addr,
+                control: ControlState {
+                    control_version: t.control_rev,
+                    draining: false,
+                    retiring: false,
+                },
+                position: CapacityPosition {
+                    stream_epoch: t.stream,
+                    ledger_epoch: t.ledger,
+                    acked_seq: through,
+                },
+            },
+        })
     }
 
     pub async fn lease(&self, id: &str) -> ResultOf<Lease> {
@@ -344,25 +382,67 @@ impl RunnerStore {
         Ok([format!("{tag}:seq"), format!("{tag}:events")])
     }
 
-    /// Host state and the regional feed live in different slots. Replicas
-    /// also check known hosts' versions to repair a missed publication.
-    pub async fn notify(&self, id: &str) {
-        if BindRunner
-            .child("api.capacity_notify")
-            .finish(self.publish(id).await)
-            .is_err()
-        {
+    pub fn reservation_hints(
+        &self,
+        tasks: &TaskTracker,
+        stop: CancellationToken,
+    ) -> mpsc::Sender<String> {
+        let (tx, rx) = mpsc::channel(1024);
+        tasks.spawn(self.clone().publish_hints(rx, stop));
+        tx
+    }
+
+    async fn publish_hints(self, mut rx: mpsc::Receiver<String>, stop: CancellationToken) {
+        const BATCH: usize = 64;
+        let mut ids = Vec::with_capacity(BATCH);
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled(), if !rx.is_closed() => {
+                    rx.close();
+                    continue;
+                }
+                n = rx.recv_many(&mut ids, BATCH) => if n == 0 { break },
+            }
+            // Only merge changes already in hand. A concurrent reservation
+            // must trigger another read even if its Runner is in this batch.
+            ids.sort_unstable();
+            ids.dedup();
+            let batch: Vec<_> = ids.iter().map(String::as_str).collect();
+            if self.publish(&batch).await.is_err() {
+                tracing::warn!(count = ids.len(), "runner change hints lost");
+            }
+            ids.clear();
+        }
+    }
+
+    pub async fn notify_reservation(&self, hints: &mpsc::Sender<String>, id: &str) {
+        let span = BindRunner.child("api.capacity_notify");
+        if hints.try_send(id.to_owned()).is_ok() {
+            span.ok();
+        } else if span.finish(self.publish(&[id]).await).is_err() {
             tracing::warn!(runner = id, "runner change hint lost");
         }
     }
 
-    async fn publish(&self, id: &str) -> ResultOf<()> {
+    /// Host state and the regional feed live in different slots. Replicas
+    /// also check known hosts' versions to repair a missed publication.
+    pub async fn notify(&self, id: &str) {
+        if self.publish(&[id]).await.is_err() {
+            tracing::warn!(runner = id, "runner change hint lost");
+        }
+    }
+
+    async fn publish(&self, ids: &[&str]) -> ResultOf<()> {
         self.cache
-            .eval::<String>(
-                "local n=redis.call('incr',KEYS[1])
-             return redis.call('xadd',KEYS[2],'MAXLEN','~',8192,n..'-0','host',ARGV[1])",
+            .eval::<i32>(
+                "for _,id in ipairs(ARGV) do
+                    local n=redis.call('incr',KEYS[1])
+                    redis.call('xadd',KEYS[2],'MAXLEN','~',8192,n..'-0','host',id)
+                 end
+                 return #ARGV",
                 &self.stream_keys()?,
-                &[id],
+                ids,
             )
             .await?;
         Ok(())

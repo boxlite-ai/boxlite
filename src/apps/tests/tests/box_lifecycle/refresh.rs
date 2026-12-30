@@ -112,19 +112,17 @@ async fn change_before_reservation(change: Change, expected: u16) -> Test {
         mem_mib: 4096,
         disk_bytes: 8 << 30,
     };
-    // A newer sample can repair these two fields before the reservation reads them.
+    // Keep the injected sample in place until bind.lua checks it. A periodic
+    // heartbeat can otherwise replace it or repair a missing ledger field.
+    let rig = ledger::controlled_with_capacity(physical).await?;
     let missing = match change {
         Change::MissingEstimate => Some("held_estimate_cpu_milli"),
         Change::MissingPolicy => Some("policy_version"),
         _ => None,
     };
-    let rig = if let Some(field) = missing {
-        let rig = ledger::controlled_with_capacity(physical).await?;
+    if let Some(field) = missing {
         assert!(rig.ledger().await?.contains_key(field));
-        rig
-    } else {
-        Rig::start(physical, Duration::from_secs(5)).await?
-    };
+    }
     let listener = TcpListener::bind(support::LOCAL).await?;
     let proxy = format!("redis://{}", listener.local_addr()?);
     let mut db = rig.redis.clone();

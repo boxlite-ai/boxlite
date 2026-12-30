@@ -41,6 +41,7 @@ async fn create_trace_crosses_native_dispatch() -> Test {
             .await?;
     // The recorder also queues a copy of each batch. Drain that bounded
     // channel so repeated scheduling attempts cannot block OTLP responses.
+    let sink_url = sink.url.clone();
     let drain = tokio::spawn(async move {
         loop {
             sink.receive().await;
@@ -69,6 +70,32 @@ async fn create_trace_crosses_native_dispatch() -> Test {
         assert_eq!(response.status(), 201, "{}", response.text().await?);
         assert_eq!(response.headers()["x-trace-id"], &parent[3..35]);
     }
+    // A live Runner lease can cover at most 60 seconds. A longer operation
+    // must still read the host before saving dispatch authorisation.
+    let mut cfg = rig.cfg.clone();
+    cfg.operation_timeout = Duration::from_secs(90);
+    let peer = cp_api::Boxes::new(
+        cfg,
+        uuid::Uuid::new_v4(),
+        rig.db.clone(),
+        rig.cache.clone(),
+        rig.inventory.clone(),
+        rig.commerce.clone(),
+    )?;
+    let long_http =
+        cp_api::HttpServer::bind_with_otlp(LOCAL, Default::default(), peer.clone(), &sink_url)
+            .await?;
+    let long = rig
+        .client
+        .post(format!("http://{}/v1/boxes", long_http.addr()))
+        .bearer_auth("owner")
+        .json(&json!({"image":"alpine","cpus":1,"memory_mib":512}))
+        .send()
+        .await?;
+    assert_eq!(long.status(), 201, "{}", long.text().await?);
+    let long_id = long.headers()["x-trace-id"].to_str()?.to_owned();
+    long_http.shutdown().await?;
+    peer.shutdown().await;
     // Force a repair during queue admission for a Box too large for this host.
     let key = uuid::Uuid::new_v4().to_string();
     let org = &rig.inventory.org;
@@ -218,18 +245,21 @@ async fn create_trace_crosses_native_dispatch() -> Test {
         for name in [
             "api.capacity_bind",
             "api.capacity_notify",
-            "api.read_host",
             "api.save_dispatched",
         ] {
             check_children(trace, "api.bind_runner", name);
         }
-        if api_span(trace, "api.renew_route").is_some() {
-            check_children(trace, "api.bind_runner", "api.renew_route");
-        }
+        assert!(
+            api_span(trace, "api.read_host").is_none(),
+            "unexpected host read after a fresh bind"
+        );
+        assert!(api_span(trace, "api.renew_route").is_none());
         assert!(api_span(trace, "api.queue_wait").is_none());
         assert!(api_span(trace, "api.quota_repair").is_none());
     }
     check_children(id, "api.quota", "api.quota_allocate");
+    check_children(&long_id, "api.bind_runner", "api.read_host");
+    check_children(&long_id, "api.bind_runner", "api.save_dispatched");
     assert!(check_children(id, "api.quota", "api.quota_transition") >= 2);
     assert!(api_span(&sampled[3..35], "api.quota_allocate").is_none());
     check_children(&queued_id, "api.quota", "api.quota_repair");

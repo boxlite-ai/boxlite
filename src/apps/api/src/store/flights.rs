@@ -1,5 +1,5 @@
-//! Share only an outstanding read. The caller's timeout cancels its own wait;
-//! if the reader goes away, another waiter can finish the lookup.
+//! Share only work that can safely restart. Cancellation drops one wait;
+//! if the owner goes away, another waiter runs its own future for this key.
 use crate::ResultOf;
 use std::{
     collections::HashMap,
@@ -8,8 +8,8 @@ use std::{
 };
 use tokio::sync::OnceCell;
 
-type Read<V> = Arc<OnceCell<ResultOf<V>>>;
-pub(super) struct Flights<K, V>(Mutex<HashMap<K, (Read<V>, usize)>>);
+type Flight<V> = Arc<OnceCell<ResultOf<V>>>;
+pub(super) struct Flights<K, V>(Mutex<HashMap<K, (Flight<V>, usize)>>);
 
 impl<K, V> Default for Flights<K, V> {
     fn default() -> Self {
@@ -20,17 +20,17 @@ impl<K, V> Default for Flights<K, V> {
 struct Waiter<'a, K: Eq + Hash, V> {
     pending: &'a Flights<K, V>,
     key: K,
-    read: Read<V>,
+    flight: Flight<V>,
 }
 
 impl<K: Eq + Hash, V> Drop for Waiter<'_, K, V> {
     fn drop(&mut self) {
         let mut pending = self.pending.0.lock().unwrap();
-        if let Some((read, waiters)) = pending.get_mut(&self.key)
-            && Arc::ptr_eq(read, &self.read)
+        if let Some((flight, waiters)) = pending.get_mut(&self.key)
+            && Arc::ptr_eq(flight, &self.flight)
         {
             *waiters -= 1;
-            if read.initialized() || *waiters == 0 {
+            if flight.initialized() || *waiters == 0 {
                 pending.remove(&self.key);
             }
         }
@@ -38,7 +38,7 @@ impl<K: Eq + Hash, V> Drop for Waiter<'_, K, V> {
 }
 
 impl<K: Eq + Hash + Clone, V: Clone> Flights<K, V> {
-    pub async fn run(&self, key: K, read: impl Future<Output = ResultOf<V>>) -> ResultOf<V> {
+    pub async fn run(&self, key: K, work: impl Future<Output = ResultOf<V>>) -> ResultOf<V> {
         let cell = {
             let mut pending = self.0.lock().unwrap();
             let (cell, count) = pending.entry(key.clone()).or_default();
@@ -48,9 +48,9 @@ impl<K: Eq + Hash + Clone, V: Clone> Flights<K, V> {
         let waiter = Waiter {
             pending: self,
             key,
-            read: cell,
+            flight: cell,
         };
-        waiter.read.get_or_init(|| read).await.clone()
+        waiter.flight.get_or_init(|| work).await.clone()
     }
 }
 

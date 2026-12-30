@@ -96,6 +96,69 @@ async fn isolated_store() -> RunnerStore {
 
 #[tokio::test]
 #[ignore = "requires isolated Envoy"]
+async fn reservation_hints_merge_only_pending_ids_and_drain_on_shutdown() {
+    let store = isolated_store().await;
+    let (tx, rx) = mpsc::channel(3);
+    for id in ["a", "b", "a"] {
+        store.notify_reservation(&tx, id).await;
+    }
+    assert_eq!(store.watermark().await.unwrap(), 0);
+    // No consumer yet: the fourth hint must publish synchronously.
+    store.notify_reservation(&tx, "full").await;
+    assert_eq!(store.changes(0, 1).await.unwrap(), [(1, "full".into())]);
+    let stop = CancellationToken::new();
+    stop.cancel();
+    store.clone().publish_hints(rx, stop).await;
+    assert_eq!(store.watermark().await.unwrap(), 3);
+    assert_eq!(
+        store.changes(1, 3).await.unwrap(),
+        [(2, "a".into()), (3, "b".into())]
+    );
+    store.notify_reservation(&tx, "a").await;
+    assert_eq!(store.changes(3, 4).await.unwrap(), [(4, "a".into())]);
+    store.cache.db.close().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Envoy"]
+async fn reservation_lease_preserves_the_checked_identity_and_prefix() {
+    let store = isolated_store().await;
+    let (req, _) = registration(&store);
+    let target = Target {
+        runner: req.runner_id,
+        process: req.runner_process_id,
+        stream: req.stream_epoch,
+        ledger: store.cache.epoch,
+        acked_before: 2,
+        revision: 4,
+        heartbeat: 3,
+        policy_version: 1,
+        control_rev: 5,
+        hold: "hold".into(),
+        token: "token".into(),
+    };
+    let until = crate::now() + 30_000;
+    let lease = store.bound_lease(&target, 7, &req.rpc_addr, until).unwrap();
+    assert!(lease.covers(&target.runner, until));
+    assert!(!lease.covers(&target.runner, until + 1));
+    assert_eq!(lease.host.process, target.process);
+    assert_eq!(lease.host.control.control_version, target.control_rev);
+    assert_eq!(lease.host.position.acked_seq, 7);
+    assert!(
+        store
+            .bound_lease(&target, 7, "192.0.2.1:9000", until)
+            .is_none()
+    );
+    assert!(
+        store
+            .bound_lease(&target, 7, "127.0.0.1:0", until)
+            .is_none()
+    );
+    store.cache.db.close().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Envoy"]
 async fn independent_regional_cursors_detect_a_trimmed_prefix() {
     let store = isolated_store().await;
     store.notify("r1").await;
