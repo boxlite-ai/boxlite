@@ -885,6 +885,43 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     // A past-the-end page still reports the exact total through the fallback count.
     expect(await workers.list(org, 5, 25)).toMatchObject({ items: [], total: 1, totalPages: 1 })
   })
+  it('bounds runner page and count reads by active work while the Box ID is still pending in the journal', async () => {
+    const { host, config } = await prepared()
+    const box = await host.create(config)
+    // An unrelated Box forces an existence check to reach the end of its candidate set.
+    const other = new Box('test-region', 'ci-jit-' + 'e'.repeat(32))
+    Object.assign(other, { organizationId: org, osUser: 'runner', labels: {}, state: BoxState.STARTED })
+    await db.getRepository(Box).save(other)
+    // The Box and its ledger committed, but the worker still has a requested creation.
+    // Completed workers leave the same kind of ledger behind after their Boxes are gone.
+    await db.query(
+      `INSERT INTO ci_listener_state(namespace,record_key,record_version,schema_version,payload)
+       SELECT namespace,'box-native/'||md5(n::text),gen_random_uuid(),schema_version,
+              payload||jsonb_build_object('box',left(md5(n::text),12))
+       FROM ci_listener_state CROSS JOIN generate_series(1,10000) n
+       WHERE namespace=$1 AND record_key=$2`,
+      [store.namespace, 'box-native/' + config.name.slice(7)],
+    )
+    await db.query('ANALYZE ci_listener_state')
+    await db.query('ANALYZE box')
+    const log = jest.spyOn(db.logger, 'logQuery')
+    try {
+      expect(await workers.list(org, 1, 1)).toMatchObject({ items: [{ id: box.box_id }], total: 1 })
+      expect(await workers.list(org, 2, 1)).toMatchObject({ items: [], total: 1 })
+      const reads = log.mock.calls.filter(([sql]) => sql.includes('FROM box b'))
+      expect(reads).toHaveLength(3)
+      const blocks = []
+      for (const [sql, parameters] of reads) {
+        const [result] = await db.query('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + sql, parameters)
+        const plan = result['QUERY PLAN'][0].Plan
+        blocks.push(plan['Shared Hit Blocks'] + plan['Shared Read Blocks'])
+      }
+      // Allow for index depth and heap fetches without tying the test to elapsed time or a join type.
+      expect(Math.max(...blocks)).toBeLessThan(200)
+    } finally {
+      log.mockRestore()
+    }
+  })
   it('creation refusal boundary: a typed error after committed persistence retains its original Box ID', async () => {
     const { host, config } = await prepared()
     const create = jest.mocked(platform.create).getMockImplementation()!

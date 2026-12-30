@@ -34,7 +34,7 @@ export function RunnersPanel() {
   const name = filter.trim()
   const runners = useQuery({
     queryKey: ['ci-runners', organization, name, page],
-    queryFn: () => (name ? api.getCiRunners(organization, page, 25, name) : api.getCiRunners(organization, page, 25)),
+    queryFn: ({ signal }) => api.getCiRunners(organization, page, 25, name || undefined, signal),
     placeholderData: keepPreviousData,
     retry: false,
     staleTime: 10000,
@@ -45,12 +45,29 @@ export function RunnersPanel() {
   })
   useEffect(() => {
     if (!notificationSocket) return
+    const queryKey = ['ci-runners', organization]
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let reading = false
+    let again = false
+    let disposed = false
     const refresh = () => {
-      void cache.invalidateQueries({ queryKey: ['ci-runners', organization] })
+      if (reading) again = true
+      else timer ??= setTimeout(read, 500)
+    }
+    const read = async () => {
+      timer = undefined
+      reading = true
+      // A poll that started before the event can miss the change. Join it and queue one more read.
+      again = cache.isFetching({ queryKey }) > 0
+      await cache.invalidateQueries({ queryKey }, { cancelRefetch: false })
+      reading = false
+      if (again && !disposed) refresh()
     }
     const events = ['box.created', 'box.state.updated', 'box.desired-state.updated', 'connect', 'disconnect']
     events.forEach((event) => notificationSocket.on(event, refresh))
     return () => {
+      disposed = true
+      clearTimeout(timer)
       events.forEach((event) => notificationSocket.off(event, refresh))
     }
   }, [notificationSocket, cache, organization])

@@ -4124,10 +4124,25 @@ transaction validates scope and allocation records without borrowing a leader le
 broken references or provider failures return errors rather than a zero/unlimited guess.
 Owner writes retain the existing PATCH settings endpoint and authority checks.
 
-The list drives from the hosted CI ledger's per-Box records through the namespace
-primary-key range, so one read touches only that organization's CI Boxes. One
-statement returns the page and the exact total together. A page past the end
-counts the same small set once instead.
+The list starts with the hosted namespace's active scopes. For scopes owned by
+the organization, it reads each active worker range using the existing
+`(namespace, record_key)` primary key.
+
+```text
+active-scope/<scope> → scope/<scope> → check original organization
+  → active-worker/<scope>/<worker> → box-native/<worker> → check scope
+  → Box by original ID → check current organization and state → filter and page
+```
+
+The Box and its ledger entry commit together, so the list can show the Box
+before the worker journal records its ID. A reservation alone has no row.
+
+The page query returns the exact total. A page past the end counts the same
+active candidates again. Historical ledger entries remain available for recovery.
+
+Before rollout, compare visible Box IDs from the full ledger and the active
+memberships in the same snapshot for each organization. Investigate any ID
+missing from either set and repeat the check before deploying.
 
 `PATCH /api/v1/{organization-prefix}/ci/connections/{bindingId}` accepts only
 `{ "allow_private_repositories": boolean }`, with the same owner and Box write/delete

@@ -35,6 +35,7 @@ function Location() {
 }
 describe('CI page', () => {
   let root: Root | undefined, cache: QueryClient
+  const emit = (event: string) => mocks.events.get(event)!()
   const capacity = { available: true, used: 2, effective_limit: 5, max_concurrent_jobs: null, commerce_limit: 5 }
   const runner = {
     id: 'runner-original',
@@ -87,6 +88,7 @@ describe('CI page', () => {
   })
   afterEach(async () => {
     await act(async () => root?.unmount())
+    vi.useRealTimers()
     vi.unstubAllGlobals()
     root = undefined
     cache.clear()
@@ -304,7 +306,7 @@ describe('CI page', () => {
     })
     expect(input.value).toBe('')
     expect(document.querySelector('tbody')?.textContent).toContain(runner.name)
-    expect(mocks.api.getCiRunners).toHaveBeenLastCalledWith('account-a', 1, 25)
+    expect(mocks.api.getCiRunners).toHaveBeenLastCalledWith('account-a', 1, 25, undefined, expect.any(AbortSignal))
   })
   it('shows Pulling image for a runner preparing its image', async () => {
     mocks.api.getCiRunners.mockResolvedValue({
@@ -334,7 +336,7 @@ describe('CI page', () => {
     expect(next!.disabled).toBe(false)
     mocks.api.getCiRunners.mockResolvedValue({ items: [runner], total: 26, page: 2, totalPages: 2, capacity })
     await act(async () => next!.click())
-    expect(mocks.api.getCiRunners).toHaveBeenLastCalledWith('account-a', 2, 25)
+    expect(mocks.api.getCiRunners).toHaveBeenLastCalledWith('account-a', 2, 25, undefined, expect.any(AbortSignal))
   })
 
   it('keeps Previous available when a later runner page fails', async () => {
@@ -380,7 +382,7 @@ describe('CI page', () => {
     expect(values.slice(0, 6)).toEqual([runner.name, runner.id, runner.image, '2 vCPU', '2 GiB', '10 GiB'])
     expect(document.querySelector('[role="meter"]')).toBeNull()
     expect(document.body.textContent).toContain('CI slots 2 / 5')
-    expect(mocks.api.getCiRunners).toHaveBeenCalledWith('account-a', 1, 25)
+    expect(mocks.api.getCiRunners).toHaveBeenCalledWith('account-a', 1, 25, undefined, expect.any(AbortSignal))
     expect([...document.querySelectorAll('button')].some((button) => button.textContent === 'Refresh')).toBe(false)
     const tab = [...document.querySelectorAll('[role="tab"]')].find(
       (item) => item.textContent === 'GitHub connections',
@@ -400,7 +402,7 @@ describe('CI page', () => {
   it('lets organization members inspect runners without connection-management actions', async () => {
     mocks.selection.authenticatedUserOrganizationMember.role = 'member'
     await render()
-    expect(mocks.api.getCiRunners).toHaveBeenCalledWith('account-a', 1, 25)
+    expect(mocks.api.getCiRunners).toHaveBeenCalledWith('account-a', 1, 25, undefined, expect.any(AbortSignal))
     expect(document.querySelector('tbody')?.textContent).toContain('ci-jit-original')
     expect(document.body.textContent).not.toContain('Connect GitHub')
     expect(document.body.textContent).not.toContain('Edit')
@@ -419,20 +421,74 @@ describe('CI page', () => {
     expect(document.body.textContent).toContain('No active runners')
     expect(mocks.api.getCiRunners).toHaveBeenCalledTimes(2)
   }, 10000)
-  it('refetches on Box events and removes subscriptions when leaving Runners', async () => {
+  it('coalesces runner events in a fixed window and drops queued work when leaving Runners', async () => {
     await render()
+    vi.useFakeTimers()
     mocks.api.getCiRunners.mockResolvedValue({ items: [], total: 0, page: 1, totalPages: 0, capacity })
-    await act(async () => mocks.events.get('box.state.updated')!())
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 20))
+      emit('box.created')
+      await vi.advanceTimersByTimeAsync(499)
+      for (let i = 0; i < 37; i++) emit('box.state.updated')
+    })
+    expect(mocks.api.getCiRunners).toHaveBeenCalledTimes(1)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1)
+    })
+    expect(mocks.api.getCiRunners).toHaveBeenCalledTimes(2)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20)
     })
     expect(document.body.textContent).toContain('No active runners')
-    expect(mocks.api.getCiRunners).toHaveBeenCalledTimes(2)
+    emit('box.desired-state.updated')
     const tab = [...document.querySelectorAll('[role="tab"]')].find(
       (item) => item.textContent === 'GitHub connections',
     )!
     await act(async () => tab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })))
     expect(mocks.events.size).toBe(0)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500)
+    })
+    expect(mocks.api.getCiRunners).toHaveBeenCalledTimes(2)
+  })
+  it.each(['socket refresh', 'poll'])(
+    'keeps one trailing runner refresh when events arrive during a %s',
+    async (source) => {
+      await render()
+      vi.useFakeTimers()
+      let finish!: (result: unknown) => void
+      mocks.api.getCiRunners.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve
+          }),
+      )
+      await act(async () => {
+        if (source === 'poll') void cache.refetchQueries({ queryKey: ['ci-runners', 'account-a'] })
+        else {
+          emit('box.created')
+          await vi.advanceTimersByTimeAsync(500)
+        }
+        for (let i = 0; i < 38; i++) emit('box.state.updated')
+        await vi.advanceTimersByTimeAsync(1000)
+      })
+      expect(mocks.api.getCiRunners).toHaveBeenCalledTimes(2)
+      mocks.api.getCiRunners.mockResolvedValue({ items: [], total: 0, page: 1, totalPages: 0, capacity })
+      await act(async () => {
+        finish({ items: [runner], total: 1, page: 1, totalPages: 1, capacity })
+        await vi.advanceTimersByTimeAsync(1000)
+      })
+      expect(mocks.api.getCiRunners).toHaveBeenCalledTimes(3)
+      expect(document.body.textContent).toContain('No active runners')
+    },
+  )
+  it('cancels the pending runner request when switching organizations', async () => {
+    mocks.api.getCiRunners.mockImplementationOnce(() => new Promise(() => {}))
+    await render()
+    const signal = mocks.api.getCiRunners.mock.calls[0][4]
+    mocks.selection.selectedOrganization.id = 'account-b'
+    await render()
+    expect(signal?.aborted).toBe(true)
+    expect(document.querySelector('tbody')?.textContent).toContain(runner.name)
   })
   it.each([
     [0, 2, 'CI slots 2 / 0 · Paused'],
@@ -672,7 +728,7 @@ describe('CI page', () => {
     }
     await type(' Runner ')
     expect(input.value).toBe(' Runner ')
-    expect(mocks.api.getCiRunners).toHaveBeenLastCalledWith('account-a', 1, 25, 'Runner')
+    expect(mocks.api.getCiRunners).toHaveBeenLastCalledWith('account-a', 1, 25, 'Runner', expect.any(AbortSignal))
     expect(document.querySelector('[role="meter"]')).toBeNull()
     expect(document.body.textContent).not.toContain('No runners match')
     await act(async () => finish({ items: [], total: 0, page: 1, totalPages: 0, capacity }))
@@ -702,7 +758,7 @@ describe('CI page', () => {
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 20))
     })
-    expect(mocks.api.getCiRunners).toHaveBeenLastCalledWith('account-a', 2, 25)
+    expect(mocks.api.getCiRunners).toHaveBeenLastCalledWith('account-a', 2, 25, undefined, expect.any(AbortSignal))
     expect(document.querySelector('tbody')?.textContent).toContain('runner-page-2')
   })
   it('keeps a pending connection policy update scoped to its original organization', async () => {
