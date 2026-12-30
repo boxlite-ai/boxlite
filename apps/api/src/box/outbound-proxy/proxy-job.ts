@@ -71,9 +71,10 @@ export async function recordImport(tx: EntityManager, box: Box, owner: Allocatio
   const { key } = owner
   const pin = key.binding?.registration_id
   if (!pin) throw changed()
-  await tx.query(`DELETE FROM job WHERE type='OUTBOUND_PROXY' AND "resourceId"=$1 AND "completedAt" IS NOT NULL`, [
-    box.id,
-  ])
+  await tx.query(
+    `DELETE FROM job WHERE "resourceType"='BOX' AND type='OUTBOUND_PROXY' AND "resourceId"=$1 AND "completedAt" IS NOT NULL`,
+    [box.id],
+  )
   await tx.query(
     `INSERT INTO job (id, version, type, status, "runnerId", "resourceType", "resourceId", payload, "resultMetadata", "completedAt")
      VALUES ($1,1,'OUTBOUND_PROXY','COMPLETED',$2,'BOX',$3,$4,$5,clock_timestamp())`,

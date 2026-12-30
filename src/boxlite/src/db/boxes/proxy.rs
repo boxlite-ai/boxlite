@@ -115,6 +115,27 @@ impl BoxStore {
         Ok(pin)
     }
 
+    #[cfg(any(feature = "runner-internal", all(test, feature = "gvproxy")))]
+    pub(crate) fn cancel_rejected_update(
+        &self,
+        id: &str,
+        pending: &Pin,
+        prior: Option<&Pin>,
+    ) -> BoxliteResult<()> {
+        let Pin::Preparing {
+            previous: Some(previous),
+            child: None,
+            ..
+        } = pending
+        else {
+            return Err(conflict());
+        };
+        if prior.is_some_and(|pin| &pin.operation().attempt != previous) {
+            return Err(conflict());
+        }
+        self.replace_pin(id, Some(pending), prior, None)
+    }
+
     pub(crate) fn record_proxy_child(
         &self,
         id: &str,
@@ -151,7 +172,7 @@ impl BoxStore {
             return Err(conflict());
         };
         if !operation.matches(receipt)
-            || *policy != receipt.policy.ordinary()
+            || policy.clone().for_storage() != receipt.policy.ordinary()
             || receipt
                 .proxy_udp
                 .as_ref()
@@ -224,6 +245,54 @@ impl BoxStore {
         self.replace_pin(id, pin.as_ref(), stopped.as_ref(), None)
     }
 
+    /// A stopped first bind has no predecessor pin. Keep the exact abort
+    /// receipt with the restored rules until the next route change.
+    #[cfg(any(feature = "runner-internal", all(test, feature = "gvproxy")))]
+    pub(crate) fn abort_update(
+        &self,
+        id: &str,
+        owner: &Operation,
+        predecessor: Option<Operation>,
+        policy: &OutboundNetworkConfig,
+    ) -> BoxliteResult<()> {
+        let current = self.proxy_pin(id)?;
+        let restored = predecessor.map(|operation| Pin::Installed {
+            operation,
+            relay: None,
+        });
+        let receipt = serde_json::to_string(&(owner, &restored, policy)).map_err(|_| conflict())?;
+        let conn = self.db.conn();
+        if current == restored {
+            let matches: bool = db_err!(conn.query_row(
+                "SELECT json_extract(json,'$.proxy_abort') IS ?2 FROM box_state WHERE id=?1",
+                params![id, receipt],
+                |row| row.get(0)
+            ))?;
+            return if matches { Ok(()) } else { Err(conflict()) };
+        }
+        if current.as_ref().map(Pin::operation) != Some(owner) {
+            return Err(conflict());
+        }
+        let rows = db_err!(conn.execute(
+            "UPDATE box_state SET json=json_set(
+               CASE WHEN ?3 IS NULL THEN json_remove(json,'$.protected_boot')
+                    ELSE json_set(json,'$.protected_boot',json(?3)) END,
+               '$.outbound_policy',json(?4),'$.proxy_abort',?5)
+             WHERE id=?1 AND json_extract(json,'$.protected_boot') IS ?2",
+            params![
+                id,
+                encode_pin(current.as_ref())?,
+                encode_pin(restored.as_ref())?,
+                serde_json::to_string(policy).map_err(|_| conflict())?,
+                receipt
+            ],
+        ))?;
+        if rows != 1 {
+            return Err(conflict());
+        }
+        Ok(())
+    }
+
     fn replace_pin(
         &self,
         id: &str,
@@ -231,23 +300,24 @@ impl BoxStore {
         next: Option<&Pin>,
         policy: Option<&str>,
     ) -> BoxliteResult<()> {
-        let encode = |pin: Option<&Pin>| {
-            pin.map(serde_json::to_string)
-                .transpose()
-                .map_err(|_| conflict())
-        };
         let conn = self.db.conn();
         let rows = db_err!(conn.execute(
-            "UPDATE box_state SET json=CASE
+            "UPDATE box_state SET json=json_remove(CASE
                WHEN ?3 IS NULL THEN json_remove(json,'$.protected_boot')
                WHEN ?4 IS NULL THEN json_set(json,'$.protected_boot',json(?3))
-               ELSE json_set(json,'$.protected_boot',json(?3),'$.outbound_policy',json(?4)) END
+               ELSE json_set(json,'$.protected_boot',json(?3),'$.outbound_policy',json(?4)) END, '$.proxy_abort')
              WHERE id=?1 AND json_extract(json,'$.protected_boot') IS ?2",
-            params![id, encode(before)?, encode(next)?, policy],
+            params![id, encode_pin(before)?, encode_pin(next)?, policy],
         ))?;
         if rows != 1 {
             return Err(conflict());
         }
         Ok(())
     }
+}
+
+fn encode_pin(pin: Option<&Pin>) -> BoxliteResult<Option<String>> {
+    pin.map(serde_json::to_string)
+        .transpose()
+        .map_err(|_| conflict())
 }

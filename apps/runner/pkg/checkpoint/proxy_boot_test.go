@@ -12,6 +12,46 @@ import (
 	"github.com/google/uuid"
 )
 
+func TestProxyBootResolvesOnlyTheClaimedOwner(t *testing.T) {
+	ops := Operations{Root: filepath.Join(t.TempDir(), "operations")}
+	owner := ProxyBoot{Box: "box", Runner: "runner", Epoch: uuid.NewString(), Attempt: uuid.NewString(), Native: "native"}
+	lease, err := ops.Lock(context.Background(), owner.Box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Close()
+	if err := lease.ConfirmInstalledBoot(owner); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []string{"", uuid.Nil.String(), "invalid"} {
+		bad := owner
+		bad.Epoch = invalid
+		if !errors.Is(lease.ClaimProxyBoot(bad), ErrProxyOwner) {
+			t.Fatal("invalid epoch acquired a boot")
+		}
+	}
+	for range 2 {
+		if err := lease.ClaimProxyBoot(owner); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := lease.ProxyBootFor(owner.Box, "other", owner.Epoch, owner.Attempt); !errors.Is(err, ErrProxyOwner) {
+		t.Fatal("wrong runner acquired a native ID")
+	}
+	got, err := lease.ProxyBootFor(owner.Box, owner.Runner, owner.Epoch, owner.Attempt)
+	if err != nil || got != owner {
+		t.Fatalf("lost boot identity: %+v, %v", got, err)
+	}
+	for range 2 {
+		if err := lease.ConfirmInstalledBoot(got); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !errors.Is(lease.ClaimProxyBoot(owner), ErrProxyOwner) {
+		t.Fatal("started boot admitted again")
+	}
+}
+
 func TestProxyRetirementResumesUnderTargetLease(t *testing.T) {
 	ops := Operations{Root: filepath.Join(t.TempDir(), "operations")}
 	owner := ProxyBoot{Box: "box", Runner: "runner", Epoch: uuid.NewString(), Attempt: uuid.NewString(), Native: "native"}

@@ -224,20 +224,23 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
             (vm, ctx)
         } else if let Some(boot) = boot {
             let controller = build_controller(&box_id, &inputs)?;
+            // A blocking write can outlive its waiter. Keep the cleanup guard
+            // and its lifecycle lock alive until the child record is settled.
+            let admission = ctx.clone();
             let ctx = ctx.lock().await;
-            let vm = VmHandle::start_managed(&controller, instance_spec, &boot.launch, |pid| {
-                if let Some(pending) = pin.as_ref() {
-                    inputs.runtime.box_manager.store().record_proxy_child(
-                        box_id.as_str(),
-                        pending,
-                        pid,
-                    )?;
-                }
-                Ok(())
-            })
-            .await
-            .map_err(BoxliteError::from)
-            .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+            let store = inputs.runtime.box_manager.store().clone();
+            let child_box = box_id.clone();
+            let vm =
+                VmHandle::start_managed(&controller, instance_spec, &boot.launch, move |pid| {
+                    let _admission = admission;
+                    if let Some(pending) = pin.as_ref() {
+                        store.record_proxy_child(child_box.as_str(), pending, pid)?;
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(BoxliteError::from)
+                .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
             (vm, ctx)
         } else {
             let vm = spawn_vm(&box_id, instance_spec, &inputs)

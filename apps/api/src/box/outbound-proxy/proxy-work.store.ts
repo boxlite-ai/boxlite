@@ -40,6 +40,9 @@ type RegistrationRow = { id: string }
 type Publish = (box: Box, previous: Box) => Promise<void>
 
 const denied = () => new ForbiddenException('Proxy grant refused')
+const stopping = (box: Box) =>
+  [BoxState.STARTED, BoxState.STOPPING].includes(box.state) &&
+  [BoxDesiredState.STOPPED, BoxDesiredState.DESTROYED].includes(box.desiredState)
 const policyOf = (box: Box, allocation?: Allocation): ProxyPolicy => ({
   mode: box.outboundEnabled ? 'enabled' : 'disabled',
   allow_net: box.outboundAllowNet ?? [],
@@ -183,7 +186,7 @@ export class ProxyWorkStore {
     while (Date.now() < deadline) {
       // A pending row only delays verification. Only the locked read can confirm the change.
       const [pending] = await this.db.query(
-        `SELECT 1 FROM job WHERE "resourceId"=$1 AND type='OUTBOUND_PROXY' AND "completedAt" IS NULL AND id=$2`,
+        `SELECT 1 FROM job WHERE "resourceId"=$1 AND "resourceType"='BOX' AND type='OUTBOUND_PROXY' AND "completedAt" IS NULL AND id=$2`,
         [ticket.boxId, ticket.attempt],
       )
       if (pending) {
@@ -342,7 +345,7 @@ export class ProxyWorkStore {
   // stop, but its reference stays pinned through successful deletion.
   async blocksOrdinaryLifecycle(boxId: string, destroyRunner?: string): Promise<boolean> {
     const rows = await this.db.query(
-      `SELECT 1 FROM box b LEFT JOIN job j ON j."resourceId"=b.id AND j.type='OUTBOUND_PROXY'
+      `SELECT 1 FROM box b LEFT JOIN job j ON j."resourceId"=b.id AND j."resourceType"='BOX' AND j.type='OUTBOUND_PROXY'
        WHERE b.id=$1 AND (b."outboundProxyId" IS NOT NULL OR j.id IS NOT NULL)
        AND NOT COALESCE((
          $2::text IS NOT NULL AND j."completedAt" IS NOT NULL AND j."runnerId"=$2
@@ -380,7 +383,7 @@ export class ProxyWorkStore {
     const tickets: Ticket[] = await this.db.query(`
       SELECT j.id AS attempt,j."resourceId" AS "boxId",j."runnerId",b."organizationId"
       FROM job j JOIN box b ON b.id=j."resourceId" AND b."runnerId"::text=j."runnerId"
-      WHERE j.type='OUTBOUND_PROXY' AND j."completedAt" IS NULL
+      WHERE j."resourceType"='BOX' AND j.type='OUTBOUND_PROXY' AND j."completedAt" IS NULL
         AND (j.payload::jsonb #>> '{intent,deadline}')::bigint <= extract(epoch from clock_timestamp())*1000
         AND (j.payload::jsonb #>> '{intent,phase}'='reserved'
           OR (j.payload::jsonb->>'purpose'='bootstrap' AND j.payload::jsonb #>> '{intent,phase}' <> 'retire'))
@@ -412,32 +415,33 @@ export class ProxyWorkStore {
       const [ticket] = await tx.query(
         `WITH candidate AS (
           SELECT j.id FROM job j JOIN box b ON b.id=j."resourceId"
-          WHERE j.type='OUTBOUND_PROXY' AND j."runnerId"=$1 AND b."runnerId"::text=$1
-          AND j."completedAt" IS NULL AND j."updatedAt" <= clock_timestamp()-interval '2 seconds'
+          WHERE j."resourceType"='BOX' AND j.type='OUTBOUND_PROXY' AND j."runnerId"=$1 AND b."runnerId"::text=$1
+          AND (j."updatedAt" <= clock_timestamp()-interval '2 seconds' OR j."updatedAt" <= j."completedAt")
+          AND (j."completedAt" IS NULL OR (
+            b."desiredState" IN ('stopped','destroyed') AND b.state IN ('started','stopping')
+            AND j."resultMetadata"::jsonb->>'phase'='running'
+            AND NOT EXISTS (SELECT 1 FROM job q WHERE q."resourceId"=b.id AND q."resourceType"='BOX' AND q.type='OUTBOUND_PROXY' AND q."completedAt" IS NULL)
+          ))
           ORDER BY j."updatedAt",j.id LIMIT 1 FOR UPDATE OF b SKIP LOCKED
         ), due AS (
           UPDATE job j SET "updatedAt"=clock_timestamp() FROM candidate c
-          WHERE j.id=c.id AND j."completedAt" IS NULL RETURNING j.*
+          WHERE j.id=c.id RETURNING j.*
         ) SELECT d."resourceId" AS "boxId",b."organizationId",d."runnerId",d.id AS attempt
           FROM due d JOIN box b ON b.id=d."resourceId"`,
         [runnerId],
       )
-      if (ticket) return ticket
-      const [stop] = await tx.query(
-        `SELECT b.id AS "boxId",b."organizationId",j."runnerId",j.id AS attempt
-         FROM job j JOIN box b ON b.id=j."resourceId"
-         WHERE j.type='OUTBOUND_PROXY' AND j."runnerId"=$1 AND j."completedAt" IS NOT NULL
-         AND b."runnerId"::text=$1 AND b."desiredState" IN ('stopped','destroyed')
-         AND b.state IN ('started','stopping') AND j."resultMetadata"::jsonb->>'phase'='running'
-         AND NOT EXISTS (SELECT 1 FROM job q WHERE q."resourceId"=b.id AND q.type='OUTBOUND_PROXY' AND q."completedAt" IS NULL)
-         ORDER BY b."updatedAt" LIMIT 1`,
-        [runnerId],
-      )
-      return stop
+      return ticket
     })
   }
 
-  private async pending(tx: EntityManager, ticket: Ticket, token: string, box: Box, rows: Reference[]) {
+  private async pending(
+    tx: EntityManager,
+    ticket: Ticket,
+    token: string,
+    box: Box,
+    rows: Reference[],
+    dispatch = false,
+  ) {
     if (!token) throw denied()
     const ref = rows.find((r) => r.kind === 'pending')
     if (
@@ -462,13 +466,12 @@ export class ProxyWorkStore {
         intent.deadline <= Date.now() ||
         box.creationAdmission !== BoxCreationAdmission.ADMITTED ||
         box.desiredState !== BoxDesiredState.STARTED)
-    const runner = await runnerFor(tx, ticket.runnerId, token, retiring)
+    const liveGrant = !boot && intent.phase === 'granted'
+    const expiredGrant = liveGrant && intent.deadline <= Date.now()
+    const cleanup = retiring || expiredGrant || intent.phase === 'abort' || stopping(box)
+    const runner = await runnerFor(tx, ticket.runnerId, token, cleanup)
     if (intent.phase === 'reserved' && intent.deadline <= Date.now()) return { box, intent, boot, retiring }
     if (!retiring) {
-      requirePolicySupport(runner, intent.expected)
-      requirePolicySupport(runner, intent.policy)
-      requireAdmission(box, boot)
-      if (!boot || intent.previous === null) await requireCaller(tx, box.organizationId, intent.caller)
       const current = rows.find((r) => r.kind === 'committed')
       const predecessor = current?.intent as Allocation | undefined
       if (
@@ -491,6 +494,28 @@ export class ProxyWorkStore {
         )
       )
         throw changed()
+      // Only a proven predecessor or a verified stop settles an abandoned
+      // installation. Never resume it if authority is restored later.
+      if (!boot && intent.phase === 'abort') return { box, intent, boot, retiring }
+      if (installed && stopping(box)) return { box, intent, boot, retiring }
+      let abort = expiredGrant || (liveGrant && box.desiredState !== BoxDesiredState.STARTED)
+      if (!installed && (!boot || intent.previous === null)) {
+        try {
+          await requireCaller(tx, box.organizationId, intent.caller)
+        } catch (err) {
+          if (!(err instanceof ForbiddenException) || !dispatch || !liveGrant) throw err
+          abort = true
+        }
+      }
+      if (abort) {
+        if (!dispatch) throw changed()
+        intent.phase = 'abort'
+        await this.save(tx, box, intent)
+        return { box, intent, boot, retiring }
+      }
+      requirePolicySupport(runner, intent.expected)
+      requirePolicySupport(runner, intent.policy)
+      requireAdmission(box, boot)
       if (!this.cipher.keyIds.length) throw denied()
     }
     return { box, intent, boot, retiring }
@@ -500,7 +525,7 @@ export class ProxyWorkStore {
     await tx.query(
       `UPDATE job SET payload=jsonb_set(payload::jsonb,'{intent}',$2::jsonb)::text,
          "updatedAt"=clock_timestamp()-interval '2 seconds',version=version+1
-       WHERE "resourceId"=$1 AND type='OUTBOUND_PROXY' AND "completedAt" IS NULL AND id=$3`,
+       WHERE "resourceId"=$1 AND "resourceType"='BOX' AND type='OUTBOUND_PROXY' AND "completedAt" IS NULL AND id=$3`,
       [box.id, storedAttempt(intent), intent.key.attempt],
     )
   }
@@ -525,8 +550,19 @@ export class ProxyWorkStore {
           return { operation: 'stop', owner: pin.intent.key }
         }
       }
-      const { box, intent, boot, retiring } = await this.pending(tx, ticket, token, locked, pins)
+      const { box, intent, boot, retiring } = await this.pending(tx, ticket, token, locked, pins, true)
       const { key, phase, previous, expected, policy } = intent
+      // The new policy is already committed. Stop under its identity without
+      // opening a closed UDP relay or releasing a pending direct route.
+      if (!boot && stopping(box)) {
+        if (phase === 'release_udp') return { operation: 'stop', owner: key }
+        if (phase === 'settle_unbind')
+          return { operation: 'abort_update', owner: key, predecessor: null, previous, expected: policy }
+      }
+      if (!boot && phase === 'abort') {
+        const predecessor = pins.find((p) => p.kind === 'committed')?.intent.key ?? null
+        return { operation: 'abort_update', owner: key, predecessor, previous, expected }
+      }
       if (phase === 'reserved' && (retiring || intent.deadline <= Date.now())) {
         // No grant committed, so the Runner cannot have allocated a disk.
         if (boot) return { cancelled: await this.finishFailedBoot(tx, box, intent, pins) }
@@ -640,15 +676,48 @@ export class ProxyWorkStore {
         await this.save(tx, box, { ...intent, phase: 'retire' })
         return { status: 'retire' as const }
       }
+      if (!boot && stopping(box) && intent.phase === 'release_udp') throw changed()
+      if (!boot && stopping(box) && intent.phase === 'settle_unbind') {
+        const stopped = isDeepStrictEqual(proof, {
+          box_id: box.id,
+          owner: intent.key,
+          outcome: 'aborted',
+          predecessor: null,
+          policy: intent.policy,
+        })
+        // A lost release response can leave an already direct Box. Verify
+        // that exact release before handing its stop back to normal sync.
+        if (!stopped) checkInstallation(proof, intent, false)
+        await this.finishInstallation(tx, box, intent)
+        const updated = stopped ? await this.recordStop(tx, box) : box
+        return { status: 'confirmed' as const, box, updated }
+      }
+      if (!boot && intent.phase === 'abort') {
+        const predecessor = pins.find((p) => p.kind === 'committed')?.intent as Allocation | undefined
+        const stopped = isDeepStrictEqual(proof, {
+          box_id: box.id,
+          owner: intent.key,
+          outcome: 'aborted',
+          predecessor: predecessor?.key ?? null,
+          policy: intent.expected,
+        })
+        if (!stopped) {
+          const route = checkRoute(proof, intent.expected, predecessor)
+          if (route.attempt !== intent.previous || !isDeepStrictEqual(route.gate, intent.key.gate)) throw changed()
+        }
+        await this.removePending(tx, box.id, ticket.attempt)
+        const updated = stopped ? await this.recordStop(tx, box, predecessor?.key) : undefined
+        return { status: 'confirmed' as const, box, updated }
+      }
       const relay = checkInstallation(proof, intent, boot)
-      const { phase, key, policy } = intent
+      const { phase, key } = intent
       if (boot && phase === 'granted') {
         await this.save(tx, box, { ...intent, relay, phase: 'release' })
         return { status: 'release' as const }
       }
       let updated: Box | undefined
       if (!boot && phase === 'granted') {
-        updated = await this.write(tx, box, policy, key, false)
+        updated = await this.write(tx, box, intent, false)
       }
       if (!key.binding && phase === 'granted') {
         await this.save(tx, box, { ...intent, phase: 'settle_unbind' })
@@ -658,28 +727,40 @@ export class ProxyWorkStore {
         await this.save(tx, box, { ...intent, relay, phase: 'release_udp' })
         return { status: 'release_udp' as const, box, updated }
       }
-      if (boot) updated = await this.write(tx, box, policy, key, true)
-      await tx.query(`DELETE FROM job WHERE "resourceId"=$1 AND type='OUTBOUND_PROXY' AND "completedAt" IS NOT NULL`, [
-        box.id,
-      ])
-      if (!key.binding) {
-        await this.removePending(tx, box.id, key.attempt)
-      } else {
-        const allocation: Allocation = { phase: 'running', key, relay }
-        const [saved] = await tx.query(
-          `WITH installed AS (UPDATE job SET status='COMPLETED',"resultMetadata"=$2,
-            payload=(payload::jsonb-'intent')::text,"completedAt"=clock_timestamp(),"updatedAt"=clock_timestamp(),version=version+1
-            WHERE "resourceId"=$1 AND type='OUTBOUND_PROXY' AND "completedAt" IS NULL AND id=$3
-            AND (NOT $4::boolean OR clock_timestamp()<to_timestamp($5::double precision/1000))
-            RETURNING id) SELECT id FROM installed`,
-          [box.id, allocation, key.attempt, boot, intent.deadline],
-        )
-        if (!saved) throw changed()
-      }
+      if (boot) updated = await this.write(tx, box, intent, true)
+      await this.finishInstallation(tx, box, intent, { phase: 'running', key, relay }, boot)
       return { status: 'confirmed' as const, box, updated }
     })
     if (result.updated) await this.publish(result.updated, result.box)
     return result.status
+  }
+
+  private async finishInstallation(
+    tx: EntityManager,
+    box: Box,
+    intent: ProxyAttempt,
+    allocation?: Allocation,
+    boot = false,
+  ) {
+    const { key } = intent
+    await tx.query(
+      `DELETE FROM job WHERE "resourceId"=$1 AND "resourceType"='BOX' AND type='OUTBOUND_PROXY' AND "completedAt" IS NOT NULL`,
+      [box.id],
+    )
+    if (!key.binding) {
+      await this.removePending(tx, box.id, key.attempt)
+    } else {
+      if (!allocation) throw changed()
+      const [saved] = await tx.query(
+        `WITH installed AS (UPDATE job SET status='COMPLETED',"resultMetadata"=$2,
+            payload=(payload::jsonb-'intent')::text,"completedAt"=clock_timestamp(),"updatedAt"=statement_timestamp(),version=version+1
+            WHERE "resourceId"=$1 AND "resourceType"='BOX' AND type='OUTBOUND_PROXY' AND "completedAt" IS NULL AND id=$3
+            AND (NOT $4::boolean OR clock_timestamp()<to_timestamp($5::double precision/1000))
+            RETURNING id) SELECT id FROM installed`,
+        [box.id, allocation, key.attempt, boot, intent.deadline],
+      )
+      if (!saved) throw changed()
+    }
   }
 
   // Once a grant commits, only a matching retirement receipt can release the reservation.
@@ -703,7 +784,7 @@ export class ProxyWorkStore {
 
   private async removePending(tx: EntityManager, boxId: string, attempt: string) {
     await tx.query(
-      `DELETE FROM job WHERE "resourceId"=$1 AND type='OUTBOUND_PROXY' AND "completedAt" IS NULL AND id=$2`,
+      `DELETE FROM job WHERE "resourceId"=$1 AND "resourceType"='BOX' AND type='OUTBOUND_PROXY' AND "completedAt" IS NULL AND id=$2`,
       [boxId, attempt],
     )
   }
@@ -743,48 +824,62 @@ export class ProxyWorkStore {
     return { box, updated }
   }
 
-  async stopped(target: Target, token: string, proof: unknown) {
+  async stopped(target: Ticket, token: string, proof: unknown) {
     if (!token) throw denied()
     const { box, updated } = await this.db.transaction(async (tx) => {
       const box = await lockBox(tx, target)
       await runnerFor(tx, target.runnerId, token, true)
       const rows = await references(tx, box)
       const [pin] = rows
+      const settling = pin?.kind === 'pending' && pin.purpose === 'update' && pin.intent.phase === 'release_udp'
       if (
-        rows.length !== 1 ||
-        pin.kind !== 'committed' ||
+        (!settling && (rows.length !== 1 || pin.kind !== 'committed' || pin.intent.phase !== 'running')) ||
         pin.runner !== target.runnerId ||
-        pin.intent.phase !== 'running' ||
+        pin.attempt !== target.attempt ||
         !pin.intent.key.binding ||
         pin.intent.key.organization !== target.organizationId ||
-        ![BoxState.STARTED, BoxState.STOPPING].includes(box.state) ||
-        ![BoxDesiredState.STOPPED, BoxDesiredState.DESTROYED].includes(box.desiredState) ||
+        !stopping(box) ||
         !isDeepStrictEqual(proof, { box_id: box.id, owner: pin.intent.key, outcome: 'stopped' })
       )
         throw changed()
-      const [row] = await tx.query(
-        `WITH terminal AS (UPDATE box SET state='stopped',pending=("desiredState"='destroyed'),
-        "updatedAt"=${BOX_MONOTONIC_UPDATED_AT_SQL}
-        WHERE id=$1 RETURNING *) SELECT * FROM terminal`,
-        [box.id],
-      )
-      const updated: Box = Object.assign(Object.create(Box.prototype), row)
-      updated.assertValid()
-      await tx.query(
-        `UPDATE job SET "resultMetadata"=$2, "updatedAt"=clock_timestamp(),version=version+1
-        WHERE "resourceId"=$1 AND type='OUTBOUND_PROXY' AND "completedAt" IS NOT NULL`,
-        [box.id, { key: pin.intent.key, phase: 'stopped' }],
-      )
-      return { box, updated }
+      if (settling) {
+        const { intent } = await this.pending(tx, target, token, box, rows)
+        await this.finishInstallation(tx, box, intent, { phase: 'stopped', key: intent.key })
+      }
+      return { box, updated: await this.recordStop(tx, box, settling ? undefined : pin.intent.key) }
     })
     await this.publish(updated, box)
   }
 
-  private async write(tx: EntityManager, box: Box, policy: ProxyPolicy, key: ProxyOwner, boot: boolean): Promise<Box> {
+  private async recordStop(tx: EntityManager, box: Box, key?: ProxyOwner) {
+    const [row] = await tx.query(
+      `WITH terminal AS (UPDATE box SET state='stopped',pending=("desiredState"='destroyed'),
+        "desiredState"=CASE WHEN "desiredState"='destroyed' THEN "desiredState" ELSE 'stopped' END,
+        "updatedAt"=${BOX_MONOTONIC_UPDATED_AT_SQL}
+        WHERE id=$1 RETURNING *) SELECT * FROM terminal`,
+      [box.id],
+    )
+    const updated: Box = Object.assign(Object.create(Box.prototype), row)
+    updated.assertValid()
+    if (key)
+      await tx.query(
+        `UPDATE job SET "resultMetadata"=$2, "updatedAt"=clock_timestamp(),version=version+1
+        WHERE "resourceId"=$1 AND "resourceType"='BOX' AND type='OUTBOUND_PROXY' AND "completedAt" IS NOT NULL`,
+        [box.id, { key, phase: 'stopped' }],
+      )
+    return updated
+  }
+
+  private async write(tx: EntityManager, box: Box, intent: ProxyAttempt, boot: boolean): Promise<Box> {
+    const { policy, key, deadline } = intent
+    // Authorization can wait on a Runner or caller lock. Check expiry at
+    // the binding write, before granting a new relay or settling an unbind.
     const [row] = await tx.query(
       `WITH saved AS (UPDATE box SET
       "outboundEnabled"=$2,"outboundAllowNet"=$3,"outboundDenyNet"=$4,"outboundProxyId"=$5,"outboundProxyUdp"=$6,"updatedAt"=${BOX_MONOTONIC_UPDATED_AT_SQL}
-      ${boot ? ",state='started',pending=false" : ''} WHERE id=$1 RETURNING *) SELECT * FROM saved`,
+      ${boot ? ",state='started',pending=false" : ''}
+      WHERE id=$1 AND clock_timestamp()<to_timestamp($7::double precision/1000)
+      RETURNING *) SELECT * FROM saved`,
       [
         box.id,
         policy.mode === 'enabled',
@@ -792,8 +887,10 @@ export class ProxyWorkStore {
         policy.deny_net ?? null,
         key.binding?.registration_id ?? null,
         key.udp === 'proxy',
+        deadline,
       ],
     )
+    if (!row) throw changed()
     const updated: Box = Object.assign(Object.create(Box.prototype), row)
     updated.assertValid()
     if (boot)

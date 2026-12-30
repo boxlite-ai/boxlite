@@ -8,8 +8,8 @@ use crate::net::{
     gvproxy::{
         GvproxyBackend,
         managed::{
-            GateAction, ManagedProxyRoute, ManagedRecoveryGateId, ProxyUdp, RouteChange,
-            RoutePolicy, RouteReceipt, UdpPhase, UdpRelay,
+            GateAction, InstallFailure, ManagedProxyRoute, ManagedRecoveryGateId, ProxyUdp,
+            RouteChange, RoutePolicy, RouteReceipt, UdpPhase, UdpRelay,
         },
     },
 };
@@ -42,6 +42,13 @@ enum Request {
     CheckFull,
     Stop {
         owner: Operation,
+    },
+    AbortUpdate {
+        owner: Operation,
+        previous: String,
+        #[serde(deserialize_with = "Option::deserialize")]
+        predecessor: Option<Operation>,
+        expected: RoutePolicy,
     },
     RollbackBoot {
         owner: Operation,
@@ -130,6 +137,50 @@ impl BoxImpl {
                     self.stop_inner_with_guard(None, Some(lock)).await?;
                 }
                 return Ok("{}".into());
+            }
+            Request::AbortUpdate {
+                owner,
+                previous,
+                predecessor,
+                expected,
+            } => {
+                let lock = Arc::new(self.enter_operation().await?);
+                let store = self.runtime.box_manager.store();
+                let id = self.id().as_str();
+                let pin = store.proxy_pin(id)?;
+                let current = pin.as_ref().map(Pin::operation);
+                if previous == owner.attempt
+                    || predecessor.as_ref().is_some_and(|p| {
+                        p.attempt != previous
+                            || p.gate != owner.gate
+                            || p.runner != owner.runner
+                            || p.organization != owner.organization
+                            || p.binding.is_none()
+                    })
+                    || expected.udp != predecessor.as_ref().and_then(|p| p.udp)
+                {
+                    return Err(conflict());
+                }
+                if current != Some(&owner) && current != predecessor.as_ref() {
+                    return Err(conflict());
+                }
+                if current != Some(&owner) && self.state.read().status == BoxStatus::Running {
+                    // Authorization raced delivery. Return the normal inspection
+                    // receipt so the API can verify that nothing was installed.
+                    Request::Inspect
+                } else {
+                    if self.state.read().status == BoxStatus::Running {
+                        self.stop_inner_with_guard(None, Some(lock.clone())).await?;
+                    }
+                    let state = self.refresh_state()?;
+                    if state.status != BoxStatus::Stopped || state.pid.is_some() {
+                        return Err(conflict());
+                    }
+                    let policy = expected.ordinary();
+                    store.abort_update(id, &owner, predecessor, &policy)?;
+                    self.state.write().outbound_policy = Some(policy);
+                    return Ok(r#"{"stopped":true}"#.into());
+                }
             }
             Request::RollbackBoot { owner, predecessor } => {
                 let lock = Arc::new(self.enter_operation().await?);
@@ -269,7 +320,7 @@ impl BoxImpl {
                 route,
             } => {
                 if previous != live.attempt
-                    || expected != live.policy
+                    || expected.for_storage() != live.policy
                     || owner.gate != live.recovery_gate.id
                     || owner.binding.as_ref() != route.binding(&live)
                     || owner.udp != policy.udp
@@ -295,11 +346,19 @@ impl BoxImpl {
                     pin.as_ref(),
                     owner,
                     Some(previous),
-                    policy.ordinary(),
+                    policy.ordinary().for_storage(),
                 )?;
-                let updated = backend
+                let updated = match backend
                     .install_route(&live, &pending.operation().attempt, &policy, &route)
-                    .await?;
+                    .await
+                {
+                    Ok(receipt) => receipt,
+                    Err(InstallFailure::Rejected(error)) => {
+                        store.cancel_rejected_update(id, &pending, pin.as_ref())?;
+                        return Err(error);
+                    }
+                    Err(InstallFailure::Unconfirmed(error)) => return Err(error),
+                };
                 store.persist_proxy(id, &pending, &updated)?;
                 self.state.write().outbound_policy = Some(updated.policy.ordinary());
                 reply(&updated)

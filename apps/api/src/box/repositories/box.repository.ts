@@ -183,9 +183,10 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         throw new ConflictException('Specify deny_net explicitly to replace an existing deny list')
       }
       // The first binding and ordinary PUT share this row lock.
-      const pins = await manager.query(`SELECT 1 FROM job WHERE type='OUTBOUND_PROXY' AND "resourceId"=$1 LIMIT 1`, [
-        box.id,
-      ])
+      const pins = await manager.query(
+        `SELECT 1 FROM job WHERE "resourceType"='BOX' AND type='OUTBOUND_PROXY' AND "resourceId"=$1 LIMIT 1`,
+        [box.id],
+      )
       if (box.outboundProxyId || pins.length) throw new ProxyCoordinationRequired()
       const previous: OutboundPolicy = {
         mode: box.outboundEnabled ? 'enabled' : 'disabled',
@@ -812,9 +813,9 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         if (updateData.state === BoxState.DESTROYED && previousBox.runnerId) {
           const [released] = await entityManager.query(
             `WITH released AS (
-              DELETE FROM job j WHERE j.type='OUTBOUND_PROXY' AND j."resourceId"=$1 AND j."runnerId"=$2
+              DELETE FROM job j WHERE j."resourceType"='BOX' AND j.type='OUTBOUND_PROXY' AND j."resourceId"=$1 AND j."runnerId"=$2
               AND j."completedAt" IS NOT NULL AND j."resultMetadata"::jsonb->>'phase'='stopped'
-              AND NOT EXISTS (SELECT 1 FROM job p WHERE p.type='OUTBOUND_PROXY'
+              AND NOT EXISTS (SELECT 1 FROM job p WHERE p."resourceType"='BOX' AND p.type='OUTBOUND_PROXY'
                  AND p."resourceId"=$1 AND p."completedAt" IS NULL)
               RETURNING j.payload::jsonb->>'pin' AS pin
             ), cleared AS (

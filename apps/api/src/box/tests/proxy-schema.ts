@@ -72,7 +72,7 @@ export async function readProxyOwner(db: DataSource, boxId: string) {
   const [row] = await db.query(
     `SELECT j."runnerId" AS runner_id,b."outboundProxyId" AS registration_id,
     CASE WHEN b."outboundProxyUdp" THEN 'proxy' ELSE 'blocked' END AS udp,j."resultMetadata"::jsonb AS intent
-    FROM job j JOIN box b ON b.id=j."resourceId" WHERE b.id=$1 AND j.type='OUTBOUND_PROXY' AND j."completedAt" IS NOT NULL`,
+    FROM job j JOIN box b ON b.id=j."resourceId" WHERE b.id=$1 AND j."resourceType"='BOX' AND j.type='OUTBOUND_PROXY' AND j."completedAt" IS NOT NULL`,
     [boxId],
   )
   return row

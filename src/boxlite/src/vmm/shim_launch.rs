@@ -61,6 +61,7 @@ impl Launch {
 
 /// The shim consumes the route once and never puts it in the guest specification.
 #[cfg(any(test, feature = "gvproxy"))]
+#[derive(Debug)]
 pub struct ShimNetwork(Option<ManagedLaunch>);
 
 #[cfg(any(test, feature = "gvproxy"))]

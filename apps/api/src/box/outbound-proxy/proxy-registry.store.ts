@@ -156,7 +156,7 @@ export class ProxyRegistryStore implements OnModuleInit {
            SELECT 1 FROM checkpoint WHERE "organizationId" = $1
              AND environment #>> '{outboundProxy,registrationId}' = $2
          ) OR EXISTS (
-           SELECT 1 FROM job j WHERE j.type='OUTBOUND_PROXY' AND j."completedAt" IS NULL
+           SELECT 1 FROM job j WHERE j."resourceType"='BOX' AND j.type='OUTBOUND_PROXY' AND j."completedAt" IS NULL
              AND j.payload::jsonb #>> '{intent,key,organization}' = $1::text
              AND j.payload::jsonb->>'pin' = $2
          )`,

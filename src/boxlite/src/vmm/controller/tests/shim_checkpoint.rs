@@ -203,7 +203,13 @@ async fn shim_controller_jailed_restore_keeps_permit_requirement_and_platform_ga
     #[cfg(not(target_os = "linux"))]
     {
         let err = controller
-            .spawn_inner(&spec, Some(Box::new(|_| Ok(()))), None)
+            .spawn_inner(
+                &spec,
+                Some(crate::vmm::controller::spawn::BeforeWrite::Inline(
+                    Box::new(|_| Ok(())),
+                )),
+                None,
+            )
             .await
             .err()
             .expect("jailed restore must fail closed on non-Linux");

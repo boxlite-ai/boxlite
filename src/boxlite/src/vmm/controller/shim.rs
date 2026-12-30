@@ -659,16 +659,22 @@ impl VmHandle {
         spec: InstanceSpec,
         permit: impl FnOnce(u32) -> BoxliteResult<()> + Send,
     ) -> VmmResult<Self> {
-        Self::start_inner(ctx, spec, Some(Box::new(permit)), None).await
+        let permit = super::spawn::BeforeWrite::Inline(Box::new(permit));
+        Self::start_inner(ctx, spec, Some(permit), None).await
     }
 
     pub(crate) async fn start_managed(
         ctx: &ShimController,
         spec: InstanceSpec,
         launch: &Launch,
-        record_child: impl FnOnce(u32) -> BoxliteResult<()> + Send,
+        record_child: impl FnOnce(u32) -> BoxliteResult<()> + Send + 'static,
     ) -> VmmResult<Self> {
-        Self::start_inner(ctx, spec, Some(Box::new(record_child)), Some(launch)).await
+        use super::spawn::BeforeWrite;
+        let permit = match launch {
+            Launch::Direct {} => BeforeWrite::Inline(Box::new(record_child)),
+            Launch::Bound { .. } => BeforeWrite::RecordChild(Box::new(record_child)),
+        };
+        Self::start_inner(ctx, spec, Some(permit), Some(launch)).await
     }
 
     async fn start_inner(

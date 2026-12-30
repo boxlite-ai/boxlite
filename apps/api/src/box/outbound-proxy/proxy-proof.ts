@@ -28,7 +28,7 @@ export type ProxyAttempt = {
   caller?: ProxyCaller
   keepRoute?: true
   disk?: RestoredDisk
-  phase: 'reserved' | 'granted' | 'release' | 'release_udp' | 'settle_unbind' | 'retire'
+  phase: 'reserved' | 'granted' | 'release' | 'release_udp' | 'settle_unbind' | 'retire' | 'abort'
   key: ProxyOwner
   previous: string | null
   expected: ProxyPolicy

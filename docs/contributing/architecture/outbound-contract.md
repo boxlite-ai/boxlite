@@ -650,6 +650,21 @@ The API checks the boot, registration, operation, policy and relay before accept
 
 For example, a lost reply during unbind keeps direct traffic blocked until the Runner recovers the grant.
 
+For a live update, the API keeps the registration reserved until it can
+account for the grant. The assigned Runner can reconcile an expired grant
+while draining, but it cannot receive fresh credentials.
+
+| Update at expiry | Runner and Runtime action | API release condition |
+| --- | --- | --- |
+| Reserved without a grant | No route change authorized | Recheck the reservation under the Box lock |
+| Granted but undelivered | Inspect the running Box without changing its route | Match the previous attempt, boot and full policy |
+| Granted and installed | Stop the matching Box and restore its previous binding and policy | Verify the stop receipt for the exact attempt and predecessor |
+
+The Runtime restores the previous local binding if gvproxy rejects the request
+before changing routes. A lost reply leaves the operation pending for inspection.
+An explicit empty deny list clears previous denials on the wire, while the
+receipt and SQLite use the same stored policy representation.
+
 ```mermaid
 sequenceDiagram
     participant R as V2 Runner

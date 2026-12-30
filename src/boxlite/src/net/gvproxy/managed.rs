@@ -120,6 +120,11 @@ pub(crate) struct RoutePolicy {
 
 #[cfg(any(feature = "runner-internal", all(test, feature = "gvproxy")))]
 impl RoutePolicy {
+    pub(crate) fn for_storage(mut self) -> Self {
+        self.deny_net = self.ordinary().for_storage().deny_net;
+        self
+    }
+
     pub fn ordinary(&self) -> OutboundNetworkConfig {
         OutboundNetworkConfig {
             mode: self.mode.clone(),
@@ -221,6 +226,14 @@ impl RouteReceipt {
     }
 }
 
+/// Only a definite rejection permits the runtime to restore the previous pin.
+#[cfg(any(feature = "runner-internal", all(test, feature = "gvproxy")))]
+#[derive(Debug)]
+pub(crate) enum InstallFailure {
+    Rejected(BoxliteError),
+    Unconfirmed(BoxliteError),
+}
+
 #[cfg(any(feature = "runner-internal", all(test, feature = "gvproxy")))]
 impl GvproxyBackend {
     pub(crate) async fn proxy_receipt(&self) -> BoxliteResult<RouteReceipt> {
@@ -238,8 +251,9 @@ impl GvproxyBackend {
         attempt: &str,
         policy: &RoutePolicy,
         route: &RouteChange,
-    ) -> BoxliteResult<RouteReceipt> {
-        policy.ordinary().validate_write()?;
+    ) -> Result<RouteReceipt, InstallFailure> {
+        use InstallFailure::{Rejected, Unconfirmed};
+        policy.ordinary().validate_write().map_err(Rejected)?;
         let binding = route.binding(before);
         let gate = &before.recovery_gate;
         if gate.closed
@@ -250,7 +264,7 @@ impl GvproxyBackend {
             || (matches!(route, RouteChange::Keep) && binding.is_none())
             || (binding.is_none() && (before.binding.is_none() || policy.udp.is_some()))
         {
-            return Err(mismatch());
+            return Err(Rejected(mismatch()));
         }
         #[derive(Serialize)]
         struct Change<'a> {
@@ -280,20 +294,25 @@ impl GvproxyBackend {
                 route,
             },
         })
-        .map_err(|_| mismatch())?;
+        .map_err(|_| Rejected(mismatch()))?;
         if body.len() > 65536 {
-            return Err(BoxliteError::InvalidArgument(
+            return Err(Rejected(BoxliteError::InvalidArgument(
                 "Proxy update exceeds 64 KiB".into(),
-            ));
+            )));
         }
         let (status, response) = self
             .request(Method::PUT, "/network/outbound", Some(body))
-            .await?;
-        if status != 200 {
-            return Err(mismatch());
+            .await
+            .map_err(Unconfirmed)?;
+        // The bridge emits 400 only before replacing the active route.
+        if status == 400 {
+            return Err(Rejected(mismatch()));
         }
-        let receipt = RouteReceipt::decode(&response)?;
-        if &receipt.policy != policy
+        if status != 200 {
+            return Err(Unconfirmed(mismatch()));
+        }
+        let receipt = RouteReceipt::decode(&response).map_err(Unconfirmed)?;
+        if receipt.policy != replacement.for_storage()
             || receipt.attempt != attempt
             || receipt.binding.as_ref() != binding
             || receipt.recovery_gate.id != gate.id
@@ -305,7 +324,7 @@ impl GvproxyBackend {
                 .as_ref()
                 .is_some_and(|udp| udp.phase != UdpPhase::InstalledClosed)
         {
-            return Err(mismatch());
+            return Err(Unconfirmed(mismatch()));
         }
         Ok(receipt)
     }
