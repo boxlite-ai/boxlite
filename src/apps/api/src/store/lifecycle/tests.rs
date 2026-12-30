@@ -294,6 +294,78 @@ async fn explicit_digest_spends_the_last_slot_and_invalidates_once() -> Test {
 
 #[tokio::test]
 #[ignore = "requires isolated CP_DATABASE_URL"]
+async fn repeated_boot_skips_recent_usage_writes_but_can_still_seed_a_tag() -> Test {
+    let (store, op, _) = fixture().await?;
+    let mut tx = store.db.begin().await?;
+    let boot = |tag: Option<&'static str>| {
+        sqlx::query(
+            r#"SELECT record_box_images(ARRAY[($1::text::uuid,'example.com/app','example.com/app',
+                $2,'sha256:'||repeat('a',64),42,'start')::catalog_boot])"#,
+        )
+        .bind(&op.org)
+        .bind(tag)
+    };
+    // A new tuple location reveals even a rewrite that kept the same timestamp.
+    let snapshot = || {
+        sqlx::query_as::<_, (String, String, bool, bool)>(
+            r#"SELECT i.ctid::text,v.ctid::text,
+                    coalesce(i."lastUsedAt" > statement_timestamp()-interval '30 seconds',false),
+                    coalesce(v."lastUsedAt" > statement_timestamp()-interval '30 seconds',false)
+               FROM image i JOIN image_version v ON v."imageId"=i.id
+               WHERE i."organizationId"=$1::text::uuid"#,
+        )
+        .bind(&op.org)
+    };
+    boot(None).execute(&mut *tx).await?;
+    let initial = snapshot().fetch_one(&mut *tx).await?;
+    assert!(initial.2 && initial.3);
+    boot(None).execute(&mut *tx).await?;
+    assert_eq!(snapshot().fetch_one(&mut *tx).await?, initial);
+    let untouched: bool = sqlx::query_scalar(
+        r#"SELECT v.xmax = 0 FROM image_version v JOIN image i ON i.id=v."imageId"
+           WHERE i."organizationId"=$1::text::uuid"#,
+    )
+    .bind(&op.org)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert!(untouched, "a filtered upsert would still lock the version");
+    boot(Some("stable")).execute(&mut *tx).await?;
+    assert_eq!(snapshot().fetch_one(&mut *tx).await?, initial);
+    let tags: i64 = sqlx::query_scalar(
+        r#"SELECT count(*) FROM image_tag t JOIN image i ON t."imageId"=i.id
+           WHERE i."organizationId"=$1::text::uuid AND t.name='stable'"#,
+    )
+    .bind(&op.org)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(tags, 1);
+
+    sqlx::query(
+        r#"UPDATE image_version SET "lastUsedAt"=statement_timestamp()-interval '30 seconds'
+           WHERE "imageId" IN (SELECT id FROM image WHERE "organizationId"=$1::text::uuid)"#,
+    )
+    .bind(&op.org)
+    .execute(&mut *tx)
+    .await?;
+    boot(None).execute(&mut *tx).await?;
+    let refreshed = snapshot().fetch_one(&mut *tx).await?;
+    assert_eq!(refreshed.0, initial.0);
+    assert!(refreshed.3);
+    sqlx::query(r#"UPDATE image SET "lastUsedAt"=NULL WHERE "organizationId"=$1::text::uuid"#)
+        .bind(&op.org)
+        .execute(&mut *tx)
+        .await?;
+    boot(None).execute(&mut *tx).await?;
+    let latest = snapshot().fetch_one(&mut *tx).await?;
+    assert!(latest.2);
+    assert_eq!(latest.1, refreshed.1);
+    tx.rollback().await?;
+    store.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated CP_DATABASE_URL"]
 async fn catalog_upgrade_preserves_live_references_and_waits_for_real_digests() -> Test {
     let (store, _, _) = fixture().await?;
     let mut tx = store.db.begin().await?;

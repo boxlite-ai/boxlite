@@ -120,6 +120,8 @@ DECLARE
     ver uuid;
     max_images integer;
     used timestamptz := statement_timestamp();
+    cutoff timestamptz := used - interval '30 seconds';
+    last_used timestamptz;
 BEGIN
     -- Take the organization row before any of its images, and only if
     -- some resolved name needs a slot. Never go back for it after an image.
@@ -149,28 +151,39 @@ BEGIN
             current_digest := NULL;
             -- Also protect a live reference with no digest against Dashboard
             -- deletion. NULL digests sort last and never seed a version.
-            SELECT id INTO img FROM image WHERE "organizationId"=current_org
+            SELECT id,"lastUsedAt" INTO img,last_used FROM image WHERE "organizationId"=current_org
                 AND name=current_name AND "deletedAt" IS NULL FOR NO KEY UPDATE;
-            IF img IS NULL AND boot.digest IS NOT NULL THEN
+            IF boot.digest IS NULL THEN
+                CONTINUE;
+            END IF;
+            IF img IS NULL THEN
                 IF cardinality(boots) = 1 THEN
                     -- No prior image row is held on a single-name miss.
                     max_images := catalog_limit(current_org, true);
-                    SELECT id INTO img FROM image WHERE "organizationId"=current_org
+                    SELECT id,"lastUsedAt" INTO img,last_used FROM image WHERE "organizationId"=current_org
                         AND name=current_name AND "deletedAt" IS NULL FOR NO KEY UPDATE;
                 ELSIF max_images IS NULL THEN
                     -- A concurrent delete won after the quota precheck.
                     -- Restart the mixed batch from fresh snapshots.
                     RAISE EXCEPTION 'catalog changed during registration' USING ERRCODE='40001';
                 END IF;
-                IF img IS NULL AND (SELECT count(*) FROM image WHERE "organizationId"=current_org
+            END IF;
+            IF img IS NULL THEN
+                IF (SELECT count(*) FROM image WHERE "organizationId"=current_org
                     AND "deletedAt" IS NULL) < max_images THEN
                     INSERT INTO image ("organizationId", name, "lastUsedAt")
                         VALUES (current_org, current_name, used) RETURNING id INTO img;
                 END IF;
-            END IF;
-            IF img IS NOT NULL AND boot.digest IS NOT NULL THEN
-                UPDATE image SET "lastUsedAt"=used, "updatedAt"=used
-                    WHERE id=img AND ("lastUsedAt" IS NULL OR "lastUsedAt"<used);
+            ELSIF last_used IS NULL OR last_used <= cutoff THEN
+                UPDATE image SET "lastUsedAt"=used, "updatedAt"=used WHERE id=img;
+            ELSE
+                -- In place of the image update, check the first digest. On a
+                -- hot hit skip the upsert, which locks even a filtered conflict.
+                SELECT id INTO ver FROM image_version WHERE "imageId"=img
+                    AND digest=boot.digest AND "lastUsedAt" > cutoff;
+                IF FOUND THEN
+                    current_digest := boot.digest;
+                END IF;
             END IF;
         END IF;
         CONTINUE WHEN img IS NULL OR boot.digest IS NULL;
@@ -180,7 +193,7 @@ BEGIN
                 VALUES (img, boot.digest, boot.bytes, 'pull', jsonb_build_object('sourceRef',boot.ref),
                         current_name || '@' || boot.digest, used)
                 ON CONFLICT ("imageId",digest) DO UPDATE SET "lastUsedAt"=excluded."lastUsedAt"
-                WHERE image_version."lastUsedAt" IS NULL OR image_version."lastUsedAt" < excluded."lastUsedAt"
+                WHERE image_version."lastUsedAt" IS NULL OR image_version."lastUsedAt" <= cutoff
                 RETURNING id INTO ver;
         END IF;
         CONTINUE WHEN boot.tag IS NULL;

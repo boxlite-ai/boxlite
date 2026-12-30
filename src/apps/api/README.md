@@ -591,8 +591,15 @@ the new generation. Expiry queries PostgreSQL;
 the registry is consulted for a tag only when the directory has no pin.
 
 The lifecycle write groups successful inserts by organization, name and
-digest, updating each version once per batch. An existing image is
-protected against deletion even before its digest arrives. The migration
+digest. It records `lastUsedAt` on first use and refreshes the image and
+version timestamps independently at most once every 30 seconds. Repeated
+boots inside that window leave no pending update. The Dashboard's “Last
+started” time can therefore lag the last recorded boot by up to 30 seconds
+even after traffic stops. Tag creation and history are independent of this
+window.
+
+The API protects an existing image against deletion even before its digest
+arrives. The migration
 recovers live references from the original Create responses, treating
 pre-catalog names as the literal repositories sent to the Runner. It
 does not infer historical tags or sizes. A late digest report must match
