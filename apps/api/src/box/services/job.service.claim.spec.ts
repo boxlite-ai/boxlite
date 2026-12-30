@@ -78,6 +78,7 @@ describe('JobService.claimPendingJobs', () => {
     jest.spyOn(service, 'findOne').mockResolvedValue(job)
     const controller = new JobController(service)
     const runner = { runnerId: 'runner-1' } as RunnerContext
+    await expect(controller.getJob(runner, job.id)).rejects.toThrow(/not found/)
     await expect(controller.getJob(runner, job.id, 'checkpoint-migration')).rejects.toThrow(/not found/)
     await expect(controller.getJob(runner, job.id, capabilities.join(','))).resolves.toMatchObject({ id: job.id })
   })
