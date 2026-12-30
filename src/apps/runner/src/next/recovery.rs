@@ -119,6 +119,7 @@ impl Runner {
             region: response.region_id,
             scheduler: scheduler::Scheduler::new(&cfg),
             activity: Activity::default(),
+            session_budget: sessions::Budget::new(),
             executions: Semaphore::new(64),
             output: Semaphore::new(512 << 20),
             capacity: Default::default(),

@@ -141,6 +141,7 @@ pub struct Rig<R = MockRuntime> {
     pub control: Server,
     pub server: Option<Server>,
     pub runner: Runner,
+    pub runner_tls: Option<MutualTls>,
     runner_settings: cp_runner::next::Settings,
     sink: Arc<dyn HeartbeatSink>,
     pub runtime: Arc<R>,
@@ -222,7 +223,9 @@ impl Rig {
         )
         .await
     }
+}
 
+impl<R: InstanceRuntime + 'static> Rig<R> {
     /// Keep the journal and guest state. Expose the new listener only when
     /// the test is ready for API recovery to query the new process.
     pub async fn restart(&mut self) -> Test {
@@ -232,16 +235,13 @@ impl Rig {
             &self.control,
             self.sink.clone(),
             &self.cfg,
-            Self::REGISTRATION,
-            None,
+            Rig::REGISTRATION,
+            self.runner_tls.clone(),
         )
         .await?;
         self.runner.recover().await?;
         Ok(())
     }
-}
-
-impl<R: InstanceRuntime + 'static> Rig<R> {
     pub async fn with_runtime<F: Future<Output = io::Result<Arc<R>>>>(
         physical: Resources,
         timeouts: Timeouts,
@@ -403,7 +403,7 @@ impl<R: InstanceRuntime + 'static> Rig<R> {
             sink.clone(),
             &cfg,
             timeouts.registration,
-            runner_tls,
+            runner_tls.clone(),
         )
         .await?;
         ready
@@ -423,6 +423,7 @@ impl<R: InstanceRuntime + 'static> Rig<R> {
             control,
             server: Some(server),
             runner,
+            runner_tls,
             runner_settings: settings,
             sink,
             runtime: runtime.expect("registered Runner opened its runtime"),
@@ -608,7 +609,7 @@ async fn bound_runner(
     use futures::FutureExt;
     let (ready, pending) = tokio::sync::oneshot::channel::<Runner>();
     let pending = pending.shared();
-    let server = Server::dispatch_on(addr, Default::default(), tls, move |peer| {
+    let server = Server::dispatch_upgradable(addr, Default::default(), tls, move |peer| {
         if peer != expected.as_deref() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -620,7 +621,7 @@ async fn bound_runner(
             let session = session.clone();
             async move {
                 let session = session.await.map_err(|_| io::ErrorKind::NotConnected)?;
-                Ok(session.call(request).await)
+                Ok(session.dispatch(request).await)
             }
         })
     })

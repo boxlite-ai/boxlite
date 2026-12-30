@@ -233,6 +233,100 @@ async fn exec_reuses_one_authenticated_connection_and_discards_interrupted_frame
 }
 
 #[tokio::test]
+async fn attach_takes_over_a_reused_exec_socket_and_releases_the_exec_slot() -> io::Result<()> {
+    use cp_contracts::dispatch::{
+        ExecRequest, ExecResponse, ExecStage, SessionAction, SessionRequest, runner_request,
+        runner_response,
+    };
+    use tokio::time::Instant;
+    let ca = Authority::new();
+    let cfg = Config {
+        connections: 2,
+        ..Default::default()
+    };
+    let sockets = Arc::new(AtomicUsize::new(0));
+    let accepted = sockets.clone();
+    let server = Server::dispatch_upgradable(
+        LOCAL,
+        cfg.clone(),
+        Some(ca.issue(RUNNER, 60)),
+        move |peer| {
+            assert_eq!(peer, Some(API));
+            accepted.fetch_add(1, Ordering::SeqCst);
+            Ok(|request: RunnerRequest| async move {
+                let Some(runner_request::Msg::Exec(r)) = request.msg else {
+                    unreachable!()
+                };
+                let mut reply = ExecResponse::default();
+                let mut upgrade: Option<cp_rpc::Upgrade> = None;
+                if r.session.is_some() {
+                    reply.stage = ExecStage::Attached as i32;
+                    upgrade = Some(Box::new(|mut io| {
+                        Box::pin(async move {
+                            io.write_all(b"first").await.unwrap();
+                            let mut input = [0; 3];
+                            io.read_exact(&mut input).await.unwrap();
+                            io.write_all(&input).await.unwrap();
+                        })
+                    }));
+                }
+                Ok((
+                    RunnerResponse {
+                        msg: Some(runner_response::Msg::Exec(Box::new(reply))),
+                    },
+                    upgrade,
+                ))
+            })
+        },
+    )
+    .await?;
+    let client = DispatchClient::<RunnerRequest>::authenticated(
+        server.addr(),
+        cfg,
+        ca.issue(API, 60),
+        RUNNER.into(),
+    )?;
+    let by = Instant::now() + Duration::from_secs(5);
+    let mut link = client.connect_exec().await?;
+    link.execute(ExecRequest::default(), by, by).await?;
+    let request = ExecRequest {
+        session: Some(SessionRequest {
+            execution_id: String::new(),
+            action: Some(SessionAction::Attach(true)),
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        link.execute(request, by, by).await?.stage(),
+        ExecStage::Attached
+    );
+    assert!(!link.valid());
+    assert_eq!(sockets.load(Ordering::SeqCst), 1);
+    let (mut client_io, proxy) = tokio::io::duplex(32);
+    let relay = tokio::spawn(link.relay(proxy));
+    tokio::time::timeout_at(by, async {
+        let mut first = [0; 5];
+        client_io.read_exact(&mut first).await?;
+        assert_eq!(&first, b"first");
+        client
+            .connect_exec()
+            .await?
+            .execute(ExecRequest::default(), by, by)
+            .await?;
+        client_io.write_all(b"abc").await?;
+        let mut echo = [0; 3];
+        client_io.read_exact(&mut echo).await?;
+        assert_eq!(&echo, b"abc");
+        // The client is still open when the Runner hangs up.
+        relay.await?;
+        assert_eq!(client_io.read(&mut echo).await?, 0);
+        Ok::<_, io::Error>(())
+    })
+    .await??;
+    server.shutdown().await
+}
+
+#[tokio::test]
 async fn stalled_exec_writes_expire_in_both_directions() -> io::Result<()> {
     use cp_contracts::dispatch::{
         Command, CommandOutput, Dispatch, ExecRequest, ExecResponse, runner_request,

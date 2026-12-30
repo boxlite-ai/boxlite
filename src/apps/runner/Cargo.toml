@@ -22,6 +22,7 @@ prost.workspace = true
 rusqlite = { workspace = true, features = ["fallible_uint"] }
 sha2.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 opentelemetry = { version = "0.32", default-features = false, features = ["trace"] }

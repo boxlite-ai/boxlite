@@ -25,6 +25,103 @@ async fn setup() -> Test<(Rig, String)> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn asynchronous_sessions_share_wake_and_routing_without_holding_command_slots() -> Test {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{Error, Message, client::IntoClientRequest},
+    };
+    let (rig, id) = setup().await?;
+    response(rig.post(&format!("/{id}/stop")), 200).await?;
+    allow_wake(&rig, &id).await?;
+    let url = format!("{}/{id}/executions", rig.url());
+    let list = rig.client.get(&url).bearer_auth("reader");
+    assert_eq!(response(list, 200).await?, json!({"executions":[]}));
+    assert_eq!(rig.runtime.starts.load(Ordering::SeqCst), 1);
+    let key = Uuid::new_v4().to_string();
+    let launch = || {
+        rig.post(&format!("/{id}/exec"))
+            .header("idempotency-key", &key)
+    };
+    let request = json!({"command":"cat","sync":false});
+    let handle = response(launch().json(&request), 201).await?;
+    assert_eq!(response(launch().json(&request), 201).await?, handle);
+    response(launch().json(&json!({"command":"cat","sync":true})), 409).await?;
+    assert_eq!(rig.runtime.starts.load(Ordering::SeqCst), 2);
+    let exec = handle["execution_id"].as_str().unwrap();
+    let attach = |name: &str, token: &str| {
+        let mut req = format!(
+            "ws://{}/v1/boxes/{name}/executions/{exec}/attach",
+            rig.http.addr()
+        )
+        .into_client_request()
+        .unwrap();
+        req.headers_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        connect_async(req)
+    };
+    for (token, status) in [("reader", 403), ("other", 404), ("expired", 401)] {
+        let Err(Error::Http(error)) = attach(&id, token).await else {
+            panic!("unexpected upgrade")
+        };
+        assert_eq!(error.status(), status);
+        assert!(error.headers().contains_key("x-boxlite-error-code"));
+    }
+    let (mut ws, _) = attach(&id, "owner").await?;
+    let Err(Error::Http(conflict)) = attach("build.test", "owner").await else {
+        panic!("duplicate reader")
+    };
+    assert_eq!(conflict.status(), 409);
+    for _ in 0..9 {
+        response(
+            rig.post(&format!("/{id}/exec"))
+                .json(&json!({"command":"cat"})),
+            201,
+        )
+        .await?;
+    }
+    let sync = rig
+        .post(&format!("/{id}/exec"))
+        .json(&json!({"command":"pwd","sync":true}));
+    assert_eq!(response(sync, 200).await?["stdout"], "2:11");
+    for (token, status) in [("reader", 403), ("owner", 400)] {
+        response(
+            rig.client
+                .post(format!("{url}/{exec}/signal"))
+                .bearer_auth(token)
+                .json(&json!({"signal":9})),
+            status,
+        )
+        .await?;
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        ws.send(Message::Text(r#"{"type":"signal","sig":9}"#.into()))
+            .await?;
+        let error = ws.next().await.ok_or("missing refusal")??.into_text()?;
+        assert_eq!(serde_json::from_str::<Value>(&error)?["type"], "error");
+        ws.send(Message::Binary(vec![1, 2, 3])).await?;
+        assert_eq!(ws.next().await.ok_or("no echo")??.into_data(), [1, 1, 2, 3]);
+        response(rig.post(&format!("/{id}/stop")), 200).await?;
+        assert!(!matches!(
+            ws.next().await,
+            Some(Ok(Message::Binary(_) | Message::Text(_)))
+        ));
+        Test::Ok(())
+    })
+    .await??;
+    response(rig.post(&format!("/{id}/start")), 200).await?;
+    response(
+        rig.client.get(format!("{url}/{exec}")).bearer_auth("owner"),
+        404,
+    )
+    .await?;
+    assert_eq!(response(launch().json(&request), 201).await?, handle);
+    assert_eq!(rig.runtime.executions.load(Ordering::SeqCst), 11);
+    rig.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn sync_exec_validation_preserves_public_diagnostics() -> Test {
     let (rig, id) = setup().await?;
     let exec = || rig.post(&format!("/{id}/exec"));
@@ -415,10 +512,8 @@ async fn sync_exec_unsupported_keeps_the_key_without_dispatching_again() -> Test
                 .header("Idempotency-Key", &key)
                 .json(&json!({"command":"pwd","sync":sync}))
         };
-        if sync {
-            *rig.runtime.exec_failure.lock().unwrap() =
-                Some(boxlite_rest::BoxliteError::Unsupported("secret".into()));
-        }
+        *rig.runtime.exec_failure.lock().unwrap() =
+            Some(boxlite_rest::BoxliteError::Unsupported("secret".into()));
         assert_eq!(response(send(), 501).await?["code"], "unsupported");
         let retry = send().send().await?;
         assert_eq!(retry.status(), 503);
@@ -431,7 +526,10 @@ async fn sync_exec_unsupported_keeps_the_key_without_dispatching_again() -> Test
                 .unwrap()
                 .contains("not executed again")
         );
-        assert_eq!(rig.runtime.executions.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            rig.runtime.executions.load(Ordering::SeqCst),
+            if sync { 1 } else { 2 }
+        );
     }
     rig.shutdown().await
 }
@@ -503,7 +601,7 @@ async fn slow_exec_reader_keeps_its_slot_until_the_write_deadline() -> Test {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
-async fn sync_exec_audits_results_without_recording_arguments_or_output() -> Test {
+async fn exec_audits_results_without_recording_arguments_or_output() -> Test {
     let (rig, id) = setup().await?;
     let log = tempfile::NamedTempFile::new()?;
     let http = cp_api::HttpServer::bind_with_audit(
@@ -547,6 +645,16 @@ async fn sync_exec_audits_results_without_recording_arguments_or_output() -> Tes
         let count = body["stdout"].as_str().unwrap().len() + body["stderr"].as_str().unwrap().len();
         replies.push((event, stage, count));
     }
+    let async_key = Uuid::new_v4().to_string();
+    for _ in 0..2 {
+        let call = rig
+            .client
+            .post(&url)
+            .bearer_auth("owner")
+            .header("Idempotency-Key", &async_key)
+            .json(&json!({"command":"private-async"}));
+        response(call, 201).await?;
+    }
     http.shutdown().await?;
     let log = std::fs::read_to_string(log.path())?;
     for private in ["private-", "diagnostic", "owner", &key] {
@@ -556,7 +664,23 @@ async fn sync_exec_audits_results_without_recording_arguments_or_output() -> Tes
         .lines()
         .map(serde_json::from_str::<Value>)
         .collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(events.len(), 3);
+    assert_eq!(events.len(), 5);
+    let asynchronous: Vec<_> = events
+        .iter()
+        .filter(|row| row["http_status"] == 201)
+        .collect();
+    assert_eq!(asynchronous.len(), 2);
+    assert!(
+        asynchronous
+            .iter()
+            .all(|row| row["output_bytes"] == 0 && row["response_write"] == "flushed")
+    );
+    assert!(
+        asynchronous
+            .iter()
+            .any(|row| row["exec_stage"] == "started")
+    );
+    assert!(asynchronous.iter().any(|row| row["exec_stage"] == "replay"));
     assert_eq!(events[0]["error_code"], "unauthenticated");
     let mut operation = None;
     for (event, stage, bytes) in replies {
@@ -572,7 +696,7 @@ async fn sync_exec_audits_results_without_recording_arguments_or_output() -> Tes
         assert_eq!(row["output_bytes"], bytes);
         assert!(row["elapsed_ms"].is_u64());
     }
-    assert_eq!(rig.runtime.executions.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.runtime.executions.load(Ordering::SeqCst), 2);
     rig.shutdown().await
 }
 
@@ -611,14 +735,11 @@ async fn sync_exec_uses_the_sdk_and_checks_write_permission_for_every_post() -> 
             code
         );
     }
-    for bad in [
+    for asynchronous in [
         json!({"command":"example"}),
         json!({"command":"example","sync":false}),
     ] {
-        assert_eq!(
-            response(exec().bearer_auth("owner").json(&bad), 501).await?["code"],
-            "unsupported"
-        );
+        response(exec().bearer_auth("reader").json(&asynchronous), 403).await?;
     }
     for bad in [
         json!({"tty":true}),
@@ -997,9 +1118,12 @@ async fn sync_exec_refreshes_the_launch_and_replays_success_during_deletion() ->
         .await?;
     response(rig.post(&format!("/{id}/stop")), 200).await?;
     allow_wake(&rig, &id).await?;
-    for sync in [json!(false), json!(null), json!("true")] {
-        let status = if sync.is_string() { 400 } else { 501 };
-        response(exec().json(&json!({"command":"pwd","sync":sync})), status).await?;
+    for bad in [
+        json!({"command":"pwd","sync":"true"}),
+        json!({"command":"","sync":false}),
+        json!({"command":null,"sync":null}),
+    ] {
+        response(exec().json(&bad), 400).await?;
     }
     assert_eq!(rig.runtime.starts.load(Ordering::SeqCst), 1);
     assert_eq!(rig.runtime.executions.load(Ordering::SeqCst), 0);

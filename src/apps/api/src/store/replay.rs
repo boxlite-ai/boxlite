@@ -19,6 +19,7 @@ pub(crate) struct Claim {
 pub(crate) enum Decision {
     Submit(Claim),
     Replay {
+        status: u16,
         body: Bytes,
         bytes: usize,
         box_id: String,
@@ -107,6 +108,9 @@ impl Claim {
             self.update("unknown", "").await;
         }
     }
+    pub async fn success(&self, status: u16, body: &[u8]) {
+        self.update("complete", &record(status, body)).await;
+    }
 }
 
 fn replay(reply: redis::Value, target: String) -> ResultOf<Decision> {
@@ -117,8 +121,9 @@ fn replay(reply: redis::Value, target: String) -> ResultOf<Decision> {
         value => String::from_owned_redis_value(value).map(|record| (target, record)),
     }
     .map_err(|_| STORAGE)?;
-    let (body, bytes) = decode(&record)?;
+    let (status, body, bytes) = decode(&record)?;
     Ok(Decision::Replay {
+        status,
         body,
         bytes,
         box_id,
@@ -144,8 +149,12 @@ fn capture(output: &CommandOutput) -> Option<String> {
     }
     let mut buf = Buffer(Vec::new());
     serde_json::to_writer(&mut buf, output).ok()?;
-    let record = serde_json::json!({"status":200,"contentType":"application/json","body":STANDARD.encode(buf.0)}).to_string();
+    let record = record(200, &buf.0);
     (record.len() <= 1 << 20).then_some(record)
+}
+
+fn record(status: u16, body: &[u8]) -> String {
+    serde_json::json!({"status":status,"contentType":"application/json","body":STANDARD.encode(body)}).to_string()
 }
 
 #[derive(serde::Deserialize)]
@@ -156,7 +165,7 @@ struct Record<'a> {
     body: &'a str,
 }
 
-fn decode(reply: &str) -> ResultOf<(Bytes, usize)> {
+fn decode(reply: &str) -> ResultOf<(u16, Bytes, usize)> {
     Err(match reply {
         "unavailable" => STORAGE,
         "mismatch" => ApiError::new(409, "idempotency_request_mismatch"),
@@ -166,7 +175,13 @@ fn decode(reply: &str) -> ResultOf<(Bytes, usize)> {
         "unknown" => ApiError::new(422, "idempotency_outcome_unknown"),
         record if record.starts_with('{') && record.len() <= 1 << 20 => {
             let value: Record<'_> = serde_json::from_str(record).map_err(|_| CORRUPT)?;
-            if value.status != 200 || value.content_type != "application/json" {
+            if value.status == 204
+                && value.body.is_empty()
+                && value.content_type == "application/json"
+            {
+                return Ok((204, Bytes::new(), 0));
+            }
+            if !matches!(value.status, 200 | 201) || value.content_type != "application/json" {
                 return Err(CORRUPT);
             }
             let bytes = STANDARD.decode(value.body).map_err(|_| CORRUPT)?;
@@ -175,8 +190,26 @@ fn decode(reply: &str) -> ResultOf<(Bytes, usize)> {
             }
             // Validate the cached payload before returning it as a successful
             // command. Keep its original JSON spelling on the wire.
+            if value.status == 201 {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Started<'a> {
+                    execution_id: &'a str,
+                }
+                let started: Started<'_> = serde_json::from_slice(&bytes).map_err(|_| CORRUPT)?;
+                let id = started.execution_id;
+                if id.is_empty()
+                    || id.len() > 128
+                    || !id
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+                {
+                    return Err(CORRUPT);
+                }
+                return Ok((201, bytes.into(), 0));
+            }
             let out: CommandOutput = serde_json::from_slice(&bytes).map_err(|_| CORRUPT)?;
-            return Ok((bytes.into(), out.stdout.len() + out.stderr.len()));
+            return Ok((200, bytes.into(), out.stdout.len() + out.stderr.len()));
         }
         _ => CORRUPT,
     })
@@ -186,6 +219,26 @@ fn decode(reply: &str) -> ResultOf<(Bytes, usize)> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn replay_preserves_async_status_and_rejects_malformed_handles() {
+        let body = br#"{"execution_id":"a-b_1"}"#;
+        let (status, bytes, output) = decode(&record(201, body)).unwrap();
+        assert_eq!((status, bytes.as_ref(), output), (201, body.as_slice(), 0));
+        assert_eq!(decode(&record(204, b"")).unwrap(), (204, Bytes::new(), 0));
+        for (status, body) in [
+            (200, r#"{"execution_id":"id"}"#),
+            (201, r#"{"execution_id":""}"#),
+            (201, r#"{"execution_id":"../x"}"#),
+            (201, r#"{"execution_id":"id","stdout":"secret"}"#),
+            (204, "{}"),
+        ] {
+            assert_eq!(
+                decode(&record(status, body.as_bytes())).unwrap_err().code,
+                CORRUPT.code
+            );
+        }
+    }
 
     #[test]
     fn exec_capture_counts_the_encoded_body_and_rejects_corruption() {
@@ -198,7 +251,9 @@ mod tests {
         let len = serde_json::to_vec(&out).unwrap().len();
         out.stdout.push_str(&"x".repeat(MAX_BODY - len));
         let record = capture(&out).unwrap();
-        let (bytes, count) = decode(&record).unwrap();
+        let (200, bytes, count) = decode(&record).unwrap() else {
+            panic!()
+        };
         assert_eq!(bytes.len(), MAX_BODY);
         assert_eq!(count, out.stdout.len() + out.stderr.len());
         assert_eq!(
@@ -323,6 +378,7 @@ mod tests {
             })
             .await;
         let Decision::Replay {
+            status: 200,
             body,
             bytes: 4,
             box_id,

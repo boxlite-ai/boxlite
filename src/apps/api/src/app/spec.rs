@@ -18,6 +18,7 @@ struct Input {
     disk_size_gb: Option<u64>,
     network: Option<Network>,
     detach: Option<bool>,
+    tty: Option<bool>,
     user: Option<String>,
     working_dir: Option<String>,
     entrypoint: Option<Vec<String>>,
@@ -98,6 +99,7 @@ impl Spec {
             "network":network, "detach":input.detach.unwrap_or(false), "auto_remove":false,
             "env":input.env.into_iter().collect::<Vec<_>>(), "working_dir":input.working_dir,
             "user":input.user,"entrypoint":input.entrypoint,"cmd":input.cmd,
+            "tty":input.tty.unwrap_or(false),
         })).map_err(|_|INVALID)?;
         Ok(Self {
             body,
@@ -159,6 +161,14 @@ mod tests {
         let input = json!({"image":"alpine:3.21","cpus":0.125,"env":{"K":"V"},"network":{"mode":"disabled"}});
         let spec = Spec::parse(input, "012345abcdef").unwrap();
         let options: boxlite_rest::BoxOptions = serde_json::from_slice(&spec.runtime).unwrap();
+        assert!(!options.tty);
+        let interactive =
+            Spec::parse(json!({"image":"alpine","tty":true}), "012345abcdef").unwrap();
+        assert!(
+            serde_json::from_slice::<boxlite_rest::BoxOptions>(&interactive.runtime)
+                .unwrap()
+                .tty
+        );
         assert_eq!(options.cpus, Some(0.125));
         assert_eq!(options.env, [("K".to_owned(), "V".to_owned())]);
         assert_eq!(spec.amount.cpu_milli, 125);

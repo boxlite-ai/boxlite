@@ -17,6 +17,15 @@ use crate::{
     transport,
 };
 
+/// Invoked only after the final RPC response has been flushed. Dropping it
+/// before then also releases any reservation made by the handler.
+pub type Upgrade =
+    Box<dyn FnOnce(Box<dyn tls::Stream>) -> futures::future::BoxFuture<'static, ()> + Send>;
+
+async fn plain<R>(reply: impl Future<Output = io::Result<R>>) -> io::Result<(R, Option<Upgrade>)> {
+    Ok((reply.await?, None))
+}
+
 #[derive(Debug)]
 pub struct Server {
     addr: SocketAddr,
@@ -47,7 +56,10 @@ impl Server {
             addr,
             config,
             None,
-            move |_| Ok(session()),
+            move |_| {
+                let handler = session();
+                Ok(move |r| plain(handler(r)))
+            },
             transport::server,
             |_| None,
         )
@@ -79,6 +91,24 @@ impl Server {
         F: Fn(D) -> Fut + Clone + Send + Sync + 'static,
         Fut: Future<Output = io::Result<D::Reply>> + Send + 'static,
     {
+        Self::dispatch_upgradable(addr, config, tls, move |peer| {
+            let handler = session(peer)?;
+            Ok(move |r| plain(handler(r)))
+        })
+        .await
+    }
+
+    pub async fn dispatch_upgradable<D, F, Fut>(
+        addr: SocketAddr,
+        config: Config,
+        tls: Option<MutualTls>,
+        session: impl Fn(Option<&str>) -> io::Result<F> + Send + Sync + 'static,
+    ) -> io::Result<Self>
+    where
+        D: cp_contracts::dispatch::Dispatch,
+        F: Fn(D) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = io::Result<(D::Reply, Option<Upgrade>)>> + Send + 'static,
+    {
         if tls.is_none() {
             tls::require_loopback(addr)?;
         }
@@ -105,7 +135,7 @@ impl Server {
         D: tarpc::RequestName + Send + Unpin + 'static,
         R: Send + Unpin + 'static,
         F: Fn(D) -> Fut + Clone + Send + Sync + 'static,
-        Fut: Future<Output = io::Result<R>> + Send + 'static,
+        Fut: Future<Output = io::Result<(R, Option<Upgrade>)>> + Send + 'static,
     {
         config.validate()?;
         let listener = TcpListener::bind(addr).await?;
@@ -178,12 +208,12 @@ async fn serve_session<D, R, F, Fut>(
     D: tarpc::RequestName + Send + Unpin + 'static,
     R: Send + Unpin + 'static,
     F: Fn(D) -> Fut + Clone + Send + Sync + 'static,
-    Fut: Future<Output = io::Result<R>> + Send + 'static,
+    Fut: Future<Output = io::Result<(R, Option<Upgrade>)>> + Send + 'static,
 {
     if matches!(std::pin::Pin::new(&mut wire).peek().await,
         Some(Ok(ClientMessage::Request(r))) if exec_limit(&r.message).is_some())
     {
-        let Ok(_session) = exec.try_acquire() else {
+        let Ok(session) = exec.try_acquire() else {
             return;
         };
         // Exactly one outstanding command per connection. Disconnect or an
@@ -197,12 +227,14 @@ async fn serve_session<D, R, F, Fut>(
                 .min(Instant::now() + Duration::from_secs(315));
             let send = async {
                 let _budget = output.acquire_many(bytes).await.ok()?;
-                let reply = tokio::select! {
+                let (reply, upgrade) = tokio::select! {
                     biased;
                     _ = wire.next() => return None,
                     result = handler(r.message) => result.ok()?,
                 };
-                if Instant::now() >= end {
+                if Instant::now() >= end
+                    || (upgrade.is_some() && !wire.get_ref().read_buffer().is_empty())
+                {
                     return None;
                 }
                 wire.send(tarpc::Response {
@@ -216,10 +248,16 @@ async fn serve_session<D, R, F, Fut>(
                 if framed.write_buffer().capacity() > 65536 {
                     *framed.write_buffer_mut() = Default::default();
                 }
-                Some(())
+                Some(upgrade)
             };
-            if !matches!(timeout_at(end, send).await, Ok(Some(()))) {
-                return;
+            match timeout_at(end, send).await {
+                Ok(Some(None)) => {}
+                Ok(Some(Some(upgrade))) => {
+                    drop(session);
+                    upgrade(wire.into_inner().into_inner()).await;
+                    return;
+                }
+                _ => return,
             }
         }
         return;
@@ -237,6 +275,7 @@ async fn serve_session<D, R, F, Fut>(
             }
             handler(request)
                 .await
+                .map(|(reply, _)| reply)
                 .map_err(|err| tarpc::ServerError::new(err.kind(), "RPC failed".to_owned()))
         }
     });

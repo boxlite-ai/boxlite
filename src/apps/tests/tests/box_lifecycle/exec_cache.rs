@@ -356,6 +356,69 @@ async fn check_wire(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn cached_session_uses_one_batch_per_request_and_none_per_frame() -> Test {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{Message, client::IntoClientRequest},
+    };
+    let wire = Wire::start().await?;
+    wire.warm().await?;
+    let before = queries(&wire.db).await?;
+    let count = wire.rig.runtime.executions.load(Ordering::SeqCst);
+    let path = format!("{}/v1/boxes/{}", wire.http.addr(), wire.id);
+    wire.hold.store(HIT.len(), Ordering::SeqCst);
+    let started = response(
+        wire.rig
+            .client
+            .post(format!("http://{path}/exec"))
+            .bearer_auth(KEY)
+            .json(&json!({"command":"cat"})),
+        201,
+    )
+    .await?;
+    let id = started["execution_id"].as_str().unwrap();
+    assert_eq!(wire.take(), HIT);
+    let mut req = format!("ws://{path}/executions/{id}/attach").into_client_request()?;
+    req.headers_mut()
+        .insert("authorization", format!("Bearer {KEY}").parse()?);
+    wire.hold.store(HIT.len(), Ordering::SeqCst);
+    let (mut ws, _) = timeout(Duration::from_secs(5), connect_async(req)).await??;
+    assert_eq!(wire.take(), HIT);
+    timeout(Duration::from_secs(5), async {
+        for i in 0..64 {
+            let bytes = vec![i, 0, 0xff];
+            ws.send(Message::Binary(bytes.clone())).await?;
+            let frame = ws.next().await.ok_or("disconnected")??.into_data();
+            assert_eq!(frame[0], 1);
+            assert_eq!(frame[1..], bytes);
+        }
+        assert!(wire.take().is_empty());
+        assert_eq!(wire.batch(KEY, HIT.len()).await?, HIT);
+        ws.send(Message::Text(r#"{"type":"stdin_eof"}"#.into()))
+            .await?;
+        let exit = ws.next().await.ok_or("missing exit")??.into_text()?;
+        assert_eq!(serde_json::from_str::<Value>(&exit)?["exit_code"], 7);
+        assert!(ws.next().await.ok_or("missing close")??.is_close());
+        Test::Ok(())
+    })
+    .await??;
+    assert!(wire.take().is_empty());
+    let url = format!("http://{path}/executions/{id}");
+    wire.hold.store(HIT.len(), Ordering::SeqCst);
+    let status = response(wire.rig.client.get(url).bearer_auth(KEY), 200).await?;
+    assert_eq!(status["exit_code"], 7);
+    assert_eq!(wire.take(), HIT);
+    assert_eq!(queries(&wire.db).await?, before);
+    assert_eq!(
+        wire.rig.runtime.executions.load(Ordering::SeqCst),
+        count + 2
+    );
+    wire.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn one_read_pipeline_and_lease_fallback_on_the_wire() -> Test {
     let wire = Wire::start().await?;
     let rig = &wire.rig;

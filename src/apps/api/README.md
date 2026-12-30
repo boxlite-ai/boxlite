@@ -24,7 +24,8 @@ run the separate [HTTP lifecycle on Linux KVM](../tests/README.md#http-lifecycle
 | --- | --- | --- |
 | `POST /v1/boxes` | 201 | Place, launch and persist an image-based Box |
 | `GET /v1/boxes/{id-or-name}` | 200 | Read the current committed state in the caller's organisation |
-| `POST /v1/boxes/{id}/exec` | 200 | [Run a command](#synchronous-execution) with `"sync":true` |
+| `POST /v1/boxes/{id}/exec` | 200 or 201 | [Wait for a result](#synchronous-execution) with `"sync":true` or [start a session](#asynchronous-execution-and-attach) by default |
+| `GET /v1/boxes/{id}/attach` | 101 | Attach to the Box's main command over WebSocket |
 | `POST /v1/boxes/{id}/stop` | 200 | Release CPU and memory and retain the disk |
 | `POST /v1/boxes/{id}/start` | 200 | Reuse the instance and advance its run epoch |
 | `DELETE /v1/boxes/{id}` | 204 | Destroy the instance. A running Box requires `?force=true` |
@@ -301,7 +302,7 @@ and reserves output space from a 512 MiB budget.
 | `env.BOXLITE_EXECUTOR` | Ignored for dispatch. Even an invalid selector runs in this Box's container. Its original value still affects the request fingerprint. |
 | `timeout_seconds` | 0.1–300 seconds, default 30. A command timeout returns 408. Side effects may have occurred. |
 | `max_output_bytes` | 1,024–10,485,760 bytes per stream, default 1,048,576. Check each truncation flag. |
-| Omitted, `null` or false `sync` | 501 `unsupported` before wake or execution. No attach or asynchronous handle. |
+| Omitted, `null` or false `sync` | [Start an asynchronous command](#asynchronous-execution-and-attach) and return 201 with its execution ID. |
 | `tty:true` or non-null `stdin` (including `""`) | 400 `invalid_argument` on a synchronous command. Optional fields set to `null` use their defaults. |
 
 HTTP 200 includes nonzero exits, signals (negative numbers) and shell-style
@@ -334,13 +335,13 @@ organisation, path identifier, query and JSON. A changed input returns
 409. Each retry must pass authentication, write permission and balance
 checks again.
 
-For a stored 200 response the API returns the original bytes without waking
+For a stored 200 or 201 response the API returns the original bytes without waking
 a Box or running the command again. This works during and after deletion,
 even if several Boxes share the name or another Box has taken it. If the
 API rejected an earlier attempt before dispatch and marked it `retryable`,
 the path must still resolve to the original Box to run the command.
 
-Only complete 200 replies up to 783,360 encoded JSON bytes can be replayed.
+For a 200 reply, replay requires a complete result up to 783,360 encoded JSON bytes.
 Larger results still reach the first caller if they fit the
 Runner's output budget and RPC frame limit. An expired heartbeat cannot
 transfer execution rights. An unknown result returns 422, or 503 for a
@@ -370,6 +371,62 @@ environment, output and diagnostic text.
 
 See the [cross-service tests](../tests/tests/box_lifecycle/exec.rs) and
 [real VM commands](../runner/README.md#local-vm-execution-tests).
+
+### Asynchronous execution and attach
+
+Start `cat` in a running Box. Both execution modes share the API key check,
+Box lookup, optional wake and Runner launch. Use a bearer API key with
+`write:boxes` for launch, attach (including read-only attach) and controls.
+
+```sh
+curl -sS "$API/v1/boxes/$BOX/exec" \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"command":"cat","sync":false}'
+```
+
+HTTP 201 means the guest acknowledged a start and the Runner registered the
+session. Save the returned `execution_id`. Omitting `sync` or sending `null`
+selects the same mode. Set `tty:true` on exec for a terminal, or on Create
+for a terminal on the main command.
+
+| Request under `/v1/boxes/{id}` | Result |
+| --- | --- |
+| `GET /executions` | Live guest sessions, oldest first. Polling leaves the idle timer unchanged. A stopped Box returns `{"executions":[]}`. |
+| `GET /executions/{exec_id}` | `running` or `completed` with `exit_code` for a retained exit |
+| `GET /attach` | WebSocket for the main command. The 101 reply includes `X-BoxLite-Execution-Id`. |
+| `GET /executions/{exec_id}/attach` | WebSocket for a specific session, including a retained exit |
+| `POST /executions/{exec_id}/signal` | Send e.g. `{"signal":15}`. Allowed signals: 1, 2, 3, 6, 10, 12, 15, 28. |
+| `POST /executions/{exec_id}/resize` | Change the terminal size, e.g. `{"rows":38,"cols":127}`. |
+| `DELETE /executions/{exec_id}` | Send SIGKILL and evict the session. An existing reader can still receive the exit. |
+
+The three HTTP controls return 204. Each accepts an optional `Idempotency-Key`
+under the same replay policy as exec. Replaying 201 returns the original
+ID even after the command, its output or the Box is gone.
+If you need the exit code from `DELETE`, connect before sending the request.
+After eviction, new status and attach requests for that command return 404.
+
+Open a WebSocket with the same bearer header. A second reader gets 409
+before upgrade, even when one client uses the main route and the other uses
+its ID. Upgrade refusals repeat the JSON `code` in `X-BoxLite-Error-Code`.
+
+For `cat`, send `hello\n` as binary. Read the channel byte (`01` for stdout,
+`02` for stderr) followed by the output. Send `{"type":"stdin_eof"}` as
+text to finish. Expect `{"type":"exit","exit_code":0}` and a normal close.
+See the [v1 protocol](../../../openapi/box.openapi.yaml) for signal and resize frames.
+
+Use `?stdin=0` or `?stdin=false` for a read-only socket. It rejects each
+kind of control once and closes with 1008 on binary input. Disconnecting
+leaves stdin open. Reconnect to the same ID; the [Runner](../runner/README.md#execution-sessions)
+can repeat recent output and discard older bytes.
+
+Positive `timeout_seconds` sets an asynchronous command timeout. An absent
+or non-positive value leaves it unset. Send input over the WebSocket.
+The `stdin` string supplies no initial input and `max_output_bytes` only
+limits synchronous results.
+
+Warm exact-ID requests use the same credential and route pipeline as
+synchronous exec. After upgrade the API relays bytes on the accepted
+Runner connection. Frames require no PostgreSQL or Valkey requests.
 
 ### Recover a guest exit or a failed Start or Stop
 

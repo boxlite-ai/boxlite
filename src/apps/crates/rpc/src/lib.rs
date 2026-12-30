@@ -8,7 +8,7 @@ pub mod tls;
 mod transport;
 
 pub use connection::{Connection, Pool};
-pub use server::Server;
+pub use server::{Server, Upgrade};
 use std::{io, time::Duration};
 
 #[derive(Debug, Clone)]

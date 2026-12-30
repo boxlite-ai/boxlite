@@ -223,7 +223,8 @@ async fn dispatch<B: Backend>(
             200,
             json!({"capabilities":{
                 "sync_exec_enabled":true,"exec_user_enabled":true,
-                "idempotency_operations":["createBox","startExecution"],"idempotency_key_lifetime":"PT24H"
+                "idempotency_operations":["createBox","startExecution","killExecution","resizeExecution","signalExecution"],
+                "idempotency_key_lifetime":"PT24H"
             }}),
         ));
     }

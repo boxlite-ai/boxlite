@@ -31,6 +31,7 @@ impl ApiMock {
             run_epoch: bx.run_epoch,
             accept_until_ms: now() + 5000,
             command: Some(cmd),
+            session: None,
             traceparent: String::new(),
         }
     }
@@ -73,9 +74,22 @@ impl ApiMock {
                 6 => wrong.run_epoch += 1,
                 _ => wrong.accept_until_ms = now() - 1,
             }
-            let reply = submit(&mut link, wrong).await;
+            let reply = submit(&mut link, wrong.clone()).await;
             assert_eq!(reply.stage(), ExecStage::Rejected);
             assert_eq!(reply.error, "invalid_state", "{field}: {reply:?}");
+            wrong.command = None;
+            for action in [SessionAction::Attach(false), SessionAction::List(())] {
+                wrong.session = Some(SessionRequest {
+                    execution_id: String::new(),
+                    action: Some(action),
+                });
+                let reply = submit(&mut link, wrong.clone()).await;
+                assert_eq!(reply.stage(), ExecStage::Rejected);
+                assert_eq!(
+                    reply.error, "invalid_state",
+                    "{action:?} {field}: {reply:?}"
+                );
+            }
         }
     }
 
@@ -139,6 +153,7 @@ async fn cancellation_before_and_after_runner_handoff() {
         run_epoch: bx.run_epoch,
         accept_until_ms: now() + 5000,
         command: Some(command("true")),
+        session: None,
         traceparent: String::new(),
     };
     let slots = runner.0.executions.available_permits();
@@ -168,6 +183,91 @@ async fn cancellation_before_and_after_runner_handoff() {
     assert_eq!(runner.0.executions.available_permits(), slots);
     assert_eq!(runner.0.output.available_permits(), memory);
     assert_eq!(peer.exec_started.load(Ordering::SeqCst), 1);
+    runner.shutdown().await;
+}
+
+fn binding(runner: &Runner, bx: &ExecutionResult) -> ExecRequest {
+    ExecRequest {
+        runner_id: runner.0.cfg.registration.runner_id.clone(),
+        runner_process_id: runner.process_id().into(),
+        request_id: uuid::Uuid::new_v4().to_string(),
+        org_id: bx.org_id.clone(),
+        box_id: bx.box_id.clone(),
+        instance_id: bx.instance_id.clone(),
+        owner_version: 1,
+        box_op_seq: bx.box_op_seq,
+        run_epoch: bx.run_epoch,
+        accept_until_ms: now() + 5000,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn inventory_lookup_cannot_take_over_a_command_awaiting_started() {
+    let dir = TempDir::new().unwrap();
+    let peer = Arc::new(Peer::default());
+    let runner = open(cfg(&dir), &peer).await;
+    let bx = run(&runner, create("launch")).await;
+    let mut launch = binding(&runner, &bx);
+    launch.command = Some(Command {
+        program: "cat".into(),
+        streaming: true,
+        ..Default::default()
+    });
+    let mut start = Box::pin(runner.0.exec(launch));
+    assert!(futures::poll!(&mut start).is_pending());
+    wait_for(|| peer.exec_started.load(Ordering::SeqCst) == 1).await;
+
+    // Guest publishes metadata before returning the first ExecStream frame.
+    let mut status = binding(&runner, &bx);
+    status.session = Some(SessionRequest {
+        execution_id: "in-flight".into(),
+        action: Some(SessionAction::Status(())),
+    });
+    let lookup = runner.0.session_request(status);
+    let release = async {
+        peer.exec_resume.notify_one();
+        start.await
+    };
+    let ((status, _), started) = tokio::join!(biased; lookup, release);
+    assert_eq!(started.stage(), ExecStage::Started, "{started:?}");
+    assert_eq!(status.stage(), ExecStage::Session, "{status:?}");
+    assert_eq!(status.execution_id, started.execution_id);
+    assert_eq!(peer.exec_started.load(Ordering::SeqCst), 1);
+    runner.shutdown().await;
+}
+
+#[tokio::test]
+async fn first_main_attach_conflicts_with_a_cold_delete_and_survives_cancellation() {
+    let dir = TempDir::new().unwrap();
+    let peer = Arc::new(Peer::default());
+    let runner = open(cfg(&dir), &peer).await;
+    let bx = run(&runner, create("recover")).await;
+    let request = |action, execution_id| ExecRequest {
+        session: Some(SessionRequest {
+            execution_id,
+            action: Some(action),
+        }),
+        ..binding(&runner, &bx)
+    };
+    let kill = request(SessionAction::Kill(()), bx.instance_id.clone());
+    let mut deleting = Box::pin(runner.0.session_request(kill.clone()));
+    assert!(futures::poll!(&mut deleting).is_pending());
+    let main = request(SessionAction::Attach(false), String::new());
+    let (refused, reader) = runner.0.session_request(main.clone()).await;
+    assert!(reader.is_none(), "attached during SIGKILL");
+    assert_eq!(refused.error, "invalid_state");
+    drop(deleting);
+    let (reply, reader) = runner.0.session_request(main.clone()).await;
+    assert_eq!(reply.stage(), ExecStage::Attached, "{reply:?}");
+    assert_eq!(reply.execution_id, bx.instance_id);
+    drop(reader);
+    peer.exec_resume.notify_one();
+    assert_eq!(
+        runner.0.session_request(kill).await.0.stage(),
+        ExecStage::Session
+    );
+    assert_eq!(runner.0.session_request(main).await.0.error, "not_found");
     runner.shutdown().await;
 }
 
@@ -201,6 +301,7 @@ async fn recovered_exec_uses_current_binding_and_probes_guest_before_idle_stop()
         box_op_seq: bx.box_op_seq,
         accept_until_ms: now() + 5000,
         command: Some(command("true")),
+        session: None,
         traceparent: String::new(),
     };
     assert_eq!(runner.0.exec(request.clone()).await.error, "invalid_state");

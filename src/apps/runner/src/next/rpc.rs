@@ -76,14 +76,14 @@ impl Runner {
         let expected = tls
             .as_ref()
             .map(|_| format!("api.{}.internal", self.0.cfg.environment));
-        cp_rpc::Server::dispatch_on(addr, self.0.cfg.rpc.clone(), tls, move |peer| {
+        cp_rpc::Server::dispatch_upgradable(addr, self.0.cfg.rpc.clone(), tls, move |peer| {
             if peer != expected.as_deref() {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
             let session = runner.session();
             Ok(move |request| {
                 let session = session.clone();
-                async move { Ok(session.call(request).await) }
+                async move { Ok(session.dispatch(request).await) }
             })
         })
         .await
@@ -175,6 +175,23 @@ impl Session {
             .await
             .unwrap_or_else(|e| Reply::Error(e.to_string()));
         RunnerResponse { msg: Some(result) }
+    }
+    pub async fn dispatch(
+        &self,
+        request: RunnerRequest,
+    ) -> (RunnerResponse, Option<cp_rpc::Upgrade>) {
+        match request.msg {
+            Some(Request::Exec(r)) if r.session.is_some() => {
+                let (reply, upgrade) = self.runner.0.session_request(*r).await;
+                (
+                    RunnerResponse {
+                        msg: Some(Reply::Exec(Box::new(reply))),
+                    },
+                    upgrade,
+                )
+            }
+            _ => (self.call(request).await, None),
+        }
     }
     fn check(&self, id: &str) -> io::Result<()> {
         if id != self.runner.process_id() {

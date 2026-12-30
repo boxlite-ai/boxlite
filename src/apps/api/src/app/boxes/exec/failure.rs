@@ -37,7 +37,7 @@ impl From<ApiError> for Failure {
             "invalid_argument" if error.status == 413 => "request entity too large",
             "invalid_argument" => "Bad Request",
             "unsupported" if error.status == 415 => "Unsupported Media Type",
-            "unsupported" => "Only synchronous execution is supported; set sync to true",
+            "unsupported" => "Execution is unsupported",
             "unauthorized" | "unauthenticated" => "Unauthorized",
             "forbidden" | "permission_denied" => "Forbidden",
             "resource_exhausted" => "Too Many Requests",
@@ -163,7 +163,7 @@ impl Failure {
         let (error, message) = match code {
             "timeout" => (ApiError::new(408, "timeout"), "execution timed out"),
             "lookup_timeout" => (GATEWAY_TIMEOUT, "context deadline exceeded"),
-            "unsupported" => (UNSUPPORTED, "Synchronous execution is unsupported"),
+            "unsupported" => (UNSUPPORTED, "Execution is unsupported"),
             "invalid_state" => (STATE, "Box is not in a valid state for execution"),
             "stopped" => (ApiError::new(409, "stopped"), "Box stopped"),
             "invalid_argument" => (INVALID, "Invalid command or user"),
