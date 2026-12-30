@@ -463,9 +463,15 @@ Each `active-scope/<scope>` marker stores the outstanding allocation count
 A later binding generation cannot change an existing scope's organization.
 The last release deletes the marker.
 
+PostgreSQL copies the marker's organization into `active_scope_organization`
+in the same insert or version-checked update. The inventory index uses this
+column so changing unrelated JSON payloads can still use heap-only updates.
+Other records leave the column null.
+
 On each recovery page, the Listener fills missing or null organizations on
-existing markers in at most one lease-checked commit. A version conflict defers
-the page's updates to a later sweep. Losing the lease stops recovery.
+existing markers and repairs missing PostgreSQL copies in at most one
+lease-checked commit. A version conflict defers the page's updates to a later
+sweep. Losing the lease stops recovery.
 
 ```text
 Recovery reads {"active": 1} at version V for a scope owned by tenant-a

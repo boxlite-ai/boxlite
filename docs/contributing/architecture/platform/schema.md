@@ -102,6 +102,7 @@ adds one shared controller table, `ci_listener_state`:
 | `record_version`, `schema_version`       | UUID CAS revision and payload schema             | Required; positive schema version                              |
 | `owner_epoch`, `owner_id`, `lease_until` | Execution owner metadata for the `@owner` record | Current payload/lease validated by the shared storage contract |
 | `payload`, `updated_at`                  | JSON facts and actual database update clock      | Required JSONB and timestamptz                                 |
+| `active_scope_organization`              | BoxLite organization for active scope markers   | Nullable text, maintained in the same write as the JSON        |
 
 The native API namespace is `ci:<App client ID>`. `@anchor` and `@owner` are permanent
 initialization roots. `backend/native` fixes the configured App.
@@ -110,8 +111,8 @@ Each immutable `scope/<digest>` records the original BoxLite organization.
 `active-scope/<digest>` stores the count in `payload.active` and its owner in `payload.organization`.
 `active-worker/<digest>/<allocation-id>` identifies each outstanding worker.
 
-The [`ci_active_scope_organization_idx` partial index](../../../../apps/api/src/migrations/README.md#hosted-ci-runner-inventory)
-covers only `active-scope/%` keys by namespace and organization.
+The [`ci_active_scope_org_idx` partial index](../../../../apps/api/src/migrations/README.md#hosted-ci-runner-inventory)
+covers only `active-scope/%` keys by namespace and `active_scope_organization`.
 Untagged markers qualify until recovery fills them. The [runner list](../../../../apps/api/README.md#hosted-ci-management)
 checks the immutable scope and the current Box before returning a result.
 

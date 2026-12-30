@@ -460,6 +460,32 @@ for (const backend of ['sqlite', 'postgres'] as const) {
       await journal.rejectCreation(lease, second.record.key, second.record.version, null)
       expect(await marker()).toBeUndefined()
     })
+    if (backend === 'postgres')
+      it('fills an active-scope organization projection when only the payload is tagged', async () => {
+        if (!pg) throw Error('Expected PostgreSQL')
+        await journal.reserve(lease, key, demand, limits)
+        const [marker] = await state.scan(lease, { prefix: 'active-scope/' })
+        const [untagged] = await state.commit(lease, [
+          { key: marker.key, expected: marker.version, payload: { active: 1 } },
+        ])
+        // A writer from before the projection populated only the JSON payload.
+        await pg.query('UPDATE ci_listener_state SET payload=$3 WHERE namespace=$1 AND record_key=$2', [
+          namespace,
+          marker.key,
+          marker.payload,
+        ])
+        const page = await journal.activeScopes(lease)
+        const [stored] = await pg.query(
+          `SELECT to_jsonb(s)->>'active_scope_organization' AS organization, record_version, payload
+           FROM ci_listener_state s WHERE namespace=$1 AND record_key=$2`,
+          [namespace, marker.key],
+        )
+        expect(stored.organization).toBe(definition.organization)
+        expect(stored.payload).toEqual(marker.payload)
+        expect(stored.record_version).not.toBe(untagged.version)
+        expect(page.rows[0].index?.version).toBe(stored.record_version)
+        expect(await journal.activeScopes(lease)).toEqual(page)
+      })
     it('fills missing and null active-scope organizations from each original binding generation in one page', async () => {
       const capacity = testCapacity({ account: 3, tenant: 3 })
       for (const [i, organization] of ['tenant-a', 'tenant-b', 'tenant-c'].entries()) {

@@ -186,7 +186,10 @@ export class ExecutionJournal {
       if (!index) continue
       rows.push(row)
       const payload = index.payload
-      if (object(payload) && (payload.organization === undefined || payload.organization === null))
+      if (
+        object(payload) &&
+        (payload.organization === undefined || payload.organization === null || index.needsOrganizationProjection)
+      )
         changes.push({
           key: index.key,
           expected: index.version,

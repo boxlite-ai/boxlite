@@ -6,6 +6,7 @@ export const postgresStateTable = `CREATE TABLE ci_listener_state (
   record_version uuid NOT NULL, schema_version integer NOT NULL CHECK(schema_version > 0),
   owner_epoch bigint NULL, owner_id text NULL, lease_until timestamptz NULL,
   payload jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  active_scope_organization text,
   PRIMARY KEY(namespace,record_key))`
 
 interface SqlSession {
@@ -16,12 +17,25 @@ export interface PostgresConnection {
   readonly borrowed?: true
   transaction<T>(isolation: 'READ COMMITTED' | 'REPEATABLE READ', work: (session: SqlSession) => Promise<T>): Promise<T>
 }
-type Row = { record_key: string; record_version: string; schema_version: number; payload: Json }
+type Row = {
+  record_key: string
+  record_version: string
+  schema_version: number
+  payload: Json
+  active_scope_organization?: string | null
+}
+function activeScopeOrganization(key: string, payload: Json): string | null {
+  if (!key.startsWith('active-scope/') || !payload || typeof payload !== 'object' || Array.isArray(payload)) return null
+  return typeof payload.organization === 'string' ? payload.organization : null
+}
 const decode = (row: Row): StateRecord => ({
   key: row.record_key,
   version: row.record_version,
   schema: row.schema_version,
   payload: row.payload,
+  ...(row.active_scope_organization === null && activeScopeOrganization(row.record_key, row.payload) !== null
+    ? { needsOrganizationProjection: true }
+    : {}),
 })
 
 /** Reuses the host's connection pool; owns no ORM, environment or database lifecycle. */
@@ -149,12 +163,13 @@ class PostgresTransaction implements StateTransaction {
       record_version: row.version,
       schema_version: row.schema,
       payload: row.payload,
+      active_scope_organization: activeScopeOrganization(row.key, row.payload),
     }))
     const rows = await this.rows(
-      `INSERT INTO ci_listener_state(namespace,record_key,record_version,schema_version,payload)
-       SELECT $1,record_key,record_version,schema_version,coalesce(payload,'null'::jsonb)
+      `INSERT INTO ci_listener_state(namespace,record_key,record_version,schema_version,payload,active_scope_organization)
+       SELECT $1,record_key,record_version,schema_version,coalesce(payload,'null'::jsonb),active_scope_organization
        FROM jsonb_to_recordset($2::jsonb)
-         AS incoming(record_key text,record_version uuid,schema_version integer,payload jsonb)
+         AS incoming(record_key text,record_version uuid,schema_version integer,payload jsonb,active_scope_organization text)
        ORDER BY record_key COLLATE "C" ON CONFLICT DO NOTHING RETURNING record_key`,
       [this.namespace, JSON.stringify(input)],
     )
@@ -181,13 +196,15 @@ class PostgresTransaction implements StateTransaction {
       owner?.epoch ?? null,
       owner?.owner ?? null,
       until === undefined ? null : new Date(until),
+      activeScopeOrganization(record.key, record.payload),
     ]
     const sql =
       expected === null
-        ? `WITH changed AS (INSERT INTO ci_listener_state(namespace,record_key,record_version,schema_version,payload,owner_epoch,owner_id,lease_until)
-          VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING RETURNING record_key) SELECT * FROM changed`
-        : `WITH changed AS (UPDATE ci_listener_state SET record_version=$3,schema_version=$4,payload=$5,owner_epoch=$6,owner_id=$7,lease_until=$8,updated_at=clock_timestamp()
-          WHERE namespace=$1 AND record_key=$2 AND record_version=$9 RETURNING record_key) SELECT * FROM changed`
+        ? `WITH changed AS (INSERT INTO ci_listener_state(namespace,record_key,record_version,schema_version,payload,owner_epoch,owner_id,lease_until,active_scope_organization)
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING RETURNING record_key) SELECT * FROM changed`
+        : `WITH changed AS (UPDATE ci_listener_state SET record_version=$3,schema_version=$4,payload=$5,owner_epoch=$6,owner_id=$7,lease_until=$8,
+            active_scope_organization=$9,updated_at=clock_timestamp()
+          WHERE namespace=$1 AND record_key=$2 AND record_version=$10 RETURNING record_key) SELECT * FROM changed`
     if (expected !== null) values.push(expected)
     return (await this.rows(sql, values)).length === 1
   }
