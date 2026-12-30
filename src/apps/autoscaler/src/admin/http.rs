@@ -106,6 +106,14 @@ impl<V: Verifier> Endpoint<V> {
                     .await
                     .map(|s| (200, s))
                     .unwrap_or((503, Value::Null))
+            } else if let Some(id) = action.strip_prefix("delivery/") {
+                if *role != Role::Release {
+                    return (403, Value::Null);
+                }
+                match self.admin.delivery(id).await {
+                    Ok(value) => (200, value),
+                    Err(_) => (409, Value::Null),
+                }
             } else if let Some(id) = action.strip_prefix("operations/") {
                 match self.admin.operation(id).await {
                     Ok(Some(op)) => (200, op),

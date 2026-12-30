@@ -189,20 +189,24 @@ impl Cloud {
         for disk in &disks {
             usage.disk(c, disk)?;
         }
-        let shapes = stream::iter(counts)
-            .map(|((zone, machine), count)| async move {
-                let data = self
-                    .get(&format!("/zones/{zone}/machineTypes/{machine}"))
-                    .await?;
-                let cpus = number(&data["guestCpus"])?;
-                if cpus == 0 || data["name"] != machine || data["zone"] != zone {
-                    return Result::Err("unverified inventory shape".into());
+        let counts = counts.into_iter().collect::<Vec<_>>();
+        let shapes = stream::iter(0..counts.len())
+            .map(|index| {
+                let ((zone, machine), count) = counts[index];
+                async move {
+                    let data = self
+                        .get(&format!("/zones/{zone}/machineTypes/{machine}"))
+                        .await?;
+                    let cpus = number(&data["guestCpus"])?;
+                    if cpus == 0 || data["name"] != machine || data["zone"] != zone {
+                        return Result::Err("unverified inventory shape".into());
+                    }
+                    Ok((
+                        zone,
+                        machine,
+                        cpus.checked_mul(count).ok_or("quota CPU overflow")?,
+                    ))
                 }
-                Ok((
-                    zone,
-                    machine,
-                    cpus.checked_mul(count).ok_or("quota CPU overflow")?,
-                ))
             })
             .buffer_unordered(8)
             .try_collect::<Vec<_>>()

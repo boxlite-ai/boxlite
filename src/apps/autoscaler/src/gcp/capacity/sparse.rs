@@ -57,8 +57,9 @@ impl Cloud {
             "HDB-TOTAL-IOPS-per-project-zone",
             "HDB-TOTAL-THROUGHPUT-per-project-zone",
         ];
-        let infos = stream::iter(ids)
-            .map(|id| async move {
+        let infos = stream::iter(0..ids.len())
+            .map(|index| async move {
+                let id = ids[index];
                 let data = self
                     .transport
                     .json(

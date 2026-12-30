@@ -223,6 +223,11 @@ impl Controller {
         }
         if delegated {
             summary["executor"] = json!("mac");
+            if plan.summary["candidate_request_id"].is_string() {
+                for key in ["candidate_request_id", "release_id"] {
+                    summary[key] = plan.summary[key].clone();
+                }
+            }
         }
         let phase = if report.unknown != 0 || !complete || ready != report.delivered.len() {
             "submitting"

@@ -5,12 +5,14 @@ fn intent(
     d: &Decision,
     plan: &Plan,
     target: &Target,
+    delegated: bool,
     mode: &str,
     version: u64,
 ) -> Intent {
     let automatic = plan.spec.request_spec["automatic"] == true;
     let fenced = state.control.pause_state != "active"
-        || mode != "auto"
+        || mode != "auto" && !delegated
+        || delegated && state.control.scale_in_suspended
         || plan.spec.config_version != version
         || automatic && state.control.scale_in_suspended;
     if fenced || d.rebound || plan.spec.expires_at_ms.is_some_and(|t| t <= now()) {
@@ -57,7 +59,31 @@ impl Controller {
         if t.plan_id != p.spec.plan_id {
             return Err("wrong drain owner".into());
         }
-        let mut action = intent(state, d, p, &t, &rt.settings.mode, self.version);
+        let delegated = delegated_drain(rt, state) == Some(p);
+        if p.spec.request_spec["candidate_request_id"].is_string() && !delegated {
+            return Err("delegated drain lost its authorized executor".into());
+        }
+        let mut action = intent(state, d, p, &t, delegated, &rt.settings.mode, self.version);
+        // A busy host can be fenced before it is empty only if the
+        // remaining fleet can carry all current load. Retirement itself
+        // still requires all ledger, session and API evidence.
+        if delegated
+            && t.stage == Stage::Planned
+            && action == Intent::Hold
+            && d.can_finish
+            && let Some((i, s, l)) = obs.index().get(t.vm_instance_id.as_str()).copied()
+            && i.can_create(s, l, now())
+            && s.accepting_start
+            && d.ready
+                > bounds(rt)
+                    .0
+                    .max(state.manual("floor", now()).unwrap_or_default())
+            && d.capacity
+                .checked_sub(i.physical)
+                .is_some_and(|left| crate::policy::shrink_safe(d.used, left, false))
+        {
+            action = Intent::Proceed;
+        }
         // The dispatch barrier has been crossed. A lost stop receipt must be
         // inspected under its original key, even if the host now looks busy.
         if t.stage == Stage::Planned
@@ -132,12 +158,15 @@ impl Controller {
                 return Err("incomplete final drain proof".into());
             }
             progress["vm"] = serde_json::to_value(vm)?;
+            if delegated {
+                progress["executor"] = json!("mac");
+            }
         }
         let persisted = rt
             .store
             .advance_checked(g, p, status, progress.clone(), state)
             .await?;
-        if status == "deleting" {
+        if status == "deleting" && !delegated {
             let receipt = rt
                 .cloud
                 .delete_guarded(vm, &next.delete_request_id, || {

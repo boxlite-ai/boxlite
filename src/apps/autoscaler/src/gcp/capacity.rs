@@ -418,8 +418,8 @@ impl Cloud {
             ("vpc".into(), limit.saturating_sub(used)),
             ("cost".into(), c.hourly_budget_micros),
         ]);
-        let candidates = stream::iter(&c.machines)
-            .map(|m| self.shape(m))
+        let candidates = stream::iter(0..c.machines.len())
+            .map(|index| self.shape(&c.machines[index]))
             .buffered(8)
             .try_collect::<Vec<_>>()
             .await?

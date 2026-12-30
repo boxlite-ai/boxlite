@@ -3,6 +3,7 @@
 pub mod cli;
 mod commands;
 mod http;
+mod replacement;
 use crate::{
     Result,
     leader_election::Grant,
@@ -15,6 +16,17 @@ use std::{collections::BTreeMap, future::Future};
 use uuid::Uuid;
 
 pub trait Verifier: Send + Sync + 'static {
+    fn native_replacement(&self) -> bool {
+        false
+    }
+    fn candidates(
+        &self,
+        _tag: &str,
+        _sha: &str,
+        _inventory: &Inventory,
+    ) -> impl Future<Output = Result<Vec<crate::gcp::Batch>>> + Send {
+        async { Err("no delegated delivery capability".into()) }
+    }
     fn inventory(&self) -> impl Future<Output = Result<Inventory>> + Send;
     fn manifest(&self, tag: &str, sha256: &str) -> impl Future<Output = Result<()>> + Send;
     fn running(&self, tag: &str, sha256: &str) -> impl Future<Output = Result<()>> + Send;
@@ -52,6 +64,8 @@ struct Command {
     sha256: Option<String>,
     outcome: Option<String>,
     no_dispatch: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidate_request_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -68,7 +82,9 @@ impl Role {
             "reserve" | "scale" | "auto" | "drain" | "suspend-scale-in" | "resume-scale-in" => {
                 self == Self::Ops
             }
-            "pause" | "renew" | "resume" | "set-stable" => self == Self::Release,
+            "pause" | "renew" | "resume" | "set-stable" | "candidates" | "release-drain" => {
+                self == Self::Release
+            }
             _ => false,
         }
     }
@@ -105,6 +121,9 @@ impl<V: Verifier> Admin<V> {
             .unwrap()
             .clone(),
         );
+        if self.verifier.native_replacement() {
+            map.insert("native_replacement".into(), Value::Bool(true));
+        }
         match self.verifier.inventory().await {
             Ok(inventory) => map.extend(
                 serde_json::to_value(inventory)?
@@ -136,7 +155,7 @@ impl<V: Verifier> Admin<V> {
             return Ok(None);
         };
         let mut value: Value = serde_json::from_str(&result)?;
-        if value["action"] == "drain"
+        if matches!(value["action"].as_str(), Some("drain" | "release-drain"))
             && let Some(p) = self.store.history(id).await?
         {
             value["phase"] = json!(p.status);
@@ -173,7 +192,13 @@ impl<V: Verifier> Admin<V> {
         // GCE or registration is unreachable.
         let inventory = if matches!(
             action,
-            "reserve" | "scale" | "drain" | "set-stable" | "resume"
+            "reserve"
+                | "scale"
+                | "drain"
+                | "set-stable"
+                | "resume"
+                | "candidates"
+                | "release-drain"
         ) {
             Some(self.verifier.inventory().await?)
         } else {
@@ -186,11 +211,20 @@ impl<V: Verifier> Admin<V> {
                 self.verifier.running(tag, hash).await?;
             }
         }
+        let batches = if matches!(action, "candidates" | "release-drain") {
+            let inv = inventory.as_ref().ok_or("missing replacement inventory")?;
+            self.replacement(action, &cmd, &prior, inv).await?
+        } else {
+            Vec::new()
+        };
         let (mut tx, current) = self.store.decision(grant).await?;
         if inventory.is_some() && prior != current {
             return Err("pool changed while verifying".into());
         }
         let mut change = commands::decide(action, &cmd, &current, inventory.as_ref(), now()?)?;
+        if action == "candidates" {
+            change.result["plans"] = self.record_candidates(&mut tx, &cmd, batches).await?;
+        }
         if let Some(action) = change.replace {
             sqlx::query(
                 "UPDATE scaling_plan SET status='cancelled',revision=revision+1,updated_at=now()
@@ -218,7 +252,7 @@ impl<V: Verifier> Admin<V> {
                 .insert(
                     &mut tx,
                     plan,
-                    if action == "drain" {
+                    if matches!(action, "drain" | "release-drain") {
                         "planned"
                     } else {
                         "active"

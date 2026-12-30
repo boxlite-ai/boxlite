@@ -101,7 +101,7 @@ fn product(size: Resources, n: u32) -> Result<Resources> {
     })
 }
 
-fn shrink_safe(used: Resources, total: Resources, strict: bool) -> bool {
+pub(crate) fn shrink_safe(used: Resources, total: Resources, strict: bool) -> bool {
     vector(used).into_iter().zip(vector(total)).all(|(u, t)| {
         let occupied = u128::from(u) * 5;
         let allowed = u128::from(t) * 3;

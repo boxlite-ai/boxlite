@@ -75,6 +75,7 @@ struct Frozen {
     project: String,
     image_digest: Option<String>,
     program: Option<cp_gce::BootProgram>,
+    release_candidate: Option<(String, String)>,
     count: u32,
 }
 
@@ -135,6 +136,9 @@ async fn load_history(
         let project = spec.project.clone();
         let image_digest = spec.native.as_ref().map(|n| n.image.clone());
         let program = spec.boot_program();
+        let release_candidate = p.summary["candidate_request_id"]
+            .is_string()
+            .then(|| (spec.tag.clone(), spec.manifest_sha256.clone()));
         let candidate = spec.placed(&rt.settings.gcp, zone)?;
         frozen.insert(
             p.spec.plan_id,
@@ -143,6 +147,7 @@ async fn load_history(
                 project,
                 image_digest,
                 program,
+                release_candidate,
                 count,
             },
         );
@@ -364,6 +369,16 @@ impl Controller {
             }
             return Ok(());
         }
+        // Never let automatic expansion insert the old binary between
+        // delegated drains, even if the replacement is interrupted.
+        if self.frozen.values().any(|vm| {
+            vm.release_candidate.as_ref().is_some_and(|(tag, sha)| {
+                state.control.stable_candidate_tag.as_ref() != Some(tag)
+                    || state.control.stable_manifest_sha256.as_ref() != Some(sha)
+            })
+        }) {
+            return Ok(());
+        }
         if limits.paused || self.halted || state.plans.iter().any(|p| p.spec.action == "grow_disk")
         {
             return Ok(());
@@ -430,13 +445,16 @@ impl Controller {
             .filter(|p| p.spec.action == "drain")
             .count()
             .try_into()?;
+        // Only an explicitly authorized single release drain may evaluate
+        // safety while observation mode suppresses all autonomous decisions.
+        let replacement = delegated_drain(rt, state).is_some();
         Ok(Limits {
             min,
             max,
             existing: obs.machines.len().try_into()?,
             floor: state.manual("floor", obs.at).unwrap_or(0),
             takeover: state.manual("takeover", obs.at),
-            paused: rt.settings.mode == "observe"
+            paused: rt.settings.mode == "observe" && !replacement
                 || state.control.pause_state != "active"
                 || state.control.stable_candidate_tag.is_none(),
             pause_in: state.control.scale_in_suspended || rt.settings.mode != "auto",
@@ -446,10 +464,27 @@ impl Controller {
             single_step: rt.settings.gcp.is_mock_pool() || rt.cloud.mac_delivery(),
             unknown: state.plans.iter().any(|p| p.spec.action == "grow_disk")
                 || (rt.settings.gcp.is_mock_pool() || rt.cloud.mac_delivery())
-                    && state.has_inflight(),
+                    && state.has_inflight()
+                    && !replacement,
             ..Limits::default()
         })
     }
+}
+
+fn delegated_drain<'a>(rt: &Runtime, state: &'a Snapshot) -> Option<&'a Plan> {
+    let mut inflight = state
+        .plans
+        .iter()
+        .filter(|p| matches!(p.spec.action.as_str(), "create" | "drain" | "grow_disk"));
+    let p = inflight.next()?;
+    (rt.cloud.mac_delivery()
+        && rt.settings.gcp.native_delivery_shape()
+        && inflight.next().is_none()
+        && p.spec.action == "drain"
+        && p.spec.request_spec["candidate_request_id"].is_string()
+        && p.spec.request_spec["release_id"].is_string()
+        && p.spec.request_spec["automatic"] != true)
+        .then_some(p)
 }
 
 fn batch(plan: &Plan) -> Result<Batch> {

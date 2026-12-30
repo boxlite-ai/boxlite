@@ -53,9 +53,10 @@ pub async fn run() -> Result<()> {
     let action = args
         .next()
         .ok_or("cp-scaler ACTION --env ENV --region REGION [--request-id UUID]")?;
-    if ![Role::Read, Role::Ops, Role::Release]
-        .iter()
-        .any(|role| role.allows(&action))
+    if action != "delivery"
+        && ![Role::Read, Role::Ops, Role::Release]
+            .iter()
+            .any(|role| role.allows(&action))
         || action == "operations"
     {
         return Err("invalid scaler action".into());
@@ -88,7 +89,17 @@ pub async fn run() -> Result<()> {
         .remove("request_id")
         .map(|s| Uuid::parse_str(&s))
         .transpose()?;
-    let reply = if action == "status" {
+    let reply = if action == "delivery" {
+        if !flags.is_empty() {
+            return Err("unknown delivery option".into());
+        }
+        let id = id.ok_or("candidate or release drain UUID required")?;
+        client
+            .get(base.join(&format!("delivery/{id}"))?)
+            .bearer_auth(token)
+            .send()
+            .await?
+    } else if action == "status" {
         if !flags.is_empty() {
             return Err("unknown status option".into());
         }

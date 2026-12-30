@@ -63,6 +63,72 @@ pub(super) fn decide(
             .ok_or("invalid inventory or limits")
     };
     match action {
+        "candidates" | "release-drain" if active && release => {
+            let i = inv()?;
+            let floor = i
+                .min_instances
+                .max(state.manual("floor", now).unwrap_or_default());
+            if !i.verified
+                || i.instances == 0
+                || i.instances != i.ready
+                || i.inflight != 0
+                || !matches!(i.mode.as_str(), "observe" | "scale_out")
+                || i.max_instances > 4
+                || i.instances > i.max_instances
+                || state.has_inflight()
+                || state.manual("takeover", now).is_some()
+                || c.stable_candidate_tag.is_none()
+                || c.stable_manifest_sha256.is_none()
+                || c.scale_in_suspended
+                || c.release_id.is_some()
+                || cmd.expected_revision != Some(c.revision)
+                || cmd.ttl_ms.is_some()
+            {
+                return Err("unsafe delegated replacement".into());
+            }
+            if action == "candidates" {
+                cmd.pointer()?;
+                if cmd.count != Some(i.instances)
+                    || i.instances * 2 > i.max_instances
+                    || floor > i.instances
+                    || cmd.expected_tag != c.stable_candidate_tag
+                    || cmd.expected_sha256 != c.stable_manifest_sha256
+                    || cmd.tag == cmd.expected_tag
+                    || cmd.candidate_request_id.is_some()
+                {
+                    return Err("invalid candidate envelope".into());
+                }
+                result["retiring"] = json!(
+                    i.runners
+                        .iter()
+                        .map(|(rid, target)| (rid, &target["vm_instance_id"]))
+                        .collect::<std::collections::BTreeMap<_, _>>()
+                );
+            } else {
+                let rid = cmd.runner.as_ref().ok_or("missing replacement runner")?;
+                let mut target = i.runners.get(rid).ok_or("unknown runner")?.clone();
+                if i.ready <= floor
+                    || target["runner_id"] != *rid
+                    || target["stage"] != "planned"
+                    || cmd.candidate_request_id.is_none()
+                {
+                    return Err("unsafe candidate drain".into());
+                }
+                target["plan_id"] = json!(cmd.request_id);
+                target["candidate_request_id"] = json!(cmd.candidate_request_id);
+                target["release_id"] = json!(cmd.release_id);
+                plan = Some(NewPlan {
+                    plan_id: cmd.request_id.clone(),
+                    request_id: cmd.request_id.clone(),
+                    action: "drain".into(),
+                    target_count: 1,
+                    config_version: i.config_version,
+                    request_spec: target,
+                    expires_at_ms: None,
+                });
+                result["status"] = json!("in_progress");
+            }
+        }
         "reserve" | "scale" | "drain" if active => {
             let i = inv()?;
             let mut spec = NewPlan {
