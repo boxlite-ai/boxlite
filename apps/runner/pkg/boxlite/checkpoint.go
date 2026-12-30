@@ -235,6 +235,10 @@ func (c *Client) unpublishedCheckpoint(ctx context.Context, lease *checkpoint.Ta
 // A source can have an older layout. An interrupted import must already
 // point at the destination directory before replay can publish it.
 func (n nativeCheckpointRecovery) verifyMigrationCandidate(ctx context.Context, bx *boxlite.Box, published bool) error {
+	return n.verifyMigrationDisk(ctx, bx, published, true)
+}
+
+func (n nativeCheckpointRecovery) verifyMigrationDisk(ctx context.Context, bx *boxlite.Box, published, requireDefaults bool) error {
 	fields, err := bx.RunnerMigrationSource(ctx)
 	if err != nil {
 		return err
@@ -255,9 +259,13 @@ func (n nativeCheckpointRecovery) verifyMigrationCandidate(ctx context.Context, 
 			return fmt.Errorf("migration candidate does not use the destination Agent directory")
 		}
 	}
-	var pin string
-	if json.Unmarshal(fields["cachedRestartPin"], &pin) != nil || pin == "" || pin != n.restartPin {
-		return fmt.Errorf("migration candidate lacks the pinned restart configuration")
+	// Import and replay always require the pinned defaults. A disk imported
+	// without external bindings can start with a cold local image cache.
+	if raw := fields["cachedRestartPin"]; requireDefaults || raw != nil {
+		var pin string
+		if json.Unmarshal(raw, &pin) != nil || pin == "" || pin != n.restartPin {
+			return fmt.Errorf("migration candidate lacks the pinned restart configuration")
+		}
 	}
 	if n.bindings != nil && len(n.bindings.Volumes) != 0 {
 		volumes := slices.Clone(n.bindings.Volumes)

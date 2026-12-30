@@ -7,9 +7,11 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 use super::box_impl::BoxImpl;
 use super::migration::DiskRestart;
+use crate::db::Mounts;
 use crate::disk::BaseDiskKind;
 use crate::disk::constants::filenames as disk_filenames;
 use crate::disk::{BackingFormat, Qcow2Helper};
+use crate::runtime::options::BoxOptions;
 use crate::runtime::types::BoxStatus;
 
 // ============================================================================
@@ -20,9 +22,14 @@ impl BoxImpl {
     /// The options a copy of this box boots with: the ones it was created
     /// with, the state's overrides, and its committed mount changes. The store
     /// reads SQLite and the host filesystem.
-    pub(super) async fn options_for_copy(
+    pub(super) async fn options_for_copy(&self) -> BoxliteResult<BoxOptions> {
+        self.options_with_mounts(Mounts::apply_to_boot).await
+    }
+
+    pub(super) async fn options_with_mounts(
         &self,
-    ) -> BoxliteResult<crate::runtime::options::BoxOptions> {
+        apply: fn(&Mounts, &mut BoxOptions) -> BoxliteResult<()>,
+    ) -> BoxliteResult<BoxOptions> {
         let runtime = Arc::clone(&self.runtime);
         let id = self.id().clone();
         let mut options = self.config.options.clone();
@@ -38,11 +45,8 @@ impl BoxImpl {
                 options.network = policy.try_into()?;
             }
             if caps.persisted_mounts {
-                runtime
-                    .box_manager
-                    .store()
-                    .mounts(id.as_str())?
-                    .apply_to_boot(&mut options)?;
+                let mounts = runtime.box_manager.store().mounts(id.as_str())?;
+                apply(&mounts, &mut options)?;
             }
             Ok(options)
         })

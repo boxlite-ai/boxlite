@@ -210,7 +210,7 @@ export class BoxMigrationService {
       }
     }
     const ctx = Context.platform(PlatformReason.RUNNER_DRAIN)
-    let jobId: string
+    const cause = { ...ctx, drainStopJobId: '' }
     const stopping = await this.boxRepository.updateWhere(box.id, {
       whereCondition: {
         runnerId: box.runnerId,
@@ -220,7 +220,7 @@ export class BoxMigrationService {
         creationAdmission: BoxCreationAdmission.ADMITTED,
       },
       updateData: { state: BoxState.STOPPING, desiredState: BoxDesiredState.STOPPED, pending: true },
-      cause: ctx,
+      cause,
       onLocked: async (em, current) => {
         if (current.updatedAt.getTime() !== box.updatedAt.getTime()) throw new BoxConflictError()
         if (!(await ownsMigrationVolumes(em, current))) throw new BoxConflictError()
@@ -248,10 +248,10 @@ export class BoxMigrationService {
           bindings,
           expiresAt,
         })
-        jobId = job.id
+        cause.drainStopJobId = job.id
       },
     })
-    await this.jobService.notifyRunner(box.runnerId, jobId)
+    await this.jobService.notifyRunner(box.runnerId, cause.drainStopJobId)
     recordBoxRequested('box.stop', stopping, ctx)
   }
 

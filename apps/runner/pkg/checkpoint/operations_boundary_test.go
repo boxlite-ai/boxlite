@@ -82,16 +82,23 @@ func TestCheckpointJournalReadersRejectCorruptionWithoutLosingTheRecord(t *testi
 	}
 }
 
-func TestCheckpointInventoryRejectsUnreadableEntriesAndInvalidPatterns(t *testing.T) {
-	operations := Operations{Root: t.TempDir()}
+func TestCheckpointInventoryRejectsUnreadableEntriesAndDirectories(t *testing.T) {
+	operations := Operations{Root: filepath.Join(t.TempDir(), "[checkpoints]")}
+	if err := os.Mkdir(operations.Root, 0700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Mkdir(filepath.Join(operations.Root, "entry.json"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := operations.Bindings(); err == nil {
-		t.Fatal("directory accepted as a journal")
+		t.Error("directory accepted as a journal")
 	}
-	if _, err := (Operations{Root: "["}).Bindings(); !errors.Is(err, filepath.ErrBadPattern) {
-		t.Fatalf("invalid journal pattern: %v", err)
+	file := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (Operations{Root: file}).Bindings(); err == nil {
+		t.Error("failed inventory treated as empty")
 	}
 }
 
