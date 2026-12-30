@@ -23,7 +23,7 @@ run the separate [HTTP lifecycle on Linux KVM](../tests/README.md#http-lifecycle
 | Request | Success | Effect |
 | --- | --- | --- |
 | `POST /v1/boxes` | 201 | Place, launch and persist an image-based Box |
-| `GET /v1/boxes/{id}` | 200 | Read the current committed state in the caller's organisation |
+| `GET /v1/boxes/{id-or-name}` | 200 | Read the current committed state in the caller's organisation |
 | `POST /v1/boxes/{id}/exec` | 200 | [Run a command](#synchronous-execution) with `"sync":true` |
 | `POST /v1/boxes/{id}/stop` | 200 | Release CPU and memory and retain the disk |
 | `POST /v1/boxes/{id}/start` | 200 | Reuse the instance and advance its run epoch |
@@ -108,6 +108,24 @@ determines both replies.
 If the Create reply expires before the [waiting operation resumes](../tests/tests/box_lifecycle/intent.rs),
 the API checks PostgreSQL for a failed launch of that same Box and Create.
 A missing owner alone cannot settle the waiting operation.
+
+### Box names
+
+Omit `name` on `POST /v1/boxes` to get a name like `cozy-otter-k72mp4x`.
+The native API also generates a name for JSON `null`. It preserves valid
+explicit names and rejects an empty string with `400 invalid_argument`.
+
+The [generator](src/app/spec/name.rs) encodes the Box ID across the two
+words and seven suffix characters. Distinct IDs generate distinct names
+without a lookup.
+
+Create saves the name with its response, so a retry with the same
+idempotency key and payload returns the original name. Keep the payload
+identical, including whether `name` was present.
+
+An explicit name can match another Box's name. If the name matches multiple
+Boxes in your organisation and region, GET and command dispatch return
+`409 invalid_state`. Use `box_id` to select the intended Box.
 
 ### When Create becomes final
 

@@ -44,6 +44,51 @@ fn queue_slices() -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn generated_names_can_be_looked_up_and_explicitly_reused() -> Test {
+    let rig = Rig::start(
+        Resources {
+            cpu_milli: 4000,
+            mem_mib: 8192,
+            disk_bytes: 64 << 30,
+        },
+        Duration::from_secs(5),
+    )
+    .await?;
+    let key = Uuid::new_v4().to_string();
+    let create = || rig.post("").header("Idempotency-Key", &key);
+    let input = json!({"image":"alpine","name":null});
+    let first = response(create().json(&input), 201).await?;
+    let name = first["name"].as_str().expect("null requests a name");
+    let get = |target: &str| {
+        rig.client
+            .get(format!("{}/{target}", rig.url()))
+            .bearer_auth("owner")
+    };
+    let found = response(get(name), 200).await?;
+    assert_eq!(found["box_id"], first["box_id"]);
+    assert_eq!(found["name"], name);
+
+    let omitted = create().json(&json!({"image":"alpine"}));
+    assert_eq!(
+        response(omitted, 409).await?["code"],
+        "idempotency_request_mismatch"
+    );
+    let duplicate = rig.post("").json(&json!({"image":"alpine","name":name}));
+    let second = response(duplicate, 201).await?;
+    assert_ne!(first["box_id"], second["box_id"]);
+    assert_eq!(response(get(name), 409).await?["code"], "invalid_state");
+    for created in [&first, &second] {
+        let id = created["box_id"].as_str().unwrap();
+        let found = response(get(id), 200).await?;
+        assert_eq!(found["box_id"], id);
+        assert_eq!(found["name"], name);
+    }
+    assert_eq!(response(create().json(&input), 201).await?, first);
+    rig.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn create_stop_start_delete_uses_one_journal_and_one_owner() -> Test {
     let rig = Rig::start(
         Resources {
@@ -59,6 +104,8 @@ async fn create_stop_start_delete_uses_one_journal_and_one_owner() -> Test {
     let create = || rig.post("").header("Idempotency-Key", &key).json(&spec);
     let first = response(create(), 201).await?;
     let id = first["box_id"].as_str().unwrap();
+    let name = first["name"].as_str().expect("Create supplies a Box name");
+    assert_ne!(name, id);
     let url = format!("{}/{id}", rig.url());
     assert_eq!(first["status"], "running");
     let read = || rig.client.get(&url).bearer_auth("owner");
@@ -90,6 +137,7 @@ async fn create_stop_start_delete_uses_one_journal_and_one_owner() -> Test {
     };
     let stopped = response(stop(), 200).await?;
     assert_eq!(stopped["status"], "stopped");
+    assert_eq!(stopped["name"], name);
     let ledger = rig.ledger().await?;
     assert_eq!(ledger["allocated_cpu_milli"], "0");
     assert_eq!(ledger["allocated_disk_bytes"], "0");
@@ -100,6 +148,7 @@ async fn create_stop_start_delete_uses_one_journal_and_one_owner() -> Test {
     );
     let restarted = response(rig.post(&format!("/{id}/start")), 200).await?;
     assert_eq!(restarted["status"], "running");
+    assert_eq!(restarted["name"], name);
     assert_eq!(rig.ledger().await?["allocated_disk_bytes"], "0");
     assert_eq!(
         record().await?,

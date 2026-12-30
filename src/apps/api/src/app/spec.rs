@@ -1,6 +1,8 @@
 //! The hosted image subset. Keep the VM crate out of the API binary. The
 //! integration test decodes these bytes with the Runner's real BoxOptions.
-use crate::{INVALID, ResultOf};
+mod name;
+
+use crate::{ApiError, INVALID, ResultOf};
 use cp_contracts::types::{MAX_LUA, Resources};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -80,9 +82,13 @@ impl Spec {
             None | Some("enabled") => json!({"Enabled":{"allow_net":[]}}),
             _ => return Err(INVALID),
         };
+        let name = match input.name {
+            Some(name) => name,
+            None => name::generate(id).ok_or(ApiError::new(500, "internal"))?,
+        };
         let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let body = json!({
-            "box_id":id,"name":input.name,"image":input.image,"status":"running",
+            "box_id":id,"name":name,"image":input.image,"status":"running",
             "cpus":cpu,"memory_mib":memory_mib,"labels":input.labels,
             "created_at":at,"updated_at":at,"privileged":false,
             "auto_stop":0,"auto_delete":0,"auto_resume":false,
@@ -108,6 +114,45 @@ impl Spec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omitted_names_encode_the_entire_box_id() {
+        for (id, expected) in [
+            ("000000000000", "agile-alpaca-0000000"),
+            ("000000000077", "agile-wren-0000000"),
+            ("000000000078", "amber-alpaca-0000000"),
+            ("00000000257f", "zippy-wren-0000000"),
+            ("000000002580", "agile-alpaca-0000001"),
+            ("00000004b000", "agile-alpaca-0000010"),
+            ("b43333fb05e3", "cozy-otter-k72mp4x"),
+            ("ffffffffffff", "astute-capybara-v9t0v9t"),
+        ] {
+            let spec = Spec::parse(json!({"image":"alpine"}), id).unwrap();
+            assert_eq!(spec.body["name"], expected, "{id}");
+        }
+    }
+
+    #[test]
+    fn null_requests_a_default_and_explicit_names_keep_their_validation() {
+        let parse =
+            |name: Value| Spec::parse(json!({"image":"alpine","name":name}), "b43333fb05e3");
+        let generated = parse(Value::Null).unwrap();
+        assert_eq!(generated.body["name"], "cozy-otter-k72mp4x");
+
+        let maximum = "A_9.".repeat(32);
+        let named = parse(json!(maximum)).unwrap();
+        assert_eq!(named.body["name"], maximum);
+        assert_eq!(named.runtime, generated.runtime);
+        for invalid in [json!(""), json!("a/b"), json!(maximum + "x"), json!(42)] {
+            assert!(matches!(
+                parse(invalid),
+                Err(ApiError {
+                    status: 400,
+                    code: "invalid_argument"
+                })
+            ));
+        }
+    }
 
     #[test]
     fn image_subset_is_exact_and_runtime_decodable() {
