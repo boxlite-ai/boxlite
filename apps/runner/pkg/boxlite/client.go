@@ -48,7 +48,6 @@ type Client struct {
 	runtime                *boxlite.Runtime
 	logger                 *slog.Logger
 	homeDir                string
-	memoryGrowthAuthKey    [32]byte
 	kernelPath             string
 	nativeKernelPath       string
 	mu                     sync.RWMutex
@@ -129,6 +128,7 @@ type ClientConfig struct {
 // block or cut egress it meant to allow, and the box would start silently wrong.
 var errMissingOutboundPolicy = errdefs.ErrInvalidArgument.WithMessage("outboundEnabled is required")
 
+var ErrMemoryCeilingAdjusted = errors.New("retry at the native memory ceiling")
 var ErrMemoryCapacityReached = errors.New("box memory capacity limit reached")
 var ErrMemoryUsageTooHighForShrink = errors.New("box memory usage rose above 40 percent")
 
@@ -138,6 +138,26 @@ const (
 	memoryShrinkUsageLimitPercent = 40
 	memoryReadTimeout             = 3 * time.Second
 )
+
+type resizePeerKey struct{}
+
+type resizePeer struct {
+	id        string
+	pid       int
+	startedAt time.Time
+}
+
+// WithMemoryResizePeer binds queued work to the native process identified by
+// the socket. A checkpoint replacement can reuse the public Box name.
+func WithMemoryResizePeer(ctx context.Context, info boxlite.BoxInfo) context.Context {
+	return context.WithValue(ctx, resizePeerKey{}, resizePeer{info.ID, info.PID, info.StartedAt})
+}
+
+func matchesMemoryResizePeer(ctx context.Context, info *boxlite.BoxInfo) bool {
+	peer, ok := ctx.Value(resizePeerKey{}).(resizePeer)
+	return ok && info != nil && info.Running && peer.id != "" && peer.id == info.ID &&
+		peer.pid > 0 && peer.pid == info.PID && peer.startedAt.Equal(info.StartedAt)
+}
 
 // The SDK reports configured RAM in Info and usable RAM in guest metrics.
 // Never use a guest total as the base of the VMM's hotplug grid.
@@ -159,6 +179,9 @@ func (c *Client) memorySnapshot(ctx context.Context, boxID string) (memorySnapsh
 	if err != nil {
 		return memorySnapshot{}, fmt.Errorf("read Box %s allocation: %w", boxID, err)
 	}
+	if !matchesMemoryResizePeer(ctx, info) {
+		return memorySnapshot{}, fmt.Errorf("Box %s no longer matches the resize session", boxID)
+	}
 	metrics, err := bx.Metrics(ctx)
 	if err != nil {
 		return memorySnapshot{}, fmt.Errorf("read Box %s guest metrics: %w", boxID, err)
@@ -178,28 +201,41 @@ func (c *Client) memorySnapshot(ctx context.Context, boxID string) (memorySnapsh
 type MemoryGrowthResult struct {
 	BeforeMiB int
 	MemoryMiB int
+	// RetryHostMiB is the exact configured target to replay after a failed
+	// completion save or a rejection that revealed a smaller native ceiling.
+	RetryHostMiB int
 }
 
-// GrowMemoryTo re-evaluates the absolute guest target on every attempt. A
-// successful resize followed by a failed confirmation must not add RAM twice.
-func (c *Client) GrowMemoryTo(ctx context.Context, boxID string, targetMiB int) (MemoryGrowthResult, error) {
-	if targetMiB <= 0 || targetMiB > MaxMemorySpecMiB {
+// GrowMemoryTo uses the live allocation on each attempt. Once a resize has
+// converged, a retry must persist the same host target even if the guest
+// already sees the extra memory.
+func (c *Client) GrowMemoryTo(ctx context.Context, boxID string, targetMiB, retryHostMiB int) (MemoryGrowthResult, error) {
+	if targetMiB <= 0 || targetMiB > MaxMemorySpecMiB || retryHostMiB < 0 || retryHostMiB > MaxMemorySpecMiB {
 		return MemoryGrowthResult{}, errdefs.ErrInvalidArgument.WithMessage("memory growth target is outside the supported range")
 	}
 	before, err := c.memorySnapshot(ctx, boxID)
 	if err != nil {
-		return MemoryGrowthResult{}, err
+		return MemoryGrowthResult{RetryHostMiB: retryHostMiB}, err
 	}
 	result := MemoryGrowthResult{BeforeMiB: before.guest.MemoryMiB, MemoryMiB: before.guest.MemoryMiB}
-	if targetMiB <= before.guest.MemoryMiB {
+	target := retryHostMiB
+	if target == 0 {
+		if targetMiB <= before.guest.MemoryMiB {
+			return result, nil
+		}
+		target = growthAllocationMiB(before.hostMiB, before.guest.MemoryMiB, targetMiB)
+		if target <= before.hostMiB {
+			return result, ErrMemoryCapacityReached
+		}
+	} else if target < before.hostMiB {
+		// Another resize has already exceeded our pending target.
 		return result, nil
-	}
-	target := growthAllocationMiB(before.hostMiB, before.guest.MemoryMiB, targetMiB)
-	if target <= before.hostMiB {
-		return result, ErrMemoryCapacityReached
 	}
 	after, err := c.resizeMemory(ctx, boxID, before, target)
 	result.MemoryMiB = after.MemoryMiB
+	if err != nil {
+		result.RetryHostMiB, err = growthRetryTarget(err, before.hostMiB, target, retryHostMiB)
+	}
 	return result, err
 }
 
@@ -209,10 +245,28 @@ func growthAllocationMiB(hostMiB, guestMiB, targetMiB int) int {
 	return hostMiB + min(blocks, available)*memoryAlignmentMiB
 }
 
-func memoryResizeCapacityError(err error) bool {
-	var runtimeErr *boxlite.Error
-	return errors.As(err, &runtimeErr) && runtimeErr.Code == boxlite.ErrInvalidState &&
-		strings.Contains(runtimeErr.Message, "outside the online range")
+// The Go SDK does not expose the native hotplug range as a field. Only
+// trust an explicit range rejection for this target, on this Box's grid.
+func growthRetryTarget(err error, host, target, retry int) (int, error) {
+	var native *boxlite.Error
+	if errors.As(err, &native) && native.Code == boxlite.ErrInvalidState {
+		_, limits, found := strings.Cut(native.Message, fmt.Sprintf("memory target %d MiB is outside the online range ", target))
+		if found {
+			var boot, ceiling int
+			if _, parseErr := fmt.Sscanf(limits, "%d–%d MiB", &boot, &ceiling); parseErr == nil &&
+				boot > 0 && boot <= host && host <= ceiling && ceiling < target &&
+				(host-boot)%memoryAlignmentMiB == 0 && (ceiling-host)%memoryAlignmentMiB == 0 {
+				if ceiling == host {
+					return 0, ErrMemoryCapacityReached
+				}
+				return ceiling, ErrMemoryCeilingAdjusted
+			}
+		}
+	}
+	if strings.Contains(err.Error(), fmt.Sprintf("memory converged to %d MiB but completion could not be saved", target)) {
+		return target, err
+	}
+	return retry, err
 }
 
 // ShrinkMemoryTo rechecks pressure immediately before reclaiming memory.
@@ -239,9 +293,6 @@ func (c *Client) ShrinkMemoryTo(ctx context.Context, boxID string, targetMiB int
 func (c *Client) resizeMemory(ctx context.Context, boxID string, before memorySnapshot, targetMiB int) (boxlite.BoxInfo, error) {
 	target := uint32(targetMiB)
 	if _, err := before.box.Resize(ctx, boxlite.ResizeOptions{MemoryMiB: &target}); err != nil {
-		if targetMiB > before.hostMiB && memoryResizeCapacityError(err) {
-			return before.guest, ErrMemoryCapacityReached
-		}
 		return before.guest, fmt.Errorf("resize Box %s memory to %d MiB: %w", boxID, targetMiB, err)
 	}
 	after, err := c.memorySnapshot(ctx, boxID)
@@ -611,11 +662,6 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to create boxlite runtime: %w", err)
 	}
-	memoryGrowthAuthKey, err := loadMemoryGrowthAuthKey(homeDir)
-	if err != nil {
-		_ = rt.Close()
-		return nil, err
-	}
 
 	return &Client{
 		nestedVirtualizationAllowed: slices.Contains(features, "nested-virtualization"),
@@ -625,7 +671,6 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		runtime:             rt,
 		logger:              logger,
 		homeDir:             homeDir,
-		memoryGrowthAuthKey: memoryGrowthAuthKey,
 		kernelPath:          kernelPath,
 		nativeKernelPath:    nativeKernelPath,
 		boxes:               make(map[string]*boxlite.Box),
@@ -642,13 +687,6 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 			exclusionPeriod: config.VolumeCleanupExclusionPeriod,
 		},
 	}, nil
-}
-
-// VerifyMemoryGrowthToken authenticates the Guest's VSOCK session against the
-// Box ID that Runner injected at boot. The key is private to the BoxLite home
-// and remains stable across Runner restarts.
-func (c *Client) VerifyMemoryGrowthToken(boxID, token string) bool {
-	return verifyMemoryGrowthToken(c.memoryGrowthAuthKey, boxID, token)
 }
 
 // PendingImageReport returns what a box's image resolved to, when this runner
@@ -840,9 +878,7 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		}
 		opts = append(opts, boxlite.WithEnv(k, v))
 	}
-	runtimeEnv := boxRuntimeEnv(ctx, boxDto)
-	runtimeEnv["BOXLITE_MEMORY_GROWTH_TOKEN"] = memoryGrowthToken(c.memoryGrowthAuthKey, boxDto.Id)
-	for k, v := range runtimeEnv {
+	for k, v := range boxRuntimeEnv(ctx, boxDto) {
 		opts = append(opts, boxlite.WithEnv(k, v))
 	}
 	for _, secret := range secretSpecs(boxDto.Secrets) {

@@ -51,8 +51,8 @@ func TestCheckpointImportManifestReplacesOnlyCloudIdentity(t *testing.T) {
 	for _, pair := range manifest.Options.Env {
 		variables[pair[0]] = pair[1]
 	}
-	if len(variables) != 4 || variables["APP_MODE"] != "captured" || variables["BOXLITE_BOX_ID"] != "target" || variables["BOXLITE_ORGANIZATION_ID"] != "org" || !client.VerifyMemoryGrowthToken("target", variables["BOXLITE_MEMORY_GROWTH_TOKEN"]) {
-		t.Fatal("archive did not receive the destination identity and matching token")
+	if len(variables) != 3 || variables["APP_MODE"] != "captured" || variables["BOXLITE_BOX_ID"] != "target" || variables["BOXLITE_ORGANIZATION_ID"] != "org" || variables["BOXLITE_MEMORY_GROWTH_TOKEN"] != "" {
+		t.Fatal("archive did not replace the source identity and strip its legacy token")
 	}
 	for _, candidate := range []map[string]string{{}, {"BOXLITE_BOX_ID": "target", "USER_CONFIG": "override"}, {"BOXLITE_BOX_ID": "target\x00invalid"}} {
 		if _, err := client.checkpointImportManifest(source, artifact, candidate); err == nil {

@@ -178,10 +178,33 @@ export class ExecutionJournal {
     await this.check(lease)
     const records = await this.state.scan(lease, { prefix: 'active-scope/', after, limit })
     const rows: ScopeRow[] = []
+    const changes: StateChange[] = []
     for (const record of records) {
       const row = await this.scope(lease, 'scope/' + record.key.slice('active-scope/'.length))
       // A concurrent final release can remove membership after the page snapshot.
-      if (row.active) rows.push(row)
+      const index = row.index
+      if (!index) continue
+      rows.push(row)
+      const payload = index.payload
+      if (
+        object(payload) &&
+        (payload.organization === undefined || payload.organization === null || index.needsOrganizationProjection)
+      )
+        changes.push({
+          key: index.key,
+          expected: index.version,
+          payload: { ...payload, organization: row.scope.organization },
+        })
+    }
+    if (changes.length) {
+      try {
+        const updated = await this.state.commit(lease, changes)
+        const byKey = new Map(updated.map((index) => [index.key, index]))
+        for (const row of rows) if (row.index) row.index = byKey.get(row.index.key) ?? row.index
+      } catch (error) {
+        // A reservation or release won the race. The next sweep revisits any missing organizations.
+        if (!(error instanceof StateConflict)) throw error
+      }
     }
     return { rows, after: records.length === limit ? records[records.length - 1].key : '' }
   }
@@ -533,7 +556,7 @@ export class ExecutionJournal {
         ? {
             key: 'active-scope/' + scopeId(scope.record.key),
             expected: scope.index?.version ?? null,
-            payload: { active },
+            payload: { active, organization: scope.scope.organization },
           }
         : { key: 'active-scope/' + scopeId(scope.record.key), expected: scope.index!.version },
     ]

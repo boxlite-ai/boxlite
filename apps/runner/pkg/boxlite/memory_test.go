@@ -3,9 +3,12 @@ package boxlite
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"testing"
+	"time"
 
+	sdk "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/containerd/errdefs"
 )
@@ -67,6 +70,48 @@ func TestGrowthAllocationUsesLiveGuestSizeAndHostGrid(t *testing.T) {
 	} {
 		if got := growthAllocationMiB(tc.host, tc.guest, tc.target); got != tc.want {
 			t.Errorf("growthAllocationMiB(%d, %d, %d) = %d, want %d", tc.host, tc.guest, tc.target, got, tc.want)
+		}
+	}
+}
+
+func TestMemoryResizePeerRejectsReplacementOrRestart(t *testing.T) {
+	info := sdk.BoxInfo{ID: "native-id", Name: "box-1", Running: true, PID: 42, StartedAt: time.Now()}
+	ctx := WithMemoryResizePeer(t.Context(), info)
+	if !matchesMemoryResizePeer(ctx, &info) || matchesMemoryResizePeer(t.Context(), &info) {
+		t.Fatal("only the active socket's process may resize")
+	}
+	for _, change := range []func(*sdk.BoxInfo){
+		func(b *sdk.BoxInfo) { b.ID = "replacement" },
+		func(b *sdk.BoxInfo) { b.PID++ },
+		func(b *sdk.BoxInfo) { b.StartedAt = b.StartedAt.Add(time.Second) },
+		func(b *sdk.BoxInfo) { b.Running = false },
+	} {
+		other := info
+		change(&other)
+		if matchesMemoryResizePeer(ctx, &other) {
+			t.Fatalf("stale resize accepted for %+v", other)
+		}
+	}
+}
+
+func TestMemoryGrowthRetryUsesNativeRangeAndPendingTarget(t *testing.T) {
+	capacity := &sdk.Error{Code: sdk.ErrInvalidState, Message: "memory target 19456 MiB is outside the online range 2048–16384 MiB. Stop the box before resizing."}
+	busy := errors.New("memory converged to 19456 MiB but completion could not be saved: SQLite connection is busy; retry the same target")
+	for _, tc := range []struct {
+		failure            error
+		host, target, want int
+		wantErr            error
+	}{
+		{capacity, 12288, 19456, 16384, ErrMemoryCeilingAdjusted},
+		{capacity, 16384, 19456, 0, ErrMemoryCapacityReached},
+		{capacity, 12300, 19456, 0, capacity},
+		{capacity, 12288, 18048, 0, capacity},
+		{busy, 12288, 19456, 19456, busy},
+		{busy, 12288, 18048, 0, busy},
+	} {
+		got, err := growthRetryTarget(tc.failure, tc.host, tc.target, 0)
+		if got != tc.want || !errors.Is(err, tc.wantErr) {
+			t.Errorf("host=%d target=%d retry=%d err=%v", tc.host, tc.target, got, err)
 		}
 	}
 }

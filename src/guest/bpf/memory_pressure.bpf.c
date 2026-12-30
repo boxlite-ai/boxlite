@@ -1,4 +1,4 @@
-// Threshold wakeups between authoritative userspace calibrations.
+// Absolute guest-wide byte counters from the BoxLite kernel, after vmstat folds.
 // Keep the small UAPI subset here so cross builds do not need host Linux headers.
 #define BPF_MAP_TYPE_ARRAY 2
 #define BPF_MAP_TYPE_RINGBUF 27
@@ -10,28 +10,33 @@
 #define __uint(name, value) int (*name)[value]
 #define __type(name, value) value *name
 
-struct usage_state {
-    long used_bytes;
-    unsigned long long capacity_bytes;
-    unsigned long long high_armed;
-    unsigned long long low_armed;
+struct anon_rss_args {
+    unsigned long long common;
+    unsigned long long anon_bytes;
+    unsigned long long total_bytes;
+};
+
+struct watermarks {
+    unsigned long long high_sent;
+    unsigned long long low_level;
 };
 
 struct pressure_event {
     unsigned long long kind;
-    long used_bytes;
-    unsigned long long capacity_bytes;
+    unsigned long long anon_bytes;
+    unsigned long long total_bytes;
 };
 
 #define EVENT_HIGH 1ULL
 #define EVENT_LOW 2ULL
+#define EVENT_LOW_PROGRESS 3ULL
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(max_entries, 1);
     __type(key, unsigned int);
-    __type(value, struct usage_state);
-} usage SEC(".maps");
+    __type(value, struct watermarks);
+} thresholds SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
@@ -42,67 +47,54 @@ static void *(*map_lookup_elem)(void *, const void *) = (void *)BPF_FUNC_map_loo
 static long (*ringbuf_output)(void *, void *, unsigned long long, unsigned long long) =
     (void *)BPF_FUNC_ringbuf_output;
 
-struct page_args {
-    unsigned long long common;
-    unsigned long pfn;
-    unsigned int order;
-    unsigned int gfp_flags;
-};
-
-static __always_inline void account(long delta)
+static __always_inline void notify(unsigned long long *sent, unsigned long long previous,
+                                   unsigned long long next, unsigned long long kind,
+                                   struct anon_rss_args *args)
 {
-    unsigned int key = 0;
-    struct usage_state *state = map_lookup_elem(&usage, &key);
-    if (!state || !state->capacity_bytes)
+    if (!__sync_bool_compare_and_swap(sent, previous, next))
         return;
-
-    long raw_used = __sync_fetch_and_add(&state->used_bytes, delta) + delta;
-    long used = raw_used;
-    if (used < 0) {
-        __sync_bool_compare_and_swap(&state->used_bytes, raw_used, 0);
-        used = 0;
-    }
-    unsigned long long capacity = state->capacity_bytes;
-    if ((unsigned long long)used < capacity * 50 / 100) {
-        __sync_bool_compare_and_swap(&state->high_armed, 0ULL, 1ULL);
-    }
-
-    if ((unsigned long long)used > capacity * 60 / 100 &&
-        __sync_bool_compare_and_swap(&state->high_armed, 1ULL, 0ULL)) {
-        struct pressure_event event = {
-            .kind = EVENT_HIGH,
-            .used_bytes = used,
-            .capacity_bytes = capacity,
-        };
-        if (ringbuf_output(&events, &event, sizeof(event), 0) != 0)
-            __sync_bool_compare_and_swap(&state->high_armed, 0ULL, 1ULL);
-    }
-
-    if ((unsigned long long)used >= capacity * 35 / 100)
-        __sync_bool_compare_and_swap(&state->low_armed, 0ULL, 1ULL);
-    if ((unsigned long long)used < capacity * 35 / 100 &&
-        __sync_bool_compare_and_swap(&state->low_armed, 1ULL, 0ULL)) {
-        struct pressure_event event = {
-            .kind = EVENT_LOW,
-            .used_bytes = used,
-            .capacity_bytes = capacity,
-        };
-        if (ringbuf_output(&events, &event, sizeof(event), 0) != 0)
-            __sync_bool_compare_and_swap(&state->low_armed, 0ULL, 1ULL);
-    }
+    struct pressure_event event = {
+        .kind = kind,
+        .anon_bytes = args->anon_bytes,
+        .total_bytes = args->total_bytes,
+    };
+    if (ringbuf_output(&events, &event, sizeof(event), 0) != 0)
+        __sync_bool_compare_and_swap(sent, next, previous);
 }
 
-SEC("tracepoint/kmem/mm_page_alloc")
-int memory_page_alloc(struct page_args *args)
+SEC("tracepoint/kmem/boxlite_anon_rss")
+int memory_anon_rss(struct anon_rss_args *args)
 {
-    account(4096L << args->order);
-    return 0;
-}
+    unsigned long long total = args->total_bytes;
+    if (!total || args->anon_bytes > total)
+        return 0;
 
-SEC("tracepoint/kmem/mm_page_free")
-int memory_page_free(struct page_args *args)
-{
-    account(-(4096L << args->order));
+    unsigned int key = 0;
+    struct watermarks *state = map_lookup_elem(&thresholds, &key);
+    if (!state)
+        return 0;
+
+    // Strict crossings. Keep the high latch set throughout the 50-60% band.
+    unsigned long long scaled = args->anon_bytes * 100;
+    if (state->high_sent && scaled < total * 50)
+        __sync_bool_compare_and_swap(&state->high_sent, 1ULL, 0ULL);
+    unsigned long long previous = state->low_level;
+    if (scaled >= total * 35) {
+        if (previous)
+            __sync_bool_compare_and_swap(&state->low_level, previous, 0ULL);
+        if (scaled > total * 60 && !state->high_sent)
+            notify(&state->high_sent, 0ULL, 1ULL, EVENT_HIGH, args);
+    } else {
+        // Guest MemAvailable may still fail the first recheck. Report further
+        // drops of one percentage point without waking on every vmstat fold.
+        // Level is in basis points plus one, reserving zero for a fresh crossing.
+        unsigned long long level = 1ULL + scaled * 100 / total;
+        if (!previous || level + 100 <= previous)
+            notify(&state->low_level, previous, level,
+                   previous ? EVENT_LOW_PROGRESS : EVENT_LOW, args);
+        else if (level >= previous + 100)
+            __sync_bool_compare_and_swap(&state->low_level, previous, level);
+    }
     return 0;
 }
 

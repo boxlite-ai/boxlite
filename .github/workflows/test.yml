@@ -556,12 +556,12 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/vmm/boot/x86_64
-          key: vmm-kernel-${{ hashFiles('src/vmm/boot/kernel.lock', 'src/vmm/boot/kernel.config', 'scripts/build/build-vmm-boot.sh') }}
+          key: vmm-kernel-${{ hashFiles('src/vmm/boot/kernel.lock', 'src/vmm/boot/kernel.config', 'src/vmm/boot/boxlite-anon-rss.patch', 'scripts/build/build-vmm-boot.sh') }}
       - name: Build the VMM boot kernel
         if: matrix.platform.target == 'linux-x64-gnu' && steps.vmm-kernel.outputs.cache-hit != 'true'
         timeout-minutes: 20
         run: |
-          sudo apt-get install -y -o Acquire::Retries=3 build-essential bc bison flex curl xz-utils libelf-dev \
+          sudo apt-get install -y -o Acquire::Retries=3 build-essential bc bison flex curl xz-utils patch libelf-dev \
             gcc-x86-64-linux-gnu binutils-x86-64-linux-gnu
           make vmm:boot:host
       - &assemble-test-runtime
@@ -685,13 +685,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/vmm/boot/x86_64
-          key: vmm-kernel-${{ hashFiles('src/vmm/boot/kernel.lock', 'src/vmm/boot/kernel.config', 'scripts/build/build-vmm-boot.sh') }}
+          key: vmm-kernel-${{ hashFiles('src/vmm/boot/kernel.lock', 'src/vmm/boot/kernel.config', 'src/vmm/boot/boxlite-anon-rss.patch', 'scripts/build/build-vmm-boot.sh') }}
 
       - name: Build the VMM boot kernel
         if: matrix.platform.target == 'linux-x64-gnu' && needs.changes.outputs.vmm == 'true' && steps.vmm-kernel.outputs.cache-hit != 'true'
         timeout-minutes: 20
         run: |
-          sudo apt-get install -y -o Acquire::Retries=3 build-essential bc bison flex curl xz-utils libelf-dev \
+          sudo apt-get install -y -o Acquire::Retries=3 build-essential bc bison flex curl xz-utils patch libelf-dev \
             gcc-x86-64-linux-gnu binutils-x86-64-linux-gnu
           make vmm:boot:host
 
@@ -1248,14 +1248,14 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: target/vmm/boot/x86_64
-          key: vmm-kernel-${{ hashFiles('src/vmm/boot/kernel.lock', 'src/vmm/boot/kernel.config', 'scripts/build/build-vmm-boot.sh') }}
+          key: vmm-kernel-${{ hashFiles('src/vmm/boot/kernel.lock', 'src/vmm/boot/kernel.config', 'src/vmm/boot/boxlite-anon-rss.patch', 'scripts/build/build-vmm-boot.sh') }}
 
       - name: Build the VMM boot kernel
         if: steps.vmm-kernel.outputs.cache-hit != 'true'
         timeout-minutes: 20
         run: |
           sudo apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update
-          sudo apt-get install -y -o Acquire::Retries=3 build-essential bc bison flex curl xz-utils libelf-dev \
+          sudo apt-get install -y -o Acquire::Retries=3 build-essential bc bison flex curl xz-utils patch libelf-dev \
             gcc-x86-64-linux-gnu binutils-x86-64-linux-gnu
           make vmm:boot:host
 

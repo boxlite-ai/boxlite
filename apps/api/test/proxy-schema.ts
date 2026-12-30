@@ -8,6 +8,7 @@ export async function createProxyPrerequisites(db: DataSource) {
     CREATE TABLE api_key (permissions api_key_permissions_enum[]);
     CREATE TABLE organization_role (permissions organization_role_permissions_enum[]);
     CREATE TABLE organization (id uuid PRIMARY KEY);
+    CREATE TABLE job (type varchar, "resourceType" varchar, "completedAt" timestamptz, payload varchar);
     CREATE TABLE checkpoint ("organizationId" uuid, environment jsonb);
     CREATE TABLE box (id varchar PRIMARY KEY, "organizationId" uuid NOT NULL);
   `)

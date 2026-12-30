@@ -15,6 +15,7 @@ import { BoxState } from '../enums/box-state.enum'
 import { BoxLookupCacheInvalidationService } from '../services/box-lookup-cache-invalidation.service'
 import { BoxService } from '../services/box.service'
 import { BOX_LOOKUP_CACHE_TTL_MS } from '../utils/box-lookup-cache.util'
+import { createProxySchema } from '../tests/proxy-schema'
 import { BoxRepository } from './box.repository'
 
 const withPostgres = process.env.DB_HOST ? describe : describe.skip
@@ -42,6 +43,7 @@ withPostgres('outbound replacement commit acknowledgement', () => {
     await db.query(`CREATE SCHEMA "${schema}"`)
     created = true
     await db.synchronize()
+    await createProxySchema(db)
   })
 
   afterAll(async () => {
@@ -51,6 +53,26 @@ withPostgres('outbound replacement commit acknowledgement', () => {
     } finally {
       await db.destroy()
     }
+  })
+
+  it('ignores a job with the same resource ID outside the Box namespace', async () => {
+    const box = new Box('us', 'outbound-' + randomUUID())
+    box.organizationId = randomUUID()
+    box.osUser = 'boxlite'
+    box.runnerId = randomUUID()
+    box.state = BoxState.STARTED
+    box.desiredState = BoxDesiredState.STARTED
+    await db.getRepository(Box).insert(box)
+    await db.query(
+      `INSERT INTO job (version, type, status, "runnerId", "resourceType", "resourceId")
+       VALUES (1, 'OUTBOUND_PROXY', 'PENDING', $1, 'ARTIFACT', $2)`,
+      [box.runnerId, box.id],
+    )
+    const cache = new BoxLookupCacheInvalidationService(db, { del: jest.fn().mockResolvedValue(0) } as any)
+    const repository = new BoxRepository(db, { emit: jest.fn() } as any, cache)
+    const apply = jest.fn()
+    await repository.replaceOutbound(box.id, box.organizationId, { mode: 'enabled', allow_net: [] }, apply)
+    expect(apply).toHaveBeenCalledTimes(1)
   })
 
   it.each([true, false])(

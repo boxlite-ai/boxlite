@@ -1424,3 +1424,318 @@ async fn outbound_omission_protects_both_saved_and_live_deny_lists() {
     bx.update_outbound(clear).await.unwrap();
     check_details(bx, &plain).await;
 }
+
+#[cfg(feature = "gvproxy")]
+#[tokio::test]
+async fn managed_bridge_roundtrip_requires_exact_durable_grant() {
+    managed_roundtrip(UpdateCase::ClearDenials).await;
+}
+
+#[cfg(feature = "gvproxy")]
+#[tokio::test]
+async fn managed_bridge_rejection_preserves_the_predecessor_for_retry() {
+    managed_roundtrip(UpdateCase::Rejected).await;
+}
+
+#[cfg(feature = "gvproxy")]
+#[tokio::test]
+async fn managed_bridge_live_abort_inspects_the_predecessor_and_stops_only_the_installed_attempt() {
+    managed_roundtrip(UpdateCase::Abort).await;
+}
+
+#[cfg(feature = "gvproxy")]
+enum UpdateCase {
+    ClearDenials,
+    Rejected,
+    Abort,
+}
+
+#[cfg(feature = "gvproxy")]
+async fn managed_roundtrip(case: UpdateCase) {
+    use crate::net::gvproxy::managed::ManagedLaunch;
+    use serde_json::{Value, json};
+    let fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
+    let original = &fixture.box_impl;
+    {
+        let mut state = original.state.write();
+        state.set_pid(Some(fixture._shim.0.id()));
+        original
+            .runtime
+            .box_manager
+            .save_box(original.id(), &state)
+            .unwrap();
+    }
+    original.layout.prepare().unwrap();
+    let backend = GvproxyBackend::from_config(&NetworkBackendConfig {
+        outbound_disabled: false,
+        socket_path: original.layout.net_backend_socket_path(),
+        allow_net: vec![].into(),
+        secrets: vec![],
+        ca_dir: original.layout.ca_dir(),
+        rate_limit: Default::default(),
+    });
+    let (_instance, _) = GvproxyInstance::from_launch(
+        &backend.spec(),
+        Some(&ManagedLaunch {
+            recovery_gate: None,
+            route: None,
+            udp: None,
+        }),
+    )
+    .unwrap();
+    let bx = reacquire(original);
+    attach_test_vm(&bx, original, &backend);
+    let inspect = r#"{"operation":"inspect"}"#;
+    let initial: Value = serde_json::from_str(&bx.runner_proxy(inspect).await.unwrap()).unwrap();
+    let gate = json!({"epoch":initial["recovery_gate"]["epoch"],"generation":initial["recovery_gate"]["generation"]});
+    let binding = json!({"epoch":gate["epoch"],"registration_id":"proxy"});
+    let owner = json!({"runner":"runner","organization":"org","gate":gate,"attempt":"bind","binding":binding,"udp":"proxy"});
+    let bind = json!({
+        "operation":"apply","owner":owner,"previous":initial["attempt"],"expected":initial["policy"],
+        "policy":{"mode":"enabled","allow_net":["example.com"],"udp":"proxy"},
+        "route":{"binding":binding,"scheme":"https","host":"proxy.example.org","port":443,
+        "credential":{"username":"proxy-user","password":"canary-secret"},
+        "doh_url":"https://dns.google/dns-query","doh_address":"8.8.8.8:443"}
+    });
+    let store = bx.runtime.box_manager.store();
+    let id = bx.id().as_str();
+    let mut stale = bind.clone();
+    stale["expected"]["mode"] = "disabled".into();
+    assert!(bx.runner_proxy(&stale.to_string()).await.is_err());
+    assert_eq!(store.proxy_pin(id).unwrap(), None);
+    let abort = json!({"operation":"abort_update","owner":owner,"predecessor":null,
+        "previous":initial["attempt"],"expected":initial["policy"]});
+    if matches!(case, UpdateCase::Abort) {
+        let receipt = bx.runner_proxy(&abort.to_string()).await.unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&receipt).unwrap(), initial);
+        assert_eq!(bx.state.read().status, BoxStatus::Running);
+        assert_eq!(store.proxy_pin(id).unwrap(), None);
+    }
+    if matches!(case, UpdateCase::Rejected) {
+        let mut invalid = bind.clone();
+        invalid["route"]["doh_address"] = "127.0.0.1:443".into();
+        assert!(bx.runner_proxy(&invalid.to_string()).await.is_err());
+        assert_eq!(store.proxy_pin(id).unwrap(), None);
+        assert_eq!(
+            backend.proxy_receipt().await.unwrap().attempt,
+            initial["attempt"]
+        );
+    }
+    let result = bx.runner_proxy(&bind.to_string()).await.unwrap();
+    assert!(!result.contains("canary-secret"));
+    let closed: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(closed["proxy_udp"]["phase"], "installed_closed");
+    assert_eq!(closed["policy"], bind["policy"]);
+    if matches!(case, UpdateCase::Abort) {
+        let mut wrong = abort.clone();
+        wrong["owner"]["runner"] = "other".into();
+        assert!(bx.runner_proxy(&wrong.to_string()).await.is_err());
+        assert_eq!(bx.state.read().status, BoxStatus::Running);
+        assert_eq!(backend.proxy_receipt().await.unwrap().attempt, "bind");
+        let stopped = bx.runner_proxy(&abort.to_string()).await.unwrap();
+        assert_eq!(stopped, r#"{"stopped":true}"#);
+        let saved = store.load_state(id).unwrap().unwrap();
+        assert_eq!(saved.status, BoxStatus::Stopped);
+        assert!(saved.pid.is_none());
+        assert_eq!(store.proxy_pin(id).unwrap(), None);
+        assert_eq!(
+            reacquire(original)
+                .runner_proxy(&abort.to_string())
+                .await
+                .unwrap(),
+            stopped
+        );
+        return;
+    }
+    assert_eq!(
+        store
+            .load_state(id)
+            .unwrap()
+            .unwrap()
+            .outbound_policy
+            .unwrap()
+            .allow_net,
+        vec!["example.com"]
+    );
+    assert!(
+        !serde_json::to_string(&store.proxy_pin(id).unwrap())
+            .unwrap()
+            .contains("canary-secret")
+    );
+    let release = json!({"operation":"gate","owner":owner,"action":"release_udp",
+        "relay":{"epoch":gate["epoch"],"generation":closed["proxy_udp"]["generation"]}});
+    for field in ["runner", "organization", "attempt"] {
+        let mut other = release.clone();
+        other["owner"][field] = "stale".into();
+        assert!(bx.runner_proxy(&other.to_string()).await.is_err());
+    }
+    let recovered = reacquire(original);
+    let opened = recovered.runner_proxy(&release.to_string()).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&opened).unwrap()["proxy_udp"]["phase"],
+        "open"
+    );
+    assert_eq!(
+        opened,
+        recovered.runner_proxy(&release.to_string()).await.unwrap()
+    );
+    let mut unbound = owner.clone();
+    unbound["binding"] = Value::Null;
+    unbound["udp"] = Value::Null;
+    unbound["attempt"] = "clear".into();
+    let mut clear = json!({"operation":"apply","owner":unbound,"previous":"bind",
+        "expected":closed["policy"],"policy":{"mode":"enabled","allow_net":["example.com"]},"route":null});
+    if matches!(case, UpdateCase::ClearDenials) {
+        clear["policy"]["deny_net"] = json!([]);
+    }
+    let mut incomplete = clear.clone();
+    incomplete.as_object_mut().unwrap().remove("route");
+    assert!(
+        recovered
+            .runner_proxy(&incomplete.to_string())
+            .await
+            .is_err(),
+        "omission cannot authorize unbind"
+    );
+    let status = recovered.runner_proxy(&clear.to_string()).await.unwrap();
+    assert!(
+        serde_json::from_str::<Value>(&status).unwrap()["policy"]
+            .get("deny_net")
+            .is_none()
+    );
+    assert!(
+        store
+            .load_state(id)
+            .unwrap()
+            .unwrap()
+            .outbound_policy
+            .unwrap()
+            .deny_net
+            .is_none()
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&status).unwrap()["recovery_gate"]["unbind_pending"],
+        true
+    );
+    assert!(recovered.runner_proxy(&release.to_string()).await.is_err());
+    assert!(backend.set_outbound(&disabled()).await.is_err());
+    let settle = json!({"operation":"gate","owner":unbound,"action":"settle_unbind"});
+    let settled = recovered.runner_proxy(&settle.to_string()).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&settled).unwrap()["recovery_gate"]["unbind_pending"],
+        false
+    );
+    assert_eq!(store.proxy_pin(id).unwrap(), None);
+}
+
+#[cfg(feature = "gvproxy")]
+#[tokio::test]
+async fn managed_bridge_stopped_abort_replays_only_the_exact_restored_policy() {
+    use serde_json::json;
+    let (mut fixture, _) = recording_box().await;
+    let bx = cold_handle(&mut fixture);
+    let mut state = bx.state.read().clone();
+    state.mark_stop();
+    bx.runtime.box_manager.save_box(bx.id(), &state).unwrap();
+    let bx = reacquire(&bx);
+    let store = bx.runtime.box_manager.store();
+    let id = bx.id().as_str();
+    let owner = json!({"organization":"org","runner":"r","attempt":"bind",
+        "gate":{"epoch":"boot","generation":"start"},
+        "binding":{"epoch":"boot","registration_id":"p"},"udp":"blocked"});
+    let pending = store
+        .begin_proxy(
+            id,
+            None,
+            serde_json::from_value(owner.clone()).unwrap(),
+            Some("start".into()),
+            Default::default(),
+        )
+        .unwrap();
+    let abort = json!({"operation":"abort_update","owner":owner,"previous":"start",
+        "predecessor":null,"expected":{"mode":"enabled","allow_net":["example.org"]}});
+    let mut stale = abort.clone();
+    stale["owner"]["attempt"] = "other".into();
+    assert!(bx.runner_proxy(&stale.to_string()).await.is_err());
+    assert_eq!(store.proxy_pin(id).unwrap(), Some(pending));
+    assert_eq!(
+        bx.runner_proxy(&abort.to_string()).await.unwrap(),
+        r#"{"stopped":true}"#
+    );
+    let recovered = reacquire(&bx);
+    assert!(store.proxy_pin(id).unwrap().is_none());
+    assert_eq!(
+        recovered
+            .state
+            .read()
+            .outbound_policy
+            .as_ref()
+            .unwrap()
+            .allow_net,
+        ["example.org"]
+    );
+    assert_eq!(
+        recovered.runner_proxy(&abort.to_string()).await.unwrap(),
+        r#"{"stopped":true}"#
+    );
+    let source = tempfile::tempdir().unwrap();
+    store
+        .update_mounts(id, |mounts| {
+            mounts.declare(crate::litebox::mounts::MountOptions {
+                source: source.path().to_owned(),
+                target: "/data".into(),
+                read_only: true,
+                managed_volume: None,
+                sub_path: None,
+            });
+            Ok(())
+        })
+        .unwrap();
+    assert!(store.mounts(id).unwrap().is_added("/data"));
+    let recovered = reacquire(&recovered);
+    assert_eq!(
+        recovered
+            .runner_proxy(&abort.to_string())
+            .await
+            .expect("a stopped mount change must preserve the abort receipt"),
+        r#"{"stopped":true}"#
+    );
+    let mut changed = abort;
+    changed["expected"]["allow_net"] = json!([]);
+    assert!(recovered.runner_proxy(&changed.to_string()).await.is_err());
+}
+
+#[tokio::test]
+async fn managed_bridge_cold_start_cannot_skip_a_pending_pin() {
+    use crate::net::gvproxy::managed::{ManagedProxyIdentity, ManagedRecoveryGateId, ProxyUdp};
+    let (mut fixture, _) = recording_box().await;
+    let bx = cold_handle(&mut fixture);
+    let store = bx.runtime.box_manager.store();
+    let id = bx.id().as_str();
+    let operation = crate::db::proxy::Operation {
+        organization: "org".into(),
+        runner: "r".into(),
+        attempt: "bind".into(),
+        gate: ManagedRecoveryGateId {
+            epoch: "one".into(),
+            generation: "start".into(),
+        },
+        binding: Some(ManagedProxyIdentity {
+            epoch: "one".into(),
+            registration_id: "p".into(),
+        }),
+        udp: Some(ProxyUdp::Blocked),
+    };
+    let pending = store
+        .begin_proxy(
+            id,
+            None,
+            operation,
+            Some("start".into()),
+            Default::default(),
+        )
+        .unwrap();
+    let err = bx.start().await.unwrap_err();
+    assert!(err.to_string().contains("fresh proxy grant"), "{err}");
+    assert_eq!(store.proxy_pin(id).unwrap(), Some(pending));
+}

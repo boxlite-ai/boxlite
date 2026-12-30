@@ -11,6 +11,7 @@ enum BoxliteErrorCode go_agent_create(struct CAgents *, const char *, const stru
 enum BoxliteErrorCode go_agent_get(struct CAgents *, const char *, uintptr_t, CBoxliteError *);
 enum BoxliteErrorCode go_agents_list(struct CAgents *, const char *, const struct CAgentPageOptions *, uintptr_t, CBoxliteError *);
 enum BoxliteErrorCode go_agent_get_state(struct CAgent *, uintptr_t, CBoxliteError *);
+enum BoxliteErrorCode go_agent_models(struct CAgent *, uintptr_t, CBoxliteError *);
 enum BoxliteErrorCode go_agent_items(struct CAgent *, const struct CAgentPageOptions *, uintptr_t, CBoxliteError *);
 enum BoxliteErrorCode go_agent_close(struct CAgent *, const struct CAgentControlOptions *, uintptr_t, CBoxliteError *);
 enum BoxliteErrorCode go_agent_send(struct CAgent *, const char *, const struct CAgentSendOptions *, uintptr_t, CBoxliteError *);

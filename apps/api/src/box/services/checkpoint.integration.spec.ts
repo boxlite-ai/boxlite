@@ -1,3 +1,5 @@
+import assert from 'node:assert/strict'
+import { createProxySchema, seedProxyJob, readProxyOwner } from '../tests/proxy-schema'
 import { billingAdmission } from './billing-admission'
 import { BoxSecretCleanup1796083200000 } from '../../migrations/pre-deploy/1796083200000-box-secret-cleanup-migration'
 import { SecretCredentialService } from './secret-credential.service'
@@ -127,6 +129,7 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     await dataSource.query(`CREATE SCHEMA "${schema}"`)
     await dataSource.synchronize()
     await dataSource.query('CREATE TABLE agent_terminal (box_id varchar PRIMARY KEY)')
+    await createProxySchema(dataSource)
     const migrationRunner = dataSource.createQueryRunner()
     try {
       await new AddSecretCredential1794873600000().up(migrationRunner)
@@ -488,6 +491,62 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
       { visible: true, boxUnlocked: true },
       { visible: true, boxUnlocked: true },
     ])
+  })
+
+  it('preserves the registration ID through restore and refuses full capture without scheduling it', async () => {
+    const box = await source('proxy-source')
+    runner.capabilities = ['memory_checkpoint', 'outbound-proxy-v2']
+    runner.lastChecked = new Date()
+    await dataSource.getRepository(Runner).save(runner)
+    const registration = randomUUID()
+    const pin = { organizationId, registrationId: registration, udp: 'proxy' }
+    const key = {
+      organization: organizationId,
+      runner: runner.id,
+      attempt: randomUUID(),
+      gate: { epoch: 'boot', generation: 'first' },
+      udp: pin.udp,
+      binding: { registration_id: registration, epoch: 'boot' },
+    }
+    await dataSource.transaction(async (tx) => {
+      await tx.query('INSERT INTO organization VALUES ($1) ON CONFLICT DO NOTHING', [organizationId])
+      await seedProxyJob(tx, box.id, registration, key, 'running')
+    })
+    await boxes.update(box.id, { state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED })
+    settings.memoryEnabled = true
+    await expect(service.create(organizationId, box.id, undefined, 'full')).rejects.toMatchObject({ status: 409 })
+    expect((await jobs.find()).map((job) => job.id)).toEqual([key.attempt])
+    await boxes.update(box.id, { state: BoxState.STOPPED, desiredState: BoxDesiredState.STOPPED })
+    await dataSource.query(`UPDATE job SET "resultMetadata"=$1 WHERE "resourceId"=$2 AND type='OUTBOUND_PROXY'`, [
+      { phase: 'stopped', key },
+      box.id,
+    ])
+    const captured = await service.create(organizationId, box.id)
+    expect(captured.environment.outboundProxy).toEqual(pin)
+    assert(captured.exportJobId)
+    await finish(captured.exportJobId, archive(captured))
+    const uploading = await service.get(organizationId, captured.id)
+    assert(uploading.activeJobId)
+    await finish(uploading.activeJobId, archive(captured))
+    const admitted = await recovery
+      .createBox(organization, captured.id, 'proxy-restored', undefined)
+      .then(withCheckpointState)
+    assert(admitted.activeJobId)
+    const op = await dataSource.getRepository(CheckpointOperation).findOneByOrFail({ jobId: admitted.activeJobId })
+    await finish(op.jobId, { operationId: op.id, targetSequence: op.sequence, nativeId: 'restored-native' })
+    const ref = await readProxyOwner(dataSource, admitted.id)
+    expect(ref).toMatchObject({
+      runner_id: runner.id,
+      registration_id: registration,
+      udp: 'proxy',
+      intent: {
+        phase: 'stopped',
+        disk: { nativeId: 'restored-native', restoreKey: admitted.id + '/' + op.sequence + '/' + op.id },
+      },
+    })
+    expect(JSON.stringify((await jobs.find()).filter((job) => String(job.type) !== 'OUTBOUND_PROXY'))).not.toContain(
+      registration,
+    )
   })
 
   it('preserves exact MiB through checkpoint capture and new-Box recovery', async () => {

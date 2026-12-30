@@ -53,6 +53,7 @@ elif name == "make":
     options = dict(arg.split("=", 1) for arg in args if "=" in arg)
     build = pathlib.Path(options["O"])
     if "allnoconfig" in args:
+        assert (pathlib.Path(args[1]) / "Makefile").read_text() == "# patched kernel\n"
         config = pathlib.Path(options["KCONFIG_ALLCONFIG"]).read_text()
         if mode == "drop-config":
             config = config.replace("CONFIG_BLK_DEV_INITRD=y", "# CONFIG_BLK_DEV_INITRD is not set")
@@ -65,9 +66,8 @@ elif name == "make":
 '''
 
 
-# The host build runs only on Linux and links GNU coreutils into its fixture; macOS has
-# neither sha256sum nor GNU date, so skip instead of failing in setUp.
-@unittest.skipUnless(shutil.which("sha256sum"), "host build needs GNU coreutils (Linux)")
+# The host script needs GNU date and patch. macOS can also ship sha256sum.
+@unittest.skipUnless(sys.platform == "linux", "the host kernel build requires Linux")
 class BootBuildContract(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="boxlite-boot-test-")
@@ -80,6 +80,9 @@ class BootBuildContract(unittest.TestCase):
         self.script.parent.mkdir(parents=True)
         shutil.copy(ROOT / "scripts/build/build-vmm-boot.sh", self.script)
         shutil.copy(ROOT / "src/vmm/boot/kernel.config", inputs / "kernel.config")
+        self.patch = inputs / "boxlite-anon-rss.patch"
+        self.patch.write_text("--- a/Makefile\n+++ b/Makefile\n@@ -1 +1 @@\n"
+                              "-# fixture kernel sources\n+# patched kernel\n")
         source = self.fixture / "linux-fixture"
         source.mkdir()
         (source / "Makefile").write_text("# fixture kernel sources\n")
@@ -94,7 +97,7 @@ class BootBuildContract(unittest.TestCase):
         for directory in (self.tmp, self.bin):
             directory.mkdir()
         for name in ("bash", "dirname", "getconf", "date", "mkdir", "cp", "mv", "rm", "mktemp", "install",
-                     "tar", "xz", "sha256sum", "grep"):
+                     "tar", "xz", "patch", "sha256sum", "grep"):
             (self.bin / name).symlink_to(shutil.which(name))
         for name in ("gcc", "x86_64-linux-gnu-gcc", "x86_64-linux-gnu-ld", "x86_64-linux-gnu-as",
                      "make", "bc", "bison", "flex", "curl", "perl", "readelf", "uname"):
@@ -138,6 +141,8 @@ class BootBuildContract(unittest.TestCase):
         self.assertEqual(first.keys(), ARTIFACTS)
         self.assertEqual(first["vmlinux"], b"fixture kernel")
         self.assertNotIn(str(self.fixture).encode(), first["build-info.txt"])
+        digest = hashlib.sha256(self.patch.read_bytes()).hexdigest()
+        self.assertIn(f"{digest}  boxlite-anon-rss.patch", first["build-info.txt"].decode().splitlines())
         for line in first["SHA256SUMS"].decode().splitlines():
             digest, name = line.split()
             self.assertEqual(digest, hashlib.sha256(first[name]).hexdigest())
@@ -149,6 +154,12 @@ class BootBuildContract(unittest.TestCase):
         for build in builds:
             self.assertEqual(Path(build[2:]).parent.parent, self.tmp)
         self.assertEqual(list(self.tmp.iterdir()), [])
+
+    def test_patch_mismatch_stops_before_build(self):
+        self.patch.write_text(self.patch.read_text().replace("fixture kernel", "other kernel"))
+        self.run_build(expected=1)
+        self.assertFalse(self.calls("make"))
+        self.assertFalse(self.output.exists())
 
     def test_rejected_hosts_sources_and_kernels_publish_nothing(self):
         for mode, message in (("macos", "Linux host required"),

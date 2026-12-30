@@ -17,8 +17,9 @@ import hermesLogo from './agents/hermes.svg'
 type MarkProps = { className?: string; 'aria-hidden'?: true }
 
 function mark(name: string, d: string) {
-  const Component = (props: MarkProps) => (
-    <svg viewBox="0 0 24 24" role="img" aria-label={name} xmlns="http://www.w3.org/2000/svg" {...props}>
+  const Component = ({ title, ...props }: MarkProps & { title?: string }) => (
+    <svg viewBox="0 0 24 24" role="img" aria-label={title ?? name} xmlns="http://www.w3.org/2000/svg" {...props}>
+      {title && <title>{title}</title>}
       <path fill="currentColor" d={d} />
     </svg>
   )

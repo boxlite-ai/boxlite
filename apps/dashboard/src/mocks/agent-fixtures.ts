@@ -1,5 +1,5 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
-import type { AgentAccount, AgentItem, AgentRequest, AgentTool, FileChange } from '@/api/agents'
+import type { AgentAccount, AgentItem, AgentModel, AgentRequest, AgentTool, FileChange } from '@/api/agents'
 
 export type MockTurn = { id: string; status: string; error?: string; items: AgentItem[] }
 export type MockAgent = {
@@ -12,6 +12,8 @@ export type MockAgent = {
   requests: AgentRequest[]
   account?: string
   repository?: string
+  model?: string
+  reasoning?: string
 }
 
 const models = { opencode: ['openai/gpt-6.2', 'openai/gpt-6.2-mini'], codex: ['gpt-6.2-codex', 'gpt-6.2-mini'] }
@@ -24,6 +26,13 @@ export const mockModels = (provider: string): AgentAccount['models'] =>
         ...(provider === 'foundry' && { codex: ['gpt-example'] }),
         ...(provider === 'openrouter' && { pi: ['example-model'] }),
       }
+/** The first model has effort levels, and the others have none. */
+export const mockAgentModels = ({ provider, account = 'openai' }: MockAgent): AgentModel[] =>
+  (mockModels(account)[provider] ?? []).map((id, index) => ({
+    id,
+    name: id,
+    reasoning_levels: index ? [] : ['default', 'low', 'high'],
+  }))
 // Sample states only. The mock never asks for a sign-in and stores none.
 export const mockAccounts = (): AgentAccount[] => [
   {

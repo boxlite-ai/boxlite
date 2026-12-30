@@ -3,6 +3,8 @@ import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import http2 from 'node:http2'
+import https from 'node:https'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -24,17 +26,66 @@ const step = (name: string) => {
 const caseUrl = new URL('apps/e2e/computesdk/tti.mjs', root)
 type Reply = [status: number, body?: unknown, delayMs?: number]
 type Call = { method: string; path: string; body: any; key?: string }
+type Tls = {
+  key: Buffer
+  cert: Buffer
+  certPath: string
+  http1Only?: boolean
+  maxConcurrentStreams?: number
+  dropFirstConnection?: boolean
+}
+type Handler = (
+  request: http2.Http2ServerRequest | import('node:http').IncomingMessage,
+  response: http2.Http2ServerResponse | import('node:http').ServerResponse,
+) => Promise<void>
 const node22: Reply = [200, { exit_code: 0, stdout: 'v22', stderr: '' }]
 
-/** Run the case against a fake API. `exec` answers the command of the nth created box. */
+/** A two-day certificate for 127.0.0.1 from `openssl`; the case trusts it through NODE_EXTRA_CA_CERTS. */
+const issueCertificate = (directory: string): Tls => {
+  const key = join(directory, 'key.pem')
+  const certPath = join(directory, 'cert.pem')
+  const result = spawnSync(
+    'openssl',
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'ec',
+      '-pkeyopt',
+      'ec_paramgen_curve:prime256v1',
+      '-nodes',
+      '-keyout',
+      key,
+      '-out',
+      certPath,
+      '-days',
+      '2',
+      '-subj',
+      '/CN=127.0.0.1',
+      '-addext',
+      'subjectAltName=IP:127.0.0.1',
+    ],
+    { encoding: 'utf8' },
+  )
+  assert.equal(result.status, 0, `openssl could not issue a test certificate: ${result.stderr}`)
+  return { key: readFileSync(key), cert: readFileSync(certPath), certPath }
+}
+
+/**
+ * Run the case against a fake API. `exec` answers the command of the nth created box.
+ * `tls` serves HTTPS: HTTP/2 by default, or HTTP/1.1 only with `http1Only`.
+ */
 const runCase = async (
   boxes: number,
   { create = () => [201, {}], exec = () => node22 }: Partial<Record<'create' | 'exec', (n: number) => Reply>> = {},
+  tls?: Tls,
 ) => {
   const calls: Call[] = []
   const live = new Set<string>()
+  const protocols = new Set<string>()
   let created = 0
   let peak = 0
+  let sessions = 0
   const answer = ({ method, path }: Call): Reply => {
     if (path === '/v1/me') return [200, { path_prefix: 'org' }]
     if (path === '/redirected') return [403]
@@ -50,7 +101,7 @@ const runCase = async (
     if (path.includes('/executions/')) return [200, { status: 'completed', exit_code: 0 }]
     return exec(Number(id.slice(3)))
   }
-  const server = createServer(async (request, response) => {
+  const handler: Handler = async (request, response) => {
     let text = ''
     for await (const chunk of request) text += chunk
     const call = {
@@ -60,23 +111,53 @@ const runCase = async (
       key: request.headers.authorization,
     }
     calls.push(call)
+    protocols.add(request.httpVersion)
     const [status, body, delay = 0] = answer(call)
     if (status === 307) response.setHeader('Location', '/redirected')
-    setTimeout(() => response.writeHead(status).end(body === undefined ? '' : JSON.stringify(body)), delay)
-  })
+    setTimeout(() => {
+      response.statusCode = status
+      response.end(body === undefined ? '' : JSON.stringify(body))
+    }, delay)
+  }
+  const server = tls
+    ? tls.http1Only
+      ? https.createServer({ key: tls.key, cert: tls.cert, ALPNProtocols: ['http/1.1'] }, handler)
+      : http2
+          .createSecureServer(
+            {
+              key: tls.key,
+              cert: tls.cert,
+              ...(tls.maxConcurrentStreams && { settings: { maxConcurrentStreams: tls.maxConcurrentStreams } }),
+            },
+            handler,
+          )
+          .on('session', () => sessions++)
+    : createServer(handler)
+  if (tls?.dropFirstConnection) {
+    let dropped = false
+    // The first TLS socket dies before its handshake: a dial that never carried a request.
+    server.on('connection', (socket) => {
+      if (!dropped) {
+        dropped = true
+        socket.destroy()
+      }
+    })
+  }
   const directory = mkdtempSync(join(tmpdir(), 'perf-cloud-'))
   try {
     await once(server.listen(0, '127.0.0.1'), 'listening')
+    const port = (server.address() as AddressInfo).port
     const file = join(directory, 'tti.json')
     const page = join(directory, 'summary.md')
     const child = spawn(process.execPath, [fileURLToPath(caseUrl), String(boxes), file], {
       env: {
         PATH: process.env.PATH,
-        BOXLITE_API_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}/`,
+        BOXLITE_API_URL: `${tls ? 'https' : 'http'}://127.0.0.1:${port}/`,
         BOXLITE_API_KEY: 'stage-key',
         STAGE: 'prod',
         DEPLOYED_SHA: 'a'.repeat(40),
         GITHUB_STEP_SUMMARY: page,
+        ...(tls && { NODE_EXTRA_CA_CERTS: tls.certPath }),
       },
     })
     let output = ''
@@ -84,7 +165,17 @@ const runCase = async (
     child.stderr.on('data', (chunk) => (output += chunk))
     const [status] = await once(child, 'close')
     const summary = readFileSync(page, 'utf8')
-    return { status, output, summary, result: JSON.parse(readFileSync(file, 'utf8')), calls, live, peak }
+    return {
+      status,
+      output,
+      summary,
+      result: JSON.parse(readFileSync(file, 'utf8')),
+      calls,
+      live,
+      peak,
+      sessions,
+      protocols: [...protocols],
+    }
   } finally {
     server.close()
     rmSync(directory, { recursive: true, force: true })
@@ -130,6 +221,67 @@ test('the case creates every box at once, times it through node -v and deletes i
   assert.deepEqual(box, { image: 'node:22-alpine', cpus: 1, memory_mib: 128 })
   const command = calls.find(({ path }) => path.endsWith('/exec'))?.body
   assert.deepEqual(command, { command: 'sh', args: ['-c', 'node -v'], sync: true, timeout_seconds: 30 })
+})
+
+test('an HTTPS API that speaks HTTP/2 receives the whole run on one session', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'perf-cloud-tls-'))
+  try {
+    const { status, result, sessions, protocols, calls } = await runCase(
+      100,
+      { create: () => [201, {}, 150], exec: () => [node22[0], node22[1], 100] },
+      issueCertificate(directory),
+    )
+    assert.equal(status, 0)
+    assert.equal(result.boxes.length, 100)
+    assert.ok(result.boxes.every(({ ttiMs }: { ttiMs: number }) => ttiMs >= 245))
+    assert.deepEqual(protocols, ['2.0'])
+    assert.equal(sessions, 1)
+    assert.ok(calls.every(({ key }) => key === 'Bearer stage-key'))
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('a server that limits streams per session gets one more session per full one', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'perf-cloud-tls-'))
+  try {
+    const tls = { ...issueCertificate(directory), maxConcurrentStreams: 40 }
+    const { status, result, sessions } = await runCase(100, {}, tls)
+    assert.equal(status, 0)
+    assert.equal(result.boxes.length, 100)
+    // 100 creates over sessions of 40 streams: 40, 40 and 20.
+    assert.equal(sessions, 3)
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('a dial that dies before its handshake is retried once without repeating the request', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'perf-cloud-tls-'))
+  try {
+    const tls = { ...issueCertificate(directory), dropFirstConnection: true }
+    const { status, result, sessions, calls } = await runCase(100, {}, tls)
+    assert.equal(status, 0)
+    assert.equal(result.boxes.length, 100)
+    assert.equal(sessions, 1)
+    assert.equal(calls.filter(({ path }) => path === '/v1/me').length, 1)
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('an HTTPS API without HTTP/2 falls back to fetch for every request', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'perf-cloud-tls-'))
+  try {
+    const tls = { ...issueCertificate(directory), http1Only: true }
+    const { status, result, protocols, calls } = await runCase(100, {}, tls)
+    assert.equal(status, 0)
+    assert.equal(result.boxes.length, 100)
+    assert.deepEqual(protocols, ['1.1'])
+    assert.equal(calls.filter(({ path }) => path === '/v1/me').length, 1)
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
 })
 
 test('one failed create or command fails the run, and created boxes are still deleted', async () => {

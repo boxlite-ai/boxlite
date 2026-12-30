@@ -55,6 +55,8 @@ class RuntimeKernelFingerprintTests(unittest.TestCase):
         inputs.mkdir(parents=True)
         self.kernel_lock = inputs / "kernel.lock"
         self.kernel_config = inputs / "kernel.config"
+        self.kernel_patch = inputs / "boxlite-anon-rss.patch"
+        self.kernel_patch.write_text("patch fixture\n")
         self.build_script = scripts_build / "build-vmm-boot.sh"
         self.marker = self.fixture / "build-vmm-boot-called"
 
@@ -74,6 +76,7 @@ class RuntimeKernelFingerprintTests(unittest.TestCase):
             "inputs = [\n"
             '    ("kernel.lock", repo / "src/vmm/boot/kernel.lock"),\n'
             '    ("kernel.config", repo / "src/vmm/boot/kernel.config"),\n'
+            '    ("boxlite-anon-rss.patch", repo / "src/vmm/boot/boxlite-anon-rss.patch"),\n'
             '    ("build-vmm-boot.sh", repo / "scripts/build/build-vmm-boot.sh"),\n'
             "]\n"
             'lines = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {n}" for n, p in inputs]\n'
@@ -100,6 +103,7 @@ class RuntimeKernelFingerprintTests(unittest.TestCase):
         entries = {
             "kernel.lock": sha256_of(self.kernel_lock),
             "kernel.config": sha256_of(self.kernel_config),
+            "boxlite-anon-rss.patch": sha256_of(self.kernel_patch),
             "build-vmm-boot.sh": sha256_of(self.build_script),
         }
         if overrides:
@@ -111,6 +115,7 @@ class RuntimeKernelFingerprintTests(unittest.TestCase):
             "gcc=gcc fixture 1.0",
             f"{entries['kernel.lock']}  kernel.lock",
             f"{entries['kernel.config']}  kernel.config",
+            f"{entries['boxlite-anon-rss.patch']}  boxlite-anon-rss.patch",
             f"{entries['build-vmm-boot.sh']}  build-vmm-boot.sh",
         ]
         self.build_info.write_text("\n".join(lines) + "\n")
@@ -158,6 +163,7 @@ class RuntimeKernelFingerprintTests(unittest.TestCase):
             ("missing-build-info", lambda: self.build_info.unlink() if self.build_info.exists() else None),
             ("kernel-lock-changed", lambda: self.kernel_lock.write_text("KERNEL_VERSION=6.12.1\n")),
             ("kernel-config-changed", lambda: self.kernel_config.write_text("CONFIG_X86_64=y\nCONFIG_FOO=y\n")),
+            ("kernel-patch-changed", lambda: self.kernel_patch.write_text("different patch\n")),
             ("build-script-changed", lambda: self.build_script.write_text(self.build_script.read_text() + "# changed\n")),
             ("missing-field", lambda: self.build_info.write_text(
                 f"{sha256_of(self.kernel_lock)}  kernel.lock\n"

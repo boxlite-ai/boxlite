@@ -309,6 +309,7 @@ test\:unit\:vmm:
 test\:vmm\:boot:
 	@python3 "$(PROJECT_ROOT)/src/vmm/boot/tests/test_build.py"
 	@python3 "$(PROJECT_ROOT)/src/vmm/boot/tests/test_box_build.py"
+	@python3 "$(PROJECT_ROOT)/src/vmm/boot/tests/test_runtime_kernel.py"
 
 # CPU bandwidth acceptance requires a delegated CPU controller (or root).
 test\:fractional-cpus\:acceptance: _ensure-kvm $(if $(SETUP_DONE),,runtime\:debug)

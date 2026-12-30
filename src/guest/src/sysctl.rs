@@ -38,6 +38,29 @@ fn apply_boot_hardening_at(proc_sys_root: &Path) -> BoxliteResult<()> {
     Ok(())
 }
 
+/// Let a native auto-resize Guest reserve virtual memory before hotplug.
+/// With Linux's default heuristic a single mapping larger than current RAM
+/// plus swap fails before any page fault can trigger the RSS watermark.
+pub(crate) fn allow_resize_reservations() -> BoxliteResult<()> {
+    allow_resize_reservations_at(Path::new(PROC_SYS_ROOT))
+}
+
+fn allow_resize_reservations_at(root: &Path) -> BoxliteResult<()> {
+    let setting = SysctlSetting {
+        name: "vm.overcommit_memory",
+        relative_path: "vm/overcommit_memory",
+        value: "1",
+    };
+    let current = std::fs::read_to_string(root.join(setting.relative_path)).map_err(|error| {
+        BoxliteError::Internal(format!("Read guest vm.overcommit_memory: {error}"))
+    })?;
+    // Preserve an explicitly configured strict commit limit.
+    if current.trim() == "0" {
+        write_setting(root, &setting)?;
+    }
+    Ok(())
+}
+
 fn write_setting(proc_sys_root: &Path, setting: &SysctlSetting) -> BoxliteResult<()> {
     let path = proc_sys_root.join(setting.relative_path);
     let mut file = OpenOptions::new()
@@ -68,6 +91,18 @@ fn write_setting(proc_sys_root: &Path, setting: &SysctlSetting) -> BoxliteResult
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn resize_reservations_change_only_the_default_commit_policy() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("vm")).unwrap();
+        let file = root.path().join("vm/overcommit_memory");
+        for (old, expected) in [("0", "1"), ("1", "1"), ("2", "2")] {
+            fs::write(&file, format!("{old}\n")).unwrap();
+            allow_resize_reservations_at(root.path()).unwrap();
+            assert_eq!(fs::read_to_string(&file).unwrap().trim(), expected);
+        }
+    }
 
     #[test]
     fn boot_hardening_protects_hardlinks_and_symlinks() {

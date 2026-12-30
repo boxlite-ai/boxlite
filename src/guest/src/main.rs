@@ -245,11 +245,7 @@ async fn async_main(args: GuestArgs) -> BoxliteResult<()> {
     // itself. See the reaper module.
     let _ = reaper::REAPER.set(reaper::Reaper::install());
 
-    tokio::spawn(async {
-        if let Err(error) = service::memory_growth_client::run().await {
-            tracing::warn!(%error, "guest memory growth client stopped");
-        }
-    });
+    service::memory_growth_client::start();
 
     // Complete boot preparation, bind the listener, notify the host, and serve RPCs.
     debug!("Starting guest server on: {}", args.listen);

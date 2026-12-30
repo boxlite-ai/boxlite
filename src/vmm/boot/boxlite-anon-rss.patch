@@ -1,0 +1,75 @@
+--- a/include/linux/vmstat.h
++++ b/include/linux/vmstat.h
+@@ -174,4 +174,6 @@
+ }
+ 
++void boxlite_trace_anon_rss(void);
++
+ static inline void node_page_state_add(long x, struct pglist_data *pgdat,
+ 				 enum node_stat_item item)
+@@ -179,4 +181,6 @@
+ 	atomic_long_add(x, &pgdat->vm_stat[item]);
+ 	atomic_long_add(x, &vm_node_stat[item]);
++	if (item == NR_ANON_MAPPED)
++		boxlite_trace_anon_rss();
+ }
+ 
+--- a/include/trace/events/kmem.h
++++ b/include/trace/events/kmem.h
+@@ -381,4 +381,20 @@
+ #define EM(a)	{ a, #a },
+ #define EMe(a)	{ a, #a }
++
++/* BoxLite guest-wide counters, in bytes, after folding per-CPU deltas. */
++TRACE_EVENT(boxlite_anon_rss,
++	TP_PROTO(u64 anon_bytes, u64 total_bytes),
++	TP_ARGS(anon_bytes, total_bytes),
++	TP_STRUCT__entry(
++		__field(u64, anon_bytes)
++		__field(u64, total_bytes)
++	),
++	TP_fast_assign(
++		__entry->anon_bytes = anon_bytes;
++		__entry->total_bytes = total_bytes;
++	),
++	TP_printk("anon_bytes=%llu total_bytes=%llu",
++		  __entry->anon_bytes, __entry->total_bytes)
++);
+ 
+ TRACE_EVENT(rss_stat,
+--- a/mm/vmstat.c
++++ b/mm/vmstat.c
+@@ -29,4 +29,5 @@
+ #include <linux/page_owner.h>
+ #include <linux/sched/isolation.h>
++#include <trace/events/kmem.h>
+ 
+ #include "internal.h"
+@@ -165,4 +166,11 @@
+ EXPORT_SYMBOL(vm_zone_stat);
+ EXPORT_SYMBOL(vm_node_stat);
++
++void boxlite_trace_anon_rss(void)
++{
++	if (trace_boxlite_anon_rss_enabled())
++		trace_boxlite_anon_rss((u64)global_node_page_state(NR_ANON_MAPPED) << PAGE_SHIFT,
++				       (u64)totalram_pages() << PAGE_SHIFT);
++}
+ 
+ #ifdef CONFIG_NUMA
+@@ -787,4 +795,6 @@
+ 			changed = true;
+ 	}
++	if (node_diff[NR_ANON_MAPPED])
++		boxlite_trace_anon_rss();
+ 	return changed;
+ }
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -5922,4 +5922,6 @@
+ 	atomic_long_add(count, &page_zone(page)->managed_pages);
+ 	totalram_pages_add(count);
++	/* Hotplug can cross a watermark without changing anonymous RSS. */
++	boxlite_trace_anon_rss();
+ }
+ EXPORT_SYMBOL(adjust_managed_page_count);

@@ -70,10 +70,14 @@ as `{"text":"Review the change"}`. OpenCode uses queue mode. On success the
 runner returns 201 with the turn snapshot. Follow its `Location` with GET to
 read the turn under the same Box and agent.
 
-Three GET routes read a conversation from the agent's own store:
+`options.model` and `options.reasoning` switch the agent's model and effort. An
+empty or non-string value returns 400.
+
+Four GET routes read from the agent's own store:
 
 - `state`, under the agent, returns its status and active turn now.
 - `items`, under the agent, returns messages and tool calls newest first.
+- `models`, under the agent, returns the models it can [switch to](../../docs/reference/agents.md#models-and-effort).
 - `GET /v1/boxes/{boxId}/agents?agent={implementation}` lists the Box's conversations.
 
 `items` and the list accept `pageSize` (1 to 100) and `pageToken`. An unknown,
@@ -174,24 +178,103 @@ decode this field as an integer and reject them.
 
 ### Guest memory auto-resize
 
-The Guest connects to Runner over VSOCK port 2697 using the public Box ID and
-a token issued by that Runner. A restored Box gets a new token for its
-destination. Runner keeps the Box slot until accepted work drains, even if
-the connection closes. An `accepted` response acknowledges queueing. The final
-`result` reports the outcome and the memory visible to the Guest on success.
+The Guest connects to Runner over VSOCK port 2697 and sends `{"type":"hello"}`.
+On Linux, Runner looks up the Unix socket peer's host PID in the running Box
+inventory. If the VMM runs under a jailer, Runner can find the supervisor
+among the peer's parents. Guest init may connect before the runtime publishes
+the VMM PID. On a miss, Runner checks the same peer again after delays of
+50, 100 and 200 ms. It closes the connection if no running Box matches.
+The Guest sends no token or Box ID. Runner ignores those fields in older
+messages. Deploy the updated Runner before booting Guests with this protocol.
 
-A high eBPF event above 60% starts growth if the Guest recheck exceeds 50%.
-The Guest checks every 20 ms until usage drops below 50%. When eBPF is
-unavailable, only growth uses a 100 ms sampling fallback. Shrink monitoring
-requires a low eBPF event below 35% and a Guest recheck below 40%. Ten
-consecutive one-second samples below 35% start shrink checks every 5 ms.
-Usage above 40% stops shrinking.
+Runner binds the session to the native Box ID, PID and start time. A
+replacement Box with the same public name cannot inherit queued work.
+The first frame must arrive within five seconds. Writes time out after
+three seconds. An established session can stay idle between requests.
+
+Each Box has one session slot. Runner keeps that slot until accepted work
+drains, even if the connection closes. Each session has its own resize
+goroutine while work is pending. An `accepted` response acknowledges
+queueing. The final `result` reports the outcome and the memory visible to
+the Guest on success. Messages must fit within 16 KiB and request IDs must
+increase within the session. There is no fixed connection, worker or queue
+limit. Slow readers and sustained bursts can increase Runner memory use.
+
+The native [Guest kernel](../../src/vmm/boot/README.md#anonymous-memory-watermarks)
+publishes anonymous memory and managed RAM through `kmem/boxlite_anon_rss`.
+eBPF compares `AnonPages / MemTotal` with the watermarks. The Guest waits on
+the ring buffer and uses `(MemTotal - MemAvailable) / MemTotal` for rechecks
+and resize targets. File mappings, shared memory and kernel allocations can
+affect the recheck without crossing an anonymous memory watermark.
+
+Each watermark crossing cancels the previous timer before the Guest reads
+`/proc/meminfo`. Growth, low-usage observation and shrinking share one timer.
+A new low event starts a fresh streak. Requests in the same direction may
+overlap. Before reversing direction, the Guest waits for all opposite
+requests to return `result` and checks usage again. An `accepted` reply
+only confirms queueing. Late replies cannot restart the cancelled timer.
+
+- Above 60% anonymous usage, the Guest starts growth if its recheck exceeds
+  50%. It checks every 20 ms until usage drops below 50%. The high event
+  rearms when anonymous usage drops below 50%.
+- Below 35% anonymous usage, a recheck below 40% starts one-second samples.
+  Ten consecutive samples below 35% start shrink checks every 5 ms. Ten
+  consecutive samples above 35% cancel monitoring. Usage above 40% stops
+  shrinking. The low event rearms at 35% anonymous usage. Below 35%, a
+  further drop of one percentage point can wake an idle Guest after a
+  failed recheck. These updates leave an active timer and its count intact.
+
+Runner enables auto-resize only for native Guests with a nonzero hotplug
+window. With auto-resize enabled, Guest init changes the default
+`vm.overcommit_memory` from 0 to 1 before starting workloads. This allows a
+single allocation larger than boot RAM to reserve virtual address space.
+An explicit strict policy (2) stays in place. The setting only affects the
+Guest. Successful allocation does not guarantee that hotplug will keep up
+with page faults or that every page will fit.
+
+Ship the patched kernel with the Guest. If eBPF or the tracepoint is
+unavailable, only growth can start from the 100 ms sampling fallback.
+Shrink monitoring requires a low eBPF event.
 
 Growth requests specify an absolute guest memory target. Runner checks the
 live allocation and guest-agent metrics on every attempt, including retries.
 The VMM accepts 128 MiB increments relative to boot RAM. Shrinking preserves
 that floor and enough memory for the current working set at 40% utilization.
-The resize protocol supports up to 32 GiB, subject to the VMM's online range.
+The resize protocol supports up to 32 GiB. If the VMM reports a lower
+online limit, Runner retries at that limit when capacity remains. A Box
+booted with 2 GiB has a default ceiling of 16 GiB. A request for 19 GiB
+can still take it from 12 GiB to 16 GiB.
+
+The Guest keeps each pending shrink target until its final result arrives.
+It skips targets already covered by an equal or smaller pending request.
+A lower target can still enter the queue. When the runtime reports a shrink
+incomplete after 60 seconds, Runner checks the Guest's capacity. If capacity
+has decreased since the attempt, Runner can retry the same request up to
+twice, rechecking the blacklist and usage limits on each attempt. A stalled
+resize returns an error.
+
+After a resize, Runner schedules an audit without waiting for its result.
+Each active Box has a separate audit goroutine. Audits run in order for
+that Box across reconnects and can run concurrently for different Boxes.
+The goroutine exits when it drains the pending audits.
+
+Runner audits completed automatic resizes using fresh Guest metrics. Growth
+counts as unexpected below 40% of the pre-growth capacity. A successful shrink
+counts above 60% of the resulting capacity. A shrink rejected with
+`USAGE_TOO_HIGH` counts above 60% of current capacity. Exactly 60% passes
+both shrink audits. The 40% limit for starting a shrink still applies.
+
+Three consecutive unexpected requests disable automatic resizing for that
+Box ID permanently. A merged batch counts each request against the same
+sample.
+Runner returns `BLACKLISTED` on reconnect, on new requests and before
+executing queued operations or retries. An operation already in progress
+can finish. Manual resizes remain available.
+
+Runner stores one marker per blocked Box in `memory-resize-blacklist/` under
+its BoxLite home. The filename is the hex SHA-256 digest of the Box ID.
+Runner reloads these markers before accepting connections. A different
+Runner with separate storage has its own blacklist.
 
 ## Managed OpenCode
 

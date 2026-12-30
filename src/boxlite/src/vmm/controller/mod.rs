@@ -33,6 +33,7 @@ use crate::{
 };
 use boxlite_shared::BoxliteResult;
 pub use handler::VmmHandler;
+pub(crate) use shim::{ManagedStart, StartError};
 pub use shim::{ShimController, ShimHandler};
 #[cfg(test)]
 pub(crate) use spawn::{SpawnedChild, SpawnedShim};

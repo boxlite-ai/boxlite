@@ -6,16 +6,92 @@
 package services
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
+
+	sdkboxlite "github.com/boxlite-ai/boxlite/sdks/go"
+	"golang.org/x/sys/unix"
 )
 
 var errVsockUnavailable = errors.New("VSOCK is unavailable")
+
+// The VMM connects the guest's port to the shared Unix socket. Resolve that
+// process once per connection so no Guest frame has to select a Box.
+func memoryGrowthPeer(ctx context.Context, conn net.Conn, runtime MemoryGrowthRuntime) (sdkboxlite.BoxInfo, error) {
+	socket, ok := conn.(*net.UnixConn)
+	if !ok {
+		return sdkboxlite.BoxInfo{}, errors.New("expected a VMM Unix connection")
+	}
+	raw, err := socket.SyscallConn()
+	if err != nil {
+		return sdkboxlite.BoxInfo{}, err
+	}
+	var peer *unix.Ucred
+	var peerErr error
+	if err := raw.Control(func(fd uintptr) {
+		peer, peerErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+	}); err != nil {
+		return sdkboxlite.BoxInfo{}, err
+	}
+	if peerErr != nil {
+		return sdkboxlite.BoxInfo{}, peerErr
+	}
+	// Guest init can connect before the runtime atomically publishes the
+	// VMM PID and Running state. Keep this socket open during that short
+	// window. Never accept a name until its running process matches.
+	for _, delay := range [...]time.Duration{0, 50 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond} {
+		if delay > 0 {
+			select {
+			case <-ctx.Done():
+				return sdkboxlite.BoxInfo{}, ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+		box, err := runningMemoryPeer(ctx, runtime, int(peer.Pid))
+		if err != nil || box.ID != "" {
+			return box, err
+		}
+	}
+	return sdkboxlite.BoxInfo{}, fmt.Errorf("no running Box for VMM process %d", peer.Pid)
+}
+
+func runningMemoryPeer(ctx context.Context, runtime MemoryGrowthRuntime, peerPID int) (sdkboxlite.BoxInfo, error) {
+	boxes, err := runtime.ListInfo(ctx)
+	if err != nil {
+		return sdkboxlite.BoxInfo{}, err
+	}
+	// With a jailer the runtime can record the supervisor instead of the
+	// process performing connect(2). Walk only the peer's host ancestry.
+	for pid := peerPID; pid > 1 && pid != os.Getpid(); {
+		for _, box := range boxes {
+			if box.PID == pid && box.Running && box.Name != "" && box.ID != "" {
+				return box, nil
+			}
+		}
+		status, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+		if err != nil {
+			return sdkboxlite.BoxInfo{}, err
+		}
+		_, rest, ok := strings.Cut(string(status), "\nPPid:")
+		if !ok {
+			break
+		}
+		parent, _, _ := strings.Cut(rest, "\n")
+		pid, err = strconv.Atoi(strings.TrimSpace(parent))
+		if err != nil {
+			return sdkboxlite.BoxInfo{}, err
+		}
+	}
+	return sdkboxlite.BoxInfo{}, nil
+}
 
 func listenMemoryGrowthEndpoint() (net.Listener, error) {
 	parent := filepath.Join("/tmp", fmt.Sprintf("bl-%d", os.Getuid()))

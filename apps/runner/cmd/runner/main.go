@@ -137,9 +137,9 @@ func run() int {
 	})
 	boxSyncService.StartSyncProcess(ctx)
 	memoryGrowthServer := services.NewMemoryGrowthServer(services.MemoryGrowthServerConfig{
-		Logger:      logger,
-		Boxlite:     boxliteClient,
-		Concurrency: 5,
+		Logger:       logger,
+		Boxlite:      boxliteClient,
+		BlacklistDir: filepath.Join(boxliteClient.HomeDir(), "memory-resize-blacklist"),
 	})
 	if err := memoryGrowthServer.Start(ctx); err != nil {
 		logger.Error("Failed to start guest memory growth VSOCK server", "error", err)

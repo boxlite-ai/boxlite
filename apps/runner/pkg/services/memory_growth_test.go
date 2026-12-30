@@ -17,31 +17,29 @@ import (
 )
 
 type memoryGrowthRuntimeStub struct {
-	target   int
-	before   int
-	calls    int
-	info     sdkboxlite.BoxInfo
-	err      error
-	failures []error
-	used     int64
+	target       int
+	lastBoxID    string
+	before       int
+	calls        int
+	info         sdkboxlite.BoxInfo
+	err          error
+	failures     []error
+	used         int64
+	totalMiB     int
+	retryHostMiB int
+	onAttempt    func()
+	onMetrics    func(string)
 }
 
-type memoryGrowthAuthStub struct{}
-
-const testMemoryGrowthToken = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-
-func (memoryGrowthAuthStub) VerifyMemoryGrowthToken(boxID, token string) bool {
-	return boxID == "box-1" && token == testMemoryGrowthToken
-}
-
-type fixedMemoryGrowthAuthStub string
-
-func (auth fixedMemoryGrowthAuthStub) VerifyMemoryGrowthToken(_, token string) bool {
-	return token == string(auth)
+func (s *memoryGrowthRuntimeStub) ListInfo(context.Context) ([]sdkboxlite.BoxInfo, error) {
+	return []sdkboxlite.BoxInfo{s.info}, nil
 }
 
 func (s *memoryGrowthRuntimeStub) ShrinkMemoryTo(_ context.Context, _ string, targetMiB int) (sdkboxlite.BoxInfo, error) {
 	s.calls++
+	if s.onAttempt != nil {
+		s.onAttempt()
+	}
 	s.target = targetMiB
 	if s.calls <= len(s.failures) {
 		return s.info, s.failures[s.calls-1]
@@ -49,26 +47,42 @@ func (s *memoryGrowthRuntimeStub) ShrinkMemoryTo(_ context.Context, _ string, ta
 	return s.info, s.err
 }
 
-func (s *memoryGrowthRuntimeStub) GrowMemoryTo(_ context.Context, _ string, targetMiB int) (blclient.MemoryGrowthResult, error) {
+func (s *memoryGrowthRuntimeStub) GrowMemoryTo(_ context.Context, boxID string, targetMiB, retryHostMiB int) (blclient.MemoryGrowthResult, error) {
+	s.lastBoxID = boxID
+	if retryHostMiB != 0 {
+		targetMiB = retryHostMiB
+	}
 	s.calls++
+	if s.onAttempt != nil {
+		s.onAttempt()
+	}
 	s.target = targetMiB
 	result := blclient.MemoryGrowthResult{BeforeMiB: s.before, MemoryMiB: s.info.MemoryMiB}
 	if s.calls <= len(s.failures) {
+		result.RetryHostMiB = s.retryHostMiB
 		return result, s.failures[s.calls-1]
 	}
 	return result, s.err
 }
 
-func (s *memoryGrowthRuntimeStub) RunningBoxMetrics(context.Context, string) (*sdkboxlite.BoxInfo, *sdkboxlite.BoxMetrics, error) {
+func (s *memoryGrowthRuntimeStub) RunningBoxMetrics(_ context.Context, id string) (*sdkboxlite.BoxInfo, *sdkboxlite.BoxMetrics, error) {
+	if s.onMetrics != nil {
+		s.onMetrics(id)
+	}
 	used := s.used
 	if used == 0 {
 		used = 512 * 1024 * 1024
 	}
-	return &sdkboxlite.BoxInfo{MemoryMiB: 1024}, &sdkboxlite.BoxMetrics{MemoryBytes: used}, nil
+	total := s.totalMiB
+	if total == 0 {
+		total = 1024
+	}
+	return &sdkboxlite.BoxInfo{MemoryMiB: total}, &sdkboxlite.BoxMetrics{MemoryBytes: used}, nil
 }
 
 func TestMemoryGrowthRequestHasNoSingleResizeCap(t *testing.T) {
-	runtime := &memoryGrowthRuntimeStub{info: sdkboxlite.BoxInfo{CPUs: 2, MemoryMiB: 3072}}
+	var audited string
+	runtime := &memoryGrowthRuntimeStub{info: sdkboxlite.BoxInfo{CPUs: 2, MemoryMiB: 3072}, onMetrics: func(id string) { audited = id }}
 	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
 	job := resizeJob{
 		ctx:     context.Background(),
@@ -79,8 +93,9 @@ func TestMemoryGrowthRequestHasNoSingleResizeCap(t *testing.T) {
 	if !response.OK || runtime.target != 5*1024 {
 		t.Fatalf("response = %#v, applied target = %d MiB", response, runtime.target)
 	}
-	if got := <-server.audit; got.boxID != "box-1" || got.operation != "expand" || !got.operationSucceeded {
-		t.Fatalf("audit queue event = %#v", got)
+	server.workers.Wait()
+	if audited != "box-1" {
+		t.Fatalf("audited Box = %q", audited)
 	}
 }
 
@@ -98,10 +113,80 @@ func TestMemoryGrowthSkipsRequestBasedOnStaleMemory(t *testing.T) {
 	}
 }
 
+func TestMemoryShrinkRechecksStaleSessionBaseline(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		live, want, calls int
+	}{
+		{"partial unplug", 6000, 4096, 1},
+		{"superseded by growth", 7168, 7168, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runtime := &memoryGrowthRuntimeStub{totalMiB: tc.live, info: sdkboxlite.BoxInfo{MemoryMiB: 4096}}
+			server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
+			session := &guestSession{boxID: "box-1", memoryMiB: 8192}
+			response := server.processResize(resizeJob{
+				ctx: t.Context(), session: session,
+				request: guestMessage{Type: "shrink", RequestID: 1, BaseMemoryMiB: 6000, TargetMemoryMiB: 4096},
+			})
+			server.workers.Wait()
+			if !response.OK || response.MemoryMiB != tc.want || int(session.memoryMiB) != tc.want || runtime.calls != tc.calls {
+				t.Fatalf("response=%+v session=%d calls=%d", response, session.memoryMiB, runtime.calls)
+			}
+		})
+	}
+}
+
+type retryListener struct {
+	net.Listener
+	calls int
+}
+
+func (l *retryListener) Accept() (net.Conn, error) {
+	l.calls++
+	if l.calls == 1 {
+		return nil, &net.DNSError{IsTemporary: true}
+	}
+	return nil, net.ErrClosed
+}
+
+func TestMemoryGrowthRetriesTemporaryAcceptFailure(t *testing.T) {
+	listener := &retryListener{}
+	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{})
+	server.listener = listener
+	server.acceptLoop(t.Context())
+	if listener.calls != 2 {
+		t.Fatalf("Accept called %d times; transient errors must not disable resize", listener.calls)
+	}
+}
+
+type resizeDeadlineConn struct {
+	net.Conn
+	writeDeadline time.Time
+}
+
+func (c *resizeDeadlineConn) SetWriteDeadline(t time.Time) error {
+	c.writeDeadline = t
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func TestGuestResizeResponseHasWriteDeadline(t *testing.T) {
+	writer, reader := net.Pipe()
+	defer writer.Close()
+	defer reader.Close()
+	conn := &resizeDeadlineConn{Conn: writer}
+	done := make(chan error, 1)
+	go func() { done <- encodeGuestResponse(conn, guestResponse{Type: "result", OK: true}) }()
+	readGuestMessage(t, reader)
+	if err := <-done; err != nil || conn.writeDeadline.IsZero() {
+		t.Fatalf("write deadline=%v err=%v", conn.writeDeadline, err)
+	}
+}
+
 func TestBlacklistedBoxCannotShrink(t *testing.T) {
 	runtime := &memoryGrowthRuntimeStub{info: sdkboxlite.BoxInfo{MemoryMiB: 4096}}
 	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
-	server.guard.BlockForAuditOverflow("box-1", time.Now())
+	server.guard.recordAudit("box-1", 3)
 	session := &guestSession{boxID: "box-1", memoryMiB: 32768}
 	response := server.processResize(resizeJob{
 		ctx:     context.Background(),
@@ -128,6 +213,39 @@ func TestMemoryShrinkStopsWhenUsageIsAboveFortyPercent(t *testing.T) {
 	}
 }
 
+func TestMemoryShrinkResumesOnlyWhileMakingProgress(t *testing.T) {
+	timeout := &sdkboxlite.Error{Code: sdkboxlite.ErrEngine, Message: "memory resize to 4096 MiB is incomplete after 60 seconds; query resources or retry the target"}
+	for _, tc := range []struct {
+		name     string
+		sampled  int
+		failure  error
+		attempts int
+	}{
+		{"in progress", 13824, timeout, 2},
+		{"stalled", 32614, timeout, 1},
+		{"unrelated", 13824, &sdkboxlite.Error{Code: sdkboxlite.ErrEngine, Message: "VMM disconnected"}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runtime := &memoryGrowthRuntimeStub{info: sdkboxlite.BoxInfo{MemoryMiB: 32614}, totalMiB: tc.sampled, failures: []error{tc.failure}}
+			server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
+			_, err := server.shrinkMemoryWithRetry(t.Context(), "box-1", 4096)
+			if runtime.calls != tc.attempts || runtime.target != 4096 || (err == nil) != (tc.attempts == 2) {
+				t.Fatalf("calls=%d target=%d err=%v", runtime.calls, runtime.target, err)
+			}
+		})
+	}
+}
+
+func TestMemoryGrowthRetryUsesExactHostTarget(t *testing.T) {
+	for _, failure := range []error{blclient.ErrMemoryCeilingAdjusted, errors.New(resizeDatabaseBusyMessage)} {
+		runtime := &memoryGrowthRuntimeStub{retryHostMiB: 16384, failures: []error{failure}}
+		server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
+		if _, err := server.growMemoryWithRetry(t.Context(), "box-1", 19456); err != nil || runtime.calls != 2 || runtime.target != 16384 {
+			t.Fatalf("error=%v calls=%d target=%d", err, runtime.calls, runtime.target)
+		}
+	}
+}
+
 func TestMemoryGrowthRetriesSQLiteBusy(t *testing.T) {
 	runtime := &memoryGrowthRuntimeStub{
 		info: sdkboxlite.BoxInfo{CPUs: 2, MemoryMiB: 5120},
@@ -147,40 +265,135 @@ func TestMemoryGrowthRetriesSQLiteBusy(t *testing.T) {
 	}
 }
 
-func TestBlacklistNeedsThreeConsecutiveMismatchesAndExpiresFromInsert(t *testing.T) {
-	guard := newResizeGuard(time.Minute)
-	start := time.Unix(100, 0)
-	if guard.ObserveMismatch("box-1", true, start) || guard.ObserveMismatch("box-1", true, start.Add(time.Second)) {
-		t.Fatal("Box was blacklisted before three low-use samples")
+func TestBlacklistNeedsThreeConsecutiveMismatchesAndDoesNotExpire(t *testing.T) {
+	guard := NewMemoryGrowthServer(MemoryGrowthServerConfig{}).guard
+	if guard.recordAudit("box-1", 2) || guard.recordAudit("box-1", 0) || guard.recordAudit("box-1", 2) {
+		t.Fatal("a normal audit must reset the consecutive mismatch count")
 	}
-	if guard.ObserveMismatch("box-1", false, start.Add(2*time.Second)) {
-		t.Fatal("a matching resize must reset the consecutive mismatch count")
-	}
-	guard.ObserveMismatch("box-1", true, start.Add(3*time.Second))
-	guard.ObserveMismatch("box-1", true, start.Add(4*time.Second))
-	if !guard.ObserveMismatch("box-1", true, start.Add(5*time.Second)) {
+	if !guard.recordAudit("box-1", 1) {
 		t.Fatal("third consecutive mismatch did not blacklist Box")
 	}
-	if !guard.Blocked("box-1", start.Add(64*time.Second)) {
-		t.Fatal("a later low-use sample extended the blacklist TTL")
-	}
-	if guard.Blocked("box-1", start.Add(65*time.Second)) {
-		t.Fatal("blacklist did not expire one minute after insertion")
+	guard.recordAudit("box-1", 0)
+	if !guard.Blocked("box-1") || guard.Blocked("box-2") {
+		t.Fatal("a later audit revoked the block or affected another Box")
 	}
 }
 
-func TestExpiredBlacklistIsPrunedWithoutBoxReconnect(t *testing.T) {
-	guard := newResizeGuard(time.Minute)
-	insertedAt := time.Unix(200, 0)
-	guard.BlockForAuditOverflow("box-1", insertedAt)
-	if removed := guard.PruneExpired(insertedAt.Add(time.Minute)); removed != 1 {
-		t.Fatalf("pruned entries = %d, want 1", removed)
+func TestResizeBlacklistSurvivesRestart(t *testing.T) {
+	runtime := &memoryGrowthRuntimeStub{used: 100 * 1024 * 1024, info: sdkboxlite.BoxInfo{MemoryMiB: 2048}}
+	cfg := MemoryGrowthServerConfig{Boxlite: runtime, BlacklistDir: t.TempDir()}
+	start := func() *MemoryGrowthServer {
+		s := NewMemoryGrowthServer(cfg)
+		if err := s.guard.restore(); err != nil {
+			t.Fatal(err)
+		}
+		return s
 	}
-	guard.mu.Lock()
-	_, stillPresent := guard.blocked["box-1"]
-	guard.mu.Unlock()
-	if stillPresent {
-		t.Fatal("expired blacklist entry remained after pruning")
+	first := start()
+	first.auditResize(context.Background(), resizeAuditEvent{
+		boxID: "box-1", requestIDs: []uint64{1, 2, 3}, operation: "expand",
+		beforeMemoryMiB: 1024, operationSucceeded: true,
+	})
+	first.guard.recordAudit("box-2", 2)
+	first.guard.recordAudit("box-3", 3)
+
+	restarted := start()
+	host, guest := net.Pipe()
+	defer guest.Close()
+	go restarted.serveGuest(context.Background(), host, "box-1")
+	if err := json.NewEncoder(guest).Encode(guestMessage{Type: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	if ack := readGuestMessage(t, guest); ack.ErrorCode != "BLACKLISTED" {
+		t.Fatalf("blocked Box reconnected: %#v", ack)
+	}
+	for _, id := range []string{"box-1", "box-3"} {
+		for _, op := range []string{"expand", "shrink"} {
+			got := restarted.processResize(resizeJob{
+				ctx: context.Background(), session: &guestSession{boxID: id},
+				request: guestMessage{Type: op, RequestID: 4, TargetMemoryMiB: 2048},
+			})
+			if got.ErrorCode != "BLACKLISTED" || runtime.calls != 0 {
+				t.Fatalf("%s %s = %#v, calls = %d", id, op, got, runtime.calls)
+			}
+		}
+	}
+	if restarted.guard.recordAudit("box-2", 1) || restarted.guard.Blocked("box-2") {
+		t.Fatal("partial audit runs must not become permanent")
+	}
+}
+
+func TestResizeBlacklistRejectsEstablishedSession(t *testing.T) {
+	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{
+		Boxlite: &memoryGrowthRuntimeStub{},
+	})
+	host, guest := net.Pipe()
+	defer guest.Close()
+	go server.serveGuest(context.Background(), host, "box-1")
+	encoder := json.NewEncoder(guest)
+	if err := encoder.Encode(guestMessage{Type: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	if ack := readGuestMessage(t, guest); !ack.OK {
+		t.Fatalf("valid session was rejected: %#v", ack)
+	}
+	server.guard.recordAudit("box-1", 3)
+	if err := encoder.Encode(guestMessage{Type: "expand", RequestID: 1, BaseMemoryMiB: 1024, TargetMemoryMiB: 2048}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readGuestMessage(t, guest); got.ErrorCode != "BLACKLISTED" {
+		t.Fatalf("blocked request = %#v", got)
+	}
+}
+
+func TestResizeBlacklistStopsQueuedWork(t *testing.T) {
+	runtime := &memoryGrowthRuntimeStub{}
+	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
+	host, guest := net.Pipe()
+	defer host.Close()
+	defer guest.Close()
+	session := &guestSession{boxID: "box-1", conn: host}
+	ctx := context.Background()
+	session.resizeMu.Lock()
+	for _, req := range []guestMessage{
+		{Type: "expand", RequestID: 1, TargetMemoryMiB: 3072, BaseMemoryMiB: 2048},
+		{Type: "shrink", RequestID: 2, TargetMemoryMiB: 1024, BaseMemoryMiB: 2048},
+	} {
+		done := make(chan error, 1)
+		go func() { done <- server.acceptResize(ctx, session, req) }()
+		ack := readGuestMessage(t, guest)
+		if err := <-done; err != nil || ack.Type != "accepted" || !ack.OK {
+			t.Fatalf("queue %s: %#v, err = %v", req.Type, ack, err)
+		}
+	}
+	server.guard.recordAudit(session.boxID, 3)
+	session.resizeMu.Unlock()
+	for id := uint64(1); id <= 2; id++ {
+		got := readGuestMessage(t, guest)
+		if got.RequestID != id || got.ErrorCode != "BLACKLISTED" {
+			t.Fatalf("queued request %d = %#v", id, got)
+		}
+	}
+	server.workers.Wait()
+	if runtime.calls != 0 || len(server.audits) != 0 {
+		t.Fatalf("blocked work reached runtime or audit: calls = %d, audits = %d", runtime.calls, len(server.audits))
+	}
+}
+
+func TestResizeBlacklistStopsSQLiteBusyRetries(t *testing.T) {
+	for _, op := range []string{"expand", "shrink"} {
+		t.Run(op, func(t *testing.T) {
+			runtime := &memoryGrowthRuntimeStub{failures: []error{errors.New(resizeDatabaseBusyMessage)}}
+			server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
+			runtime.onAttempt = func() { server.guard.recordAudit("box-1", 3) }
+			got := server.processResize(resizeJob{
+				ctx: context.Background(), session: &guestSession{boxID: "box-1"},
+				request: guestMessage{Type: op, RequestID: 1, TargetMemoryMiB: 1024},
+			})
+			if got.ErrorCode != "BLACKLISTED" || runtime.calls != 1 || len(server.audits) != 0 {
+				t.Fatalf("result = %#v, calls = %d, audits = %d", got, runtime.calls, len(server.audits))
+			}
+		})
 	}
 }
 
@@ -196,7 +409,7 @@ func TestPostResizeAuditBlacklistsThreeUnexpectedGrowths(t *testing.T) {
 			operationSucceeded: true,
 		})
 	}
-	if !server.guard.Blocked("box-1", time.Now()) {
+	if !server.guard.Blocked("box-1") {
 		t.Fatal("three post-operation low-use growth audits did not blacklist the Box")
 	}
 }
@@ -204,8 +417,7 @@ func TestPostResizeAuditBlacklistsThreeUnexpectedGrowths(t *testing.T) {
 func TestBlacklistedBoxDoesNotResize(t *testing.T) {
 	runtime := &memoryGrowthRuntimeStub{info: sdkboxlite.BoxInfo{MemoryMiB: 2048}}
 	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
-	now := time.Now()
-	server.guard.BlockForAuditOverflow("box-1", now)
+	server.guard.recordAudit("box-1", 3)
 	response := server.processResize(resizeJob{
 		ctx:     context.Background(),
 		session: &guestSession{boxID: "box-1"},
@@ -217,13 +429,13 @@ func TestBlacklistedBoxDoesNotResize(t *testing.T) {
 }
 
 func TestGuestVSOCKSessionIsDeduplicatedByBoxID(t *testing.T) {
-	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: &memoryGrowthRuntimeStub{}, Authenticator: memoryGrowthAuthStub{}})
+	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: &memoryGrowthRuntimeStub{}})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	firstHost, firstGuest := net.Pipe()
-	go server.serveGuest(ctx, firstHost)
-	if err := json.NewEncoder(firstGuest).Encode(guestMessage{Type: "hello", BoxID: "box-1", Token: testMemoryGrowthToken}); err != nil {
+	go server.serveGuest(ctx, firstHost, "box-1")
+	if err := json.NewEncoder(firstGuest).Encode(guestMessage{Type: "hello"}); err != nil {
 		t.Fatal(err)
 	}
 	firstAck := readGuestMessage(t, firstGuest)
@@ -232,8 +444,8 @@ func TestGuestVSOCKSessionIsDeduplicatedByBoxID(t *testing.T) {
 	}
 
 	secondHost, secondGuest := net.Pipe()
-	go server.serveGuest(ctx, secondHost)
-	if err := json.NewEncoder(secondGuest).Encode(guestMessage{Type: "hello", BoxID: "box-1", Token: testMemoryGrowthToken}); err != nil {
+	go server.serveGuest(ctx, secondHost, "box-1")
+	if err := json.NewEncoder(secondGuest).Encode(guestMessage{Type: "hello"}); err != nil {
 		t.Fatal(err)
 	}
 	secondAck := readGuestMessage(t, secondGuest)
@@ -244,84 +456,46 @@ func TestGuestVSOCKSessionIsDeduplicatedByBoxID(t *testing.T) {
 	_ = secondGuest.Close()
 }
 
-func TestGuestVSOCKSessionRequiresMatchingAuthenticatedBoxID(t *testing.T) {
-	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{
-		Boxlite:       &memoryGrowthRuntimeStub{},
-		Authenticator: memoryGrowthAuthStub{},
-	})
-	runnerConn, guestConn := net.Pipe()
-	defer guestConn.Close()
-	go server.serveGuest(context.Background(), runnerConn)
-	if err := json.NewEncoder(guestConn).Encode(guestMessage{Type: "hello", BoxID: "box-1", Token: testMemoryGrowthToken}); err != nil {
+func TestGuestResizeUsesHostRoute(t *testing.T) {
+	runtime := &memoryGrowthRuntimeStub{before: 1024, info: sdkboxlite.BoxInfo{MemoryMiB: 2048}}
+	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
+	host, guest := net.Pipe()
+	defer guest.Close()
+	go server.serveGuest(context.Background(), host, "box-1")
+	if err := json.NewEncoder(guest).Encode(guestMessage{Type: "hello"}); err != nil {
 		t.Fatal(err)
 	}
-	if ack := readGuestMessage(t, guestConn); !ack.OK {
-		t.Fatalf("valid session was rejected: %#v", ack)
+	if ack := readGuestMessage(t, guest); !ack.OK {
+		t.Fatalf("hello failed: %#v", ack)
 	}
-	if err := json.NewEncoder(guestConn).Encode(guestMessage{Type: "expand", BoxID: "box-2", RequestID: 1, DeltaMiB: 128}); err != nil {
+	// Older Guests may still include a Box ID. It cannot redirect the request.
+	if err := json.NewEncoder(guest).Encode(map[string]any{
+		"type": "expand", "request_id": 1, "base_memory_mib": 1024,
+		"target_memory_mib": 2048, "box_id": "ignored",
+	}); err != nil {
 		t.Fatal(err)
 	}
-	response := readGuestMessage(t, guestConn)
-	if response.ErrorCode != "BOX_ID_MISMATCH" {
-		t.Fatalf("cross-Box request response = %#v", response)
-	}
-}
-
-func TestGuestVSOCKRejectsInvalidCredentialBeforeReservingSlot(t *testing.T) {
-	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{
-		Boxlite:       &memoryGrowthRuntimeStub{},
-		Authenticator: memoryGrowthAuthStub{},
-	})
-	runnerConn, guestConn := net.Pipe()
-	defer runnerConn.Close()
-	defer guestConn.Close()
-	go server.serveGuest(context.Background(), runnerConn)
-	if err := json.NewEncoder(guestConn).Encode(guestMessage{Type: "hello", BoxID: "box-1", Token: testMemoryGrowthToken[:63] + "0"}); err != nil {
-		t.Fatal(err)
-	}
-	if response := readGuestMessage(t, guestConn); response.ErrorCode != "AUTH_FAILED" {
-		t.Fatalf("invalid credential response = %#v", response)
-	}
-	if server.sessionExists("box-1") {
-		t.Fatal("unauthenticated connection reserved the Box slot")
-	}
-}
-
-func TestGuestConnectionLimiterAndCircuitBreaker(t *testing.T) {
-	limiter := newConnectionLimiter()
-	start := time.Unix(1_000, 0)
-	for i := 0; i < connectionBurst; i++ {
-		if allowed, _ := limiter.AllowBoxConnection("box-1", start); !allowed {
-			t.Fatalf("connection %d of initial burst was rejected", i+1)
+	for _, typ := range []string{"accepted", "result"} {
+		if got := readGuestMessage(t, guest); !got.OK || got.Type != typ {
+			t.Fatalf("expected %s, got %#v", typ, got)
 		}
 	}
-	if allowed, code := limiter.AllowBoxConnection("box-1", start.Add(time.Second)); allowed || code != "RATE_LIMITED" {
-		t.Fatalf("sixth connection = allowed %v, code %q", allowed, code)
-	}
-	for i := 0; i < connectionCircuitFailures-1; i++ {
-		allowed, code := limiter.AllowBoxConnection("box-1", start.Add(2*time.Second))
-		if allowed {
-			t.Fatal("connection was allowed while bucket was empty")
-		}
-		if i == connectionCircuitFailures-2 && code != "CIRCUIT_OPEN" {
-			t.Fatalf("circuit threshold response = %q", code)
-		}
-	}
-	if allowed, code := limiter.AllowBoxConnection("box-1", start.Add(connectionCircuitTTL-time.Second)); allowed || code != "CIRCUIT_OPEN" {
-		t.Fatalf("open circuit response = allowed %v, code %q", allowed, code)
-	}
-	if allowed, code := limiter.AllowBoxConnection("box-1", start.Add(connectionCircuitTTL+3*time.Second)); !allowed {
-		t.Fatalf("connection after circuit TTL was rejected with %q", code)
+	server.workers.Wait()
+	if runtime.lastBoxID != "box-1" {
+		t.Fatalf("resize routed to %q", runtime.lastBoxID)
 	}
 }
 
 func TestMemoryResizeRequestsAreAcceptedAndQueuedPerBox(t *testing.T) {
 	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: &memoryGrowthRuntimeStub{}})
+	defer server.workers.Wait()
 	runnerConn, guestConn := net.Pipe()
 	defer runnerConn.Close()
 	defer guestConn.Close()
 	session := &guestSession{boxID: "box-1", conn: runnerConn}
 	ctx := context.Background()
+	session.resizeMu.Lock()
+	defer session.resizeMu.Unlock()
 
 	requests := []guestMessage{
 		{Type: "expand", RequestID: 1, DeltaMiB: 1280, BaseMemoryMiB: 4096},
@@ -341,11 +515,11 @@ func TestMemoryResizeRequestsAreAcceptedAndQueuedPerBox(t *testing.T) {
 		}
 	}
 
-	if len(server.jobs) != 1 {
-		t.Fatalf("scheduled worker tokens = %d, want 1", len(server.jobs))
-	}
 	session.resizeQueueMu.Lock()
 	defer session.resizeQueueMu.Unlock()
+	if !session.resizeWorkerRunning {
+		t.Fatal("resize goroutine was not scheduled")
+	}
 	if len(session.resizeQueue) != 3 {
 		t.Fatalf("queued batches = %d, want two ordered expansions and one merged shrink", len(session.resizeQueue))
 	}
@@ -359,17 +533,13 @@ func TestMemoryResizeRequestsAreAcceptedAndQueuedPerBox(t *testing.T) {
 	if shrink.operation != "shrink" || shrink.targetMemoryMiB != 4096 || len(shrink.requests) != 2 {
 		t.Fatalf("merged shrink batch = %#v", shrink)
 	}
-	if session.queuedRequests != 4 {
-		t.Fatalf("queued requests = %d, want 4", session.queuedRequests)
-	}
+
 }
 
 func TestResizeAcknowledgementPrecedesFastCompletionResult(t *testing.T) {
 	runtime := &memoryGrowthRuntimeStub{info: sdkboxlite.BoxInfo{MemoryMiB: 2048}}
-	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime, Concurrency: 1})
+	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
 	ctx, cancel := context.WithCancel(context.Background())
-	server.workers.Add(1)
-	go server.resizeWorker(ctx)
 	defer func() {
 		cancel()
 		server.workers.Wait()
@@ -431,6 +601,9 @@ func TestResizeFailureReturnsCapacityErrorCode(t *testing.T) {
 func TestMemoryGrowthAfterHostShrinkUsesLiveBaselineAndSkipsReplayAudit(t *testing.T) {
 	runtime := &memoryGrowthRuntimeStub{before: 1024, info: sdkboxlite.BoxInfo{MemoryMiB: 2048}}
 	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
+	auditCalls := 0
+	runtime.onMetrics = func(string) { auditCalls++ }
+	server.guard.recordAudit("box-1", 2)
 	job := resizeJob{
 		ctx:     context.Background(),
 		session: &guestSession{boxID: "box-1", memoryMiB: 4096},
@@ -439,13 +612,48 @@ func TestMemoryGrowthAfterHostShrinkUsesLiveBaselineAndSkipsReplayAudit(t *testi
 	if response := server.processResize(job); !response.OK || runtime.target != 2048 || response.MemoryMiB != 2048 {
 		t.Fatalf("growth after host shrink = %#v, target = %d", response, runtime.target)
 	}
-	if len(server.audit) != 1 || (<-server.audit).beforeMemoryMiB != 1024 {
+	server.workers.Wait()
+	if auditCalls != 1 || server.guard.Blocked("box-1") {
 		t.Fatal("growth audit did not use the live pre-resize allocation")
 	}
 	runtime.before = 2048
 	job.request.RequestID++
-	if response := server.processResize(job); !response.OK || len(server.audit) != 0 {
-		t.Fatalf("replay = %#v, unexpected audit count = %d", response, len(server.audit))
+	response := server.processResize(job)
+	server.workers.Wait()
+	if !response.OK || auditCalls != 1 {
+		t.Fatalf("replay = %#v, audit count = %d", response, auditCalls)
+	}
+}
+
+func TestMemoryShrinkAuditThreshold(t *testing.T) {
+	const mib = 1024 * 1024
+	for _, tc := range []struct {
+		name      string
+		errorCode string
+		used      int64
+		blocked   bool
+	}{
+		{"success below", "", 550 * mib, false},
+		{"success at 60 percent", "", 600 * mib, false},
+		{"success above", "", 600*mib + 1, true},
+		{"usage rejection below", "USAGE_TOO_HIGH", 550 * mib, false},
+		{"usage rejection at 60 percent", "USAGE_TOO_HIGH", 600 * mib, false},
+		{"usage rejection above", "USAGE_TOO_HIGH", 600*mib + 1, true},
+		{"other failure", "RESIZE_FAILED", 700 * mib, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runtime := &memoryGrowthRuntimeStub{used: tc.used, totalMiB: 1000}
+			server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
+			for id := uint64(1); id <= 3; id++ {
+				server.auditResize(context.Background(), resizeAuditEvent{
+					boxID: "box-1", operation: "shrink", requestIDs: []uint64{id},
+					resultMemoryMiB: 1000, operationSucceeded: tc.errorCode == "", errorCode: tc.errorCode,
+				})
+			}
+			if got := server.guard.Blocked("box-1"); got != tc.blocked {
+				t.Fatalf("blocked = %t, want %t", got, tc.blocked)
+			}
+		})
 	}
 }
 
@@ -456,24 +664,26 @@ func TestMemoryShrinkAuditUsesEffectiveSize(t *testing.T) {
 		boxID: "box-1", operation: "shrink", requestIDs: []uint64{1, 2, 3},
 		targetMemoryMiB: 1024, resultMemoryMiB: 2048, operationSucceeded: true,
 	})
-	if server.guard.Blocked("box-1", time.Now()) {
+	if server.guard.Blocked("box-1") {
 		t.Fatal("a safe shrink raised by the usage guard must not count as a mismatch")
 	}
 }
 
 func TestResizeSessionOwnsSlotUntilAcceptedQueueDrains(t *testing.T) {
 	runtime := &memoryGrowthRuntimeStub{before: 1024, info: sdkboxlite.BoxInfo{MemoryMiB: 2048}}
-	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime, Authenticator: memoryGrowthAuthStub{}})
+	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
 	host, guest := net.Pipe()
 	defer guest.Close()
+	release := make(chan struct{})
+	runtime.onAttempt = func() { <-release }
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		server.serveGuest(context.Background(), host)
+		server.serveGuest(context.Background(), host, "box-1")
 	}()
 	for _, message := range []guestMessage{
-		{Type: "hello", BoxID: "box-1", Token: testMemoryGrowthToken},
-		{Type: "expand", BoxID: "box-1", RequestID: 1, BaseMemoryMiB: 1024, TargetMemoryMiB: 2048},
+		{Type: "hello"},
+		{Type: "expand", RequestID: 1, BaseMemoryMiB: 1024, TargetMemoryMiB: 2048},
 	} {
 		if err := json.NewEncoder(guest).Encode(message); err != nil {
 			t.Fatal(err)
@@ -488,10 +698,11 @@ func TestResizeSessionOwnsSlotUntilAcceptedQueueDrains(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("disconnected session did not finish reading")
 	}
-	if !server.sessionExists("box-1") || len(server.jobs) != 1 {
+	if !server.sessionExists("box-1") {
 		t.Fatal("released the Box slot with accepted work outstanding")
 	}
-	server.processSessionResizeQueue(context.Background(), (<-server.jobs).session)
+	close(release)
+	server.workers.Wait()
 	if server.sessionExists("box-1") || runtime.calls != 1 {
 		t.Fatalf("Box slot not released after draining, calls = %d", runtime.calls)
 	}

@@ -10,6 +10,8 @@ How BoxLite's code fits together, for contributors: the runtime, and the hosted 
 - [Hosted platform](platform/README.md): how the `apps/` services fit together, their
   [interfaces](platform/api.md), and their [data model](platform/schema.md).
 - [VMM](vmm/README.md): BoxLite's own VMM, which is replacing libkrun.
+- [Memory auto-resize in BoxLite (中文)](boxlite-auto-resize.md) explains how the Guest detects
+  memory pressure and how Runner batches live memory changes.
 - [Jailer network permissions](jailer-network-permissions.md): guest networking, host IP grants,
   and the AF_UNIX control plane.
 - [Container capabilities](container-capabilities.md): the Linux capability API.

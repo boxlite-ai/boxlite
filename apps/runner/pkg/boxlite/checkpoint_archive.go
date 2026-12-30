@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -26,7 +25,6 @@ import (
 var checkpointPlatformEnvKeys = []string{
 	"BOXLITE_BOX_ID", "BOXLITE_OTEL_ENDPOINT", "BOXLITE_ORGANIZATION_ID",
 	"BOXLITE_REGION_ID", "BOXLITE_TRACEPARENT", "BOXLITE_TRACESTATE",
-	"BOXLITE_MEMORY_GROWTH_TOKEN",
 }
 
 // checkpointArchiveReader decodes the archive without taking ownership of file.
@@ -314,9 +312,6 @@ func (c *Client) checkpointImportManifest(data []byte, artifact checkpoint.Artif
 			return nil, fmt.Errorf("checkpoint platform environment accepts only reserved runtime keys")
 		}
 	}
-	// A restored guest authenticates against the destination Runner's key.
-	env = maps.Clone(env)
-	env["BOXLITE_MEMORY_GROWTH_TOKEN"] = memoryGrowthToken(c.memoryGrowthAuthKey, env["BOXLITE_BOX_ID"])
 	var manifest map[string]json.RawMessage
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		return nil, err
@@ -336,7 +331,8 @@ func (c *Client) checkpointImportManifest(data []byte, artifact checkpoint.Artif
 		return nil, err
 	}
 	variables = slices.DeleteFunc(variables, func(pair [2]string) bool {
-		return slices.Contains(checkpointPlatformEnvKeys, pair[0])
+		// Discard credentials captured by older Runner versions.
+		return pair[0] == "BOXLITE_MEMORY_GROWTH_TOKEN" || slices.Contains(checkpointPlatformEnvKeys, pair[0])
 	})
 	keys := make([]string, 0, len(env))
 	for key := range env {

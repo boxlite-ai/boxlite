@@ -86,6 +86,13 @@ impl GvproxyInstance {
     pub fn from_config(
         spec: &super::super::NetworkBackendSpec,
     ) -> BoxliteResult<(Self, super::super::NetworkBackendEndpoint)> {
+        Self::from_launch(spec, None)
+    }
+
+    pub(crate) fn from_launch(
+        spec: &super::super::NetworkBackendSpec,
+        launch: Option<&super::managed::ManagedLaunch>,
+    ) -> BoxliteResult<(Self, super::super::NetworkBackendEndpoint)> {
         let secrets = spec.secrets.iter().map(Into::into).collect();
 
         // Derive gvproxy's control socket as a sibling of the data socket, so the
@@ -102,7 +109,15 @@ impl GvproxyInstance {
             config = config.with_ca(cert.to_string(), key.to_string());
         }
 
-        let instance = Self::new(config)?;
+        let instance = if let Some(launch) = launch {
+            logging::init_logging();
+            Self {
+                id: ffi::create(&config, Some(launch))?,
+                socket_path: config.socket_path,
+            }
+        } else {
+            Self::new(config)?
+        };
 
         let connection_type = if cfg!(target_os = "macos") {
             super::super::ConnectionType::UnixDgram
