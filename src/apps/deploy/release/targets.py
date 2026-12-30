@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 
 from infra import run as infra
-from jobs import components, operations, regions, runner_ops
+from jobs import components, k8s_ops, operations, regions, runner_ops
 from release import candidate, dispatch, plan, rollout, smoke, state
 
 INFRA = state.INFRA | {"clickhouse"}
@@ -34,6 +34,8 @@ def actions(component):
 
 def validate(req):
     plan.check_request(req)
+    if "rollback_preview" in req:
+        raise ValueError("internal preview flag")
     component, action, opts = req["component"], req["action"], req["options"]
     if action not in actions(component):
         raise ValueError("unsupported action")
@@ -44,6 +46,11 @@ def validate(req):
             raise ValueError("unexpected candidate on operational action")
         return
     state.validate(req)
+    if "controller_recovery" in opts:
+        if (component != "autoscaler" or action != "rollback" or set(opts) != {"controller_recovery"}
+                or opts["controller_recovery"] is not True):
+            raise ValueError("expected an explicit Autoscaler recovery rollback")
+        return
     allowed = {"bootstrap"}
     if component in candidate.CONFIG:
         allowed.update(("cpu", "memory"))
@@ -118,9 +125,34 @@ def _runner(req, client, tmp, directory):
     return facts
 
 
+def _hpa_snapshot(cluster, resources, before):
+    """Only converged, policy-owned replica changes can survive a plan recheck."""
+    deployment = before.get("Deployment/api")
+    owner = before.get("HorizontalPodAutoscaler/api")
+    desired = next((doc["spec"] for doc in resources if doc["kind"] == "HorizontalPodAutoscaler"), None)
+    if not deployment or not owner or not desired:
+        return
+    current, actual, _, hpa = k8s_ops._read(cluster, "api")
+    count, policy = current["replicas"], current["hpa"]
+    if (not hpa or not policy["active"] or not current["ready"]
+            or not policy["min"] <= count <= policy["max"]
+            or any(hpa["status"].get(k) != count for k in ("currentReplicas", "desiredReplicas"))
+            or policy["uid"] != owner["uid"] or policy["generation"] != owner["generation"]
+            or hpa["spec"] != desired or plan.digest(hpa["spec"]) != owner["digest"]
+            or current["uid"] != deployment["uid"] or current["generation"] != deployment["generation"]
+            or plan.digest(actual["spec"]) != deployment["digest"]):
+        raise ValueError("API HPA ownership, policy or readiness changed")
+    # Kubernetes increments Deployment generation on a scale write. Pin
+    # ownership and every other spec field, including the complete template.
+    spec = dict(actual["spec"])
+    del spec["replicas"]
+    del deployment["generation"]
+    deployment.update(digest=plan.digest(spec), scale_owner=policy["uid"])
+
+
 def _service(req, client, tmp):
     component = req["component"]
-    preview = dict(req, action="preview")
+    preview = dict(req, action="preview", rollback_preview=req["action"] == "rollback")
     if component == "regions":
         preview = dict(req, preview_only=True)
     result = dispatch.perform(preview, tmp, client)
@@ -149,6 +181,10 @@ def _service(req, client, tmp):
                            digest=plan.digest(obj.get("spec", obj.get("data"))))
         if kind == "Deployment":
             before[ref]["image"] = obj["spec"]["template"]["spec"]["containers"][0]["image"]
+            if component == "autoscaler":
+                before[ref]["request_id"] = meta.get("annotations", {}).get("boxlite.io/release-request")
+    if component == "api" and client.env == "ultra":
+        _hpa_snapshot(cluster, resources, before)
     dep = resources[-1]["spec"]
     return dict(before=before, desired_sha256=plan.digest(resources),
                 image=dep["template"]["spec"]["containers"][0]["image"],
@@ -157,6 +193,9 @@ def _service(req, client, tmp):
 
 def inspect(req, client, directory):
     component, action = req["component"], req["action"]
+    if req["options"].get("controller_recovery"):
+        from release import autoscaler_recovery
+        return dict(target=autoscaler_recovery.preview(req, client, directory))
     if component in INFRA and dispatch.source() != (req["tag"], req["sha256"]):
         raise ValueError("infra source drift")
     result = {}

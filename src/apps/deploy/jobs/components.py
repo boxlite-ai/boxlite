@@ -1,4 +1,5 @@
 """Independent jobs. Run only behind release.entry's environment lock."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import secrets
 import subprocess
@@ -109,25 +110,43 @@ class Cluster:
                 raise RuntimeError("Envoy cross-entry readback failed")
 
     def version(self, version, components):
+        """Verify a single ready Pod cohort across all reads under one deadline."""
         deadline = time.monotonic() + 240
-        while time.monotonic() < deadline:
-            observed = {}
-            try:
+
+        def read(args):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("replica verification deadline elapsed")
+            return self.kube("get", *args, timeout=min(8, remaining))
+
+        with ThreadPoolExecutor(max_workers=6) as workers:
+            def cohort():
+                requests = []
                 for label in components:
-                    response = self.kube("get", "pods", "-l", f"app={label},boxlite-pool=next", "-o", "json")
-                    pods = [p["metadata"]["name"] for p in json.loads(response)["items"]
-                            if not p["metadata"].get("deletionTimestamp")]
-                    if len(pods) < (2 if label == "autoscaler" else 1):
-                        break
-                    for name in pods:
-                        path = f"/api/v1/namespaces/{self.ns}/pods/{name}:8080/proxy/config-version"
-                        observed[name] = self.kube("get", "--raw", path, timeout=8)
-                else:
-                    if observed and all(v == str(version) for v in observed.values()):
+                    name = "autoscaler-next" if label == "autoscaler" else label
+                    requests.extend([("deployment", name, "-o", "json"),
+                                     ("pods", "-l", f"app={label},boxlite-pool=next", "-o", "json")])
+                raw = list(workers.map(read, requests))
+                members = {}
+                for label, dep, pods in zip(components, raw[::2], raw[1::2]):
+                    group = _readers(self.ns, label, json.loads(dep), json.loads(pods)["items"])
+                    if not group or members.keys() & group.keys():
+                        return {}
+                    members.update(group)
+                return members
+
+            while time.monotonic() < deadline:
+                try:
+                    before = cohort()
+                    paths = [("--raw", f"/api/v1/namespaces/{self.ns}/pods/{pod}:8080/proxy/config-version")
+                             for pod in before]
+                    observed = dict(zip(before, workers.map(read, paths)))
+                    if (observed and all(v == str(version) for v in observed.values())
+                            and before == cohort() and time.monotonic() < deadline):
                         return observed
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                pass
-            time.sleep(3)
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                    pass
+                time.sleep(max(0, min(3, deadline - time.monotonic())))
         raise TimeoutError("not all API and autoscaler replicas loaded the selected config")
 
     def check_images(self, runner, settings):
@@ -146,6 +165,31 @@ class Cluster:
                 from release import image_import
                 image_import.check_image(actual, project, name, image["id"], gcp["region"],
                                          key == "system_image")
+
+
+def _readers(namespace, component, deployment, pods):
+    meta, spec, status = deployment["metadata"], deployment["spec"], deployment.get("status", {})
+    name = "autoscaler-next" if component == "autoscaler" else component
+    expected = spec["replicas"]
+    if (meta["namespace"] != namespace or meta["name"] != name or not meta["uid"]
+            or meta.get("deletionTimestamp") or meta["labels"]["boxlite-pool"] != "next"
+            or meta["labels"]["app"] != component or status.get("observedGeneration") != meta["generation"]
+            or expected < 1 or (component == "autoscaler" and expected != 2)
+            or any(status.get(key) != expected for key in (
+                "readyReplicas", "updatedReplicas", "availableReplicas", "replicas"))):
+        return {}
+    readers = {}
+    for pod in pods:
+        item = pod["metadata"]
+        if item.get("deletionTimestamp"):
+            continue
+        if (not item["uid"] or item["namespace"] != namespace or item["name"] in readers
+                or any(item["labels"].get(key) != value for key, value in spec["selector"]["matchLabels"].items())
+                or not any(c["type"] == "Ready" and c["status"] == "True"
+                           for c in pod.get("status", {}).get("conditions", []))):
+            return {}
+        readers[item["name"]] = (item["uid"], meta["uid"], meta["generation"])
+    return readers if len(readers) == len(set(readers.values())) == expected else {}
 
 
 def wait_api_hpa(cluster, desired):
@@ -246,6 +290,9 @@ def deploy(request, manifest, stacks, cluster):
         current = cluster.get("ConfigMap", regions.config_name(request["environment"]))
         version = json.loads(current["data"]["pool.json"])["pool"]["config_version"]
         result["loaded"] = cluster.version(version, [component])
+        if component == "autoscaler" and request["environment"] == "ultra" and channel == "release":
+            from jobs import k8s_ops
+            result["leader"] = k8s_ops.verify_controller(cluster, actual, result["loaded"])
     if tracked and "evidence_dir" in request and component in {"envoy", "otel-collector"}:
         # These two probes write temporary data. Never repeat them from an
         # observation-only recovery path after losing the final receipt.

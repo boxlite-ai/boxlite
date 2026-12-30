@@ -247,6 +247,8 @@ class Replacement(unittest.TestCase):
 
     def test_unresolved_drain_receipt_never_submits_again(self):
         self.pending = "drain"
+        # Elapse the polling budget without waiting for a real controller.
+        self.enterContext(patch.object(replace.time, "monotonic", side_effect=iter(range(0, 10000, 46))))
         facts = self.admitted()
         self.assertEqual(self.route(facts)[0], "ACCEPTED")
         self.assertEqual(self.route(facts, True)[0], "ACCEPTED")
@@ -304,3 +306,88 @@ class Replacement(unittest.TestCase):
         self.receipts[request] = dict(record, release_id=self.uid())
         self.assertEqual(self.route(facts, True)[0], "UNKNOWN")
         self.assertEqual(self.writes, ["drain"])
+
+    def delegated(self):
+        # Hide the two candidates until the controller has issued the real
+        # plan identities. No old capacity may be drained during this phase.
+        self.pool.update(mode="observe", native_replacement=True, instances=2, ready=2)
+        self.future = {}
+        for vm in ("103", "104"):
+            rid, = [rid for rid, rows in self.rows.items() if rows[0]["vm_instance_id"] == vm]
+            self.future[vm] = self.hosts.pop(vm), self.plans.pop(vm), rid, self.rows.pop(rid)
+        facts = replace.preview(self.req, self.client)
+        self.assertTrue(facts["executable"], facts)
+        self.assertEqual((facts["create_count"], facts["retained"]), (2, 0))
+        return facts
+
+    def deliver(self, *args, recovering):
+        self.assertFalse(self.writes)
+        for vm, (host, assignment, rid, rows) in self.future.items():
+            self.hosts[vm], self.plans[vm], self.rows[rid] = host, assignment, rows
+        self.pool.update(instances=4, ready=4, revision=3)
+        return "VERIFIED", dict(plans=[dict(plan_id=self.hosts[vm]["plan"], request_id=self.uid())
+                                       for vm in self.future], revision=3)
+
+    def delegated_scaler(self, action, **fields):
+        if action != "release-drain":
+            return self.scaler(action, **fields)
+        self.assertEqual(fields["candidate_request_id"], self.req["request_id"])
+        result = self.scaler("drain", **fields)
+        result["action"] = action
+        self.writes[-1] = action
+        return result
+
+    def test_mac_replacement_2_4_2_rechecks_claim_and_recovers_pointer(self):
+        from release import candidate_delivery
+        facts = self.delegated()
+        self.client.scaler.side_effect = self.delegated_scaler
+        self.lost = "set-stable"
+        with patch.object(candidate_delivery, "submit", side_effect=self.deliver) as submit:
+            self.assertEqual(self.route(facts)[0], "UNKNOWN")
+            self.assertEqual(self.route(facts, True)[0], "VERIFIED")
+            submit.assert_called_once()
+        self.assertEqual(self.writes, ["release-drain", "release-drain", "pause", "set-stable", "resume"])
+        self.assertEqual(set(self.hosts), {"103", "104"})
+
+    def test_incomplete_or_unrelated_candidate_never_drains(self):
+        from release import candidate_delivery
+        facts = self.delegated()
+        self.pool["max_instances"] = 3
+        self.assertFalse(replace.preview(self.req, self.client)["executable"])
+        self.pool["max_instances"] = 4
+        with patch.object(candidate_delivery, "submit", return_value=("UNKNOWN", {})):
+            self.assertEqual(self.route(facts)[0], "UNKNOWN")
+        def wrong(*args, **kwargs):
+            status, proof = self.deliver(*args, **kwargs)
+            proof["plans"][0]["plan_id"] = self.uid()
+            return status, proof
+        with patch.object(candidate_delivery, "submit", side_effect=wrong):
+            self.assertEqual(self.route(facts, True)[0], "UNKNOWN")
+        self.assertFalse(self.writes)
+
+    def test_wait_advances_original_drain_without_second_command(self):
+        self.pending = "drain"
+        def finish(_):
+            self.pending = None
+            receipt, = self.receipts.values()
+            receipt.update(status="completed", phase="deleted")
+        with patch.object(replace.time, "sleep", side_effect=finish) as sleep:
+            self.assertEqual(self.route(self.admitted())[0], "VERIFIED")
+            sleep.assert_called_once()
+        self.assertEqual(self.writes, ["drain", "drain", "pause", "set-stable", "resume"])
+
+    def test_parallel_metadata_and_registration_reads_keep_identity_and_deadline(self):
+        from threading import Barrier
+        boot, sample = replace._boot, native_readiness._sample
+        def synchronized(fn):
+            barrier = Barrier(4, timeout=2)
+            def read(*args):
+                barrier.wait()
+                return fn(*args)
+            return read
+        with patch.object(replace, "_boot", synchronized(boot)), patch.object(
+                native_readiness, "_sample", synchronized(sample)):
+            facts = self.admitted()
+        with patch.object(native_readiness, "_sample", side_effect=TimeoutError()):
+            self.assertEqual(self.route(facts)[0], "UNKNOWN")
+        self.assertFalse(self.writes)

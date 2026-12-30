@@ -158,18 +158,45 @@ flag to review and confirm the apply step immediately. Check the component,
 base, target, impact and plan digest. Runner and migration require typing
 the exact request ID. Only one writer can hold the environment lock.
 
-Runner replacement requires separately delivered, qualified candidate hosts
-matching the old count, auto mode and real API and controller authorization.
-The tool never creates candidate VMs or supplies retirement evidence. It
-checks both images, host and disk identity and capacity, then uses the
-controller to drain the old hosts before changing the stable version.
-An unmet condition blocks the operation.
+Update the workstation client, management bundle (including cp-scaler) and
+Autoscaler together before using delegated Runner replacement. Run
+`cpctrl doctor ultra --component runner` first. Resolve all permission and
+connectivity failures for the indicated identities. Doctor cannot grant
+permissions. Confirm the peak fleet size, quota and temporary cost before
+applying `cpctrl deploy runner --commit "$FULL_SOURCE_COMMIT"`.
+
+In observe or scale_out mode the controller must advertise native replacement.
+For one or two original hosts, the controller reserves one candidate per
+host. The workstation uses personal IAM for bounded GCE operations while
+the management process owns the release lock. Keep the session open.
+Two originals temporarily require room for four VMs. Every candidate must
+register, match the expected program and accept work before draining starts.
+Auto mode still requires separately delivered candidates. Both paths need
+real API authorization and retirement evidence. If either is unavailable,
+stop and retain the old hosts. A stopped Box still has data dependencies.
+
+For API and Autoscaler rollback across a Runner change, retain the verified
+service receipt from this environment generation. The engine checks the
+host, runtime, protocol, configuration and applied migrations. Older
+releases without this evidence cannot use this path.
+
+If the Autoscaler leader or its control endpoint is unavailable, use
+`cpctrl rollback autoscaler --controller-recovery --tag "$OLD_TAG" --sha256 "$OLD_DIGEST"`
+only when the previously verified pool configuration already froze automatic
+writes in observe mode. Choose the last verified pin or its verified direct
+predecessor. The engine checks ownership, outstanding work, replacement
+Pod identities, configuration and renewed leadership. Stop on missing proof.
 
 Keep `~/.boxlite-cpctrl/requests` private. Status without an ID lists local
 history. With an ID it checks the original management receipt after dispatch.
 For ACCEPTED, wait for the prior writer to exit and check the original ID
 before resuming. For UNKNOWN, retain the request and reconcile the original
 operation. Never submit a second write to diagnose a missing receipt.
+Resume uses the same operator, request and plan. It can close an abandoned
+claim before dispatch or release a matching lock after a terminal receipt.
+If the original write was never dispatched and the request is closed as
+FAILED, review the cause before planning a new request. Status and watch
+never advance a drain or retry a cloud operation.
 Progress and ten-second wait notices go to stderr. Watch follows the
 writer on the same workstation until it exits and checks the original
 receipt after dispatch. Closing watch does not stop the writer. It cannot
@@ -195,7 +222,9 @@ copy with `cpctrl sdk key forget --name smoke --sha256 "$KEY_HASH"`.
 ### Public Linux inputs for manual publication
 
 Each push to `milion-boxes` that triggers Control plane CI automatically
-produces both archives. A rerun of an older workflow uses its original
+produces full archives and smaller component inputs. The operator fetches
+only the required inputs when split artifacts are available. A rerun of
+an older workflow uses its original
 rules. Keep the approved tool version for compatible source changes. The hosted jobs
 build and scan only three service executables, five runtime ELFs and their
 public inventories. Artifacts are public for three days. The jobs have no

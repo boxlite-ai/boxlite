@@ -34,6 +34,8 @@ def add_commands(commands):
         if name == "deploy":
             task.add_argument("--commit", required=True, help="full source commit")
         else:
+            task.add_argument("--controller-recovery", action="store_true",
+                              help="restore the verified Autoscaler under an independent freeze")
             task.add_argument("--tag", required=True)
             task.add_argument("--sha256", required=True)
         task.add_argument("--reason", help="non-sensitive audit reason")
@@ -42,6 +44,7 @@ def add_commands(commands):
     view.add_argument("--component", choices=COMPONENTS)
     view.add_argument("--doctor", action="store_true")
     view.add_argument("--request-id")
+    view.add_argument("--controller-recovery", action="store_true")
     view.add_argument("--target-tag")
     view.add_argument("--target-sha256")
     sdk.add_parser(commands)

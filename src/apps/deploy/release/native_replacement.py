@@ -3,6 +3,8 @@
 The caller holds the release engine's environment lock. The controller owns both
 scaling_plan and the GCE deletion barrier. Never infer authority from an empty VM.
 """
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from pathlib import Path
 import runpy
 import tempfile
@@ -47,7 +49,7 @@ def _api(client, action, **values):
     return result
 
 
-def _boot(client, host, binary, old, new):
+def _boot(client, host, binary, old, new, inventory):
     """An installer may have replaced the executable without updating the boot program."""
     path = (f"compute/v1/projects/{client.project}/zones/{discovery.name(host['zone'])}/instances/"
             + discovery.name(host["name"]))
@@ -65,7 +67,7 @@ def _boot(client, host, binary, old, new):
             candidates.append((kind, runner))
     require(info["id"] == host["id"] and len(candidates) == 1, "ambiguous boot program")
     kind, runner = candidates[0]
-    empty_host.verify(client, host, runner, "RUNNING", channel="release")
+    empty_host.verify(client, host, runner, "RUNNING", channel="release", inventory=inventory)
     return kind
 
 
@@ -81,18 +83,23 @@ def _fleet(client, previous, target, pool):
             "incomplete inventory")
     derive_id = runpy.run_path(str(native_image.SOURCE / "native_boot.py"))["runner_id"]
     # Probe disks and metadata first so slow GCE reads don't consume the short sample TTL.
-    kinds = {}
-    for key, host in live.items():
+    def inspect(key):
+        host = live[key]
         require(host["channel"] == "release" and host["project"] == client.project
                 and api[key]["plan_id"] == host["plan"] and api[key]["vm_instance_id"] == key
                 and api[key]["verified"] is True and api[key]["retiring"] is False,
                 "ambiguous host or create plan")
-        kinds[key] = _boot(client, host, api[key]["binary_digest"], old, new)
-    require(client.discover() == live, "host inventory changed")
+        return _boot(client, host, api[key]["binary_digest"], old, new, live)
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        checks = {key: workers.submit(copy_context().run, inspect, key) for key in live}
+        kinds = {key: task.result() for key, task in checks.items()}
+        require(client.discover() == live, "host inventory changed")
+        samples = {rid: workers.submit(copy_context().run, native_readiness._sample, cluster, rid) for rid in ids}
     # Freeze identities, not fluctuating utilization or heartbeat sequence numbers.
     members, records, expires = {}, {}, []
     for rid in ids:
-        rows = native_readiness._sample(cluster, rid)
+        rows = samples[rid].result()
         reg = rows[0]
         key = reg["vm_instance_id"]
         host = live[key]
@@ -102,18 +109,22 @@ def _fleet(client, previous, target, pool):
         runner = old if kind == "old" else new
         now = int(time.time() * 1000)
         sample, until = native_readiness._observe(rows, rid, derive_id, cloud, region, runner, now)
-        require(not sample["reasons"], "unsettled admission")
+        # Allocated work must drain under the controller. Holds, pending work,
+        # ledger drift and unknown stop ownership remain hard blockers.
+        allowed = {"ALLOCATED"} if pool.get("native_replacement") is True and kind == "old" else set()
+        require(not set(sample["reasons"]) - allowed, "unsettled admission")
         record = discovery.check_version(host, rows, api[key], now)
         records[key] = record
         expires.append(until)
-        members[rid] = dict(kind=kind, identity=plan.digest([host, record, reg["disk_identity"]]))
+        members[rid] = dict(kind=kind, identity=plan.digest([host, record, reg["disk_identity"]]),
+                            vm_instance_id=key, plan_id=host["plan"], disk_ids=host["disk_ids"])
     require(records.keys() == live.keys(), "ambiguous host registration")
     report = _api(client, "probe", hosts=records, stopped=False)
     require(report["hosts"] == records and report["reconciled"] is True and report["operations_settled"] is True
             and report["release_owns_stop"] is False and report["other_stops_cleared"] is True
             and report["accepting"] is True, "unconfirmed serving capacity")
     old_ids = [key for key, record in records.items() if members[record["runner_id"]]["kind"] == "old"]
-    if old_ids:
+    if old_ids and len(old_ids) < len(members):
         require(_api(client, "capacity", ids=old_ids, config=rollout.options({}))["sufficient"] is True,
                 "not enough remaining capacity")
     require(ids == native_readiness._directory(cluster, client.region)
@@ -122,14 +133,15 @@ def _fleet(client, previous, target, pool):
     return members
 
 
-def _snapshot(req, client, *, phase="active", switched=False):
+def _snapshot(req, client, *, phase="active", switched=False, planning=False):
     stage = "REPLACEMENT_ARTIFACT_UNVERIFIED"
     try:
         previous, target = _load(req, client)
         stage = "REPLACEMENT_POOL_UNVERIFIED"
         pool = runner_ops.pool(client)
         reasons = []
-        if pool["mode"] != "auto":
+        delegated = pool.get("native_replacement") is True and pool["mode"] in ("observe", "scale_out")
+        if pool["mode"] != "auto" and not delegated:
             reasons.append("DRAIN_REQUIRES_AUTO")
         if pool.get("scale_in_suspended") is not False:
             reasons.append("SCALE_IN_NOT_CONFIRMED")
@@ -163,9 +175,14 @@ def _snapshot(req, client, *, phase="active", switched=False):
         members = _fleet(client, previous, target, pool)
         retiring = sorted(rid for rid, host in members.items() if host["kind"] == "old")
         retained = len(members) - len(retiring)
-        if retained < max(1, pool["min_instances"], pool["floor"] or 0):
+        floor = max(1, pool["min_instances"], pool["floor"] or 0)
+        if planning and delegated:
+            if retained or not retiring or len(retiring) < floor or len(retiring) * 2 > min(4, pool["max_instances"]):
+                reasons.append("DELEGATED_CAPACITY_UNCONFIRMED")
+        elif retained < floor:
             reasons.append("CANDIDATE_CAPACITY_INSUFFICIENT")
         return dict(executable=not reasons, reasons=reasons, members=members, retiring=retiring,
+                    delegated=delegated, create_count=len(retiring) if planning and delegated else 0,
                     retained=retained, revision=pool["revision"], config_version=pool["config_version"],
                     may_delete_vm=bool(retiring))
     except Exception:
@@ -174,15 +191,19 @@ def _snapshot(req, client, *, phase="active", switched=False):
 
 def preview(req, client):
     """An existing pool is never valid as its own replacement."""
-    result = _snapshot(req, client)
-    if result["executable"] and (not result["retiring"] or result["retained"] != len(result["retiring"])):
+    result = _snapshot(req, client, planning=True)
+    if result["executable"] and not result["delegated"] and (
+            not result["retiring"] or result["retained"] != len(result["retiring"])):
         result.update(executable=False, reasons=["MATCHING_DELIVERED_CANDIDATES_REQUIRED"])
     return result
 
 
 def _steps(req, facts):
     for rid in facts["retiring"]:
-        yield "drain", dict(runner=rid)
+        if facts.get("delegated"):
+            yield "release-drain", dict(runner=rid, candidate_request_id=req["request_id"])
+        else:
+            yield "drain", dict(runner=rid)
     yield "pause", dict(ttl="15m")
     yield "set-stable", dict(expected_tag=req["options"]["previous_tag"],
                              expected_sha256=req["options"]["previous_sha256"], **rollout.pair(req))
@@ -193,11 +214,11 @@ def _confirmed(command, receipt):
     action = command["action"]
     require(all(receipt[k] == command[k] for k in ("request_id", "release_id", "action")),
             "operation receipt mismatch")
-    if receipt["status"] == "in_progress" and action in ("pause", "drain"):
+    if receipt["status"] == "in_progress" and action in ("pause", "drain", "release-drain"):
         return False
     require(receipt["status"] == "completed"
             and receipt["revision"] == command["expected_revision"] + (2 if action == "pause" else 1)
-            and (action != "drain" or receipt["phase"] == "deleted"), "operation not confirmed")
+            and (action not in ("drain", "release-drain") or receipt["phase"] == "deleted"), "operation not confirmed")
     return True
 
 
@@ -205,8 +226,9 @@ def _check_state(req, facts, client, completed, revision):
     paused = "pause" in completed and "resume" not in completed
     live = _snapshot(req, client, phase="paused" if paused else "active", switched="set-stable" in completed)
     require(live["executable"] and live["config_version"] == facts["config_version"]
+            and live["delegated"] == facts["delegated"]
             and live["revision"] == revision, "pool or admission changed")
-    retired = facts["retiring"][:completed.count("drain")]
+    retired = facts["retiring"][:completed.count("drain") + completed.count("release-drain")]
     remaining = {rid: item for rid, item in facts["members"].items() if rid not in retired}
     require(live["members"] == remaining, "frozen host identities changed")
 
@@ -235,6 +257,48 @@ def _pause_fresh(client, revision):
     return pool["renewal_expired"] is False and pool["renew_until_ms"] > int(time.time() * 1000) + 300_000
 
 
+def _deliver(req, facts, work, client, journal, path, recovering):
+    from release import candidate_delivery
+    if "delivered" in journal:
+        return "VERIFIED", journal["delivered"]
+    deadline = time.monotonic() + 300
+    while True:
+        status, proof = candidate_delivery.submit(req, facts, work, client, recovering=recovering)
+        if status != "ACCEPTED" or time.monotonic() >= deadline:
+            break
+        time.sleep(3)
+        recovering = True
+    if status != "VERIFIED":
+        return status, proof
+    live = _snapshot(req, client)
+    require(live["executable"] and live["delegated"] and live["revision"] == proof["revision"]
+            and live["revision"] == facts["revision"] + 1 and live["config_version"] == facts["config_version"]
+            and live["retiring"] == facts["retiring"] and live["retained"] == facts["create_count"]
+            and all(live["members"][rid] == row for rid, row in facts["members"].items()),
+            "changed replacement cohort")
+    planned = {state.identifier(row["plan_id"]) for row in proof["plans"]}
+    actual = {row["plan_id"] for row in live["members"].values() if row["kind"] == "new"}
+    require(planned == actual and len(actual) == live["retained"], "unrelated replacement capacity")
+    journal["delivered"] = live
+    rollout.write_record(path, journal)
+    return "VERIFIED", live
+
+
+def _wait(req, facts, work, client, command):
+    deadline = time.monotonic() + 45
+    while True:
+        receipt = client.scaler("status", request_id=command["request_id"])
+        if _confirmed(command, receipt):
+            return receipt
+        if command["action"] == "release-drain" and receipt.get("phase") == "deleting":
+            from release import candidate_delivery
+            candidate_delivery.poll_delete(req, facts, work, client, command)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        time.sleep(min(2, remaining))
+
+
 def execute(req, facts, work, client, recovering=False):
     """Run only through engine.apply. A lost reply is reconciled by the original operation UUID."""
     stage = "replacement"
@@ -248,6 +312,12 @@ def execute(req, facts, work, client, recovering=False):
             state.publish(path, dict(identity=identity, commands=[]))
         journal = state.read(path)
         require(journal["identity"] == identity, "replacement plan changed")
+        if facts.get("delegated"):
+            stage = "candidate-delivery"
+            status, evidence = _deliver(req, facts, work, client, journal, path, recovering)
+            if status != "VERIFIED":
+                return status, evidence
+            facts = evidence
         commands = journal["commands"]
         revision = facts["revision"]
         for index, (stage, args) in enumerate(_steps(req, facts)):
@@ -275,8 +345,8 @@ def execute(req, facts, work, client, recovering=False):
             require(command == dict(fields, request_id=state.identifier(command["request_id"])),
                     "persisted command changed")
             if "receipt" not in entry:
-                receipt = client.scaler("status", request_id=command["request_id"])
-                if not _confirmed(command, receipt):
+                receipt = _wait(req, facts, work, client, command)
+                if receipt is None:
                     return "ACCEPTED", dict(stage=stage, completed=completed, resume_required=True)
                 entry["receipt"] = receipt
                 rollout.write_record(path, journal)

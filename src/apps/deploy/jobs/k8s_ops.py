@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import json
 import os
 import re
+import time
 
 from infra import run as infra
 from jobs import components
@@ -59,7 +60,7 @@ def _hpa(cluster, name):
     return targets[0]
 
 
-def _leader(cluster):
+def _leader(cluster, *, image=None, loaded=None):
     # Pulumi's Lease has no workload labels. Verify the fixed scope, holder
     # Pod UID and actual renewal instead of inferring a leader from replicas.
     lease = json.loads(cluster.kube("get", "lease", "autoscaler-next", "-o", "json"))
@@ -69,17 +70,61 @@ def _leader(cluster):
     age = (datetime.now(timezone.utc) - stamp).total_seconds()
     if (lease["apiVersion"] != "coordination.k8s.io/v1" or lease["kind"] != "Lease"
             or meta["name"] != "autoscaler-next" or meta["namespace"] != cluster.ns
-            or not nonce or not pod_uid or not 0 <= age < spec["leaseDurationSeconds"]):
+            or meta.get("deletionTimestamp") or not meta["uid"] or not nonce or not pod_uid
+            or not 0 <= age < spec["leaseDurationSeconds"]):
         raise ValueError("invalid or expired Autoscaler Lease")
     raw = cluster.kube("get", "pods", "-l", "app=autoscaler,boxlite-pool=next", "-o", "json")
-    pods = [p for p in json.loads(raw)["items"] if p["metadata"]["uid"] == pod_uid
-            and not p["metadata"].get("deletionTimestamp")
+    active = [p for p in json.loads(raw)["items"] if not p["metadata"].get("deletionTimestamp")]
+    pods = [p for p in active if p["metadata"]["uid"] == pod_uid
             and p["metadata"]["namespace"] == cluster.ns and any(
                 c["type"] == "Ready" and c["status"] == "True" for c in p["status"]["conditions"])]
     if len(pods) != 1:
         raise ValueError("Autoscaler leader is not a ready Pod")
-    return dict(pod=pods[0]["metadata"]["name"], holder=spec["holderIdentity"],
-                lease_uid=meta["uid"], transitions=spec["leaseTransitions"])
+    proof = dict(pod=pods[0]["metadata"]["name"], holder=spec["holderIdentity"],
+                 lease_uid=meta["uid"], transitions=spec["leaseTransitions"])
+    if image is None:
+        return proof
+    readers = {}
+    for pod in active:
+        metadata = pod["metadata"]
+        main, = [c for c in pod["spec"]["containers"] if c["name"] == "autoscaler"]
+        if (metadata["namespace"] != cluster.ns or not metadata["uid"] or main["image"] != image
+                or metadata["labels"]["boxlite-stage"] != "ultra"
+                or metadata["labels"]["boxlite-channel"] != "release"
+                or pod["spec"]["serviceAccountName"] != "autoscaler-next"
+                or not any(c["type"] == "Ready" and c["status"] == "True" for c in pod["status"]["conditions"])):
+            raise ValueError("Autoscaler reader outside verified rollout")
+        readers[metadata["name"]] = metadata["uid"]
+    if len(active) != 2 or len(set(readers.values())) != 2 or readers.keys() != loaded.keys():
+        raise ValueError("Autoscaler reader identities changed")
+    return dict(proof, readers=readers), stamp
+
+
+def verify_controller(cluster, deployment, loaded):
+    """Observe an actual renewal by the new cohort, even after a lost deploy response."""
+    image = deployment["spec"]["template"]["spec"]["containers"][0]["image"]
+    deadline = time.monotonic() + 30
+    previous = None
+    while time.monotonic() < deadline:
+        try:
+            current, stamp = _leader(cluster, image=image, loaded=loaded)
+        except ValueError:
+            # A rolling update may complete before the retiring lease expires.
+            previous = None
+        else:
+            if previous == current and stamp > initial:
+                latest = cluster.get("Deployment", "autoscaler-next")
+                if (any(latest["metadata"][k] != deployment["metadata"][k] for k in ("uid", "generation"))
+                        or latest["spec"] != deployment["spec"] or latest["metadata"].get("deletionTimestamp")
+                        or latest["status"]["observedGeneration"] != latest["metadata"]["generation"]
+                        or any(latest["status"].get(k) != 2 for k in (
+                            "readyReplicas", "updatedReplicas", "replicas", "availableReplicas"))):
+                    raise ValueError("Autoscaler rollout changed during Lease verification")
+                return current
+            if previous != current:
+                previous, initial = current, stamp
+        time.sleep(1)
+    raise TimeoutError("new Autoscaler leader renewal not confirmed")
 
 
 def _active(hpa, replicas):

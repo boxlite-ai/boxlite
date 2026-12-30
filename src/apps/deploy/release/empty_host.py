@@ -53,8 +53,8 @@ def disk(client, host, batch, index, attached):
     return path
 
 
-def verify(client, host, batch, status, *, channel="mock"):
-    actual = client.discover()[host["id"]]
+def verify(client, host, batch, status, *, channel="mock", inventory=None):
+    actual = (client.discover() if inventory is None else inventory)[host["id"]]
     require(actual == dict(host, status=status), "host or disks changed")
     path = f"compute/v1/projects/{client.project}/zones/{host['zone']}/instances/{name(host['name'])}"
     vm = client.gce(path, fields="id,selfLink,labels,status,serviceAccounts(email),networkInterfaces,"

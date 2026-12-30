@@ -95,7 +95,8 @@ def _workload(req, client, facts, cluster):
     # Regenerate the exact approved manifests against the pinned candidate.
     component = req["component"]
     with tempfile.TemporaryDirectory() as tmp:
-        docs = dispatch.perform(dict(req, action="preview"), Path(tmp), client)["resources"]
+        preview = dict(req, action="preview", rollback_preview=req["action"] == "rollback")
+        docs = dispatch.perform(preview, Path(tmp), client)["resources"]
     if plan.digest(docs) != facts["desired_sha256"]:
         return {"status": "UNKNOWN"}
     approved_hpa = None
@@ -129,6 +130,8 @@ def _workload(req, client, facts, cluster):
             return {"status": "UNKNOWN"}
         version = json.loads(config["data"]["pool.json"])["pool"]["config_version"]
         result["loaded"] = cluster.version(version, [component])
+        if component == "autoscaler" and current["channel"] == "release":
+            result["leader"] = k8s_ops.verify_controller(cluster, actual, result["loaded"])
     if component in ("envoy", "otel-collector"):
         if "evidence_dir" not in req or not _probe_path(req).is_file():
             return {"status": "UNKNOWN"}

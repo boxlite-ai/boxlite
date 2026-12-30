@@ -13,8 +13,11 @@ def receipt(ctx, request_id):
     """Read the recorded result only. Never acquire a write lease or reconcile."""
     rid = state.identifier(request_id)
     path = ctx.directory / f"intent-{rid}.json"
-    if not path.exists():
-        return dict(status="UNKNOWN", request_id=rid, intent=False)
+    claimed = not path.exists()
+    if claimed:
+        path = engine.claim_path(ctx, rid)
+        if not path.exists():
+            return dict(status="UNKNOWN", request_id=rid, intent=False)
     intent = state.read(path)
     req = intent["request"]
     pid = state.identifier(intent["plan_id"])
@@ -28,11 +31,20 @@ def receipt(ctx, request_id):
     result = dict(status="UNKNOWN", intent=True, request_id=rid, release_id=req["release_id"],
                   component=req["component"], action=req["action"], tag=req["tag"], plan_id=pid,
                   digest=intent["digest"], planned_by_uid=document["created_by"]["operator_uid"])
+    active = ctx.directory / "active.json"
+    owner = state.read(active) if active.exists() else None
+    owns = owner is not None and owner == engine._owner(req, intent["digest"])
+    if claimed:
+        if not owns or path.exists() or intent["operator_uid"] != ctx.operator_uid:
+            return dict(status="UNKNOWN", request_id=rid, intent=False)
+        result.update(intent=False, claim=True, reconcile=True)
     if path.exists():
         saved = state.read(path)
         if any(saved[k] != result[k] for k in ("digest", "plan_id", "request_id", "release_id")):
             raise ValueError("unconfirmed receipt")
         result.update({k: saved[k] for k in keys if k in saved})
+        if owns and saved["status"] in ("VERIFIED", "FAILED"):
+            result.update(status="ACCEPTED", reconcile=True, terminal=saved["status"])
     return result
 
 
@@ -81,7 +93,10 @@ def snapshot(ctx, args):
         raise ValueError("both target pins required")
     client = engine.new_client(ctx, str(uuid.uuid4()))
     record = lifecycle.current(ctx)
-    pool = runner_ops.pool(client)
+    recovery = getattr(args, "controller_recovery", False)
+    if recovery and (args.component != "autoscaler" or args.target_tag or args.doctor):
+        raise ValueError("only Autoscaler recovery supports a detached inspection")
+    pool = {} if recovery else runner_ops.pool(client)
     active = ctx.directory / "active.json"
     owner = state.read(active) if active.exists() else None
     result = dict(status="VERIFIED", generation=record["id"], management=ctx.tool["package"],
@@ -91,6 +106,9 @@ def snapshot(ctx, args):
     if owner:
         result["owner"] = {k: owner[k] for k in ("component", "release_id", "request_id")}
         reasons.append("ENVIRONMENT_BUSY")
+    if recovery:
+        lifecycle.authorize(ctx, "autoscaler")
+        return dict(result, status="BLOCKED" if reasons else "VERIFIED", recovery=True)
     if (pool.get("verified") is not True or pool.get("unresolved") is not False
             or pool.get("pause_state") != "active" or pool.get("release_id") is not None
             or not pool.get("stable_candidate_tag") or not pool.get("stable_manifest_sha256")):
@@ -126,7 +144,12 @@ def snapshot(ctx, args):
             reasons.append("IMAGE_READ_UNCONFIRMED")
         result["runner"] = native_readiness.inspect(client, target)
         if result["runner"]["status"] != "VERIFIED":
-            reasons.extend(result["runner"]["reasons"] or ["RUNNER_UNCONFIRMED"])
+            issues = result["runner"]["reasons"] or ["RUNNER_UNCONFIRMED"]
+            if (pool.get("native_replacement") is True and args.component == "runner"
+                    and not args.target_tag and set(issues) == {"ALLOCATED"}):
+                result["drain_required"] = True
+            else:
+                reasons.extend(issues)
     if reasons:
         result["status"] = "BLOCKED"
     return result

@@ -7,7 +7,7 @@ import sys
 
 from infra import run as infra
 from jobs.regions import MSTAGE
-from release import candidate, smoke
+from release import candidate, service_versions, smoke
 from release.state import INFRA
 
 REQUIRED_STACKS = {
@@ -107,7 +107,7 @@ def check_component(request, manifest, work, client):
     else:
         status = client.scaler("status")
         if (status["stable_candidate_tag"], status["stable_manifest_sha256"]) != expected:
-            raise ValueError("component base differs from stable Runner release")
+            service_versions.require_compatible(request, manifest, client, status, work)
     _, previous = candidate.download(*expected, work / "component-base" / base["tag"], environment="ultra")
     candidate.check_component_base(manifest, previous)
 
@@ -138,7 +138,7 @@ def perform(request, work, client):
         base = evidence["api_base"]
         status = client.scaler("status")
         if (status["stable_candidate_tag"], status["stable_manifest_sha256"]) != (base["tag"], base["sha256"]):
-            raise ValueError("API base differs from stable Runner release")
+            service_versions.require_compatible(request, manifest, client, status, work)
         _, previous = candidate.download(base["tag"], base["sha256"], work / "base", environment="ultra")
         candidate.check_api_base(manifest, previous)
     if isolation.managed() and (request["options"].get("bootstrap") or request["action"] == "bind"):

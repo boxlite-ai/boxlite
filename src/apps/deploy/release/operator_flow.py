@@ -31,6 +31,7 @@ HINTS = {
     "observe": "Verify the original intent, operation owner and receipt.",
     "readback": "Reconcile the original upload receipt. Do not create another candidate.",
     "RELEASE_IAM_UNCONFIRMED": "Verify the scoped release identity and target permissions with the administrator.",
+    "PERSONAL_IAM_UNCONFIRMED": "Check the listed permissions for your own delivery account before uploading.",
     "ENVIRONMENT_BUSY": "Inspect the active release and wait for its owner. Never delete an active lock.",
     "POOL_NOT_VERIFIED": "Check pause ownership, pool reconciliation and stable candidate pins.",
     "HOST_KEY_MISMATCH": "Verify the host fingerprint with the administrator. Do not bypass SSH checks.",
@@ -42,16 +43,26 @@ HINTS = {
 }
 
 
-def remote(command, *args):
+def remote(command, *args, delivery=None):
     argv = ["sudo", "-n", "-u", "cpctrl", "-H", "/usr/local/bin/cpctrl", "--output", "json", *args]
-    proc = subprocess.run([*command, shlex.join(argv)], stdin=subprocess.DEVNULL, capture_output=True,
-                          timeout=1800 if args[0] in ("apply", "resume") else 300)
-    if proc.returncode not in (0, 3, 4, 5, 6):
-        raise subprocess.CalledProcessError(proc.returncode, "ssh", stderr=proc.stderr)
-    data = json.loads(proc.stdout, object_pairs_hook=candidate.distinct)
+    cmd = [*command, shlex.join(argv)]
+    if delivery:
+        from release import delivery_channel
+        if args[0] not in ("apply", "resume"):
+            raise ValueError("delivery requires an authorized write")
+        code, data = delivery_channel.exchange(cmd, *delivery)
+    else:
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True,
+                              timeout=1800 if args[0] in ("apply", "resume") else 300)
+        if proc.returncode not in (0, 3, 4, 5, 6):
+            raise subprocess.CalledProcessError(proc.returncode, "ssh", stderr=proc.stderr)
+        code = proc.returncode
+        data = json.loads(proc.stdout, object_pairs_hook=candidate.distinct)
+    if code not in (0, 3, 4, 5, 6):
+        raise subprocess.CalledProcessError(code, "ssh")
     if not isinstance(data, dict) or data.get("status") != {
             0: "PLANNED" if args[0] == "plan" else "VERIFIED",
-            3: "BLOCKED", 4: "FAILED", 5: "UNKNOWN", 6: "ACCEPTED"}[proc.returncode]:
+            3: "BLOCKED", 4: "FAILED", 5: "UNKNOWN", 6: "ACCEPTED"}[code]:
         raise ValueError("invalid management receipt")
     return data
 
@@ -99,6 +110,14 @@ def diagnostics(args, profile, command):
         issue = progress.diagnosis(exc)
         return dict(status="BLOCKED", stage="inspect", issue=issue, hint=HINTS.get(issue, HINTS["inspect"]),
                     local_checks=checks, local_us=timings)
+    if (args.command == "doctor" and args.component == "runner" and result.get("status") == "VERIFIED"
+            and result["observed"].get("native_replacement") is True):
+        from release import release_access
+        pool = result["observed"]
+        base = dict(tag=pool["stable_candidate_tag"], sha256=pool["stable_manifest_sha256"])
+        failures = release_access.personal(workstation.operator(workstation.account()), base, profile.bucket)
+        if failures:
+            result.update(status="BLOCKED", access=failures, reasons=["PERSONAL_IAM_UNCONFIRMED"])
     if any(v != "VERIFIED" for v in checks.values()):
         result["status"] = "BLOCKED"
     return dict(result, local_checks=checks, local_us=timings)
@@ -114,7 +133,7 @@ def confirm(prompt, token):
 def summary(record):
     fields = ("request_id", "release_id", "action", "component", "commit", "tag", "sha256",
               "plan_id", "digest", "status", "stage", "step", "active_stage_us",
-              "events", "result", "error", "issue", "reasons")
+              "events", "result", "error", "issue", "reasons", "access")
     value = {k: record[k] for k in fields if k in record}
     value["stage_total_us"] = sum(event["elapsed_us"] for event in record["events"])
     if value["status"] != "VERIFIED":
@@ -169,6 +188,9 @@ class Flow:
             self.save()
 
     def call(self, *args):
+        if (args[0] in ("apply", "resume") and self.record["component"] == "runner"
+                and self.record["target"].get("delegated") is True):
+            return remote(self.command, *args, delivery=(self.directory, self.record))
         return remote(self.command, *args)
 
     def inspect(self):
@@ -176,16 +198,35 @@ class Flow:
         # Once a candidate is staged the pool may legitimately contain two
         # versions. The replacement plan checks both inventories together.
         check = [] if r["component"] == "runner" and "sha256" in r else ["--doctor"]
+        if r.get("controller_recovery"):
+            check = ["--controller-recovery"]
         view = self.call("operator-view", *check, "--component", r["component"])
+        r.pop("access", None)
         if view["status"] != "VERIFIED":
+            if view.get("access"):
+                self.save(access=view["access"])
             self.save(reasons=view.get("reasons") or [view.get("reason", "PRECHECK_FAILED")])
             raise ValueError("unconfirmed environment")
         identity = check_identity(view, self.profile)
+        if r.get("controller_recovery"):
+            if view.get("recovery") is not True or r["component"] != "autoscaler" or r["action"] != "rollback":
+                raise ValueError("unconfirmed recovery scope")
+            scope = dict(identity=identity, options=dict(controller_recovery=True))
+            if r.get("scope", scope) != scope:
+                raise ValueError("recovery identity changed")
+            self.save(scope=scope)
+            return
         pool = view["observed"]
         base = dict(tag=candidate.match(candidate.TAG, pool["stable_candidate_tag"]),
                     sha256=candidate.match(candidate.HASH, pool["stable_manifest_sha256"]))
         options = view["components"][r["component"]]["options"] if r["component"] in candidate.CONFIG else {}
         if r["component"] == "runner":
+            if pool.get("native_replacement") is True:
+                from release import release_access
+                failures = release_access.personal(r["operator"], base, self.profile.bucket)
+                if failures:
+                    self.save(access=failures, reasons=["PERSONAL_IAM_UNCONFIRMED"])
+                    raise ValueError("unconfirmed personal delivery permissions")
             options = dict(replacement=True, previous_tag=base["tag"], previous_sha256=base["sha256"])
         fingerprint = dict(identity=identity, base=base, options=options)
         if "scope" in r and r["scope"] != fingerprint:
@@ -252,7 +293,7 @@ class Flow:
     def observe(self):
         r = self.record
         proof = self.call("operator-view", "--request-id", r["request_id"])
-        if proof.get("intent") is not True:
+        if proof.get("intent") is not True and proof.get("claim") is not True:
             return None
         for key in ("request_id", "release_id", "plan_id", "digest", "component", "action", "tag"):
             if proof.get(key) != r[key]:
@@ -383,6 +424,10 @@ def run(args, profile):
             else:
                 request.update(tag=candidate.match(candidate.TAG, args.tag),
                                sha256=candidate.match(candidate.HASH, args.sha256))
+            if getattr(args, "controller_recovery", False):
+                if args.command != "rollback" or args.component != "autoscaler":
+                    raise ValueError("recovery requires rollback autoscaler")
+                request["controller_recovery"] = True
             state.publish(directory / "request.json", request)
             print("cpctrl request " + rid, file=sys.stderr, flush=True)
         record = read_request(directory, account, profile)

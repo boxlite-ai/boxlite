@@ -22,7 +22,7 @@ def pool(client):
     keys = ("env", "region", "pool_id", "revision", "config_version", "pause_state", "release_id",
             "scale_in_suspended", "suspend_until_ms", "unresolved", "verified", "mode",
             "stable_candidate_tag", "stable_manifest_sha256", "instances", "ready", "inflight",
-            "compatible_inflight", "min_instances", "max_instances", "floor", "takeover")
+            "compatible_inflight", "native_replacement", "min_instances", "max_instances", "floor", "takeover")
     return {k: s[k] for k in keys if k in s}
 
 

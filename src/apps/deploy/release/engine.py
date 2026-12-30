@@ -76,7 +76,12 @@ def new_client(ctx, release_id):
     if ctx.audit()["entry"] == "local-ultra":
         from cpctrl.workstation import ReadOnly
         return ReadOnly()
-    return Clients("ultra", candidate.ULTRA_PROJECT, ctx.region, release_id)
+    client = Clients("ultra", candidate.ULTRA_PROJECT, ctx.region, release_id)
+    # Infrastructure preflight is also used before a generation is attached.
+    if isolation.managed() and os.getenv("CP_LOCAL_RUN"):
+        from release import lifecycle
+        client.release_scope = ctx.directory, state.identifier(lifecycle.current(ctx)["id"])
+    return client
 
 
 def preflight(ctx):
@@ -208,6 +213,9 @@ def _ticket(ctx, req, *, reserve=False):
 
 def _route(req, facts, work, client, recovering):
     component, action = req["component"], req["action"]
+    if req["options"].get("controller_recovery"):
+        from release import autoscaler_recovery
+        return autoscaler_recovery.execute(req, facts, work, client, recovering=recovering)
     if component == "runner" and req["options"].get("replacement"):
         from release import native_replacement
         return native_replacement.execute(req, facts, work, client, recovering=recovering)
@@ -266,6 +274,30 @@ def _reverse(owner, req):
             and owner.get("request_id") != req["request_id"])
 
 
+def claim_path(ctx, request_id):
+    return ctx.directory / ("claim-" + state.identifier(request_id) + ".json")
+
+
+def _cancel_before_dispatch(ctx, doc, checksum, reason, owner, receipt, intent, fence):
+    """Only a durable claim without dispatch intent can be cancelled this way."""
+    req = doc["request"]
+    claim = state.read(claim_path(ctx, req["request_id"]))
+    if (claim["request"] != req or claim["digest"] != checksum or claim["plan_id"] != doc["plan_id"]
+            or claim["reason"] != reason or claim["operator_uid"] != ctx.operator_uid
+            or doc["created_by"]["operator_uid"] != ctx.operator_uid or claim["phase"] != "apply"):
+        raise ValueError("unconfirmed pre-dispatch claim")
+    ctx.approve(doc, checksum, "resume", reason)
+    fence()
+    cancelled = dict(claim, cancelled_before_dispatch=True)
+    if not intent.exists():
+        state.publish(intent, cancelled)
+    elif state.read(intent) != cancelled:
+        raise ValueError("unexpected dispatch intent")
+    result = dict(cancelled, status="FAILED", evidence={"dispatched": False}, finished=int(time.time()))
+    del result["request"]
+    return _finish(ctx, receipt, result, owner, fence)
+
+
 def _finish(ctx, receipt, result, owner, fence):
     active = ctx.directory / "active.json"
     ctx.check_mount()
@@ -280,6 +312,8 @@ def _finish(ctx, receipt, result, owner, fence):
         from release.lifecycle import finish_managed
         req = state.read(ctx.directory / ("intent-" + owner["request_id"] + ".json"))["request"]
         finish_managed(ctx, req)
+        from release import service_versions
+        service_versions.record(ctx, req, result)
     write_record(receipt, result)
     if result["status"] in ("VERIFIED", "FAILED"):
         active.unlink()
@@ -319,10 +353,20 @@ def apply(ctx, plan_id, expected, reason, *, resume=False, constraints=None, dri
                 raise ValueError("receipt identity mismatch")
             if saved["status"] in ("VERIFIED", "FAILED") or not resume:
                 if pending == owner and saved["status"] in ("VERIFIED", "FAILED"):
+                    if isolation.managed():
+                        if (any(saved[k] != prior[k] for k in ("request_id", "release_id", "plan_id"))
+                                or saved["plan_id"] != plan_id or saved["operator_uid"] != ctx.operator_uid):
+                            raise ValueError("unconfirmed release owner")
+                        ctx.approve(doc, checksum, "resume", reason)
                     return _finish(ctx, receipt, saved, owner, fence)
                 return saved
         if pending is not None and pending != owner and not _reverse(pending, req):
             raise ValueError("unfinished release owns this environment")
+        if isolation.managed() and pending == owner and (
+                prior is None or prior.get("cancelled_before_dispatch")):
+            if not resume:
+                raise ValueError("reconcile the original claim before continuing")
+            return _cancel_before_dispatch(ctx, doc, checksum, reason, owner, receipt, intent, fence)
         if (prior is not None) != resume:
             raise ValueError("check the original intent and use explicit resume")
         if resume and pending != owner:
@@ -332,7 +376,7 @@ def apply(ctx, plan_id, expected, reason, *, resume=False, constraints=None, dri
         if not resume:
             if plan.digest(targets.inspect(req, client, ctx.directory)) != plan.digest(doc["facts"]):
                 raise ValueError("target changed, create a new plan")
-        elif not req["options"].get("bootstrap"):
+        elif not req["options"].get("bootstrap") and not req["options"].get("controller_recovery"):
             state.check_pause(req, runner_ops.pool(client))
         phase = "resume" if resume else "apply"
         claims = ctx.approve(doc, checksum, phase, reason)
@@ -353,6 +397,8 @@ def apply(ctx, plan_id, expected, reason, *, resume=False, constraints=None, dri
         if drill:
             event["drill"] = "finish-region-cutover" if resume else "rehearse-interruption"
         state.publish(work / f"audit-{uuid.uuid4()}.json", event)
+        if isolation.managed() and not prior:
+            state.publish(claim_path(ctx, req["request_id"]), dict(event, request=req))
         write_record(active, owner)
         if not prior:
             state.publish(intent, dict(event, request=req))

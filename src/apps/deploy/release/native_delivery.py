@@ -19,7 +19,7 @@ from release import candidate, delivery, empty_host, lifecycle, managed_network,
 from release.runner_clients import Clients
 
 
-def check(batch, cloud):
+def check(batch, cloud, *, expected_bucket=None):
     """Reject cross-channel data before returning a plan over IAP. The adapter
     also rebuilds the entire batch from GCE and the pinned release before POST.
     """
@@ -27,7 +27,7 @@ def check(batch, cloud):
     isolation.require_bucket(bucket)
     zone = candidate.match(r"us-east5-[abc]", batch["candidate"]["zone"])
     if (cloud["project"] != isolation.PROJECT or cloud["pool_id"] != "ultra-us-east5-next"
-            or bucket != os.environ["CP_RELEASE_BUCKET"] or bucket.startswith("ultra-mock-")
+            or bucket != (expected_bucket or os.environ["CP_RELEASE_BUCKET"]) or bucket.startswith("ultra-mock-")
             or candidate.match(candidate.TAG, batch["tag"]).startswith("mock-")
             or batch.get("fallback_zones") or batch["candidate"]["machine"] != "n4-standard-32"
             or "kvm" not in batch["candidate"]["capabilities"]

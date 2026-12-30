@@ -180,6 +180,12 @@ def invoke(args):
             # A read-only receipt lookup must still work after the deploy IAM
             # window closes. Scope is checked against the local generation.
             return execute(args, ctx)
-        if args.command not in ("preflight", "capabilities", "show", "release"):
+        if args.command == "operator-view" and (args.doctor or args.component):
+            from release import release_access
+            failures = release_access.inspect(ctx, args.component)
+            if failures:
+                return dict(status="BLOCKED", reasons=["RELEASE_IAM_UNCONFIRMED"],
+                            identity="ultra-release", access=failures)
+        elif args.command not in ("preflight", "capabilities", "show", "release"):
             lifecycle.connect(ctx)
         return execute(args, ctx)
