@@ -132,6 +132,14 @@ and rerun deliberately; the workflow will not retry the failed audit automatical
 
 The API, proxy, collector and registry-proxy publications share this `apps/` audit;
 a vulnerable workspace dependency can block all four before any image is built.
+
+The CI listener uses [`tar` headers](../../libs/ci-listener/src/jit-file.ts) to package
+runner configuration. The workspace requires `tar ^8.1.12` for this direct dependency.
+Keep the separate `tar` 6.x and 7.x entries under their parents' version constraints.
+
+After updating `tar`, run `make test:e2e:deps:apps` to verify the immutable install.
+Run `make test:apps:github-ci-runner` to check the file names, permissions and contents.
+
 The workspace requires `ws ^8.23.0` and uses a Yarn resolution to upgrade copies
 pinned by transitive dependencies, including Engine.IO and module federation.
 This covers [GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr),
