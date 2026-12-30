@@ -41,11 +41,29 @@ pub enum AgentSendMode {
 }
 
 /// Submit text with optional JSON data and a retry key.
+///
+/// `model` and `reasoning` apply to this turn and later ones. A value that
+/// differs from the agent's current one needs an idle agent: while a turn runs
+/// or waits, the send fails with `InvalidState`. A different model without a
+/// `reasoning` starts at that model's default.
 #[derive(Debug, Clone, Default)]
 pub struct AgentSendOptions {
     pub mode: AgentSendMode,
     pub data: Option<Box<RawValue>>,
     pub idempotency_key: Option<String>,
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
+}
+
+/// A model the agent can switch to, as the agent reports it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AgentModel {
+    /// The value [`AgentSendOptions::model`] and [`AgentConfig::model`] take.
+    pub id: String,
+    pub name: String,
+    /// The values [`AgentSendOptions::reasoning`] takes with this model; empty
+    /// when the model has no choice of reasoning effort.
+    pub reasoning_levels: Vec<String>,
 }
 
 /// Deadline for waiting; None leaves waiting unbounded.

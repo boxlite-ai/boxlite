@@ -3076,3 +3076,338 @@ fn snapshot_rebind_root_handles_hardlink_collision_and_resaves() {
     let encoded = state::encode(&resaved).unwrap();
     state::decode(&encoded, "snapshot").unwrap();
 }
+
+#[test]
+fn snapshot_rebind_root_appends_extra_exports_and_resaves() {
+    let src = Directory::new();
+    fs::write(src.0.join("item"), b"template").unwrap();
+    let fs = AggregateFs::new(vec![Share {
+        name: "shared".into(),
+        path: src.0.clone(),
+        read_only: false,
+    }])
+    .unwrap();
+    let shared_root = lookup(&fs, 1, c"shared");
+    let item = fs.lookup(ctx(), shared_root, c"item").unwrap();
+    let item_fh = open(&fs, item.inode, libc::O_RDONLY);
+    fs.freeze();
+    let encoded = state::encode(&fs.export_state("snapshot", (true, 0)).unwrap()).unwrap();
+    let saved = state::decode(&encoded, "snapshot").unwrap();
+
+    let dst_shared = Directory::new();
+    fs::write(dst_shared.0.join("item"), b"rebound").unwrap();
+    let vol_ro = Directory::new();
+    fs::write(vol_ro.0.join("ro_file"), b"readonly-data").unwrap();
+    let vol_rw = Directory::new();
+    fs::write(vol_rw.0.join("rw_file"), b"writable-data").unwrap();
+
+    // Pass extra exports out of order to verify deterministic name ordering.
+    let restored = AggregateFs::restore(
+        &saved,
+        vec![
+            RestoreExport {
+                name: "shared".into(),
+                directory: File::open(&dst_shared.0).unwrap(),
+                read_only: false,
+            },
+            RestoreExport {
+                name: "uservol1".into(),
+                directory: File::open(&vol_rw.0).unwrap(),
+                read_only: false,
+            },
+            RestoreExport {
+                name: "uservol0".into(),
+                directory: File::open(&vol_ro.0).unwrap(),
+                read_only: true,
+            },
+        ],
+        true,
+    )
+    .unwrap();
+
+    // Original export keeps its saved node and inode identity.
+    assert_eq!(
+        restored.getattr(ctx(), item.inode, None).unwrap().0.st_ino,
+        item.attr.st_ino
+    );
+    assert_eq!(read(&restored, item.inode, item_fh).unwrap(), b"rebound");
+
+    // Newly appended exports allocate strictly after saved counters in name order.
+    let vol0_root = restored.lookup(ctx(), 1, c"uservol0").unwrap();
+    let vol1_root = restored.lookup(ctx(), 1, c"uservol1").unwrap();
+    assert_eq!(vol0_root.inode, saved.next_node);
+    assert_eq!(vol1_root.inode, saved.next_node + 1);
+    assert_eq!(vol0_root.attr.st_ino, saved.next_identity);
+    assert_eq!(vol1_root.attr.st_ino, saved.next_identity + 1);
+
+    // Aggregate root readdir lists all three exports with strictly increasing unique cookies.
+    let root_dh = restored.opendir(ctx(), 1, 0).unwrap().0.unwrap();
+    let mut entries = Vec::new();
+    restored
+        .readdir(ctx(), 1, root_dh, 4096, 0, |entry| {
+            entries.push((entry.name.to_vec(), entry.offset, entry.ino));
+            Ok(1)
+        })
+        .unwrap();
+    let export_entries: Vec<_> = entries
+        .iter()
+        .filter(|(name, _, _)| name != b"." && name != b"..")
+        .cloned()
+        .collect();
+    assert_eq!(
+        export_entries
+            .iter()
+            .map(|(name, _, _)| name.as_slice())
+            .collect::<Vec<_>>(),
+        vec![b"shared".as_slice(), b"uservol0", b"uservol1"]
+    );
+    assert_eq!(
+        export_entries
+            .iter()
+            .map(|(_, offset, _)| *offset)
+            .collect::<Vec<_>>(),
+        vec![shared_root + 1, vol0_root.inode + 1, vol1_root.inode + 1]
+    );
+    assert!(export_entries.windows(2).all(|pair| pair[0].1 < pair[1].1));
+    assert_ne!(export_entries[0].2, export_entries[1].2);
+    assert_ne!(export_entries[1].2, export_entries[2].2);
+    assert_ne!(export_entries[0].2, export_entries[2].2);
+
+    // Paginating from shared's cookie yields only the newly appended exports.
+    let mut tail = Vec::new();
+    restored
+        .readdir(ctx(), 1, root_dh, 4096, shared_root + 1, |entry| {
+            tail.push(entry.name.to_vec());
+            Ok(1)
+        })
+        .unwrap();
+    assert_eq!(tail, vec![b"uservol0".to_vec(), b"uservol1".to_vec()]);
+    restored.releasedir(ctx(), 1, 0, root_dh).unwrap();
+
+    // Read-only extra export allows reads and refuses mutations with EROFS.
+    let ro_file = restored.lookup(ctx(), vol0_root.inode, c"ro_file").unwrap();
+    let ro_fh = open(&restored, ro_file.inode, libc::O_RDONLY);
+    assert_eq!(
+        read(&restored, ro_file.inode, ro_fh).unwrap(),
+        b"readonly-data"
+    );
+    error(write(&restored, ro_file.inode, ro_fh, b"nope"), libc::EROFS);
+    error(
+        restored.open(ctx(), ro_file.inode, false, libc::O_WRONLY as u32),
+        libc::EROFS,
+    );
+    error(
+        restored.open(ctx(), ro_file.inode, false, libc::O_RDWR as u32),
+        libc::EROFS,
+    );
+    error(
+        restored.open(ctx(), ro_file.inode, false, libc::O_TRUNC as u32),
+        libc::EROFS,
+    );
+    error(
+        restored.mkdir(
+            ctx(),
+            vol0_root.inode,
+            c"blocked",
+            0o755,
+            0,
+            Extensions::default(),
+        ),
+        libc::EROFS,
+    );
+
+    // Read-write extra export supports read, create, and write.
+    let rw_file = restored.lookup(ctx(), vol1_root.inode, c"rw_file").unwrap();
+    let rw_fh = open(&restored, rw_file.inode, libc::O_RDWR);
+    assert_eq!(
+        read(&restored, rw_file.inode, rw_fh).unwrap(),
+        b"writable-data"
+    );
+    let (created, created_fh, _) = restored
+        .create(
+            ctx(),
+            vol1_root.inode,
+            c"added",
+            0o644,
+            false,
+            libc::O_RDWR as u32,
+            0,
+            Extensions::default(),
+        )
+        .unwrap();
+    let created_fh = created_fh.unwrap();
+    assert_eq!(
+        write(&restored, created.inode, created_fh, b"new-content").unwrap(),
+        11
+    );
+    assert_eq!(fs::read(vol_rw.0.join("added")).unwrap(), b"new-content");
+
+    // Export, validate, and restore a second time with all three exports.
+    restored.freeze();
+    let resaved = restored.export_state("snapshot", (true, 0)).unwrap();
+    let encoded2 = state::encode(&resaved).unwrap();
+    let decoded2 = state::decode(&encoded2, "snapshot").unwrap();
+    assert_eq!(decoded2.exports.len(), 3);
+    assert_eq!(
+        decoded2
+            .exports
+            .iter()
+            .map(|e| (e.name.as_str(), e.read_only))
+            .collect::<Vec<_>>(),
+        vec![("shared", false), ("uservol0", true), ("uservol1", false)]
+    );
+
+    let restored2 = AggregateFs::restore(
+        &decoded2,
+        vec![
+            RestoreExport {
+                name: "shared".into(),
+                directory: File::open(&dst_shared.0).unwrap(),
+                read_only: false,
+            },
+            RestoreExport {
+                name: "uservol0".into(),
+                directory: File::open(&vol_ro.0).unwrap(),
+                read_only: true,
+            },
+            RestoreExport {
+                name: "uservol1".into(),
+                directory: File::open(&vol_rw.0).unwrap(),
+                read_only: false,
+            },
+        ],
+        false,
+    )
+    .unwrap();
+    assert_eq!(read(&restored2, item.inode, item_fh).unwrap(), b"rebound");
+    assert_eq!(
+        read(&restored2, ro_file.inode, ro_fh).unwrap(),
+        b"readonly-data"
+    );
+    error(
+        restored2.open(ctx(), ro_file.inode, false, libc::O_WRONLY as u32),
+        libc::EROFS,
+    );
+    assert_eq!(
+        read(&restored2, created.inode, created_fh).unwrap(),
+        b"new-content"
+    );
+}
+
+#[test]
+fn snapshot_rejects_extra_exports_when_rebind_root_is_false_and_invalid_supersets_when_true() {
+    let src = Directory::new();
+    fs::write(src.0.join("item"), b"template").unwrap();
+    let fs = AggregateFs::new(vec![Share {
+        name: "shared".into(),
+        path: src.0.clone(),
+        read_only: false,
+    }])
+    .unwrap();
+    fs.freeze();
+    let encoded = state::encode(&fs.export_state("snapshot", (true, 0)).unwrap()).unwrap();
+    let saved = state::decode(&encoded, "snapshot").unwrap();
+
+    let vol0 = Directory::new();
+    let vol1 = Directory::new();
+    fs::write(vol0.0.join("regular"), b"not-a-dir").unwrap();
+
+    // rebind_root == false keeps strict equality check and rejects extra exports.
+    let err = AggregateFs::restore(
+        &saved,
+        vec![
+            RestoreExport {
+                name: "shared".into(),
+                directory: File::open(&src.0).unwrap(),
+                read_only: false,
+            },
+            RestoreExport {
+                name: "uservol0".into(),
+                directory: File::open(&vol0.0).unwrap(),
+                read_only: false,
+            },
+        ],
+        false,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+    // rebind_root == true still rejects missing saved exports, duplicates,
+    // read_only mismatches, non-directory extra exports, and invalid names.
+    for bad in [
+        vec![RestoreExport {
+            name: "uservol0".into(),
+            directory: File::open(&vol0.0).unwrap(),
+            read_only: false,
+        }],
+        vec![
+            RestoreExport {
+                name: "uservol0".into(),
+                directory: File::open(&vol0.0).unwrap(),
+                read_only: false,
+            },
+            RestoreExport {
+                name: "uservol1".into(),
+                directory: File::open(&vol1.0).unwrap(),
+                read_only: false,
+            },
+        ],
+        vec![
+            RestoreExport {
+                name: "shared".into(),
+                directory: File::open(&src.0).unwrap(),
+                read_only: false,
+            },
+            RestoreExport {
+                name: "shared".into(),
+                directory: File::open(&vol0.0).unwrap(),
+                read_only: false,
+            },
+            RestoreExport {
+                name: "uservol0".into(),
+                directory: File::open(&vol1.0).unwrap(),
+                read_only: false,
+            },
+        ],
+        vec![
+            RestoreExport {
+                name: "shared".into(),
+                directory: File::open(&src.0).unwrap(),
+                read_only: true,
+            },
+            RestoreExport {
+                name: "uservol0".into(),
+                directory: File::open(&vol0.0).unwrap(),
+                read_only: false,
+            },
+        ],
+        vec![
+            RestoreExport {
+                name: "shared".into(),
+                directory: File::open(&src.0).unwrap(),
+                read_only: false,
+            },
+            RestoreExport {
+                name: "uservol0".into(),
+                directory: File::open(vol0.0.join("regular")).unwrap(),
+                read_only: false,
+            },
+        ],
+        vec![
+            RestoreExport {
+                name: "shared".into(),
+                directory: File::open(&src.0).unwrap(),
+                read_only: false,
+            },
+            RestoreExport {
+                name: "a/b".into(),
+                directory: File::open(&vol0.0).unwrap(),
+                read_only: false,
+            },
+        ],
+    ] {
+        let err = AggregateFs::restore(&saved, bad, true).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+}

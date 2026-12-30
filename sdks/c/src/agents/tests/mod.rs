@@ -348,12 +348,16 @@ fn c_calls_and_getters_reach_core_through_drain() {
             mode: std::ffi::c_int,
             data_json: *const c_char,
             idempotency_key: *const c_char,
+            model: *const c_char,
+            reasoning: *const c_char,
         }
         for mode in [-1, 2] {
             let invalid_options = RawSendOptions {
                 mode,
                 data_json: ptr::null(),
                 idempotency_key: ptr::null(),
+                model: ptr::null(),
+                reasoning: ptr::null(),
             };
             assert_eq!(
                 boxlite_agent_send(
@@ -372,10 +376,13 @@ fn c_calls_and_getters_reach_core_through_drain() {
             );
             assert!(!seen.done);
         }
+        let (model, reasoning) = (c"fake/model", c"high");
         let reject_options = CAgentSendOptions {
             mode: 1,
             data_json: ptr::null(),
             idempotency_key: ptr::null(),
+            model: model.as_ptr(),
+            reasoning: reasoning.as_ptr(),
         };
         assert_eq!(
             boxlite_agent_send(
@@ -450,6 +457,13 @@ fn c_calls_and_getters_reach_core_through_drain() {
         );
         drain(runtime_ptr, &mut seen);
         assert_eq!(seen.json.take().unwrap()["active_turn_id"], "turn-1");
+        seen.done = false;
+        assert_eq!(
+            boxlite_agent_models(agent, Some(json_cb), data, ptr::null_mut()),
+            BoxliteErrorCode::Ok
+        );
+        drain(runtime_ptr, &mut seen);
+        assert_eq!(seen.json.take().unwrap()["models"][0]["id"], "fake/model");
         seen.done = false;
         let page_token = CString::new("token").unwrap();
         let paging = CAgentPageOptions {

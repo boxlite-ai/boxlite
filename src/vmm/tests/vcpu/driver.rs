@@ -174,3 +174,54 @@ fn hard_revoke_kick_failure_stops_the_vm_and_resolves_resize() {
     ));
     assert!(calls.lock().unwrap().contains(&Call::DropVcpu { id: 3 }));
 }
+
+#[test]
+fn startup_wakes_event_loop_without_kick_retry_timeout() {
+    for (boot_count, max_vcpus) in [(1u8, 1u8), (2u8, 4u8)] {
+        let host_vm = Arc::new(MockVm::new());
+        let entries = host_vm.entries();
+        let events = EventLoop::new().unwrap();
+        let sender = events.sender();
+        let lifecycle = Arc::new(Lifecycle::new(sender.clone(), true));
+        let chipset = ChipsetBuilder::new(host_vm.clone(), sender.clone())
+            .build()
+            .unwrap();
+        let workers = Workers {
+            host_vm: host_vm.as_ref(),
+            boot_count,
+            max_vcpus,
+            startup: crate::vcpu::Startup::Boot(&X86BootRegisters::default(), lifecycle.nesting),
+            chipset: &chipset,
+            sender: &sender,
+            lifecycle: &lifecycle,
+        };
+        assert!(lifecycle.begin_run().unwrap());
+
+        thread::scope(|scope| {
+            let mut driver = VcpuRun::new(&workers);
+            driver.spawn_boot(scope).unwrap();
+            let mut events = events;
+            let start = Instant::now();
+            // Use a timeout far larger than KICK_RETRY so any missing wake
+            // (kick registration or surplus detach) blocks and fails loudly.
+            while workers.lifecycle.startup_phase() != StartupPhase::Checkpoint {
+                assert!(
+                    start.elapsed() < Duration::from_millis(500),
+                    "startup stalled waiting for wake (boot={boot_count}, max={max_vcpus})"
+                );
+                assert!(events.wait(Some(WAIT)).unwrap().is_none());
+                driver.drive(scope, || Ok(()));
+            }
+            assert!(
+                start.elapsed() < Duration::from_millis(500),
+                "startup took too long (boot={boot_count}, max={max_vcpus}): {:?}",
+                start.elapsed()
+            );
+            let wait_entry = Instant::now();
+            while !entries.lock().unwrap().contains(&u32::from(boot_count - 1)) {
+                assert!(wait_entry.elapsed() < WAIT, "boot vCPU never entered guest");
+                thread::yield_now();
+            }
+        });
+    }
+}

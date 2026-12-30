@@ -51,9 +51,10 @@ impl Fs {
     }
 
     /// Builds a device with no configured exports that restores a saved
-    /// session over `directories`, one per saved export. When `rebind_root` is
-    /// true, export roots and live children rebind to the supplied
-    /// directories' current host `(dev, ino)` identities.
+    /// session over `directories`. When `rebind_root` is true, export roots and
+    /// live children rebind to the supplied directories' current host
+    /// `(dev, ino)` identities and extra directories are appended as new
+    /// exports.
     pub(crate) fn restoring(
         tag: &str,
         directories: Vec<RestoreExport>,

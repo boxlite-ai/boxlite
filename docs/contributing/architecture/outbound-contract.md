@@ -689,6 +689,39 @@ sequenceDiagram
     A->>D: Release the old reference
 ```
 
+### Application templates on V2
+
+Both direct and proxy-bound starts use the [Native template eligibility rules](../../guides/native-vmm.md#prerequisites-and-eligibility).
+The template supplies guest state. Each new shim starts its own gvproxy with the current network settings before the guest runs.
+A direct start carries no proxy credentials and supports a later live bind.
+
+For a bound start, the assigned Runner keeps traffic blocked until the API authorizes release.
+The shim lane below represents the current child. A [permitted cold retry](../../guides/native-vmm.md#hit-restore-fallback) starts a new child.
+
+```mermaid
+sequenceDiagram
+    participant A as API
+    participant R as V2 Runner
+    participant H as Host Runtime
+    participant S as Shim
+    A->>R: Authorize bound boot
+    R->>H: Start with current binding
+    H->>H: Record restore, then pin child PID
+    H->>S: Deliver route with traffic blocked
+    opt Restore fails after launch and retry is safe
+        H->>S: Stop restore child
+        H->>H: Verify exit and jailed cgroup drain
+        H->>H: Replace exact pending pin with new child PID
+        H->>S: Deliver same blocked route for cold boot
+    end
+    H-->>R: Return binding proof
+    R->>A: Confirm boot and request release
+    A-->>R: Authorize release
+    R->>H: Open the matching traffic gate
+```
+
+This applies to fresh Boxes created from application templates. A bound Box cannot resume from a user memory checkpoint.
+
 ### Stopped disks
 
 Capture a bound Box only as a stopped disk.

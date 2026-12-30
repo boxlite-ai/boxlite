@@ -26,7 +26,8 @@ impl Launch {
     fn validate(&self, instance: &InstanceSpec) -> BoxliteResult<()> {
         if instance.disable_network
             || instance.network_backend_spec.is_none()
-            || instance.checkpoint_restore.is_some()
+            // Only application templates signal Ready and start a fresh bridge.
+            || (instance.checkpoint_restore.is_some() && !instance.signal_ready_on_restore)
         {
             return Err(invalid());
         }
@@ -118,6 +119,47 @@ impl ShimNetwork {
 mod tests {
     use super::*;
     use crate::vmm::tests::instance_spec;
+
+    #[test]
+    fn managed_bridge_app_restore_keeps_the_current_launch_only_for_templates() {
+        let mut spec = instance_spec();
+        spec.disable_network = false;
+        spec.network_backend_spec =
+            Some(serde_json::from_value(serde_json::json!({"socket_path":"net.sock"})).unwrap());
+        spec.checkpoint_restore = Some(crate::vmm::CheckpointFiles::in_dir("template"));
+        let bound: Launch = serde_json::from_value(serde_json::json!({
+            "kind": "bound",
+            "route": {
+                "binding": {"registration_id":"office", "epoch":"boot"},
+                "scheme":"https", "host":"proxy.example.org", "port":443,
+                "doh_url":"https://dns.google/dns-query", "doh_address":"8.8.8.8:443"
+            },
+            "recovery_gate":{"epoch":"boot", "generation":"attempt"},
+            "udp":"blocked"
+        }))
+        .unwrap();
+        for launch in [Launch::Direct {}, bound] {
+            spec.signal_ready_on_restore = false;
+            assert!(launch.encode(&spec).is_err());
+            spec.signal_ready_on_restore = true;
+            let wire = launch.encode(&spec).expect("application template launch");
+            let (restored, network) = ShimNetwork::decode(&wire).unwrap();
+            assert!(restored.checkpoint_restore.is_some());
+            let network = network.0.unwrap();
+            match launch {
+                Launch::Direct {} => {
+                    assert!(network.route.is_none() && network.recovery_gate.is_none())
+                }
+                Launch::Bound {
+                    recovery_gate, udp, ..
+                } => {
+                    assert_eq!(network.route.unwrap().binding.registration_id, "office");
+                    assert_eq!(network.recovery_gate, Some(recovery_gate));
+                    assert_eq!(network.udp, Some(udp));
+                }
+            }
+        }
+    }
 
     #[test]
     fn managed_bridge_launch_keeps_ordinary_wire_and_rejects_partial_proxy() {

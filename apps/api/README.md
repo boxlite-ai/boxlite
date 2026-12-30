@@ -605,7 +605,17 @@ Who can do what:
 - Managed sessions stop after 30 minutes without activity. A message wakes them. Terminal sessions use the eight-hour idle window below.
 - **Analytics:** the job's calls have `client.source` `dashboard`, not `mcp`.
 
-When something goes wrong:
+#### Models of a running agent
+
+The agent page can switch the model between turns. [`BoxModels`](src/agent-model/box-models.service.ts) decides what it may choose:
+
+- **At the start:** the settings of an OpenCode agent list every model of the account, each with the request format it needs. OpenCode already knows OpenAI's own models. A named key lists its one model.
+- **Reading the list:** the API asks the account and the agent, and offers what both know. Codex also runs models that it does not list; those come without effort levels.
+- **Named keys:** a message that names another model than the key's gets `409`, and the Runner never sees it. Neither does it see a message that is not sent as `application/json`, which gets `400`.
+- **Account unreadable:** the read fails, and the page then shows no picker.
+- **OpenCode agents started earlier** have only their first model in their settings. When the account's other models are missing there, the page shows no picker.
+
+#### Failed and repeated starts
 
 - **Failure:** the response carries `error`, and the job deletes its Box.
 - **Interruption:** the row is refreshed every 15 seconds. After two minutes of silence, `cleanUp` ends the start.

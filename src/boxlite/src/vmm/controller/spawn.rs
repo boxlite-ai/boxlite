@@ -128,10 +128,16 @@ impl SpawnedChild {
 /// ownership is transferred to `SpawnedShim`.
 struct ChildGuard(Option<SpawnedChild>);
 
+pub(super) type RestorePermit<'a> = Box<dyn FnOnce(u32) -> BoxliteResult<()> + Send + 'a>;
+pub(super) type ChildRecorder = Box<dyn FnOnce(u32) -> BoxliteResult<()> + Send + 'static>;
+
 /// Restore borrows the caller's cleanup guard. Managed boot owns its SQLite write.
 pub(super) enum BeforeWrite<'a> {
-    Inline(Box<dyn FnOnce(u32) -> BoxliteResult<()> + Send + 'a>),
-    RecordChild(Box<dyn FnOnce(u32) -> BoxliteResult<()> + Send + 'static>),
+    Inline(RestorePermit<'a>),
+    RecordChild {
+        restore: Option<RestorePermit<'a>>,
+        record: ChildRecorder,
+    },
 }
 
 impl ChildGuard {
@@ -514,7 +520,10 @@ impl<'a> ShimSpawner<'a> {
             let pid = guard.0.as_ref().expect("new child").id();
             match permit {
                 BeforeWrite::Inline(check) => check(pid)?,
-                BeforeWrite::RecordChild(record) => {
+                BeforeWrite::RecordChild { restore, record } => {
+                    if let Some(permit) = restore {
+                        permit(pid)?;
+                    }
                     tokio::task::spawn_blocking(move || record(pid))
                         .await
                         .map_err(|e| {
@@ -843,10 +852,13 @@ mod tests {
         let mut guard = ChildGuard::new(SpawnedChild::Std(child));
         let executor = std::thread::current().id();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let record = BeforeWrite::RecordChild(Box::new(move |_| {
-            tx.send(std::thread::current().id()).unwrap();
-            Err(BoxliteError::InvalidState("record refused".into()))
-        }));
+        let record = BeforeWrite::RecordChild {
+            restore: None,
+            record: Box::new(move |_| {
+                tx.send(std::thread::current().id()).unwrap();
+                Err(BoxliteError::InvalidState("record refused".into()))
+            }),
+        };
         let result = spawner
             .deliver_config(&mut guard, Some(stdin), "config", Some(record))
             .await;
@@ -863,7 +875,7 @@ mod tests {
         let layout = test_layout();
         let options = BoxOptions::default();
         let spawner = ShimSpawner::new(Path::new("/bin/cat"), &layout, "test-box", &options);
-        for allow in [false, true] {
+        for (allow, managed) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut child = std::process::Command::new("/bin/cat")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -881,17 +893,30 @@ mod tests {
             );
             assert!(no_pipe.await.is_err());
             let mut admitted = None;
-            let permit = BeforeWrite::Inline(Box::new(|actual| {
+            let restore: RestorePermit<'_> = Box::new(|actual| {
                 admitted = Some(actual);
                 if !allow {
                     return Err(BoxliteError::InvalidState("refused".into()));
                 }
                 Ok(())
-            }));
+            });
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            let permit = if managed {
+                BeforeWrite::RecordChild {
+                    restore: Some(restore),
+                    record: Box::new(move |actual| {
+                        tx.send(actual).unwrap();
+                        Ok(())
+                    }),
+                }
+            } else {
+                BeforeWrite::Inline(restore)
+            };
             let result = spawner
                 .deliver_config(&mut guard, Some(stdin), "config", Some(permit))
                 .await;
             assert_eq!(admitted, Some(pid));
+            assert_eq!(rx.try_recv().ok(), (allow && managed).then_some(pid));
             assert_eq!(result.is_ok(), allow);
             let mut received = String::new();
             stdout.read_to_string(&mut received).unwrap();

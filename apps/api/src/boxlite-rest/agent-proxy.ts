@@ -49,6 +49,14 @@ function rewriteCreatedLocation(upstream: IncomingMessage, req: Request) {
   upstream.headers.location = collection[2] ? './' + member : collection[1] + '/' + member
 }
 
+export function runnerUnavailable(req: Request, res: Response) {
+  const requestId = res.getHeader('X-Request-Id') ?? req.get('X-Request-Id')
+  const message = req.method === 'POST' ? 'Runner unavailable; operation outcome is unknown' : 'Runner unavailable'
+  res.status(503).json({
+    error: { type: 'UpstreamUnavailableError', code: 'upstream_unavailable', message, request_id: requestId },
+  })
+}
+
 export function createAgentProxy() {
   const proxy = createProxyMiddleware<RawBodyRequest<Request> & { [runner]: AgentRunner }, Response>({
     router(req, _res, options) {
@@ -89,12 +97,7 @@ export function createAgentProxy() {
           res.destroy()
           return
         }
-        const requestId = res.getHeader('X-Request-Id') ?? req.get('X-Request-Id')
-        const message =
-          req.method === 'POST' ? 'Runner unavailable; operation outcome is unknown' : 'Runner unavailable'
-        res.status(503).json({
-          error: { type: 'UpstreamUnavailableError', code: 'upstream_unavailable', message, request_id: requestId },
-        })
+        runnerUnavailable(req, res)
       },
     },
   })

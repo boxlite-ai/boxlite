@@ -2687,16 +2687,29 @@ the organization list as well.
 
 In **Agents**, choose a program, account and model. Check who pays for model usage,
 describe the task, optionally add a public GitHub repository as `owner/name`, then select **Start**.
-The Dashboard follows setup and opens chat or the program's terminal in its own Box.
+
+The task and settings stay fixed during submission. If setup fails, select **Edit and try again** to revise the task.
+When setup finishes, the Dashboard opens chat or the program's terminal in its own Box.
+
+The **Agents** heading includes an **Agent accounts** link. Use it to set up a provider even when the task has no account picker.
+Use the back arrow on **Agent accounts** to return to **Agents**.
+
+On a phone, the task settings wrap above **Start**. Each agent shows its repository when available, with any request for input and the update time underneath.
+
+Inside a conversation, the view controls and Box link share a row. Long drafts, queued messages and attachments scroll within the reply area so you can keep reading the conversation.
+
+Expand a command or file change to read the full command or path. To scroll a large results table, press Tab to focus it, then use the arrow keys.
 
 Where a personal sign-in is available inside the Box, the task is optional. Choose **Open** and sign in
 in the terminal. After a stop, the Box keeps your files but you need to sign in there again.
 
 ### Choose who pays
 
-From **Account → Manage agent accounts**, select **Add named key**. Choose a provider, name the key
+Open **Agent accounts** from **Agents** or the profile menu. You can also choose **Manage agent accounts** in the task's account picker.
+Select **Add named key**. Choose a provider, name the key
 and enter the provider's settings. Available programs and models depend on what the server enables for that account.
 
+For Microsoft Foundry, enter the resource name and at least one OpenAI or Claude deployment name.
 For an OpenAI-compatible server, choose **Chat Completions** or
 **Responses**. For Ollama, leave the server blank for Ollama Cloud or enter an HTTPS address ending in
 `/v1`.
@@ -2800,6 +2813,16 @@ Queued messages:
 - After **Stop**, queued messages show **Waiting** and the agent is idle. **Send now** starts one; a new message runs after them.
 - The browser keeps the Enter choice for every agent (`AgentFollowUps`).
 
+### Change the model
+
+The message field shows the agent's model and effort. `src/components/agents/ModelSettings.tsx` draws both pickers.
+
+- A new choice goes with the next message and [stays for later ones](../../docs/reference/agents.md#models-and-effort).
+- While the agent works or messages wait, both show what is in use and cannot change.
+- A message that fails keeps your choice.
+- The model shows only when there are two or more, and the effort only for a model that has levels.
+- An agent whose models cannot be read shows neither. Older Boxes are one such case.
+
 ### Attach files
 
 Pick, drop or paste up to 10 files of 20 MB each. `src/components/agents/files.ts` holds the limits.
@@ -2820,7 +2843,7 @@ An idle or waiting agent's Box can therefore stop by itself, and the agent then 
 
 ### Read an agent
 
-The page uses two [public reads](../../docs/reference/agents.md) and never sees a record in the agent's own format:
+The page follows an agent with two [public reads](../../docs/reference/agents.md) and never sees a record in the agent's own format:
 
 | Read                           | Tells                                                 | How often                                                 |
 | ------------------------------ | ----------------------------------------------------- | --------------------------------------------------------- |
