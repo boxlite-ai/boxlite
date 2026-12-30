@@ -82,6 +82,7 @@ impl BoxBackend for Guest {
             image: "debian".into(),
             cpus: 1.,
             memory_mib: 1024,
+            disk_size_gb: None,
             privileged: None,
             vmm: None,
             network: None,

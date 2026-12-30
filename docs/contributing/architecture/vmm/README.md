@@ -84,15 +84,16 @@ an engine constructor with `inventory` and declare its platform capabilities
 in `EngineCapabilities::for_engine`. The host checks the same boot requirements
 before spawning the shim that `VmRun` checks before calling the factory. Omitted
 CPU and memory values keep their defaults. Explicit zeros are invalid.
-Unsupported root filesystems, nested virtualization requests (including
-checkpoint restore with nested virtualization), checkpoint restore on engines
-or platforms without `EngineCapabilities::checkpoint_restore`, and nonzero
-hotplug reserves fail before creation.
+Unsupported root filesystems, unsupported nested virtualization requests,
+checkpoint restore on engines or platforms without
+`EngineCapabilities::checkpoint_restore`, and nonzero hotplug reserves fail
+before creation.
 
-On Linux x86-64, Native accepts a nested cold boot request and checks the
-actual CPU features in the engine. Native reads persisted mount declarations
-at boot and groups shares under one export. Libkrun prepares individual
-exports. Check `hot_mounts` separately for changes to a running VM.
+On Linux x86-64, Native accepts nested virtualization requests for both cold
+boot and checkpoint restore, checking host and CPU features in the engine.
+Native reads persisted mount declarations at boot and groups shares under one
+export. Libkrun prepares individual exports. Check `hot_mounts` separately for
+changes to a running VM.
 
 `VmRun` owns the listener for one run and releases it on exit, even when idle.
 
@@ -173,7 +174,9 @@ Only `Ok(None)` confirms absence. A missing or refused control socket returns
 `Unavailable`. The shim's mount errors preserve their original errno. Dynamic
 resource changes return `Unsupported` until adapters implement them; full
 memory checkpoints are enabled only for `VmmKind::Native` on Linux x86_64
-builds with the `native` feature (excluding nested virtualization).
+builds with the `native` feature (including nested virtualization when the host
+enables matching-vendor nested KVM and reports sufficient `KVM_CAP_NESTED_STATE`
+capacity).
 
 ## Scope
 
@@ -779,19 +782,28 @@ Restore      configure CPUs 0–3 → park 2–3 → restore IRQ chips and PIT �
 ```
 
 Following `boxlite-hypervisor`'s capture exclusions, x86 machine state excludes
-nested virtualization, Hyper-V SynIC, and guest-debug state. Pausing stops vCPUs
-and quiesces userspace devices, but KVM's in-kernel timers continue, so platform
-capture is non-atomic. PIT restore loses sub-tick phase and can re-arm one-shot
-modes (0, 1, and 4).
+Hyper-V SynIC and guest-debug state. When nested virtualization is enabled,
+VMX/SVM state is captured per vCPU as `X86NestedState` in V5 snapshots via
+`KVM_GET_NESTED_STATE` and restored via `KVM_SET_NESTED_STATE` after
+`set_cpuid2`, `set_sregs`, `set_lapic`, and all `set_msrs`, and before
+`set_xcrs`, `set_xsave`/`set_xsave2`, `set_debug_regs`, `set_regs`,
+`set_mp_state`, and `set_vcpu_events`. Pausing stops vCPUs and quiesces
+userspace devices, but KVM's in-kernel timers continue, so platform capture is
+non-atomic. PIT restore loses sub-tick phase and can re-arm one-shot modes
+(0, 1, and 4).
 
 The state file has a 32-byte little-endian header with eight-byte magic
 `BXLVMST1` and a `u32` version. Remaining fields are `u32` capacity N, `u64`
 boot RAM length and `u64` machine-state length. Postcard encodes the vCPU,
 platform and named device states.
 
-Full grants (G = N) use V2 or, with virtio-mem, V3 with a required hotplug
-record. V4 appends an optional hotplug record and a `u8` grant.
-It requires 1 ≤ G < N ≤ 64.
+Without nested virtualization, full grants (G = N) use V2 or, with virtio-mem,
+V3 with a required hotplug record; partial grants use V4, which appends an
+optional hotplug record and a `u8` grant (1 ≤ G < N ≤ 64). Nested
+virtualization snapshots always use V5 regardless of grant count, appending an
+optional hotplug record, a `u8` grant (1 ≤ G ≤ N ≤ 64), and N `X86NestedState`
+entries. All versions share the 12-field core `VcpuRecord` prefix
+(`x86_vcpu_core_serde`), keeping V2/V3/V4 non-nested snapshots decodable.
 
 MMIO permits 4096 bytes plus each device's payload bound, including 64 MiB for
 fs. The complete `MachineState` encoding is capped at 32 MiB on write and read.
@@ -838,9 +850,17 @@ anonymous memory and maps boot RAM from the read-only file with `MAP_PRIVATE`
 (`PROT_READ | PROT_WRITE`). Restored VMs share clean pages on demand and
 isolate writes through copy-on-write.
 
-The constructor creates the host VM, registers RAM, and restores
-devices with worker dispatch paused. A successful import returns a VM in
-`Created`.
+The constructor creates the host VM, registers RAM, and restores devices with
+worker dispatch paused. Snapshots advertising VMX/SVM without `nested_state`
+(including V2/V3/V4) fail closed with `Unsupported`.
+`RestoreConfig.nested_virtualization` must match the snapshot (`false` with a
+nested snapshot fails with `Unsupported`; `true` with a non-nested snapshot
+fails with `InvalidInput`). For nested snapshots, host preflight checks
+`KVM_CAP_NESTED_STATE` capacity and matching-vendor nested KVM via
+`/sys/module/kvm_{intel,amd}/parameters/nested` and supported CPUID (including
+AMD `LEAF_SVM` `0x8000_000a`), and restores `Lifecycle.nesting` from
+`machine.nesting()` so restored nested VMs support subsequent export rounds. A
+successful import returns a VM in `Created`.
 
 Because the mapping is demand-paged rather than pre-read, underlying I/O errors
 on later page faults occur at access time instead of being returned by
@@ -896,8 +916,8 @@ exercise the same restore paths under coverage.
 - **The native adapter** (`src/boxlite/src/vmm/native/`, Linux x86_64, feature
   `native`, registered through `inventory` like `krun/`) is strict like libkrun:
   a request it cannot serve fails `create` with `Unsupported` (on cold boot,
-  a non-ELF kernel; a disk guest rootfs; a virtio-fs root; datagram network
-  backends; or nested virtualization on restore). It converts filesystem
+  a non-ELF kernel or a disk guest rootfs; in any mode, a virtio-fs root or
+  datagram network backends). It converts filesystem
   shares, the Linux gvproxy endpoint and host Unix RPC/ready sockets into device
   configuration. On Linux x86_64, `boxlite-shim` embeds both the pinned ELF64
   guest kernel (sourced from `VMM_KERNEL` or `target/vmm/boot/x86_64/vmlinux`)
@@ -1218,8 +1238,11 @@ and the shim controller:
   with the `native` feature; all other engines and platforms stay `false`/`None`
   so requests fail closed with `BoxliteError::Unsupported`.
   `VmmKind::validate_memory_checkpoint()` and
-  `InstanceSpec::validate_capabilities()` also reject
-  `nested_virtualization = true` for both export and restore.
+  `InstanceSpec::validate_capabilities()` gate `nested_virtualization = true`
+  against `EngineCapabilities::nested_virtualization`, allowing trusted Linux
+  x86_64 Native export/restore and failing closed on other engines and
+  platforms. `ArchiveImportPolicy::UntrustedRemote`, REST runtime, and
+  `ExperimentalFeature::NestedVirtualization` gates remain enforced.
 - **Per-box checkpoint staging layout and path derivation:** `BoxFilesystemLayout::checkpoint_dir()`
   and `checkpoint_dir_for()` (`src/boxlite/src/runtime/layout.rs`) define the
   per-box `checkpoint/` staging directory, while `BoxFilesystemLayout::prepare()`
@@ -1273,8 +1296,6 @@ and the shim controller:
   `TimedOut` (HTTP `504 Gateway Timeout`). `VmHandle` maps `TimedOut` back to
   `io::ErrorKind::TimedOut`, while `litebox::checkpoint` maps `InvalidState` to
   `BoxliteError::InvalidState` and `TimedOut` to `BoxliteError::Engine`.
-  `map_control_error()` maps `ControlReason::NestedVirtualization` to
-  `VmmError::Unsupported`.
 - **Runtime export guards and `Paused` fence:** Before sending `Pause`,
   `capture_full_checkpoint_with_platform()` checks `vm.list_mounts()`: non-empty
   active hot mounts are rejected with `BoxliteError::Unsupported`,
@@ -1328,12 +1349,10 @@ and the shim controller:
   console sink setup, `mounts` registry creation, `NativeControl`
   registration, and `VmExit` translation. In restore mode,
   `unsupported_requests()` drops the `advanced.kernel` requirement while keeping
-  the disk rootfs and non-datagram network checks and rejecting
-  `nested_virtualization`. `build_restore_config()` sets
-  `RestoreConfig::rebind_fs_roots = true` only when `fs_shares` is non-empty and
-  every share tag equals `boxlite_shared::constants::mount_tags::SHARED`
-  (`"BoxLiteShared"`); empty share lists or any user volume share keep
-  `rebind_fs_roots = false` so strict `(dev, ino)` verification remains active.
+  the disk rootfs and non-datagram network checks. `build_restore_config()`
+  forwards `nested_virtualization: spec.nested_virtualization` and sets
+  `RestoreConfig::rebind_fs_roots = true` whenever `fs_shares` is non-empty;
+  only an empty share list keeps `rebind_fs_roots = false`.
 
 ## References
 

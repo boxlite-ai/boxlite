@@ -313,11 +313,7 @@ impl NativeControl {
 /// Requests the engine cannot serve; any one fails `create` before boot.
 pub(crate) fn unsupported_requests(spec: &InstanceSpec) -> Vec<&'static str> {
     let mut requests = Vec::new();
-    if spec.checkpoint_restore.is_some() {
-        if spec.nested_virtualization {
-            requests.push("checkpoint restore with nested virtualization");
-        }
-    } else {
+    if spec.checkpoint_restore.is_none() {
         if matches!(&spec.kernel, Some(kernel) if kernel.format != KernelFormat::Elf) {
             requests.push("non-ELF kernels");
         }
@@ -484,6 +480,7 @@ pub(crate) fn build_restore_config(spec: &InstanceSpec) -> BoxliteResult<Restore
         rebind_fs_roots: should_rebind_fs_roots(spec),
         vsock: build_vsock(spec)?,
         network: build_network(spec),
+        nested_virtualization: spec.nested_virtualization,
     })
 }
 
@@ -507,10 +504,7 @@ pub(crate) fn map_control_error(error: boxlite_vmm::Error) -> VmmError {
     match &error {
         Error::Control {
             operation,
-            reason:
-                ControlReason::Unsupported
-                | ControlReason::UnsupportedDevice
-                | ControlReason::NestedVirtualization,
+            reason: ControlReason::Unsupported | ControlReason::UnsupportedDevice,
         } => VmmError::Unsupported(operation),
         Error::Control {
             reason: ControlReason::PauseCancelled,

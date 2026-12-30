@@ -286,6 +286,7 @@ impl CreateBoxRequest {
             network: Some(CreateBoxNetworkSpec::from_options(
                 &options.network,
                 &options.inbound_network,
+                options.deny_net.clone(),
             )),
             entrypoint: options.entrypoint.clone(),
             cmd: options.cmd.clone(),
@@ -387,11 +388,11 @@ impl From<&crate::runtime::options::VolumeSpec> for CreateBoxVolumeSpec {
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub(crate) enum CreateBoxNetworkSpec {
-    /// Pre-split shape — sent when inbound is disabled (the default) so
+    /// Pre-split shape — sent for ordinary rules with disabled inbound so
     /// servers that predate the inbound/outbound split (#1199) keep working.
     /// Servers read the missing inbound as disabled.
     Legacy(CreateBoxLegacyNetworkSpec),
-    /// Inbound/outbound shape — sent when inbound is enabled.
+    /// Inbound/outbound shape for enabled inbound or extended rules.
     Nested(CreateBoxNestedNetworkSpec),
 }
 
@@ -410,6 +411,8 @@ pub(crate) struct CreateBoxNestedNetworkSpec {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct CreateBoxOutboundNetworkSpec {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deny_net: Option<Vec<String>>,
     pub mode: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub allow_net: Vec<String>,
@@ -433,30 +436,32 @@ impl CreateBoxNetworkSpec {
     fn from_options(
         outbound: &crate::runtime::options::NetworkSpec,
         inbound: &crate::runtime::options::NetworkSpec,
+        deny_net: Option<Vec<String>>,
     ) -> Self {
         let config = crate::runtime::options::NetworkConfig::from_specs(outbound, inbound);
-        // Servers read an omitted inbound as disabled, so the flat shape
-        // carries a disabled inbound; enabling it requires the nested shape
-        // and a server that understands it (#1199+).
+        // The flat shape has no place for denials or inbound options.
         match inbound {
-            crate::runtime::options::NetworkSpec::Disabled => {
+            crate::runtime::options::NetworkSpec::Disabled
+                if deny_net.is_none()
+                    && !config.outbound.needs_extended_storage()
+                    && config.outbound.allow_net.len() <= 10 =>
+            {
                 Self::Legacy(CreateBoxLegacyNetworkSpec {
                     mode: mode_str(config.outbound.mode),
                     allow_net: config.outbound.allow_net,
                 })
             }
-            crate::runtime::options::NetworkSpec::Enabled { .. } => {
-                Self::Nested(CreateBoxNestedNetworkSpec {
-                    outbound: CreateBoxOutboundNetworkSpec {
-                        mode: mode_str(config.outbound.mode),
-                        allow_net: config.outbound.allow_net,
-                    },
-                    inbound: CreateBoxInboundNetworkSpec {
-                        mode: mode_str(config.inbound.mode),
-                        allow_net: config.inbound.allow_net,
-                    },
-                })
-            }
+            _ => Self::Nested(CreateBoxNestedNetworkSpec {
+                outbound: CreateBoxOutboundNetworkSpec {
+                    deny_net,
+                    mode: mode_str(config.outbound.mode),
+                    allow_net: config.outbound.allow_net,
+                },
+                inbound: CreateBoxInboundNetworkSpec {
+                    mode: mode_str(config.inbound.mode),
+                    allow_net: config.inbound.allow_net,
+                },
+            }),
         }
     }
 }
@@ -507,6 +512,8 @@ pub(crate) struct BoxResponse {
     #[serde(serialize_with = "crate::runtime::cpu_count::serialize")]
     pub cpus: f64,
     pub memory_mib: u32,
+    #[serde(default)]
+    pub disk_size_gb: Option<u64>,
     /// The stored guest privilege mode, unknown when an older server omits it.
     #[serde(default)]
     pub privileged: Option<bool>,
@@ -526,7 +533,7 @@ pub(crate) struct BoxResponse {
     /// The policy in both directions. A server that predates the field
     /// omits it, which reads as "unknown", not as any particular policy.
     #[serde(default)]
-    pub network: Option<crate::NetworkInfo>,
+    pub network: Option<crate::runtime::types::NetworkInfoWire>,
 }
 
 impl BoxResponse {
@@ -571,12 +578,13 @@ impl BoxResponse {
             image: self.image.clone(),
             cpus: self.cpus,
             memory_mib: self.memory_mib,
+            disk_size_gb: self.disk_size_gb,
             privileged: self.privileged,
             vmm: None,
             // Local host bindings never travel over REST, so a published
             // policy arrives with `published_ports: None`; a server that
             // predates the field leaves the whole thing unknown.
-            network: self.network.clone(),
+            network: self.network.clone().map(Into::into),
             labels: self.labels.clone(),
             auto_stop: self.auto_stop,
             auto_delete: self.auto_delete,
@@ -612,16 +620,6 @@ pub(crate) struct ListBoxesResponse {
 // ============================================================================
 // Named volumes (`/v1/volumes`)
 // ============================================================================
-
-/// Body for `POST /v1/volumes`.
-///
-/// `name` is omitted from the wire when unset, so an unnamed create still sends
-/// `{}` and the server falls back to the assigned id.
-#[derive(Debug, Serialize)]
-pub(crate) struct CreateVolumeRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-}
 
 /// A single volume as returned by the REST API.
 #[derive(Debug, Deserialize)]
@@ -1329,14 +1327,30 @@ mod tests {
     /// marks the body optional and its schema `additionalProperties: false`.
     #[test]
     fn unnamed_volume_create_omits_the_name_key() {
-        let json = serde_json::to_value(CreateVolumeRequest { name: None }).unwrap();
+        use crate::runtime::volumes::VolumeOptions;
+        let json = serde_json::to_value(VolumeOptions {
+            name: None,
+            storage_backend: None,
+        })
+        .unwrap();
         assert_eq!(json, serde_json::json!({}));
 
-        let named = serde_json::to_value(CreateVolumeRequest {
-            name: Some("my-data".into()),
+        let named = serde_json::to_value(VolumeOptions {
+            name: Some("my-data"),
+            storage_backend: None,
         })
         .unwrap();
         assert_eq!(named, serde_json::json!({"name": "my-data"}));
+
+        let with_backend = serde_json::to_value(VolumeOptions {
+            name: Some("fast"),
+            storage_backend: Some("performance"),
+        })
+        .unwrap();
+        assert_eq!(
+            with_backend,
+            serde_json::json!({"name": "fast", "storageBackend": "performance"})
+        );
     }
 
     /// A server that predates the name field sends no `name`. Falling back to
@@ -1606,6 +1620,7 @@ mod tests {
             image: "python:3.11".to_string(),
             cpus: 2.0,
             memory_mib: 512,
+            disk_size_gb: None,
             privileged: None,
             labels: HashMap::new(),
             exit_code: None,
@@ -1637,6 +1652,7 @@ mod tests {
             image: "python:3.11".to_string(),
             cpus: 2.0,
             memory_mib: 512,
+            disk_size_gb: None,
             privileged: None,
             labels: HashMap::new(),
             exit_code: None,
@@ -1675,6 +1691,7 @@ mod tests {
             image: "alpine:latest".to_string(),
             cpus: 1.0,
             memory_mib: 256,
+            disk_size_gb: None,
             privileged: None,
             labels: HashMap::new(),
             exit_code: None,
@@ -1706,6 +1723,7 @@ mod tests {
             image: "alpine:latest".to_string(),
             cpus: 1.0,
             memory_mib: 256,
+            disk_size_gb: None,
             privileged: None,
             labels: HashMap::new(),
             exit_code: None,
@@ -1786,6 +1804,7 @@ mod tests {
             image: "python:3.11".to_string(),
             cpus: 2.0,
             memory_mib: 512,
+            disk_size_gb: None,
             privileged: None,
             labels: HashMap::new(),
             exit_code: None,

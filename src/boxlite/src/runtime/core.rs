@@ -419,9 +419,11 @@ impl BoxliteRuntime {
     /// Get an existing box by name, or create a new one if it doesn't exist.
     ///
     /// Returns `(LiteBox, true)` if a new box was created, or `(LiteBox, false)`
-    /// if an existing box with the given name was found. When an existing box is
-    /// returned, each backend decides which requested options must be
-    /// compatible with the existing box.
+    /// if an existing box with the given name was found. Explicit denials
+    /// (including an empty list), port or IPv6 rules, and more than ten allows
+    /// require a matching reported policy. Reuse never rewrites that policy.
+    /// Cloud can return cached details for up to 10 seconds.
+    /// Other compatibility checks depend on the backend.
     pub async fn get_or_create(
         &self,
         options: CreateBoxOptions<impl Into<SecretBindings>>,

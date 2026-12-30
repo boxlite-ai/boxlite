@@ -144,7 +144,7 @@ export interface VolumeHandle {
    * @throws A native BoxLite error when the backend does not support volumes or
    * the volume cannot be created.
    */
-  create(name?: string): Promise<VolumeInfo>;
+  create(name?: string, backend?: string): Promise<VolumeInfo>;
   /**
    * Lists named volumes visible to this runtime.
    *
@@ -290,6 +290,7 @@ export interface JsNetworkSpec {
 export interface JsOutboundNetworkSpec {
   mode: "enabled" | "disabled";
   allowNet?: string[];
+  denyNet?: string[];
 }
 
 export interface JsInboundNetworkSpec {
@@ -488,6 +489,7 @@ export interface JsPublishedPort {
 export interface JsOutboundNetworkInfo {
   mode: "enabled" | "disabled";
   allowNet: string[];
+  denyNet?: string[];
 }
 
 export interface JsInboundNetworkInfo {
@@ -516,6 +518,7 @@ export interface JsBoxInfo {
   image: string;
   cpus: number;
   memoryMib: number;
+  diskSizeGb?: number;
   privileged?: boolean;
   vmm?: string;
   network: JsNetworkInfo | null;
@@ -724,10 +727,7 @@ export interface JsNetworkHandle {
     mode: "enabled" | "disabled";
     allowNet?: string[];
   }): Promise<void>;
-  updateOutbound(spec: {
-    mode: "enabled" | "disabled";
-    allowNet?: string[];
-  }): Promise<void>;
+  updateOutbound(spec: JsOutboundNetworkSpec): Promise<void>;
   /** Prepare a one-shot tunnel to a TCP service inside the box.
    * Invalid argument types throw synchronously at the native boundary. */
   tunnel(
@@ -817,6 +817,18 @@ export interface NativeBoxConnection {
 
 export type JsCloneOptions = Record<string, never>;
 
+export interface JsResizeOptions {
+  cpus?: number;
+  memoryMib?: number;
+  diskSizeGb?: number;
+}
+
+export interface JsBoxResources {
+  diskSizeGb: number;
+  memoryMib?: number;
+  cpus?: number;
+}
+
 export interface JsExportOptions {
   includeMemory?: boolean;
 }
@@ -826,6 +838,7 @@ export interface JsBox {
   readonly id: string;
   readonly name: string | null;
   info(): Promise<JsBoxInfo>;
+  resize(options?: JsResizeOptions | null): Promise<JsBoxResources>;
   executions(): JsExecutionsHandle;
   exec(
     command: string,
@@ -877,6 +890,9 @@ export interface JsGetOrCreateResult {
 export interface JsBoxlite {
   importBox(archivePath: string, name?: string | null): Promise<JsBox>;
   create(options: JsBoxOptions, name?: string | null): Promise<JsBox>;
+  /** Reuse keeps saved settings. Explicit denyNet, ports, IPv6 or more than
+   * ten allow rules require a matching reported outbound policy.
+   * Cloud can return cached details for up to 10 seconds. */
   getOrCreate(
     options: JsBoxOptions,
     name?: string | null,

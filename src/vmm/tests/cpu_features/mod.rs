@@ -392,7 +392,7 @@ fn host_compat_amd() -> Vec<X86CpuidEntry> {
         vendor(b"AuthenticAMD"),
         entry(1, [0x00a1_0f11, 0, 0x7efa_3203, 0x178b_fbff]),
         subleaf_entry(7, 0, [0, 0x219c_97a9, 0x0040_0004, 0x0000_0000]),
-        entry(0x8000_0001, [0, 0, 0x0040_0001, 0x2fd3_fbff]),
+        entry(0x8000_0001, [0, 0, 0x0040_0005, 0x2fd3_fbff]),
         subleaf_entry(0xd, 0, [0x0000_0007, 0x0000_0340, 0x0000_0340, 0x0000_0000]),
     ]
 }
@@ -850,4 +850,100 @@ fn snapshot_cpu_compat_checks_amd_ext_features_2_eax() {
             "{msg}"
         );
     }
+}
+
+#[test]
+fn check_nested_virtualization_with_probes_vendor_sysfs() {
+    use super::{Nesting, check_nested_virtualization_with};
+
+    let mut intel_vmx = intel();
+    intel_vmx[1].ecx |= 1 << 5;
+    let mut amd_svm = amd();
+    amd_svm[3].ecx |= 1 << 2;
+    amd_svm.push(entry(0x8000_000a, [1, 8, 0, 1]));
+
+    for val in ["Y\n", "1\n", "1"] {
+        let seen = std::cell::RefCell::new(String::new());
+        let res = check_nested_virtualization_with(&intel_vmx, |path| {
+            *seen.borrow_mut() = path.to_owned();
+            Ok(val.to_owned())
+        });
+        assert_eq!(res.unwrap(), Nesting::Vmx);
+        assert_eq!(
+            seen.borrow().as_str(),
+            "/sys/module/kvm_intel/parameters/nested"
+        );
+    }
+
+    let seen = std::cell::RefCell::new(String::new());
+    let res = check_nested_virtualization_with(&amd_svm, |path| {
+        *seen.borrow_mut() = path.to_owned();
+        Ok("1\n".to_owned())
+    });
+    assert_eq!(res.unwrap(), Nesting::Svm);
+    assert_eq!(
+        seen.borrow().as_str(),
+        "/sys/module/kvm_amd/parameters/nested"
+    );
+
+    for bad in [
+        Ok("N\n".to_owned()),
+        Ok("0\n".to_owned()),
+        Err(io::Error::from(io::ErrorKind::NotFound)),
+    ] {
+        let err = check_nested_virtualization_with(&intel_vmx, |_| bad).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    }
+}
+
+#[test]
+fn snapshot_cpu_compat_checks_amd_leaf_svm() {
+    const LEAF_SVM: u32 = 0x8000_000a;
+    let mut host = host_compat_amd();
+    host.push(entry(LEAF_SVM, [1, 8, 0, 0b101]));
+
+    // Matching and stricter subset/fewer ASIDs pass.
+    check_snapshot_vcpu_compat(0, &host, 1024, &host).unwrap();
+    let mut subset = host.clone();
+    let svm = subset.iter_mut().find(|e| e.leaf == LEAF_SVM).unwrap();
+    svm.ebx = 4;
+    svm.edx = 0b001;
+    check_snapshot_vcpu_compat(0, &subset, 1024, &host).unwrap();
+
+    // Missing EDX feature bit fails with Unsupported.
+    let mut bad_edx = host.clone();
+    bad_edx.iter_mut().find(|e| e.leaf == LEAF_SVM).unwrap().edx |= 0b10;
+    let err = check_snapshot_vcpu_compat(1, &bad_edx, 1024, &host).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    assert!(err.to_string().contains("leaf 0x8000000a"));
+    assert!(err.to_string().contains("EDX"));
+
+    // Snapshot EBX (ASIDs) exceeding host EBX fails with Unsupported.
+    let mut bad_ebx = host.clone();
+    bad_ebx.iter_mut().find(|e| e.leaf == LEAF_SVM).unwrap().ebx = 9;
+    let err = check_snapshot_vcpu_compat(2, &bad_ebx, 1024, &host).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    assert!(err.to_string().contains("leaf 0x8000000a"));
+    assert!(err.to_string().contains("EBX"));
+
+    // Host omits LEAF_SVM: zero passes, non-zero EBX or EDX fails.
+    let host_no_svm = host_compat_amd();
+    let mut snap_zero = host_no_svm.clone();
+    snap_zero.push(entry(LEAF_SVM, [0, 0, 0, 0]));
+    check_snapshot_vcpu_compat(0, &snap_zero, 1024, &host_no_svm).unwrap();
+
+    for [ebx, edx] in [[2, 0], [0, 1]] {
+        let mut snap = host_no_svm.clone();
+        snap.push(entry(LEAF_SVM, [1, ebx, 0, edx]));
+        let err = check_snapshot_vcpu_compat(0, &snap, 1024, &host_no_svm).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("leaf 0x8000000a"));
+    }
+
+    // Non-zero significant subleaf for LEAF_SVM fails with InvalidData.
+    let mut bad_sub = host.clone();
+    bad_sub.push(subleaf_entry(LEAF_SVM, 1, [0, 0, 0, 0]));
+    let err = check_snapshot_vcpu_compat(0, &bad_sub, 1024, &host).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("0x8000000a"));
 }

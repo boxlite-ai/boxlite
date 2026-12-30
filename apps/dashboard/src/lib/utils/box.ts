@@ -4,8 +4,14 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Box, BoxDesiredState, BoxState } from '@boxlite-ai/api-client'
+import { Box, BoxDesiredState, BoxState, type NetworkInfo, NetworkMode } from '@boxlite-ai/api-client'
 import { getBoxDisplayName, getBoxPublicId } from '../box-identity'
+
+export function outboundPolicyState(policy?: NetworkInfo['outbound']) {
+  if (policy?.mode === NetworkMode.DISABLED) return 'disabled'
+  if (policy?.mode !== NetworkMode.ENABLED) return 'unknown'
+  return policy.allow_net.length || policy.deny_net?.length ? 'restricted' : 'empty'
+}
 
 export function isStartable(box: Box): boolean {
   return box.state === BoxState.STOPPED

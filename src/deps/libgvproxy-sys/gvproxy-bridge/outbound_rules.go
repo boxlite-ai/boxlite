@@ -14,9 +14,6 @@ type compiledRules struct {
 type ruleSet []outboundRule
 
 func compileRules(list []string) (ruleSet, error) {
-	if len(list) > 64 {
-		return nil, fmt.Errorf("at most 64 rules per list")
-	}
 	rules := make(ruleSet, len(list))
 	for i, raw := range list {
 		rule, err := parseOutboundRule(raw)

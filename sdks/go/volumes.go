@@ -58,6 +58,12 @@ func (r *Runtime) Volumes() (*Volumes, error) {
 // name may be mounted in place of the volume's id; pass "" to let the server
 // name the volume after its id.
 func (v *Volumes) Create(ctx context.Context, name string) (*VolumeInfo, error) {
+	return v.CreateWithBackend(ctx, name, "")
+}
+
+// CreateWithBackend creates a volume with an optional storage backend
+// (`"standard"` or `"performance"`). Pass "" to use the server default.
+func (v *Volumes) CreateWithBackend(ctx context.Context, name string, backend string) (*VolumeInfo, error) {
 	if v == nil {
 		return nil, closedVolumesError()
 	}
@@ -76,9 +82,14 @@ func (v *Volumes) Create(ctx context.Context, name string) (*VolumeInfo, error) 
 		cName = toCString(name)
 		defer C.free(unsafe.Pointer(cName))
 	}
+	var cBackend *C.char
+	if backend != "" {
+		cBackend = toCString(backend)
+		defer C.free(unsafe.Pointer(cBackend))
+	}
 
 	var cerr C.CBoxliteError
-	code := C.boxlite_volume_create(v.handle, cName, C.cbVolumeCreate(), handleToPtr(h), &cerr)
+	code := C.boxlite_volume_create_with_backend(v.handle, cName, cBackend, C.cbVolumeCreate(), handleToPtr(h), &cerr)
 	v.mu.RUnlock()
 	if code != C.Ok {
 		deleteHandleForDispatch(h)

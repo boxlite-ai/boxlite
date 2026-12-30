@@ -306,6 +306,7 @@ const box = new SimpleBox({
     outbound: {
       mode: 'enabled',
       allowNet: ['api.openai.com'],
+      denyNet: ['api.openai.com:80'], // Denials win. Pass [] on update to clear.
     },
     inbound: {
       mode: 'disabled',

@@ -120,9 +120,11 @@ impl Vm<boxlite_hypervisor::KvmVm> {
     /// sharing read-only file pages across VMs and isolating guest writes via
     /// copy-on-write without modifying the snapshot file). `memory_path` must
     /// be a regular file whose length matches the snapshot header's `ram_len`
-    /// plus any plugged virtio-mem blocks in V3 or V4 snapshots. Any virtio-mem
-    /// device in the snapshot is restored automatically with its original
-    /// hotplug window and plugged blocks (loaded into private anonymous slots).
+    /// plus any plugged virtio-mem blocks in V3, V4, or V5 snapshots. Any
+    /// virtio-mem device in the snapshot is restored automatically with its
+    /// original hotplug window and plugged blocks (loaded into private
+    /// anonymous slots). V5 snapshots also carry per-vCPU nested KVM state;
+    /// `config.nested_virtualization` must match the snapshot's nesting mode.
     /// Because boot RAM pages are faulted on demand rather than pre-read, underlying
     /// I/O errors during later page faults occur at access time instead of
     /// being returned by `Vm::from_state`. The backing inode must not be
@@ -358,12 +360,13 @@ impl<H: HostVm> Vm<H> {
             .as_ref()
             .map(crate::hotplug::RestoredHotplug::window);
         let mut virtio_mem = None;
+        let nesting = machine.nesting();
         let mut vm = Self::with_ram(
             ram,
             machine.granted,
             create,
             true,
-            Nesting::Disabled,
+            nesting,
             VirtioWorkers::new,
             |chipset, ctx, host_vm| {
                 virtio_mem = devices(chipset, ctx, host_vm, hotplug_window)?;

@@ -54,9 +54,16 @@ impl JsVolumeHandle {
     /// `name` is optional and can be mounted in place of the volume's id. The
     /// server names the volume after its id when omitted.
     #[napi]
-    pub async fn create(&self, name: Option<String>) -> Result<JsVolumeInfo> {
+    pub async fn create(
+        &self,
+        name: Option<String>,
+        backend: Option<String>,
+    ) -> Result<JsVolumeInfo> {
         let handle = Arc::clone(&self.handle);
-        let info = handle.create(name.as_deref()).await.map_err(map_err)?;
+        let info = handle
+            .create_with_backend(name.as_deref(), backend.as_deref())
+            .await
+            .map_err(map_err)?;
         Ok(JsVolumeInfo::from(&info))
     }
 

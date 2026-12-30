@@ -1471,7 +1471,7 @@ func TestStartReturnsFilestorePreparationFailureBeforeBoxLookup(t *testing.T) {
 		"volumes": `[{"volumeId":"vol-a","mountPath":"/data","filestore":{"instance":"ml-scratch","server":"10.0.0.8","export":"/vol2"}}]`,
 	}
 
-	_, err := c.Start(context.Background(), "abc123def456", nil, metadata)
+	_, err := c.Start(context.Background(), "abc123def456", dto.StartBoxOptions{Metadata: metadata})
 	if err == nil || !strings.Contains(err.Error(), "mount target mismatch") {
 		t.Fatalf("Start returned %v, want the Filestore target mismatch", err)
 	}
@@ -1502,7 +1502,7 @@ func TestStartRejectsRecordedFilestoreWithoutReference(t *testing.T) {
 		"volumes": `[{"volumeId":"vol-a","mountPath":"/data"}]`,
 	}
 
-	_, err := c.Start(context.Background(), "abc123def456", nil, metadata)
+	_, err := c.Start(context.Background(), "abc123def456", dto.StartBoxOptions{Metadata: metadata})
 	if err == nil || !strings.Contains(err.Error(), "FILESTORE_VOLUME_REFERENCE_MISSING") {
 		t.Fatalf("Start returned %v, want a missing Filestore reference error", err)
 	}
@@ -1535,7 +1535,7 @@ func TestStartRejectsUnreadableVolumeMountRecord(t *testing.T) {
 		"volumes": `[{"volumeId":"vol-a","mountPath":"/data"}]`,
 	}
 
-	_, err := c.Start(context.Background(), boxID, nil, metadata)
+	_, err := c.Start(context.Background(), boxID, dto.StartBoxOptions{Metadata: metadata})
 	if err == nil || !strings.Contains(err.Error(), "FILESTORE_VOLUME_RECORD_UNREADABLE") {
 		t.Fatalf("Start returned %v, want an unreadable volume record error", err)
 	}
@@ -1561,7 +1561,7 @@ func TestStartPreservesObjectStorageMountFallback(t *testing.T) {
 		"volumes": `[{"volumeId":"vol-object","mountPath":"/data"}]`,
 	}
 
-	_, err := c.Start(context.Background(), "abc123def456", nil, metadata)
+	_, err := c.Start(context.Background(), "abc123def456", dto.StartBoxOptions{Metadata: metadata})
 	if err == nil || strings.Contains(err.Error(), "injected object-storage preparation failure") {
 		t.Fatalf("Start returned %v, want native lookup after the object-storage fallback", err)
 	}

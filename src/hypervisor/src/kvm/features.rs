@@ -19,6 +19,11 @@ const MSR_IA32_FEAT_CTL: u32 = 0x3a;
 const MSR_IA32_TSC_ADJUST: u32 = 0x3b;
 const MSR_MTRR_CAP: u32 = 0xfe;
 const MSR_IA32_PERF_CAPABILITIES: u32 = 0x345;
+const MSR_IA32_VMX_BASIC: u32 = 0x480;
+const MSR_IA32_VMX_MISC: u32 = 0x485;
+const MSR_IA32_VMX_TRUE_PINBASED_CTLS: u32 = 0x48d;
+// Upper bound covering BASIC..=VMFUNC plus PROCBASED_CTLS3 (0x492) and EXIT_CTLS2 (0x493).
+const MSR_IA32_VMX_EXIT_CTLS2: u32 = 0x493;
 const MSR_IA32_RTIT_CTL: u32 = 0x570;
 pub(super) const MSR_IA32_TSC_DEADLINE: u32 = 0x6e0;
 const MSR_IA32_DEBUGCTLMSR: u32 = 0x1d9;
@@ -26,6 +31,19 @@ const MSR_IA32_XSS: u32 = 0xda0;
 const MSR_KVM_ASYNC_PF_EN: u32 = 0x4b56_4d02;
 const MSR_KVM_ASYNC_PF_INT: u32 = 0x4b56_4d06;
 const SGX_LC_MSRS: &[u32] = &[0x8c, 0x8d, 0x8e, 0x8f];
+
+const CPUID_LEAF_FEATURES: u32 = 1;
+const CPUID_LEAF_EXT_FEATURES: u32 = 0x8000_0001;
+const CPUID_FEAT_ECX_VMX: u32 = 1 << 5;
+const CPUID_EXT_ECX_SVM: u32 = 1 << 2;
+
+/// Nested virtualization architecture advertised by guest CPUID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CpuidNesting {
+    None,
+    Vmx,
+    Svm,
+}
 
 // Linux x86_64 _IOWR(KVMIO, 0x02, struct kvm_msr_list).
 const KVM_GET_MSR_INDEX_LIST: libc::c_ulong = 0xc004_ae02;
@@ -144,6 +162,7 @@ pub(super) fn validate_restore_msrs(
     }
     if let Some(entry) = entries.iter().find(|entry| match entry.index {
         MSR_IA32_PERF_CAPABILITIES => !cpuid_supports_perf_capabilities(cpuid),
+        MSR_IA32_VMX_BASIC..=MSR_IA32_VMX_EXIT_CTLS2 => !cpuid_supports_vmx(cpuid),
         index => SGX_LC_MSRS.contains(&index) && !cpuid_supports_sgx_lc(cpuid),
     }) {
         return Err(io::Error::new(
@@ -181,7 +200,9 @@ pub(super) struct RestoreMsrPlan {
 
 pub(super) fn order_msrs_for_restore(entries: &[kvm_msr_entry]) -> RestoreMsrPlan {
     let mut plan = RestoreMsrPlan::default();
+    let mut vmx_true_pinbased = Vec::new();
     let mut ordinary = Vec::new();
+    let mut vmx_misc = Vec::new();
     let mut feature_controls = Vec::new();
     let mut deadlines = Vec::new();
     let mut trace_controls = Vec::new();
@@ -192,6 +213,9 @@ pub(super) fn order_msrs_for_restore(entries: &[kvm_msr_entry]) -> RestoreMsrPla
             // PERF_CAPABILITIES can refresh the masks used to validate PMU MSRs.
             MSR_IA32_PERF_CAPABILITIES => plan.after_tsc.push(entry),
             MSR_KVM_ASYNC_PF_INT => plan.after_tsc.push(entry),
+            // VMX_MISC validation depends on pinbased_ctls_high.
+            MSR_IA32_VMX_TRUE_PINBASED_CTLS => vmx_true_pinbased.push(entry),
+            MSR_IA32_VMX_MISC => vmx_misc.push(entry),
             // The interrupt vector must be installed before the enable bit.
             MSR_KVM_ASYNC_PF_EN => ordinary.push(entry),
             MSR_IA32_FEAT_CTL => feature_controls.push(entry),
@@ -200,7 +224,9 @@ pub(super) fn order_msrs_for_restore(entries: &[kvm_msr_entry]) -> RestoreMsrPla
             _ => ordinary.push(entry),
         }
     }
+    plan.after_tsc.extend(vmx_true_pinbased);
     plan.after_tsc.extend(ordinary);
+    plan.after_tsc.extend(vmx_misc);
     plan.after_tsc.extend(feature_controls);
     plan.after_tsc.extend(deadlines);
     plan.after_tsc.extend(trace_controls);
@@ -405,6 +431,28 @@ pub(super) fn validate_snapshot_cpuid_features(entries: &[kvm_cpuid_entry2]) -> 
         ));
     }
     Ok(())
+}
+
+fn cpuid_supports_vmx(cpuid: &[kvm_cpuid_entry2]) -> bool {
+    cpuid_leaf_subleaf0(cpuid, CPUID_LEAF_FEATURES)
+        .is_some_and(|entry| entry.ecx & CPUID_FEAT_ECX_VMX != 0)
+}
+
+fn cpuid_supports_svm(cpuid: &[kvm_cpuid_entry2]) -> bool {
+    cpuid_leaf_subleaf0(cpuid, CPUID_LEAF_EXT_FEATURES)
+        .is_some_and(|entry| entry.ecx & CPUID_EXT_ECX_SVM != 0)
+}
+
+pub(super) fn cpuid_nesting(cpuid: &[kvm_cpuid_entry2]) -> io::Result<CpuidNesting> {
+    match (cpuid_supports_vmx(cpuid), cpuid_supports_svm(cpuid)) {
+        (false, false) => Ok(CpuidNesting::None),
+        (true, false) => Ok(CpuidNesting::Vmx),
+        (false, true) => Ok(CpuidNesting::Svm),
+        (true, true) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "CPUID cannot advertise both VMX and SVM",
+        )),
+    }
 }
 
 fn cpuid_supports_sgx_lc(cpuid: &[kvm_cpuid_entry2]) -> bool {
@@ -820,6 +868,85 @@ mod tests {
         assert!(plan.before_tsc.is_empty());
         assert!(plan.tsc.is_none());
         assert!(plan.after_tsc.is_empty());
+    }
+
+    #[test]
+    fn cpuid_nesting_detects_vmx_svm_and_rejects_both() {
+        let vmx = kvm_cpuid_entry2 {
+            function: CPUID_LEAF_FEATURES,
+            ecx: CPUID_FEAT_ECX_VMX,
+            ..Default::default()
+        };
+        let svm = kvm_cpuid_entry2 {
+            function: CPUID_LEAF_EXT_FEATURES,
+            ecx: CPUID_EXT_ECX_SVM,
+            ..Default::default()
+        };
+        assert_eq!(cpuid_nesting(&[]).unwrap(), CpuidNesting::None);
+        assert_eq!(cpuid_nesting(&[vmx]).unwrap(), CpuidNesting::Vmx);
+        assert_eq!(cpuid_nesting(&[svm]).unwrap(), CpuidNesting::Svm);
+        assert_eq!(
+            cpuid_nesting(&[vmx, svm]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn restore_rejects_vmx_msrs_without_vmx_cpuid() {
+        let vmx_cpuid = [kvm_cpuid_entry2 {
+            function: CPUID_LEAF_FEATURES,
+            ecx: CPUID_FEAT_ECX_VMX,
+            ..Default::default()
+        }];
+        let svm_cpuid = [kvm_cpuid_entry2 {
+            function: CPUID_LEAF_EXT_FEATURES,
+            ecx: CPUID_EXT_ECX_SVM,
+            ..Default::default()
+        }];
+        for index in MSR_IA32_VMX_BASIC..=MSR_IA32_VMX_EXIT_CTLS2 {
+            let msrs = [kvm_msr_entry {
+                index,
+                ..Default::default()
+            }];
+            assert!(validate_restore_msrs(&msrs, &vmx_cpuid).is_ok());
+            assert_eq!(
+                validate_restore_msrs(&msrs, &[]).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "VMX MSR {index:#x} without CPUID"
+            );
+            assert_eq!(
+                validate_restore_msrs(&msrs, &svm_cpuid).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "VMX MSR {index:#x} with SVM-only CPUID"
+            );
+        }
+        for adjacent in [MSR_IA32_VMX_BASIC - 1, MSR_IA32_VMX_EXIT_CTLS2 + 1] {
+            let msrs = [kvm_msr_entry {
+                index: adjacent,
+                ..Default::default()
+            }];
+            assert!(validate_restore_msrs(&msrs, &[]).is_ok());
+        }
+    }
+
+    #[test]
+    fn restore_orders_vmx_true_pinbased_ctls_before_vmx_misc() {
+        let entries = [
+            MSR_IA32_FEAT_CTL,
+            MSR_IA32_VMX_MISC,
+            MSR_IA32_VMX_BASIC,
+            MSR_IA32_VMX_TRUE_PINBASED_CTLS,
+        ]
+        .map(|index| kvm_msr_entry {
+            index,
+            ..Default::default()
+        });
+        let plan = order_msrs_for_restore(&entries);
+        let indices: Vec<_> = plan.after_tsc.iter().map(|entry| entry.index).collect();
+        let pos = |idx| indices.iter().position(|&x| x == idx).unwrap();
+        assert!(pos(MSR_IA32_VMX_TRUE_PINBASED_CTLS) < pos(MSR_IA32_VMX_MISC));
+        assert!(pos(MSR_IA32_VMX_BASIC) < pos(MSR_IA32_VMX_MISC));
+        assert!(pos(MSR_IA32_VMX_MISC) < pos(MSR_IA32_FEAT_CTL));
     }
 
     #[test]

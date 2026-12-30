@@ -4,6 +4,56 @@ One runner service manages many BoxLite VMs and exposes their lifecycle, executi
 
 # BoxLite Runner
 
+## Extended outbound startup and shutdown
+
+A v2 Runner checks ownership and acknowledges an extended CREATE or START
+before entering the runtime. A duplicate delivery joins the active attempt or
+retries its cached result. Each success report checks the native ID, start time
+and saved policy again, even if the guest has already exited.
+
+START accepts a stopped Box or a configured Box awaiting its first start.
+Full memory imports enter the configured state. Both paths require the
+saved policy to match the assigned job before starting the Box.
+
+The delivery timestamp bounds the claim. A successful acknowledgement
+supplies the reporting timestamp, while execution uses the validated job
+payload. A missing or malformed acknowledgement time keeps the delivery
+deadline, including for cached failures.
+
+Both windows allow ten minutes less five seconds for clock skew. Without a
+valid delivery time the Runner skips the claim. A repeated delivery cannot
+extend a cached result's deadline.
+
+Before execution, an assignment read can retry once after a transport error,
+HTTP 429 or a server error. During reporting the same errors use the existing
+report backoff until the original deadline. Each attempt verifies ownership
+and the saved instance before sending success, without repeating CREATE or START.
+
+The Runner checks live IPv6 readiness before launch. To report an observed
+startup, it reads the assignment with the capabilities used to claim it.
+Losing the route after launch still permits reporting that result.
+
+A local database error permits one more read. A changed assignment, replaced
+instance or expired deadline prevents a stale success report.
+
+A restart loses the in-memory evidence. Recovery reports `extended startup failed`
+for an acknowledged attempt whose outcome it cannot prove, even with a full
+job cache. Inspect the Box before retrying because a failed job can leave a
+running guest.
+
+On startup the Runner sends its current capabilities with every job page
+and detail read. A Runner with extended outbound support can still read its
+assigned checkpoint imports while the IPv6 route is down. It checks the
+route again before native restore and reports failure if IPv6 is still
+unavailable. New IPv6 imports require a live dual-stack advertisement.
+
+Operators can disable outbound after route loss, including when the saved
+deny list contains IPv6 rules.
+
+The Runner uses its regular shutdown sequence. A policy read holds the Go
+runtime handle until native submission returns and releases it before waiting
+for the callback. A read after closure returns an error.
+
 ## Agent turns and event streams
 
 Create an agent with an authenticated `POST /v1/boxes/{boxId}/agents` and
@@ -999,7 +1049,10 @@ Run the focused handler tests with
 [`pkg/api/controllers/boxlite_metrics.go`](pkg/api/controllers/boxlite_metrics.go):
 CPU %, memory and root disk usage and totals, exec counts (`commands_executed_total`,
 `exec_errors_total`), bytes shipped over `/attach`, VM create + boot
-durations, and network counters. Unavailable readings are reported as `0`.
+durations, and network counters. Unavailable readings are reported as `0`; all
+resource and network counter keys are always emitted in JSON (including `0`) so
+REST clients can read zero baselines without treating them as `null`/`None`,
+while `create_duration_ms` and `boot_duration_ms` are omitted when zero.
 A Box that is not running returns `409`. All values come from
 `r.Boxlite.BoxMetrics(ctx, boxId)` and are not aggregated by the runner.
 
@@ -1432,19 +1485,23 @@ request cancellation with `context.WithoutCancel`, so returning 202 does not can
 The direct job cache defaults to a 300-second TTL and 2,048 entries; set
 `DIRECT_CREATE_JOB_CACHE_CAPACITY` (1–2048) to override the capacity. Registration is atomic
 under concurrency, running work never expires, and completed entries are evicted under TTL or
-capacity pressure. A running duplicate does not execute again. A completed duplicate whose
-callback was confirmed does nothing; if confirmation failed, it retries only the saved
-status/result/error callback. Entries do not retain the job or its secret payload. A full
-cache with no evictable completed entry rejects new direct work with 503. This is
-process-local duplicate suppression, not persistent execution storage: after a restart the
-existing `IN_PROGRESS` ListJobs replay and runtime GetOrCreate remain the recovery
-mechanism, and the PENDING poller still enters through the ordinary Executor path. The
-startup replay registers through the same cache, and the HTTP listener binds before the
-replay begins, so a dispatch the intake accepted during startup is never re-executed or
-secret-killed by the replay; a replayed job the intake never saw runs through the ordinary
-Executor path. Once shutdown has begun the route answers 503 without registering the job,
-because the HTTP listener outlives the poller's intake and a direct request must not start
-native work while the runtime is going down.
+capacity pressure. A full cache with no evictable completed entry rejects new direct work with 503.
+
+The Runner ignores duplicates of running jobs and completed jobs with confirmed callbacks.
+If confirmation failed, it retries only the saved status/result/error callback.
+The process-local cache retains neither the job nor its secret payload.
+
+At startup the HTTP listener binds before job recovery begins. Both paths
+register through the same cache. On each `GET /jobs` page the Runner declares
+its current capabilities. The API returns resize jobs only to Runners with
+`box-resize` and mount jobs only to those with `runtime-mounts`.
+
+Ordinary creates can replay through
+`runtime.GetOrCreate` after a restart.
+
+[Extended startups](#extended-outbound-startup-and-shutdown) require a fresh
+acknowledgement to execute and fail on recovery without a cached result.
+The route returns 503 when intake stops, even while the listener is still up.
 
 #### Secret credentials on CREATE_BOX
 
@@ -1980,7 +2037,7 @@ scripts/build/fix-go-symbols.sh target/debug/libboxlite.a
 
 ## CPU allocations
 
-Create and recovery requests accept `cpuQuota` as a number of cores from `0.125` to `16`, in increments of `0.001`.
+Create and recovery requests accept `cpuQuota` as a number of cores of at least `0.125`, in increments of `0.001`. The Runner sets no upper bound; the organization quota and the runtime's technical ceiling apply.
 Omission retains the one-core default; explicit zero, non-finite values, and excess precision are rejected.
 The HTTP and v2 job paths preserve the number through the Go SDK; recovery validates it before destroying the old Box.
 On Linux the runtime attempts to cap total host CPU time on each launch, including the one-core default. Fractional allocations round up the guest vCPU count.

@@ -377,13 +377,7 @@ impl NetworkBackend for GvproxyBackend {
         config: &crate::runtime::options::OutboundNetworkConfig,
     ) -> BoxliteResult<()> {
         config.validate()?;
-        let body =
-            serde_json::to_string(config).map_err(|e| BoxliteError::Internal(e.to_string()))?;
-        if body.len() > 64 * 1024 {
-            return Err(BoxliteError::InvalidArgument(
-                "outbound policy exceeds 64 KiB".into(),
-            ));
-        }
+        let body = config.wire_body()?;
         let mut unconfirmed = false;
         let result = Self::exchange(
             &self.control_socket_path,
@@ -400,11 +394,14 @@ impl NetworkBackend for GvproxyBackend {
             struct Installed {
                 mode: crate::runtime::options::NetworkMode,
                 allow_net: Vec<String>,
+                #[serde(default, deserialize_with = "crate::runtime::options::present_rules")]
+                deny_net: Option<Vec<String>>,
             }
             if let Ok((200, body)) = self.request(Method::GET, "/network/outbound", None).await
                 && let Ok(installed) = serde_json::from_str::<Installed>(&body)
                 && installed.mode == config.mode
                 && installed.allow_net == config.allow_net
+                && installed.deny_net.as_deref() == config.installed_denies()
             {
                 return Ok(());
             }
@@ -747,7 +744,7 @@ mod tests {
         let config = NetworkBackendConfig {
             outbound_disabled: false,
             socket_path: PathBuf::from("/tmp/bl-box/net.sock"),
-            allow_net: vec!["example.com".to_string()],
+            allow_net: vec!["example.com".to_string()].into(),
             secrets: Vec::new(),
             ca_dir: PathBuf::from("/tmp/bl-box/does-not-exist"),
             rate_limit: Default::default(),
@@ -829,7 +826,7 @@ mod tests {
         let config = NetworkBackendConfig {
             outbound_disabled: false,
             socket_path: net_sock.clone(),
-            allow_net: Vec::new(),
+            allow_net: Default::default(),
             secrets: Vec::new(),
             ca_dir: dir.path().to_path_buf(),
             rate_limit: Default::default(),
@@ -930,7 +927,7 @@ mod tests {
         let config = NetworkBackendConfig {
             outbound_disabled: false,
             socket_path: PathBuf::from("/tmp/bl-box/net.sock"),
-            allow_net: Vec::new(),
+            allow_net: Default::default(),
             secrets: vec![test_secret()],
             ca_dir: ca_dir.path().to_path_buf(),
             rate_limit: Default::default(),
@@ -963,7 +960,7 @@ mod tests {
         let config = NetworkBackendConfig {
             outbound_disabled: false,
             socket_path: PathBuf::from("/tmp/bl-box/net.sock"),
-            allow_net: Vec::new(),
+            allow_net: Default::default(),
             secrets: vec![test_secret()],
             ca_dir,
             rate_limit: Default::default(),
@@ -1477,11 +1474,86 @@ mod tests {
     async fn outbound_lost_put_reply_requires_one_matching_read() {
         use crate::runtime::options::OutboundNetworkConfig;
         let empty = OutboundNetworkConfig::default();
+        let denied = OutboundNetworkConfig {
+            deny_net: Some(vec!["a.test:80".into(), "b.test".into()]),
+            ..Default::default()
+        };
+        let clear = OutboundNetworkConfig {
+            deny_net: Some(vec![]),
+            ..Default::default()
+        };
+        let port = OutboundNetworkConfig {
+            allow_net: vec!["a.test:80".into()],
+            ..Default::default()
+        };
         let ordered = OutboundNetworkConfig {
             allow_net: vec!["a.example.com".into(), "b.example.com".into()],
             ..Default::default()
         };
         for (policy, reject, status, body, confirmed) in [
+            (
+                &denied,
+                false,
+                200,
+                r#"{"mode":"enabled","allow_net":[],"deny_net":["a.test:80","b.test"]}"#,
+                true,
+            ),
+            (
+                &denied,
+                false,
+                200,
+                r#"{"mode":"enabled","allow_net":[],"deny_net":["b.test","a.test:80"]}"#,
+                false,
+            ),
+            (
+                &denied,
+                false,
+                200,
+                r#"{"mode":"enabled","allow_net":[]}"#,
+                false,
+            ),
+            (
+                &empty,
+                false,
+                200,
+                r#"{"mode":"enabled","allow_net":[],"deny_net":null}"#,
+                false,
+            ),
+            (
+                &empty,
+                false,
+                200,
+                r#"{"mode":"enabled","allow_net":[],"deny_net":[]}"#,
+                false,
+            ),
+            (
+                &clear,
+                false,
+                200,
+                r#"{"mode":"enabled","allow_net":[]}"#,
+                false,
+            ),
+            (
+                &clear,
+                false,
+                200,
+                r#"{"mode":"enabled","allow_net":[],"deny_net":[]}"#,
+                true,
+            ),
+            (
+                &port,
+                false,
+                200,
+                r#"{"mode":"enabled","allow_net":["a.test:80"]}"#,
+                false,
+            ),
+            (
+                &port,
+                false,
+                200,
+                r#"{"mode":"enabled","allow_net":["a.test:80"],"deny_net":[]}"#,
+                true,
+            ),
             (
                 &ordered,
                 false,
@@ -1752,7 +1824,7 @@ mod tests {
         let config = NetworkBackendConfig {
             outbound_disabled: false,
             socket_path: net_sock,
-            allow_net: Vec::new(),
+            allow_net: Default::default(),
             secrets: Vec::new(),
             ca_dir: dir.path().to_path_buf(),
             rate_limit: Default::default(),
@@ -1803,7 +1875,7 @@ mod tests {
         let config = NetworkBackendConfig {
             outbound_disabled: false,
             socket_path: net_sock,
-            allow_net: Vec::new(),
+            allow_net: Default::default(),
             secrets: Vec::new(),
             ca_dir: dir.path().to_path_buf(),
             rate_limit: Default::default(),
@@ -1852,7 +1924,7 @@ mod tests {
         let config = NetworkBackendConfig {
             outbound_disabled: false,
             socket_path: net_sock,
-            allow_net: Vec::new(),
+            allow_net: Default::default(),
             secrets: Vec::new(),
             ca_dir: dir.path().to_path_buf(),
             rate_limit: Default::default(),
@@ -1897,7 +1969,7 @@ mod tests {
         let config = NetworkBackendConfig {
             outbound_disabled: false,
             socket_path: net_sock.clone(),
-            allow_net: Vec::new(),
+            allow_net: Default::default(),
             secrets: Vec::new(),
             ca_dir: dir.path().to_path_buf(),
             rate_limit: Default::default(),
@@ -1959,7 +2031,7 @@ mod tests {
         let config = NetworkBackendConfig {
             outbound_disabled: false,
             socket_path: net_sock.clone(),
-            allow_net: Vec::new(),
+            allow_net: Default::default(),
             secrets: Vec::new(),
             ca_dir: dir.path().to_path_buf(),
             rate_limit: Default::default(),

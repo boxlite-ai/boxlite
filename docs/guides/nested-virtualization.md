@@ -11,9 +11,18 @@ BoxLite returns `Unsupported` instead of falling back to software emulation or
 starting without the feature.
 
 For the [Native VMM](native-vmm.md#nested-kvm), select `--vmm native`
-(`advanced.vmm`) and enable the custom-kernel feature as well. Use a Linux x86_64 host, a disk root and an ELF
-kernel with the matching KVM driver built in. Native boxes with nesting enabled
-cannot export memory snapshots.
+(`advanced.vmm`) on a Linux x86_64 host using the embedded ELF kernel and
+initramfs (or enable the custom-kernel feature to override the kernel via
+`advanced.kernel`), with KVM and the matching vendor driver built into the
+guest kernel. On Linux x86_64, Native boxes
+with nesting enabled support full memory snapshot export, import, and restore
+(including jailed restore on cgroup v2) using V5 snapshots carrying per-vCPU
+VMX/SVM state via `KVM_GET_NESTED_STATE` / `KVM_SET_NESTED_STATE`. The target
+host must enable matching-vendor nested KVM and expose sufficient
+`KVM_CAP_NESTED_STATE` capacity; snapshots advertising VMX/SVM without
+`nested_state` fail closed, and `ExperimentalFeature::NestedVirtualization`,
+REST runtime, and `ArchiveImportPolicy::UntrustedRemote` restrictions remain
+enforced.
 
 Enable only this capability for every process that creates, starts, or restarts
 the box:

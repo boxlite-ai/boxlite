@@ -196,7 +196,7 @@ impl VmmKind {
                 "full memory checkpoint {action} is not enabled on this platform"
             ))
         })?;
-        if nested_virtualization {
+        if nested_virtualization && !caps.nested_virtualization {
             return Err(BoxliteError::Unsupported(format!(
                 "full memory checkpoint {action} does not support nested virtualization"
             )));

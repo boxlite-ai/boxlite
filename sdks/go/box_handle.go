@@ -8,6 +8,7 @@ import (
 	"context"
 	"runtime/cgo"
 	"sync"
+	"unsafe"
 )
 
 // errBoxClosed is returned by every Box method once Close has released the
@@ -75,6 +76,12 @@ func (b *Box) Name() string {
 
 // Start starts (or restarts) the box.
 func (b *Box) Start(ctx context.Context) error {
+	return b.start(ctx, func(handle *C.CBoxHandle, data unsafe.Pointer, err *C.CBoxliteError) C.enum_BoxliteErrorCode {
+		return C.boxlite_start_box(handle, C.cbStartBox(), data, err)
+	})
+}
+
+func (b *Box) start(ctx context.Context, submit func(*C.CBoxHandle, unsafe.Pointer, *C.CBoxliteError) C.enum_BoxliteErrorCode) error {
 	handle, unlock, err := b.acquire()
 	if err != nil {
 		return err
@@ -86,7 +93,7 @@ func (b *Box) Start(ctx context.Context) error {
 	h := registerHandleForDispatch(cgo.NewHandle(ch))
 
 	var cerr C.CBoxliteError
-	code := C.boxlite_start_box(handle, C.cbStartBox(), handleToPtr(h), &cerr)
+	code := submit(handle, handleToPtr(h), &cerr)
 	unlock()
 	if code != C.Ok {
 		deleteHandleForDispatch(h)

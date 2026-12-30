@@ -996,6 +996,17 @@ impl RuntimeImpl {
         expected_epoch: u64,
     ) -> BoxliteResult<Option<(LiteBox, bool)>> {
         Self::check_options_compatibility(requested, &config)?;
+        let policy = requested.outbound_config();
+        if policy.requires_reuse_check()
+            && !BoxInfo::new(&config, &state)
+                .network
+                .is_some_and(|network| policy.matches_saved_policy(&network.outbound))
+        {
+            return Err(BoxliteError::Unsupported(format!(
+                "cannot verify outbound policy for existing box {:?}",
+                config.name.as_deref().unwrap_or_else(|| config.id.as_str())
+            )));
+        }
         let Some((box_impl, _)) =
             self.try_get_or_create_box_impl_if_epoch(config, state, expected_epoch)
         else {
@@ -1006,8 +1017,7 @@ impl RuntimeImpl {
 
     /// Reject reuse when the request disagrees with the box's stored options.
     ///
-    /// Only the capability policy is compared: silently adopting a box whose
-    /// privileges differ from the request is the case that matters for safety.
+    /// Outbound reuse also depends on the current policy in BoxState.
     fn check_options_compatibility(
         requested: &BoxOptions,
         actual: &BoxConfig,
@@ -2434,12 +2444,16 @@ impl RuntimeImpl {
         // Create config with defaults + user options. Socket paths are NOT
         // stored — they derive from (box_home, id) at point of use via
         // BoxConfig::sockets(), so they can never go stale.
+        // Preserve an explicit empty list through both named reuse checks.
+        // Only newly stored port and IPv6 allows need an empty marker.
+        let mut stored = options.clone();
+        stored.deny_net = options.outbound_config().for_storage().deny_net;
         let config = BoxConfig {
             id: box_id,
             name,
             created_at: now,
             container,
-            options: options.clone(),
+            options: stored,
             engine_kind: options.advanced.vmm.unwrap_or_default(),
             box_home,
         };
@@ -3673,14 +3687,22 @@ impl super::images::ImageBackend for LocalRuntime {
 // retaining an async shutdown check on the caller thread.
 #[async_trait::async_trait]
 impl super::volumes::VolumeBackend for LocalRuntime {
-    async fn create_volume(&self, name: Option<&str>) -> BoxliteResult<crate::volumes::VolumeInfo> {
+    async fn create_volume(
+        &self,
+        options: super::volumes::VolumeOptions<'_>,
+    ) -> BoxliteResult<crate::volumes::VolumeInfo> {
+        if let Some(backend) = options.storage_backend {
+            return Err(BoxliteError::Unsupported(format!(
+                "storage_backend ({backend}) is only supported by remote runtimes"
+            )));
+        }
         if self.0.shutdown_token.is_cancelled() {
             return Err(BoxliteError::Stopped(
                 "Cannot create volume: runtime is shut down".into(),
             ));
         }
         let store = self.0.local_volume_store.clone();
-        let name = name.map(str::to_owned);
+        let name = options.name.map(str::to_owned);
         tokio::task::spawn_blocking(move || store.create(name.as_deref()))
             .await
             .map_err(|error| {
@@ -3760,7 +3782,7 @@ mod tests {
     use crate::runtime::backend::RuntimeBackend;
     use crate::runtime::images::ImageBackend;
     use crate::runtime::options::{RootfsSpec, VolumeSpec};
-    use crate::runtime::volumes::VolumeBackend;
+    use crate::runtime::volumes::{VolumeBackend, VolumeOptions};
     use crate::vmm::guest_binary::GuestBinary;
     use tempfile::TempDir;
 
@@ -4097,6 +4119,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn named_reuse_checks_current_outbound_policy_without_replacing_it() {
+        use crate::{NetworkSpec, OutboundNetworkConfig};
+
+        let (runtime, _dir) = create_test_runtime();
+        let local = LocalRuntime(Arc::clone(&runtime));
+        let mut config = test_box_config_in_layout(false, &runtime);
+        config.name = Some("worker".into());
+        let mut state = BoxState::new();
+        state.outbound_policy = Some(OutboundNetworkConfig {
+            mode: crate::NetworkMode::Enabled,
+            deny_net: Some(vec!["blocked.example".into()]),
+            ..Default::default()
+        });
+        runtime.box_manager.add_box(&config, &state).unwrap();
+        let reuse = |allow_net, deny_net| {
+            RuntimeBackend::get_or_create(
+                &local,
+                BoxOptions {
+                    network: NetworkSpec::Enabled { allow_net },
+                    deny_net,
+                    ..Default::default()
+                }
+                .into_entries(),
+                config.name.clone(),
+            )
+        };
+        for (allow, deny) in [
+            (vec![], Some(vec![])),
+            (vec![], Some(vec!["other.example".into()])),
+            (vec!["api.example:443".into()], None),
+            (vec!["2001:db8::1".into()], None),
+            ((0..11).map(|n| format!("host{n}.example")).collect(), None),
+        ] {
+            assert!(matches!(
+                reuse(allow, deny).await,
+                Err(BoxliteError::Unsupported(_))
+            ));
+        }
+        for deny in [None, Some(vec![" blocked.example ".into()])] {
+            let (bx, created) = reuse(vec![], deny).await.unwrap();
+            assert!(!created);
+            assert_eq!(bx.id(), &config.id);
+        }
+        let (_, saved) = runtime.box_manager.box_by_id(&config.id).unwrap().unwrap();
+        assert_eq!(saved.outbound_policy, state.outbound_policy);
+    }
+
+    #[tokio::test]
     async fn get_or_create_rejects_incompatible_existing_options() {
         let (runtime, _dir) = create_test_runtime();
         let mut config = test_box_config_in_layout(false, &runtime);
@@ -4195,6 +4265,11 @@ mod tests {
         (runtime, temp_dir)
     }
 
+    const WORKSPACE: VolumeOptions<'static> = VolumeOptions {
+        name: Some("workspace"),
+        storage_backend: None,
+    };
+
     #[tokio::test]
     async fn local_volume_crud_uses_canonical_ids_without_implicit_creation() {
         let (runtime, _dir) = create_test_runtime();
@@ -4208,7 +4283,7 @@ mod tests {
         assert!(matches!(error, BoxliteError::NotFound(_)), "{error:?}");
 
         let created = local
-            .create_volume(Some("workspace"))
+            .create_volume(WORKSPACE)
             .await
             .expect("create a local volume");
         assert_eq!(created.name, "workspace");
@@ -4219,7 +4294,7 @@ mod tests {
         assert_eq!(created.size_bytes, None);
 
         let error = local
-            .create_volume(Some("workspace"))
+            .create_volume(WORKSPACE)
             .await
             .expect_err("a duplicate name must be rejected");
         assert!(matches!(error, BoxliteError::AlreadyExists(_)), "{error:?}");
@@ -4249,7 +4324,7 @@ mod tests {
     async fn local_volume_remove_rejects_persisted_holders_even_with_force() {
         let (runtime, _dir) = create_test_runtime();
         let local = LocalRuntime(Arc::clone(&runtime));
-        let volume = local.create_volume(Some("workspace")).await.unwrap();
+        let volume = local.create_volume(WORKSPACE).await.unwrap();
         let box_id = BoxIDMint::mint();
         let config = BoxConfig {
             id: box_id.clone(),
@@ -4291,7 +4366,7 @@ mod tests {
     async fn local_box_create_persists_canonical_volume_id_and_rejects_duplicates() {
         let (runtime, _dir) = create_test_runtime();
         let local = LocalRuntime(Arc::clone(&runtime));
-        let volume = local.create_volume(Some("workspace")).await.unwrap();
+        let volume = local.create_volume(WORKSPACE).await.unwrap();
         let litebox = RuntimeBackend::create(
             &local,
             BoxOptions {

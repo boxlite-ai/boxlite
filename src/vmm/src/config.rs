@@ -108,7 +108,6 @@ pub struct VmConfig {
     /// The rest stay parked, with no thread, until the host grants them.
     pub max_vcpus: u8,
     /// Require nested KVM on cold boot. Set to false for ordinary guests.
-    /// Nested VMs cannot export memory snapshots.
     pub nested_virtualization: bool,
     /// Guest RAM in MiB; must be nonzero and fit the host and boot layout.
     pub memory_mib: u32,
@@ -196,6 +195,11 @@ pub struct RestoreConfig {
     /// held a network device. Its MAC must equal the source's; its gvproxy
     /// path must be a fresh instance, because gvproxy serves one VM.
     pub network: Option<NetConfig>,
+    /// Whether the snapshot being restored uses nested virtualization.
+    ///
+    /// Must match the snapshot's recorded nesting state: restoring a nested
+    /// snapshot with `false` or a non-nested snapshot with `true` fails closed.
+    pub nested_virtualization: bool,
 }
 
 fn validate_disks(disks: &[DiskConfig]) -> Result<()> {
@@ -444,7 +448,9 @@ mod tests {
 
     #[test]
     fn restore_config_defaults_rebind_fs_roots_to_false() {
-        assert!(!RestoreConfig::default().rebind_fs_roots);
+        let cfg = RestoreConfig::default();
+        assert!(!cfg.rebind_fs_roots);
+        assert!(!cfg.nested_virtualization);
     }
 
     #[test]

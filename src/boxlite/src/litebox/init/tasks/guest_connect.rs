@@ -91,7 +91,7 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
             // Restored guests do not emit a cold-boot ready signal on ready.sock.
             // Poll Guest.Ping over box.sock instead, racing against shim exit.
             tracing::debug!(box_id = %box_id, "Waiting for restored guest via ping");
-            let session = GuestSession::new(transport);
+            let mut session = GuestSession::new(transport);
             wait_for_restored_guest_ready(
                 &session,
                 shim_pid,
@@ -104,14 +104,19 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
             .await
             .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
             if let Some(socket) = restore_socket {
-                // Restoring IPv4 must remain possible with an older Guest.
-                let proof = confirm_restored_link(&session, &socket, box_id.as_str());
-                if !matches!(
-                    tokio::time::timeout(Duration::from_secs(2), proof).await,
-                    Ok(Ok(()))
-                ) {
-                    tracing::warn!(box_id=%box_id, "Could not confirm restored IPv6 link");
-                }
+                // IPv4 is ready. Clone before attaching the task so the check
+                // cannot keep its own cancellation handle alive.
+                let guest = session.clone();
+                let id = box_id.clone();
+                session.track_link_confirmation(tokio::spawn(async move {
+                    let proof = confirm_restored_link(&guest, &socket, id.as_str());
+                    if !matches!(
+                        tokio::time::timeout(Duration::from_secs(2), proof).await,
+                        Ok(Ok(()))
+                    ) {
+                        tracing::warn!(box_id=%id, "Could not confirm restored IPv6 link");
+                    }
+                }));
             }
             session
         } else {

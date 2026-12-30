@@ -618,6 +618,17 @@ Platform operators register and manage runners through the administrator API. Ru
 | `GET`    | `/jobs/{jobId}`                    | Gets a job by ID.                                              |
 | `POST`   | `/jobs/{jobId}/status`             | Reports job progress, success, or failure. A completed CREATE_BOX may carry `reportedImage.digest` — the build the runner resolved — which pins that image for the reporting runner so later creations skip the registry manifest check. |
 
+Workers send a comma-separated `capabilities` query on job lists, polls
+and individual reads. Jobs with extended outbound rules require
+`extended-outbound`. Polling and startup recovery also require
+`extended_dual_stack` for native IPv6 rules, except when exporting a Box
+or exporting or uploading a checkpoint.
+
+Recovery lists omit direct dispatches that are still awaiting confirmation.
+An individual read returns 404 if the worker lacks a required capability
+or the extended startup assignment is stale. Status responses for extended
+jobs omit the payload.
+
 </details>
 
 <details>
@@ -1201,6 +1212,18 @@ lock before native export. Full restores are routed only to runners with
 `memory_checkpoint`. Turning off memory checkpoint admission blocks new full
 captures and restores without changing access to retained checkpoint metadata.
 
+When an export or upload job fails, tenant-visible `error_reason` is chosen
+from a strict static allowlist of known actionable failures (such as engine or
+nested-virtualization limits, active hot mounts, boxes with secrets, pending
+memory resize, source state mismatches, insufficient disk space, cancellation,
+or timeout). Arbitrary runner or control-plane error text, unknown JSON
+payloads, and internal dependency errors are never echoed in `error_reason` and
+fall back to `Checkpoint export failed` or `Checkpoint upload failed`. Invalid
+archive metadata keeps `Checkpoint job returned invalid archive metadata`.
+Redacted summaries (with NUL bytes replaced by spaces and UTF-16-safe
+truncation to 240 code units) are written only to server-side
+`checkpoint_job_failed` warning logs.
+
 Capture, creation from a checkpoint, and deletion require `write:boxes`; reads require
 organization membership. Turning off checkpoint admission leaves reads, deletion, and
 already accepted work available. Creation waits for the Box to start; a failure after
@@ -1213,8 +1236,31 @@ for storage and lifecycle details.
 <details>
 <summary><b>Execution, files, metrics, networking, and SSH</b> · 16 routes</summary>
 
+Cloud checks CPU, memory and disk against the organization's effective per-Box
+quota before dispatching a create, including speculative creates. The Box count
+check can still overlap startup. Resize checks only dimensions that grow.
+At creation and cold start the Runner passes the CPU and memory limits to the
+runtime, which determines the hotplug reservation and enforces engine limits.
+The reservation does not increase the allocation or its bill. Memory growth
+uses 128 MiB steps from boot RAM. Unset limits use the local Native defaults.
+After a plan upgrade, a target beyond the running VM's reservation returns
+`409 invalid_state`. Stop, resize, then start to pick up the new limits.
+A downgrade preserves existing allocations and permits reductions. Growth
+above the current plan returns `400 invalid_argument`.
+
+Shared warm-pool Boxes start on libkrun without tenant reservations. On cold
+start, a tenant Box uses fresh organization settings. A resize response reports
+only allocations confirmed by the Runner. Missing disk capacity makes the
+result incomplete (`500`), and the requested sizes are never used for billing.
+A stopped handle returns `409` and exhausted host resources return `429`.
+
 | Method   | Path                                                          | What it does                                            |
 | -------- | ------------------------------------------------------------- | ------------------------------------------------------- |
+| `POST`   | `/v1[/{prefix}]/boxes/{boxId}/resize`                     | Resizes CPU, memory, and/or root disk (or queries current allocation when empty) via a `RESIZE_BOX` runner job. |
+| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/mounts`                     | Lists runtime and creation-time volume mounts attached to the box. |
+| `POST`   | `/v1[/{prefix}]/boxes/{boxId}/mounts`                     | Attaches a managed volume (with optional `sub_path` and `read_only`) via a `MOUNT_VOLUME` runner job. |
+| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/mounts/by-target?target={p}` | Gets a single box mount by container target path. |
+| `DELETE` | `/v1[/{prefix}]/boxes/{boxId}/mounts/by-target?target={p}` | Detaches a box mount by container target path via an `UNMOUNT_VOLUME` runner job. |
 | `POST`   | `/v1[/{prefix}]/boxes/{boxId}/exec`                       | Starts a command execution through the assigned runner; supports `sync: true` (`200` `SyncExecResponse`, `408` timeout) with a 360s proxy timeout. |
 | `GET`    | `/v1[/{prefix}]/boxes/{boxId}/executions`                 | Lists live guest executions, including the main session, without resuming the box or recording activity. |
 | `GET`    | `/v1[/{prefix}]/boxes/{boxId}/executions/{execId}`        | Gets execution status and exit information.             |
