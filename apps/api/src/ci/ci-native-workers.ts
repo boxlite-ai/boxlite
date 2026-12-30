@@ -62,18 +62,24 @@ export class CiNativeWorkers {
     if (!this.store.app) return { items: [], total: 0, page, totalPages: 0 }
     const { rows, total } = await this.store.transaction(async (tx, state) => {
       await this.store.root(state)
-      // Drive from the listener ledger instead of probing every organization
-      // box: the box-native primary-key range in ci_listener_state is one
-      // row per CI box, so the old per-row EXISTS anti-join collapses into a
-      // small id set, and count(*) OVER() folds the former second aggregate
-      // query into this single statement.
-      const orgBoxes = `WITH org_boxes AS MATERIALIZED (
-        SELECT ledger.payload->>'box' AS id
-        FROM ci_listener_state ledger JOIN ci_listener_state scope
-          ON scope.namespace=ledger.namespace AND scope.record_key=ledger.payload->>'scope'
-        WHERE ledger.namespace=$1 AND ledger.record_key LIKE 'box-native/%' AND ledger.schema_version=1
-          AND scope.record_key LIKE 'scope/%'
-          AND scope.payload->'scope'->>'organization'=$5::uuid::text)`
+      // Restrict the journal to active scopes before expanding their worker key ranges.
+      // The Box and its ledger commit together, before the worker can record the Box ID.
+      const orgBoxes = `WITH active_scopes AS MATERIALIZED (
+        SELECT 'scope/' || split_part(a.record_key,'/',2) AS scope_key,
+               'active-worker/' || split_part(a.record_key,'/',2) || '/' AS prefix
+        FROM ci_listener_state a
+        WHERE a.namespace=$1 AND a.record_key LIKE 'active-scope/%'
+          AND (SELECT s.payload->'scope'->>'organization' FROM ci_listener_state s
+               WHERE s.namespace=$1 AND s.record_key='scope/' || split_part(a.record_key,'/',2))=$5::uuid::text
+      ), active_workers AS MATERIALIZED (
+        SELECT s.scope_key, 'box-native/' || split_part(w.record_key,'/',3) AS ledger_key
+        FROM active_scopes s JOIN ci_listener_state w
+          ON w.namespace=$1 AND w.record_key>=s.prefix AND w.record_key<s.prefix || chr(127)
+      ), org_boxes AS MATERIALIZED (
+        SELECT (SELECT l.payload->>'box' FROM ci_listener_state l
+                WHERE l.namespace=$1 AND l.record_key=w.ledger_key AND l.schema_version=1
+                  AND l.payload->>'scope'=w.scope_key) AS id
+        FROM active_workers w)`
       const matchingBoxes = `FROM box b
         WHERE b."organizationId"=$2 AND b.state<>$3 AND b.id IN (SELECT id FROM org_boxes)
         AND strpos(lower(b.name),lower($4))>0`
@@ -90,7 +96,7 @@ export class CiNativeWorkers {
       )
       if (rows.length > 0) return { rows, total: rows[0].total as number }
       // An empty page 1 proves the set empty at this snapshot; only a
-      // past-the-end page needs the one-query count of the same small set.
+      // past-the-end page needs a count using the same membership checks.
       if (page === 1) return { rows, total: 0 }
       const [count] = await tx.query(`${orgBoxes} SELECT count(*)::int AS total ${matchingBoxes}`, parameters)
       return { rows, total: count.total as number }

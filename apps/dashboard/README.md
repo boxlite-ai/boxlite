@@ -1826,7 +1826,18 @@ Choose **CI** under **Applications** in the sidebar. CI keeps its route tabs on 
 Each row shows status, vCPU, memory, disk capacity, image and a link to the Box.
 A state-accented cube accompanies status text and appears in the empty view.
 
-Socket events drive updates. Transitions poll every three seconds, with a five-second fallback for socket loss or errors.
+The first socket event opens a fixed window. Later events in the window share the same refresh.
+
+```text
+First event → wait 500 ms → refresh or join an ongoing poll
+                              │
+More changes during the read → read settles → wait 500 ms → refresh once
+```
+
+Other cached pages for the organization become stale and refresh when opened.
+Leaving the panel cancels its timer and aborts reads that have no other subscribers.
+
+Transitions poll every three seconds, with a five-second fallback for socket loss or errors.
 Journal-only capacity changes refresh every ten seconds.
 
 The 380×36px search field accepts up to 128 characters and matches literal substrings across pages without case sensitivity.
