@@ -132,6 +132,14 @@ impl BoxSockets {
         self.binding_dir().join(VMM_SOCK)
     }
 
+    /// Shared host endpoint for guest memory-growth VSOCK connections.
+    ///
+    /// The VMM maps guest port 2697 to this Unix socket. Keeping it below the
+    /// per-user socket parent makes it visible inside the VMM sandbox.
+    pub fn runner_memory_growth_sock() -> PathBuf {
+        Self::parent_dir().join("memory-growth.sock")
+    }
+
     /// Network backend socket (gvproxy binds; libkrun derives a sibling
     /// `net.sock-krun.sock` from this path — the longest path in the dir).
     pub fn net_backend_sock(&self) -> PathBuf {

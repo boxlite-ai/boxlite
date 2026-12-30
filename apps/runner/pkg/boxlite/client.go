@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -48,6 +49,7 @@ type Client struct {
 	runtime                *boxlite.Runtime
 	logger                 *slog.Logger
 	homeDir                string
+	memoryGrowthAuthKey    [32]byte
 	kernelPath             string
 	nativeKernelPath       string
 	mu                     sync.RWMutex
@@ -127,6 +129,192 @@ type ClientConfig struct {
 // outbound policy. Guessing one would either open egress the caller meant to
 // block or cut egress it meant to allow, and the box would start silently wrong.
 var errMissingOutboundPolicy = errdefs.ErrInvalidArgument.WithMessage("outboundEnabled is required")
+
+var ErrMemoryCapacityReached = errors.New("box memory capacity limit reached")
+var ErrMemoryUsageTooHighForShrink = errors.New("box memory usage rose above 40 percent")
+
+const (
+	memoryShrinkAlignmentMiB      = 128
+	memoryShrinkUsageLimitPercent = 40
+)
+
+// GrowMemoryBy grows a running Box by deltaMiB and returns the confirmed
+// runtime snapshot. Box.Resize enforces the VMM's configured memory ceiling.
+func (c *Client) GrowMemoryBy(ctx context.Context, boxID string, deltaMiB int) (boxlite.BoxInfo, error) {
+	if deltaMiB <= 0 {
+		return boxlite.BoxInfo{}, errdefs.ErrInvalidArgument.WithMessage("memory growth delta must be positive")
+	}
+	bx, err := c.runningBox(ctx, boxID)
+	if err != nil {
+		return boxlite.BoxInfo{}, err
+	}
+	before, err := bx.Info(ctx)
+	if err != nil {
+		return boxlite.BoxInfo{}, fmt.Errorf("read Box %s before memory growth: %w", boxID, err)
+	}
+	targetValue := uint64(before.MemoryMiB) + uint64(deltaMiB)
+	if before.MemoryMiB <= 0 || targetValue > uint64(^uint32(0)) {
+		return boxlite.BoxInfo{}, errdefs.ErrInvalidArgument.WithMessage("memory growth target is outside the supported range")
+	}
+	targetMiB := uint32(targetValue)
+	_, err = bx.Resize(ctx, boxlite.ResizeOptions{MemoryMiB: &targetMiB})
+	if err != nil {
+		if memoryResizeCapacityError(err) {
+			if current, infoErr := c.runningBoxInfoWithGuestMemory(ctx, bx, boxID); infoErr == nil {
+				return current, ErrMemoryCapacityReached
+			}
+			return *before, ErrMemoryCapacityReached
+		}
+		return boxlite.BoxInfo{}, fmt.Errorf("grow Box %s memory to %d MiB: %w", boxID, targetMiB, err)
+	}
+	return c.runningBoxInfoWithGuestMemory(ctx, bx, boxID)
+}
+
+func memoryResizeCapacityError(err error) bool {
+	var runtimeErr *boxlite.Error
+	return errors.As(err, &runtimeErr) && runtimeErr.Code == boxlite.ErrInvalidState &&
+		strings.Contains(runtimeErr.Message, "outside the online range")
+}
+
+func (c *Client) runningBoxInfoWithGuestMemory(ctx context.Context, bx *boxlite.Box, boxID string) (boxlite.BoxInfo, error) {
+	after, err := bx.Info(ctx)
+	if err != nil {
+		return boxlite.BoxInfo{}, err
+	}
+	memory, err := readGuestMemory(ctx, bx)
+	if err != nil {
+		return boxlite.BoxInfo{}, fmt.Errorf("read Box %s guest memory after growth: %w", boxID, err)
+	}
+	after.MemoryMiB = int(memory.totalMiB)
+	return *after, nil
+}
+
+// ShrinkMemoryTo applies the Guest's coalesced absolute target and returns the
+// confirmed allocation. It rechecks current usage and raises the target when
+// needed so a stale Guest decision cannot reclaim busy memory.
+func (c *Client) ShrinkMemoryTo(ctx context.Context, boxID string, targetMiB int) (boxlite.BoxInfo, error) {
+	if targetMiB <= 0 {
+		return boxlite.BoxInfo{}, errdefs.ErrInvalidArgument.WithMessage("memory shrink target must be positive")
+	}
+	bx, err := c.runningBox(ctx, boxID)
+	if err != nil {
+		return boxlite.BoxInfo{}, err
+	}
+	memory, err := readGuestMemory(ctx, bx)
+	if err != nil {
+		return boxlite.BoxInfo{}, fmt.Errorf("read Box %s guest memory before shrink: %w", boxID, err)
+	}
+	if memoryUsageAboveShrinkLimit(memory.usedBytes, memory.totalMiB) {
+		return boxlite.BoxInfo{}, ErrMemoryUsageTooHighForShrink
+	}
+	targetMiB = max(targetMiB, memoryShrinkTargetForUsageMiB(memory.usedBytes))
+	targetMiB = (targetMiB + memoryShrinkAlignmentMiB - 1) / memoryShrinkAlignmentMiB * memoryShrinkAlignmentMiB
+	currentTargetMiB := (int(memory.totalMiB) + memoryShrinkAlignmentMiB - 1) / memoryShrinkAlignmentMiB * memoryShrinkAlignmentMiB
+	if targetMiB > currentTargetMiB {
+		info, err := bx.Info(ctx)
+		if err != nil {
+			return boxlite.BoxInfo{}, fmt.Errorf("read Box %s after skipped memory shrink: %w", boxID, err)
+		}
+		info.MemoryMiB = int(memory.totalMiB)
+		return *info, nil
+	}
+	if targetMiB <= 0 || uint64(targetMiB) > uint64(^uint32(0)) {
+		return boxlite.BoxInfo{}, errdefs.ErrInvalidArgument.WithMessage("memory shrink target is outside the supported range")
+	}
+	target := uint32(targetMiB)
+	if _, err := bx.Resize(ctx, boxlite.ResizeOptions{MemoryMiB: &target}); err != nil {
+		return boxlite.BoxInfo{}, fmt.Errorf("shrink Box %s memory toward %d MiB: %w", boxID, targetMiB, err)
+	}
+	after, err := bx.Info(ctx)
+	if err != nil {
+		return boxlite.BoxInfo{}, fmt.Errorf("read Box %s after memory shrink: %w", boxID, err)
+	}
+	memory, err = readGuestMemory(ctx, bx)
+	if err != nil {
+		return boxlite.BoxInfo{}, fmt.Errorf("read Box %s guest memory after shrink: %w", boxID, err)
+	}
+	after.MemoryMiB = int(memory.totalMiB)
+	return *after, nil
+}
+
+func memoryUsageAboveShrinkLimit(usedBytes int64, totalMiB uint32) bool {
+	if usedBytes <= 0 || totalMiB == 0 {
+		return false
+	}
+	return uint64(usedBytes)*100 > uint64(totalMiB)*1024*1024*memoryShrinkUsageLimitPercent
+}
+
+func memoryShrinkTargetForUsageMiB(usedBytes int64) int {
+	if usedBytes <= 0 {
+		return 0
+	}
+	const mib = 1024 * 1024
+	neededMiB := (uint64(usedBytes)*5 + 2*mib - 1) / (2 * mib)
+	return int(neededMiB)
+}
+
+// RunningBoxMetrics returns one allocation snapshot and its current metrics
+// without starting a stopped Box.
+func (c *Client) RunningBoxMetrics(ctx context.Context, boxID string) (*boxlite.BoxInfo, *boxlite.BoxMetrics, error) {
+	bx, err := c.runningBox(ctx, boxID)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := bx.Info(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read Box %s info for metrics review: %w", boxID, err)
+	}
+	metrics, err := bx.Metrics(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read Box %s metrics: %w", boxID, err)
+	}
+	memory, err := readGuestMemory(ctx, bx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read Box %s guest memory metrics: %w", boxID, err)
+	}
+	info.MemoryMiB = int(memory.totalMiB)
+	metrics.MemoryBytes = memory.usedBytes
+	return info, metrics, nil
+}
+
+type guestMemorySnapshot struct {
+	totalMiB  uint32
+	usedBytes int64
+}
+
+func readGuestMemory(ctx context.Context, box *boxlite.Box) (guestMemorySnapshot, error) {
+	result, err := box.Exec(ctx, "/bin/cat", "/proc/meminfo")
+	if err != nil {
+		return guestMemorySnapshot{}, err
+	}
+	if result.ExitCode != 0 {
+		return guestMemorySnapshot{}, fmt.Errorf("cat /proc/meminfo exited %d: %s", result.ExitCode, result.Stderr)
+	}
+	var totalKiB, availableKiB uint64
+	for _, line := range strings.Split(result.Stdout, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		value, parseErr := strconv.ParseUint(fields[1], 10, 64)
+		if parseErr != nil {
+			continue
+		}
+		switch fields[0] {
+		case "MemTotal:":
+			totalKiB = value
+		case "MemAvailable:":
+			availableKiB = value
+		}
+	}
+	if totalKiB == 0 || availableKiB > totalKiB || totalKiB/1024 > uint64(^uint32(0)) {
+		return guestMemorySnapshot{}, errors.New("guest /proc/meminfo has no valid MemTotal and MemAvailable")
+	}
+	return guestMemorySnapshot{
+		totalMiB:  uint32(totalKiB / 1024),
+		usedBytes: int64((totalKiB - availableKiB) * 1024),
+	}, nil
+}
 
 // networkSpec maps the create request's outbound policy onto the SDK spec.
 func networkSpec(boxDto dto.CreateBoxDTO) (boxlite.NetworkSpec, error) {
@@ -465,6 +653,11 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to create boxlite runtime: %w", err)
 	}
+	memoryGrowthAuthKey, err := loadMemoryGrowthAuthKey(homeDir)
+	if err != nil {
+		_ = rt.Close()
+		return nil, err
+	}
 
 	return &Client{
 		nestedVirtualizationAllowed: slices.Contains(features, "nested-virtualization"),
@@ -474,6 +667,7 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		runtime:             rt,
 		logger:              logger,
 		homeDir:             homeDir,
+		memoryGrowthAuthKey: memoryGrowthAuthKey,
 		kernelPath:          kernelPath,
 		nativeKernelPath:    nativeKernelPath,
 		boxes:               make(map[string]*boxlite.Box),
@@ -490,6 +684,13 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 			exclusionPeriod: config.VolumeCleanupExclusionPeriod,
 		},
 	}, nil
+}
+
+// VerifyMemoryGrowthToken authenticates the Guest's VSOCK session against the
+// Box ID that Runner injected at boot. The key is private to the BoxLite home
+// and remains stable across Runner restarts.
+func (c *Client) VerifyMemoryGrowthToken(boxID, token string) bool {
+	return verifyMemoryGrowthToken(c.memoryGrowthAuthKey, boxID, token)
 }
 
 // PendingImageReport returns what a box's image resolved to, when this runner
@@ -678,7 +879,9 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	for k, v := range env {
 		opts = append(opts, boxlite.WithEnv(k, v))
 	}
-	for k, v := range boxRuntimeEnv(ctx, boxDto) {
+	runtimeEnv := boxRuntimeEnv(ctx, boxDto)
+	runtimeEnv["BOXLITE_MEMORY_GROWTH_TOKEN"] = memoryGrowthToken(c.memoryGrowthAuthKey, boxDto.Id)
+	for k, v := range runtimeEnv {
 		opts = append(opts, boxlite.WithEnv(k, v))
 	}
 	for _, secret := range secretSpecs(boxDto.Secrets) {

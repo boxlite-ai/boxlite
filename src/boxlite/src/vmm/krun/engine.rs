@@ -425,6 +425,19 @@ impl Krun {
             );
             ctx.add_vsock_port(network::GUEST_READY_PORT, ready_socket_path, false)?;
 
+            // The guest sees VSOCK port 2697; libkrun bridges it to the
+            // Runner's per-user Unix listener on the host.
+            let memory_growth_socket_path =
+                crate::net::socket_path::BoxSockets::runner_memory_growth_sock();
+            let memory_growth_socket_path = memory_growth_socket_path
+                .to_str()
+                .ok_or_else(|| BoxliteError::Engine("invalid memory growth socket path".into()))?;
+            ctx.add_vsock_port(
+                network::MEMORY_GROWTH_PORT,
+                memory_growth_socket_path,
+                false,
+            )?;
+
             // Configure console output redirection if specified
             if let Some(console_path) = &config.console_output {
                 let console_path_str = console_path.to_str().ok_or_else(|| {

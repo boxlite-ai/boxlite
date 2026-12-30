@@ -20,6 +20,9 @@ pub mod network {
     /// Guest connects to this port to signal it's ready to serve
     /// Port 2696 = "BOXM" on phone keypad
     pub const GUEST_READY_PORT: u32 = 2696;
+
+    /// Guest-to-Runner memory growth stream, bridged to the host Runner socket.
+    pub const MEMORY_GROWTH_PORT: u32 = 2697;
 }
 
 /// Executor environment variable

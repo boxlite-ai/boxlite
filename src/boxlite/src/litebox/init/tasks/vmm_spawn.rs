@@ -471,8 +471,13 @@ async fn build_config(
     let vmm_config = volume_mgr.build_vmm_config();
 
     // Guest entrypoint
-    let guest_entrypoint =
-        build_guest_entrypoint(&transport, &ready_transport, guest_rootfs.as_ref(), options)?;
+    let guest_entrypoint = build_guest_entrypoint(
+        box_id,
+        &transport,
+        &ready_transport,
+        guest_rootfs.as_ref(),
+        options,
+    )?;
 
     // The box's one network backend: it produces the wire spec now, and is
     // threaded on to LiveState (via the init ctx) for runtime control.
@@ -655,6 +660,7 @@ fn configure_guest_rootfs(
 }
 
 fn build_guest_entrypoint(
+    box_id: &BoxID,
     transport: &BoxTransport,
     ready_transport: &BoxTransport,
     guest_rootfs: Option<&GuestRootfs>,
@@ -678,14 +684,43 @@ fn build_guest_entrypoint(
         builder.with_env("RUST_BACKTRACE", &v);
     }
 
+    // Reserve the Box identity before user/image entries can fill the kernel
+    // command-line budget. The guest memory client uses these values for its
+    // VSOCK session and to keep the configured boot RAM as the shrink floor.
+    // Callers must not override either runtime-owned value.
+    builder.with_env("BOXLITE_BOX_ID", box_id.as_str());
+    if let Some((_, token)) = options
+        .env
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "BOXLITE_MEMORY_GROWTH_TOKEN")
+    {
+        builder.with_env("BOXLITE_MEMORY_GROWTH_TOKEN", token);
+    }
+    let min_memory_mib = options
+        .memory_mib
+        .unwrap_or(crate::runtime::constants::vm_defaults::DEFAULT_MEMORY_MIB)
+        .to_string();
+    builder.with_env("BOXLITE_MIN_MEMORY_MIB", &min_memory_mib);
+
     // FILO order: image → user (later overrides earlier)
     if let Some(guest_rootfs) = guest_rootfs {
         for (key, value) in &guest_rootfs.env {
-            builder.with_env(key, value);
+            if key != "BOXLITE_BOX_ID"
+                && key != "BOXLITE_MIN_MEMORY_MIB"
+                && key != "BOXLITE_MEMORY_GROWTH_TOKEN"
+            {
+                builder.with_env(key, value);
+            }
         }
     }
     for (key, value) in &options.env {
-        builder.with_env(key, value);
+        if key != "BOXLITE_BOX_ID"
+            && key != "BOXLITE_MIN_MEMORY_MIB"
+            && key != "BOXLITE_MEMORY_GROWTH_TOKEN"
+        {
+            builder.with_env(key, value);
+        }
     }
 
     // Secret placeholder env vars are injected in container_rootfs.rs (single source of truth).

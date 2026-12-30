@@ -52,6 +52,7 @@ pub(crate) fn mount_init_filesystems() -> BoxliteResult<()> {
     for (path, filesystem, flags) in [
         ("/dev", "devtmpfs", MsFlags::MS_RELATIME),
         ("/sys", "sysfs", restricted),
+        ("/sys/kernel/tracing", "tracefs", restricted),
         ("/sys/fs/cgroup", "cgroup2", restricted),
         (
             "/dev/pts",

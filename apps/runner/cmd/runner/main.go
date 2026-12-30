@@ -136,6 +136,16 @@ func run() int {
 		Interval:         10 * time.Second,
 	})
 	boxSyncService.StartSyncProcess(ctx)
+	memoryGrowthServer := services.NewMemoryGrowthServer(services.MemoryGrowthServerConfig{
+		Logger:      logger,
+		Boxlite:     boxliteClient,
+		Concurrency: 5,
+	})
+	if err := memoryGrowthServer.Start(ctx); err != nil {
+		logger.Error("Failed to start guest memory growth VSOCK server", "error", err)
+		return 2
+	}
+	defer memoryGrowthServer.Stop()
 
 	var observeCPU func(time.Time, float64)
 	var observeMemory func(context.Context, time.Time, float64)
@@ -359,6 +369,7 @@ func run() int {
 	case <-interruptChannel:
 		stopIntake()
 		stopMetrics()
+		memoryGrowthServer.Stop()
 		// The default poll takes up to 30s. Overlap its drain with VM and HTTP
 		// shutdown and leave headroom inside the unit's 60s stop deadline.
 		pollDeadline, cancelDrain := context.WithTimeout(ctx, 45*time.Second)

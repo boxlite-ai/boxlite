@@ -40,3 +40,19 @@ func TestInvalidMemoryBeforeRuntime(t *testing.T) {
 		})
 	}
 }
+
+func TestMemoryShrinkUsageBoundaryAndSafeTarget(t *testing.T) {
+	const fiveMiB = uint32(5)
+	if memoryUsageAboveShrinkLimit(2*1024*1024, fiveMiB) {
+		t.Fatal("exactly 40 percent usage should still allow a shrink request")
+	}
+	if !memoryUsageAboveShrinkLimit(2*1024*1024+1, fiveMiB) {
+		t.Fatal("usage above 40 percent should block a shrink request")
+	}
+	if got := memoryShrinkTargetForUsageMiB(400 * 1024 * 1024); got != 1000 {
+		t.Fatalf("usage-based safe target = %d MiB, want 1000 MiB", got)
+	}
+	if got := memoryShrinkTargetForUsageMiB(2 * 1024 * 1024); got != 5 {
+		t.Fatalf("fractional usage-based safe target = %d MiB, want 5 MiB", got)
+	}
+}

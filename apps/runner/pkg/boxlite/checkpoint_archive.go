@@ -25,6 +25,7 @@ import (
 var checkpointPlatformEnvKeys = []string{
 	"BOXLITE_BOX_ID", "BOXLITE_OTEL_ENDPOINT", "BOXLITE_ORGANIZATION_ID",
 	"BOXLITE_REGION_ID", "BOXLITE_TRACEPARENT", "BOXLITE_TRACESTATE",
+	"BOXLITE_MEMORY_GROWTH_TOKEN",
 }
 
 // checkpointArchiveReader decodes the archive without taking ownership of file.
@@ -309,7 +310,7 @@ func (c *Client) checkpointImportManifest(data []byte, artifact checkpoint.Artif
 	}
 	for key, value := range env {
 		if !slices.Contains(checkpointPlatformEnvKeys, key) || strings.ContainsRune(value, 0) {
-			return nil, fmt.Errorf("checkpoint platform environment accepts only reserved identity keys")
+			return nil, fmt.Errorf("checkpoint platform environment accepts only reserved runtime keys")
 		}
 	}
 	var manifest map[string]json.RawMessage

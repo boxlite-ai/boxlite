@@ -327,7 +327,7 @@ func TestCheckpointRejectedImportLeavesOnlySource(t *testing.T) {
 			}
 			switch scenario {
 			case "identity":
-				if !strings.Contains(err.Error(), "reserved identity keys") {
+				if !strings.Contains(err.Error(), "reserved runtime keys") {
 					t.Fatal(err)
 				}
 			case "invalid mode":
