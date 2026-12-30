@@ -4,13 +4,157 @@ use cp_contracts::redis::Fields;
 use cp_valkey::Effect;
 use redis::{cmd, from_redis_value};
 use std::collections::HashMap;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
-type Cell = Arc<Mutex<Option<Entitlement>>>;
+type Cell = Arc<Slot<Entitlement, GrantRead>>;
+
+struct Entry<T, K> {
+    value: Option<T>,
+    loading: Option<(K, watch::Receiver<Option<Kind>>)>,
+}
+
+pub(super) struct Slot<T, K>(Mutex<Entry<T, K>>);
+
+impl<T, K> Default for Slot<T, K> {
+    fn default() -> Self {
+        Self(Mutex::new(Entry {
+            value: None,
+            loading: None,
+        }))
+    }
+}
+
+impl<T: Clone, K: Eq> Slot<T, K> {
+    // One publisher per slot. Different versions wait for it too, but must
+    // check their own version and must not inherit a different read's error.
+    pub async fn get_or_load(
+        &self,
+        key: K,
+        cached: impl FnOnce(&mut Option<T>, bool) -> Result<Option<T>, Error>,
+        load: impl AsyncFnOnce() -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let mut refreshed = false;
+        let done = loop {
+            let mut entry = self.0.lock().await;
+            entry
+                .loading
+                .take_if(|(_, pending)| pending.has_changed().is_err());
+            if let Some((active, pending)) = &entry.loading {
+                let same = *active == key;
+                let mut wait = pending.clone();
+                drop(entry);
+                // A cancelled loader drops the only sender without sending.
+                // Waiters then compete to take over and recheck the cache.
+                if wait.changed().await.is_ok() && same {
+                    if let Some(kind) = *wait.borrow() {
+                        return Err(Error::new(kind, "shared Commerce refresh"));
+                    }
+                    refreshed = true;
+                }
+                continue;
+            }
+            if let Some(hit) = cached(&mut entry.value, refreshed)? {
+                return Ok(hit);
+            }
+            let (done, pending) = watch::channel(None);
+            entry.loading = Some((key, pending));
+            break done;
+        };
+
+        let result = load().await;
+        {
+            let mut entry = self.0.lock().await;
+            if let Ok(value) = &result {
+                entry.value = Some(value.clone());
+            }
+            entry.loading = None;
+        }
+        // Detach before waking callers so the next request can retry at once.
+        let _ = done.send(result.as_ref().err().map(Error::kind));
+        result
+    }
+}
+
+#[tokio::test]
+async fn cancelled_refresh_releases_the_slot_for_one_waiter() {
+    let slot = Slot::<u64, u64>::default();
+    let cached = |value: &mut Option<u64>, _| Ok(*value);
+    let mut first = Box::pin(slot.get_or_load(1, cached, async || std::future::pending().await));
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(slot.0.try_lock().is_ok());
+    let mut next = Box::pin(slot.get_or_load(1, cached, async || Ok(7)));
+    let mut last = Box::pin(slot.get_or_load(1, cached, async || panic!("duplicate refresh")));
+    assert!(futures::poll!(&mut next).is_pending());
+    assert!(futures::poll!(&mut last).is_pending());
+    drop(first);
+    assert_eq!(next.await.unwrap(), 7);
+    assert_eq!(last.await.unwrap(), 7);
+    assert!(slot.0.try_lock().unwrap().loading.is_none());
+}
+
+#[tokio::test]
+async fn matching_stale_reports_accept_a_shared_recheck_of_the_same_version() {
+    let api = Commerce::new(
+        "http://127.0.0.1/",
+        "http://127.0.0.1/",
+        Arc::new(|| panic!("unexpected HTTP request")),
+        Default::default(),
+    )
+    .unwrap();
+    let cell = api.local.organization("org").await.unwrap();
+    let (send, recv) = tokio::sync::oneshot::channel();
+    let mut first = Box::pin(cell.get_or_load(
+        GrantRead::Current {
+            stale_version: Some(7),
+        },
+        |_, _| Ok(None),
+        async || Ok(recv.await.unwrap()),
+    ));
+    let current = |version| api.current("org", PerBoxLimits::default(), Some(version));
+    let mut same = Box::pin(current(7));
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut same).is_pending());
+    send.send(Entitlement {
+        plan_id: "pro".into(),
+        entitlements: Status::Active,
+        org_limit: Some(3),
+        per_box_limits: Default::default(),
+        quota_version: 7,
+        expires_at_ms: now() + TTL_MS,
+    })
+    .unwrap();
+    let value = first.await.unwrap();
+    assert_eq!(same.await.unwrap(), value);
+    assert_eq!(current(6).await.unwrap(), value);
+    // A later report must invalidate the matching entry again. This client
+    // has no shared cache from which to obtain a fresh version.
+    assert!(current(7).await.is_err());
+}
+
+#[tokio::test]
+async fn failed_refresh_does_not_poison_another_version_or_a_later_request() {
+    let slot = Slot::<u64, u64>::default();
+    let miss = |_: &mut Option<u64>, _| Ok(None);
+    let (send, recv) = tokio::sync::oneshot::channel();
+    let mut first = Box::pin(slot.get_or_load(1, miss, async || {
+        recv.await.unwrap();
+        Err(stale())
+    }));
+    let mut same = Box::pin(slot.get_or_load(1, miss, async || panic!("unexpected retry")));
+    let mut other = Box::pin(slot.get_or_load(2, miss, async || Ok(2)));
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut same).is_pending());
+    assert!(futures::poll!(&mut other).is_pending());
+    send.send(()).unwrap();
+    assert_eq!(first.await.unwrap_err().kind(), Kind::Rejected);
+    assert_eq!(slot.get_or_load(1, miss, async || Ok(1)).await.unwrap(), 1);
+    assert_eq!(same.await.unwrap_err().kind(), Kind::Rejected);
+    assert_eq!(other.await.unwrap(), 2);
+}
 
 #[derive(Default)]
 pub(super) struct Cache {
-    pub catalog: Mutex<Option<Arc<Catalog>>>,
+    pub catalog: Slot<Arc<Catalog>, bool>,
     organizations: Mutex<HashMap<String, Cell>>,
 }
 
@@ -20,7 +164,7 @@ impl Cache {
         if let Some(existing) = cells.get(org) {
             return Ok(existing.clone());
         }
-        // Keep one lock per active organization. No global lock spans network I/O.
+        // A loader or waiter keeps its slot alive even while the mutex is free.
         if cells.len() >= 10_000 {
             let candidate = cells
                 .iter()

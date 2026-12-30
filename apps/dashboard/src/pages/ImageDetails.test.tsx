@@ -225,6 +225,7 @@ describe('an organization image', () => {
         [
           { id: 'b1', name: 'agile-otter', state: 'started', createdAt: '2026-01-01T00:00:00.000Z' },
           { id: 'b2', name: 'quiet-heron', state: 'stopped', createdAt: '2026-01-01T00:00:00.000Z' },
+          { id: 'b3', name: 'red-fox', state: 'STOPPED', createdAt: '2026-01-01T00:00:00.000Z', native: true },
         ],
       ],
     ])
@@ -233,6 +234,8 @@ describe('an organization image', () => {
     const links = [...document.querySelectorAll('a')].map((a) => [a.textContent, a.getAttribute('href')])
     expect(links).toContainEqual(['agile-otter', '/dashboard/boxes/b1'])
     expect(links).toContainEqual(['quiet-heron', '/dashboard/boxes/b2'])
+    expect(text()).toContain('red-fox (b3)')
+    expect(links.some(([, href]) => href === '/dashboard/boxes/b3')).toBe(false)
     expect(text()).not.toContain('all must be destroyed before removal')
   })
 

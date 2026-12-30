@@ -86,6 +86,50 @@ async fn shares_catalog_and_entitlements_but_keeps_admin_overrides_local() -> Re
 }
 
 #[tokio::test]
+async fn concurrent_failures_are_shared_only_until_the_read_finishes() -> Result<()> {
+    let catalogs = Arc::new(AtomicUsize::new(0));
+    let grants = Arc::new(AtomicUsize::new(0));
+    let (plans, subscriptions) = (catalogs.clone(), grants.clone());
+    let server = Server::start(move |req| {
+        if req.uri().path() == "/api/plan" {
+            return reply(
+                200,
+                if plans.fetch_add(1, Ordering::SeqCst) == 0 {
+                    "[]"
+                } else {
+                    CATALOG
+                },
+            );
+        }
+        reply(
+            200,
+            if subscriptions.fetch_add(1, Ordering::SeqCst) == 0 {
+                "[]"
+            } else {
+                SUBSCRIPTION
+            },
+        )
+    })
+    .await;
+    let api = client(&server);
+    let (a, b) = tokio::join!(api.plans(), api.plans());
+    assert_eq!(catalogs.load(Ordering::SeqCst), 1);
+    assert_eq!(a.unwrap_err().kind(), Kind::Permanent);
+    assert_eq!(b.unwrap_err().kind(), Kind::Permanent);
+    api.plans().await?;
+    let read = || api.entitlements("one", 4, Default::default());
+    let (a, b) = tokio::join!(read(), read());
+    assert_eq!(grants.load(Ordering::SeqCst), 1);
+    assert_eq!(a.unwrap_err().kind(), Kind::Permanent);
+    assert_eq!(b.unwrap_err().kind(), Kind::Permanent);
+    assert_eq!(read().await?.org_limit, Some(7));
+    assert_eq!(catalogs.load(Ordering::SeqCst), 2);
+    assert_eq!(grants.load(Ordering::SeqCst), 2);
+    api.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn refreshes_once_then_fails_closed_on_unknown_plan() {
     let count = Arc::new(AtomicUsize::new(0));
     let catalogs = count.clone();

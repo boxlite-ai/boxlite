@@ -39,6 +39,7 @@ pub(crate) struct LifecycleStore {
 }
 
 pub(crate) struct Owner {
+    pub pending_image: Option<Box<super::images::Image>>,
     pub creation: String,
     pub runner: String,
     pub instance: String,
@@ -155,6 +156,9 @@ impl LifecycleStore {
             "SELECT done.request_hash, done.response, done.terminal, done.box_id,
                 b.operation_id, b.runner_id::text, b.instance_id, b.box_op_seq, b.owner_version,
                 b.run_epoch, b.state, b.creation_response,
+                CASE WHEN b.image_digest IS NULL THEN b.image_ref END AS image_ref,
+                CASE WHEN b.image_digest IS NULL THEN b.image_name END AS image_name,
+                CASE WHEN b.image_digest IS NULL THEN b.image_tag END AS image_tag,
                 to_char(b.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS updated,
                 (SELECT i.operation_id FROM box_lifecycle_intent i
                     WHERE i.org_id=b.org_id AND i.box_id=b.box_id AND i.target_box_op_seq>b.box_op_seq
@@ -194,6 +198,7 @@ impl LifecycleStore {
         .into();
         body["updated_at"] = Value::String(row.get("updated"));
         Ok(Some(Owner {
+            pending_image: Self::image(row).map(Box::new),
             creation,
             runner: row.get("runner_id"),
             instance: row
@@ -345,6 +350,7 @@ impl LifecycleStore {
             state,
             result.run_epoch,
             &result.image_digest,
+            result.image_size_bytes,
             &result.encode_to_vec(),
         )
         .await
@@ -358,6 +364,7 @@ impl LifecycleStore {
         state: &str,
         run_epoch: u64,
         digest: &str,
+        image_size: i64,
         terminal: &[u8],
     ) -> ResultOf<()> {
         let response = serde_json::to_vec(&op.body).map_err(|_| UNKNOWN)?;
@@ -380,10 +387,11 @@ impl LifecycleStore {
         .bind(number(run_epoch)?)
         .bind(terminal)
         .bind(&response)
-        .bind(digest)
+        .bind((state == "STARTED" && super::images::valid_digest(digest)).then_some(digest))
         .bind(&op.creation)
         .bind(&self.region)
         .bind(op.cleaning())
+        .bind(image_size.max(0))
         .execute(self.db.pool())
         .await;
         if changed.is_ok_and(|r| r.rows_affected() == 1) {
@@ -449,18 +457,31 @@ impl LifecycleStore {
         Ok(Committed { result, response })
     }
 
-    pub async fn digest(&self, r: &ReportImageDigestRequest) -> ResultOf<()> {
+    pub async fn digest(
+        &self,
+        r: &ReportImageDigestRequest,
+    ) -> ResultOf<Option<super::images::Image>> {
         let changed = sqlx::query(
-            "UPDATE box_lifecycle b SET image_digest=$6 WHERE runner_id=$1::text::uuid AND org_id=$2::text::uuid
+            "UPDATE box_lifecycle b SET image_digest=$6,image_size_bytes=$8 WHERE runner_id=$1::text::uuid AND org_id=$2::text::uuid
+             AND (image_digest IS NULL OR image_digest=$6)
              AND instance_id=$3 AND run_epoch=$4 AND state='STARTED' AND (operation_id=$5 AND attempt_no=$7
              OR EXISTS (SELECT FROM box_lifecycle_intent i WHERE i.org_id=b.org_id AND i.box_id=b.box_id
-                AND i.operation_id=$5 AND i.target_box_op_seq=b.box_op_seq AND terminal IS NOT NULL))"
+                AND i.operation_id=$5 AND i.target_box_op_seq=b.box_op_seq AND terminal IS NOT NULL))
+             RETURNING image_ref,image_name,image_tag"
         ).bind(&r.runner_id).bind(&r.org_id).bind(&r.instance_id).bind(number(r.run_epoch)?).bind(&r.operation_id)
-            .bind(&r.image_digest).bind(i64::from(r.attempt_no)).execute(self.db.pool()).await.map_err(|_|UNKNOWN)?;
-        if changed.rows_affected() == 1 {
-            Ok(())
-        } else {
-            Err(NOT_FOUND)
-        }
+            .bind(&r.image_digest).bind(i64::from(r.attempt_no)).bind(r.image_size_bytes)
+            .fetch_optional(self.db.pool()).await.map_err(|_|UNKNOWN)?.ok_or(NOT_FOUND)?;
+        Ok(Self::image(&changed))
+    }
+
+    fn image(changed: &PgRow) -> Option<super::images::Image> {
+        changed
+            .get::<Option<String>, _>("image_ref")
+            .map(|reference| super::images::Image {
+                reference,
+                name: changed.get("image_name"),
+                tag: changed.get("image_tag"),
+                registered: false,
+            })
     }
 }

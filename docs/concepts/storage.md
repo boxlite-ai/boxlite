@@ -210,3 +210,9 @@ The SQLite database uses write-ahead logging (WAL) with `synchronous=NORMAL`.
 SQLite syncs at checkpoints rather than on every WAL commit, reducing write
 latency. The database remains consistent and commits survive an application
 crash, but a host crash or power loss can roll back recent commits.
+
+Box metadata and the image index share a SQLite connection. Create encodes
+the configuration and state before taking that connection, then inserts both
+rows in one transaction. Single-row configuration and state reads release the
+connection before decoding the JSON. Image index writes also encode their
+layer list before taking the connection.

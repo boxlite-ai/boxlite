@@ -546,7 +546,8 @@ impl BoxStore {
                 targets: mounts.progress,
             }),
         }))?;
-        Self::write_state(&tx, id, &mounts.state, Some(&saved))?;
+        let json = Self::state_json(&mounts.state)?;
+        Self::write_state(&tx, id, &mounts.state, &json, Some(&saved))?;
         db_err!(tx.commit())?;
         Ok(result)
     }

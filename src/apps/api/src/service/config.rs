@@ -1,8 +1,5 @@
 use super::{Authority, Clients, gce::Pool};
-use crate::{
-    Boxes, Limits, Overcommit, RunnerLinks, Settings,
-    store::{Cache, accounts::Accounts},
-};
+use crate::{Boxes, Limits, Overcommit, RunnerLinks, Settings, store::accounts::Accounts};
 use cp_rpc::tls::{self, MutualTls};
 use std::{io, net::SocketAddr, num::NonZeroU16, path::Path, sync::Arc, time::SystemTime};
 use tokio_rustls::TlsAcceptor;
@@ -163,29 +160,20 @@ impl Config {
     }
 
     pub fn boxes(self, clients: &Clients) -> io::Result<(Boxes, Ingress)> {
-        let accounts = Accounts::new(
-            clients.db.clone(),
-            Cache::new(
-                clients.cache.clone(),
-                self.pool.env.clone(),
-                self.pool.region.clone(),
-                self.settings.ledger_epoch,
-            )
-            .map_err(io::Error::other)?,
-        );
-        let access = Arc::new(Authority {
-            accounts,
-            pool: self.pool,
-            cloud: clients.cloud.clone(),
-            #[cfg(test)]
-            cloud_probe: self.cloud_probe,
-        });
-        let boxes = Boxes::new(
+        let boxes = Boxes::with_access(
             self.settings,
             self.pod,
             clients.db.clone(),
             clients.cache.clone(),
-            access,
+            |cache| {
+                Arc::new(Authority {
+                    accounts: Accounts::new(clients.db.clone(), cache),
+                    pool: self.pool,
+                    cloud: clients.cloud.clone(),
+                    #[cfg(test)]
+                    cloud_probe: self.cloud_probe,
+                })
+            },
             clients.commerce.clone(),
         )
         .map_err(io::Error::other)?;

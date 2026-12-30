@@ -94,7 +94,7 @@ const ImageDetails: React.FC = () => {
   const { selectedOrganization, organizationMembers, authenticatedUserHasPermission } = useSelectedOrganization()
   const { data: image, isLoading, error } = useImageQuery(idOrRef)
   usePageTitle(image?.name ?? 'Image')
-  const { byImage, truncated } = useBoxesByImageQuery()
+  const { byImage, truncated, incomplete } = useBoxesByImageQuery()
   const pinTag = usePinImageTagMutation()
   const unpinTag = useUnpinImageTagMutation()
 
@@ -234,11 +234,17 @@ const ImageDetails: React.FC = () => {
                 <div className="mt-[26px]">
                   <DetailSection
                     title="Boxes referencing this image"
-                    count={boxes.length === 0 ? 'none' : `${boxes.length}${truncated ? '+' : ''}`}
+                    count={
+                      truncated || incomplete ? `${boxes.length}+` : boxes.length === 0 ? 'none' : `${boxes.length}`
+                    }
                   />
                 </div>
                 {boxes.length === 0 ? (
-                  <EmptyRow>No box references it, so it can be removed.</EmptyRow>
+                  <EmptyRow>
+                    {truncated || incomplete
+                      ? 'Box references may be incomplete.'
+                      : 'No box references it, so it can be removed.'}
+                  </EmptyRow>
                 ) : (
                   <>
                     <HeaderRow grid={BOX_GRID}>
@@ -246,20 +252,30 @@ const ImageDetails: React.FC = () => {
                       <span>State</span>
                       <span>Created</span>
                     </HeaderRow>
-                    {boxes.map((box) => (
-                      <div key={box.id} className={cn(BOX_GRID, 'resource-list-row')}>
-                        <Link
-                          to={generatePath(RoutePath.BOX_DETAILS, { boxId: box.id })}
-                          className="truncate font-mono text-meta font-medium text-foreground hover:underline"
-                        >
-                          {box.name}
-                        </Link>
-                        <span title={box.errorReason}>
-                          <BoxStatusIndicator box={box} />
-                        </span>
-                        <span className="font-mono text-meta text-muted-foreground">{timeAgo(box.createdAt)}</span>
-                      </div>
-                    ))}
+                    {boxes.map((box) =>
+                      'native' in box ? (
+                        <div key={`native:${box.id}`} className={cn(BOX_GRID, 'resource-list-row')}>
+                          <span className="truncate font-mono text-meta" title={box.id}>
+                            {box.name === box.id ? box.id : `${box.name} (${box.id})`}
+                          </span>
+                          <span>{box.state}</span>
+                          <span className="font-mono text-meta text-muted-foreground">{timeAgo(box.createdAt)}</span>
+                        </div>
+                      ) : (
+                        <div key={box.id} className={cn(BOX_GRID, 'resource-list-row')}>
+                          <Link
+                            to={generatePath(RoutePath.BOX_DETAILS, { boxId: box.id })}
+                            className="truncate font-mono text-meta font-medium text-foreground hover:underline"
+                          >
+                            {box.name}
+                          </Link>
+                          <span title={box.errorReason}>
+                            <BoxStatusIndicator box={box} />
+                          </span>
+                          <span className="font-mono text-meta text-muted-foreground">{timeAgo(box.createdAt)}</span>
+                        </div>
+                      ),
+                    )}
                   </>
                 )}
 

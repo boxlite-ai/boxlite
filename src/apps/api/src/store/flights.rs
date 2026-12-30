@@ -55,6 +55,22 @@ impl<K: Eq + Hash + Clone, V: Clone> Flights<K, V> {
 }
 
 #[tokio::test]
+async fn only_the_reader_prepares_the_lookup() {
+    let pending = Flights::<_, u64>::default();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let mut reader = Box::pin(pending.run(("image", 1), async { Ok(receive.await.unwrap()) }));
+    let mut follower = Box::pin(pending.run(("image", 1), async { panic!("duplicate lookup") }));
+    assert!(futures::poll!(&mut reader).is_pending());
+    assert!(futures::poll!(&mut follower).is_pending());
+    send.send(7).unwrap();
+    assert_eq!(reader.await.unwrap(), 7);
+    // A completed read must not serve new callers, even before the follower resumes.
+    assert_eq!(pending.run(("image", 1), async { Ok(8) }).await.unwrap(), 8);
+    assert_eq!(follower.await.unwrap(), 7);
+    assert!(pending.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn cancellation_transfers_the_read_and_failure_does_not_survive_it() {
     let pending = Flights::<_, u64>::default();
     let mut first = Box::pin(pending.run(("box", 1), std::future::pending()));

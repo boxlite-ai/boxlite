@@ -141,6 +141,12 @@ third. A Box can pull missing layers as usual. A concurrent tag refresh can
 download the same layers, and unused images occupy space on the data disk.
 See [API image configuration](../api/README.md#runner-prewarm-images).
 
+On a successful boot, Runner sends the resolved manifest digest and declared
+layer size in the execution result or a later report for the same run.
+The [API catalog](../api/README.md#image-selection-and-registration) can
+then dispatch an immutable reference. A complete local digest hit avoids
+both the registry manifest request and authentication.
+
 ### Synchronous execution
 
 The [API](../api/README.md#synchronous-execution) sends one command at a time
@@ -338,6 +344,10 @@ within the frame, up to 16 events on a poll or 512 on a report. Polls
 reserve space for receipts and results first. Two events with 5 MiB
 hold IDs need separate reports with the default 8 MiB frame. A Create
 whose event exceeds the single-report budget returns `Malformed`.
+
+An ordinary poll that attaches events starts a 20 ms cooldown. Polls carrying
+a release bypass the cooldown mutex and leave the deadline unchanged. They use
+the same frame budget, and the journal orders updates to `last_attached_seq`.
 
 After a disconnect, a new connection starts with an empty queue. Query
 `QueryOperationProgress` for a specific attempt. When heartbeats show

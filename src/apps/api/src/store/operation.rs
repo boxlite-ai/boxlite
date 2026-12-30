@@ -98,6 +98,8 @@ pub(crate) struct Operation {
     pub status: u16,
     pub result_version: u64,
     pub keyed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<super::images::Image>,
     pub quota_hold_id: Option<String>,
     pub denial: Option<Denial>,
     pub recovery: Option<Recovery>,

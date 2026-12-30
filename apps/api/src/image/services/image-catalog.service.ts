@@ -5,7 +5,7 @@
 
 import { ConflictException, Injectable, NotFoundException, Optional } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
-import { In, IsNull, Repository } from 'typeorm'
+import { EntityManager, In, IsNull, Repository } from 'typeorm'
 import { supportedImages } from '../../box/constants/curated-images.constant'
 import { Box } from '../../box/entities/box.entity'
 import { Checkpoint } from '../../box/entities/checkpoint.entity'
@@ -299,10 +299,47 @@ export class ImageCatalogService {
 
     await this.assertNoBoxUsing(organization, image)
 
-    // Soft, so the name can be used again — the unique index is partial on
-    // `deletedAt IS NULL` exactly so that it can.
-    await this.imageRepository.update({ id: image.id }, { deletedAt: new Date() })
+    await this.imageRepository.manager.transaction(async (manager) => {
+      // Wait for any concurrent registration before checking its Box in
+      // a fresh snapshot. The registrar takes this same row lock.
+      await manager.query('SELECT id FROM image WHERE id=$1 FOR UPDATE', [image.id])
+      if (await this.hasNativePool(manager)) {
+        const [owner] = await manager.query(
+          `SELECT box_id FROM box_lifecycle WHERE org_id=$1 AND image_name=$2
+             AND state NOT IN ('DESTROYED','FAILED') LIMIT 1`,
+          [organization.id, image.name],
+        )
+        if (owner) {
+          throw new ConflictException(`Image '${image.name}' cannot be removed while box ${owner.box_id} uses it`)
+        }
+      }
+      await manager.update(Image, { id: image.id }, { deletedAt: new Date() })
+    })
     this.imageResolver?.invalidateOrganization(organization.id)
+  }
+
+  private async hasNativePool(manager: EntityManager): Promise<boolean> {
+    const [pool] = await manager.query(
+      `SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid=to_regclass('box_lifecycle')
+        AND attname='image_name' AND NOT attisdropped) AS available`,
+    )
+    return pool.available
+  }
+
+  async nativeReferences(organization: Organization) {
+    if (!(await this.hasNativePool(this.imageRepository.manager))) return []
+    // One bounded index probe per active image. Even a popular image must
+    // leave room for the other names. The extra row signals truncation.
+    return this.imageRepository.query(
+      `SELECT i.name AS image, b.box_id AS id, coalesce(b.name,b.box_id) AS name,
+              b.state, b.created_at AS "createdAt"
+       FROM image i CROSS JOIN LATERAL (
+         SELECT box_id, name, state, created_at FROM box_lifecycle
+         WHERE org_id=i."organizationId" AND image_name=i.name AND state NOT IN ('DESTROYED','FAILED')
+         ORDER BY box_id LIMIT 201
+       ) b WHERE i."organizationId"=$1 AND i."deletedAt" IS NULL`,
+      [organization.id],
+    )
   }
 
   async usage(organization: Organization): Promise<ImageUsageDto> {

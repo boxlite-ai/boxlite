@@ -22,6 +22,7 @@ async fn fixture() -> Test<(LifecycleStore, Operation, ExecutionResult)> {
     let org = Uuid::new_v4().to_string();
     let id = Uuid::new_v4().simple().to_string()[..12].to_string();
     let op = Operation {
+        image: None,
         org: org.clone(),
         id: "create".into(),
         hash: "create-hash".into(),
@@ -94,6 +95,329 @@ fn follow(create: &Operation, action: Action) -> Operation {
     op.id = "follow".into();
     op.box_op_seq = 2;
     op
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Redis"]
+async fn catalog_handles_concurrent_first_boot_late_reports_quota_and_alias_changes() -> Test {
+    use crate::store::{Cache, images::Images};
+    let (store, mut op, mut started) = fixture().await?;
+    let url = std::env::var("CP_VALKEY_URL")?;
+    assert_eq!(url::Url::parse(&url)?.host_str(), Some("127.0.0.1"));
+    let kv = std::sync::Arc::new(cp_valkey::Valkey::connect(&url, &Default::default()).await?);
+    let cache = Cache::new(
+        kv.clone(),
+        Uuid::new_v4().simple().to_string(),
+        "local".into(),
+        1,
+    )?;
+    let images = Images::new(store.db.clone(), cache.clone(), vec![]);
+    let peer = Images::new(store.db.clone(), cache, vec![]);
+    let pool = store.db.pool();
+    sqlx::query("CREATE TEMP TABLE organization(id uuid PRIMARY KEY, image_count_limit int)")
+        .execute(pool)
+        .await?;
+    let other = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO organization VALUES ($1::text::uuid,1),($2::text::uuid,1)")
+        .bind(&op.org)
+        .bind(&other)
+        .execute(pool)
+        .await?;
+    let first = images.resolve(&op.org, "alpine").await?;
+    // A failed first boot spends no quota. Its admission cannot outlive
+    // another replica filling the last slot.
+    peer.resolve(&op.org, "busybox").await?;
+    assert_eq!(first.tag.as_deref(), Some("latest"));
+    op.image = Some(first.clone());
+    let a = format!("sha256:{}", "a".repeat(64));
+    let b = format!("sha256:{}", "b".repeat(64));
+    started.image_digest = a.clone();
+    started.image_size_bytes = 38;
+    let mut next = op.clone();
+    next.id = "next".into();
+    next.box_id = Uuid::new_v4().simple().to_string()[..12].into();
+    next.body["box_id"] = next.box_id.clone().into();
+    let second = ExecutionResult {
+        operation_id: next.id.clone(),
+        box_id: next.box_id.clone(),
+        instance_id: "second".into(),
+        result_id: "second".into(),
+        image_digest: b.clone(),
+        ..started.clone()
+    };
+    tokio::try_join!(
+        store.commit_creation(&op, &started),
+        store.commit_creation(&next, &second)
+    )?;
+    images.recorded(&op.org, &started.runner_id, &first, &a);
+    let winner = images.resolve(&op.org, "alpine").await?;
+    assert_eq!(
+        peer.resolve(&op.org, "busybox").await.unwrap_err().status,
+        403
+    );
+    let pinned = |digest: &str| format!("docker.io/library/alpine@{digest}");
+    assert!(winner.reference == pinned(&a) || winner.reference == pinned(&b));
+    // Hold the fixture's only connection. A pending miss must not block a
+    // different cached reference in this organization.
+    let connection = pool.acquire().await?;
+    let mut miss = Box::pin(images.resolve(&op.org, "other"));
+    assert!(futures::poll!(&mut miss).is_pending());
+    assert_eq!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            images.resolve(&op.org, "alpine")
+        )
+        .await??,
+        winner
+    );
+    drop(connection);
+    assert_eq!(miss.await.unwrap_err().status, 403);
+    assert_eq!(images.resolve(&other, "alpine").await?, first);
+    assert_eq!(
+        images.resolve(&op.org, "busybox").await.unwrap_err().status,
+        403
+    );
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        r#"SELECT
+        (SELECT count(*) FROM image_version WHERE "imageId"=i.id),
+        (SELECT count(*) FROM image_tag WHERE "imageId"=i.id),
+        (SELECT count(*) FROM image_tag_event WHERE "imageId"=i.id)
+        FROM image i WHERE "organizationId"=$1::text::uuid"#,
+    )
+    .bind(&op.org)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(counts, (2, 1, 1));
+    sqlx::query(
+        r#"DELETE FROM image_tag USING image i
+        WHERE "imageId"=i.id AND i."organizationId"=$1::text::uuid"#,
+    )
+    .bind(&op.org)
+    .execute(pool)
+    .await?;
+    // Neither replay nor a delayed duplicate digest may resurrect an unpinned alias.
+    store.commit_creation(&op, &started).await?;
+    let report = ReportImageDigestRequest {
+        runner_id: started.runner_id.clone(),
+        org_id: op.org.clone(),
+        operation_id: op.id.clone(),
+        attempt_no: 1,
+        instance_id: started.instance_id.clone(),
+        run_epoch: 1,
+        image_digest: a.clone(),
+        image_size_bytes: 38,
+        ..Default::default()
+    };
+    assert_eq!(store.digest(&report).await?, Some(first.clone()));
+    assert_eq!(peer.resolve(&op.org, "alpine").await?, first);
+    let mut late = op.clone();
+    late.id = "late".into();
+    late.box_id = Uuid::new_v4().simple().to_string()[..12].into();
+    late.body["box_id"] = late.box_id.clone().into();
+    let empty = ExecutionResult {
+        operation_id: late.id.clone(),
+        box_id: late.box_id.clone(),
+        instance_id: "late".into(),
+        result_id: "late".into(),
+        image_digest: String::new(),
+        ..started
+    };
+    store.commit_creation(&late, &empty).await?;
+    let mut late_report = ReportImageDigestRequest {
+        operation_id: late.id,
+        instance_id: empty.instance_id,
+        run_epoch: 2,
+        ..report
+    };
+    assert_eq!(store.digest(&late_report).await.unwrap_err().status, 404);
+    late_report.run_epoch = 1;
+    let image = store.digest(&late_report).await?.unwrap();
+    peer.recorded(&op.org, &empty.runner_id, &image, &a);
+    assert_eq!(peer.resolve(&op.org, "alpine").await?.reference, pinned(&a));
+    sqlx::query(r#"UPDATE image SET "deletedAt"=now() WHERE "organizationId"=$1::text::uuid"#)
+        .bind(&op.org)
+        .execute(pool)
+        .await?;
+    peer.recorded(&op.org, &empty.runner_id, &image, &a);
+    tokio::time::sleep(std::time::Duration::from_millis(1010)).await;
+    assert_eq!(images.resolve(&op.org, "alpine").await?, first);
+    store.close().await;
+    kv.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Redis"]
+async fn explicit_digest_spends_the_last_slot_and_invalidates_once() -> Test {
+    use crate::store::{Cache, images::Images};
+    let (store, mut op, mut started) = fixture().await?;
+    let url = std::env::var("CP_VALKEY_URL")?;
+    assert_eq!(url::Url::parse(&url)?.host_str(), Some("127.0.0.1"));
+    let kv = std::sync::Arc::new(cp_valkey::Valkey::connect(&url, &Default::default()).await?);
+    let cache = Cache::new(
+        kv.clone(),
+        Uuid::new_v4().simple().to_string(),
+        "local".into(),
+        1,
+    )?;
+    let images = Images::new(store.db.clone(), cache.clone(), vec![]);
+    sqlx::query("CREATE TEMP TABLE organization(id uuid PRIMARY KEY, image_count_limit int)")
+        .execute(store.db.pool())
+        .await?;
+    sqlx::query("INSERT INTO organization VALUES ($1::text::uuid,1)")
+        .bind(&op.org)
+        .execute(store.db.pool())
+        .await?;
+    images.resolve(&op.org, "busybox").await?;
+    started.image_digest = format!("sha256:{}", "a".repeat(64));
+    let reference = format!("alpine@{}", started.image_digest);
+    let first = images.resolve(&op.org, &reference).await?;
+    op.image = Some(first.clone());
+    store.commit_creation(&op, &started).await?;
+    images.recorded(&op.org, &started.runner_id, &first, &started.image_digest);
+    assert_eq!(
+        images.resolve(&op.org, "busybox").await.unwrap_err().status,
+        403
+    );
+    let known = images.resolve(&op.org, &reference).await?;
+    images.recorded(&op.org, &started.runner_id, &known, &started.image_digest);
+    cache.invalidations.close();
+    cache.invalidations.wait().await;
+    let epoch: i64 = cache
+        .read(redis::cmd("GET").arg(format!("image:catalog-epoch:{}", op.org)))
+        .await?;
+    assert_eq!(epoch, 1);
+    store.close().await;
+    kv.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated CP_DATABASE_URL"]
+async fn repeated_boot_skips_recent_usage_writes_but_can_still_seed_a_tag() -> Test {
+    let (store, op, _) = fixture().await?;
+    let mut tx = store.db.begin().await?;
+    let boot = |tag: Option<&'static str>| {
+        sqlx::query(
+            r#"SELECT record_box_images(ARRAY[($1::text::uuid,'example.com/app','example.com/app',
+                $2,'sha256:'||repeat('a',64),42,'start')::catalog_boot])"#,
+        )
+        .bind(&op.org)
+        .bind(tag)
+    };
+    // A new tuple location reveals even a rewrite that kept the same timestamp.
+    let snapshot = || {
+        sqlx::query_as::<_, (String, String, bool, bool)>(
+            r#"SELECT i.ctid::text,v.ctid::text,
+                    coalesce(i."lastUsedAt" > statement_timestamp()-interval '30 seconds',false),
+                    coalesce(v."lastUsedAt" > statement_timestamp()-interval '30 seconds',false)
+               FROM image i JOIN image_version v ON v."imageId"=i.id
+               WHERE i."organizationId"=$1::text::uuid"#,
+        )
+        .bind(&op.org)
+    };
+    boot(None).execute(&mut *tx).await?;
+    let initial = snapshot().fetch_one(&mut *tx).await?;
+    assert!(initial.2 && initial.3);
+    boot(None).execute(&mut *tx).await?;
+    assert_eq!(snapshot().fetch_one(&mut *tx).await?, initial);
+    let untouched: bool = sqlx::query_scalar(
+        r#"SELECT v.xmax = 0 FROM image_version v JOIN image i ON i.id=v."imageId"
+           WHERE i."organizationId"=$1::text::uuid"#,
+    )
+    .bind(&op.org)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert!(untouched, "a filtered upsert would still lock the version");
+    boot(Some("stable")).execute(&mut *tx).await?;
+    assert_eq!(snapshot().fetch_one(&mut *tx).await?, initial);
+    let tags: i64 = sqlx::query_scalar(
+        r#"SELECT count(*) FROM image_tag t JOIN image i ON t."imageId"=i.id
+           WHERE i."organizationId"=$1::text::uuid AND t.name='stable'"#,
+    )
+    .bind(&op.org)
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(tags, 1);
+
+    sqlx::query(
+        r#"UPDATE image_version SET "lastUsedAt"=statement_timestamp()-interval '30 seconds'
+           WHERE "imageId" IN (SELECT id FROM image WHERE "organizationId"=$1::text::uuid)"#,
+    )
+    .bind(&op.org)
+    .execute(&mut *tx)
+    .await?;
+    boot(None).execute(&mut *tx).await?;
+    let refreshed = snapshot().fetch_one(&mut *tx).await?;
+    assert_eq!(refreshed.0, initial.0);
+    assert!(refreshed.3);
+    sqlx::query(r#"UPDATE image SET "lastUsedAt"=NULL WHERE "organizationId"=$1::text::uuid"#)
+        .bind(&op.org)
+        .execute(&mut *tx)
+        .await?;
+    boot(None).execute(&mut *tx).await?;
+    let latest = snapshot().fetch_one(&mut *tx).await?;
+    assert!(latest.2);
+    assert_eq!(latest.1, refreshed.1);
+    tx.rollback().await?;
+    store.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated CP_DATABASE_URL"]
+async fn catalog_upgrade_preserves_live_references_and_waits_for_real_digests() -> Test {
+    let (store, _, _) = fixture().await?;
+    let mut tx = store.db.begin().await?;
+    sqlx::raw_sql(
+        r#"CREATE SCHEMA catalog_upgrade_test;
+        SET LOCAL search_path = catalog_upgrade_test;
+        CREATE TABLE box_lifecycle (
+            org_id uuid DEFAULT gen_random_uuid(), box_id text, state text,
+            creation_response bytea, operation_id text, image_digest text
+        );
+        INSERT INTO box_lifecycle (box_id,state,creation_response)
+        SELECT id,state,convert_to(json_build_object('body',json_build_object('image',ref))::text,'UTF8')
+        FROM (VALUES ('a','STARTED','python'),('b','STOPPED','localhost:5000/team/app:v2'),
+                     ('c','PENDING_VERIFY','acme/app@sha256:'||repeat('a',64)),
+                     ('d','DESTROYED','old'),('e','FAILED','failed')) AS f(id,state,ref);"#,
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::raw_sql(include_str!(
+        "../../../../migrations/0008_image_catalog.sql"
+    ))
+    .execute(&mut *tx)
+    .await?;
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT image_name FROM box_lifecycle WHERE image_name IS NOT NULL ORDER BY box_id",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    assert_eq!(
+        names,
+        [
+            "docker.io/library/python",
+            "localhost:5000/team/app",
+            "docker.io/acme/app"
+        ]
+    );
+    sqlx::raw_sql(
+        r#"INSERT INTO image ("organizationId",name)
+           SELECT org_id,image_name FROM box_lifecycle WHERE box_id='a';
+           INSERT INTO box_lifecycle (box_id,org_id,state,image_ref,image_name,image_tag)
+           SELECT 'f',org_id,'STARTED',image_ref,image_name,'latest' FROM box_lifecycle WHERE box_id='a';"#,
+    )
+    .execute(&mut *tx).await?;
+    let (protected, versions): (bool, i64) = sqlx::query_as(
+        "SELECT xmax::text=pg_current_xact_id()::text,(SELECT count(*) FROM image_version) FROM image",
+    )
+    .fetch_one(&mut *tx).await?;
+    assert!(protected);
+    assert_eq!(versions, 0);
+    tx.rollback().await?;
+    store.close().await;
+    Ok(())
 }
 
 #[tokio::test]

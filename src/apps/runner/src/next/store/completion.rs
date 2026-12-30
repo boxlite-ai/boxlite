@@ -2,7 +2,7 @@ use super::*;
 
 #[derive(Clone)]
 pub(crate) enum Finish {
-    Running(String),
+    Running(boxlite::ResolvedImage),
     Stopped,
     Removed,
     DiskLeft,
@@ -140,9 +140,10 @@ impl Tx<'_> {
         let mut retained = false;
         let mut disk = false;
         let seq = match f {
-            Finish::Running(digest) => {
-                self.running(w, digest)?;
-                result.image_digest = digest.clone();
+            Finish::Running(image) => {
+                self.running(w, &image.manifest_digest)?;
+                result.image_digest = image.manifest_digest.clone();
+                result.image_size_bytes = image.total_layer_size;
                 None
             }
             Finish::Stopped => self.stopped(w, "STOPPED")?,
@@ -291,7 +292,7 @@ impl Tx<'_> {
                 self.stats.started -= 1;
             }
             match f {
-                Finish::Running(digest) => self.running(w, &digest)?,
+                Finish::Running(image) => self.running(w, &image.manifest_digest)?,
                 Finish::Stopped => {
                     self.stopped(
                         w,

@@ -94,13 +94,18 @@ impl State {
             .await
     }
     pub async fn attach(&self, release: bool, used: usize) -> io::Result<Vec<CapacityEvent>> {
+        let budget = || self.cfg.rpc.frame_bytes.saturating_sub(POLL_HEADER + used);
+        // Releases neither check nor advance the ordinary poll window.
+        // The journal orders all updates to last_attached_seq.
+        if release {
+            return self.prefix(true, budget()).await;
+        }
         let mut cooldown = self.capacity.cooldown.lock().await;
-        if !release && cooldown.is_some_and(|end| Instant::now() < end) {
+        if cooldown.is_some_and(|end| Instant::now() < end) {
             return Ok(vec![]);
         }
-        let budget = self.cfg.rpc.frame_bytes.saturating_sub(POLL_HEADER + used);
-        let events = self.prefix(true, budget).await?;
-        if !release && !events.is_empty() {
+        let events = self.prefix(true, budget()).await?;
+        if !events.is_empty() {
             *cooldown = Some(Instant::now() + Duration::from_millis(20));
             self.capacity.report.notify_one();
         }

@@ -83,8 +83,17 @@ async fn poll_budget_includes_receipts_before_marking_events_attached() {
     assert_eq!(page.results.len(), 1);
     assert!(page.capacity_events.is_empty());
     assert_eq!(r.progress().attached, 0);
-    let events = r.0.attach(true, 0).await.unwrap();
-    assert_eq!(events[0].event_seq, 1);
+    with_frozen_time(async {
+        // A release still respects the byte budget and leaves the next
+        // ordinary poll free to start its own cooldown.
+        assert!(r.0.attach(true, 65536).await.unwrap().is_empty());
+        assert_eq!(r.progress().attached, 0);
+        let events = r.0.attach(true, 0).await.unwrap();
+        assert_eq!(events[0].event_seq, 1);
+        assert_eq!(r.0.attach(false, 0).await.unwrap(), events);
+        assert!(r.0.attach(false, 0).await.unwrap().is_empty());
+    })
+    .await;
     assert_eq!(r.progress().attached, 1);
     r.shutdown().await;
 }

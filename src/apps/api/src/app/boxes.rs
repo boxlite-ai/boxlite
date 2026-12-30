@@ -187,7 +187,7 @@ pub(crate) struct TestCalls {
 
 pub(crate) struct Core {
     pub cfg: Settings,
-    curated_image_refs: Vec<String>,
+    pub(super) images: crate::store::images::Images,
     pod: String,
     access: Arc<dyn Access>,
     pub scheduler: Scheduler,
@@ -205,11 +205,23 @@ pub(crate) struct Core {
 impl Boxes {
     /// Use the Pod UID listed by the Autoscaler for this API replica.
     pub fn new(
-        mut cfg: Settings,
+        cfg: Settings,
         pod_uid: Uuid,
         db: Database,
         valkey: Arc<Valkey>,
         access: Arc<dyn Access>,
+        commerce: Commerce,
+    ) -> ResultOf<Self> {
+        Self::with_access(cfg, pod_uid, db, valkey, |_| access, commerce)
+    }
+
+    // The native verifier and invalidate_api_key must share one local cache.
+    pub(crate) fn with_access(
+        mut cfg: Settings,
+        pod_uid: Uuid,
+        db: Database,
+        valkey: Arc<Valkey>,
+        verifier: impl FnOnce(Cache) -> Arc<dyn Access>,
         commerce: Commerce,
     ) -> ResultOf<Self> {
         if pod_uid.is_nil()
@@ -235,6 +247,12 @@ impl Boxes {
             cfg.region.clone(),
             cfg.ledger_epoch,
         )?;
+        let access = verifier(cache.clone());
+        let images = crate::store::images::Images::new(
+            db.clone(),
+            cache.clone(),
+            super::curated::from_env(),
+        );
         let lifecycle = LifecycleStore::new(db.clone(), cache.clone(), cfg.rpc.pending_items)?;
         let (exits, pending_exits) = tokio::sync::mpsc::channel(cfg.rpc.pending_items);
         let runners = RunnerStore {
@@ -263,7 +281,7 @@ impl Boxes {
         ));
         let ops = OperationStore::new(cache, quota);
         let core = Arc::new(Core {
-            curated_image_refs: super::curated::from_env(),
+            images,
             scheduler: Scheduler::new(runners.clone(), ops.clone(), &tasks, stop.clone()),
             client: RunnerClient::new(&cfg, &tasks, stop.clone()),
             exec: exec::Connections::new(&cfg, &tasks, stop.clone()),
@@ -339,9 +357,7 @@ impl Core {
             Request::RegisterRunner(req) => {
                 let verified = self.access.verify_runner(&req).await?;
                 let mut reply = self.runners.register(req, verified).await?;
-                reply
-                    .curated_image_refs
-                    .clone_from(&self.curated_image_refs);
+                reply.curated_image_refs = self.images.prewarm();
                 Ok(Reply::RegisterRunner(reply))
             }
             Request::ReportCapacityEvents(r) => {
@@ -350,14 +366,15 @@ impl Core {
             Request::ReportImageDigest(r) => {
                 let host = self.runners.host(&r.runner_id).await?;
                 if host.process != r.runner_process_id
-                    || !r
-                        .image_digest
-                        .strip_prefix("sha256:")
-                        .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+                    || !crate::store::images::valid_digest(&r.image_digest)
+                    || r.image_size_bytes < 0
                 {
                     return Err(INVALID);
                 }
-                self.lifecycle.digest(&r).await?;
+                if let Some(image) = self.lifecycle.digest(&r).await? {
+                    self.images
+                        .recorded(&r.org_id, &r.runner_id, &image, &r.image_digest);
+                }
                 Ok(Reply::ReportImageDigest(ReportImageDigestResponse {
                     runner_id: r.runner_id,
                     runner_process_id: r.runner_process_id,
@@ -387,6 +404,7 @@ impl Core {
         let budget = self.cfg.operation_timeout.as_millis() as u64;
         let reserve = self.cfg.execution_reserve.as_millis() as u64;
         Ok(Operation {
+            image: None,
             org: who.org_id,
             id,
             hash,
@@ -424,6 +442,9 @@ impl Core {
     }
 
     pub(crate) fn pin(op: &mut Operation, owner: Owner) {
+        if op.action == Action::Start {
+            op.image = owner.pending_image.map(|image| *image);
+        }
         op.runner = owner.runner;
         op.creation = owner.creation;
         op.owner = owner.owner;
@@ -561,7 +582,31 @@ impl Backend for Boxes {
             Action::Create,
             box_id,
         )?;
-        let spec = Spec::parse(req.body, &op.box_id)?;
+        let mut spec = Spec::parse(req.body, &op.box_id)?;
+        let image = match self
+            .core
+            .images
+            .resolve(&op.org, spec.body["image"].as_str().ok_or(INVALID)?)
+            .await
+        {
+            Ok(image) => image,
+            // A changed catalog or quota cannot supersede a prior decision.
+            // Only look for it here when admission would otherwise fail.
+            Err(error) if req.keyed => {
+                if let Some(saved) = self.core.ops.find(&op.id).await? {
+                    return saved.replay(&op.org, &op.hash);
+                }
+                let Some(saved) = self.core.lifecycle.creation(&op).await? else {
+                    return Err(error);
+                };
+                op.recovery = Some(saved.recovery());
+                op.phase = Phase::Done;
+                return op.replay(&op.org, &op.hash);
+            }
+            Err(error) => return Err(error),
+        };
+        spec.body["image"] = Value::String(image.reference.clone());
+        op.image = Some(image);
         op.amount = spec.amount;
         op.body = spec.body;
         op.keyed = req.keyed;

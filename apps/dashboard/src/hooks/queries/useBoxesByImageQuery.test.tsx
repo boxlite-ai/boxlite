@@ -19,7 +19,12 @@ const boxes = vi.hoisted(() => [
 ])
 
 vi.mock('../useApi', () => ({
-  useApi: () => ({ boxApi: { listBoxesPaginated: async () => ({ data: { items: boxes } }) } }),
+  useApi: () => ({
+    boxApi: { listBoxesPaginated: async () => ({ data: { items: boxes } }) },
+    axiosInstance: {
+      get: async () => ({ data: [{ id: 'native', image: 'docker.io/library/python', state: 'STOPPED' }] }),
+    },
+  }),
 }))
 vi.mock('../useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({ selectedOrganization: { id: 'org-1' } }),
@@ -38,9 +43,9 @@ describe('useBoxesByImageQuery', () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     const root = createRoot(document.createElement('div'))
     await act(async () => root.render(React.createElement(QueryClientProvider, { client }, React.createElement(Probe))))
-    await vi.waitFor(() => expect(result?.isSuccess).toBe(true))
+    await vi.waitFor(() => expect(result?.incomplete).toBe(false))
 
-    expect(result?.byImage.get('docker.io/library/python')?.map((b) => b.id)).toEqual(['b1', 'b2'])
+    expect(result?.byImage.get('docker.io/library/python')?.map((b) => b.id)).toEqual(['b1', 'b2', 'native'])
     expect(result?.byImage.get('ghcr.io/acme/agent')?.map((b) => b.id)).toEqual(['b3'])
     expect(result?.byId.get('b4')?.name).toBe('d')
     act(() => root.unmount())

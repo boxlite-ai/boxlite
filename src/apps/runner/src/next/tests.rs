@@ -46,6 +46,7 @@ struct Peer {
     fail_before_spawn: AtomicBool,
     fail_after_spawn: AtomicBool,
     panic_after_start: AtomicBool,
+    exit_at_start: AtomicBool,
     starts: AtomicUsize,
     exec_started: AtomicUsize,
     exec_resume: Notify,
@@ -185,8 +186,8 @@ impl Instance for Arc<Vm> {
             let seen = self.epoch.load(Ordering::SeqCst);
             Ok(match self.status.load(Ordering::SeqCst) {
                 0 | 2 | 4 | 5 if seen < epoch => Launch::Unattempted,
-                1 if seen == epoch => Launch::Started(self.digest.lock().unwrap().clone()),
-                2 if seen == epoch => Launch::Exited(self.digest.lock().unwrap().clone()),
+                1 if seen == epoch => Launch::Started(self.image()),
+                2 if seen == epoch => Launch::Exited(self.image()),
                 4 if seen == epoch => Launch::NotSpawned,
                 5 if seen == epoch => Launch::Failed,
                 _ => Launch::Unknown,
@@ -214,6 +215,10 @@ impl Instance for Arc<Vm> {
                 return Err(RuntimeError::Unknown);
             }
             self.status.store(1, Ordering::SeqCst);
+            if p.exit_at_start.load(Ordering::SeqCst) {
+                *self.digest.lock().unwrap() = format!("sha256:{}", "a".repeat(64));
+                self.status.store(2, Ordering::SeqCst);
+            }
             assert!(
                 !p.panic_after_start.swap(false, Ordering::SeqCst),
                 "injected panic after launch"
@@ -229,7 +234,7 @@ impl Instance for Arc<Vm> {
         Box::pin(async move {
             Ok(match self.status.load(Ordering::SeqCst) {
                 0 => Observation::Configured,
-                1 => Observation::Running(self.digest.lock().unwrap().clone()),
+                1 => Observation::Running(self.image()),
                 2 | 4 => Observation::Stopped,
                 5 => Observation::Failed,
                 _ => Observation::Unknown,
@@ -237,6 +242,15 @@ impl Instance for Arc<Vm> {
         })
     }
 }
+impl Vm {
+    fn image(&self) -> boxlite::ResolvedImage {
+        boxlite::ResolvedImage {
+            manifest_digest: self.digest.lock().unwrap().clone(),
+            total_layer_size: 1234,
+        }
+    }
+}
+
 struct Runtime(Arc<Peer>);
 impl InstanceRuntime for Runtime {
     fn pull_image(&self, image: String) -> VmResult<'_, ()> {
@@ -939,6 +953,18 @@ async fn blocked_start_allows_stop_elsewhere_and_close_waiter() {
 }
 
 #[tokio::test]
+async fn immediate_exit_preserves_the_boot_image() {
+    let dir = TempDir::new().unwrap();
+    let peer = Arc::new(Peer::default());
+    peer.exit_at_start.store(true, Ordering::SeqCst);
+    let r = open(cfg(&dir), &peer).await;
+    let result = run(&r, create("a")).await;
+    assert_eq!(result.image_digest, format!("sha256:{}", "a".repeat(64)));
+    assert_eq!(result.image_size_bytes, 1234);
+    r.shutdown().await;
+}
+
+#[tokio::test]
 async fn redis_retry_idle_gate_exit_and_digest() {
     let dir = TempDir::new().unwrap();
     let peer = Arc::new(Peer::default());
@@ -979,6 +1005,7 @@ async fn redis_retry_idle_gate_exit_and_digest() {
     r.0.digests().await.unwrap();
     r.0.digests().await.unwrap();
     assert_eq!(peer.digests.lock().unwrap().len(), 1);
+    assert_eq!(peer.digests.lock().unwrap()[0].image_size_bytes, 1234);
     vm.status.store(3, Ordering::SeqCst);
     r.0.observe(false, false).await.unwrap();
     assert_eq!(inventory(&r).await[0].state(), InstanceState::PendingVerify);

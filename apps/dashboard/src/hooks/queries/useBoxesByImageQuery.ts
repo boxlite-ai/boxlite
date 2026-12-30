@@ -15,6 +15,14 @@ import { useSelectedOrganization } from '../useSelectedOrganization'
 // floor, which the pages say.
 export const BOXES_BY_IMAGE_PAGE = 200
 
+interface NativeReference {
+  id: string
+  name: string
+  image: string
+  state: string
+  createdAt: string
+}
+
 /**
  * The organization's boxes that still reference each catalog image.
  *
@@ -22,7 +30,7 @@ export const BOXES_BY_IMAGE_PAGE = 200
  * that block an image's removal, which is why a page wants them.
  */
 export function useBoxesByImageQuery() {
-  const { boxApi } = useApi()
+  const { boxApi, axiosInstance } = useApi()
   const { selectedOrganization } = useSelectedOrganization()
 
   const query = useQuery<Box[]>({
@@ -35,19 +43,42 @@ export function useBoxesByImageQuery() {
       return response.data.items
     },
     enabled: !!selectedOrganization,
+    placeholderData: undefined,
   })
 
-  const byImage = useMemo(() => {
-    const groups = new Map<string, Box[]>()
+  const native = useQuery({
+    queryKey: ['boxes', selectedOrganization?.id, 'native-by-image'],
+    enabled: !!selectedOrganization,
+    placeholderData: undefined,
+    queryFn: async () => {
+      const response = await axiosInstance.get<NativeReference[]>('/images/references/native', {
+        headers: { 'X-BoxLite-Organization-ID': selectedOrganization?.id },
+      })
+      return response.data
+    },
+  })
+
+  const { byImage, truncated } = useMemo(() => {
+    const groups = new Map<string, (Box | (NativeReference & { native: true }))[]>()
+    let truncated = (query.data?.length ?? 0) >= BOXES_BY_IMAGE_PAGE
     for (const box of query.data ?? []) {
       if (!box.image || box.desiredState === BoxDesiredState.DESTROYED) continue
       const name = catalogNameOf(box.image)
       groups.set(name, [...(groups.get(name) ?? []), box])
     }
-    return groups
-  }, [query.data])
+    for (const box of native.data ?? []) {
+      const group = groups.get(box.image) ?? []
+      if (group.length >= BOXES_BY_IMAGE_PAGE) {
+        truncated = true
+        continue
+      }
+      group.push({ ...box, native: true })
+      groups.set(box.image, group)
+    }
+    return { byImage: groups, truncated }
+  }, [query.data, native.data])
 
   const byId = useMemo(() => new Map((query.data ?? []).map((box) => [box.id, box])), [query.data])
 
-  return { ...query, byImage, byId, truncated: (query.data?.length ?? 0) >= BOXES_BY_IMAGE_PAGE }
+  return { ...query, byImage, byId, truncated, incomplete: !query.isSuccess || !native.isSuccess }
 }

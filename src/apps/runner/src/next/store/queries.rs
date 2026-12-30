@@ -285,7 +285,7 @@ impl Tx<'_> {
            FROM run r JOIN instance i USING(instance_id,run_epoch) JOIN operation o USING(instance_id,run_epoch) CROSS JOIN host_meta h
            WHERE r.image_digest IS NULL AND r.exited_at_ms IS NULL AND i.state='STARTED' AND o.kind IN ('CREATE','START') AND o.box_id=i.box_id AND o.outcome='SUCCEEDED'")?
             .query_map([],|r|Ok(ReportImageDigestRequest{runner_id:r.get(0)?,runner_process_id:r.get(1)?,org_id:r.get(2)?,operation_id:r.get(3)?,
-                attempt_no:r.get(4)?,instance_id:r.get(5)?,run_epoch:r.get(6)?,image_digest:String::new()}))?.collect()
+                attempt_no:r.get(4)?,instance_id:r.get(5)?,run_epoch:r.get(6)?,image_digest:String::new(),image_size_bytes:0}))?.collect()
     }
     pub fn digest(&mut self, d: ReportImageDigestRequest) -> Result<()> {
         self.conn.execute("UPDATE run SET image_digest=? WHERE instance_id=? AND run_epoch=? AND exited_at_ms IS NULL AND image_digest IS NULL",

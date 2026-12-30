@@ -22,7 +22,9 @@ WITH current_box AS MATERIALIZED (
     UPDATE box_lifecycle b SET box_op_seq=c.target_box_op_seq,state=$10,run_epoch=$11,
         delete_requested=c.deleting,updated_at=clock_timestamp(),
         usage_before_verify=CASE WHEN $10='PENDING_VERIFY' THEN c.state END,
-        image_digest=coalesce(nullif($14,''),b.image_digest),
+        image_digest=coalesce(b.image_digest,$14),
+        image_size_bytes=CASE WHEN b.image_digest IS NULL AND $14 IS NOT NULL THEN $18
+                              ELSE b.image_size_bytes END,
         usage_start_ms=CASE WHEN c.end_ms IS NULL THEN b.usage_start_ms
                             WHEN $10 <> 'DESTROYED' THEN c.end_ms END,
         usage_epoch=CASE WHEN c.end_ms IS NULL THEN b.usage_epoch

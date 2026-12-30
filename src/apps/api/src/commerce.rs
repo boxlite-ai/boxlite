@@ -21,6 +21,12 @@ fn now() -> u64 {
 }
 const TTL_MS: u64 = 30_000;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GrantRead {
+    Pinned(u64),
+    Current { stale_version: Option<u64> },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entitlement {
     pub plan_id: String,
@@ -90,20 +96,30 @@ impl Commerce {
     }
 
     async fn catalog(&self, refresh: Option<&Arc<Catalog>>) -> Result<Arc<Catalog>, Error> {
-        let mut slot = self.local.catalog.lock().await;
-        if let Some(value) = slot.as_ref()
-            && value.expires > now()
-            && refresh.is_none_or(|old| !Arc::ptr_eq(old, value))
-        {
-            return Ok(value.clone());
-        }
-        if refresh.is_none()
+        self.local
+            .catalog
+            .get_or_load(
+                refresh.is_some(),
+                |cached, _| {
+                    Ok(cached
+                        .as_ref()
+                        .filter(|value| {
+                            value.expires > now()
+                                && refresh.is_none_or(|old| !Arc::ptr_eq(old, value))
+                        })
+                        .cloned())
+                },
+                async || self.fetch_catalog(refresh.is_some()).await,
+            )
+            .await
+    }
+
+    async fn fetch_catalog(&self, refresh: bool) -> Result<Arc<Catalog>, Error> {
+        if !refresh
             && let Some(shared) = &self.shared
             && let Some(catalog) = shared.catalog().await?
         {
-            let loaded = Arc::new(catalog);
-            *slot = Some(loaded.clone());
-            return Ok(loaded);
+            return Ok(Arc::new(catalog));
         }
         let expires = now() + TTL_MS;
         let plans = self.client.plans().await?;
@@ -113,9 +129,7 @@ impl Commerce {
         {
             catalog = shared.catalog().await?.ok_or_else(stale)?;
         }
-        let catalog = Arc::new(catalog);
-        *slot = Some(catalog.clone());
-        Ok(catalog)
+        Ok(Arc::new(catalog))
     }
 
     pub async fn organization_plan(&self, org: &str) -> Result<Option<OrganizationPlan>, Error> {
@@ -130,7 +144,8 @@ impl Commerce {
         quota_version: u64,
         admin: PerBoxLimits,
     ) -> Result<Entitlement, Error> {
-        self.load(org, Some(quota_version), admin).await
+        self.load(org, GrantRead::Pinned(quota_version), admin)
+            .await
     }
 
     /// The scheduler follows the live authorization. A denied old version
@@ -141,40 +156,59 @@ impl Commerce {
         admin: PerBoxLimits,
         stale_version: Option<u64>,
     ) -> Result<Entitlement, Error> {
-        if let Some(version) = stale_version {
-            let cell = self.local.organization(org).await?;
-            let mut cached = cell.lock().await;
-            if cached.as_ref().is_some_and(|v| v.quota_version == version) {
-                *cached = None;
-            }
-        }
-        self.load(org, None, admin).await
+        self.load(org, GrantRead::Current { stale_version }, admin)
+            .await
     }
 
     async fn load(
         &self,
         org: &str,
-        requested: Option<u64>,
+        read: GrantRead,
         admin: PerBoxLimits,
     ) -> Result<Entitlement, Error> {
+        let requested = match read {
+            GrantRead::Pinned(version) => Some(version),
+            GrantRead::Current { .. } => None,
+        };
         if requested.is_some_and(|v| !(1..=MAX_LUA).contains(&v)) || org.trim().is_empty() {
             return Err(invalid());
         }
         let cell = self.local.organization(org).await?;
-        let mut slot = cell.lock().await;
-        if let Some(value) = slot.as_ref() {
-            if requested.is_some_and(|v| value.quota_version > v) {
-                return Err(stale());
-            }
-            if requested.is_none_or(|v| value.quota_version == v) && value.expires_at_ms > now() {
-                return value.clone().effective(admin);
-            }
-        }
+        cell.get_or_load(
+            read,
+            |cached, refreshed| {
+                // A concurrent recheck can legitimately return the same
+                // version. Only the first caller needs to invalidate it.
+                if !refreshed
+                    && let GrantRead::Current {
+                        stale_version: Some(old),
+                    } = read
+                {
+                    cached.take_if(|v| old == v.quota_version);
+                }
+                let Some(value) = cached else { return Ok(None) };
+                if requested.is_some_and(|v| value.quota_version > v) {
+                    return Err(stale());
+                }
+                Ok((requested.is_none_or(|v| value.quota_version == v)
+                    && value.expires_at_ms > now())
+                .then(|| value.clone()))
+            },
+            async || self.fetch_entitlement(org, requested).await,
+        )
+        .await?
+        .effective(admin)
+    }
+
+    async fn fetch_entitlement(
+        &self,
+        org: &str,
+        requested: Option<u64>,
+    ) -> Result<Entitlement, Error> {
         if let Some(shared) = &self.shared
             && let Some(value) = shared.entitlement(org, requested).await?
         {
-            *slot = Some(value.clone());
-            return value.effective(admin);
+            return Ok(value);
         }
         let quota_version = match requested {
             Some(v) => v,
@@ -224,8 +258,7 @@ impl Commerce {
                 .await?
                 .ok_or_else(stale)?;
         }
-        *slot = Some(value.clone());
-        value.effective(admin)
+        Ok(value)
     }
 
     pub async fn close(&self) -> Result<(), Error> {

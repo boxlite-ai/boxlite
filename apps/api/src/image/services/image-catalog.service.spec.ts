@@ -54,7 +54,9 @@ describe('ImageCatalogService cache invalidation', () => {
 
   it('invalidates after deleting an image', async () => {
     const { service, imageResolver } = makeService()
-    Object.assign(service as any, { imageRepository: { update: jest.fn().mockResolvedValue({ affected: 1 }) } })
+    const manager = { query: jest.fn().mockResolvedValue([{ available: false }]), update: jest.fn() }
+    const transaction = jest.fn(async (callback) => callback(manager))
+    Object.assign(service, { imageRepository: { manager: { transaction } } })
     jest.spyOn(service as any, 'assertNoBoxUsing').mockResolvedValue(undefined)
 
     await service.delete(organization, 'quay.io/acme/app')

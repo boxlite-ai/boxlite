@@ -406,6 +406,36 @@ describeIfDatabase('ImageCatalogService (integration, real Postgres)', () => {
     await expect(catalog.delete(ORG, 'quay.io/acme/app')).rejects.toThrow(ConflictException)
   })
 
+  it('checks the native pool for a live owner in the same organization', async () => {
+    await use('quay.io/acme/app:v1')
+    await dataSource.query(
+      `CREATE TABLE "${schemaName}".box_lifecycle (org_id uuid, box_id text, image_name text, state text,
+        name text, created_at timestamptz DEFAULT now())`,
+    )
+    try {
+      await dataSource.query(
+        `INSERT INTO "${schemaName}".box_lifecycle (org_id,box_id,image_name,state) VALUES
+         ($1,'native-owner','quay.io/acme/app','STOPPED'), ($2,'other','quay.io/acme/app','STARTED')`,
+        [ORG_ID, OTHER_ORG_ID],
+      )
+      expect(await catalog.nativeReferences(ORG)).toEqual([
+        expect.objectContaining({
+          id: 'native-owner',
+          name: 'native-owner',
+          image: 'quay.io/acme/app',
+          state: 'STOPPED',
+        }),
+      ])
+      await expect(catalog.delete(ORG, 'quay.io/acme/app')).rejects.toThrow('native-owner')
+      await dataSource.query(`UPDATE "${schemaName}".box_lifecycle SET state='DESTROYED' WHERE org_id=$1`, [ORG_ID])
+      expect(await catalog.nativeReferences(ORG)).toEqual([])
+      await catalog.delete(ORG, 'quay.io/acme/app')
+      expect(await ownImages()).toEqual([])
+    } finally {
+      await dataSource.query(`DROP TABLE "${schemaName}".box_lifecycle`)
+    }
+  })
+
   it('allows the delete once the box using it is destroyed', async () => {
     await use('quay.io/acme/app:v1')
     await addBox('quay.io/acme/app:v1', { desiredState: BoxDesiredState.DESTROYED })

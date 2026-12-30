@@ -35,6 +35,9 @@ struct Creation {
     typed: bool,
     allocation: Option<[i64; 3]>,
     digest: String,
+    image: Option<crate::store::images::Image>,
+    image_digest: Option<String>,
+    image_size: Option<i64>,
     proof: Vec<u8>,
     response: Value,
     run_epoch: i64,
@@ -85,6 +88,9 @@ impl Creation {
             typed: false,
             allocation: None,
             digest: format!("{:x}", Sha256::digest(&event.result_bytes)),
+            image: None,
+            image_digest: None,
+            image_size: None,
             proof,
             response,
         })
@@ -192,6 +198,10 @@ impl Writer {
                 bigint(op.amount.disk_bytes)?,
             ]),
             digest: format!("{:x}", Sha256::digest(&raw)),
+            image: op.image.clone(),
+            image_digest: (success && crate::store::images::valid_digest(&result.image_digest))
+                .then(|| result.image_digest.clone()),
+            image_size: success.then_some(result.image_size_bytes.max(0)),
             proof,
             response: op.body.clone(),
             run_epoch: bigint(result.run_epoch)?,
@@ -305,7 +315,7 @@ async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failur
         (box_id,org_id,operation_id,request_hash,attempt_no,creation_result_id,creation_result_hash,
          creation_response,region_id,runner_id,owner_version,box_op_seq,run_epoch,instance_id,state,
          created_at,updated_at,name,usage_start_ms,usage_epoch,spec_cpu_milli,spec_mem_mib,spec_disk_bytes,
-         creation_superseded)
+         image_ref,image_name,image_tag,image_digest,image_size_bytes,creation_superseded)
          SELECT v.*, EXISTS(SELECT FROM box_lifecycle_intent i
              WHERE i.org_id=v.org_id AND i.box_id=v.box_id
                AND i.creation_operation_id=v.operation_id AND i.target_box_op_seq=2)
@@ -348,9 +358,19 @@ async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failur
                 .push("NULL::bigint")
                 .push("NULL::bigint");
         }
+        let image = row.image.as_ref();
+        values
+            .push_bind(image.map(|i| &i.reference))
+            .push_bind(image.and_then(|i| i.name.as_ref()))
+            .push_bind(image.and_then(|i| i.tag.as_ref()))
+            .push_bind(&row.image_digest)
+            .push_bind(row.image_size)
+            .push_unseparated("::bigint");
     });
+    // The statement trigger groups only the inserts that won their operation ID.
     insert.push(
         ") AS v(box_id,org_id,operation_id)
+         ORDER BY v.org_id, 25, v.operation_id
          ON CONFLICT (org_id,operation_id) DO NOTHING
          RETURNING org_id::text,operation_id,box_id,creation_superseded",
     );
@@ -362,7 +382,9 @@ async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failur
                 if error
                     .as_database_error()
                     .and_then(|e| e.code())
-                    .is_some_and(|c| c.starts_with("23"))
+                    // Retry an aborted mixed batch as independent rows if
+                    // a deletion raced its catalog snapshot.
+                    .is_some_and(|c| c.starts_with("23") || c == "40P01" || c == "40001")
                 {
                     Failure::RejectedRow
                 } else {
