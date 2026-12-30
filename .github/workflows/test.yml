@@ -120,8 +120,8 @@ jobs:
     outputs:
       run-ci: &run-ci ${{ github.event_name != 'merge_group' || steps.queue.outputs.run-queue-ci != 'false' }}
       is-release: ${{ steps.queue.outputs.is-release }}
-      # macOS tests report on an ordinary PR without gating `Test (conclusion)`.
-      # Setting the BOXLITE_CI_MACOS_REQUIRED variable to true makes them gate every PR.
+      # On an ordinary PR, `Test (conclusion)` stops waiting for a macOS runner after a grace period.
+      # Setting the BOXLITE_CI_MACOS_REQUIRED variable to true makes it wait without a limit.
       macos-optional: &macos-optional >-
         ${{ github.event_name == 'pull_request' && vars.BOXLITE_CI_MACOS_REQUIRED != 'true' &&
             steps.release.outputs.is-release != 'true' }}
@@ -810,7 +810,7 @@ jobs:
     steps: *rust-test-steps
 
   # The optional macOS jobs run the gated jobs' steps on an ordinary PR.
-  # `Test (conclusion)` leaves them out, so it neither waits for them nor fails with them.
+  # `Test (conclusion)` leaves them out of `needs` and reads their results itself.
   rust-macos-optional:
     name: Rust Tests (darwin-arm64, optional)
     needs: changes
@@ -1625,7 +1625,7 @@ jobs:
   # Single required status check for branch protection / merge queue.
   # Report queue cancellations and require successful macOS tests for release entries.
   # NOTE: keep `needs` in sync with the jobs above when adding/removing jobs.
-  # The `*-optional` macOS jobs stay out, so an ordinary PR never waits for them.
+  # The `*-optional` macOS jobs stay out; the runner-wait step below judges them.
   test-conclusion:
     # GitHub may display the raw expression when skipping this job.
     # The required check name is published only when tests are eligible to run.
@@ -1659,7 +1659,8 @@ jobs:
       ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
           (!cancelled() || github.event_name == 'merge_group') }}
     runs-on: *default-runner
-    permissions: {}
+    permissions:
+      actions: read
     steps:
       - name: All test jobs passed or were skipped
         run: |
@@ -1669,6 +1670,71 @@ jobs:
       - name: Report CI sampling decision
         if: github.event_name == 'merge_group' && needs.changes.outputs.run-ci == 'false'
         run: echo 'Test suites skipped for an unsampled merge queue entry.' >> "$GITHUB_STEP_SUMMARY"
+
+      # An optional macOS job that got a runner gates like any test job.
+      # Only one still waiting for a runner after the grace period is left out.
+      - name: Require macOS results unless no runner picked the job up
+        if: needs.changes.outputs.macos-optional == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Every attempt is read, so a rerun that finds no runner cannot erase an earlier failure.
+          JOBS_URL: ${{ github.api_url }}/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs
+          SELECTED: ${{ toJSON(needs.changes.outputs) }}
+          WAIT_MINUTES: ${{ vars.BOXLITE_CI_MACOS_RUNNER_WAIT_MINUTES || '10' }}
+          POLL_SECONDS: '30'
+        run: |
+          set -euo pipefail
+          deadline=$((SECONDS + WAIT_MINUTES * 60))
+          pages=$(mktemp)
+          while true; do
+            # Only the fields judged below are kept; a full listing exceeds one argument's size limit.
+            # The loop runs in this shell, so a failed read of any page stops the step.
+            : > "$pages"
+            page=1
+            while true; do
+              batch=$(curl --fail --silent --show-error --retry 3 \
+                -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+                "$JOBS_URL?filter=all&per_page=100&page=$page" |
+                jq -c 'if (.jobs | type) == "array"
+                  then [.jobs[] | {name, status, conclusion, runner_id, run_attempt}]
+                  else error("the response has no job list") end')
+              printf '%s\n' "$batch" >> "$pages"
+              [ "$(jq length <<< "$batch")" -eq 100 ] || break
+              page=$((page + 1))
+            done
+            jobs=$(jq -c -s 'add' "$pages")
+            states=$(jq --argjson selected "$SELECTED" '. as $jobs |
+              def state:
+                if .status == "in_progress" then "running"
+                elif .status != "completed" then "waiting"
+                elif .conclusion == "success" or .conclusion == "skipped" then "passed"
+                elif .conclusion == "cancelled" and (.runner_id // 0) == 0 then "waiting"
+                else "failed" end;
+              [{rust: "Rust Tests (", go: "Go Tests (", python: "Python Tests (", node: "Node.js Tests ("}
+               | to_entries[] | select($ARGS.named.selected[.key] == "true") | .value as $prefix
+               | [$jobs[] | select((.name | startswith($prefix)) and (.name | contains(", optional)")))]
+               | if length == 0 then {name: ($prefix + "darwin, optional)"), state: "waiting", earlier: null}
+                 else group_by(.name)[] | sort_by(.run_attempt) | map(state) as $runs
+                   | {name: .[0].name, state: $runs[-1], earlier: ([$runs[] | select(. == "passed" or . == "failed")] | last)} end]
+            ' <<< "$jobs")
+            jq -r '.[] | "\(.state)\t\(.earlier // "-")\t\(.name)"' <<< "$states"
+            if jq -e 'any(.state == "failed")' <<< "$states" > /dev/null; then
+              echo '::error::A macOS test job ran and did not pass.'
+              exit 1
+            fi
+            if jq -e 'any(.state == "running")' <<< "$states" > /dev/null ||
+               { jq -e 'any(.state == "waiting")' <<< "$states" > /dev/null && [ "$SECONDS" -lt "$deadline" ]; }; then
+              sleep "$POLL_SECONDS"
+              continue
+            fi
+            if jq -e 'any(.state == "waiting" and .earlier == "failed")' <<< "$states" > /dev/null; then
+              echo '::error::A macOS test job failed in an earlier attempt and its rerun found no runner.'
+              exit 1
+            fi
+            jq -r --arg minutes "$WAIT_MINUTES" '.[] | select(.state == "waiting" and .earlier == null)
+              | "::warning::No macOS runner picked up \(.name) within \($minutes) minutes; it does not gate this PR."' <<< "$states"
+            exit 0
+          done
 
       - name: Require macOS results for the queued release PR
         if: github.event_name == 'merge_group'
