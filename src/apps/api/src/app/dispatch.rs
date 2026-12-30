@@ -1,7 +1,7 @@
 use super::boxes::Core;
 use crate::{
     Action, ApiError, INVALID, ResultOf, UNKNOWN,
-    middleware::create_stage,
+    middleware::{CreateIo, create_stage, finish_stage, trace_stage},
     now,
     scheduler::Placement,
     store::{
@@ -10,14 +10,14 @@ use crate::{
         runner::Host,
     },
 };
-use cp_common::telemetry::{Outcome, Span};
+use cp_common::telemetry::Span;
 use cp_contracts::dispatch::{
     AdmissionOutcome, CapacityEvent, CloseOutcome, CreateInput, ExecutionOutcome, ExecutionResult,
     InstanceTarget, OperationKind, OperationProgress, OperationSubmission, Resources,
     operation_submission::Payload,
 };
 use serde_json::Value;
-use std::time::Duration;
+use std::{pin::pin, time::Duration};
 
 impl Operation {
     pub(super) fn submit(
@@ -151,17 +151,6 @@ impl Operation {
     }
 }
 
-fn finish_stage<T>(span: Option<Span>, result: ResultOf<T>) -> ResultOf<T> {
-    if let Some(span) = span {
-        span.finish(if result.is_ok() {
-            Outcome::Ok
-        } else {
-            Outcome::Error
-        });
-    }
-    result
-}
-
 impl Core {
     pub(crate) async fn execute(
         &self,
@@ -171,8 +160,9 @@ impl Core {
     ) -> ResultOf<Value> {
         let budget = Duration::from_millis(op.deadline.saturating_sub(now()));
         let run = async {
-            let schedule = create_stage("api.schedule");
-            let host = match finish_stage(schedule, self.scheduler.bind(op).await) {
+            // Keep large futures in place as they enter the tracing scope.
+            let placement = trace_stage("api.schedule", pin!(self.scheduler.bind(op))).await;
+            let host = match placement {
                 Ok(Placement::Bound(host)) => host,
                 Ok(Placement::Replay(reply)) => return reply,
                 Ok(Placement::Unavailable) => return self.reject_unplaced(op, NO_CAPACITY).await,
@@ -202,11 +192,11 @@ impl Core {
                 self.close_attempt(op, &host).await?;
                 return op.replay(&op.org, &op.hash);
             }
-            let commit = create_stage("api.commit_result");
-            let result = self
-                .complete(op, &host, delivery.progress, &delivery.events, true)
-                .await;
-            finish_stage(commit, result)
+            trace_stage(
+                "api.commit_result",
+                pin!(self.complete(op, &host, delivery.progress, &delivery.events, true)),
+            )
+            .await
         };
         let outcome = tokio::time::timeout(budget, run)
             .await
@@ -336,7 +326,8 @@ impl Core {
         events: &[CapacityEvent],
         wait: bool,
     ) -> ResultOf<Value> {
-        let result = self.account(op, host, progress, events, wait).await?;
+        let result = CreateIo::start("api.sync_capacity")
+            .finish(self.account(op, host, progress, events, wait).await)?;
         op.set_response(&result)?;
         let saved = if op.action == Action::Create {
             self.lifecycle.commit_creation(op, &result).await?
@@ -377,7 +368,7 @@ impl Core {
         if op.status == 204 {
             self.ops.release(op).await?;
         }
-        self.ops.save(op, Phase::Confirming).await?;
+        CreateIo::start("api.save_reply").finish(self.ops.save(op, Phase::Confirming).await)?;
         op.replay(&op.org, &op.hash)
     }
 }

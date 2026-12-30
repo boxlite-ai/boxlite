@@ -4,7 +4,9 @@ mod replica;
 mod score;
 
 use crate::{
-    Action, ResultOf, now,
+    Action, ResultOf,
+    middleware::CreateIo,
+    now,
     store::{
         capacity::CapacityStore,
         operation::{Operation, OperationStore, Phase, Target},
@@ -123,6 +125,10 @@ impl Scheduler {
         if let Some(saved) = self.operations.schedule(op, Some(target)).await? {
             return Ok(Placement::Replay(saved.replay(&op.org, &op.hash)));
         }
+        CreateIo::start("api.bind_runner").finish(self.bind_runner(op).await)
+    }
+
+    async fn bind_runner(&self, op: &mut Operation) -> ResultOf<Placement> {
         let Some(through) = self.capacity.bind(op).await? else {
             return Ok(Placement::Unavailable);
         };

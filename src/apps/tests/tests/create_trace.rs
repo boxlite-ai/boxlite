@@ -7,7 +7,7 @@ mod support;
 use cp_contracts::dispatch::Resources;
 use serde_json::{Value, json};
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
 use support::{LOCAL, Rig, Test, recorder};
@@ -59,6 +59,12 @@ async fn create_trace_crosses_native_dispatch() -> Test {
     let id = generated.headers()["x-trace-id"].to_str()?;
     assert_eq!(id.len(), 32);
     assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+    // A failed launch requires the API to read the committed result back.
+    rig.runtime.reject.store(true, Ordering::Relaxed);
+    let failed = post().send().await?;
+    assert_eq!(failed.status(), 503);
+    let failed_id = failed.headers()["x-trace-id"].to_str()?.to_owned();
+    assert_eq!(failed.json::<Value>().await?["code"], "startup_failed");
     let invalid = rig
         .client
         .post(format!("http://{}/api/v1/boxes", http.addr()))
@@ -117,9 +123,43 @@ async fn create_trace_crosses_native_dispatch() -> Test {
     };
     let root = find("cp-api", "api.create");
     assert_eq!(root["parentSpanId"], &sampled[36..52]);
-    for name in ["api.schedule", "api.runner_rpc", "api.commit_result"] {
-        assert_eq!(find("cp-api", name)["parentSpanId"], root["spanId"]);
+    for (parent, name) in [
+        ("api.create", "api.authenticate"),
+        ("api.create", "api.schedule"),
+        ("api.create", "api.runner_rpc"),
+        ("api.create", "api.commit_result"),
+        ("api.schedule", "api.quota"),
+        ("api.schedule", "api.bind_runner"),
+        ("api.commit_result", "api.sync_capacity"),
+        ("api.commit_result", "api.pg_write"),
+        ("api.commit_result", "api.save_reply"),
+    ] {
+        let child = find("cp-api", name);
+        assert_eq!(
+            child["parentSpanId"],
+            find("cp-api", parent)["spanId"],
+            "{name}"
+        );
+        assert_eq!(child["outcome"], "Ok", "{name}");
     }
+    let api_span = |trace: &str, name: &str| {
+        spans
+            .iter()
+            .find(|s| s["traceId"] == trace && s["service"] == "cp-api" && s["name"] == name)
+    };
+    for success in [&sampled[3..35], id] {
+        assert!(api_span(success, "api.pg_recheck").is_none());
+    }
+    let recheck = api_span(&failed_id, "api.pg_recheck").unwrap();
+    assert_eq!(
+        recheck["parentSpanId"],
+        api_span(&failed_id, "api.commit_result").unwrap()["spanId"]
+    );
+    assert_eq!(recheck["outcome"], "Ok");
+    let rejected = invalid.headers()["x-trace-id"].to_str()?;
+    let auth = api_span(rejected, "api.authenticate").unwrap();
+    assert_eq!(auth["outcome"], "Rejected");
+    assert!(api_span(rejected, "api.schedule").is_none());
     let rpc = find("cp-api", "api.runner_rpc");
     for name in ["runner.op_permission", "runner.operation"] {
         assert_eq!(find("cp-runner", name)["parentSpanId"], rpc["spanId"]);

@@ -11,7 +11,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower::{ServiceBuilder, ServiceExt, service_fn};
 
 use crate::{
-    ApiError, Backend, Limits,
+    ApiError, Backend, Limits, ResultOf,
     http::{exec, route},
 };
 
@@ -55,9 +55,63 @@ tokio::task_local! {
 
 pub(crate) fn create_stage(name: &'static str) -> Option<Span> {
     CREATE
-        .try_with(|root| root.as_ref()?.child(name))
+        .try_with(|parent| parent.as_ref()?.child(name))
         .ok()
         .flatten()
+}
+
+pub(crate) fn finish_stage<T>(span: Option<Span>, result: ResultOf<T>) -> ResultOf<T> {
+    if let Some(span) = span {
+        span.finish(if result.is_ok() {
+            Outcome::Ok
+        } else {
+            Outcome::Error
+        });
+    }
+    result
+}
+
+// Only scheduling and commit need to become parents of further API spans.
+pub(crate) async fn trace_stage<T>(
+    name: &'static str,
+    work: impl Future<Output = ResultOf<T>>,
+) -> ResultOf<T> {
+    let Some(span) = create_stage(name) else {
+        return work.await;
+    };
+    let mut scoped = std::pin::pin!(CREATE.scope(Some(span), work));
+    let result = scoped.as_mut().await;
+    finish_stage(scoped.take_value().flatten(), result)
+}
+
+// Keep the I/O future in its caller. Wrapping it in another async function
+// grows the shared lifecycle request stack even when tracing is off.
+pub(crate) struct CreateIo(Option<Span>);
+
+impl CreateIo {
+    pub(crate) fn start(name: &'static str) -> Self {
+        Self(create_stage(name))
+    }
+
+    pub(crate) fn finish<T>(self, result: ResultOf<T>) -> ResultOf<T> {
+        if let Some(span) = self.0 {
+            span.finish(
+                result
+                    .as_ref()
+                    .map_or_else(|e| http_outcome(e.status), |_| Outcome::Ok),
+            );
+        }
+        result
+    }
+}
+
+fn http_outcome(status: u16) -> Outcome {
+    match status {
+        200..=299 => Outcome::Ok,
+        504 => Outcome::Timeout,
+        400..=499 => Outcome::Rejected,
+        _ => Outcome::Error,
+    }
 }
 
 // Set the parent before admission so rejected requests also have a trace ID.
@@ -133,12 +187,7 @@ pub(crate) async fn serve<B: Backend>(
                         "x-trace-id",
                         HeaderValue::from_str(&id).expect("hex trace ID"),
                     );
-                    span.finish(match output.status().as_u16() {
-                        200..=299 => Outcome::Ok,
-                        504 => Outcome::Timeout,
-                        400..=499 => Outcome::Rejected,
-                        _ => Outcome::Error,
-                    });
+                    span.finish(http_outcome(output.status().as_u16()));
                     id
                 });
                 if let http_body_util::Either::Right(body) = output.body_mut() {
@@ -185,7 +234,8 @@ async fn dispatch<B: Backend>(
         .and_then(|v| v.strip_prefix("Bearer "))
         .filter(|v| !v.is_empty() && !v.contains(char::is_whitespace) && headers.next().is_none())
         .ok_or(ApiError::new(401, "unauthorized"))?;
-    let who = state.backend.authenticate(token.to_owned()).await?;
+    let who = CreateIo::start("api.authenticate")
+        .finish(state.backend.authenticate(token.to_owned()).await)?;
     if who.org_id.is_empty() || who.caller_id.is_empty() {
         return Err(ApiError::new(403, "forbidden"));
     }

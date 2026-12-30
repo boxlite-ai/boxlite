@@ -1,7 +1,7 @@
 //! Read the immutable Create result separately from mutable lifecycle state.
 //! A retry can have a different Box ID, reservation and even a different host.
 use super::{LifecycleStore, Operation, ResultOf, UNAVAILABLE, UNKNOWN, route::Route};
-use crate::store::operation::Recovery;
+use crate::{middleware::CreateIo, store::operation::Recovery};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cp_contracts::{
     dispatch::{ExecutionOutcome, ExecutionResult},
@@ -178,7 +178,8 @@ impl LifecycleStore {
             return Err(UNKNOWN);
         }
         let started = crate::now();
-        match self.writer.record(op, result, &self.region).await {
+        let write = CreateIo::start("api.pg_write");
+        match write.finish(self.writer.record(op, result, &self.region).await) {
             Ok(()) if result.outcome() == ExecutionOutcome::Succeeded => {
                 if let Some(cache) = &self.cache {
                     Route::warm_new(cache, result, started);
@@ -189,7 +190,9 @@ impl LifecycleStore {
             Err(e) if matches!(e.code, "stale_box_op_seq" | "creation_result_unknown") => {}
             Err(e) => return Err(e),
         }
-        let saved = self.creation(op).await?.ok_or(UNKNOWN)?;
+        let saved = CreateIo::start("api.pg_recheck")
+            .finish(self.creation(op).await)?
+            .ok_or(UNKNOWN)?;
         if saved.matches(op)? && (saved.result != *result || saved.response() != &op.body) {
             return Err(UNKNOWN);
         }

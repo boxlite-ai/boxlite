@@ -2,7 +2,9 @@ use super::{
     Cache,
     quota::{Denial, Quota, Refresh, Settlement},
 };
-use crate::{Action, ApiError, CONFLICT, INVALID, ResultOf, UNAVAILABLE, UNKNOWN, now};
+use crate::{
+    Action, ApiError, CONFLICT, INVALID, ResultOf, UNAVAILABLE, UNKNOWN, middleware::CreateIo, now,
+};
 use cp_contracts::{
     redis::{HashRecord, Key},
     scheduling::CreateOperation,
@@ -357,7 +359,7 @@ impl OperationStore {
                 .await
                 .map_err(Denial::error)?;
         }
-        self.persist(op, phase, target).await
+        CreateIo::start("api.quota").finish(self.persist(op, phase, target).await)
     }
 
     pub async fn save(&self, op: &mut Operation, phase: Phase) -> ResultOf<()> {
