@@ -4,6 +4,7 @@ use boxlite::experimental::{
     custom_kernel::{self, KernelFormat, KernelOptions},
     native_vmm,
 };
+use boxlite::litebox::{RunExecution, RunMode, RunOutput};
 use boxlite::{BoxOptions, BoxStatus, BoxliteError, BoxliteOptions, BoxliteRuntime, LiteBox};
 use std::sync::Mutex;
 use tracing::Instrument;
@@ -41,6 +42,41 @@ pub enum RuntimeError {
 }
 type Response<'a, T> = BoxFuture<'a, Result<T, RuntimeError>>;
 pub trait Instance: Send + Sync {
+    fn inventory(
+        &self,
+        _epoch: u64,
+    ) -> BoxFuture<'_, boxlite::BoxliteResult<Vec<boxlite::ExecutionInfo>>> {
+        Box::pin(async { Err(BoxliteError::Unsupported("inventory".into())) })
+    }
+    fn run(
+        &self,
+        epoch: u64,
+        command: boxlite::BoxCommand,
+        mode: RunMode,
+        until: tokio::time::Instant,
+    ) -> BoxFuture<'_, RunExecution<RunOutput>> {
+        Box::pin(async move {
+            match mode {
+                RunMode::Capture(limit) => self
+                    .exec(epoch, command, limit, until)
+                    .await
+                    .map(RunOutput::Captured),
+                RunMode::Stream => RunExecution {
+                    submitted: false,
+                    id: None,
+                    timed_out: false,
+                    result: Err(BoxliteError::Unsupported("streaming".into())),
+                },
+            }
+        })
+    }
+    fn recover_session<'a>(
+        &'a self,
+        _epoch: u64,
+        _id: &'a str,
+    ) -> BoxFuture<'a, boxlite::BoxliteResult<boxlite::litebox::RunSession>> {
+        Box::pin(async { Err(BoxliteError::NotFound("execution".into())) })
+    }
     fn exec(
         &self,
         _epoch: u64,
@@ -109,6 +145,28 @@ impl From<BoxliteError> for RuntimeError {
     }
 }
 impl Instance for LiteBox {
+    fn inventory(
+        &self,
+        epoch: u64,
+    ) -> BoxFuture<'_, boxlite::BoxliteResult<Vec<boxlite::ExecutionInfo>>> {
+        Box::pin(self.sessions_for_epoch(epoch))
+    }
+    fn run(
+        &self,
+        epoch: u64,
+        command: boxlite::BoxCommand,
+        mode: RunMode,
+        until: tokio::time::Instant,
+    ) -> BoxFuture<'_, RunExecution<RunOutput>> {
+        Box::pin(self.run_for_epoch(epoch, command, mode, until))
+    }
+    fn recover_session<'a>(
+        &'a self,
+        epoch: u64,
+        id: &'a str,
+    ) -> BoxFuture<'a, boxlite::BoxliteResult<boxlite::litebox::RunSession>> {
+        Box::pin(self.recover_for_epoch(epoch, id))
+    }
     fn exec(
         &self,
         epoch: u64,

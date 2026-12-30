@@ -72,6 +72,16 @@ pub(super) fn fingerprint(query: &str, body: &Value) -> Result<String, ApiError>
 }
 
 pub(crate) fn hash(box_id: Option<&str>, query: &str, body: &Value) -> Result<String, ApiError> {
+    request_hash("POST", box_id, None, query, body)
+}
+
+pub(crate) fn request_hash(
+    method: &str,
+    box_id: Option<&str>,
+    exec_id: Option<&str>,
+    query: &str,
+    body: &Value,
+) -> Result<String, ApiError> {
     let mut params = Map::new();
     for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
         let next = Value::String(value.into_owned());
@@ -82,10 +92,14 @@ pub(crate) fn hash(box_id: Option<&str>, query: &str, body: &Value) -> Result<St
             _ => *existing = Value::Array(vec![existing.take(), next]),
         }
     }
-    let mut text = String::from("[\"POST\",{");
+    let mut text = format!("[\"{method}\",{{");
     if let Some(id) = box_id {
         text.push_str("\"boxId\":");
         text.push_str(&serde_json::to_string(id).map_err(|_| BAD_REQUEST)?);
+        if let Some(exec_id) = exec_id {
+            text.push_str(",\"execId\":");
+            text.push_str(&serde_json::to_string(exec_id).map_err(|_| BAD_REQUEST)?);
+        }
     }
     text.push_str("},");
     stable(&Value::Object(params), &mut text)?;

@@ -5,7 +5,8 @@ use super::{
 };
 use cp_contracts::dispatch::Dispatch;
 use cp_contracts::dispatch::{
-    ExecRequest, ExecResponse, RunnerRequest, RunnerResponse, runner_request, runner_response,
+    ExecRequest, ExecResponse, ExecStage, RunnerRequest, RunnerResponse, SessionAction,
+    runner_request, runner_response,
 };
 use futures::{SinkExt, StreamExt};
 use std::{io, net::SocketAddr, time::Duration};
@@ -66,6 +67,10 @@ impl ExecLink {
         let mut context = context::current();
         let until = self.end.map_or(until, |end| end.min(until));
         context.deadline = until.into_std();
+        let attach = matches!(
+            request.session.as_ref().and_then(|s| s.action.as_ref()),
+            Some(SessionAction::Attach(_))
+        );
         let message = RunnerRequest {
             msg: Some(runner_request::Msg::Exec(Box::new(request))),
         };
@@ -90,16 +95,61 @@ impl ExecLink {
                 msg: Some(runner_response::Msg::Exec(reply)),
             }) = frame.message
         {
-            self.usable = self.wire.read_buffer().is_empty() && Instant::now() < until;
-            if !self.usable {
+            let upgraded = attach && reply.stage() == ExecStage::Attached;
+            if Instant::now() >= until || (!upgraded && !self.wire.read_buffer().is_empty()) {
                 return Err(io::ErrorKind::InvalidData.into());
             }
+            if upgraded {
+                return Ok(*reply);
+            }
+            self.usable = true;
             if self.wire.read_buffer().capacity() > 65536 {
                 *self.wire.read_buffer_mut() = Default::default();
             }
             return Ok(*reply);
         }
         Err(io::ErrorKind::InvalidData.into())
+    }
+
+    /// Consume an accepted connection. Framed may have read the first
+    /// WebSocket frame in the same read as the acknowledgement.
+    pub async fn relay(self, client: impl tls::Stream) {
+        let parts = self.wire.into_parts();
+        let (mut upstream, mut to_runner) = tokio::io::split(parts.io);
+        let (mut downstream, mut to_client) = tokio::io::split(client);
+        tls::until_expiry(self.end, async {
+            // A WebSocket ends with either transport. A peer that never
+            // replies to Close must not keep the other socket reserved.
+            tokio::select! {
+                _ = forward(&mut upstream, &mut to_client, &parts.read_buf) => {},
+                _ = forward(&mut downstream, &mut to_runner, &[]) => {},
+            }
+        })
+        .await;
+    }
+}
+
+async fn forward(
+    source: &mut (impl tokio::io::AsyncRead + Unpin),
+    sink: &mut (impl tokio::io::AsyncWrite + Unpin),
+    first: &[u8],
+) -> io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buffer = vec![0; 16384];
+    let mut bytes = first;
+    loop {
+        if !bytes.is_empty() {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                sink.write_all(bytes).await?;
+                sink.flush().await
+            })
+            .await??;
+        }
+        let n = source.read(&mut buffer).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        bytes = &buffer[..n];
     }
 }
 

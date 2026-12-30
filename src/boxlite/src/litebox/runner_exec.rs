@@ -11,12 +11,37 @@ use std::{
 };
 use tokio::time::{Instant, timeout, timeout_at};
 
+mod session;
+pub use session::{RunControl, RunEvent, RunSession};
+
 /// Preserve submission and exit evidence across timeouts and transport errors.
-pub struct RunExecution {
+pub struct RunExecution<T = SyncExecResult> {
     pub id: Option<String>,
     pub submitted: bool,
     pub timed_out: bool,
-    pub result: BoxliteResult<SyncExecResult>,
+    pub result: BoxliteResult<T>,
+}
+
+impl<T> RunExecution<T> {
+    pub fn map<U>(self, map: impl FnOnce(T) -> U) -> RunExecution<U> {
+        RunExecution {
+            id: self.id,
+            submitted: self.submitted,
+            timed_out: self.timed_out,
+            result: self.result.map(map),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum RunMode {
+    Capture(usize),
+    Stream,
+}
+
+pub enum RunOutput {
+    Captured(SyncExecResult),
+    Started(RunSession),
 }
 
 impl LiteBox {
@@ -61,13 +86,33 @@ impl LiteBox {
         limit: usize,
         deadline: Instant,
     ) -> RunExecution {
+        self.run_for_epoch(epoch, command, RunMode::Capture(limit), deadline)
+            .await
+            .map(|out| match out {
+                RunOutput::Captured(result) => result,
+                RunOutput::Started(_) => unreachable!("capture mode"),
+            })
+    }
+
+    /// Both modes submit once and consume the same guest acknowledgement.
+    /// The deadline covers only startup when the Runner keeps the stream.
+    pub async fn run_for_epoch(
+        &self,
+        epoch: u64,
+        command: BoxCommand,
+        mode: RunMode,
+        deadline: Instant,
+    ) -> RunExecution<RunOutput> {
         let mut submitted = false;
         let mut id = None;
         let mut link = None;
         let mut exited = None;
         let mut starting = None;
         let result = timeout_at(deadline, async {
-            let (budget, _) = command.sync_exec_limits(Some(limit))?;
+            let budget = match mode {
+                RunMode::Capture(limit) => command.sync_exec_limits(Some(limit))?.0,
+                RunMode::Stream => command.timeout.unwrap_or_default(),
+            };
             let bx = self.local_box()?;
             // Runtime shutdown closes the guest connection for every Box.
             // A stop of just this Box remains a distinct execution error.
@@ -81,15 +126,20 @@ impl LiteBox {
                 program: command.command, args: command.args, user: command.user,
                 env: command.env.unwrap_or_default().into_iter().collect(),
                 workdir: command.working_dir.or_else(|| bx.config.options.working_dir.clone()).unwrap_or_default(),
-                timeout_ms: budget.as_millis() as u64 + 5000,
+                timeout_ms: budget.as_millis() as u64,
+                tty: command.tty.then(|| boxlite_shared::TtyConfig { rows: 24, cols: 80, ..Default::default() }),
                 ..Default::default()
             };
             req.env.insert(executor::ENV_VAR.into(), format!("{}={}", executor::CONTAINER_KEY, bx.container_id()));
-            let remaining = deadline.saturating_duration_since(Instant::now()).min(budget);
+            let mut remaining = deadline.saturating_duration_since(Instant::now());
+            if let RunMode::Capture(_) = mode {
+                remaining = remaining.min(budget);
+                req.timeout_ms += 5000;
+                req.sync_start_ms = Some(remaining.as_millis() as u64);
+            }
             if remaining.as_millis() == 0 {
                 return std::future::pending().await;
             }
-            req.sync_start_ms = Some(remaining.as_millis() as u64);
             let run = async {
                 bx.notify_exec_started(&req.program, &req.args);
                 starting = Some(bx.clone());
@@ -126,6 +176,9 @@ impl LiteBox {
                 id = Some(first.execution_id);
                 bx.record_exec_start(false);
                 starting = None;
+                let RunMode::Capture(limit) = mode else {
+                    return Ok(RunOutput::Started(session::started(pinned.clone(), id.clone().unwrap(), command.tty, first.started_at_ms, stream)));
+                };
                 let (mut out, mut err) = (Prefix::default(), Prefix::default());
                 while let Ok(Some(message)) = stream.message().await {
                     match message.event {
@@ -138,7 +191,7 @@ impl LiteBox {
                                 if !end.diagnostic.is_empty() { out.lost = true; err.lost = true; }
                             }
                             Some(Event::ProcessExited(status)) => exited = Some(status),
-                            Some(Event::Exit(status)) => return Ok(finish(status, out, err, limit)),
+                            Some(Event::Exit(status)) => return Ok(RunOutput::Captured(finish(status, out, err, limit))),
                             _ => break,
                     }
                 }
@@ -149,7 +202,7 @@ impl LiteBox {
                 };
                 out.lost = true;
                 err.lost = true;
-                Ok(finish(status, out, err, limit))
+                Ok(RunOutput::Captured(finish(status, out, err, limit)))
             };
             tokio::select! {
                 biased;

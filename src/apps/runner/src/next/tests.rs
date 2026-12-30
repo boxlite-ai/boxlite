@@ -69,7 +69,80 @@ struct Vm {
     digest: Mutex<String>,
 }
 type VmResult<'a, T> = BoxFuture<'a, Result<T, RuntimeError>>;
+impl boxlite::litebox::RunControl for Vm {
+    fn open_output(&self) -> BoxFuture<'_, boxlite::BoxliteResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn signal(&self, sig: i32) -> BoxFuture<'_, boxlite::BoxliteResult<()>> {
+        Box::pin(async move {
+            assert_eq!(sig, 9);
+            self.peer.upgrade().unwrap().exec_resume.notified().await;
+            Ok(())
+        })
+    }
+    fn resize(&self, _: u32, _: u32) -> BoxFuture<'_, boxlite::BoxliteResult<()>> {
+        unreachable!()
+    }
+}
+
+impl Vm {
+    fn session(self: &Arc<Self>, id: &str) -> boxlite::litebox::RunSession {
+        boxlite::litebox::RunSession {
+            info: boxlite::ExecutionInfo {
+                execution_id: id.into(),
+                is_main_session: id == self.id,
+                started_at: 1,
+                tty: false,
+                argv: vec!["cat".into()],
+            },
+            control: self.clone(),
+            input: tokio::sync::mpsc::channel(1).0,
+            events: Box::pin(futures::stream::pending()),
+        }
+    }
+}
+
 impl Instance for Arc<Vm> {
+    fn run(
+        &self,
+        epoch: u64,
+        command: boxlite::BoxCommand,
+        mode: boxlite::litebox::RunMode,
+        until: tokio::time::Instant,
+    ) -> BoxFuture<'_, boxlite::litebox::RunExecution<boxlite::litebox::RunOutput>> {
+        use boxlite::litebox::{RunExecution, RunMode, RunOutput};
+        Box::pin(async move {
+            if let RunMode::Capture(limit) = mode {
+                return self
+                    .exec(epoch, command, limit, until)
+                    .await
+                    .map(RunOutput::Captured);
+            }
+            assert_eq!(epoch, self.epoch.load(Ordering::SeqCst));
+            let peer = self.peer.upgrade().unwrap();
+            peer.exec_started.fetch_add(1, Ordering::SeqCst);
+            peer.exec_resume.notified().await;
+            RunExecution {
+                submitted: true,
+                id: Some("in-flight".into()),
+                timed_out: false,
+                result: Ok(RunOutput::Started(self.session("in-flight"))),
+            }
+        })
+    }
+
+    fn recover_session<'a>(
+        &'a self,
+        epoch: u64,
+        id: &'a str,
+    ) -> BoxFuture<'a, boxlite::BoxliteResult<boxlite::litebox::RunSession>> {
+        Box::pin(async move {
+            assert_eq!(epoch, self.epoch.load(Ordering::SeqCst));
+            let id = if id.is_empty() { &self.id } else { id };
+            assert!(id == self.id || id == "in-flight");
+            Ok(self.session(id))
+        })
+    }
     fn idle(&self, epoch: u64) -> VmResult<'_, bool> {
         Box::pin(async move {
             assert_eq!(self.epoch.load(Ordering::SeqCst), epoch);

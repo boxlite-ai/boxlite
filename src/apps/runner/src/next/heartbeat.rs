@@ -87,8 +87,17 @@ struct Run {
     idle: u64,
     last: u64,
     users: usize,
+    sessions: usize,
+    registry: Option<Arc<sessions::Registry>>,
     reconnect: u64,
     blocked: bool,
+}
+impl Drop for Run {
+    fn drop(&mut self) {
+        if let Some(registry) = &self.registry {
+            registry.end.cancel();
+        }
+    }
 }
 #[derive(Default)]
 struct Index {
@@ -96,6 +105,26 @@ struct Index {
     dirty: BTreeMap<String, Option<u64>>,
 }
 impl Index {
+    fn verify(
+        &mut self,
+        id: &str,
+        instance: &str,
+        epoch: u64,
+        target: Option<&ExecRequest>,
+    ) -> Result<&mut Run, &'static str> {
+        let r = self.active.get_mut(id).ok_or("invalid_state")?;
+        if r.blocked
+            || r.instance != instance
+            || r.epoch != epoch
+            || target.is_some_and(|t| {
+                t.org_id != r.org || r.box_op_seq != t.box_op_seq || r.owner != t.owner_version
+            })
+        {
+            return Err("invalid_state");
+        }
+        Ok(r)
+    }
+
     fn refresh(&mut self, id: &str) {
         let r = &self.active[id];
         if r.idle > 0 && !r.blocked {
@@ -104,12 +133,19 @@ impl Index {
         }
     }
 }
-#[derive(Default)]
-pub struct Activity(Mutex<Index>);
+#[derive(Clone, Default)]
+pub struct Activity(Arc<Mutex<Index>>);
+
+// A launch borrows the index. An attached socket or background command
+// outlives its RPC and counts towards idle prevention, not the launch limit.
+enum ActivityOwner<'a> {
+    Command(&'a Activity),
+    Session(Activity),
+}
 
 /// Keep this guard for the lifetime of a command or attached session.
 pub struct Access<'a> {
-    activity: &'a Activity,
+    owner: ActivityOwner<'a>,
     id: String,
     epoch: u64,
     grace: Duration,
@@ -121,13 +157,20 @@ impl Access<'_> {
 }
 impl Drop for Access<'_> {
     fn drop(&mut self) {
-        let mut index = self.activity.0.lock().unwrap();
+        let activity = match &self.owner {
+            ActivityOwner::Command(activity) => *activity,
+            ActivityOwner::Session(activity) => activity,
+        };
+        let mut index = activity.0.lock().unwrap();
         if let Some(r) = index
             .active
             .get_mut(&self.id)
             .filter(|r| r.epoch == self.epoch)
         {
-            r.users -= 1;
+            match self.owner {
+                ActivityOwner::Session(_) => r.sessions -= 1,
+                ActivityOwner::Command(_) => r.users -= 1,
+            }
             r.last = now();
             r.reconnect = r.reconnect.max(
                 r.last
@@ -138,11 +181,39 @@ impl Drop for Access<'_> {
     }
 }
 impl Activity {
+    /// Listing executions validates the same binding without extending idle time.
+    pub(super) fn observe(&self, r: &ExecRequest) -> Result<(), &'static str> {
+        self.0
+            .lock()
+            .unwrap()
+            .verify(&r.box_id, &r.instance_id, r.run_epoch, Some(r))
+            .map(|_| ())
+    }
     pub fn enter(&self, id: &str, instance: &str, epoch: u64) -> Option<Access<'_>> {
         self.acquire(id, instance, epoch, None).ok()
     }
     pub(super) fn command(&self, r: &ExecRequest) -> Result<Access<'_>, &'static str> {
         self.acquire(&r.box_id, &r.instance_id, r.run_epoch, Some(r))
+    }
+    pub(super) fn session(
+        &self,
+        r: &ExecRequest,
+    ) -> Result<(Access<'static>, Arc<sessions::Registry>), &'static str> {
+        let mut index = self.0.lock().unwrap();
+        let run = index.verify(&r.box_id, &r.instance_id, r.run_epoch, Some(r))?;
+        let registry = run.registry.get_or_insert_default().clone();
+        run.sessions += 1;
+        run.last = now();
+        index.refresh(&r.box_id);
+        Ok((
+            Access {
+                owner: ActivityOwner::Session(self.clone()),
+                id: r.box_id.clone(),
+                epoch: r.run_epoch,
+                grace: Duration::ZERO,
+            },
+            registry,
+        ))
     }
     fn acquire(
         &self,
@@ -152,16 +223,7 @@ impl Activity {
         target: Option<&ExecRequest>,
     ) -> Result<Access<'_>, &'static str> {
         let mut index = self.0.lock().unwrap();
-        let r = index.active.get_mut(id).ok_or("invalid_state")?;
-        if r.blocked
-            || r.instance != instance
-            || r.epoch != epoch
-            || target.is_some_and(|t| {
-                t.org_id != r.org || r.box_op_seq != t.box_op_seq || r.owner != t.owner_version
-            })
-        {
-            return Err("invalid_state");
-        }
+        let r = index.verify(id, instance, epoch, target)?;
         if target.is_some() && r.users >= 8 {
             return Err("resource_exhausted");
         }
@@ -169,7 +231,7 @@ impl Activity {
         r.last = now();
         index.refresh(id);
         Ok(Access {
-            activity: self,
+            owner: ActivityOwner::Command(self),
             id: id.into(),
             epoch,
             grace: Duration::ZERO,
@@ -202,6 +264,8 @@ impl Activity {
             last: now(),
             blocked: false,
             users: 0,
+            sessions: 0,
+            registry: None,
             reconnect: 0,
         });
         r.box_op_seq = w.item.box_op_seq;
@@ -267,7 +331,11 @@ impl Activity {
         let Some(r) = index.active.get_mut(id).filter(|r| r.epoch == epoch) else {
             return false;
         };
-        if r.idle == 0 || r.users > 0 || r.reconnect > time || r.last.saturating_add(r.idle) > time
+        if r.idle == 0
+            || r.users > 0
+            || r.sessions > 0
+            || r.reconnect > time
+            || r.last.saturating_add(r.idle) > time
         {
             index.refresh(id);
             return false;
@@ -275,6 +343,52 @@ impl Activity {
         r.blocked = true;
         true
     }
+}
+
+#[test]
+fn listing_does_not_extend_idle_time_and_reconnect_is_scoped_to_one_run() {
+    let activity = Activity::default();
+    let mut work = Work {
+        item: super::tests::create("box"),
+        id: "vm".into(),
+        epoch: 1,
+        before: String::new(),
+        resources: Resources::default(),
+        idle_ms: 10_000,
+    };
+    activity.running(&work);
+    let request = ExecRequest {
+        box_id: "box".into(),
+        instance_id: work.id.clone(),
+        org_id: work.item.org_id.clone(),
+        run_epoch: 1,
+        owner_version: store::INITIAL_OWNER_VERSION,
+        box_op_seq: 1,
+        ..Default::default()
+    };
+    activity
+        .0
+        .lock()
+        .unwrap()
+        .active
+        .get_mut("box")
+        .unwrap()
+        .last = 1;
+    activity.observe(&request).unwrap();
+    assert!(activity.try_stop("box", 1, 10_001));
+    activity.running(&work);
+    let (mut attached, registry) = activity.session(&request).unwrap();
+    attached.reconnect_for(Duration::from_secs(300));
+    assert!(!activity.try_stop("box", 1, u64::MAX));
+    let disconnected = now();
+    drop(attached);
+    assert!(!activity.try_stop("box", 1, disconnected + 299_999));
+    assert!(activity.try_stop("box", 1, now() + 300_000));
+    work.epoch = 2;
+    activity.running(&work);
+    assert!(registry.end.is_cancelled());
+    assert_eq!(activity.observe(&request), Err("invalid_state"));
+    assert!(activity.try_stop("box", 2, now() + 10_000));
 }
 
 #[derive(Clone, Copy)]

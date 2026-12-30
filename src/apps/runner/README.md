@@ -186,6 +186,49 @@ confirm that the process exited. It holds that slot until VM shutdown.
 One such loss can prevent automatic Stop. Restarting the Runner alone
 does not release the slot.
 
+### Execution sessions
+
+The [command handler](src/next/exec.rs) admits both execution modes, pins the
+same guest launch and waits for `Started`. Synchronous commands collect the
+result directly. Asynchronous commands reserve space before launch, then
+transfer the stream to the [session registry](src/next/sessions.rs) before
+returning an ID. The launch slots become available again at handoff.
+
+The registry keys each execution by organisation, Box, instance, run epoch
+and guest execution ID. The main command and its ID share one reader.
+The guest can list a command before the Runner receives `Started`. When
+recovering an unfamiliar command from that list, the Runner waits for
+concurrent launches in the same Box run to register their streams first.
+The API can upgrade a reused execution connection on the existing mTLS
+listener. Upgrade releases the RPC execution slot and keeps the connection
+limit, certificate expiry and shutdown in force.
+
+| Event | Runner behaviour |
+| --- | --- |
+| WebSocket disconnects | Keep draining the guest and preserve its single stdin writer for reconnection. |
+| Reader falls behind | Close the slow socket. Reconnecting starts at the oldest retained byte of each stream. |
+| Ordinary command stays detached | Check every 30 seconds. After five minutes send HUP, then TERM and KILL on later checks. Reconnect resets escalation before KILL. |
+| Ordinary command reaches 24 hours | Send KILL even with a reader present. |
+| Command exits | Release unused buffer reservations. Keep the exit and recent output for five minutes unless explicitly evicted. |
+| Box run ends | Cancel its streams and discard its entries. A subsequent Start can reuse the main ID under a different epoch. |
+
+Each asynchronous launch reserves 256 KiB for stdout, 256 KiB for stderr and
+4 KiB for the entry. The shared reservation budget is 258 MiB (512 full
+reservations). A short exit with no output keeps only its entry charge.
+Exhaustion rejects a new reservation with 429 before launching the command.
+
+An attached client and a live command started here prevent automatic Stop.
+Disconnect allows five minutes to reconnect. Listing live executions leaves
+the idle timer unchanged. After Runner restart, the first lookup consults the
+pinned guest for surviving processes. Looking up a live ID reserves 4 KiB
+and starts waiting for its exit, so a client can signal it and wait without
+opening a WebSocket. The first attach reserves the two output buffers and
+opens the guest reader. An unused stdin can still be opened.
+Previously consumed stdin, output history and exit records cannot be restored.
+The main command and rediscovered sessions are exempt from orphan and lifetime cleanup.
+
+See [REST requests and frames](../api/README.md#asynchronous-execution-and-attach).
+
 #### Local VM execution tests
 
 On Apple Silicon with hardware virtualisation, access to `alpine:latest`
@@ -214,6 +257,9 @@ This group supplies PostgreSQL and Valkey through Envoy. The example uses
 test identities and a local Runtime adapter. It sends a keyed HTTPS request
 twice through the API and private mTLS Runner connection, then uses the Rust
 REST SDK to check that `/runs` contains one line before and after restart.
+It also checks asynchronous replay, competing main and ID readers, read-only
+controls, reconnect, PTY resize, signal, kill and a live command surviving
+a Runner restart with the same VM.
 For the production Linux Runtime and cgroups, use [Runner on Linux KVM](#runner-on-linux-kvm).
 
 ### Nested KVM

@@ -1,6 +1,7 @@
 //! In-memory runtime for the ordinary suite and fixed samples for both runtimes.
 //! Registration, TCP, admission, SQLite and capacity reporting use cp-runner.
 use boxlite_rest::BoxOptions;
+use boxlite_rest::litebox::{RunControl, RunEvent, RunExecution, RunMode, RunOutput, RunSession};
 use cp_runner::next::{
     Evidence, HostSample, Instance, InstanceRuntime, Launch, Load, Observation, RuntimeError,
     SampleSource,
@@ -32,7 +33,69 @@ struct MockInstance {
     lose_stop_observation: Arc<AtomicBool>,
 }
 
+impl RunControl for MockInstance {
+    fn open_output(&self) -> BoxFuture<'_, boxlite_rest::BoxliteResult<()>> {
+        unreachable!()
+    }
+    fn signal(&self, _: i32) -> BoxFuture<'_, boxlite_rest::BoxliteResult<()>> {
+        Box::pin(async { Err(boxlite_rest::BoxliteError::Unsupported("signal".into())) })
+    }
+    fn resize(&self, _: u32, _: u32) -> BoxFuture<'_, boxlite_rest::BoxliteResult<()>> {
+        Box::pin(async { Err(boxlite_rest::BoxliteError::Unsupported("resize".into())) })
+    }
+}
+
 impl Instance for MockInstance {
+    fn run(
+        &self,
+        epoch: u64,
+        command: boxlite_rest::BoxCommand,
+        mode: RunMode,
+        until: tokio::time::Instant,
+    ) -> BoxFuture<'_, RunExecution<RunOutput>> {
+        Box::pin(async move {
+            if let RunMode::Capture(limit) = mode {
+                return self
+                    .exec(epoch, command, limit, until)
+                    .await
+                    .map(RunOutput::Captured);
+            }
+            assert_eq!(self.epoch.load(Ordering::Acquire), epoch);
+            assert_eq!(self.state.load(Ordering::Acquire), 1);
+            let index = self.executions.fetch_add(1, Ordering::SeqCst) + 1;
+            let id = format!("exec-{index}");
+            let (input, rx) = mpsc::channel(4);
+            let events = futures::stream::unfold(rx, |mut rx| async move {
+                let event = match rx.recv().await? {
+                    Some(bytes) => RunEvent::Stdout(bytes),
+                    None => RunEvent::Exit(7),
+                };
+                Some((Ok(event), rx))
+            });
+            let error = self.exec_failure.lock().unwrap().take();
+            let result = match error {
+                Some(error) => Err(error),
+                None => Ok(RunOutput::Started(RunSession {
+                    info: boxlite_rest::ExecutionInfo {
+                        execution_id: id.clone(),
+                        argv: vec!["cat".into()],
+                        started_at: 1,
+                        tty: false,
+                        is_main_session: false,
+                    },
+                    input,
+                    control: Arc::new(self.clone()),
+                    events: Box::pin(events),
+                })),
+            };
+            RunExecution {
+                submitted: result.is_ok(),
+                id: result.is_ok().then_some(id),
+                timed_out: false,
+                result,
+            }
+        })
+    }
     fn exec(
         &self,
         epoch: u64,

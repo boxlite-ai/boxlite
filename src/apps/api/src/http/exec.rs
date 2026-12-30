@@ -4,6 +4,7 @@ use crate::{
     app::boxes::exec::{self, Failure, Origin, Payload},
     audit::{Audit, RequestAudit},
 };
+use cp_contracts::dispatch::{SessionAction, SessionRequest};
 use http::{HeaderMap, header::AUTHORIZATION};
 use http_body_util::Either;
 use hyper::body::Frame;
@@ -35,7 +36,57 @@ const TIMEOUT: ApiError = ApiError::new(504, "timeout");
 pub(crate) struct Target {
     name: String,
     prefix: Option<String>,
-    exec: bool,
+    route: Route,
+    id: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Route {
+    Get,
+    Exec,
+    Attach,
+    List,
+    Status,
+    Signal,
+    Resize,
+    Kill,
+}
+
+impl Route {
+    fn action(self) -> &'static str {
+        match self {
+            Self::Get => "get",
+            Self::Exec => "exec",
+            Self::Attach => "attach",
+            Self::List => "list_executions",
+            Self::Status => "get_execution",
+            Self::Signal => "signal_execution",
+            Self::Resize => "resize_execution",
+            Self::Kill => "kill_execution",
+        }
+    }
+    fn session(self, query: &str, body: &Value) -> Result<SessionAction, ApiError> {
+        Ok(match self {
+            Self::Attach => SessionAction::Attach(match query {
+                "" | "stdin=1" | "stdin=true" => true,
+                "stdin=0" | "stdin=false" => false,
+                _ => return Err(BAD_REQUEST),
+            }),
+            Self::Signal => SessionAction::Signal(
+                body["signal"]
+                    .as_i64()
+                    .and_then(|n| n.try_into().ok())
+                    .ok_or(BAD_REQUEST)?,
+            ),
+            Self::Resize => SessionAction::Resize(
+                serde::Deserialize::deserialize(body).map_err(|_| BAD_REQUEST)?,
+            ),
+            Self::List => SessionAction::List(()),
+            Self::Status => SessionAction::Status(()),
+            Self::Kill => SessionAction::Kill(()),
+            _ => return Err(BAD_REQUEST),
+        })
+    }
 }
 
 pub(crate) fn target(req: &Request<Incoming>) -> Option<Target> {
@@ -51,15 +102,29 @@ pub(crate) fn target(req: &Request<Incoming>) -> Option<Target> {
         _ => return None,
     };
     let name = fields.next()?;
-    let exec = match (req.method().as_str(), fields.next(), fields.next()) {
-        ("POST", Some("exec"), None) => true,
-        ("GET", None, None) => false,
+    let (route, id) = match (req.method().as_str(), fields.next(), fields.next()) {
+        ("POST", Some("exec"), None) => (Route::Exec, None),
+        ("GET", None, None) => (Route::Get, None),
+        ("GET", Some("attach"), None) => (Route::Attach, None),
+        ("GET", Some("executions"), None) => (Route::List, None),
+        (method, Some("executions"), Some(id)) => {
+            let route = match (method, fields.next(), fields.next()) {
+                ("GET", None, None) => Route::Status,
+                ("DELETE", None, None) => Route::Kill,
+                ("GET", Some("attach"), None) => Route::Attach,
+                ("POST", Some("signal"), None) => Route::Signal,
+                ("POST", Some("resize"), None) => Route::Resize,
+                _ => return None,
+            };
+            (route, Some(id.to_owned()))
+        }
         _ => return None,
     };
     Some(Target {
         name: name.into(),
         prefix: prefix.map(str::to_owned),
-        exec,
+        route,
+        id,
     })
 }
 
@@ -144,15 +209,16 @@ async fn parse_body(headers: &HeaderMap, incoming: Incoming) -> Result<Value, Ap
 pub(crate) async fn serve<B: Backend>(
     boxes: &Boxes,
     state: &State<B>,
-    request: Request<Incoming>,
+    mut request: Request<Incoming>,
     target: Target,
     audit: &mut RequestAudit,
 ) -> Output {
     let start = Instant::now();
     let path = request.uri().path().to_string();
-    audit.action = if target.exec { "exec" } else { "get" };
+    let route = target.route;
+    audit.action = route.action();
     let mut traceparent = String::new();
-    if target.exec {
+    if route != Route::Get {
         let details = audit.execution.get_or_insert_default();
         details.stage = "admission";
         if let Ok(Some(header)) = single(request.headers(), "traceparent")
@@ -167,7 +233,7 @@ pub(crate) async fn serve<B: Backend>(
             return Err(Failure::from(ApiError::new(503, "upstream_unavailable")));
         }
         let _slot = state.slots.try_acquire().map_err(|_| BUSY)?;
-        let permit = if target.exec {
+        let permit = if route == Route::Exec {
             Some(
                 state
                     .exec_slots
@@ -178,15 +244,25 @@ pub(crate) async fn serve<B: Backend>(
         } else {
             None
         };
+        let upgrade = if route == Route::Attach {
+            let response =
+                create_response_with_body(&request, || Either::Left(Full::<Bytes>::default()))
+                    .map_err(|_| BAD_REQUEST)?;
+            Some((response, hyper::upgrade::on(&mut request)))
+        } else {
+            None
+        };
         let (parts, incoming) = request.into_parts();
         let headers = &parts.headers;
-        let payload = if target.exec {
+        let payload = if route == Route::Exec {
             timeout_at(
                 start + Duration::from_secs(5),
                 parse_body(headers, incoming),
             )
             .await
             .map_err(|_| TIMEOUT)??
+        } else if upgrade.is_some() {
+            Value::Null
         } else {
             if parts.uri.query().is_some_and(|q| !q.is_empty()) {
                 return Err(BAD_REQUEST.into());
@@ -219,6 +295,67 @@ pub(crate) async fn serve<B: Backend>(
             })
             .transpose()
         });
+        if !matches!(route, Route::Get | Route::Exec) {
+            let main = target.id.is_none();
+            let session = SessionRequest {
+                execution_id: target
+                    .id
+                    .as_deref()
+                    .map(decode)
+                    .transpose()?
+                    .unwrap_or_default(),
+                action: Some(route.session(parts.uri.query().unwrap_or_default(), &payload)?),
+            };
+            let permit = upgrade
+                .as_ref()
+                .map(|_| {
+                    state
+                        .upgrades
+                        .clone()
+                        .try_acquire_owned()
+                        .map_err(|_| ApiError::new(429, "attach_limit"))
+                })
+                .transpose()?;
+            let req = exec::Request {
+                name,
+                org,
+                token: token.into(),
+                body: payload,
+                key,
+                start,
+                traceparent,
+                query: String::new(),
+            };
+            let (id, link) = match boxes.session(req, session, audit).await? {
+                exec::SessionReply::Data(value) => return Ok(json_response(200, value)),
+                exec::SessionReply::Empty => {
+                    return Ok(http::Response::builder()
+                        .status(204)
+                        .body(Either::Left(Full::default()))
+                        .unwrap());
+                }
+                exec::SessionReply::Attach(id, link) => (id, link),
+            };
+            let (mut response, upgraded) = upgrade.ok_or(BAD_REQUEST)?;
+            if main {
+                response.headers_mut().insert(
+                    "x-boxlite-execution-id",
+                    id.parse().map_err(|_| BAD_REQUEST)?,
+                );
+            }
+            let stop = state.stop.clone();
+            state.tunnels.spawn(async move {
+                let _permit = permit;
+                tokio::select! {
+                    _ = stop.cancelled() => {},
+                    _ = async move {
+                        if let Ok(client) = upgraded.await { link.relay(TokioIo::new(client)).await; }
+                    } => {},
+                }
+            });
+            audit.execution.get_or_insert_default().stage = "attached";
+            return Ok(response);
+        }
         let Some(permit) = permit else {
             key?;
             if payload != json!({}) {
@@ -237,15 +374,20 @@ pub(crate) async fn serve<B: Backend>(
             traceparent,
             query: parts.uri.query().unwrap_or_default().into(),
         };
-        let response = boxes.sync_exec(req, audit).await?;
+        let response = boxes.execute(req, audit).await?;
+        let status = match &response.payload {
+            Payload::Json { status, .. } => *status,
+            Payload::Output(_) => 200,
+        };
         Ok(http::Response::builder()
+            .status(status)
             .header(CONTENT_TYPE, "application/json")
-            .body(Either::Right(Body::new(response, permit)))
+            .body(Either::Right(Body::new(response, permit, status)))
             .unwrap())
     };
     let result = timeout_at(
         start
-            + if target.exec {
+            + if route == Route::Exec {
                 Duration::from_secs(325)
             } else {
                 state.limits.timeout
@@ -301,6 +443,12 @@ fn failure(mut err: Failure, path: &str, audit: &mut RequestAudit) -> Output {
         .into();
     }
     let mut response = json_response(err.status, value);
+    if audit.action == "attach" {
+        response.headers_mut().insert(
+            "x-boxlite-error-code",
+            http::HeaderValue::from_static(err.code),
+        );
+    }
     if err.status == 401 {
         response
             .headers_mut()
@@ -325,6 +473,7 @@ fn failure(mut err: Failure, path: &str, audit: &mut RequestAudit) -> Output {
 
 struct Window {
     timer: Pin<Box<Sleep>>,
+    status: u16,
     _permits: [OwnedSemaphorePermit; 3],
     audit: Option<(Audit, RequestAudit)>,
 }
@@ -335,8 +484,8 @@ impl Window {
             if let Some(exec) = &mut request.execution {
                 exec.response_write = Some(write);
             }
-            // A partial response can already have sent its 200 header.
-            sink.record(request, 200);
+            // A partial response can already have sent its success header.
+            sink.record(request, self.status);
         }
     }
 }
@@ -422,9 +571,10 @@ pub(crate) struct Body {
     state: Option<Arc<WriteState>>,
 }
 impl Body {
-    fn new(response: exec::Response, slot: OwnedSemaphorePermit) -> Self {
+    fn new(response: exec::Response, slot: OwnedSemaphorePermit, status: u16) -> Self {
         let [connection, memory] = response.permits;
         let window = Window {
+            status,
             timer: Box::pin(tokio::time::sleep_until(response.deadline)),
             _permits: [slot, connection, memory],
             audit: None,
@@ -453,7 +603,7 @@ impl Body {
         }
         let Payload::Output(out) = &self.payload else {
             self.phase = 4;
-            let Payload::Replay(bytes) = &self.payload else {
+            let Payload::Json { body: bytes, .. } = &self.payload else {
                 unreachable!()
             };
             return Some(bytes.clone());

@@ -9,7 +9,9 @@ use crate::{
     },
 };
 use bytes::Bytes;
-use cp_contracts::dispatch::{Command, CommandOutput, ExecStage};
+use cp_contracts::dispatch::{
+    Command, CommandOutput, ExecResponse, ExecStage, SessionAction, SessionRequest,
+};
 use cp_rpc::ExecLink;
 use std::{collections::HashMap, sync::Mutex};
 use tokio::{
@@ -31,9 +33,15 @@ type Idle = HashMap<Route, Vec<(Instant, Connection)>>;
 
 // Reserve before dialing and keep the permit through checkout and idle time.
 // A cancelled call drops its socket before the permit becomes available again.
-struct Connection {
+pub(crate) struct Connection {
     link: ExecLink,
     permit: OwnedSemaphorePermit,
+}
+
+impl Connection {
+    pub async fn relay(self, client: impl cp_rpc::tls::Stream) {
+        self.link.relay(client).await;
+    }
 }
 
 pub(super) struct Connections {
@@ -134,7 +142,7 @@ pub(crate) struct Request {
 
 pub(crate) enum Payload {
     Output(CommandOutput),
-    Replay(Bytes),
+    Json { status: u16, body: Bytes },
 }
 pub(crate) struct Response {
     pub payload: Payload,
@@ -153,17 +161,17 @@ fn text(field: &str, value: Value) -> Result<String, Failure> {
 fn parse(body: Value) -> Result<Command, Failure> {
     let invalid = |message: &'static str| Failure::runner(INVALID, message);
     let Value::Object(fields) = body else {
-        return Err(UNSUPPORTED.into());
+        return Err(invalid("invalid request: expected an object"));
     };
-    match fields.get("sync") {
-        Some(Value::Bool(true)) => {}
-        Some(Value::Bool(false) | Value::Null) | None => return Err(UNSUPPORTED.into()),
+    let sync = match fields.get("sync") {
+        Some(Value::Bool(true)) => true,
+        Some(Value::Bool(false) | Value::Null) | None => false,
         Some(other) => return Err(Failure::field("sync", other, "bool")),
-    }
+    };
     // Decode all fields before applying command validation. Preserve the Go
     // wire defaults for null elements, empty users and empty directories.
     let mut command = Command::default();
-    let (mut seconds, mut bytes) = (30., 1_048_576.);
+    let (mut seconds, mut bytes) = (if sync { 30. } else { 0. }, 1_048_576.);
     let (mut tty, mut stdin) = (false, false);
     for (key, value) in fields {
         let field = key.as_str();
@@ -217,22 +225,24 @@ fn parse(body: Value) -> Result<Command, Failure> {
     if command.program.is_empty() {
         return Err(invalid("command must not be empty"));
     }
-    if tty {
+    if sync && tty {
         return Err(invalid("exec_sync does not support tty"));
     }
-    if stdin {
+    if sync && stdin {
         return Err(invalid("stdin is not supported for synchronous exec"));
     }
-    if !(0.1..=300.).contains(&seconds) {
+    if sync && !(0.1..=300.).contains(&seconds) {
         return Err(invalid("timeout_seconds must be between 0.1 and 300.0"));
     }
-    if !(1024.0..=10_485_760.0).contains(&bytes) {
+    if sync && !(1024.0..=10_485_760.0).contains(&bytes) {
         return Err(invalid(
             "max_output_bytes must be between 1024 and 10485760",
         ));
     }
     command.timeout_us = (seconds * 1e6).round() as u64;
-    command.max_output_bytes = bytes as u32;
+    command.streaming = !sync;
+    command.tty = tty;
+    command.max_output_bytes = if sync { bytes as u32 } else { 0 };
     if command.valid() {
         return Ok(command);
     }
@@ -261,9 +271,157 @@ fn parse(body: Value) -> Result<Command, Failure> {
 
 enum Lookup {
     Get,
+    Observe,
     Exec,
     // Idempotency and automatic wake both require a new primary snapshot.
     Recheck,
+}
+
+pub(crate) enum SessionReply {
+    Attach(String, Box<Connection>),
+    Data(Value),
+    Empty,
+}
+
+impl Boxes {
+    pub(crate) async fn session(
+        &self,
+        req: Request,
+        session: SessionRequest,
+        audit: &mut RequestAudit,
+    ) -> Result<SessionReply, Failure> {
+        let by = req.start + Duration::from_secs(5);
+        let action = session.action.ok_or(INVALID)?;
+        let key = req.key?;
+        let lookup = match (&action, key.is_some()) {
+            (SessionAction::List(()) | SessionAction::Status(()), false) => Lookup::Observe,
+            (
+                SessionAction::List(()) | SessionAction::Status(()) | SessionAction::Attach(_),
+                true,
+            ) => return Err(INVALID.into()),
+            (_, true) => Lookup::Recheck,
+            _ => Lookup::Exec,
+        };
+        let auth = self.access(&req.token, req.org, &req.name, lookup).await?;
+        audit.org_id = Some(auth.who.org_id.clone());
+        let claim = if let Some(key) = key {
+            let (method, op) = match action {
+                SessionAction::Kill(()) => ("DELETE", "killExecution"),
+                SessionAction::Resize(_) => ("POST", "resizeExecution"),
+                SessionAction::Signal(_) => ("POST", "signalExecution"),
+                _ => return Err(INVALID.into()),
+            };
+            let digest =
+                audit
+                    .operation_id
+                    .insert(replay::operation_id(&auth.who, op, Some(&key))?);
+            let hash = replay::request_hash(
+                method,
+                Some(&req.name),
+                Some(&session.execution_id),
+                "",
+                &req.body,
+            )?;
+            let bound = auth
+                .target
+                .as_ref()
+                .map(|t| t.binding.box_id.clone())
+                .unwrap_or_default();
+            self.core.balance(&auth.who.org_id, by).await?;
+            match Claim::acquire(self.core.runners.cache.clone(), digest, hash, bound).await? {
+                Decision::Replay {
+                    status: 204,
+                    box_id,
+                    ..
+                } => {
+                    audit.box_id = Some(box_id);
+                    audit.execution.get_or_insert_default().stage = "replay";
+                    return Ok(SessionReply::Empty);
+                }
+                Decision::Replay { .. } => {
+                    return Err(ApiError::new(503, "idempotency_outcome_unknown").into());
+                }
+                Decision::Submit(claim) => Some(claim),
+            }
+        } else {
+            None
+        };
+        let call = self
+            .core
+            .dispatch_session(auth.target, session, req.traceparent, audit, by);
+        let Some(claim) = claim else {
+            return call.await;
+        };
+        let result = tokio::select! {
+            result = call => result,
+            _ = claim.heartbeat() => unreachable!(),
+        };
+        match &result {
+            Ok(SessionReply::Empty) => claim.success(204, &[]).await,
+            Err(error) if error.status >= 500 => claim.update("platform", "").await,
+            _ => claim.update("unknown", "").await,
+        }
+        result
+    }
+}
+
+impl Core {
+    async fn dispatch_session(
+        &self,
+        target: ResultOf<Target>,
+        session: SessionRequest,
+        traceparent: String,
+        audit: &mut RequestAudit,
+        by: Instant,
+    ) -> Result<SessionReply, Failure> {
+        let action = session.action.ok_or(INVALID)?;
+        let mut target = target?;
+        audit.box_id = Some(target.binding.box_id.clone());
+        if let Some(error) = target.failure {
+            return Err(Failure::readiness(error));
+        }
+        if matches!(action, SessionAction::List(())) && !target.pending && target.state == "STOPPED"
+        {
+            return Ok(SessionReply::Data(serde_json::json!({"executions":[]})));
+        }
+        let id = session.execution_id.clone();
+        target.binding.traceparent = traceparent;
+        target.binding.session = Some(session);
+        let stage = &mut audit.execution.get_or_insert_default().stage;
+        let (reply, link) = self
+            .exchange(target, audit.id.to_string(), by, by, stage)
+            .await?;
+        if !reply.error.is_empty() {
+            return Err(Failure::from_runner(&reply.error, None));
+        }
+        if !id.is_empty() && reply.execution_id != id {
+            return Err(LOST.into());
+        }
+        if matches!(action, SessionAction::Attach(_)) {
+            if reply.stage() != ExecStage::Attached || reply.execution_id.is_empty() {
+                return Err(LOST.into());
+            }
+            return Ok(SessionReply::Attach(
+                reply.execution_id,
+                Box::new(link.ok_or(LOST)?),
+            ));
+        }
+        if reply.stage() != ExecStage::Session {
+            return Err(LOST.into());
+        }
+        Ok(match action {
+            SessionAction::List(()) => {
+                SessionReply::Data(serde_json::json!({"executions":reply.sessions}))
+            }
+            SessionAction::Status(()) => SessionReply::Data(match reply.exit_code {
+                Some(code) => {
+                    serde_json::json!({"execution_id":id,"status":"completed","exit_code":code})
+                }
+                None => serde_json::json!({"execution_id":id,"status":"running"}),
+            }),
+            _ => SessionReply::Empty,
+        })
+    }
 }
 
 impl Boxes {
@@ -274,7 +432,7 @@ impl Boxes {
         name: &str,
         lookup: Lookup,
     ) -> ResultOf<Authorization> {
-        let write = !matches!(lookup, Lookup::Get);
+        let write = !matches!(lookup, Lookup::Get | Lookup::Observe);
         let credential = self.core.access.box_credential(token, write).await?;
         if !matches!(lookup, Lookup::Recheck)
             && let BoxCredential::ApiKeyDigest(digest) = credential
@@ -282,7 +440,14 @@ impl Boxes {
             return self
                 .core
                 .lifecycle
-                .cached_access(&self.core.runners, digest, org, name, write)
+                .cached_access(
+                    &self.core.runners,
+                    digest,
+                    org,
+                    name,
+                    write,
+                    !matches!(lookup, Lookup::Get),
+                )
                 .await;
         }
         self.core
@@ -356,7 +521,7 @@ impl Boxes {
         target.body.filter(|_| !target.pending).ok_or(NOT_FOUND)
     }
 
-    pub(crate) async fn sync_exec(
+    pub(crate) async fn execute(
         &self,
         req: Request,
         audit: &mut RequestAudit,
@@ -403,10 +568,12 @@ impl Boxes {
         } else {
             None
         };
-        let explicit = req.body.get("sync") == Some(&Value::Bool(true));
+        let sync = req.body.get("sync") == Some(&Value::Bool(true));
         let command = parse(req.body);
         let budget = command
             .as_ref()
+            .ok()
+            .filter(|c| !c.streaming)
             .map_or(Duration::ZERO, |c| Duration::from_micros(c.timeout_us));
         let bytes = command.as_ref().map_or(0, |c| c.max_output_bytes * 6)
             + if replay.is_some() { 6 << 20 } else { 256 << 10 };
@@ -428,16 +595,20 @@ impl Boxes {
             match result {
                 Decision::Replay {
                     body,
+                    status,
                     bytes,
                     box_id,
                 } => {
+                    if status != if sync { 200 } else { 201 } {
+                        return Err(ApiError::new(503, "idempotency_outcome_unknown").into());
+                    }
                     audit.box_id = Some(box_id);
                     core.balance(&auth.who.org_id, send_by).await?;
                     let details = audit.execution.get_or_insert_default();
                     details.stage = "replay";
                     details.bytes = bytes;
                     return Ok(Response {
-                        payload: Payload::Replay(body),
+                        payload: Payload::Json { status, body },
                         deadline,
                         permits,
                     });
@@ -474,9 +645,7 @@ impl Boxes {
                         retryable = true;
                         return Err(error.into());
                     }
-                    if !explicit {
-                        return Err(command.err().unwrap_or_else(|| UNSUPPORTED.into()));
-                    }
+                    let command = command?;
                     if target.pending {
                         return Err(Failure::pending(&target.binding.box_id));
                     }
@@ -505,7 +674,7 @@ impl Boxes {
                     target.binding.traceparent = req.traceparent;
                     core.dispatch_exec(
                         target,
-                        command?,
+                        command,
                         id,
                         send_by,
                         start + budget + Duration::from_secs(15),
@@ -525,14 +694,15 @@ impl Boxes {
             };
             if let Some(claim) = &claim {
                 match &result {
-                    Ok(output) => claim.complete(output).await,
+                    Ok(Payload::Output(output)) => claim.complete(output).await,
+                    Ok(Payload::Json { status, body }) => claim.success(*status, body).await,
                     Err(_) if retryable => claim.update("retryable", "").await,
                     Err(e) if e.status >= 500 => claim.update("platform", "").await,
                     Err(_) => claim.update("unknown", "").await,
                 }
             }
             Ok(Response {
-                payload: Payload::Output(result?),
+                payload: result?,
                 deadline,
                 permits,
             })
@@ -572,13 +742,53 @@ impl Core {
 
     async fn dispatch_exec(
         &self,
-        target: Target,
+        mut target: Target,
         command: Command,
         id: String,
         send_by: Instant,
         until: Instant,
         stage: &mut &'static str,
-    ) -> Result<CommandOutput, Failure> {
+    ) -> Result<Payload, Failure> {
+        let streaming = command.streaming;
+        let limit = command.max_output_bytes as usize;
+        let user = command.user.clone();
+        target.binding.command = Some(command);
+        let (reply, _) = self.exchange(target, id, send_by, until, stage).await?;
+        if streaming
+            && reply.stage() == ExecStage::Started
+            && reply.error.is_empty()
+            && !reply.execution_id.is_empty()
+            && reply.output.is_none()
+        {
+            let body = serde_json::to_vec(&serde_json::json!({"execution_id":reply.execution_id}))
+                .map_err(|_| LOST)?;
+            return Ok(Payload::Json {
+                status: 201,
+                body: body.into(),
+            });
+        }
+        if !streaming
+            && reply.stage() == ExecStage::Exited
+            && reply.error.is_empty()
+            && !reply.execution_id.is_empty()
+        {
+            return reply
+                .output
+                .filter(|out| out.fits(limit))
+                .map(Payload::Output)
+                .ok_or_else(|| Failure::runner(LOST, "Bad Gateway"));
+        }
+        Err(Failure::from_runner(&reply.error, user.as_deref()))
+    }
+
+    async fn exchange(
+        &self,
+        target: Target,
+        id: String,
+        send_by: Instant,
+        until: Instant,
+        stage: &mut &'static str,
+    ) -> Result<(ExecResponse, Option<Connection>), Failure> {
         let mut request = target.binding;
         if !target.admitted {
             return Err(STATE.into());
@@ -618,10 +828,7 @@ impl Core {
         if host.position.ledger_epoch != self.cfg.ledger_epoch {
             return Err(UPSTREAM.into());
         }
-        let limit = command.max_output_bytes as usize;
-        let user = command.user.clone();
         request.runner_process_id = host.process.clone();
-        request.command = Some(command);
         request.request_id = id.clone();
         request.accept_until_ms = accept_until;
         let epoch = request.run_epoch;
@@ -641,23 +848,22 @@ impl Core {
         {
             return Err(Failure::runner(LOST, "Bad Gateway"));
         }
-        self.exec.recycle(route, conn);
+        let upgraded = if conn.link.valid() {
+            self.exec.recycle(route, conn);
+            None
+        } else {
+            Some(conn)
+        };
         *stage = match reply.stage() {
             ExecStage::Rejected => "rejected",
             ExecStage::Unknown => "unknown",
             ExecStage::TimedOut => "timed_out",
             ExecStage::Exited => "exited",
+            ExecStage::Attached => "attached",
+            ExecStage::Started => "started",
+            ExecStage::Session => "session",
         };
-        if reply.stage() == ExecStage::Exited
-            && reply.error.is_empty()
-            && !reply.execution_id.is_empty()
-        {
-            return reply
-                .output
-                .filter(|out| out.fits(limit))
-                .ok_or_else(|| Failure::runner(LOST, "Bad Gateway"));
-        }
-        Err(Failure::from_runner(&reply.error, user.as_deref()))
+        Ok((reply, upgraded))
     }
 }
 
@@ -771,11 +977,14 @@ mod tests {
                 .extend(bad.as_object().unwrap().clone());
             assert_eq!(parse(body).unwrap_err().status, 400);
         }
-        assert_eq!(
-            parse(json!({"sync":null,"command":"pwd"}))
-                .unwrap_err()
-                .status,
-            501
-        );
+        for body in [
+            json!({"command":"pwd"}),
+            json!({"sync":null,"command":"pwd"}),
+            json!({"sync":false,"command":"pwd"}),
+        ] {
+            let cmd = parse(body).unwrap();
+            assert!(cmd.streaming);
+            assert_eq!((cmd.timeout_us, cmd.max_output_bytes), (0, 0));
+        }
     }
 }

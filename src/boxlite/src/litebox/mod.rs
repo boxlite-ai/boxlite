@@ -11,7 +11,7 @@ pub mod copy;
 mod crash_report;
 mod exec;
 mod runner_exec;
-pub use runner_exec::RunExecution;
+pub use runner_exec::{RunControl, RunEvent, RunExecution, RunMode, RunOutput, RunSession};
 mod executions;
 mod init;
 pub(crate) mod local_snapshot;

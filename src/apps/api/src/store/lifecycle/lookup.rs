@@ -122,7 +122,7 @@ impl LifecycleStore {
         digest: &str,
         org: Option<Uuid>,
         id: &str,
-        write: bool,
+        route: bool,
     ) -> ResultOf<Prefetch> {
         let cache = &runners.cache;
         let key = cache.key(Key::Credential(digest))?;
@@ -131,7 +131,7 @@ impl LifecycleStore {
             .map(|v| v.to_string())
             .or_else(|| self.reads.orgs.lock().unwrap().values.get(digest).cloned());
         let mut runner = None;
-        if let Some(org) = hint.as_deref().filter(|_| write) {
+        if let Some(org) = hint.as_deref().filter(|_| route) {
             commands.push(Route::query(cache, org, id)?);
             let key = cache.key(Key::Route(org, &self.region, id))?;
             runner = self.reads.runners.lock().unwrap().values.get(&key).cloned();
@@ -162,6 +162,7 @@ impl LifecycleStore {
         org: Option<Uuid>,
         id: &str,
         write: bool,
+        route: bool,
     ) -> ResultOf<Authorization> {
         // The primary allows twelve ASCII letters or digits. A namesake
         // can hit only if the primary actually returned this exact ID.
@@ -171,7 +172,7 @@ impl LifecycleStore {
                 .await;
         }
         let cache = &runners.cache;
-        let Ok(mut prefetch) = self.prefetch(runners, &digest, org, id, write).await else {
+        let Ok(mut prefetch) = self.prefetch(runners, &digest, org, id, route).await else {
             return self
                 .authorize(BoxCredential::ApiKeyDigest(digest), org, id, write)
                 .await;
@@ -189,8 +190,8 @@ impl LifecycleStore {
                 .lock()
                 .unwrap()
                 .remember(&digest, &who.org_id);
-            if write {
-                if !who.permissions.write {
+            if route {
+                if write && !who.permissions.write {
                     return Err(DENIED);
                 }
                 let key = cache.key(Key::Route(&who.org_id, &self.region, id))?;
@@ -243,7 +244,7 @@ impl LifecycleStore {
                 // GET still reads the full committed response. An exec miss must
                 // obtain both the principal and the assignment in one snapshot.
                 let input = match &credential.principal {
-                    Some(p) if !write => BoxCredential::Verified(p.who.clone()),
+                    Some(p) if !route => BoxCredential::Verified(p.who.clone()),
                     _ => BoxCredential::ApiKeyDigest(digest.clone()),
                 };
                 let auth = self.authorize(input, org, id, write).await?;

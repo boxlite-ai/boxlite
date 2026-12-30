@@ -8,6 +8,7 @@ mod recovery;
 mod rpc;
 mod runtime;
 mod scheduler;
+mod sessions;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -129,6 +130,7 @@ struct State {
     sample: Arc<dyn SampleSource>,
     measurements: heartbeat::Measurements,
     activity: Activity,
+    session_budget: sessions::Budget,
     executions: Semaphore,
     output: Semaphore,
     scheduler: scheduler::Scheduler,
