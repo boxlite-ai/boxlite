@@ -122,6 +122,8 @@ class NetworkSpec(BaseModel):
 
     @model_validator(mode="after")
     def validate_allow_net(self) -> "NetworkSpec":
+        if len(self.allow_net) > 10 or any(":" in rule for rule in self.allow_net):
+            raise ValueError("extended outbound rules are unsupported by the reference server")
         if self.mode == "disabled" and self.allow_net:
             raise ValueError(
                 'network.allow_net is incompatible with network.mode="disabled"'

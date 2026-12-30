@@ -618,6 +618,17 @@ Platform operators register and manage runners through the administrator API. Ru
 | `GET`    | `/jobs/{jobId}`                    | Gets a job by ID.                                              |
 | `POST`   | `/jobs/{jobId}/status`             | Reports job progress, success, or failure. A completed CREATE_BOX may carry `reportedImage.digest` — the build the runner resolved — which pins that image for the reporting runner so later creations skip the registry manifest check. |
 
+Workers send a comma-separated `capabilities` query on job lists, polls
+and individual reads. Jobs with extended outbound rules require
+`extended-outbound`. Polling and startup recovery also require
+`extended_dual_stack` for native IPv6 rules, except when exporting a Box
+or exporting or uploading a checkpoint.
+
+Recovery lists omit direct dispatches that are still awaiting confirmation.
+An individual read returns 404 if the worker lacks a required capability
+or the extended startup assignment is stale. Status responses for extended
+jobs omit the payload.
+
 </details>
 
 <details>

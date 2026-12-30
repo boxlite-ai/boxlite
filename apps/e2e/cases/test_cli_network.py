@@ -5,7 +5,7 @@ import os
 import signal
 
 import pytest
-from network_fixtures import PORT, eventually_status, prepare, ready, service_box
+from network_fixtures import PORT, eventually_status, prepare, ready, service_box, state
 from preview import Wire, access, require
 
 from test_network_egress import REACHABLE_HOST, REACHABLE_URL, UNLISTED_URL, _reaches
@@ -47,14 +47,34 @@ async def test_cli_network_private_revoke_and_policy_readback(cli, rt, image, e2
             assert await _reaches(box, url), "CLI policy control target is unavailable"
         await _cli(cli, e2e_auth, "network", "outbound", box.id, "enabled", "--allow-net", REACHABLE_HOST)
         inspected = json.loads(await _cli(cli, e2e_auth, "inspect", box.id))[0]
-        assert inspected["Network"]["Outbound"] == {"Mode": "enabled", "AllowNet": [REACHABLE_HOST]}
+        expected = {"Mode": "enabled", "AllowNet": [REACHABLE_HOST]}
+        if ":" in REACHABLE_HOST:
+            expected["DenyNet"] = []
+        assert inspected["Network"]["Outbound"] == expected
         assert inspected["Network"]["Inbound"]["Mode"] == "enabled"
         assert await _reaches(box, REACHABLE_URL)
         assert not await _reaches(box, UNLISTED_URL)
+        await _cli(cli, e2e_auth, "network", "outbound", box.id, "enabled", "--deny-net", REACHABLE_HOST)
+        inspected = json.loads(await _cli(cli, e2e_auth, "inspect", box.id))[0]
+        assert inspected["Network"]["Outbound"]["DenyNet"] == [REACHABLE_HOST]
+        assert "DenyNet" not in inspected["Network"]["Inbound"]
+        assert not await _reaches(box, REACHABLE_URL)
+        await _cli(cli, e2e_auth, "network", "outbound", box.id, "enabled", "--clear-deny-net")
+        assert await _reaches(box, REACHABLE_URL)
         await _cli(cli, e2e_auth, "network", "outbound", box.id, "enabled")
         assert await _reaches(box, UNLISTED_URL)
         await _cli(cli, e2e_auth, "network", "tunnel", box.id, str(PORT), "--revoke")
         await eventually_status(uri, "http", 404, {"X-BoxLite-Access-Token": token})
+
+        await _cli(cli, e2e_auth, "network", "outbound", box.id, "enabled", "--allow-net", REACHABLE_HOST)
+        await box.stop()
+        await state(rt, box.id, "stopped")
+        box = await rt.get(box.id)
+        await box.start()
+        restarted = json.loads(await _cli(cli, e2e_auth, "inspect", box.id))[0]
+        assert restarted["Network"]["Outbound"] == expected
+        assert await _reaches(box, REACHABLE_URL)
+        assert not await _reaches(box, UNLISTED_URL)
 
 
 async def test_cli_network_forward_cannot_reprepare_after_revoke(cli, rt, image, e2e_auth):

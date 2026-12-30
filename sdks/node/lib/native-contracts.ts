@@ -290,6 +290,7 @@ export interface JsNetworkSpec {
 export interface JsOutboundNetworkSpec {
   mode: "enabled" | "disabled";
   allowNet?: string[];
+  denyNet?: string[];
 }
 
 export interface JsInboundNetworkSpec {
@@ -488,6 +489,7 @@ export interface JsPublishedPort {
 export interface JsOutboundNetworkInfo {
   mode: "enabled" | "disabled";
   allowNet: string[];
+  denyNet?: string[];
 }
 
 export interface JsInboundNetworkInfo {
@@ -725,10 +727,7 @@ export interface JsNetworkHandle {
     mode: "enabled" | "disabled";
     allowNet?: string[];
   }): Promise<void>;
-  updateOutbound(spec: {
-    mode: "enabled" | "disabled";
-    allowNet?: string[];
-  }): Promise<void>;
+  updateOutbound(spec: JsOutboundNetworkSpec): Promise<void>;
   /** Prepare a one-shot tunnel to a TCP service inside the box.
    * Invalid argument types throw synchronously at the native boundary. */
   tunnel(
@@ -891,6 +890,9 @@ export interface JsGetOrCreateResult {
 export interface JsBoxlite {
   importBox(archivePath: string, name?: string | null): Promise<JsBox>;
   create(options: JsBoxOptions, name?: string | null): Promise<JsBox>;
+  /** Reuse keeps saved settings. Explicit denyNet, ports, IPv6 or more than
+   * ten allow rules require a matching reported outbound policy.
+   * Cloud can return cached details for up to 10 seconds. */
   getOrCreate(
     options: JsBoxOptions,
     name?: string | null,

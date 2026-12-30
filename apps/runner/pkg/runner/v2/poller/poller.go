@@ -91,7 +91,11 @@ func (s *Service) Start(ctx, intake context.Context) {
 	}
 	for _, id := range ids {
 		job, err := readStartup(intake, s.log, func(attempt context.Context) (*apiclient.Job, *http.Response, error) {
-			job, response, err := s.client.JobsAPI.GetJob(attempt, id).Execute()
+			req := s.client.JobsAPI.GetJob(attempt, id)
+			if len(s.capabilities) > 0 {
+				req = req.Capabilities(strings.Join(dto.LiveCapabilities(s.capabilities), ","))
+			}
+			job, response, err := req.Execute()
 			if response != nil && response.StatusCode == http.StatusNotFound {
 				return nil, response, nil
 			}
@@ -141,12 +145,12 @@ func (s *Service) listStartupJobs(ctx context.Context) ([]string, error) {
 	const pageSize = 100
 	cursor := "00000000-0000-0000-0000-000000000000"
 	var ids []string
-	capabilities := strings.Join(s.capabilities, ",")
 	for {
 		page, err := readStartup(ctx, s.log, func(attempt context.Context) (*apiclient.PaginatedJobs, *http.Response, error) {
-			req := s.client.JobsAPI.ListJobs(attempt).Status(apiclient.JOBSTATUS_IN_PROGRESS).AfterId(cursor).Limit(pageSize)
-			if capabilities != "" {
-				req = req.Capabilities(capabilities)
+			req := s.client.JobsAPI.ListJobs(attempt).
+				Status(apiclient.JOBSTATUS_IN_PROGRESS).AfterId(cursor).Limit(pageSize)
+			if len(s.capabilities) > 0 {
+				req = req.Capabilities(strings.Join(dto.LiveCapabilities(s.capabilities), ","))
 			}
 			page, response, err := req.Execute()
 			if err == nil && page == nil {
@@ -215,7 +219,7 @@ func (s *Service) pollJobs(ctx context.Context) ([]apiclient.Job, error) {
 	// healthcheck report: the poll is the claim, so the binary on the other
 	// end must state what it can do at claim time.
 	if len(s.capabilities) > 0 {
-		req = req.Capabilities(strings.Join(s.capabilities, ","))
+		req = req.Capabilities(strings.Join(dto.LiveCapabilities(s.capabilities), ","))
 	}
 
 	// Execute poll request

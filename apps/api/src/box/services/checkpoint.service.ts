@@ -143,8 +143,8 @@ export class CheckpointService {
             })
           : null
         if (!runner) throw new ConflictException('Source runner is not ready for checkpoint jobs')
-        if (requiresExtendedOutbound(box) && (!supportsExtendedOutbound(runner) || kind === 'full')) {
-          throw new BadRequestException('Extended outbound requires a capable v2 runner and a disk checkpoint')
+        if (requiresExtendedOutbound(box) && !supportsExtendedOutbound(runner)) {
+          throw new BadRequestException('Extended outbound requires a capable v2 runner')
         }
         if (kind === 'full' && !runner.capabilities?.includes('memory_checkpoint'))
           throw new BadRequestException({

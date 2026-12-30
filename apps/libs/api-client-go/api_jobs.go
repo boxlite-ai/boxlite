@@ -85,6 +85,13 @@ type JobsAPIGetJobRequest struct {
 	ctx context.Context
 	ApiService JobsAPI
 	jobId string
+	capabilities *string
+}
+
+// Comma-separated capabilities of the running worker
+func (r JobsAPIGetJobRequest) Capabilities(capabilities string) JobsAPIGetJobRequest {
+	r.capabilities = &capabilities
+	return r
 }
 
 func (r JobsAPIGetJobRequest) Execute() (*Job, *http.Response, error) {
@@ -128,6 +135,9 @@ func (a *JobsAPIService) GetJobExecute(r JobsAPIGetJobRequest) (*Job, *http.Resp
 	localVarQueryParams := url.Values{}
 	localVarFormParams := url.Values{}
 
+	if r.capabilities != nil {
+		parameterAddToHeaderOrQuery(localVarQueryParams, "capabilities", r.capabilities, "form", "")
+	}
 	// to determine the Content-Type header
 	localVarHTTPContentTypes := []string{}
 

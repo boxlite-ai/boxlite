@@ -15,7 +15,7 @@ import { BoxNetworkPanel } from './BoxNetworkPanel'
  */
 function SidebarContext({ children }: { children: ReactNode }) {
   return (
-    <div className="w-[340px] bg-background px-4 py-4 font-mono text-[13px] text-foreground">
+    <div className="w-[min(340px,calc(100vw-32px))] bg-background px-4 py-4 font-mono text-[13px] text-foreground">
       <div className="mb-[10px] mt-0 flex items-center gap-[9px]">
         <span className="text-label leading-none text-brand">▸</span>
         <span className="text-[11px] uppercase tracking-[2px]">general</span>
@@ -95,7 +95,7 @@ export const InboundEnabled: Story = {
   },
 }
 
-/** Egress narrowed to an allowlist, the longest outbound value. */
+/** A saved allowlist without denials. */
 export const OutboundAllowlist: Story = {
   name: '3 · Outbound allowlist',
   args: {
@@ -103,6 +103,20 @@ export const OutboundAllowlist: Story = {
     canManage: true,
     onToggleInbound: noop,
     onCreateTunnel: noop,
+  },
+}
+
+export const OutboundDenials: Story = {
+  args: {
+    ...OutboundAllowlist.args,
+    network: {
+      outbound: {
+        mode: NetworkMode.ENABLED,
+        allow_net: [],
+        deny_net: ['*.example.com:443', '[2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff]:8443'],
+      },
+      inbound: { mode: NetworkMode.DISABLED, allow_net: [] },
+    },
   },
 }
 

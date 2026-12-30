@@ -9,7 +9,11 @@ import (
 
 // SetOutboundNetwork replaces policy without starting a stopped box.
 func (c *Client) SetOutboundNetwork(ctx context.Context, boxID string, policy boxlite.OutboundNetworkSpec) error {
-	if err := (dto.OutboundNetworkPolicy{Mode: policy.Mode, AllowNet: policy.AllowNet}).Validate(); err != nil {
+	p := dto.OutboundNetworkPolicy{Mode: policy.Mode, AllowNet: policy.AllowNet, DenyNet: policy.DenyNet}
+	if p.Mode != boxlite.NetworkModeDisabled && p.RequiresNativeIPv6() && !dto.DualStackReady() {
+		return &boxlite.Error{Code: boxlite.ErrInvalidState, Message: "Runner lacks native IPv6 connectivity"}
+	}
+	if err := p.Validate(); err != nil {
 		return err
 	}
 	info, err := c.nativeBoxInfo(ctx, boxID)

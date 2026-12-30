@@ -1190,6 +1190,17 @@ impl RuntimeImpl {
         expected_epoch: u64,
     ) -> BoxliteResult<Option<(LiteBox, bool)>> {
         Self::check_options_compatibility(requested, &config)?;
+        let policy = requested.outbound_config();
+        if policy.requires_reuse_check()
+            && !BoxInfo::new(&config, &state)
+                .network
+                .is_some_and(|network| policy.matches_saved_policy(&network.outbound))
+        {
+            return Err(BoxliteError::Unsupported(format!(
+                "cannot verify outbound policy for existing box {:?}",
+                config.name.as_deref().unwrap_or_else(|| config.id.as_str())
+            )));
+        }
         let Some((box_impl, _)) =
             self.try_get_or_create_box_impl_if_epoch(config, state, expected_epoch)
         else {
@@ -1200,8 +1211,7 @@ impl RuntimeImpl {
 
     /// Reject reuse when the request disagrees with the box's stored options.
     ///
-    /// Only the capability policy is compared: silently adopting a box whose
-    /// privileges differ from the request is the case that matters for safety.
+    /// Outbound reuse also depends on the current policy in BoxState.
     fn check_options_compatibility(
         requested: &BoxOptions,
         actual: &BoxConfig,
@@ -3101,12 +3111,16 @@ impl RuntimeImpl {
         // Create config with defaults + user options. Socket paths are NOT
         // stored — they derive from (box_home, id) at point of use via
         // BoxConfig::sockets(), so they can never go stale.
+        // Preserve an explicit empty list through both named reuse checks.
+        // Only newly stored port and IPv6 allows need an empty marker.
+        let mut stored = options.clone();
+        stored.deny_net = options.outbound_config().for_storage().deny_net;
         let config = BoxConfig {
             id: box_id,
             name,
             created_at: now,
             container,
-            options: options.clone(),
+            options: stored,
             engine_kind: options.advanced.vmm.unwrap_or_default(),
             box_home,
         };
@@ -5210,6 +5224,54 @@ mod tests {
             }
             other => panic!("expected Unsupported, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn named_reuse_checks_current_outbound_policy_without_replacing_it() {
+        use crate::{NetworkSpec, OutboundNetworkConfig};
+
+        let (runtime, _dir) = create_test_runtime();
+        let local = LocalRuntime(Arc::clone(&runtime));
+        let mut config = test_box_config_in_layout(false, &runtime);
+        config.name = Some("worker".into());
+        let mut state = BoxState::new();
+        state.outbound_policy = Some(OutboundNetworkConfig {
+            mode: crate::NetworkMode::Enabled,
+            deny_net: Some(vec!["blocked.example".into()]),
+            ..Default::default()
+        });
+        runtime.box_manager.add_box(&config, &state).unwrap();
+        let reuse = |allow_net, deny_net| {
+            RuntimeBackend::get_or_create(
+                &local,
+                BoxOptions {
+                    network: NetworkSpec::Enabled { allow_net },
+                    deny_net,
+                    ..Default::default()
+                }
+                .into_entries(),
+                config.name.clone(),
+            )
+        };
+        for (allow, deny) in [
+            (vec![], Some(vec![])),
+            (vec![], Some(vec!["other.example".into()])),
+            (vec!["api.example:443".into()], None),
+            (vec!["2001:db8::1".into()], None),
+            ((0..11).map(|n| format!("host{n}.example")).collect(), None),
+        ] {
+            assert!(matches!(
+                reuse(allow, deny).await,
+                Err(BoxliteError::Unsupported(_))
+            ));
+        }
+        for deny in [None, Some(vec![" blocked.example ".into()])] {
+            let (bx, created) = reuse(vec![], deny).await.unwrap();
+            assert!(!created);
+            assert_eq!(bx.id(), &config.id);
+        }
+        let (_, saved) = runtime.box_manager.box_by_id(&config.id).unwrap().unwrap();
+        assert_eq!(saved.outbound_policy, state.outbound_policy);
     }
 
     #[tokio::test]

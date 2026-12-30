@@ -134,11 +134,16 @@ func networkSpec(boxDto dto.CreateBoxDTO) (boxlite.NetworkSpec, error) {
 		return boxlite.NetworkSpec{}, errMissingOutboundPolicy
 	}
 	policy := dto.OutboundNetworkPolicy{Mode: boxlite.NetworkModeEnabled, AllowNet: boxDto.OutboundAllowNet}
-	if !*boxDto.OutboundEnabled {
+	if boxDto.OutboundEnabled != nil && !*boxDto.OutboundEnabled {
 		policy.Mode = boxlite.NetworkModeDisabled
 	}
 	if err := policy.Validate(); err != nil {
 		return boxlite.NetworkSpec{}, err
+	}
+	if boxDto.OutboundDenyNet != nil {
+		return boxlite.NetworkSpec{Outbound: boxlite.OutboundNetworkSpec{
+			Mode: policy.Mode, AllowNet: allowNetEntries(policy.AllowNet), DenyNet: boxDto.OutboundDenyNet,
+		}}, nil
 	}
 	return boxlite.NetworkSpec{Mode: policy.Mode, AllowNet: allowNetEntries(policy.AllowNet)}, nil
 }
@@ -768,10 +773,10 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		return "", "", err
 	}
 	var bx *boxlite.Box
+	var created bool
 	if boxDto.RequireExisting || id != boxDto.Id {
 		bx, err = c.getResolvedBox(ctx, boxDto.Id, id)
 	}
-	// The target lease excludes HTTP destruction until adoption/start finishes.
 	// Never recreate a replay target whose single-use credential was skipped.
 	if boxDto.RequireExisting && bx == nil {
 		if len(volumeMounts) > 0 && boxlite.IsNotFound(err) {
@@ -794,7 +799,6 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		}
 		ctx, getOrCreateSpan := otel.Tracer("runner").Start(ctx, "box.get_or_create")
 		getOrCreateSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
-		var created bool
 		bx, created, err = c.getOrCreateBox(ctx, boxDto, replacementKey, opts)
 		if err == nil && created {
 			if recordErr := operation.PublishReplacement(bx.ID()); recordErr != nil {
@@ -821,6 +825,25 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 			c.rollbackVolumeMountRecord(ctx, boxDto.Id, boxDto.Volumes, priorVolumeRecord)
 		}
 		return "", "", fmt.Errorf("failed to create box: %w", err)
+	}
+
+	// The target lease excludes HTTP destruction until adoption/start finishes.
+	if !created && (boxDto.OutboundDenyNet != nil || len(boxDto.OutboundAllowNet) > 10) {
+		info, lookupErr := dto.ReadStartupInfo(parentCtx, func(readCtx context.Context) (*boxlite.BoxInfo, error) {
+			return c.nativeBoxInfo(readCtx, boxDto.Id)
+		})
+		outbound := network.Outbound
+		if boxDto.OutboundDenyNet == nil {
+			outbound = boxlite.OutboundNetworkSpec{Mode: network.Mode, AllowNet: network.AllowNet}
+		}
+		expected := dto.OutboundNetworkPolicy{
+			Mode: outbound.Mode, AllowNet: outbound.AllowNet, DenyNet: outbound.DenyNet,
+			Unmarked: boxDto.OutboundDenyNet == nil,
+		}
+		if lookupErr != nil || info == nil || info.ID != bx.ID() || !expected.Matches(info.Network) {
+			bx.Close()
+			return "", "", fmt.Errorf("existing box outbound policy mismatch")
+		}
 	}
 
 	c.mu.Lock()
@@ -851,6 +874,11 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	if !skipStart {
 		startSpanCtx, startSpan := otel.Tracer("runner").Start(ctx, "box.start")
 		startSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
+		observation := dto.StartupObservationFrom(ctx)
+		if err := observation.Before(startSpanCtx, bx); err != nil {
+			startSpan.End()
+			return bx.ID(), "", err
+		}
 		cpus, memoryMiB := bootReservation(boxDto.BootLimits)
 		if err := bx.StartWithLimits(startSpanCtx, cpus, memoryMiB); err != nil {
 			startSpan.RecordError(err)
@@ -859,6 +887,7 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 			return bx.ID(), "", fmt.Errorf("failed to start box: %w", classifyMountStartError(err))
 		}
 		startSpan.End()
+		observation.After(startSpanCtx, bx)
 		c.recordPulledImage(ctx, boxDto.Id, bx)
 	}
 
@@ -1008,10 +1037,15 @@ func (c *Client) Start(ctx context.Context, boxId string, opts dto.StartBoxOptio
 	if err != nil {
 		return "", err
 	}
+	observation := dto.StartupObservationFrom(ctx)
+	if err := observation.Before(ctx, bx); err != nil {
+		return "", err
+	}
 	cpus, memoryMiB := bootReservation(opts.BootLimits)
 	if err := bx.StartWithLimits(ctx, cpus, memoryMiB); err != nil {
 		return "", classifyMountStartError(err)
 	}
+	observation.After(ctx, bx)
 	// The other place a box is first started: one created with SkipStart has
 	// pulled nothing until now.
 	c.recordPulledImage(ctx, boxId, bx)

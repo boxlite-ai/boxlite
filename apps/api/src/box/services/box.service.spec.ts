@@ -1906,6 +1906,19 @@ describe('BoxService inbound defaults', () => {
     })
   })
 
+  it('rejects an oversized policy before reserving a warm or new box', async () => {
+    const { service, boxRepository, warmPoolService } = makeCreateService()
+    await expect(
+      service.create(
+        { name: 'large', image: 'base', outboundDenyNet: Array(5000).fill('blocked.example') } as any,
+        { id: 'org-1' } as any,
+        Context.user(),
+      ),
+    ).rejects.toThrow('Outbound policy is too large')
+    expect(boxRepository.insert).not.toHaveBeenCalled()
+    expect(warmPoolService.fetchWarmPoolBox).not.toHaveBeenCalled()
+  })
+
   it.each([
     [{ outboundEnabled: false }, { boxLimitedNetworkEgress: false }],
     [{}, { boxLimitedNetworkEgress: true }],
