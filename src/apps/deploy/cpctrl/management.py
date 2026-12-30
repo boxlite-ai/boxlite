@@ -176,6 +176,10 @@ def invoke(args):
                                     keep_network=getattr(args, "keep_network", False),
                                     complete_rbac=getattr(args, "complete_rbac", False),
                                     complete_telemetry=getattr(args, "complete_telemetry", False))
+        if args.command == "operator-view" and args.request_id:
+            # A read-only receipt lookup must still work after the deploy IAM
+            # window closes. Scope is checked against the local generation.
+            return execute(args, ctx)
         if args.command not in ("preflight", "capabilities", "show", "release"):
             lifecycle.connect(ctx)
         return execute(args, ctx)

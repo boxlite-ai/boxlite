@@ -75,7 +75,9 @@ def parser():
             env.add_argument("--module", action="append", choices=sorted(state.INFRA - {"all"}))
             env.add_argument("--rehearsal-release", metavar="UUID",
                              help="new ultra mock generation only, regional database and one read node")
-    commands.add_parser("status")
+    commands.add_parser("status").add_argument("environment", nargs="?", choices=["ultra"])
+    from cpctrl import operator_cli
+    operator_cli.add_commands(commands)
     commands.add_parser("preflight", help="check the ultra project without changing resources")
     for name in ("health", "capabilities"):
         commands.add_parser(name).add_argument("component")
@@ -91,6 +93,7 @@ def parser():
     approval.add_argument("--expires", type=int, required=True)
     releases = commands.add_parser("release").add_subparsers(dest="verb", required=True)
     releases.add_parser("inspect").add_argument("release_id")
+    operator_cli.add_release_commands(releases)
     fetch = releases.add_parser("fetch-inputs", allow_abbrev=False,
                                 help="verify branch CI files and the approved private pool profile")
     fetch.add_argument("--output-dir", type=Path, required=True)
@@ -225,6 +228,11 @@ def inspect_release(ctx, release_id):
 
 
 def invoke(args):
+    from cpctrl import operator_cli
+    if operator_cli.selected(args):
+        return operator_cli.invoke(args)
+    if args.command == "operator-view" and not args.managed_ultra:
+        raise ValueError("operator view requires the management host")
     if args.command == "cert":
         if args.local_ultra or (not args.managed_ultra and args.env != "ultra"):
             raise ValueError("explicit ultra certificate scope required")
@@ -304,6 +312,9 @@ def invoke(args):
 
 
 def execute(args, ctx):
+    if args.command == "operator-view":
+        from release import operator_view
+        return operator_view.snapshot(ctx, args)
     if args.command == "cert":
         return engine.certificates(args.env, args.verb, args.directory, pin=args.trust_pub_sha256, ctx=ctx)
     if args.command == "preflight":

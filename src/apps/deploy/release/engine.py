@@ -208,6 +208,9 @@ def _ticket(ctx, req, *, reserve=False):
 
 def _route(req, facts, work, client, recovering):
     component, action = req["component"], req["action"]
+    if component == "runner" and req["options"].get("replacement"):
+        from release import native_replacement
+        return native_replacement.execute(req, facts, work, client, recovering=recovering)
     adapter = targets.adapter(component)
     if component in targets.INFRA and dispatch.source() != (req["tag"], req["sha256"]):
         raise ValueError("source mismatch")
@@ -248,13 +251,16 @@ def _route(req, facts, work, client, recovering):
 
 
 def _owner(req, checksum):
-    return {**{k: req[k] for k in ("environment", "component", "release_id", "request_id", "action",
-                                  "tag", "sha256")}, "digest": checksum}
+    owner = {**{k: req[k] for k in ("environment", "component", "release_id", "request_id", "action",
+                                   "tag", "sha256")}, "digest": checksum}
+    if req["component"] == "runner" and req.get("options", {}).get("replacement"):
+        owner["replacement"] = True
+    return owner
 
 
 def _reverse(owner, req):
     # A failed Runner rollout may be explicitly reversed under the original ID.
-    return (req["component"] == "runner" and req["action"] in ("rollback", "abort")
+    return (not owner.get("replacement") and req["component"] == "runner" and req["action"] in ("rollback", "abort")
             and owner.get("action") == "deploy"
             and all(owner.get(k) == req[k] for k in ("component", "environment", "release_id", "tag", "sha256"))
             and owner.get("request_id") != req["request_id"])
@@ -294,6 +300,10 @@ def apply(ctx, plan_id, expected, reason, *, resume=False, constraints=None, dri
             doc, checksum = ctx.load_plan(plan_id, expected)
         req = doc["request"]
         targets.validate(req)
+        if req["component"] == "runner" and req["options"].get("replacement"):
+            if (not isolation.managed() or doc["facts"]["target"].get("executable") is not True
+                    or doc["facts"]["target"].get("reasons") != []):
+                raise ValueError("replacement not admitted")
         if any(plan.canonical(req[k]) != plan.canonical(v) for k, v in (constraints or {}).items()):
             raise ValueError("workflow inputs differ from plan")
         work, intent, receipt = _paths(ctx, req)

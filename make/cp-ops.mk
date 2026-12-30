@@ -63,3 +63,14 @@ cp-native-runtime:
 	$(MAKE) shim
 	$(MAKE) vmm:boot:host
 	PYTHONPATH=src/apps/deploy python3 -B src/apps/ci/native_release.py runtime
+
+# Pin the approved management manifest independently of its CI download.
+.PHONY: cpctrl-install cpctrl-update
+cpctrl-install cpctrl-update:
+	python3 -IB src/apps/ci/install_operator.py
+
+.PHONY: cp-operator-test
+cp-operator-test: export CP_ULTRA_PROJECT := example-ultra
+cp-operator-test:
+	PYTHONPATH=src/apps:src/apps/deploy:src/apps/deploy/tests python3 -B -m unittest -v test_install_operator test_sdk
+	PYTHONPATH=src/apps:src/apps/deploy python3 -B -m unittest discover -v -s src/apps/deploy/tests -p 'test_operator*.py'

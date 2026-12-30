@@ -134,14 +134,7 @@ def managed(output, pin):
             or not os.access(scaler, os.X_OK)):
         raise ValueError("management artifact mismatch")
 
-    files = {}
-    with tarfile.open(fileobj=io.BytesIO(content), mode="r:gz") as tar:
-        for item in tar:
-            path = PurePosixPath(item.name)
-            if (not item.isfile() or path.is_absolute() or ".." in path.parts
-                    or str(path) != item.name or item.name in files):
-                raise ValueError("invalid management archive")
-            files[item.name] = tar.extractfile(item).read()
+    files = unpack(content)
     manifest = json.loads(files["ops.json"])
     if (manifest["format"] != 1 or manifest["commit"] != release["commit"]
             or manifest["python"] != release["python"]
@@ -155,6 +148,43 @@ def managed(output, pin):
                       CP_LOCAL_SCALER=str(scaler), CP_LOCAL_SCALER_HASH=scaler_hash,
                       PATH=str(output) + os.pathsep + os.environ["PATH"])
     return files, manifest
+
+
+def unpack(content):
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(content), mode="r:gz") as tar:
+        for item in tar:
+            path = PurePosixPath(item.name)
+            if (not item.isfile() or path.is_absolute() or ".." in path.parts
+                    or str(path) != item.name or item.name in files):
+                raise ValueError("invalid management archive")
+            files[item.name] = tar.extractfile(item).read()
+    return files
+
+
+def portable(root, commit, pin):
+    """Use the admitted Python sources on a Mac without repacking the Linux archive."""
+    output = root / OUTPUT
+    raw = (output / "management.json").read_bytes()
+    if not re.fullmatch("[a-f0-9]{64}", pin) or sha256(raw) != pin:
+        raise ValueError("untrusted management manifest")
+    release = json.loads(raw)
+    content = (output / ARCHIVE).read_bytes()
+    if (release["format"] != 1 or release["platform"] != "linux-x86_64"
+            or release["tag"] != "ops-" + commit or release["commit"] != commit
+            or release["files"][ARCHIVE] != sha256(content)):
+        raise ValueError("operator tool identity mismatch")
+    files = unpack(content)
+    manifest = json.loads(files["ops.json"])
+    local, source = snapshot(root)
+    # Python and Pulumi versions describe the CI host. Compare the entire source
+    # inventory, including launcher and loader, independently of those versions.
+    if (source["commit"] != commit or manifest["commit"] != commit
+            or manifest["format"] != 1 or manifest["python"] != release["python"]
+            or source["files"] != manifest["files"] or set(files) != set(local)
+            or any(files[name] != local[name] for name in source["files"])):
+        raise ValueError("operator checkout or bundle differs from the approved source")
+    return files, dict(manifest, python=platform.python_version()), release["files"][ARCHIVE]
 
 
 def run(root, files, manifest):

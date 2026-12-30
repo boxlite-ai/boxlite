@@ -61,6 +61,13 @@ def validate(req):
         allowed.update(("config_version", "previous_version", "expected_version"))
     if component == "runner":
         allowed = set() if action == "bind" else {"previous_tag", "previous_sha256"}
+        if "replacement" in opts:
+            if (action != "deploy" or opts["replacement"] is not True
+                    or set(opts) != {"previous_tag", "previous_sha256", "replacement"}):
+                raise ValueError("invalid replacement target")
+            candidate.match(candidate.TAG, opts["previous_tag"])
+            candidate.match(candidate.HASH, opts["previous_sha256"])
+            allowed.add("replacement")
         if action == "mock-smoke":
             allowed.update(("bootstrap", "zone", "disk_ids", "plan_id", "instance_id"))
     if set(opts) - allowed:
@@ -69,6 +76,12 @@ def validate(req):
 
 def _runner(req, client, tmp, directory):
     opts, action = req["options"], req["action"]
+    if opts.get("replacement"):
+        from infra import isolation
+        from release import native_replacement
+        if not isolation.managed():
+            raise ValueError("replacement requires an ultra management session")
+        return native_replacement.preview(req, client)
     _, manifest = candidate.download(req["tag"], req["sha256"], tmp, environment=client.env)
     candidate.validate(manifest)
     dispatch.check_component(req, manifest, tmp, client)

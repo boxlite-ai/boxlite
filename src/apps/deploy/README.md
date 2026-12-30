@@ -17,6 +17,94 @@ current checkout on every invocation. Keep the checkout, launcher, interpreter
 and PATH read-only to operators. Run from the root with `target/cp-ops` and the
 matching `cp-scaler` on PATH. Keep the approved checkout for recovery.
 
+### Install the Mac operator for ultra
+
+Use the operator commands below only after the matching management bundle has
+been installed. The existing low-level management commands remain available.
+Use macOS with Python 3.11+, Git, authenticated `gh`, Google Cloud CLI with a
+personal login, and OpenSSH. For publishing, also prepare Docker and registry
+access. Get the tool commit and the approved SHA-256 of `management.json`
+independently of the downloaded archive. From a trusted checkout run
+
+```sh
+make cpctrl-install CP_TOOL_COMMIT="$TOOL_REV" CP_TOOL_MANIFEST="$MANIFEST_SHA256"
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+Run `make cpctrl-update` with the same two variables for an update. Finish any
+open requests first. To preserve a recognized v1 launcher as `cpctrl-legacy`,
+pass `CP_KEEP_LEGACY=1`. Installation validates CI evidence, the archive and
+its files against a detached source revision before switching the launcher.
+The Mac uses the verified Python sources without a local Linux rebuild.
+
+Put exactly four literal exports in `~/.boxlite-cpctrl/ultra.env` (0600)
+for `CP_ULTRA_PROJECT`, `CP_ULTRA_RELEASE_BUCKET`, `CP_ULTRA_REGISTRY` and
+`CP_MANUAL_PROFILE_SHA256`. Select the project in gcloud. Verify the OS Login
+host and key once through IAP. Use the approved ED25519 fingerprint,
+the API CA file and its DER SHA-256. Set the data image location to `us` or
+`us-east5` according to the approved base.
+
+```sh
+cpctrl init ultra --zone "$ZONE" --host-key "$HOST_KEY" --ca "$CA" \
+  --ca-sha256 "$CA_HASH" --data-location "$DATA_LOCATION"
+cpctrl status ultra
+cpctrl doctor ultra --component api
+```
+
+After verifying new pins, repeat init with `--replace`. Status reads the pool,
+lock and five workloads. Doctor checks the private profile, CI access,
+management identity and component prerequisites. For a Runner candidate,
+add `--target-tag "$TAG" --target-sha256 "$DIGEST"` to the Runner doctor.
+A healthy inventory alone cannot authorize retirement.
+
+### Publish and recover one component
+
+```sh
+cpctrl deploy api --commit "$FULL_SOURCE_COMMIT" --plan-only
+cpctrl release status
+cpctrl release status "$REQUEST_ID"
+cpctrl release resume "$REQUEST_ID"
+cpctrl rollback api --tag "$OLD_TAG" --sha256 "$OLD_DIGEST"
+```
+
+Deploy accepts api, autoscaler, envoy, otel-collector, hyperdx, migrate or
+runner. The five service workloads support rollback by exact candidate pin.
+Check migration compatibility first. Even with `--plan-only`, confirming
+`upload` writes a private candidate and planning persists a plan. Omit the
+flag to review and confirm the apply step immediately. Check the component,
+base, target, impact and plan digest. Runner and migration require typing
+the exact request ID. Only one writer can hold the environment lock.
+
+Runner replacement requires separately delivered, qualified candidate hosts
+matching the old count, auto mode and real API and controller authorization.
+The tool never creates candidate VMs or supplies retirement evidence. It
+checks both images, host and disk identity and capacity, then uses the
+controller to drain the old hosts before changing the stable version.
+An unmet condition blocks the operation.
+
+Keep `~/.boxlite-cpctrl/requests` private. Status without an ID lists local
+history. With an ID it checks the original management receipt after dispatch.
+For ACCEPTED, wait for the prior writer to exit and check the original ID
+before resuming. For UNKNOWN, retain the request and reconcile the original
+operation. Never submit a second write to diagnose a missing receipt.
+Stage times, lock wait and recheck durations are in microseconds.
+
+### Check a personal SDK connection
+
+```sh
+cpctrl sdk key create --name smoke
+cpctrl sdk key digest --name smoke
+cpctrl sdk check
+cpctrl sdk check --name smoke --box "$EXISTING_BOX"
+cpctrl sdk tunnel
+```
+
+Key creation is local. Send only the digest for authorized registration.
+Check validates the API TLS identity and configuration. The authenticated
+variant also reads one existing Box. Stop the tunnel with Ctrl+C before
+another check on the same port. After server revocation, remove the local
+copy with `cpctrl sdk key forget --name smoke --sha256 "$KEY_HASH"`.
+
 ### Public Linux inputs for manual publication
 
 Each push to `milion-boxes` that triggers Control plane CI automatically
