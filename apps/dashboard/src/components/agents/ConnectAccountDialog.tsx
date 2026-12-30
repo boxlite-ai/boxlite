@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { AgentAccount } from '@/api/agents'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
-import { Check, Copy } from '@/components/ui/icon'
+import { Check, Copy, KeyRound } from '@/components/ui/icon'
 import { Input } from '@/components/ui/input'
 import { agentKeys, useAgentAccounts, useAgentsApi } from '@/hooks/useAgents'
 import { type KeyForm, problem, provider } from './catalog'
@@ -49,7 +49,10 @@ function DeviceCode({ id, connected }: { id: string; connected: () => void }) {
           <li>
             Copy this code
             <span className="mt-1.5 flex items-center gap-2 rounded-control bg-muted py-2 pl-4 pr-2">
-              <code className="flex-1 font-mono text-page tracking-widest" aria-label="One-time code">
+              <code
+                className="min-w-0 flex-1 font-mono text-section tracking-wide [overflow-wrap:anywhere] sm:text-page"
+                aria-label="One-time code"
+              >
                 {code ?? <span className="text-muted-foreground">Getting a code…</span>}
               </code>
               <Button
@@ -92,7 +95,10 @@ function DeviceCode({ id, connected }: { id: string; connected: () => void }) {
 }
 
 type Named = { account?: AgentAccount; canManage: boolean }
-const selectClass = 'h-9 rounded-control border border-border bg-background px-2 text-body focus-visible:outline-ring'
+const selectClass =
+  'h-9 w-full min-w-0 rounded-control border border-border bg-background px-2 text-body focus-visible:outline-ring'
+const dialogClass = 'max-h-[calc(100dvh-2rem)] scroll-py-4 overflow-y-auto [overflow-wrap:anywhere] sm:max-w-md'
+const titleClass = 'flex items-center gap-2 pr-7'
 
 /** Changing provider mounts a fresh form, so a key cannot be sent to a different provider by accident. */
 export function NamedKeyDialog({
@@ -105,15 +111,18 @@ export function NamedKeyDialog({
   const form = provider(id).key
   return (
     <Dialog open onOpenChange={(open) => !open && close()}>
-      <DialogContent className="max-h-[calc(100dvh-2rem)] scroll-py-4 overflow-y-auto sm:max-w-md">
-        <DialogTitle>{account ? 'Replace ' + account.label : 'Add named key'}</DialogTitle>
+      <DialogContent className={dialogClass}>
+        <DialogTitle className={titleClass}>
+          <KeyRound aria-hidden className="size-5 shrink-0" />
+          {account ? 'Replace ' + account.label : 'Add named key'}
+        </DialogTitle>
         <DialogDescription>
           {account
             ? 'Use the same provider settings. Agents using this key will use its replacement.'
             : 'Choose this key by name when starting an agent. Teammates with Box access can spend on it.'}
         </DialogDescription>
         {!account && (
-          <label className="grid gap-1.5 text-body">
+          <label className="grid grid-cols-1 gap-1.5 text-body">
             Provider
             <select className={selectClass} value={id} onChange={(event) => setId(event.target.value)}>
               {providers.map((item) => (
@@ -185,7 +194,7 @@ function KeyFields({
   const problemId = save.isError ? 'agent-key-problem' : undefined
   return (
     <form
-      className="grid gap-4 text-body"
+      className="grid grid-cols-1 gap-4 text-body"
       onChange={() => save.isError && save.reset()}
       onSubmit={(event) => {
         event.preventDefault()
@@ -298,7 +307,7 @@ function KeyFields({
           {problem(save.error)}
         </p>
       )}
-      <div className="flex flex-wrap items-center gap-3">
+      <div className="flex flex-wrap items-center gap-3 border-t border-border pt-4">
         <Button type="submit" disabled={!complete || save.isPending}>
           {save.isPending ? 'Checking…' : named?.account ? 'Replace' : 'Connect'}
         </Button>
@@ -343,9 +352,9 @@ export function ConnectAccountDialog({
   }, [done])
   return (
     <Dialog open={!!account} onOpenChange={(open) => !open && !done && close()}>
-      <DialogContent className="overflow-y-auto sm:max-w-md">
-        <DialogTitle className="flex items-center gap-2">
-          <Mark aria-hidden className="size-5" />
+      <DialogContent className={dialogClass}>
+        <DialogTitle className={titleClass}>
+          <Mark aria-hidden className="size-5 shrink-0" />
           Connect your {name}
         </DialogTitle>
         <DialogDescription>

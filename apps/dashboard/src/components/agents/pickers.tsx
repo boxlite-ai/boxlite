@@ -16,10 +16,17 @@ import type { Mark } from './catalog'
 type Trigger = { label: string; value: string; disabled: boolean; title?: string; Icon?: Mark }
 export function PickerButton({ label, value, Icon, ...props }: Trigger) {
   return (
-    <Button {...props} type="button" variant="quiet" size="sm" aria-label={`${label}: ${value}`}>
+    <Button
+      {...props}
+      type="button"
+      variant="outline"
+      size="sm"
+      className="max-w-full gap-1.5 px-2 disabled:opacity-75"
+      aria-label={`${label}: ${value}`}
+    >
       {Icon && <Icon aria-hidden className="size-4" />}
       <span className="max-w-44 truncate">{value}</span>
-      <ChevronDown className="!size-3" />
+      <ChevronDown aria-hidden className="size-3 text-muted-foreground" />
     </Button>
   )
 }
@@ -51,7 +58,7 @@ export function Option({
   children: ReactNode
 }) {
   return (
-    <DropdownMenuItem {...props}>
+    <DropdownMenuItem {...props} className="gap-2">
       {Icon && <Icon aria-hidden className="size-4" />}
       <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{children}</span>
       {note && <span className="pl-4 text-meta text-muted-foreground">{note}</span>}

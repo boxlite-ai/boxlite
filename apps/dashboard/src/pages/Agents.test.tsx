@@ -156,6 +156,18 @@ it('groups agents by what they need', async () => {
   expect(groups).toEqual(['Needs input1', 'Idle1'])
 })
 
+it('opens Agent accounts from the page even when there is no account picker', async () => {
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items: [] }), { once: true }))
+  await open(RoutePath.AGENTS)
+  await sees('Approval needed')
+  expect(button('Account: ChatGPT')).toBeUndefined()
+  expect(button('Start')).toHaveProperty('disabled', true)
+  await click('Agent accounts')
+  expect(where()).toBe(RoutePath.AGENT_ACCOUNTS)
+  await click('Back to agents')
+  expect(where()).toBe(RoutePath.AGENTS)
+})
+
 it('starts an agent with the chosen account and opens it', async () => {
   await open(RoutePath.AGENTS)
   await until(() => expect(button('Account: ChatGPT')).toBeTruthy())

@@ -5,7 +5,8 @@ import { generatePath, Link, useLocation, useNavigate } from 'react-router-dom'
 import { isUnanswered, type AgentAccount, type StartInput } from '@/api/agents'
 import { Button } from '@/components/ui/button'
 import { DropdownMenuItem, DropdownMenuSeparator } from '@/components/ui/dropdown-menu'
-import { Github } from '@/components/ui/icon'
+import { ArrowUp, Github, KeyRound } from '@/components/ui/icon'
+import { Input } from '@/components/ui/input'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { RoutePath } from '@/enums/RoutePath'
 import { useAgentAccounts, useAgentsApi } from '@/hooks/useAgents'
@@ -44,7 +45,7 @@ function RepositoryPicker({
             Public GitHub repository
           </label>
           <div className="flex gap-2">
-            <input
+            <Input
               id="agent-repository"
               name="repository"
               defaultValue={value}
@@ -57,11 +58,9 @@ function RepositoryPicker({
               data-lpignore="true"
               data-1p-ignore
               data-bwignore
-              className="min-w-0 flex-1 rounded-control border border-border bg-background px-3 py-1.5 text-body"
+              className="flex-1"
             />
-            <Button type="submit" size="sm">
-              Use
-            </Button>
+            <Button type="submit">Use</Button>
           </div>
           {value && (
             <Button
@@ -251,7 +250,7 @@ export function AgentPrompt() {
           event.preventDefault()
           submit()
         }}
-        className="rounded-surface border border-border bg-card p-3 focus-within:border-border-selected"
+        className="agent-composer"
       >
         {inBox && (
           <p className="p-1.5 text-meta text-muted-foreground">
@@ -263,8 +262,8 @@ export function AgentPrompt() {
           rows={3}
           aria-label="Task"
           value={task}
-          placeholder={inBox ? 'Task (optional)' : 'Fix the failing tests in my repo'}
-          className="block max-h-80 w-full resize-none bg-transparent p-1.5 text-em [field-sizing:content] placeholder:text-muted-foreground focus:outline-none"
+          placeholder={inBox ? 'Task (optional)' : 'What should your agent work on?'}
+          className="block max-h-80 min-h-20 w-full resize-none bg-transparent px-1.5 py-1 text-em leading-relaxed [field-sizing:content] placeholder:text-muted-foreground focus:outline-none"
           onChange={(event) => setTask(event.target.value)}
           onKeyDown={(event) => {
             if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return
@@ -272,7 +271,7 @@ export function AgentPrompt() {
             submit()
           }}
         />
-        <div className="mt-2 flex flex-wrap items-center gap-1">
+        <div className="agent-composer-tools">
           <Picker disabled={disabled} label="Agent" value={name} Icon={AgentMark}>
             {Object.entries(HARNESSES).map(([id, item]) => (
               <Option
@@ -328,7 +327,10 @@ export function AgentPrompt() {
               })}
               <DropdownMenuSeparator />
               <DropdownMenuItem asChild>
-                <Link to={RoutePath.AGENT_ACCOUNTS}>Manage agent accounts</Link>
+                <Link to={RoutePath.AGENT_ACCOUNTS}>
+                  <KeyRound aria-hidden />
+                  Manage agent accounts
+                </Link>
               </DropdownMenuItem>
             </Picker>
           )}
@@ -343,8 +345,9 @@ export function AgentPrompt() {
             />
           )}
           <RepositoryPicker disabled={disabled} value={repository} pick={setRepository} />
-          <Button type="submit" className="ml-auto" disabled={blocked}>
+          <Button type="submit" className="ml-auto w-full xs:w-auto" disabled={blocked}>
             {inBox ? (start.isPending ? 'Opening…' : 'Open') : start.isPending ? 'Starting…' : 'Start'}
+            <ArrowUp aria-hidden />
           </Button>
         </div>
         {account?.message && (

@@ -746,6 +746,24 @@ body {
   .resource-page-header > .resource-title {
     @apply mr-auto;
   }
+  .agent-page {
+    @apply mx-auto w-full min-w-0 max-w-3xl px-4 py-5 sm:py-10;
+  }
+  .agent-group-title {
+    @apply mb-2.5 flex items-center gap-2 text-em font-semibold;
+  }
+  .agent-list {
+    @apply divide-y divide-border overflow-hidden rounded-surface border border-border bg-card;
+  }
+  .agent-mark {
+    @apply flex size-9 shrink-0 items-center justify-center rounded-control bg-muted text-foreground;
+  }
+  .agent-composer {
+    @apply min-w-0 rounded-surface border border-border bg-card p-3 focus-within:border-primary focus-within:ring-1 focus-within:ring-primary;
+  }
+  .agent-composer-tools {
+    @apply mt-2 flex flex-wrap items-center gap-2 border-t border-border pt-2;
+  }
   .resource-toolbar {
     @apply flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-3;
   }
