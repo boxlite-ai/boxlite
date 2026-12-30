@@ -140,6 +140,13 @@ impl boxlite_shared::Container for LegacyStartGuest {
     ) -> Result<tonic::Response<boxlite_shared::ContainerDetachResponse>, tonic::Status> {
         self.inner.detach(request).await
     }
+
+    async fn post_restore(
+        &self,
+        request: tonic::Request<boxlite_shared::ContainerPostRestoreRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::ContainerPostRestoreResponse>, tonic::Status> {
+        self.inner.post_restore(request).await
+    }
 }
 
 async fn run_with_legacy_start_guest(

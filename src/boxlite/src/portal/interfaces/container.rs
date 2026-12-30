@@ -5,9 +5,11 @@ use boxlite_shared::{
     ContainerAdvancedOptions as ProtoContainerAdvancedOptions,
     ContainerCapabilities as ProtoContainerCapabilities, ContainerClient,
     ContainerConfig as ProtoContainerConfig, ContainerDevice, ContainerInitErrorKind,
-    ContainerInitRequest, ContainerInitResponse, ContainerResources, DiskRootfs, LinuxOptions,
-    MergedRootfs, MountOptions, OverlayRootfs, RootfsInit, container_init_response,
+    ContainerInitRequest, ContainerInitResponse, ContainerPostRestoreMount,
+    ContainerPostRestoreRequest, ContainerResources, DiskRootfs, LinuxOptions, MergedRootfs,
+    MountOptions, OverlayRootfs, RootfsInit, container_init_response,
 };
+use std::collections::HashMap;
 use tonic::transport::Channel;
 
 use crate::images::ContainerImageConfig;
@@ -401,6 +403,25 @@ impl ContainerInterface {
             .map_err(map_mount_status)?;
         Ok(())
     }
+
+    /// Attach per-box aggregate virtio-fs volumes and inject environment
+    /// overrides into a container restored from an app snapshot template.
+    pub async fn post_restore(
+        &mut self,
+        container_id: &str,
+        mounts: Vec<ContainerPostRestoreMount>,
+        env: HashMap<String, String>,
+    ) -> BoxliteResult<()> {
+        self.client
+            .post_restore(ContainerPostRestoreRequest {
+                container_id: container_id.to_string(),
+                mounts,
+                env,
+            })
+            .await
+            .map_err(map_mount_status)?;
+        Ok(())
+    }
 }
 
 pub(super) fn map_container_init_status(status: tonic::Status) -> BoxliteError {
@@ -488,6 +509,7 @@ mod tests {
         seen_init: Arc<Mutex<Option<ContainerInitRequest>>>,
         seen_mounts: Arc<Mutex<Vec<boxlite_shared::ContainerMountRequest>>>,
         seen_detaches: Arc<Mutex<Vec<boxlite_shared::ContainerDetachRequest>>>,
+        seen_post_restores: Arc<Mutex<Vec<boxlite_shared::ContainerPostRestoreRequest>>>,
     }
 
     #[tonic::async_trait]
@@ -547,6 +569,19 @@ mod tests {
                 .push(request.into_inner());
             Ok(Response::new(boxlite_shared::ContainerDetachResponse {}))
         }
+
+        async fn post_restore(
+            &self,
+            request: Request<boxlite_shared::ContainerPostRestoreRequest>,
+        ) -> Result<Response<boxlite_shared::ContainerPostRestoreResponse>, Status> {
+            self.seen_post_restores
+                .lock()
+                .unwrap()
+                .push(request.into_inner());
+            Ok(Response::new(
+                boxlite_shared::ContainerPostRestoreResponse {},
+            ))
+        }
     }
 
     /// Serve `StubGuest` on an ephemeral loopback port and return a
@@ -566,6 +601,7 @@ mod tests {
             seen_init,
             Arc::default(),
             Arc::default(),
+            Arc::default(),
         )
         .await
     }
@@ -576,6 +612,7 @@ mod tests {
         seen_init: Arc<Mutex<Option<ContainerInitRequest>>>,
         seen_mounts: Arc<Mutex<Vec<boxlite_shared::ContainerMountRequest>>>,
         seen_detaches: Arc<Mutex<Vec<boxlite_shared::ContainerDetachRequest>>>,
+        seen_post_restores: Arc<Mutex<Vec<boxlite_shared::ContainerPostRestoreRequest>>>,
     ) -> ContainerInterface {
         // Bind with std to learn a free port, then hand the address to tonic.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -590,6 +627,7 @@ mod tests {
                     seen_init,
                     seen_mounts,
                     seen_detaches,
+                    seen_post_restores,
                 }))
                 .serve(addr)
                 .await
@@ -618,12 +656,14 @@ mod tests {
     async fn delivery_requests_preserve_incarnation_modes_and_legacy_source_on_wire() {
         let mounts = Arc::new(Mutex::new(Vec::new()));
         let detaches = Arc::new(Mutex::new(Vec::new()));
+        let post_restores = Arc::new(Mutex::new(Vec::new()));
         let mut iface = interface_delivering(
             StartReply::Success,
             None,
             Arc::default(),
             Arc::clone(&mounts),
             Arc::clone(&detaches),
+            Arc::clone(&post_restores),
         )
         .await;
         iface.mount("box", "agents", "/opt/agents").await.unwrap();
@@ -634,6 +674,21 @@ mod tests {
                 .unwrap();
         }
         iface.detach("box", "/data", "export-42").await.unwrap();
+        iface
+            .post_restore(
+                "box",
+                vec![ContainerPostRestoreMount {
+                    device_tag: "boxlite".into(),
+                    export_key: "uservol0".into(),
+                    source_subpath: "app.conf".into(),
+                    destination: "/etc/app.conf".into(),
+                    read_only: true,
+                    is_file: true,
+                }],
+                HashMap::from([("BOXLITE_BOX_ID".into(), "box-1".into())]),
+            )
+            .await
+            .unwrap();
         let mounts = mounts.lock().unwrap();
         assert_eq!(mounts.len(), 3);
         assert_eq!(mounts[0].source, "agents");
@@ -653,6 +708,24 @@ mod tests {
         assert_eq!(detaches[0].container_id, "box");
         assert_eq!(detaches[0].destination, "/data");
         assert_eq!(detaches[0].export_key, "export-42");
+        let post_restores = post_restores.lock().unwrap();
+        assert_eq!(post_restores.len(), 1);
+        assert_eq!(post_restores[0].container_id, "box");
+        assert_eq!(
+            post_restores[0].mounts,
+            vec![ContainerPostRestoreMount {
+                device_tag: "boxlite".into(),
+                export_key: "uservol0".into(),
+                source_subpath: "app.conf".into(),
+                destination: "/etc/app.conf".into(),
+                read_only: true,
+                is_file: true,
+            }]
+        );
+        assert_eq!(
+            post_restores[0].env,
+            HashMap::from([("BOXLITE_BOX_ID".into(), "box-1".into())])
+        );
     }
 
     /// #988 regression: a guest agent that predates `Container.Start` answers

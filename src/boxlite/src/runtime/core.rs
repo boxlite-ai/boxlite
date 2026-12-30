@@ -142,7 +142,7 @@ impl BoxliteRuntime {
         options: BoxliteOptions,
         features: ExperimentalFeatures,
     ) -> BoxliteResult<Self> {
-        let local = LocalRuntime(RuntimeImpl::initialize(options, features)?);
+        let local = LocalRuntime(RuntimeImpl::new_for_test_with_features(options, features)?);
         Ok(Self::from_local(local, Usage::default()))
     }
 
@@ -747,6 +747,18 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    #[test]
+    fn runtime_builder_build_for_test_disables_app_snapshots() {
+        let temp_dir = TempDir::new_in("/tmp").expect("temp dir");
+        let rt = crate::experimental::RuntimeBuilder::new(BoxliteOptions {
+            home_dir: temp_dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .build_for_test()
+        .expect("build_for_test");
+        assert!(!rt.local_impl.as_ref().unwrap().app_snapshots().enabled);
+    }
+
     fn local_runtime() -> (BoxliteRuntime, TempDir) {
         let temp_dir = TempDir::new_in("/tmp").expect("temp dir");
         let runtime = BoxliteRuntime::new_for_test(BoxliteOptions {
@@ -762,13 +774,10 @@ mod tests {
         home: &TempDir,
         receiver: &crate::telemetry::receiver::Receiver,
     ) -> BoxliteRuntime {
-        let local = RuntimeImpl::initialize(
-            BoxliteOptions {
-                home_dir: home.path().into(),
-                ..Default::default()
-            },
-            ExperimentalFeatures::default(),
-        )
+        let local = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: home.path().into(),
+            ..Default::default()
+        })
         .unwrap();
         BoxliteRuntime::from_local(
             LocalRuntime(local),

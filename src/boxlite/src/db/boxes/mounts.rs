@@ -292,6 +292,18 @@ impl Mounts {
         self.cloud_targets.contains(target)
     }
 
+    /// Whether every declared directory mount originates from a creation-time
+    /// plain host volume (no managed volume, no `sub_path`, no cloud
+    /// compatibility marker, and no runtime mount/unmount change).
+    pub(crate) fn has_only_plain_creation_volumes(&self) -> bool {
+        self.changes.is_empty()
+            && self.cloud_targets.is_empty()
+            && self
+                .declarations
+                .values()
+                .all(|decl| decl.managed_volume.is_none() && decl.sub_path.is_none())
+    }
+
     /// Record what a change did to the target: a directory is declared there,
     /// or the target is free again, whatever its source is now.
     fn apply(&mut self, target: &str, change: Option<MountOptions>) {
