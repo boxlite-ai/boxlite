@@ -1879,3 +1879,56 @@ async fn shutdown_stops_paused_box_when_pending_provision_times_out() {
         BoxStatus::Stopped
     );
 }
+
+#[tokio::test]
+async fn shutdown_sync_stops_paused_box_when_pending_provision_times_out() {
+    let (runtime, _home) = create_test_runtime();
+    let (paused_pid, child) = spawn_dummy_process();
+    let _child = ChildGuard(child);
+
+    let (paused_cfg, mut paused_state, paused_layout) = staged_checkpoint(&runtime);
+    paused_state.status = BoxStatus::Paused;
+    paused_state.pending_memory_restore = false;
+    paused_state.pid = Some(paused_pid);
+    paused_state.started_at = Some(chrono::Utc::now());
+    let lock_id = runtime.lock_manager.allocate().unwrap();
+    runtime
+        .disk_lock_manager
+        .allocate_and_retrieve(lock_id)
+        .unwrap();
+    paused_state.set_lock_id(lock_id);
+    write_pid_file_with_fingerprint(&paused_layout.pid_file_path(), paused_pid);
+    runtime
+        .box_manager
+        .add_box(&paused_cfg, &paused_state)
+        .unwrap();
+
+    let pending = PendingProvisionGuard::new(Arc::clone(&runtime.pending_provisions));
+    let release_pending = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(5_200));
+        drop(pending);
+    });
+
+    let runtime_for_shutdown = Arc::clone(&runtime);
+    tokio::task::spawn_blocking(move || runtime_for_shutdown.shutdown_sync())
+        .await
+        .unwrap();
+    release_pending.join().unwrap();
+
+    assert!(
+        !crate::util::is_process_alive(paused_pid),
+        "sync shutdown must stop existing boxes even when provisioning times out"
+    );
+    assert_eq!(
+        runtime
+            .box_manager
+            .update_box(&paused_cfg.id)
+            .unwrap()
+            .status,
+        BoxStatus::Stopped
+    );
+    assert!(
+        !paused_layout.pid_file_path().exists(),
+        "sync shutdown must remove the paused box PID file"
+    );
+}

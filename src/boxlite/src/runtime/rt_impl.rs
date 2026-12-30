@@ -1908,10 +1908,18 @@ impl RuntimeImpl {
         } else {
             std::time::Duration::ZERO
         };
-        if !self.wait_pending_provisions_sync(provision_timeout) {
+        let provisioning_timed_out = !self.wait_pending_provisions_sync(provision_timeout);
+        if provisioning_timed_out {
             self.sync_cleanup_pending.store(true, Ordering::Release);
-            tracing::warn!("Sync shutdown deferred: box provisioning is still in progress");
-            return;
+            tracing::warn!(
+                "Sync shutdown continuing with active boxes while provisioning is in progress"
+            );
+            // The explicit shutdown path must still stop already-persisted
+            // boxes. Drop uses a zero wait and leaves cleanup to the pending
+            // provision monitor when it cannot safely wait here.
+            if !wait_rollbacks {
+                return;
+            }
         }
 
         let boxes = match self.box_manager.all_boxes(true) {

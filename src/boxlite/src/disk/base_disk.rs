@@ -180,9 +180,26 @@ impl BaseDiskManager {
         disk_info: super::DiskInfo,
         source_box_id: &str,
     ) -> BoxliteResult<BaseDisk> {
-        file.as_file().sync_all()?;
-        fs::File::open(&self.bases_dir)?.sync_all()?;
-        let (_, path) = file.keep().map_err(|error| error.error)?;
+        if let Err(error) = file
+            .as_file()
+            .sync_all()
+            .and_then(|()| fs::File::open(&self.bases_dir)?.sync_all())
+        {
+            cleanup_unpublished_clone_base_file(file, &self.dependencies, "clone base sync failed");
+            return Err(error.into());
+        }
+        let (_, path) = match file.keep() {
+            Ok(published) => published,
+            Err(error) => {
+                let persist_error = error.error;
+                cleanup_unpublished_clone_base_file(
+                    error.file,
+                    &self.dependencies,
+                    "clone base keep failed",
+                );
+                return Err(persist_error.into());
+            }
+        };
         let base = BaseDisk {
             id,
             source_box_id: source_box_id.to_owned(),
@@ -193,9 +210,11 @@ impl BaseDiskManager {
         };
         if let Err(error) = self.store.insert(&base) {
             if matches!(self.store.find_by_id(&base.id), Ok(None)) {
-                if fs::remove_file(&path).is_ok() {
-                    let _ = self.dependencies.remove_child(&path);
-                }
+                cleanup_unpublished_clone_base_path(
+                    &path,
+                    &self.dependencies,
+                    "clone base database insert failed",
+                );
             }
             return Err(error);
         }
@@ -514,6 +533,34 @@ impl BaseDiskManager {
     }
 }
 
+fn cleanup_unpublished_clone_base_file(
+    file: tempfile::NamedTempFile,
+    dependencies: &crate::db::BackingDependencyStore,
+    reason: &str,
+) {
+    let path = file.path().to_path_buf();
+    drop(file);
+    cleanup_unpublished_clone_base_path(&path, dependencies, reason);
+}
+
+fn cleanup_unpublished_clone_base_path(
+    path: &Path,
+    dependencies: &crate::db::BackingDependencyStore,
+    reason: &str,
+) {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, reason, "Keeping clone backing edge because base file cleanup failed");
+            return;
+        }
+    }
+    if let Err(error) = dependencies.remove_child(path) {
+        tracing::warn!(path = %path.display(), %error, reason, "Could not clear clone backing edge after base file cleanup");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -560,6 +607,30 @@ mod tests {
         assert!(!child_stage.exists());
         assert!(!restore_stage.exists());
         assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn failed_clone_base_publication_clears_edge_after_tempfile_cleanup() {
+        let (_dir, manager) = setup();
+        let backing = manager.bases_dir.join("parent.qcow2");
+        write_qcow2_with_backing(&backing, None);
+        let (_, file) = manager.reserve_clone_base().unwrap();
+        let child = file.path().to_path_buf();
+        let backing_name = backing.to_string_lossy();
+        write_qcow2_with_backing(&child, Some(&backing_name));
+
+        let intent = manager.dependencies.begin(&child, &backing).unwrap();
+        manager.dependencies.commit(intent).unwrap();
+        assert!(manager.dependencies.has_dependents(&backing).unwrap());
+
+        cleanup_unpublished_clone_base_file(
+            file,
+            &manager.dependencies,
+            "injected clone base publication failure",
+        );
+
+        assert!(!child.exists());
+        assert!(!manager.dependencies.has_dependents(&backing).unwrap());
     }
 
     fn refresh_dependencies(dir: &TempDir, mgr: &BaseDiskManager) -> BoxliteResult<()> {
