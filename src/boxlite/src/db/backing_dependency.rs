@@ -9,7 +9,7 @@ use walkdir::WalkDir;
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
-use super::{Database, db_err};
+use super::{Database, db_err, with_full_sync};
 
 #[derive(Clone)]
 pub(crate) struct BackingDependencyStore {
@@ -609,22 +609,6 @@ fn ensure_initialized(conn: &rusqlite::Connection) -> BoxliteResult<()> {
         ));
     }
     Ok(())
-}
-
-/// Make intent lifecycle writes survive power loss before the filesystem is
-/// allowed to publish a child disk. Other Runtime metadata keeps its normal sync
-/// setting; the shared connection is locked for this whole operation.
-fn with_full_sync<T>(
-    conn: &rusqlite::Connection,
-    operation: impl FnOnce() -> BoxliteResult<T>,
-) -> BoxliteResult<T> {
-    let previous: i64 = db_err!(conn.pragma_query_value(None, "synchronous", |row| row.get(0)))?;
-    db_err!(conn.pragma_update(None, "synchronous", 2_i64))?;
-    let result = operation();
-    if let Err(error) = conn.pragma_update(None, "synchronous", previous) {
-        tracing::warn!(%error, "Could not restore SQLite synchronous mode after backing dependency write");
-    }
-    result
 }
 
 fn is_unpublished_base(path: &Path, bases_dir: &Path, db: &Database) -> BoxliteResult<bool> {

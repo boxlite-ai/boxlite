@@ -42,6 +42,21 @@ macro_rules! db_err {
 
 pub(crate) use db_err;
 
+/// Run a database write with SQLite's full durability guarantees, then restore
+/// the connection's previous synchronous setting.
+pub(crate) fn with_full_sync<T>(
+    conn: &Connection,
+    operation: impl FnOnce() -> BoxliteResult<T>,
+) -> BoxliteResult<T> {
+    let previous: i64 = db_err!(conn.pragma_query_value(None, "synchronous", |row| row.get(0)))?;
+    db_err!(conn.pragma_update(None, "synchronous", 2_i64))?;
+    let result = operation();
+    if let Err(error) = conn.pragma_update(None, "synchronous", previous) {
+        tracing::warn!(%error, "Could not restore SQLite synchronous mode after durable write");
+    }
+    result
+}
+
 /// SQLite database handle.
 ///
 /// Thread-safe via `parking_lot::Mutex`. Domain-specific stores
@@ -219,6 +234,27 @@ mod tests {
 
         assert_eq!(journal_mode, "wal");
         assert_eq!(synchronous, 1);
+    }
+
+    #[test]
+    fn full_sync_temporarily_enables_full_durability() {
+        let temp_dir = TempDir::new().unwrap();
+        let db = Database::open(&temp_dir.path().join("test.db")).unwrap();
+        let conn = db.conn();
+
+        let previous: i64 = conn
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap();
+        let during: i64 = with_full_sync(&conn, || {
+            db_err!(conn.pragma_query_value(None, "synchronous", |row| row.get(0)))
+        })
+        .unwrap();
+        let after: i64 = conn
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap();
+
+        assert_eq!(during, 2, "durable writes must run with FULL sync");
+        assert_eq!(after, previous, "restore the previous connection setting");
     }
 
     #[test]
