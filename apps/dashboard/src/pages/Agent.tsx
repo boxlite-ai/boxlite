@@ -31,7 +31,7 @@ import {
 } from '@/components/agents/messages'
 import { BoxTerminal } from '@/components/boxes/BoxTerminal'
 import { Button } from '@/components/ui/button'
-import { ArrowLeft, Container } from '@/components/ui/icon'
+import { ArrowLeft, Container, MessageCircle, Monitor, SquareTerminal } from '@/components/ui/icon'
 import { Skeleton } from '@/components/ui/skeleton'
 import { RoutePath } from '@/enums/RoutePath'
 import {
@@ -45,10 +45,10 @@ import {
   type ListedAgent,
 } from '@/hooks/useAgents'
 import { usePageTitle } from '@/hooks/usePageTitle'
-import { cn } from '@/lib/utils'
 
 const VIEWS = ['Chat', 'Terminal', 'Preview'] as const
 type View = (typeof VIEWS)[number]
+const VIEW_ICONS = { Chat: MessageCircle, Terminal: SquareTerminal, Preview: Monitor }
 
 function Frame({
   title,
@@ -64,20 +64,30 @@ function Frame({
   children: ReactNode
 }) {
   usePageTitle(title)
+  const details = about?.filter(Boolean).join(' · ')
   return (
-    <main className="flex h-[var(--app-content-height)] min-h-0 flex-col">
-      <header className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-border px-4 py-3">
+    <main className="flex h-[var(--app-content-height)] min-h-0 flex-col [overflow-wrap:anywhere]">
+      <header className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-border bg-card px-3 py-2.5 sm:px-4">
         <Button asChild variant="quiet" size="icon-sm">
           <Link to={RoutePath.AGENTS} aria-label="Back to agents">
             <ArrowLeft />
           </Link>
         </Button>
-        <div className="min-w-0 flex-1 basis-56">
-          <h1 className="truncate text-em font-semibold">{title}</h1>
+        <div className="grid min-w-0 flex-1 basis-52 grid-cols-1 gap-0.5">
+          <h1 className="truncate text-em font-semibold" title={title}>
+            {title}
+          </h1>
           {status && (
             <p className="flex items-center gap-2 text-meta text-muted-foreground">
-              <span className={cn('size-2 shrink-0 rounded-full', STATUS[status].dot)} />
-              <span className="truncate">{[STATUS[status].name, ...(about ?? [])].filter(Boolean).join(' · ')}</span>
+              <span className="resource-status">
+                <span aria-hidden className={STATUS[status].dot} />
+                {STATUS[status].name}
+              </span>
+              {details && (
+                <span className="truncate border-l border-border pl-2" title={details}>
+                  {details}
+                </span>
+              )}
             </p>
           )}
         </div>
@@ -173,31 +183,37 @@ function Views({
   show: (view: View) => void
 }) {
   return (
-    <>
-      <div role="group" aria-label="View" className="flex gap-1">
-        {views.map((item) => (
-          <Button
-            key={item}
-            size="sm"
-            variant={item === view ? 'secondary' : 'quiet'}
-            aria-pressed={item === view}
-            onClick={() => show(item)}
-          >
-            {item}
-          </Button>
-        ))}
+    <div className="flex w-full min-w-0 items-center justify-between gap-2 sm:w-auto">
+      <div role="group" aria-label="View" className="flex rounded-control border border-border bg-background p-0.5">
+        {views.map((item) => {
+          const Icon = VIEW_ICONS[item]
+          return (
+            <Button
+              key={item}
+              size="sm"
+              variant="quiet"
+              className="px-2 focus-visible:z-10 sm:px-3"
+              aria-pressed={item === view}
+              onClick={() => show(item)}
+            >
+              <Icon aria-hidden className="hidden xs:block" />
+              {item}
+            </Button>
+          )
+        })}
       </div>
-      <Button asChild size="sm" variant="quiet">
+      <Button asChild size="sm" variant="quiet" className="min-w-0 shrink px-1.5 sm:px-2.5">
         <Link
           to={generatePath(RoutePath.BOX_DETAILS, { boxId: agent.box_id })}
           aria-label={`Open Box ${agent.box_name}`}
+          title={agent.box_name}
           className="max-w-48"
         >
           <Container />
           <span className="truncate">{agent.box_name}</span>
         </Link>
       </Button>
-    </>
+    </div>
   )
 }
 
@@ -208,7 +224,7 @@ function KeyNotice({ info }: { info: SessionKey }) {
   const reset = info.reset_at ?? info.usage?.reset_at
   const time = reset && new Date(reset).toLocaleString()
   return (
-    <div role="status" className="px-3 py-2 text-meta [overflow-wrap:anywhere]">
+    <div role="status" className="flex-none rounded-control bg-muted px-3 py-2 text-meta [overflow-wrap:anywhere]">
       {info.switched ? 'Switched to ' : 'Using '}
       {payer(info)}. {info.status === 'active' && usageText(info.usage)}
       {info.status === 'quota' &&
