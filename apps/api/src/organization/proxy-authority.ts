@@ -1,8 +1,12 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { ForbiddenException } from '@nestjs/common'
 import type { EntityManager } from 'typeorm'
-import { OrganizationResourcePermission as Permission } from './enums/organization-resource-permission.enum'
+import {
+  OrganizationResourcePermission as Permission,
+  organizationAllowsPermission,
+} from './enums/organization-resource-permission.enum'
 import { OrganizationMemberRole } from './enums/organization-member-role.enum'
+import { isProxyPermission } from './dto/proxy-permissions.dto'
 
 export interface ProxyActor {
   organizationId: string
@@ -12,8 +16,15 @@ export interface ProxyActor {
 
 const denied = () => new ForbiddenException('Current organization permissions required')
 
-// Check the writer under the locks held through the Box reservation.
-export async function requireBoxWrite(tx: EntityManager, actor: ProxyActor): Promise<void> {
+// Issuance holds these rows through insertion. A role change that commits
+// afterward limits the child on its next use, without revoking unrelated scopes.
+export async function checkProxyAuthority(
+  tx: EntityManager,
+  actor: ProxyActor,
+  requested: Permission[],
+  operation: 'issue' | 'use',
+  childExpiresAt?: Date,
+): Promise<void> {
   const { organizationId, userId, apiKey } = actor
   if (!organizationId || !userId || (apiKey && !/^[a-f0-9]{64}$/.test(apiKey.keyHash))) throw denied()
   const ids = [organizationId, userId]
@@ -32,16 +43,28 @@ export async function requireBoxWrite(tx: EntityManager, actor: ProxyActor): Pro
      WHERE ("organizationId"=$1 OR "isGlobal") AND id=ANY($2::uuid[]) ORDER BY id FOR SHARE`,
     [organizationId, assignments.map(({ roleId }) => roleId)],
   )
-  if (roles.length !== assignments.length) throw denied()
+  const [org] = await tx.query('SELECT app_hosting_permissions FROM organization WHERE id=$1 FOR SHARE', [
+    organizationId,
+  ])
+  if (!org || roles.length !== assignments.length) throw denied()
   const grants = new Set(roles.flatMap(({ permissions }) => permissions))
-  if (member.role !== OrganizationMemberRole.OWNER && !grants.has(Permission.WRITE_BOXES)) throw denied()
+  const owner = member.role === OrganizationMemberRole.OWNER
+  for (const permission of requested) {
+    if (!organizationAllowsPermission(permission, org.app_hosting_permissions)) throw denied()
+    if (permission === Permission.WRITE_WEBHOOKS && (!owner || apiKey)) throw denied()
+    if (grants.has(permission)) continue
+    if (!owner || (operation === 'use' && !apiKey && isProxyPermission(permission))) throw denied()
+  }
   if (!apiKey) return
   const key = [...ids, apiKey.keyHash]
   const [parent] = await tx.query(
     `SELECT permissions::text[], "expiresAt" FROM api_key WHERE "organizationId"=$1 AND "userId"=$2 AND "keyHash"=$3 FOR SHARE`,
     key,
   )
-  if (!parent?.permissions?.includes(Permission.WRITE_BOXES)) throw denied()
+  if (!parent || requested.some((permission) => !parent.permissions?.includes(permission))) throw denied()
+  if (operation === 'issue' && parent.expiresAt && (!childExpiresAt || childExpiresAt > parent.expiresAt)) {
+    throw denied()
+  }
   // The parent lock may have waited beyond expiry. Use the wall clock after that wait.
   const [valid] = await tx.query(
     `SELECT 1 FROM api_key WHERE "organizationId"=$1 AND "userId"=$2 AND "keyHash"=$3

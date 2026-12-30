@@ -43,6 +43,12 @@ enum Request {
     Stop {
         owner: Operation,
     },
+    CheckStopped {
+        owner: Operation,
+        #[serde(deserialize_with = "Option::deserialize")]
+        predecessor: Option<Operation>,
+        disk: Option<RestoredDisk>,
+    },
     AbortUpdate {
         owner: Operation,
         previous: String,
@@ -135,6 +141,32 @@ impl BoxImpl {
                 }
                 if self.state.read().status != BoxStatus::Stopped {
                     self.stop_inner_with_guard(None, Some(lock)).await?;
+                }
+                return Ok("{}".into());
+            }
+            Request::CheckStopped {
+                owner,
+                predecessor,
+                disk,
+            } => {
+                let _lock = self.enter_operation().await?;
+                let store = self.runtime.box_manager.store();
+                let state = self.refresh_state()?;
+                if !state.status.can_start() || state.pid.is_some() {
+                    return Err(conflict());
+                }
+                match (store.proxy_pin(self.id().as_str())?, predecessor, disk) {
+                    (Some(Pin::Installed { operation, .. }), Some(old), None)
+                        if operation == old
+                            && old.runner == owner.runner
+                            && old.organization == owner.organization
+                            && old.gate.epoch != owner.gate.epoch
+                            && old.attempt != owner.attempt
+                            && old.binding.is_some() => {}
+                    (None, None, Some(disk))
+                        if disk.native_id == self.id().as_str()
+                            && store.matches_restore(self.id(), &disk.restore_key)? => {}
+                    _ => return Err(conflict()),
                 }
                 return Ok("{}".into());
             }

@@ -600,7 +600,7 @@ See [rotation ordering and recovery](../../../../apps/api/README.md#registry-cre
 </details>
 
 <details>
-<summary><b>Runners and jobs</b> · 11 routes</summary>
+<summary><b>Runners and jobs</b> · 12 routes</summary>
 
 Platform operators register and manage runners through the administrator API. Runners use the endpoints below to report health and process jobs.
 
@@ -609,6 +609,7 @@ Platform operators register and manage runners through the administrator API. Ru
 | `GET`    | `/runners/me`                      | Returns the authenticated runner's identity and configuration. |
 | `POST`   | `/runners/me/cpu-incidents`         | Internal runner-only CPU incident ingestion; excluded from customer OpenAPI and SDKs. |
 | `POST`   | `/runners/me/memory-incidents`      | Internal runner-only top-five memory snapshot ingestion; excluded from customer OpenAPI and SDKs. |
+| `POST`   | `/runners/proxy-work`               | Private HTTPS exchange for the assigned V2 Runner to obtain authorization and submit installation or cleanup receipts. |
 | `GET`    | `/runners/me/images/registry-credentials` | Internal registry-proxy lookup; excluded from customer OpenAPI and SDKs. |
 | `GET`    | `/runners/by-box/{boxId}`          | Resolves the runner assigned to a box.                         |
 | `GET`    | `/runners/{id}/full`               | Gets a runner with its full related data.                      |
@@ -617,6 +618,9 @@ Platform operators register and manage runners through the administrator API. Ru
 | `GET`    | `/jobs/poll`                       | Long-polls for work assigned to the runner.                    |
 | `GET`    | `/jobs/{jobId}`                    | Gets a job by ID.                                              |
 | `POST`   | `/jobs/{jobId}/status`             | Reports job progress, success, or failure. A completed CREATE_BOX may carry `reportedImage.digest` — the build the runner resolved — which pins that image for the reporting runner so later creations skip the registry manifest check. |
+
+The existing `GET /jobs/poll` can announce proxy work to a capable V2 Runner.
+The ticket contains identifiers only. The Runner uses its Bearer token on the private exchange, outside customer OpenAPI and SDKs.
 
 Workers send a comma-separated `capabilities` query on job lists, polls
 and individual reads. Jobs with extended outbound rules require

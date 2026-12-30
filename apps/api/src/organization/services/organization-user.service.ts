@@ -25,6 +25,7 @@ import { OrganizationResourcePermissionsUnassignedEvent } from '../events/organi
 import { OrganizationUserRemovedEvent } from '../events/organization-user-removed.event'
 import { OnAsyncEvent } from '../../common/decorators/on-async-event.decorator'
 import { UserService } from '../../user/user.service'
+import { checkProxyAuthority, ProxyActor } from '../proxy-authority'
 import { UserEvents } from '../../user/constants/user-events.constant'
 import { UserDeletedEvent } from '../../user/events/user-deleted.event'
 import {
@@ -50,6 +51,10 @@ export class OrganizationUserService {
   /** Redis key for the membership snapshot used by resource authorization. */
   static membershipCacheKey(organizationId: string, userId: string): string {
     return organizationMembershipCacheKey(organizationId, userId)
+  }
+
+  async assertProxyAccess(actor: ProxyActor, permissions: OrganizationResourcePermission[]): Promise<void> {
+    await this.dataSource.transaction((tx) => checkProxyAuthority(tx, actor, permissions, 'use'))
   }
 
   async findAll(organizationId: string): Promise<OrganizationUserDto[]> {

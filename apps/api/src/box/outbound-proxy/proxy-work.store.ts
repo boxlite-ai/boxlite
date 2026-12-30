@@ -7,7 +7,8 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { DataSource, EntityManager } from 'typeorm'
 import { Box } from '../entities/box.entity'
-import { requireBoxWrite } from '../../organization/proxy-authority'
+import { checkProxyAuthority } from '../../organization/proxy-authority'
+import { OrganizationResourcePermission as Permission } from '../../organization/enums/organization-resource-permission.enum'
 import { requiresExtendedOutbound, supportsExtendedOutbound, storedDenies } from '../utils/extended-outbound'
 import { Runner } from '../entities/runner.entity'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
@@ -63,7 +64,12 @@ function rulesOf({ mode, allow_net, deny_net }: ProxyPolicy): OutboundPolicy {
 async function requireCaller(tx: EntityManager, organizationId: string, caller?: ProxyCaller) {
   if (!caller || caller.keyHash === undefined) throw denied()
   const { userId, keyHash } = caller
-  await requireBoxWrite(tx, { organizationId, userId, apiKey: keyHash === null ? undefined : { keyHash } })
+  await checkProxyAuthority(
+    tx,
+    { organizationId, userId, apiKey: keyHash === null ? undefined : { keyHash } },
+    [Permission.WRITE_BOXES],
+    'use',
+  )
   return { userId, keyHash }
 }
 
@@ -583,6 +589,7 @@ export class ProxyWorkStore {
         return {
           operation: 'retire',
           owner: key,
+          disk: intent.disk,
           preserve: previous !== null,
           predecessor: intent.disk ? null : (predecessor?.intent.key ?? null),
         }
