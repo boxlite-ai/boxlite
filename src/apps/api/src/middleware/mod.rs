@@ -51,6 +51,7 @@ pub(crate) struct State<B> {
 
 tokio::task_local! {
     static CREATE: Option<Span>;
+    static SCHEDULE_STEP: (ScheduleStep, Span);
 }
 
 pub(crate) fn create_stage(name: &'static str) -> Option<Span> {
@@ -71,7 +72,6 @@ pub(crate) fn finish_stage<T>(span: Option<Span>, result: ResultOf<T>) -> Result
     result
 }
 
-// Only scheduling and commit need to become parents of further API spans.
 pub(crate) async fn trace_stage<T>(
     name: &'static str,
     work: impl Future<Output = ResultOf<T>>,
@@ -84,6 +84,54 @@ pub(crate) async fn trace_stage<T>(
     finish_stage(scoped.take_value().flatten(), result)
 }
 
+// The same store calls also run during settlement, cleanup and reconciliation.
+// Only attach their timings to the matching scheduling attempt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScheduleStep {
+    Quota,
+    BindRunner,
+}
+
+impl ScheduleStep {
+    pub(crate) async fn trace<T>(self, work: impl Future<Output = ResultOf<T>>) -> ResultOf<T> {
+        let name = match self {
+            Self::Quota => "api.quota",
+            Self::BindRunner => "api.bind_runner",
+        };
+        let Some(span) = create_stage(name) else {
+            return work.await;
+        };
+        let mut scoped = std::pin::pin!(SCHEDULE_STEP.scope((self, span), work));
+        let result = scoped.as_mut().await;
+        CreateIo(scoped.take_value().map(|(_, span)| span)).finish(result)
+    }
+
+    pub(crate) fn child(self, name: &'static str) -> CreateIo {
+        CreateIo(
+            SCHEDULE_STEP
+                .try_with(|(step, parent)| {
+                    if *step == self {
+                        parent.child(name)
+                    } else {
+                        None
+                    }
+                })
+                .ok()
+                .flatten(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn trace_for_test<T>(
+        self,
+        telemetry: &Telemetry,
+        work: impl Future<Output = ResultOf<T>>,
+    ) -> ResultOf<T> {
+        let schedule = Span::trace(Some(telemetry), "api.schedule", None);
+        CREATE.scope(Some(schedule), self.trace(work)).await
+    }
+}
+
 // Keep the I/O future in its caller. Wrapping it in another async function
 // grows the shared lifecycle request stack even when tracing is off.
 pub(crate) struct CreateIo(Option<Span>);
@@ -94,14 +142,28 @@ impl CreateIo {
     }
 
     pub(crate) fn finish<T>(self, result: ResultOf<T>) -> ResultOf<T> {
+        self.finish_with(result, |e| e.status)
+    }
+
+    pub(crate) fn finish_with<T, E>(
+        self,
+        result: Result<T, E>,
+        status: impl FnOnce(&E) -> u16,
+    ) -> Result<T, E> {
         if let Some(span) = self.0 {
             span.finish(
                 result
                     .as_ref()
-                    .map_or_else(|e| http_outcome(e.status), |_| Outcome::Ok),
+                    .map_or_else(|e| http_outcome(status(e)), |_| Outcome::Ok),
             );
         }
         result
+    }
+
+    pub(crate) fn ok(self) {
+        if let Some(span) = self.0 {
+            span.finish(Outcome::Ok);
+        }
     }
 }
 

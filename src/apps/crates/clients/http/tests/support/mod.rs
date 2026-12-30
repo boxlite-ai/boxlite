@@ -59,10 +59,13 @@ impl Server {
     }
 
     pub async fn next(&mut self) -> (usize, Request<Bytes>) {
-        tokio::time::timeout(Duration::from_secs(2), self.rx.recv())
+        tokio::time::timeout(Duration::from_secs(2), self.receive())
             .await
             .unwrap()
-            .unwrap()
+    }
+
+    pub async fn receive(&mut self) -> (usize, Request<Bytes>) {
+        self.rx.recv().await.unwrap()
     }
 }
 

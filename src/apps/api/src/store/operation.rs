@@ -3,7 +3,8 @@ use super::{
     quota::{Denial, Quota, Refresh, Settlement},
 };
 use crate::{
-    Action, ApiError, CONFLICT, INVALID, ResultOf, UNAVAILABLE, UNKNOWN, middleware::CreateIo, now,
+    Action, ApiError, CONFLICT, INVALID, ResultOf, UNAVAILABLE, UNKNOWN, middleware::ScheduleStep,
+    now,
 };
 use cp_contracts::{
     redis::{HashRecord, Key},
@@ -359,7 +360,9 @@ impl OperationStore {
                 .await
                 .map_err(Denial::error)?;
         }
-        CreateIo::start("api.quota").finish(self.persist(op, phase, target).await)
+        ScheduleStep::Quota
+            .trace(std::pin::pin!(self.persist(op, phase, target)))
+            .await
     }
 
     pub async fn save(&self, op: &mut Operation, phase: Phase) -> ResultOf<()> {
@@ -385,20 +388,23 @@ impl OperationStore {
             } else {
                 None
             };
-            let reply = self
-                .transition(op, phase, target.as_ref(), grant.as_ref())
-                .await?;
+            let reply = ScheduleStep::Quota.child("api.quota_transition").finish(
+                self.transition(op, phase, target.as_ref(), grant.as_ref())
+                    .await,
+            )?;
             match reply {
                 Write::Saved => return Ok(None),
                 Write::Replay(original) => return Ok(Some(*original)),
                 Write::Repair | Write::Stale if remaining == 0 => break,
-                Write::Repair => self.quota.repair_slice(&op.org, bucket(&op.id)?).await?,
+                Write::Repair => ScheduleStep::Quota
+                    .child("api.quota_repair")
+                    .finish(self.quota.repair_slice(&op.org, bucket(&op.id)?).await)?,
                 Write::Stale | Write::Redistribute { .. } => {
                     let grant = grant.ok_or(UNKNOWN)?.map_err(Denial::error)?;
                     let refresh = match reply {
-                        Write::Redistribute { depleted } => {
-                            self.quota.allocate(op, &grant, depleted, remaining).await?
-                        }
+                        Write::Redistribute { depleted } => ScheduleStep::Quota
+                            .child("api.quota_allocate")
+                            .finish(self.quota.allocate(op, &grant, depleted, remaining).await)?,
                         _ => Refresh::Authorization,
                     };
                     if refresh == Refresh::Authorization {

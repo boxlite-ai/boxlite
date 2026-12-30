@@ -5,7 +5,7 @@ mod score;
 
 use crate::{
     Action, ResultOf,
-    middleware::CreateIo,
+    middleware::{CreateIo, ScheduleStep::BindRunner},
     now,
     store::{
         capacity::CapacityStore,
@@ -72,8 +72,9 @@ impl Scheduler {
         loop {
             for round in 0..2 {
                 if round == 1 {
-                    self.replica.refresh().await?;
+                    CreateIo::start("api.replica_refresh").finish(self.replica.refresh().await)?;
                 }
+                let selection = CreateIo::start("api.select_candidates");
                 let hosts = changes.borrow_and_update().clone();
                 let targets = candidates::targets(
                     &hosts,
@@ -81,6 +82,7 @@ impl Scheduler {
                     self.runners.minimum_score,
                     self.runners.catalog.version(op.action),
                 );
+                selection.ok();
                 if round == 0
                     && targets.is_empty()
                     && op.rev == 0
@@ -107,9 +109,11 @@ impl Scheduler {
             }
             // Waiters share the local view. Only the host slot can actually
             // reserve resources, even when several waiters pick the same host.
+            let wait = CreateIo::start("api.queue_wait");
             let _ =
                 tokio::time::timeout(Duration::from_millis(remaining.min(500)), changes.changed())
                     .await;
+            wait.ok();
             if now() >= until {
                 return Ok(Placement::Unavailable);
             }
@@ -125,7 +129,7 @@ impl Scheduler {
         if let Some(saved) = self.operations.schedule(op, Some(target)).await? {
             return Ok(Placement::Replay(saved.replay(&op.org, &op.hash)));
         }
-        CreateIo::start("api.bind_runner").finish(self.bind_runner(op).await)
+        BindRunner.trace(std::pin::pin!(self.bind_runner(op))).await
     }
 
     async fn bind_runner(&self, op: &mut Operation) -> ResultOf<Placement> {
@@ -141,7 +145,9 @@ impl Scheduler {
         {
             return Err(crate::UNKNOWN);
         }
-        self.operations.save(op, Phase::Dispatched).await?;
+        BindRunner
+            .child("api.save_dispatched")
+            .finish(self.operations.save(op, Phase::Dispatched).await)?;
         Ok(Placement::Bound(host))
     }
 }

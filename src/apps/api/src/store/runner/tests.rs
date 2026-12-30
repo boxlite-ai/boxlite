@@ -232,6 +232,77 @@ async fn registration_binds_boot_order_digest_and_wire_format_before_publication
     store.cache.db.close().await.unwrap();
 }
 
+async fn heartbeat(store: &RunnerStore, id: &str, seq: u64, at: u64, process: &str) {
+    store
+        .cache
+        .eval::<i32>(
+            "return redis.call('hset',KEYS[1],'runner_id',ARGV[1],'runner_process_id',ARGV[2],
+             'region_id','local','stream_epoch','1','ledger_epoch','1',
+             'heartbeat_seq',ARGV[3],'heartbeat_at_ms',ARGV[4],'heartbeat_valid_until_ms',ARGV[5],
+             'snapshot_seq',ARGV[3],'snapshot_at_ms',ARGV[4],'snapshot_valid_until_ms',ARGV[5])",
+            &[store.cache.key(Key::Snapshot(id)).unwrap()],
+            &[
+                id,
+                process,
+                &seq.to_string(),
+                &at.to_string(),
+                &(at + 60_000).to_string(),
+            ],
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Envoy"]
+async fn binding_traces_only_the_first_renewal_for_a_heartbeat() {
+    use crate::recorder;
+    use cp_common::telemetry::{Service, Telemetry};
+    use std::sync::Mutex;
+
+    let store = isolated_store().await;
+    let (req, verified) = registration(&store);
+    store.register(req.clone(), verified).await.unwrap();
+    let id = &req.runner_id;
+    heartbeat(&store, id, 1, crate::now(), &req.runner_process_id).await;
+
+    let spans = Arc::new(Mutex::new(Vec::new()));
+    let received = spans.clone();
+    let sink = recorder::Server::start(move |req| {
+        let data: serde_json::Value = serde_json::from_slice(req.body()).unwrap();
+        let batch = data["resourceSpans"][0]["scopeSpans"][0]["spans"]
+            .as_array()
+            .unwrap();
+        received.lock().unwrap().extend_from_slice(batch);
+        recorder::reply(200, "{}")
+    })
+    .await;
+    let (telemetry, exporter) = Telemetry::init(Service::Api, &sink.url, 1000, 16).unwrap();
+    BindRunner
+        .trace_for_test(&telemetry, async {
+            store.host(id).await?;
+            store.host(id).await
+        })
+        .await
+        .unwrap();
+    exporter
+        .shutdown(std::time::Duration::from_secs(3))
+        .await
+        .unwrap();
+    store.cache.db.close().await.unwrap();
+    let spans = spans.lock().unwrap();
+    let children = spans
+        .iter()
+        .filter(|s| s["name"] == "api.renew_route")
+        .collect::<Vec<_>>();
+    assert_eq!(children.len(), 1);
+    let parent = spans
+        .iter()
+        .find(|s| s["name"] == "api.bind_runner")
+        .unwrap();
+    assert_eq!(children[0]["parentSpanId"], parent["spanId"]);
+}
+
 #[tokio::test]
 #[ignore = "requires isolated Envoy"]
 async fn a_heartbeat_renews_once_and_expiry_requires_reverification() {
@@ -240,26 +311,7 @@ async fn a_heartbeat_renews_once_and_expiry_requires_reverification() {
     let id = &req.runner_id;
     let reg = store.cache.key(Key::Registration(id)).unwrap();
     let heartbeat = store.cache.key(Key::Snapshot(id)).unwrap();
-    let beat = async |seq: u64, at: u64, process: &str| {
-        store
-            .cache
-            .eval::<i32>(
-                "return redis.call('hset',KEYS[1],'runner_id',ARGV[1],'runner_process_id',ARGV[2],
-             'region_id','local','stream_epoch','1','ledger_epoch','1',
-             'heartbeat_seq',ARGV[3],'heartbeat_at_ms',ARGV[4],'heartbeat_valid_until_ms',ARGV[5],
-             'snapshot_seq',ARGV[3],'snapshot_at_ms',ARGV[4],'snapshot_valid_until_ms',ARGV[5])",
-                std::slice::from_ref(&heartbeat),
-                &[
-                    id,
-                    process,
-                    &seq.to_string(),
-                    &at.to_string(),
-                    &(at + 60_000).to_string(),
-                ],
-            )
-            .await
-            .unwrap();
-    };
+    let beat = async |seq, at, process: &str| self::heartbeat(&store, id, seq, at, process).await;
     let expiry = async || {
         store
             .cache

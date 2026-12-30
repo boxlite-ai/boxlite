@@ -11,6 +11,7 @@ use crate::worker::commerce::Balances;
 use crate::{
     Access, Action, ApiError, ResultOf, UNKNOWN,
     commerce::{Commerce, Entitlement},
+    middleware::ScheduleStep,
 };
 use cp_contracts::redis::Key;
 use cp_database::Database;
@@ -141,11 +142,11 @@ impl Quota {
         op: &Operation,
         stale: Option<u64>,
     ) -> Result<Entitlement, Denial> {
-        let admin = self
-            .access
-            .box_limits(&op.org)
-            .await
+        let admin = ScheduleStep::Quota
+            .child("api.box_limits")
+            .finish(self.access.box_limits(&op.org).await)
             .map_err(|_| Denial::Unavailable)?;
+        let entitlement = ScheduleStep::Quota.child("api.entitlement");
         let value = self
             .commerce
             .current(&op.org, admin, stale)
@@ -153,8 +154,11 @@ impl Quota {
             .map_err(|e| {
                 tracing::warn!(error = %e, "organization plan is unverified");
                 Denial::Unavailable
-            })?;
-        self.check_balance(&op.org).await?;
+            });
+        let value = entitlement.finish_with(value, |e| e.error().status)?;
+        ScheduleStep::Quota
+            .child("api.check_balance")
+            .finish_with(self.check_balance(&op.org).await, |e| e.error().status)?;
         let limits = value.per_box_limits;
         if op.amount.cpu_milli > limits.max_cpu_per_box.saturating_mul(1000)
             || op.amount.memory_mib > limits.max_memory_per_box.saturating_mul(1024)

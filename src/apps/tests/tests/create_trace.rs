@@ -4,7 +4,8 @@ mod spans;
 #[allow(dead_code)]
 mod support;
 
-use cp_contracts::dispatch::Resources;
+use cp_contracts::{dispatch::Resources, redis::Key, scheduling::operation_id};
+use redis::AsyncCommands;
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, Mutex, atomic::Ordering},
@@ -18,7 +19,7 @@ use tracing_subscriber::prelude::*;
 async fn create_trace_crosses_native_dispatch() -> Test {
     let batches = Arc::new(Mutex::new(Vec::new()));
     let received = batches.clone();
-    let sink = recorder::Server::start(move |req| {
+    let mut sink = recorder::Server::start(move |req| {
         let data: Value = serde_json::from_slice(req.body()).unwrap();
         received.lock().unwrap().push(data);
         recorder::reply(200, "{}")
@@ -38,12 +39,26 @@ async fn create_trace_crosses_native_dispatch() -> Test {
     let http =
         cp_api::HttpServer::bind_with_otlp(LOCAL, Default::default(), rig.api.clone(), &sink.url)
             .await?;
+    // The recorder also queues a copy of each batch. Drain that bounded
+    // channel so repeated scheduling attempts cannot block OTLP responses.
+    let drain = tokio::spawn(async move {
+        loop {
+            sink.receive().await;
+        }
+    });
     let post = || {
         rig.client
             .post(format!("http://{}/v1/boxes", http.addr()))
             .bearer_auth("owner")
             .json(&json!({"image":"alpine","cpus":1,"memory_mib":512}))
     };
+    // The first request must install the organisation's grants. Keep the
+    // concurrent sampling check independent of which request wins that race.
+    let generated = post().send().await?;
+    assert_eq!(generated.status(), 201);
+    let id = generated.headers()["x-trace-id"].to_str()?;
+    assert_eq!(id.len(), 32);
+    assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
     let sampled = "00-12345678123456781234567812345678-1234123412341234-01";
     let off = "00-99999999999999999999999999999999-1234123412341234-00";
     let (a, b) = tokio::try_join!(
@@ -54,11 +69,35 @@ async fn create_trace_crosses_native_dispatch() -> Test {
         assert_eq!(response.status(), 201, "{}", response.text().await?);
         assert_eq!(response.headers()["x-trace-id"], &parent[3..35]);
     }
-    let generated = post().send().await?;
-    assert_eq!(generated.status(), 201);
-    let id = generated.headers()["x-trace-id"].to_str()?;
-    assert_eq!(id.len(), 32);
-    assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+    // Force a repair during queue admission for a Box too large for this host.
+    let key = uuid::Uuid::new_v4().to_string();
+    let org = &rig.inventory.org;
+    let op = operation_id(org, "owner", Some(&key))?;
+    let slice = format!("{:02}", u8::from_str_radix(&op[..1], 16)?);
+    let quota = Key::Quota(&slice, org).name(&rig.cfg.environment)?;
+    let queue = Key::QueueLimit(&slice, org).name(&rig.cfg.environment)?;
+    let mut db = rig.redis.clone();
+    assert_eq!(db.hdel::<_, _, u64>(quota, "held").await?, 1);
+    db.hset_multiple::<_, _, _, ()>(
+        queue,
+        &[
+            ("limit_version", 1),
+            ("queue_granted", 1),
+            ("queued_count", 0),
+        ],
+    )
+    .await?;
+    let queued = rig
+        .client
+        .post(format!("http://{}/v1/boxes", http.addr()))
+        .bearer_auth("owner")
+        .header("Idempotency-Key", key)
+        .json(&json!({"image":"alpine","cpus":32}))
+        .send()
+        .await?;
+    let queued_id = queued.headers()["x-trace-id"].to_str()?.to_owned();
+    assert_eq!(queued.status(), 503);
+    assert_eq!(queued.json::<Value>().await?["code"], "no_capacity");
     // A failed launch requires the API to read the committed result back.
     rig.runtime.reject.store(true, Ordering::Relaxed);
     let failed = post().send().await?;
@@ -77,6 +116,7 @@ async fn create_trace_crosses_native_dispatch() -> Test {
     http.shutdown().await?;
     rig.shutdown().await?;
     traces.shutdown().await;
+    drain.abort();
 
     let batches = batches.lock().unwrap();
     let mut file = tempfile::NamedTempFile::new()?;
@@ -128,8 +168,6 @@ async fn create_trace_crosses_native_dispatch() -> Test {
         ("api.create", "api.schedule"),
         ("api.create", "api.runner_rpc"),
         ("api.create", "api.commit_result"),
-        ("api.schedule", "api.quota"),
-        ("api.schedule", "api.bind_runner"),
         ("api.commit_result", "api.sync_capacity"),
         ("api.commit_result", "api.pg_write"),
         ("api.commit_result", "api.save_reply"),
@@ -147,6 +185,57 @@ async fn create_trace_crosses_native_dispatch() -> Test {
             .iter()
             .find(|s| s["traceId"] == trace && s["service"] == "cp-api" && s["name"] == name)
     };
+    let check_children = |trace: &str, parent: &str, name: &str| {
+        let children = spans
+            .iter()
+            .filter(|s| s["traceId"] == trace && s["name"] == name);
+        let mut count = 0;
+        for child in children {
+            assert!(
+                spans.iter().any(|p| p["traceId"] == trace
+                    && p["name"] == parent
+                    && p["spanId"] == child["parentSpanId"]),
+                "wrong parent for {child}"
+            );
+            assert_eq!(child["outcome"], "Ok", "{name}");
+            count += 1;
+        }
+        assert!(count > 0, "missing {name}");
+        count
+    };
+    for trace in [id, &sampled[3..35]] {
+        for name in ["api.select_candidates", "api.quota", "api.bind_runner"] {
+            check_children(trace, "api.schedule", name);
+        }
+        for name in [
+            "api.box_limits",
+            "api.entitlement",
+            "api.check_balance",
+            "api.quota_transition",
+        ] {
+            check_children(trace, "api.quota", name);
+        }
+        for name in [
+            "api.capacity_bind",
+            "api.capacity_notify",
+            "api.read_host",
+            "api.save_dispatched",
+        ] {
+            check_children(trace, "api.bind_runner", name);
+        }
+        if api_span(trace, "api.renew_route").is_some() {
+            check_children(trace, "api.bind_runner", "api.renew_route");
+        }
+        assert!(api_span(trace, "api.queue_wait").is_none());
+        assert!(api_span(trace, "api.quota_repair").is_none());
+    }
+    check_children(id, "api.quota", "api.quota_allocate");
+    assert!(check_children(id, "api.quota", "api.quota_transition") >= 2);
+    assert!(api_span(&sampled[3..35], "api.quota_allocate").is_none());
+    check_children(&queued_id, "api.quota", "api.quota_repair");
+    check_children(&queued_id, "api.schedule", "api.replica_refresh");
+    check_children(&queued_id, "api.schedule", "api.queue_wait");
+    assert!(api_span(&queued_id, "api.bind_runner").is_none());
     for success in [&sampled[3..35], id] {
         assert!(api_span(success, "api.pg_recheck").is_none());
     }
