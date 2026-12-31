@@ -202,8 +202,7 @@ describe('organization secrets in New Box', () => {
     state.list.mockResolvedValue({ secrets: [] })
     state.save.mockRejectedValueOnce(new Error('unconfirmed'))
     render()
-    const name = document.querySelector<HTMLInputElement>('[aria-describedby="create-box-name-hint"]')
-    if (!name) throw new Error('Missing Box name input')
+    const name = screen.getByRole('textbox', { name: 'Name' })
     act(() => {
       fireEvent.change(name, { target: { value: 'my-agent' } })
     })

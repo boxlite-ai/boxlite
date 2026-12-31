@@ -128,10 +128,12 @@ export function AuditLogDetailsSheet({
   log,
   timestampLocale,
   onOpenChange,
+  onCloseAutoFocus,
 }: {
   log: AuditLog | null
   timestampLocale?: string
   onOpenChange: (open: boolean) => void
+  onCloseAutoFocus?: (event: Event) => void
 }) {
   if (!log) return null
 
@@ -141,7 +143,11 @@ export function AuditLogDetailsSheet({
 
   return (
     <Sheet open onOpenChange={onOpenChange}>
-      <SheetContent className="w-dvw sm:w-[520px] p-0 flex flex-col gap-0 [&>button]:hidden" side="right">
+      <SheetContent
+        className="w-dvw sm:w-[520px] p-0 flex flex-col gap-0 [&>button]:hidden"
+        side="right"
+        onCloseAutoFocus={onCloseAutoFocus}
+      >
         <SheetHeader className="flex flex-row items-center justify-between p-4 px-5 space-y-0">
           <SheetTitle className="text-section font-medium">
             {getActionLabel(log)} {getTargetLabel(log)?.toLowerCase()}
