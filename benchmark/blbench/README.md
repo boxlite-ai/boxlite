@@ -26,11 +26,12 @@ directory, and this dependency tree never leaks into the main build.**
 ```text
 benchmark/blbench/
   Cargo.toml        # standalone crate (Rust load executor)
+  configs/stage-daily.yaml  # stage round config for perf-blbench.yml
   src/
-    main.rs         #   CLI: daily / suite; exit-code contract
+    main.rs         #   CLI: daily / suite / drain; exit-code contract
     config.rs       #   config parsing + dependency/topology/intro validation (schema blbench-config/4)
     events.rs       #   run-dir ledgers: events / phases / ownership / suites (append + flush per line)
-    api.rs          #   BoxLite REST client: bearer, connection pooling, X-Request-Id, {prefix} discovery
+    api.rs          #   BoxLite REST client: bearer, pooled HTTP/2, X-Request-Id, {prefix} discovery
     sched.rs        #   open-model rate executor: pacing + bounded in-flight + backpressure refill
     suite/          #   suite registry + implementations
       create_ramp.rs  #   link-create-ramp (gradient box creation)
@@ -203,6 +204,39 @@ Cleanup / `cleanup: delete` only ever removes boxes recorded in this run's
 ownership ledger; `clean_start: true` wipes every box in the org — **use it
 only on a dedicated benchmark org**.
 
+## Deployed stage round (perf-blbench.yml)
+
+`.github/workflows/perf-blbench.yml` dispatches a blbench round against stage
+from CI, on the same fixed 4 vCPU / 8 GiB worker as the ComputeSDK TTI
+benchmark (`boxlite-4vcpu-8gbmem-30gbdisk`; hosted Ubuntu while
+`BOXLITE_CI_DISABLE` pauses BoxLite CI). Its contracts:
+
+- **Organization and key.** The workflow injects the repository secret
+  `BOXLITE_STAGE_BENCH_API_KEY` into the env var the config names
+  (`api_key_env`). The key must belong to a **dedicated benchmark organization
+  on stage**: `configs/stage-daily.yaml` sets `clean_start: true`, which wipes
+  every box in the org, and the cloud-E2E stage key's organization is shared
+  with E2E and the TTI benchmark. Until the secret exists, the job fails fast
+  with an explicit error.
+- **Queue.** The workflow joins the `e2e-cloud-stage` concurrency group
+  (queued, never cancelled) — the same queue as cloud E2E and
+  `perf-cloud.yml` on stage, so a benchmark round never overlaps another
+  stage load.
+- **Config.** `configs/stage-daily.yaml`: the create ramp (10 → 20 boxes/s,
+  target 100, `clean_start: true`, `cleanup: delete`) followed by the
+  read-only `link-api-gate`. The round's shape lives in the config file, never
+  in code; edit it to change the round.
+- **Transport.** The startup line prints `API transport: HTTP/2` — the pooled
+  HTTP/2 client pays a burst's handshakes once instead of once per in-flight
+  request (the e2e TTI transport lesson, boxlite #4120). If the line shows
+  `HTTP/1.1`, the endpoint negotiated no h2 and connections are per-request
+  again.
+- **Debug input.** The `suite` input runs one suite with `--with-deps`
+  instead of the full round.
+- **Output.** The report lands in the job summary and the run ledgers upload
+  as an artifact; `drain` against the artifact's run dir removes anything the
+  round left behind.
+
 ## Runbook: from zero to a report
 
 Step-by-step for a first run. Prerequisites: a BoxLite API key, and a
@@ -252,9 +286,10 @@ report:
 ```
 
 Expected console, in order: `run dir: ...` → `API prefix: ...` →
-`suite link-create-ramp started` → `[link-create-ramp] done: issued ...` →
-`suite link-create-ramp completed` → `all suites completed (1) ...`, exit code
-`0`. Everything lands in `runs/<UTC timestamp>-first-run/`.
+`API transport: HTTP/2` → `suite link-create-ramp started` →
+`[link-create-ramp] done: issued ...` → `suite link-create-ramp completed` →
+`all suites completed (1) ...`, exit code `0`. Everything lands in
+`runs/<UTC timestamp>-first-run/`.
 
 **Step 4 — report**
 

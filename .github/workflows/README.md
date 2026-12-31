@@ -50,7 +50,7 @@ The connection needs permission to register workers and quota for the requested
 | `boxlite` | Lightweight lint and setup, Python and Node SDK unit tests, Actions and Python CodeQL, plugin package validation, Go SDK release configuration, product release PR classification, tagging and dispatch, status and runtime distribution staging |
 | `boxlite-2vcpu-4gbmem-30gbdisk` | C/C++ CodeQL and Secret Server PostgreSQL integration |
 | `boxlite-2vcpu-8gbmem-30gbdisk` | Dashboard tests and API client drift |
-| `boxlite-4vcpu-8gbmem-30gbdisk` | Go CodeQL autobuild and the ComputeSDK startup benchmark |
+| `boxlite-4vcpu-8gbmem-30gbdisk` | Go CodeQL autobuild, the ComputeSDK startup benchmark and the blbench stage load round |
 | `boxlite-4vcpu-16gbmem-30gbdisk` | Go SDK release checks, Node SDK release tests and Node release packaging |
 | `boxlite-4vcpu-16gbmem-64gbdisk` | JavaScript/TypeScript and Rust CodeQL, Clippy, the shared Linux x64 debug runtime build, REST volume lifecycle E2E, Nix CLI build and boot, Linux x64 C SDK, Node addon, Python wheel and runtime/CLI builds, standalone guest artifacts and the non-publishing multiarch Box image build |
 | GitHub-hosted Ubuntu | CodeRabbit admission, API tests, CI Listener tests, Go SDK coverage, Rust coverage, selected-ref C SDK builds, protected publishing and runner recovery |
@@ -159,6 +159,7 @@ CONFIG                                  ci-config action ◀── lint, test, c
 | `deploy-release.yml` | dispatch | — | Deploys already-published artifacts for one `X.Y.Z`. Compiles nothing. Retained legacy AWS path |
 | `e2e-cloud.yml` | dispatch, `workflow_call` | yes | End-to-end against a deployed stage: main suite, identity and isolated catalog lanes on `dev`/`stage`, `-m smoke` on `prod`. Run by `deploy-infra` after it applies, or dispatched with a `stage` |
 | [`perf-cloud.yml`](perf-cloud.yml) | dispatch | — | [ComputeSDK's 100-box startup test](../../apps/e2e/README.md#computesdk-startup-benchmark) against `dev`, `stage` or `prod`. Queues with cloud E2E for the same stage. Logs and results are public |
+| [`perf-blbench.yml`](perf-blbench.yml) | dispatch | — | [blbench's stage load round](../../benchmark/blbench/README.md#deployed-stage-round-perf-blbenchyml) from the dedicated stage benchmark organization, on the same fixed 4 vCPU worker as the TTI benchmark. Queues with cloud E2E for the same stage |
 | [`auth0-branding.yml`](auth0-branding.yml) | main branding changes, dispatch, published main release | — | [Compares production Auth0 with main](../../apps/infra/docs/identity-and-mail.md#independent-branding-updates). Only changes need a dev browser preview and production approval. |
 | [`dashboard-production.yml`](dashboard-production.yml) | Production API deployment, daily, dispatch | yes | [Checks Console sign-in and reports live mobile and desktop measurements](#production-dashboard-checks). |
 | `mdeploy-all.yml` | dispatch, `workflow_call` | yes | Dev/stage accept SHA/PR and custom workflow branches. All stages import stable releases by digest. Prod requires main. |

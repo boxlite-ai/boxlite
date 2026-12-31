@@ -1,0 +1,96 @@
+# Runs blbench (benchmark/blbench), the link/density load-test executor,
+# against the stage API from the dedicated benchmark organization. See
+# benchmark/blbench/README.md#deployed-stage-round for the org, key and queue
+# contract.
+#
+# The load generator's machine and network are part of every measured time, so
+# the job runs on the same fixed 4 vCPU / 8 GiB worker as the ComputeSDK TTI
+# benchmark, or on hosted Ubuntu while BoxLite CI is paused.
+name: Perf blbench
+run-name: blbench stage round
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Single suite to run (debug); empty runs the full daily round
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+# The stage queue e2e-cloud.yml and perf-cloud.yml use: blbench, cloud E2E and
+# the TTI benchmark all create boxes on stage, so they wait for each other.
+concurrency:
+  group: e2e-cloud-stage
+  cancel-in-progress: false
+  queue: max
+
+env:
+  API_URL: ${{ vars.BOXLITE_STAGE_API_URL || 'https://api.stage.boxlite.ai' }}
+
+jobs:
+  blbench:
+    name: blbench stage round
+    runs-on: ${{ vars.BOXLITE_CI_DISABLE == 'true' && 'ubuntu-latest' || 'boxlite-4vcpu-8gbmem-30gbdisk' }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Probe API health
+        run: |
+          curl -fsS --proto '=https' --retry 6 --retry-delay 5 --retry-all-errors --max-time 10 -o /dev/null "$API_URL/health"
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          # blbench is its own workspace: cache its tree, not the root's
+          cache-workspaces: 'benchmark/blbench -> benchmark/blbench/target'
+
+      - uses: ./.github/actions/sccache
+
+      - name: Build the executor
+        working-directory: benchmark/blbench
+        run: cargo build --release
+
+      - name: Run
+        working-directory: benchmark/blbench
+        env:
+          SUITE: ${{ inputs.suite }}
+          # The dedicated stage benchmark organization's key. The config sets
+          # clean_start: true, which wipes the org — the e2e stage key must
+          # never be used here.
+          BOXLITE_API_KEY: ${{ secrets.BOXLITE_STAGE_BENCH_API_KEY }}
+        run: |
+          [[ -n "$BOXLITE_API_KEY" ]] ||
+            { echo '::error::Repository secret BOXLITE_STAGE_BENCH_API_KEY is not set (the dedicated stage benchmark organization key)'; exit 1; }
+          config=configs/stage-daily.yaml
+          if [[ -n "$SUITE" ]]; then
+            ./target/release/blbench suite --config "$config" --name "$SUITE" --with-deps
+          else
+            ./target/release/blbench daily --config "$config"
+          fi
+
+      - name: Build the report
+        if: always()
+        working-directory: benchmark/blbench
+        run: |
+          shopt -s nullglob
+          dirs=(runs/*/)
+          if [[ ${#dirs[@]} -eq 0 ]]; then
+            echo 'no run directory was produced'
+            exit 0
+          fi
+          dir="${dirs[${#dirs[@]} - 1]}"
+          python3 report/run.py "$dir"
+          cat "$dir/report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the run ledgers
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: blbench-stage-${{ github.run_attempt }}
+          path: benchmark/blbench/runs/
+          if-no-files-found: warn
