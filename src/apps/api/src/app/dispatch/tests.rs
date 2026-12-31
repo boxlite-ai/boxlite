@@ -221,11 +221,16 @@ impl Fixture {
 // Keep the current-thread runtime runnable during real socket I/O, so Tokio
 // cannot auto-advance the paused clock to an unrelated background timer.
 async fn fixed_time<F: Future>(future: F) -> F::Output {
+    let started = std::time::Instant::now();
     let mut future = pin!(future);
     loop {
         if let Poll::Ready(result) = futures::poll!(&mut future) {
             return result;
         }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "future did not complete at fixed virtual time within 10 seconds of real time"
+        );
         tokio::task::yield_now().await;
     }
 }
