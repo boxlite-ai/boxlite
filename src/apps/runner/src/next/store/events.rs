@@ -1,4 +1,5 @@
 use super::*;
+use capacity::Prefix;
 
 impl Tx<'_> {
     pub fn event(&mut self, i: &OperationSubmission, r: Resources, occupy: bool) -> Result<u64> {
@@ -97,13 +98,20 @@ impl Tx<'_> {
     pub fn prefix(
         &mut self,
         host: &str,
-        attach: bool,
+        mode: Prefix,
         mut budget: usize,
     ) -> Result<Vec<CapacityEvent>> {
         let s = &mut self.stats;
         let mut stmt=self.conn.prepare("SELECT seq,runner_process_id,kind,org_id,operation_id,attempt_no,hold_id,box_id,cpu_milli,mem_mib,disk_bytes
             FROM capacity_event WHERE seq>? ORDER BY seq LIMIT ?")?;
-        let mut rows = stmt.query(params![s.acked_seq, if attach { 16 } else { 512 }])?;
+        // A concurrent PollRunner or Submit may have advanced the journal
+        // after the reporter scheduled its probe. Resume batching immediately.
+        let limit = match mode {
+            Prefix::Attach => 16,
+            Prefix::Probe { acked_seq } if acked_seq == s.acked_seq => 1,
+            Prefix::Report | Prefix::Probe { .. } => 512,
+        };
+        let mut rows = stmt.query(params![s.acked_seq, limit])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             let seq = row.get(0)?;
@@ -138,7 +146,9 @@ impl Tx<'_> {
             budget -= cost;
             out.push(event);
         }
-        if attach && let Some(last) = out.last() {
+        if matches!(mode, Prefix::Attach)
+            && let Some(last) = out.last()
+        {
             s.attached = last.event_seq;
             self.conn
                 .execute("UPDATE host_meta SET last_attached_seq=?", [s.attached])?;

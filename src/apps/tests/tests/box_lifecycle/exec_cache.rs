@@ -951,7 +951,10 @@ async fn lost_revocation_and_extended_redis_ttls_cannot_extend_access() -> Test 
     redis.pexpire::<_, ()>(&cred, 180_000).await?;
     redis.pexpire::<_, ()>(&key, 60000).await?;
     let before = queries(&db).await?;
-    tokio::time::sleep(Duration::from_millis(short + 50)).await;
+    // The shard may run ahead of the API. Its original PTTL alone does
+    // not guarantee that the embedded route deadline has elapsed locally.
+    let wait = short.max(route_end.saturating_sub(now()));
+    tokio::time::sleep(Duration::from_millis(wait + 50)).await;
     response(call(), 200).await?;
     assert_eq!(queries(&db).await? - before, 1);
     // A Box refill may not reset the credential's original deadline.

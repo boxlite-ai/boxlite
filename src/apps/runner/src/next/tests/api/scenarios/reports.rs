@@ -430,6 +430,13 @@ async fn capacity_report_stationary_ack_and_terminal_wakeup() {
         no_report_for(&mut reports, &r, &peer, 4).await;
         next_report(&mut reports, &peer).await;
         assert_eq!(peer.reports.lock().unwrap().len(), 6);
+        {
+            let sent = peer.reports.lock().unwrap();
+            for probe in &sent[1..] {
+                assert_eq!(probe.from_seq, 1);
+                assert_eq!(probe.events, sent[0].events[..1]);
+            }
+        }
         assert_eq!(r.progress().acked_seq, 0);
         let pos = CapacityPosition {
             ledger_epoch: REGISTERED_LEDGER,
@@ -441,9 +448,11 @@ async fn capacity_report_stationary_ack_and_terminal_wakeup() {
         // No additional admission or execution. The ACK itself must wake the loop.
         next_report(&mut reports, &peer).await;
         assert_eq!(peer.reports.lock().unwrap()[6].from_seq, 2);
+        assert_eq!(peer.reports.lock().unwrap()[6].events.len(), 17);
         no_report_for(&mut reports, &r, &peer, 4).await;
         next_report(&mut reports, &peer).await;
         assert_eq!(peer.reports.lock().unwrap().len(), 8);
+        assert_eq!(peer.reports.lock().unwrap()[7].events.len(), 1);
         assert!(
             r.0.update(
                 None,
@@ -457,6 +466,88 @@ async fn capacity_report_stationary_ack_and_terminal_wakeup() {
         );
         no_report_for(&mut reports, &r, &peer, 2000).await;
         assert_eq!(r.progress().acked_seq, 18);
+    })
+    .await;
+    assert!(r.shutdown().await);
+}
+
+#[tokio::test]
+async fn capacity_probe_advances_then_immediately_replays_the_suffix() {
+    let dir = TempDir::new().unwrap();
+    let peer = Arc::new(Peer::default());
+    let r = journal_with_events(&dir, &peer, 18).await;
+    with_frozen_time(async {
+        let mut reports = std::pin::pin!(r.0.reports(true));
+        next_report(&mut reports, &peer).await;
+        // The entire batch became ready while the first event was blocked.
+        peer.ack.store(18, SeqCst);
+        no_report_for(&mut reports, &r, &peer, 4).await;
+        next_report(&mut reports, &peer).await;
+        r.0.db.run(false, |_| Ok(())).await.unwrap();
+        next_report(&mut reports, &peer).await;
+        r.0.db.run(false, |_| Ok(())).await.unwrap();
+        assert!(futures::poll!(&mut reports).is_pending());
+        assert_eq!(r.progress().acked_seq, 18);
+        let sent = peer.reports.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[1].events, sent[0].events[..1]);
+        assert_eq!(sent[2].from_seq, 2);
+        assert_eq!(sent[2].events, sent[0].events[1..]);
+    })
+    .await;
+    assert!(r.shutdown().await);
+}
+
+#[tokio::test]
+async fn capacity_probe_queued_before_a_concurrent_ack_reads_the_full_suffix() {
+    let dir = TempDir::new().unwrap();
+    let peer = Arc::new(Peer::default());
+    let r = journal_with_events(&dir, &peer, 18).await;
+    let probe = crate::next::capacity::Prefix::Probe { acked_seq: 0 };
+    let pos = CapacityPosition {
+        ledger_epoch: REGISTERED_LEDGER,
+        stream_epoch: r.progress().stream_epoch,
+        acked_seq: 1,
+    };
+    assert!(r.0.update(None, Some(pos)).await.unwrap());
+    let events =
+        r.0.db
+            .run(false, move |tx| tx.prefix("host", probe, usize::MAX))
+            .await
+            .unwrap();
+    assert_eq!(events.len(), 17);
+    assert_eq!(events[0].event_seq, 2);
+    assert_eq!(events[16].event_seq, 18);
+    assert_eq!(r.progress().attached, 0);
+    assert_eq!(r.progress().acked_seq, 1);
+    assert!(r.shutdown().await);
+}
+
+#[tokio::test]
+async fn capacity_probe_lost_reply_uses_failure_backoff_and_replays_full_prefix() {
+    let dir = TempDir::new().unwrap();
+    let peer = Arc::new(Peer::default());
+    let r = journal_with_events(&dir, &peer, 18).await;
+    with_frozen_time(async {
+        let mut reports = std::pin::pin!(r.0.reports(true));
+        next_report(&mut reports, &peer).await;
+        peer.drop_replies.store(true, SeqCst);
+        no_report_for(&mut reports, &r, &peer, 4).await;
+        next_report(&mut reports, &peer).await;
+        peer.drop_replies.store(false, SeqCst);
+        peer.ack.store(18, SeqCst);
+        r.0.terminal_ready();
+        no_report_for(&mut reports, &r, &peer, 499).await;
+        assert_eq!(r.progress().acked_seq, 0);
+        tokio::time::advance(Duration::from_millis(100)).await;
+        next_report(&mut reports, &peer).await;
+        r.0.db.run(false, |_| Ok(())).await.unwrap();
+        assert!(futures::poll!(&mut reports).is_pending());
+        assert_eq!(r.progress().acked_seq, 18);
+        let sent = peer.reports.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[1].events, sent[0].events[..1]);
+        assert_eq!(sent[2], sent[0]);
     })
     .await;
     assert!(r.shutdown().await);

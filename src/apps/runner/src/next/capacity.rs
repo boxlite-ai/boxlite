@@ -9,6 +9,13 @@ use tokio::time::Instant;
 const POLL_HEADER: usize = 2 * 6 + 11;
 const REPORT_HEADER: usize = 128;
 
+#[derive(Clone, Copy)]
+pub(super) enum Prefix {
+    Attach,
+    Report,
+    Probe { acked_seq: u64 },
+}
+
 impl Settings {
     fn report_budget(&self) -> usize {
         self.rpc.frame_bytes
@@ -100,10 +107,10 @@ impl State {
         }
     }
 
-    async fn prefix(&self, attach: bool, budget: usize) -> io::Result<Vec<CapacityEvent>> {
+    async fn prefix(&self, mode: Prefix, budget: usize) -> io::Result<Vec<CapacityEvent>> {
         let host = self.cfg.registration.runner_id.clone();
         self.db
-            .run(false, move |tx| tx.prefix(&host, attach, budget))
+            .run(false, move |tx| tx.prefix(&host, mode, budget))
             .await
     }
     pub async fn attach(&self, release: bool, used: usize) -> io::Result<Vec<CapacityEvent>> {
@@ -112,7 +119,7 @@ impl State {
             return Ok(vec![]);
         }
         let budget = self.cfg.rpc.frame_bytes.saturating_sub(POLL_HEADER + used);
-        let events = self.prefix(true, budget).await?;
+        let events = self.prefix(Prefix::Attach, budget).await?;
         if !release && !events.is_empty() {
             *cooldown = Some(Instant::now() + Duration::from_millis(20));
             self.capacity.report.notify_one();
@@ -171,7 +178,9 @@ impl State {
 
     #[cfg(test)]
     pub(super) async fn report(&self) -> io::Result<bool> {
-        let events = self.prefix(false, self.cfg.report_budget()).await?;
+        let events = self
+            .prefix(Prefix::Report, self.cfg.report_budget())
+            .await?;
         match self.send_report(events).await {
             Outcome::Advanced => Ok(true),
             Outcome::Stationary | Outcome::Stale | Outcome::Empty => Ok(false),
@@ -210,7 +219,10 @@ impl State {
                 continue;
             }
             let start = Instant::now();
-            let (first, last, outcome) = match self.prefix(false, self.cfg.report_budget()).await {
+            let (first, last, outcome) = match self
+                .prefix(schedule.prefix(), self.cfg.report_budget())
+                .await
+            {
                 Ok(events) => (
                     events.first().map_or(0, |e| e.event_seq),
                     events.last().map_or(0, |e| e.event_seq),

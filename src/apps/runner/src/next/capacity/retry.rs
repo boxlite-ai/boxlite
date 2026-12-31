@@ -1,6 +1,6 @@
 //! One timer per Runner. Ordinary work can shorten a wait for a terminal
 //! proof, but cannot circumvent a transport or validation failure.
-use super::{Duration, Instant, Stats};
+use super::{Duration, Instant, Prefix, Stats};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Outcome {
@@ -76,6 +76,17 @@ impl Schedule {
                 }
                 now >= self.due
             }
+        }
+    }
+
+    // Only a valid stationary ACK proves the head was blocking the suffix.
+    // A missing or invalid reply must still replay the full journal prefix.
+    pub fn prefix(&self) -> Prefix {
+        match self.gate {
+            Gate::Waiting(_) => Prefix::Probe {
+                acked_seq: self.ack,
+            },
+            Gate::Idle | Gate::Failure(_) => Prefix::Report,
         }
     }
 
