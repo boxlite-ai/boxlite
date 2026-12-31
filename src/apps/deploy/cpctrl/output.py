@@ -12,7 +12,7 @@ CODES = {"VERIFIED": 0, "PLANNED": 0, "INVALID": 2, "BLOCKED": 3,
 def emit(result, args, started):
     value = sanitize(dict(result, command_us=(time.monotonic_ns() - started) // 1000))
     req = value.get("request", value)
-    if "request_id" in req and (args.command in ("deploy", "rollback") or
+    if "request_id" in req and (args.command in ("deploy", "rollback", "configure") or
                                 args.command == "release" and args.verb in ("status", "resume", "watch")):
         value["next_query"] = "cpctrl release status " + req["request_id"]
     elif "request_id" in req:

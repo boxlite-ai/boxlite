@@ -53,6 +53,7 @@ BLOCK = 1 << 20
 RUNNER_TUNING = {"admission", "starts", "processing", "wait_max_seconds",
                  "runtime_timeout_seconds", "drain_wait_seconds"}
 RUNNER_FLAGS = {
+    "TOKIO_WORKER_THREADS": {str(n) for n in range(1, 129)},
     "BOXLITE_EXPERIMENTAL": {"nested-virtualization"},
     "BOXLITE_VMM_USE_THP": {"0", "1"},
     "KRUN_USE_THP": {"0", "1"},

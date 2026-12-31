@@ -1,0 +1,11 @@
+{
+  "options": {
+    "api_runtime": {
+      "TOKIO_WORKER_THREADS": 4,
+      "CP_API_PG_MIN_CONNECTIONS": 8,
+      "CP_API_PG_MAX_CONNECTIONS": 16,
+      "CP_API_VALKEY_CONNECTIONS": 4,
+      "CP_API_VALKEY_PIPELINES_PER_CONNECTION": 32
+    }
+  }
+}

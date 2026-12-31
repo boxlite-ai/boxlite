@@ -45,16 +45,24 @@ impl Clients {
             Default::default(),
         )
         .map_err(|_| io::Error::other("invalid Commerce configuration"))?;
-        let db = Database::connect(&cfg.db, &Default::default())
+        let db = Database::connect(&cfg.db, &cfg.database_pool)
             .await
             .map_err(|_| io::Error::other("database unavailable"))?;
-        let cache = match Valkey::connect(&cfg.cache, &Default::default()).await {
+        let cache = match Valkey::connect(&cfg.cache, &cfg.valkey_pool).await {
             Ok(cache) => Arc::new(cache),
             Err(_) => {
                 let _ = db.close().await;
                 return Err(io::Error::other("Valkey unavailable"));
             }
         };
+        tracing::info!(
+            tokio_workers = tokio::runtime::Handle::current().metrics().num_workers(),
+            pg_min = cfg.database_pool.min_connections,
+            pg_max = cfg.database_pool.max_connections,
+            valkey_connections = cfg.valkey_pool.connections,
+            pipelines_per_connection = cfg.valkey_pool.pipelines_per_connection,
+            "API connection pools ready"
+        );
         Ok(Self {
             db,
             cache,

@@ -5,6 +5,7 @@ import tempfile
 
 from infra import run as infra
 from jobs import components, k8s_ops, operations, regions, runner_ops
+from kubernetes import api_runtime
 from release import candidate, dispatch, plan, rollout, smoke, state
 
 INFRA = state.INFRA | {"clickhouse"}
@@ -62,6 +63,9 @@ def validate(req):
             allowed.add("replicas")
         if component == "api":
             allowed.add("hpa")
+            if "api_runtime" in opts:
+                api_runtime.validate(opts["api_runtime"])
+                allowed.add("api_runtime")
             if "hpa" in opts and set(opts["hpa"]) != {"min", "max"}:
                 raise ValueError("invalid HPA")
     if component == "regions":

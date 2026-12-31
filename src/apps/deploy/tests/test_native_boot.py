@@ -46,7 +46,7 @@ class NativeBoot(TestCase):
                     nested_virtualization=False, warmup_cmd=["node", "-e", r"""console.log("a\\b ' $HOME")"""])
         settings = dict(enabled=True, profiles=[item])
         flags = dict(BOXLITE_EXPERIMENTAL="nested-virtualization", BOXLITE_VMM_USE_THP="1",
-                     BOXLITE_SSH_USAGE_ENABLED="true", KRUN_USE_THP="1")
+                     BOXLITE_SSH_USAGE_ENABLED="true", KRUN_USE_THP="1", TOKIO_WORKER_THREADS="32")
         self.verify.return_value = dict(profile(), capabilities=["kvm", "nested-virtualization"],
                                         runner_env=flags | {boot.SNAPSHOTS: json.dumps(settings)})
         boot.validate_profile(self.verify.return_value)
@@ -72,6 +72,8 @@ class NativeBoot(TestCase):
 
     def test_runner_env_rejects_injection_and_unauthorized_capabilities(self):
         for values in (None, [], "{}", {"VMM_KERNEL": "foo"}, {"BOXLITE_NATIVE_KERNEL_PATH": "foo"},
+                       {"TOKIO_WORKER_THREADS": "0"}, {"TOKIO_WORKER_THREADS": "129"},
+                       {"TOKIO_WORKER_THREADS": 32}, {"TOKIO_WORKER_THREADS": "32\nX=bad"},
                        {"RUNNER_REDIS_URL": "foo"}, {"CP_OTLP_URL": "foo"}, {"LD_PRELOAD": "/tmp/test"},
                        {"KRUN_USE_THP": 1}, {"BOXLITE_VMM_USE_THP": "1\nOTHER=x"}, {"BOXLITE_RUNNER_ENV": "{}"},
                        {"BOXLITE_SSH_USAGE_ENABLED": "1"}, {"BOXLITE_EXPERIMENTAL": "nested-virtualization"},

@@ -94,6 +94,57 @@ pub(super) fn local(dir: &Path) -> Test<Config> {
     Ok(cfg)
 }
 
+#[test]
+fn only_ultra_uses_the_larger_api_pools() -> Test {
+    let budget = |environment: &str, values: &[(&str, &str)]| {
+        let (db, cache) = config::pools(environment, &|key| {
+            values
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.to_string())
+        })?;
+        Ok::<_, io::Error>((
+            db.min_connections,
+            db.max_connections,
+            cache.connections,
+            cache.pipelines_per_connection,
+        ))
+    };
+    let pg_min = "CP_API_PG_MIN_CONNECTIONS";
+    let pg_max = "CP_API_PG_MAX_CONNECTIONS";
+    let connections = "CP_API_VALKEY_CONNECTIONS";
+    let pipelines = "CP_API_VALKEY_PIPELINES_PER_CONNECTION";
+    assert_eq!(budget("ultra", &[])?, (8, 16, 4, 32));
+    let baseline = [
+        (pg_min, "1"),
+        (pg_max, "4"),
+        (connections, "1"),
+        (pipelines, "8"),
+    ];
+    assert_eq!(budget("ultra", &baseline)?, (1, 4, 1, 8));
+    for environment in ["dev", "stage", "prod"] {
+        assert_eq!(
+            budget(environment, &[(connections, "4"), (pg_max, "16")])?,
+            (1, 4, 1, 8)
+        );
+    }
+    for entry in [
+        (pg_min, "0"),
+        (pg_min, "9"),
+        (pg_max, "7"),
+        (pg_max, "17"),
+        (connections, "0"),
+        (connections, "5"),
+        (pipelines, "33"),
+        (pipelines, "invalid-value"),
+    ] {
+        let err = budget("ultra", &[entry]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!err.to_string().contains("invalid-value"));
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn startup_validates_every_binding_and_never_prints_a_value_on_error() -> Test {
     let ca = Issuer::new()?;
@@ -101,6 +152,10 @@ async fn startup_validates_every_binding_and_never_prints_a_value_on_error() -> 
     let values = settings();
     let read = |cfg: &BTreeMap<&str, String>| Config::read(dir.path(), |key| cfg.get(key).cloned());
     let cfg = read(&values)?;
+    assert_eq!(cfg.database_pool.min_connections, 8);
+    assert_eq!(cfg.database_pool.max_connections, 16);
+    assert_eq!(cfg.valkey_pool.connections, 4);
+    assert_eq!(cfg.valkey_pool.pipelines_per_connection, 32);
     assert_eq!(cfg.ingress.https.port(), 8443);
     assert_eq!(cfg.ingress.reports.port(), 50052);
     assert_eq!(cfg.ingress.probes.port(), 8080);
@@ -164,6 +219,60 @@ async fn capacity_poll_interval_defaults_and_validates_milliseconds() -> Test {
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         assert_eq!(error.to_string(), "invalid CP_CAPACITY_POLL_INTERVAL_MS");
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn ultra_clients_prewarm_postgres_and_reuse_four_envoy_connections() -> Test {
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::task::JoinSet;
+
+    let ca = Issuer::new()?;
+    let dir = ca.api(120, 120)?;
+    let mut config = local(dir.path())?;
+    // Count independent TCP connections, not clones of the Redis handle.
+    let mut endpoint = url::Url::parse(&config.cache)?;
+    let target = endpoint.socket_addrs(|| Some(6379))?[0];
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    endpoint
+        .set_port(Some(listener.local_addr()?.port()))
+        .unwrap();
+    config.cache = endpoint.into();
+    let mut streams = JoinSet::new();
+    let relay = async {
+        loop {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            streams.spawn(async move {
+                let mut upstream = TcpStream::connect(target).await?;
+                tokio::io::copy_bidirectional(&mut peer, &mut upstream).await
+            });
+        }
+    };
+    let exercise = async {
+        let clients = Clients::connect(&config).await?;
+        let pool = clients.db.pool();
+        assert_eq!(pool.options().get_min_connections(), 8);
+        assert_eq!(pool.options().get_max_connections(), 16);
+        assert_eq!(pool.size(), 8);
+        for _ in 0..2 {
+            let cache = clients.cache.clone();
+            for _ in 0..4 {
+                let pong = cache
+                    .pipeline(vec![redis::cmd("PING")], cp_valkey::Effect::Read)
+                    .await?;
+                assert_eq!(redis::from_redis_value::<String>(&pong[0])?, "PONG");
+            }
+        }
+        clients.shutdown().await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    tokio::select! {
+        _ = relay => unreachable!(),
+        result = exercise => result?,
+    }
+    assert_eq!(streams.len(), 4);
+    streams.shutdown().await;
     Ok(())
 }
 

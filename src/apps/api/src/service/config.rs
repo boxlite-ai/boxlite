@@ -16,6 +16,8 @@ pub(super) struct Config {
     pub pod: Uuid,
     pub db: String,
     pub cache: String,
+    pub database_pool: cp_database::Config,
+    pub valkey_pool: cp_valkey::Config,
     pub public: String,
     pub internal: String,
     pub token: String,
@@ -38,6 +40,34 @@ pub struct Ingress {
 
 fn invalid(name: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, format!("invalid {name}"))
+}
+
+// The connection budget belongs to one native API process. Other services
+// use the same clients with independent budgets.
+pub(super) fn pools(
+    environment: &str,
+    env: &impl Fn(&str) -> Option<String>,
+) -> io::Result<(cp_database::Config, cp_valkey::Config)> {
+    let mut db = cp_database::Config::default();
+    let mut cache = cp_valkey::Config::default();
+    if environment == "ultra" {
+        let limit = |key: &str, maximum: u32| match env(key) {
+            None => Ok(maximum),
+            Some(value) => value
+                .parse::<u32>()
+                .ok()
+                .filter(|v| (1..=maximum).contains(v))
+                .ok_or_else(|| invalid(key)),
+        };
+        db.min_connections = limit("CP_API_PG_MIN_CONNECTIONS", 8)?;
+        db.max_connections = limit("CP_API_PG_MAX_CONNECTIONS", 16)?;
+        if db.min_connections > db.max_connections {
+            return Err(invalid("CP_API_PG_MIN_CONNECTIONS"));
+        }
+        cache.connections = limit("CP_API_VALKEY_CONNECTIONS", 4)? as usize;
+        cache.pipelines_per_connection = limit("CP_API_VALKEY_PIPELINES_PER_CONNECTION", 32)?;
+    }
+    Ok((db, cache))
 }
 
 impl Config {
@@ -65,6 +95,7 @@ impl Config {
         if !matches!(environment.as_str(), "ultra" | "dev" | "stage" | "prod") {
             return Err(invalid("CP_ENV"));
         }
+        let (database_pool, valkey_pool) = pools(&environment, &env)?;
         let region = required("CP_REGION")?;
         let project = required("CP_GCP_PROJECT")?;
         let valid = |s: &str| {
@@ -146,6 +177,8 @@ impl Config {
             pod,
             db,
             cache,
+            database_pool,
+            valkey_pool,
             public,
             internal,
             token,

@@ -73,6 +73,32 @@ class ManagedRelease(TestCase):
             with self.assertRaisesRegex(ValueError, "disk image"):
                 dispatch.verify_initial_images(self.client, self.runner)
 
+    def test_api_runtime_round_trip_excludes_sidecars_and_unknown_values(self):
+        from release import operator_view
+        runtime = dict(TOKIO_WORKER_THREADS=4, CP_API_PG_MIN_CONNECTIONS=8,
+                       CP_API_PG_MAX_CONNECTIONS=16, CP_API_VALKEY_CONNECTIONS=4,
+                       CP_API_VALKEY_PIPELINES_PER_CONNECTION=32)
+        req = dict(component="api", environment="ultra", action="preview", options=dict(api_runtime=runtime))
+        gke = dict(namespace="ultra", project=self.project, region="us-east5", native_dispatch_port=50052)
+        def preview():
+            return components.deploy(req, self.data, {"gke": gke}, None)["resources"][-1]
+        dep = preview()
+        pods = dep["spec"]["template"]["spec"]["containers"]
+        values = [e for e in pods[0]["env"] if e["name"] in runtime]
+        self.assertEqual(values, [dict(name=k, value=str(v)) for k, v in runtime.items()])
+        for sidecar in pods[1:]:
+            self.assertFalse({v["name"] for v in sidecar.get("env", [])} & runtime.keys())
+        current = dict(resources={}, hpa=None, replicas=3)
+        self.assertEqual(operator_view.options("api", current, dep, 0)["api_runtime"], runtime)
+        pods[0]["env"].append(values[0])
+        with self.assertRaises(ValueError):
+            operator_view.options("api", current, dep, 0)
+        for key, n in runtime.items():
+            for invalid in (True, 0, "1", 33, n+1 if key != "TOKIO_WORKER_THREADS" else 100):
+                req["options"]["api_runtime"] = {key: invalid}
+                with self.assertRaises(ValueError):
+                    preview()
+
     def test_api_uses_the_pod_uid_private_endpoint_and_separate_secret_mount(self):
         req = dict(component="api", environment="ultra", action="deploy", options={})
         gke = dict(namespace="ultra", project=self.project, region="us-east5", native_dispatch_port=50052)

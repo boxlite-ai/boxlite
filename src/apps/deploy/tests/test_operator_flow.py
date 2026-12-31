@@ -121,6 +121,35 @@ class Session(unittest.TestCase):
         self.assertEqual(self.run_cli("release", "status")["recent"][0]["request_id"], first["request_id"])
         self.assertEqual(self.cmds, ["operator-view", "plan", "apply", "operator-view"])
 
+    def test_api_runtime_is_bound_to_the_plan_and_reset_is_explicit(self):
+        self.opts["api_runtime"] = {"TOKIO_WORKER_THREADS": 2}
+        args = ("deploy", "api", "--commit", "a"*40)
+        self.assertEqual(self.run_cli(*args)["status"], "VERIFIED")
+        self.assertEqual(self.doc["request"]["options"], self.opts)
+        for runtime in ({"TOKIO_WORKER_THREADS": 4, "CP_API_PG_MAX_CONNECTIONS": 12}, {}):
+            self.assertEqual(self.run_cli(*args, "--api-runtime", json.dumps(runtime))["status"], "VERIFIED")
+            self.assertEqual(self.doc["request"]["options"], dict(self.opts, api_runtime=runtime))
+
+    def test_configure_skips_build_upload_and_never_resends_after_lost_reply(self):
+        from cpctrl.operator_cli import selected
+        args = ("configure", "api", "--api-runtime", '{"TOKIO_WORKER_THREADS":4}')
+        self.assertTrue(selected(self.parse(*args)))
+        self.drop = True
+        first = self.run_cli(*args)
+        self.assertEqual(first["status"], "UNKNOWN")
+        self.assertEqual(self.doc["request"]["options"], {"api_runtime": {"TOKIO_WORKER_THREADS": 4}})
+        self.assertIsNone(self.doc["request"]["tag"])
+        self.assertEqual(self.run_cli("release", "resume", first["request_id"])["status"], "VERIFIED")
+        self.assertEqual(self.cmds, ["operator-view", "plan", "apply", "operator-view"])
+
+    def test_invalid_runtime_cannot_prepare_a_candidate(self):
+        for component, raw in (("runner", "{}"), ("api", '{"TOKIO_WORKER_THREADS":0}'),
+                               ("api", '{"TOKIO_WORKER_THREADS":2,"TOKIO_WORKER_THREADS":4}'),
+                               ("api", '{"CP_API_PG_MAX_CONNECTIONS":7}'), ("api", '{"PATH":1}')):
+            with self.assertRaises(ValueError):
+                self.run_cli("deploy", component, "--commit", "a"*40, "--api-runtime", raw)
+        self.assertEqual(self.cmds, [])
+
     def test_reject_changed_preparation_before_upload(self):
         self.allow.return_value = False
         first = self.run_cli("deploy", "api", "--commit", "a"*40)

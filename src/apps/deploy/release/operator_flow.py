@@ -9,6 +9,7 @@ import time
 import uuid
 
 from cpctrl import workstation
+from kubernetes import api_runtime
 from release import build_profile, candidate, operator_candidate, operator_profile, plan, state
 from release import operator_progress as progress
 from release.rollout import write_record
@@ -229,6 +230,11 @@ class Flow:
                     raise ValueError("unconfirmed personal delivery permissions")
             options = dict(replacement=True, previous_tag=base["tag"], previous_sha256=base["sha256"])
         fingerprint = dict(identity=identity, base=base, options=options)
+        if "api_runtime" in r:
+            fingerprint["previous_runtime"] = options.get("api_runtime", {})
+            if r["action"] == "configure":
+                options = {}
+            fingerprint["options"] = dict(options, api_runtime=api_runtime.validate(r["api_runtime"]))
         if "scope" in r and r["scope"] != fingerprint:
             raise ValueError("environment or baseline changed")
         self.save(scope=fingerprint)
@@ -269,8 +275,9 @@ class Flow:
     def plan(self):
         r = self.record
         args = ["plan", r["component"], r["action"], "--request-id", r["request_id"],
-                "--release-id", r["release_id"], "--tag", r["tag"], "--sha256", r["sha256"],
-                "--options", plan.canonical(r["scope"]["options"]).decode()]
+                "--release-id", r["release_id"], "--options", plan.canonical(r["scope"]["options"]).decode()]
+        if r["action"] != "configure":
+            args += ["--tag", r["tag"], "--sha256", r["sha256"]]
         doc = self.call(*args)
         if doc["status"] != "PLANNED":
             self.save(reasons=[doc.get("reason", "PLAN_BLOCKED")])
@@ -418,7 +425,14 @@ def run(args, profile):
                            profile=plan.digest(profile.environment()), tool=profile.management_sha256,
                            client=os.environ["CP_TOOL_MANIFEST"],
                            stage="start", status="BLOCKED")
-            if args.command == "deploy":
+            if getattr(args, "api_runtime", None) is not None:
+                if args.component != "api":
+                    raise ValueError("--api-runtime requires api")
+                request["api_runtime"] = api_runtime.validate(
+                    json.loads(args.api_runtime, object_pairs_hook=candidate.distinct))
+            if args.command == "configure":
+                request.update(tag=None, sha256=None)
+            elif args.command == "deploy":
                 request.update(commit=candidate.match("[0-9a-f]{40}", args.commit),
                                tag=operator_candidate.version(rid))
             else:

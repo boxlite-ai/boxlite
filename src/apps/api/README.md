@@ -613,6 +613,32 @@ data sets through the API's database role and schema search path.
 | `CP_CPU_BPS`, `CP_MEMORY_BPS` | Positive commitment multipliers in basis points. 10000 means 1× |
 | `CP_REQUIRED_CAPABILITIES` | JSON list of required Runner capabilities, for example `["kvm"]` |
 
+The native API shares one PostgreSQL pool and one Valkey client per process.
+For `CP_ENV=ultra`, the following startup settings apply. Other environments
+keep the client defaults (1/4 PostgreSQL, 1 × 8 Valkey). The startup log
+reports the effective pools and Tokio worker count.
+
+| Environment variable | ultra default | Accepted values |
+| --- | --- | --- |
+| `CP_API_PG_MIN_CONNECTIONS` | 8 | 1–8, at most the maximum |
+| `CP_API_PG_MAX_CONNECTIONS` | 16 | 1–16 |
+| `CP_API_VALKEY_CONNECTIONS` | 4 | 1–4 independent TCP connections to Envoy |
+| `CP_API_VALKEY_PIPELINES_PER_CONNECTION` | 32 | 1–32 in-flight pipelines per connection |
+| `TOKIO_WORKER_THREADS` | Available parallelism | cpctrl accepts 1–32 |
+
+The Tokio setting controls async workers. HTTP accept, blocking work and
+exporters may use additional threads. A CPU request alone does not cap
+parallelism. Size PostgreSQL for peak replicas including rollout surge,
+terminating Pods and other clients. With four replicas and one surge Pod,
+the five active pools allow up to 80 connections in total.
+
+Every ten seconds with new observations, ultra logs cumulative samples,
+total microseconds and waits over 1 ms per pool. These counters cover
+client acquisition events only. PostgreSQL transaction acquisition includes
+the BEGIN round trip and direct SQLx pool calls are outside this count.
+Valkey measures permit acquisition for dispatched pipelines. Do not treat
+these process counters as per-request spans or timeout counts.
+
 `CP_CAPACITY_POLL_INTERVAL_MS` optionally sets the delay between capacity
 confirmation checks. It accepts positive whole milliseconds represented by a
 `u64`, provided adding the duration to the timer's current instant does not

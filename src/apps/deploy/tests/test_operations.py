@@ -2,6 +2,7 @@
 from copy import deepcopy
 from datetime import datetime, timezone
 import json
+import os
 from unittest import TestCase
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -74,6 +75,55 @@ class Cluster:
 
 
 class Workloads(TestCase):
+    def test_configure_only_changes_native_api_runtime_and_recovers_lost_reply(self):
+        from cpctrl import cli
+        from release import targets
+        spec = manifests.FILES["api"].with_name("ultra-api-runtime.json")
+        args = cli.parser().parse_args(["--env", "ultra", "plan", "api", "configure", "--spec", str(spec)])
+        req = cli.request(args)
+        targets.validate(req)
+        opts = req["options"]
+        self.assertEqual(opts["api_runtime"], dict(TOKIO_WORKER_THREADS=4, CP_API_PG_MIN_CONNECTIONS=8,
+                         CP_API_PG_MAX_CONNECTIONS=16, CP_API_VALKEY_CONNECTIONS=4,
+                         CP_API_VALKEY_PIPELINES_PER_CONNECTION=32))
+        self.start("api", "configure", hpa=dict(min=1, max=4))
+        with self.assertRaises(ValueError):
+            self.preview(**opts)
+        self.enterContext(patch.object(k8s_ops, "_cluster", return_value=self.cluster))
+        self.enterContext(patch.dict(os.environ, CP_RELEASE_BUCKET="ultra-fixture"))
+        self.client.env = self.cluster.ns = self.cluster.env = "ultra"
+        self.op["environment"] = "ultra"
+        for item in [self.cluster.dep, *self.cluster.hpas]:
+            item["metadata"]["namespace"] = "ultra"
+            item["metadata"]["labels"].update({"boxlite-stage": "ultra", "boxlite-channel": "release"})
+        template = self.cluster.dep["spec"]["template"]
+        template["metadata"]["labels"] = deepcopy(self.cluster.dep["metadata"]["labels"])
+        template["spec"]["containers"].append(dict(name="sidecar", image="unchanged"))
+        original = deepcopy(template)
+        plan = self.preview(**opts)
+        self.assertEqual(plan["change"]["previous_runtime"], {})
+        self.assertFalse(self.cluster.writes)
+        self.cluster.lose_reply = True
+        with self.assertRaises(TimeoutError):
+            operations.execute(self.op, self.client, plan)
+        self.assertEqual(operations.reconcile(self.op, self.client, plan)["status"], "ACCEPTED")
+        self.cluster.complete()
+        self.assertEqual(operations.reconcile(self.op, self.client, plan)["status"], "VERIFIED")
+        self.assertEqual(len(self.cluster.writes), 1)
+        with self.assertRaises(ValueError):
+            self.preview(**opts)
+        template["spec"]["containers"][1]["image"] = "changed"
+        self.assertEqual(operations.reconcile(self.op, self.client, plan)["status"], "UNKNOWN")
+        template["spec"]["containers"][1]["image"] = "unchanged"
+        self.cluster.lose_reply = False
+        self.op["request_id"] = str(uuid4())
+        undo = self.preview(api_runtime={})
+        self.assertEqual(undo["change"]["previous_runtime"], opts["api_runtime"])
+        operations.execute(self.op, self.client, undo)
+        self.cluster.complete()
+        self.assertEqual(operations.reconcile(self.op, self.client, undo)["status"], "VERIFIED")
+        self.assertEqual(template, original)
+
     def start(self, component, action, **opts):
         self.cluster = Cluster(component, **opts)
         self.client = Mock(env="dev", region="us-east5", project="example-next", release_id="r")

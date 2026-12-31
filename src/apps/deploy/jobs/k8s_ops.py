@@ -8,11 +8,12 @@ import time
 
 from infra import run as infra
 from jobs import components
-from kubernetes import manifests
+from kubernetes import api_runtime, manifests
 from release import candidate
 
 ACTIONS = {component: {"resize", "scale"} for component in manifests.PORT}
 ACTIONS["autoscaler"] = {"resize"}
+ACTIONS["api"].add("configure")
 MARKER = "boxlite.io/operation"
 
 
@@ -166,6 +167,17 @@ def _read(cluster, component):
     return second
 
 
+def _template_digest(spec, index, runtime=None):
+    # Fingerprint everything except fields controlled by scaling and sizing.
+    fixed = deepcopy(spec)
+    del fixed["replicas"]
+    main = fixed["template"]["spec"]["containers"][index]
+    main.pop("resources", None)
+    if runtime is not None:
+        main["env"] = api_runtime.replace(main, runtime)
+    return manifests.digest(json.dumps(fixed, sort_keys=True).encode())
+
+
 def _observe(cluster, component):
     name = "autoscaler-next" if component == "autoscaler" else component
     dep = cluster.get("Deployment", name)
@@ -184,13 +196,8 @@ def _observe(cluster, component):
     count = manifests.replicas(spec["replicas"])
     if component == "autoscaler" and count != 2:
         raise ValueError("Autoscaler requires two replicas")
-    # Keep a separate fingerprint of the fields that an operation may never
-    # modify. A matching image alone would miss changed config or sidecars.
-    fixed = deepcopy(spec)
-    del fixed["replicas"]
-    fixed["template"]["spec"]["containers"][index].pop("resources", None)
     state.update(namespace=cluster.ns, replicas=count, image=candidate.match(candidate.IMAGE, main["image"]),
-                 template_sha256=manifests.digest(json.dumps(fixed, sort_keys=True).encode()),
+                 template_sha256=_template_digest(spec, index),
                  resources=main.get("resources", {}), hpa=None,
                  available=status.get("availableReplicas", 0),
                  ready=(status.get("observedGeneration") == state["generation"]
@@ -240,11 +247,23 @@ def _resize(resources, opts):
     return result
 
 
-def _plan(request, state):
+def _plan(request, state, dep, index):
     if not state["ready"]:
         raise ValueError("workload rollout incomplete")
     opts = request["options"]
-    if request["action"] == "resize":
+    if request["action"] == "configure":
+        if (request["component"] != "api" or request["environment"] != "ultra"
+                or state["channel"] != "release" or state["namespace"] != "ultra"
+                or set(opts) != {"api_runtime"} or state["hpa"] and not state["hpa"]["active"]):
+            raise ValueError("configuration requires the ready native ultra API")
+        runtime = api_runtime.validate(opts["api_runtime"])
+        main = dep["spec"]["template"]["spec"]["containers"][index]
+        previous = api_runtime.observed(main)
+        if previous == runtime:
+            raise ValueError("API runtime already configured")
+        change = dict(api_runtime=runtime, previous_runtime=previous,
+                      template_sha256=_template_digest(dep["spec"], index, runtime))
+    elif request["action"] == "resize":
         change = dict(resources=_resize(state["resources"], opts))
     elif state["hpa"]:
         if set(opts) != {"hpa_min", "hpa_max"} or not state["hpa"]["active"]:
@@ -263,16 +282,21 @@ def _plan(request, state):
 
 
 def preview(request, client):
-    return _plan(request, health(request["component"], client))
+    state, dep, index, _ = _read(_cluster(client), request["component"])
+    return _plan(request, state, dep, index)
 
 
 def execute(request, client, facts):
     cluster = _cluster(client)
     state, dep, index, hpa = _read(cluster, request["component"])
-    if _plan(request, state) != facts:
+    if _plan(request, state, dep, index) != facts:
         raise ValueError("workload changed since approval")
     change = facts["change"]
-    if "min" in change:
+    if "api_runtime" in change:
+        kind, obj = "deployment", dep
+        main = dep["spec"]["template"]["spec"]["containers"][index]
+        fields = {f"/spec/template/spec/containers/{index}/env": api_runtime.replace(main, change["api_runtime"])}
+    elif "min" in change:
         kind, obj = "hpa", hpa
         fields = {"/spec/minReplicas": change["min"], "/spec/maxReplicas": change["max"]}
     else:
@@ -304,7 +328,8 @@ def _normalized(resources):
 def reconcile(request, client, facts):
     current = health(request["component"], client)
     before, change = facts["before"], facts["change"]
-    if (before["uid"] != current["uid"] or before["template_sha256"] != current["template_sha256"]
+    if (before["uid"] != current["uid"]
+            or change.get("template_sha256", before["template_sha256"]) != current["template_sha256"]
             or _normalized(current["resources"]) != _normalized(change.get("resources", before["resources"]))
             or any((before["hpa"] or {}).get(k) != (current["hpa"] or {}).get(k)
                    for k in ("uid", "policy_sha256"))):

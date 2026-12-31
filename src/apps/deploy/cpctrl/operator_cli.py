@@ -28,12 +28,15 @@ def add_commands(commands):
     doctor.add_argument("--component", choices=COMPONENTS)
     doctor.add_argument("--target-tag")
     doctor.add_argument("--target-sha256")
-    for name in ("deploy", "rollback"):
+    for name in ("deploy", "rollback", "configure"):
         task = commands.add_parser(name, allow_abbrev=False)
-        task.add_argument("component", choices=COMPONENTS if name == "deploy" else SERVICES)
+        task.add_argument("component", choices={"deploy": COMPONENTS, "rollback": SERVICES, "configure": ["api"]}[name])
+        if name in ("deploy", "configure"):
+            task.add_argument("--api-runtime", required=name == "configure",
+                              help="replace ultra API overrides with a JSON object, {} resets")
         if name == "deploy":
             task.add_argument("--commit", required=True, help="full source commit")
-        else:
+        if name == "rollback":
             task.add_argument("--controller-recovery", action="store_true",
                               help="restore the verified Autoscaler under an independent freeze")
             task.add_argument("--tag", required=True)
@@ -60,7 +63,7 @@ def add_release_commands(commands):
 
 
 def selected(args):
-    return (args.command in {"init", "login", "version", "access", "doctor", "deploy", "rollback", "sdk", "ck"}
+    return (args.command in {"init", "login", "version", "access", "doctor", "deploy", "rollback", "configure", "sdk", "ck"}
             or args.command == "status" and args.environment
             or args.command == "release" and args.verb in ("status", "resume", "watch"))
 

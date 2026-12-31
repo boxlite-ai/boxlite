@@ -150,6 +150,46 @@ cpctrl release resume "$REQUEST_ID"
 cpctrl rollback api --tag "$OLD_TAG" --sha256 "$OLD_DIGEST"
 ```
 
+To replace native ultra API startup overrides, pass a JSON object of integer
+values. For example, to pin four Tokio workers and use the
+[default ultra pool sizes](../api/README.md), run
+
+```sh
+cpctrl deploy api --commit "$FULL_SOURCE_COMMIT" --api-runtime '{"TOKIO_WORKER_THREADS":4}' --plan-only
+```
+
+Omitting the option preserves live overrides. Passing `--api-runtime '{}'`
+restores automatic worker selection and the API build's pool defaults.
+The plan records the overrides and renders them as environment variables
+on the API container only. The change takes effect on Pod replacement.
+Image rollback preserves the current overrides. Record the previous values
+before changing them. The option does not change CPU, memory or HPA limits.
+
+After deploying an API build that supports the pool variables, the Mac
+operator can change only the startup settings. Review the full replacement
+object before confirming. Edit a private copy of the
+[ultra profile](kubernetes/ultra-api-runtime.json) for other values.
+
+```sh
+runtime=$(jq -ce '.options.api_runtime' src/apps/deploy/kubernetes/ultra-api-runtime.json)
+cpctrl configure api --api-runtime "$runtime" --plan-only
+cpctrl release resume "$REQUEST_ID"
+```
+
+For a direct managed plan, use the same profile instead of the Mac command.
+
+```sh
+cpctrl --env ultra --output json plan api configure --spec src/apps/deploy/kubernetes/ultra-api-runtime.json
+cpctrl --env ultra apply "$PLAN_ID" --digest "$DIGEST" --reason "$REASON"
+```
+
+Review the plan and use its ID and digest. This operation reuses the live
+image, HPA and sidecars. It rolls the Pods without uploading a candidate.
+If the response is lost, inspect that request and resume the original plan.
+To revert, submit a new configure plan with the recorded `previous_runtime`
+as `options.api_runtime`. Verify the numeric startup log on the new Pods.
+Readiness alone cannot prove an older binary understood the settings.
+
 Deploy accepts api, autoscaler, envoy, otel-collector, hyperdx, migrate or
 runner. The five service workloads support rollback by exact candidate pin.
 Check migration compatibility first. Even with `--plan-only`, confirming
@@ -749,6 +789,7 @@ settings. Keep secrets out of this map and any warmup command.
 
 | Allowed key | Accepted value and effect |
 | --- | --- |
+| `TOKIO_WORKER_THREADS` | Decimal string from `"1"` to `"128"`. Omit for automatic host parallelism. Independent of `starts`. |
 | `BOXLITE_VMM_USE_THP` | `"1"` requests Native VMM transparent huge pages, `"0"` disables the request. Host kernel policy still applies. |
 | `BOXLITE_APP_SNAPSHOTS` | A JSON **string** with `enabled` and `profiles`. The builder uses the pinned guest kernel, default private template directory and jailer. |
 | `BOXLITE_EXPERIMENTAL` | `"nested-virtualization"` only if the host already has that exact capability. Runner grants still come from `capabilities`. |
