@@ -210,13 +210,16 @@ only on a dedicated benchmark org**.
 
 ## Deployed stage round (perf-blbench.yml)
 
-`.github/workflows/perf-blbench.yml` runs blbench against stage daily from CI
-(`18:23 UTC`), on the same fixed 4 vCPU / 8 GiB worker as the ComputeSDK TTI
-benchmark (`boxlite-4vcpu-8gbmem-30gbdisk`; hosted Ubuntu while
-`BOXLITE_CI_DISABLE` pauses BoxLite CI). It rides the TTI run's environment:
-the same stage key (`BOXLITE_STAGE_API_KEY`) and organization, and the same
-`e2e-cloud-stage` queue (queued, never cancelled), so a round starts once the
-TTI/E2E load on that stage has drained and never overlaps it. Contracts:
+`.github/workflows/perf-blbench.yml` chains blbench strictly after the
+ComputeSDK TTI benchmark: when a TTI run on stage finishes successfully, the
+blbench round starts immediately — same fixed 4 vCPU / 8 GiB worker
+(`boxlite-4vcpu-8gbmem-30gbdisk`; hosted Ubuntu while `BOXLITE_CI_DISABLE`
+pauses BoxLite CI), same stage key (`BOXLITE_STAGE_API_KEY`) and
+organization. TTI runs against dev or prod skip the chain, and a failed TTI
+run does not chain a round. The round still waits on the `e2e-cloud-stage`
+queue (queued, never cancelled), so it never overlaps another stage load.
+`workflow_dispatch` runs a round on demand, optionally one suite for
+debugging. Contracts:
 
 - **Shared-org safety.** The organization also holds cloud E2E and TTI boxes,
   so the round config never sets `clean_start` (it wipes every box in the
@@ -234,8 +237,6 @@ TTI/E2E load on that stage has drained and never overlaps it. Contracts:
   request (the e2e TTI transport lesson, boxlite #4120). If the line shows
   `HTTP/1.1`, the endpoint negotiated no h2 and connections are per-request
   again.
-- **Debug input.** The `suite` input runs one suite with `--with-deps`
-  instead of the full round.
 - **Output.** The job summary carries `report.md`, followed by the full
   `report.json` in a collapsible block; the run ledgers upload as an
   artifact, and `drain` against the artifact's run dir removes anything this

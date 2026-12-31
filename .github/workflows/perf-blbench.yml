@@ -1,40 +1,47 @@
 # Runs blbench (benchmark/blbench), the link/density load-test executor,
 # against the stage API. It rides the ComputeSDK TTI benchmark's environment:
 # the same fixed 4 vCPU / 8 GiB BoxLite worker, the same stage key and
-# organization, and the same stage queue. See
+# organization, and it chains strictly after a stage TTI run — see
 # benchmark/blbench/README.md#deployed-stage-round for the full contract.
 name: Perf blbench
 run-name: blbench stage round
 
 on:
-  schedule:
-    # Daily round; 18:23 UTC = 02:23 Beijing. The e2e-cloud-stage queue holds
-    # this behind any cloud E2E or ComputeSDK TTI run on the same stage, so
-    # the round starts once that load has drained.
-    - cron: '23 18 * * *'
+  workflow_run:
+    # Strict chain: when a ComputeSDK TTI run finishes, this workflow starts
+    # immediately. The job-level gate below keeps only the successful stage
+    # runs (the run title spells the stage: "ComputeSDK TTI against stage");
+    # dev and prod TTI runs skip without touching the stage queue.
+    workflows: ["Perf cloud"]
+    types: [completed]
   workflow_dispatch:
     inputs:
       suite:
-        description: Single suite to run (debug); empty runs the full daily round
+        description: Single suite to run (debug); empty runs the full round
         required: false
         type: string
 
 permissions:
   contents: read
 
-# The stage queue e2e-cloud.yml and perf-cloud.yml use: blbench, cloud E2E and
-# the TTI benchmark all create boxes on stage, so they wait for each other.
-concurrency:
-  group: e2e-cloud-stage
-  cancel-in-progress: false
-  queue: max
-
 env:
   API_URL: ${{ vars.BOXLITE_STAGE_API_URL || 'https://api.stage.boxlite.ai' }}
 
+# The stage queue e2e-cloud.yml and perf-cloud.yml use: blbench, cloud E2E and
+# the TTI benchmark all create boxes on stage, so they wait for each other.
+# Job-level, so a run whose gate below skips never enters the queue.
 jobs:
   blbench:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       contains(github.event.workflow_run.display_title, 'stage'))
     name: blbench stage round
+    concurrency:
+      group: e2e-cloud-stage
+      cancel-in-progress: false
+      queue: max
     runs-on: ${{ vars.BOXLITE_CI_DISABLE == 'true' && 'ubuntu-latest' || 'boxlite-4vcpu-8gbmem-30gbdisk' }}
     timeout-minutes: 40
     steps:
