@@ -179,8 +179,20 @@ impl LifecycleStore {
         }
         let started = crate::now();
         let write = CreateIo::start("api.pg_write");
-        match write.finish(self.writer.record(op, result, &self.region).await) {
+        let persistence = self
+            .metrics
+            .get()
+            .filter(|_| result.outcome() == ExecutionOutcome::Succeeded)
+            .map(crate::completion::Persistence::start);
+        match write.finish(
+            self.writer
+                .record(op, result, &self.region, persistence.clone())
+                .await,
+        ) {
             Ok(()) if result.outcome() == ExecutionOutcome::Succeeded => {
+                if let Some(write) = persistence {
+                    write.verified();
+                }
                 if let Some(cache) = &self.cache {
                     Route::warm_new(cache, result, started);
                 }
@@ -193,8 +205,13 @@ impl LifecycleStore {
         let saved = CreateIo::start("api.pg_recheck")
             .finish(self.creation(op).await)?
             .ok_or(UNKNOWN)?;
-        if saved.matches(op)? && (saved.result != *result || saved.response() != &op.body) {
-            return Err(UNKNOWN);
+        if saved.matches(op)? {
+            if saved.result != *result || saved.response() != &op.body {
+                return Err(UNKNOWN);
+            }
+            if let Some(write) = persistence {
+                write.verified();
+            }
         }
         Ok(Some(saved))
     }

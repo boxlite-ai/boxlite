@@ -33,6 +33,7 @@ pub(crate) struct LifecycleStore {
     db: Database,
     region: String,
     writer: Writer,
+    pub(crate) metrics: std::sync::OnceLock<std::sync::Arc<crate::completion::Metrics>>,
     // Commerce's database-only fixtures exercise the same transaction code.
     cache: Option<super::Cache>,
     reads: lookup::Reads,
@@ -110,6 +111,7 @@ impl LifecycleStore {
             db,
             region,
             writer,
+            metrics: Default::default(),
             cache,
             reads: Default::default(),
         })

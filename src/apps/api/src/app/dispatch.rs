@@ -204,6 +204,9 @@ impl Core {
                 self.close_attempt(op, &host).await?;
                 return op.replay(&op.org, &op.hash);
             }
+            if op.action == Action::Create {
+                crate::completion::matched(delivery.first_result_at);
+            }
             trace_stage(
                 "api.commit_result",
                 pin!(self.complete(op, &host, delivery.progress, &delivery.events, true)),
@@ -298,10 +301,12 @@ impl Core {
         wait: bool,
     ) -> ResultOf<ExecutionResult> {
         let (seq, result) = op.verify(host, progress)?;
-        let mut applied = self
-            .capacity
-            .recorded(op, &host.process, seq, &result)
-            .await?;
+        let metrics = self.lifecycle.metrics.get().map(AsRef::as_ref);
+        let recorded = || {
+            self.capacity
+                .recorded(op, &host.process, seq, &result, metrics)
+        };
+        let mut applied = recorded().await?;
         if !events.is_empty() {
             self.capacity
                 .apply(
@@ -312,20 +317,14 @@ impl Core {
                     events,
                 )
                 .await?;
-            applied = self
-                .capacity
-                .recorded(op, &host.process, seq, &result)
-                .await?;
+            applied = recorded().await?;
         }
         while !applied {
             if !wait || now() >= op.deadline {
                 return Err(UNKNOWN);
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
-            applied = self
-                .capacity
-                .recorded(op, &host.process, seq, &result)
-                .await?;
+            applied = recorded().await?;
         }
         Ok(result)
     }

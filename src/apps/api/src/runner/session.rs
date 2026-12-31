@@ -19,6 +19,7 @@ type Answer = oneshot::Sender<ResultOf<Delivery>>;
 #[derive(Default)]
 pub(crate) struct Delivery {
     pub progress: OperationProgress,
+    pub(crate) first_result_at: Option<std::time::Instant>,
     pub events: Arc<[CapacityEvent]>,
 }
 
@@ -195,6 +196,13 @@ impl RunnerSession {
                     let Some(original) = receipt.original else {
                         continue;
                     };
+                    if let Ok(Some(result)) = original.decode_result()
+                        && (result.org_id, result.operation_id, result.attempt_no) == key
+                    {
+                        p.state
+                            .first_result_at
+                            .get_or_insert_with(std::time::Instant::now);
+                    }
                     p.state.progress = *original;
                 } else {
                     p.state.progress.receipt = Some(receipt);
@@ -211,6 +219,9 @@ impl RunnerSession {
                 result.attempt_no,
             );
             if let Some(p) = self.pending.get_mut(&key) {
+                p.state
+                    .first_result_at
+                    .get_or_insert_with(std::time::Instant::now);
                 p.state.progress.result = Some(result.encode_to_vec());
                 if !prefix.is_empty() {
                     p.state.events = prefix.clone();

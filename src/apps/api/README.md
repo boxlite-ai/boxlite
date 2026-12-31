@@ -146,6 +146,32 @@ before starting the new API. Existing rows have a null decision and retain
 intent-based recovery. Drain older API writers before serving traffic with
 the new version: they do not serialize early claims with Create.
 
+### Measure Create completion
+
+The native API exports two cumulative counters and four millisecond histograms
+through the [shared meter](../crates/common/README.md#telemetry). They do not
+depend on trace sampling or carry request identifiers.
+
+```text
+First result match → verified occupancy → writer entry → confirmation → 201
+```
+
+| Metric | Observation |
+| --- | --- |
+| `create.capacity.confirmed` | First verified occupancy for a successful Create attempt, even across repeated ledger checks |
+| `create.capacity.wait_duration` | First matching result to that verification, including any wait for the receipt |
+| `create.persist.inserted` | Successful launch with a unique matching PostgreSQL RETURNING row and acknowledged COMMIT |
+| `create.persist.duration` | Writer entry through confirmed commit or matching primary proof, including queue time |
+| `create.response.after_commit` | Durable confirmation to preparation of the original HTTP 201 |
+| `create.response.after_start_match` | First matching successful result to preparation of that same 201 |
+
+A lost COMMIT reply can yield a confirmed 201 through a primary read. The
+API records persistence time but cannot credit an insert. A replay adds
+neither an insert nor response timings.
+
+Recovery without an in-process match
+omits both durations starting at the match. These intervals overlap.
+
 ### Trace a Create request
 
 Native Create returns `x-trace-id` even on rejection. Find the same ID in

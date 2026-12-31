@@ -241,6 +241,7 @@ impl CapacityStore {
         sender: &str,
         seq: u64,
         result: &ExecutionResult,
+        metrics: Option<&crate::completion::Metrics>,
     ) -> ResultOf<bool> {
         let t = op.target()?;
         let db = &self.runners.cache;
@@ -280,6 +281,15 @@ impl CapacityStore {
         match code {
             0 => Ok(false),
             1 => Ok(true),
+            2 => {
+                if op.action == Action::Create
+                    && result.outcome() == ExecutionOutcome::Succeeded
+                    && let Some(metrics) = metrics
+                {
+                    metrics.occupied();
+                }
+                Ok(true)
+            }
             _ => Err(UNKNOWN),
         }
     }

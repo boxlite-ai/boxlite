@@ -308,6 +308,13 @@ impl Boxes {
         &self.core
     }
 
+    pub(crate) fn init_completion_metrics(&self, telemetry: &cp_common::telemetry::Telemetry) {
+        self.core
+            .lifecycle
+            .metrics
+            .get_or_init(|| Arc::new(crate::completion::Metrics::new(telemetry.meter())));
+    }
+
     pub fn config_version(&self) -> Option<u64> {
         self.core.runners.catalog.config_version()
     }

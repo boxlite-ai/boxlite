@@ -20,6 +20,7 @@ sqlx.workspace = true
 redis.workspace = true
 reqwest.workspace = true
 prost.workspace = true
+opentelemetry = { version = "0.32", default-features = false, features = ["metrics"] }
 hyper.workspace = true
 hyper-util.workspace = true
 http.workspace = true
