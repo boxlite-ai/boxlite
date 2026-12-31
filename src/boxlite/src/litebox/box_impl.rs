@@ -1434,6 +1434,7 @@ impl BoxImpl {
     fn finish_stop(&self, reason: StopReason) -> BoxliteResult<StopCommit> {
         // Check if box was persisted
         let was_persisted = self.state.read().lock_id.is_some();
+        let disk_exists = self.layout.disk_path().exists();
 
         // Publish the terminal state only after persistence succeeds, so a failed
         // write cannot make this run look like a stale handle on the next retry.
@@ -1449,6 +1450,10 @@ impl BoxImpl {
                 .container_exit_file(self.container_id_for_state(&current));
             match reason {
                 StopReason::Requested => {
+                    let has_reusable_rootfs = !was_uncommitted_app_restore
+                        && !state.pending_memory_restore
+                        && disk_exists
+                        && state.rootfs_initialized.unwrap_or(true);
                     state.clear_health_status();
                     // Only transition to Stopped if we were Running (or another active
                     // state). A Configured box stays Configured so the next start()
@@ -1467,7 +1472,13 @@ impl BoxImpl {
                                 "uncommitted app snapshot restore stopped before commit",
                             );
                         }
-                    } else if state.status == BoxStatus::Failed && state.started_at.is_none() {
+                    // Keep a never-started Failed box in Failed unless an
+                    // initialized rootfs disk exists to reuse with no pending
+                    // uncommitted app-snapshot or memory restore.
+                    } else if state.status == BoxStatus::Failed
+                        && state.started_at.is_none()
+                        && !has_reusable_rootfs
+                    {
                         if state.pid.is_some() {
                             state.set_pid(None);
                         }
@@ -4558,6 +4569,142 @@ mod tests {
         .prepare_context_for_test()
         .expect("prepare_context");
         assert!(!next_ctx.reuse_rootfs);
+    }
+
+    #[tokio::test]
+    async fn stop_on_failed_cold_boot_with_initialized_rootfs_transitions_to_stopped() {
+        let resolved_image = crate::images::ResolvedImage {
+            manifest_digest:
+                "sha256:7777777777777777777777777777777777777777777777777777777777777777"
+                    .to_string(),
+            total_layer_size: 4096,
+        };
+        for expected_image in [Some(resolved_image), None] {
+            let (box_impl, built, shim, _temp_dir) = commit_test_box(
+                BoxStatus::Failed,
+                false,
+                false,
+                GuestSession::new(boxlite_shared::BoxTransport::tcp(0)),
+            );
+            let _ = built.disarm_into_live_state();
+            {
+                let mut state = box_impl.state.write();
+                state.status = BoxStatus::Failed;
+                state.pid = None;
+                state.started_at = None;
+                state.pending_app_restore = false;
+                state.pending_memory_restore = false;
+                state.rootfs_initialized = Some(true);
+                state.resolved_image = expected_image.clone();
+                state.error_reason = Some("startup cancelled".to_string());
+                box_impl
+                    .runtime
+                    .box_manager
+                    .save_box(box_impl.id(), &state)
+                    .unwrap();
+            }
+            let disk_path = box_impl.layout.disk_path();
+            std::fs::create_dir_all(disk_path.parent().unwrap()).unwrap();
+            std::fs::write(&disk_path, b"initialized-cold-boot-disk").unwrap();
+            drop(shim);
+            let _ = std::fs::remove_file(box_impl.layout.pid_file_path());
+
+            box_impl.stop().await.expect("stop succeeds");
+
+            let loaded = box_impl
+                .runtime
+                .box_manager
+                .update_box(box_impl.id())
+                .unwrap();
+            assert_eq!(loaded.status, BoxStatus::Stopped);
+            assert_eq!(loaded.pid, None);
+            assert_eq!(loaded.rootfs_initialized, Some(true));
+            assert_eq!(loaded.resolved_image, expected_image);
+            assert!(disk_path.exists());
+
+            let (_status, mut next_ctx) = crate::litebox::init::BoxBuilder::new(
+                Arc::clone(&box_impl.runtime),
+                box_impl.config.clone(),
+                loaded,
+                None,
+            )
+            .expect("builder")
+            .prepare_context_for_test()
+            .expect("prepare_context");
+            next_ctx.guard.disarm();
+            assert!(next_ctx.reuse_rootfs);
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_on_failed_box_without_disk_stays_failed_and_disables_reuse() {
+        let resolved_image = crate::images::ResolvedImage {
+            manifest_digest:
+                "sha256:8888888888888888888888888888888888888888888888888888888888888888"
+                    .to_string(),
+            total_layer_size: 4096,
+        };
+        let cases = [
+            (Some(true), Some(resolved_image.clone())),
+            (Some(true), None),
+            (Some(false), Some(resolved_image)),
+            (None, None),
+        ];
+        for (rootfs_initialized, expected_image) in cases {
+            let (box_impl, built, shim, _temp_dir) = commit_test_box(
+                BoxStatus::Failed,
+                false,
+                false,
+                GuestSession::new(boxlite_shared::BoxTransport::tcp(0)),
+            );
+            let _ = built.disarm_into_live_state();
+            {
+                let mut state = box_impl.state.write();
+                state.status = BoxStatus::Failed;
+                state.pid = None;
+                state.started_at = None;
+                state.pending_app_restore = false;
+                state.pending_memory_restore = false;
+                state.rootfs_initialized = rootfs_initialized;
+                state.resolved_image = expected_image.clone();
+                state.error_reason = Some("startup failed without disk".to_string());
+                box_impl
+                    .runtime
+                    .box_manager
+                    .save_box(box_impl.id(), &state)
+                    .unwrap();
+            }
+            let disk_path = box_impl.layout.disk_path();
+            assert!(!disk_path.exists());
+            drop(shim);
+            let _ = std::fs::remove_file(box_impl.layout.pid_file_path());
+
+            box_impl.stop().await.expect("stop succeeds");
+
+            let loaded = box_impl
+                .runtime
+                .box_manager
+                .update_box(box_impl.id())
+                .unwrap();
+            assert_eq!(
+                loaded.status,
+                BoxStatus::Failed,
+                "case rootfs_initialized={rootfs_initialized:?} image={expected_image:?}"
+            );
+            assert_eq!(loaded.pid, None);
+
+            let (_status, mut next_ctx) = crate::litebox::init::BoxBuilder::new(
+                Arc::clone(&box_impl.runtime),
+                box_impl.config.clone(),
+                loaded,
+                None,
+            )
+            .expect("builder")
+            .prepare_context_for_test()
+            .expect("prepare_context");
+            next_ctx.guard.disarm();
+            assert!(!next_ctx.reuse_rootfs);
+        }
     }
 
     // Regression test for the silent-orphan bug in stop().

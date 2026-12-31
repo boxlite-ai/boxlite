@@ -349,7 +349,11 @@ process, and a missing or corrupt `shim.pid` alongside a live recorded PID is
 refused before mutating tokens, caches, or `checkpoint/`. `finish_stop` clears
 `pending_memory_restore` and deletes the entire `checkpoint/` directory on a
 non-`Configured` stop after persisting the DB state; a box that stays
-`Configured` keeps its staged checkpoint.
+`Configured` keeps its staged checkpoint. When `finish_stop` receives an
+explicit stop request on a `Failed` box with no `started_at`, it transitions
+the box to `Stopped` only when an initialized `disk.qcow2` exists to reuse
+(`rootfs_initialized.unwrap_or(true)`) and there is no pending uncommitted
+app-snapshot or memory restore; otherwise it keeps the box `Failed`.
 
 After committing `Stopped`, the watcher releases the lifecycle lock. For automatic
 removal, cleanup takes the disk lock, then reacquires the lifecycle lock using the
