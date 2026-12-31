@@ -1255,6 +1255,7 @@ mod tests {
         use crate::runtime::options::{BoxOptions, RootfsSpec};
         let now = Utc::now();
         BoxConfig {
+            network_policy: None,
             id: BoxID::parse(id).unwrap(),
             name: None,
             created_at: now,

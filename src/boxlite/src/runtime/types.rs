@@ -948,6 +948,7 @@ mod tests {
         let now = Utc::now();
         let box_id = BoxID::parse("01HJK4TNRPQSXYZ8WM6NCVT9R5").unwrap();
         let config = BoxConfig {
+            network_policy: None,
             id: box_id,
             name: None,
             created_at: now,
@@ -996,6 +997,7 @@ mod tests {
                     id: ContainerID::new(),
                 },
                 options,
+                network_policy: None,
                 engine_kind: crate::vmm::VmmKind::Libkrun,
                 box_home: PathBuf::from("/tmp/privilege-metadata"),
             };
@@ -1021,6 +1023,7 @@ mod tests {
                 id: ContainerID::new(),
             },
             options: BoxOptions::default(),
+            network_policy: None,
             engine_kind: crate::vmm::VmmKind::Libkrun,
             box_home: PathBuf::from("/tmp/box"),
         };
@@ -1042,6 +1045,7 @@ mod tests {
     #[test]
     fn box_info_reports_network_configuration_and_resolved_empty_publications() {
         let config = BoxConfig {
+            network_policy: None,
             id: BoxID::parse("01HJK4TNRPQSXYZ8WM6NCVT9R5").unwrap(),
             name: None,
             created_at: Utc::now(),
@@ -1103,6 +1107,7 @@ mod tests {
         .unwrap();
 
         let config = BoxConfig {
+            network_policy: None,
             id: BoxID::parse("01HJK4TNRPQSXYZ8WM6NCVT9R5").unwrap(),
             name: None,
             created_at: Utc::now(),

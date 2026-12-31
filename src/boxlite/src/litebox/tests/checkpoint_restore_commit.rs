@@ -113,6 +113,7 @@ async fn create_restore_box(
             None,
             None,
             None,
+            None,
             Some(ContainerID::new()),
             None,
             Some(true),
@@ -544,6 +545,7 @@ async fn remove_force_paused_restore_four_quadrants_db_and_in_memory() {
     // 5. In-memory-only Paused box: missing shim.pid refused, reused PID allowed, live shim stopped.
     let mem_id = crate::runtime::id::BoxIDMint::mint();
     let mem_config = BoxConfig {
+        network_policy: None,
         box_home: runtime.layout.boxes_dir().join(mem_id.as_str()),
         id: mem_id,
         name: None,
@@ -590,6 +592,7 @@ async fn remove_force_paused_restore_four_quadrants_db_and_in_memory() {
     // Live shim (in-memory-only) -> stopped via VmHandle and removed.
     let mem_live_id = crate::runtime::id::BoxIDMint::mint();
     let mem_live_config = BoxConfig {
+        network_policy: None,
         box_home: runtime.layout.boxes_dir().join(mem_live_id.as_str()),
         id: mem_live_id,
         name: None,
@@ -681,6 +684,7 @@ async fn remove_force_paused_without_checkpoint_dir_refuses_unverified_live_pid(
     // In-memory-only Paused box: no checkpoint/ dir, no shim.pid, live state.pid.
     let mem_id = crate::runtime::id::BoxIDMint::mint();
     let mem_config = BoxConfig {
+        network_policy: None,
         box_home: runtime.layout.boxes_dir().join(mem_id.as_str()),
         id: mem_id,
         name: None,

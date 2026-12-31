@@ -340,6 +340,7 @@ function captureEnvironment(box: Box): CheckpointEnvironment {
     outboundEnabled: box.outboundEnabled,
     outboundAllowNet: box.outboundAllowNet,
     outboundDenyNet: box.outboundDenyNet,
+    networkRateLimitRequested: box.networkRateLimit?.requested ?? null,
     autoStop: box.autoStop,
     autoDelete: box.autoDelete,
     autoResume: box.autoResume,

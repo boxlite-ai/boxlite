@@ -284,7 +284,7 @@ func (c *Client) ImportBox(ctx context.Context, boxId, archivePath string) error
 	if key == "" {
 		bx, err = c.runtime.Import(ctx, path, boxId)
 	} else {
-		bx, err = c.runtime.RunnerRestore(ctx, path, boxId, key)
+		bx, err = c.runtime.RunnerRestore(ctx, path, boxId, key, boxlite.RunnerNetworkPolicy{})
 		if err == nil {
 			if err := operation.PublishReplacement(bx.ID()); err != nil {
 				bx.Close()

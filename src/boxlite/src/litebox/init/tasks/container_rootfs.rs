@@ -840,6 +840,7 @@ mod tests {
         let base_ctx = || {
             let mut ctx = crate::litebox::init::types::InitPipelineContext::new(
                 crate::litebox::config::BoxConfig {
+                    network_policy: None,
                     id: crate::runtime::id::BoxIDMint::mint(),
                     name: None,
                     created_at: chrono::Utc::now(),
@@ -1265,6 +1266,7 @@ mod tests {
                         id: crate::runtime::types::ContainerID::new(),
                     },
                     options: crate::runtime::options::BoxOptions::default(),
+                    network_policy: None,
                     engine_kind: crate::vmm::VmmKind::Libkrun,
                     box_home: layout.root().to_path_buf(),
                 },
@@ -1445,6 +1447,7 @@ mod tests {
 
         let box_id = BoxIDMint::mint();
         let config = BoxConfig {
+            network_policy: None,
             id: box_id.clone(),
             name: None,
             created_at: Utc::now(),

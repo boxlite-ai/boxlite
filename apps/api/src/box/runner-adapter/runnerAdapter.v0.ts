@@ -8,7 +8,7 @@ import axios, { AxiosError } from 'axios'
 import axiosDebug from 'axios-debug-log'
 import axiosRetry from 'axios-retry'
 
-import { Inject, Injectable, Logger } from '@nestjs/common'
+import { BadRequestException, Inject, Injectable, Logger } from '@nestjs/common'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { RunnerAdapter, RunnerCreateOptions, RunnerInfo, RunnerBoxInfo, StartBoxResponse } from './runnerAdapter'
 import { Runner } from '../entities/runner.entity'
@@ -22,6 +22,7 @@ import {
 } from '@boxlite-ai/runner-api-client'
 import { Box } from '../entities/box.entity'
 import { extendedRequest } from '../utils/extended-outbound'
+import { NETWORK_RATE_LIMIT_UNSUPPORTED_MESSAGE, hasEffectiveNetworkRateLimit } from '../utils/network-rate-limit.util'
 import { memoryGiBOf } from '../utils/memory-allocation'
 import { toRunnerVolumes } from '../utils/runner-volume-mount-options'
 import { BoxState } from '../enums/box-state.enum'
@@ -284,6 +285,9 @@ export class RunnerAdapterV0 implements RunnerAdapter {
     { nestedVirtualization, nativeVmm }: RunnerCreateOptions = {},
   ): Promise<StartBoxResponse | undefined> {
     if (extendedRequest(box)) throw new Error('Cannot create extended outbound policy on v0')
+    if (hasEffectiveNetworkRateLimit(box)) {
+      throw new BadRequestException({ message: NETWORK_RATE_LIMIT_UNSUPPORTED_MESSAGE, code: 'invalid_argument' })
+    }
     this.rejectSecretReferences(box)
     this.assertNoFilestoreVolumes(box)
     if (box.privileged && !this.runner.supportsPrivileged) {
@@ -371,6 +375,9 @@ export class RunnerAdapterV0 implements RunnerAdapter {
 
   async recoverBox(box: Box): Promise<void> {
     if (extendedRequest(box)) throw new Error('Cannot recreate extended outbound policy on v0')
+    if (hasEffectiveNetworkRateLimit(box)) {
+      throw new BadRequestException({ message: NETWORK_RATE_LIMIT_UNSUPPORTED_MESSAGE, code: 'invalid_argument' })
+    }
     this.rejectSecretReferences(box)
     this.assertNoFilestoreVolumes(box)
     if (box.privileged && !this.runner.supportsPrivileged) {

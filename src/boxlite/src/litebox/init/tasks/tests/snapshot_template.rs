@@ -1940,6 +1940,7 @@ async fn read_boot_assets_digests_accepts_real_store_manifest_and_matches_templa
                 id: ContainerID::new(),
             },
             options: options.clone(),
+            network_policy: None,
             engine_kind: VmmKind::Native,
             box_home: layout.root().to_path_buf(),
         },

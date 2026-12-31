@@ -244,7 +244,7 @@ func (n nativeCheckpointRecovery) Import(ctx context.Context, archive *checkpoin
 	if err != nil {
 		return "", err
 	}
-	bx, err := n.client.runtime.RunnerRestore(ctx, path, name, archive.RestoreKey)
+	bx, err := n.client.runtime.RunnerRestore(ctx, path, name, archive.RestoreKey, runnerNetworkPolicy(archive.NetworkRateLimit))
 	if err != nil {
 		return "", err
 	}

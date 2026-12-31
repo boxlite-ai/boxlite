@@ -1787,6 +1787,7 @@ mod tests {
         std::fs::create_dir_all(&cloud_root).unwrap();
         let box_id = crate::runtime::id::BoxIDMint::mint();
         let mut config = BoxConfig {
+            network_policy: None,
             id: box_id.clone(),
             name: None,
             created_at: chrono::Utc::now(),
@@ -1852,6 +1853,7 @@ mod tests {
             .unwrap();
         let box_id = crate::runtime::id::BoxIDMint::mint();
         let mut config = BoxConfig {
+            network_policy: None,
             id: box_id.clone(),
             name: None,
             created_at: Utc::now(),

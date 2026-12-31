@@ -561,6 +561,7 @@ pub(super) mod tests {
         );
         layout.prepare().unwrap();
         let config = BoxConfig {
+            network_policy: None,
             id,
             name: None,
             created_at: chrono::Utc::now(),
@@ -639,6 +640,7 @@ pub(super) mod tests {
             created_at: chrono::Utc::now(),
             container,
             options: BoxOptions::default(),
+            network_policy: None,
             engine_kind: crate::vmm::VmmKind::Libkrun,
             box_home: rt.layout.boxes_dir().join(id.as_str()),
         };

@@ -929,6 +929,7 @@ mod plan_tests {
                 let id = BoxIDMint::mint();
                 let secret = serde_json::from_str(&format!(r#"{{"name":"x","hosts":["api.test.com"],"placeholder":"dummy","value":"private-token"{suffix}}}"#)).unwrap();
                 let config = BoxConfig {
+                    network_policy: None,
                     id: id.clone(),
                     name: None,
                     created_at: chrono::Utc::now(),
@@ -1125,6 +1126,7 @@ mod required_start_safety_tests {
             let id = BoxIDMint::mint();
             let secret = serde_json::from_str(&format!(r#"{{"name":"x","hosts":["api.test.com"],"placeholder":"dummy","value":"token"{extra}}}"#)).unwrap();
             let config = BoxConfig {
+                network_policy: None,
                 id: id.clone(),
                 name: None,
                 created_at: chrono::Utc::now(),

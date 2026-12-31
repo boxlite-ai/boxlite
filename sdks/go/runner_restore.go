@@ -3,15 +3,8 @@
 package boxlite
 
 /*
-#include "bridge.h"
+#include "runner_bridge.h"
 #include <stdlib.h>
-extern enum BoxliteErrorCode boxlite_internal_runner_start(
-    CBoxHandle*, uint8_t, uint32_t, CBoxStartBoxCb, void*, CBoxliteError*);
-extern enum BoxliteErrorCode boxlite_internal_runner_create(
-    CBoxliteRuntime*, CBoxliteOptions*, const char*, CBoxCreateBoxCb, void*, CBoxliteError*);
-extern enum BoxliteErrorCode boxlite_internal_runner_restore(
-    CBoxliteRuntime*, const char*, const char*, const char*, CRuntimeImportCb, void*, CBoxliteError*);
-extern bool boxlite_internal_runner_matches_restore(CBoxHandle*, const char*);
 */
 import "C"
 import (
@@ -19,6 +12,37 @@ import (
 	"runtime/cgo"
 	"unsafe"
 )
+
+// RunnerNetworkPolicy is the platform-resolved network policy a trusted
+// Runner hands every managed create and restore task. It is not a public
+// option: Runner HTTP requests never set it, only trusted job payloads do.
+// Zero means unlimited; the runtime validates the combination and rejects a
+// non-zero policy for a Box without network.
+type RunnerNetworkPolicy struct {
+	TxKbps               uint64
+	RxKbps               uint64
+	TxBurstBytes         uint64
+	RxBurstBytes         uint64
+	TxPps                uint64
+	RxPps                uint64
+	MaxActiveConnections uint64
+	MaxNewCps            uint64
+	CpsBurst             uint64
+}
+
+func (p RunnerNetworkPolicy) toC() C.CNetworkPolicy {
+	return C.CNetworkPolicy{
+		tx_kbps:                C.uint64_t(p.TxKbps),
+		rx_kbps:                C.uint64_t(p.RxKbps),
+		tx_burst_bytes:         C.uint64_t(p.TxBurstBytes),
+		rx_burst_bytes:         C.uint64_t(p.RxBurstBytes),
+		tx_pps:                 C.uint64_t(p.TxPps),
+		rx_pps:                 C.uint64_t(p.RxPps),
+		max_active_connections: C.uint64_t(p.MaxActiveConnections),
+		max_new_cps:            C.uint64_t(p.MaxNewCps),
+		cps_burst:              C.uint64_t(p.CpsBurst),
+	}
+}
 
 // StartWithLimits reserves capacity on cold boot. Zero selects the local default.
 func (b *Box) StartWithLimits(ctx context.Context, cpus uint8, memoryMiB uint32) error {
@@ -30,8 +54,8 @@ func (b *Box) StartWithLimits(ctx context.Context, cpus uint8, memoryMiB uint32)
 	})
 }
 
-// RunnerCreate persists the replacement key with a fresh native Box.
-func (r *Runtime) RunnerCreate(ctx context.Context, image, key string, opts ...BoxOption) (*Box, error) {
+// RunnerCreate persists the replacement key and policy with a fresh native Box.
+func (r *Runtime) RunnerCreate(ctx context.Context, image, key string, policy RunnerNetworkPolicy, opts ...BoxOption) (*Box, error) {
 	if err := validateArchiveArgument(key, "restore key", false); err != nil {
 		return nil, err
 	}
@@ -48,11 +72,12 @@ func (r *Runtime) RunnerCreate(ctx context.Context, image, key string, opts ...B
 	}
 	origin := toCString(key)
 	defer C.free(unsafe.Pointer(origin))
+	cPolicy := policy.toC()
 	r.ensureDrainRunning()
 	result := make(chan handleResult[*C.CBoxHandle], 1)
 	handle := registerHandleForDispatch(cgo.NewHandle(result))
 	var cerr C.CBoxliteError
-	if C.boxlite_internal_runner_create(r.handle, options, origin, C.cbCreateBox(), handleToPtr(handle), &cerr) != C.Ok {
+	if C.boxlite_internal_runner_create(r.handle, options, origin, &cPolicy, C.cbCreateBox(), handleToPtr(handle), &cerr) != C.Ok {
 		deleteHandleForDispatch(handle)
 		C.boxlite_options_free(options)
 		return nil, freeError(&cerr)
@@ -74,15 +99,18 @@ func (r *Runtime) RunnerCreate(ctx context.Context, image, key string, opts ...B
 	}
 }
 
-// RunnerRestore supplies provenance from a trusted restore request, outside the archive.
-func (r *Runtime) RunnerRestore(ctx context.Context, path, name, key string) (*Box, error) {
+// RunnerRestore supplies provenance and policy from a trusted restore request,
+// both outside the archive: the policy replaces the archived bandwidth before
+// validation. Every attempt of one operation must pass the same policy.
+func (r *Runtime) RunnerRestore(ctx context.Context, path, name, key string, policy RunnerNetworkPolicy) (*Box, error) {
 	if err := validateArchiveArgument(key, "restore key", false); err != nil {
 		return nil, err
 	}
 	origin := toCString(key)
 	defer C.free(unsafe.Pointer(origin))
+	cPolicy := policy.toC()
 	return r.importArchive(ctx, path, name, func(file, candidate *C.char, data unsafe.Pointer, out *C.CBoxliteError) C.enum_BoxliteErrorCode {
-		return C.boxlite_internal_runner_restore(r.handle, file, candidate, origin, C.cbRuntimeImport(), data, out)
+		return C.boxlite_internal_runner_restore(r.handle, file, candidate, origin, &cPolicy, C.cbRuntimeImport(), data, out)
 	})
 }
 

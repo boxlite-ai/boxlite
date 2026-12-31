@@ -195,6 +195,7 @@ async fn fixture_with_container(started: bool) -> Fixture {
         crate::vmm::VmmKind::Libkrun,
     );
     let config = BoxConfig {
+        network_policy: None,
         box_home: runtime.layout.boxes_dir().join(id.as_str()),
         id,
         name: None,

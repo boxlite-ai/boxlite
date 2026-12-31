@@ -19,6 +19,7 @@ use tokio::runtime::Runtime as TokioRuntime;
 use boxlite::BoxID;
 use boxlite::BoxliteError;
 use boxlite::litebox::LiteBox;
+use boxlite::runtime::advanced_options::NetworkPolicy;
 
 use crate::error::{BoxliteErrorCode, FFIError, null_pointer_error, write_error};
 use crate::event_queue::{
@@ -55,12 +56,14 @@ pub unsafe extern "C" fn boxlite_create_box(
 }
 
 /// # Safety
-/// Same contract as boxlite_create_box, with a valid NUL-terminated Runner key.
+/// Same contract as boxlite_create_box, with a valid NUL-terminated Runner key
+/// and a network policy the trusted Runner resolved for this task.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn boxlite_internal_runner_create(
     runtime: *mut CBoxliteRuntime,
     opts: *mut CBoxliteOptions,
     key: *const c_char,
+    policy: *const crate::advanced_options::CNetworkPolicy,
     cb: CBoxCreateBoxCb,
     user_data: *mut c_void,
     out_error: *mut CBoxliteError,
@@ -69,7 +72,11 @@ pub unsafe extern "C" fn boxlite_internal_runner_create(
         Ok(key) => key,
         Err(code) => return code,
     };
-    unsafe { create_box(runtime, opts, Some(key), cb, user_data, out_error) }
+    let policy = match unsafe { crate::advanced_options::parse_network_policy(policy, out_error) } {
+        Ok(policy) => policy,
+        Err(code) => return code,
+    };
+    unsafe { create_box(runtime, opts, Some((key, policy)), cb, user_data, out_error) }
 }
 
 /// Get an existing box by name, or create a new one if it does not exist.
@@ -87,7 +94,27 @@ pub unsafe extern "C" fn boxlite_get_or_create_box(
     user_data: *mut c_void,
     out_error: *mut CBoxliteError,
 ) -> BoxliteErrorCode {
-    get_or_create_box(runtime, opts, cb, user_data, out_error)
+    get_or_create_box(runtime, opts, None, cb, user_data, out_error)
+}
+
+/// # Safety
+/// Same contract as boxlite_get_or_create_box, with the network policy the
+/// trusted Runner resolved for this task. Adopting an existing box keeps its
+/// persisted configuration; only a box created here takes the policy.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_internal_runner_get_or_create(
+    runtime: *mut CBoxliteRuntime,
+    opts: *mut CBoxliteOptions,
+    policy: *const crate::advanced_options::CNetworkPolicy,
+    cb: CBoxGetOrCreateBoxCb,
+    user_data: *mut c_void,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    let policy = match unsafe { crate::advanced_options::parse_network_policy(policy, out_error) } {
+        Ok(policy) => Some(policy),
+        Err(code) => return code,
+    };
+    unsafe { get_or_create_box(runtime, opts, policy, cb, user_data, out_error) }
 }
 
 #[unsafe(no_mangle)]
@@ -175,7 +202,7 @@ pub unsafe extern "C" fn boxlite_box_free(handle: *mut CBoxHandle) {
 unsafe fn create_box(
     runtime: *mut RuntimeHandle,
     opts: *mut OptionsHandle,
-    key: Option<String>,
+    runner: Option<(String, NetworkPolicy)>,
     cb: CBoxCreateBoxCb,
     user_data: *mut c_void,
     out_error: *mut FFIError,
@@ -213,10 +240,10 @@ unsafe fn create_box(
             queue,
             "create",
             async move {
-                match key {
-                    Some(key) => {
+                match runner {
+                    Some((key, policy)) => {
                         runtime_clone
-                            .create_for_runner(opts_handle.options, opts_handle.name, key)
+                            .create_for_runner(opts_handle.options, opts_handle.name, key, policy)
                             .await
                     }
                     None => {
@@ -252,6 +279,7 @@ unsafe fn create_box(
 unsafe fn get_or_create_box(
     runtime: *mut RuntimeHandle,
     opts: *mut OptionsHandle,
+    policy: Option<NetworkPolicy>,
     cb: CBoxGetOrCreateBoxCb,
     user_data: *mut c_void,
     out_error: *mut FFIError,
@@ -286,20 +314,29 @@ unsafe fn get_or_create_box(
             queue,
             "get_or_create",
             async move {
-                runtime_clone
-                    .get_or_create(opts_handle.options, opts_handle.name)
-                    .await
-                    .map(|(handle, created)| {
-                        let box_id = handle.id().clone();
-                        let boxed = Box::new(BoxHandle {
-                            handle: Arc::new(handle),
-                            box_id,
-                            tokio_rt: task_tokio_rt,
-                            queue: task_queue,
-                            liveness,
-                        });
-                        (crate::event_queue::OwnedFfiPtr::new(boxed), created)
-                    })
+                let created = match policy {
+                    Some(policy) => {
+                        runtime_clone
+                            .get_or_create_for_runner(opts_handle.options, opts_handle.name, policy)
+                            .await
+                    }
+                    None => {
+                        runtime_clone
+                            .get_or_create(opts_handle.options, opts_handle.name)
+                            .await
+                    }
+                };
+                created.map(|(handle, created)| {
+                    let box_id = handle.id().clone();
+                    let boxed = Box::new(BoxHandle {
+                        handle: Arc::new(handle),
+                        box_id,
+                        tokio_rt: task_tokio_rt,
+                        queue: task_queue,
+                        liveness,
+                    });
+                    (crate::event_queue::OwnedFfiPtr::new(boxed), created)
+                })
             },
             move |result| RuntimeEvent::GetOrCreateBox {
                 cb,

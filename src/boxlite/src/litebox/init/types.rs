@@ -1795,6 +1795,7 @@ mod tests {
 
         let box_id = BoxID::parse("01HJK4TNRPQSXYZ8WM6NCVT9CG1").unwrap();
         let config = BoxConfig {
+            network_policy: None,
             id: box_id.clone(),
             name: None,
             created_at: Utc::now(),
@@ -1975,6 +1976,7 @@ mod tests {
 
         let box_id = BoxID::parse("01HJK4TNRPQSXYZ8WM6NCVT9CG2").unwrap();
         let config = BoxConfig {
+            network_policy: None,
             id: box_id.clone(),
             name: None,
             created_at: Utc::now(),
@@ -2084,6 +2086,7 @@ mod tests {
                 .expect("box layout");
             layout.prepare().unwrap();
             let config = BoxConfig {
+                network_policy: None,
                 id: box_id.clone(),
                 name: None,
                 created_at: Utc::now(),
@@ -2191,6 +2194,7 @@ mod tests {
                 .expect("box layout");
             layout.prepare().unwrap();
             let config = BoxConfig {
+                network_policy: None,
                 id: box_id.clone(),
                 name: None,
                 created_at: Utc::now(),

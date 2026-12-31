@@ -338,6 +338,7 @@ mod tests {
     fn create_test_config(id: &str) -> BoxConfig {
         use crate::runtime::options::{BoxOptions, RootfsSpec};
         BoxConfig {
+            network_policy: None,
             id: BoxID::parse(id).unwrap(),
             name: None,
             created_at: Utc::now(),

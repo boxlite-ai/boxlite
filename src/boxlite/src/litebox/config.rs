@@ -40,6 +40,12 @@ pub struct BoxConfig {
     #[serde(deserialize_with = "crate::runtime::cpu_count::deserialize_options")]
     pub options: crate::runtime::options::BoxOptions,
 
+    /// The platform-issued shaping policy, when a trusted Runner created or
+    /// restored this box. `None` for every other box; rows predating it read
+    /// as `None`. Never exported: archives carry `options` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_policy: Option<crate::runtime::advanced_options::NetworkPolicy>,
+
     // === Runtime-Generated Configuration ===
     /// VMM engine type.
     pub engine_kind: crate::vmm::VmmKind,
@@ -59,6 +65,15 @@ impl BoxConfig {
             self.box_home
                 .join(crate::runtime::layout::dirs::SOCKETS_DIR),
         )
+    }
+
+    /// The shaping the data plane must enforce for this box: the platform
+    /// policy when one was issued, otherwise whatever bandwidth the user set.
+    /// Read at every spawn so a restart or delayed start rebuilds the shaper
+    /// from persisted configuration.
+    pub fn effective_network_policy(&self) -> crate::runtime::advanced_options::NetworkPolicy {
+        self.network_policy
+            .unwrap_or_else(|| self.options.advanced.network_rate_limit.into())
     }
 
     /// BoxTransport for guest gRPC communication (Unix socket via the

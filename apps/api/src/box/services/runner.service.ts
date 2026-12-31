@@ -31,6 +31,7 @@ import { EventEmitter2 } from '@nestjs/event-emitter'
 import { BoxState } from '../enums/box-state.enum'
 import { RunnerAdapterFactory, RunnerInfo } from '../runner-adapter/runnerAdapter'
 import { VOLUME_MOUNT_OPTIONS_CAPABILITY } from '../utils/runner-volume-mount-options'
+import { NETWORK_RATE_LIMIT_CAPABILITY, NETWORK_RATE_LIMIT_UNSUPPORTED_MESSAGE } from '../utils/network-rate-limit.util'
 import { RedisLockProvider } from '../common/redis-lock.provider'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { LogExecution } from '../../common/decorators/log-execution.decorator'
@@ -94,6 +95,8 @@ export class GetRunnerParams {
   requiredCapability?: string
   requiresExtendedOutbound?: boolean
   requiresNativeIPv6?: boolean
+  /** The Box carries a network policy only a Runner that reports the capability can enforce. */
+  requiresNetworkRateLimit?: boolean
   requiredCpuFingerprint?: string
 }
 
@@ -444,6 +447,7 @@ export class RunnerService {
           (!params.requiresExtendedOutbound || supportsExtendedOutbound(runner)) &&
           (!params.requiresNativeIPv6 ||
             (supportsExtendedOutbound(runner) && runner.capabilities?.includes(DUAL_STACK))) &&
+          (!params.requiresNetworkRateLimit || runner.capabilities?.includes(NETWORK_RATE_LIMIT_CAPABILITY)) &&
           (requiredCapability === undefined || runner.capabilities?.includes(requiredCapability)),
       )
       if (requiredCapability !== undefined && eligible.length === 0 && candidates.length > 0) {
@@ -1145,6 +1149,17 @@ export class RunnerService {
     const availableRunners = await this.findAvailableRunners(params)
 
     if (availableRunners.length === 0) {
+      // A Runner that cannot enforce the policy must never receive it: its
+      // JSON decoder would drop the field and run the Box unlimited.
+      if (params.requiresNetworkRateLimit) {
+        const withoutRateLimit = await this.findAvailableRunners({ ...params, requiresNetworkRateLimit: false })
+        if (withoutRateLimit.length > 0) {
+          throw new BadRequestException({
+            message: NETWORK_RATE_LIMIT_UNSUPPORTED_MESSAGE,
+            code: 'invalid_argument',
+          })
+        }
+      }
       throw new ServiceUnavailableException({
         message: params.requiresNativeIPv6 ? 'No available v2 runner with native IPv6 support' : NO_AVAILABLE_RUNNERS,
         code: 'upstream_unavailable',

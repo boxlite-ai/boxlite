@@ -227,7 +227,8 @@ impl BoxImpl {
                         staging.path().to_path_buf(),
                         names.get(i).cloned(),
                         copy_options.clone(),
-                        None,
+                        // A clone keeps the source box's platform policy.
+                        self.config.network_policy,
                         resolved_image.clone(),
                         Some(crate::runtime::rt_impl::CloneDependency {
                             base_disk_id: layer.id.clone(),

@@ -10,7 +10,7 @@
 
 pub(crate) const NIC_UNCERTAIN: &str = "outbound policy application is uncertain";
 
-use crate::runtime::advanced_options::NetworkRateLimit;
+use crate::runtime::advanced_options::NetworkPolicy;
 use async_trait::async_trait;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use serde_json::Value;
@@ -122,8 +122,9 @@ pub struct NetworkBackendConfig {
     /// Directory holding the persisted per-box MITM CA — used only when
     /// `secrets` is non-empty. The backend mints the CA in [`NetworkBackend::spec`].
     pub ca_dir: PathBuf,
-    /// Per-direction rate limit for the guest link. Default is unlimited.
-    pub rate_limit: NetworkRateLimit,
+    /// Shaping applied to the guest link: user bandwidth plus platform
+    /// protection. Default is unlimited.
+    pub rate_limit: NetworkPolicy,
 }
 
 /// The wire blob a [`NetworkBackend`] produces (via [`NetworkBackend::spec`]) for
@@ -151,10 +152,11 @@ pub struct NetworkBackendSpec {
     /// PEM-encoded MITM CA private key (PKCS8, minted when secrets are configured).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_key_pem: Option<String>,
-    /// Per-direction rate limit for the guest link. Defaulted so a spec
-    /// written by an older core still deserializes.
-    #[serde(default, skip_serializing_if = "NetworkRateLimit::is_unlimited")]
-    pub rate_limit: NetworkRateLimit,
+    /// Shaping applied to the guest link (see [`NetworkPolicy`]). Defaulted so
+    /// a spec written by an older core still deserializes, in which case only
+    /// user bandwidth can be present.
+    #[serde(default, skip_serializing_if = "NetworkPolicy::is_unlimited")]
+    pub rate_limit: NetworkPolicy,
 }
 
 impl std::fmt::Debug for NetworkBackendSpec {
@@ -700,18 +702,25 @@ mod tests {
             secrets: Vec::new(),
             ca_cert_pem: None,
             ca_key_pem: None,
-            rate_limit: NetworkRateLimit {
-                tx_kbps: Some(10_000),
-                rx_kbps: None,
+            rate_limit: NetworkPolicy {
+                tx_kbps: 10_000,
+                rx_pps: 25_000,
+                ..Default::default()
             },
         };
         let json = serde_json::to_string(&spec).unwrap();
         let back: NetworkBackendSpec = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.rate_limit.tx_kbps, Some(10_000));
-        assert_eq!(back.rate_limit.rx_kbps, None);
+        assert_eq!(
+            back.rate_limit,
+            NetworkPolicy {
+                tx_kbps: 10_000,
+                rx_pps: 25_000,
+                ..Default::default()
+            }
+        );
 
         let unlimited = NetworkBackendSpec {
-            rate_limit: NetworkRateLimit::default(),
+            rate_limit: NetworkPolicy::default(),
             ..spec
         };
         let json = serde_json::to_string(&unlimited).unwrap();

@@ -85,6 +85,7 @@ fn cleanup_guard_drop_syncs_cached_box_state_to_failed() {
 
     let box_id = BoxID::parse("01HJK4TNRPQSXYZ8WM6NCVT9CG2").unwrap();
     let config = BoxConfig {
+        network_policy: None,
         id: box_id.clone(),
         name: None,
         created_at: Utc::now(),
@@ -1127,6 +1128,7 @@ fn cleanup_guard_drop_outside_tokio_while_holding_box_lock_does_not_deadlock() {
     let box_id = BoxID::parse("01HJK4TNRPQSXYZ8WM6NCVT9CG4").unwrap();
     let lock_id = runtime.lock_manager.allocate().expect("allocate box lock");
     let config = BoxConfig {
+        network_policy: None,
         id: box_id.clone(),
         name: None,
         created_at: Utc::now(),
@@ -1597,6 +1599,7 @@ async fn cleanup_guard_drop_drops_post_stop_resources_after_stop_and_before_op_l
             id: crate::runtime::types::ContainerID::new(),
         },
         options: crate::BoxOptions::default(),
+        network_policy: None,
         engine_kind: crate::vmm::VmmKind::Libkrun,
         box_home: runtime.layout.boxes_dir().join(id.as_str()),
     };

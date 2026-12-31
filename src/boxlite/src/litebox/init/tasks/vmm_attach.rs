@@ -40,7 +40,7 @@ impl PipelineTask<InitCtx> for VmmAttachTask {
                     allow_net.clone(),
                     ctx.config.options.deny_net.clone(),
                     ctx.config.options.secrets.clone(),
-                    ctx.config.options.advanced.network_rate_limit,
+                    ctx.config.effective_network_policy(),
                 )),
                 NetworkSpec::Disabled => None,
             };

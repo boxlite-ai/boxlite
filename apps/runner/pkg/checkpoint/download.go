@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/boxlite-ai/runner/pkg/storage"
 	"github.com/boxlite-ai/runner/pkg/validutil"
 	"github.com/google/uuid"
@@ -19,9 +20,11 @@ import (
 // import finishes; each attempt has a distinct private staging directory.
 type DownloadedArchive struct {
 	RestoreKey string
-	Path       string
-	Artifact   Artifact
-	directory  string
+	// NetworkRateLimit rides with the trusted request, outside the archive.
+	NetworkRateLimit *dto.NetworkRateLimitDTO
+	Path             string
+	Artifact         Artifact
+	directory        string
 }
 
 func (d *DownloadedArchive) Close() error { return os.RemoveAll(d.directory) }

@@ -49,9 +49,22 @@ pub(crate) trait RuntimeBackend: Send + Sync {
         _options: CreateBoxOptions,
         _name: Option<String>,
         _key: String,
+        _network_policy: crate::runtime::advanced_options::NetworkPolicy,
     ) -> BoxliteResult<LiteBox> {
         Err(BoxliteError::Unsupported(
             "Runner replacements require a local runtime".into(),
+        ))
+    }
+
+    #[cfg(feature = "runner-internal")]
+    async fn get_or_create_for_runner(
+        &self,
+        _options: CreateBoxOptions,
+        _name: Option<String>,
+        _network_policy: crate::runtime::advanced_options::NetworkPolicy,
+    ) -> BoxliteResult<(LiteBox, bool)> {
+        Err(BoxliteError::Unsupported(
+            "Runner creation requires a local runtime".into(),
         ))
     }
 
@@ -82,6 +95,18 @@ pub(crate) trait RuntimeBackend: Send + Sync {
     ) -> BoxliteResult<LiteBox> {
         Err(BoxliteError::Unsupported(
             "This operation is only supported for local runtimes (not REST backends)".to_string(),
+        ))
+    }
+
+    #[cfg(feature = "runner-internal")]
+    async fn import_for_runner(
+        &self,
+        _archive: BoxArchive,
+        _name: Option<String>,
+        _network_policy: crate::runtime::advanced_options::NetworkPolicy,
+    ) -> BoxliteResult<LiteBox> {
+        Err(BoxliteError::Unsupported(
+            "Trusted imports require a local runtime".into(),
         ))
     }
 

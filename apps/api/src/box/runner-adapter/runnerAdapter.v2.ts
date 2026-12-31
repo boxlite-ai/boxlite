@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Inject, Injectable, Logger, Optional } from '@nestjs/common'
+import { BadRequestException, Inject, Injectable, Logger, Optional } from '@nestjs/common'
 import axios from 'axios'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { SecretCredentialService } from '../services/secret-credential.service'
@@ -37,6 +37,12 @@ import {
   outboundJobFields,
   requiresExtendedOutbound,
 } from '../utils/extended-outbound'
+import {
+  NETWORK_RATE_LIMIT_UNSUPPORTED_MESSAGE,
+  effectiveNetworkRateLimit,
+  networkRateLimitJobFields,
+  supportsNetworkRateLimit,
+} from '../utils/network-rate-limit.util'
 import { RunnerState } from '../enums/runner-state.enum'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 
@@ -515,6 +521,10 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     if (extended && !supportsExtendedOutbound(this.runner, box)) {
       throw new Error('Extended outbound policy requires a capable v2 runner')
     }
+    const rateLimit = effectiveNetworkRateLimit(box.networkRateLimit)
+    if (rateLimit && !supportsNetworkRateLimit(this.runner)) {
+      throw new BadRequestException({ message: NETWORK_RATE_LIMIT_UNSUPPORTED_MESSAGE, code: 'invalid_argument' })
+    }
     const payload = {
       id: box.id,
       ...(nativeVmm ? { nativeVmm: true } : {}),
@@ -543,6 +553,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
       ...(extended
         ? outboundJobFields(box)
         : { outboundEnabled: box.outboundEnabled, outboundAllowNet: box.outboundAllowNet ?? undefined }),
+      ...networkRateLimitJobFields(rateLimit),
       metadata,
       authToken: box.authToken,
       organizationId: box.organizationId,

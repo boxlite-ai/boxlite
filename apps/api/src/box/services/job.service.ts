@@ -36,6 +36,11 @@ import { Redis } from 'ioredis'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { JobStateHandlerService } from './job-state-handler.service'
 import { requiresVolumeMountOptions, VOLUME_MOUNT_OPTIONS_CAPABILITY } from '../utils/runner-volume-mount-options'
+import {
+  claimableNetworkRateLimit,
+  NETWORK_RATE_LIMIT_CAPABILITY,
+  networkRateLimitSql,
+} from '../utils/network-rate-limit.util'
 import { isBoxOperationJobType, requiredBoxOperationCapability } from '../utils/runner-box-operations'
 import { propagation, context as otelContext, ROOT_CONTEXT } from '@opentelemetry/api'
 import { PaginatedList } from '../../common/interfaces/paginated-list.interface'
@@ -1093,6 +1098,7 @@ export class JobService implements OnModuleDestroy {
     // An unconfirmed dispatch converges through the stale-job sweep.
     const recoveryListing = status === JobStatus.IN_PROGRESS
     const extended = capabilities?.includes(EXTENDED_OUTBOUND)
+    const declaresRateLimit = capabilities?.includes(NETWORK_RATE_LIMIT_CAPABILITY)
     // A replacement binary can inherit jobs it cannot execute. Filter before pagination.
     const excludedTypes = recoveryListing
       ? Object.values(JobType).filter((type) => {
@@ -1101,23 +1107,27 @@ export class JobService implements OnModuleDestroy {
           return capabilities !== undefined && migrationJobs.has(type) && !capabilities.includes(MIGRATION_CAPABILITY)
         })
       : []
+    const payloadClauses: string[] = []
+    if (!extended) payloadClauses.push(`NOT ${extendedOutboundSql('"payload"')}`)
+    if (!declaresRateLimit) payloadClauses.push(`NOT ${networkRateLimitSql('"payload"')}`)
     const where = {
       runnerId,
       ...(status && { status }),
       ...(afterId && { id: MoreThan(afterId) }),
       ...(recoveryListing && { directDispatching: false }),
       ...(excludedTypes.length > 0 && { type: Not(In(excludedTypes)) }),
-      ...(!extended && {
-        payload: Raw(() => `NOT ${extendedOutboundSql('"payload"')}`),
-      }),
+      ...(payloadClauses.length > 0 && { payload: Raw(() => payloadClauses.join(' AND ')) }),
     }
     const order = afterId ? { id: 'ASC' as const } : { createdAt: 'DESC' as const }
     const skip = afterId ? 0 : (page - 1) * limit
-    // Only active work needs the same address parsing as polling. Filter before
-    // pagination so an unsupported job cannot hide later jobs behind an empty page.
+    // Only active work needs the same address and capability parsing as
+    // polling. Filter before pagination so an unsupported job cannot hide
+    // later jobs behind an empty page.
     if (recoveryListing && extended) {
       const active = await this.jobRepository.find({ where, order })
-      const eligible = active.filter((job) => claimableOutbound(job, capabilities))
+      const eligible = active.filter(
+        (job) => claimableOutbound(job, capabilities) && claimableNetworkRateLimit(job, capabilities),
+      )
       return {
         items: eligible.slice(skip, skip + limit).map((job) => new JobDto(job)),
         total: eligible.length,
@@ -1359,7 +1369,7 @@ export class JobService implements OnModuleDestroy {
       if (job.resourceType === ResourceType.BOX && gatedBoxIds.has(job.resourceId) && !declaresMountOptions) {
         return false
       }
-      return claimableOutbound(job, declaredCapabilities)
+      return claimableOutbound(job, declaredCapabilities) && claimableNetworkRateLimit(job, declaredCapabilities)
     })
     if (eligibleJobs.length < pending.length) {
       this.logger.warn(

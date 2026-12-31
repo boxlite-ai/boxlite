@@ -6,19 +6,48 @@ import { Injectable, Logger } from '@nestjs/common'
 import axios from 'axios'
 import { Redis } from 'ioredis'
 import { TypedConfigService } from '../../config/typed-config.service'
-import { PerBoxLimits } from '../../box/services/per-box-limits'
+import { NetworkLimits, PerBoxLimits } from '../../box/services/per-box-limits'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { recordApiModuleCacheAccess } from '../../common/utils/cache-metrics.util'
 import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 import { Singleflight } from '../../common/utils/singleflight.util'
 
-const DEFAULT_LIMITS: PerBoxLimits = { maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }
+const DEFAULT_RESOURCE_LIMITS = { maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 } as const
+// v2 adds the network policy fields; a v1 record holds resources only.
+const CACHE_KEY_PREFIX = 'commerce:box-resource-limits:v2:'
 const CACHE_TTL_SECONDS = 30
 const CACHE_TIMEOUT_MS = 1_000
-const CACHE_KEY_PREFIX = 'commerce:box-resource-limits:v1:'
+
+type ResourceLimits = Pick<PerBoxLimits, 'maxCpuPerBox' | 'maxMemoryPerBox' | 'maxDiskPerBox'>
+type NumericNetworkLimits = Required<Omit<NetworkLimits, 'networkPhase2Enabled'>>
+type NumericNetworkLimit = keyof NumericNetworkLimits
+export type ResolvedBoxLimits = PerBoxLimits & { unverified?: boolean; networkUnverified?: boolean }
+const NETWORK_KEYS = [
+  'maxNetTxKbpsPerBox',
+  'maxNetRxKbpsPerBox',
+  'maxNetBurstBytesPerBox',
+  'maxNetTxPpsPerBox',
+  'maxNetRxPpsPerBox',
+  'maxNetActiveConnectionsPerBox',
+  'maxNetNewCpsPerBox',
+  'maxNetCpsBurstPerBox',
+  'networkPhase2Enabled',
+] as const satisfies (keyof NetworkLimits)[]
+
+function networkLimitsOf(limits: NetworkLimits): NetworkLimits {
+  return Object.fromEntries(NETWORK_KEYS.map((key) => [key, limits[key]]))
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+}
+
+function isNonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
 /** Resolves creation entitlements without persisting them over administrator quotas. */
@@ -37,16 +66,29 @@ export class OrganizationBoxLimitsService {
     @InjectRedis() private readonly redis: Redis,
   ) {}
 
+  /** The network policy of a Box that belongs to no organization yet (a warm pool Box). */
+  configuredNetworkLimits(): Required<NetworkLimits> {
+    return this.configService.get('boxLimits')
+  }
+
+  /**
+   * Resources come from the administrator quota when one is set, otherwise
+   * from Commerce. The network policy always comes from Commerce when it is
+   * connected, whatever the resource quota says, because no administrator
+   * column stores it. `unverified` keeps the resource rule (a request above
+   * the default is refused as unavailable); `networkUnverified` refuses every
+   * network-enabled request, since even an inherited limit cannot be trusted.
+   */
   async resolve(
     organization: PerBoxLimits & { id: string },
     options?: { forCreation: true },
-  ): Promise<PerBoxLimits & { unverified?: boolean }> {
+  ): Promise<ResolvedBoxLimits> {
     const { maxCpuPerBox, maxMemoryPerBox, maxDiskPerBox } = organization
-    const stored = { maxCpuPerBox, maxMemoryPerBox, maxDiskPerBox }
-    if (!this.hasDefaultLimits(stored)) return stored
-
+    const resources: ResourceLimits = { maxCpuPerBox, maxMemoryPerBox, maxDiskPerBox }
+    const resourcesOverridden = !this.hasDefaultLimits(resources)
+    const configured = this.configuredNetworkLimits()
     const baseUrl = this.configService.get('billingApiUrl')?.trim()
-    if (!baseUrl) return stored
+    if (!baseUrl) return { ...resources, ...configured }
 
     try {
       const token = this.configService.get('usageExport.token')?.trim()
@@ -57,21 +99,32 @@ export class OrganizationBoxLimitsService {
       }
       const cacheKey = `${CACHE_KEY_PREFIX}${encodeURIComponent(organization.id)}`
       const local = this.localLimits.get(organization.id)
-      if (local) return { ...local }
-
-      const resolution = this.inFlightResolutions.run(cacheKey, () =>
-        this.resolveFromCacheOrCommerce(organization.id, cacheKey, baseUrl, token),
-      )
-      return { ...(await resolution) }
+      const grant =
+        local ??
+        (await this.inFlightResolutions.run(cacheKey, () =>
+          this.resolveFromCacheOrCommerce(organization.id, cacheKey, baseUrl, token),
+        ))
+      // An administrator quota keeps its resources; the network policy is Commerce's either way.
+      return resourcesOverridden ? { ...resources, ...networkLimitsOf(grant) } : { ...grant }
     } catch {
       // Never inherit the concurrency gate's fail-open policy for a paid resource grant.
       this.logger.warn(`Unable to verify subscription Box limits for organization ${organization.id}; using defaults`)
-      return options?.forCreation ? { ...stored, unverified: true } : stored
+      const fallback: ResolvedBoxLimits = resourcesOverridden
+        ? resources
+        : options?.forCreation
+          ? { ...resources, unverified: true }
+          : resources
+      return { ...fallback, ...configured, networkUnverified: true }
     }
   }
 
-  private hasDefaultLimits(limits: PerBoxLimits): boolean {
-    return Object.entries(DEFAULT_LIMITS).every(([key, value]) => limits[key] === value)
+  // Only the three persisted quota columns decide whether resources are overridden.
+  private hasDefaultLimits(limits: ResourceLimits): boolean {
+    return (
+      limits.maxCpuPerBox === DEFAULT_RESOURCE_LIMITS.maxCpuPerBox &&
+      limits.maxMemoryPerBox === DEFAULT_RESOURCE_LIMITS.maxMemoryPerBox &&
+      limits.maxDiskPerBox === DEFAULT_RESOURCE_LIMITS.maxDiskPerBox
+    )
   }
 
   @WithInstrumentation('commerce.box_resource_limits_resolve')
@@ -95,10 +148,14 @@ export class OrganizationBoxLimitsService {
       `${baseUrl.replace(/\/+$/, '')}/organization/${encodeURIComponent(organizationId)}/plan`,
       { timeout: 2_000, maxRedirects: 0, headers: { authorization: `Bearer ${token}` } },
     )
-    const limits = this.parseLimits(data) ?? { ...DEFAULT_LIMITS }
+    const limits = this.parseLimits(data) ?? this.defaultLimits()
     this.localLimits.set(organizationId, limits)
     await this.cacheLimits(cacheKey, limits)
     return limits
+  }
+
+  private defaultLimits(): PerBoxLimits {
+    return { ...DEFAULT_RESOURCE_LIMITS, ...this.configuredNetworkLimits() }
   }
 
   @WithInstrumentation('commerce.box_resource_limits_cache_read')
@@ -160,16 +217,51 @@ export class OrganizationBoxLimitsService {
     return this.parseLimitValues(plan.perBoxLimits)
   }
 
+  /**
+   * A field Commerce leaves out falls back to the configured value. A field it
+   * sends is taken as sent: 0 is a deliberate "unlimited", and anything
+   * malformed is an error rather than a missing field.
+   */
   private parseLimitValues(limits: unknown): PerBoxLimits {
     if (!isRecord(limits)) throw new Error('Invalid Box limits')
-    const result = {} as PerBoxLimits
-    for (const key of Object.keys(DEFAULT_LIMITS) as (keyof PerBoxLimits)[]) {
-      const value = limits[key]
-      if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
-        throw new Error('Invalid Box limit')
-      }
-      result[key] = value
+    const { maxCpuPerBox, maxMemoryPerBox, maxDiskPerBox } = limits
+    if (!isPositiveSafeInt(maxCpuPerBox) || !isPositiveSafeInt(maxMemoryPerBox) || !isPositiveSafeInt(maxDiskPerBox)) {
+      throw new Error('Invalid Box limit')
     }
-    return result
+    const defaults = this.configuredNetworkLimits()
+    const numberOr = (key: NumericNetworkLimit): number => {
+      const value = limits[key] === undefined ? defaults[key] : limits[key]
+      if (typeof value !== 'number') throw new Error(`Invalid Box limit ${key}`)
+      return value
+    }
+    const networkPhase2Enabled =
+      limits.networkPhase2Enabled === undefined ? defaults.networkPhase2Enabled : limits.networkPhase2Enabled
+    if (typeof networkPhase2Enabled !== 'boolean') throw new Error('Invalid Box limit networkPhase2Enabled')
+    const network: NetworkLimits = {
+      maxNetTxKbpsPerBox: numberOr('maxNetTxKbpsPerBox'),
+      maxNetRxKbpsPerBox: numberOr('maxNetRxKbpsPerBox'),
+      maxNetBurstBytesPerBox: numberOr('maxNetBurstBytesPerBox'),
+      maxNetTxPpsPerBox: numberOr('maxNetTxPpsPerBox'),
+      maxNetRxPpsPerBox: numberOr('maxNetRxPpsPerBox'),
+      maxNetActiveConnectionsPerBox: numberOr('maxNetActiveConnectionsPerBox'),
+      maxNetNewCpsPerBox: numberOr('maxNetNewCpsPerBox'),
+      maxNetCpsBurstPerBox: numberOr('maxNetCpsBurstPerBox'),
+      networkPhase2Enabled,
+    }
+    const ceilings: (keyof NumericNetworkLimits)[] = [
+      'maxNetTxKbpsPerBox',
+      'maxNetRxKbpsPerBox',
+      'maxNetTxPpsPerBox',
+      'maxNetRxPpsPerBox',
+      'maxNetActiveConnectionsPerBox',
+      'maxNetNewCpsPerBox',
+    ]
+    for (const key of ceilings) {
+      if (!isNonNegativeSafeInt(network[key])) throw new Error(`Invalid Box limit ${key}`)
+    }
+    if (!isPositiveSafeInt(network.maxNetBurstBytesPerBox) || !isPositiveSafeInt(network.maxNetCpsBurstPerBox)) {
+      throw new Error('Invalid Box network burst limit')
+    }
+    return { maxCpuPerBox, maxMemoryPerBox, maxDiskPerBox, ...network }
   }
 }

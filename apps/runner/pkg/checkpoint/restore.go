@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"reflect"
 
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/boxlite-ai/runner/pkg/storage"
 	"github.com/google/uuid"
 )
@@ -24,6 +25,11 @@ type RestoreRequest struct {
 	Kind        string            `json:"kind,omitempty"`
 	Archive     Artifact          `json:"archive"`
 	PlatformEnv map[string]string `json:"platformEnv"`
+	// NetworkRateLimit is the policy the control plane recomputed for this
+	// restore. It is frozen with the request, so every attempt reimports with
+	// the same policy and it never comes from the archived configuration.
+	NetworkRateLimit         *dto.NetworkRateLimitDTO `json:"networkRateLimit,omitempty"`
+	RequiresNetworkRateLimit bool                     `json:"requiresNetworkRateLimit,omitempty"`
 }
 
 func (r RestoreRequest) CandidateName() string { return "checkpoint-" + r.OperationID }
@@ -64,7 +70,7 @@ func (r RestoreRequest) validate() error {
 	if r.PlatformEnv["BOXLITE_BOX_ID"] != r.Target {
 		return fmt.Errorf("checkpoint platform identity does not match its target")
 	}
-	return nil
+	return r.NetworkRateLimit.ValidateForJob(r.RequiresNetworkRateLimit)
 }
 
 type NativeBox struct {
@@ -224,6 +230,7 @@ func (r Restorer) restore(ctx context.Context, lease *TargetLease, request Resto
 			return RestoreResult{}, err
 		}
 		download.RestoreKey = request.RestoreKey()
+		download.NetworkRateLimit = request.NetworkRateLimit
 		nativeID, importErr := r.Backend.Import(ctx, download, request.PlatformEnv, candidateName)
 		if importErr != nil {
 			return RestoreResult{}, fmt.Errorf("checkpoint import failed; original box retained: %w", importErr)

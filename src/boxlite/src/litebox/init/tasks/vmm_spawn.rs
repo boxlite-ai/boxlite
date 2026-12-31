@@ -61,6 +61,9 @@ struct VmmSpawnInputs {
     managed: Option<ManagedBoot>,
     outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
     options: BoxOptions,
+    /// The persisted shaping policy, so a restart or delayed start rebuilds
+    /// the same shaper the box was created with.
+    network_policy: crate::runtime::advanced_options::NetworkPolicy,
     layout: BoxFilesystemLayout,
     container_image_config: Option<ContainerImageConfig>,
     prepared_kernel: Option<PreparedKernel>,
@@ -139,6 +142,7 @@ impl VmmSpawnInputs {
             managed: None,
             outbound_policy: ctx.outbound_policy.clone(),
             options: ctx.config.options.clone(),
+            network_policy: ctx.config.effective_network_policy(),
             layout,
             container_image_config,
             prepared_kernel,
@@ -431,6 +435,7 @@ async fn build_config(
         managed: _,
         outbound_policy,
         options,
+        network_policy,
         layout,
         container_image_config,
         prepared_kernel,
@@ -655,9 +660,14 @@ async fn build_config(
     if options.advanced.vmm.unwrap_or_default() != crate::vmm::VmmKind::Native {
         warn_cpus_beyond_guest_kernel(options);
     }
-    let network_backend =
-        build_network_backend(options, layout, runtime, outbound_policy.as_ref())?;
-    ensure_rate_limit_backend(options, network_backend.as_deref())?;
+    let network_backend = build_network_backend(
+        options,
+        *network_policy,
+        layout,
+        runtime,
+        outbound_policy.as_ref(),
+    )?;
+    ensure_rate_limit_backend(network_policy, network_backend.as_deref())?;
     let network_backend_spec = network_backend.as_ref().map(|backend| backend.spec());
 
     // Assemble VMM instance spec
@@ -1036,6 +1046,7 @@ fn build_guest_entrypoint(
 /// caller here names a concrete backend.
 pub(in crate::litebox) fn build_network_backend(
     options: &crate::runtime::options::BoxOptions,
+    network_policy: crate::runtime::advanced_options::NetworkPolicy,
     layout: &BoxFilesystemLayout,
     runtime: &SharedRuntimeImpl,
     outbound_policy: Option<&crate::runtime::options::OutboundNetworkConfig>,
@@ -1056,27 +1067,19 @@ pub(in crate::litebox) fn build_network_backend(
         ),
         secrets: options.secrets.clone(),
         ca_dir: layout.ca_dir(),
-        rate_limit: options.advanced.network_rate_limit,
+        rate_limit: network_policy,
     };
 
     // Hand the config to the backend abstraction — the one backend for this box.
     Ok(runtime.network_factory.create(&config))
 }
 
-/// Reject a bandwidth cap before spawn if the backend cannot enforce it.
-///
-/// Strictly distinguishes create-time `NetworkSpec::Disabled` (no NIC;
-/// rejected earlier during options sanitization when a rate limit is set) from
-/// runtime outbound pause (`outbound_policy.mode == Disabled`, where
-/// `options.network` remains `Enabled` and the `gvproxy` backend stays attached
-/// with `outbound_disabled = true`).
+/// Check the full policy, including PPS-only limits, before spawning the VM.
 fn ensure_rate_limit_backend(
-    options: &BoxOptions,
+    policy: &crate::runtime::advanced_options::NetworkPolicy,
     network_backend: Option<&dyn NetworkBackend>,
 ) -> BoxliteResult<()> {
-    if matches!(options.network, NetworkSpec::Disabled)
-        || options.advanced.network_rate_limit.is_unlimited()
-    {
+    if policy.is_unlimited() {
         return Ok(());
     }
     const GVPROXY_BACKEND_NAME: &str = "gvisor-tap-vsock";
@@ -2542,6 +2545,7 @@ mod tests {
         layout.prepare().unwrap();
 
         let config = BoxConfig {
+            network_policy: None,
             id,
             name: None,
             created_at: chrono::Utc::now(),
@@ -2628,6 +2632,7 @@ mod tests {
         // 2. Some(empty_declared) + empty options -> fast path preserves declared.
         let empty_id = BoxIDMint::mint();
         let empty_config = BoxConfig {
+            network_policy: None,
             id: empty_id.clone(),
             name: None,
             created_at: Utc::now(),
@@ -2679,6 +2684,7 @@ mod tests {
         std::fs::create_dir(&source_dir).unwrap();
         let declared_id = BoxIDMint::mint();
         let declared_config = BoxConfig {
+            network_policy: None,
             id: declared_id.clone(),
             name: None,
             created_at: Utc::now(),
@@ -2996,6 +3002,7 @@ mod tests {
                 id: ContainerID::new(),
             },
             options: BoxOptions::default(),
+            network_policy: None,
             engine_kind: VmmKind::Native,
             box_home: layout.root().to_path_buf(),
         };
@@ -3109,6 +3116,7 @@ mod tests {
                     id: ContainerID::new(),
                 },
                 options,
+                network_policy: None,
                 engine_kind: VmmKind::Native,
                 box_home: layout.root().to_path_buf(),
             },
@@ -3258,6 +3266,7 @@ mod tests {
                 id: ContainerID::new(),
             },
             options: BoxOptions::default(),
+            network_policy: None,
             engine_kind: VmmKind::Native,
             box_home: layout.root().to_path_buf(),
         };
@@ -3326,6 +3335,7 @@ mod tests {
                 id: ContainerID::new(),
             },
             options: BoxOptions::default(),
+            network_policy: None,
             engine_kind: VmmKind::Native,
             box_home: layout2.root().to_path_buf(),
         };
@@ -3408,6 +3418,7 @@ mod tests {
                     id: ContainerID::new(),
                 },
                 options: BoxOptions::default(),
+                network_policy: None,
                 engine_kind: VmmKind::Native,
                 box_home: layout.root().to_path_buf(),
             };
@@ -3501,6 +3512,7 @@ mod tests {
                     id: ContainerID::new(),
                 },
                 options: BoxOptions::default(),
+                network_policy: None,
                 engine_kind: VmmKind::Native,
                 box_home: layout3.root().to_path_buf(),
             },
@@ -3548,6 +3560,7 @@ mod tests {
                     id: ContainerID::new(),
                 },
                 options: BoxOptions::default(),
+                network_policy: None,
                 engine_kind: VmmKind::Native,
                 box_home: layout4.root().to_path_buf(),
             },
@@ -3612,6 +3625,7 @@ mod tests {
         let original_cid = ContainerID::new();
         let stale_template_cid = ContainerID::new();
         let cold_config = BoxConfig {
+            network_policy: None,
             id: cold_id.clone(),
             name: None,
             created_at: Utc::now(),
@@ -3639,6 +3653,7 @@ mod tests {
             managed: None,
             outbound_policy: None,
             options: cold_config.options.clone(),
+            network_policy: cold_config.effective_network_policy(),
             layout: cold_layout.clone(),
             container_image_config: Some(ContainerImageConfig::default()),
             prepared_kernel: None,
@@ -3688,6 +3703,7 @@ mod tests {
                 id: ckpt_cid.clone(),
             },
             options: BoxOptions::default(),
+            network_policy: None,
             engine_kind: VmmKind::Native,
             box_home: ckpt_layout.root().to_path_buf(),
         };
@@ -3761,6 +3777,7 @@ mod tests {
                     id: ContainerID::new(),
                 },
                 options: BoxOptions::default(),
+                network_policy: None,
                 engine_kind: VmmKind::Native,
                 box_home: layout.root().to_path_buf(),
             };
@@ -3857,6 +3874,7 @@ mod tests {
                 id: ContainerID::new(),
             },
             options: BoxOptions::default(),
+            network_policy: None,
             engine_kind: VmmKind::Native,
             box_home: layout.root().to_path_buf(),
         };
@@ -3969,6 +3987,7 @@ mod tests {
                 id: ContainerID::new(),
             },
             options: BoxOptions::default(),
+            network_policy: None,
             engine_kind: VmmKind::Native,
             box_home: layout.root().to_path_buf(),
         };
@@ -4206,6 +4225,7 @@ mod tests {
                 id: container_id.clone(),
             },
             options: BoxOptions::default(),
+            network_policy: None,
             engine_kind: VmmKind::Native,
             box_home: layout.root().to_path_buf(),
         };
@@ -4252,6 +4272,7 @@ mod tests {
             managed: None,
             outbound_policy: None,
             options: BoxOptions::default(),
+            network_policy: Default::default(),
             layout: layout.clone(),
             container_image_config: Some(ContainerImageConfig::default()),
             prepared_kernel: None,
@@ -4491,6 +4512,7 @@ mod tests {
                 managed: None,
                 outbound_policy: None,
                 options,
+                network_policy: Default::default(),
                 layout,
                 container_image_config: Some(merged_image_config),
                 prepared_kernel: None,
@@ -4664,6 +4686,7 @@ mod tests {
                 id: ContainerID::new(),
             },
             options: BoxOptions::default(),
+            network_policy: None,
             engine_kind: VmmKind::Native,
             box_home: layout.root().to_path_buf(),
         };
@@ -4675,6 +4698,7 @@ mod tests {
             managed: None,
             outbound_policy: None,
             options: BoxOptions::default(),
+            network_policy: Default::default(),
             layout: layout.clone(),
             container_image_config: Some(ContainerImageConfig::default()),
             prepared_kernel: None,
@@ -4887,6 +4911,7 @@ mod tests {
                     id: ContainerID::new(),
                 },
                 options: BoxOptions::default(),
+                network_policy: None,
                 engine_kind: VmmKind::Native,
                 box_home: layout.root().to_path_buf(),
             };

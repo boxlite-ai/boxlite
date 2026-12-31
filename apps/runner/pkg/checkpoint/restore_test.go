@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/google/uuid"
 )
 
@@ -38,6 +39,7 @@ type recoveryNative struct {
 	importPath    string
 	downloadPath  string
 	env           map[string]string
+	policy        *dto.NetworkRateLimitDTO
 }
 
 func (n *recoveryNative) Lookup(_ context.Context, target, key string) (*NativeBox, error) {
@@ -90,6 +92,7 @@ func (n *recoveryNative) Import(ctx context.Context, source *DownloadedArchive, 
 	n.mu.Lock()
 	n.imports++
 	n.importPath, n.downloadPath, n.env = path, path, env
+	n.policy = source.NetworkRateLimit
 	entered, resume := n.entered, n.resume
 	n.mu.Unlock()
 	if entered != nil {
@@ -481,6 +484,38 @@ func TestCheckpointDeletedTargetRejectsLateDeliveryEvenBeforeItsFirstImport(t *t
 	}
 }
 
+// The policy is part of the frozen operation: every native import of one
+// operation receives it, and a retry that changes it is fenced before import.
+func TestCheckpointRestoreHandsFrozenNetworkRateLimitToImport(t *testing.T) {
+	r, request, native, _ := recoveryHarness(t)
+	policy := &dto.NetworkRateLimitDTO{TxKbps: 100_000, RxKbps: 200_000, TxBurstBytes: 5_242_880, MaxActiveConnections: 1024}
+	request.NetworkRateLimit = policy
+	if _, err := r.Restore(context.Background(), request, uuid.NewString()); err != nil {
+		t.Fatal(err)
+	}
+	if native.policy == nil || *native.policy != *policy {
+		t.Fatalf("import received %+v, want %+v", native.policy, policy)
+	}
+	changed := *policy
+	changed.TxKbps = 50_000
+	request.NetworkRateLimit = &changed
+	if _, err := r.Restore(context.Background(), request, uuid.NewString()); err == nil || native.imports != 1 {
+		t.Fatalf("changed policy retry: imports=%d err=%v, want fenced before import", native.imports, err)
+	}
+	request.NetworkRateLimit = policy
+	if result, err := r.Restore(context.Background(), request, uuid.NewString()); err != nil || native.imports != 1 {
+		t.Fatalf("identical retry: imports=%d result=%#v err=%v", native.imports, result, err)
+	}
+}
+
+func TestCheckpointRestoreRejectsUnbuildableNetworkRateLimit(t *testing.T) {
+	r, request, native, _ := recoveryHarness(t)
+	request.NetworkRateLimit = &dto.NetworkRateLimitDTO{TxBurstBytes: 1}
+	if _, err := r.Restore(context.Background(), request, uuid.NewString()); err == nil || native.imports != 0 {
+		t.Fatalf("burst without bandwidth: imports=%d err=%v, want rejection before import", native.imports, err)
+	}
+}
+
 func TestCheckpointRestoreCreateAndInputBoundaries(t *testing.T) {
 	for _, scenario := range []string{"create", "existing create", "running recovery", "live stopped target", "changed archive", "wrong identity"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -600,6 +635,14 @@ func TestMigrationCancellationPreservesPublishedDiskAndRejectsConflictingDeliver
 	}
 }
 
+func TestRestoreRejectsMissingRequiredNetworkPolicy(t *testing.T) {
+	restorer, req, native, _ := recoveryHarness(t)
+	req.RequiresNetworkRateLimit = true
+	req.NetworkRateLimit = nil
+	if _, err := restorer.Restore(t.Context(), req, uuid.NewString()); err == nil || native.imports != 0 {
+		t.Fatalf("restore without required network policy reached runtime: %v", err)
+	}
+}
 func TestMigrationRollbackFencesDelayedCreateBeforeItReachesTheRunner(t *testing.T) {
 	restorer, req, native, _ := recoveryHarness(t)
 	native.current = nil

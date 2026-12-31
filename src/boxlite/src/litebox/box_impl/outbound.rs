@@ -52,6 +52,7 @@ impl BoxImpl {
             // The control socket is independent of guest attachment and health monitoring.
             crate::litebox::init::build_network_backend(
                 &self.config.options,
+                self.config.effective_network_policy(),
                 &self.layout,
                 &self.runtime,
                 current.outbound_policy.as_ref(),

@@ -57,6 +57,7 @@ async fn stop_owned_shim(ignore_term: bool) -> (BoxliteResult<()>, BoxStatus) {
     .expect("create test runtime");
     let id = BoxIDMint::mint();
     let config = BoxConfig {
+        network_policy: None,
         id: id.clone(),
         name: None,
         created_at: chrono::Utc::now(),

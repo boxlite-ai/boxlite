@@ -3493,6 +3493,7 @@ mod tests {
 
         let id = BoxIDMint::mint();
         let config = BoxConfig {
+            network_policy: None,
             id: id.clone(),
             name: None,
             created_at: Utc::now(),
@@ -3799,6 +3800,7 @@ mod tests {
                 id: ContainerID::new(),
             },
             options,
+            network_policy: None,
             engine_kind: VmmKind::Libkrun,
             box_home: runtime.layout.boxes_dir().join(id.as_str()),
         };
@@ -4213,6 +4215,7 @@ mod tests {
 
         let id = crate::runtime::id::BoxIDMint::mint();
         let config = BoxConfig {
+            network_policy: None,
             id: id.clone(),
             name: None,
             created_at: chrono::Utc::now(),
@@ -4778,6 +4781,7 @@ mod tests {
         let id = BoxIDMint::mint();
         let box_home = runtime.layout.boxes_dir().join(id.as_str());
         let config = BoxConfig {
+            network_policy: None,
             id: id.clone(),
             name: None,
             created_at: Utc::now(),
@@ -4882,6 +4886,7 @@ mod tests {
         let id = BoxIDMint::mint();
         let box_home = runtime.layout.boxes_dir().join(id.as_str());
         let config = BoxConfig {
+            network_policy: None,
             id: id.clone(),
             name: None,
             created_at: Utc::now(),
