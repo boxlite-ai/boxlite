@@ -657,6 +657,7 @@ async fn build_config(
     }
     let network_backend =
         build_network_backend(options, layout, runtime, outbound_policy.as_ref())?;
+    ensure_rate_limit_backend(options, network_backend.as_deref())?;
     let network_backend_spec = network_backend.as_ref().map(|backend| backend.spec());
 
     // Assemble VMM instance spec
@@ -1060,6 +1061,37 @@ pub(in crate::litebox) fn build_network_backend(
 
     // Hand the config to the backend abstraction — the one backend for this box.
     Ok(runtime.network_factory.create(&config))
+}
+
+/// Reject a bandwidth cap before spawn if the backend cannot enforce it.
+///
+/// Strictly distinguishes create-time `NetworkSpec::Disabled` (no NIC;
+/// rejected earlier during options sanitization when a rate limit is set) from
+/// runtime outbound pause (`outbound_policy.mode == Disabled`, where
+/// `options.network` remains `Enabled` and the `gvproxy` backend stays attached
+/// with `outbound_disabled = true`).
+fn ensure_rate_limit_backend(
+    options: &BoxOptions,
+    network_backend: Option<&dyn NetworkBackend>,
+) -> BoxliteResult<()> {
+    if matches!(options.network, NetworkSpec::Disabled)
+        || options.advanced.network_rate_limit.is_unlimited()
+    {
+        return Ok(());
+    }
+    const GVPROXY_BACKEND_NAME: &str = "gvisor-tap-vsock";
+    match network_backend {
+        Some(backend) if backend.name() == GVPROXY_BACKEND_NAME => Ok(()),
+        Some(backend) => Err(BoxliteError::Unsupported(format!(
+            "advanced.network_rate_limit requires the {GVPROXY_BACKEND_NAME} network backend, \
+             but '{}' is attached",
+            backend.name()
+        ))),
+        None => Err(BoxliteError::Unsupported(format!(
+            "advanced.network_rate_limit requires the {GVPROXY_BACKEND_NAME} network backend, \
+             but no network backend is attached"
+        ))),
+    }
 }
 
 fn unpublished_exposed_tcp_ports(

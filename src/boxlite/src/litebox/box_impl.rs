@@ -1171,6 +1171,32 @@ impl BoxImpl {
         Ok(BoxMetrics::from_storage(&live.metrics, sample))
     }
 
+    /// Read internal network shaper throttle metrics from gvproxy `/stats`
+    /// without touching guest RPCs or advancing the host CPU sampling baseline.
+    pub(crate) async fn runner_network_throttle_metrics(
+        &self,
+    ) -> BoxliteResult<crate::metrics::NetworkThrottleMetrics> {
+        const METRICS_SOURCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+        let live = self.existing_live_state().await?;
+        let Some(network) = live.network.clone() else {
+            return Ok(crate::metrics::NetworkThrottleMetrics::default());
+        };
+        match tokio::time::timeout(METRICS_SOURCE_TIMEOUT, network.stats()).await {
+            Ok(Ok(stats)) => Ok(crate::metrics::NetworkThrottleMetrics::from_backend_stats(
+                &stats,
+            )),
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "gvproxy /stats failed; degrading throttle metrics to None");
+                Ok(crate::metrics::NetworkThrottleMetrics::default())
+            }
+            Err(_) => {
+                tracing::debug!("gvproxy /stats timed out; degrading throttle metrics to None");
+                Ok(crate::metrics::NetworkThrottleMetrics::default())
+            }
+        }
+    }
+
     pub(crate) async fn stop(&self) -> BoxliteResult<()> {
         self.stop_with_deadline(None).await
     }
@@ -3140,6 +3166,12 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
 
     async fn metrics(&self) -> BoxliteResult<BoxMetrics> {
         self.metrics().await
+    }
+
+    async fn runner_network_throttle_metrics(
+        &self,
+    ) -> BoxliteResult<crate::metrics::NetworkThrottleMetrics> {
+        BoxImpl::runner_network_throttle_metrics(self).await
     }
 
     async fn stop(&self) -> BoxliteResult<()> {

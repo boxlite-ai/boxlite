@@ -276,7 +276,9 @@ Box failure codes, readiness details and recovery steps. The proxy forwards the 
 | Browser session creation or renewal fails, or the server cannot take over a `CONNECT` socket | `500 internal` |
 
 The proxy recognizes the API message `Proxy credentials required` as a service credential
-failure. A visitor cannot fix it by signing in again.
+failure. A visitor cannot fix it by signing in again. The shared Go error middleware
+(`apps/libs/common-go/pkg/errors`) logs `4xx` client refusals at `WARN` and `5xx` server
+or dependency failures at `ERROR`, including `code` and `box_id` attributes.
 
 Browser login returns `400` for invalid arguments and `403` for changed grants.
 Browser-state mismatches, rejected authorization codes and missing or expired handoff
@@ -304,7 +306,11 @@ tunnel-access and Box-domain lookup responses, and forwards it with activity rep
 
 Each proxied request and each CONNECT tunnel reports activity to the API at once and then every
 50 seconds until the connection closes, so an idle policy does not stop a box that is in use. A
-per-box cache drops reports made within the previous 45 seconds.
+per-box cache drops reports made within the previous 45 seconds. When `POST /api/box/{boxId}/last-activity`
+returns a non-2xx response, the proxy reads up to 64 KiB of the API error body before closing:
+confirmed `403 insufficient_balance` refusals (excluding service credential rejections) log at
+`WARN` with `stage=last_activity`, `status`, and `code`, while service credential `403` and
+`5xx` failures remain at `ERROR`.
 
 ## Caches
 

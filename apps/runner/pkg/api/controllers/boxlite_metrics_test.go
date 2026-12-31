@@ -124,3 +124,97 @@ func TestBoxMetricsResponseSerializesZeroNetworkCounters(t *testing.T) {
 		})
 	}
 }
+
+func uint64Ptr(v uint64) *uint64 { return &v }
+
+func TestBoxMetricsResponseDistinguishesZeroAndNullThrottleMetrics(t *testing.T) {
+	throttleKeys := []string{
+		"network_tx_throttled_events",
+		"network_tx_throttled_ms",
+		"network_rx_throttled_events",
+		"network_rx_throttled_ms",
+		"network_rx_dropped_frames",
+		"network_rx_dropped_bytes",
+		"network_rx_delivered_bytes",
+	}
+
+	t.Run("nil pointers emit JSON null", func(t *testing.T) {
+		raw, err := json.Marshal(BoxMetricsResponse{})
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		for _, key := range throttleKeys {
+			val, ok := decoded[key]
+			if !ok {
+				t.Fatalf("expected key %q to be present as null in %s", key, string(raw))
+			}
+			if val != nil {
+				t.Fatalf("%s = %v, want nil (json=%s)", key, val, string(raw))
+			}
+		}
+	})
+
+	t.Run("zero pointers emit JSON 0", func(t *testing.T) {
+		resp := BoxMetricsResponse{
+			NetworkTxThrottledEvents: uint64Ptr(0),
+			NetworkTxThrottledMs:     uint64Ptr(0),
+			NetworkRxThrottledEvents: uint64Ptr(0),
+			NetworkRxThrottledMs:     uint64Ptr(0),
+			NetworkRxDroppedFrames:   uint64Ptr(0),
+			NetworkRxDroppedBytes:    uint64Ptr(0),
+			NetworkRxDeliveredBytes:  uint64Ptr(0),
+		}
+		raw, err := json.Marshal(resp)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		for _, key := range throttleKeys {
+			val, ok := decoded[key]
+			if !ok || val != float64(0) {
+				t.Fatalf("%s = %v (present=%v), want 0 (json=%s)", key, val, ok, string(raw))
+			}
+		}
+	})
+
+	t.Run("non-zero pointers emit exact integers", func(t *testing.T) {
+		resp := BoxMetricsResponse{
+			NetworkTxThrottledEvents: uint64Ptr(4),
+			NetworkTxThrottledMs:     uint64Ptr(25),
+			NetworkRxThrottledEvents: uint64Ptr(7),
+			NetworkRxThrottledMs:     uint64Ptr(12),
+			NetworkRxDroppedFrames:   uint64Ptr(2),
+			NetworkRxDroppedBytes:    uint64Ptr(3000),
+			NetworkRxDeliveredBytes:  uint64Ptr(99000),
+		}
+		raw, err := json.Marshal(resp)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		want := map[string]float64{
+			"network_tx_throttled_events": 4,
+			"network_tx_throttled_ms":     25,
+			"network_rx_throttled_events": 7,
+			"network_rx_throttled_ms":     12,
+			"network_rx_dropped_frames":   2,
+			"network_rx_dropped_bytes":    3000,
+			"network_rx_delivered_bytes":  99000,
+		}
+		for key, wantVal := range want {
+			if decoded[key] != wantVal {
+				t.Fatalf("%s = %v, want %v (json=%s)", key, decoded[key], wantVal, string(raw))
+			}
+		}
+	})
+}

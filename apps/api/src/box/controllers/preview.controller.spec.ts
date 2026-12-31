@@ -6,6 +6,8 @@ import { BoxState } from '../enums/box-state.enum'
 import { billingAdmission } from '../services/billing-admission'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { JobStatus } from '../enums/job-status.enum'
+import { STALE_JOB_ERROR_REASON } from '../constants/box.constants'
+import { BoxReadinessError } from '../errors/box-readiness.error'
 import { BoxService } from '../services/box.service'
 
 describe('PreviewController private tunnel credential scope', () => {
@@ -311,6 +313,39 @@ describe('PreviewController ensure-ready', () => {
       )
       expect(boxService.updateLastActivityAt).not.toHaveBeenCalled()
     })
+
+    it('returns internal 400 not_found for a DESTROYED box ahead of 403 insufficient_balance', async () => {
+      boxService.findOne.mockResolvedValue({
+        ...box,
+        state: BoxState.DESTROYED,
+        desiredState: BoxDesiredState.DESTROYED,
+      })
+      await expect(controller.ensureReady(box.id)).rejects.toMatchObject({
+        status: 400,
+        response: { code: 'not_found', boxId: box.id },
+      })
+      expect(calls).toEqual([])
+    })
+
+    it.each([
+      ['retryable VM timeout', 'The VM failed to start: timed out after 30s waiting for it to become ready. (code=12)'],
+      ['non-retryable failure', 'Image pull failed'],
+    ])(
+      'returns 403 insufficient_balance for an ERROR box (%s) before readiness refusal or retry',
+      async (_label, errorReason) => {
+        boxService.findOne.mockResolvedValue({
+          ...box,
+          state: BoxState.ERROR,
+          desiredState: BoxDesiredState.STARTED,
+          errorReason,
+        })
+        await expect(controller.ensureReady(box.id)).rejects.toMatchObject({
+          status: 403,
+          response: { code: 'insufficient_balance' },
+        })
+        expect(calls).toEqual([])
+      },
+    )
   })
 
   it('refuses to wake a box that disabled auto-resume, without recording activity', async () => {
@@ -376,5 +411,65 @@ describe('PreviewController ensure-ready', () => {
 
     await expect(controller.ensureReady(box.id)).rejects.toMatchObject({ status: 404, response: { code: 'internal' } })
     expect(autoResume.ensureReady).not.toHaveBeenCalled()
+  })
+
+  it('forwards an ERROR box matching Runner VM readiness timeout to autoResume', async () => {
+    const errorBox = {
+      ...box,
+      state: BoxState.ERROR,
+      desiredState: BoxDesiredState.STARTED,
+      failureCode: null,
+      errorReason: 'The VM failed to start: timed out after 30s waiting for it to become ready. (code=12)',
+    }
+    boxService.findOne.mockResolvedValue(errorBox)
+
+    await controller.ensureReady(box.id)
+
+    expect(calls).toEqual(['activity', 'ensureReady'])
+    expect(autoResume.ensureReady).toHaveBeenCalledWith(
+      errorBox,
+      organization,
+      undefined,
+      expect.any(Object),
+      false,
+      'ensure_ready',
+    )
+  })
+
+  it.each([
+    ['Timeout while starting box', 'engine_unavailable'],
+    [STALE_JOB_ERROR_REASON, 'engine_unavailable'],
+    ['unexpected crash', 'internal'],
+  ])('fast-fails non-retryable ERROR (%s) before updateLastActivityAt with %s', async (errorReason, expectedCode) => {
+    boxService.findOne.mockResolvedValue({
+      ...box,
+      state: BoxState.ERROR,
+      desiredState: BoxDesiredState.STARTED,
+      failureCode: null,
+      errorReason,
+    })
+
+    await expect(controller.ensureReady(box.id)).rejects.toMatchObject({
+      status: 400,
+      response: { code: expectedCode, boxId: box.id },
+    })
+    expect(calls).toEqual([])
+  })
+
+  it('maps a BoxReadinessError thrown during retry rejection to 400 engine_unavailable', async () => {
+    const errorBox = {
+      ...box,
+      state: BoxState.ERROR,
+      desiredState: BoxDesiredState.STARTED,
+      failureCode: null,
+      errorReason: 'The VM failed to start: timed out after 30s waiting for it to become ready. (code=12)',
+    }
+    boxService.findOne.mockResolvedValue(errorBox)
+    autoResume.ensureReady.mockRejectedValue(new BoxReadinessError(errorBox, box.id))
+
+    await expect(controller.ensureReady(box.id)).rejects.toMatchObject({
+      status: 400,
+      response: { code: 'engine_unavailable', boxId: box.id },
+    })
   })
 })

@@ -299,6 +299,7 @@ export class BoxController {
     @Param('boxId') boxId: string,
     @Body() updateStateDto: UpdateBoxStateDto,
     @Req() request: Request,
+    @RunnerContextDecorator() runnerContext?: RunnerContext,
   ): Promise<void> {
     await this.boxService.updateState(
       boxId,
@@ -315,6 +316,7 @@ export class BoxController {
       updateStateDto.cpu !== undefined || updateStateDto.memoryMib !== undefined || updateStateDto.disk !== undefined
         ? { cpu: updateStateDto.cpu, memoryMib: updateStateDto.memoryMib, disk: updateStateDto.disk }
         : undefined,
+      runnerContext?.runnerId,
     )
   }
 
