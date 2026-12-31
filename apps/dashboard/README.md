@@ -15,6 +15,9 @@ On phones, select a Box to show its actions below the list.
 The action bar identifies the selected Box and shows its status, any failure reason and available actions.
 It keeps the full table width and leaves pagination within reach. Browsing Boxes skips metrics, audit and secret requests.
 
+On phones, long Box names wrap and the ID shares a row with the actions when they fit.
+On short screens, scroll down to the action bar, then scroll inside it to reach controls below a long error message.
+
 Open **Terminal** to move those controls into a side panel with the shell.
 On phones the shell fills the workspace. **Close terminal** ends the session and restores the action bar for the same Box.
 
@@ -1771,8 +1774,11 @@ An empty first page with no next page means the organization has no secrets. An 
 The decorative 28px avatar displays initials while loading and after failure. Missing name and email use a fallback icon.
 Issuer, subject and URL identify each image to keep late events isolated.
 
-Dashboard sets `--app-banner-height` for announcements. The workspace calculates `--app-content-height` after subtracting the announcement and `--app-header-height`.
+Dashboard sets `--app-banner-height` for announcements. The workspace and sidebar share the dynamic viewport height (`100dvh`) minus that banner so they follow the mobile browser toolbar.
+Subtracting `--app-header-height` gives routes their available `--app-content-height`.
+
 The expanded sidebar consumes zero header height.
+The dedicated terminal keeps a 640px minimum for a running Box, so the page scrolls when less space is available.
 
 Preserve `min-w-0` on route content so tables scroll within their own space.
 

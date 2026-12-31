@@ -1,6 +1,7 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import assert from 'node:assert/strict'
 import { checkDetails } from './console-details.mjs'
+import { checkMobileViewport } from './mobile-viewport.mjs'
 
 // A document can fit while a row's commands are still an entire screen away.
 const lists = [
@@ -20,6 +21,7 @@ const lists = [
 ]
 
 export async function checkConsoleLayout(browser, fleetUrl) {
+  await checkMobileViewport(browser, fleetUrl)
   const page = await browser.newPage({ viewport: { width: 320, height: 740 }, reducedMotion: 'reduce' })
   page.setDefaultTimeout(12000)
   const failures = []

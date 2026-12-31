@@ -443,7 +443,7 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
 const AuditLogs: React.FC = () => {
   usePageTitle('Audit')
   return (
-    <PageLayout className="h-[var(--app-content-height,calc(100svh_-_64px))]">
+    <PageLayout className="h-[var(--app-content-height,calc(100dvh_-_64px))]">
       <PageHeader>
         <PageTitle>Audit</PageTitle>
       </PageHeader>
