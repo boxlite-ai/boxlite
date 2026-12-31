@@ -37,10 +37,10 @@ async fn disk_lock_serializes_snapshot_markers_across_handles() {
     Qcow2Helper::create_disk(&disk, true).unwrap().leak();
     let snapshots_dir = bx.config.box_home.join("snapshots");
     let first_dir = snapshots_dir.join("first");
-    let first_disk = first_dir.join("disk.qcow2");
     let marker = bx.config.box_home.join(".snapshot_pending");
 
-    // WAL permits snapshot reads and the disk fork, but holds the first INSERT.
+    // WAL lets the pending marker be written, then holds the first durable
+    // backing intent insert before any disk is changed.
     let mut db = rusqlite::Connection::open(runtime.layout.db_dir().join("boxlite.db")).unwrap();
     let writer = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -48,12 +48,18 @@ async fn disk_lock_serializes_snapshot_markers_across_handles() {
     let first =
         tokio::spawn(async move { a.snapshots().create(Default::default(), "first").await });
     tokio::time::timeout(Duration::from_secs(10), async {
-        while !first_disk.exists() {
+        loop {
+            if let Ok(contents) = std::fs::read(&marker)
+                && let Ok(pending) = serde_json::from_slice::<serde_json::Value>(&contents)
+                && pending["snapshot_dir"] == first_dir.to_string_lossy().as_ref()
+            {
+                break;
+            }
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("first snapshot did not reach the disk fork");
+    .expect("first snapshot did not reach its pending marker");
 
     let locker = bx.disk_locker().unwrap();
     assert!(LockGuard::try_new(locker.as_ref()).is_none());
@@ -80,4 +86,45 @@ async fn disk_lock_serializes_snapshot_markers_across_handles() {
         ]
     );
     assert!(!marker.exists());
+}
+
+#[tokio::test]
+async fn pending_snapshot_marker_is_not_overwritten_by_a_new_snapshot() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    let bx = runtime
+        .create(
+            BoxOptions {
+                auto_delete: Some(0),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    bx.stop().await.unwrap();
+
+    let box_home = runtime
+        .layout
+        .box_layout(bx.id().as_str(), false)
+        .unwrap()
+        .root()
+        .to_path_buf();
+    std::fs::create_dir_all(&box_home).unwrap();
+    let marker = box_home.join(".snapshot_pending");
+    let original_marker = br#"{"snapshot_dir":"pending/snapshot"}"#;
+    std::fs::write(&marker, original_marker).unwrap();
+
+    let result = bx.snapshots().create(Default::default(), "next").await;
+
+    assert!(matches!(
+        result,
+        Err(boxlite_shared::errors::BoxliteError::InvalidState(_))
+    ));
+    assert_eq!(std::fs::read(&marker).unwrap(), original_marker);
+    assert!(!box_home.join("snapshots/next").exists());
 }

@@ -3,6 +3,51 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+struct CloneStagingGuard {
+    entries: Vec<Option<(tempfile::TempDir, crate::db::BackingIntent)>>,
+    dependencies: crate::db::BackingDependencyStore,
+}
+
+impl CloneStagingGuard {
+    fn new(dependencies: crate::db::BackingDependencyStore, capacity: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(capacity),
+            dependencies,
+        }
+    }
+
+    fn push(&mut self, directory: tempfile::TempDir, intent: crate::db::BackingIntent) {
+        self.entries.push(Some((directory, intent)));
+    }
+}
+
+impl Drop for CloneStagingGuard {
+    fn drop(&mut self) {
+        for entry in &mut self.entries {
+            if let Some((directory, intent)) = entry.take() {
+                let path = directory.path().to_path_buf();
+                drop(directory);
+                match path.try_exists() {
+                    Ok(false) => {
+                        if let Err(error) = self.dependencies.cancel_intents_under(&path) {
+                            tracing::warn!(path = %path.display(), %error, "Could not cancel backing intents after clone staging cleanup");
+                        }
+                        if let Err(error) = self.dependencies.reconcile_intent(intent) {
+                            tracing::warn!(path = %path.display(), %error, "Could not reconcile backing intent after clone staging cleanup");
+                        }
+                    }
+                    Ok(true) => {
+                        tracing::warn!(path = %path.display(), "Keeping clone backing intents because staging cleanup failed")
+                    }
+                    Err(error) => {
+                        tracing::warn!(path = %path.display(), %error, "Keeping clone backing intents after uncertain staging cleanup")
+                    }
+                }
+            }
+        }
+    }
+}
+
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 use super::box_impl::BoxImpl;
@@ -156,9 +201,16 @@ impl BoxImpl {
                     match status {
                         BoxStatus::Running => {
                             let (id, file) = base_manager.reserve_clone_base()?;
+                            let dependencies = base_manager.dependencies().clone();
+                            let final_path = base_manager.bases_dir().join(format!("{}.qcow2", id));
                             let disk_info = self
                                 .copy_with_quiesce(|| {
-                                    crate::disk::copy_qcow2(&src_container, file.path())
+                                    crate::disk::copy_qcow2_tracked(
+                                        &dependencies,
+                                        &src_container,
+                                        file.path(),
+                                        &final_path,
+                                    )
                                 })
                                 .await?;
                             base_manager.publish_clone_base(id, file, disk_info, self.id().as_str())
@@ -190,7 +242,8 @@ impl BoxImpl {
 
             // Phase B: Create N container overlay headers (VM is resumed, fast).
             // Guest rootfs is NOT cloned — each clone creates its own on first start.
-            let mut staging_dirs = Vec::with_capacity(count);
+            let mut staging_dirs =
+                CloneStagingGuard::new(rt.base_disk_mgr.dependencies().clone(), count);
             for _ in 0..count {
                 let temp = tempfile::tempdir_in(rt.layout.boxes_dir()).map_err(|e| {
                     BoxliteError::Storage(format!("Failed to create temp box directory: {}", e))
@@ -203,15 +256,38 @@ impl BoxImpl {
                 // Container overlay → shared base (qcow2 backing qcow2)
                 // leak() prevents the Disk RAII guard from deleting the file on drop —
                 // the child is the clone's persistent disk and must outlive this function.
-                Qcow2Helper::create_cow_child_disk(
+                let child_path = staging_disks.join(disk_filenames::CONTAINER_DISK);
+                let dependencies = rt.base_disk_mgr.dependencies();
+                let backing_intent = dependencies.begin(&child_path, &shared_container)?;
+                let child = match Qcow2Helper::create_cow_child_disk(
                     &shared_container,
                     BackingFormat::Qcow2,
-                    &staging_disks.join(disk_filenames::CONTAINER_DISK),
+                    &child_path,
                     container_vsize,
-                )?
-                .leak();
+                ) {
+                    Ok(child) => child,
+                    Err(error) => {
+                        match std::fs::remove_file(&child_path) {
+                            Ok(()) => {
+                                let _ = dependencies.cancel(backing_intent);
+                            }
+                            Err(cleanup_error)
+                                if cleanup_error.kind() == std::io::ErrorKind::NotFound =>
+                            {
+                                let _ = dependencies.cancel(backing_intent);
+                            }
+                            Err(cleanup_error) => tracing::warn!(
+                                path = %child_path.display(),
+                                %cleanup_error,
+                                "Keeping clone backing intent after failed disk cleanup"
+                            ),
+                        }
+                        return Err(error);
+                    }
+                };
+                child.leak();
 
-                staging_dirs.push(temp);
+                staging_dirs.push(temp, backing_intent);
             }
 
             // Phase C: Provision each clone and record base disk refs.
@@ -219,12 +295,14 @@ impl BoxImpl {
             // Read before the loop: the state lock must not be held across an await.
             let resolved_image = self.state.read().resolved_image.clone();
             let mut clones = Vec::with_capacity(count);
-            for (i, staging) in staging_dirs.into_iter().enumerate() {
-                // Keep the TempDir alive until provisioning moves it to the final box home.
-                // On failure, it and all remaining staging dirs are cleaned up on drop.
+            for i in 0..staging_dirs.entries.len() {
+                let (staging, backing_intent) = staging_dirs.entries[i]
+                    .take()
+                    .expect("clone staging entry is present until provisioned");
+                let staging_path = staging.path().to_path_buf();
                 let litebox = rt
                     .provision_box(
-                        staging.path().to_path_buf(),
+                        staging_path,
                         names.get(i).cloned(),
                         copy_options.clone(),
                         None,
@@ -232,6 +310,8 @@ impl BoxImpl {
                         Some(crate::runtime::rt_impl::CloneDependency {
                             base_disk_id: layer.id.clone(),
                             source_admission: Arc::clone(&source_admission),
+                            backing_intent,
+                            staging_guard: Some(staging),
                         }),
                     )
                     .await?;
