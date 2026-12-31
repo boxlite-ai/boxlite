@@ -25,6 +25,7 @@ const (
 	MemoryGrowthVsockPort  = 2697
 	maxMemorySpecMiB       = blclient.MaxMemorySpecMiB
 	maxGuestMessageBytes   = 16 * 1024
+	maxResizeQueueRequests = 1024
 	maxResizeBusyRetries   = 7
 	resizeHelloTimeout     = 5 * time.Second
 	resizeWriteTimeout     = 3 * time.Second
@@ -36,6 +37,7 @@ const resizeDatabaseBusyMessage = "SQLite connection is busy; retry the same tar
 
 var errDuplicateResizeRequest = errors.New("resize request_id is not strictly increasing")
 var errResizeBlacklisted = errors.New("automatic memory resize is disabled for this Box")
+var errResizeQueueFull = errors.New("automatic memory resize queue is full")
 
 type MemoryGrowthServerConfig struct {
 	BlacklistDir string
@@ -92,6 +94,7 @@ type guestSession struct {
 
 	resizeQueueMu       sync.Mutex
 	resizeQueue         []resizeBatch
+	pendingRequests     int
 	resizeWorkerRunning bool
 	disconnected        bool
 	lastRequestID       uint64
@@ -288,6 +291,10 @@ func (s *MemoryGrowthServer) serveGuest(ctx context.Context, conn net.Conn, boxI
 				_ = writeGuestResponse(conn, session, guestResponse{Type: "result", RequestID: request.RequestID, ErrorCode: "DUPLICATE_REQUEST", Error: err.Error()})
 				continue
 			}
+			if errors.Is(err, errResizeQueueFull) {
+				_ = writeGuestResponse(conn, session, guestResponse{Type: "result", RequestID: request.RequestID, ErrorCode: "QUEUE_FULL", Error: err.Error()})
+				continue
+			}
 			return
 		}
 	}
@@ -331,6 +338,9 @@ func (s *MemoryGrowthServer) acceptResize(ctx context.Context, session *guestSes
 	if request.RequestID <= session.lastRequestID {
 		return errDuplicateResizeRequest
 	}
+	if session.pendingRequests >= maxResizeQueueRequests {
+		return errResizeQueueFull
+	}
 
 	mergedShrink := request.Type == "shrink" && len(session.resizeQueue) > 0 &&
 		session.resizeQueue[len(session.resizeQueue)-1].operation == "shrink"
@@ -354,6 +364,7 @@ func (s *MemoryGrowthServer) acceptResize(ctx context.Context, session *guestSes
 			targetMemoryMiB: request.TargetMemoryMiB,
 		})
 	}
+	session.pendingRequests++
 
 	if !session.resizeWorkerRunning {
 		session.resizeWorkerRunning = true
@@ -436,6 +447,7 @@ func (s *MemoryGrowthServer) processSessionResizeQueue(ctx context.Context, sess
 					s.log.DebugContext(ctx, "Could not return guest resize response", "boxId", session.boxID, "error", err)
 				}
 			}
+			session.finishResizeBatch(len(batch.requests))
 			continue
 		}
 
@@ -458,7 +470,17 @@ func (s *MemoryGrowthServer) processSessionResizeQueue(ctx context.Context, sess
 				s.log.DebugContext(ctx, "Could not return guest resize response", "boxId", session.boxID, "error", err)
 			}
 		}
+		session.finishResizeBatch(len(batch.requests))
 	}
+}
+
+func (session *guestSession) finishResizeBatch(requests int) {
+	session.resizeQueueMu.Lock()
+	session.pendingRequests -= requests
+	if session.pendingRequests < 0 {
+		session.pendingRequests = 0
+	}
+	session.resizeQueueMu.Unlock()
 }
 
 func (session *guestSession) takeResizeBatch() (resizeBatch, bool) {
@@ -749,6 +771,10 @@ func (s *MemoryGrowthServer) auditResize(ctx context.Context, event resizeAuditE
 		denominatorMiB = event.beforeMemoryMiB
 	}
 	if event.operation == "shrink" && event.operationSucceeded && event.resultMemoryMiB > 0 {
+		if info.MemoryMiB != event.resultMemoryMiB {
+			// A later resize changed capacity. This sample cannot test the shrink result.
+			return
+		}
 		denominatorMiB = event.resultMemoryMiB
 	}
 	usage := float64(metrics.MemoryBytes) / float64(denominatorMiB*1024*1024)

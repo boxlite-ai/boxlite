@@ -536,6 +536,41 @@ func TestMemoryResizeRequestsAreAcceptedAndQueuedPerBox(t *testing.T) {
 
 }
 
+func TestMemoryResizeQueueRejectsRequestsAfterPerSessionCap(t *testing.T) {
+	runtime := &memoryGrowthRuntimeStub{}
+	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
+	host, guest := net.Pipe()
+	defer host.Close()
+	defer guest.Close()
+	go server.serveGuest(context.Background(), host, "box-1")
+	if err := json.NewEncoder(guest).Encode(guestMessage{Type: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	if ack := readGuestMessage(t, guest); !ack.OK {
+		t.Fatalf("hello failed: %#v", ack)
+	}
+	server.sessionsMu.Lock()
+	session := server.sessions["box-1"]
+	server.sessionsMu.Unlock()
+	if session == nil {
+		t.Fatal("session was not registered")
+	}
+	session.resizeQueueMu.Lock()
+	session.pendingRequests = maxResizeQueueRequests
+	session.resizeWorkerRunning = true
+	session.lastRequestID = 1
+	session.resizeQueueMu.Unlock()
+	if err := json.NewEncoder(guest).Encode(guestMessage{
+		Type: "expand", RequestID: 2, BaseMemoryMiB: 1024, TargetMemoryMiB: 2048,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	response := readGuestMessage(t, guest)
+	if response.OK || response.ErrorCode != "QUEUE_FULL" {
+		t.Fatalf("full queue response = %#v", response)
+	}
+}
+
 func TestResizeAcknowledgementPrecedesFastCompletionResult(t *testing.T) {
 	runtime := &memoryGrowthRuntimeStub{info: sdkboxlite.BoxInfo{MemoryMiB: 2048}}
 	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
@@ -666,6 +701,18 @@ func TestMemoryShrinkAuditUsesEffectiveSize(t *testing.T) {
 	})
 	if server.guard.Blocked("box-1") {
 		t.Fatal("a safe shrink raised by the usage guard must not count as a mismatch")
+	}
+}
+
+func TestMemoryShrinkAuditSkipsAfterCapacityChanges(t *testing.T) {
+	runtime := &memoryGrowthRuntimeStub{used: 3900 * 1024 * 1024, totalMiB: 4096}
+	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
+	server.auditResize(context.Background(), resizeAuditEvent{
+		boxID: "box-1", operation: "shrink", requestIDs: []uint64{1, 2, 3},
+		resultMemoryMiB: 2048, operationSucceeded: true,
+	})
+	if server.guard.Blocked("box-1") {
+		t.Fatal("a shrink audit sampled after a later resize must be ignored")
 	}
 }
 

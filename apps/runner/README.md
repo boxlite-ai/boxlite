@@ -197,8 +197,9 @@ drains, even if the connection closes. Each session has its own resize
 goroutine while work is pending. An `accepted` response acknowledges
 queueing. The final `result` reports the outcome and the memory visible to
 the Guest on success. Messages must fit within 16 KiB and request IDs must
-increase within the session. There is no fixed connection, worker or queue
-limit. Slow readers and sustained bursts can increase Runner memory use.
+increase within the session. Each session accepts at most 1,024 unfinished
+requests, including requests merged into a batch. A full queue returns
+`QUEUE_FULL` and keeps the session available for later requests.
 
 The native [Guest kernel](../../src/vmm/boot/README.md#anonymous-memory-watermarks)
 publishes anonymous memory and managed RAM through `kmem/boxlite_anon_rss`.
