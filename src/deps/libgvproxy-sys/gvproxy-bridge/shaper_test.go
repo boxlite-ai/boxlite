@@ -118,7 +118,7 @@ func TestBucketReserveReturnsExactDeficitWait(t *testing.T) {
 	clk := newFakeClock()
 	// Capacity is floored to maxFrameBytes, but the rate must stay the
 	// configured one: 100000 B per 1000 ms.
-	b := newTokenBucket(bucketCfg(100000, 1000), clk.now)
+	b := newTokenBucket(bucketCfg(100000, 1000), maxFrameBytes, clk.now)
 	if got := b.reserve(b.capacity); got != 0 {
 		t.Fatalf("draining a full bucket should not wait, got %v", got)
 	}
@@ -137,7 +137,7 @@ func TestBucketReserveReturnsExactDeficitWait(t *testing.T) {
 // burst is raised.
 func TestBucketCapacityFloorDoesNotChangeTheRate(t *testing.T) {
 	clk := newFakeClock()
-	b := newTokenBucket(bucketCfg(1000, 1000), clk.now) // 1000 B/s
+	b := newTokenBucket(bucketCfg(1000, 1000), maxFrameBytes, clk.now) // 1000 B/s
 	if b.capacity != maxFrameBytes {
 		t.Fatalf("capacity = %d, want it floored to %d", b.capacity, maxFrameBytes)
 	}
@@ -153,7 +153,7 @@ func TestBucketOneTimeBurstIsSpentFirstAndNeverRefilled(t *testing.T) {
 	clk := newFakeClock()
 	cfg := bucketCfg(1000, 1000)
 	cfg.OneTimeBurst = 5000
-	b := newTokenBucket(cfg, clk.now)
+	b := newTokenBucket(cfg, maxFrameBytes, clk.now)
 	// The burst absorbs the charge, leaving the sustained tokens untouched.
 	before := b.tokens
 	if got := b.reserve(5000); got != 0 {
@@ -175,7 +175,7 @@ func TestBucketOneTimeBurstIsSpentFirstAndNeverRefilled(t *testing.T) {
 
 func TestBucketRefillClampsAtCapacity(t *testing.T) {
 	clk := newFakeClock()
-	b := newTokenBucket(bucketCfg(100000, 1000), clk.now)
+	b := newTokenBucket(bucketCfg(100000, 1000), maxFrameBytes, clk.now)
 	b.reserve(b.capacity)
 	clk.advance(10 * time.Second) // ten refill periods
 	b.reserve(0)
@@ -188,7 +188,7 @@ func TestBucketRefillClampsAtCapacity(t *testing.T) {
 // could starve the bucket forever.
 func TestBucketKeepsSubTokenRemainder(t *testing.T) {
 	clk := newFakeClock()
-	b := newTokenBucket(bucketCfg(1000, 1000), clk.now) // 1 token per ms
+	b := newTokenBucket(bucketCfg(1000, 1000), maxFrameBytes, clk.now) // 1 token per ms
 	b.reserve(b.capacity)
 	for i := 0; i < 100; i++ {
 		clk.advance(100 * time.Microsecond) // a tenth of a token each
@@ -202,10 +202,12 @@ func TestBucketKeepsSubTokenRemainder(t *testing.T) {
 
 func TestRateLimitConfigValidateRejectsBadInput(t *testing.T) {
 	for name, cfg := range map[string]*RateLimitConfig{
-		"zero refill":     {TX: &TokenBucketConfig{Size: 1000, RefillTimeMs: 0}},
-		"negative refill": {TX: &TokenBucketConfig{Size: 1000, RefillTimeMs: -1}},
-		"negative burst":  {RX: &TokenBucketConfig{Size: 1000, RefillTimeMs: 100, OneTimeBurst: -1}},
-		"size overflow":   {RX: &TokenBucketConfig{Size: 1 << 62, RefillTimeMs: 100}},
+		"zero refill":          {TX: &TokenBucketConfig{Size: 1000, RefillTimeMs: 0}},
+		"negative refill":      {TX: &TokenBucketConfig{Size: 1000, RefillTimeMs: -1}},
+		"negative burst":       {RX: &TokenBucketConfig{Size: 1000, RefillTimeMs: 100, OneTimeBurst: -1}},
+		"burst exceeds 2^53-1": {TX: &TokenBucketConfig{Size: 1000, RefillTimeMs: 100, OneTimeBurst: maxOneTimeBurstBytes + 1}},
+		"burst with zero size": {RX: &TokenBucketConfig{Size: 0, RefillTimeMs: 100, OneTimeBurst: 4096}},
+		"size overflow":        {RX: &TokenBucketConfig{Size: 1 << 62, RefillTimeMs: 100}},
 		// refillNs() multiplies by 1e6 before any guard in refillLocked runs,
 		// so an unbounded period wraps there instead.
 		"refill overflow": {TX: &TokenBucketConfig{Size: 1000, RefillTimeMs: 1 << 40}},
@@ -214,17 +216,66 @@ func TestRateLimitConfigValidateRejectsBadInput(t *testing.T) {
 			t.Errorf("%s: Validate() = nil, want an error", name)
 		}
 	}
-	// Unlimited in either shape is valid and must not be rejected.
+	// Unlimited in either shape and max-safe-integer burst are valid.
 	for name, cfg := range map[string]*RateLimitConfig{
-		"nil config":    nil,
-		"both nil":      {},
-		"zero size":     {TX: &TokenBucketConfig{Size: 0}},
-		"one direction": {TX: bucketCfg(1000, 100)},
+		"nil config":     nil,
+		"both nil":       {},
+		"zero size":      {TX: &TokenBucketConfig{Size: 0}},
+		"one direction":  {TX: bucketCfg(1000, 100)},
+		"max safe burst": {TX: &TokenBucketConfig{Size: 1000, RefillTimeMs: 100, OneTimeBurst: maxOneTimeBurstBytes}},
 	} {
 		if err := cfg.Validate(); err != nil {
 			t.Errorf("%s: Validate() = %v, want nil", name, err)
 		}
 	}
+}
+
+func TestBucketMinCapacityParameterization(t *testing.T) {
+	t.Run("minCapacity=1 allows discrete 1-token CPS capacity", func(t *testing.T) {
+		clk := newFakeClock()
+		b := newTokenBucket(bucketCfg(10, 1000), 1, clk.now)
+		if b.capacity != 10 {
+			t.Fatalf("capacity = %d, want 10 (configured size above minCapacity=1)", b.capacity)
+		}
+		if got := b.reserve(10); got != 0 {
+			t.Fatalf("draining 10 tokens should not wait, got %v", got)
+		}
+		if got := b.reserve(1); got != 100*time.Millisecond {
+			t.Fatalf("1-token deficit at 10/s wait = %v, want 100ms", got)
+		}
+	})
+
+	t.Run("minCapacity=1 clamps sub-1 floor to 1", func(t *testing.T) {
+		clk := newFakeClock()
+		b := newTokenBucket(bucketCfg(1, 1000), 0, clk.now)
+		if b.capacity != 1 {
+			t.Fatalf("capacity = %d, want 1", b.capacity)
+		}
+	})
+
+	t.Run("minCapacity=maxFrameBytes floors small byte buckets to 65549", func(t *testing.T) {
+		clk := newFakeClock()
+		b := newTokenBucket(bucketCfg(10, 1000), maxFrameBytes, clk.now)
+		if b.capacity != maxFrameBytes {
+			t.Fatalf("capacity = %d, want %d", b.capacity, maxFrameBytes)
+		}
+	})
+
+	t.Run("one-time burst works with minCapacity=1", func(t *testing.T) {
+		clk := newFakeClock()
+		cfg := &TokenBucketConfig{Size: 5, RefillTimeMs: 1000, OneTimeBurst: 3}
+		b := newTokenBucket(cfg, 1, clk.now)
+		if b.capacity != 5 {
+			t.Fatalf("capacity = %d, want 5", b.capacity)
+		}
+		// 3 one-time burst + 5 initial capacity = 8 tokens without waiting.
+		if got := b.reserve(8); got != 0 {
+			t.Fatalf("burst + initial capacity wait = %v, want 0", got)
+		}
+		if got := b.reserve(5); got != time.Second {
+			t.Fatalf("deficit wait after burst spent = %v, want 1s", got)
+		}
+	})
 }
 
 // ---------------------------------------------------------------------------
@@ -813,7 +864,7 @@ func TestBucketDoesNotOverflowOnHugeCapacity(t *testing.T) {
 	// 1e12 bytes per 100ms: refillNs(1e8) * capacity(1e12) is ~1e20, well past
 	// int64. Validate accepts sizes far larger still.
 	const size = 1_000_000_000_000
-	b := newTokenBucket(bucketCfg(size, 100), clk.now)
+	b := newTokenBucket(bucketCfg(size, 100), maxFrameBytes, clk.now)
 
 	// Confirm the premise precisely: the true product does not fit in int64, so
 	// the old threshold was computed from a wrapped value. (1e20 wraps to a
@@ -839,7 +890,7 @@ func TestBucketDoesNotOverflowOnHugeCapacity(t *testing.T) {
 // The deficit-to-wait conversion carries the same product and the same risk.
 func TestBucketReserveDoesNotOverflowOnHugeDeficit(t *testing.T) {
 	clk := newFakeClock()
-	b := newTokenBucket(bucketCfg(1_000_000_000_000, 100), clk.now)
+	b := newTokenBucket(bucketCfg(1_000_000_000_000, 100), maxFrameBytes, clk.now)
 
 	b.reserve(b.capacity)
 	if d := b.reserve(b.capacity); d <= 0 {
@@ -854,9 +905,9 @@ func TestBucketReserveDoesNotOverflowOnHugeDeficit(t *testing.T) {
 // literal shape this test unmarshals.
 func TestRateLimitConfigUnmarshalsTheJSONTheCoreEmits(t *testing.T) {
 	// Byte-for-byte what GvproxyRateLimit produces for
-	// NetworkRateLimit { tx_kbps: 10_000, rx_kbps: 20_000 }.
-	const payload = `{"rate_limit":{"rx":{"size":250000,"refill_time_ms":100},` +
-		`"tx":{"size":125000,"refill_time_ms":100}}}`
+	// NetworkRateLimit { tx_kbps: 10_000, rx_kbps: 20_000, tx_burst_bytes: 65_536, rx_burst_bytes: 131_072 }.
+	const payload = `{"rate_limit":{"rx":{"size":250000,"refill_time_ms":100,"one_time_burst":131072},` +
+		`"tx":{"size":125000,"refill_time_ms":100,"one_time_burst":65536}}}`
 
 	var cfg GvproxyConfig
 	if err := json.Unmarshal([]byte(payload), &cfg); err != nil {
@@ -881,6 +932,12 @@ func TestRateLimitConfigUnmarshalsTheJSONTheCoreEmits(t *testing.T) {
 	if got, want := tx.bytesPerSec(), int64(10_000*125); got != want {
 		t.Errorf("tx rate = %d B/s, want %d", got, want)
 	}
+	if rx.OneTimeBurst != 131_072 {
+		t.Errorf("rx one_time_burst = %d, want 131072", rx.OneTimeBurst)
+	}
+	if tx.OneTimeBurst != 65_536 {
+		t.Errorf("tx one_time_burst = %d, want 65536", tx.OneTimeBurst)
+	}
 
 	// And an omitted rate_limit must stay nil rather than bind an empty struct,
 	// which is what makes wrapConn a no-op for an uncapped box.
@@ -898,7 +955,7 @@ func TestBucketRefillRepaysDebtBeforeFilling(t *testing.T) {
 	for _, debt := range []int64{1500, maxFrameBytes / 2, maxFrameBytes, maxFrameBytes + 1500} {
 		t.Run(fmt.Sprint(debt), func(t *testing.T) {
 			clk := newFakeClock()
-			b := newTokenBucket(bucketCfg(12500, 100), clk.now)
+			b := newTokenBucket(bucketCfg(12500, 100), maxFrameBytes, clk.now)
 			b.reserve(b.capacity)
 			b.reserve(debt)
 			clk.advance(time.Duration(b.capacity) * time.Second / 125000)

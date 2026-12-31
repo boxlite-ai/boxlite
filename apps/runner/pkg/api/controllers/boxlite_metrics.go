@@ -10,21 +10,28 @@ import (
 )
 
 type BoxMetricsResponse struct {
-	CPUPercent       float64 `json:"cpu_percent"`
-	MemoryBytes      int64   `json:"memory_bytes"`
-	MemoryTotalBytes int64   `json:"memory_total_bytes"`
-	DiskUsedBytes    int64   `json:"disk_used_bytes"`
-	DiskTotalBytes   int64   `json:"disk_total_bytes"`
-	CommandsExecuted int     `json:"commands_executed_total"`
-	ExecErrors       int     `json:"exec_errors_total"`
-	BytesSent        int64   `json:"bytes_sent_total"`
-	BytesReceived    int64   `json:"bytes_received_total"`
-	CreateDurationMs int64   `json:"create_duration_ms,omitempty"`
-	BootDurationMs   int64   `json:"boot_duration_ms,omitempty"`
-	NetworkBytesSent int64   `json:"network_bytes_sent"`
-	NetworkBytesRecv int64   `json:"network_bytes_received"`
-	NetworkTCPConns  int     `json:"network_tcp_connections"`
-	NetworkTCPErrors int     `json:"network_tcp_errors"`
+	CPUPercent               float64 `json:"cpu_percent"`
+	MemoryBytes              int64   `json:"memory_bytes"`
+	MemoryTotalBytes         int64   `json:"memory_total_bytes"`
+	DiskUsedBytes            int64   `json:"disk_used_bytes"`
+	DiskTotalBytes           int64   `json:"disk_total_bytes"`
+	CommandsExecuted         int     `json:"commands_executed_total"`
+	ExecErrors               int     `json:"exec_errors_total"`
+	BytesSent                int64   `json:"bytes_sent_total"`
+	BytesReceived            int64   `json:"bytes_received_total"`
+	CreateDurationMs         int64   `json:"create_duration_ms,omitempty"`
+	BootDurationMs           int64   `json:"boot_duration_ms,omitempty"`
+	NetworkBytesSent         int64   `json:"network_bytes_sent"`
+	NetworkBytesRecv         int64   `json:"network_bytes_received"`
+	NetworkTCPConns          int     `json:"network_tcp_connections"`
+	NetworkTCPErrors         int     `json:"network_tcp_errors"`
+	NetworkTxThrottledEvents *uint64 `json:"network_tx_throttled_events"`
+	NetworkTxThrottledMs     *uint64 `json:"network_tx_throttled_ms"`
+	NetworkRxThrottledEvents *uint64 `json:"network_rx_throttled_events"`
+	NetworkRxThrottledMs     *uint64 `json:"network_rx_throttled_ms"`
+	NetworkRxDroppedFrames   *uint64 `json:"network_rx_dropped_frames"`
+	NetworkRxDroppedBytes    *uint64 `json:"network_rx_dropped_bytes"`
+	NetworkRxDeliveredBytes  *uint64 `json:"network_rx_delivered_bytes"`
 }
 
 func BoxliteMetrics(ctx *gin.Context) {
@@ -36,13 +43,13 @@ func BoxliteMetrics(ctx *gin.Context) {
 
 	boxId := ctx.Param("boxId")
 
-	metrics, err := r.Boxlite.BoxMetrics(ctx.Request.Context(), boxId)
+	metrics, throttle, err := r.Boxlite.BoxMetricsWithThrottle(ctx.Request.Context(), boxId)
 	if err != nil {
 		respondMetricsError(ctx, err)
 		return
 	}
 
-	ctx.JSON(http.StatusOK, BoxMetricsResponse{
+	resp := BoxMetricsResponse{
 		CPUPercent:       metrics.CPUPercent,
 		MemoryBytes:      metrics.MemoryBytes,
 		MemoryTotalBytes: metrics.MemoryTotalBytes,
@@ -58,7 +65,18 @@ func BoxliteMetrics(ctx *gin.Context) {
 		NetworkBytesRecv: metrics.NetworkBytesReceived,
 		NetworkTCPConns:  metrics.NetworkTCPConns,
 		NetworkTCPErrors: metrics.NetworkTCPErrors,
-	})
+	}
+	if throttle != nil {
+		resp.NetworkTxThrottledEvents = throttle.NetworkTxThrottledEvents
+		resp.NetworkTxThrottledMs = throttle.NetworkTxThrottledMs
+		resp.NetworkRxThrottledEvents = throttle.NetworkRxThrottledEvents
+		resp.NetworkRxThrottledMs = throttle.NetworkRxThrottledMs
+		resp.NetworkRxDroppedFrames = throttle.NetworkRxDroppedFrames
+		resp.NetworkRxDroppedBytes = throttle.NetworkRxDroppedBytes
+		resp.NetworkRxDeliveredBytes = throttle.NetworkRxDeliveredBytes
+	}
+
+	ctx.JSON(http.StatusOK, resp)
 }
 
 func respondMetricsError(ctx *gin.Context, err error) {

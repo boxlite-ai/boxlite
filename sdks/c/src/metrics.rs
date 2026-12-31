@@ -1,10 +1,13 @@
 //! Metrics types and operations for the BoxLite C SDK (async + callback).
 
+use std::ffi::CString;
 use std::os::raw::{c_int, c_void};
 
 use crate::box_handle::BoxHandle;
 use crate::error::{BoxliteErrorCode, FFIError, null_pointer_error, write_error};
-use crate::event_queue::{CBoxMetricsCb, CRuntimeMetricsCb, RuntimeEvent, push_event};
+use crate::event_queue::{
+    CBoxMetricsCb, CBoxNetworkThrottleMetricsCb, CRuntimeMetricsCb, RuntimeEvent, push_event,
+};
 use crate::runtime::RuntimeHandle;
 use crate::{CBoxHandle, CBoxliteError, CBoxliteRuntime};
 
@@ -79,6 +82,59 @@ pub unsafe extern "C" fn boxlite_runtime_metrics(
     out_error: *mut CBoxliteError,
 ) -> BoxliteErrorCode {
     runtime_metrics(runtime, cb, user_data, out_error)
+}
+
+/// Read internal per-box network shaper throttle metrics as JSON for Runner.
+///
+/// Excluded from `boxlite.h` via `cbindgen.toml`; not part of the public C SDK.
+/// The callback owns the returned JSON string and must free it with
+/// `boxlite_free_string`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_internal_runner_box_network_throttle_metrics(
+    handle: *mut CBoxHandle,
+    cb: CBoxNetworkThrottleMetricsCb,
+    user_data: *mut c_void,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    if handle.is_null() {
+        write_error(out_error, null_pointer_error("handle"));
+        return BoxliteErrorCode::InvalidArgument;
+    }
+    let cb = crate::unwrap_cb_or_return!(cb, out_error);
+
+    let handle_ref = &*handle;
+    let lite = handle_ref.handle.clone();
+    let queue = handle_ref.queue.clone();
+    let user_data_addr = user_data as usize;
+
+    handle_ref.tokio_rt.spawn(async move {
+        let result = lite
+            .runner_network_throttle_metrics()
+            .await
+            .and_then(|metrics| {
+                let json = serde_json::to_string(&metrics).map_err(|_| {
+                    boxlite::BoxliteError::Internal(
+                        "network throttle metrics serialization failed".into(),
+                    )
+                })?;
+                CString::new(json).map_err(|_| {
+                    boxlite::BoxliteError::Internal(
+                        "network throttle metrics serialization failed".into(),
+                    )
+                })
+            });
+        push_event(
+            &queue,
+            RuntimeEvent::NetworkThrottleMetrics {
+                cb,
+                user_data: user_data_addr,
+                result,
+            },
+        )
+        .await;
+    });
+
+    BoxliteErrorCode::Ok
 }
 
 unsafe fn box_metrics(
@@ -211,5 +267,43 @@ mod tests {
             boxlite_box_metrics(std::ptr::null_mut(), None, std::ptr::null_mut(), &mut err)
         };
         assert_eq!(code, BoxliteErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn runner_network_throttle_metrics_rejects_null_handle_and_preserves_zero_vs_null_json() {
+        let mut err = CBoxliteError::default();
+        let code = unsafe {
+            boxlite_internal_runner_box_network_throttle_metrics(
+                std::ptr::null_mut(),
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert_eq!(code, BoxliteErrorCode::InvalidArgument);
+
+        let absent = serde_json::to_value(boxlite::metrics::NetworkThrottleMetrics::default())
+            .expect("serialize absent throttle metrics");
+        assert_eq!(
+            absent["network_tx_throttled_events"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            absent["network_rx_delivered_bytes"],
+            serde_json::Value::Null
+        );
+
+        let zero = serde_json::to_value(boxlite::metrics::NetworkThrottleMetrics {
+            network_tx_throttled_events: Some(0),
+            network_tx_throttled_ms: Some(0),
+            network_rx_throttled_events: Some(0),
+            network_rx_throttled_ms: Some(0),
+            network_rx_dropped_frames: Some(0),
+            network_rx_dropped_bytes: Some(0),
+            network_rx_delivered_bytes: Some(0),
+        })
+        .expect("serialize zero throttle metrics");
+        assert_eq!(zero["network_tx_throttled_events"], serde_json::json!(0));
+        assert_eq!(zero["network_rx_delivered_bytes"], serde_json::json!(0));
     }
 }
