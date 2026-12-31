@@ -558,6 +558,14 @@ export class JobService implements OnModuleDestroy {
       return saved
     })
     this.logger.debug(`Updated job ${jobId} status to ${status}`)
+    // Every replica's stale sweep lists the same rows and races to expire
+    // them under the row lock. Only the write that moved the row warns, so one
+    // timeout raises one alert however many replicas swept it.
+    if (expiredBefore && previousStatus !== undefined) {
+      this.logger.warn(
+        `Marked job ${updatedJob.id} (type: ${updatedJob.type}, resource: ${updatedJob.resourceType} ${updatedJob.resourceId}) as failed due to timeout`,
+      )
+    }
     if (isBoxOperationJobType(updatedJob.type)) {
       afterCommit?.()
       return updatedJob
@@ -1291,18 +1299,10 @@ export class JobService implements OnModuleDestroy {
         return
       }
 
-      this.logger.warn(
-        `Found ${staleJobs.length} stale jobs for timeout ${DEFAULT_STALE_TIMEOUT_MINUTES}m, marking as failed`,
-      )
-
       for (const job of staleJobs) {
         try {
           if (extendedStart(job)) await this.expireStartup(job, threshold)
           else await this.updateJobStatus(job.id, JobStatus.FAILED, STALE_JOB_ERROR_REASON, undefined, threshold)
-
-          this.logger.warn(
-            `Marked job ${job.id} (type: ${job.type}, resource: ${job.resourceType} ${job.resourceId}) as failed due to timeout`,
-          )
         } catch (error) {
           this.logger.error(`Error marking job ${job.id} as failed: ${error.message}`, error.stack)
         }

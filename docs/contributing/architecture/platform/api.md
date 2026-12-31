@@ -1154,6 +1154,14 @@ and are excluded from the delegated business request.
 | Outcome cannot be confirmed | `503 idempotency_outcome_unknown` when a platform failure caused it, `422 idempotency_outcome_unknown` otherwise; never automatically bypass with a new key |
 | Proven rejection before effects | Allows another attempt with the same key and input |
 
+`POST /api/v1/boxes/{boxId}/stop` is the reference case. Its `409` refusals (a
+change still in progress, a Box that is not started, or a Box that failed on the
+way to another state) precede the only write and the only event, so the same key
+may be retried once the Box has moved on. A stop of an already stopped Box
+succeeds without another job, event or billing period. A stop still running on
+the Runner is not proven effect-free: it keeps `409 invalid_state` and a key
+whose outcome cannot be confirmed stays fenced.
+
 Every attempt checks current authentication and permissions. Keys are scoped to
 organization, user and operation; targets, business query and JSON values bind
 the request. File transfers, tunnel preparation and WebSocket upgrades reject
