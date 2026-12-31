@@ -145,7 +145,8 @@ export function startupSignal(
   marker: string | null | undefined,
   proof: string | null | undefined,
   secret: string,
-): 'stopped' | 'port_closed' | 'none' {
+): 'stopped' | 'port_closed' | 'unreachable' | 'none' {
+  if ((code === 502 || code === 504) && marker === 'guest_unreachable') return 'unreachable'
   if (code === 409 && marker === 'stopped') return 'stopped'
   if (code !== 503) return 'none'
   if (marker === 'box_starting') return 'port_closed'
@@ -246,8 +247,7 @@ export async function forward(ctx: Ctx, app: AppRow, env: EnvRow, req: ForwardRe
       res.headers.get('x-boxlite-port-closed'),
       env.forward_secret,
     )
-    const unreachable = (res.status === 502 || res.status === 504) && status !== 'running'
-    if (signal === 'none' && !unreachable)
+    if (signal === 'none' || (signal === 'unreachable' && !(await stillBooting())))
       return new Response(req.method === 'HEAD' ? null : res.body, {
         status: res.status,
         statusText: res.statusText,
@@ -264,18 +264,11 @@ export async function forward(ctx: Ctx, app: AppRow, env: EnvRow, req: ForwardRe
       await sleep(READY_RETRY_MS)
       continue
     }
-    if (!unreachable || (await stillBooting())) return startingPage(app, env, req.headers)
-    return badGatewayPage(ctx, app, env, `${res.status} ${res.statusText}`, req.headers)
+    return startingPage(app, env, req.headers)
   }
 }
 
-/** The platform's own response markers: set by this CP only, never relayed from an application. */
-const FORGED_PLATFORM_HEADERS: Record<string, true> = {
-  'x-boxlite-starting': true,
-  'x-boxlite-error-code': true,
-  'x-boxlite-proxy-token': true,
-  'x-boxlite-port-closed': true,
-}
+const PLATFORM_RESPONSE = /^x-boxlite-(starting|error-code|proxy-token|port-closed)$/
 
 function responseHeaders(res: Response, boxUrl: string, appUrl: string): Headers {
   const out = new Headers()
@@ -283,7 +276,7 @@ function responseHeaders(res: Response, boxUrl: string, appUrl: string): Headers
     const key = k.toLowerCase()
     // fetch() already decoded the body, so the upstream encoding/length no longer apply.
     if (HOP_BY_HOP.has(key) || key === 'content-encoding' || key === 'set-cookie') return
-    if (FORGED_PLATFORM_HEADERS[key] === true) return
+    if (PLATFORM_RESPONSE.test(key)) return
     if (key === 'location') out.set('location', rewriteLocation(v, boxUrl, appUrl))
     else out.set(k, v)
   })

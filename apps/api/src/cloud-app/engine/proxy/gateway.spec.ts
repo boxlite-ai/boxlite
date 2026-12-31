@@ -257,6 +257,15 @@ describe('App origin gateway', () => {
     )
     expect((await request({ timeoutMs: 5 })).status).toBe(504)
   })
+  it.each([502, 504])('preserves an application %i immediately after wake', async (status) => {
+    const { request, resources } = site()
+    resources.boxStatus.mockResolvedValue('stopped')
+    resources.wake.mockResolvedValue('started')
+    const upstream = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('maintenance', { status }))
+    const response = await request()
+    expect([response.status, await response.text()]).toEqual([status, 'maintenance'])
+    expect(upstream).toHaveBeenCalledTimes(1)
+  })
   it('forwards to the app once its port opens after a wake instead of a startup page', async () => {
     jest.useFakeTimers()
     const { request, resources } = site()
@@ -265,7 +274,9 @@ describe('App origin gateway', () => {
     resources.recentlyWoken.mockResolvedValue(true)
     const upstream = jest
       .spyOn(globalThis, 'fetch')
-      .mockResolvedValueOnce(new Response('bad gateway', { status: 502 }))
+      .mockResolvedValueOnce(
+        new Response(null, { status: 502, headers: { 'x-boxlite-error-code': 'guest_unreachable' } }),
+      )
       .mockResolvedValueOnce(
         new Response(null, { status: 503, headers: { 'x-boxlite-port-closed': proof, 'Retry-After': '3' } }),
       )
@@ -284,7 +295,9 @@ describe('App origin gateway', () => {
     resources.boxStatus.mockResolvedValue('stopped')
     resources.wake.mockResolvedValue('started')
     resources.recentlyWoken.mockResolvedValue(true)
-    jest.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('bad gateway', { status: 502 }))
+    jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(null, { status: 502, headers: { 'x-boxlite-error-code': 'guest_unreachable' } }))
     const pending = request({ readyMs: 1_000 })
     await jest.advanceTimersByTimeAsync(1_500)
     const response = await pending
@@ -304,7 +317,9 @@ describe('App origin gateway', () => {
     expect(unavailable.headers.get('retry-after')).toBe('60')
     expect(await unavailable.json()).toMatchObject({ error: { code: 'unavailable' } })
     resources.wake.mockResolvedValue('started')
-    const upstream = jest.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('bad gateway', { status: 502 }))
+    const upstream = jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(null, { status: 502, headers: { 'x-boxlite-error-code': 'guest_unreachable' } }))
     resources.recentlyWoken.mockResolvedValue(true)
     const posted = request({ method: 'POST', body: new Response('form').body })
     await jest.advanceTimersByTimeAsync(100)
@@ -456,6 +471,9 @@ describe('App origin gateway', () => {
       expect(body).toMatchObject({ error: { code: 'starting' } })
       resources.recentlyWoken.mockResolvedValue(true)
       reply('502 Bad Gateway', '')
+      ;[status, headers] = await answer()
+      expect([status, headers['retry-after']]).toEqual([502, undefined])
+      reply('502 Bad Gateway', 'X-BoxLite-Error-Code: guest_unreachable\r\n')
       ;[status, headers, body] = await answer()
       expect([status, headers['retry-after'], body]).toMatchObject([503, '3', { error: { code: 'starting' } }])
       reply('403 Forbidden', 'Content-Type: text/plain\r\n', 'no')

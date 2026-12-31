@@ -106,26 +106,23 @@ export class BoxWaker {
     return record?.state === 'started' && Date.now() - record.at < RECENTLY_WOKEN_MS
   }
 
-  /**
-   * Starts a stopped Box once, however many requests and replicas ask at the same time: the first
-   * claimer starts it, everyone else shares its result. A failure (quota, a refused key) is
-   * written to the env's `system` log and kept for 30 s, and every request in that window is told
-   * `failed` instead of "Starting…" forever; after that the next request tries again. A balance
-   * refusal is returned to every waiting request instead, and the next request may retry at once.
-   */
+  /** Joiners share the owner's retry deadline. Pending wakes and billing refusals are rechecked. */
   async wake(boxId: string): Promise<WakeOutcome> {
     const local = this.wakes.get(boxId)
     if (local && Date.now() - local.at < WAKE_RETRY_MS) return local.done
-    const done = this.startOrJoin(boxId).finally(() => this.boxStatusCache.delete(boxId))
-    this.wakes.set(boxId, { at: Date.now(), done })
+    let completedAt: number | undefined
+    const done = this.startOrJoin(boxId).then(({ at, state }) => {
+      if (state === 'started' || state === 'failed') completedAt = at
+      return state
+    })
+    const entry = { at: Date.now(), done }
+    this.wakes.set(boxId, entry)
     try {
-      const outcome = await done
-      if (outcome !== 'started' && outcome !== 'failed' && this.wakes.get(boxId)?.done === done)
-        this.wakes.delete(boxId)
-      return outcome
-    } catch (error) {
-      if (this.wakes.get(boxId)?.done === done) this.wakes.delete(boxId)
-      throw error
+      return await done
+    } finally {
+      this.boxStatusCache.delete(boxId)
+      if (completedAt !== undefined) entry.at = completedAt
+      else if (this.wakes.get(boxId) === entry) this.wakes.delete(boxId)
     }
   }
 
@@ -134,7 +131,7 @@ export class BoxWaker {
     return null
   }
 
-  private async startOrJoin(boxId: string): Promise<WakeOutcome> {
+  private async startOrJoin(boxId: string): Promise<WakeRecord> {
     const claim: WakeRecord = { at: Date.now(), state: 'starting', owner: randomUUID() }
     let live = await this.shared?.claim(boxId, claim, WAKE_RETRY_MS).catch(this.unavailable)
     if (live) {
@@ -143,7 +140,7 @@ export class BoxWaker {
         await new Promise((resolve) => setTimeout(resolve, JOIN_POLL_MS))
         live = await this.shared?.get(boxId).catch(this.unavailable)
       }
-      return live?.state ?? 'starting'
+      return live ?? claim
     }
     let state: Exclude<WakeOutcome, 'starting'> = 'started'
     try {
@@ -153,8 +150,9 @@ export class BoxWaker {
       if (state === 'failed') await this.wakeFailed(boxId, err as Error)
     }
     const ttl = state === 'started' ? RECENTLY_WOKEN_MS : WAKE_RETRY_MS
-    await this.shared?.set(boxId, { at: Date.now(), state }, ttl, claim.owner).catch(this.unavailable)
-    return state
+    const record = { at: Date.now(), state }
+    await this.shared?.set(boxId, record, ttl, claim.owner).catch(this.unavailable)
+    return record
   }
 
   private async wakeFailed(boxId: string, err: Error): Promise<void> {

@@ -131,7 +131,7 @@ export async function handleUpgrade(
         env.forward_secret,
       )
       if (signal === 'stopped') return await wake()
-      if (signal === 'port_closed' || ((code === 502 || code === 504) && (await ctx.resources.recentlyWoken(boxId))))
+      if (signal === 'port_closed' || (signal === 'unreachable' && (await ctx.resources.recentlyWoken(boxId))))
         return relay(startingPage(app, env, incoming))
       reject(code, res.statusMessage ?? 'Bad Gateway')
     } catch {

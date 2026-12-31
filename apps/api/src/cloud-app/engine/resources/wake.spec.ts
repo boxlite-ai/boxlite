@@ -127,6 +127,14 @@ describe('Box sleep, wake and observation', () => {
     expect(await b.resources.wake('box')).toBe('failed')
     expect(b.startBox).not.toHaveBeenCalled()
     expect(await b.resources.recentlyWoken('box')).toBe(false)
+    // Joining a 29-second-old failure must not restart its retry window.
+    const late = make()
+    jest.advanceTimersByTime(29_000)
+    expect(await late.resources.wake('box')).toBe('failed')
+    jest.advanceTimersByTime(1_000)
+    expect(await a.resources.wake('box')).toBe('started')
+    expect(await late.resources.wake('box')).toBe('started')
+    expect(late.startBox).not.toHaveBeenCalled()
     // A wake still in progress on another replica is waited for, not repeated.
     jest.advanceTimersByTime(30_000)
     records.set('box', { record: { at: Date.now(), state: 'starting' }, ttl: 30_000 })

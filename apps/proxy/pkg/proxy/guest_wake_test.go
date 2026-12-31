@@ -268,6 +268,9 @@ func TestPreviewRequestToRunningBoxWithoutAServiceFailsAtOnce(t *testing.T) {
 	response := previewGet(t, newWakeTestProxy(t, runner, api))
 
 	assertErrorResponse(t, response, http.StatusBadGateway, "upstream_unavailable")
+	if response.Header.Get("X-BoxLite-Error-Code") != "guest_unreachable" {
+		t.Fatal("guest dial failure was indistinguishable from an application 502")
+	}
 	if dials := runner.dials.Load(); dials != 1 {
 		t.Fatalf("runner dials = %d, want 1 (no retries for a running box)", dials)
 	}

@@ -199,7 +199,11 @@ func (p *Proxy) forwardToGuest(ctx *gin.Context, boxId string, targetPort uint16
 				writeBillingRefusal(writer, ctx.Request)
 				return
 			}
-			ctx.Error(guestDialFailure(writer.Header(), err))
+			failure := guestDialFailure(writer.Header(), err)
+			if failure.StatusCode == http.StatusBadGateway || failure.StatusCode == http.StatusGatewayTimeout {
+				writer.Header().Set("X-BoxLite-Error-Code", "guest_unreachable")
+			}
+			ctx.Error(failure)
 		},
 	}, nil
 }
