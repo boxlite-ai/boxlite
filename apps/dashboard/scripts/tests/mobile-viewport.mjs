@@ -1,6 +1,98 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import assert from 'node:assert/strict'
 
+// A locator tap can scroll a clipped button into view. Test the actual hit target first.
+function hitCenter(button) {
+  const rect = button.getBoundingClientRect()
+  const x = rect.x + rect.width / 2
+  const y = rect.y + rect.height / 2
+  return button.contains(document.elementFromPoint(x, y)) ? { x, y } : null
+}
+
+async function checkNewBox(page) {
+  const dialog = page.getByRole('dialog', { name: 'New Box' })
+  const name = dialog.getByRole('textbox', { name: 'Name', exact: true })
+  const cancel = dialog.getByRole('button', { name: 'Cancel' })
+  const open = page.getByRole('button', { name: 'New Box' })
+  await page.setViewportSize({ width: 568, height: 481 })
+  await open.tap()
+  await name.fill('!test')
+  const error = dialog.getByText(/Start with a letter/)
+  await error.waitFor()
+  const input = await name.elementHandle()
+  const scrolls = (el) => el.scrollHeight > el.clientHeight && getComputedStyle(el).overflowY === 'auto'
+  for (const height of [481, 480, 481]) {
+    await page.setViewportSize({ width: 568, height })
+    assert.ok(await input.evaluate((el) => el === document.activeElement), `Name lost focus at ${height}px`)
+    assert.equal(await name.inputValue(), '!test')
+    assert.equal(await name.getAttribute('aria-invalid'), 'true')
+    assert.ok(await error.isVisible())
+    assert.equal(await dialog.evaluate(scrolls), height === 480, `New Box dialog scrolling at ${height}px`)
+    assert.equal(
+      await dialog.locator('.form-dialog-body').evaluate(scrolls),
+      height > 480,
+      `New Box fields at ${height}px`,
+    )
+    if (height > 480) assert.ok(await cancel.evaluate(hitCenter), 'New Box footer is hidden')
+  }
+  await page.keyboard.press('Escape')
+  await dialog.waitFor({ state: 'hidden' })
+
+  for (const [width, height] of [
+    [375, 667],
+    [768, 480],
+    [1280, 481],
+  ]) {
+    await page.setViewportSize({ width, height })
+    await open.press('Enter')
+    await name.waitFor()
+    // Bound the walk so a focus loop fails instead of hanging the suite.
+    let reachedCancel = false
+    for (let step = 0; step < 40 && !reachedCancel; step++) {
+      await page.keyboard.press('Tab')
+      assert.ok(await dialog.evaluate((el) => el.contains(document.activeElement)), 'Tab escaped New Box')
+      reachedCancel = await cancel.evaluate((el) => el.matches(':focus-visible'))
+    }
+    assert.ok(reachedCancel, `Tab missed Cancel at ${width}×${height}`)
+    assert.ok(await cancel.evaluate(hitCenter), `Focused Cancel is obscured at ${width}×${height}`)
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'hidden' })
+  }
+}
+
+async function checkSwipe(page, client, dialog) {
+  const cancel = dialog.getByRole('button', { name: 'Cancel', exact: true })
+  await page.setViewportSize({ width: 568, height: 216 })
+  async function scrollToActions() {
+    await dialog.evaluate((el) => (el.scrollTop = 0))
+    assert.equal(await cancel.evaluate(hitCenter), null, 'Cancel must start out of reach')
+    const touch = (type, y) => client.send('Input.dispatchTouchEvent', { type, touchPoints: y ? [{ x: 180, y }] : [] })
+    // One slow swipe travels less than the dialog's remaining height.
+    for (let i = 0; i < 2; i++) {
+      await touch('touchStart', 180)
+      for (let y = 170; y >= 30; y -= 10) await touch('touchMove', y)
+      await touch('touchEnd')
+    }
+  }
+  await dialog.evaluate((el) => (el.style.overflowY = 'hidden'))
+  try {
+    await scrollToActions()
+    assert.equal(await dialog.evaluate((el) => el.scrollTop), 0)
+    assert.equal(await cancel.evaluate(hitCenter), null)
+  } finally {
+    await dialog.evaluate((el) => el.style.removeProperty('overflow-y'))
+  }
+  await scrollToActions()
+  await page.waitForFunction(
+    (el) => el.scrollTop > 0 && el.scrollTop + el.clientHeight >= el.scrollHeight - 1,
+    await dialog.elementHandle(),
+  )
+  const center = await cancel.evaluate(hitCenter)
+  assert.ok(center, 'Swipe did not reveal Cancel')
+  await page.touchscreen.tap(center.x, center.y)
+  await dialog.waitFor({ state: 'hidden' })
+}
+
 export async function checkMobileViewport(browser, fleetUrl) {
   const page = await browser.newPage({
     viewport: { width: 402, height: 764 },
@@ -39,6 +131,8 @@ export async function checkMobileViewport(browser, fleetUrl) {
     const url = new URL(fleetUrl)
     url.searchParams.set('pageSize', '10')
     await page.goto(url.href)
+    await checkNewBox(page)
+    await page.setViewportSize({ width: 402, height: 764 })
     const name = 'ci-job-0123456789abcdef0123456789abcdef'
     await page.getByRole('button', { name: 'New Box' }).click()
     await page.getByRole('textbox', { name: 'Name', exact: true }).fill(name)
@@ -93,21 +187,33 @@ export async function checkMobileViewport(browser, fleetUrl) {
     await page.setViewportSize({ width: 568, height: 320 })
     await page.goto(new URL('audit?preview=fleet', fleetUrl).href)
     const event = page.getByRole('button', { name: /^View details for/ }).first()
-    await event.waitFor({ state: 'attached' })
-    const reachable = await event.evaluate((button) => {
-      button.scrollIntoView({ block: 'center' })
-      const rect = button.getBoundingClientRect()
-      return button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2))
-    })
-    if (!reachable) failures.push('Organization audit events are unreachable in landscape')
+    for (const filter of ['All resources', 'Box']) {
+      if (filter === 'Box') {
+        await page.getByRole('combobox', { name: 'Resource type' }).tap()
+        const [filtered] = await Promise.all([
+          page.waitForResponse((response) => new URL(response.url()).searchParams.get('targetType') === 'box'),
+          page.getByRole('option', { name: 'Box', exact: true }).tap(),
+        ])
+        assert.ok(filtered.ok(), 'The Box audit filter request failed')
+      }
+      await event.waitFor({ state: 'attached' })
+      await event.evaluate((button) => button.scrollIntoView({ block: 'center' }))
+      const center = await event.evaluate(hitCenter)
+      assert.ok(center, `Organization audit events are unreachable in landscape (${filter})`)
+      await page.touchscreen.tap(center.x, center.y)
+      const details = page.getByRole('dialog', { name: filter === 'Box' ? /\bbox$/i : undefined })
+      await details.getByText('Event ID', { exact: true }).waitFor()
+      await page.keyboard.press('Escape')
+      await details.waitFor({ state: 'hidden' })
+    }
 
-    await page.setViewportSize({ width: 568, height: 285 })
     for (const [route, title, submit] of [
       ['domains', 'Request domain', 'Request domain'],
       ['keys', 'New API key', 'Create API key'],
       ['apps', 'New app', 'Start building'],
       ['members', 'Invite member', 'Invite'],
     ]) {
+      await page.setViewportSize({ width: 568, height: 285 })
       await page.goto(new URL(route + '?preview=fleet', fleetUrl).href)
       await page.getByRole('button', { name: title, exact: true }).click()
       const dialog = page.getByRole('dialog', { name: title })
@@ -119,6 +225,7 @@ export async function checkMobileViewport(browser, fleetUrl) {
           failures.push('Email field is clipped')
       }
       await checkDialogAction(dialog, submit)
+      if (route === 'domains') await checkSwipe(page, client, dialog)
     }
 
     await page.setViewportSize({ width: 320, height: 640 })
