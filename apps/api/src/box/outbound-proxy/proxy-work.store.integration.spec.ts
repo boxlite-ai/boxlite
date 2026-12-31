@@ -11,6 +11,16 @@ import { ProxyRegistryStore } from './proxy-registry.store'
 import { ProxyCredentialCipher } from './proxy-credential-cipher'
 import { proxyCreate } from './proxy-registration.input'
 import { ProxyWorkStore } from './proxy-work.store'
+import { BoxService } from '../services/box.service'
+import { BoxState } from '../enums/box-state.enum'
+import { JobStateHandlerService } from '../services/job-state-handler.service'
+import { JobService } from '../services/job.service'
+import { Job } from '../entities/job.entity'
+import { JobStatus } from '../enums/job-status.enum'
+import { JobType } from '../enums/job-type.enum'
+import { ResourceType } from '../enums/resource-type.enum'
+import { BoxDestroyAction } from '../managers/box-actions/box-destroy.action'
+import { RunnerState } from '../enums/runner-state.enum'
 
 const target = { organizationId: randomUUID(), runnerId: randomUUID(), boxId: 'testbox00001' }
 const caller = { userId: 'owner', keyHash: randomBytes(32).toString('hex') }
@@ -422,6 +432,34 @@ withDb('proxy reference owner on PostgreSQL', () => {
     expect((await db.query('SELECT "outboundDenyNet" FROM box'))[0].outboundDenyNet).toBeNull()
   })
 
+  it('protects both registrations until the replacement UDP relay is open', async () => {
+    const org = target.organizationId
+    const first = await registry.get(org, registration.name)
+    const second = await registry.create(org, { ...registration, name: 'branch' })
+    const ticket = await work.reserveUpdate(requested, { proxy: first.name }, direct)
+    const grant = await work.authorize(ticket, token)
+    assert(grant.route && typeof grant.route === 'object')
+    const before = { ...direct, binding: grant.route.binding, attempt: ticket.attempt, policy: grant.policy }
+    await expect(work.confirm(ticket, token, before)).resolves.toBe('confirmed')
+    const change = await work.reserveUpdate(requested, { proxy: second.name, udp: 'proxy' }, before)
+    const next = await work.authorize(change, token)
+    assert(next.route && typeof next.route === 'object')
+    const relay = { epoch: gate.epoch, generation: randomUUID() }
+    const proof = { ...direct, binding: next.route.binding, attempt: change.attempt, policy: next.policy }
+    await expect(
+      work.confirm(change, token, { ...proof, proxy_udp: { ...relay, phase: 'installed_closed' } }),
+    ).resolves.toBe('release_udp')
+    for (const row of [second, first]) {
+      await expect(registry.remove(org, row.name, row.registration_id)).rejects.toMatchObject({ status: 409 })
+    }
+    await expect(replica().confirm(change, token, { ...proof, proxy_udp: { ...relay, phase: 'open' } })).resolves.toBe(
+      'confirmed',
+    )
+    await registry.remove(org, first.name, first.registration_id)
+    await expect(registry.remove(org, second.name, second.registration_id)).rejects.toMatchObject({ status: 409 })
+    await registry.create(org, registration)
+  })
+
   it('reissues only the assigned grant after lost notification and releases only the saved relay', async () => {
     const results = await Promise.allSettled([bind(), bind()])
     expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1)
@@ -472,7 +510,11 @@ withDb('proxy reference owner on PostgreSQL', () => {
     await expect(
       registry.remove(target.organizationId, 'office', grant.route.binding.registration_id),
     ).rejects.toMatchObject({ status: 409 })
-    expect(await next.authorize(clear, token)).toMatchObject({ operation: 'gate', action: 'settle_unbind' })
+    expect(await next.authorize(clear, token)).toMatchObject({
+      operation: 'gate',
+      action: 'settle_unbind',
+      policy: removal.policy,
+    })
     await expect(next.confirm(clear, token, { ...held, recovery_gate: direct.recovery_gate })).resolves.toBe(
       'confirmed',
     )
@@ -536,6 +578,34 @@ withDb('proxy reference owner on PostgreSQL', () => {
       expect(await rows()).toEqual([])
     }
     expect(await db.query('SELECT state,pending FROM box')).toEqual([{ state: 'stopped', pending: false }])
+  })
+
+  it.each(['fresh', 'granted', 'switch'])('expires %s without a poll, even on concurrent sweeps', async (kind) => {
+    if (kind !== 'switch') await db.query("UPDATE box SET state='unknown',pending=true")
+    const ticket = kind === 'switch' ? await bind() : await boot()
+    if (kind === 'granted') await work.authorize(ticket, token)
+    await db.query(`UPDATE job SET payload=jsonb_set(payload::jsonb,'{intent,deadline}','1')::text`)
+    const sweep = () =>
+      new JobService(
+        { find: jest.fn().mockResolvedValue([]) } as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        replica(),
+      ).handleStaleJobs()
+    await Promise.all([sweep(), sweep()])
+    if (kind === 'granted') {
+      expect((await rows())[0].intent.phase).toBe('retire')
+      expect(await replica().authorize(ticket, token)).toMatchObject({ operation: 'retire' })
+      expect(publish).not.toHaveBeenCalled()
+      return
+    }
+    expect(await rows()).toEqual([])
+    await expect(replica().authorize(ticket, token)).rejects.toMatchObject({ status: 409 })
+    const [state] = await db.query('SELECT state,"desiredState","creationAdmission" FROM box')
+    expect(state.creationAdmission).toBe('admitted')
+    expect(state.desiredState).toBe(kind === 'fresh' ? 'destroyed' : 'started')
+    expect(publish).toHaveBeenCalledTimes(kind === 'fresh' ? 1 : 0)
   })
 
   it.each([true, false])('cancels an expired reservation before any grant (boot=%s)', async (startup) => {
@@ -621,6 +691,145 @@ withDb('proxy reference owner on PostgreSQL', () => {
     }
     expect(publish).toHaveBeenCalledTimes(1)
     expect(publish.mock.calls[0][0].state).toBe(late ? 'error' : 'started')
+  })
+  it('does not let an ordinary start completion commit a proxy boot or release its lock', async () => {
+    await db.query("UPDATE box SET state='unknown',pending=true")
+    await boot()
+    const [box] = await db.query('SELECT * FROM box')
+    const repository = { findOne: jest.fn().mockResolvedValue(box), update: jest.fn() }
+    const locks = { unlock: jest.fn().mockResolvedValue(undefined) }
+    const receiver = new JobStateHandlerService(
+      repository as never,
+      locks as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      work,
+    )
+    await receiver.handleJobCompletion(
+      new Job({
+        id: randomUUID(),
+        type: JobType.START_BOX,
+        status: JobStatus.COMPLETED,
+        resourceType: ResourceType.BOX,
+        resourceId: box.id,
+        runnerId: target.runnerId,
+      }),
+    )
+    expect(repository.update).not.toHaveBeenCalled()
+    expect(locks.unlock).not.toHaveBeenCalled()
+  })
+
+  it('authorizes a bound restart on a new replica while credential writes are paused', async () => {
+    const ticket = await work.reserveUpdate(requested, { proxy: 'office' }, direct)
+    const grant = await work.authorize(ticket, token)
+    assert(grant.route && typeof grant.route === 'object')
+    await work.confirm(ticket, token, {
+      ...direct,
+      binding: grant.route.binding,
+      attempt: ticket.attempt,
+      policy: grant.policy,
+    })
+    await db.query(`UPDATE box SET "desiredState"='stopped'`)
+    const stop = await work.authorize(ticket, token)
+    await work.stopped(ticket, token, { box_id: ticket.boxId, owner: stop.owner, outcome: 'stopped' })
+    await db.query('UPDATE outbound_proxy_key SET active=false WHERE active')
+    try {
+      await new ProxyRegistryStore(db, cipher).onModuleInit()
+      const next = replica()
+      await db.query(`UPDATE box SET "desiredState"='started'`)
+      const [stopped] = await db.query('SELECT * FROM box')
+      await next.ownsLifecycle(stopped)
+      const retry = await next.poll(target.runnerId, token)
+      assert(retry)
+      const restart = await next.authorize(retry, token)
+      expect(restart).toMatchObject({
+        operation: 'boot',
+        previous: ticket.attempt,
+        route: {
+          binding: { registration_id: grant.route.binding.registration_id },
+          credential: registration.credential,
+        },
+      })
+      expect(await db.query('SELECT id FROM outbound_proxy_key WHERE active')).toEqual([])
+    } finally {
+      await db.query("UPDATE outbound_proxy_key SET active=true WHERE id='a'")
+    }
+  })
+
+  it('verifies spontaneous shutdown on the assigned boot before permitting a restart', async () => {
+    const ticket = await work.reserveUpdate(requested, { proxy: 'office' }, direct)
+    const grant = await work.authorize(ticket, token)
+    assert(grant.route && typeof grant.route === 'object')
+    const proof = { ...direct, binding: grant.route.binding, attempt: ticket.attempt, policy: grant.policy }
+    await work.confirm(ticket, token, proof)
+    const service: BoxService = Object.assign(Object.create(BoxService.prototype), { proxyBoots: work })
+    const [snapshot] = await db.query('SELECT * FROM box')
+    await service.updateState(target.boxId, BoxState.STOPPED, false, undefined, undefined, snapshot)
+    expect(await db.query('SELECT state FROM box')).toEqual([{ state: 'started' }])
+    expect(await replica().poll(target.runnerId, token)).toEqual(ticket)
+    const check = await replica().authorize(ticket, token)
+    expect(check.operation).toBe('verify_exit')
+    const receipt = { box_id: target.boxId, owner: check.owner, outcome: 'exited' }
+    await expect(work.stopped(ticket, token, { ...receipt, owner: null })).rejects.toMatchObject({ status: 409 })
+    await replica().stopped(ticket, token, receipt)
+    expect(await db.query('SELECT state FROM box')).toEqual([{ state: 'stopped' }])
+    await db.query('UPDATE box SET "desiredState"=\'started\'')
+    const [stopped] = await db.query('SELECT * FROM box')
+    await work.ownsLifecycle(stopped)
+    expect(await work.poll(target.runnerId, token)).toMatchObject({
+      attempt: expect.not.stringMatching(ticket.attempt),
+    })
+    await expect(work.stopped(ticket, token, receipt)).rejects.toMatchObject({ status: 409 })
+  })
+
+  it('keeps the pin until a stop receipt matches a destruction request', async () => {
+    await db.query("UPDATE box SET state='unknown',pending=true")
+    const ticket = await boot()
+    const grant = await work.authorize(ticket, token)
+    assert(grant.route && typeof grant.route === 'object')
+    const proof = {
+      attempt: ticket.attempt,
+      binding: grant.route.binding,
+      policy: { ...direct.policy, udp: 'blocked' },
+      proxy_udp: null,
+      recovery_gate: { ...grant.gate, closed: true, sealed: false, unbind_pending: false },
+    }
+    await work.confirm(ticket, token, proof)
+    await work.confirm(ticket, token, { ...proof, recovery_gate: { ...proof.recovery_gate, closed: false } })
+    await db.query(`UPDATE box SET "desiredState"='destroyed',pending=true`)
+    expect(await replica().poll(target.runnerId, token)).toEqual(ticket)
+    const runner = {
+      findOneOrFail: jest.fn().mockResolvedValue({ id: target.runnerId, state: RunnerState.READY, apiVersion: '2' }),
+    }
+    const adapter = { boxInfo: jest.fn().mockResolvedValue({ state: 'started' }), destroyBox: jest.fn() }
+    const action = new BoxDestroyAction(
+      runner as never,
+      { create: async () => adapter } as never,
+      {} as never,
+      {} as never,
+      work,
+    )
+    jest.spyOn(action as any, 'updateBoxState').mockResolvedValue(undefined)
+    await action.run((await db.query('SELECT * FROM box'))[0], {} as never)
+    expect(adapter.destroyBox).not.toHaveBeenCalled()
+    const stop = await work.authorize(ticket, token)
+    expect(stop.operation).toBe('stop')
+    const stopped = { box_id: target.boxId, owner: stop.owner, outcome: 'stopped' }
+    await expect(work.stopped(ticket, token, { ...stopped, owner: null })).rejects.toMatchObject({ status: 409 })
+    expect(await rows()).toHaveLength(1)
+    await replica().stopped(ticket, token, stopped)
+    expect(await db.query('SELECT state,"desiredState",pending FROM box')).toEqual([
+      { state: 'stopped', desiredState: 'destroyed', pending: true },
+    ])
+    expect(await rows()).toHaveLength(1)
+    expect(await work.poll(target.runnerId, token)).toBeUndefined()
+    await action.run((await db.query('SELECT * FROM box'))[0], {} as never)
+    expect(adapter.destroyBox).toHaveBeenCalledTimes(1)
   })
   it('preserves dual-stack rules and UDP when a switch races a rule replacement', async () => {
     await registry.create(target.organizationId, proxyCreate({ name: 'backup', url: 'https://backup.example.org' }))
