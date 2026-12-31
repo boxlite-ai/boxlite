@@ -254,6 +254,16 @@ func (r *Runtime) Create(ctx context.Context, image string, opts ...BoxOption) (
 // plane's unique box id, so a replayed CREATE_BOX re-adopts the orphan.
 // Force-removing only the created case on cancel is a tracked follow-up.
 func (r *Runtime) GetOrCreate(ctx context.Context, image string, opts ...BoxOption) (*Box, bool, error) {
+	return r.getOrCreate(ctx, image, opts, func(cOpts *C.CBoxliteOptions, h cgo.Handle, cerr *C.CBoxliteError) C.enum_BoxliteErrorCode {
+		return C.boxlite_get_or_create_box(r.handle, cOpts, C.cbGetOrCreateBox(), handleToPtr(h), cerr)
+	})
+}
+
+// getOrCreateSubmit hands built options to a native get-or-create entry.
+// The entry consumes the options only when it accepts them.
+type getOrCreateSubmit func(options *C.CBoxliteOptions, handle cgo.Handle, cerr *C.CBoxliteError) C.enum_BoxliteErrorCode
+
+func (r *Runtime) getOrCreate(ctx context.Context, image string, opts []BoxOption, submit getOrCreateSubmit) (*Box, bool, error) {
 	r.ensureDrainRunning()
 
 	cfg := &boxConfig{}
@@ -270,10 +280,10 @@ func (r *Runtime) GetOrCreate(ctx context.Context, image string, opts ...BoxOpti
 	h := registerHandleForDispatch(cgo.NewHandle(ch))
 
 	var cerr C.CBoxliteError
-	code := C.boxlite_get_or_create_box(r.handle, cOpts, C.cbGetOrCreateBox(), handleToPtr(h), &cerr)
+	code := submit(cOpts, h, &cerr)
 	if code != C.Ok {
 		deleteHandleForDispatch(h)
-		// boxlite_get_or_create_box consumes opts on success but not on synchronous failure.
+		// The native entry consumes opts on success but not on synchronous failure.
 		C.boxlite_options_free(cOpts)
 		return nil, false, freeError(&cerr)
 	}

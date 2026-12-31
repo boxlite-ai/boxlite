@@ -144,7 +144,13 @@ import { copyEntity } from '../../common/utils/entity-copy.util'
 import { Region } from '../../region/entities/region.entity'
 import { BoxActivityService } from './box-activity.service'
 import { BoxCreationQuotaService } from './box-creation-quota.service'
-import { assertWithinPerBoxLimits, PerBoxLimits } from './per-box-limits'
+import {
+  assertWithinPerBoxLimits,
+  PerBoxLimits,
+  requestedNetworkRateLimit,
+  resolveCreatedNetworkRateLimit,
+} from './per-box-limits'
+import { effectiveNetworkRateLimit, hasEffectiveNetworkRateLimit } from '../utils/network-rate-limit.util'
 import { OrganizationBoxLimitsService } from '../../organization/services/organization-box-limits.service'
 import { requiresFreshBox } from '../utils/warm-pool-eligibility.util'
 import { reserveBoxSecretTransfer } from './box-secret-cleanup.service'
@@ -367,6 +373,7 @@ export class BoxService {
       ...(box.requiresVolumeMountOptions || requiresVolumeMountOptions(box.volumes)
         ? { requiredCapability: VOLUME_MOUNT_OPTIONS_CAPABILITY }
         : {}),
+      ...(hasEffectiveNetworkRateLimit(box) && { requiresNetworkRateLimit: true }),
     })
     box.runnerId = runner.id
     otelTrace.getActiveSpan()?.setAttribute('box.runner_id', runner.id)
@@ -460,6 +467,14 @@ export class BoxService {
     box.mem = warmPoolItem.mem
     box.memoryMib = warmPoolItem.mem * 1024
     box.disk = warmPoolItem.disk
+    // A pool Box belongs to no organization, so it boots with the platform
+    // policy. It can only be claimed by a request that resolves the same one.
+    box.networkRateLimit =
+      resolveCreatedNetworkRateLimit(
+        undefined,
+        box.outboundEnabled,
+        this.organizationBoxLimits.configuredNetworkLimits(),
+      ) ?? null
 
     box.pending = true
 
@@ -525,6 +540,12 @@ export class BoxService {
       // Check size before dispatch. Only the Box count can wait until startup.
       if (limitsResult.status === 'rejected') throw limitsResult.reason
       assertWithinPerBoxLimits(cpu, mem, disk, limitsResult.value)
+      // Refused here, before any warm claim, insert or dispatch.
+      const networkRateLimit = resolveCreatedNetworkRateLimit(
+        createBoxDto.networkRateLimit,
+        outboundEnabled,
+        limitsResult.value,
+      )
       this.organizationService.assertOrganizationIsNotSuspended(organization)
 
       const entries = createBoxDto.secrets ?? []
@@ -608,6 +629,7 @@ export class BoxService {
         if (!skipWarmPool) {
           const warmPoolBox = await this.warmPoolService.fetchWarmPoolBox({
             ...(extended && { outbound: createBoxDto }),
+            networkRateLimit: effectiveNetworkRateLimit(networkRateLimit),
             organizationId: organization.id,
             image,
             target: region.id,
@@ -685,6 +707,7 @@ export class BoxService {
       // default decides.
       box.outboundEnabled = outboundEnabled
       box.outboundDenyNet = stored
+      box.networkRateLimit = networkRateLimit ?? null
 
       if (createBoxDto.outboundAllowNet !== undefined) {
         box.outboundAllowNet = allows
@@ -833,6 +856,14 @@ export class BoxService {
       organizationId: organization.id,
       createdAt: now,
       ...(speculative ? { creationAdmission: BoxCreationAdmission.ADMITTED, creationAdmissionUpdatedAt: now } : {}),
+      // The claim records what this caller asked for; the running Box keeps
+      // the policy it started with, which the pool match proved identical.
+      ...(warmPoolBox.networkRateLimit && {
+        networkRateLimit: {
+          requested: requestedNetworkRateLimit(createBoxDto.networkRateLimit),
+          effective: warmPoolBox.networkRateLimit.effective,
+        },
+      }),
     }
 
     const lifecyclePolicy = this.resolveLifecyclePolicy({

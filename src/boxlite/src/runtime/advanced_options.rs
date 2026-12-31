@@ -708,7 +708,8 @@ impl NetworkRateLimit {
     // size = floor(kbps * 125 / 10); this is the largest kbps that fits.
     pub(crate) const MAX_KBPS: u64 = 368_934_881_474_191;
 
-    pub(crate) fn validate(&self) -> boxlite_shared::errors::BoxliteResult<()> {
+    /// Reject caps that cannot be represented by the network backend.
+    pub fn validate(&self) -> boxlite_shared::errors::BoxliteResult<()> {
         for (field, kbps) in [("tx_kbps", self.tx_kbps), ("rx_kbps", self.rx_kbps)] {
             if let Some(kbps) = kbps
                 && kbps > Self::MAX_KBPS
@@ -734,11 +735,16 @@ impl NetworkRateLimit {
 
     /// Positive bandwidth only, so semantically equal limits compare equal and
     /// a response never echoes an explicit `0`.
-    pub fn normalized(&self) -> Self {
+    pub(crate) fn normalized(&self) -> Self {
         Self {
             tx_kbps: self.tx_kbps.filter(|&kbps| kbps > 0),
             rx_kbps: self.rx_kbps.filter(|&kbps| kbps > 0),
         }
+    }
+
+    /// Omit unlimited directions from responses, including a fully unlimited policy.
+    pub fn applied(&self) -> Option<Self> {
+        (!self.is_unlimited()).then(|| self.normalized())
     }
 }
 

@@ -454,8 +454,15 @@ for a 15-minute idle timer or `WithAutoStopInterval(0)` to disable it explicitly
       Add: []string{"NET_ADMIN"},
       Drop: []string{"NET_RAW"},
   }); err != nil { log.Fatal(err) }
+  // Bandwidth caps in kilobits/sec from the box's point of view (TxKbps = what the box
+  // sends, RxKbps = what reaches it). 0 leaves a direction unset: uncapped on a local
+  // runtime, the organization's limit on a hosted server, which rejects a higher cap.
+  if err := advanced.SetNetworkRateLimit(boxlite.NetworkRateLimit{TxKbps: 20_000, RxKbps: 200_000}); err != nil { log.Fatal(err) }
   box, err := runtime.Create(ctx, "alpine:latest", boxlite.WithAdvancedOptions(advanced))
   ```
+
+  `BoxInfo.NetworkRateLimit` (from `Box.Info` or `Runtime.GetInfo`) is a `*NetworkRateLimit`
+  holding the caps actually applied (`nil` when the box is uncapped).
 
 Port publication is local-only. Remote runtimes reject it with guidance to use
 the existing network tunnel API. Each tunnel handle is one-shot.

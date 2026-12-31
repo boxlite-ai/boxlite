@@ -59,6 +59,8 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -158,11 +160,30 @@ class ContainerCapabilities(BaseModel):
         return capabilities
 
 
+class NetworkRateLimit(BaseModel):
+    """Bandwidth caps from the box's point of view: `tx` is what the box
+    sends, `rx` is what reaches it. Only the two public fields exist; burst,
+    packet-rate and connection limits are platform policy and are refused."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tx_kbps: Optional[int] = Field(default=None, ge=0)
+    rx_kbps: Optional[int] = Field(default=None, ge=0)
+
+    def applied_fields(self) -> dict[str, int]:
+        return {
+            field: value
+            for field in ("tx_kbps", "rx_kbps")
+            if (value := getattr(self, field) or 0) > 0
+        }
+
+
 class CreateBoxAdvancedOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     capabilities: Optional[ContainerCapabilities] = None
     privileged: bool = False
+    network_rate_limit: Optional[NetworkRateLimit] = None
 
 
 class CreateBoxRequest(BaseModel):
@@ -382,6 +403,13 @@ def box_info_to_dict(info) -> dict:
         box["exit_code"] = info.state.exit_code
     if info.privileged is not None:
         box["privileged"] = info.privileged
+    if info.network_rate_limit is not None:
+        applied = NetworkRateLimit(
+            tx_kbps=info.network_rate_limit.tx_kbps,
+            rx_kbps=info.network_rate_limit.rx_kbps,
+        ).applied_fields()
+        if applied:
+            box["network_rate_limit"] = applied
     return box
 
 
@@ -413,6 +441,12 @@ def build_box_options(req: CreateBoxRequest) -> boxlite.BoxOptions:
     if req.user is not None:
         kwargs["user"] = req.user
     if req.advanced is not None:
+        rate_limit = req.advanced.network_rate_limit
+        if rate_limit is not None and rate_limit.applied_fields():
+            if req.network is not None and req.network.mode == "disabled":
+                raise ValueError(
+                    'advanced.network_rate_limit requires network.mode="enabled"'
+                )
         kwargs["advanced"] = boxlite.AdvancedBoxOptions(
             privileged=req.advanced.privileged,
             capabilities=boxlite.ContainerCapabilities(
@@ -420,6 +454,11 @@ def build_box_options(req: CreateBoxRequest) -> boxlite.BoxOptions:
                 drop=req.advanced.capabilities.drop,
             )
             if req.advanced.capabilities is not None
+            else None,
+            network_rate_limit=boxlite.NetworkRateLimit(
+                **rate_limit.applied_fields()
+            )
+            if rate_limit is not None
             else None,
         )
     if req.secrets:
@@ -680,6 +719,12 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_handler(request: Request, err: RequestValidationError):
+    if any(e["loc"][:3] == ("body", "advanced", "network_rate_limit") for e in err.errors()):
+        return error_response(400, "Invalid advanced.network_rate_limit", "invalid_request_error", "invalid_argument")
+    return await request_validation_exception_handler(request, err)
 
 @app.exception_handler(RuntimeError)
 async def runtime_error_handler(request: Request, err: RuntimeError):

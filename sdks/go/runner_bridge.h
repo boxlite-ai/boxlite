@@ -14,6 +14,7 @@ typedef struct CNetworkPolicy {
 
 enum BoxliteErrorCode boxlite_internal_runner_start(CBoxHandle *, uint8_t, uint32_t, CBoxStartBoxCb, void *, CBoxliteError *);
 enum BoxliteErrorCode boxlite_internal_runner_create(CBoxliteRuntime *, CBoxliteOptions *, const char *, const CNetworkPolicy *, CBoxCreateBoxCb, void *, CBoxliteError *);
+enum BoxliteErrorCode boxlite_internal_runner_get_or_create(CBoxliteRuntime *, CBoxliteOptions *, const CNetworkPolicy *, CBoxGetOrCreateBoxCb, void *, CBoxliteError *);
 enum BoxliteErrorCode boxlite_internal_runner_restore(CBoxliteRuntime *, const char *, const char *, const char *, const CNetworkPolicy *, CRuntimeImportCb, void *, CBoxliteError *);
 bool boxlite_internal_runner_matches_restore(CBoxHandle *, const char *);
 #endif

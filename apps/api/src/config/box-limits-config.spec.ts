@@ -68,6 +68,12 @@ describe('per-Box network limit configuration', () => {
     },
   )
 
+  it.each([
+    ['BOX_DEFAULT_MAX_NET_RX_KBPS', 368_934_881_474_191],
+    ['BOX_DEFAULT_MAX_NET_TX_PPS', 4_611_686_018_427_387],
+  ] as const)('rejects %s beyond the native bucket size', (key, max) => {
+    expect(() => boxLimitsConfig({ [key]: String(max + 1) })).toThrow(key)
+  })
   it.each(['false', '1', 'TRUE', ''])('keeps Phase 2 off for %j', (value) => {
     expect(boxLimitsConfig({ BOX_NETWORK_PHASE2_ENABLED: value }).networkPhase2Enabled).toBe(false)
   })

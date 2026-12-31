@@ -213,7 +213,7 @@ Configuration options for creating a box.
 | `network` | `NetworkSpec` | Outbound enabled, inbound disabled | Structured network configuration |
 | `ports` | `JsPortSpec[]` | `[]` | Local TCP port mappings; omit `hostPort` for automatic allocation |
 | `secrets` | `Secret[]` | `[]` | Secrets rendered into configured headers of outbound HTTPS requests |
-| `advanced` | `AdvancedBoxOptions` | `{}` | Expert-only options, including `vmm` (`BoxVmm`: `"libkrun" \| "native"`, local runtime only), `privileged`, and `capabilities` |
+| `advanced` | `AdvancedBoxOptions` | `{}` | Expert-only options, including `vmm` (`BoxVmm`: `"libkrun" \| "native"`, local runtime only), `privileged`, `capabilities`, and `networkRateLimit` (`{ txKbps?, rxKbps? }` in kbps; `0` or omitted leaves a direction to the server) |
 | `autoDelete` | `number` | - | `0` keeps the box after stop; above `0`, a remote runtime deletes it that many seconds after stop and a local runtime at stop. Unset keeps the runtime's default: `autoRemove` locally, the server's policy on a remote runtime |
 | `autoStop` | `number` | - | Idle seconds. Omission uses the server default, off in Cloud. Set `900` for 15 minutes or `0` to disable. |
 | `autoRemove` | `boolean` | `false` | Deprecated: use `autoDelete`. Auto cleanup when stopped |
@@ -413,6 +413,7 @@ Metadata about a box.
 | `cpus` | `number` | Allocated CPU count |
 | `memoryMib` | `number` | Allocated memory in MiB |
 | `vmm` | `string \| undefined` | VMM running this box (`"libkrun"` or `"native"`) locally, or `undefined` over REST |
+| `networkRateLimit` | `{ txKbps?: number, rxKbps?: number } \| undefined` | Bandwidth caps applied to the box; `undefined` when uncapped or not reported |
 | `network` | `JsNetworkInfo \| null` | Current network configuration and resolved local publications |
 
 ```typescript

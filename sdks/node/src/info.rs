@@ -273,6 +273,10 @@ pub struct JsBoxInfo {
     /// Network configuration and resolved local publications, when available.
     pub network: Either<JsNetworkInfo, Null>,
 
+    /// Bandwidth caps applied to the box, when it is capped and the producer
+    /// reports caps.
+    pub network_rate_limit: Option<crate::advanced_options::JsNetworkRateLimit>,
+
     /// Idle time in seconds before AutoStop; 0 disables it.
     #[napi(js_name = "autoStop")]
     pub auto_stop: u32,
@@ -317,6 +321,7 @@ impl From<BoxInfo> for JsBoxInfo {
                 Some(network) => Either::A(JsNetworkInfo::from(network)),
                 None => Either::B(Null),
             },
+            network_rate_limit: info.network_rate_limit.map(Into::into),
             auto_stop: info.auto_stop,
             auto_delete: info.auto_delete,
             auto_resume: info.auto_resume,
@@ -355,6 +360,7 @@ mod tests {
             privileged: None,
             vmm: None,
             network,
+            network_rate_limit: None,
             labels: HashMap::new(),
             auto_stop: 0,
             auto_delete: 0,
@@ -487,6 +493,30 @@ mod tests {
             Some("1970-01-01T00:00:02+00:00")
         );
         assert!(JsBoxInfo::from(core_info(None)).last_activity_at.is_none());
+    }
+
+    /// Only a capped box carries the object; its uncapped directions are
+    /// `undefined` rather than `0`.
+    #[test]
+    fn box_info_conversion_exposes_the_network_rate_limit() {
+        use boxlite::runtime::advanced_options::NetworkRateLimit;
+
+        assert!(
+            JsBoxInfo::from(core_info(None))
+                .network_rate_limit
+                .is_none()
+        );
+
+        let mut info = core_info(None);
+        info.network_rate_limit = Some(NetworkRateLimit {
+            tx_kbps: Some(20_000),
+            rx_kbps: None,
+        });
+        let limit = JsBoxInfo::from(info)
+            .network_rate_limit
+            .expect("capped box");
+        assert_eq!(limit.tx_kbps, Some(20_000.0));
+        assert_eq!(limit.rx_kbps, None);
     }
 
     #[test]

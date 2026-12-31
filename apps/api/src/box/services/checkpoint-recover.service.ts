@@ -29,7 +29,7 @@ import {
 import { memoryGiBOf, memoryMibOf } from '../utils/memory-allocation'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import { Runner } from '../entities/runner.entity'
-import { Checkpoint } from '../entities/checkpoint.entity'
+import { Checkpoint, CheckpointEnvironment } from '../entities/checkpoint.entity'
 import { CheckpointOperation } from '../entities/checkpoint-operation.entity'
 import { Job } from '../entities/job.entity'
 import { JobType } from '../enums/job-type.enum'
@@ -37,7 +37,9 @@ import { ResourceType } from '../enums/resource-type.enum'
 import { RunnerState } from '../enums/runner-state.enum'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
-import { assertWithinPerBoxLimits } from './per-box-limits'
+import { assertWithinPerBoxLimits, resolveRestoredNetworkRateLimit } from './per-box-limits'
+import type { BoxNetworkRateLimit } from './per-box-limits'
+import { networkRateLimitJobFields, supportsNetworkRateLimit } from '../utils/network-rate-limit.util'
 import { JobService } from './job.service'
 import { CheckpointService } from './checkpoint.service'
 import { BoxRepository } from '../repositories/box.repository'
@@ -50,7 +52,18 @@ import { JobConflictError } from '../errors/job-conflict.error'
 function boxEnvironment(checkpoint: Checkpoint) {
   const environment = { ...checkpoint.environment }
   delete environment.outboundProxy
+  // Snapshots describe, not configure: the policy is derived again below.
+  delete environment.networkRateLimitRequested
   return environment
+}
+
+type NetworkInputs = Pick<CheckpointEnvironment, 'outboundEnabled' | 'networkRateLimitRequested'>
+
+function sameNetworkInputs(a: NetworkInputs, b: NetworkInputs): boolean {
+  return (
+    a.outboundEnabled === b.outboundEnabled &&
+    JSON.stringify(a.networkRateLimitRequested ?? null) === JSON.stringify(b.networkRateLimitRequested ?? null)
+  )
 }
 
 @Injectable()
@@ -76,7 +89,7 @@ export class CheckpointRecoverService {
   ): Promise<Box> {
     if (name !== undefined && (!name || name.length > 128 || name.includes('\0')))
       throw new BadRequestException('Invalid box name')
-    const selected = await this.admit(organization, checkpointKey)
+    const { checkpoint: selected, networkRateLimit } = await this.admit(organization, checkpointKey)
     const maxCreatedBoxes = typeof creationLimit === 'function' ? await creationLimit() : creationLimit
     const runner = await this.runners.getRandomAvailableRunner({
       regions: [selected.environment.region],
@@ -84,6 +97,7 @@ export class CheckpointRecoverService {
       requiresPrivileged: selected.environment.privileged,
       ...placement(selected.environment),
       ...(selected.environment.outboundProxy ? { requiredCapability: PROXY_CAPABILITY } : {}),
+      ...(networkRateLimit && { requiresNetworkRateLimit: true }),
       ...(selected.kind === 'full'
         ? {
             requiredCapability: 'memory_checkpoint',
@@ -99,6 +113,8 @@ export class CheckpointRecoverService {
       memoryMib: memoryMibOf(selected.environment),
       organizationId: organization.id,
       runnerId: runner.id,
+      // One frozen result schedules the Runner, is persisted and builds the import job.
+      networkRateLimit: networkRateLimit ?? null,
       state: BoxState.RESTORING,
       desiredState: BoxDesiredState.STARTED,
       pending: true,
@@ -121,11 +137,16 @@ export class CheckpointRecoverService {
             throw new ConflictException('Checkpoint is not ready')
           }
           checkpoint = currentCheckpoint
+          // The Runner was picked for one policy. A snapshot that was replaced
+          // since would restore under another, so nothing is scheduled.
+          if (!sameNetworkInputs(checkpoint.environment, selected.environment)) {
+            throw new ConflictException('Checkpoint changed during recovery')
+          }
           const currentRunner = await manager.findOne(Runner, {
             where: { id: runner.id },
             lock: { mode: 'pessimistic_read' },
           })
-          this.assertRunner(currentRunner, checkpoint)
+          this.assertRunner(currentRunner, checkpoint, networkRateLimit)
         },
         async (manager) => {
           job = await this.schedule(manager, checkpoint, box, manager.create(BoxCheckpointState, { boxId: box.id }))
@@ -152,7 +173,10 @@ export class CheckpointRecoverService {
     }
   }
 
-  private async admit(organization: Organization, key: string): Promise<Checkpoint> {
+  private async admit(
+    organization: Organization,
+    key: string,
+  ): Promise<{ checkpoint: Checkpoint; networkRateLimit: BoxNetworkRateLimit | undefined }> {
     this.checkpoints.assertEnabled()
     this.organizations.assertOrganizationIsNotSuspended(organization)
     const checkpoint = await this.checkpoints.get(organization.id, key)
@@ -168,8 +192,15 @@ export class CheckpointRecoverService {
       checkpoint.environment.disk,
       limits,
     )
+    // Only the caller's own bandwidth survives a snapshot; bursts and Phase 2
+    // values follow the policy of today. A lowered ceiling caps this restore.
+    const networkRateLimit = resolveRestoredNetworkRateLimit(
+      checkpoint.environment.networkRateLimitRequested,
+      checkpoint.environment.outboundEnabled,
+      limits,
+    )
     await this.images.assert(organization, upstreamRefOf(checkpoint.environment.image))
-    return checkpoint
+    return { checkpoint, networkRateLimit }
   }
 
   private assertCheckpointMetadata(checkpoint: Checkpoint): void {
@@ -183,11 +214,16 @@ export class CheckpointRecoverService {
     }
   }
 
-  private assertRunner(runner: Runner | null, checkpoint: Checkpoint): asserts runner is Runner {
+  private assertRunner(
+    runner: Runner | null,
+    checkpoint: Checkpoint,
+    networkRateLimit: BoxNetworkRateLimit | undefined,
+  ): asserts runner is Runner {
     const env = checkpoint.environment
     if (
       !runner ||
       (env.outboundProxy && (checkpoint.kind !== 'disk' || !readyForProxy(runner))) ||
+      (networkRateLimit && !supportsNetworkRateLimit(runner)) ||
       runner.state !== RunnerState.READY ||
       runner.apiVersion !== '2' ||
       (requiresExtendedOutbound(env) && !supportsExtendedOutbound(runner, env)) ||
@@ -236,6 +272,7 @@ export class CheckpointRecoverService {
     })
     const job = await this.jobs.createJob(manager, JobType.IMPORT_CHECKPOINT, box.runnerId!, ResourceType.BOX, box.id, {
       ...outboundJobFields(checkpoint.environment),
+      ...networkRateLimitJobFields(box.networkRateLimit?.effective),
       operationId: operation.id,
       targetSequence: operation.sequence,
       targetBoxId: box.id,

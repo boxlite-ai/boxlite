@@ -285,3 +285,40 @@ describe('BoxLite container process options mapper', () => {
     expect(JSON.parse(JSON.stringify(response))).not.toHaveProperty('exit_code')
   })
 })
+
+describe('BoxLite network rate limit projection', () => {
+  const row = () => {
+    const box = new Box('us', 'shaped')
+    box.id = 'box-1'
+    box.outboundEnabled = true
+    return box
+  }
+
+  it('reports only the positive bandwidth of the enforced policy', () => {
+    const box = row()
+    box.networkRateLimit = {
+      requested: { txKbps: 50_000 },
+      effective: {
+        txKbps: 20_000,
+        rxKbps: 200_000,
+        txBurstBytes: 5_242_880,
+        txPps: 15_000,
+        maxNewCps: 100,
+        cpsBurst: 64,
+      },
+    }
+    const response = boxToBoxResponse(BoxDto.fromBox(box))
+    expect(response.network_rate_limit).toEqual({ tx_kbps: 20_000, rx_kbps: 200_000 })
+    expect(Object.keys(response.network_rate_limit ?? {})).toEqual(['tx_kbps', 'rx_kbps'])
+  })
+
+  it.each([null, { requested: { txKbps: 50_000 }, effective: {} }])(
+    'omits the field for a Box without shaping (%j)',
+    (stored) => {
+      const box = row()
+      box.networkRateLimit = stored
+      const response = boxToBoxResponse(BoxDto.fromBox(box))
+      expect(JSON.parse(JSON.stringify(response))).not.toHaveProperty('network_rate_limit')
+    },
+  )
+})

@@ -416,6 +416,39 @@ impl<S> crate::CreateBoxOptions<S> {
         Ok(())
     }
 
+    /// A named box may only be reused when every direction the caller caps is
+    /// capped at the same rate on the existing box. Directions the caller
+    /// leaves open are not compared: a server is free to apply its own limit
+    /// there, and a cloud server does so by default.
+    fn verify_network_rate_limit_reuse(
+        &self,
+        name: &str,
+        response: &BoxResponse,
+    ) -> BoxliteResult<()> {
+        let requested = self.advanced.network_rate_limit.applied();
+        let Some(requested) = requested else {
+            return Ok(());
+        };
+        let actual = response
+            .network_rate_limit
+            .and_then(|limit| limit.applied());
+        let differs = |requested: Option<u64>, actual: Option<u64>| {
+            requested.is_some_and(|requested| actual != Some(requested))
+        };
+        let mismatch = actual.is_none_or(|actual| {
+            differs(requested.tx_kbps, actual.tx_kbps) || differs(requested.rx_kbps, actual.rx_kbps)
+        });
+        if mismatch {
+            return Err(BoxliteError::Unsupported(format!(
+                "cannot reuse box {name:?}: the server reported network_rate_limit={:?}, \
+                 which does not satisfy the requested {:?}; use a different name or \
+                 recreate the box",
+                response.network_rate_limit, self.advanced.network_rate_limit
+            )));
+        }
+        Ok(())
+    }
+
     /// The remote sibling of [`BoxOptions::sanitize`]: check these options
     /// against what a REST server accepts from a client, before any network I/O.
     ///
@@ -454,11 +487,14 @@ impl<S> crate::CreateBoxOptions<S> {
             ));
         }
 
-        if !self.advanced.network_rate_limit.is_unlimited() {
-            return Err(BoxliteError::Unsupported(
-                "network rate limits (advanced.network_rate_limit) are enforced by the \
-                 local gvproxy bridge and are local-only for remote runtimes; the remote \
-                 server owns its own network policy."
+        let rate_limit = &self.advanced.network_rate_limit;
+        rate_limit.validate()?;
+        if matches!(self.network, crate::runtime::options::NetworkSpec::Disabled)
+            && !rate_limit.is_unlimited()
+        {
+            return Err(BoxliteError::InvalidArgument(
+                "advanced.network_rate_limit requires network.outbound.mode=\"enabled\" — \
+                 there is no interface to shape when the network is disabled"
                     .to_string(),
             ));
         }
@@ -652,6 +688,7 @@ impl RuntimeBackend for RestRuntime {
                 )));
             }
             options.verify_outbound_reuse(box_name, &response)?;
+            options.verify_network_rate_limit_reuse(box_name, &response)?;
             let info = response.to_box_info()?;
             let actual = info.privileged.ok_or_else(|| {
                 BoxliteError::Unsupported(format!(
@@ -3063,57 +3100,181 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_rejects_network_rate_limit_in_rest_mode() {
-        let options = BoxliteRestOptions::new("http://localhost:1");
-        let runtime = RestRuntime::new(&options).expect("failed to create REST runtime");
-        let mut advanced = crate::runtime::advanced_options::AdvancedBoxOptions::default();
-        advanced.network_rate_limit = crate::runtime::advanced_options::NetworkRateLimit {
+    async fn create_forwards_network_rate_limit_in_rest_mode() {
+        use crate::runtime::advanced_options::{AdvancedBoxOptions, NetworkRateLimit};
+
+        let (port, server) = exchange_server(vec![(200, BOX_RESPONSE)]).await;
+        let runtime =
+            RestRuntime::new(&BoxliteRestOptions::new(format!("http://127.0.0.1:{port}")))
+                .expect("failed to create REST runtime");
+        let mut advanced = AdvancedBoxOptions::default();
+        advanced.network_rate_limit = NetworkRateLimit {
             tx_kbps: Some(10_000),
-            rx_kbps: None,
-        };
-        let box_options = BoxOptions {
-            advanced,
-            ..Default::default()
+            rx_kbps: Some(20_000),
         };
 
-        let error = RuntimeBackend::create(&runtime, box_options.into_entries(), None)
-            .await
-            .err()
-            .expect("REST network rate limits must be rejected before network I/O");
+        RuntimeBackend::create(
+            &runtime,
+            BoxOptions {
+                advanced,
+                ..Default::default()
+            }
+            .into_entries(),
+            None,
+        )
+        .await
+        .expect("REST create must forward bandwidth caps");
 
-        assert!(matches!(error, BoxliteError::Unsupported(_)));
-        assert!(error.to_string().contains("local-only"));
+        let requests = server.await.unwrap();
+        assert_eq!(
+            json_body(&requests[0].1)["advanced"],
+            serde_json::json!({"network_rate_limit": {"tx_kbps": 10_000, "rx_kbps": 20_000}})
+        );
     }
 
-    /// A zero is the documented way to spell "no cap", so it must reach the same
-    /// point an absent cap does instead of tripping the remote refusal.
-    ///
-    /// The create still fails — nothing is listening on port 1 — but it has to
-    /// fail on the transport, not on `sanitize_remote`, which is what
-    /// distinguishes a zero from a real limit.
+    /// A cap the bridge cannot represent, or one on a box without a network,
+    /// is refused before any I/O. A `0` is the documented way to spell "no
+    /// cap", so it passes admission and fails later, on the unreachable server.
     #[tokio::test]
-    async fn zero_network_rate_limit_passes_the_remote_refusal() {
-        let options = BoxliteRestOptions::new("http://localhost:1");
-        let runtime = RestRuntime::new(&options).expect("failed to create REST runtime");
-        let mut advanced = crate::runtime::advanced_options::AdvancedBoxOptions::default();
-        advanced.network_rate_limit = crate::runtime::advanced_options::NetworkRateLimit {
+    async fn create_validates_network_rate_limit_before_remote_io() {
+        use crate::runtime::advanced_options::{AdvancedBoxOptions, NetworkRateLimit};
+        use crate::runtime::options::NetworkSpec;
+
+        let runtime = RestRuntime::new(&BoxliteRestOptions::new("http://localhost:1")).unwrap();
+
+        let mut over_bridge_ceiling = AdvancedBoxOptions::default();
+        over_bridge_ceiling.network_rate_limit = NetworkRateLimit {
+            tx_kbps: Some(NetworkRateLimit::MAX_KBPS + 1),
+            ..Default::default()
+        };
+        let error = RuntimeBackend::create(
+            &runtime,
+            BoxOptions {
+                advanced: over_bridge_ceiling,
+                ..Default::default()
+            }
+            .into_entries(),
+            None,
+        )
+        .await
+        .err()
+        .expect("a cap above the bridge ceiling must fail before network I/O");
+        assert!(
+            matches!(error, BoxliteError::InvalidArgument(_)),
+            "{error:?}"
+        );
+
+        let mut capped_without_network = AdvancedBoxOptions::default();
+        capped_without_network.network_rate_limit = NetworkRateLimit {
+            tx_kbps: Some(10_000),
+            ..Default::default()
+        };
+        let error = RuntimeBackend::create(
+            &runtime,
+            BoxOptions {
+                network: NetworkSpec::Disabled,
+                advanced: capped_without_network,
+                ..Default::default()
+            }
+            .into_entries(),
+            None,
+        )
+        .await
+        .err()
+        .expect("a cap without a network must fail before network I/O");
+        assert!(
+            matches!(error, BoxliteError::InvalidArgument(_)),
+            "{error:?}"
+        );
+
+        let mut zero_cap = AdvancedBoxOptions::default();
+        zero_cap.network_rate_limit = NetworkRateLimit {
             tx_kbps: Some(0),
             rx_kbps: Some(0),
         };
-        let box_options = BoxOptions {
-            advanced,
-            ..Default::default()
+        let error = RuntimeBackend::create(
+            &runtime,
+            BoxOptions {
+                network: NetworkSpec::Disabled,
+                advanced: zero_cap,
+                ..Default::default()
+            }
+            .into_entries(),
+            None,
+        )
+        .await
+        .err()
+        .expect("nothing is listening, so the create cannot succeed");
+        assert!(
+            !matches!(
+                error,
+                BoxliteError::InvalidArgument(_) | BoxliteError::Unsupported(_)
+            ),
+            "a zero cap must pass admission, got: {error}"
+        );
+    }
+
+    /// Reuse under a name compares each direction the caller caps. Directions
+    /// the caller leaves open are not compared, and a request with no cap of
+    /// its own reuses whatever the server applied.
+    #[tokio::test]
+    async fn get_or_create_checks_network_rate_limit_compatibility() {
+        const SERVER_DEFAULT: &str = r#"{"box_id":"01HJK4TNRPQSXYZ8WM6NCVT9R5","name":"named","status":"configured","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","pid":null,"image":"alpine:latest","cpus":2,"memory_mib":512,"privileged":false,"labels":{},"network_rate_limit":{"tx_kbps":20000,"rx_kbps":200000}}"#;
+        const UNREPORTED: &str = r#"{"box_id":"01HJK4TNRPQSXYZ8WM6NCVT9R5","name":"named","status":"configured","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","pid":null,"image":"alpine:latest","cpus":2,"memory_mib":512,"privileged":false,"labels":{}}"#;
+
+        let (port, _server) = json_server(vec![
+            SERVER_DEFAULT,
+            SERVER_DEFAULT,
+            SERVER_DEFAULT,
+            UNREPORTED,
+            UNREPORTED,
+        ])
+        .await;
+        let runtime =
+            RestRuntime::new(&BoxliteRestOptions::new(format!("http://127.0.0.1:{port}"))).unwrap();
+        let with_tx = |tx_kbps: u64| {
+            let mut options = BoxOptions::default();
+            options.advanced.network_rate_limit.tx_kbps = Some(tx_kbps);
+            options.into_entries()
         };
 
-        let error = RuntimeBackend::create(&runtime, box_options.into_entries(), None)
+        // No cap of its own: the server's limits stand.
+        RuntimeBackend::get_or_create(
+            &runtime,
+            BoxOptions::default().into_entries(),
+            Some("named".into()),
+        )
+        .await
+        .expect("a request without a cap must reuse the box");
+
+        // Same cap: reuse.
+        RuntimeBackend::get_or_create(&runtime, with_tx(20_000), Some("named".into()))
+            .await
+            .expect("a matching cap must reuse the box");
+
+        // Tighter cap: the existing box cannot satisfy it.
+        let error = RuntimeBackend::get_or_create(&runtime, with_tx(5_000), Some("named".into()))
             .await
             .err()
-            .expect("nothing is listening, so the create cannot succeed");
+            .expect("a different cap must reject reuse");
+        assert!(matches!(error, BoxliteError::Unsupported(_)), "{error:?}");
+        assert!(error.to_string().contains("network_rate_limit"), "{error}");
 
-        assert!(
-            !matches!(error, BoxliteError::Unsupported(_)),
-            "a zero cap must not be refused as a rate limit, got: {error}"
-        );
+        // A cap requested, none reported: the server cannot vouch for the box.
+        let error = RuntimeBackend::get_or_create(&runtime, with_tx(20_000), Some("named".into()))
+            .await
+            .err()
+            .expect("an unreported limit must reject reuse when a cap is requested");
+        assert!(matches!(error, BoxliteError::Unsupported(_)), "{error:?}");
+
+        // No cap requested, none reported: still reusable.
+        RuntimeBackend::get_or_create(
+            &runtime,
+            BoxOptions::default().into_entries(),
+            Some("named".into()),
+        )
+        .await
+        .expect("an unreported limit must not block a request without a cap");
     }
 
     #[tokio::test]

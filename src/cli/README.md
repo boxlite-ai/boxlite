@@ -639,8 +639,8 @@ as completed executions with status `126` or `127`.
 | `--allow-net RULE` | | Allow a hostname, wildcard subdomain, IP or CIDR with an optional port. Repeat for multiple rules. |
 | `--deny-net RULE` | | Deny a destination, overriding grants. Name denials also block UDP and unnamed TCP on matching ports. |
 | `--inbound <enabled\|disabled>` | | Inbound network mode (default `disabled`) |
-| `--net-tx-kbps KBPS` | | Cap what the box sends, in kilobits/sec; `0` or unset is uncapped. Local runtime only; verified on Linux |
-| `--net-rx-kbps KBPS` | | Cap what reaches the box, in kilobits/sec; `0` or unset is uncapped. Local runtime only; verified on Linux |
+| `--net-tx-kbps KBPS` | | Cap what the box sends, in kilobits/sec. Local runtime: `0` or unset is uncapped. Remote server: `0` or unset inherits the organization's limit. Verified on Linux |
+| `--net-rx-kbps KBPS` | | Cap what reaches the box, in kilobits/sec. Local runtime: `0` or unset is uncapped. Remote server: `0` or unset inherits the organization's limit. Verified on Linux |
 | `--name NAME` | | Name the box |
 | `--detach` | `-d` | Run in background, print box ID |
 | `--rm` | | Remove the box when it stops; conflicts with lifecycle deadlines and is ignored with `--detach` |
@@ -705,8 +705,8 @@ default, and `exec` still starts it on demand.
 | `--allow-net RULE` | | Allow a hostname, wildcard subdomain, IP or CIDR with an optional port. Repeat for multiple rules. |
 | `--deny-net RULE` | | Deny a destination, overriding grants. Name denials also block UDP and unnamed TCP on matching ports. |
 | `--inbound <enabled\|disabled>` | | Inbound network mode (default `disabled`) |
-| `--net-tx-kbps KBPS` | | Cap what the box sends, in kilobits/sec; `0` or unset is uncapped. Local runtime only; verified on Linux |
-| `--net-rx-kbps KBPS` | | Cap what reaches the box, in kilobits/sec; `0` or unset is uncapped. Local runtime only; verified on Linux |
+| `--net-tx-kbps KBPS` | | Cap what the box sends, in kilobits/sec. Local runtime: `0` or unset is uncapped. Remote server: `0` or unset inherits the organization's limit. Verified on Linux |
+| `--net-rx-kbps KBPS` | | Cap what reaches the box, in kilobits/sec. Local runtime: `0` or unset is uncapped. Remote server: `0` or unset inherits the organization's limit. Verified on Linux |
 | `--auto-stop DURATION` | | Stop the box after this much inactivity; `0` disables; requires a REST server |
 | `--auto-delete DURATION` | | Delete the box this long after it stops; `0` disables; requires a REST server |
 | `--no-auto-resume` | | Ask a REST server to refuse implicit resume after a box has run; first boot is unaffected, and the embedded runtime records but does not enforce it |

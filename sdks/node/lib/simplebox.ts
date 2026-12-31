@@ -403,12 +403,25 @@ export interface ContainerCapabilities {
   drop?: string[];
 }
 
+export interface NetworkRateLimit {
+  /** Guest to internet cap in kilobits per second. */
+  txKbps?: number;
+  /** Internet to guest cap in kilobits per second. */
+  rxKbps?: number;
+}
+
 export interface AdvancedBoxOptions {
   /** Guest privilege; requires privileged_enabled from a REST server. */
   privileged?: boolean;
   capabilities?: ContainerCapabilities;
   /** VMM backend (`"libkrun"` or `"native"`). Omit for runtime default. */
   vmm?: BoxVmm;
+  /**
+   * Bandwidth caps in kilobits per second. 0 or omitted leaves a direction
+   * unset: uncapped on a local runtime, the organization's limit on a hosted
+   * server.
+   */
+  networkRateLimit?: NetworkRateLimit;
 }
 
 /** Box-scoped network operations for a SimpleBox. */
@@ -753,6 +766,7 @@ export class SimpleBox {
                 }
               : undefined,
             vmm: options.advanced.vmm,
+            networkRateLimit: options.advanced.networkRateLimit,
           }
         : undefined,
       security,

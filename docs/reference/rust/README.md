@@ -1028,6 +1028,9 @@ pub struct BoxInfo {
     /// Current network configuration and resolved local publications
     pub network: Option<NetworkInfo>,
 
+    /// Bandwidth caps applied to this box; `None` when uncapped or unreported
+    pub network_rate_limit: Option<NetworkRateLimit>,
+
     /// User-defined labels
     pub labels: HashMap<String, String>,
 }
@@ -1492,7 +1495,7 @@ pub struct AdvancedBoxOptions {
 | `security` | `SecurityOptions` | `SecurityOptions::default()` (fully enabled profile; jailer enabled) | Security isolation options (jailer, seccomp, namespaces) |
 | `isolate_mounts` | `bool` | `false` | Enable bind mount isolation (requires CAP_SYS_ADMIN on Linux) |
 | `health_check` | `Option<HealthCheckOptions>` | `None` | Optional guest-agent health monitoring |
-| `network_rate_limit` | `NetworkRateLimit` | Unlimited | Per-direction rate limit for the box's interface, in kilobits/sec. Local runtime only; see [NetworkRateLimit](#networkratelimit) |
+| `network_rate_limit` | `NetworkRateLimit` | Unlimited | Per-direction bandwidth cap for the box's interface, in kilobits/sec; see [NetworkRateLimit](#networkratelimit) |
 | `vmm` | `Option<VmmKind>` | `None` (`VmmKind::Libkrun`) | Select the VMM (`VmmKind::Libkrun` or `VmmKind::Native`). Local runtime only (`RestRuntime` rejects it with `Unsupported`). Persisted with the box; `get_or_create` refuses cross-VMM reuse. Serializes lowercase (`"libkrun"`, `"native"`), accepts legacy `"engine"` JSON key on deserialize, and is omitted when `None` |
 | `privileged` | `bool` | `false` | Full guest capabilities and writable guest kernel mounts; host sandbox policy is unchanged |
 
@@ -1751,9 +1754,17 @@ let opts = BoxOptions {
 };
 ```
 
-Local runtime only. A remote server owns its own network policy, so the REST
-wire types carry no field for this and a remote create rejects it. Setting a cap
-while `network` is `Disabled` is also rejected — there is no interface to shape.
+Burst allowances, packet-rate and connection limits are platform policy and have
+no public field; `NetworkRateLimit` stays two fields.
+
+Over REST the caps travel in `advanced.network_rate_limit`. An unset or `0`
+direction is sent as absent, and what it means is the server's to decide: a
+local `serve` leaves it uncapped, a hosted server applies the organization's
+limit and rejects a cap above it with HTTP 400. `BoxInfo::network_rate_limit`
+reports the caps actually applied — only positive values, `None` when the box
+is uncapped or an older server does not report them. `get_or_create` refuses to
+reuse a named box whose reported cap differs from a direction the request caps.
+Setting a cap while `network` is `Disabled` is rejected — there is no interface to shape.
 
 **Platform support.** The cap is verified on Linux, where the guest link is a
 SOCK_STREAM socket and declining to read it applies backpressure all the way to

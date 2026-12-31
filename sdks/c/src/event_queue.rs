@@ -1484,6 +1484,7 @@ mod owned_ffi_ptr_nested_leak_tests {
             resolved_image_digest: test_cstr("sha256:abc"),
             resolved_image_size: 4096,
             vmm: test_cstr("native"),
+            network_rate_limit: std::ptr::null_mut(),
         });
 
         let owned = OwnedFfiPtr::new_with(payload, crate::info::free_box_info_ptr);
@@ -1562,6 +1563,7 @@ mod owned_ffi_ptr_nested_leak_tests {
             resolved_image_digest: std::ptr::null_mut(),
             resolved_image_size: 0,
             vmm: std::ptr::null_mut(),
+            network_rate_limit: std::ptr::null_mut(),
         }];
         let items_ptr = items_vec.as_mut_ptr();
         let items_len = items_vec.len();

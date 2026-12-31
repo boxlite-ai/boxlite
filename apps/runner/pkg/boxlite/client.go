@@ -901,6 +901,9 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 // GetOrCreate checks privileges and treats an omitted VMM as libkrun, so a
 // replay must pass the saved engine even if organization policy has changed.
 func (c *Client) getOrCreateBox(ctx context.Context, boxDto dto.CreateBoxDTO, replacementKey string, opts []boxlite.BoxOption) (*boxlite.Box, bool, error) {
+	// Ordinary creates and keyed replacements share one policy handoff. Only a
+	// Box this call creates applies it; an adopted replay keeps what it saved.
+	policy := runnerNetworkPolicy(boxDto.NetworkRateLimit)
 	vmm := c.vmm
 	if boxDto.NativeVmm {
 		vmm = boxlite.VmmNative
@@ -951,11 +954,10 @@ func (c *Client) getOrCreateBox(ctx context.Context, boxDto dto.CreateBoxDTO, re
 		opts = append(opts, boxlite.WithAdvancedOptions(advanced))
 	}
 	if replacementKey == "" {
-		return c.runtime.GetOrCreate(ctx, boxDto.Image, opts...)
+		return c.runtime.RunnerGetOrCreate(ctx, boxDto.Image, policy, opts...)
 	}
-	// A keyed checkpoint replacement always allocates a new Box and applies the
-	// trusted task's policy to it.
-	bx, err := c.runtime.RunnerCreate(ctx, boxDto.Image, replacementKey, runnerNetworkPolicy(boxDto.NetworkRateLimit), opts...)
+	// A keyed checkpoint replacement always allocates a new Box.
+	bx, err := c.runtime.RunnerCreate(ctx, boxDto.Image, replacementKey, policy, opts...)
 	return bx, err == nil, err
 }
 

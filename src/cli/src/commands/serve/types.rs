@@ -96,6 +96,55 @@ pub(super) struct CreateBoxAdvancedOptions {
     /// explicit empty policy conflicts with `privileged`, an unspecified one
     /// doesn't, and `archive_version_for_options` keys off which one this is.
     pub capabilities: Option<ContainerCapabilitiesRequest>,
+    pub network_rate_limit: Option<NetworkRateLimitRequest>,
+}
+
+/// `advanced.network_rate_limit` exactly as the client wrote it.
+///
+/// Deliberately untyped: burst allowances, connection and packet-rate limits
+/// are platform policy with no public field, and a typed struct would let a
+/// client smuggle one in under a spelling serde accepts. Parsing
+/// ([`NetworkRateLimitRequest::parse`]) refuses every key but the two public
+/// ones, whatever the casing, and that refusal reaches the client as a 400
+/// from the handler rather than axum's generic body rejection.
+#[derive(Clone, Default, Deserialize)]
+#[serde(transparent)]
+pub(super) struct NetworkRateLimitRequest(serde_json::Map<String, serde_json::Value>);
+
+impl NetworkRateLimitRequest {
+    /// The two public caps, with `0` and `null` both read as "no cap". A local
+    /// server applies no platform defaults, so a direction left unset stays
+    /// unlimited. Any other key is an error naming the key alone, never its
+    /// value: the value belongs to internal configuration this server refuses
+    /// to echo back.
+    pub(super) fn parse(
+        &self,
+    ) -> Result<boxlite::runtime::advanced_options::NetworkRateLimit, boxlite::BoxliteError> {
+        use boxlite::runtime::advanced_options::NetworkRateLimit;
+
+        let mut limit = NetworkRateLimit::default();
+        for (key, value) in &self.0 {
+            let kbps = match key.as_str() {
+                "tx_kbps" => &mut limit.tx_kbps,
+                "rx_kbps" => &mut limit.rx_kbps,
+                other => {
+                    return Err(boxlite::BoxliteError::InvalidArgument(format!(
+                        "advanced.network_rate_limit does not accept the field {other:?}; \
+                         only tx_kbps and rx_kbps are supported"
+                    )));
+                }
+            };
+            if !value.is_null() {
+                *kbps = Some(serde_json::from_value(value.clone()).map_err(|_| {
+                    boxlite::BoxliteError::InvalidArgument(format!(
+                        "advanced.network_rate_limit.{key} must be a non-negative integer"
+                    ))
+                })?);
+            }
+        }
+        limit.validate()?;
+        Ok(limit)
+    }
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -189,6 +238,9 @@ pub(super) struct BoxResponse {
     /// know it; the field is then left out so a client reads it as unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<NetworkInfoResponse>,
+    /// The caps applied to the box. Omitted when the box is unlimited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_rate_limit: Option<boxlite::runtime::advanced_options::NetworkRateLimit>,
 }
 
 /// Network policy as `GET /v1/boxes/{box_id}` reports it: both directions and

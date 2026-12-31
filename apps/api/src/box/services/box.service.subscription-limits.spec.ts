@@ -111,3 +111,88 @@ describe('subscription Box resource limits', () => {
     expect(organization).toMatchObject(baseline)
   })
 })
+
+describe('subscription network rate limits', () => {
+  const resolve = jest.fn()
+  const insert = jest.fn(async (box) => box)
+  let service: BoxService
+  let runnerService: { getRandomAvailableRunner: jest.Mock }
+  const policy = {
+    ...subscribed,
+    maxNetTxKbpsPerBox: 100_000,
+    maxNetRxKbpsPerBox: 200_000,
+    maxNetBurstBytesPerBox: 5_242_880,
+  }
+  const inherited = { txKbps: 100_000, rxKbps: 200_000, txBurstBytes: 5_242_880, rxBurstBytes: 5_242_880 }
+
+  beforeEach(() => {
+    jest.clearAllMocks()
+    resolve.mockResolvedValue(policy)
+    runnerService = {
+      getRandomAvailableRunner: jest.fn().mockResolvedValue({ id: 'runner-1', state: RunnerState.READY }),
+    }
+    service = Object.create(BoxService.prototype) as BoxService
+    Object.assign(service, {
+      secretServerClient: new SecretServerClient({ get: () => false } as any),
+      getValidatedOrDefaultRegion: jest.fn().mockResolvedValue({ id: 'region-1' }),
+      getValidatedOrDefaultClass: jest.fn().mockReturnValue('small'),
+      organizationService: {
+        assertOrganizationIsNotSuspended: jest.fn(),
+        readBoxCreationPolicy: jest
+          .fn()
+          .mockResolvedValue({ nestedVirtualizationEnabled: false, nativeVmmEnabled: false }),
+      },
+      organizationBoxLimits: { resolve },
+      logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
+      runnerService,
+      boxRepository: { insert },
+      eventEmitter: { emitAsync: jest.fn().mockResolvedValue(undefined) },
+      toBoxDto: jest.fn((box) => box),
+      imageAdmissionService: { assert: jest.fn(), spendColdPullBudget: jest.fn() },
+      imageResolverService: { resolve: jest.fn().mockResolvedValue({ ref: 'example/app:latest', isOrgOwned: true }) },
+    })
+  })
+
+  const request = (tx_kbps?: number) =>
+    createBoxToCreateBox({
+      image: 'example/app:latest',
+      ...(tx_kbps !== undefined && { advanced: { network_rate_limit: { tx_kbps } } }),
+    })
+
+  it('applies the organization ceilings to a Box that asked for nothing, and requires a capable Runner', async () => {
+    await service.create(request(), organization, Context.user())
+    expect(insert.mock.calls[0][0].networkRateLimit).toEqual({ requested: {}, effective: inherited })
+    expect(runnerService.getRandomAvailableRunner).toHaveBeenCalledWith(
+      expect.objectContaining({ requiresNetworkRateLimit: true }),
+    )
+  })
+
+  it('tightens one direction and remembers what the caller asked for', async () => {
+    await service.create(request(20_000), organization, Context.user())
+    expect(insert.mock.calls[0][0].networkRateLimit).toEqual({
+      requested: { txKbps: 20_000 },
+      effective: { ...inherited, txKbps: 20_000 },
+    })
+  })
+
+  it('refuses a request above the ceiling before any insert or dispatch', async () => {
+    await expect(service.create(request(100_001), organization, Context.user())).rejects.toMatchObject({
+      status: 400,
+      response: { code: 'invalid_argument', message: expect.stringContaining('tx_kbps 100001') },
+    })
+    expect(insert).not.toHaveBeenCalled()
+    expect(runnerService.getRandomAvailableRunner).not.toHaveBeenCalled()
+  })
+
+  it('refuses every network-enabled request, even an unshaped one, while the policy is unverified', async () => {
+    resolve.mockResolvedValue({ ...policy, networkUnverified: true })
+    for (const dto of [request(), request(0), request(20_000)]) {
+      await expect(service.create(dto, organization, Context.user())).rejects.toMatchObject({
+        status: 503,
+        response: { code: 'upstream_unavailable' },
+      })
+    }
+    expect(insert).not.toHaveBeenCalled()
+    expect(runnerService.getRandomAvailableRunner).not.toHaveBeenCalled()
+  })
+})

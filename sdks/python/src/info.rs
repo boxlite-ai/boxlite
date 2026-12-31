@@ -5,6 +5,8 @@ use boxlite::{
 };
 use pyo3::prelude::*;
 
+use crate::advanced_options::PyNetworkRateLimit;
+
 fn port_protocol_to_string(protocol: PortProtocol) -> String {
     match protocol {
         PortProtocol::Tcp => "tcp",
@@ -402,6 +404,9 @@ pub(crate) struct PyBoxInfo {
     pub(crate) vmm: Option<String>,
     #[pyo3(get)]
     pub(crate) network: Option<PyNetworkInfo>,
+    /// Bandwidth caps applied to the box, or `None` when uncapped or unreported.
+    #[pyo3(get)]
+    pub(crate) network_rate_limit: Option<PyNetworkRateLimit>,
     #[pyo3(get)]
     pub(crate) auto_stop: u32,
     #[pyo3(get)]
@@ -433,6 +438,10 @@ impl PyBoxInfo {
             "privileged": self.privileged,
             "vmm": self.vmm,
             "network": network,
+            "network_rate_limit": self.network_rate_limit.map(|limit| serde_json::json!({
+                "tx_kbps": limit.tx_kbps,
+                "rx_kbps": limit.rx_kbps,
+            })),
             "auto_stop": self.auto_stop,
             "auto_delete": self.auto_delete,
             "auto_resume": self.auto_resume,
@@ -472,6 +481,7 @@ impl From<BoxInfo> for PyBoxInfo {
             privileged: info.privileged,
             vmm: info.vmm.map(|v| v.as_str().to_string()),
             network: info.network.map(PyNetworkInfo::from),
+            network_rate_limit: info.network_rate_limit.map(PyNetworkRateLimit::from),
             auto_stop: info.auto_stop,
             auto_delete: info.auto_delete,
             auto_resume: info.auto_resume,
@@ -507,6 +517,7 @@ mod tests {
             disk_size_gb: None,
             privileged: None,
             vmm: None,
+            network_rate_limit: None,
             network,
             labels: HashMap::new(),
             auto_stop: 0,

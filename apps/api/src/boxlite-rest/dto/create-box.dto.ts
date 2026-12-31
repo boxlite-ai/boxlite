@@ -30,6 +30,8 @@ import {
   ValidationArguments,
 } from 'class-validator'
 import { CpuAllocation } from '../../box/utils/cpu-allocation'
+import { MAX_SAFE_NETWORK_RATE_LIMIT } from '../../box/services/per-box-limits'
+import { SnakeCaseBandwidthOnly } from '../../box/dto/network-rate-limit.dto'
 import {
   DISABLED_OUTBOUND_RULES_ERROR,
   hasDisabledOutboundRules,
@@ -37,6 +39,21 @@ import {
 } from '../../box/utils/network-validation.util'
 
 const logger = new Logger('CreateBoxDto')
+
+/** Bandwidth only. Every other rate limit field is platform-managed and refused. */
+export class NetworkRateLimitDto {
+  @ValidateIf((_, value) => value !== undefined)
+  @IsInt()
+  @Min(0)
+  @Max(MAX_SAFE_NETWORK_RATE_LIMIT)
+  tx_kbps?: number
+
+  @ValidateIf((_, value) => value !== undefined)
+  @IsInt()
+  @Min(0)
+  @Max(MAX_SAFE_NETWORK_RATE_LIMIT)
+  rx_kbps?: number
+}
 
 export class AdvancedBoxOptionsDto {
   @ValidateIf((_, value) => value !== undefined)
@@ -46,6 +63,13 @@ export class AdvancedBoxOptionsDto {
   @ValidateIf((_, value) => value !== undefined)
   @IsIn([undefined], { message: 'capability policies are not supported for cloud boxes' })
   capabilities?: never
+
+  @ValidateIf((_, value) => value !== undefined)
+  @IsObject()
+  @Validate(SnakeCaseBandwidthOnly)
+  @ValidateNested()
+  @Type(() => NetworkRateLimitDto)
+  network_rate_limit?: NetworkRateLimitDto
 }
 
 @ValidatorConstraint({ name: 'oneMountRequestShape', async: false })

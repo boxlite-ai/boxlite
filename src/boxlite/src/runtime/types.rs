@@ -513,6 +513,12 @@ pub struct BoxInfo {
     #[serde(default)]
     pub network: Option<NetworkInfo>,
 
+    /// Bandwidth caps applied to the box, one per direction. `None` when the
+    /// box is unlimited or a remote server did not report it; a direction the
+    /// box does not cap is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_rate_limit: Option<crate::runtime::advanced_options::NetworkRateLimit>,
+
     /// User-defined labels for filtering and organization.
     pub labels: HashMap<String, String>,
 
@@ -615,6 +621,7 @@ impl BoxInfo {
                 },
                 crate::litebox::ports::resolved_from_state(config, state),
             )),
+            network_rate_limit: config.options.advanced.network_rate_limit.applied(),
             labels: HashMap::new(),
             // Local runtimes do not sweep lifecycle deadlines, but metadata keeps
             // the configured values so callers can inspect the effective policy.

@@ -10,6 +10,7 @@ import { Runner } from '../entities/runner.entity'
 import { BoxClass } from '../enums/box-class.enum'
 import { RunnerState } from '../enums/runner-state.enum'
 import { Organization } from '../../organization/entities/organization.entity'
+import { NETWORK_RATE_LIMIT_CAPABILITY } from '../utils/network-rate-limit.util'
 
 describe('CheckpointRecoverService CPU fingerprint matching', () => {
   const organization = { id: 'org-1' } as Organization
@@ -59,7 +60,12 @@ describe('CheckpointRecoverService CPU fingerprint matching', () => {
     } as Runner
   }
 
-  function makeHarness(checkpoint: Checkpoint, selectedRunner: Runner, lockedRunner: Runner = selectedRunner) {
+  function makeHarness(
+    checkpoint: Checkpoint,
+    selectedRunner: Runner,
+    lockedRunner: Runner = selectedRunner,
+    limits: Record<string, number> = { maxCpuPerBox: 16, maxMemoryPerBox: 64, maxDiskPerBox: 100 },
+  ) {
     const manager = {
       findOne: jest.fn(async (entity: unknown) => {
         if (entity === Checkpoint) return checkpoint
@@ -91,7 +97,7 @@ describe('CheckpointRecoverService CPU fingerprint matching', () => {
       } as any,
       jobs as any,
       { assertOrganizationIsNotSuspended: jest.fn() } as any,
-      { resolve: jest.fn().mockResolvedValue({ maxCpuPerBox: 16, maxMemoryPerBox: 64, maxDiskPerBox: 100 }) } as any,
+      { resolve: jest.fn().mockResolvedValue(limits) } as any,
       { assert: jest.fn().mockResolvedValue(undefined) } as any,
       boxes as any,
       runners as any,
@@ -190,5 +196,188 @@ describe('CheckpointRecoverService CPU fingerprint matching', () => {
       requiresPrivileged: false,
     })
     expect(jobs.notifyRunner).toHaveBeenCalledWith(runner.id, 'job-1')
+  })
+})
+
+describe('CheckpointRecoverService network rate limit', () => {
+  const organization = { id: 'org-1' } as Organization
+  const policy = {
+    maxCpuPerBox: 16,
+    maxMemoryPerBox: 64,
+    maxDiskPerBox: 100,
+    maxNetTxKbpsPerBox: 10_000,
+    maxNetRxKbpsPerBox: 0,
+  }
+  const capable = ['memory_checkpoint', NETWORK_RATE_LIMIT_CAPABILITY]
+
+  function networkCheckpoint(requested?: number): Checkpoint {
+    return {
+      id: 'cp-1',
+      organizationId: 'org-1',
+      kind: 'full',
+      state: 'ready',
+      sourceCpuModel: null,
+      sourceCpuFingerprint: null,
+      archive: { checkpointId: 'cp-1', arcPath: 'archive/cp-1' },
+      environment: {
+        image: 'ghcr.io/example/app:latest',
+        region: 'us-east',
+        class: BoxClass.SMALL,
+        privileged: false,
+        cpu: 2,
+        mem: 4,
+        memoryMib: 4096,
+        disk: 10,
+        gpu: 0,
+        outboundEnabled: true,
+        networkRateLimitRequested: requested === undefined ? null : { txKbps: requested },
+      },
+    } as Checkpoint
+  }
+
+  function runner(): Runner {
+    return {
+      id: 'runner-1',
+      state: RunnerState.READY,
+      apiVersion: '2',
+      draining: false,
+      unschedulable: false,
+      capabilities: capable,
+      cpuModel: null,
+      cpuFingerprint: null,
+      region: 'us-east',
+      class: BoxClass.SMALL,
+      supportsPrivileged: true,
+      cpu: 16,
+      memoryGiB: 64,
+      diskGiB: 200,
+      gpu: 0,
+    } as Runner
+  }
+
+  function harness(checkpoint: Checkpoint, limits: Record<string, number | boolean> = policy, locked = runner()) {
+    const manager = {
+      findOne: jest.fn(async (entity: unknown) => {
+        if (entity === Checkpoint) return checkpoint
+        if (entity === Runner) return locked
+        return null
+      }),
+      create: jest.fn((_entity: unknown, value: unknown) => value),
+      save: jest.fn(async (_entity: unknown, value: unknown) => value),
+    }
+    const boxes = {
+      insert: jest.fn(async (box, _limit, _unused, beforeInsert, afterInsert) => {
+        await beforeInsert(manager)
+        await afterInsert(manager)
+        return box
+      }),
+    }
+    const runners = { getRandomAvailableRunner: jest.fn().mockResolvedValue(runner()) }
+    const jobs = {
+      createJob: jest.fn().mockResolvedValue({ id: 'job-1', runnerId: 'runner-1' }),
+      notifyRunner: jest.fn().mockResolvedValue(undefined),
+    }
+    const service = new CheckpointRecoverService(
+      {
+        assertEnabled: jest.fn(),
+        assertMemoryEnabled: jest.fn(),
+        get: jest.fn().mockResolvedValue(checkpoint),
+      } as any,
+      jobs as any,
+      { assertOrganizationIsNotSuspended: jest.fn() } as any,
+      { resolve: jest.fn().mockResolvedValue(limits) } as any,
+      { assert: jest.fn().mockResolvedValue(undefined) } as any,
+      boxes as any,
+      runners as any,
+      { emitAsync: jest.fn().mockResolvedValue([]) } as any,
+    )
+    return { service, runners, boxes, jobs }
+  }
+
+  const createdBox = (boxes: { insert: jest.Mock }) => boxes.insert.mock.calls[0][0]
+  const importPayload = (jobs: { createJob: jest.Mock }) => jobs.createJob.mock.calls[0][5]
+
+  it('restores under a lowered ceiling, keeps the original request, and sends only the enabled policy', async () => {
+    const { service, runners, boxes, jobs } = harness(networkCheckpoint(50_000))
+
+    await service.createBox(organization, 'cp-1', 'restored', undefined)
+
+    expect(runners.getRandomAvailableRunner).toHaveBeenCalledWith(
+      expect.objectContaining({ requiredCapability: 'memory_checkpoint', requiresNetworkRateLimit: true }),
+    )
+    expect(createdBox(boxes).networkRateLimit).toEqual({
+      requested: { txKbps: 50_000 },
+      effective: { txKbps: 10_000, txBurstBytes: 5_242_880 },
+    })
+    expect(importPayload(jobs)).toMatchObject({
+      requiresNetworkRateLimit: true,
+      networkRateLimit: { txKbps: 10_000, txBurstBytes: 5_242_880 },
+    })
+  })
+
+  it("restores an unlimited snapshot under today's policy without demanding the capability for nothing", async () => {
+    const unshaped = networkCheckpoint()
+    unshaped.environment.networkRateLimitRequested = null
+    const { service, runners, boxes, jobs } = harness(unshaped, {
+      ...policy,
+      maxNetTxKbpsPerBox: 0,
+      maxNetRxKbpsPerBox: 0,
+    })
+
+    await service.createBox(organization, 'cp-1', 'restored', undefined)
+
+    expect(runners.getRandomAvailableRunner).toHaveBeenCalledWith(
+      expect.not.objectContaining({ requiresNetworkRateLimit: expect.anything() }),
+    )
+    expect(createdBox(boxes).networkRateLimit).toBeNull()
+    expect(importPayload(jobs)).not.toHaveProperty('networkRateLimit')
+    expect(importPayload(jobs)).not.toHaveProperty('requiresNetworkRateLimit')
+  })
+
+  it('refuses before choosing a Runner when the network policy cannot be verified', async () => {
+    const { service, runners, boxes, jobs } = harness(networkCheckpoint(), { ...policy, networkUnverified: true })
+
+    await expect(service.createBox(organization, 'cp-1', 'restored', undefined)).rejects.toMatchObject({
+      status: 503,
+      response: { code: 'upstream_unavailable' },
+    })
+    expect(runners.getRandomAvailableRunner).not.toHaveBeenCalled()
+    expect(boxes.insert).not.toHaveBeenCalled()
+    expect(jobs.createJob).not.toHaveBeenCalled()
+  })
+
+  it('refuses a snapshot that requested bandwidth although the Box has no network', async () => {
+    const offline = networkCheckpoint(20_000)
+    offline.environment.outboundEnabled = false
+    const { service, runners } = harness(offline)
+
+    await expect(service.createBox(organization, 'cp-1', 'restored', undefined)).rejects.toMatchObject({
+      status: 400,
+    })
+    expect(runners.getRandomAvailableRunner).not.toHaveBeenCalled()
+  })
+
+  it('keeps the proxy capability and still requires the rate-limit capability from the chosen Runner', async () => {
+    const plain = runner()
+    plain.capabilities = ['memory_checkpoint']
+    const { service, jobs } = harness(networkCheckpoint(20_000), policy, plain)
+
+    await expect(service.createBox(organization, 'cp-1', 'restored', undefined)).rejects.toMatchObject({
+      status: 503,
+    })
+    expect(jobs.createJob).not.toHaveBeenCalled()
+  })
+
+  it('schedules nothing when the snapshot changes between admission and the lock', async () => {
+    const checkpoint = networkCheckpoint(20_000)
+    const { service, jobs } = harness(checkpoint)
+    const admit = (service as unknown as { checkpoints: { get: jest.Mock } }).checkpoints.get
+    admit.mockResolvedValueOnce({
+      ...checkpoint,
+      environment: { ...checkpoint.environment, networkRateLimitRequested: { txKbps: 5_000 } },
+    })
+
+    await expect(service.createBox(organization, 'cp-1', 'restored', undefined)).rejects.toMatchObject({ status: 409 })
+    expect(jobs.createJob).not.toHaveBeenCalled()
   })
 })

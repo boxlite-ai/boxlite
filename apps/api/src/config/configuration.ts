@@ -20,6 +20,8 @@ import {
   DEFAULT_MAX_NET_RX_PPS_PER_BOX,
   DEFAULT_MAX_NET_TX_KBPS_PER_BOX,
   DEFAULT_MAX_NET_TX_PPS_PER_BOX,
+  MAX_NETWORK_PPS,
+  MAX_SAFE_NETWORK_RATE_LIMIT,
 } from '../box/services/per-box-limits'
 
 /**
@@ -308,22 +310,29 @@ export function usageExportConfig(env: NodeJS.ProcessEnv = process.env) {
  * whose side effect is reading the process environment.
  */
 export function boxLimitsConfig(env: NodeJS.ProcessEnv = process.env) {
+  function rate(name: string, fallback: number, maximum: number): number {
+    const value = optionalCount(env[name], name, 0) ?? fallback
+    if (value > maximum) throw new Error(`${name} exceeds the network backend limit of ${maximum}`)
+    return value
+  }
   return {
-    maxNetTxKbpsPerBox:
-      optionalCount(env.BOX_DEFAULT_MAX_NET_TX_KBPS, 'BOX_DEFAULT_MAX_NET_TX_KBPS', 0) ??
+    maxNetTxKbpsPerBox: rate(
+      'BOX_DEFAULT_MAX_NET_TX_KBPS',
       DEFAULT_MAX_NET_TX_KBPS_PER_BOX,
-    maxNetRxKbpsPerBox:
-      optionalCount(env.BOX_DEFAULT_MAX_NET_RX_KBPS, 'BOX_DEFAULT_MAX_NET_RX_KBPS', 0) ??
+      MAX_SAFE_NETWORK_RATE_LIMIT,
+    ),
+    maxNetRxKbpsPerBox: rate(
+      'BOX_DEFAULT_MAX_NET_RX_KBPS',
       DEFAULT_MAX_NET_RX_KBPS_PER_BOX,
+      MAX_SAFE_NETWORK_RATE_LIMIT,
+    ),
     maxNetBurstBytesPerBox: requiredCount(
       env.BOX_DEFAULT_MAX_NET_BURST_BYTES,
       DEFAULT_MAX_NET_BURST_BYTES_PER_BOX,
       'BOX_DEFAULT_MAX_NET_BURST_BYTES',
     ),
-    maxNetTxPpsPerBox:
-      optionalCount(env.BOX_DEFAULT_MAX_NET_TX_PPS, 'BOX_DEFAULT_MAX_NET_TX_PPS', 0) ?? DEFAULT_MAX_NET_TX_PPS_PER_BOX,
-    maxNetRxPpsPerBox:
-      optionalCount(env.BOX_DEFAULT_MAX_NET_RX_PPS, 'BOX_DEFAULT_MAX_NET_RX_PPS', 0) ?? DEFAULT_MAX_NET_RX_PPS_PER_BOX,
+    maxNetTxPpsPerBox: rate('BOX_DEFAULT_MAX_NET_TX_PPS', DEFAULT_MAX_NET_TX_PPS_PER_BOX, MAX_NETWORK_PPS),
+    maxNetRxPpsPerBox: rate('BOX_DEFAULT_MAX_NET_RX_PPS', DEFAULT_MAX_NET_RX_PPS_PER_BOX, MAX_NETWORK_PPS),
     maxNetActiveConnectionsPerBox:
       optionalCount(env.BOX_DEFAULT_MAX_NET_ACTIVE_CONNECTIONS, 'BOX_DEFAULT_MAX_NET_ACTIVE_CONNECTIONS', 0) ??
       DEFAULT_MAX_NET_ACTIVE_CONNECTIONS_PER_BOX,

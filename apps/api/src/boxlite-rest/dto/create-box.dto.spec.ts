@@ -584,3 +584,58 @@ describe('CreateBoxDto secrets', () => {
     expect(errors[0]?.children?.[0]?.children?.[0]?.constraints).toHaveProperty('isNotEmpty')
   })
 })
+
+describe('CreateBoxDto network rate limit', () => {
+  const internal = [
+    'tx_burst_bytes',
+    'rx_burst_bytes',
+    'tx_pps',
+    'rx_pps',
+    'max_active_connections',
+    'max_new_cps',
+    'cps_burst',
+    'txBurstBytes',
+    'rxBurstBytes',
+    'txPps',
+    'rxPps',
+    'maxActiveConnections',
+    'maxNewCps',
+    'cpsBurst',
+  ]
+
+  async function errorsFor(network_rate_limit: unknown) {
+    return validate(plainToInstance(CreateBoxDto, { image: 'alpine:3.23', advanced: { network_rate_limit } }))
+  }
+
+  it('accepts bandwidth in either direction, including an explicit 0 for unlimited', async () => {
+    for (const network_rate_limit of [{ tx_kbps: 20_000 }, { rx_kbps: 0 }, { tx_kbps: 0, rx_kbps: 0 }, {}]) {
+      expect(await errorsFor(network_rate_limit)).toEqual([])
+    }
+  })
+
+  it.each(internal)('refuses the platform-only field %s, even set to 0', async (field) => {
+    expect(await errorsFor({ [field]: 0 })).not.toHaveLength(0)
+    expect(await errorsFor({ tx_kbps: 20_000, [field]: 1_024 })).not.toHaveLength(0)
+    const errors = await errorsFor({ [field]: 0 })
+    expect(errors.map((error) => error.property)).toEqual(['advanced'])
+    expect(JSON.stringify(errors)).toContain(field)
+  })
+
+  it.each([
+    { tx_kbps: -1 },
+    { rx_kbps: 1.5 },
+    { tx_kbps: '1000' },
+    { rx_kbps: 368_934_881_474_192 },
+    { tx_kbps: Number.MAX_SAFE_INTEGER + 1 },
+    'unlimited',
+    [],
+  ])('refuses malformed bandwidth %j', async (network_rate_limit) => {
+    expect(await errorsFor(network_rate_limit)).not.toHaveLength(0)
+  })
+
+  it('maps the accepted bandwidth to the control-plane request', () => {
+    const dto = createBoxToCreateBox({ advanced: { network_rate_limit: { tx_kbps: 20_000, rx_kbps: 0 } } } as never)
+    expect(dto.networkRateLimit).toEqual({ txKbps: 20_000, rxKbps: 0 })
+    expect(createBoxToCreateBox({} as never).networkRateLimit).toBeUndefined()
+  })
+})

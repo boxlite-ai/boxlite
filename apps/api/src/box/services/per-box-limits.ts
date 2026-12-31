@@ -8,7 +8,9 @@ import { BadRequestException, ServiceUnavailableException } from '@nestjs/common
 
 import { assertCpuAllocation } from '../utils/cpu-allocation'
 
-export const MAX_SAFE_NETWORK_RATE_LIMIT = Number.MAX_SAFE_INTEGER // 2^53 - 1
+// gvproxy uses a 100 ms byte bucket and a one-second packet bucket.
+export const MAX_SAFE_NETWORK_RATE_LIMIT = 368_934_881_474_191
+export const MAX_NETWORK_PPS = 4_611_686_018_427_387
 export const DEFAULT_MAX_NET_TX_KBPS_PER_BOX = 100_000
 export const DEFAULT_MAX_NET_RX_KBPS_PER_BOX = 200_000
 export const DEFAULT_MAX_NET_BURST_BYTES_PER_BOX = 5_242_880 // 5 MiB

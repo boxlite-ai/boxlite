@@ -624,6 +624,16 @@ VMM selection lives on `CAdvancedBoxOptions` (local runtime only; REST rejects i
 values return `InvalidArgument`). `CBoxInfo.vmm` reports the persisted VMM
 as an owned C string (`NULL` over REST), freed by `boxlite_free_box_info`.
 
+Bandwidth caps also live on `CAdvancedBoxOptions` (local and REST runtimes):
+`boxlite_advanced_options_set_network_rate_limit(advanced, &limit, &error)` takes a
+`CNetworkRateLimit` with `tx_kbps` (what the box sends) and `rx_kbps` (what
+reaches it), in kilobits per second; `0` leaves a direction unset and a `NULL`
+`limit` clears both. Against a local runtime an unset direction is uncapped;
+against a hosted server it inherits the organisation's limit, and a cap above
+that limit fails the create. Burst, packet-rate and connection limits are
+platform policy with no C field. `CBoxInfo.network_rate_limit` reports the caps
+applied (`NULL` when uncapped), freed by `boxlite_free_box_info`.
+
 Nested virtualization is a creation option:
 `boxlite_advanced_options_set_nested_virtualization(advanced, 1)` requires runtime
 experimental authorization. Attach the advanced options before create; runtime

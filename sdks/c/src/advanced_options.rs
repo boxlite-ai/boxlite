@@ -10,12 +10,71 @@ use boxlite::experimental::custom_kernel::KernelOptions;
 use std::os::raw::{c_char, c_int};
 
 use boxlite::runtime::advanced_options::{
-    AdvancedBoxOptions, ContainerCapabilities, NetworkPolicy, SecurityOptions,
+    AdvancedBoxOptions, ContainerCapabilities, NetworkPolicy, NetworkRateLimit, SecurityOptions,
 };
 
 use crate::error::{BoxliteErrorCode, FFIError, null_pointer_error, write_error};
 use crate::util::c_str_to_string;
 use crate::{CAdvancedBoxOptions, CBoxliteError};
+
+/// Bandwidth caps for a box's network interface, from the box's point of view:
+/// `tx_kbps` limits what the box sends (guest to internet), `rx_kbps` what
+/// reaches it (internet to guest).
+///
+/// Zero leaves a direction unset. Burst allowances, packet-rate and connection
+/// limits are platform policy and have no field here.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CNetworkRateLimit {
+    /// Guest to internet cap in kilobits per second (0 = unset).
+    pub tx_kbps: u64,
+    /// Internet to guest cap in kilobits per second (0 = unset).
+    pub rx_kbps: u64,
+}
+
+impl CNetworkRateLimit {
+    pub(crate) fn from_applied(limit: NetworkRateLimit) -> Self {
+        Self {
+            tx_kbps: limit.tx_kbps.unwrap_or(0),
+            rx_kbps: limit.rx_kbps.unwrap_or(0),
+        }
+    }
+}
+
+/// Set per-direction bandwidth caps on `opts`.
+///
+/// Passing `NULL` for `limit` clears any previously configured caps. A value
+/// the bridge cannot represent returns `InvalidArgument`, writes an error to
+/// `out_error`, and leaves the previous caps unchanged.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_advanced_options_set_network_rate_limit(
+    opts: *mut CAdvancedBoxOptions,
+    limit: *const CNetworkRateLimit,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    let result = (|| {
+        let handle = unsafe { opts.as_mut() }.ok_or_else(|| null_pointer_error("opts"))?;
+        let Some(raw) = (unsafe { limit.as_ref() }) else {
+            handle.options.network_rate_limit = NetworkRateLimit::default();
+            return Ok(());
+        };
+        let parsed = NetworkRateLimit {
+            tx_kbps: (raw.tx_kbps > 0).then_some(raw.tx_kbps),
+            rx_kbps: (raw.rx_kbps > 0).then_some(raw.rx_kbps),
+        };
+        parsed.validate()?;
+        handle.options.network_rate_limit = parsed;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => BoxliteErrorCode::Ok,
+        Err(error) => {
+            let code = crate::error::error_to_code(&error);
+            unsafe { write_error(out_error, error) };
+            code
+        }
+    }
+}
 
 /// Select the VMM backend for a new box (`"libkrun"` or `"native"`).
 ///

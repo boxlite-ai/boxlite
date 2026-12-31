@@ -100,7 +100,7 @@ func TestPollDeclaresCompiledCapabilities(t *testing.T) {
 		t.Fatalf("jobs = %v, want none", jobs)
 	}
 
-	const want = "filestore,direct-create-v1,volume-mount-options,sync-exec,checkpoint-migration,extended-outbound,box-resize,runtime-mounts"
+	const want = "filestore,direct-create-v1,volume-mount-options,sync-exec,checkpoint-migration,extended-outbound,box-resize,runtime-mounts,network-rate-limit"
 	if got := <-declared; got != want {
 		t.Fatalf("poll capabilities = %q, want %q", got, want)
 	}

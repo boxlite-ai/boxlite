@@ -17,6 +17,8 @@ import { BoxProgressPhase } from '../enums/box-progress-phase.enum'
 import { reportedBoxState } from '../utils/box-state.util'
 import { upstreamRefOf } from '../../image/utils/image-ref.util'
 import { boxVolumeForPublic } from '../utils/box-volume.util'
+import { publicNetworkRateLimit } from '../services/per-box-limits'
+import { NetworkRateLimitDto } from './network-rate-limit.dto'
 
 @ApiSchema({ name: 'BoxProgress' })
 export class BoxProgressDto {
@@ -204,6 +206,12 @@ export class BoxDto {
     type: NetworkInfoResponseDto,
   })
   network?: NetworkInfoResponseDto
+
+  @ApiPropertyOptional({
+    description: 'The bandwidth limits in effect; omitted when the Box has no outbound network or is unlimited',
+    type: NetworkRateLimitDto,
+  })
+  networkRateLimit?: NetworkRateLimitDto
 
   @ApiProperty({
     description: 'The target environment for the box',
@@ -433,6 +441,8 @@ export class BoxDto {
     // field is gated on are the same claim, and deriving it twice is what
     // would let them drift.
     const state = reportedBoxState(box)
+    // Only the applied bandwidth is public; bursts and Phase 2 protection stay platform-only.
+    const networkRateLimit = publicNetworkRateLimit(box.networkRateLimit?.effective)
 
     return {
       id: box.id,
@@ -451,6 +461,7 @@ export class BoxDto {
       disk: box.disk,
       privileged: box.privileged,
       network: NetworkInfoResponseDto.fromBox(box),
+      ...(networkRateLimit && { networkRateLimit }),
       labels: box.labels,
       volumes: box.volumes?.map(boxVolumeForPublic),
       state,

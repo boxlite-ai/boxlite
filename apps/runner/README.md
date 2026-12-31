@@ -1508,10 +1508,12 @@ The process-local cache retains neither the job nor its secret payload.
 At startup the HTTP listener binds before job recovery begins. Both paths
 register through the same cache. On each `GET /jobs` page the Runner declares
 its current capabilities. The API returns resize jobs only to Runners with
-`box-resize` and mount jobs only to those with `runtime-mounts`.
+`box-resize`, mount jobs only to those with `runtime-mounts`, and network
+rate limits only to those with `network-rate-limit`.
 
 Ordinary creates can replay through
-`runtime.GetOrCreate` after a restart.
+`runtime.RunnerGetOrCreate` after a restart. A replay adopts the saved Box and
+its saved network policy; only a Box the call creates applies the job's policy.
 
 [Extended startups](#extended-outbound-startup-and-shutdown) require a fresh
 acknowledgement to execute and fail on recovery without a cached result.

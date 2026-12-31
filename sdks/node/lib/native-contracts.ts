@@ -365,10 +365,19 @@ export interface JsContainerCapabilities {
 
 export type BoxVmm = "libkrun" | "native";
 
+export interface JsNetworkRateLimit {
+  /** Guest to internet cap in kilobits per second. */
+  txKbps?: number;
+  /** Internet to guest cap in kilobits per second. */
+  rxKbps?: number;
+}
+
 export interface JsAdvancedBoxOptions {
   /** Guest privilege; does not relax the runner's sandbox. */
   privileged?: boolean;
   capabilities?: JsContainerCapabilities;
+  /** Per-direction bandwidth caps for the box's network interface. */
+  networkRateLimit?: JsNetworkRateLimit;
   /** VMM backend (`"libkrun"` or `"native"`). Omit for runtime default. */
   vmm?: BoxVmm;
 }
@@ -522,6 +531,8 @@ export interface JsBoxInfo {
   privileged?: boolean;
   vmm?: string;
   network: JsNetworkInfo | null;
+  /** Bandwidth caps applied to the box; absent when uncapped or unreported. */
+  networkRateLimit?: JsNetworkRateLimit;
   autoStop: number;
   autoDelete: number;
   autoResume: boolean;

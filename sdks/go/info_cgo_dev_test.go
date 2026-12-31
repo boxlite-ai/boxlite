@@ -119,6 +119,17 @@ func TestCBoxInfoToGoCarriesTheResolvedImage(t *testing.T) {
 	}
 }
 
+func TestCBoxInfoToGoCarriesTheNetworkRateLimit(t *testing.T) {
+	limited, unlimited := cBoxInfoNetworkRateLimitTestFixtures()
+	want := NetworkRateLimit{TxKbps: 20000, RxKbps: 200000}
+	if limited.NetworkRateLimit == nil || *limited.NetworkRateLimit != want {
+		t.Errorf("limited NetworkRateLimit = %+v, want %+v", limited.NetworkRateLimit, want)
+	}
+	if unlimited.NetworkRateLimit != nil {
+		t.Errorf("null native caps must read as nil, got %+v", unlimited.NetworkRateLimit)
+	}
+}
+
 func TestCBoxInfoToGoCarriesTheVmm(t *testing.T) {
 	libkrun, native, unknown := cBoxInfoVmmTestFixtures()
 	if libkrun.Vmm != VmmLibkrun {

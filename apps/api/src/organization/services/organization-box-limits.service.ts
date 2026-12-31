@@ -6,7 +6,12 @@ import { Injectable, Logger } from '@nestjs/common'
 import axios from 'axios'
 import { Redis } from 'ioredis'
 import { TypedConfigService } from '../../config/typed-config.service'
-import { NetworkLimits, PerBoxLimits } from '../../box/services/per-box-limits'
+import {
+  MAX_NETWORK_PPS,
+  MAX_SAFE_NETWORK_RATE_LIMIT,
+  NetworkLimits,
+  PerBoxLimits,
+} from '../../box/services/per-box-limits'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { recordApiModuleCacheAccess } from '../../common/utils/cache-metrics.util'
 import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
@@ -258,6 +263,12 @@ export class OrganizationBoxLimitsService {
     ]
     for (const key of ceilings) {
       if (!isNonNegativeSafeInt(network[key])) throw new Error(`Invalid Box limit ${key}`)
+    }
+    if (
+      Math.max(network.maxNetTxKbpsPerBox, network.maxNetRxKbpsPerBox) > MAX_SAFE_NETWORK_RATE_LIMIT ||
+      Math.max(network.maxNetTxPpsPerBox, network.maxNetRxPpsPerBox) > MAX_NETWORK_PPS
+    ) {
+      throw new Error('Box rate exceeds network backend capacity')
     }
     if (!isPositiveSafeInt(network.maxNetBurstBytesPerBox) || !isPositiveSafeInt(network.maxNetCpsBurstPerBox)) {
       throw new Error('Invalid Box network burst limit')

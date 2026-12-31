@@ -296,21 +296,28 @@ impl CreateBoxRequest {
             mounts,
             detach: Some(options.detach),
             tty: options.tty.then_some(true),
-            // Guest privilege and capability policy cross the wire. Like `security`,
-            // `advanced.network_rate_limit` is deliberately absent: shaping is
-            // done by the local gvproxy bridge and a remote server enforces its
-            // own network policy, so there is no field for a client to set. The
-            // matching refusal lives in BoxOptions::sanitize_remote.
+            // Guest privilege, capability policy and bandwidth caps cross the
+            // wire. `security` stays local: a remote server owns its sandbox.
             //
-            // `Some`, not "non-empty", decides whether this reaches the wire:
-            // an explicitly empty policy is still explicit, and collapsing it
-            // into the same shape as "never touched" would leave the server
-            // unable to tell the two apart.
-            advanced: (options.advanced.privileged || options.advanced.capabilities().is_some())
+            // `Some`, not "non-empty", decides whether `capabilities` reaches
+            // the wire: an explicitly empty policy is still explicit, and
+            // collapsing it into the same shape as "never touched" would leave
+            // the server unable to tell the two apart.
+            //
+            // A cap that only names `0` is the client's "no cap of my own"; it
+            // is sent as absent so a server that treats `0` as "inherit the
+            // organisation limit" reads the same request from either spelling.
+            advanced: {
+                let network_rate_limit = options.advanced.network_rate_limit.applied();
+                (options.advanced.privileged
+                    || options.advanced.capabilities().is_some()
+                    || network_rate_limit.is_some())
                 .then(|| CreateBoxAdvancedOptions {
                     privileged: options.advanced.privileged,
                     capabilities: options.advanced.capabilities().cloned(),
-                }),
+                    network_rate_limit,
+                })
+            },
             // The deprecated remove-on-stop flag was never applied by the cloud
             // control-plane mapper. Keep remote defaults unchanged and only send
             // the modern lifecycle fields when callers explicitly configure them.
@@ -327,6 +334,8 @@ pub(crate) struct CreateBoxAdvancedOptions {
     pub privileged: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<ContainerCapabilities>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_rate_limit: Option<crate::runtime::advanced_options::NetworkRateLimit>,
 }
 
 /// A mount on the wire. Only managed volumes exist here — a REST server has no
@@ -534,6 +543,10 @@ pub(crate) struct BoxResponse {
     /// omits it, which reads as "unknown", not as any particular policy.
     #[serde(default)]
     pub network: Option<crate::runtime::types::NetworkInfoWire>,
+    /// The caps the server applied. Omitted by a server that leaves the box
+    /// unlimited or that predates the field; either reads as "not reported".
+    #[serde(default)]
+    pub network_rate_limit: Option<crate::runtime::advanced_options::NetworkRateLimit>,
 }
 
 impl BoxResponse {
@@ -585,6 +598,7 @@ impl BoxResponse {
             // policy arrives with `published_ports: None`; a server that
             // predates the field leaves the whole thing unknown.
             network: self.network.clone().map(Into::into),
+            network_rate_limit: self.network_rate_limit.and_then(|limit| limit.applied()),
             labels: self.labels.clone(),
             auto_stop: self.auto_stop,
             auto_delete: self.auto_delete,
@@ -1506,10 +1520,10 @@ mod tests {
         );
     }
 
-    /// Network shaping is done by the local gvproxy bridge, so the wire form
-    /// has no field for it and a local value must not leak into the request.
+    /// A bandwidth cap reaches the wire on its own — no other advanced option
+    /// needs to be set for the `advanced` object to be sent.
     #[test]
-    fn test_create_box_request_never_carries_network_rate_limit() {
+    fn test_create_box_request_carries_network_rate_limit_when_set() {
         use crate::runtime::advanced_options::{AdvancedBoxOptions, NetworkRateLimit};
         use crate::runtime::options::{BoxOptions, RootfsSpec};
 
@@ -1524,10 +1538,78 @@ mod tests {
             ..Default::default()
         };
         let req = CreateBoxRequest::from_options(&opts.into_entries(), None);
-        let json = serde_json::to_string(&req).unwrap();
+        assert_eq!(
+            serde_json::to_value(&req).unwrap()["advanced"],
+            serde_json::json!({"network_rate_limit": {"tx_kbps": 10_000, "rx_kbps": 20_000}})
+        );
+    }
+
+    /// `0` and an unset direction both mean "no cap of my own", so neither is
+    /// sent: a server reading `0` as "inherit" must see one spelling only.
+    #[test]
+    fn test_create_box_request_omits_zero_network_rate_limit() {
+        use crate::runtime::advanced_options::{AdvancedBoxOptions, NetworkRateLimit};
+        use crate::runtime::options::{BoxOptions, RootfsSpec};
+
+        let mut advanced = AdvancedBoxOptions::default();
+        advanced.network_rate_limit = NetworkRateLimit {
+            tx_kbps: Some(0),
+            rx_kbps: None,
+        };
+        let opts = BoxOptions {
+            rootfs: RootfsSpec::Image("alpine:latest".into()),
+            advanced,
+            ..Default::default()
+        };
+        let req = CreateBoxRequest::from_options(&opts.into_entries(), None);
         assert!(
-            !json.contains("rate_limit") && !json.contains("kbps"),
-            "wire form must NOT carry a network rate limit; got: {json}"
+            serde_json::to_value(&req)
+                .unwrap()
+                .get("advanced")
+                .is_none()
+        );
+    }
+
+    /// Only positive caps are reported back. A server that reports `0`, or
+    /// nothing at all, leaves `BoxInfo` without a limit rather than with an
+    /// empty object standing for "unknown".
+    #[test]
+    fn test_box_response_projects_positive_network_rate_limits() {
+        use crate::runtime::advanced_options::NetworkRateLimit;
+
+        fn info_with(limit: Option<serde_json::Value>) -> crate::BoxInfo {
+            let mut value = serde_json::json!({
+                "box_id": "01HJK4TNRPQSXYZ8WM6NCVT9R5",
+                "status": "running",
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "image": "python:3.11",
+                "cpus": 2.0,
+                "memory_mib": 512,
+                "labels": {},
+                "auto_stop": 1800,
+            });
+            if let Some(limit) = limit {
+                value["network_rate_limit"] = limit;
+            }
+            serde_json::from_value::<BoxResponse>(value)
+                .unwrap()
+                .to_box_info()
+                .unwrap()
+        }
+
+        let reported = info_with(Some(serde_json::json!({"tx_kbps": 20_000, "rx_kbps": 0})));
+        assert_eq!(
+            reported.network_rate_limit,
+            Some(NetworkRateLimit {
+                tx_kbps: Some(20_000),
+                rx_kbps: None,
+            })
+        );
+        assert_eq!(info_with(None).network_rate_limit, None);
+        assert_eq!(
+            info_with(Some(serde_json::json!({"tx_kbps": 0, "rx_kbps": 0}))).network_rate_limit,
+            None
         );
     }
 
@@ -1628,6 +1710,7 @@ mod tests {
             auto_delete: 604800,
             auto_resume: true,
             network: None,
+            network_rate_limit: None,
         };
         let info = resp.to_box_info().expect("valid ULID box_id should parse");
         assert_eq!(info.name.as_deref(), Some("mybox"));
@@ -1660,6 +1743,7 @@ mod tests {
             auto_delete: 0,
             auto_resume: true,
             network: None,
+            network_rate_limit: None,
         };
 
         let info = resp.to_box_info().expect("valid box_id should parse");
@@ -1699,6 +1783,7 @@ mod tests {
             auto_delete: 0,
             auto_resume: true,
             network: None,
+            network_rate_limit: None,
         };
         let info = resp.to_box_info().expect("UUID box_id should parse");
         assert_eq!(info.id.as_str(), "d406c59d-eb09-4bc3-9b3a-62455c7e8f32");
@@ -1731,6 +1816,7 @@ mod tests {
             auto_delete: 0,
             auto_resume: true,
             network: None,
+            network_rate_limit: None,
         };
         assert!(mk("").to_box_info().is_err(), "empty");
         assert!(mk("a/b").to_box_info().is_err(), "slash");
@@ -1812,6 +1898,7 @@ mod tests {
             auto_delete: 0,
             auto_resume: true,
             network: None,
+            network_rate_limit: None,
         };
 
         // Legacy transient statuses map to Unknown (no longer valid)
