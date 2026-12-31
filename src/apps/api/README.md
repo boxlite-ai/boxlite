@@ -602,8 +602,20 @@ whether the caller may wait still control confirmation.
 
 Embedded callers set `Settings::capacity_poll_interval` to a positive duration
 that passes the same timer-overflow check. The interval can exceed
-`Settings::operation_timeout`; confirmation retains its existing deadline checks
-between waits.
+`Settings::operation_timeout`; `execute` bounds confirmation by the operation's
+remaining deadline budget, even during a longer polling sleep. Recovery callers
+using `wait=false` return without sleeping when capacity is still unconfirmed.
+
+The dispatch tests exercise these paths with paused Tokio time, the real capacity
+Lua script, isolated PostgreSQL/Redis endpoints, and a loopback Runner RPC server.
+Run them against disposable local services:
+
+```bash
+CP_DATABASE_URL=postgres://USER@127.0.0.1:PG_PORT/DATABASE \
+CP_VALKEY_URL=redis://127.0.0.1:REDIS_PORT \
+make cp-test CRATE=cp-api \
+  CP_TEST_ARGS='--lib app::dispatch::tests -- --ignored --test-threads=1'
+```
 
 ### Authenticate callers and Runners
 

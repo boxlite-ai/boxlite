@@ -530,9 +530,13 @@ See [Container init creation via the zygote](../investigations/init-build-via-zy
 ## Image store
 
 Registry manifest pulls use the OCI client's repository-scoped token cache,
-including its expiry handling for JWT and opaque tokens. A first manifest 401
-triggers one explicit authentication followed by one manifest retry. The explicit
-exchange preserves token-service error classification. Other manifest errors,
+including its expiry handling for JWT and opaque tokens. An initial manifest 401,
+unanswered request (including 5xx and connection errors), or throttled request
+triggers one explicit authentication. Authentication success permits one manifest
+retry; a token refusal stops the pull. The explicit exchange recovers token-service
+errors that the client can swallow before an anonymous manifest request, so a
+refusal cannot become offline-cache success after a 503, 429 or disconnected
+manifest response. Definitive manifest errors such as 403 and 404,
 platform-manifest requests and blob downloads keep their existing handling.
 This adds no application token cache or refresh task.
 
@@ -541,8 +545,11 @@ the explicit-auth path's three (version probe, token exchange, manifest).
 A revoked warm token that can be replaced takes four requests: failed manifest,
 probe, exchange, retry. A cold token refusal takes five: probe, failed exchange,
 unauthenticated manifest, probe, failed explicit exchange. These counts exclude
-config and layer downloads. Refused credentials and a final manifest 401 remain
-errors even when an image is cached locally.
+config and layer downloads. The same four-request bound applies when a warm-token
+manifest fails with 503 or 429 and authentication succeeds. A transient token
+service failure retains the existing offline-cache policy. Refused credentials
+and a final manifest 401 remain errors even when an image is cached locally.
+Successful manifest requests incur no explicit authentication or retry.
 
 Manifest serialization and publication run outside the image index lock. A cold
 write creates a same-directory temporary file, writes and closes it, then renames
@@ -557,6 +564,10 @@ and copy the shared `ImageStorage` handle. On a miss, reading, digest verificati
 and parsing happen outside that lock, within `image.verify_config`. Publishing
 retains the layer-eviction check and shares config objects across aliases.
 Verified memory hits skip blob reads.
+
+The loopback Registry tests pause at the actual manifest write and config read.
+A second thread attempts to acquire the same index write lock at each boundary;
+these checks do not depend on disk speed or elapsed-time thresholds.
 
 ```text
 ImageManager
@@ -573,6 +584,10 @@ a clone's backing-disk reference. Individual config and state loads copy the JSO
 row before releasing the connection and decoding it. Image-index upserts likewise
 serialize layer digests before taking the connection; single-row image reads
 decode their owned JSON after releasing it.
+
+The save/load regression tests probe the same SQLite connection from a second
+thread at the actual JSON encoding and decoding boundaries. They check lock
+availability directly, including both config and state.
 
 State updates preserve runtime overrides and mounts from the current row in the
 same SQL statement. Mount updates that read and modify state inside a transaction

@@ -748,12 +748,12 @@ impl Drop for StagedDownload {
 // ============================================================================
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     type ManifestWriteHook = Box<dyn FnOnce(&mut tempfile::NamedTempFile)>;
     thread_local! {
-        static BEFORE_MANIFEST_WRITE: std::cell::RefCell<Option<ManifestWriteHook>> =
+        pub(crate) static BEFORE_MANIFEST_WRITE: std::cell::RefCell<Option<ManifestWriteHook>> =
             std::cell::RefCell::new(None);
     }
 

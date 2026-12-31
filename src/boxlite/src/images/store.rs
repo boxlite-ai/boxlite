@@ -1232,6 +1232,8 @@ impl ImageStore {
     ) -> BoxliteResult<ImageConfiguration> {
         use sha2::{Digest, Sha256};
 
+        #[cfg(test)]
+        auth_tests::before_config_read();
         let config_path = storage.config_path(config_digest);
         let config_bytes = std::fs::read(&config_path).map_err(|e| {
             BoxliteError::Storage(format!(
@@ -1306,16 +1308,24 @@ impl ImageStore {
             .await?;
         let auth = registry_auth_for(reference.registry(), &self.image_registries);
 
-        // Reuse the client's repository-scoped token cache. A 401 may mean a
-        // revoked token or an exchange error the client swallowed. Authenticate
-        // explicitly in that case to recover the error classification, then
-        // retry the manifest once. Other registry answers retain their meaning.
+        // Reuse the client's repository-scoped token cache. The client can
+        // swallow a token refusal before an anonymous manifest request. Before
+        // allowing offline fallback, recover the authentication result, just as
+        // for a 401, then retry once. Definitive manifest answers keep their meaning.
         let pulled = client
             .pull_manifest(reference, &auth)
             .instrument(boot_span!("registry.get_manifest"))
             .await;
         let (manifest, manifest_digest_str) = match pulled {
-            Err(oci_client::errors::OciDistributionError::UnauthorizedError { .. }) => {
+            Err(error) => {
+                let unauthorized = matches!(
+                    &error,
+                    oci_client::errors::OciDistributionError::UnauthorizedError { .. }
+                );
+                let classified = RegistryPullError::from_registry("manifest", error);
+                if !unauthorized && matches!(classified, RegistryPullError::Failed(_)) {
+                    return Err(classified);
+                }
                 client
                     .auth(reference, &auth, oci_client::RegistryOperation::Pull)
                     .instrument(boot_span!("registry.auth"))
@@ -1327,7 +1337,7 @@ impl ImageStore {
                     .await
                     .map_err(|e| RegistryPullError::from_registry("manifest", e))?
             }
-            result => result.map_err(|e| RegistryPullError::from_registry("manifest", e))?,
+            Ok(result) => result,
         };
 
         // Step 2: Publish the complete manifest without holding the index lock.
@@ -3761,8 +3771,9 @@ pub(super) mod tests {
                     .await
                     .unwrap();
                 let status = if request.starts_with("GET /v2/acme/app/manifests/v1 ") {
-                    // The second round receives an authoritative error instead of falling back.
-                    if count.fetch_add(1, Ordering::Relaxed) == 1 {
+                    // The first resolution includes its one 503 retry. The next
+                    // resolution gets an authoritative error without a retry.
+                    if count.fetch_add(1, Ordering::Relaxed) == 2 {
                         404
                     } else {
                         503
@@ -3780,7 +3791,7 @@ pub(super) mod tests {
         let (store, image_ref, seeded) = store_with_cached_image(&temp_dir, &host).await;
 
         let (first, second) = tokio::join!(store.refresh(&image_ref), store.refresh(&image_ref));
-        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
         assert_eq!(first.unwrap().manifest_digest, seeded.manifest_digest);
         assert_eq!(second.unwrap().manifest_digest, seeded.manifest_digest);
 
@@ -3794,11 +3805,11 @@ pub(super) mod tests {
         let second = second.unwrap_err();
         assert!(matches!(second, BoxliteError::Storage(_)));
         assert_eq!(first.to_string(), second.to_string());
-        assert_eq!(requests.load(Ordering::Relaxed), 2);
+        assert_eq!(requests.load(Ordering::Relaxed), 3);
 
         let refreshed = store.refresh(&image_ref).await.unwrap();
         assert_eq!(refreshed.manifest_digest, seeded.manifest_digest);
-        assert_eq!(requests.load(Ordering::Relaxed), 3);
+        assert_eq!(requests.load(Ordering::Relaxed), 5);
     }
 
     #[tokio::test]
@@ -5031,8 +5042,8 @@ pub(super) mod tests {
         assert_eq!(res2.unwrap().manifest_digest, seeded.manifest_digest);
         assert_eq!(
             manifest_requests.load(Ordering::Relaxed),
-            2,
-            "two waiters must coalesce into a single new flight (1 cancelled + 1 coalesced)"
+            3,
+            "one cancelled request plus one coalesced flight with its single 503 retry"
         );
     }
 

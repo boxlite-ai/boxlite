@@ -2,12 +2,87 @@ use super::*;
 use std::sync::Mutex;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+type ConfigReadHook = Box<dyn FnOnce()>;
+thread_local! {
+    static BEFORE_CONFIG_READ: std::cell::RefCell<Option<ConfigReadHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn before_config_read() {
+    BEFORE_CONFIG_READ.with_borrow_mut(|hook| {
+        if let Some(hook) = hook.take() {
+            hook();
+        }
+    });
+}
+
+#[tokio::test]
+async fn registry_manifest_publication_releases_index_lock() {
+    let registry = Registry::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(registry.store(&dir));
+    let probe = Arc::clone(&store);
+    let (send, receive) = std::sync::mpsc::channel();
+    crate::images::storage::tests::BEFORE_MANIFEST_WRITE.with_borrow_mut(|hook| {
+        *hook = Some(Box::new(move |_| {
+            let available = std::thread::spawn(move || probe.inner.try_write().is_ok())
+                .join()
+                .unwrap();
+            send.send(available).unwrap();
+        }));
+    });
+    let pulled = store
+        .pull_from_registry(&registry.reference("acme/app"))
+        .await
+        .unwrap();
+    assert!(
+        receive.try_recv().unwrap(),
+        "manifest write held index lock"
+    );
+    assert!(
+        store
+            .storage()
+            .await
+            .manifest_path(&pulled.manifest_digest)
+            .exists()
+    );
+}
+
+#[tokio::test]
+async fn registry_config_verification_releases_index_lock() {
+    let registry = Registry::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(registry.store(&dir));
+    let probe = Arc::clone(&store);
+    let (send, receive) = std::sync::mpsc::channel();
+    BEFORE_CONFIG_READ.with_borrow_mut(|hook| {
+        *hook = Some(Box::new(move || {
+            let available = std::thread::spawn(move || probe.inner.try_write().is_ok())
+                .join()
+                .unwrap();
+            send.send(available).unwrap();
+        }));
+    });
+    let pulled = store
+        .pull_from_registry(&registry.reference("acme/app"))
+        .await
+        .unwrap();
+    assert!(
+        receive.try_recv().unwrap(),
+        "config verification held index lock"
+    );
+    assert!(pulled.verified_config.is_some());
+}
+
 #[derive(Default)]
 struct RegistryState {
     requests: Vec<(String, String)>,
     token: String,
     token_status: u16,
     manifest_status: u16,
+    manifest_status_once: bool,
+    // Zero closes the connection before sending HTTP response headers.
+    anonymous_manifest_status: Option<u16>,
     basic: bool,
     platform: bool,
 }
@@ -73,6 +148,11 @@ impl Registry {
                                 r#"{"errors":[{"code":"DENIED","message":"no"}]}"#.into(),
                             )
                         }
+                    } else if path.contains("/manifests/")
+                        && authorization.is_empty()
+                        && let Some(status) = state.anonymous_manifest_status
+                    {
+                        (status, String::new())
                     } else if path == "/v2/"
                         || authorization
                             != if state.basic {
@@ -83,7 +163,11 @@ impl Registry {
                     {
                         (401, String::new())
                     } else if path.contains("/manifests/") && state.manifest_status != 200 {
-                        (state.manifest_status, String::new())
+                        let status = state.manifest_status;
+                        if state.manifest_status_once {
+                            state.manifest_status = 200;
+                        }
+                        (status, String::new())
                     } else if path.contains("/manifests/") {
                         let config = r#"{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}"#;
                         let digest = format!("sha256:{}", hex::encode(Sha256::digest(config)));
@@ -111,6 +195,9 @@ impl Registry {
                     };
                     (status, body, state.basic)
                 };
+                if status == 0 {
+                    continue;
+                }
                 let challenge = if basic {
                     "Basic realm=\"registry\"".into()
                 } else {
@@ -367,6 +454,124 @@ async fn definitive_manifest_errors_are_not_replaced_by_auth_outages() {
             error.to_string().contains("failed to pull manifest"),
             "{error}"
         );
+        assert_eq!(registry.counts(), [0, 0, 1, 0]);
+    }
+}
+
+async fn denied_token_prevents_offline_refresh(manifest_status: u16) {
+    let registry = Registry::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let reference = registry.reference("acme/app");
+    let warm = registry.store(&dir);
+    warm.pull_from_registry(&reference).await.unwrap();
+    drop(warm);
+    // Reopen the real disk cache with a fresh client and no cached token.
+    let store = registry.store(&dir);
+    registry.clear();
+    {
+        let mut state = registry.state.lock().unwrap();
+        state.token_status = 403;
+        state.anonymous_manifest_status = Some(manifest_status);
+    }
+    let result = store.refresh(&reference.whole()).await;
+    assert!(
+        result.is_err(),
+        "DENIED token must not serve the cached image after manifest {manifest_status}"
+    );
+    let error = result.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("failed to pull a registry token [DENIED]"),
+        "{error}"
+    );
+    assert_eq!(registry.counts(), [2, 2, 1, 0]);
+    let state = registry.state.lock().unwrap();
+    assert!(
+        state
+            .requests
+            .iter()
+            .any(|(path, auth)| { path.contains("/manifests/") && auth.is_empty() })
+    );
+}
+
+#[tokio::test]
+async fn denied_token_and_manifest_503_cannot_use_offline_cache() {
+    denied_token_prevents_offline_refresh(503).await;
+}
+
+#[tokio::test]
+async fn denied_token_and_manifest_429_cannot_use_offline_cache() {
+    denied_token_prevents_offline_refresh(429).await;
+}
+
+#[tokio::test]
+async fn denied_token_and_manifest_disconnect_cannot_use_offline_cache() {
+    denied_token_prevents_offline_refresh(0).await;
+}
+
+#[tokio::test]
+async fn transient_auth_failure_preserves_offline_refresh() {
+    for status in [503, 429, 0] {
+        let registry = Registry::new().await;
+        let dir = tempfile::tempdir().unwrap();
+        let reference = registry.reference("acme/app");
+        let warm = registry.store(&dir);
+        let original = warm.pull_from_registry(&reference).await.unwrap();
+        drop(warm);
+        let store = registry.store(&dir);
+        registry.clear();
+        {
+            let mut state = registry.state.lock().unwrap();
+            state.token_status = 503;
+            state.anonymous_manifest_status = Some(status);
+        }
+        let cached = store.refresh(&reference.whole()).await.unwrap();
+        assert_eq!(cached.manifest_digest, original.manifest_digest);
+        assert_eq!(registry.counts(), [2, 2, 1, 0]);
+    }
+}
+
+#[tokio::test]
+async fn unanswered_or_throttled_manifest_retries_at_most_once() {
+    for status in [503, 429, 0] {
+        let registry = Registry::new().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = registry.store(&dir);
+        let reference = registry.reference("acme/app");
+        let original = store.pull_from_registry(&reference).await.unwrap();
+        registry.clear();
+        registry.state.lock().unwrap().manifest_status = status;
+        let cached = store.refresh(&reference.whole()).await.unwrap();
+        assert_eq!(cached.manifest_digest, original.manifest_digest);
+        assert_eq!(
+            registry.counts(),
+            [1, 1, 2, 0],
+            "one explicit auth and retry"
+        );
+    }
+}
+
+#[tokio::test]
+async fn successful_authentication_retries_a_transient_manifest_failure() {
+    for status in [503, 429, 0] {
+        let registry = Registry::new().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = registry.store(&dir);
+        let reference = registry.reference("acme/app");
+        store.pull_from_registry(&reference).await.unwrap();
+        registry.clear();
+        {
+            let mut state = registry.state.lock().unwrap();
+            state.manifest_status = status;
+            state.manifest_status_once = true;
+        }
+        // Calling the registry path directly cannot hide a failed retry behind
+        // the disk cache. Both manifest requests must really reach the server.
+        store.pull_from_registry(&reference).await.unwrap();
+        assert_eq!(registry.counts(), [1, 1, 2, 0]);
+        registry.clear();
+        store.pull_from_registry(&reference).await.unwrap();
         assert_eq!(registry.counts(), [0, 0, 1, 0]);
     }
 }

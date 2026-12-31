@@ -19,6 +19,9 @@ use cp_contracts::dispatch::{
 use serde_json::Value;
 use std::{pin::pin, time::Duration};
 
+#[cfg(test)]
+mod tests;
+
 impl Operation {
     pub(super) fn submit(
         &self,
@@ -322,6 +325,8 @@ impl Core {
             if !wait || now() >= op.deadline {
                 return Err(UNKNOWN);
             }
+            #[cfg(test)]
+            let _ = tests::CAPACITY_WAITS.try_with(|waits| waits.set(waits.get() + 1));
             tokio::time::sleep(self.cfg.capacity_poll_interval).await;
             applied = self
                 .capacity
