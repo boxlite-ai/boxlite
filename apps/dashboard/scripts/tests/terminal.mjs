@@ -2,7 +2,41 @@
 import assert from 'node:assert/strict'
 import { checkBoxSelection } from './box-open.mjs'
 
-export async function checkTerminal(browser, fleetUrl) {
+async function checkPhoneInput(page, terminal, input) {
+  await page.setViewportSize({ width: 375, height: 740 })
+  const field = terminal.locator('.xterm-helper-textarea')
+  const original = await field.elementHandle()
+  await terminal.locator('.xterm-screen').tap()
+  // Simulate a keyboard that pans and shrinks only the visible viewport.
+  await page.evaluate(() => {
+    Object.defineProperties(visualViewport, {
+      height: { configurable: true, value: 340 },
+      offsetTop: { configurable: true, value: 20 },
+    })
+    visualViewport.dispatchEvent(new Event('resize'))
+  })
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  const frame = await terminal.boundingBox()
+  assert.ok(frame.y >= 20 && frame.y + frame.height <= 360, 'Phone keyboard covers the prompt or controls')
+  await terminal.getByRole('button', { name: 'Hide keyboard' }).tap()
+  assert.ok(await field.evaluate((el) => el !== document.activeElement), 'Dismiss the keyboard on tap')
+  const keyboard = terminal.getByRole('button', { name: 'Show keyboard' })
+  await keyboard.tap()
+  assert.ok(await field.evaluate((el) => el === document.activeElement && !el.readOnly))
+  await page.keyboard.insertText('echo café')
+  await page.keyboard.press('Enter')
+  await terminal.getByText('café', { exact: true }).waitFor()
+  assert.equal(input.join(''), 'echo café\r', 'Send the text and Enter exactly once')
+  await terminal.getByRole('button', { name: 'Restore terminal' }).tap()
+  assert.ok(await original.evaluate((el) => el.isConnected && el !== document.activeElement))
+  await page.evaluate(() => {
+    delete visualViewport.height
+    delete visualViewport.offsetTop
+    visualViewport.dispatchEvent(new Event('resize'))
+  })
+}
+
+export async function checkTerminal(browser, fleetUrl, checkAccessibility) {
   const page = await browser.newPage({ viewport: { width: 320, height: 740 }, hasTouch: true, reducedMotion: 'reduce' })
   const reason = 'Insufficient balance. Top up your organization to continue.'
   const failures = []
@@ -18,6 +52,8 @@ export async function checkTerminal(browser, fleetUrl) {
     })
     const frame = await terminal.boundingBox()
     const grid = await screen.boundingBox()
+    const controls = await terminal.getByRole('group', { name: 'Terminal controls' }).boundingBox()
+    if (grid.y + grid.height > controls.y) failures.push(view + ' has controls above or over the output')
     if (grid.y + grid.height > frame.y + frame.height || grid.x + grid.width > frame.x + frame.width)
       failures.push(view + ' clips the shell grid')
     const status = terminal.getByRole('status')
@@ -59,6 +95,85 @@ export async function checkTerminal(browser, fleetUrl) {
     await page.goto(new URL('boxes/mock-box-running/terminal', fleetUrl).href)
     await page.setViewportSize({ width: 1280, height: 900 })
     await checkLayout('Box page')
+
+    const input = []
+    await page.routeWebSocket(/\/executions\/shell\/attach/, (socket) => {
+      // The first resize signals that xterm is ready for colored stdout.
+      let sent = false
+      socket.onMessage((message) => {
+        if (Buffer.isBuffer(message)) {
+          input.push(message.toString())
+          if (message.toString() === '\r') socket.send(Buffer.from('\x01café\r\n'))
+          return
+        }
+        if (sent) return
+        sent = true
+        socket.send(Buffer.from('\x01\x1b[30;42m RUN \x1b[0m\r\n\x1b[2mWaiting…\x1b[0m\r\n'))
+      })
+    })
+    await page.setViewportSize({ width: 320, height: 740 })
+    await page.goto(new URL('agents/mock-box-running/codex_mockretry', fleetUrl).href)
+    const command = 'npx vitest run src/retry.test.ts'
+    const summary = page.locator('summary').filter({ hasText: command })
+    const title = summary.getByText(command, { exact: true })
+    await title.waitFor()
+    await page.evaluate(() => document.fonts.ready)
+    const collapsed = await title.boundingBox()
+    await summary.press('Enter')
+    await page.getByLabel('Output of ' + command).waitFor()
+    if ((await title.boundingBox()).height <= collapsed.height) failures.push('Long command did not expand on mobile')
+    assert.ok(await title.evaluate((el) => el.scrollWidth <= el.clientWidth), 'Expanded command fits on mobile')
+    const showTerminal = page.getByRole('button', { name: 'Terminal', exact: true })
+    await showTerminal.tap()
+    await checkLayout('Agent on mobile')
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await checkLayout('Agent')
+
+    await page
+      .context()
+      .route('**/boxes/mock-box-running/exec', (route) => route.fulfill({ json: { execution_id: 'shell' } }))
+    await page.context().route('**/attach-tickets', (route) => route.fulfill({ json: { ticket: 'mock' } }))
+    await terminal.getByRole('button', { name: 'Reconnect' }).click()
+    await terminal.getByText('RUN', { exact: true }).waitFor()
+    await terminal.getByText('Waiting…', { exact: true }).waitFor()
+    await checkPhoneInput(page, terminal, input)
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await checkAccessibility(page, 'agent-terminal')
+    const frame = await terminal.boundingBox()
+    assert.equal(frame.width, (await page.getByRole('main').boundingBox()).width)
+    const grid = terminal.locator('.xterm-screen')
+    const original = await grid.elementHandle()
+    const bounds = await grid.boundingBox()
+    const controls = await terminal.getByRole('group', { name: 'Terminal controls' }).boundingBox()
+    assert.ok(bounds.y + bounds.height <= controls.y, 'Keep the controls below the last row')
+    const ink = () => terminal.locator('.xterm-rows').evaluate((rows) => getComputedStyle(rows).color)
+    const darkInk = await ink()
+    await page.getByRole('button', { name: /Open profile menu/ }).click()
+    await page.getByRole('menuitemradio', { name: 'Use light theme' }).click()
+    await page.keyboard.press('Escape')
+    await page.locator('html.light').waitFor()
+    await page.getByRole('menu').waitFor({ state: 'hidden' })
+    await page.getByRole('main').evaluate((main) =>
+      Promise.allSettled(
+        main
+          .getAnimations({ subtree: true })
+          .filter((a) => a instanceof CSSTransition)
+          .map((a) => a.finished),
+      ),
+    )
+    assert.notEqual(await ink(), darkInk, 'Terminal foreground follows the theme')
+    await checkAccessibility(page, 'agent-terminal-light')
+    await page.getByRole('button', { name: 'Chat', exact: true }).tap()
+    await terminal.waitFor({ state: 'hidden' })
+    await showTerminal.tap()
+    assert.ok(
+      await grid.evaluate((node, previous) => node === previous, original),
+      'Switch views without replacing xterm',
+    )
+    await terminal.getByRole('button', { name: 'Maximize terminal' }).tap()
+    assert.deepEqual(await terminal.boundingBox(), { x: 0, y: 0, ...page.viewportSize() })
+    await terminal.getByRole('button', { name: 'Restore terminal' }).tap()
+    assert.deepEqual(await terminal.boundingBox(), frame)
     assert.deepEqual(failures, [], 'Terminal layout')
   } finally {
     await page.close()

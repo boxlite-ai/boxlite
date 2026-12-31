@@ -495,7 +495,7 @@ try {
   try {
     await checkCallbackBootstrap(browser)
     await checkAccountEntry(browser)
-    await checkTerminal(browser, fleetUrl)
+    await checkTerminal(browser, fleetUrl, checkAccessibility)
     await checkSidebar(browser)
     await checkBoxOpening(browser, fleetUrl)
     await checkBillingPlans(browser, fleetUrl)
