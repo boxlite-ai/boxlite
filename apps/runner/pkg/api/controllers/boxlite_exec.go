@@ -185,7 +185,7 @@ func validateSyncExec(req ExecRequest) (time.Duration, int, string) {
 		return 0, 0, "command must not be empty"
 	}
 	if req.TTY {
-		return 0, 0, "exec_sync does not support tty"
+		return 0, 0, "sync exec does not support tty"
 	}
 	if req.Stdin != nil {
 		return 0, 0, "stdin is not supported for synchronous exec"

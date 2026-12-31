@@ -17,11 +17,13 @@ import { ThemeProvider } from './contexts/ThemeContext'
 import { ConfigProvider } from './providers/ConfigProvider'
 import { QueryProvider } from './providers/QueryProvider'
 import { captureSignupEntry } from './lib/signup-attribution'
+import { rememberFailedLoads } from './lib/stale-build'
 import { captureWebsiteVisitor } from './lib/website-visitor'
 
 // The visitor hand-off goes first: it removes `bl_ph` and leaves `#bl_referrer` for attribution.
 captureWebsiteVisitor()
 captureSignupEntry()
+rememberFailedLoads()
 
 async function enableMocking() {
   if (import.meta.env.VITE_ENABLE_MOCKING !== 'true') {

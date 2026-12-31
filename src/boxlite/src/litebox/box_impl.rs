@@ -3024,7 +3024,7 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
         self.resize(options).await
     }
 
-    async fn exec_sync(
+    async fn run_sync(
         &self,
         mut command: BoxCommand,
         max_output_bytes: Option<usize>,

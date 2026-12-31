@@ -241,6 +241,17 @@ Only the latest list refresh can update the list and its saved selection.
 Track organization switches separately so a background refresh cannot cancel a switch.
 Only the latest switch can save the active session and notify listeners.
 
+A deployment replaces the page files, so an open tab can ask for a file that is gone. The server answers `404` for a missing file under `/assets/`.
+
+```text
+page file missing → ask the server for its build ─┬─ another build → reload once → page opens
+                                                  └─ same build, no answer or already tried → error dialog
+```
+
+`src/lib/stale-build.ts` compares the start-up scripts named in `index.html`. Each change of build reloads a tab once, so two servers with different builds cannot cause a loop.
+
+Catch the error of an optional file where it is used, as the code highlighting does. An uncaught one reloads the page.
+
 To investigate a slow first row, compare the end of each response with the start of the next request in the Network panel.
 In the fleet preview, also check the `boxlite-fleet-ready` mark. It tracks the named fixture `worker-4` with no open dialog.
 

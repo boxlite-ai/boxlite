@@ -376,8 +376,7 @@ Handle to a running or stopped box.
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `exec()` | `(cmd, args, env, tty) -> Execution` | Execute command (async) |
-| `exec_sync()` | `(command, args=None, env=None, user=None, timeout_secs=None, cwd=None, max_output_bytes=None) -> SyncExecResult` | Execute non-interactive command synchronously with bounded output (async) |
+| `exec()` | `(command, args=None, env=None, tty=False, user=None, timeout_secs=None, cwd=None, sync=False, max_output_bytes=None) -> Execution \| SyncExecResult` | Execute command (async). Returns a live `Execution`, or a finished `SyncExecResult` with bounded output when `sync=True` |
 | `attach()` | `(execution_id=None, stdin=True) -> Execution` | Follow a running session (async) |
 | `executions()` | `() -> Executions` | Live session inventory and recovery; never boots a box |
 | `stop()` | `() -> None` | Stop the box gracefully (async) |
@@ -731,7 +730,7 @@ lower-level `Box.exec()` or `SyncBox.exec()` and write through
 
 ### `boxlite.SyncExecResult`
 
-Result of a low-level synchronous, non-interactive command execution (`Box.exec_sync()`, `SyncBox.exec_sync()`).
+Result of a low-level synchronous, non-interactive command execution (`Box.exec(..., sync=True)`, `SyncBox.exec(..., sync=True)`).
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -1147,7 +1146,12 @@ with SyncSimpleBox(image="python:slim") as box:
     print(sync_res.exit_code, sync_res.stdout)
 ```
 
-`SyncSimpleBox.exec(..., sync=True, max_output_bytes=...) -> ExecResult` and `SyncBox.exec_sync(command, args=None, env=None, user=None, timeout_secs=None, cwd=None, max_output_bytes=None) -> SyncExecResult` provide bounded synchronous execution (`timeout_secs`/`timeout` in `0.1..=300.0`, default `30.0`; `max_output_bytes` in `1024..=10485760`, default `1048576`).
+Pass `sync=True` for bounded synchronous execution:
+
+- `SyncSimpleBox.exec(..., sync=True)` returns `ExecResult` and calls the deadline `timeout`.
+- `SyncBox.exec(cmd, args, env, ..., sync=True)` returns `SyncExecResult` and calls it `timeout_secs`.
+
+The deadline must be in `0.1..=300.0` (default `30.0`). `max_output_bytes` must be in `1024..=10485760` (default `1048576`).
 
 #### `SyncCodeBox`
 

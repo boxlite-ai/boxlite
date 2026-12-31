@@ -14,6 +14,31 @@ export const PROGRAMS: Record<AgentKind, string> = {
 
 const KEY_FILE = '.boxlite-agent/model-key'
 
+// OpenCode 2.2.2 can dispatch several shell calls from one reply in parallel. Reserve the
+// first before it runs. Throwing here gives each duplicate its own failed tool result.
+const MESSAGES_PLUGIN = `export default {
+  id: 'boxlite-messages',
+  async setup({ tool, session }) {
+    const replies = new Map()
+    await tool.hook('execute.before', ({ tool, sessionID, messageID, input }) => {
+      if (tool !== 'shell' || typeof input?.command !== 'string') return
+      let reply = replies.get(sessionID)
+      if (reply?.messageID !== messageID) {
+        reply = { messageID, commands: new Set() }
+        replies.set(sessionID, reply)
+      }
+      const { command, workdir, background = false, timeout = background ? 0 : 120000 } = input
+      const key = JSON.stringify([command, workdir, background, timeout])
+      if (reply.commands.has(key)) throw new Error('Skipped duplicate shell command in this reply. Check the first result.')
+      reply.commands.add(key)
+    })
+    await session.hook('experimental.idle', ({ sessionID }) => {
+      replies.delete(sessionID)
+    })
+  },
+}
+`
+
 // Codex's sandbox ends every process a command leaves behind, so an app would stop before anyone sees it.
 const CODEX_GUIDE = `# Running apps and servers
 Background processes (&, nohup, setsid) are stopped as soon as the command that started them ends.
@@ -89,6 +114,7 @@ args = ["/home/boxlite/${KEY_FILE}"]
   }
   return {
     [KEY_FILE]: key,
+    ...(account === 'anthropic-compatible' && { '.config/opencode/plugins/boxlite-messages.js': MESSAGES_PLUGIN }),
     '.config/opencode/opencode.jsonc': text({
       // `BOX_ENV` also hides the repository's guide, which is only text, so it is listed here.
       instructions: [`${cwd}/AGENTS.md`],

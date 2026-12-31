@@ -113,6 +113,39 @@ the portable contract above.
 
 ## API changelog
 
+### Unreleased: `exec_sync` replaced by a sync option (breaking change)
+
+Existing `exec` calls need no change: they keep their arguments, defaults and
+streaming result. Only callers of the removed functions below must migrate. The
+HTTP API and Go's `Cmd.Sync` are unchanged.
+
+| SDK | Removed | Replacement |
+|-----|---------|-------------|
+| Rust | `litebox.exec_sync(cmd)` | `cmd.sync().run(&litebox)` |
+| Rust | `litebox.exec_sync_with_limit(cmd, n)` | `cmd.sync().max_output_bytes(n).run(&litebox)` |
+| Python `Box`, `SyncBox` | `box.exec_sync(cmd, args, env, ...)` | `box.exec(cmd, args, env, ..., sync=True)` |
+| Node `JsBox` | `box.execSync(cmd, args, env, user, timeout, cwd, max)` | `box.exec(cmd, args, env, false, user, timeout, cwd, true, max)` |
+| C | `boxlite_box_exec_sync(box, &cmd, max, cb, data, &err)` | `boxlite_box_exec_with_options` with `CExecOptions{.sync = 1, .max_output_bytes = max}`, then `boxlite_execution_on_result(execution, cb, data, &err)` and `boxlite_execution_free(execution)` |
+
+**Positional arguments shift in Python and Node.** `exec` takes `tty` before
+`user`; the removed functions had no `tty`. In Python, pass everything after
+`env` by name:
+
+```python
+# Before
+await box.exec_sync("ls", ["-l"], None, "nobody", 10.0)
+# After
+await box.exec("ls", ["-l"], None, user="nobody", timeout_secs=10.0, sync=True)
+```
+
+**The first argument of `SyncBox` is named `cmd`.** Replace
+`box.exec_sync(command="ls")` with `box.exec(cmd="ls", sync=True)`, or pass it
+by position. The async `Box` keeps `command`.
+
+Limits, defaults, results and error codes stay the same. See
+[C synchronous execution](c/README.md#synchronous-execution) for the C handle's
+rules.
+
 ### Unreleased: fractional CPU allocation (breaking change)
 
 `Box.cpus` responses now use `number` instead of `integer` and may

@@ -1074,7 +1074,7 @@ func TestRestCmdSyncExecCanceledWhileWaitingForDrainMuSkipsHTTP(t *testing.T) {
 		}
 		if agentBlocked {
 			stacks := captureAllGoroutineStacks()
-			if hasGoroutineWithActiveFrames(stacks, "(*Box).execSync(", "(*Runtime).ensureDrainRunning(") {
+			if hasGoroutineWithActiveFrames(stacks, "(*Box).runSync(", "(*Runtime).ensureDrainRunning(") {
 				break
 			}
 		}
