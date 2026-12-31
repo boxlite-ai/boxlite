@@ -357,16 +357,46 @@ it('starts Codex with its own name for the chosen model', async () => {
   await until(() => expect(document.querySelector('[role="alert"]')).toBeNull())
 })
 
-it('offers Codex CLI before disconnected accounts and opens it without a task or credentials', async () => {
+it.each(['none', 'expired'])(
+  'offers dashboard sign-in before Codex CLI with an empty task (%s)',
+  async (status) => {
+    const sent = interceptStarts()
+    const chatgpt = { provider: 'chatgpt', status, models: { codex: ['gpt-6.2'] } }
+    const items = [{ provider: 'codex-cli', status: 'in_box', models: {} }, chatgpt]
+    server.use(
+      http.get(url('/agent-accounts'), () => HttpResponse.json({ items })),
+      http.post(url('/agent-accounts/chatgpt/connect'), () => {
+        chatgpt.status = 'connected'
+        chatgpt.models = { codex: ['gpt-6.2-mini'] }
+        return HttpResponse.json({ url: 'https://provider.test/approve' })
+      }),
+    )
+    await open(RoutePath.AGENTS)
+    await pick('Agent: OpenCode', 'Codex')
+    expect(button('Account: ChatGPT')).toBeTruthy()
+    expect(document.querySelector('[aria-label^="Model:"]')).toBeNull()
+    await click(status === 'none' ? 'Connect ChatGPT' : 'Sign in to ChatGPT')
+    await sees('Connected.')
+    await act(() => delay(1200))
+    await until(() => expect(document.querySelector('[role="dialog"]')).toBeNull())
+    expect(button('Model: gpt-6.2-mini')).toBeTruthy()
+    expect(button('Start')).toHaveProperty('disabled', true)
+    expect(inputFor('Open in terminal').checked).toBe(false)
+    expect(sent).toEqual([])
+  },
+  10_000,
+)
+
+it('opens Codex CLI without a task or credentials when dashboard sign-in is unavailable', async () => {
   const sent = interceptStarts()
   const items = [
-    { provider: 'chatgpt', status: 'none', models: {} },
+    { provider: 'chatgpt', status: 'unavailable', models: {} },
     { provider: 'openai', status: 'none', models: {} },
     { provider: 'codex-cli', status: 'in_box', models: {} },
   ]
   server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items })))
   await open(RoutePath.AGENTS)
-  await until(() => expect(button('Account: Connect ChatGPT')).toBeTruthy())
+  await until(() => expect(button('Account: Connect OpenAI key')).toBeTruthy())
   await pick('Agent: OpenCode', 'Codex')
   await sees('Sign in with Device Code')
   expect(button('Account: ChatGPT in terminal')).toBeTruthy()
@@ -376,16 +406,129 @@ it('offers Codex CLI before disconnected accounts and opens it without a task or
   await until(() => expect(sent).toEqual([['/v1/org-1/agent-starts/terminal', { agent: 'codex' }, true]]))
 })
 
+const standaloneCodex = 'ChatGPT in Codex CLI (separate sign-in)'
+const toggleTerminal = () => act(async () => inputFor('Open in terminal').click())
+
+it('opens a Codex terminal with the selected ChatGPT model and no task', async () => {
+  const sent = interceptStarts()
+  await open(RoutePath.AGENTS)
+  await pick('Agent: OpenCode', 'Codex')
+  await pick('Model: gpt-6.2-codex', 'gpt-6.2-mini')
+  await toggleTerminal()
+  expect(page()).toContain('Model usage · Personal · ChatGPT')
+  expect(page()).not.toContain('Sign in with Device Code')
+  await click('Open')
+  await until(() =>
+    expect(sent).toEqual([
+      ['/v1/org-1/agent-starts/terminal', { agent: 'codex', account: 'chatgpt', model: 'gpt-6.2-mini' }, true],
+    ]),
+  )
+})
+
+it('keeps the linked Codex terminal, task, repository and model when editing a failed start', async () => {
+  const sent = interceptStarts()
+  server.use(
+    http.get(url('/agent-starts/:id'), () =>
+      HttpResponse.json({
+        id: 'unused',
+        agent: 'codex',
+        task: 'Explain the build',
+        phase: 'repository',
+        error: 'No such repository',
+      }),
+    ),
+  )
+  await open(RoutePath.AGENTS)
+  await pick('Agent: OpenCode', 'Codex')
+  await toggleTerminal()
+  await pick('Model: gpt-6.2-codex', 'gpt-6.2-mini')
+  await type('Task', 'Explain the build')
+  await click('Repository: No repository')
+  await enterValue('Public GitHub repository', 'octocat/hello')
+  await click('Use')
+  await click('Open')
+  await sees('No such repository')
+  await click('Edit and try again')
+  await until(() => expect(button('Model: gpt-6.2-mini')).toBeTruthy())
+  expect(inputFor('Open in terminal').checked).toBe(true)
+  expect(button('Repository: octocat/hello')).toBeTruthy()
+  expect(field('Task')).toBe('Explain the build')
+  expect(sent).toEqual([
+    [
+      '/v1/org-1/agent-starts/terminal',
+      {
+        agent: 'codex',
+        account: 'chatgpt',
+        model: 'gpt-6.2-mini',
+        task: 'Explain the build',
+        repository: 'octocat/hello',
+      },
+      true,
+    ],
+  ])
+})
+
+it('retries a Codex terminal with the same key but starts chat with a different one', async () => {
+  const keys: (string | null)[] = []
+  server.use(
+    http.post(url('/agent-starts*'), ({ request }) => {
+      keys.push(request.headers.get('Idempotency-Key'))
+      return HttpResponse.error()
+    }),
+  )
+  await open(RoutePath.AGENTS)
+  await pick('Agent: OpenCode', 'Codex')
+  await type('Task', 'Explain the build')
+  await toggleTerminal()
+  for (const count of [1, 2]) {
+    await click('Open')
+    await until(() => expect(keys).toHaveLength(count))
+    await sees('No answer from the server. Press Open again.')
+  }
+  await toggleTerminal()
+  await click('Start')
+  await until(() => expect(keys).toHaveLength(3))
+  expect(keys[0]).toBeTruthy()
+  expect(keys[1]).toBe(keys[0])
+  expect(keys[2]).not.toBe(keys[0])
+})
+
+it('blocks a linked Codex start when the model or terminal disappears', async () => {
+  const items = [
+    { provider: 'chatgpt', status: 'connected', models: { codex: ['gpt-6.2', 'gpt-6.2-mini'] } },
+    { provider: 'codex-cli', status: 'in_box', models: {} },
+  ]
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items })))
+  await open(RoutePath.AGENTS)
+  await pick('Agent: OpenCode', 'Codex')
+  await type('Task', 'Explain the build')
+  await toggleTerminal()
+  items[0].models.codex?.shift()
+  await act(() => client.refetchQueries())
+  await sees('The selected model is unavailable.')
+  expect(button('Open')).toHaveProperty('disabled', true)
+  await pick('Model: gpt-6.2-mini', 'gpt-6.2-mini')
+  expect(button('Open')).toHaveProperty('disabled', false)
+  items.pop()
+  await act(() => client.refetchQueries())
+  await sees('The terminal is unavailable.')
+  expect(button('Open')).toHaveProperty('disabled', true)
+  await toggleTerminal()
+  expect(button('Start')).toHaveProperty('disabled', false)
+})
+
 it('switches between a connected ChatGPT account and Codex CLI without losing the task or model', async () => {
   const sent = interceptStarts()
   await open(RoutePath.AGENTS)
   await pick('Agent: OpenCode', 'Codex')
   await pick('Model: gpt-6.2-codex', 'gpt-6.2-mini')
   await type('Task', 'Review the build')
-  await pick('Account: ChatGPT', 'ChatGPT in Codex CLI')
+  await toggleTerminal()
+  await pick('Account: ChatGPT', standaloneCodex)
   expect(document.querySelector('[aria-label^="Model:"]')).toBeNull()
   expect(button('Open')).toBeTruthy()
   await pick('Account: ChatGPT in terminal', 'ChatGPT subscription')
+  expect(inputFor('Open in terminal').checked).toBe(false)
   expect(button('Model: gpt-6.2-mini')).toBeTruthy()
   expect(page()).not.toContain('Sign in with Device Code')
   await click('Start')
@@ -413,7 +556,8 @@ it('keeps the default key first and sends only the task and repository when swit
   await click('Repository: No repository')
   await enterValue('Public GitHub repository', 'octocat/hello')
   await click('Use')
-  await pick('Account: Platform', 'ChatGPT in Codex CLI')
+  expect(page()).not.toContain('Open in terminal')
+  await pick('Account: Platform', standaloneCodex)
   await click('Open')
   await until(() =>
     expect(sent).toEqual([
@@ -1442,7 +1586,8 @@ it('offers to sign in again when the account of an agent expired', async () => {
   await open(OPENCODE)
   await sees('Your ChatGPT sign-in expired.')
   await click('Sign in')
-  await sees('MOCK-CODE')
+  await sees('Open ChatGPT and approve.')
+  expect(page()).not.toContain('Copy this code')
 })
 
 /** The person's own ChatGPT sign-in has expired until they connect it again. */
@@ -1659,9 +1804,10 @@ it('tests and removes an account, and says which are not available', async () =>
   await click('Test ChatGPT subscription')
   await sees('Works')
   await click('Remove ChatGPT subscription')
-  await sees('Agents that use it stop for good.')
+  await sees('Every agent using this connection loses access to ChatGPT.')
   await click('Remove')
   await until(() => expect(button('Connect ChatGPT subscription')).toBeTruthy())
+  await sees('Sign in once for all your OpenCode and Codex Boxes in this organization.')
 })
 
 it('says so when the provider did not confirm the end of a removed sign-in', async () => {
@@ -1726,7 +1872,10 @@ it('connects an API key, and keeps it out of everything but that one request', a
   expect(kept).not.toContain('sk-secret')
 })
 
-it('finishes a ChatGPT sign-in once, in the organization it began in', async () => {
+it.each([
+  ['registration', '&client_id=app', { client_id: 'app' }],
+  ['reauthorization', '', {}],
+] as const)('finishes ChatGPT %s once, in the organization it began in', async (_, query, issued) => {
   const finished: unknown[] = []
   server.use(
     http.post('http://agents.test/v1/:org/agent-accounts/chatgpt/complete', async ({ params, request }) => {
@@ -1734,9 +1883,9 @@ it('finishes a ChatGPT sign-in once, in the organization it began in', async () 
       return HttpResponse.json({})
     }),
   )
-  await open(RoutePath.AGENT_ACCOUNTS + '?code=c1&state=org-2.random&client_id=app', StrictMode)
+  await open(RoutePath.AGENT_ACCOUNTS + '?code=c1&state=org-2.random' + query, StrictMode)
   await sees('ChatGPT is connected. You can close this tab.')
-  expect(finished).toEqual([['org-2', { code: 'c1', state: 'org-2.random', client_id: 'app' }]])
+  expect(finished).toEqual([['org-2', { code: 'c1', state: 'org-2.random', ...issued }]])
   expect(where()).toBe(RoutePath.AGENT_ACCOUNTS)
 })
 
@@ -2238,8 +2387,8 @@ it('has nothing to connect for a plan that the person signs in to inside the age
 it('explains Codex CLI sign-in without offering to connect a second ChatGPT account', async () => {
   await open(RoutePath.AGENT_ACCOUNTS)
   await sees('You sign in inside each Codex CLI agent')
-  expect(button('Connect ChatGPT in Codex CLI')).toBeUndefined()
-  expect(button('Remove ChatGPT in Codex CLI')).toBeUndefined()
+  expect(button('Connect ' + standaloneCodex)).toBeUndefined()
+  expect(button('Remove ' + standaloneCodex)).toBeUndefined()
   expect(button('Test ChatGPT subscription')).toBeTruthy()
 })
 
@@ -2253,7 +2402,7 @@ it('lists subscriptions and API keys apart', async () => {
     'Claude subscription',
     'Google subscription',
     'Muse subscription',
-    'ChatGPT in Codex CLI',
+    standaloneCodex,
     'GitHub Copilot subscription',
   ])
   expect(names('API keys')).toContain('Grok API key')

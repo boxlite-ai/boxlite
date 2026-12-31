@@ -2763,14 +2763,23 @@ Expand a command or file change to read the full command or path. To scroll a la
 Where a personal sign-in is available inside the Box, the task is optional. Choose **Open** and sign in
 in the terminal. After a stop, the Box keeps your files but you need to sign in there again.
 
-### Use ChatGPT in the Codex CLI
+### Use ChatGPT across agent Boxes
 
-When your organization has one member and the operator enables the CLI, choose **Codex** → **ChatGPT in Codex CLI** → **Open**.
+In a single-member organization with ChatGPT enabled, open **Agent accounts** and connect **ChatGPT subscription** once.
+Choose **ChatGPT** for each new Codex or OpenCode agent that should use your plan.
+Removing the connection cuts off model access for all linked agents and keeps their Boxes and files.
+
+When the CLI is enabled, choose **Codex** and **ChatGPT**, check **Open in terminal**, then choose **Open**.
+The task is optional.
+
+Closing the tab leaves the terminal running.
+Stopping the Box clears the CLI conversation history and keeps your files and the link to your plan.
+
+For an independent login, choose **ChatGPT in Codex CLI (separate sign-in)** and **Open**.
 Choose **Sign in with Device Code** in the terminal and finish on the OpenAI page.
-If the option is unavailable, check [device code permissions](https://learn.chatgpt.com/docs/auth#login-on-headless-devices).
+This login lasts until the Box stops.
 
-Closing the tab leaves the terminal running. Reopen the agent to return to it.
-Stopping the Box clears the CLI sign-in and conversation history and keeps your workspace files.
+Check [device code permissions](https://learn.chatgpt.com/docs/auth#login-on-headless-devices) if the option is unavailable.
 
 ### Choose who pays
 

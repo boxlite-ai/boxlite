@@ -76,6 +76,7 @@ export class AgentIndex {
       UNION ALL SELECT t.box_id, 'terminal', NULL, t.program, NULL, t.created_at, NULL, NULL, false, b.name, b.state
       FROM agent_terminal t JOIN box b ON b.id=t.box_id AND b."organizationId"=t.org_id WHERE t.org_id=$1
       AND b.state NOT IN ('destroyed','destroying')
+      AND NOT EXISTS (SELECT 1 FROM console_agent a WHERE a.org_id=t.org_id AND a.box_id=t.box_id AND a.agent_id='terminal')
       AND NOT EXISTS (SELECT 1 FROM agent_start s WHERE s.box_id=t.box_id AND s.phase<>'done') ORDER BY updated_at DESC, box_id, agent_id`,
       [org, userId],
     )

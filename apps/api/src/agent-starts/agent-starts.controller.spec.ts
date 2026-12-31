@@ -16,7 +16,11 @@ jest.mock('http-proxy-middleware', () => ({ createProxyMiddleware: jest.fn() }))
 
 describe('agent start routes', () => {
   const id = randomUUID()
-  const starts = { start: jest.fn(async () => ({ id })), get: jest.fn(async () => ({ id, phase: 'box' })) }
+  const starts = {
+    start: jest.fn(async () => ({ id })),
+    open: jest.fn(async () => ({ id })),
+    get: jest.fn(async () => ({ id, phase: 'box' })),
+  }
   const before = process.env.AGENTS_CONSOLE_ENABLED
   let permissions: string[]
   let apiKey: object | undefined
@@ -78,6 +82,38 @@ describe('agent start routes', () => {
       expect.objectContaining({ userId: 'ana', organizationId: 'org' }),
       expect.objectContaining({ task: 'Do it' }),
     )
+  })
+
+  const terminal = (choice: object) =>
+    fetch(`${base}/terminal`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agent: 'codex', ...choice }),
+    })
+
+  it('only forwards an explicit model and plan together from an authorized dashboard', async () => {
+    const choice = { account: 'chatgpt', model: 'gpt-6' }
+    permissions = ['write:boxes']
+    for (const invalid of [
+      { account: 'chatgpt' },
+      { model: 'gpt-6' },
+      { ...choice, account: 'openai' },
+      { ...choice, account: null },
+      { ...choice, model: '' },
+    ])
+      expect((await terminal(invalid)).status).toBe(400)
+    expect((await terminal(choice)).status).toBe(202)
+    expect(starts.open).toHaveBeenCalledWith(
+      expect.objectContaining({ userId: 'ana' }),
+      'codex',
+      expect.objectContaining(choice),
+    )
+    permissions = []
+    expect((await terminal(choice)).status).toBe(403)
+    permissions = ['write:boxes']
+    apiKey = { organizationId: 'org', permissions }
+    expect((await terminal(choice)).status).toBe(403)
+    expect(starts.open).toHaveBeenCalledTimes(1)
   })
 
   it('refuses an API key, which must not spend the account of its owner', async () => {
