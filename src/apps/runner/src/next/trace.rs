@@ -135,7 +135,7 @@ impl Extractor for Parent<'_> {
 pub(super) fn operation(item: &OperationSubmission, stage: &'static str) -> Span {
     let span = tracing::info_span!(target: "cp.operation", parent: None, "runner.operation",
         otel.name = stage, operation = ?item.kind(), attempt = item.attempt_no,
-        operation_id = tracing::field::Empty, outcome = tracing::field::Empty);
+        operation_id = tracing::field::Empty, event_seq = tracing::field::Empty, outcome = tracing::field::Empty);
     if !span.is_disabled() {
         let parent = TraceContextPropagator::new()
             .extract_with_context(&Context::new(), &Parent(&item.traceparent));

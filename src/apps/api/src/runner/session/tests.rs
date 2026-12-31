@@ -60,7 +60,7 @@ async fn submit_batch(ids: &[&str], frame_bytes: usize) -> Vec<bool> {
         control: Default::default(),
     };
     let client = DispatchClient::new(host.addr, cfg.clone()).unwrap();
-    let session = RunnerSession::new(host, Arc::new(client));
+    let session = RunnerSession::new(host, Arc::new(client), &Journals::default());
     let (tx, rx) = mpsc::channel(ids.len());
     let mut waiters = Vec::new();
     for id in ids {

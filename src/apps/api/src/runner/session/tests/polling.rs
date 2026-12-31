@@ -5,6 +5,7 @@ use tokio::{task::JoinHandle, time::timeout};
 type Response = oneshot::Sender<io::Result<RunnerResponse>>;
 
 struct Session {
+    journal: Arc<Journal>,
     tx: mpsc::Sender<Submission>,
     requests: mpsc::Receiver<(Request, Response)>,
     waiters: Vec<oneshot::Receiver<ResultOf<Delivery>>>,
@@ -43,7 +44,7 @@ impl Session {
             control: Default::default(),
         };
         let client = DispatchClient::new(host.addr, cfg.clone()).unwrap();
-        let runner = RunnerSession::new(host, Arc::new(client));
+        let runner = RunnerSession::new(host, Arc::new(client), &Journals::default());
         let (tx, rx) = mpsc::channel(128);
         let mut waiters = Vec::new();
         // Fill before spawning so the first receive has a deterministic batch.
@@ -51,6 +52,7 @@ impl Session {
             waiters.push(enqueue(&tx, id, 0));
         }
         Self {
+            journal: runner.journal.clone(),
             tx,
             requests: received,
             waiters,
@@ -249,4 +251,21 @@ async fn failed_rpc_drops_pending_and_unfetched_replies() {
         }
         session.finish().await;
     }
+}
+
+#[tokio::test]
+async fn polling_advertises_new_progress_without_a_new_submission() {
+    let mut session = Session::new(1).await;
+    session.accept(0..1).await;
+    let reply = session.poll(0).await;
+    session.journal.advance(7);
+    session.journal.advance(3);
+    respond(reply, rejected(0..0));
+    let (Request::PollRunner(req), reply) = session.next().await else {
+        panic!("expected another poll")
+    };
+    assert_eq!(req.position.unwrap().acked_seq, 7);
+    respond(reply, rejected(0..1));
+    session.waiters.pop().unwrap().await.unwrap().unwrap();
+    session.finish().await;
 }

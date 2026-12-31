@@ -5,7 +5,7 @@ use super::{
 use crate::{Action, INVALID, ResultOf, UNKNOWN, middleware::ScheduleStep::BindRunner, now};
 use cp_contracts::{
     dispatch::{
-        CapacityEvent, CapacityEventKind, CapacityPosition, ExecutionOutcome, ExecutionResult,
+        CapacityEvent, CapacityEventKind, CapacityPosition, ExecutionResult,
         ReportCapacityEventsRequest, ReportCapacityEventsResponse,
     },
     redis::Key,
@@ -17,7 +17,11 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 mod exits;
+mod progress;
+mod terminal;
 pub(crate) use exits::{Run, RunBalance};
+pub(crate) use progress::{Attached, Journal, Journals};
+pub(crate) use terminal::Proof;
 
 #[cfg(test)]
 tokio::task_local! {
@@ -28,6 +32,7 @@ tokio::task_local! {
 #[derive(Clone)]
 pub(crate) struct CapacityStore {
     pub runners: RunnerStore,
+    pub journals: Journals,
 }
 
 pub(crate) struct Reservation {
@@ -241,59 +246,6 @@ impl CapacityStore {
         }))
     }
 
-    pub async fn recorded(
-        &self,
-        op: &Operation,
-        sender: &str,
-        seq: u64,
-        result: &ExecutionResult,
-    ) -> ResultOf<bool> {
-        let t = op.target()?;
-        let db = &self.runners.cache;
-        let released = result.released.unwrap_or_default();
-        let ledger = db.key(Key::Ledger(&t.runner))?;
-        let reg = db.key(Key::Registration(&t.runner))?;
-        let prior_release = matches!(op.action, Action::Stop | Action::Delete)
-            && result.outcome() == ExecutionOutcome::Succeeded
-            && released.cpu_milli == 0;
-        #[cfg(test)]
-        let checked_at = tokio::time::Instant::now();
-        let code: i32 = db
-            .eval(
-                include_str!("terminal.lua"),
-                &[
-                    ledger.clone(),
-                    self.binding(op)?,
-                    format!("{ledger}:box:{}:{}", op.org, op.box_id),
-                    reg.clone(),
-                    format!("{reg}:processes"),
-                ],
-                &[
-                    &t.ledger.to_string(),
-                    &t.stream.to_string(),
-                    &t.token,
-                    &format!("{:x}", Sha256::digest(result.encode_to_vec())),
-                    &seq.to_string(),
-                    &released.cpu_milli.to_string(),
-                    &released.mem_mib.to_string(),
-                    &released.disk_bytes.to_string(),
-                    if result.residual.is_some() { "1" } else { "0" },
-                    if prior_release { "prior" } else { "current" },
-                    sender,
-                    &t.process,
-                    &result.runner_process_id,
-                ],
-            )
-            .await?;
-        #[cfg(test)]
-        let _ = RECORDED_CHECKS.try_with(|checks| checks.send((checked_at, code)));
-        match code {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(UNKNOWN),
-        }
-    }
-
     pub async fn report(
         &self,
         r: ReportCapacityEventsRequest,
@@ -385,6 +337,7 @@ impl CapacityStore {
         if may_exit {
             keys.push(format!("{ledger}:exits"));
         }
+        let started = tokio::time::Instant::now();
         let (seq, advanced): (i64, u64) = db
             .eval(
                 include_str!("events.lua"),
@@ -399,13 +352,30 @@ impl CapacityStore {
                 ],
             )
             .await?;
-        if advanced > 0 {
-            self.runners.notify(id).await;
-        }
-        Ok(CapacityPosition {
+        let position = CapacityPosition {
             ledger_epoch: epoch,
             stream_epoch: stream,
             acked_seq: seq.try_into().map_err(|_| UNKNOWN)?,
-        })
+        };
+        if events[0].event_seq.is_multiple_of(64) || started.elapsed().as_millis() >= 50 {
+            tracing::info!(
+                runner = id,
+                epoch,
+                stream,
+                from = events[0].event_seq,
+                through = position.acked_seq,
+                count = events.len(),
+                advanced,
+                elapsed_us = started.elapsed().as_micros() as u64,
+                "capacity journal applied"
+            );
+        }
+        self.journals
+            .get(id, sender, position)
+            .advance(position.acked_seq);
+        if advanced > 0 {
+            self.runners.notify(id).await;
+        }
+        Ok(position)
     }
 }

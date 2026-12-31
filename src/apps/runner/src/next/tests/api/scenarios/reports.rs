@@ -317,10 +317,13 @@ async fn capacity_report_backoff_and_progress() {
             .into_iter()
             .enumerate()
         {
-            // First retry sees a valid but stationary ACK. The capped retry
+            // Only real RPC failures follow the exponential schedule. Wake
+            // signals must not defeat its lower bound. The capped retry
             // advances by one and must immediately send the remaining event.
-            peer.drop_replies.store(false, SeqCst);
+            r.0.terminal_ready();
+            assert!(futures::poll!(&mut reports).is_pending());
             if index == 5 {
+                peer.drop_replies.store(false, SeqCst);
                 peer.ack.store(1, SeqCst);
             }
             let before = peer.reports.lock().unwrap().len();
@@ -340,7 +343,9 @@ async fn capacity_report_backoff_and_progress() {
             tokio::time::advance(Duration::from_millis(upper - base + 2)).await;
             next_report(&mut reports, &peer).await;
             if index == 5 {
-                // Finish the ACK write before driving the immediate follow-up.
+                // The immediate follow-up loses the reply and must start
+                // from the original delay, even after reaching the cap.
+                peer.drop_replies.store(true, SeqCst);
                 r.0.db.run(false, |_| Ok(())).await.unwrap();
                 next_report(&mut reports, &peer).await;
             }
@@ -363,4 +368,116 @@ async fn next_report(reports: &mut (impl Future<Output = ()> + Unpin), peer: &Pe
         _ = reports => panic!("report loop stopped"),
         _ = peer.reported.notified() => {}
     }
+}
+
+async fn journal_with_events(dir: &TempDir, peer: &Arc<Peer>, count: usize) -> Runner {
+    let mut c = cfg(dir);
+    let physical = c.registration.physical.as_mut().unwrap();
+    physical.cpu_milli = 128_000;
+    physical.mem_mib = 262_144;
+    let r = Runner::register(
+        c,
+        async { Ok(Arc::new(Runtime(peer.clone())) as Arc<dyn InstanceRuntime>) },
+        peer.clone(),
+        peer.clone(),
+        peer.clone(),
+    )
+    .await
+    .unwrap();
+    for i in 1..=count {
+        prewrite(&r, create(&format!("box{i}"))).await;
+    }
+    r
+}
+
+// Ensure the reporter cannot have an unobserved SQLite read in flight.
+async fn no_report_for(
+    reports: &mut (impl Future<Output = ()> + Unpin),
+    r: &Runner,
+    peer: &Peer,
+    ms: u64,
+) {
+    let before = peer.reports.lock().unwrap().len();
+    tokio::time::advance(Duration::from_millis(ms)).await;
+    assert!(futures::poll!(&mut *reports).is_pending());
+    r.0.db.run(false, |_| Ok(())).await.unwrap();
+    assert!(futures::poll!(&mut *reports).is_pending());
+    assert_eq!(peer.reports.lock().unwrap().len(), before);
+    // Move to the deadline. next_report allows one extra Tokio timer tick.
+    tokio::time::advance(Duration::from_millis(1)).await;
+}
+
+#[tokio::test]
+async fn capacity_report_stationary_ack_and_terminal_wakeup() {
+    let dir = TempDir::new().unwrap();
+    let peer = Arc::new(Peer::default());
+    let r = journal_with_events(&dir, &peer, 18).await;
+    with_frozen_time(async {
+        let mut reports = std::pin::pin!(r.0.reports(false));
+        r.0.trigger();
+        next_report(&mut reports, &peer).await;
+        assert_eq!(peer.reports.lock().unwrap()[0].events.len(), 18);
+        for delay in [5, 10, 20, 50] {
+            r.0.trigger();
+            no_report_for(&mut reports, &r, &peer, delay - 1).await;
+            next_report(&mut reports, &peer).await;
+        }
+        // Even a burst of new results wakes only one retry at 5 ms.
+        for _ in 0..100 {
+            r.0.terminal_ready();
+        }
+        assert!(futures::poll!(&mut reports).is_pending());
+        no_report_for(&mut reports, &r, &peer, 4).await;
+        next_report(&mut reports, &peer).await;
+        assert_eq!(peer.reports.lock().unwrap().len(), 6);
+        assert_eq!(r.progress().acked_seq, 0);
+        let pos = CapacityPosition {
+            ledger_epoch: REGISTERED_LEDGER,
+            stream_epoch: r.progress().stream_epoch,
+            acked_seq: 1,
+        };
+        assert!(r.0.update(None, Some(pos)).await.unwrap());
+        peer.ack.store(1, SeqCst);
+        // No additional admission or execution. The ACK itself must wake the loop.
+        next_report(&mut reports, &peer).await;
+        assert_eq!(peer.reports.lock().unwrap()[6].from_seq, 2);
+        no_report_for(&mut reports, &r, &peer, 4).await;
+        next_report(&mut reports, &peer).await;
+        assert_eq!(peer.reports.lock().unwrap().len(), 8);
+        assert!(
+            r.0.update(
+                None,
+                Some(CapacityPosition {
+                    acked_seq: 18,
+                    ..pos
+                })
+            )
+            .await
+            .unwrap()
+        );
+        no_report_for(&mut reports, &r, &peer, 2000).await;
+        assert_eq!(r.progress().acked_seq, 18);
+    })
+    .await;
+    assert!(r.shutdown().await);
+}
+
+#[tokio::test]
+async fn capacity_report_rechecks_unconfirmed_attachment() {
+    let dir = TempDir::new().unwrap();
+    let peer = Arc::new(Peer::default());
+    let r = journal_with_events(&dir, &peer, 2).await;
+    with_frozen_time(async {
+        let mut reports = std::pin::pin!(r.0.reports(false));
+        assert!(futures::poll!(&mut reports).is_pending());
+        let batch = r.0.attach(false, 0).await.unwrap();
+        assert_eq!(batch.len(), 2);
+        assert!(futures::poll!(&mut reports).is_pending());
+        no_report_for(&mut reports, &r, &peer, 19).await;
+        next_report(&mut reports, &peer).await;
+        assert_eq!(peer.reports.lock().unwrap()[0].events, batch);
+        assert_eq!(r.progress().acked_seq, 0);
+    })
+    .await;
+    assert!(r.shutdown().await);
 }

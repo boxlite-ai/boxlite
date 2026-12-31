@@ -75,6 +75,7 @@ def read_endpoints(path):
         "CP_CLICKHOUSE_PASSWORD": "[0-9a-f]{32}",
         "CP_DATABASE_URL": r"postgres://cp:[a-f0-9]{32}@127[.]0[.]0[.]1:[0-9]+/cp",
         "CP_VALKEY_URL": r"redis://127[.]0[.]0[.]1:[0-9]+",
+        "CP_SECONDARY_VALKEY_URL": r"redis://127[.]0[.]0[.]1:[0-9]+",
         "CP_REDIS_URL": r"redis://127[.]0[.]0[.]1:[0-9]+",
         "CP_OTLP_URL": r"http://127[.]0[.]0[.]1:[0-9]+",
         "CP_OTLP_SINK_PORT": r"[0-9]+",
@@ -109,7 +110,7 @@ class Project:
         return int(port)
 
     def cluster(self, backend):
-        nodes = [f"{backend}-{i}" for i in range(3)]
+        nodes = [f"{backend}-{i}" for i in range(4 if self.group == "capacity" else 3)]
         cli = f"{backend}-cli"
 
         def run(node, *args):
@@ -122,8 +123,24 @@ class Project:
             addresses.append(execute(["docker", "inspect", "-f",
                                        "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
                                        container]))
-        output = run(nodes[0], "--cluster", "create", *(ip + ":6379" for ip in addresses),
-                     "--cluster-replicas", "0", "--cluster-yes")
+        if self.group == "capacity":
+            # The CLI's create helper requires three primaries. Explicitly assign both
+            # slot ranges before attaching replicas. This profile tests load, not quorum.
+            for address in addresses[1:]:
+                run(nodes[0], "cluster", "meet", address, "6379")
+            for node in nodes:
+                await_ready(node, lambda: "cluster_known_nodes:4" in run(node, "cluster", "info"))
+            for i, primary in enumerate(nodes[:2]):
+                run(primary, "cluster", "addslotsrange", str(8192 * i), str(8192 * (i + 1) - 1))
+                run(nodes[i + 2], "cluster", "replicate", run(primary, "cluster", "myid"))
+            for node in nodes[2:]:
+                await_ready(node, lambda: "master_link_status:up" in run(node, "info", "replication"))
+            for node in nodes[:2]:
+                await_ready(node, lambda: "connected_slaves:1" in run(node, "info", "replication"))
+            output = run(nodes[0], "cluster", "nodes")
+        else:
+            output = run(nodes[0], "--cluster", "create", *(ip + ":6379" for ip in addresses),
+                         "--cluster-replicas", "0", "--cluster-yes")
         (self.path / f"{backend}.log").write_text(output)
         for node in nodes:
             await_ready(node, lambda: "cluster_state:ok" in run(node, "cluster", "info"))
@@ -163,11 +180,15 @@ class Project:
             seeds[backend] = self.cluster(backend)
         if seeds:
             resolved = compose_spec(self.group, password, sink, seeds)
-            for backend in seeds:
-                name = f"{backend}-proxy"
+            proxies = [name for name in spec["services"] if name.endswith("-proxy")]
+            for name in proxies:
                 spec["services"][name]["command"] = resolved["services"][name]["command"]
             self.spec.write_text(json.dumps(spec, indent=2))
-            self.compose("up", "-d", *(f"{backend}-proxy" for backend in seeds), timeout=240)
+            self.compose("up", "-d", *proxies, timeout=240)
+        if self.group == "capacity":
+            port = self.port("second-proxy", 6379)
+            await_ready("second-proxy", lambda: check_proxy(port))
+            endpoints["CP_SECONDARY_VALKEY_URL"] = f"redis://{LOOPBACK}:{port}"
         for backend in seeds:
             port = self.port(f"{backend}-proxy", 6379)
             await_ready(f"{backend}-proxy", lambda: check_proxy(port))
@@ -246,6 +267,12 @@ class Project:
 
         if check:
             run("cp-test", need_test=True)
+        if GROUP == "capacity":
+            if self.group != GROUP:
+                raise RuntimeError("The capacity check requires its dedicated two-shard profile")
+            run("cp-test", "CRATE=cp-integration-tests",
+                "CP_TEST_ARGS=--test capacity_wave -- --ignored --nocapture", need_test=True)
+            return
         if GROUP == "clickhouse":
             integration_test("integration-tests", "clickhouse")
             integration_test("integration-tests", "collector")

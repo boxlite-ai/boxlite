@@ -14,6 +14,7 @@ IMAGES = {
     "collector": "otel/opentelemetry-collector-contrib:0.132.2",
 }
 GROUPS = {
+    "capacity": {"db", "valkey"},
     "all": {"db", "valkey", "redis", "collector", "clickhouse"},
     "api": {"db", "valkey", "clickhouse"},
     "clickhouse": {"clickhouse"},
@@ -57,8 +58,15 @@ def compose_spec(group, password, sink_port, seeds):
         services["db"] = service("db", 5432, environment={
             "POSTGRES_USER": "cp", "POSTGRES_DB": "cp", "POSTGRES_PASSWORD": password,
         })
+        if group == "capacity":
+            services["db"].update(image="postgres:18.6", cpus=2, command=[
+                "postgres", "-c", "max_connections=1000", "-c", "superuser_reserved_connections=30",
+                "-c", "max_worker_processes=64", "-c", "max_parallel_workers=8",
+                "-c", "max_parallel_workers_per_gather=2", "-c", "autovacuum_max_workers=3",
+                "-c", "synchronous_commit=on",
+            ])
     for backend in sorted(components & {"valkey", "redis"}):
-        for index in range(3):
+        for index in range(4 if group == "capacity" else 3):
             services[f"{backend}-{index}"] = {
                 "image": IMAGES[backend],
                 "command": [
@@ -70,8 +78,10 @@ def compose_spec(group, password, sink_port, seeds):
         config = (HERE / "envoy.yaml").read_text().replace("SEED", seeds.get(backend, f"{backend}-0"))
         services[f"{backend}-proxy"] = service(
             "proxy", 6379, entrypoint=["envoy"],
-            command=["--concurrency", "2", "--config-yaml", config],
+            command=["--concurrency", "4" if group == "capacity" else "2", "--config-yaml", config],
         )
+        if group == "capacity":
+            services["second-proxy"] = dict(services["valkey-proxy"])
     if "collector" in components:
         collector_config = (HERE.parent / "crates/common/examples/collector.yaml").read_text()
         services["collector"] = service(

@@ -155,17 +155,24 @@ async fn account(
     grants: &str,
     ttl_ms: Option<i32>,
 ) -> Test {
+    // Use the earlier clock for this fixture. With a database in a VM,
+    // now() on the primary can be ahead of the API that checks the TTL.
     sqlx::query(
-        r#"INSERT INTO api_key("organizationId","userId",name,"keyHash",permissions,"createdAt","expiresAt")
-           VALUES ($1::text::uuid,$2,gen_random_uuid()::text,
+        r#"WITH stamp AS (
+               SELECT least(now() AT TIME ZONE 'UTC',
+                            timestamp 'epoch' + $6::bigint * interval '1 millisecond') AS issued
+           )
+           INSERT INTO api_key("organizationId","userId",name,"keyHash",permissions,"createdAt","expiresAt")
+           SELECT $1::text::uuid,$2,gen_random_uuid()::text,
            encode(sha256(convert_to($3,'UTF8')),'hex'),$4::text::api_key_permissions_enum[],
-           now() AT TIME ZONE 'UTC', (now() AT TIME ZONE 'UTC') + $5::int * interval '1 millisecond')"#,
+           issued, issued + $5::int * interval '1 millisecond' FROM stamp"#,
     )
     .bind(org)
     .bind(user)
     .bind(token)
     .bind(grants)
     .bind(ttl_ms)
+    .bind(i64::try_from(crate::now())?)
     .execute(db)
     .await?;
     Ok(())
@@ -214,6 +221,15 @@ fn credential_key(env: &str, bearer: &str) -> Test<String> {
 struct Deadline {
     embedded: u64,
     physical: u64,
+}
+
+impl Deadline {
+    // PTTL describes the shard clock. Wait until the API has also crossed
+    // the original embedded deadline before testing revocation.
+    fn elapsed_at(&self, ttl: i64) -> Instant {
+        let remaining = self.embedded.saturating_sub(crate::now());
+        Instant::now() + Wait::from_millis(remaining.max(ttl as u64) + 25)
+    }
 }
 
 async fn deadline(cache: &Valkey, key: &str, max_ms: u64) -> Test<Deadline> {
@@ -694,7 +710,9 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     let limit_expiry = deadline(&clients.cache, &limits, 30_000).await?;
     assert!((1..=120_000).contains(&key_ttl));
     assert!((1..=30_000).contains(&limit_ttl));
-    let original_expiry = Instant::now() + Wait::from_millis(key_ttl.max(limit_ttl) as u64 + 25);
+    let original_expiry = reader_expiry
+        .elapsed_at(key_ttl)
+        .max(limit_expiry.elapsed_at(limit_ttl));
     sqlx::query(r#"DELETE FROM api_key WHERE "keyHash"=$1"#)
         .bind(digest)
         .execute(db)
@@ -729,7 +747,7 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     assert_eq!(short_expiry.embedded, u64::try_from(primary_expiry)?);
     let short_ttl = ttl(&clients.cache, &short).await?;
     assert!((1..=3000).contains(&short_ttl));
-    let expires = Instant::now() + Wait::from_millis(short_ttl as u64 + 25);
+    let expires = short_expiry.elapsed_at(short_ttl);
     // Hits must preserve both deadlines, even after the primary has changed.
     sleep(Wait::from_secs(1)).await;
     for key in ["reader", "short"] {

@@ -19,13 +19,13 @@ use uuid::Uuid;
 #[derive(PartialEq, Eq)]
 pub(super) struct Candidate {
     target: Target,
-    sampled: u64,
+    pub(super) sampled: u64,
     expires: u64,
     create: bool,
     start: bool,
     physical: Resources,
     available: Resources,
-    score: u8,
+    pub(super) score: u8,
     capabilities: Vec<String>,
 }
 

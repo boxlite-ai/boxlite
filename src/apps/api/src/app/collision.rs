@@ -126,7 +126,7 @@ impl Core {
             return Err(UNKNOWN);
         }
         let r = self
-            .account(op, host, status.progress.ok_or(UNKNOWN)?, &[], false)
+            .account(op, host, status.progress.ok_or(UNKNOWN)?, None, false)
             .await?;
         if r.instance_id != op.instance
             || r.result_version != op.result_version
@@ -147,7 +147,7 @@ impl Core {
             let status = self.client.query(host, &destroy).await?;
             let removed = match status.state() {
                 State::Finished => {
-                    self.account(&destroy, host, status.progress.ok_or(UNKNOWN)?, &[], false)
+                    self.account(&destroy, host, status.progress.ok_or(UNKNOWN)?, None, false)
                         .await?
                 }
                 State::NotFound => {
@@ -159,7 +159,7 @@ impl Core {
                         .client
                         .submit(host, destroy.submit(None, String::new())?)
                         .await?;
-                    self.account(&destroy, host, reply.progress, &reply.events, false)
+                    self.account(&destroy, host, reply.progress, Some(&reply.events), false)
                         .await?
                 }
                 State::Accepted => return Ok(()),

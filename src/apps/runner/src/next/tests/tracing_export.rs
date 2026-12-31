@@ -168,6 +168,16 @@ async fn native_batch_and_restart_keep_independent_trace_parents() {
                 find("runner.op_permission")["spanId"]
             );
             if n != 4 {
+                assert!(
+                    find("runner.op_permission")["attributes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|attr| attr["key"] == "event_seq"
+                            && attr["value"]["intValue"]
+                                .as_str()
+                                .is_some_and(|s| s.parse::<u64>().is_ok_and(|seq| seq > 0)))
+                );
                 assert_eq!(
                     find("runner.journal.accept")["parentSpanId"],
                     find("runner.op_permission")["spanId"]

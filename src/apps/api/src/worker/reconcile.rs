@@ -175,7 +175,7 @@ impl Reconciler {
                 if op.action == Action::Create && op.keyed && progress.result.is_none() {
                     return core.close_attempt(&mut op, &host).await;
                 }
-                core.complete(&mut op, &host, progress, &[], false).await?;
+                core.complete(&mut op, &host, progress, None, false).await?;
             }
             OperationProgressState::NotFound | OperationProgressState::Closed => {
                 core.close_attempt(&mut op, &host).await?;

@@ -14,7 +14,11 @@ if redis.call('hget',ledger,'ledger_epoch') ~= epoch or redis.call('hget',ledger
     or (get('terminal') and get('terminal') ~= id)
     or (get('expected_seq') and get('expected_seq') ~= seq)
     or (get('occupy_seq') and get('occupy_seq') ~= seq) then return -1 end
-redis.call('hset',attempt,'terminal',id,'expected_seq',seq,'residual',residual)
+if ARGV[14] == 'check' then
+    if get('terminal') ~= id or get('expected_seq') ~= seq or get('residual') ~= residual then return -1 end
+else
+    redis.call('hset',attempt,'terminal',id,'expected_seq',seq,'residual',residual)
+end
 if seq ~= '0' and get('occupy_seq') ~= seq then return 0 end
 if tonumber(get('released_cpu') or 0) < tonumber(cpu)
     or tonumber(get('released_mem') or 0) < tonumber(mem)

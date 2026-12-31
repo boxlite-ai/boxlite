@@ -282,10 +282,14 @@ impl Boxes {
             negative,
         ));
         let ops = OperationStore::new(cache, quota);
+        let capacity = CapacityStore {
+            runners: runners.clone(),
+            journals: Default::default(),
+        };
         let core = Arc::new(Core {
             curated_image_refs: super::curated::from_env(),
-            scheduler: Scheduler::new(runners.clone(), ops.clone(), &tasks, stop.clone()),
-            client: RunnerClient::new(&cfg, &tasks, stop.clone()),
+            scheduler: Scheduler::new(capacity.clone(), ops.clone(), &tasks, stop.clone()),
+            client: RunnerClient::new(&cfg, &tasks, stop.clone(), capacity.journals.clone()),
             exec: exec::Connections::new(&cfg, &tasks, stop.clone()),
             cfg,
             pod: pod_uid.to_string(),
@@ -293,9 +297,7 @@ impl Boxes {
             tasks,
             stop: stop.clone(),
             ops,
-            capacity: CapacityStore {
-                runners: runners.clone(),
-            },
+            capacity,
             runners,
             lifecycle,
         });

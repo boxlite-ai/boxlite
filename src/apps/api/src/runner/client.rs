@@ -50,7 +50,12 @@ fn preceding_box(id: &str) -> ResultOf<String> {
 }
 
 impl RunnerClient {
-    pub fn new(settings: &crate::Settings, tasks: &TaskTracker, stop: CancellationToken) -> Self {
+    pub fn new(
+        settings: &crate::Settings,
+        tasks: &TaskTracker,
+        stop: CancellationToken,
+        journals: crate::store::capacity::Journals,
+    ) -> Self {
         let env = settings.environment.clone();
         let links = settings.links.clone();
         let cfg = settings.rpc.clone();
@@ -87,7 +92,7 @@ impl RunnerClient {
                 };
                 let (submit, rx) = mpsc::channel(cfg.pending_items);
                 let client = Arc::new(client);
-                let actor = RunnerSession::new(host, client.clone());
+                let actor = RunnerSession::new(host, client.clone(), &journals);
                 let handle = Handle {
                     client: Arc::downgrade(&client),
                     submit,

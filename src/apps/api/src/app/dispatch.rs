@@ -5,6 +5,7 @@ use crate::{
     now,
     scheduler::Placement,
     store::{
+        capacity::{Attached, Proof},
         operation::{NO_CAPACITY, Operation, Phase, QUEUE_FULL},
         quota::Denial,
         runner::Host,
@@ -12,8 +13,8 @@ use crate::{
 };
 use cp_common::telemetry::Span;
 use cp_contracts::dispatch::{
-    AdmissionOutcome, CapacityEvent, CloseOutcome, CreateInput, ExecutionOutcome, ExecutionResult,
-    InstanceTarget, OperationKind, OperationProgress, OperationSubmission, Resources,
+    AdmissionOutcome, CloseOutcome, CreateInput, ExecutionOutcome, ExecutionResult, InstanceTarget,
+    OperationKind, OperationProgress, OperationSubmission, Resources,
     operation_submission::Payload,
 };
 use serde_json::Value;
@@ -209,7 +210,7 @@ impl Core {
             }
             trace_stage(
                 "api.commit_result",
-                pin!(self.complete(op, &host, delivery.progress, &delivery.events, true)),
+                pin!(self.complete(op, &host, delivery.progress, Some(&delivery.events), true)),
             )
             .await
         };
@@ -297,30 +298,35 @@ impl Core {
         op: &Operation,
         host: &Host,
         progress: OperationProgress,
-        events: &[CapacityEvent],
+        events: Option<&Attached>,
         wait: bool,
     ) -> ResultOf<ExecutionResult> {
         let (seq, result) = op.verify(host, progress)?;
-        let mut applied = self
-            .capacity
-            .recorded(op, &host.process, seq, &result)
-            .await?;
-        if !events.is_empty() {
-            self.capacity
-                .apply(
-                    &host.id,
-                    &host.process,
-                    host.position.ledger_epoch,
-                    host.position.stream_epoch,
-                    events,
-                )
-                .await?;
-            applied = self
-                .capacity
-                .recorded(op, &host.process, seq, &result)
-                .await?;
+        let create =
+            wait && op.action == Action::Create && result.outcome() == ExecutionOutcome::Succeeded;
+        let journal = create.then(|| self.capacity.journals.session(host));
+        let proof = Proof::new(&self.capacity, op, &host.process, seq, &result)?;
+        let mut applied =
+            CreateIo::start("api.capacity_terminal").finish(proof.record(&self.capacity).await)?;
+        if let Some(events) = events.filter(|e| !e.is_empty()) {
+            CreateIo::start("api.capacity_apply")
+                .finish(events.apply(&self.capacity, host, seq).await)?;
+            if !create {
+                applied = proof.record(&self.capacity).await?;
+            }
         }
-        // TODO: Evaluate whether capacity confirmation can avoid polling.
+        if !applied && let Some(journal) = journal {
+            CreateIo::start("api.capacity_wait").finish(
+                Box::pin(journal.wait_create(
+                    &self.capacity,
+                    op,
+                    proof,
+                    self.cfg.capacity_poll_interval,
+                ))
+                .await,
+            )?;
+            return Ok(result);
+        }
         while !applied {
             if !wait || now() >= op.deadline {
                 return Err(UNKNOWN);
@@ -328,10 +334,7 @@ impl Core {
             #[cfg(test)]
             let _ = tests::CAPACITY_WAITS.try_with(|waits| waits.set(waits.get() + 1));
             tokio::time::sleep(self.cfg.capacity_poll_interval).await;
-            applied = self
-                .capacity
-                .recorded(op, &host.process, seq, &result)
-                .await?;
+            applied = proof.record(&self.capacity).await?;
         }
         Ok(result)
     }
@@ -341,11 +344,14 @@ impl Core {
         op: &mut Operation,
         host: &Host,
         progress: OperationProgress,
-        events: &[CapacityEvent],
+        events: Option<&Attached>,
         wait: bool,
     ) -> ResultOf<Value> {
-        let result = CreateIo::start("api.sync_capacity")
-            .finish(self.account(op, host, progress, events, wait).await)?;
+        let result = trace_stage(
+            "api.sync_capacity",
+            Box::pin(self.account(op, host, progress, events, wait)),
+        )
+        .await?;
         op.set_response(&result)?;
         let saved = if op.action == Action::Create {
             self.lifecycle.commit_creation(op, &result).await?

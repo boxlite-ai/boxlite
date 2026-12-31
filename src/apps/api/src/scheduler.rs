@@ -1,4 +1,5 @@
 mod candidates;
+mod pressure;
 mod queue;
 mod replica;
 mod score;
@@ -25,6 +26,7 @@ pub(crate) enum Placement {
 
 pub(crate) struct Scheduler {
     replica: replica::Replica,
+    pressure: pressure::Pressure,
     queue: queue::QueueReader,
     runners: RunnerStore,
     operations: OperationStore,
@@ -34,19 +36,19 @@ pub(crate) struct Scheduler {
 
 impl Scheduler {
     pub fn new(
-        runners: RunnerStore,
+        capacity: CapacityStore,
         operations: OperationStore,
         tasks: &TaskTracker,
         stop: CancellationToken,
     ) -> Self {
+        let runners = capacity.runners.clone();
         Self {
+            pressure: Default::default(),
             hints: runners.reservation_hints(tasks, stop.clone()),
             queue: queue::QueueReader::new(operations.clone(), tasks, stop.clone()),
             replica: replica::Replica::new(runners.clone(), tasks, stop),
             operations,
-            capacity: CapacityStore {
-                runners: runners.clone(),
-            },
+            capacity,
             runners,
         }
     }
@@ -78,12 +80,18 @@ impl Scheduler {
                 }
                 let selection = CreateIo::start("api.select_candidates");
                 let hosts = changes.borrow_and_update().clone();
-                let targets = candidates::targets(
+                let mut targets = candidates::targets(
                     &hosts,
                     op,
                     self.runners.minimum_score,
                     self.runners.catalog.version(op.action),
                 );
+                let mut binding = if op.action == Action::Create {
+                    self.pressure
+                        .prefer(&hosts, &mut targets, op.id.ends_with("00"))
+                } else {
+                    None
+                };
                 selection.ok();
                 if round == 0
                     && targets.is_empty()
@@ -94,7 +102,9 @@ impl Scheduler {
                     return Ok(Placement::Replay(saved.replay(&op.org, &op.hash)));
                 }
                 for target in targets {
-                    match self.try_host(op, target).await? {
+                    let placed = self.try_host(op, target).await?;
+                    drop(binding.take());
+                    match placed {
                         Placement::Unavailable => continue,
                         selected => return Ok(selected),
                     }

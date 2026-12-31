@@ -1,7 +1,7 @@
 #[path = "../../../crates/clients/http/tests/support/mod.rs"]
 #[allow(dead_code)]
 pub(crate) mod recorder;
-mod runner;
+pub(super) mod runner;
 use cp_api::commerce::{Commerce, PerBoxLimits};
 use cp_api::{
     Access, Action, ApiError, Boxes, HttpServer, Identity, RunnerLinks, Settings, VerifiedRunner,
@@ -167,7 +167,7 @@ pub async fn response(req: RequestBuilder, status: u16) -> Test<Value> {
     Ok(serde_json::from_slice(&raw)?)
 }
 
-fn endpoint(name: &str, scheme: &str) -> Test<String> {
+pub(super) fn endpoint(name: &str, scheme: &str) -> Test<String> {
     let s = std::env::var(name)?;
     let url = url::Url::parse(&s)?;
     assert_eq!(url.scheme(), scheme);
@@ -282,20 +282,7 @@ impl<R: InstanceRuntime + 'static> Rig<R> {
             .await?;
         // The test inventory and the Runner share a process. Pin its startup
         // digest even if a concurrent build replaces the executable on disk.
-        let mut executable = Default::default();
-        cp_runner::registration::identify(&mut executable)?;
-        let verified = VerifiedRunner {
-            binary_digest: executable.binary_digest,
-            project_id: "test-project".into(),
-            zone: "local-a".into(),
-            vm_instance_id: (Uuid::new_v4().as_u64_pair().0).to_string(),
-            data_disk_ref: format!("disks/{}", Uuid::new_v4()),
-            drain_plan_id: None,
-            control: ControlState {
-                control_version: 1,
-                ..Default::default()
-            },
-        };
+        let verified = verified_runner()?;
         let id = verified.runner_id(&environment);
         let (server, ready, links, runner_tls) = if let Some(ip) = private_ip {
             if !ip.is_private() {
@@ -314,23 +301,7 @@ impl<R: InstanceRuntime + 'static> Rig<R> {
             let (server, ready) = runner_endpoint().await?;
             (server, ready, RunnerLinks::Loopback, None)
         };
-        let inventory = Arc::new(Inventory {
-            org,
-            other: Uuid::new_v4().to_string(),
-            runner: RegisterRunnerRequest {
-                runner_id: id,
-                disk_identity: Uuid::new_v4().to_string(),
-                identity_proof: Uuid::new_v4().as_bytes().to_vec(),
-                rpc_addr: server.addr().to_string(),
-                physical: Some(physical),
-                image_digest: format!("sha256:{}", "b".repeat(64)),
-                capabilities: vec!["image".into()],
-                protocol_version: "dispatch-v1".into(),
-                runtime_version: env!("CARGO_PKG_VERSION").into(),
-                ..Default::default()
-            },
-            verified,
-        });
+        let inventory = inventory(org, verified, &environment, server.addr(), physical);
         let cfg = Settings {
             links,
             environment,
@@ -341,22 +312,7 @@ impl<R: InstanceRuntime + 'static> Rig<R> {
             ..Default::default()
         };
         // TODO(api-runner-kvm): point Commerce at an isolated external billing service.
-        let plans = recorder::Server::start(|request| {
-            match request.uri().path() {
-                "/api/plan" => recorder::reply(200, r#"[{"id":"pro","concurrencyLimit":1000}]"#),
-                path if path.starts_with("/api/organization/") => recorder::reply(200,
-                    r#"{"plan":{"planId":"pro","entitlements":"active","perBoxLimits":{"maxCpuPerBox":255,"maxMemoryPerBox":1024,"maxDiskPerBox":1024}}}"#),
-                "/internal/billing-states" => recorder::reply(200, "[]"),
-                "/internal/usage-events" | "/internal/allocation-snapshot" => recorder::reply(200, "{}"),
-                _ => recorder::reply(404, "{}"),
-            }
-        }).await;
-        let commerce = Commerce::new(
-            &format!("{}/api", plans.url),
-            &plans.url,
-            Arc::new(|| Ok("local-test".into())),
-            Default::default(),
-        )?;
+        let (plans, commerce) = commerce_fixture().await?;
         let pod_uid = Uuid::new_v4();
         let api = Boxes::new(
             cfg.clone(),
@@ -597,7 +553,7 @@ fn credentials(api: &str, runner: &str) -> Test<(MutualTls, MutualTls)> {
 
 // Bind before advertising the endpoint. Give each socket its own session
 // once the real Runner has registered.
-async fn runner_endpoint() -> Test<(Server, tokio::sync::oneshot::Sender<Runner>)> {
+pub(super) async fn runner_endpoint() -> Test<(Server, tokio::sync::oneshot::Sender<Runner>)> {
     bound_runner(LOCAL, None, None).await
 }
 
@@ -629,7 +585,7 @@ async fn bound_runner(
     Ok((server, ready))
 }
 
-async fn register(
+pub(super) async fn register(
     settings: &cp_runner::next::Settings,
     runtime: impl Future<Output = io::Result<Arc<dyn InstanceRuntime>>>,
     control: &Server,
@@ -665,4 +621,69 @@ async fn runner_owns_its_rpc_port_before_registration() -> Test {
     assert_eq!(competing.unwrap_err().kind(), io::ErrorKind::AddrInUse);
     server.shutdown().await?;
     Ok(())
+}
+
+pub(super) async fn commerce_fixture() -> Test<(recorder::Server, Commerce)> {
+    let plans = recorder::Server::start(|request| {
+            match request.uri().path() {
+                "/api/plan" => recorder::reply(200, r#"[{"id":"pro","concurrencyLimit":1000}]"#),
+                path if path.starts_with("/api/organization/") => recorder::reply(200,
+                    r#"{"plan":{"planId":"pro","entitlements":"active","perBoxLimits":{"maxCpuPerBox":255,"maxMemoryPerBox":1024,"maxDiskPerBox":1024}}}"#),
+                "/internal/billing-states" => recorder::reply(200, "[]"),
+                "/internal/usage-events" | "/internal/allocation-snapshot" => recorder::reply(200, "{}"),
+                _ => recorder::reply(404, "{}"),
+            }
+        }).await;
+    let commerce = Commerce::new(
+        &format!("{}/api", plans.url),
+        &plans.url,
+        Arc::new(|| Ok("local-test".into())),
+        Default::default(),
+    )?;
+    Ok((plans, commerce))
+}
+
+pub(super) fn verified_runner() -> Test<VerifiedRunner> {
+    let mut executable = Default::default();
+    cp_runner::registration::identify(&mut executable)?;
+    let verified = VerifiedRunner {
+        binary_digest: executable.binary_digest,
+        project_id: "test-project".into(),
+        zone: "local-a".into(),
+        vm_instance_id: (Uuid::new_v4().as_u64_pair().0).to_string(),
+        data_disk_ref: format!("disks/{}", Uuid::new_v4()),
+        drain_plan_id: None,
+        control: ControlState {
+            control_version: 1,
+            ..Default::default()
+        },
+    };
+    Ok(verified)
+}
+
+pub(super) fn inventory(
+    org: String,
+    verified: VerifiedRunner,
+    environment: &str,
+    rpc: SocketAddr,
+    physical: Resources,
+) -> Arc<Inventory> {
+    let id = verified.runner_id(environment);
+    Arc::new(Inventory {
+        org,
+        other: Uuid::new_v4().to_string(),
+        runner: RegisterRunnerRequest {
+            runner_id: id,
+            disk_identity: Uuid::new_v4().to_string(),
+            identity_proof: Uuid::new_v4().as_bytes().to_vec(),
+            rpc_addr: rpc.to_string(),
+            physical: Some(physical),
+            image_digest: format!("sha256:{}", "b".repeat(64)),
+            capabilities: vec!["image".into()],
+            protocol_version: "dispatch-v1".into(),
+            runtime_version: env!("CARGO_PKG_VERSION").into(),
+            ..Default::default()
+        },
+        verified,
+    })
 }

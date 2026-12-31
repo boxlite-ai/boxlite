@@ -46,6 +46,30 @@ another session. The runner refuses to replace an active project. After an inter
 run `make cp-local-down` using the same directory. The command scopes cleanup to the
 generated project name and its volumes, then removes the temporary password and endpoints.
 
+### Concurrent creation and capacity accounting
+
+Run `make cp-local-check CP_GROUP=capacity` in a separate run directory.
+To repeat against a running profile, use `make cp-local-up CP_GROUP=capacity`,
+`make cp-integration CP_GROUP=capacity` and `make cp-local-down` with the same
+`CP_RUN_DIR`. The capacity profile uses its own database and cache topology.
+
+* PostgreSQL 18.6 runs with a two CPU limit. Each API checks the server's
+  connection limits, worker settings and synchronous commit before load.
+* Two Valkey 9.1 primaries each own 8,192 slots and have one replica.
+  Two Envoy processes route the traffic. This setup exercises sharding.
+  Two voting primaries cannot demonstrate automatic failover after a primary loss.
+* Three API runtimes each use four workers, 8–16 PostgreSQL connections
+  and four Valkey connections with 32 pipelines each. Two Runner runtimes
+  each use 32 workers and a separate SQLite journal.
+
+Ten synthetic organizations each create one warm-up Box. After cleanup,
+a barrier releases ten requests per organization. The test checks HTTP 201,
+PostgreSQL lifecycle rows, journal acknowledgements and both ledgers after
+deletion. The output shows client and sampled API stage durations in milliseconds.
+Guest starts use a repeatable 180–300 ms delay. The test exercises real RPC
+and storage on one host. Absolute timings exclude KVM, image pulls, managed
+storage and inter-node networking. Use the same host and profile for comparisons.
+
 | Component | Local boundary | Evidence |
 | --- | --- | --- |
 | PostgreSQL 16 | Empty database migrated on startup | Lost commit acknowledgment, targeted uniqueness conflict, pool exhaustion and backend termination |

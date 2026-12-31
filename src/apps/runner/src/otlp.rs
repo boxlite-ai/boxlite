@@ -21,6 +21,7 @@ struct Line {
     time: SystemTime,
     level: Level,
     text: String,
+    attributes: Vec<serde_json::Value>,
     context: SpanContext,
 }
 
@@ -78,6 +79,9 @@ impl Export {
                             .as_nanos();
                         let mut record = json!({"timeUnixNano": at.to_string(), "severityNumber": severity,
                         "severityText": line.level.as_str(), "body": {"stringValue": line.text}});
+                        if !line.attributes.is_empty() {
+                            record["attributes"] = serde_json::Value::Array(line.attributes);
+                        }
                         if line.context.is_valid() {
                             record["traceId"] = json!(line.context.trace_id().to_string());
                             record["spanId"] = json!(line.context.span_id().to_string());
@@ -135,9 +139,43 @@ impl Export {
 }
 
 #[derive(Default)]
-struct Message(Option<String>);
+struct Message {
+    text: Option<String>,
+    attributes: Vec<serde_json::Value>,
+}
 
 impl field::Visit for Message {
+    fn record_u64(&mut self, field: &field::Field, value: u64) {
+        if matches!(
+            field.name(),
+            "first"
+                | "last"
+                | "pending"
+                | "ledger_epoch"
+                | "stream_epoch"
+                | "ack_before"
+                | "ack_after"
+                | "elapsed_us"
+                | "wait_ms"
+                | "retry_ms"
+        ) {
+            self.attributes
+                .push(json!({"key":field.name(),"value":{"intValue":value.to_string()}}));
+        }
+    }
+
+    fn record_str(&mut self, field: &field::Field, value: &str) {
+        if field.name() == "reason"
+            && matches!(
+                value,
+                "advanced" | "stationary" | "empty" | "stale" | "invalid" | "transport" | "journal"
+            )
+        {
+            self.attributes
+                .push(json!({"key":"reason","value":{"stringValue":value}}));
+        }
+    }
+
     fn record_debug(&mut self, field: &field::Field, value: &dyn std::fmt::Debug) {
         if field.name() != "message" {
             return;
@@ -155,8 +193,9 @@ impl field::Visit for Message {
                 | "runner drain expired; unfinished work remains in the journal"
                 | "runner heartbeat failed"
                 | "runner maintenance failed"
+                | "runner capacity report"
         ) {
-            self.0 = Some(text);
+            self.text = Some(text);
         }
     }
 }
@@ -165,11 +204,15 @@ impl<S: Subscriber> Layer<S> for Logs {
     fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
         let mut message = Message::default();
         event.record(&mut message);
-        if let Some(text) = message.0 {
+        if let Some(text) = message.text {
+            if text != "runner capacity report" {
+                message.attributes.clear();
+            }
             let line = Line {
                 time: SystemTime::now(),
                 level: *event.metadata().level(),
                 text,
+                attributes: message.attributes,
                 // A subscriber cannot re-enter tracing's dispatcher here.
                 context: opentelemetry::Context::current()
                     .span()
@@ -187,6 +230,45 @@ impl<S: Subscriber> Layer<S> for Logs {
 mod tests {
     use super::*;
     use tracing_subscriber::prelude::*;
+
+    #[test]
+    fn only_capacity_diagnostics_export_allowlisted_attributes() {
+        let (tx, mut rx) = mpsc::channel(3);
+        let logs = Logs {
+            tx,
+            lost: Arc::default(),
+        };
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(logs), || {
+            tracing::info!(
+                first = 11u64,
+                reason = "stationary",
+                retry_ms = 5u64,
+                token = "private",
+                "runner capacity report"
+            );
+            tracing::warn!(
+                first = "private",
+                reason = "private",
+                tenant = 9u64,
+                "runner capacity report"
+            );
+            tracing::warn!(
+                first = 11u64,
+                reason = "stationary",
+                "runner heartbeat failed"
+            );
+        });
+        assert_eq!(
+            rx.try_recv().unwrap().attributes,
+            vec![
+                json!({"key":"first","value":{"intValue":"11"}}),
+                json!({"key":"reason","value":{"stringValue":"stationary"}}),
+                json!({"key":"retry_ms","value":{"intValue":"5"}}),
+            ]
+        );
+        assert!(rx.try_recv().unwrap().attributes.is_empty());
+        assert!(rx.try_recv().unwrap().attributes.is_empty());
+    }
 
     #[test]
     fn full_log_queue_drops_without_blocking() {

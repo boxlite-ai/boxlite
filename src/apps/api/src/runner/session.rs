@@ -1,9 +1,10 @@
 //! One inbox and one poll loop per connected Runner process.
+use crate::store::capacity::{Attached, Journal, Journals};
 use crate::{ApiError, ResultOf, UNKNOWN, store::runner::Host};
 use cp_contracts::dispatch::{
-    AdmissionOutcome, CapacityEvent, CapacityPosition, ControlState, OperationProgress,
-    OperationSubmission, PollRunnerRequest, PollRunnerResponse, RunnerRequest, SubmitOutcome,
-    SubmitRequest, runner_request::Msg as Request, runner_response::Msg as Reply,
+    AdmissionOutcome, CapacityPosition, ControlState, OperationProgress, OperationSubmission,
+    PollRunnerRequest, PollRunnerResponse, RunnerRequest, SubmitOutcome, SubmitRequest,
+    runner_request::Msg as Request, runner_response::Msg as Reply,
 };
 use cp_rpc::DispatchClient;
 use prost::Message;
@@ -19,7 +20,7 @@ type Answer = oneshot::Sender<ResultOf<Delivery>>;
 #[derive(Default)]
 pub(crate) struct Delivery {
     pub progress: OperationProgress,
-    pub events: Arc<[CapacityEvent]>,
+    pub events: Arc<Attached>,
 }
 
 struct Pending {
@@ -38,11 +39,17 @@ pub(super) struct RunnerSession {
     host: Host,
     client: Arc<DispatchClient<RunnerRequest>>,
     pending: HashMap<Key, Pending>,
+    journal: Arc<Journal>,
 }
 
 impl RunnerSession {
-    pub fn new(host: Host, client: Arc<DispatchClient<RunnerRequest>>) -> Self {
+    pub fn new(
+        host: Host,
+        client: Arc<DispatchClient<RunnerRequest>>,
+        journals: &Journals,
+    ) -> Self {
         Self {
+            journal: journals.session(&host),
             host,
             client,
             pending: HashMap::new(),
@@ -133,6 +140,7 @@ impl RunnerSession {
         if items.is_empty() {
             return Ok(());
         }
+        self.refresh_ack();
         let request = Request::Submit(SubmitRequest {
             target_runner_process_id: self.host.process.clone(),
             items,
@@ -164,7 +172,12 @@ impl RunnerSession {
         Ok(())
     }
 
+    fn refresh_ack(&mut self) {
+        self.host.position.acked_seq = self.host.position.acked_seq.max(self.journal.through());
+    }
+
     async fn poll(&mut self, wait_ms: u32) -> ResultOf<()> {
+        self.refresh_ack();
         let req = Request::PollRunner(PollRunnerRequest {
             runner_process_id: self.host.process.clone(),
             wait_ms,
@@ -186,7 +199,7 @@ impl RunnerSession {
     }
 
     fn deliver(&mut self, response: PollRunnerResponse) {
-        let prefix: Arc<[CapacityEvent]> = response.capacity_events.into();
+        let prefix = Arc::new(Attached::new(response.capacity_events));
         for receipt in response.receipts {
             let key = (
                 receipt.org_id.clone(),

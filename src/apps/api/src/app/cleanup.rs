@@ -87,7 +87,7 @@ impl Core {
         let status = self.client.query(host, cleanup).await?;
         match status.state() {
             State::Finished => self
-                .account(cleanup, host, status.progress.ok_or(UNKNOWN)?, &[], false)
+                .account(cleanup, host, status.progress.ok_or(UNKNOWN)?, None, false)
                 .await
                 .map(Some),
             State::Accepted => Ok(None),
@@ -116,7 +116,7 @@ impl Core {
                     self.ops.save(failed, Phase::VerifyingRemoval).await?;
                     return Ok(None);
                 }
-                self.account(cleanup, host, reply.progress, &reply.events, false)
+                self.account(cleanup, host, reply.progress, Some(&reply.events), false)
                     .await
                     .map(Some)
             }

@@ -65,3 +65,9 @@ path = "mocks/e2e.rs"
 name = "api_runner_kvm"
 path = "tests/api_runner_kvm.rs"
 test = false
+
+# Requires the two-shard capacity profile. Run explicitly as with api_runner_kvm.
+[[test]]
+name = "capacity_wave"
+path = "tests/capacity_wave.rs"
+test = false

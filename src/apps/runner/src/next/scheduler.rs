@@ -265,6 +265,8 @@ impl State {
                     }
                     Ok(Decision::Accepted(work, receipt)) => {
                         admission.record("outcome", "Accepted");
+                        // SQLite sequence numbers fit OTLP's signed integer type.
+                        admission.record("event_seq", receipt.event_seq as i64);
                         drop(admission);
                         drop(slot);
                         self.scheduler.pending.lock().unwrap().remove(&key(&i));
@@ -396,7 +398,7 @@ impl State {
                     } else {
                         routes.remove(&k);
                     }
-                    self.trigger();
+                    self.terminal_ready();
                     return true;
                 }
                 Ok(None) => return true,

@@ -21,6 +21,7 @@ type Reply<'a, T> = BoxFuture<'a, Result<T, RuntimeError>>;
 
 #[derive(Clone)]
 struct MockInstance {
+    delay: fn(usize) -> u64,
     id: String,
     state: Arc<AtomicU8>,
     epoch: Arc<AtomicU64>,
@@ -170,7 +171,10 @@ impl Instance for MockInstance {
 
     fn start(&self, epoch: u64) -> Reply<'_, ()> {
         Box::pin(async move {
-            self.starts.fetch_add(1, Ordering::Relaxed);
+            let ms = (self.delay)(self.starts.fetch_add(1, Ordering::Relaxed));
+            if ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            }
             if self.fail_start_once.swap(false, Ordering::Relaxed) {
                 return Err(RuntimeError::InvalidInput);
             }
@@ -221,6 +225,10 @@ pub struct MockRuntime {
 
 impl MockRuntime {
     pub fn new() -> Arc<Self> {
+        Self::with_delay(|_| 0)
+    }
+
+    pub fn with_delay(delay: fn(usize) -> u64) -> Arc<Self> {
         let (tx, mut rx) = mpsc::channel::<Command>(32);
         let (blocked, gate) = watch::channel(false);
         let starts = Arc::new(AtomicUsize::new(0));
@@ -244,6 +252,7 @@ impl MockRuntime {
                         guests
                             .entry(id.clone())
                             .or_insert_with(|| MockInstance {
+                                delay,
                                 id,
                                 state: Arc::new(AtomicU8::new(0)),
                                 epoch: Arc::new(AtomicU64::new(0)),

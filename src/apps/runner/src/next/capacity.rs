@@ -1,5 +1,7 @@
 use super::*;
-use tokio::time::{Instant, sleep};
+mod retry;
+use retry::{Outcome, Schedule};
+use tokio::time::Instant;
 
 // A u32-sized nested message needs one tag byte and at most five length bytes.
 // Poll has two wrappers and the request ID. Reports also carry timeout, trace
@@ -34,6 +36,7 @@ impl Settings {
 pub(super) struct Capacity {
     cooldown: tokio::sync::Mutex<Option<Instant>>,
     report: Notify,
+    completed: AtomicBool,
 }
 
 impl State {
@@ -76,7 +79,9 @@ impl State {
         if control.is_some() {
             self.changed.notify_waiters();
             self.beat.notify_one();
-        } else if advanced {
+        }
+        if advanced {
+            self.capacity.report.notify_one();
             self.check_retired();
         }
         Ok(advanced)
@@ -87,6 +92,14 @@ impl State {
             self.capacity.report.notify_one();
         }
     }
+    /// Wake an existing stationary wait even below the 17-event threshold.
+    /// The admission path alone must never shorten that wait.
+    pub(super) fn terminal_ready(&self) {
+        if !self.capacity.completed.swap(true, Ordering::Release) {
+            self.capacity.report.notify_one();
+        }
+    }
+
     async fn prefix(&self, attach: bool, budget: usize) -> io::Result<Vec<CapacityEvent>> {
         let host = self.cfg.registration.runner_id.clone();
         self.db
@@ -106,42 +119,74 @@ impl State {
         }
         Ok(events)
     }
-    pub(super) async fn report(&self) -> io::Result<bool> {
-        let events = self.prefix(false, self.cfg.report_budget()).await?;
+    async fn send_report(&self, events: Vec<CapacityEvent>) -> Outcome {
         let Some(first) = events.first() else {
-            return Ok(false);
+            return Outcome::Empty;
         };
         let r = &self.cfg.registration;
+        let stream = first.stream_epoch;
+        let from_seq = first.event_seq;
         let request = ReportCapacityEventsRequest {
             runner_id: r.runner_id.clone(),
             runner_process_id: r.runner_process_id.clone(),
-            stream_epoch: first.stream_epoch,
-            from_seq: first.event_seq,
+            stream_epoch: stream,
+            from_seq,
             events,
         };
-        let reply =
-            tokio::time::timeout(self.cfg.rpc.timeout, self.api.capacity(request)).await??;
+        let Ok(Ok(reply)) =
+            tokio::time::timeout(self.cfg.rpc.timeout, self.api.capacity(request)).await
+        else {
+            return Outcome::Transport;
+        };
+        let Some(pos) = reply.position else {
+            return Outcome::Invalid;
+        };
+        let stats = self.db.stats();
         if !reply.ok
             || !(1..=cp_contracts::types::MAX_LUA).contains(&reply.ledger_epoch)
             || r.runner_id != reply.runner_id
             || r.runner_process_id != reply.runner_process_id
+            || pos.ledger_epoch != reply.ledger_epoch
+            || pos.stream_epoch != stream
+            || pos.acked_seq > stats.event_seq
         {
-            return Err(invalid("invalid capacity response"));
+            return Outcome::Invalid;
         }
-        self.update_ledger(reply.ledger_epoch, None, reply.position)
+        if reply.ledger_epoch < stats.ledger_epoch
+            || pos.stream_epoch != stats.stream_epoch
+            || (reply.ledger_epoch == stats.ledger_epoch
+                && pos.acked_seq < from_seq.saturating_sub(1))
+        {
+            return Outcome::Stale;
+        }
+        match self
+            .update_ledger(reply.ledger_epoch, None, Some(pos))
             .await
+        {
+            Ok(true) => Outcome::Advanced,
+            Ok(false) => Outcome::Stationary,
+            Err(_) => Outcome::Journal,
+        }
     }
+
+    #[cfg(test)]
+    pub(super) async fn report(&self) -> io::Result<bool> {
+        let events = self.prefix(false, self.cfg.report_budget()).await?;
+        match self.send_report(events).await {
+            Outcome::Advanced => Ok(true),
+            Outcome::Stationary | Outcome::Stale | Outcome::Empty => Ok(false),
+            other => Err(invalid(other.label())),
+        }
+    }
+
     pub async fn reports(&self, replay: bool) {
-        let mut backoff = 500;
-        let mut due = Instant::now()
-            + if replay {
-                Duration::ZERO
-            } else {
-                self.cfg.report_interval
-            };
+        let mut schedule =
+            Schedule::new(self.cfg.report_interval, replay, self.db.stats().acked_seq);
+        let mut next_sample = Instant::now();
+        let mut previous = None;
         loop {
             let end = *self.capacity.cooldown.lock().await;
-            let timer = end.unwrap_or(due).min(due);
+            let timer = end.unwrap_or(schedule.due).min(schedule.due);
             tokio::select! {
                 _=tokio::time::sleep_until(timer)=>{},
                 _=self.capacity.report.notified()=>{}
@@ -154,28 +199,65 @@ impl State {
                     expired = true;
                 }
             }
-            let s = self.db.stats();
-            if Instant::now() < due
-                && s.event_seq.saturating_sub(s.acked_seq) < 17
-                && !(expired && s.event_seq > s.attached)
-            {
+            let completed = self.capacity.completed.swap(false, Ordering::Acquire);
+            let before = self.db.stats();
+            if before.acked_seq == before.event_seq {
+                previous = None;
+            }
+            // Attachment proves delivery was attempted, not that the API
+            // advanced its ledger. Recheck even a fully attached prefix.
+            if !schedule.ready(&before, completed, expired) {
                 continue;
             }
-            due = Instant::now() + self.cfg.report_interval;
-            if s.event_seq <= s.acked_seq {
+            let start = Instant::now();
+            let (first, last, outcome) = match self.prefix(false, self.cfg.report_budget()).await {
+                Ok(events) => (
+                    events.first().map_or(0, |e| e.event_seq),
+                    events.last().map_or(0, |e| e.event_seq),
+                    self.send_report(events).await,
+                ),
+                Err(_) => (0, 0, Outcome::Journal),
+            };
+            let after = self.db.stats();
+            let delay = schedule.finish(outcome, &after);
+            let pending = after.event_seq.saturating_sub(after.acked_seq);
+            let wait = previous.map_or(Duration::ZERO, |end| start.duration_since(end));
+            previous = (pending > 0).then(Instant::now);
+            if outcome == Outcome::Empty && pending == 0 {
                 continue;
             }
-            if self.report().await.unwrap_or(false) {
-                backoff = 500;
-                let s = self.db.stats();
-                if s.event_seq > s.acked_seq {
-                    due = Instant::now();
+            let failure = !matches!(outcome, Outcome::Advanced | Outcome::Stationary);
+            // Sample the busy path, but always emit (rate-limited) failures.
+            if failure || start >= next_sample {
+                next_sample = start + Duration::from_millis(50);
+                macro_rules! log_report {
+                    ($level:expr) => {
+                        tracing::event!(
+                            $level,
+                            reason = outcome.label(),
+                            first,
+                            last,
+                            pending,
+                            ledger_epoch = after.ledger_epoch,
+                            stream_epoch = after.stream_epoch,
+                            ack_before = before.acked_seq,
+                            ack_after = after.acked_seq,
+                            elapsed_us = start.elapsed().as_micros() as u64,
+                            wait_ms = wait.as_millis() as u64,
+                            retry_ms = if pending == 0 {
+                                0
+                            } else {
+                                delay.as_millis() as u64
+                            },
+                            "runner capacity report"
+                        )
+                    };
                 }
-            } else {
-                let jitter = uuid::Uuid::new_v4().as_u128() as u64 % (backoff / 5);
-                sleep(Duration::from_millis((backoff + jitter).min(10000))).await;
-                backoff = (backoff * 2).min(10000);
-                due = Instant::now();
+                if failure {
+                    log_report!(tracing::Level::WARN);
+                } else {
+                    log_report!(tracing::Level::INFO);
+                }
             }
         }
     }
