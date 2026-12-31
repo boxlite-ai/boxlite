@@ -200,11 +200,17 @@ export class AgentKeysService {
     const sealed = this.keys().seal(JSON.stringify(value), binding(identity))
     await this.db.transaction(async (tx) => {
       await this.manage(who, owner, tx)
-      if (input.is_default)
-        await tx.query(
-          'UPDATE agent_key SET is_default=false WHERE org_id=$1 AND user_id IS NOT DISTINCT FROM $2 AND provider=$3 AND is_default',
-          [org, owner, provider],
+      if (input.is_default) {
+        // Lock both keys in ID order, even when the old default is the second payer.
+        const locked: { id: string }[] = await tx.query(
+          `SELECT id FROM agent_key WHERE org_id=$1 AND user_id IS NOT DISTINCT FROM $2 AND provider=$3
+             AND (is_default OR id=$4) ORDER BY id FOR UPDATE`,
+          [org, owner, provider, identity.id],
         )
+        await tx.query('UPDATE agent_key SET is_default=false WHERE id=ANY($1::uuid[]) AND is_default', [
+          locked.map(({ id }) => id),
+        ])
+      }
       if (previous) {
         const [updated] = await tx.query(
           `UPDATE agent_key SET credential=$2, models=$3, expired=false, connected_at=now(),
@@ -289,7 +295,13 @@ export class AgentKeysService {
 
   private async choice(row?: Payer, tx?: EntityManager) {
     if (row?.status !== 'quota') return
-    // Like reconnect and removal, lock the keys before writing the grant.
+    // Lock in the same order as a default change, independent of the launcher's payer order.
+    if (tx)
+      await tx.query(
+        `SELECT k.id FROM agent_key_grant g JOIN agent_key k ON k.id IN (g.key_ids[g.position+1], g.key_ids[g.position+2])
+         WHERE g.key_hash=$1 AND g.generation=$2 ORDER BY k.id FOR SHARE OF k`,
+        [row.key_hash, row.generation],
+      )
     const active = (await this.lookup(row.key_hash, 0, tx))?.grant
     if (!active || active.generation !== row.generation || active.quotaVersion !== row.quota_version) return
     const next = await this.lookup(row.key_hash, 1, tx)
@@ -336,7 +348,7 @@ export class AgentKeysService {
        JOIN organization o ON o.id=g.org_id
        JOIN box b ON b.id=g.box_id AND b."organizationId"=g.org_id AND b.state='started' AND b."desiredState"<>'destroyed'
        WHERE g.key_hash=$1 AND g.status<>'expired' AND NOT k.expired AND ${maySpend}
-       ${tx ? 'FOR SHARE OF k,u,b,o' : ''}`,
+       ${tx ? 'FOR SHARE OF u,b,o' : ''}`,
       [hash, offset],
     )
     if (!row || sharedPlan(row) || !this.enabled(row.provider)) return
@@ -433,11 +445,11 @@ export class AgentKeysService {
     )
       throw new ConflictException('Choose compatible API keys without duplicates.')
     const rows: Row[] = await (tx ?? this.db).query(
-      `SELECT k.* FROM agent_key k JOIN organization o ON o.id=k.org_id
+      `SELECT * FROM (SELECT k.* FROM agent_key k JOIN organization o ON o.id=k.org_id
        JOIN organization_user u ON u."organizationId"=k.org_id AND u."userId"=$2
        WHERE k.org_id=$1 AND (k.user_id=$2 OR k.user_id IS NULL) AND k.id=ANY($3::uuid[])
        AND k.provider=$4 AND NOT k.expired AND ${maySpend}
-       ORDER BY array_position($3::uuid[],k.id) FOR SHARE OF k,u`,
+       ORDER BY k.id FOR SHARE OF k,u) locked ORDER BY array_position($3::uuid[],locked.id)`,
       [who.organizationId, who.userId, ids, account],
     )
     if (rows.length !== ids.length || rows.some(sharedPlan)) throw new AccountNotConnected()

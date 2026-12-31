@@ -136,8 +136,9 @@ A vulnerable workspace dependency can block all four before any image is built.
 Keep the `ws` dependency and Yarn resolution aligned in [package.json](../../package.json).
 The resolution also upgrades copies pinned by transitive dependencies, including Engine.IO and module federation.
 
-Before removing the resolution, run `corepack yarn why ws` in `apps/` and verify that all dependency paths select patched versions.
-Regenerate [yarn.lock](../../yarn.lock) and rerun `make audit:apps` from the repository root.
+To test whether the resolution is still needed, remove it locally and regenerate [yarn.lock](../../yarn.lock).
+Run `corepack yarn why ws` in `apps/` and verify that every path selects a patched version without the override.
+Keep the resolution unless those checks and `make audit:apps` from the repository root pass.
 
 ## Implementation and verification
 

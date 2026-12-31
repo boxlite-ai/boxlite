@@ -272,37 +272,27 @@ describeIfDatabase('named agent keys', () => {
     })
   })
 
-  it.each(['reconnect', 'remove'])('rejects a payer switch racing a %s of the next key', async (change) => {
-    const first = await add('first')
-    const second = await add('second')
-    const key = await issue(first, second)
-    await service.report(await activeGrant(key), 'quota')
-    // Hold a second Box's grant so the real key operation pauses with the candidate locked.
-    await db.query(`INSERT INTO box(id,"organizationId") VALUES ('other',$1)`, [org])
-    await service.issue(ana, 'other', plan(second))
-    const blockedBy = async (pid: number) => {
-      const deadline = Date.now() + 2000
-      while (Date.now() < deadline) {
-        const [row] = await db.query('SELECT pid FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))', [pid])
-        if (row) return row.pid
-        await new Promise((resolve) => setTimeout(resolve, 10))
-      }
-      throw new Error('Expected a database client waiting on the locked row')
+  const blockedBy = async (pid: number) => {
+    const deadline = Date.now() + 2000
+    while (Date.now() < deadline) {
+      const [row] = await db.query('SELECT pid FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))', [pid])
+      if (row) return row.pid
+      await new Promise((resolve) => setTimeout(resolve, 10))
     }
+    throw new Error('Expected a database client waiting on the locked row')
+  }
+
+  async function confirmWhileBlocked(lockQuery: string, changeKey: () => Promise<unknown>) {
     await withKeyApi(async (url) => {
       const { read, confirm } = payerApi(url)
       const { next } = await read()
       const lock = db.createQueryRunner()
       await lock.startTransaction()
-      const [{ pid }] = await lock.query(
-        "SELECT pg_backend_pid() AS pid FROM agent_key_grant WHERE box_id='other' FOR UPDATE",
-      )
-      const write =
-        change === 'remove'
-          ? service.remove(ana, second)
-          : service.create(ana, { ...input('second'), id: second, key: 'replacement' })
       let click: Promise<number> | undefined
+      let write: Promise<unknown> | undefined
       try {
+        const [{ pid }] = await lock.query(lockQuery)
+        write = changeKey()
         const writer = await blockedBy(pid)
         click = confirm(next.revision)
         await blockedBy(writer)
@@ -312,8 +302,51 @@ describeIfDatabase('named agent keys', () => {
         await write
       }
       expect(await click).toBe(409)
-      expect((await service.resolve(key))?.id).toBe(change === 'remove' ? undefined : first)
     })
+  }
+
+  it('can reconnect the current key as default during a payer switch', async () => {
+    const first = await add('first')
+    const second = (await service.create(ana, { ...input('second'), is_default: true })).id
+    const key = await issue(first, second)
+    await service.report(await activeGrant(key), 'quota')
+    // Pause the default change after clearing the old default, before replacing the current key.
+    await db.query(`INSERT INTO box(id,"organizationId") VALUES ('pause',$1)`, [org])
+    await db.query(`CREATE FUNCTION pause_default() RETURNS trigger AS $$
+      BEGIN
+        PERFORM 1 FROM box WHERE id='pause' FOR UPDATE;
+        RETURN NEW;
+      END;
+      $$ LANGUAGE plpgsql;
+      CREATE TRIGGER pause_default AFTER UPDATE OF is_default ON agent_key
+        FOR EACH ROW WHEN (OLD.is_default AND NOT NEW.is_default) EXECUTE FUNCTION pause_default()`)
+    try {
+      await confirmWhileBlocked("SELECT pg_backend_pid() AS pid FROM box WHERE id='pause' FOR UPDATE", () =>
+        service.create(ana, { ...input('first'), id: first, is_default: true, key: 'replacement' }),
+      )
+      expect((await activeGrant(key)).credential.token).toBe('replacement')
+      expect((await service.list(ana)).items.find((item) => item.is_default)?.id).toBe(first)
+    } finally {
+      await db.query('DROP FUNCTION pause_default() CASCADE')
+    }
+  })
+
+  it.each(['reconnect', 'remove'])('rejects a payer switch racing a %s of the next key', async (change) => {
+    const first = await add('first')
+    const second = await add('second')
+    const key = await issue(first, second)
+    await service.report(await activeGrant(key), 'quota')
+    // Hold a second Box's grant so the real key operation pauses with the candidate locked.
+    await db.query(`INSERT INTO box(id,"organizationId") VALUES ('other',$1)`, [org])
+    await service.issue(ana, 'other', plan(second))
+    await confirmWhileBlocked(
+      "SELECT pg_backend_pid() AS pid FROM agent_key_grant WHERE box_id='other' FOR UPDATE",
+      () =>
+        change === 'remove'
+          ? service.remove(ana, second)
+          : service.create(ana, { ...input('second'), id: second, key: 'replacement' }),
+    )
+    expect((await service.resolve(key))?.id).toBe(change === 'remove' ? undefined : first)
   })
 
   it('leaves legacy connections intact and seals every named credential separately through rotation', async () => {

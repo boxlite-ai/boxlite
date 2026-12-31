@@ -2765,6 +2765,13 @@ Check the name and scope first. The switch changes who pays for the whole Box.
 Switching keeps the conversation, files and draft. It never sends a message or replays a partial turn.
 Review the work already done, check the current payer and send a new message when ready.
 
+The Dashboard checks who pays after you switch. When a check fails, the timing determines whether you can send.
+
+| When the check fails | What happens to your draft |
+| --- | --- |
+| Before the Dashboard confirms the new payer | You can keep editing. **Send** stays disabled until the next successful check. |
+| After the Dashboard confirms the new payer | You can keep editing and use **Send**. |
+
 If the choice changed or the switch went unconfirmed, the Dashboard checks the current payer again.
 If the same fallback remains, **Confirm switch again** retries the switch.
 **Back to message** returns to your draft without retrying.

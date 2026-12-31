@@ -516,6 +516,9 @@ After a lost reply or a 409, read the current payer again. A later refusal, a ch
 or another switch invalidates the previous choice. A rejected key needs reconnection.
 
 Switching, reconnection and removal lock keys before updating grants.
+Launch, confirmation and default changes lock multiple keys in ID order, even when the launcher's payer order differs.
+The relay still follows the launcher's order.
+
 The conditional update checks the refusal version so two confirmations
 cannot skip a key. The relay checks access again before spending.
 
@@ -527,6 +530,13 @@ Time   Tab 1                       Tab 2                       Box
   4                                Stale update, receives 409  B active
   5    Sends a new message         Reads current payer B       Relay checks B
 ```
+
+When B is the default and the launcher reconnects A as the new default, both operations need A and B.
+
+| First lock holder | While the other operation waits | After commit |
+| --- | --- | --- |
+| Reconnection | Replaces A and changes the default | Confirmation sees the new generation and returns 409 |
+| Confirmation | Advances the payer to B | Reconnecting A changes the default for future starts. B keeps paying for this Box |
 
 Before rollback, stop new starts, drain Boxes using named keys and verify `agent_key_grant` is empty.
 Keep `agent_key` and the encryption keys for re-upgrade.

@@ -2443,6 +2443,54 @@ it.each(['codex', 'opencode'])('switches a %s payer on quota and waits for a new
   expect(switches).toHaveLength(1)
 })
 
+it.each(['immediate', 'delayed'])(
+  'keeps Send available after %s quota switch confirmation and a failed poll',
+  async (confirmation) => {
+    const calls = serveAgent({ account: 'openai', status: 'failed' })
+    let switches = 0
+    let offline = confirmation === 'delayed'
+    server.use(
+      http.get(url(switchPath), () => {
+        if (!switches) return HttpResponse.json(quotaKey)
+        return offline ? HttpResponse.error() : HttpResponse.json(switchedKey)
+      }),
+      http.post(url(switchPath + '/switch'), () => {
+        switches++
+        return new HttpResponse(null, { status: 204 })
+      }),
+    )
+    const poll = () =>
+      act(async () => {
+        await client.refetchQueries({ queryKey: ['agent-session-key'] })
+        // Let the query notify the page before checking what stayed enabled.
+        await delay(0)
+      })
+    await open(AGENT)
+    await sees('Quota reached')
+    await type('Message', 'Check the files first')
+    await click('Switch and continue')
+    if (offline) {
+      await sees('Waiting for the Box to confirm')
+      expect(button('Send')).toHaveProperty('disabled', true)
+      await press('Enter')
+      expect(field('Message')).toBe('Check the files first')
+      offline = false
+      await poll()
+    }
+    await sees('Switched to Build · Organization.')
+    expect(button('Send')).toHaveProperty('disabled', false)
+    offline = true
+    await poll()
+    expect(button('Send')).toHaveProperty('disabled', false)
+    expect(page()).not.toContain('Waiting for the Box to confirm')
+    expect(field('Message')).toBe('Check the files first')
+    expect(calls).toEqual([])
+    await click('Send')
+    await until(() => expect(calls).toEqual([['/agents/a/turns', { text: 'Check the files first' }]]))
+    expect(switches).toBe(1)
+  },
+)
+
 it.each([409, 504])('refreshes the payer on a %s switch response without replaying', async (status) => {
   const calls = serveAgent({ account: 'openai', status: 'failed' })
   let switches = 0

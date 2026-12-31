@@ -510,8 +510,8 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
   const error = attempt?.error
   const uncertain = !!error && isUnanswered(error)
   const stale = error instanceof BoxliteError && error.statusCode === 409
-  const awaitingPayer =
-    !!attempt && (!error || uncertain || stale) && (session.isError || attempt.revision === offer?.revision)
+  // A failed poll keeps the last successful read, including the offer until the switch is confirmed.
+  const awaitingPayer = !!attempt && (!error || uncertain || stale) && attempt.revision === offer?.revision
   // Even a conflict can leave the same offer eligible again by the time we reread it.
   const confirmAgain = awaitingPayer && !attempt?.pending && session.isSuccess
   const canSwitch =
