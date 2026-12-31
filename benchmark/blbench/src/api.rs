@@ -2,7 +2,10 @@
 //!
 //! - Bearer auth (token read from the environment variable named in config;
 //!   never written to disk or logs);
-//! - connection reuse + fixed timeouts;
+//! - connection pooling over HTTP/2: TLS negotiates h2 via ALPN and the pool
+//!   multiplexes concurrent ops on shared connections, so a burst pays its
+//!   handshakes once instead of once per in-flight request (the e2e TTI
+//!   transport lesson, boxlite #4120);
 //! - every call measures latency and captures the `X-Request-Id` response
 //!   header as trace_id;
 //! - the `{prefix}` routing slot is discovered via `path_prefix` from
@@ -15,7 +18,19 @@
 
 use anyhow::{Context as _, Result, anyhow};
 use serde_json::{Value as Json, json};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+/// Protocol the pool negotiated, as the startup line prints it.
+fn protocol_label(version: reqwest::Version) -> &'static str {
+    match version {
+        reqwest::Version::HTTP_2 => "HTTP/2",
+        reqwest::Version::HTTP_3 => "HTTP/3",
+        reqwest::Version::HTTP_11 => "HTTP/1.1",
+        reqwest::Version::HTTP_10 => "HTTP/1.0",
+        _ => "unknown",
+    }
+}
 
 pub struct Api {
     http: reqwest::Client,
@@ -24,6 +39,11 @@ pub struct Api {
     /// Routing slot discovered by `GET /v1/me`; None means the deployment has
     /// no `{prefix}` segment.
     pub prefix: Option<String>,
+    /// Protocol the pool negotiated on its first call (the `GET /v1/me`
+    /// connect): "HTTP/2" means the h2 pool engaged; anything else means the
+    /// server offered no h2 and ops fall back to one connection per
+    /// in-flight request.
+    transport: OnceLock<&'static str>,
 }
 
 /// Full result of one call (both 2xx and non-2xx land here).
@@ -88,7 +108,14 @@ impl Api {
             base: base_url.trim().trim_end_matches('/').to_string(),
             token,
             prefix: None,
+            transport: OnceLock::new(),
         })
+    }
+
+    /// Protocol the pool negotiated on its first call, e.g. "HTTP/2"; the
+    /// startup line uses it to prove the h2 pool actually engaged.
+    pub fn transport(&self) -> &'static str {
+        self.transport.get().copied().unwrap_or("unknown")
     }
 
     /// `GET /v1/me`: validates the credential and discovers `{prefix}`.
@@ -140,6 +167,7 @@ impl Api {
             kind: classify_transport(&e),
             message: format!("{e}"),
         })?;
+        let _ = self.transport.set(protocol_label(resp.version()));
         let status = resp.status().as_u16();
         let trace_id = resp
             .headers()
@@ -322,12 +350,19 @@ mod tests {
     }
 
     #[test]
+    fn transport_labels() {
+        assert_eq!(protocol_label(reqwest::Version::HTTP_2), "HTTP/2");
+        assert_eq!(protocol_label(reqwest::Version::HTTP_11), "HTTP/1.1");
+    }
+
+    #[test]
     fn boxed_paths() {
         let api = Api {
             http: reqwest::Client::new(),
             base: "https://x".into(),
             token: "t".into(),
             prefix: Some("org-1".into()),
+            transport: OnceLock::new(),
         };
         assert_eq!(api.boxed("boxes"), "org-1/boxes");
         let api2 = Api {
@@ -335,6 +370,7 @@ mod tests {
             base: "https://x".into(),
             token: "t".into(),
             prefix: None,
+            transport: OnceLock::new(),
         };
         assert_eq!(api2.boxed("boxes"), "boxes");
     }

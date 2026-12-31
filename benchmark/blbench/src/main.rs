@@ -228,6 +228,7 @@ async fn execute(cmd: Cmd) -> Result<i32> {
             .as_deref()
             .unwrap_or("(none, single-tenant deployment)")
     );
+    println!("API transport: {}", api.transport());
     let ctx = Arc::new(Ctx::new(cfg, api, rundir)?);
 
     // Single-suite resume: declared ancestors must already be completed in
