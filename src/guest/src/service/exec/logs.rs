@@ -42,6 +42,10 @@ pub(crate) fn is_workload_log_eligible(tty: bool, workload: Option<&SshWorkload>
     !tty && matches!(workload, None | Some(SshWorkload::Exec { .. }))
 }
 
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) -> Result<(), watch::error::RecvError> {
+    rx.wait_for(|cancelled| *cancelled).await.map(|_| ())
+}
+
 impl Logs {
     #[cfg(test)]
     #[allow(clippy::result_large_err)]
@@ -84,7 +88,7 @@ impl Logs {
         Ok(Box::pin(async_stream::try_stream! {
             loop {
                 let next = tokio::select! {
-                    _ = cancel_rx.changed() => break,
+                    Ok(()) = wait_cancelled(&mut cancel_rx) => break,
                     event = rx.recv() => event,
                     _ = requests.next() => break,
                 };
@@ -151,6 +155,7 @@ impl Logs {
             Wait(watch::Receiver<bool>),
             Lead {
                 events: mpsc::Sender<LogEvent>,
+                _cancel: watch::Sender<bool>,
                 ack: oneshot::Receiver<()>,
                 done: watch::Sender<bool>,
             },
@@ -163,10 +168,20 @@ impl Logs {
                     *slot = State::Finishing(rx.clone());
                     Action::Wait(rx)
                 }
-                State::Active(Session { events, ack, .. }) => {
+                State::Active(Session {
+                    events,
+                    cancel,
+                    ack,
+                    ..
+                }) => {
                     let (done, rx) = watch::channel(false);
                     *slot = State::Finishing(rx);
-                    Action::Lead { events, ack, done }
+                    Action::Lead {
+                        events,
+                        _cancel: cancel,
+                        ack,
+                        done,
+                    }
                 }
             }
         };
@@ -175,7 +190,12 @@ impl Logs {
             Action::Wait(mut rx) => {
                 let _ = rx.wait_for(|done| *done).await;
             }
-            Action::Lead { events, ack, done } => {
+            Action::Lead {
+                events,
+                _cancel,
+                ack,
+                done,
+            } => {
                 drop(events);
                 if !matches!(
                     tokio::time::timeout(Duration::from_secs(2), ack).await,
@@ -259,7 +279,7 @@ impl Reader {
 
             loop {
                 tokio::select! {
-                    _ = self.cancel.changed() => return,
+                    Ok(()) = wait_cancelled(&mut self.cancel) => return,
                     _ = self.events.closed() => return,
                     res = &mut exit, if exit_result.is_none() => {
                         exit_result = Some(res);
