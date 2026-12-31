@@ -85,9 +85,18 @@ jobs:
           else
             ./target/release/blbench daily --config "$config"
           fi
-          # cleanup: keep holds the fleet through the gate suite; the round is
-          # over, so sweep this run's boxes now.
-          ./target/release/blbench sweep --config "$config" --apply
+
+      - name: Sweep the round's fleet
+        # cleanup: keep holds the fleet through the gate suite; the round is
+        # over, so sweep this run's boxes now. Runs even when the round failed
+        # mid-way, so a partial fleet does not outlive the job; when the
+        # build itself failed there is no binary and the next chained round's
+        # pre-sweep takes the residue.
+        if: always()
+        working-directory: benchmark/blbench
+        run: |
+          [[ -x target/release/blbench ]] || { echo 'no executor binary; next round sweeps the residue'; exit 0; }
+          ./target/release/blbench sweep --config configs/stage-daily.yaml --apply
 
       - name: Build the report
         if: always()
