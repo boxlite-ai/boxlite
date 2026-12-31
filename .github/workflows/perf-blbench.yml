@@ -1,15 +1,17 @@
 # Runs blbench (benchmark/blbench), the link/density load-test executor,
-# against the stage API from the dedicated benchmark organization. See
-# benchmark/blbench/README.md#deployed-stage-round for the org, key and queue
-# contract.
-#
-# The load generator's machine and network are part of every measured time, so
-# the job runs on the same fixed 4 vCPU / 8 GiB worker as the ComputeSDK TTI
-# benchmark, or on hosted Ubuntu while BoxLite CI is paused.
+# against the stage API. It rides the ComputeSDK TTI benchmark's environment:
+# the same fixed 4 vCPU / 8 GiB BoxLite worker, the same stage key and
+# organization, and the same stage queue. See
+# benchmark/blbench/README.md#deployed-stage-round for the full contract.
 name: Perf blbench
 run-name: blbench stage round
 
 on:
+  schedule:
+    # Daily round; 18:23 UTC = 02:23 Beijing. The e2e-cloud-stage queue holds
+    # this behind any cloud E2E or ComputeSDK TTI run on the same stage, so
+    # the round starts once that load has drained.
+    - cron: '23 18 * * *'
   workflow_dispatch:
     inputs:
       suite:
@@ -59,14 +61,18 @@ jobs:
         working-directory: benchmark/blbench
         env:
           SUITE: ${{ inputs.suite }}
-          # The dedicated stage benchmark organization's key. The config sets
-          # clean_start: true, which wipes the org — the e2e stage key must
-          # never be used here.
-          BOXLITE_API_KEY: ${{ secrets.BOXLITE_STAGE_BENCH_API_KEY }}
+          # The same stage key the ComputeSDK TTI benchmark uses — blbench
+          # rides that run's organization. The round config never sets
+          # clean_start (it wipes the whole org), and cleanup: delete removes
+          # only this run's own blb- boxes.
+          BOXLITE_API_KEY: ${{ secrets.BOXLITE_STAGE_API_KEY }}
         run: |
           [[ -n "$BOXLITE_API_KEY" ]] ||
-            { echo '::error::Repository secret BOXLITE_STAGE_BENCH_API_KEY is not set (the dedicated stage benchmark organization key)'; exit 1; }
+            { echo '::error::Repository secret BOXLITE_STAGE_API_KEY is not set'; exit 1; }
           config=configs/stage-daily.yaml
+          # A run killed before its own cleanup leaves blb- boxes in the shared
+          # org with its ledger gone; sweep them before this round builds.
+          ./target/release/blbench sweep --config "$config" --apply
           if [[ -n "$SUITE" ]]; then
             ./target/release/blbench suite --config "$config" --name "$SUITE" --with-deps
           else
@@ -86,6 +92,14 @@ jobs:
           dir="${dirs[${#dirs[@]} - 1]}"
           python3 report/run.py "$dir"
           cat "$dir/report.md" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo '<details><summary>report.json (full metrics)</summary>'
+            echo ''
+            echo '```json'
+            cat "$dir/report.json"
+            echo '```'
+            echo '</details>'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the run ledgers
         if: always()
