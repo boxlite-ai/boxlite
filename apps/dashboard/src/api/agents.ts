@@ -84,6 +84,7 @@ export type SessionKey = {
   scope: KeyScope
   switched: boolean
   status: 'active' | 'quota' | 'expired' | 'revoked'
+  next?: { label: string; scope: KeyScope; revision: string }
   reset_at?: string
   usage?: KeyUsage
 }
@@ -242,6 +243,8 @@ export function agentsApi(http: AxiosInstance, org: string) {
       (await http.delete<{ revoked?: boolean }>(`${base}/agent-keys/${segment(id)}`)).data,
     sessionKey: async (boxId: string, signal?: AbortSignal) =>
       (await get<SessionKey | null>(`${base}/agent-keys/boxes/${segment(boxId)}`, signal)) || null,
+    switchKey: (boxId: string, revision: string) =>
+      post<void>(`${base}/agent-keys/boxes/${segment(boxId)}/switch`, { revision }),
     connect: (provider: string) =>
       post<{ url: string; code?: string }>(`${base}/agent-accounts/${segment(provider)}/connect`),
     /** `fields` is what the provider needs besides the key, such as a region. */
