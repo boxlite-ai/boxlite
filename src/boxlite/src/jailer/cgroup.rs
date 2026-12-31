@@ -197,8 +197,43 @@ fn try_kill_cgroup_file(kill_file: &Path) -> io::Result<bool> {
 /// the jailer's [`super::try_reap_box`] facade. Layers above the jailer (box,
 /// runtime) reap by box semantics and never name cgroups.
 pub(super) fn try_kill_cgroup(box_id: &BoxID) -> io::Result<bool> {
-    let kill_file = cgroup_path(box_id.as_str()).join("cgroup.kill");
-    try_kill_cgroup_file(&kill_file)
+    let cgroup_dir = cgroup_path(box_id.as_str());
+    let kill_file = cgroup_dir.join("cgroup.kill");
+    reap_cgroup_with(&cgroup_dir, || try_kill_cgroup_file(&kill_file))
+}
+
+fn reap_cgroup_with(
+    cgroup_dir: &Path,
+    kill: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<bool> {
+    let killed = kill()?;
+
+    // `cgroup.kill` terminates the processes but does not remove the cgroup
+    // directory.  Leaving the empty per-box directory behind leaks one
+    // directory into the user's systemd hierarchy for every removed box.
+    // Retry EBUSY briefly because the kernel may still be draining the killed
+    // tasks; an inability to remove the directory is best-effort cleanup and
+    // must not turn a successful process reap into a failed box stop.
+    let remove_wait = if killed {
+        CGROUP_REAP_MAX_WAIT
+    } else {
+        CGROUP_REMOVE_MAX_WAIT
+    };
+    match remove_dir_retrying_busy_with(
+        &cgroup_dir,
+        remove_wait,
+        |path| fs::remove_dir(path),
+        std::thread::sleep,
+    ) {
+        Ok(()) => {}
+        Err(error) => tracing::warn!(
+            path = %cgroup_dir.display(),
+            %error,
+            "Could not remove empty box cgroup directory after reaping"
+        ),
+    }
+
+    Ok(killed)
 }
 
 /// Best-effort wrapper around [`try_kill_cgroup`].
@@ -666,6 +701,7 @@ async fn recreate_box_cgroup_async(
 }
 
 const CGROUP_REMOVE_MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+const CGROUP_REAP_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 struct BusyBackoff {
     start: std::time::Instant,
@@ -1144,6 +1180,26 @@ mod tests {
         let err =
             try_kill_cgroup_file(&dir_path).expect_err("writing to a directory (EISDIR) must fail");
         assert_eq!(err.raw_os_error(), Some(libc::EISDIR));
+    }
+
+    #[test]
+    fn reap_cgroup_removes_directory_after_successful_kill() {
+        let parent = tempfile::tempdir().unwrap();
+        let cgroup_dir = parent.path().join("box-1");
+        fs::create_dir(&cgroup_dir).unwrap();
+
+        assert!(reap_cgroup_with(&cgroup_dir, || Ok(true)).unwrap());
+        assert!(!cgroup_dir.exists());
+    }
+
+    #[test]
+    fn reap_cgroup_removes_stale_directory_when_kill_is_unavailable() {
+        let parent = tempfile::tempdir().unwrap();
+        let cgroup_dir = parent.path().join("box-2");
+        fs::create_dir(&cgroup_dir).unwrap();
+
+        assert!(!reap_cgroup_with(&cgroup_dir, || Ok(false)).unwrap());
+        assert!(!cgroup_dir.exists());
     }
 
     #[test]
