@@ -26,6 +26,7 @@ import {
   PaginatedPaymentMethods,
   PaginatedWalletTransactions,
   PaymentMethod,
+  UsageFundingBucket,
   UsagePrices,
   WalletCreditDetail,
   WalletTransaction,
@@ -94,7 +95,7 @@ const starterPreview =
 const mockOrganizations =
   import.meta.env.VITE_MOCK_MULTIPLE_ORGANIZATIONS === 'true'
     ? [
-        { ...MOCK_ORGANIZATION, name: 'Personal organization' },
+        { ...MOCK_ORGANIZATION, name: "Jordan's Project" },
         { ...MOCK_ORGANIZATION, id: 'demo-acme', name: 'Acme AI', isDefaultForAuthenticatedUser: false },
         {
           ...MOCK_ORGANIZATION,
@@ -893,8 +894,7 @@ export const handlers = [
   http.delete(`${BILLING_API_URL}/organization/:organizationId/plan/pending`, async () => {
     return new HttpResponse(null, { status: 204 })
   }),
-  // Deterministic funding series: quota-first against the seeded remaining
-  // quota, wallet after — dense buckets so the chart shows honest zeros.
+  // Vary the credit mix by interval so each source has a distinct trend.
   http.get(`${BILLING_API_URL}/organization/:organizationId/usage/series`, async ({ request }) => {
     const url = new URL(request.url)
     const granularity = url.searchParams.get('granularity') === 'hour' ? 'hour' : 'day'
@@ -902,18 +902,18 @@ export const handlers = [
     const to = Date.parse(url.searchParams.get('to') ?? '') || Date.now()
     const from = Date.parse(url.searchParams.get('from') ?? '') || to - 30 * 86_400_000
 
-    let quotaLeft = 18750
-    const buckets = []
+    const buckets: UsageFundingBucket<string>[] = []
     for (let start = from; start + stepMs <= to; start += stepMs) {
       const index = Math.floor(start / stepMs)
       const totalCents = granularity === 'day' ? 420 + ((index * 37) % 350) : 30 + ((index * 13) % 40)
-      const quotaCoveredCents = Math.min(totalCents, Math.max(0, quotaLeft))
-      quotaLeft -= quotaCoveredCents
+      const creditFromSubscription = Math.floor((totalCents * (40 + ((index * 7) % 30))) / 100)
+      const creditFromGrant = Math.floor((totalCents * ((index * 11) % 25)) / 100)
       buckets.push({
         from: new Date(start).toISOString(),
         to: new Date(start + stepMs).toISOString(),
-        quotaCoveredCents,
-        fromWalletCents: totalCents - quotaCoveredCents,
+        creditFromSubscription,
+        creditFromGrant,
+        creditFromPurchase: totalCents - creditFromSubscription - creditFromGrant,
       })
     }
     return HttpResponse.json(globalThis.localStorage?.getItem('desktop-review-empty') === '1' ? [] : buckets)

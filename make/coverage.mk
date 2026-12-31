@@ -213,7 +213,7 @@ coverage\:integration: $(if $(SETUP_DONE),,runtime\:debug)
 	@echo "📊 Generating integration test coverage..."
 	@rc=0; \
 	cargo llvm-cov nextest \
-		-p boxlite --features krun,gvproxy,native --test '*' \
+		-p boxlite --features krun,gvproxy,native,runner-internal --test '*' \
 		--profile vm --no-report $(NEXTEST_FILTER) || rc=$$?; \
 	cargo llvm-cov nextest -p boxlite-cli --test '*' \
 		--profile vm --no-report $(NEXTEST_CLI_FILTER) || rc=$$?; \
@@ -221,9 +221,17 @@ coverage\:integration: $(if $(SETUP_DONE),,runtime\:debug)
 	exit $$rc
 	@echo "✅ Combined coverage report: target/coverage/html/index.html"
 
+# The unit coverage job stubs native dependencies. Use the real bridge in
+# the Linux job that already builds gvproxy and uploads Rust profiles.
+PHONY_TARGETS += coverage\:managed-bridge
+coverage\:managed-bridge:
+	@cargo llvm-cov nextest --no-report --no-tests=fail --profile vm --retries 0 --status-level pass \
+		-p boxlite --features gvproxy --lib -E 'test(managed_bridge_)'
+
 # Exercise file-copy entry points with a real guest and retain the unit profiles.
 # The serve regression is explicitly ignored by the non-VM unit pass.
 coverage\:copy\:vm: _ensure-kvm $(if $(SETUP_DONE),,runtime\:debug)
+	@$(MAKE) coverage:managed-bridge
 	@cargo llvm-cov nextest --no-report --no-tests=fail --profile vm --retries 0 --status-level pass \
 		-p boxlite --features krun,gvproxy,native --test copy --test copy_ownership
 	@cargo llvm-cov nextest --no-report --no-tests=fail --profile vm --retries 0 --status-level pass \

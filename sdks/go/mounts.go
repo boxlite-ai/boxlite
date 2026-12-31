@@ -17,8 +17,7 @@ import (
 
 // MountOptions delivers a host directory or local managed volume at Target.
 // Set exactly one of Source and ManagedVolume (a volume id or name). SubPath
-// selects an existing directory inside ManagedVolume; empty delivers the
-// whole volume. It is refused without ManagedVolume.
+// optionally selects a relative directory inside ManagedVolume or Source.
 type MountOptions struct {
 	Source        string
 	ManagedVolume string
@@ -63,9 +62,6 @@ func (m *Mount) Add(ctx context.Context, options MountOptions) (MountInfo, error
 	if (options.Source == "") == (options.ManagedVolume == "") {
 		return MountInfo{}, &Error{Code: ErrInvalidArgument, Message: "set exactly one of Source and ManagedVolume"}
 	}
-	if options.SubPath != "" && options.ManagedVolume == "" {
-		return MountInfo{}, &Error{Code: ErrInvalidArgument, Message: "SubPath needs ManagedVolume"}
-	}
 	source := options.Source
 	if options.ManagedVolume != "" {
 		source = options.ManagedVolume
@@ -87,6 +83,11 @@ func (m *Mount) Add(ctx context.Context, options MountOptions) (MountInfo, error
 				defer C.free(unsafe.Pointer(subPath))
 			}
 			return C.boxlite_box_mount_add_managed_volume(box, cSource, subPath, target, C.bool(options.ReadOnly), C.cbMount(), data, cerr)
+		}
+		if options.SubPath != "" {
+			subPath := toCString(options.SubPath)
+			defer C.free(unsafe.Pointer(subPath))
+			return C.boxlite_box_mount_add_with_subpath(box, cSource, subPath, target, C.bool(options.ReadOnly), C.cbMount(), data, cerr)
 		}
 		return C.boxlite_box_mount_add(box, cSource, target, C.bool(options.ReadOnly), C.cbMount(), data, cerr)
 	})

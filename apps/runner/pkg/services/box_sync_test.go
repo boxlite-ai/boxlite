@@ -157,12 +157,15 @@ func remoteBox(id string, state apiclient.BoxState) map[string]any {
 // runnerAPIStub records the state updates the sync loop pushes and can be told
 // to reject the transitional-state query the way an older API does.
 type runnerAPIStub struct {
-	transitionalBoxes    []map[string]any
-	rejectTransitional   bool
-	startedBoxes         []map[string]any
-	updates              map[string]string
-	updateBodies         map[string]map[string]any
-	transitionalRequests int
+	transitionalBoxes      []map[string]any
+	rejectTransitional     bool
+	startedBoxes           []map[string]any
+	stoppedBoxes           []map[string]any
+	stoppedRequests        int
+	stoppedSkipReconciling []string
+	updates                map[string]string
+	updateBodies           map[string]map[string]any
+	transitionalRequests   int
 }
 
 func (s *runnerAPIStub) handler(t *testing.T) http.Handler {
@@ -171,8 +174,14 @@ func (s *runnerAPIStub) handler(t *testing.T) http.Handler {
 		response.Header().Set("Content-Type", "application/json")
 
 		if request.Method == http.MethodGet && request.URL.Path == "/box/for-runner" {
-			if request.URL.Query().Get("states") == string(apiclient.BOXSTATE_STARTED) {
+			switch request.URL.Query().Get("states") {
+			case string(apiclient.BOXSTATE_STARTED):
 				_ = json.NewEncoder(response).Encode(s.startedBoxes)
+				return
+			case string(apiclient.BOXSTATE_STOPPED):
+				s.stoppedRequests++
+				s.stoppedSkipReconciling = append(s.stoppedSkipReconciling, request.URL.Query().Get("skipReconcilingBoxes"))
+				_ = json.NewEncoder(response).Encode(s.stoppedBoxes)
 				return
 			}
 			s.transitionalRequests++
@@ -186,6 +195,9 @@ func (s *runnerAPIStub) handler(t *testing.T) http.Handler {
 		}
 
 		if request.Method == http.MethodPut {
+			if request.URL.RawQuery != "" || !strings.HasPrefix(request.Header.Get("Content-Type"), "application/json") {
+				t.Errorf("unexpected state request: %s %q", request.URL, request.Header.Get("Content-Type"))
+			}
 			var raw map[string]any
 			if err := json.NewDecoder(request.Body).Decode(&raw); err != nil {
 				t.Errorf("decode state update: %v", err)
@@ -480,6 +492,9 @@ func TestPerformSyncStaysQuietWhenStatesAgreeAndNothingIsOwed(t *testing.T) {
 	if _, sent := api.updates["/box/box-1/state"]; sent {
 		t.Error("matching states with nothing owed must not push a state update")
 	}
+	if reader.lists != 1 {
+		t.Fatalf("inventory reads without drift = %d, want 1", reader.lists)
+	}
 }
 
 // A configured-but-never-booted local record folds into Creating. When that
@@ -535,6 +550,12 @@ func TestPerformSyncStillReconcilesStartedBoxesWhenTransitionalQueryIsRejected(t
 	if got := api.updates["/box/box-gone/state"]; got != string(apiclient.BOXSTATE_STOPPED) {
 		t.Fatalf("stopped box reported as %q, want %q", got, apiclient.BOXSTATE_STOPPED)
 	}
+	body := api.updateBodies["/box/box-gone/state"]
+	for _, field := range []string{"cpu", "memoryMib", "disk"} {
+		if _, sent := body[field]; sent {
+			t.Errorf("state-only update must omit %s: %#v", field, body)
+		}
+	}
 }
 
 // The API no longer sends the Daytona-era `public` and `networkBlockAll` box
@@ -553,5 +574,150 @@ func TestGetRemoteBoxStatesDecodesBoxWithoutDeprecatedNetworkFlags(t *testing.T)
 	}
 	if states["box-1"] != apiclient.BOXSTATE_STARTED {
 		t.Fatalf("box-1 state = %q, want %q", states["box-1"], apiclient.BOXSTATE_STARTED)
+	}
+}
+
+func TestPerformSyncPushesResourceDriftForStartedBox(t *testing.T) {
+	api := &runnerAPIStub{
+		startedBoxes: []map[string]any{remoteBox("box-1", apiclient.BOXSTATE_STARTED)},
+	}
+	server := httptest.NewServer(api.handler(t))
+	defer server.Close()
+
+	reader := &stubBoxReader{
+		infos: []sdkboxlite.BoxInfo{{
+			ID:         "box-1",
+			State:      sdkboxlite.StateRunning,
+			CPUs:       4,
+			MemoryMiB:  2048,
+			DiskSizeGB: 20,
+		}},
+	}
+
+	service := newSyncServiceForTest(server, reader)
+	if err := service.PerformSync(context.Background()); err != nil {
+		t.Fatalf("PerformSync: %v", err)
+	}
+
+	body := api.updateBodies["/box/box-1/state"]
+	if body == nil {
+		t.Fatal("expected PUT /box/box-1/state for resource drift")
+	}
+	if body["state"] != string(apiclient.BOXSTATE_STARTED) || body["cpu"] != float64(4) || body["memoryMib"] != float64(2048) || body["disk"] != float64(20) {
+		t.Fatalf("unexpected spec sync payload: %#v", body)
+	}
+}
+
+func TestPerformSyncRechecksResourceDriftAfterResize(t *testing.T) {
+	resized := remoteBox("resized", apiclient.BOXSTATE_STARTED)
+	resized["cpu"] = 4
+	api := &runnerAPIStub{startedBoxes: []map[string]any{resized, remoteBox("drifted", apiclient.BOXSTATE_STARTED)}}
+	reader := &stubBoxReader{infos: []sdkboxlite.BoxInfo{
+		{ID: "resized", State: sdkboxlite.StateRunning, CPUs: 2},
+		{ID: "drifted", State: sdkboxlite.StateRunning, CPUs: 2},
+	}}
+	handler := api.handler(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("states") == string(apiclient.BOXSTATE_STARTED) {
+			// Both resizes finished after the first inventory. Only one reached the API.
+			reader.infos[0].CPUs = 4
+			reader.infos[1].CPUs = 6
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+
+	if err := newSyncServiceForTest(server, reader).PerformSync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if body := api.updateBodies["/box/resized/state"]; body != nil {
+		t.Fatalf("already converged resize was overwritten: %v", body)
+	}
+	if cpu := api.updateBodies["/box/drifted/state"]["cpu"]; cpu != float64(6) {
+		t.Fatalf("reported CPU = %v, want fresh value 6", cpu)
+	}
+	if reader.lists != 2 {
+		t.Fatalf("inventory reads for two mismatches = %d, want 2", reader.lists)
+	}
+}
+
+func TestPerformSyncRetriesStoppedBoxUntilUpdateSucceeds(t *testing.T) {
+	api := &runnerAPIStub{stoppedBoxes: []map[string]any{remoteBox("stopped", apiclient.BOXSTATE_STOPPED)}}
+	handler := api.handler(t)
+	puts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			puts++
+			if puts == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	reader := &stubBoxReader{infos: []sdkboxlite.BoxInfo{{ID: "stopped", State: sdkboxlite.StateStopped, CPUs: 2}}}
+	service := newSyncServiceForTest(server, reader)
+
+	for cycle, want := range []int{1, 2, 2} {
+		if err := service.PerformSync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if api.stoppedRequests != want || puts != want {
+			t.Fatalf("cycle %d: STOPPED queries = %d, PUTs = %d, want %d each", cycle+1, api.stoppedRequests, puts, want)
+		}
+	}
+	if cpu := api.updateBodies["/box/stopped/state"]["cpu"]; cpu != float64(2) {
+		t.Fatalf("retried CPU = %v, want 2", cpu)
+	}
+}
+
+func TestPerformSyncReconcilesStoppedBoxResourcesOnceAtStartup(t *testing.T) {
+	api := &runnerAPIStub{
+		startedBoxes: []map[string]any{},
+		stoppedBoxes: []map[string]any{remoteBox("box-stopped", apiclient.BOXSTATE_STOPPED)},
+	}
+	server := httptest.NewServer(api.handler(t))
+	defer server.Close()
+
+	reader := &stubBoxReader{
+		infos: []sdkboxlite.BoxInfo{{
+			ID:         "box-stopped",
+			State:      sdkboxlite.StateStopped,
+			CPUs:       2,
+			MemoryMiB:  2048,
+			DiskSizeGB: 25,
+		}},
+	}
+
+	service := newSyncServiceForTest(server, reader)
+	if err := service.PerformSync(context.Background()); err != nil {
+		t.Fatalf("initial PerformSync: %v", err)
+	}
+
+	if api.stoppedRequests != 1 {
+		t.Fatalf("stopped query count after startup sync = %d, want 1", api.stoppedRequests)
+	}
+	if !slices.Equal(api.stoppedSkipReconciling, []string{"true"}) {
+		t.Fatalf("stopped query skipReconcilingBoxes = %v, want [true]", api.stoppedSkipReconciling)
+	}
+	body := api.updateBodies["/box/box-stopped/state"]
+	if body == nil {
+		t.Fatal("expected PUT /box/box-stopped/state for stopped resource drift")
+	}
+	if body["state"] != string(apiclient.BOXSTATE_STOPPED) || body["cpu"] != float64(2) || body["memoryMib"] != float64(2048) || body["disk"] != float64(25) {
+		t.Fatalf("unexpected stopped spec sync payload: %#v", body)
+	}
+
+	// Subsequent periodic ticks must not re-query STOPPED boxes.
+	delete(api.updateBodies, "/box/box-stopped/state")
+	if err := service.PerformSync(context.Background()); err != nil {
+		t.Fatalf("second PerformSync: %v", err)
+	}
+	if api.stoppedRequests != 1 {
+		t.Fatalf("stopped query count after second sync = %d, want 1", api.stoppedRequests)
+	}
+	if api.updateBodies["/box/box-stopped/state"] != nil {
+		t.Fatalf("stopped box should not be re-synced on periodic tick: %#v", api.updateBodies["/box/box-stopped/state"])
 	}
 }

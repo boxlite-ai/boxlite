@@ -3,9 +3,11 @@
 //! Type definitions for executing commands in a box.
 //! The actual execution logic is in BoxImpl::exec().
 
+use super::LiteBox;
 use crate::BoxliteError;
 use crate::portal::interfaces::exec::OutputDrops;
 use crate::runtime::backend::ExecBackend;
+use crate::telemetry::usage::options as usage_options;
 use boxlite_shared::errors::BoxliteResult;
 use futures::{Stream, StreamExt};
 use std::pin::Pin;
@@ -35,7 +37,7 @@ pub fn validate_sync_exec(
     }
     if tty {
         return Err(BoxliteError::InvalidArgument(
-            "exec_sync does not support tty".into(),
+            "sync exec does not support tty".into(),
         ));
     }
     let seconds = timeout_seconds.unwrap_or(DEFAULT_SYNC_EXEC_TIMEOUT_SECS);
@@ -167,6 +169,56 @@ impl BoxCommand {
         let s = spec.into();
         self.user = if s.trim().is_empty() { None } else { Some(s) };
         self
+    }
+
+    /// Run to completion and return the collected output instead of a live
+    /// [`Execution`].
+    ///
+    /// Stdin receives EOF and TTY mode is rejected. The timeout defaults to 30
+    /// seconds and must be between 0.1 and 300 seconds, inclusive.
+    ///
+    /// ```rust,no_run
+    /// # async fn example(litebox: &boxlite::LiteBox) -> Result<(), Box<dyn std::error::Error>> {
+    /// use boxlite::BoxCommand;
+    ///
+    /// let result = BoxCommand::new("ls").arg("-la").sync().run(litebox).await?;
+    /// println!("{} {}", result.exit_code, result.stdout);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn sync(self) -> SyncCommand {
+        SyncCommand {
+            command: self,
+            max_output_bytes: None,
+        }
+    }
+}
+
+/// A [`BoxCommand`] that runs to completion. Created by [`BoxCommand::sync`].
+#[derive(Clone, Debug)]
+pub struct SyncCommand {
+    command: BoxCommand,
+    max_output_bytes: Option<usize>,
+}
+
+impl SyncCommand {
+    /// Set the capture limit for each output stream (default: 1 MiB).
+    /// The limit must be between 1 KiB and 10 MiB, inclusive.
+    pub fn max_output_bytes(mut self, limit: usize) -> Self {
+        self.max_output_bytes = Some(limit);
+        self
+    }
+
+    /// Run the command in `litebox`, starting the box if needed, and wait for
+    /// it to finish.
+    pub async fn run(self, litebox: &LiteBox) -> BoxliteResult<SyncExecResult> {
+        let keys = usage_options::exec(&self.command, true, self.max_output_bytes.is_some());
+        let result = litebox
+            .box_backend
+            .run_sync(self.command, self.max_output_bytes)
+            .await?;
+        litebox.usage.count(&keys);
+        Ok(result)
     }
 }
 

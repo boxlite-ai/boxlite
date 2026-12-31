@@ -9,12 +9,7 @@ import { useApi } from '../useApi'
 import { useConfig } from '../useConfig'
 import { queryKeys } from './queryKeys'
 
-/**
- * The funding-split series: settlement money bucketed by when it moved, split
- * quota-covered vs from-wallet. This is billing-service data — real ledger
- * movements — not the analytics resource series, so it needs only
- * `billingApiUrl` to exist.
- */
+/** The billing service groups consumed credit by source and settlement time. */
 export const useUsageFundingSeriesQuery = ({
   organizationId,
   granularity,

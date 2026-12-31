@@ -5,6 +5,7 @@
  */
 
 import { lazy, Suspense } from 'react'
+import { ErrorBoundary } from 'react-error-boundary'
 import { cn } from '@/lib/utils'
 import { CopyButton } from './CopyButton'
 
@@ -45,9 +46,11 @@ const CodeBlock: React.FC<CodeBlockProps> = ({
           codeAreaClassName,
         )}
       >
-        <Suspense fallback={source}>
-          <HighlightedCode code={source} language={language} />
-        </Suspense>
+        <ErrorBoundary fallback={source}>
+          <Suspense fallback={source}>
+            <HighlightedCode code={source} language={language} />
+          </Suspense>
+        </ErrorBoundary>
       </pre>
       {showCopy && (
         <CopyButton

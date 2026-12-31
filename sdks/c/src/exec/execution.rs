@@ -1,6 +1,9 @@
 //! Execution handle for the BoxLite C SDK (post-and-drain callback model).
 //!
-//! `boxlite_box_exec` synchronously creates a handle. Streaming callbacks
+//! `boxlite_box_exec` synchronously creates a handle. With `CExecOptions.sync`,
+//! `boxlite_box_exec_with_options` runs the command in the background and
+//! reports once through `boxlite_execution_on_result`; every streaming call on
+//! its handle fails. Otherwise, streaming callbacks
 //! (`_on_stdout`, `_on_stderr`, `_on_exit`) are registered by the user; on
 //! first registration the corresponding pump task is lazily spawned and
 //! pushes events to the parent runtime's `EventQueue`. Lifecycle async ops
@@ -31,22 +34,35 @@ use tokio::task::JoinHandle;
 /// the raw int via the exit callback; they don't need the symbol.
 pub(crate) const EXIT_CODE_FORCE_CLOSED: i32 = -129;
 
-use boxlite::{BoxliteError, ExecStderr, ExecStdin, ExecStdout, Execution};
+use boxlite::{
+    BoxliteError, BoxliteResult, ExecStderr, ExecStdin, ExecStdout, Execution, SyncExecResult,
+};
 
-use super::command::{BoxliteCommand, parse_boxlite_command};
+use super::command::{BoxliteCommand, CExecOptions, ParsedCommand, parse_boxlite_command};
+use super::sync::{CSyncExecResult, free_sync_exec_result};
 use crate::box_handle::BoxHandle;
 use crate::error::{BoxliteErrorCode, FFIError, error_to_code, null_pointer_error, write_error};
 use crate::event_queue::{
-    CBoxExitCb, CBoxExitFn, CBoxStderrCb, CBoxStderrFn, CBoxStdoutCb, CBoxStdoutFn,
+    CBoxExitCb, CBoxExitFn, CBoxStderrCb, CBoxStderrFn, CBoxStdoutCb, CBoxStdoutFn, CBoxSyncExecCb,
     CExecutionKillCb, CExecutionResizeCb, CExecutionSignalCb, CExecutionWaitCb, EventQueue,
-    RuntimeEvent, push_event,
+    OwnedFfiPtr, RuntimeEvent, push_event,
 };
 use crate::{CBoxHandle, CBoxliteError, CExecutionHandle};
 
+/// A sync command running in the background. The task outlives the handle, so
+/// freeing the handle never cancels a submitted command.
+struct SyncRun {
+    /// Taken by the first `boxlite_execution_on_result` call.
+    result: Option<JoinHandle<BoxliteResult<SyncExecResult>>>,
+}
+
 /// Opaque handle to a running command execution.
 pub struct ExecutionHandle {
-    /// The underlying `Execution`. `None` once `_free` has consumed it.
+    /// The underlying `Execution`. `None` for a sync command, which has no
+    /// controllable execution.
     execution: Arc<Mutex<Option<Execution>>>,
+    /// Set only for a command started with `sync`.
+    sync_run: Option<SyncRun>,
     /// Only handles created by exec own process teardown; recovered controls
     /// must be releasable without killing the guest process.
     owns_process: bool,
@@ -104,6 +120,7 @@ impl ExecutionHandle {
         let pending_stderr = execution.stderr();
         Self {
             execution: Arc::new(Mutex::new(Some(execution))),
+            sync_run: None,
             owns_process,
             stdin,
             pending_stdout,
@@ -118,6 +135,42 @@ impl ExecutionHandle {
             exit_dispatched: Arc::new(AtomicBool::new(false)),
         }
     }
+
+    fn new_sync(result: JoinHandle<BoxliteResult<SyncExecResult>>, handle: &BoxHandle) -> Self {
+        Self {
+            execution: Arc::new(Mutex::new(None)),
+            sync_run: Some(SyncRun {
+                result: Some(result),
+            }),
+            owns_process: false,
+            stdin: None,
+            pending_stdout: None,
+            pending_stderr: None,
+            pumps: Mutex::new(Vec::new()),
+            exit_pump_handle: Mutex::new(None),
+            stream_done_rx: Mutex::new(Vec::new()),
+            exit_dispatch: Mutex::new(None),
+            queue: handle.queue.clone(),
+            tokio_rt: handle.tokio_rt.clone(),
+            process_completed: Arc::new(AtomicBool::new(false)),
+            exit_dispatched: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+/// Return `InvalidState` from a streaming operation called on a sync handle.
+macro_rules! reject_sync_or_return {
+    ($execution:expr, $operation:literal, $out_error:expr) => {
+        if (*$execution).sync_run.is_some() {
+            write_error(
+                $out_error,
+                BoxliteError::InvalidState(
+                    concat!($operation, " is unavailable for a sync command").to_string(),
+                ),
+            );
+            return BoxliteErrorCode::InvalidState;
+        }
+    };
 }
 
 /// Recover control of a live execution without claiming its output reader.
@@ -281,7 +334,31 @@ pub unsafe extern "C" fn boxlite_box_exec(
     out_execution: *mut *mut CExecutionHandle,
     out_error: *mut CBoxliteError,
 ) -> BoxliteErrorCode {
-    box_exec(handle, cmd, out_execution, out_error)
+    box_exec(handle, cmd, ptr::null(), out_execution, out_error)
+}
+
+/// Run a command with options. NULL `options` behaves as `boxlite_box_exec`.
+///
+/// With `options.sync` set, this validates and submits the command, then returns
+/// without waiting for it. Register `boxlite_execution_on_result` on the handle
+/// to receive the result. Every other call on that handle except
+/// `boxlite_execution_free` returns `InvalidState`, and `boxlite_execution_id`
+/// returns NULL. Freeing the handle never stops the command.
+///
+/// # Safety
+///
+/// - Pointers follow the rules of `boxlite_box_exec`.
+/// - If non-NULL, `options` must point to an initialized `CExecOptions`. It is
+///   read only during this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_box_exec_with_options(
+    handle: *mut CBoxHandle,
+    cmd: *const BoxliteCommand,
+    options: *const CExecOptions,
+    out_execution: *mut *mut CExecutionHandle,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    box_exec(handle, cmd, options, out_execution, out_error)
 }
 
 #[unsafe(no_mangle)]
@@ -312,6 +389,30 @@ pub unsafe extern "C" fn boxlite_execution_on_exit(
     out_error: *mut CBoxliteError,
 ) -> BoxliteErrorCode {
     register_exit(execution, cb, user_data, out_error)
+}
+
+/// Deliver the result of a command started with `sync` set, once, through
+/// `boxlite_runtime_drain`. The command keeps running if the handle is freed
+/// before or after this call. Each handle accepts one result callback; a
+/// streaming handle returns `InvalidState`.
+///
+/// # Safety
+///
+/// - If non-NULL, `execution` must be a live handle from
+///   `boxlite_box_exec_with_options`.
+/// - After this call returns `Ok`, `user_data` must stay valid until `cb` has
+///   finished running, or, if the caller stops draining, until
+///   `boxlite_runtime_free` has returned and all in-flight
+///   `boxlite_runtime_drain` calls have exited.
+/// - If non-NULL, `out_error` must point to writable `CBoxliteError` storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_execution_on_result(
+    execution: *mut CExecutionHandle,
+    cb: CBoxSyncExecCb,
+    user_data: *mut c_void,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    register_result(execution, cb, user_data, out_error)
 }
 
 #[unsafe(no_mangle)]
@@ -394,6 +495,7 @@ pub unsafe extern "C" fn boxlite_execution_free(execution: *mut CExecutionHandle
 unsafe fn box_exec(
     handle: *mut BoxHandle,
     cmd: *const BoxliteCommand,
+    options: *const CExecOptions,
     out_execution: *mut *mut ExecutionHandle,
     out_error: *mut FFIError,
 ) -> BoxliteErrorCode {
@@ -413,7 +515,7 @@ unsafe fn box_exec(
         *out_execution = ptr::null_mut();
 
         let handle_ref = &*handle;
-        let command = match parse_boxlite_command(&*cmd) {
+        let command = match parse_boxlite_command(&*cmd, options.as_ref()) {
             Ok(command) => command,
             Err(e) => {
                 let code = error_to_code(&e);
@@ -429,9 +531,21 @@ unsafe fn box_exec(
             return code;
         }
 
+        let lite = handle_ref.handle.clone();
+        let command = match command {
+            ParsedCommand::Streaming(command) => command,
+            ParsedCommand::Sync(command) => {
+                let task = handle_ref
+                    .tokio_rt
+                    .spawn(async move { command.run(&lite).await });
+                *out_execution =
+                    Box::into_raw(Box::new(ExecutionHandle::new_sync(task, handle_ref)));
+                return BoxliteErrorCode::Ok;
+            }
+        };
+
         // Synchronous handle creation: block on the underlying exec call,
         // which only sets up channels; it does not spawn the process loop.
-        let lite = handle_ref.handle.clone();
         let result = handle_ref.tokio_rt.block_on(lite.exec(command));
 
         match result {
@@ -460,6 +574,7 @@ unsafe fn register_stdout(
             write_error(out_error, null_pointer_error("execution"));
             return BoxliteErrorCode::InvalidArgument;
         }
+        reject_sync_or_return!(execution, "stdout callback", out_error);
         let cb = crate::unwrap_cb_or_return!(cb, out_error);
         let exec_ref = &mut *execution;
         let Some(stream) = exec_ref.pending_stdout.take() else {
@@ -495,6 +610,7 @@ unsafe fn register_stderr(
             write_error(out_error, null_pointer_error("execution"));
             return BoxliteErrorCode::InvalidArgument;
         }
+        reject_sync_or_return!(execution, "stderr callback", out_error);
         let cb = crate::unwrap_cb_or_return!(cb, out_error);
         let exec_ref = &mut *execution;
         let Some(stream) = exec_ref.pending_stderr.take() else {
@@ -530,6 +646,7 @@ unsafe fn register_exit(
             write_error(out_error, null_pointer_error("execution"));
             return BoxliteErrorCode::InvalidArgument;
         }
+        reject_sync_or_return!(execution, "exit callback", out_error);
         let cb = crate::unwrap_cb_or_return!(cb, out_error);
         let exec_ref = &*execution;
         let exec_arc = exec_ref.execution.clone();
@@ -565,6 +682,64 @@ unsafe fn register_exit(
     }
 }
 
+unsafe fn register_result(
+    execution: *mut ExecutionHandle,
+    cb: CBoxSyncExecCb,
+    user_data: *mut c_void,
+    out_error: *mut FFIError,
+) -> BoxliteErrorCode {
+    unsafe {
+        if execution.is_null() {
+            write_error(out_error, null_pointer_error("execution"));
+            return BoxliteErrorCode::InvalidArgument;
+        }
+        let cb = crate::unwrap_cb_or_return!(cb, out_error);
+        let exec_ref = &mut *execution;
+        let pending = match exec_ref.sync_run.as_mut() {
+            Some(run) => run
+                .result
+                .take()
+                .ok_or("result callback already registered"),
+            None => Err("result callback requires a command with sync set"),
+        };
+        let task = match pending {
+            Ok(task) => task,
+            Err(message) => {
+                write_error(out_error, BoxliteError::InvalidState(message.to_string()));
+                return BoxliteErrorCode::InvalidState;
+            }
+        };
+
+        let queue = exec_ref.queue.clone();
+        let user_data = user_data as usize;
+        exec_ref.tokio_rt.spawn(async move {
+            let result = task
+                .await
+                .unwrap_or_else(|e| {
+                    Err(BoxliteError::Internal(format!(
+                        "sync exec task failed: {e}"
+                    )))
+                })
+                .map(|r| {
+                    OwnedFfiPtr::new_with(
+                        Box::new(CSyncExecResult::from_result(r)),
+                        free_sync_exec_result,
+                    )
+                });
+            push_event(
+                &queue,
+                RuntimeEvent::SyncExec {
+                    cb,
+                    user_data,
+                    result,
+                },
+            )
+            .await;
+        });
+        BoxliteErrorCode::Ok
+    }
+}
+
 unsafe fn close_stdin(
     execution: *mut ExecutionHandle,
     out_error: *mut FFIError,
@@ -574,6 +749,7 @@ unsafe fn close_stdin(
             write_error(out_error, null_pointer_error("execution"));
             return BoxliteErrorCode::InvalidArgument;
         }
+        reject_sync_or_return!(execution, "stdin close", out_error);
 
         let exec_ref = &mut *execution;
         // Taking the Option drops the underlying ExecStdin, which drops the
@@ -597,6 +773,7 @@ unsafe fn write_stdin(
             write_error(out_error, null_pointer_error("execution"));
             return BoxliteErrorCode::InvalidArgument;
         }
+        reject_sync_or_return!(execution, "stdin write", out_error);
         if data.is_null() && len > 0 {
             write_error(out_error, null_pointer_error("data"));
             return BoxliteErrorCode::InvalidArgument;
@@ -640,6 +817,7 @@ unsafe fn execution_wait(
             write_error(out_error, null_pointer_error("execution"));
             return BoxliteErrorCode::InvalidArgument;
         }
+        reject_sync_or_return!(execution, "wait", out_error);
         let cb = crate::unwrap_cb_or_return!(cb, out_error);
 
         let exec_ref = &*execution;
@@ -684,6 +862,7 @@ unsafe fn execution_kill(
             write_error(out_error, null_pointer_error("execution"));
             return BoxliteErrorCode::InvalidArgument;
         }
+        reject_sync_or_return!(execution, "kill", out_error);
         let cb = crate::unwrap_cb_or_return!(cb, out_error);
 
         let exec_ref = &*execution;
@@ -720,6 +899,7 @@ unsafe fn execution_signal(
             write_error(out_error, null_pointer_error("execution"));
             return BoxliteErrorCode::InvalidArgument;
         }
+        reject_sync_or_return!(execution, "signal", out_error);
         // Reject obviously invalid signal numbers synchronously. Linux
         // signal numbers are in 1..=64 (1..=31 standard, 32..=64 RT). 0 is
         // reserved for "validate target" via kill(0) and is not exposed here.
@@ -767,6 +947,7 @@ unsafe fn execution_resize_tty(
             write_error(out_error, null_pointer_error("execution"));
             return BoxliteErrorCode::InvalidArgument;
         }
+        reject_sync_or_return!(execution, "TTY resize", out_error);
         if rows <= 0 || cols <= 0 {
             write_error(
                 out_error,
@@ -1032,6 +1213,7 @@ mod tests {
         let runtime = crate::runtime::create_tokio_runtime().expect("runtime");
         ExecutionHandle {
             execution: Arc::new(Mutex::new(None)),
+            sync_run: None,
             owns_process: false,
             stdin: None,
             pending_stdout: None,
@@ -1077,6 +1259,118 @@ mod tests {
         assert!(execution.is_null());
         assert!(!error.message.is_null());
         unsafe { crate::boxlite_error_free(&mut error as *mut _) };
+    }
+
+    fn sync_handle() -> ExecutionHandle {
+        let mut handle = empty_handle();
+        let task = handle.tokio_rt.spawn(async {
+            Ok(SyncExecResult {
+                exit_code: 3,
+                stdout: "out".into(),
+                stderr: String::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                error_message: None,
+            })
+        });
+        handle.sync_run = Some(SyncRun { result: Some(task) });
+        handle
+    }
+
+    extern "C" fn unexpected_stdout(_: *const u8, _: usize, _: *mut c_void) {
+        panic!("a sync handle must not stream output");
+    }
+    extern "C" fn unexpected_exit(_: c_int, _: *mut c_void) {
+        panic!("a sync handle must not report an exit event");
+    }
+    extern "C" fn unexpected_wait(_: c_int, _: *mut FFIError, _: *mut c_void) {
+        panic!("a sync handle must not complete a wait");
+    }
+    extern "C" fn unexpected_control(_: *mut FFIError, _: *mut c_void) {
+        panic!("a sync handle must not complete a control operation");
+    }
+    extern "C" fn unused_result(_: *mut CSyncExecResult, _: *mut FFIError, _: *mut c_void) {}
+
+    #[test]
+    fn sync_handle_rejects_every_streaming_operation() {
+        let mut handle = sync_handle();
+        let h: *mut ExecutionHandle = &mut handle;
+        let ud = ptr::null_mut();
+        type Operation =
+            unsafe fn(*mut ExecutionHandle, *mut c_void, *mut FFIError) -> BoxliteErrorCode;
+        let operations: [(&str, Operation); 9] = [
+            ("stdout callback", |h, ud, e| unsafe {
+                boxlite_execution_on_stdout(h, Some(unexpected_stdout), ud, e)
+            }),
+            ("stderr callback", |h, ud, e| unsafe {
+                boxlite_execution_on_stderr(h, Some(unexpected_stdout), ud, e)
+            }),
+            ("exit callback", |h, ud, e| unsafe {
+                boxlite_execution_on_exit(h, Some(unexpected_exit), ud, e)
+            }),
+            ("stdin write", |h, _, e| unsafe {
+                boxlite_execution_stdin_write(h, ptr::null(), 0, e)
+            }),
+            ("stdin close", |h, _, e| unsafe {
+                boxlite_execution_stdin_close(h, e)
+            }),
+            ("wait", |h, ud, e| unsafe {
+                boxlite_execution_wait(h, Some(unexpected_wait), ud, e)
+            }),
+            ("kill", |h, ud, e| unsafe {
+                boxlite_execution_kill(h, Some(unexpected_control), ud, e)
+            }),
+            ("signal", |h, ud, e| unsafe {
+                boxlite_execution_signal(h, 15, Some(unexpected_control), ud, e)
+            }),
+            ("TTY resize", |h, ud, e| unsafe {
+                boxlite_execution_tty_resize(h, 24, 80, Some(unexpected_control), ud, e)
+            }),
+        ];
+        for (name, operation) in operations {
+            let mut error = FFIError::default();
+            let code = unsafe { operation(h, ud, &mut error) };
+            assert_eq!(code, BoxliteErrorCode::InvalidState, "{name}");
+            let message = unsafe { std::ffi::CStr::from_ptr(error.message) }
+                .to_str()
+                .unwrap();
+            assert!(message.contains(name), "{name}: {message}");
+            unsafe { crate::boxlite_error_free(&mut error) };
+        }
+        assert!(unsafe { boxlite_execution_id(h) }.is_null());
+        assert!(handle.exit_dispatch.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn result_callback_needs_one_registration_on_a_sync_handle() {
+        let register = |h: *mut ExecutionHandle, cb: CBoxSyncExecCb| {
+            let mut error = FFIError::default();
+            let code = unsafe { boxlite_execution_on_result(h, cb, ptr::null_mut(), &mut error) };
+            unsafe { crate::boxlite_error_free(&mut error) };
+            code
+        };
+        assert_eq!(
+            register(ptr::null_mut(), Some(unused_result)),
+            BoxliteErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            register(&mut empty_handle(), Some(unused_result)),
+            BoxliteErrorCode::InvalidState
+        );
+        let mut handle = sync_handle();
+        // A missing callback must leave the result available.
+        assert_eq!(
+            register(&mut handle, None),
+            BoxliteErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            register(&mut handle, Some(unused_result)),
+            BoxliteErrorCode::Ok
+        );
+        assert_eq!(
+            register(&mut handle, Some(unused_result)),
+            BoxliteErrorCode::InvalidState
+        );
     }
 
     #[test]
@@ -1660,6 +1954,12 @@ mod tests {
 
     #[test]
     fn box_exec_rejects_stopped_runtime() {
+        for sync in [0, 1] {
+            assert_box_exec_rejects_stopped_runtime(sync);
+        }
+    }
+
+    fn assert_box_exec_rejects_stopped_runtime(sync: c_int) {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
@@ -1742,7 +2042,17 @@ mod tests {
             assert!(!(*box_handle).queue.is_closed());
             let mut execution: *mut ExecutionHandle = ptr::dangling_mut::<ExecutionHandle>();
             let mut shutdown_exec_err = FFIError::default();
-            let code = boxlite_box_exec(box_handle, &cmd, &mut execution, &mut shutdown_exec_err);
+            let options = CExecOptions {
+                sync,
+                max_output_bytes: 0,
+            };
+            let code = boxlite_box_exec_with_options(
+                box_handle,
+                &cmd,
+                &options,
+                &mut execution,
+                &mut shutdown_exec_err,
+            );
             assert_eq!(code, BoxliteErrorCode::Stopped);
             assert!(execution.is_null());
             crate::boxlite_error_free(&mut shutdown_exec_err);
@@ -1753,7 +2063,13 @@ mod tests {
 
             let mut free_execution: *mut ExecutionHandle = ptr::dangling_mut::<ExecutionHandle>();
             let mut free_exec_err = FFIError::default();
-            let code = boxlite_box_exec(box_handle, &cmd, &mut free_execution, &mut free_exec_err);
+            let code = boxlite_box_exec_with_options(
+                box_handle,
+                &cmd,
+                &options,
+                &mut free_execution,
+                &mut free_exec_err,
+            );
             assert_eq!(code, BoxliteErrorCode::Stopped);
             assert!(free_execution.is_null());
             crate::boxlite_error_free(&mut free_exec_err);

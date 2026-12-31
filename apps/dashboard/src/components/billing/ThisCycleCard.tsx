@@ -50,9 +50,9 @@ export function cycleFacts(plan: OrganizationPlan, now: Date, catalog: Plan[] = 
     window: `${format(periodFrom, 'MMM d')} – ${rollDay}`,
     note:
       plan.status === 'canceled'
-        ? `Canceled — quota stays usable until ${rollDay}, then pay-as-you-go from the wallet`
+        ? `Canceled — credit stays usable until ${rollDay}, then pay-as-you-go from the wallet`
         : queued?.kind === 'cancel'
-          ? `Ends ${rollDay} — quota stays usable until the roll, then pay-as-you-go from the wallet`
+          ? `Ends ${rollDay} — credit stays usable until the roll, then pay-as-you-go from the wallet`
           : queuedName
             ? `Downgrades to ${queuedName} when the cycle rolls on ${rollDay}`
             : null,
@@ -60,12 +60,8 @@ export function cycleFacts(plan: OrganizationPlan, now: Date, catalog: Plan[] = 
 }
 
 /**
- * The current trial or billing cycle at a glance: quota remaining from the plan's
- * grant, the wallet that funds the overage, and when the current period ends. Every
- * number is the billing service's own — the plan block and the wallet — so
- * the meter here is the meter settlement charges by. Renders nothing when
- * the organization has no live plan: there is no cycle to show, and
- * inventing one was the old demo's job.
+ * Shows the plan's remaining credit and the current trial or billing period.
+ * Organizations without a subscription have no card.
  */
 export function ThisCycleCard() {
   const { data: plan, isLoading } = useOwnerPlanQuery()
@@ -84,7 +80,7 @@ export function ThisCycleCard() {
   if (isLoading) {
     return (
       <section>
-        <SectionTitle title="This Cycle" />
+        <SectionTitle title="Subscription" />
         <Panel className="px-[22px] py-6">
           <ResourceLoadingState title="Loading billing cycle…" />
         </Panel>
@@ -97,11 +93,11 @@ export function ThisCycleCard() {
 
   return (
     <section className="[overflow-wrap:anywhere]">
-      <SectionTitle title="This Cycle" count={`${plan.planName} · ${window}`} />
+      <SectionTitle title="Subscription" count={`${plan.planName} · ${window}`} />
       <Panel>
         <div className="grid gap-5 p-5 sm:grid-cols-2 lg:grid-cols-3">
           <Metric
-            label="Quota Remaining"
+            label="Credit Remaining"
             value={plan.quotaRemainingCents === null ? 'Unlimited' : formatAmount(plan.quotaRemainingCents)}
             sub={!unlimited && `of ${formatAmount(plan.includedQuotaCents ?? 0)} included`}
           />
@@ -123,11 +119,11 @@ export function ThisCycleCard() {
         {plan.includedQuotaCents !== null && plan.includedQuotaCents > 0 && (
           <div className="border-t border-border px-[22px] py-4">
             <div className={METER_ROW}>
-              <span className="font-sans text-muted-foreground">Quota used</span>
+              <span className="font-sans text-muted-foreground">Credit used</span>
               <span className="tabular-nums">{formatAmount(plan.quotaConsumedCents)}</span>
               <SegmentedBar used={plan.quotaConsumedCents} limit={plan.includedQuotaCents} />
             </div>
-            <PanelNote>Unused quota expires at the end of each cycle.</PanelNote>
+            <PanelNote>Unused credit expires at the end of each cycle.</PanelNote>
           </div>
         )}
 

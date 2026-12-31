@@ -24,6 +24,23 @@ function fixture(runner: unknown = { id: 'runner1' }) {
 describe('BoxService outbound policy replacement', () => {
   afterEach(() => jest.restoreAllMocks())
 
+  it('reserves the Runner wrapper and explicit clear before applying a replacement', async () => {
+    const send = jest.spyOn(networkPolicy, 'setRunnerOutbound').mockResolvedValue(undefined)
+    const { service, boxRepository } = fixture({ id: 'runner1', apiVersion: '2', capabilities: ['extended-outbound'] })
+    const policy = { mode: 'enabled' as const, allow_net: Array(4092).fill('a.example.org') }
+    const size = () => Buffer.byteLength(JSON.stringify({ outbound: { ...policy, deny_net: [] } }))
+    policy.allow_net[0] += 'x'.repeat(65536 - size())
+    expect(size()).toBe(65536)
+    await service.setOutboundNetwork('box1', policy, 'org1')
+    expect(send).toHaveBeenCalledTimes(1)
+    policy.allow_net[0] += 'x'
+    expect(size()).toBe(65537)
+    expect(Buffer.byteLength(JSON.stringify(policy))).toBeLessThan(65536)
+    await expect(service.setOutboundNetwork('box1', policy, 'org1')).rejects.toThrow('Outbound policy is too large')
+    expect(boxRepository.replaceOutbound).toHaveBeenCalledTimes(1)
+    expect(send).toHaveBeenCalledTimes(1)
+  })
+
   it('checks the locked predecessor before sending a policy it cannot roll back', async () => {
     const send = jest.spyOn(networkPolicy, 'setRunnerOutbound').mockResolvedValue(undefined)
     const { service, locked } = fixture({ id: 'runner1', apiVersion: '2', capabilities: ['extended-outbound'] })

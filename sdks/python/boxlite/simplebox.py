@@ -74,7 +74,7 @@ class NetworkHandle:
         await self._owner._box.network.update_inbound(spec)
 
     async def update_outbound(self, spec: "OutboundNetworkSpec") -> None:
-        """Replace outbound policy, including the entire allowlist."""
+        """Replace outbound policy. Include existing denials or pass deny_net=[] to clear them."""
         if not self._owner._started:
             raise RuntimeError("Box not started; call await box.start() first.")
         await self._owner._box.network.update_outbound(spec)
@@ -311,6 +311,23 @@ class SimpleBox:
             )
         return await self._box.info()
 
+    async def resize(
+        self,
+        *,
+        cpus: float | None = None,
+        memory_mib: int | None = None,
+        disk_size_gb: int | None = None,
+    ):
+        """Resize CPU, memory, and/or root disk (or query current resources)."""
+        if not self._started:
+            raise RuntimeError(
+                "Box not started. Use 'async with SimpleBox(...) as box:' "
+                "or call 'await box.start()' first."
+            )
+        return await self._box.resize(
+            cpus=cpus, memory_mib=memory_mib, disk_size_gb=disk_size_gb
+        )
+
     @property
     def created(self) -> bool | None:
         """Whether this box was newly created (True) or an existing box was reused (False).
@@ -392,13 +409,14 @@ class SimpleBox:
         env_list = list(env.items()) if env else None
 
         if sync:
-            res = await self._box.exec_sync(
+            res = await self._box.exec(
                 cmd,
                 args=arg_list,
                 env=env_list,
                 user=user,
                 timeout_secs=timeout,
                 cwd=cwd,
+                sync=True,
                 max_output_bytes=max_output_bytes,
             )
             return ExecResult(

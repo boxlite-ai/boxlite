@@ -52,6 +52,7 @@ import { AgentKeysController } from '../agent-accounts/agent-keys.controller'
 import { AgentKeysService } from '../agent-accounts/agent-keys.service'
 import { AgentModelController } from '../agent-model/agent-model.controller'
 import { AgentModelService } from '../agent-model/agent-model.service'
+import { BoxModels } from '../agent-model/box-models.service'
 import { AgentAccountsService } from '../agent-accounts/agent-accounts.service'
 import { OpenAiClient } from '../agent-accounts/openai.client'
 
@@ -98,6 +99,7 @@ import { OpenAiClient } from '../agent-accounts/openai.client'
     AgentKeysService,
     OpenAiClient,
     AgentModelService,
+    BoxModels,
     RunnerProxyAgents,
     BoxReadinessInterceptor,
     BoxliteWsProxyService,

@@ -24,6 +24,16 @@ describe('outbound proxy input', () => {
     expect(() => proxyCreate({ name: 'test', url })).toThrow('Invalid proxy URL')
   })
 
+  it.each([{ credential: null }, { url: 'https://proxy.example.com' }])(
+    'requires the original registration ID for %j',
+    (patch) => {
+      const registration_id = '4b54e7ba-87e0-474f-b9a5-2a53d9b1b65f'
+      expect(() => proxyPatch(patch)).toThrow()
+      expect(() => proxyPatch({ ...patch, registration_id: 'invalid' })).toThrow()
+      expect(proxyPatch({ ...patch, registration_id })).toMatchObject({ ...patch, registration_id })
+    },
+  )
+
   it('requires an explicit destination and stable identity for secrets', () => {
     const registration_id = '4b54e7ba-87e0-474f-b9a5-2a53d9b1b65f'
     const credential = { username: 'user', password: 'password' }
@@ -33,7 +43,7 @@ describe('outbound proxy input', () => {
       { credential, registration_id },
       { credential, url },
       { credential, registration_id: 1, url },
-      { registration_id, credential: null },
+      { credential: null },
       { credential, registration_id, url, revision: 1 },
       { credential: { ...credential, username: '' }, registration_id, url },
       null,

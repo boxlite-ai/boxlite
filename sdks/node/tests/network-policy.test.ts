@@ -32,6 +32,13 @@ describe("network policy updates", () => {
       "unsupported",
     );
     expect(updateOutbound).toHaveBeenLastCalledWith({ mode: "enabled" });
+    for (const denyNet of [["[2001:db8::1]:53"], []]) {
+      await network.updateOutbound({ mode: "enabled", denyNet });
+      expect(updateOutbound).toHaveBeenLastCalledWith({
+        mode: "enabled",
+        denyNet,
+      });
+    }
   });
 
   test("invalid input never creates a box", async () => {
@@ -46,6 +53,14 @@ describe("network policy updates", () => {
     await expect(
       network.updateOutbound({ mode: "enabled", allowNet: [""] }),
     ).rejects.toThrow("allowNet");
+    const outbound = {
+      mode: "enabled" as const,
+      allowNet: null as unknown as string[],
+    };
+    expect(
+      () => new SimpleBox({ image: "alpine", network: { outbound } }),
+    ).toThrow("allowNet");
+    await expect(network.updateOutbound(outbound)).rejects.toThrow("allowNet");
     expect(ensure).not.toHaveBeenCalled();
   });
 

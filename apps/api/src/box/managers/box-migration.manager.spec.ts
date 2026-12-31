@@ -38,7 +38,7 @@ function sourceBox() {
   const em = {
     findOne: async (type: unknown) => (type === Box ? box : type === Runner ? source : m),
     createQueryBuilder: () => builder,
-    query: jest.fn(),
+    query: jest.fn().mockResolvedValue([]),
     save: jest.fn(),
     delete: jest.fn(),
     update: jest.fn(),

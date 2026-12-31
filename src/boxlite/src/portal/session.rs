@@ -7,6 +7,8 @@ use crate::portal::interfaces::FilesInterface;
 use crate::portal::interfaces::SshInterface;
 use crate::portal::interfaces::{ContainerInterface, ExecutionInterface, GuestInterface};
 use boxlite_shared::{BoxTransport, BoxliteResult};
+use std::sync::Arc;
+use tokio_util::task::AbortOnDropHandle;
 
 /// High-level guest session.
 ///
@@ -14,6 +16,7 @@ use boxlite_shared::{BoxTransport, BoxliteResult};
 #[derive(Clone)]
 pub struct GuestSession {
     connection: Connection,
+    link_confirmation: Option<Arc<AbortOnDropHandle<()>>>,
 }
 
 impl GuestSession {
@@ -21,11 +24,24 @@ impl GuestSession {
     pub fn new(transport: BoxTransport) -> Self {
         Self {
             connection: Connection::new(transport),
+            link_confirmation: None,
         }
     }
 
     pub(crate) async fn log_channel(&self) -> BoxliteResult<tonic::transport::Channel> {
         self.connection.independent_channel().await
+    }
+
+    /// Cancel the optional IPv6 check when the last restored session drops.
+    pub(crate) fn track_link_confirmation(&mut self, task: tokio::task::JoinHandle<()>) {
+        self.link_confirmation = Some(Arc::new(AbortOnDropHandle::new(task)));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn link_confirmation_finished(&self) -> bool {
+        self.link_confirmation
+            .as_ref()
+            .is_some_and(|task| task.is_finished())
     }
 
     /// Start establishing the underlying transport channel in the background.

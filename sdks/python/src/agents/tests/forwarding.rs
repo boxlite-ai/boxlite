@@ -33,7 +33,7 @@ fn python_agent_bindings_forward_to_core_test_backend() {
         let script = CString::new(
             r#"
 import asyncio, json
-from boxlite.errors import InvalidArgumentError, UnsupportedError, NetworkError
+from boxlite.errors import InvalidArgumentError, InvalidStateError, UnsupportedError, NetworkError
 
 async def main():
     agent = await agents.create('test', None, '{"model":"m"}', None)
@@ -42,7 +42,9 @@ async def main():
     assert json.loads(agent.capabilities)['operations'] == ['agent.send']
     other = await agents.get('agent-1')
     assert json.loads(other.state)['id'] == 'agent-1'
-    turn = await agent.send('hello', 'reject', 'null', None)
+    turn = await agent.send('hello', 'reject', 'null', None, None, None)
+    await agent.send('hello', 'queue', 'null', None, 'fake/model', 'high')
+    assert json.loads(await agent.models())['models'][0]['id'] == 'fake/model'
     assert json.loads(turn.state)['id'] == 'turn-1'
     assert json.loads(await turn.wait(1))['text'] == 'hello'
     assert json.loads((await agent.get_turn('turn-1')).state)['id'] == 'turn-1'
@@ -62,7 +64,7 @@ async def main():
     assert json.loads(await reply.wait(None))['text'] == 'yes'
     payload = '[9007199254740993,1e400,-1e400]'
     answer = '{"type":"answer","text":"echo","data":' + payload + '}'
-    for observed in (await agent.send('echo', 'queue', payload, None),
+    for observed in (await agent.send('echo', 'queue', payload, None, None, None),
                      await agent.respond('request-1', answer, None)):
         for record in (await observed.wait(None), observed.state):
             data = json.loads(record, parse_int=str, parse_float=str)
@@ -71,8 +73,9 @@ async def main():
             assert data['data'] == ['9007199254740993', '1e400', '-1e400']
 
     for operation, error in (
-        (lambda: agent.send('bad', 'bad', 'null', None), InvalidArgumentError),
-        (lambda: agent.send('bad', 'queue', '{', None), InvalidArgumentError),
+        (lambda: agent.send('bad', 'bad', 'null', None, None, None), InvalidArgumentError),
+        (lambda: agent.send('bad', 'queue', '{', None, None, None), InvalidArgumentError),
+        (lambda: agent.send('bad', 'queue', 'null', None, 'other', None), InvalidStateError),
         (lambda: turn.wait(-1), InvalidArgumentError),
         (lambda: agent.respond('request-1', '{"type":"bad"}', None), InvalidArgumentError),
         (lambda: turn.steer('x', None), UnsupportedError),

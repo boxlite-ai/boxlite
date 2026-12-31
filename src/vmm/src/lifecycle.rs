@@ -325,9 +325,6 @@ impl Lifecycle {
         if state.is_terminal() {
             return Err(control_error("export", ControlReason::InvalidState));
         }
-        if self.nesting != Nesting::Disabled {
-            return Err(control_error("export", ControlReason::NestedVirtualization));
-        }
         if !self.can_snapshot {
             return Err(control_error("export", ControlReason::UnsupportedDevice));
         }

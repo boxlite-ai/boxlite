@@ -274,7 +274,18 @@ impl ExecutionRegistry {
         if inner.is_shutting_down || inner.entries.contains_key(&exec_id) {
             return false;
         }
-        inner.entries.insert(exec_id, ExecutionEntry::Live(state));
+        let follow = state
+            .is_log_eligible()
+            .then(|| self.logs.acquire_reader())
+            .flatten();
+        let is_main = state.is_main_session();
+        let spawned_at = state.spawned_at();
+        inner
+            .entries
+            .insert(exec_id.clone(), ExecutionEntry::Live(state.clone()));
+        if let Some(reader) = follow {
+            reader.follow(state, exec_id, is_main, spawned_at);
+        }
         true
     }
 
@@ -327,9 +338,56 @@ impl ExecutionRegistry {
         if !matches!(entry, ExecutionEntry::Reserved { ticket } if *ticket == reservation.ticket) {
             return false;
         }
-        *entry = ExecutionEntry::Live(state);
+        let follow = state
+            .is_log_eligible()
+            .then(|| self.logs.acquire_reader())
+            .flatten();
+        let is_main = state.is_main_session();
+        let spawned_at = state.spawned_at();
+        *entry = ExecutionEntry::Live(state.clone());
         reservation.released.store(true, Ordering::Release);
+        if let Some(reader) = follow {
+            reader.follow(state, reservation.execution_id.clone(), is_main, spawned_at);
+        }
         true
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub(super) async fn subscribe_logs(
+        &self,
+        requests: impl futures::Stream<Item = Result<boxlite_shared::LogRequest, tonic::Status>>
+            + Send
+            + Unpin
+            + 'static,
+        replace: bool,
+    ) -> Result<
+        futures::stream::BoxStream<'static, Result<boxlite_shared::LogEvent, tonic::Status>>,
+        tonic::Status,
+    > {
+        let inner = self.inner.lock().await;
+        if inner.is_shutting_down {
+            return Err(tonic::Status::failed_precondition("guest is shutting down"));
+        }
+        let stream = self.logs.subscribe_with_mode(requests, replace)?;
+        if replace {
+            let mut live_ids: Vec<&String> = inner.entries.keys().collect();
+            live_ids.sort();
+            for exec_id in live_ids {
+                if let Some(ExecutionEntry::Live(state)) = inner.entries.get(exec_id) {
+                    if state.is_log_eligible() && !state.has_exited() {
+                        if let Some(reader) = self.logs.acquire_reader() {
+                            reader.follow_from_tail(
+                                state.clone(),
+                                exec_id.clone(),
+                                state.is_main_session(),
+                                state.spawned_at(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(stream)
     }
 
     #[cfg(test)]

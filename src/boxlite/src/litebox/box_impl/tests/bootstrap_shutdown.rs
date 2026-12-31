@@ -286,6 +286,13 @@ impl ContainerService for BootstrapRegressionGuest {
     ) -> Result<Response<boxlite_shared::ContainerDetachResponse>, Status> {
         Err(Status::unimplemented("not used"))
     }
+
+    async fn post_restore(
+        &self,
+        _: Request<boxlite_shared::ContainerPostRestoreRequest>,
+    ) -> Result<Response<boxlite_shared::ContainerPostRestoreResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
 }
 
 async fn spawn_bootstrap_regression_guest(

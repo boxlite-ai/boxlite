@@ -178,7 +178,7 @@ func Start(ctx *gin.Context) {
 		authToken = &tokenQuery
 	}
 
-	daemonVersion, err := runner.Boxlite.Start(ctx.Request.Context(), boxId, authToken, metadata)
+	daemonVersion, err := runner.Boxlite.Start(ctx.Request.Context(), boxId, dto.StartBoxOptions{AuthToken: authToken, Metadata: metadata})
 	if err != nil {
 		ctx.Error(err)
 		return

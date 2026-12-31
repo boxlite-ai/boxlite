@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::{
     Agent, AgentBackend, AgentCapabilities, AgentConfig, AgentControlOptions, AgentCreateOptions,
-    AgentEventStream, AgentEventsOptions, AgentItemPage, AgentPage, AgentPageOptions,
+    AgentEventStream, AgentEventsOptions, AgentItemPage, AgentModel, AgentPage, AgentPageOptions,
     AgentResponse, AgentSendMode, AgentSendOptions, AgentState, AgentSteeringReceipt,
     AgentTurnState,
 };
@@ -184,8 +184,8 @@ impl AgentBackend for RestAgent {
     fn id(&self) -> &str {
         &self.id
     }
-    fn config(&self) -> &AgentConfig {
-        &self.config
+    fn config(&self) -> AgentConfig {
+        self.config.clone()
     }
     fn capabilities(&self) -> AgentCapabilities {
         self.capabilities.clone()
@@ -207,6 +207,15 @@ impl AgentBackend for RestAgent {
         let path = paged(format!("{}/items", self.path), options)?;
         self.client.get_agent(&path).await
     }
+    async fn models(&self) -> BoxliteResult<Vec<AgentModel>> {
+        #[derive(serde::Deserialize)]
+        struct Models {
+            models: Vec<AgentModel>,
+        }
+        let path = format!("{}/models", self.path);
+        let list: Models = self.client.get_agent(&path).await?;
+        Ok(list.models)
+    }
     async fn send(&self, text: &str, options: &AgentSendOptions) -> BoxliteResult<AgentTurnState> {
         #[derive(serde::Serialize)]
         struct Options<'a> {
@@ -214,6 +223,10 @@ impl AgentBackend for RestAgent {
             mode: Option<&'static str>,
             #[serde(skip_serializing_if = "Option::is_none")]
             data: Option<&'a serde_json::value::RawValue>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            model: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            reasoning: Option<&'a str>,
         }
         #[derive(serde::Serialize)]
         struct Send<'a> {
@@ -223,9 +236,16 @@ impl AgentBackend for RestAgent {
         }
         let mode = (options.mode == AgentSendMode::Reject).then_some("reject");
         let data = options.data.as_deref();
+        let (model, reasoning) = (options.model.as_deref(), options.reasoning.as_deref());
+        let given = mode.is_some() || data.is_some() || model.is_some() || reasoning.is_some();
         let body = Send {
             text,
-            options: (mode.is_some() || data.is_some()).then_some(Options { mode, data }),
+            options: given.then_some(Options {
+                mode,
+                data,
+                model,
+                reasoning,
+            }),
         };
         let result: Turn = self
             .client

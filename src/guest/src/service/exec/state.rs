@@ -80,6 +80,8 @@ pub(crate) struct ExecutionState {
     terminal_exit: Arc<OnceCell<ExecutionExit>>,
     /// Immutable spawn metadata; independent of the asynchronously drained handle.
     metadata: Option<Arc<boxlite_shared::ExecutionInfo>>,
+    spawned_at: std::time::Instant,
+    log_eligible: bool,
 }
 
 impl ExecutionState {
@@ -108,6 +110,8 @@ impl ExecutionState {
             consumer_lease,
             terminal_exit: Arc::new(OnceCell::new()),
             metadata: None,
+            spawned_at: std::time::Instant::now(),
+            log_eligible: false,
         }
     }
 
@@ -133,12 +137,40 @@ impl ExecutionState {
             consumer_lease,
             terminal_exit: Arc::new(OnceCell::new()),
             metadata: None,
+            spawned_at: std::time::Instant::now(),
+            log_eligible: false,
         }
     }
 
     pub(crate) fn with_metadata(mut self, metadata: boxlite_shared::ExecutionInfo) -> Self {
         self.metadata = Some(Arc::new(metadata));
         self
+    }
+
+    pub(crate) fn with_spawned_at(mut self, spawned_at: std::time::Instant) -> Self {
+        self.spawned_at = spawned_at;
+        self
+    }
+
+    pub(crate) fn with_log_eligible(mut self, eligible: bool) -> Self {
+        self.log_eligible = eligible;
+        self
+    }
+
+    pub(crate) fn is_log_eligible(&self) -> bool {
+        self.log_eligible
+    }
+
+    pub(crate) fn has_exited(&self) -> bool {
+        self.exit.has_exited()
+    }
+
+    pub(crate) fn is_main_session(&self) -> bool {
+        self.metadata.as_ref().is_some_and(|m| m.is_main_session)
+    }
+
+    pub(crate) fn spawned_at(&self) -> std::time::Instant {
+        self.spawned_at
     }
 
     pub(crate) fn live_metadata(&self) -> Option<boxlite_shared::ExecutionInfo> {
@@ -310,6 +342,10 @@ impl ExecutionState {
 
     pub(super) async fn log_stream(&self) -> super::output::AttachStream {
         self.inner.lock().await.output.log_stream()
+    }
+
+    pub(super) async fn log_stream_from_tail(&self) -> super::output::AttachStream {
+        self.inner.lock().await.output.log_stream_from_tail()
     }
 
     pub(super) async fn output_finished(&self) -> bool {

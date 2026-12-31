@@ -163,7 +163,7 @@ async fn run_container_rootfs_offloads_cow_disk_creation() {
     test_ctx.guard.disarm();
     let test_ctx = std::sync::Arc::new(tokio::sync::Mutex::new(test_ctx));
 
-    let (image_config, disk, resolved) = run_container_rootfs(
+    let (image_config, disk, base_disk, resolved) = run_container_rootfs(
         &test_ctx,
         &RootfsSpec::Image(format!("{host}/team/app@{digest}")),
         &[],
@@ -176,10 +176,13 @@ async fn run_container_rootfs_offloads_cow_disk_creation() {
         None,
         None,
         None,
+        false,
     )
     .await
     .unwrap();
 
+    let disk = disk.expect("disk should be created when defer_cow_disk is false");
+    assert!(base_disk.is_none());
     assert_eq!(image_config.final_cmd(), ["ok"]);
     assert_eq!(disk.path(), layout.disk_path());
     assert_eq!(disk.format(), DiskFormat::Qcow2);

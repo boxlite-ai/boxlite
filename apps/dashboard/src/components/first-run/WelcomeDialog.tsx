@@ -36,7 +36,7 @@ export function WelcomeDialog() {
   const [closed, setClosed] = useState(false)
   const [useCase, setUseCase] = useState<FirstRunUseCase | null>(null)
   const upgrade = useUpgradePlanMutation()
-  const [redirecting, setRedirecting] = useState(false)
+  const [submission, setSubmission] = useState<'idle' | 'submitting' | 'redirecting'>('idle')
   const useCaseSaved = useRef(false)
 
   const userId = user?.profile.sub
@@ -50,6 +50,11 @@ export function WelcomeDialog() {
   const trials =
     needsCard && eligibility.isSuccess && !eligibility.isFetching ? findTrialPlans(plans.data, eligibility.data) : []
   const [chosenPlanId, setChosenPlanId] = useState<string | null>(null)
+
+  // Skip the exit animation so a cardless wallet can't show another offer while Stripe loads.
+  if (submission === 'redirecting') return null
+  const submitting = submission === 'submitting'
+
   // The cheapest eligible plan is chosen until the owner picks another.
   const trial = trials.find((option) => option.plan.id === chosenPlanId) ?? trials[0]
   const firstVisit = isOwner && !!userId && !!organizationId && !hasCompletedWelcome(userId, organizationId)
@@ -102,11 +107,12 @@ export function WelcomeDialog() {
         return
       }
     }
-    setRedirecting(true)
+    setSubmission('submitting')
     // Billing resumes any earlier plan choice still stored; this trial supersedes it.
     clearPendingPlanUpgrade()
     try {
       const checkoutUrl = await upgrade.mutateAsync({ organizationId, planId })
+      setSubmission('redirecting')
       if (firstVisit) complete()
       if (checkoutUrl) {
         if (!rememberPlanUpgrade({ userId, organizationId, planId }))
@@ -116,10 +122,9 @@ export function WelcomeDialog() {
       }
       // A card already on file lets Commerce apply the plan at once.
       toast.success('Trial started')
-      setClosed(true)
       navigate(RoutePath.BILLING)
     } catch (error) {
-      setRedirecting(false)
+      setSubmission('idle')
       handleApiError(error, 'Could not start the trial')
     }
   }
@@ -298,11 +303,11 @@ export function WelcomeDialog() {
             type="button"
             variant="primary"
             className="inline-flex h-10 shrink-0 items-center justify-center gap-2 px-5"
-            disabled={saveUseCase.isPending || redirecting}
+            disabled={saveUseCase.isPending || submitting}
             onClick={primary.run}
           >
             {needsCard && <CreditCardIcon aria-hidden className="size-4" />}
-            {redirecting ? 'Redirecting to Stripe…' : saveUseCase.isPending ? 'Saving…' : primary.label}
+            {submitting ? 'Redirecting to Stripe…' : saveUseCase.isPending ? 'Saving…' : primary.label}
           </AsciiButton>
         </DialogFooter>
       </DialogContent>

@@ -556,12 +556,17 @@ test\:warm-cache\:rust: $(if $(SETUP_DONE),,runtime\:debug)
 test\:integration\:rust: $(if $(SETUP_DONE),,runtime\:debug test\:warm-cache\:rust)
 	@echo "🧪 Running Rust integration tests (requires VM)..."
 	@if command -v cargo-nextest >/dev/null 2>&1; then \
-		cargo nextest run -p boxlite --features krun,gvproxy,native --test '*' --no-fail-fast --profile vm \
+		cargo nextest run -p boxlite --features krun,gvproxy,native,runner-internal --test '*' --no-fail-fast --profile vm \
 			$(NEXTEST_FILTER); \
 	else \
-		cargo test -p boxlite --features krun,gvproxy,native --test '*' --no-fail-fast -- --test-threads=1 --nocapture \
+		cargo test -p boxlite --features krun,gvproxy,native,runner-internal --test '*' --no-fail-fast -- --test-threads=1 --nocapture \
 			$(CARGOTEST_FILTER); \
 	fi
+
+# Controlled dual-stack peers and the Runner share the same test host.
+PHONY_TARGETS += test\:integration\:dual-stack
+test\:integration\:dual-stack: $(if $(SETUP_DONE),,runtime\:debug)
+	@cargo test -p boxlite --features krun,gvproxy,native,rest --test dual_stack -- --ignored --nocapture
 
 # Explicit opt-in: these ignored tests must execute, not merely match FILTER.
 test\:integration\:lifecycle-race: $(if $(SETUP_DONE),,runtime\:debug)
@@ -1171,7 +1176,7 @@ test\:integration\:vmm\:m2: MATRIX = m2
 test\:integration\:vmm\:m3: MATRIX = m3
 test\:integration\:vmm\:m2 test\:integration\:vmm\:m2\:run test\:integration\:vmm\:m2\:list: MATRIX_TEST_SUITES = $(M2_TEST_SUITES)
 test\:integration\:vmm\:m3 test\:integration\:vmm\:m3\:run test\:integration\:vmm\:m3\:list: MATRIX_TEST_SUITES = $(M3_TEST_SUITES) $(if $(filter native,$(ENGINE)),runtime_mounts)
-MATRIX_TEST_ARGS = -p boxlite --features krun,gvproxy,native $(foreach suite,$(MATRIX_TEST_SUITES),--test $(suite)) --run-ignored all --profile vm $(NEXTEST_FILTER)
+MATRIX_TEST_ARGS = -p boxlite --features krun,gvproxy,native,runner-internal $(foreach suite,$(MATRIX_TEST_SUITES),--test $(suite)) --run-ignored all --profile vm $(NEXTEST_FILTER)
 
 test\:integration\:vmm\:m2 test\:integration\:vmm\:m3: _ensure-kvm _ensure-vmm-kernel $(if $(SETUP_DONE),,runtime\:debug)
 	@ENGINE='$(ENGINE)' MATRIX_MAKE='$(MAKE)' bash "$(SCRIPT_DIR)/test/vmm-matrix.sh" '$(MATRIX)' $(MATRIX_TEST_SUITES)
@@ -1187,14 +1192,17 @@ PHONY_TARGETS += test\:apps\:cloud-app-supervisor
 test\:apps\:cloud-app-supervisor:
 	@$(MAKE) -C apps/cloud-app-supervisor test
 
-# Exercise nested KVM in a local Native box without downloading an OCI image.
+# Exercise nested KVM (hypervisor, VMM, and Native box) without downloading an OCI image.
 PHONY_TARGETS += test\:integration\:vmm\:nested
 test\:integration\:vmm\:nested: _ensure-kvm _ensure-vmm-kernel $(if $(SETUP_DONE),,runtime\:debug)
 	@mkdir -p target/vmm/nested
 	$(CC) -static -O2 -o target/vmm/nested/probe src/boxlite/tests/native_nested/probe.c src/boxlite/src/kvm_smoke.c
 	RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=static" cargo build -p boxlite-vmm --example nested_linux --target x86_64-unknown-linux-gnu
 	python3 src/boxlite/tests/native_nested/bundle.py target/vmm/nested/probe target/vmm/nested/image target/x86_64-unknown-linux-gnu/debug/examples/nested_linux "$(VMM_KERNEL)"
+	@cargo test -p boxlite-hypervisor -p boxlite-vmm --lib --no-run
 	@cargo test -p boxlite --features native --test native_nested --no-run
+	timeout 60s cargo test -p boxlite-hypervisor --lib -- kvm_nested_vcpu_round_trips_and_rejects_missing_nested_state --ignored --test-threads=1 --nocapture
+	timeout 60s cargo test -p boxlite-vmm --lib -- snapshot::tests::restore::nested_kvm_export_restore_and_reexport --ignored --test-threads=1 --nocapture
 	NESTED_BUNDLE="$(CURDIR)/target/vmm/nested/image" timeout 180s cargo test -p boxlite --features native --test native_nested -- --ignored --test-threads=1 --nocapture
 
 # Keep the Runner and any orphaned VM descendants in a disposable user unit.

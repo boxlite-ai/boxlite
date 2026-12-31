@@ -176,8 +176,11 @@ pub(crate) fn preflight_x86(
 
 use crate::lifecycle::Nesting;
 
-#[cfg(target_os = "linux")]
-pub(crate) fn check_nested_virtualization(entries: &[X86CpuidEntry]) -> io::Result<Nesting> {
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn check_nested_virtualization_with(
+    entries: &[X86CpuidEntry],
+    read_param: impl FnOnce(&str) -> io::Result<String>,
+) -> io::Result<Nesting> {
     let nesting = supported_nesting(entries)?;
     let module = if nesting == Nesting::Svm {
         "kvm_amd"
@@ -185,7 +188,7 @@ pub(crate) fn check_nested_virtualization(entries: &[X86CpuidEntry]) -> io::Resu
         "kvm_intel"
     };
     let path = format!("/sys/module/{module}/parameters/nested");
-    let value = std::fs::read_to_string(&path)
+    let value = read_param(&path)
         .map_err(|e| io::Error::new(io::ErrorKind::Unsupported, format!("{path}: {e}")))?;
     if !matches!(value.trim(), "Y" | "1") {
         return Err(io::Error::new(
@@ -194,6 +197,11 @@ pub(crate) fn check_nested_virtualization(entries: &[X86CpuidEntry]) -> io::Resu
         ));
     }
     Ok(nesting)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn check_nested_virtualization(entries: &[X86CpuidEntry]) -> io::Result<Nesting> {
+    check_nested_virtualization_with(entries, |path| std::fs::read_to_string(path))
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -226,8 +234,24 @@ fn supported_nesting(entries: &[X86CpuidEntry]) -> io::Result<Nesting> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn advertises_nesting(leaf: u32, ecx: u32) -> bool {
-    (leaf == LEAF_FEATURES && ecx & VMX != 0) || (leaf == LEAF_EXT_FEATURES && ecx & SVM != 0)
+pub(crate) fn kvm_cpuid_nesting(
+    entries: &[boxlite_hypervisor::kvm_cpuid_entry2],
+) -> io::Result<Nesting> {
+    let has_vmx = entries
+        .iter()
+        .any(|e| e.function == LEAF_FEATURES && e.ecx & VMX != 0);
+    let has_svm = entries
+        .iter()
+        .any(|e| e.function == LEAF_EXT_FEATURES && e.ecx & SVM != 0);
+    match (has_vmx, has_svm) {
+        (true, true) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "vCPU CPUID advertises both VMX and SVM",
+        )),
+        (true, false) => Ok(Nesting::Vmx),
+        (false, true) => Ok(Nesting::Svm),
+        (false, false) => Ok(Nesting::Disabled),
+    }
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -338,6 +362,7 @@ pub(crate) fn check_snapshot_vcpu_compat(
     let host_leaf_7_1 = cpuid_leaf_subleaf(host_supported, LEAF_STRUCTURED_FEATURES, 1)?;
     let host_leaf_7_2 = cpuid_leaf_subleaf(host_supported, LEAF_STRUCTURED_FEATURES, 2)?;
     let host_leaf_ext = cpuid_leaf_subleaf(host_supported, LEAF_EXT_FEATURES, 0)?;
+    let host_leaf_svm = cpuid_leaf_subleaf(host_supported, LEAF_SVM, 0)?;
     let host_leaf_amd_ext2 = cpuid_leaf_subleaf(host_supported, LEAF_AMD_EXT_FEATURES_2, 0)?;
     let host_leaf_xsave = cpuid_leaf_subleaf(host_supported, LEAF_XSAVE, 0)?;
     let host_leaf_xsave_1 = cpuid_leaf_subleaf(host_supported, LEAF_XSAVE, 1)?;
@@ -400,6 +425,19 @@ pub(crate) fn check_snapshot_vcpu_compat(
                         entry.edx,
                         host_edx,
                     )?;
+                }
+                LEAF_SVM => {
+                    let (host_ebx, host_edx) = host_leaf_svm.map_or((0, 0), |h| (h.ebx, h.edx));
+                    check_register_subset(vcpu_id, LEAF_SVM, 0, "EDX", entry.edx, host_edx)?;
+                    if entry.ebx > host_ebx {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            format!(
+                                "vCPU {vcpu_id} snapshot requires more SVM ASIDs than host supports in leaf {LEAF_SVM:#x} subleaf 0 EBX: snapshot {}, host {host_ebx}",
+                                entry.ebx
+                            ),
+                        ));
+                    }
                 }
                 LEAF_AMD_EXT_FEATURES_2 => {
                     let host_eax = host_leaf_amd_ext2.map_or(0, |h| h.eax);
@@ -476,7 +514,7 @@ pub(crate) fn check_snapshot_vcpu_compat(
                     check_register_subset(vcpu_id, LEAF_XSAVE, 1, "ECX", entry.ecx, host_ecx)?;
                     check_register_subset(vcpu_id, LEAF_XSAVE, 1, "EDX", entry.edx, host_edx)?;
                 }
-                (LEAF_FEATURES | LEAF_EXT_FEATURES | LEAF_AMD_EXT_FEATURES_2, _) => {
+                (LEAF_FEATURES | LEAF_EXT_FEATURES | LEAF_SVM | LEAF_AMD_EXT_FEATURES_2, _) => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(

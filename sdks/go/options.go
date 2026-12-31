@@ -8,6 +8,7 @@ import "C"
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"unicode/utf8"
 	"unsafe"
@@ -91,6 +92,8 @@ const (
 type OutboundNetworkSpec struct {
 	Mode     NetworkMode
 	AllowNet []string
+	// DenyNet takes precedence over allows. On update use an empty slice to clear.
+	DenyNet []string
 }
 
 // InboundNetworkSpec configures whether services running inside the box are
@@ -129,7 +132,7 @@ type NetworkSpec struct {
 // error when a caller supplies both shapes.
 func (s NetworkSpec) resolve() (NetworkSpec, error) {
 	legacySet := s.Mode != "" || len(s.AllowNet) > 0
-	nestedSet := s.Outbound.Mode != "" || len(s.Outbound.AllowNet) > 0
+	nestedSet := s.Outbound.Mode != "" || len(s.Outbound.AllowNet) > 0 || s.Outbound.DenyNet != nil
 	if legacySet && nestedSet {
 		return NetworkSpec{}, fmt.Errorf("network cannot mix Outbound with deprecated Mode/AllowNet")
 	}
@@ -510,6 +513,7 @@ func WithNetwork(spec NetworkSpec) BoxOption {
 			Outbound: OutboundNetworkSpec{
 				Mode:     spec.Outbound.Mode,
 				AllowNet: outboundAllowNet,
+				DenyNet:  slices.Clone(spec.Outbound.DenyNet),
 			},
 			Inbound: InboundNetworkSpec{
 				Mode:     spec.Inbound.Mode,
@@ -616,8 +620,26 @@ func WithAdvancedOptions(adv *AdvancedBoxOptions) BoxOption {
 	}
 }
 
+// C strings truncate at NUL and the native options reader requires UTF-8.
+func validateRuleEncoding(field string, rules []string) error {
+	for _, rule := range rules {
+		if strings.ContainsRune(rule, 0) || !utf8.ValidString(rule) {
+			return fmt.Errorf("invalid %s entry", field)
+		}
+	}
+	return nil
+}
+
 // buildCOptions validates caller presence before converting defaults to the C ABI.
 func buildCOptions(image string, cfg *boxConfig) (*C.CBoxliteOptions, error) {
+	if cfg.network != nil {
+		if err := validateRuleEncoding("allow_net", cfg.network.Outbound.AllowNet); err != nil {
+			return nil, err
+		}
+		if err := validateRuleEncoding("deny_net", cfg.network.Outbound.DenyNet); err != nil {
+			return nil, err
+		}
+	}
 	if cfg.checkpointSet || cfg.checkpoint != "" {
 		if cfg.checkpoint == "" || strings.ContainsRune(cfg.checkpoint, '\x00') || cfg.checkpointOverride {
 			return nil, &Error{Code: ErrInvalidArgument, Message: "a checkpoint requires a nonempty selector and accepts only WithName"}
@@ -786,6 +808,14 @@ func buildCOptions(image string, cfg *boxConfig) (*C.CBoxliteOptions, error) {
 		default:
 			C.boxlite_options_free(cOpts)
 			return nil, fmt.Errorf("invalid outbound network mode %q", cfg.network.Outbound.Mode)
+		}
+		if cfg.network.Outbound.DenyNet != nil {
+			C.boxlite_options_add_network_deny(cOpts, nil)
+			for _, host := range cfg.network.Outbound.DenyNet {
+				cHost := toCString(host)
+				C.boxlite_options_add_network_deny(cOpts, cHost)
+				C.free(unsafe.Pointer(cHost))
+			}
 		}
 		// The field exists for shape symmetry with Outbound, but no layer
 		// enforces an inbound allowlist yet — reject rather than accept a

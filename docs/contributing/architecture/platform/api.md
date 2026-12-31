@@ -618,6 +618,17 @@ Platform operators register and manage runners through the administrator API. Ru
 | `GET`    | `/jobs/{jobId}`                    | Gets a job by ID.                                              |
 | `POST`   | `/jobs/{jobId}/status`             | Reports job progress, success, or failure. A completed CREATE_BOX may carry `reportedImage.digest` — the build the runner resolved — which pins that image for the reporting runner so later creations skip the registry manifest check. |
 
+Workers send a comma-separated `capabilities` query on job lists, polls
+and individual reads. Jobs with extended outbound rules require
+`extended-outbound`. Polling and startup recovery also require
+`extended_dual_stack` for native IPv6 rules, except when exporting a Box
+or exporting or uploading a checkpoint.
+
+Recovery lists omit direct dispatches that are still awaiting confirmation.
+An individual read returns 404 if the worker lacks a required capability
+or the extended startup assignment is stale. Status responses for extended
+jobs omit the payload.
+
 </details>
 
 <details>
@@ -1076,6 +1087,17 @@ and allowed models under `/v1/{prefix}/agent-keys`.
 Both sets of routes require `write:boxes`.
 They are left out of the OpenAPI document and answer 404 unless `AGENTS_CONSOLE_ENABLED=true`.
 
+Only the signed-in launcher with `write:boxes` can inspect or change the payer for the whole Box.
+These Dashboard routes reject API keys.
+
+| Method | Path | Result |
+| --- | --- | --- |
+| `GET` | `/v1/{prefix}/agent-keys/boxes/{boxId}` | Reports the current payer and, after quota exhaustion, the eligible next key's label, scope and revision under `next`. |
+| `POST` | `/v1/{prefix}/agent-keys/boxes/{boxId}/switch` | Accepts only `revision` for a started Box. Returns 204 on confirmation or 409 for a stale choice. |
+
+[Confirming a payer](../../../../apps/api/README.md#switch-after-a-quota-report) starts no model request.
+The launcher sends a separate follow-up.
+
 The [agent model relay](../../../../apps/api/README.md#agent-model-relay) serves `POST /agent-model/v1/responses`,
 `/messages` and `/chat/completions`, and `GET /agent-model/v1/models`, to agents inside Boxes. It accepts only the key of a running
 Box, never a user's token or API key.
@@ -1089,10 +1111,13 @@ Two more routes serve the Dashboard's queue: `POST …/agents/{agent_id}/turns/{
 message to the running turn, and `POST …/turns/{turn_id}/remove` [takes it back](../../../../apps/runner/README.md#agent-turns-and-event-streams).
 Both require `write:boxes`. Remove also works for an account that may not start new work.
 
-The twelve [hosted Agent operations](../../../reference/agents.md#hosted-api)
+The thirteen [hosted Agent operations](../../../reference/agents.md#hosted-api)
 use the same Box lookup and runner credentials. Each requires `write:boxes`.
 
-MCP clients can call eleven operations with an API key.
+The API answers `GET …/agents/{agent_id}/models` itself for a Box that runs on an account's key: it asks the Runner,
+then keeps [what the account offers](../../../../apps/api/README.md#models-of-a-running-agent).
+
+MCP clients can call twelve operations with an API key.
 To subscribe to events, use the REST SSE route `GET /api/v1/{prefix}/boxes/{box_id}/agents/{agent_id}/events`.
 
 The events route streams directly from the runner. Agent POST routes accept one
@@ -1201,6 +1226,18 @@ lock before native export. Full restores are routed only to runners with
 `memory_checkpoint`. Turning off memory checkpoint admission blocks new full
 captures and restores without changing access to retained checkpoint metadata.
 
+When an export or upload job fails, tenant-visible `error_reason` is chosen
+from a strict static allowlist of known actionable failures (such as engine or
+nested-virtualization limits, active hot mounts, boxes with secrets, pending
+memory resize, source state mismatches, insufficient disk space, cancellation,
+or timeout). Arbitrary runner or control-plane error text, unknown JSON
+payloads, and internal dependency errors are never echoed in `error_reason` and
+fall back to `Checkpoint export failed` or `Checkpoint upload failed`. Invalid
+archive metadata keeps `Checkpoint job returned invalid archive metadata`.
+Redacted summaries (with NUL bytes replaced by spaces and UTF-16-safe
+truncation to 240 code units) are written only to server-side
+`checkpoint_job_failed` warning logs.
+
 Capture, creation from a checkpoint, and deletion require `write:boxes`; reads require
 organization membership. Turning off checkpoint admission leaves reads, deletion, and
 already accepted work available. Creation waits for the Box to start; a failure after
@@ -1213,8 +1250,31 @@ for storage and lifecycle details.
 <details>
 <summary><b>Execution, files, metrics, networking, and SSH</b> · 16 routes</summary>
 
+Cloud checks CPU, memory and disk against the organization's effective per-Box
+quota before dispatching a create, including speculative creates. The Box count
+check can still overlap startup. Resize checks only dimensions that grow.
+At creation and cold start the Runner passes the CPU and memory limits to the
+runtime, which determines the hotplug reservation and enforces engine limits.
+The reservation does not increase the allocation or its bill. Memory growth
+uses 128 MiB steps from boot RAM. Unset limits use the local Native defaults.
+After a plan upgrade, a target beyond the running VM's reservation returns
+`409 invalid_state`. Stop, resize, then start to pick up the new limits.
+A downgrade preserves existing allocations and permits reductions. Growth
+above the current plan returns `400 invalid_argument`.
+
+Shared warm-pool Boxes start on libkrun without tenant reservations. On cold
+start, a tenant Box uses fresh organization settings. A resize response reports
+only allocations confirmed by the Runner. Missing disk capacity makes the
+result incomplete (`500`), and the requested sizes are never used for billing.
+A stopped handle returns `409` and exhausted host resources return `429`.
+
 | Method   | Path                                                          | What it does                                            |
 | -------- | ------------------------------------------------------------- | ------------------------------------------------------- |
+| `POST`   | `/v1[/{prefix}]/boxes/{boxId}/resize`                     | Resizes CPU, memory, and/or root disk (or queries current allocation when empty) via a `RESIZE_BOX` runner job. |
+| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/mounts`                     | Lists runtime and creation-time volume mounts attached to the box. |
+| `POST`   | `/v1[/{prefix}]/boxes/{boxId}/mounts`                     | Attaches a managed volume (with optional `sub_path` and `read_only`) via a `MOUNT_VOLUME` runner job. |
+| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/mounts/by-target?target={p}` | Gets a single box mount by container target path. |
+| `DELETE` | `/v1[/{prefix}]/boxes/{boxId}/mounts/by-target?target={p}` | Detaches a box mount by container target path via an `UNMOUNT_VOLUME` runner job. |
 | `POST`   | `/v1[/{prefix}]/boxes/{boxId}/exec`                       | Starts a command execution through the assigned runner; supports `sync: true` (`200` `SyncExecResponse`, `408` timeout) with a 360s proxy timeout. |
 | `GET`    | `/v1[/{prefix}]/boxes/{boxId}/executions`                 | Lists live guest executions, including the main session, without resuming the box or recording activity. |
 | `GET`    | `/v1[/{prefix}]/boxes/{boxId}/executions/{execId}`        | Gets execution status and exit information.             |

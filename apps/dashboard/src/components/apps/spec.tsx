@@ -150,7 +150,7 @@ export function PromptBlock({
 }) {
   const [copied, setCopied] = useState(false)
   return (
-    <div className="border border-border bg-[hsl(var(--code-background))]">
+    <div className="min-w-0 rounded-surface border border-border bg-[hsl(var(--code-background))]">
       {label && (
         <div className="px-4 pt-3 font-sans text-label uppercase text-muted-foreground">
           <span className="text-brand">▸</span> {label}
@@ -159,8 +159,8 @@ export function PromptBlock({
       <div className="flex flex-col items-start gap-3 px-4 py-3 sm:flex-row">
         <pre
           className={cn(
-            'min-w-0 max-w-full whitespace-pre-wrap break-words font-mono text-foreground sm:flex-1',
-            compact ? 'text-meta leading-[1.65]' : 'text-body leading-[1.7]',
+            'min-w-0 max-w-full whitespace-pre-wrap font-mono leading-relaxed text-foreground [overflow-wrap:anywhere] sm:flex-1',
+            compact ? 'text-meta' : 'text-body',
           )}
         >
           {text}

@@ -124,7 +124,7 @@ For HTTP/2 fixture concurrency, `http2.Transport` owns connection pooling and st
 Denying `example.org:443` blocks UDP on port 443 even to other destinations, because UDP supplies no hostname.
 It also blocks TCP on that port when inspection cannot establish a name.
 
-On replacement, gvproxy accepts up to 64 rules per list and checks denials before grants, including the port when specified.
+On replacement, gvproxy checks denials before grants, including the port when specified.
 TCP can use TLS SNI or an HTTP Host header as evidence for a hostname rule.
 UDP has no such evidence, so a hostname denial blocks UDP on every port it covers.
 
@@ -166,11 +166,14 @@ native link can still accept IPv4 updates and disable requests. It rejects
 enabled policies containing native IPv6 prefixes. A new dual-stack launch
 requires matching prefixes and Guest confirmation.
 
-A local memory restore checks the installed address and route with a fresh
-Guest ping challenge. Old or mismatched replies leave native IPv6 closed.
-Managed memory restores lack a verified source kernel digest and use IPv4.
+A memory restore uses the ordinary readiness ping for IPv4. On dual-stack
+hosts a separate Guest challenge checks the installed IPv6 address and route.
+The check runs within the restored session.
 
-After a local restore without Guest confirmation, a recovered handle can
+Missing, stale or late replies
+leave native IPv6 closed. This check does not attest the source kernel.
+
+After a restore without Guest confirmation, a recovered handle can
 still replace IPv4 rules, disable networking and re-enable IPv4. The bridge
 checks the active policy and its replacement under the same lock.
 
@@ -221,6 +224,10 @@ The [address examples](../../../tests/fixtures/outbound/proxy-contract-v1.json) 
 
 Use HTTPS when sending credentials.
 HTTP CONNECT and SOCKS5 username/password authentication expose recoverable credentials on the connection from the host to the proxy.
+
+Keep decrypted proxy credentials in host memory only. Never persist them in
+Runner or Runtime state, guest storage, checkpoints, logs or traces.
+
 The host returns only route identity, policy, gate state and bounded diagnostics in its receipt.
 
 ### DNS and UDP
@@ -302,9 +309,15 @@ Check that both IP families preserve ownership through fragmentation and that qu
 
 ## Configuration boundary
 
-The current policy shape is `{ "mode": "enabled" | "disabled", "allow_net": [...] }`.
-An omitted `allow_net` has the existing empty-list meaning; disabled mode rejects a nonempty allowlist.
-Enabling a dual-stack link leaves this public rule grammar and its limits unchanged.
+Use `mode`, `allow_net` and `deny_net` for [outbound policies](../../guides/networking.md#reading-and-editing-rules).
+An omitted allowlist means empty, and disabled mode rejects nonempty allows.
+
+Node callers must supply arrays when setting `allowNet` or `denyNet`. Passing
+`null` is invalid. Go rejects embedded NUL bytes and invalid UTF-8 in either
+list before converting creation options to C strings.
+
+An update that omits `deny_net` requires confirmation that neither installed nor saved policy has active denials.
+Send an explicit empty list to clear denials. Persist that marker for port or IPv6 allows so startup can distinguish them from historical rules.
 
 Configuration contains user policy only.
 Application status, platform constraints, and proxy authentication material belong outside the public policy object.
@@ -365,7 +378,7 @@ sequenceDiagram
         G-->>B: Success
     else Missing reply after dispatch
         B->>G: Read installed policy once
-        G-->>B: Matching mode and ordered allowlist
+        G-->>B: Matching mode and both ordered rule lists
     end
     B->>S: One autocommit UPDATE
     alt Save confirmed
@@ -390,7 +403,7 @@ sequenceDiagram
 ```
 
 An explicit proxy rejection ends the update. After a lost PUT reply, the client
-checks the installed mode and complete ordered allowlist once. A mismatch,
+checks the installed mode and both ordered rule lists once. A mismatch,
 unavailable response or failed read stops the update before persistence.
 
 Outbound update preflight and persistence run on blocking workers. Box details
@@ -402,9 +415,9 @@ saved override distinct from the request. The run, control evidence and prior
 override must all match to confirm that the write did not take effect.
 
 Confirmed non-application or a failure before statement execution permits one
-attempt to restore the previous live policy. Startup rules may exceed the
-64 KiB write limit or use a spelling outside the write grammar. Reading
-installed rules uses a bound derived from trusted startup configuration.
+attempt to restore the previous live policy. An installed policy that cannot
+be replayed can still be replaced or disabled. If persistence fails after
+such a change, report the live policy as uncertain.
 
 A failed confirmation or ambiguous execution result can leave live and saved
 rules different. A late request or compensation can overwrite another update.
@@ -413,6 +426,52 @@ Do not infer rollback from a timeout or replay a pending write on restart.
 Cloud invalidates lookup keys after success or an unknown commit. Only confirmed
 rows supply timestamps for admission cache updates. A failed cache delete can
 leave old details visible until the 10-second cache entry expires.
+
+On named reuse, REST clients check the returned policy for explicit
+`deny_net` (including `[]`), port or IPv6 rules, or more than ten allows.
+Both ID and name lookups use the same cache settings as other detail requests.
+The check does not lock the Box against a concurrent edit.
+
+```text
+Stale entry   cache denial → clear commits → eviction fails → GET reports denial → reuse accepts denial
+After expiry  GET reports empty list → reuse rejects denial and accepts an empty list
+Racing edit   GET reports denial → clear commits → eviction succeeds → reuse checks the earlier response
+```
+
+### Checkpoint and migration
+
+The Runtime validates the archive and reads its Box options during import.
+A full checkpoint requires a memory-capable Runner. Version 1 stores ordinary
+or extended rules in `BoxOptions` and restores the saved outbound disable flag.
+
+Restore full checkpoints with extended rules only on upgraded Runtimes.
+An older reader can accept version 1 and ignore `deny_net`, allowing traffic
+the saved policy denied.
+
+The Runner records the imported native ID before removing the predecessor.
+If the import reply is lost, the Runner looks up the candidate by name and
+checks its native ID and persisted restore key. The candidate must be stopped,
+have no PID and have a different ID from the predecessor.
+
+This retry reuses the completed import without independently comparing its
+effective outbound policy with the source policy.
+
+```mermaid
+sequenceDiagram
+    participant R as Runner
+    participant B as Runtime
+    participant J as Restore journal
+    R->>B: Import checkpoint
+    B--xR: Import reply lost
+    R->>B: Look up candidate by name on retry
+    B-->>R: Native ID, restore key match, state and PID
+    R->>R: Verify identity, stopped state and no PID
+    R->>J: Publish the verified candidate ID
+    R->>B: Confirm the target resolves to that ID
+    opt Predecessor still matches its recorded ID
+        R->>B: Remove predecessor
+    end
+```
 
 ### Traffic during a change
 
@@ -496,13 +555,15 @@ Public records expose only a credential presence flag.
 A running Box keeps its installed configuration until rebind or restart.
 
 The [storage schema](platform/schema.md#outbound_proxy_registration-and-outbound_proxy_key) binds each Box to a registration in its own organization.
-A Box or retained checkpoint prevents deletion of that registration.
+A bound Box, unfinished proxy Job or retained checkpoint prevents deletion of that registration.
+
+Hold a shared lock on the registration through checkpoint insertion.
 The bridge checks registration ID and boot identity independently of password changes.
 
 ### Concurrent credential edits
 
 Each replacement supplies a registration ID, endpoint and login.
-Clearing a login or editing only the URL targets the current owner of the name.
+Clearing a login, changing only the URL and deleting the proxy also require the original registration ID.
 An authenticated endpoint change requires an explicit replacement or clear.
 
 ```mermaid
@@ -573,3 +634,99 @@ A per-organization request limit cannot establish the total.
 
 Choose a rotation date that keeps the worst-case total below the cap through the maximum cutover delay.
 If the bound is unknown or rotation may run late, operators must pause credential writes and re-encryption while keeping readers available.
+
+### Proxy Job ownership
+
+The Box stores the confirmed registration ID and UDP choice.
+An internal Job reserves one operation on the assigned V2 Runner.
+
+Lock the Box before checking the Job and registration.
+Keep the previous installation receipt until its replacement or verified teardown.
+The pending Job protects the new target during a switch and the old registration while an unbind awaits proof.
+
+The API commits the binding and policy before authorizing direct traffic or a new UDP relay.
+If the response is lost, the assigned Runner retries the same operation against the primary database.
+The API checks the boot, registration, operation, policy and relay before accepting the receipt.
+
+For example, a lost reply during unbind keeps direct traffic blocked until the Runner recovers the grant.
+
+For a live update, the API keeps the registration reserved until it can
+account for the grant. The proxy job store and Runtime alone cannot reconcile
+expired grants. The [V2 Runner integration](https://github.com/boxlite-ai/boxlite/pull/4055)
+connects them through the job poller.
+
+With that integration, the assigned Runner holds the Box lock from authorization
+through execution and confirmation. While draining, it can reconcile an expired
+grant but cannot receive fresh credentials.
+
+| Update at expiry | Runner and Runtime action | API release condition |
+| --- | --- | --- |
+| Reserved without a grant | No route change authorized | Recheck the reservation under the Box lock |
+| Granted but undelivered | Inspect the running Box without changing its route | Match the previous attempt, boot and full policy |
+| Granted and installed | Stop the matching Box and restore its previous binding and policy | Verify the stop receipt for the exact attempt and predecessor |
+
+If the stop receipt is lost, the Runtime can confirm the same abort again.
+Saving a stopped Box's directory mounts preserves that receipt.
+Replacing the proxy pin clears it.
+
+The Runtime restores the previous local binding if gvproxy rejects the request
+before changing routes. A lost reply leaves the operation pending for inspection.
+An explicit empty deny list clears previous denials on the wire, while the
+receipt and SQLite use the same stored policy representation.
+
+```mermaid
+sequenceDiagram
+    participant R as V2 Runner
+    participant A as API
+    participant D as PostgreSQL
+    R->>A: Report removal with direct traffic held
+    A->>D: Commit unbind and retain the pending Job
+    A--xR: Settlement reply lost
+    R->>A: Retry the same ticket
+    A->>D: Check assignment and committed phase
+    A-->>R: Authorize direct traffic
+    R->>A: Confirm settlement
+    A->>D: Release the old reference
+```
+
+### Application templates on V2
+
+Both direct and proxy-bound starts use the [Native template eligibility rules](../../guides/native-vmm.md#prerequisites-and-eligibility).
+The template supplies guest state. Each new shim starts its own gvproxy with the current network settings before the guest runs.
+A direct start carries no proxy credentials and supports a later live bind.
+
+For a bound start, the assigned Runner keeps traffic blocked until the API authorizes release.
+The shim lane below represents the current child. A [permitted cold retry](../../guides/native-vmm.md#hit-restore-fallback) starts a new child.
+
+```mermaid
+sequenceDiagram
+    participant A as API
+    participant R as V2 Runner
+    participant H as Host Runtime
+    participant S as Shim
+    A->>R: Authorize bound boot
+    R->>H: Start with current binding
+    H->>H: Record restore, then pin child PID
+    H->>S: Deliver route with traffic blocked
+    opt Restore fails after launch and retry is safe
+        H->>S: Stop restore child
+        H->>H: Verify exit and jailed cgroup drain
+        H->>H: Replace exact pending pin with new child PID
+        H->>S: Deliver same blocked route for cold boot
+    end
+    H-->>R: Return binding proof
+    R->>A: Confirm boot and request release
+    A-->>R: Authorize release
+    R->>H: Open the matching traffic gate
+```
+
+This applies to fresh Boxes created from application templates. A bound Box cannot resume from a user memory checkpoint.
+
+### Stopped disks
+
+Capture a bound Box only as a stopped disk.
+Store the organization, registration ID and UDP preference in trusted checkpoint metadata.
+At startup, resolve current credentials by ID in the original organization.
+
+Migration preserves the public Box ID.
+Commit placement with the imported disk identity, then match the native ID and restore key on the destination before boot.

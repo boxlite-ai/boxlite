@@ -16,6 +16,7 @@ import {
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { ChevronDown } from '@/components/ui/icon'
+import { outboundPolicyState } from '@/lib/utils/box'
 import { NetworkMode, type NetworkInfo } from '@boxlite-ai/api-client'
 import { useState, type ReactNode } from 'react'
 import { BoxDetailField, BoxDetailHeading } from './BoxDetailFields'
@@ -38,16 +39,13 @@ export type BoxNetworkPanelProps = {
   onCreateTunnel: () => void
 }
 
-/** Display the effective policy without treating CIDRs as hostnames. */
-function OutboundPolicy({ outbound }: { outbound?: NetworkInfo['outbound'] }) {
-  if (outbound?.mode === NetworkMode.DISABLED) return <>disabled</>
-  if (outbound?.mode !== NetworkMode.ENABLED) return <>unknown</>
-  if (outbound.allow_net.length === 0) return <>Unrestricted</>
+function SavedRules({ label, rules }: { label: 'Allowed' | 'Denied'; rules: string[] }) {
+  if (!rules.length) return null
   return (
     <details className="group min-w-0">
       <summary className="flex cursor-pointer list-none items-center gap-2 [&::-webkit-details-marker]:hidden hover:text-foreground focus-visible:outline focus-visible:outline-1 focus-visible:outline-ring">
         <span>
-          Restricted · {outbound.allow_net.length} {outbound.allow_net.length === 1 ? 'rule' : 'rules'}
+          {label} · {rules.length} {rules.length === 1 ? 'rule' : 'rules'}
         </span>
         <ChevronDown
           aria-hidden="true"
@@ -55,14 +53,30 @@ function OutboundPolicy({ outbound }: { outbound?: NetworkInfo['outbound'] }) {
         />
       </summary>
       <ul
-        aria-label="Allowed outbound destinations"
+        aria-label={`${label} outbound destinations`}
         className="mt-2 space-y-1 border-l border-border pl-3 font-mono text-meta text-muted-foreground [overflow-wrap:anywhere]"
       >
-        {outbound.allow_net.map((rule, index) => (
+        {rules.map((rule, index) => (
           <li key={`${index}:${rule}`}>{rule}</li>
         ))}
       </ul>
     </details>
+  )
+}
+
+function OutboundPolicy({ outbound }: { outbound?: NetworkInfo['outbound'] }) {
+  const state = outboundPolicyState(outbound)
+  if (!outbound || state === 'unknown') return <>unknown</>
+  if (state === 'empty') return <>Enabled · No user rules</>
+  const disabled = state === 'disabled'
+  const denied = outbound.deny_net ?? []
+  if (disabled && !denied.length) return <>disabled</>
+  return (
+    <div className="grid min-w-0 gap-1">
+      <span>{disabled ? 'Disabled · Saved rules' : 'Enabled'}</span>
+      {!disabled && <SavedRules label="Allowed" rules={outbound.allow_net} />}
+      <SavedRules label="Denied" rules={denied} />
+    </div>
   )
 }
 
@@ -85,8 +99,7 @@ export function BoxNetworkPanel({
       <BoxDetailHeading title="Network" />
 
       {/* Sheet convention: grey key, foreground value; hue carries the risk
-          signal (amber when inbound is enabled). Outbound is read-only: no
-          route changes it after create. */}
+          signal (amber when inbound is enabled). Outbound shows saved rules only. */}
       <dl>
         <BoxDetailField label="Outbound" className="font-sans">
           <OutboundPolicy outbound={network?.outbound} />

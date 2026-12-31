@@ -180,13 +180,13 @@ impl OutputManager {
                 "execution output is finalizing",
             ));
         }
-        Ok(self.read_stream(Some(lease)))
+        Ok(self.read_stream(Some(lease), false))
     }
 
     #[allow(clippy::result_large_err)]
     pub(crate) async fn attach_retained(&self) -> Result<AttachStream, Status> {
         let lease = self.claim_consumer().await?;
-        Ok(self.read_stream(Some(lease)))
+        Ok(self.read_stream(Some(lease), false))
     }
 
     /// The lease flag itself, so a holder can test it without taking any lock.
@@ -212,14 +212,18 @@ impl OutputManager {
     }
 
     pub(super) fn log_stream(&self) -> AttachStream {
-        self.read_stream(None)
+        self.read_stream(None, false)
     }
 
-    fn read_stream(&self, lease: Option<ConsumerLease>) -> AttachStream {
+    pub(super) fn log_stream_from_tail(&self) -> AttachStream {
+        self.read_stream(None, true)
+    }
+
+    fn read_stream(&self, lease: Option<ConsumerLease>, from_tail: bool) -> AttachStream {
         let manager = self.clone();
         let output = stream! {
             let _lease = lease;
-            let mut next_sequence = 0;
+            let mut next_sequence = (!from_tail).then_some(0);
             let mut stdout_end_sent = false;
             let mut stderr_end_sent = false;
             let mut updates = manager.updated.subscribe();
@@ -234,31 +238,32 @@ impl OutputManager {
 
                 let next = {
                     let state = manager.inner.lock().await;
+                    let seq = next_sequence.get_or_insert(state.next_sequence);
 
-                    if next_sequence < state.oldest_sequence {
-                        next_sequence = state.oldest_sequence;
+                    if *seq < state.oldest_sequence {
+                        *seq = state.oldest_sequence;
                     }
                     let failure = state
                         .failure
                         .as_ref()
-                        .filter(|failure| next_sequence >= failure.sequence);
+                        .filter(|failure| *seq >= failure.sequence);
                     if let Some(failure) = failure {
                         Next::Error(Status::internal(failure.message.clone()))
-                    } else if state.stdout.ready_to_end(next_sequence) && !stdout_end_sent {
+                    } else if state.stdout.ready_to_end(*seq) && !stdout_end_sent {
                         stdout_end_sent = true;
                         Next::Item(end_output(OutputSource::Stdout, state.stdout.total_bytes))
-                    } else if state.stderr.ready_to_end(next_sequence) && !stderr_end_sent {
+                    } else if state.stderr.ready_to_end(*seq) && !stderr_end_sent {
                         stderr_end_sent = true;
                         Next::Item(end_output(OutputSource::Stderr, state.stderr.total_bytes))
-                    } else if next_sequence < state.next_sequence {
-                        let index = (next_sequence - state.oldest_sequence) as usize;
+                    } else if *seq < state.next_sequence {
+                        let index = (*seq - state.oldest_sequence) as usize;
                         let output = state
                             .entries
                             .get(index)
                             .expect("ring sequence must exist")
                             .output
                             .clone();
-                        next_sequence += 1;
+                        *seq += 1;
                         Next::Item(output)
                     } else if (!state.stdout.enabled || stdout_end_sent)
                         && (!state.stderr.enabled || stderr_end_sent)

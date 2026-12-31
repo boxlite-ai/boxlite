@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { keepPreviousData, QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { getByRole } from '@testing-library/dom'
+import { getAllByRole, getByRole } from '@testing-library/dom'
 import { act, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CostOverTime } from '@/components/billing/CostOverTime'
 import { PlansSection } from '@/components/billing/PlansSection'
 import { ThisCycleCard } from '@/components/billing/ThisCycleCard'
+import { UsageSection } from '@/components/billing/UsageSection'
 import { WalletSection } from '@/components/billing/WalletSection'
 import { queryKeys } from '@/hooks/queries/queryKeys'
 import Billing from '../Billing'
@@ -25,7 +26,11 @@ const api = vi.hoisted(() => ({
   listPlans: vi.fn(),
 }))
 const viewer = vi.hoisted(() => ({ id: 'alpha', role: 'owner', status: 'ready' }))
-vi.mock('@/hooks/useApi', () => ({ useApi: () => ({ billingApi: api }) }))
+vi.mock('@/hooks/useApi', () => {
+  const pending = () => new Promise(() => {})
+  const usageApi = { getOrganizationBoxUsage: pending, getOrganizationUsageConcurrency: pending }
+  return { useApi: () => ({ billingApi: api, usageApi }) }
+})
 vi.mock('@/hooks/use-mobile', () => ({ useIsMobile: () => true }))
 vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({ billingApiUrl: '/billing' }) }))
 vi.mock('@/hooks/useSelectedOrganization', () => ({
@@ -46,7 +51,9 @@ vi.mock('@/components/ui/chart', () => ({
 describe('Billing funding', () => {
   let client: QueryClient
   let root: Root
-  const buckets = [{ from: new Date(), to: new Date(), quotaCoveredCents: 528, fromWalletCents: 172 }]
+  const buckets = [
+    { from: new Date(), to: new Date(), creditFromSubscription: 428, creditFromGrant: 100, creditFromPurchase: 172 },
+  ]
   const render = (page: ReactNode) =>
     act(async () =>
       root.render(
@@ -115,10 +122,10 @@ describe('Billing funding', () => {
     if (state === 'loading') expect(document.body.textContent).toContain('Loading billing')
   })
 
-  it('opens Wallet from Overview without displaying or requesting settled costs', async () => {
+  it('opens Wallet from Overview without displaying or requesting credit costs', async () => {
     await render(<Billing />)
     await waitForText('Pay as you go')
-    expect(document.body.textContent).not.toContain('Settled cost')
+    expect(document.body.textContent).not.toContain('Credit cost')
     expect(api.getUsageFundingSeries).not.toHaveBeenCalled()
     await act(async () => control(button('View wallet')).click())
     await waitForText('Add funds')
@@ -141,7 +148,18 @@ describe('Billing funding', () => {
     expect(document.querySelector('colgroup col:nth-child(2)')?.className).toBe('')
   })
 
-  it('distinguishes unlimited quota from an exhausted allowance on Usage', async () => {
+  it('shows Credit cost between Subscription and Usage & Cost while the plan loads', async () => {
+    api.getOrganizationPlan.mockReturnValue(new Promise(() => {}))
+    await render(<UsageSection isOwner />)
+    const headings = getAllByRole(document.body, 'heading', { level: 2 })
+    expect(headings.slice(0, 3).map((heading) => heading.textContent)).toEqual([
+      'Subscription',
+      'Credit cost',
+      'Usage & Cost',
+    ])
+  })
+
+  it('distinguishes unlimited credit from an exhausted allowance on Usage', async () => {
     const plan = {
       planId: 'custom',
       planName: 'Custom',
@@ -154,10 +172,11 @@ describe('Billing funding', () => {
     }
     api.getOrganizationPlan.mockResolvedValue(plan)
     await render(<ThisCycleCard />)
-    await waitForText('Quota Remaining')
+    await waitForText('Credit Remaining')
+    expect(getByRole(document.body, 'heading', { name: 'Subscription' })).toBeDefined()
     expect(document.body.textContent).toContain('Unlimited')
     expect(document.body.textContent).not.toContain('$0.00')
-    expect(document.body.textContent).not.toContain('Quota used')
+    expect(document.body.textContent).not.toContain('Credit used')
     await act(async () => {
       client.setQueryData(queryKeys.organization.plan(viewer.id), {
         ...plan,
@@ -166,7 +185,7 @@ describe('Billing funding', () => {
       })
     })
     await waitForText('$0.00')
-    expect(document.body.textContent).toContain('Quota used')
+    expect(document.body.textContent).toContain('Credit used')
   })
 
   it('names the funding fields and announces changes in selected amount', async () => {
@@ -316,7 +335,7 @@ describe('Billing funding', () => {
     await render(<CostOverTime />)
     expect(document.body.textContent).not.toContain('$7.00')
     await act(async () => {
-      finish([{ ...buckets[0], fromWalletCents: 272 }])
+      finish([{ ...buckets[0], creditFromPurchase: 272 }])
       await pending
     })
     expect(document.body.textContent).not.toContain('$8.00')

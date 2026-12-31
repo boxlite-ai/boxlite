@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { createProxySchema, seedProxyJob, readProxyOwner } from '../tests/proxy-schema'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
 import { randomUUID } from 'node:crypto'
 import { DataSource, Repository } from 'typeorm'
@@ -94,6 +95,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     ownsSchema = true
     await dataSource.synchronize()
     await dataSource.query('CREATE TABLE agent_terminal (box_id varchar PRIMARY KEY)')
+    await createProxySchema(dataSource)
     boxes = dataSource.getRepository(Box)
     migrations = dataSource.getRepository(BoxMigration)
     jobs = dataSource.getRepository(Job)
@@ -671,6 +673,64 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     })
     await manager.submitMigrationJobs()
   }
+
+  it.each([true, false])(
+    'moves a stopped binding only with a verified target, target eligible=%s',
+    async (eligible) => {
+      const box = await parked()
+      const manager = makeManager()
+      const registration = randomUUID()
+      const source = drainingRunnerId
+      const capabilities = ['checkpoint-migration', 'outbound-proxy-v2']
+      await dataSource.getRepository(Runner).update(source, { capabilities })
+      await dataSource.query('INSERT INTO organization VALUES ($1) ON CONFLICT DO NOTHING', [organizationId])
+      await dataSource.transaction(async (tx) => {
+        const key = {
+          runner: source,
+          organization: organizationId,
+          gate: { epoch: 'epoch', generation: 'first' },
+          attempt: randomUUID(),
+          udp: 'proxy',
+          binding: { registration_id: registration, epoch: 'epoch' },
+        }
+        await seedProxyJob(tx, box.id, registration, key, 'stopped')
+      })
+      await exportBox(manager, box)
+      await manager.submitMigrationJobs()
+      expect(await jobs.countBy({ type: JobType.IMPORT_BOX })).toBe(0)
+      await dataSource.getRepository(Runner).update(targetRunnerId, { capabilities, lastChecked: new Date() })
+      await migrations.update(box.id, { checkedAt: new Date(Date.now() - 60000) })
+      await manager.submitMigrationJobs()
+      const job = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX })
+      const { operationId, targetSequence } = job.getPayload()
+      expect(JSON.stringify(job.getPayload())).not.toContain(registration)
+      if (!eligible)
+        await dataSource.getRepository(Runner).update(targetRunnerId, { capabilities: ['checkpoint-migration'] })
+      await jobs.update(job.id, {
+        status: JobStatus.COMPLETED,
+        completedAt: new Date(),
+        resultMetadata: JSON.stringify({ operationId, targetSequence, nativeId: 'disk-b' }),
+      })
+      await manager.submitMigrationJobs()
+      const latest = await boxes.findOneByOrFail({ id: box.id })
+      expect(latest.runnerId).toBe(eligible ? targetRunnerId : source)
+      const row = await readProxyOwner(dataSource, box.id)
+      expect(row).toMatchObject({
+        runner_id: latest.runnerId,
+        registration_id: registration,
+        udp: 'proxy',
+      })
+      if (eligible)
+        expect(row.intent.disk).toEqual({
+          nativeId: 'disk-b',
+          restoreKey: box.id + '/' + targetSequence + '/' + operationId,
+        })
+      else {
+        expect(row.intent.disk).toBeUndefined()
+        expect((await migrations.findOneByOrFail({ boxId: box.id })).state).toBe(BoxMigrationState.PENDING_ROLLBACK)
+      }
+    },
+  )
 
   it('checks the destination before assigning an Agent archive and never repeats the export while blocked', async () => {
     const box = await parked()

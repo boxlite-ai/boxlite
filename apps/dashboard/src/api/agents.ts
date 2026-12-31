@@ -60,6 +60,11 @@ export type AgentItem = {
   error: { message: string } | null
   truncated: boolean
 }
+export type AgentModel = { id: string; name: string; reasoning_levels: string[] }
+/** Without `reasoning`, a different model starts at its own default. */
+export type SendOptions = { model?: string; reasoning?: string }
+/** What an agent can run, and what it runs now. */
+export type AgentModels = { models: AgentModel[]; current: SendOptions }
 export type AgentItemPage = { items: AgentItem[]; turns: AgentTurn[]; next_page_token: string | null }
 
 export type KeyScope = 'personal' | 'organization'
@@ -79,6 +84,7 @@ export type SessionKey = {
   scope: KeyScope
   switched: boolean
   status: 'active' | 'quota' | 'expired' | 'revoked'
+  next?: { label: string; scope: KeyScope; revision: string }
   reset_at?: string
   usage?: KeyUsage
 }
@@ -202,7 +208,16 @@ export function agentsApi(http: AxiosInstance, org: string) {
           headers: { Accept: 'text/event-stream' },
         })
       ).data,
-    send: (boxId: string, id: string, text: string) => post<{ id: string }>(agent(boxId, id) + '/turns', { text }),
+    /** Fails with 409 when `options` name another model or effort than the agent uses while it works. */
+    send: (boxId: string, id: string, text: string, options?: SendOptions) =>
+      post<{ id: string }>(agent(boxId, id) + '/turns', { text, options }),
+    models: async (boxId: string, id: string, signal?: AbortSignal): Promise<AgentModels> => {
+      const [{ models }, { config }] = await Promise.all([
+        get<{ models: AgentModel[] }>(agent(boxId, id) + '/models', signal),
+        get<{ config: SendOptions }>(agent(boxId, id), signal),
+      ])
+      return { models, current: { model: config.model, reasoning: config.reasoning } }
+    },
     /** Returns the ID the message has while it waits for the next step. */
     steer: (boxId: string, id: string, turn: string, text: string) =>
       post<{ id: string }>(`${agent(boxId, id)}/turns/${segment(turn)}/steer`, { text }),
@@ -228,6 +243,8 @@ export function agentsApi(http: AxiosInstance, org: string) {
       (await http.delete<{ revoked?: boolean }>(`${base}/agent-keys/${segment(id)}`)).data,
     sessionKey: async (boxId: string, signal?: AbortSignal) =>
       (await get<SessionKey | null>(`${base}/agent-keys/boxes/${segment(boxId)}`, signal)) || null,
+    switchKey: (boxId: string, revision: string) =>
+      post<void>(`${base}/agent-keys/boxes/${segment(boxId)}/switch`, { revision }),
     connect: (provider: string) =>
       post<{ url: string; code?: string }>(`${base}/agent-accounts/${segment(provider)}/connect`),
     /** `fields` is what the provider needs besides the key, such as a region. */

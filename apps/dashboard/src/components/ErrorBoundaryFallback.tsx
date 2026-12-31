@@ -4,11 +4,14 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { useEffect, useState } from 'react'
 import { RegistrationEmailError } from '@/api/errors'
 import { Dialog, DialogHeader, DialogDescription, DialogTitle, DialogContent } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
+import LoadingFallback from '@/components/LoadingFallback'
 import { RoutePath } from '@/enums/RoutePath'
 import { accountSwitchPath } from '@/lib/auth-session'
+import { findBuildChange, isFailedLoad, reloadOnce } from '@/lib/stale-build'
 import { FallbackProps } from 'react-error-boundary'
 
 /** Account recovery uses a document navigation because this boundary is outside the router/auth provider. */
@@ -41,13 +44,31 @@ function RegistrationEmailRejected({ error }: { error: RegistrationEmailError })
   )
 }
 
-export function ErrorBoundaryFallback({ error, resetErrorBoundary }: FallbackProps) {
+/** Loads the page again if a deployment replaced the file it needs. Otherwise shows the error. */
+function MissingPageFile(props: FallbackProps) {
+  const [checking, setChecking] = useState(true)
+  useEffect(() => {
+    let current = true
+    void findBuildChange().then((change) => {
+      if (current && !(change && reloadOnce(change))) setChecking(false)
+    })
+    return () => {
+      current = false
+    }
+  }, [])
+  return checking ? <LoadingFallback /> : <CrashReport {...props} />
+}
+
+export function ErrorBoundaryFallback(props: FallbackProps) {
   // An account-state rejection is not a crash: the stack trace and "try again"
   // are noise, and the only useful action is the one that can clear it.
-  if (error instanceof RegistrationEmailError) {
-    return <RegistrationEmailRejected error={error} />
+  if (props.error instanceof RegistrationEmailError) {
+    return <RegistrationEmailRejected error={props.error} />
   }
+  return isFailedLoad(props.error) ? <MissingPageFile {...props} /> : <CrashReport {...props} />
+}
 
+function CrashReport({ error, resetErrorBoundary }: FallbackProps) {
   const caughtError = error instanceof Error ? error : undefined
   const errorMessage = caughtError?.message || (typeof error === 'string' ? error : 'Unknown error')
 

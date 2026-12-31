@@ -14,6 +14,8 @@ import { AgentConsole1798000000000 } from '../migrations/pre-deploy/179800000000
 import { AddAgentAccountsAndStarts1798210800000 } from '../migrations/pre-deploy/1798210800000-add-agent-accounts-and-starts-migration'
 import { AddAgentKeys1798502400000 } from '../migrations/pre-deploy/1798502400000-add-agent-keys-migration'
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
+import { AgentModelService } from '../agent-model/agent-model.service'
+import { BoxModels } from '../agent-model/box-models.service'
 import { AgentAccountsService } from './agent-accounts.service'
 import { AgentKeysController } from './agent-keys.controller'
 import { AgentKeysService } from './agent-keys.service'
@@ -96,7 +98,7 @@ describeIfDatabase('named agent keys', () => {
     await db.destroy()
   })
 
-  it('accepts a named key over HTTP, rejects invalid changes, and never returns the secret', async () => {
+  async function withKeyApi(run: (url: string, as: (user: OrganizationAuthContext) => void) => Promise<void>) {
     const before = process.env.AGENTS_CONSOLE_ENABLED
     let actor = ana
     const module = await Test.createTestingModule({
@@ -118,9 +120,22 @@ describeIfDatabase('named agent keys', () => {
     const app = module.createNestApplication({ logger: false })
     await app.listen(0, '127.0.0.1')
     const url = `http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}/v1/${org}/agent-keys`
-    const save = (data: object) =>
-      fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) })
     try {
+      process.env.AGENTS_CONSOLE_ENABLED = 'true'
+      await run(url, (user) => {
+        actor = user
+      })
+    } finally {
+      if (before === undefined) delete process.env.AGENTS_CONSOLE_ENABLED
+      else process.env.AGENTS_CONSOLE_ENABLED = before
+      await app.close()
+    }
+  }
+
+  it('accepts a named key over HTTP, rejects invalid changes, and never returns the secret', async () => {
+    await withKeyApi(async (url, as) => {
+      const save = (data: object) =>
+        fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) })
       process.env.AGENTS_CONSOLE_ENABLED = 'false'
       expect((await save(shared)).status).toBe(404)
       process.env.AGENTS_CONSOLE_ENABLED = 'true'
@@ -150,18 +165,188 @@ describeIfDatabase('named agent keys', () => {
         switched: false,
         status: 'active',
       })
-      actor = { ...ana, apiKey: {} as never }
+      as({ ...ana, apiKey: {} as never })
       expect((await fetch(url + '/boxes/box')).status).toBe(403)
-      actor = ben
+      as(ben)
       expect((await fetch(keyUrl, { method: 'DELETE' })).status).toBe(403)
-      actor = ana
+      as(ana)
       expect((await fetch(keyUrl, { method: 'DELETE' })).status).toBe(204)
       expect(await service.get(ana, 'box')).toBeNull()
-    } finally {
-      if (before === undefined) delete process.env.AGENTS_CONSOLE_ENABLED
-      else process.env.AGENTS_CONSOLE_ENABLED = before
-      await app.close()
+    })
+  })
+
+  const payerApi = (url: string) => {
+    const box = url + '/boxes/box'
+    return {
+      read: async () => (await fetch(box)).json(),
+      confirm: async (revision: string, extra = {}) =>
+        (
+          await fetch(box + '/switch', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ revision, ...extra }),
+          })
+        ).status,
     }
+  }
+
+  it('limits a payer switch to one launcher confirmation of the previewed quota report', async () => {
+    const first = await add('first')
+    const second = (await service.create(ana, shared)).id
+    const last = await add('last')
+    const key = await issue(first, second, last)
+    const grant = await activeGrant(key)
+    await withKeyApi(async (url, as) => {
+      const { read, confirm } = payerApi(url)
+      expect((await read()).next).toBeUndefined()
+      await service.report(grant, 'quota', { remaining: 0 })
+      const { next } = await read()
+      expect(next).toEqual({ label: 'team', scope: 'organization', revision: expect.stringMatching(/^[a-f0-9]{64}$/) })
+      expect(next.revision).not.toBe(key)
+      expect(await confirm('invalid')).toBe(400)
+      expect(await confirm(next.revision, { id: last })).toBe(400)
+      as({ ...ana, apiKey: {} as never })
+      expect(await confirm(next.revision)).toBe(403)
+      as(ben)
+      expect(await confirm(next.revision)).toBe(409)
+      as({ ...ana, organizationId: randomUUID() })
+      expect(await confirm(next.revision)).toBe(409)
+      as(ana)
+      process.env.AGENTS_CONSOLE_ENABLED = 'false'
+      expect(await confirm(next.revision)).toBe(404)
+      process.env.AGENTS_CONSOLE_ENABLED = 'true'
+      const retry = await activeGrant(key)
+      await service.report(retry, 'active')
+      expect(await confirm(next.revision)).toBe(409)
+      await service.report(retry, 'quota', { remaining: 0 })
+      expect(await confirm(next.revision)).toBe(409)
+      const { revision } = (await read()).next
+      expect((await Promise.all([confirm(revision), confirm(revision)])).sort()).toEqual([204, 409])
+      expect(await read()).toEqual({ label: 'team', scope: 'organization', switched: true, status: 'active' })
+      const winner = await activeGrant(key)
+      await service.report(winner, 'quota')
+      expect(await confirm(revision)).toBe(409)
+      expect((await activeGrant(key)).id).toBe(second)
+      const pending = (await read()).next
+      expect(await service.advance(winner)).toMatchObject({ id: last })
+      expect(await confirm(pending.revision)).toBe(409)
+      await service.report(await activeGrant(key), 'quota')
+      expect((await read()).next).toBeUndefined()
+    })
+  })
+
+  it('rechecks eligibility and connection identity at payer switch time', async () => {
+    const first = await add('first')
+    const second = await add('second')
+    const key = await issue(first, second)
+    await service.report(await activeGrant(key), 'quota')
+    await withKeyApi(async (url) => {
+      const { read, confirm } = payerApi(url)
+      const { next } = await read()
+      expect(next).toMatchObject({ label: 'second', scope: 'personal' })
+      await db.query("UPDATE box SET state='stopped'")
+      expect((await read()).next).toBeUndefined()
+      expect(await confirm(next.revision)).toBe(409)
+      await db.query("UPDATE box SET state='started'")
+      await db.query(`UPDATE organization_user SET role='member' WHERE "userId"='ana'`)
+      try {
+        expect((await read()).next).toBeUndefined()
+        expect(await confirm(next.revision)).toBe(409)
+      } finally {
+        await db.query(`UPDATE organization_user SET role='owner' WHERE "userId"='ana'`)
+      }
+      await db.query("UPDATE agent_key SET models=ARRAY['gpt-5'] WHERE id=$1", [first])
+      expect((await read()).next).toBeUndefined()
+      expect(await confirm(next.revision)).toBe(409)
+      await db.query("UPDATE agent_key SET models=ARRAY['gpt-6'] WHERE id=$1", [first])
+      await db.query('UPDATE agent_key SET expired=true WHERE id=$1', [second])
+      expect((await read()).next).toBeUndefined()
+      expect(await confirm(next.revision)).toBe(409)
+      await service.create(ana, { ...input('second'), id: second, key: 'replacement' })
+      expect(await confirm(next.revision)).toBe(409)
+      expect((await activeGrant(key)).id).toBe(first)
+      const fresh = (await read()).next
+      await service.remove(ana, second)
+      expect(await confirm(fresh.revision)).toBe(409)
+      expect(await service.resolve(key)).toBeUndefined()
+    })
+  })
+
+  const blockedBy = async (pid: number) => {
+    const deadline = Date.now() + 2000
+    while (Date.now() < deadline) {
+      const [row] = await db.query('SELECT pid FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))', [pid])
+      if (row) return row.pid
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    throw new Error('Expected a database client waiting on the locked row')
+  }
+
+  async function confirmWhileBlocked(lockQuery: string, changeKey: () => Promise<unknown>) {
+    await withKeyApi(async (url) => {
+      const { read, confirm } = payerApi(url)
+      const { next } = await read()
+      const lock = db.createQueryRunner()
+      await lock.startTransaction()
+      let click: Promise<number> | undefined
+      let write: Promise<unknown> | undefined
+      try {
+        const [{ pid }] = await lock.query(lockQuery)
+        write = changeKey()
+        const writer = await blockedBy(pid)
+        click = confirm(next.revision)
+        await blockedBy(writer)
+      } finally {
+        await lock.rollbackTransaction()
+        await lock.release()
+        await write
+      }
+      expect(await click).toBe(409)
+    })
+  }
+
+  it('can reconnect the current key as default during a payer switch', async () => {
+    const first = await add('first')
+    const second = (await service.create(ana, { ...input('second'), is_default: true })).id
+    const key = await issue(first, second)
+    await service.report(await activeGrant(key), 'quota')
+    // Pause the default change after clearing the old default, before replacing the current key.
+    await db.query(`INSERT INTO box(id,"organizationId") VALUES ('pause',$1)`, [org])
+    await db.query(`CREATE FUNCTION pause_default() RETURNS trigger AS $$
+      BEGIN
+        PERFORM 1 FROM box WHERE id='pause' FOR UPDATE;
+        RETURN NEW;
+      END;
+      $$ LANGUAGE plpgsql;
+      CREATE TRIGGER pause_default AFTER UPDATE OF is_default ON agent_key
+        FOR EACH ROW WHEN (OLD.is_default AND NOT NEW.is_default) EXECUTE FUNCTION pause_default()`)
+    try {
+      await confirmWhileBlocked("SELECT pg_backend_pid() AS pid FROM box WHERE id='pause' FOR UPDATE", () =>
+        service.create(ana, { ...input('first'), id: first, is_default: true, key: 'replacement' }),
+      )
+      expect((await activeGrant(key)).credential.token).toBe('replacement')
+      expect((await service.list(ana)).items.find((item) => item.is_default)?.id).toBe(first)
+    } finally {
+      await db.query('DROP FUNCTION pause_default() CASCADE')
+    }
+  })
+
+  it.each(['reconnect', 'remove'])('rejects a payer switch racing a %s of the next key', async (change) => {
+    const first = await add('first')
+    const second = await add('second')
+    const key = await issue(first, second)
+    await service.report(await activeGrant(key), 'quota')
+    // Hold a second Box's grant so the real key operation pauses with the candidate locked.
+    await db.query(`INSERT INTO box(id,"organizationId") VALUES ('other',$1)`, [org])
+    await service.issue(ana, 'other', plan(second))
+    await confirmWhileBlocked(
+      "SELECT pg_backend_pid() AS pid FROM agent_key_grant WHERE box_id='other' FOR UPDATE",
+      () =>
+        change === 'remove'
+          ? service.remove(ana, second)
+          : service.create(ana, { ...input('second'), id: second, key: 'replacement' }),
+    )
+    expect((await service.resolve(key))?.id).toBe(change === 'remove' ? undefined : first)
   })
 
   it('leaves legacy connections intact and seals every named credential separately through rotation', async () => {
@@ -454,6 +639,42 @@ describeIfDatabase('named agent keys', () => {
       await db.query(`INSERT INTO organization_user VALUES ($1,'ben','member')`, [org])
     }
     expect(await service.resolve(key)).toBeUndefined()
+  })
+
+  describe('the models of a Box', () => {
+    const codex = 'codex_1'
+    const message = (model?: string) => ({ options: { model } })
+    const opencode = 'ses_1'
+    const models = () => new BoxModels(db, new AgentAccountsService(db, config, api), config)
+
+    it('allows the agent of a named key its one model, by the name its program uses', async () => {
+      await issue(await add('named'))
+      for (const [agent, own, other] of [
+        [codex, 'gpt-6', 'gpt-5'],
+        [opencode, 'openai/gpt-6', 'openai/gpt-5'],
+      ]) {
+        expect(await models().offered('box', agent)).toEqual([own])
+        await models().check('box', agent, message(own))
+        await models().check('box', agent, message())
+        await expect(models().check('box', agent, message(other))).rejects.toMatchObject({ status: 409 })
+        await expect(models().check('box', agent)).rejects.toMatchObject({ status: 400 })
+      }
+    })
+
+    it('offers the whole personal account that pays for the Box', async () => {
+      const none = {} as never
+      await new AgentModelService(db, none, none, none, none).issueKey(ana, 'box', 'openai')
+      expect(await models().offered('box', codex)).toEqual(['gpt-6', 'gpt-5'])
+      expect(await models().offered('box', opencode)).toEqual(['openai/gpt-6', 'openai/gpt-5'])
+      await models().check('box', codex, message('gpt-5'))
+      await models().check('box', codex)
+    })
+
+    it('leaves a Box alone that has no key of ours', async () => {
+      expect(await models().offered('box', codex)).toBeUndefined()
+      await models().check('box', codex, message('anything'))
+      await models().check('box', codex)
+    })
   })
 
   it('refuses rollback with a live grant and reopens saved credentials after a drained rollback', async () => {

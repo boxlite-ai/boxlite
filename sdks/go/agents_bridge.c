@@ -30,6 +30,9 @@ enum BoxliteErrorCode go_agents_list(struct CAgents *agents, const char *agent, 
 enum BoxliteErrorCode go_agent_get_state(struct CAgent *agent, uintptr_t token, CBoxliteError *error) {
     return boxlite_agent_get_state(agent, agent_json, (void *)token, error);
 }
+enum BoxliteErrorCode go_agent_models(struct CAgent *agent, uintptr_t token, CBoxliteError *error) {
+    return boxlite_agent_models(agent, agent_json, (void *)token, error);
+}
 enum BoxliteErrorCode go_agent_items(struct CAgent *agent, const struct CAgentPageOptions *options, uintptr_t token, CBoxliteError *error) {
     return boxlite_agent_items(agent, options, agent_json, (void *)token, error);
 }

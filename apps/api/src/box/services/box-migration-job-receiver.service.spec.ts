@@ -53,6 +53,7 @@ function importReceipt() {
     execute: async () => ({ raw: [{ updatedAt: stampedAt }] }),
   }
   const manager = {
+    query: jest.fn().mockResolvedValue([]),
     findOne: async (entity: unknown) => (entity === Box ? box : entity === Runner ? target : migration),
     findOneBy: jest.fn().mockResolvedValue({ draining: true }),
     createQueryBuilder: () => query,

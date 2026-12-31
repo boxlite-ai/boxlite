@@ -285,13 +285,17 @@ impl AggregateFs {
     }
 
     /// Builds the aggregate that `saved` describes over the directories the
-    /// caller supplies, one per export.
+    /// caller supplies.
     ///
-    /// When `rebind_root` is false, export roots and live children must match
-    /// their saved `(dev, ino)` and file handle. When `rebind_root` is true,
-    /// export roots and reopened children bind to their new host `(dev, ino,
-    /// mnt_id)` keys while preserving guest inode numbers; saved identities are
-    /// not pre-populated so source-box keys cannot collide or linger.
+    /// When `rebind_root` is false, `directories` must match `saved.exports`
+    /// exactly, and export roots and live children must match their saved
+    /// `(dev, ino)` and file handle. When `rebind_root` is true, `directories`
+    /// must include every saved export (with matching `read_only` flag), export
+    /// roots and reopened children bind to their new host `(dev, ino, mnt_id)`
+    /// keys while preserving guest inode numbers, and any additional
+    /// directories are appended as new exports after restoring the saved
+    /// allocators (in ascending name order); saved identities are not
+    /// pre-populated so source-box keys cannot collide or linger.
     /// Unrecoverable children and handles retain their guest numbers and return
     /// ESTALE until the guest drops its references. A failed restore drops the
     /// unpublished aggregate.
@@ -304,7 +308,9 @@ impl AggregateFs {
         // The aggregate is not published yet, so nothing else can reach either table.
         let registry = fs.registry.get_mut().unwrap();
         let state = fs.state.get_mut().unwrap();
-        if directories.len() != saved.exports.len() {
+        if (!rebind_root && directories.len() != saved.exports.len())
+            || (rebind_root && directories.len() < saved.exports.len())
+        {
             mismatch!(
                 "the state lists {} exports and {} directories were supplied",
                 saved.exports.len(),
@@ -495,6 +501,21 @@ impl AggregateFs {
             registry.exports[&entry.root]
                 .backend
                 .restore_allocators(entry.next_inode, entry.next_handle);
+        }
+        // Extra directories supplied on a rebound restore become new exports
+        // allocated from the restored counters in ascending name order.
+        if rebind_root {
+            for (name, directory) in directories_by_name {
+                let backend = Arc::new(PassthroughFs::from_dir_fd(directory.directory).map_err(
+                    |error| {
+                        mismatch(format!(
+                            "the directory of export {name} is unusable: {error}"
+                        ))
+                    },
+                )?);
+                fs.insert_export(name.clone(), backend, directory.read_only)
+                    .map_err(|error| mismatch(format!("cannot add export {name}: {error}")))?;
+            }
         }
         Ok(fs)
     }

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -81,7 +82,7 @@ func (b *checkpointBackend) ExportCheckpoint(ctx context.Context, boxID, directo
 	return checkpoint.CaptureResult{ArchivePath: archive, PinnedImage: "example/app@sha256:" + strings.Repeat("a", 64)}, err
 }
 
-func (b *checkpointBackend) Start(context.Context, string, *string, map[string]string) (string, error) {
+func (b *checkpointBackend) Start(context.Context, string, dto.StartBoxOptions) (string, error) {
 	if b.start != nil {
 		b.start()
 	}
@@ -351,6 +352,23 @@ func TestCheckpointJobEnumsSurviveTheGeneratedClientDecoder(t *testing.T) {
 		if err := json.Unmarshal(encoded, &decoded); err != nil || decoded != jobType {
 			t.Fatalf("polled job type was lost: %s %v", decoded, err)
 		}
+	}
+}
+
+func TestCheckpointImportReportsRouteLossBeforeNativeRestore(t *testing.T) {
+	t.Setenv("BOXLITE_GCP_NETWORK", "")
+	t.Setenv("BOXLITE_GUEST_DUAL_STACK", "")
+	h, backend, _ := checkpointHarness(t)
+	job := apiclient.NewJob(uuid.NewString(), apiclient.JOBTYPE_IMPORT_CHECKPOINT, apiclient.JOBSTATUS_IN_PROGRESS, "BOX", testBoxId, time.Now().UTC().Format(time.RFC3339))
+	job.SetPayload(`{"outbound":{"mode":"enabled","allow_net":[],"deny_net":["[2001:db8::1]:443"]}}`)
+	backend.restore = func(context.Context, checkpoint.RestoreRequest, string, checkpoint.Artifacts, storage.ArchiveStore) (checkpoint.RestoreResult, error) {
+		t.Error("unavailable IPv6 reached native restore")
+		return checkpoint.RestoreResult{}, nil
+	}
+	h.executor.Execute(t.Context(), job)
+	report := h.lastReport(t)
+	if report.body.Status != apiclient.JOBSTATUS_FAILED || !strings.Contains(report.body.GetErrorMessage(), "lacks native IPv6") {
+		t.Fatalf("missing route failure: %#v", report.body)
 	}
 }
 
