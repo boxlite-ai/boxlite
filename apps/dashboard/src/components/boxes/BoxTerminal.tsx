@@ -198,7 +198,9 @@ export function BoxTerminal({
     setKeyboardOpen(false)
     const syncKeyboard = () => {
       const focused = !terminal.options.disableStdin && document.activeElement === terminal.textarea
-      setKeyboardOpen(Boolean(focused && viewport?.scale === 1 && viewport.height < window.innerHeight - 1))
+      // During pinch zoom the viewport height cannot tell us whether the keyboard changed.
+      if (!focused || !viewport) setKeyboardOpen(false)
+      else if (viewport.scale === 1) setKeyboardOpen(viewport.height < window.innerHeight - 1)
     }
     viewport?.addEventListener('resize', syncKeyboard)
     terminal.textarea?.addEventListener('focus', syncKeyboard)

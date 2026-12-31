@@ -2255,7 +2255,7 @@ The eraser clears the display and scrollback while keeping the current line and 
 On a phone, tap the keyboard icon after the terminal connects. Type directly into the running shell or program. Tap the icon again to dismiss the keyboard.
 
 At normal zoom, the terminal fits above the keyboard and returns to its previous size when the keyboard closes.
-Pinch zoom stays under browser control.
+Pinching to zoom while typing keeps the terminal expanded. The browser controls zoom, and the terminal fits above the keyboard again at normal zoom.
 
 Tap **Restore terminal** to dismiss the keyboard and return to the page. If you already hid the keyboard while maximized, it stays closed.
 

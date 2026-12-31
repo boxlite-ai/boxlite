@@ -63,6 +63,44 @@ async function checkPhoneInput(page, terminal, input) {
   }
 }
 
+// A click would scroll the target into view even when the inspector traps touch gestures.
+async function checkLandscapeSwipe(page, panel, terminal) {
+  const workspace = await page.locator('.box-workspace').boundingBox()
+  const selected = page.locator('.boxes-table tr.is-selected')
+  const row = await selected.boundingBox()
+  const client = await page.context().newCDPSession(page)
+  async function swipe(from, distance) {
+    const bounds = await from.boundingBox()
+    await client.send('Input.synthesizeScrollGesture', {
+      x: bounds.x + bounds.width / 2,
+      y: bounds.y + bounds.height / 2,
+      yDistance: distance,
+      gestureSourceType: 'touch',
+      preventFling: true,
+    })
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  }
+  try {
+    // Leave half a row above the selection to allow for touch slop and different font metrics.
+    await swipe(panel.locator('.box-id'), workspace.y - row.y + row.height / 2)
+    const selection = await selected.boundingBox()
+    const navigation = await panel.getByRole('button', { name: 'Close details' }).boundingBox()
+    assert.ok(selection.y >= workspace.y, 'Swiping down from the inspector must reveal the selected Box')
+    assert.ok(
+      navigation.y >= workspace.y && navigation.y + navigation.height <= page.viewportSize().height,
+      'Swiping down must reveal the inspector navigation',
+    )
+    await swipe(panel.locator('.box-panel-bar'), -workspace.height)
+    const shell = await terminal.boundingBox()
+    assert.ok(
+      shell.y + shell.height <= page.viewportSize().height + 1,
+      'Swiping up must bring the terminal back into view',
+    )
+  } finally {
+    await client.detach()
+  }
+}
+
 export async function checkTerminal(browser, fleetUrl, checkAccessibility) {
   const page = await browser.newPage({ viewport: { width: 320, height: 740 }, hasTouch: true, reducedMotion: 'reduce' })
   const reason = 'Insufficient balance. Top up your organization to continue.'
@@ -131,27 +169,7 @@ export async function checkTerminal(browser, fleetUrl, checkAccessibility) {
     const restored = await terminal.boundingBox()
     if (restored.y + restored.height > page.viewportSize().height + 1)
       failures.push('Restoring after rotation leaves the terminal below the viewport')
-    // A Playwright click would scroll the target into view even if a swipe cannot.
-    const client = await page.context().newCDPSession(page)
-    const swipe = (y, yDistance) =>
-      client.send('Input.synthesizeScrollGesture', {
-        x: 245,
-        y,
-        yDistance,
-        gestureSourceType: 'touch',
-        preventFling: true,
-      })
-    await swipe(95, 186)
-    const navigation = await panel.getByRole('button', { name: 'Close details' }).boundingBox()
-    const workspace = await page.locator('.box-workspace').boundingBox()
-    const selection = await page.locator('.boxes-table tr.is-selected').boundingBox()
-    if (!selection || selection.y < workspace.y || navigation.y < workspace.y || navigation.y + navigation.height > 320)
-      failures.push('Swiping down from the inspector must reveal the list and navigation')
-    await swipe(200, -232)
-    await client.detach()
-    const shell = await terminal.boundingBox()
-    if (shell.y + shell.height > page.viewportSize().height + 1)
-      failures.push('Swiping up must bring the terminal back into view')
+    await checkLandscapeSwipe(page, panel, terminal)
     await page.goto(new URL('boxes/mock-box-running/terminal', fleetUrl).href)
     await page.setViewportSize({ width: 1280, height: 900 })
     await checkLayout('Box page')
