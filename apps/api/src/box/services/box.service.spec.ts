@@ -103,6 +103,7 @@ function makeService() {
     {} as any, // organizationBoxLimits (unused by these lifecycle tests)
     disabledSecretServer(),
     noop,
+    noop, // redisLockProvider
   )
   return { service, boxRepository, eventEmitter, organizationService }
 }
@@ -246,6 +247,7 @@ function makeNetworkTunnelService() {
     {} as any, // organizationBoxLimits (unused by these lifecycle tests)
     disabledSecretServer(),
     noop,
+    noop, // redisLockProvider
   )
   jest.spyOn(service, 'findOneByIdOrName').mockResolvedValue({
     id: 'MixedCaseBox',
