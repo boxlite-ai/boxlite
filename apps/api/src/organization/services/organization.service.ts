@@ -73,7 +73,7 @@ type BoxDispatchPolicy = BoxCreationPolicy &
 
 @Injectable()
 export class OrganizationService implements OnModuleInit, TrackableJobExecutions, OnApplicationShutdown {
-  private static readonly DEFAULT_ORGANIZATION_NAME = 'Default Organization'
+  private static readonly DEFAULT_ORGANIZATION_NAME = 'Personal Workspace'
   private static readonly EMAIL_VERIFICATION_SUSPENSION_REASON = 'Please verify your email address'
 
   activeJobs = new Set<string>()

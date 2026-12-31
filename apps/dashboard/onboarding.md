@@ -5,7 +5,11 @@ sign-in. Everyone else enters Boxes. `/dashboard/welcome` redirects to Quickstar
 older links.
 
 The Boxes page also forwards to Quickstart when a fresh count confirms the organization has no Boxes.
-The navigation marks Boxes as current there. Owners can change the default organization name in Settings.
+The navigation marks Boxes as current there.
+
+New accounts start with an organization named **Personal Workspace**.
+Owners can rename it in **Organization → General** and invite members.
+Renaming it leaves the default membership unchanged.
 
 ## Welcome dialog
 

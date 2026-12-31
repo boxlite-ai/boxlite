@@ -100,7 +100,7 @@ describe('default organization membership semantics', () => {
       ),
     )
 
-    expect(organization.name).toBe('Default Organization')
+    expect(organization.name).toBe('Personal Workspace')
     expect(organization).not.toHaveProperty('personal')
     expect(organization.users).toHaveLength(1)
     expect(organization.users[0]).toMatchObject({
