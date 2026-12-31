@@ -113,7 +113,7 @@ func writeDiskArchive(t *testing.T, volumes string) string {
 
 func legacyAgentArchive(t *testing.T, root string) string {
 	installOpenCodeFixture(t, root)
-	return writeDiskArchive(t, `[{"host_path":"/opt/boxlite/agents/.bundles/`+strings.Repeat("a", 64)+`","guest_path":"/opt/boxlite/agents","read_only":true,"cloud_volume":false},{"host_path":"/user","guest_path":"/workspace","read_only":false}]`)
+	return writeDiskArchive(t, `[{"host_path":"/opt/boxlite/agents/.bundles/`+strings.Repeat("a", 64)+`","guest_path":"/opt/boxlite/agents","read_only":true,"cloud_volume":false},{"host_path":"`+root+`","guest_path":"/workspace","read_only":false}]`)
 }
 
 func checkImportedAgent(t *testing.T, data []byte, root string) {
@@ -130,7 +130,7 @@ func checkImportedAgent(t *testing.T, data []byte, root string) {
 	volumes := manifest.Options.Volumes
 	if len(volumes) != 2 || volumes[0]["host_path"] != filepath.Join(root, agentTarget) ||
 		volumes[0]["guest_path"] != agentTarget || volumes[0]["read_only"] != true ||
-		volumes[1]["host_path"] != "/user" || volumes[1]["read_only"] != false {
+		volumes[1]["host_path"] != root || volumes[1]["read_only"] != false {
 		t.Errorf("unexpected imported mounts: %v", volumes)
 	}
 }
