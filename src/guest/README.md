@@ -54,11 +54,12 @@ destination through init's `/proc/<pid>/root` the way the runtime did, keeps an
 `O_PATH` descriptor on the mount point, and reads the mount ID. It also notes
 where the mounts without a record sit, so a later Mount cannot cover them.
 `Detach` then handles it like an attached mount. A `BindMount` with `added` set
-was saved while the box was stopped: its target must be empty and reached
+was saved through the runtime mount API. Its target must be empty and reached
 through no symbolic link. Mounts apply in list order, as on Linux: a saved
 directory may sit below an earlier mount and have later ones below it, but it
-must not cover an earlier mount, and no later mount may cover it. Its owner is
-not remapped. `Ping` advertises this with `records_boot_mounts`, which is set
+must not cover an earlier mount, and no later mount may cover it. On restart,
+writable mounts use the same UID and GID mapping as live mounts.
+`Ping` advertises mount recording with `records_boot_mounts`, which is set
 only where the kernel identifies a mount namespace. A guest without it
 receives the mounts created with the box as declared, without a record.
 

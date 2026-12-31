@@ -260,6 +260,15 @@ async fn writable_runtime_mount_maps_container_user() {
             .unwrap();
         demand(&bx, "printf guest > /work/new").await;
         assert_eq!(std::fs::read(data.path().join("new")).unwrap(), b"guest");
+
+        bx.stop().await.unwrap();
+        let next = lab.handle(bx.id().as_str()).await;
+        next.start().await.unwrap();
+        demand(&next, "cat /work/new > /work/after-restart").await;
+        assert_eq!(
+            std::fs::read(data.path().join("after-restart")).unwrap(),
+            b"guest"
+        );
     })
     .await;
 }

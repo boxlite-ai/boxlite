@@ -123,7 +123,7 @@ impl Container {
         // Auto-idmap: remap volume UIDs when host owner differs from container user.
         // Uses a full-range swap mapping so all UIDs remain valid (no overflow).
         for mount in &user_mounts {
-            if mount.read_only || mount.added || (mount.owner_uid, mount.owner_gid) == (uid, gid) {
+            if mount.read_only || (mount.owner_uid, mount.owner_gid) == (uid, gid) {
                 continue;
             }
             let uid_mappings =
@@ -141,6 +141,14 @@ impl Container {
                     gid,
                     mount.source
                 ),
+                // A saved runtime mount must retain the writable identity used at attach.
+                Ok(false) if mount.added => {
+                    return Err(BoxliteError::Unsupported(format!(
+                        "cannot map saved runtime mount {} to {uid}:{gid}",
+                        mount.destination
+                    )));
+                }
+                Err(e) if mount.added => return Err(e),
                 Ok(false) => {
                     tracing::debug!("Auto-idmap not supported for {}, skipping", mount.source)
                 }
