@@ -130,15 +130,14 @@ Upgrade affected dependencies and commit both `package.json` and `yarn.lock` bef
 rerunning publication. If the audit could not reach its registry, resolve connectivity
 and rerun deliberately; the workflow will not retry the failed audit automatically.
 
-The API, proxy, collector and registry-proxy publications share this `apps/` audit.
-A vulnerable workspace dependency can block all four before any image is built.
-
-Keep the `ws` dependency and Yarn resolution aligned in [package.json](../../package.json).
-The resolution also upgrades copies pinned by transitive dependencies, including Engine.IO and module federation.
-
-To test whether the resolution is still needed, remove it locally and regenerate [yarn.lock](../../yarn.lock).
-Run `corepack yarn why ws` in `apps/` and verify that every path selects a patched version without the override.
-Keep the resolution unless those checks and `make audit:apps` from the repository root pass.
+The API, proxy, collector and registry-proxy publications share this `apps/` audit;
+a vulnerable workspace dependency can block all four before any image is built.
+The workspace requires `ws ^8.23.4` and uses a Yarn resolution to upgrade copies
+pinned by transitive dependencies, including Engine.IO and module federation.
+This covers [GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr),
+which affects `ws >=8.0.0 <8.23.0`. Remove the resolution only when the direct and
+transitive requirements all select patched versions; check `corepack yarn why ws`
+and regenerate the lockfile before rerunning the audit.
 
 ## Implementation and verification
 
