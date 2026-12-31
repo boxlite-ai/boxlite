@@ -112,8 +112,6 @@ export class BoxWaker {
    * written to the env's `system` log and kept for 30 s, and every request in that window is told
    * `failed` instead of "Starting…" forever; after that the next request tries again. A balance
    * refusal is returned to every waiting request instead, and the next request may retry at once.
-   * A wake still running elsewhere after `JOIN_WAIT_MS` is `starting`: its outcome is not this
-   * replica's to know, so it is not remembered and the next request asks the shared state again.
    */
   async wake(boxId: string): Promise<WakeOutcome> {
     const local = this.wakes.get(boxId)
@@ -145,8 +143,7 @@ export class BoxWaker {
         await new Promise((resolve) => setTimeout(resolve, JOIN_POLL_MS))
         live = await this.shared?.get(boxId).catch(this.unavailable)
       }
-      // Timed out, or the record vanished (owner's TTL passed, Redis down): pending, not this replica's result.
-      return !live || live.state === 'starting' ? 'starting' : live.state
+      return live?.state ?? 'starting'
     }
     let state: Exclude<WakeOutcome, 'starting'> = 'started'
     try {

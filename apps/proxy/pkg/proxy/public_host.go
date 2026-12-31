@@ -14,15 +14,12 @@ import (
 	"time"
 )
 
-// publicHostHeader carries `<expiry>.<hmac>.<host>` from the API: the host the
-// visitor used on an App's own origin. Only the API holds the proxy API key, so
-// only it can vouch for a host that is not the one the request came in on.
+// The API signs the visitor-facing host as <expiry>.<hmac>.<host>.
 const publicHostHeader = "X-BoxLite-Public-Host"
 
 type publicHostProofKey struct{}
 
-// capturePublicHost removes the header from every request: a direct client's
-// value reaches only verifiedPublicHost, which rejects it.
+// Remove the proof before forwarding any request to the guest.
 func capturePublicHost(request *http.Request) *http.Request {
 	proof := request.Header.Get(publicHostHeader)
 	request.Header.Del(publicHostHeader)
@@ -32,17 +29,12 @@ func capturePublicHost(request *http.Request) *http.Request {
 	return request.WithContext(context.WithValue(request.Context(), publicHostProofKey{}, proof))
 }
 
-// verifiedPublicHost returns the visitor-facing host the API signed for this
-// request, or "" when there is no valid proof.
 func (p *Proxy) verifiedPublicHost(request *http.Request) string {
 	proof, _ := request.Context().Value(publicHostProofKey{}).(string)
 	if proof == "" || p.config == nil || p.config.ProxyApiKey == "" {
 		return ""
 	}
-	expiry, rest, ok := strings.Cut(proof, ".")
-	if !ok {
-		return ""
-	}
+	expiry, rest, _ := strings.Cut(proof, ".")
 	signature, host, ok := strings.Cut(rest, ".")
 	if !ok || !validPublicHost(host) {
 		return ""

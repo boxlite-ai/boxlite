@@ -64,18 +64,15 @@ export async function handleUpgrade(
     )
   if (billingAdmission.isBlocked(app.org_id)) return rejectBalance()
   const boxId = env.active_box_id ?? ''
-  let status = 'unknown'
-  if (boxId) status = (await ctx.resources.boxStatus(boxId).catch(() => 'unknown')) as string
-  // Like an HTTP request, a WebSocket to a sleeping app wakes it; the client reconnects once it runs.
-  if (status === 'stopped') {
+  const wake = async () => {
     if (billingAdmission.isBlocked(app.org_id)) return rejectBalance()
     const outcome = await ctx.resources.wake(boxId)
     if (outcome === 'insufficient_balance') return rejectBalance()
-    // A failed wake is told now (Retry-After 60 s); a started one asks the client to retry in 3 s.
     return relay(
       outcome === 'failed' ? notRunningPage(ctx, app, env, 'wake_failed', incoming) : startingPage(app, env, incoming),
     )
   }
+  if (boxId && (await ctx.resources.boxStatus(boxId).catch(() => 'unknown')) === 'stopped') return wake()
   const target = new URL(env.box_url + url.pathname + url.search)
   const origin = new URL(await ctx.resources.appUrl(app.name, env.name))
   const headers: Record<string, string | string[]> = {}
@@ -133,15 +130,7 @@ export async function handleUpgrade(
         res.headers['x-boxlite-port-closed']?.toString(),
         env.forward_secret,
       )
-      if (signal === 'stopped') {
-        const outcome = await ctx.resources.wake(boxId)
-        if (outcome === 'insufficient_balance') return rejectBalance()
-        return relay(
-          outcome === 'failed'
-            ? notRunningPage(ctx, app, env, 'wake_failed', incoming)
-            : startingPage(app, env, incoming),
-        )
-      }
+      if (signal === 'stopped') return await wake()
       if (signal === 'port_closed' || ((code === 502 || code === 504) && (await ctx.resources.recentlyWoken(boxId))))
         return relay(startingPage(app, env, incoming))
       reject(code, res.statusMessage ?? 'Bad Gateway')
