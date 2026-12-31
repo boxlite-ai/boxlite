@@ -801,7 +801,16 @@ func (s *MemoryGrowthServer) auditResize(ctx context.Context, event resizeAuditE
 		mismatches = len(event.requestIDs)
 	}
 	if s.guard.recordAudit(event.boxID, mismatches) {
-		s.log.WarnContext(ctx, "Blacklisted Box after repeated unexpected memory resize behavior", "boxId", event.boxID, "slotId", event.slotID, "requestIds", event.requestIDs, "operation", event.operation, "usagePercent", usage*100)
+		s.log.WarnContext(ctx, "Automatic memory resize Box blacklisted",
+			"event", "automatic_resize_blacklisted",
+			"boxId", event.boxID,
+			"slotId", event.slotID,
+			"requestIds", event.requestIDs,
+			"operation", event.operation,
+			"usagePercent", usage*100,
+			"reason", "repeated_unexpected_memory_resize_behavior",
+			"permanent", true,
+		)
 		return
 	}
 	s.log.DebugContext(ctx, "Audited completed Guest memory resize", "boxId", event.boxID, "slotId", event.slotID, "requestIds", event.requestIDs, "operation", event.operation, "beforeMemoryMiB", event.beforeMemoryMiB, "resultMemoryMiB", event.resultMemoryMiB, "usagePercent", usage*100, "mismatch", mismatch, "errorCode", event.errorCode)

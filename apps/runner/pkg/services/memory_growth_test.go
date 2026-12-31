@@ -5,10 +5,13 @@ package services
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -300,6 +303,32 @@ func TestBlacklistNeedsThreeConsecutiveMismatchesAndDoesNotExpire(t *testing.T) 
 	guard.recordAudit("box-1", 0)
 	if !guard.Blocked("box-1") || guard.Blocked("box-2") {
 		t.Fatal("a later audit revoked the block or affected another Box")
+	}
+}
+
+func TestResizeBlacklistWritesStructuredLog(t *testing.T) {
+	var logs bytes.Buffer
+	runtime := &memoryGrowthRuntimeStub{used: 700 * 1024 * 1024, totalMiB: 1000}
+	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{
+		Boxlite: runtime,
+		Logger:  slog.New(slog.NewJSONHandler(&logs, nil)),
+	})
+	event := resizeAuditEvent{
+		boxID:              "box-1",
+		slotID:             7,
+		requestIDs:         []uint64{11},
+		operation:          "shrink",
+		resultMemoryMiB:    1000,
+		operationSucceeded: true,
+	}
+	for range 3 {
+		server.auditResize(context.Background(), event)
+	}
+	line := logs.String()
+	if !strings.Contains(line, `"event":"automatic_resize_blacklisted"`) ||
+		!strings.Contains(line, `"boxId":"box-1"`) ||
+		!strings.Contains(line, `"permanent":true`) {
+		t.Fatalf("blacklist log missing structured fields: %s", line)
 	}
 }
 
