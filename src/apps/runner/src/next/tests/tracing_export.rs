@@ -1,7 +1,7 @@
 use super::*;
 use tracing_subscriber::prelude::*;
 #[path = "../../../../crates/clients/http/tests/support/mod.rs"]
-mod recorder;
+pub(super) mod recorder;
 
 // The binary installs one subscriber before starting any Runner tasks.
 // Reproduce that ordering without racing other tests using the same callsites.

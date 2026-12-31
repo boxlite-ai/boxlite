@@ -175,6 +175,7 @@ impl Config {
                 })
             },
             clients.commerce.clone(),
+            clients.telemetry.as_ref(),
         )
         .map_err(io::Error::other)?;
         Ok((boxes, self.ingress))

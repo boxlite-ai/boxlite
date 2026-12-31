@@ -35,11 +35,25 @@ impl Runner {
     /// Register after acquiring the local Runtime lock. The factory is called
     /// only after validating the data volume and its journal.
     pub async fn register<F: Future<Output = io::Result<Arc<dyn InstanceRuntime>>>>(
+        cfg: Settings,
+        open_runtime: F,
+        api: Arc<dyn ControlPlane>,
+        heartbeat: Arc<dyn HeartbeatSink>,
+        sample: Arc<dyn SampleSource>,
+    ) -> io::Result<Self> {
+        Self::register_with_telemetry(cfg, open_runtime, api, heartbeat, sample, None).await
+    }
+
+    /// Use the service meter for the entire journal lifetime, including recovery.
+    pub async fn register_with_telemetry<
+        F: Future<Output = io::Result<Arc<dyn InstanceRuntime>>>,
+    >(
         mut cfg: Settings,
         open_runtime: F,
         api: Arc<dyn ControlPlane>,
         heartbeat: Arc<dyn HeartbeatSink>,
         sample: Arc<dyn SampleSource>,
+        telemetry: Option<&cp_common::telemetry::Telemetry>,
     ) -> io::Result<Self> {
         if !rpc::identifier(&cfg.registration.runner_id)
             || !rpc::identifier(&cfg.environment)
@@ -110,6 +124,7 @@ impl Runner {
         })
         .await?;
         let state = Arc::new(State {
+            metrics: telemetry.map(metrics::Metrics::new),
             db,
             runtime,
             api,

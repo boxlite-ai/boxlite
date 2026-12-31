@@ -25,6 +25,7 @@ use cp_database::Database;
 use cp_valkey::Valkey;
 
 struct Clients {
+    telemetry: Option<Telemetry>,
     db: Database,
     cache: Arc<Valkey>,
     commerce: Commerce,
@@ -57,6 +58,7 @@ impl Clients {
             }
         };
         Ok(Self {
+            telemetry: None,
             db,
             cache,
             commerce,
@@ -89,7 +91,8 @@ pub async fn run() -> io::Result<()> {
 }
 
 async fn serve(cfg: Config, telemetry: Telemetry) -> io::Result<()> {
-    let clients = Clients::connect(&cfg).await?;
+    let mut clients = Clients::connect(&cfg).await?;
+    clients.telemetry = Some(telemetry.clone());
     let (boxes, ingress) = match cfg.boxes(&clients) {
         Ok(ready) => ready,
         Err(error) => {

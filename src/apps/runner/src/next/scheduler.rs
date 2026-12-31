@@ -208,6 +208,7 @@ impl State {
         admission: tracing::Span,
     ) {
         let kind = i.kind();
+        let arrival = receipts.arrival;
         let mut reject = |why| {
             admission.record("outcome", "Rejected");
             receipts.send(i.reject(why), kind)
@@ -245,15 +246,18 @@ impl State {
                 );
                 let item = i.clone();
                 let s = self.clone();
+                let metrics = self.metrics.clone().filter(|_| kind == Kind::Create);
                 let decision = self
                     .db
-                    .run(false, move |tx| {
+                    .run_observed(false, move |tx| {
                         if s.stop.is_cancelled() {
                             return Ok(Decision::Reply(item.reject(Reject::NotAdmitting)));
                         }
                         tx.accept(item, &s.cfg, s.physical(), s.accepting(), |name| {
                             s.runtime.mint_id(name)
                         })
+                    }, move |decision| {
+                        if matches!(decision, Decision::Accepted(..)) && let Some(m) = metrics { m.accepted(arrival); }
                     })
                     .instrument(tracing::info_span!(target: "cp.operation", parent: &admission, "runner.journal.accept"))
                     .await;
@@ -372,9 +376,18 @@ impl State {
             let host = self.cfg.registration.runner_id.clone();
             let process = self.cfg.registration.runner_process_id.clone();
             let (work, f) = (w.clone(), finish.clone());
+            let metrics = self.metrics.clone().filter(|_| kind == Kind::Create);
             match self
                 .db
-                .run(true, move |tx| tx.complete(&work, &f, &process, &host))
+                .run_observed(
+                    true,
+                    move |tx| tx.complete(&work, &f, &process, &host),
+                    move |result| {
+                        if let (Some(m), Some(result)) = (metrics, result) {
+                            m.saved(result);
+                        }
+                    },
+                )
                 .instrument(tracing::info_span!(target: "cp.operation", "runner.journal.complete"))
                 .await
             {

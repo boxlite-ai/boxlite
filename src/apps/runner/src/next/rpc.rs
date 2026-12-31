@@ -206,6 +206,10 @@ impl Session {
         match msg.ok_or(invalid("unknown runner method"))? {
             Request::Exec(r) => Ok(Reply::Exec(Box::new(s.exec(*r).await))),
             Request::Submit(r) => {
+                let arrival = std::time::Instant::now();
+                if let Some(m) = &s.metrics {
+                    m.batch(&r.items);
+                }
                 let mut response = SubmitResponse {
                     runner_process_id: process.into(),
                     ..Default::default()
@@ -231,7 +235,12 @@ impl Session {
                         } as i32);
                 }
                 if !items.is_empty() {
-                    let slots = self.inbox.reserve(items.len(), s.cfg.rpc.pending_items)?;
+                    let slots = self.inbox.reserve(
+                        items.len(),
+                        s.cfg.rpc.pending_items,
+                        arrival,
+                        s.metrics.clone(),
+                    )?;
                     s.dispatch(items, slots)?;
                 }
                 Ok(Reply::Submit(response))

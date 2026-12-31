@@ -12,7 +12,7 @@ pub(super) struct Inbox {
 }
 #[derive(Default)]
 struct Queue {
-    receipts: VecDeque<(AdmissionReceipt, bool)>,
+    receipts: VecDeque<(AdmissionReceipt, Kind)>,
     results: HashMap<Key, (ExecutionResult, bool, Instant)>,
 }
 
@@ -21,6 +21,8 @@ struct Queue {
 pub(super) struct ReceiptSlots {
     pub inbox: Weak<Inbox>,
     remaining: usize,
+    pub arrival: std::time::Instant,
+    metrics: Option<Arc<metrics::Metrics>>,
 }
 
 impl ReceiptSlots {
@@ -29,13 +31,19 @@ impl ReceiptSlots {
         Self {
             inbox: self.inbox.clone(),
             remaining: 1,
+            arrival: self.arrival,
+            metrics: self.metrics.clone(),
         }
     }
 
     pub fn send(&mut self, r: AdmissionReceipt, kind: Kind) {
+        if kind == Kind::Create
+            && let Some(m) = &self.metrics
+        {
+            m.reply(r.outcome());
+        }
         if let Some(q) = self.inbox.upgrade() {
-            let attach = kind == Kind::Start && r.outcome() == AdmissionOutcome::Accepted;
-            q.queue.lock().unwrap().receipts.push_back((r, attach));
+            q.queue.lock().unwrap().receipts.push_back((r, kind));
             self.remaining -= 1;
             q.wake.notify_one();
         }
@@ -54,7 +62,13 @@ impl Drop for ReceiptSlots {
 }
 
 impl Inbox {
-    pub fn reserve(self: &Arc<Self>, count: usize, limit: usize) -> io::Result<ReceiptSlots> {
+    pub fn reserve(
+        self: &Arc<Self>,
+        count: usize,
+        limit: usize,
+        arrival: std::time::Instant,
+        metrics: Option<Arc<metrics::Metrics>>,
+    ) -> io::Result<ReceiptSlots> {
         let mut pending = self.pending.load(Ordering::Relaxed);
         loop {
             if count > limit.saturating_sub(pending) {
@@ -77,6 +91,8 @@ impl Inbox {
         Ok(ReceiptSlots {
             inbox: Arc::downgrade(self),
             remaining: count,
+            arrival,
+            metrics,
         })
     }
 
@@ -100,6 +116,7 @@ impl Inbox {
         loop {
             let mut response = PollRunnerResponse::default();
             let mut due = end;
+            let (mut receipts, mut results) = (0, 0);
             let mut ordinary = false;
             let mut release = false;
             let mut left = s.cfg.rpc.frame_bytes / 2;
@@ -111,8 +128,18 @@ impl Inbox {
                         break;
                     }
                     left -= len;
-                    let (receipt, start) = q.receipts.pop_front().unwrap();
-                    ordinary |= start;
+                    let (receipt, kind) = q.receipts.pop_front().unwrap();
+                    ordinary |=
+                        kind == Kind::Start && receipt.outcome() == AdmissionOutcome::Accepted;
+                    if kind == Kind::Create {
+                        receipts += 1;
+                        results += u64::from(
+                            receipt
+                                .original
+                                .as_ref()
+                                .is_some_and(|p| p.result.is_some()),
+                        );
+                    }
                     response.receipts.push(receipt);
                 }
                 if !response.receipts.is_empty() {
@@ -132,6 +159,7 @@ impl Inbox {
                     left -= len;
                     response.results.push(result.clone());
                     ordinary |= *create;
+                    results += u64::from(*create);
                     release |= result.released.is_some();
                     *at = now + s.cfg.resend;
                 }
@@ -140,6 +168,9 @@ impl Inbox {
                 if ordinary || release {
                     response.capacity_events =
                         s.attach(release, s.cfg.rpc.frame_bytes / 2 - left).await?;
+                }
+                if let Some(m) = &s.metrics {
+                    m.handed(receipts, results);
                 }
                 return Ok(response);
             }
