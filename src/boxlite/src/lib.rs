@@ -2,6 +2,8 @@
 //!
 //! This crate provides the host-side API for managing Boxlite sandboxes.
 
+#![recursion_limit = "256"]
+
 use std::path::Path;
 use std::sync::OnceLock;
 use tracing_subscriber::EnvFilter;
