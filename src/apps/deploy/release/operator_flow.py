@@ -9,7 +9,7 @@ import time
 import uuid
 
 from cpctrl import workstation
-from kubernetes import api_runtime
+from kubernetes import workload_tuning
 from release import build_profile, candidate, operator_candidate, operator_profile, plan, state
 from release import operator_progress as progress
 from release.rollout import write_record
@@ -234,7 +234,7 @@ class Flow:
             fingerprint["previous_runtime"] = options.get("api_runtime", {})
             if r["action"] == "configure":
                 options = {}
-            fingerprint["options"] = dict(options, api_runtime=api_runtime.validate(r["api_runtime"]))
+            fingerprint["options"] = dict(options, api_runtime=workload_tuning.validate(r["api_runtime"]))
         if "scope" in r and r["scope"] != fingerprint:
             raise ValueError("environment or baseline changed")
         self.save(scope=fingerprint)
@@ -428,7 +428,7 @@ def run(args, profile):
             if getattr(args, "api_runtime", None) is not None:
                 if args.component != "api":
                     raise ValueError("--api-runtime requires api")
-                request["api_runtime"] = api_runtime.validate(
+                request["api_runtime"] = workload_tuning.validate(
                     json.loads(args.api_runtime, object_pairs_hook=candidate.distinct))
             if args.command == "configure":
                 request.update(tag=None, sha256=None)

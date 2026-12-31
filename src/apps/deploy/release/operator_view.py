@@ -6,7 +6,7 @@ from pathlib import Path
 
 from infra import isolation
 from jobs import k8s_ops, runner_ops
-from kubernetes import api_runtime
+from kubernetes import workload_tuning
 from release import candidate, engine, lifecycle, plan, state
 
 
@@ -59,7 +59,7 @@ def options(component, current, deployment, index):
         else:
             opts["replicas"] = current["replicas"]
     if component == "api":
-        settings = api_runtime.observed(deployment["spec"]["template"]["spec"]["containers"][index])
+        settings = workload_tuning.observed(deployment["spec"]["template"]["spec"]["containers"][index])
         if settings:
             opts["api_runtime"] = settings
     if component == "autoscaler":

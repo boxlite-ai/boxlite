@@ -168,10 +168,10 @@ before changing them. The option does not change CPU, memory or HPA limits.
 After deploying an API build that supports the pool variables, the Mac
 operator can change only the startup settings. Review the full replacement
 object before confirming. Edit a private copy of the
-[ultra profile](kubernetes/ultra-api-runtime.json) for other values.
+[ultra profile](kubernetes/ultra-pools.json) for other values.
 
 ```sh
-runtime=$(jq -ce '.options.api_runtime' src/apps/deploy/kubernetes/ultra-api-runtime.json)
+runtime=$(jq -ce '.options.api_runtime' src/apps/deploy/kubernetes/ultra-pools.json)
 cpctrl configure api --api-runtime "$runtime" --plan-only
 cpctrl release resume "$REQUEST_ID"
 ```
@@ -179,7 +179,7 @@ cpctrl release resume "$REQUEST_ID"
 For a direct managed plan, use the same profile instead of the Mac command.
 
 ```sh
-cpctrl --env ultra --output json plan api configure --spec src/apps/deploy/kubernetes/ultra-api-runtime.json
+cpctrl --env ultra --output json plan api configure --spec src/apps/deploy/kubernetes/ultra-pools.json
 cpctrl --env ultra apply "$PLAN_ID" --digest "$DIGEST" --reason "$REASON"
 ```
 

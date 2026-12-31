@@ -8,7 +8,7 @@ import time
 
 from infra import run as infra
 from jobs import components
-from kubernetes import api_runtime, manifests
+from kubernetes import workload_tuning, manifests
 from release import candidate
 
 ACTIONS = {component: {"resize", "scale"} for component in manifests.PORT}
@@ -174,7 +174,7 @@ def _template_digest(spec, index, runtime=None):
     main = fixed["template"]["spec"]["containers"][index]
     main.pop("resources", None)
     if runtime is not None:
-        main["env"] = api_runtime.replace(main, runtime)
+        main["env"] = workload_tuning.replace(main, runtime)
     return manifests.digest(json.dumps(fixed, sort_keys=True).encode())
 
 
@@ -256,9 +256,9 @@ def _plan(request, state, dep, index):
                 or state["channel"] != "release" or state["namespace"] != "ultra"
                 or set(opts) != {"api_runtime"} or state["hpa"] and not state["hpa"]["active"]):
             raise ValueError("configuration requires the ready native ultra API")
-        runtime = api_runtime.validate(opts["api_runtime"])
+        runtime = workload_tuning.validate(opts["api_runtime"])
         main = dep["spec"]["template"]["spec"]["containers"][index]
-        previous = api_runtime.observed(main)
+        previous = workload_tuning.observed(main)
         if previous == runtime:
             raise ValueError("API runtime already configured")
         change = dict(api_runtime=runtime, previous_runtime=previous,
@@ -295,7 +295,7 @@ def execute(request, client, facts):
     if "api_runtime" in change:
         kind, obj = "deployment", dep
         main = dep["spec"]["template"]["spec"]["containers"][index]
-        fields = {f"/spec/template/spec/containers/{index}/env": api_runtime.replace(main, change["api_runtime"])}
+        fields = {f"/spec/template/spec/containers/{index}/env": workload_tuning.replace(main, change["api_runtime"])}
     elif "min" in change:
         kind, obj = "hpa", hpa
         fields = {"/spec/minReplicas": change["min"], "/spec/maxReplicas": change["max"]}

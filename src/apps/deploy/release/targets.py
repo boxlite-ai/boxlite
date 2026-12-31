@@ -5,7 +5,7 @@ import tempfile
 
 from infra import run as infra
 from jobs import components, k8s_ops, operations, regions, runner_ops
-from kubernetes import api_runtime
+from kubernetes import workload_tuning
 from release import candidate, dispatch, plan, rollout, smoke, state
 
 INFRA = state.INFRA | {"clickhouse"}
@@ -64,7 +64,7 @@ def validate(req):
         if component == "api":
             allowed.add("hpa")
             if "api_runtime" in opts:
-                api_runtime.validate(opts["api_runtime"])
+                workload_tuning.validate(opts["api_runtime"])
                 allowed.add("api_runtime")
             if "hpa" in opts and set(opts["hpa"]) != {"min", "max"}:
                 raise ValueError("invalid HPA")

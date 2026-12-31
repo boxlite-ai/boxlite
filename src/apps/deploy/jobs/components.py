@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 from release import candidate
 from jobs import migrate, regions, telemetry
-from kubernetes import api_runtime, manifests
+from kubernetes import workload_tuning, manifests
 
 
 def scope(env, stacks):
@@ -232,7 +232,7 @@ def check_delivery(settings, previous, options):
 
 def deploy(request, manifest, stacks, cluster):
     docs = manifests.resources(request, manifest, stacks)
-    api_runtime.configure(request, manifest, docs[-1])
+    workload_tuning.configure(request, manifest, docs[-1])
     if request["action"] == "preview":
         return {"resources": docs}
     dep = docs[-1]

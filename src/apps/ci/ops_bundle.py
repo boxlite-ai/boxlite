@@ -22,7 +22,7 @@ PATTERNS = (
     "ci/manual_inputs.py", "ci/privacy.py", "ci/ultra_tag.py",
     "ci/candidate.py", "Cargo.lock", "runner/src/next/store/schema.sql", "deploy/runner-image/Dockerfile",
     "ci/ops_bundle.py", "deploy/cpctrl/*.py", "deploy/jobs/*.py", "deploy/release/*.py",
-    "deploy/kubernetes/*.py", "deploy/kubernetes/ultra-api-runtime.json",
+    "deploy/kubernetes/*.py", "deploy/kubernetes/ultra-pools.json",
     "deploy/certificates/*.py", "deploy/commerce/*.py",
     "deploy/envoy/config.json", "deploy/observability/collector.yaml",
     "deploy/observability/hyperdx.json", "infra/*.py", "infra/*/*.py", "infra/*/Pulumi*.yaml",

@@ -78,7 +78,7 @@ class Workloads(TestCase):
     def test_configure_only_changes_native_api_runtime_and_recovers_lost_reply(self):
         from cpctrl import cli
         from release import targets
-        spec = manifests.FILES["api"].with_name("ultra-api-runtime.json")
+        spec = manifests.FILES["api"].with_name("ultra-pools.json")
         args = cli.parser().parse_args(["--env", "ultra", "plan", "api", "configure", "--spec", str(spec)])
         req = cli.request(args)
         targets.validate(req)
