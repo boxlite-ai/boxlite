@@ -163,10 +163,16 @@ fn now() -> u64 {
 async fn peer(rig: &Rig, executor: Executor) -> Test<(Boxes, Endpoint)> {
     let mut inventory = (*rig.inventory).clone();
     inventory.executor = Some(executor);
+    // A peer's runtime can exit while other APIs still use the same primary.
+    let database = cp_database::Database::connect(
+        &support::endpoint("CP_DATABASE_URL", "postgres")?,
+        &Default::default(),
+    )
+    .await?;
     let boxes = Boxes::new(
         rig.cfg.clone(),
         Uuid::new_v4(),
-        rig.db.clone(),
+        database,
         rig.cache.clone(),
         Arc::new(inventory),
         rig.commerce.clone(),
