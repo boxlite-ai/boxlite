@@ -233,7 +233,9 @@ async fn lost_batch_ack_reconnects_and_verifies_each_primary_result() {
         ..Default::default()
     };
     let fault = tokio::spawn(async move {
-        support::drop_commit_ack(&listener, primary).await.unwrap();
+        support::drop_commit_ack(&listener, primary, b"INSERT ")
+            .await
+            .unwrap();
         let (mut downstream, _) = listener.accept().await.unwrap();
         let mut upstream = TcpStream::connect(primary).await.unwrap();
         tokio::io::copy_bidirectional(&mut downstream, &mut upstream)

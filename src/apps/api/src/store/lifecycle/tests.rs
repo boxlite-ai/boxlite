@@ -221,6 +221,16 @@ async fn admitted_creation_survives_a_disconnected_waiter() -> Test {
 #[tokio::test]
 #[ignore = "requires isolated CP_DATABASE_URL"]
 async fn lost_creation_commit_ack_recovers_the_full_proof() -> Test {
+    recover_creation(false).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated CP_DATABASE_URL"]
+async fn stalled_creation_reply_frees_the_only_connection_for_recovery() -> Test {
+    tokio::time::timeout(std::time::Duration::from_secs(10), recover_creation(true)).await?
+}
+
+async fn recover_creation(stall: bool) -> Test {
     use std::{net::SocketAddr, time::Duration};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -235,7 +245,14 @@ async fn lost_creation_commit_ack_recovers_the_full_proof() -> Test {
     url.set_port(Some(listener.local_addr()?.port())).unwrap();
     url.set_query(Some("sslmode=disable"));
     let fault = tokio::spawn(async move {
-        support::drop_commit_ack(&listener, primary).await?;
+        if stall {
+            // Keep the client socket open without sending ReadyForQuery.
+            let (mut client, _) = listener.accept().await?;
+            assert!(support::forward_until_commit(&mut client, primary, b"INSERT ").await?);
+            tokio::io::copy(&mut client, &mut tokio::io::sink()).await?;
+        } else {
+            support::drop_commit_ack(&listener, primary, b"INSERT ").await?;
+        }
         let (mut downstream, _) = listener.accept().await?;
         let mut upstream = TcpStream::connect(primary).await?;
         tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await
@@ -244,6 +261,7 @@ async fn lost_creation_commit_ack_recovers_the_full_proof() -> Test {
         url.as_str(),
         &cp_database::Config {
             max_connections: 1,
+            statement_timeout: Duration::from_secs(1),
             ..Default::default()
         },
     )

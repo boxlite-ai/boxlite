@@ -131,8 +131,13 @@ Boxes in your organisation and region, GET and command dispatch return
 
 ### When Create becomes final
 
-The [batch writer](src/backend/lifecycle/writer.rs) executes three database
-commands per normal batch: `BEGIN`, `INSERT ... RETURNING`, `COMMIT`.
+The [batch writer](src/backend/lifecycle/writer.rs) sends one SQL command
+per normal batch: `INSERT ... RETURNING`. PostgreSQL commits the whole
+statement in an implicit transaction. The API waits for the complete reply
+before using the returned rows. A disconnect or client timeout during the
+write requires primary verification, even if all rows arrived. Only a
+confirmed constraint failure lets the writer retry the batch row by row.
+
 Create takes no advisory lock. [Early Stop/Delete claims and cancellations](src/store/lifecycle.rs)
 still share their per-Box transaction lock, but it does not order them against Create.
 

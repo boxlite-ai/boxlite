@@ -451,7 +451,7 @@ async fn recover_create_after_stop(early: bool) -> Test {
             let mut closed = shutdown.clone();
             clients.spawn(async move {
                 let intercepted = tokio::select! {
-                    result = pg_fault::forward_until_commit(&mut client, primary) => result?,
+                    result = pg_fault::forward_until_commit(&mut client, primary, b"INSERT ") => result?,
                     _ = closed.changed() => false,
                 };
                 if intercepted {

@@ -57,7 +57,7 @@ async fn lost_commit_ack_pool_limits_and_targeted_conflicts() {
         .unwrap();
     broken.set_query(Some("sslmode=disable"));
     let primary = SocketAddr::from(([127, 0, 0, 1], url.port().unwrap()));
-    let fault = tokio::spawn(async move { drop_commit_ack(&listener, primary).await });
+    let fault = tokio::spawn(async move { drop_commit_ack(&listener, primary, b"COMMIT\0").await });
     let through_proxy = Database::connect(broken.as_str(), &config).await.unwrap();
     let mut tx = through_proxy.begin().await.unwrap();
     let search = "SELECT set_config('search_path', $1, true)";

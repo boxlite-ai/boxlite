@@ -290,7 +290,6 @@ async fn commit(db: &Database, rows: &[&Creation]) -> Vec<Outcome> {
 }
 
 async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failure> {
-    let mut tx = db.begin().await.map_err(|_| Failure::Unavailable)?;
     // Persist the intent decision visible to this INSERT's snapshot. Create does
     // not serialize with concurrent Stop/Delete claims or their cancellations.
     let mut insert=QueryBuilder::<Postgres>::new("INSERT INTO box_lifecycle
@@ -351,25 +350,8 @@ async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failur
          ON CONFLICT DO NOTHING
          RETURNING org_id::text,operation_id,box_id,creation_superseded",
     );
-    let inserted = match insert.build().fetch_all(&mut *tx).await {
-        Ok(rows) => rows,
-        Err(error) => {
-            tx.rollback().await.map_err(|_| Failure::Unavailable)?;
-            return Err(
-                if error
-                    .as_database_error()
-                    .and_then(|e| e.code())
-                    .is_some_and(|c| c.starts_with("23"))
-                {
-                    Failure::RejectedRow
-                } else {
-                    Failure::Unavailable
-                },
-            );
-        }
-    };
-    let mut confirmed: HashMap<Key, (String, bool)> = match db.commit(tx).await {
-        Ok(()) => inserted
+    let mut confirmed: HashMap<Key, (String, bool)> = match db.autocommit(insert.build()).await {
+        Ok(inserted) => inserted
             .into_iter()
             .map(|row| {
                 (
@@ -378,6 +360,13 @@ async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failur
                 )
             })
             .collect(),
+        Err(cp_database::Error::Rejected(e))
+            if e.as_database_error()
+                .and_then(|d| d.code())
+                .is_some_and(|code| code.starts_with("23")) =>
+        {
+            return Err(Failure::RejectedRow);
+        }
         Err(cp_database::Error::UnknownWrite(_)) => HashMap::new(),
         Err(_) => return Err(Failure::Unavailable),
     };
