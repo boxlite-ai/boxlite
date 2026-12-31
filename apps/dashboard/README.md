@@ -2237,6 +2237,10 @@ The Box page, Boxes inspector and Agent terminal share the same controls.
 On touchscreens, the buttons have 44px targets. At narrow widths the display controls wrap together and connection errors stay readable beside **Reconnect**.
 The eraser clears the display and scrollback while keeping the current line and shell. The down arrow returns to the latest output.
 
+On touchscreens, tap the keyboard icon in a connected terminal to show **Smart keys** below the shell.
+Use **Esc**, **Tab**, **Ctrl+C**, **↑** and **↓** just like their physical keys.
+Tap the icon again to hide the row. It stays open when you rotate or maximize, and starts hidden in each new shell.
+
 On phones, choose **Maximize terminal** to fit the shell above the on-screen keyboard.
 At normal zoom, the maximized terminal follows the browser’s visible viewport as the keyboard opens or closes.
 Pinch zoom stays under browser control.
@@ -2245,7 +2249,9 @@ Keep the display gutters outside the element measured by xterm. Padding that ele
 
 Terminal text size uses the shared themed selector. Changing size refits the existing xterm instance without reconnecting or replacing its buffer. The terminal loads the configured monospace font before applying it; a failed font request keeps a usable fallback and the active shell.
 
-Maximize expands the current terminal in place; Restore returns to its prior layout. Both actions return keyboard focus to the existing terminal so typing continues without an extra click. Covered application controls become inert, and page scrolling is restored when leaving maximized mode or unmounting. Press Ctrl+Shift+F6 inside the terminal to focus the Maximize/Restore button, then Enter to activate it. This shortcut is displayed while maximized; ordinary Escape, Tab and F6 remain available to terminal applications. These viewport controls do not change shell authentication, permission checks, reconnection, or runner lifecycle.
+Maximize expands the current terminal in place. Restore returns to its prior layout. Both actions return keyboard focus to the existing terminal so typing continues without an extra click. Covered application controls become inert, and page scrolling is restored when leaving maximized mode or unmounting.
+
+Press Ctrl+Shift+F6 inside the terminal to focus the Maximize/Restore button, then Enter to activate it. The maximized toolbar shows this shortcut. When space above the keyboard is tight, opening Smart keys hides the hint to leave room for the prompt. The shortcut still works. Ordinary Escape, Tab and F6 remain available to terminal applications. These viewport controls do not change shell authentication, permission checks, reconnection, or runner lifecycle.
 
 ### Stable Box detail views
 

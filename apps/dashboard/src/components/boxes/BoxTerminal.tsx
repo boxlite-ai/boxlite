@@ -6,7 +6,16 @@
 import { isInsufficientBalance } from '@/api/errors'
 import { StatusIndicator } from '@/components/ResourceLayout'
 import { Button } from '@/components/ui/button'
-import { ArrowDownToLine, Eraser, Maximize2, Minimize2, RefreshCw } from '@/components/ui/icon'
+import {
+  ArrowDown,
+  ArrowDownToLine,
+  ArrowUp,
+  Eraser,
+  Keyboard,
+  Maximize2,
+  Minimize2,
+  RefreshCw,
+} from '@/components/ui/icon'
 import { Kbd } from '@/components/ui/kbd'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { useApi } from '@/hooks/useApi'
@@ -30,6 +39,23 @@ const STATUS_LINE: Record<Exclude<Status, 'insufficient-balance'>, string> = {
   'timed-out': 'Connection timed out',
 }
 const FONT_SIZES = [12, 13, 14, 16]
+const SMART_KEYS = [
+  { label: 'Esc', data: '\x1b' },
+  { label: 'Tab', data: '\t' },
+  { label: 'Ctrl+C', data: '\x03' },
+  { label: 'Up arrow', cursor: 'A', icon: ArrowUp },
+  { label: 'Down arrow', cursor: 'B', icon: ArrowDown },
+] as const
+
+function sendSmartKey(terminal: Terminal | null, key: (typeof SMART_KEYS)[number]) {
+  if (!terminal) return
+  if ('cursor' in key) {
+    // Editors can switch cursor modes while the row is open.
+    terminal.input((terminal.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b[') + key.cursor)
+  } else {
+    terminal.input(key.data)
+  }
+}
 
 function statusColor(status: Status) {
   switch (status) {
@@ -124,6 +150,7 @@ export function BoxTerminal({
   const organizationId = selectedOrganization?.id
   const regionRef = useRef<HTMLDivElement>(null)
   const [maximized, setMaximized] = useState(false)
+  const [smartKeysOpen, setSmartKeysOpen] = useState(false)
   const viewportButtonRef = useRef<HTMLButtonElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
   const terminalRef = useRef<Terminal | null>(null)
@@ -165,6 +192,7 @@ export function BoxTerminal({
       openLinks(terminal)
     }
     setStatus('connecting')
+    setSmartKeysOpen(false)
 
     let sentSize = ''
     const sendResize = () => {
@@ -328,6 +356,8 @@ export function BoxTerminal({
     }
   }, [maximized])
 
+  const showSmartKeys = status === 'open' && smartKeysOpen
+
   return (
     <div
       ref={regionRef}
@@ -345,9 +375,10 @@ export function BoxTerminal({
         'flex min-h-0 min-w-0 flex-col overflow-hidden bg-card tracking-normal',
         className,
         maximized ? 'fixed inset-0 z-[55]' : 'rounded-surface border border-border',
+        maximized && showSmartKeys && '[container-type:size]',
       )}
     >
-      <div className="flex max-h-[70%] shrink-0 flex-wrap items-center gap-x-2 gap-y-1 overflow-y-auto border-b border-border px-2 py-1.5 font-sans text-meta text-foreground sm:pl-3">
+      <div className="flex max-h-[70%] shrink-0 flex-wrap items-center gap-x-2 gap-y-1 overflow-y-auto border-b border-border px-2 py-1.5 font-sans text-meta text-foreground [container-type:inline-size] sm:pl-3 [@container(max-height:180px)]:flex-nowrap [@container(max-height:180px)]:py-0">
         {maximized && (
           <span className="max-w-[40vw] truncate font-mono font-semibold" title={boxName ?? boxId}>
             {boxName ?? boxId}
@@ -357,7 +388,10 @@ export function BoxTerminal({
           <StatusIndicator
             role="status"
             color={statusColor(status)}
-            className="min-w-0 [&>span]:whitespace-normal [overflow-wrap:anywhere]"
+            className={cn(
+              'min-w-0 [&>span]:whitespace-normal [overflow-wrap:anywhere]',
+              status === 'open' && '[@media(pointer:coarse)]:[@container(max-width:308px)]:[&>span:last-child]:sr-only',
+            )}
             normalizeLabel={false}
             label={status === 'insufficient-balance' ? balanceMessage : STATUS_LINE[status]}
           />
@@ -375,7 +409,7 @@ export function BoxTerminal({
           )}
         </div>
         {maximized && (
-          <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+          <span className="inline-flex items-center gap-1.5 text-muted-foreground [@container(max-height:180px)]:hidden">
             Toolbar
             <Kbd className="normal-case tracking-normal">Ctrl+Shift+F6</Kbd>
           </span>
@@ -401,7 +435,7 @@ export function BoxTerminal({
               aria-label="Terminal text size"
               title="Terminal text size"
               size="xs"
-              className="w-[4.5rem] gap-1 px-2 text-meta tabular-nums max-[359px]:w-11 max-[359px]:gap-0 max-[359px]:px-1 max-[359px]:[&_.unit]:hidden"
+              className="w-[4.5rem] gap-1 px-2 text-meta tabular-nums [@container(max-width:350px)]:w-11 [@container(max-width:350px)]:gap-0 [@container(max-width:350px)]:px-1 [@container(max-width:350px)]:[&_.unit]:hidden"
             >
               <SelectValue />
             </SelectTrigger>
@@ -445,7 +479,22 @@ export function BoxTerminal({
           >
             <ArrowDownToLine className="size-4" />
           </Button>
-          <span aria-hidden="true" className="mx-1 h-4 w-px bg-border max-[359px]:hidden" />
+          {status === 'open' && (
+            <Button
+              type="button"
+              variant="quiet"
+              size="icon-sm"
+              className="hidden [@media(pointer:coarse)]:inline-flex"
+              aria-label="Smart keys"
+              aria-expanded={smartKeysOpen}
+              title={smartKeysOpen ? 'Hide smart keys' : 'Show smart keys'}
+              onPointerDown={(event) => event.preventDefault()}
+              onClick={() => setSmartKeysOpen((open) => !open)}
+            >
+              <Keyboard />
+            </Button>
+          )}
+          <span aria-hidden="true" className="mx-1 h-4 w-px bg-border [@container(max-width:350px)]:hidden" />
           <Button
             variant="quiet"
             size="icon-sm"
@@ -463,11 +512,33 @@ export function BoxTerminal({
           </Button>
         </div>
       </div>
+      {/* Keep the keys before xterm in tab order because the shell consumes Tab. */}
+      {showSmartKeys && (
+        <div
+          role="group"
+          aria-label="Smart keys"
+          className="order-last hidden shrink-0 grid-cols-5 gap-1 border-t border-border p-1 [@media(pointer:coarse)]:grid [@container(max-height:180px)]:py-0"
+          onPointerDown={(event) => event.preventDefault()}
+        >
+          {SMART_KEYS.map((key) => (
+            <Button
+              key={key.label}
+              type="button"
+              variant="outline"
+              className="h-11 px-0 font-mono text-meta"
+              aria-label={key.label}
+              onClick={() => sendSmartKey(terminalRef.current, key)}
+            >
+              {'icon' in key ? <key.icon /> : key.label}
+            </Button>
+          ))}
+        </div>
+      )}
       <div className="relative min-h-0 flex-1 bg-black">
         {/* FitAddon measures the host's full box, so keep the gutters outside it. */}
         <div
           ref={containerRef}
-          className="absolute inset-2 sm:inset-3 [@media(pointer:coarse)]:[&_.xterm-helper-textarea]:[font-size:1rem]"
+          className="absolute inset-2 sm:inset-3 [@container(max-height:180px)]:inset-y-0 [@media(pointer:coarse)]:[&_.xterm-helper-textarea]:[font-size:1rem]"
         />
       </div>
     </div>
