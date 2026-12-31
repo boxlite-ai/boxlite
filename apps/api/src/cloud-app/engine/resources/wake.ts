@@ -17,9 +17,10 @@ const JOIN_POLL_MS = 250
 
 /** A wake the organization's balance refused; callers answer with the billing error. */
 export type WakeRefusal = 'insufficient_balance'
-export type WakeOutcome = WakeRefusal | 'failed' | 'started'
+/** `starting` is only a joiner's answer: another replica's wake is still pending, to be rechecked next request. */
+export type WakeOutcome = WakeRefusal | 'failed' | 'started' | 'starting'
 
-export type WakeRecord = { at: number; state: WakeOutcome | 'starting'; owner?: string }
+export type WakeRecord = { at: number; state: WakeOutcome; owner?: string }
 export interface WakeStateStore {
   get(boxId: string): Promise<WakeRecord | null>
   set(boxId: string, record: WakeRecord, ttlMs: number, owner?: string): Promise<void>
@@ -111,6 +112,8 @@ export class BoxWaker {
    * written to the env's `system` log and kept for 30 s, and every request in that window is told
    * `failed` instead of "Starting…" forever; after that the next request tries again. A balance
    * refusal is returned to every waiting request instead, and the next request may retry at once.
+   * A wake still running elsewhere after `JOIN_WAIT_MS` is `starting`: its outcome is not this
+   * replica's to know, so it is not remembered and the next request asks the shared state again.
    */
   async wake(boxId: string): Promise<WakeOutcome> {
     const local = this.wakes.get(boxId)
@@ -119,7 +122,8 @@ export class BoxWaker {
     this.wakes.set(boxId, { at: Date.now(), done })
     try {
       const outcome = await done
-      if (outcome === 'insufficient_balance' && this.wakes.get(boxId)?.done === done) this.wakes.delete(boxId)
+      if (outcome !== 'started' && outcome !== 'failed' && this.wakes.get(boxId)?.done === done)
+        this.wakes.delete(boxId)
       return outcome
     } catch (error) {
       if (this.wakes.get(boxId)?.done === done) this.wakes.delete(boxId)
@@ -141,9 +145,10 @@ export class BoxWaker {
         await new Promise((resolve) => setTimeout(resolve, JOIN_POLL_MS))
         live = await this.shared?.get(boxId).catch(this.unavailable)
       }
-      return !live || live.state === 'starting' ? 'started' : live.state
+      // Timed out, or the record vanished (owner's TTL passed, Redis down): pending, not this replica's result.
+      return !live || live.state === 'starting' ? 'starting' : live.state
     }
-    let state: WakeOutcome = 'started'
+    let state: Exclude<WakeOutcome, 'starting'> = 'started'
     try {
       await this.ctx.boxlite.startBox(boxId)
     } catch (err) {

@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto'
 import { billingAdmission } from '../../../box/services/billing-admission'
 import { balanceError } from '../billing'
 /** Forwarding to the env's supervisor gateway: waking a stopped Box, header and cookie filtering both ways, Location rewriting. */
@@ -105,6 +106,7 @@ async function wakeStopped(ctx: Ctx, app: AppRow, env: EnvRow, req: ForwardReque
   if (outcome === 'insufficient_balance') return insufficientBalanceResponse()
   // A wake that failed at once is told now; the next request after 30 s tries again.
   if (outcome === 'failed') return notRunningPage(ctx, app, env, 'wake_failed', req.headers)
+  if (outcome === 'starting') return startingPage(app, env, req.headers)
   return null
 }
 
@@ -136,64 +138,20 @@ const RESPONSE_TIMEOUT_MS = 100_000
 const READY_WINDOW_MS = 4_000
 const READY_RETRY_MS = 400
 
-const STARTUP_BODY_LIMIT = 4096
-const STARTUP_PROBE_MS = 250
-
-/** Inspect only complete, small proxy errors. The original stream still belongs to the caller. */
-export async function startupCode(res: Response): Promise<unknown> {
-  if (Number(res.headers.get('content-length')) > STARTUP_BODY_LIMIT) return undefined
-  const reader = res.clone().body?.getReader()
-  if (!reader) return undefined
-  // Cancellation of one tee branch can wait for the other branch to drain.
-  const cancel = () => {
-    void reader.cancel().catch(() => undefined)
-  }
-  let expired = false
-  const timer = setTimeout(() => {
-    expired = true
-    cancel()
-  }, STARTUP_PROBE_MS)
-  try {
-    const decoder = new TextDecoder('utf-8', { fatal: true })
-    let text = ''
-    let size = 0
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (expired) return undefined
-      if (done) break
-      size += value.byteLength
-      if (size > STARTUP_BODY_LIMIT) {
-        cancel()
-        return undefined
-      }
-      text += decoder.decode(value, { stream: true })
-    }
-    const body = (text + decoder.decode()).trim()
-    if (!body.startsWith('{')) return body
-    const { code, error } = JSON.parse(body)
-    if (error === 'service_unavailable' && res.headers.get('retry-after') === '3') return 'box_starting'
-    return code
-  } catch {
-    cancel()
-    return undefined
-  } finally {
-    clearTimeout(timer)
-  }
-}
-
-/** What the tunnel's own status says: the Box stopped, the app's port not open yet (only its trusted marker says so), or nothing. */
-export async function startupSignal(
-  res: Response,
-  status: string,
-): Promise<'stopped' | 'port_closed' | 'unreachable' | 'none'> {
-  if (res.status === 409 && res.headers.get('X-BoxLite-Error-Code') === 'stopped') return 'stopped'
-  if (res.status !== 502 && res.status !== 503 && res.status !== 504) return 'none'
-  const code = res.status === 503 ? await startupCode(res) : undefined
-  if (code === 'BOX_STOPPED') return 'stopped'
-  if (code === 'box_starting' || code === 'BOX_STARTING') return 'port_closed'
-  // An application's own 503 is its answer, not a startup page.
-  if (res.status === 503 || status === 'running') return 'none'
-  return 'unreachable'
+// The tunnel strips guest error codes. The supervisor proves a refused connection
+// with the forward secret it removes before calling application code, even on HEAD.
+export function startupSignal(
+  code: number,
+  marker: string | null | undefined,
+  proof: string | null | undefined,
+  secret: string,
+): 'stopped' | 'port_closed' | 'none' {
+  if (code === 409 && marker === 'stopped') return 'stopped'
+  if (code !== 503) return 'none'
+  if (marker === 'box_starting') return 'port_closed'
+  if (proof && secret && proof === createHmac('sha256', secret).update('port_closed').digest('hex'))
+    return 'port_closed'
+  return 'none'
 }
 
 /**
@@ -282,8 +240,14 @@ export async function forward(ctx: Ctx, app: AppRow, env: EnvRow, req: ForwardRe
       return badGatewayPage(ctx, app, env, (err as Error).message, req.headers)
     }
     clearTimeout(timer)
-    const signal = await startupSignal(res, status)
-    if (signal === 'none')
+    const signal = startupSignal(
+      res.status,
+      res.headers.get('x-boxlite-error-code'),
+      res.headers.get('x-boxlite-port-closed'),
+      env.forward_secret,
+    )
+    const unreachable = (res.status === 502 || res.status === 504) && status !== 'running'
+    if (signal === 'none' && !unreachable)
       return new Response(req.method === 'HEAD' ? null : res.body, {
         status: res.status,
         statusText: res.statusText,
@@ -300,13 +264,18 @@ export async function forward(ctx: Ctx, app: AppRow, env: EnvRow, req: ForwardRe
       await sleep(READY_RETRY_MS)
       continue
     }
-    if (signal !== 'unreachable' || (await stillBooting())) return startingPage(app, env, req.headers)
+    if (!unreachable || (await stillBooting())) return startingPage(app, env, req.headers)
     return badGatewayPage(ctx, app, env, `${res.status} ${res.statusText}`, req.headers)
   }
 }
 
 /** The platform's own response markers: set by this CP only, never relayed from an application. */
-const FORGED_PLATFORM_HEADERS = new Set(['x-boxlite-starting', 'x-boxlite-error-code', 'x-boxlite-proxy-token'])
+const FORGED_PLATFORM_HEADERS: Record<string, true> = {
+  'x-boxlite-starting': true,
+  'x-boxlite-error-code': true,
+  'x-boxlite-proxy-token': true,
+  'x-boxlite-port-closed': true,
+}
 
 function responseHeaders(res: Response, boxUrl: string, appUrl: string): Headers {
   const out = new Headers()
@@ -314,7 +283,7 @@ function responseHeaders(res: Response, boxUrl: string, appUrl: string): Headers
     const key = k.toLowerCase()
     // fetch() already decoded the body, so the upstream encoding/length no longer apply.
     if (HOP_BY_HOP.has(key) || key === 'content-encoding' || key === 'set-cookie') return
-    if (FORGED_PLATFORM_HEADERS.has(key)) return
+    if (FORGED_PLATFORM_HEADERS[key] === true) return
     if (key === 'location') out.set('location', rewriteLocation(v, boxUrl, appUrl))
     else out.set(k, v)
   })

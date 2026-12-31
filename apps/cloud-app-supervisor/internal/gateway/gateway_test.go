@@ -1,6 +1,9 @@
 package gateway
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -165,6 +168,11 @@ func TestProxyBackendDown(t *testing.T) {
 	rec, body := do(t, g, http.MethodGet, "/", "", auth())
 	if rec.Code != http.StatusServiceUnavailable || body["error"] != "service_unavailable" || rec.Header().Get("Retry-After") != "3" {
 		t.Fatalf("backend refusing connections should be 503 + Retry-After: %d %v %s", rec.Code, rec.Header(), rec.Body.String())
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte("port_closed"))
+	if rec.Header().Get("X-BoxLite-Port-Closed") != hex.EncodeToString(mac.Sum(nil)) {
+		t.Fatal("missing supervisor proof for refused port")
 	}
 }
 

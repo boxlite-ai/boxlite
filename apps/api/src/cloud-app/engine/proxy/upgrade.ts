@@ -2,7 +2,7 @@
 import type { IncomingMessage } from 'node:http'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
-import { Readable, type Duplex } from 'node:stream'
+import type { Duplex } from 'node:stream'
 import type { Ctx } from '../ctx'
 import { identityFor } from '../enduser/app-origin'
 import { normalisePath } from '../enduser/paths'
@@ -127,12 +127,12 @@ export async function handleUpgrade(
     try {
       if (code === 403 && res.headers['x-boxlite-error-code'] === INSUFFICIENT_BALANCE_CODE) return rejectBalance()
       if (![409, 502, 503, 504].includes(code)) return reject(code, res.statusMessage ?? 'Bad Gateway')
-      const body = code === 503 ? (Readable.toWeb(res) as ReadableStream<Uint8Array>) : null
-      const headers = new Headers()
-      for (const name of ['x-boxlite-error-code', 'retry-after', 'content-length']) {
-        if (res.headers[name]) headers.set(name, String(res.headers[name]))
-      }
-      const signal = await startupSignal(new Response(body, { status: code, headers }), status)
+      const signal = startupSignal(
+        code,
+        res.headers['x-boxlite-error-code']?.toString(),
+        res.headers['x-boxlite-port-closed']?.toString(),
+        env.forward_secret,
+      )
       if (signal === 'stopped') {
         const outcome = await ctx.resources.wake(boxId)
         if (outcome === 'insufficient_balance') return rejectBalance()

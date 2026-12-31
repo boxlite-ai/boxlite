@@ -136,6 +136,28 @@ describe('Box sleep, wake and observation', () => {
     await jest.advanceTimersByTimeAsync(250)
     expect(await joining).toBe('started')
     expect(b.startBox).not.toHaveBeenCalled()
+    // Still starting after the join wait: pending, not cached, so the owner's later failure is seen.
+    jest.advanceTimersByTime(30_000)
+    records.set('box', { record: { at: Date.now(), state: 'starting' }, ttl: 30_000 })
+    const waiting = b.resources.wake('box')
+    await jest.advanceTimersByTimeAsync(10_500)
+    expect(await waiting).toBe('starting')
+    expect(await b.resources.recentlyWoken('box')).toBe(false)
+    expect(b.startBox).not.toHaveBeenCalled()
+    records.set('box', { record: { at: Date.now(), state: 'failed' }, ttl: 30_000 })
+    expect(await b.resources.wake('box')).toBe('failed')
+    expect(await b.resources.recentlyWoken('box')).toBe(false)
+    // A vanished record is pending too; the next request wakes the Box itself.
+    jest.advanceTimersByTime(30_000)
+    records.set('box', { record: { at: Date.now(), state: 'starting' }, ttl: 30_000 })
+    const orphan = b.resources.wake('box')
+    await jest.advanceTimersByTimeAsync(250)
+    records.delete('box')
+    await jest.advanceTimersByTimeAsync(250)
+    expect(await orphan).toBe('starting')
+    expect(await b.resources.wake('box')).toBe('started')
+    expect(b.startBox).toHaveBeenCalledTimes(1)
+    expect(await b.resources.recentlyWoken('box')).toBe(true)
     // Redis down: the process-local wake still happens and is reported as unavailable once.
     const down = make()
     const broken: WakeStateStore = {

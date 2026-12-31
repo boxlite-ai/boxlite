@@ -10,6 +10,9 @@ import { handleUpgrade } from './upgrade'
 import type { Ctx } from '../ctx'
 import type { AppRow, EnvRow } from '../db'
 
+const proof = createHmac('sha256', 'gateway').update('port_closed').digest('hex')
+const stoppedResponse = () => new Response(null, { status: 409, headers: { 'x-boxlite-error-code': 'stopped' } })
+
 function site() {
   const app = { id: 'app-one', name: 'one', org_id: 'org-one' } as AppRow
   const env = {
@@ -110,7 +113,7 @@ describe('App origin gateway', () => {
     const { request, resources } = site()
     jest.spyOn(globalThis, 'fetch').mockImplementationOnce(async () => {
       billingAdmission.replace(['org-one'])
-      return new Response('BOX_STOPPED', { status: 503 })
+      return stoppedResponse()
     })
     const response = await request()
     expect(response.status).toBe(403)
@@ -147,7 +150,7 @@ describe('App origin gateway', () => {
     expect(stopped.status).toBe(403)
     expect(await stopped.json()).toMatchObject({ error: { code: 'insufficient_balance' } })
     resources.boxStatus.mockResolvedValue('running')
-    jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('BOX_STOPPED', { status: 503 }))
+    jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(stoppedResponse())
     const reported = await request()
     expect(reported.status).toBe(403)
     expect(await reported.json()).toMatchObject({ error: { code: 'insufficient_balance' } })
@@ -180,10 +183,9 @@ describe('App origin gateway', () => {
     const stream = new TransformStream<Uint8Array, Uint8Array>()
     const writer = stream.writable.getWriter()
     jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(stream.readable, { status: 503 }))
-    const pending = request()
-    await writer.write(new TextEncoder().encode('BOX_STOPPED'))
-    const response = await pending
+    const response = await request()
     const bytes = response.arrayBuffer()
+    await writer.write(new TextEncoder().encode('BOX_STOPPED'))
     await writer.write(new Uint8Array([0x80]))
     await writer.close()
     expect(new Uint8Array(await bytes)).toEqual(new Uint8Array([...new TextEncoder().encode('BOX_STOPPED'), 0x80]))
@@ -201,22 +203,48 @@ describe('App origin gateway', () => {
     jest
       .spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(
-        Response.json({ error: 'service_unavailable' }, { status: 503, headers: { 'Retry-After': '3' } }),
+        new Response(null, { status: 503, headers: { 'x-boxlite-port-closed': proof, 'Retry-After': '3' } }),
       )
     expect(await (await request({ readyMs: 0 })).json()).toMatchObject({ error: { code: 'starting' } })
     expect(resources.wake).not.toHaveBeenCalled()
   })
 
-  it.each(['box_starting', 'BOX_STARTING'])('shows startup without waking again on proxy %s', async (code) => {
+  it.each([{ code: 'BOX_STOPPED' }, { code: 'box_starting' }, { error: 'service_unavailable' }])(
+    'preserves app 503 %j despite a retry hint',
+    async (body) => {
+      const { request, resources } = site()
+      const upstream = jest
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(
+          Response.json(body, { status: 503, headers: { 'retry-after': '3', 'x-boxlite-port-closed': 'forged' } }),
+        )
+      const response = await request()
+      expect(await response.json()).toEqual(body)
+      expect(response.headers.has('x-boxlite-port-closed')).toBe(false)
+      expect(resources.wake).not.toHaveBeenCalled()
+      expect(upstream).toHaveBeenCalledTimes(1)
+    },
+  )
+  it('recognizes a tunnel readiness marker on HEAD without a response body', async () => {
     const { request, resources } = site()
-    jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ code }, { status: 503 }))
-    expect(await (await request({ readyMs: 0 })).json()).toMatchObject({ error: { code: 'starting' } })
+    jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(null, { status: 503, headers: { 'x-boxlite-error-code': 'box_starting' } }))
+    expect((await request({ method: 'HEAD', readyMs: 0 })).headers.get('x-boxlite-starting')).toBe('1')
     expect(resources.wake).not.toHaveBeenCalled()
+  })
+  it('keeps a pending join from reaching the application', async () => {
+    const { request, resources } = site()
+    resources.boxStatus.mockResolvedValue('stopped')
+    resources.wake.mockResolvedValue('starting')
+    const upstream = jest.spyOn(globalThis, 'fetch')
+    expect((await request()).headers.get('x-boxlite-starting')).toBe('1')
+    expect(upstream).not.toHaveBeenCalled()
   })
   it('distinguishes wake-up responses, an App-provided 503, a gateway failure and a timeout', async () => {
     const { request, resources } = site()
     const upstream = jest.spyOn(globalThis, 'fetch')
-    upstream.mockResolvedValueOnce(new Response('BOX_STOPPED', { status: 503 }))
+    upstream.mockResolvedValueOnce(stoppedResponse())
     expect(await (await request({ readyMs: 0 })).json()).toMatchObject({ error: { code: 'starting' } })
     expect(resources.wake).toHaveBeenCalled()
     upstream.mockResolvedValueOnce(new Response('maintenance', { status: 503 }))
@@ -239,7 +267,7 @@ describe('App origin gateway', () => {
       .spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(new Response('bad gateway', { status: 502 }))
       .mockResolvedValueOnce(
-        Response.json({ error: 'service_unavailable' }, { status: 503, headers: { 'Retry-After': '3' } }),
+        new Response(null, { status: 503, headers: { 'x-boxlite-port-closed': proof, 'Retry-After': '3' } }),
       )
       .mockResolvedValueOnce(new Response('<h1>app</h1>', { status: 200 }))
     const pending = request()
@@ -288,7 +316,7 @@ describe('App origin gateway', () => {
     const { request } = site()
     const upstream = jest
       .spyOn(globalThis, 'fetch')
-      .mockResolvedValue(Response.json({ code: 'box_starting' }, { status: 503 }))
+      .mockResolvedValue(new Response(null, { status: 503, headers: { 'x-boxlite-error-code': 'box_starting' } }))
     expect((await request({ method })).headers.get('retry-after')).toBe('3')
     expect(upstream).toHaveBeenCalledTimes(1)
   })
@@ -417,7 +445,12 @@ describe('App origin gateway', () => {
       expect([status, headers['retry-after'], headers['x-boxlite-starting']]).toEqual([503, undefined, undefined])
       // The gateway's own startup marker and a 502 right after a wake both ask for a retry in 3 s.
       const marker = JSON.stringify({ error: 'service_unavailable' })
-      reply('503 Service Unavailable', 'Retry-After: 3\r\nContent-Type: application/json\r\n', marker)
+      resources.wake.mockClear()
+      reply('503 Service Unavailable', 'Retry-After: 3\r\n', '{"code":"BOX_STOPPED"}')
+      ;[status, headers] = await answer()
+      expect([status, headers['x-boxlite-starting']]).toEqual([503, undefined])
+      expect(resources.wake).not.toHaveBeenCalled()
+      reply('503 Service Unavailable', `Retry-After: 3\r\nX-BoxLite-Port-Closed: ${proof}\r\n`, marker)
       ;[status, headers, body] = await answer()
       expect([status, headers['retry-after'], headers['x-boxlite-starting']]).toEqual([503, '3', '1'])
       expect(body).toMatchObject({ error: { code: 'starting' } })

@@ -441,6 +441,9 @@ func TestPreviewRequestPastWakeBudgetAsksClientToRetry(t *testing.T) {
 	response := previewGet(t, newWakeTestProxy(t, runner, api))
 
 	assertErrorResponse(t, response, http.StatusServiceUnavailable, "box_starting")
+	if got := response.Header.Get("X-BoxLite-Error-Code"); got != "box_starting" {
+		t.Fatalf("missing tunnel readiness marker: %q", got)
+	}
 	if got := response.Header.Get("Retry-After"); got != boxStartingRetryAfter {
 		t.Fatalf("Retry-After = %q, want %q", got, boxStartingRetryAfter)
 	}
