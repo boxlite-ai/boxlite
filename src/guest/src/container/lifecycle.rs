@@ -123,7 +123,7 @@ impl Container {
         // Auto-idmap: remap volume UIDs when host owner differs from container user.
         // Uses a full-range swap mapping so all UIDs remain valid (no overflow).
         for mount in &user_mounts {
-            if mount.read_only || mount.added || mount.owner_uid == uid {
+            if mount.read_only || mount.added || (mount.owner_uid, mount.owner_gid) == (uid, gid) {
                 continue;
             }
             let uid_mappings =
@@ -210,7 +210,7 @@ impl Container {
                 env: env_map,
                 user: (uid, gid),
                 mount_destinations,
-                attacher: Arc::default(),
+                attacher: Arc::new(tokio::sync::RwLock::new(Attacher::for_user(uid, gid))),
                 capabilities,
                 stdio,
                 #[cfg(test)]

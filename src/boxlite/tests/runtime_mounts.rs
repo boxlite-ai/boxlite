@@ -238,6 +238,34 @@ async fn wait_for_mount(bx: &LiteBox, target: &str, state: Option<MountState>) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 #[ignore = "requires native runtime, KVM and VMM_KERNEL"]
+async fn writable_runtime_mount_maps_container_user() {
+    use std::os::unix::fs::MetadataExt;
+
+    scenario(async |lab| {
+        let data = source("original");
+        let owner = data.path().metadata().unwrap();
+        let uid = if owner.uid() == 1234 { 1235 } else { 1234 };
+        let gid = if owner.gid() == 1234 { 1235 } else { 1234 };
+        let bx = lab
+            .create(BoxOptions {
+                user: Some(format!("{uid}:{gid}")),
+                cmd: Some(vec!["sleep".into(), "300".into()]),
+                ..options()
+            })
+            .await;
+        bx.start().await.unwrap();
+        bx.mount()
+            .add(request(data.path(), "/work", false))
+            .await
+            .unwrap();
+        demand(&bx, "printf guest > /work/new").await;
+        assert_eq!(std::fs::read(data.path().join("new")).unwrap(), b"guest");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "requires native runtime, KVM and VMM_KERNEL"]
 async fn live_mounts_keep_lazy_references_and_support_remount() {
     scenario(async |lab| {
         let (data, replacement) = (source("original"), source("replacement"));

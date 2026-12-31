@@ -35,9 +35,13 @@ confirmed again once the mount changed; a failure then leaves the outcome
 unknown, so the agent reports `INTERNAL` and retains the record. Legacy share
 delivery is read-only.
 
-The agent clones the export with `open_tree`, applies recursive read-only flags
-when requested, and moves the clone into the running container's mount namespace
-with `move_mount`. It refuses destinations containing entries and walks every
+The agent clones the export with `open_tree`. For a writable runtime mount,
+it maps the clone's owner UID and GID to the container user before `move_mount`.
+If only the group differs, the UID stays unchanged. If the kernel cannot apply
+a required mapping, the mount fails before the container sees it. Read-only
+mounts keep their original ownership and enforce read-only access recursively.
+
+The agent refuses destinations containing entries and walks every
 component without following symlinks. Guest writable mode does not override the
 host export's permission policy. A retry must match the incarnation's source,
 mode, destination, and actual mounted tree.
