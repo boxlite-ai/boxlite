@@ -47,20 +47,20 @@ describe('OrganizationBoxLimitsService cache', () => {
     return contents
   }
 
-  it('shares successful grants across resolver instances without renewing their 30-second lifetime', async () => {
+  it('shares successful grants across resolver instances without renewing their three-hour lifetime', async () => {
     jest.useFakeTimers()
     shareCache()
     const startedAt = Date.now()
     expect(await service.resolve(organization)).toEqual(subscribed)
-    jest.setSystemTime(startedAt + 25_000)
+    jest.setSystemTime(startedAt + 10_799_999)
     expect(await createService().resolve(organization)).toEqual(subscribed)
     expect(get).toHaveBeenCalledTimes(1)
     expect(redis.set).toHaveBeenCalledTimes(1)
     expect(redis.set).toHaveBeenCalledWith(
       'commerce:box-resource-limits:v1:org%2F1',
-      JSON.stringify({ limits: subscribed, expiresAt: startedAt + 30_000 }),
+      JSON.stringify({ limits: subscribed, expiresAt: startedAt + 10_800_000 }),
       'EX',
-      30,
+      10_800,
     )
     expect(jest.getTimerCount()).toBe(0)
   })
@@ -121,10 +121,10 @@ describe('OrganizationBoxLimitsService cache', () => {
     shareCache()
     expect(await service.resolve(organization)).toEqual(subscribed)
     get.mockResolvedValue({ data: { plan: { perBoxLimits: baseline } } })
-    await jest.advanceTimersByTimeAsync(30_000)
+    await jest.advanceTimersByTimeAsync(10_800_000)
     expect(await service.resolve(organization)).toEqual(baseline)
     get.mockResolvedValue({ data: { plan: { perBoxLimits: subscribed } } })
-    await jest.advanceTimersByTimeAsync(30_000)
+    await jest.advanceTimersByTimeAsync(10_800_000)
     expect(await service.resolve(organization)).toEqual(subscribed)
     expect(get).toHaveBeenCalledTimes(3)
     expect(redis.set).toHaveBeenCalledTimes(3)
@@ -190,7 +190,7 @@ describe('OrganizationBoxLimitsService cache', () => {
     await jest.advanceTimersByTimeAsync(1_000)
     expect(await pending).toEqual(subscribed)
     expect(redis.set).toHaveBeenCalledTimes(1)
-    await jest.advanceTimersByTimeAsync(30_000)
+    await jest.advanceTimersByTimeAsync(10_800_000)
     finishWrite()
     get.mockResolvedValue({ data: {} })
     expect(await service.resolve(organization)).toEqual(baseline)
@@ -235,7 +235,7 @@ describe('OrganizationBoxLimitsService cache', () => {
     expect(redis.get).toHaveBeenCalledTimes(1)
 
     // The promotion inherited the record's remaining window instead of
-    // opening a fresh 30-second one: when the record expires at +29s the
+    // opening a fresh three-hour one: when the record expires at +29s the
     // local entry dies with it, and the next resolve reads the expired
     // record (a miss) and asks Commerce again.
     get.mockResolvedValue({ data: { plan: { perBoxLimits: subscribed } } })
@@ -246,7 +246,7 @@ describe('OrganizationBoxLimitsService cache', () => {
 
     // The Commerce answer opened a window of its own and serves the reads
     // inside it without another Commerce call.
-    jest.setSystemTime(startedAt + 30_000)
+    jest.setSystemTime(startedAt + 10_800_000)
     expect(await service.resolve(organization)).toEqual(subscribed)
     expect(get).toHaveBeenCalledTimes(1)
   })
