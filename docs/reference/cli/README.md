@@ -847,7 +847,9 @@ format, or `null` if the start time has not been recorded or is unavailable
 over REST. `State.LastActivityAt` is when the box was last active in RFC 3339
 format — the clock AutoStop measures idleness against — or `null` for a local
 box, which records no activity. `Network.Outbound` and `Network.Inbound` each
-carry `Mode` (`enabled` or `disabled`) and `AllowNet`; `Network` is `null` when
+carry `Mode` (`enabled` or `disabled`) and `AllowNet`. When present,
+`Network.Outbound.DenyNet` lists exclusions that override allows.
+`Network` is `null` when
 the runtime does not know the policy, such as a REST server that predates it.
 `Vmm` reports the box's VMM (`libkrun` or `native`) for local boxes, or `null`
 for REST boxes.
@@ -968,7 +970,7 @@ Display resource usage statistics for a box.
 
 ```text
 boxlite network inbound BOX MODE
-boxlite network outbound BOX MODE [--allow-net RULE]...
+boxlite network outbound BOX MODE [--allow-net RULE]... [--deny-net RULE]... [--clear-deny-net]
 ```
 
 `BOX` is an ID or name; `MODE` is required and accepts `enabled` or `disabled`.
@@ -977,16 +979,21 @@ Each invocation replaces the selected direction. `inbound` accepts no allowlist.
 ```bash
 boxlite network inbound mybox enabled
 boxlite network outbound mybox enabled --allow-net '*.example.com' --allow-net 10.0.0.0/8
-boxlite network outbound mybox enabled  # default empty list: unrestricted
+boxlite network outbound mybox enabled --deny-net 'private.example.com:443'
+boxlite network outbound mybox enabled --clear-deny-net
 boxlite network outbound mybox disabled
 boxlite inspect mybox
 ```
 
-`--allow-net` takes one hostname, wildcard hostname, IPv4 address or CIDR.
-Repeat it for multiple rules; comma-separated values and empty rules such as
-`''` are invalid, as they are at create. Omit `--allow-net` for the default
-empty list, which removes restrictions when enabled. Disabled mode accepts no
-`--allow-net`. No previous allowlist is retained or restored.
+Repeat `--allow-net` and `--deny-net` for individual hostnames, wildcard subdomains, IP addresses or CIDRs with optional ports.
+
+Both the `--deny-net` and `--clear-deny-net` examples omit `--allow-net`, so each empties the allowlist.
+Repeat every grant you want to keep, including when clearing denials.
+Disabled mode rejects a nonempty allowlist.
+
+Supply the denials you want to keep or use `--clear-deny-net` to remove them all.
+Combining the clear flag with `--deny-net` is invalid.
+Omitting both can fail when saved or live denials exist.
 
 Outbound updates require a running box with an existing NIC. Local inbound
 updates are unsupported; cloud inbound uses the proxy's existing visibility
@@ -1239,7 +1246,7 @@ run, so while `events` streams, other commands on that home fail until it ends.
 For example, `boxlite agent create dev --agent opencode` selects implementation
 `opencode` inside Box `dev`. Other commands use `--agent ID` for a created instance.
 
-Mutations never infer an active turn. `inspect --view state|config|capabilities|requests` selects an agent-only
+Mutations never infer an active turn. `inspect --view state|config|capabilities|requests|models` selects an agent-only
 read and cannot be combined with `--turn`.
 
 `state` asks the agent now; omission reads the
@@ -1251,11 +1258,11 @@ The optional flags are grouped by operation:
 | Group | Commands | Flags |
 |---|---|---|
 | `AgentCreateOptions` | `create` | `--cwd PATH`, `--agent-config JSON`, `--idempotency-key KEY` |
-| `AgentSendOptions` | `send` | `--mode queue\|reject` (default `queue`), `--data JSON`, `--idempotency-key KEY` |
+| `AgentSendOptions` | `send` | `--mode queue\|reject` (default `queue`), `--data JSON`, `--idempotency-key KEY`, `--model ID`, `--reasoning LEVEL` ([rules](../agents.md#models-and-effort)) |
 | `AgentControlOptions` | close, respond, steer, interrupt | `--idempotency-key KEY` |
 | `AgentWaitOptions` | `wait` | `--timeout-seconds SECONDS` (nonnegative whole seconds; omitted means no deadline) |
 | `AgentEventsOptions` | `events` | `--after CURSOR` |
-| `AgentInspectOptions` | `inspect` | `--view state\|config\|capabilities\|requests` |
+| `AgentInspectOptions` | `inspect` | `--view state\|config\|capabilities\|requests\|models` |
 | `AgentPageOptions` | `ls`, `items` | `--page-size COUNT` (1 to 100, default 50), `--page-token TOKEN` |
 
 `--agent-config` is distinct from the global runtime `--config FILE`. Config,
@@ -1272,7 +1279,7 @@ Output is JSON on stdout, in the
 | `create` | `{"id":"ses_…"}`, the ID later commands pass as `--agent` | 0 |
 | `send`, `respond`, `inspect --turn` | Turn snapshot | 0 |
 | `inspect` | Agent snapshot | 0 |
-| `inspect --view state\|config\|capabilities\|requests` | Agent snapshot, config, capabilities, request array | 0 |
+| `inspect --view state\|config\|capabilities\|requests\|models` | Agent snapshot, config, capabilities, request array, models | 0 |
 | `ls`, `items` | One agent page or item page; pass `next_page_token` as `--page-token` for the next | 0 |
 | `wait` | Result, including for `failed` and `cancelled` turns; branch on its `status` | 0; 1 when `--timeout-seconds` expires or the turn is `unknown`, which never interrupts it |
 | `steer` | Steering receipt | 0 |
@@ -1560,7 +1567,8 @@ Used by `run` and `create` (defined in `src/cli/src/cli.rs`).
 | Flag | Description |
 |------|-------------|
 | `--network <enabled\|disabled>` | Outbound mode; default `enabled`. Disabled mode creates no network interface. |
-| `--allow-net HOST` | Restrict TCP/UDP egress to exact hosts, `*.example.com`, IPv4 addresses, or IPv4 CIDRs. Repeatable, implies enabled networking, and conflicts with `--network disabled`. Hostname-only rules deny UDP. [Bound secrets](#boxlite-secret) also grant HTTPS access on port 443. |
+| `--allow-net RULE` | Allow a hostname, wildcard subdomain, IP or CIDR with an optional port. Repeat for multiple destinations. Requires enabled networking. |
+| `--deny-net RULE` | Deny a destination even when allowed. Name denials also block UDP and unnamed TCP on matching ports. Repeat for multiple rules. |
 | `--inbound <enabled\|disabled>` | Inbound mode; default `disabled` (services exposed by the box are unreachable from outside). |
 | `--net-tx-kbps KBPS` | Cap what the box sends (guest to internet), in kilobits/sec. `0` or unset leaves it uncapped. |
 | `--net-rx-kbps KBPS` | Cap what reaches the box (internet to guest), in kilobits/sec. `0` or unset leaves it uncapped. |

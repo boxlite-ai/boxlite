@@ -66,6 +66,60 @@ without calling `fsync`, so box startup does not wait for a disk flush. The OS
 page cache retains completed writes across an application crash, but a host crash
 or power loss before writeback can lose the new header.
 
+## Application snapshot COW chains
+
+Boxes fast-restored from an application snapshot template (see
+[Native VMM engine](../guides/native-vmm.md#application-level-snapshot-fast-create))
+use a three-layer copy-on-write chain for the container root disk (`vda`):
+
+```text
+boxes/{box-id}/disks/disk.qcow2                     # Per-box writable COW layer
+  └─▶ app-snapshots/roots/{key}-{gen_uuid}/root.qcow2 # Immutable generation layer (mode 0400, 0700 dir)
+        └─▶ images/disk-images/{base}.ext4          # Shared immutable image ext4 base
+```
+
+- The immutable intermediate layer `app-snapshots/roots/{key}-{gen_uuid}/root.qcow2`
+  is captured and published only by lazy template pre-warming on the runtime's
+  first `create()` / `get_or_create()` call, configured via
+  `BOXLITE_APP_SNAPSHOTS` (see
+  [Configuration](../reference/configuration.md#boxlite_app_snapshots)). After a
+  temporary builder box completes cold
+  boot and any configured `warmup_cmd` succeeds, BoxLite resets the guest
+  session (20 ms drain) and runs `pause -> save -> copy disk.qcow2 -> resume`
+  (copying the builder's `disk.qcow2` to a staging file in the builder's temp
+  directory while paused), publishing `root.qcow2`, `state`, and `memory` into
+  an exclusive `roots/{key}-{gen_uuid}/` directory only after a successful
+  resume and then stopping and removing the temporary builder box (torn down on
+  both success and failure paths). The published layer therefore captures both
+  container startup and `warmup_cmd` writes.
+- Each restored box writes only to its own `disks/disk.qcow2`; the immutable
+  generation directory referenced by `meta.json`'s `generation_dir` contains
+  `root.qcow2`, `state`, and `memory` (all mode `0400` inside a `0700`
+  directory under `roots/`). Giving each generation its own `0700` directory
+  ensures jailed `bwrap --ro-bind` of the backing file's parent directory
+  exposes only that single generation, never other templates or generations.
+  Private template directories (`mode & 0o077 == 0`, created as `0700`) and
+  files (`0400`) must be non-symlink entries and, on Unix, owned by the current
+  effective UID (`uid == geteuid()`); this check never applies to shared parent
+  directories such as `/tmp`.
+- Replacing a corrupted `app-snapshots/{key}/` directory only atomically
+  switches `{key}/meta.json` to a new generation, and changing `warmup_cmd`
+  produces a new key directory. Neither operation modifies or deletes older
+  generation directories (`roots/{key}-{gen_uuid}/`), so concurrent restores
+  cannot tear across generations and existing stopped boxes keep their recorded
+  backing file intact and continue to restart safely.
+- Diskless native application-snapshot boxes boot from the built-in initramfs
+  embedded in `boxlite-shim` with no `/dev/vdb` guest rootfs disk; when a
+  template metadata record carries optional `guest_rootfs_path` /
+  `guest_rootfs_bytes`, restore validation verifies that file exists with the
+  recorded byte length.
+- Because stopped restored boxes keep their
+  `app-snapshots/roots/{key}-{gen_uuid}/root.qcow2` file as their backing
+  layer, remove those boxes before deleting the template root or its `roots/`
+  directory. See
+  [File formats](../reference/file-formats.md#application-snapshot-templates)
+  for the template layout.
+
 ## Online disk snapshots
 
 A local libkrun box can take a snapshot of its managed ext4 container disk while it runs.
@@ -107,13 +161,22 @@ named `manifest.json` (read and write limit: `1 MiB`). Import preflights the
 manifest before creating a temporary extraction directory and rejects duplicate
 `manifest.json` entries, non-file members, and path traversal.
 
-BoxLite separates disk-only archives and full memory checkpoint archives into
-two independent formats and version namespaces:
+Disk and full memory archives use independent version numbers.
+Full checkpoints preserve the saved outbound rules in `box_options`.
+Older readers may ignore `deny_net` and allow traffic the saved policy would deny.
+
+Disabling outbound traffic on a running Box keeps its network device
+attached. A full checkpoint records this block separately in
+`memory_checkpoint.outbound_disabled`.
+
+Tagged disk manifests omit top-level `"version"`, so readers that require
+it reject these archives. Bare `"version": 8` remains reserved for a full
+checkpoint draft. Any `"memory_checkpoint"` field on a tagged disk manifest,
+including `null`, is a format error.
 
 1. **Disk-only archives** (`LiteBox::export(ExportOptions::default(), ...)` and disk checkpoints):
-   - Versions `1`–`7` use a top-level integer `"version": 1..=7`. Export
-     automatically selects the minimum version required by the box configuration
-     (`3`–`7`).
+   - Versions `1`–`7` use a top-level integer `"version": 1..=7`. For ordinary
+     policies, export selects a version from `3` through `7` based on the box configuration.
 
      | Version | Key format / feature |
      |---------|----------------------|
@@ -130,13 +193,9 @@ two independent formats and version namespaces:
      original ceiling even if it was implicit. Older readers can ignore
      `max_cpus` and lose that ceiling when they re-export the box.
 
-   - Future disk-only versions (`>= 8`) use `"format": "disk"` and
-     `"format_version": <n>` without top-level `"version"` or
-     `"memory_checkpoint"`, so older importers fail closed due to the missing
-     required `"version"` field and disk-only evolution stays decoupled from full
-     memory checkpoints. Any `"memory_checkpoint"` field on a `"format": "disk"`
-     manifest (including `null`) is rejected as a format error. The current
-     build supports disk-only archives through version `7`.
+   - Extended outbound policies use `"format": "disk"` and `"format_version": 8`.
+     Export writes both lists for enabled networking, including an empty deny list
+     for new port or IPv6 rules. Import requires complete network options.
 
 2. **Full memory checkpoint archives** (`ExportOptions::full()` / `include_memory: true`):
    - Use `"format": "full"` and `"format_version": 1`
@@ -259,7 +318,8 @@ two independent formats and version namespaces:
 
 - **`<= v0.15.0`:** Extracts the full archive payload into a temporary directory before reading `manifest.json`; `"format": "full"` (`full/1`) and `"format": "disk"` (`>= 8`) still fail closed due to the missing required `"version"` field, but only after consuming temporary disk space to extract the payload.
 - **`v0.16.0`–`v0.16.3` (`#3104`):** Earliest importers to skip payload extraction on unsupported manifests—creates a `TempDir` and extracts the leading `manifest.json`, then validates immediately and fails on missing `"version"` without extracting trailing `disk.qcow2`, `state`, `memory`, or `guest-rootfs.ext4` (`v0.16.3` tag is commit `73c5adc195`, which precedes `#3368`).
-- **Post-`v0.16.3` `main` (starting at commit `cef3f950a` / `#3368`, until a release tag includes it):** Preflights the leading `manifest.json` in memory before creating a `TempDir` or writing `manifest.json` to disk, rejecting `"format": "full"` and `"format": "disk"` (`>= 8`) with zero temporary disk usage during local extraction (REST upload endpoints still buffer the incoming HTTP upload to a temporary file before invoking the importer).
+- **Importers from #3368 (`cef3f950a`) before tagged disk support** preflight the manifest in memory. They reject full and tagged disk archives before creating a temporary directory or writing files.
+- **Importers with extended outbound support** accept tagged disk version 8 and untagged versions 1–7. Disk-only imports reject full archives and bare version 8 during preflight. REST upload endpoints buffer the upload in a temporary file before calling the importer.
 
 ## File copy conflicts
 

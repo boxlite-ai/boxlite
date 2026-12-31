@@ -233,6 +233,10 @@ When `pathPrefix` is unset, the client builds URLs without the
 segment (`/v1/boxes/…`) — the canonical shape for single-tenant
 deployments such as the local `boxlite serve` reference server.
 
+The runtime pools its own connections to the server. Code that calls the REST API
+with its own HTTP client instead should pool HTTP/2 sessions rather than open a
+connection per request; see [Client transport](../../docs/reference/README.md#client-transport).
+
 The CLI captures `Principal.path_prefix` at login and caches it
 under the active profile, so subsequent `boxlite` commands route
 correctly without an extra flag.
@@ -306,6 +310,7 @@ const box = new SimpleBox({
     outbound: {
       mode: 'enabled',
       allowNet: ['api.openai.com'],
+      denyNet: ['api.openai.com:80'], // Denials win. Pass [] on update to clear.
     },
     inbound: {
       mode: 'disabled',

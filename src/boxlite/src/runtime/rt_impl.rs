@@ -7,6 +7,7 @@ use crate::litebox::{BoxManager, LiteBox, LocalSnapshotBackend, SharedBoxImpl};
 use crate::lock::{LockGuard, LockManager, Locker};
 use crate::metrics::{RuntimeMetrics, RuntimeMetricsStorage};
 use crate::rootfs::guest::{GuestRootfs, GuestRootfsManager};
+use crate::runtime::app_snapshot::AppSnapshotConfig;
 use crate::runtime::id::{BoxID, BoxIDMint};
 use crate::runtime::layout::{BoxFilesystemLayout, FilesystemLayout, FsLayoutConfig};
 use crate::runtime::lock::RuntimeLock;
@@ -131,6 +132,36 @@ pub(crate) fn clear_aborted_checkpoint(box_id: &BoxID, checkpoint_dir: &std::pat
             path = %checkpoint_dir.display(),
             error = %e,
             "Failed to remove staged checkpoint directory during recovery"
+        );
+    }
+}
+
+/// Settle an uncommitted app-snapshot restore (never committed `Running + started_at`)
+/// as `Failed` with cleared launch provenance so `BoxBuilder::resolve_init_flags`
+/// never reuses an uncommitted template COW disk.
+fn settle_uncommitted_app_restore_failed(state: &mut BoxState, reason: &str) {
+    state.set_pid(None);
+    state.started_at = None;
+    state.pending_memory_restore = false;
+    state.pending_memory_restore_guest_rootfs = None;
+    state.pending_app_restore = false;
+    state.container_id = None;
+    state.rootfs_initialized = Some(false);
+    state.resolved_image = None;
+    state.mark_failed(reason);
+}
+
+/// Best-effort removal of an uncommitted app-snapshot COW disk after DB state is persisted.
+fn remove_uncommitted_app_restore_disk(box_id: &BoxID, box_layout: &BoxFilesystemLayout) {
+    let disk_path = box_layout.disk_path();
+    if let Err(error) = std::fs::remove_file(&disk_path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(
+            box_id = %box_id,
+            path = %disk_path.display(),
+            %error,
+            "Failed to remove uncommitted app snapshot disk during recovery"
         );
     }
 }
@@ -442,6 +473,14 @@ pub struct RuntimeImpl {
     /// Immutable release-candidate capability opt-ins for this runtime.
     pub(crate) experimental_features: ExperimentalFeatures,
 
+    /// Resolved application snapshot pre-configuration (immutable after init).
+    pub(crate) app_snapshots: AppSnapshotConfig,
+    /// Search registry hosts extracted from `BoxliteOptions::image_registries`.
+    pub(crate) app_snapshot_search_registries: Vec<String>,
+    /// Lazy single-flight guard ensuring configured app snapshot templates are
+    /// prepared at most once on the first user-facing `create()` / `get_or_create()`.
+    app_snapshot_prepared: OnceCell<()>,
+
     /// Base disk manager for clone base lifecycle and ref-count tracking.
     pub(crate) base_disk_mgr: crate::disk::BaseDiskManager,
 
@@ -536,6 +575,36 @@ pub(crate) struct CloneDependency {
 }
 
 impl RuntimeImpl {
+    pub(crate) fn app_snapshots(&self) -> &AppSnapshotConfig {
+        &self.app_snapshots
+    }
+
+    pub(crate) fn app_snapshot_search_registries(&self) -> &[String] {
+        &self.app_snapshot_search_registries
+    }
+
+    /// Lazily prepare all configured application snapshot templates once on the
+    /// first user-facing `create()` / `get_or_create()` call.
+    ///
+    /// Never invoke from `create_box_impl_inner`, since template preparation
+    /// itself creates builder boxes through that internal path.
+    async fn ensure_app_snapshots_prepared(self: &Arc<Self>) {
+        if !self.app_snapshots.enabled || self.app_snapshots.profiles.is_empty() {
+            return;
+        }
+        self.app_snapshot_prepared
+            .get_or_init(|| async {
+                Box::pin(super::app_snapshot_prepare::prepare_configured_profiles_fail_open(self))
+                    .await;
+            })
+            .await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn app_snapshot_prepared_initialized(&self) -> bool {
+        self.app_snapshot_prepared.initialized()
+    }
+
     fn cleanup_handle(
         &self,
         config: &BoxConfig,
@@ -592,24 +661,70 @@ impl RuntimeImpl {
 
     /// Build a runtime without host validation, so unit tests also run on hosts
     /// without usable virtualization, such as CI runners. Tests using this must
-    /// not exercise VM or hypervisor operations.
+    /// not exercise VM or hypervisor operations. App snapshots are disabled by
+    /// default so unrelated tests never inherit host `BOXLITE_APP_SNAPSHOTS`.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn new_for_test(options: BoxliteOptions) -> BoxliteResult<SharedRuntimeImpl> {
-        Self::initialize(options, ExperimentalFeatures::default())
+        Self::initialize_inner(options, ExperimentalFeatures::default(), None, true)
+    }
+
+    /// Build a test runtime with an injected `AppSnapshotConfig`, avoiding
+    /// global environment mutation across parallel unit tests.
+    #[cfg(test)]
+    pub(crate) fn new_for_test_with_app_snapshots(
+        options: BoxliteOptions,
+        app_snapshots: Option<AppSnapshotConfig>,
+    ) -> BoxliteResult<SharedRuntimeImpl> {
+        Self::initialize_with_app_snapshots_for_test(
+            options,
+            ExperimentalFeatures::default(),
+            app_snapshots,
+        )
     }
 
     /// Like [`Self::new_for_test`], with explicit experimental opt-ins.
-    #[cfg(all(test, feature = "native", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn new_for_test_with_features(
         options: BoxliteOptions,
         experimental_features: ExperimentalFeatures,
     ) -> BoxliteResult<SharedRuntimeImpl> {
-        Self::initialize(options, experimental_features)
+        Self::initialize_inner(options, experimental_features, None, true)
     }
 
     pub(super) fn initialize(
         options: BoxliteOptions,
         experimental_features: ExperimentalFeatures,
+    ) -> BoxliteResult<SharedRuntimeImpl> {
+        Self::initialize_inner(options, experimental_features, None, false)
+    }
+
+    #[cfg(test)]
+    pub(super) fn initialize_with_app_snapshots_for_test(
+        options: BoxliteOptions,
+        experimental_features: ExperimentalFeatures,
+        app_snapshots: Option<AppSnapshotConfig>,
+    ) -> BoxliteResult<SharedRuntimeImpl> {
+        Self::initialize_inner(options, experimental_features, app_snapshots, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn initialize_with_app_snapshots_fail_open_for_test(
+        options: BoxliteOptions,
+        app_snapshots: AppSnapshotConfig,
+    ) -> BoxliteResult<SharedRuntimeImpl> {
+        Self::initialize_inner(
+            options,
+            ExperimentalFeatures::default(),
+            Some(app_snapshots),
+            false,
+        )
+    }
+
+    fn initialize_inner(
+        options: BoxliteOptions,
+        experimental_features: ExperimentalFeatures,
+        app_snapshots_override: Option<AppSnapshotConfig>,
+        strict_app_snapshot_errors: bool,
     ) -> BoxliteResult<SharedRuntimeImpl> {
         // Validate Early: Check preconditions before expensive work
         if !options.home_dir.is_absolute() {
@@ -618,9 +733,48 @@ impl RuntimeImpl {
                 options.home_dir.display()
             )));
         }
-        // Before the home exists, so a bad proxy leaves nothing behind.
+        // Before the home exists, so a bad proxy or snapshot config leaves nothing behind.
         if let Some(proxy) = &options.image_registry_proxy {
             crate::images::image_registry_proxy::validate(proxy)?;
+        }
+        let mut app_snapshots = match app_snapshots_override {
+            #[cfg(test)]
+            Some(override_cfg) => {
+                if strict_app_snapshot_errors {
+                    AppSnapshotConfig::resolve(Some(override_cfg))?
+                } else {
+                    override_cfg
+                }
+            }
+            #[cfg(not(test))]
+            Some(_) => AppSnapshotConfig::from_env(),
+            None => {
+                if strict_app_snapshot_errors {
+                    AppSnapshotConfig::default()
+                } else {
+                    AppSnapshotConfig::from_env()
+                }
+            }
+        };
+        let mut app_snapshot_search_registries: Vec<String> = Vec::new();
+        for registry in options.image_registries.iter().filter(|r| r.search) {
+            if !app_snapshot_search_registries.contains(&registry.host) {
+                app_snapshot_search_registries.push(registry.host.clone());
+            }
+        }
+        if app_snapshots.enabled
+            && let Err(err) =
+                app_snapshots.validate_unique_profiles(&app_snapshot_search_registries)
+        {
+            if strict_app_snapshot_errors {
+                return Err(err);
+            }
+            tracing::warn!(
+                env = crate::runtime::app_snapshot::BOXLITE_APP_SNAPSHOTS,
+                error = %err,
+                "Invalid BOXLITE_APP_SNAPSHOTS profile uniqueness; disabling app snapshots (fail-open)"
+            );
+            app_snapshots = AppSnapshotConfig::default();
         }
 
         // Configure bind mount support based on platform
@@ -630,6 +784,17 @@ impl RuntimeImpl {
         let fs_config = FsLayoutConfig::without_bind_mount();
 
         let layout = FilesystemLayout::new(options.home_dir.clone(), fs_config);
+        if let Err(err) = app_snapshots.validate_against_layout(&layout) {
+            if strict_app_snapshot_errors {
+                return Err(err);
+            }
+            tracing::warn!(
+                env = crate::runtime::app_snapshot::BOXLITE_APP_SNAPSHOTS,
+                error = %err,
+                "Invalid BOXLITE_APP_SNAPSHOTS directory layout; disabling app snapshots (fail-open)"
+            );
+            app_snapshots = AppSnapshotConfig::default();
+        }
 
         layout.prepare().map_err(|e| {
             BoxliteError::Storage(format!(
@@ -749,6 +914,9 @@ impl RuntimeImpl {
             guest_rootfs: Arc::new(OnceCell::new()),
             runtime_metrics: RuntimeMetricsStorage::new(),
             experimental_features,
+            app_snapshots,
+            app_snapshot_search_registries,
+            app_snapshot_prepared: OnceCell::new(),
             base_disk_mgr,
             snapshot_mgr,
             lock_manager,
@@ -789,6 +957,7 @@ impl RuntimeImpl {
         options: BoxOptions,
         name: Option<String>,
     ) -> BoxliteResult<LiteBox> {
+        self.ensure_app_snapshots_prepared().await;
         let (litebox, _created) = self
             .create_inner(options, name, false, None, |_| std::future::ready(()))
             .await?;
@@ -825,6 +994,7 @@ impl RuntimeImpl {
         options: BoxOptions,
         name: Option<String>,
     ) -> BoxliteResult<(LiteBox, bool)> {
+        self.ensure_app_snapshots_prepared().await;
         self.create_inner(options, name, true, None, |_| std::future::ready(()))
             .await
     }
@@ -846,6 +1016,24 @@ impl RuntimeImpl {
         super::import::import_box(self, archive, name).await
     }
 
+    /// Create an unnamed local box and return its internal `BoxImpl` handle.
+    #[cfg_attr(
+        not(any(
+            test,
+            all(feature = "native", target_os = "linux", target_arch = "x86_64")
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) async fn create_box_impl(
+        self: &Arc<Self>,
+        options: BoxOptions,
+    ) -> BoxliteResult<SharedBoxImpl> {
+        let (box_impl, _created) = self
+            .create_box_impl_inner(options, None, false, None, |_| std::future::ready(()))
+            .await?;
+        Ok(box_impl)
+    }
+
     /// Inner create logic shared by `create()` and `get_or_create()`.
     ///
     /// When `reuse_existing` is false, returns an error if a box with the same
@@ -857,8 +1045,26 @@ impl RuntimeImpl {
         name: Option<String>,
         reuse_existing: bool,
         restore_key: Option<String>,
-        mut post_persist: F,
+        post_persist: F,
     ) -> BoxliteResult<(LiteBox, bool)>
+    where
+        F: FnMut(&BoxID) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let (box_impl, created) = self
+            .create_box_impl_inner(options, name, reuse_existing, restore_key, post_persist)
+            .await?;
+        Ok((litebox_from_impl(box_impl)?, created))
+    }
+
+    async fn create_box_impl_inner<F, Fut>(
+        self: &Arc<Self>,
+        options: BoxOptions,
+        name: Option<String>,
+        reuse_existing: bool,
+        restore_key: Option<String>,
+        mut post_persist: F,
+    ) -> BoxliteResult<(SharedBoxImpl, bool)>
     where
         F: FnMut(&BoxID) -> Fut,
         Fut: std::future::Future<Output = ()>,
@@ -883,7 +1089,7 @@ impl RuntimeImpl {
                 let observed_epoch = self.sync_state.read().unwrap().removal_epoch;
                 if let Some((config, state)) = self.box_manager.box_by_name(name)? {
                     if reuse_existing {
-                        let Some(adopted) = self.adopt_existing_box_if_epoch(
+                        let Some(adopted) = self.adopt_existing_box_impl_if_epoch(
                             &options,
                             config,
                             state,
@@ -928,7 +1134,7 @@ impl RuntimeImpl {
                 if reuse_existing && let Some(name) = &name {
                     let observed_epoch = self.sync_state.read().unwrap().removal_epoch;
                     if let Some((config, state)) = self.box_manager.box_by_name(name)? {
-                        let Some(adopted) = self.adopt_existing_box_if_epoch(
+                        let Some(adopted) = self.adopt_existing_box_impl_if_epoch(
                             &options,
                             config,
                             state,
@@ -982,32 +1188,42 @@ impl RuntimeImpl {
                 .boxes_created
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-            return Ok((litebox_from_impl(box_impl)?, true));
+            return Ok((box_impl, true));
         }
     }
 
     /// Adopt a box found either by the initial lookup or duplicate-create recovery
     /// when no removal completed since the DB lookup.
-    fn adopt_existing_box_if_epoch(
+    fn adopt_existing_box_impl_if_epoch(
         self: &Arc<Self>,
         requested: &BoxOptions,
         config: BoxConfig,
         state: BoxState,
         expected_epoch: u64,
-    ) -> BoxliteResult<Option<(LiteBox, bool)>> {
+    ) -> BoxliteResult<Option<(SharedBoxImpl, bool)>> {
         Self::check_options_compatibility(requested, &config)?;
+        let policy = requested.outbound_config();
+        if policy.requires_reuse_check()
+            && !BoxInfo::new(&config, &state)
+                .network
+                .is_some_and(|network| policy.matches_saved_policy(&network.outbound))
+        {
+            return Err(BoxliteError::Unsupported(format!(
+                "cannot verify outbound policy for existing box {:?}",
+                config.name.as_deref().unwrap_or_else(|| config.id.as_str())
+            )));
+        }
         let Some((box_impl, _)) =
             self.try_get_or_create_box_impl_if_epoch(config, state, expected_epoch)
         else {
             return Ok(None);
         };
-        Ok(Some((litebox_from_impl(box_impl)?, false)))
+        Ok(Some((box_impl, false)))
     }
 
     /// Reject reuse when the request disagrees with the box's stored options.
     ///
-    /// Only the capability policy is compared: silently adopting a box whose
-    /// privileges differ from the request is the case that matters for safety.
+    /// Outbound reuse also depends on the current policy in BoxState.
     fn check_options_compatibility(
         requested: &BoxOptions,
         actual: &BoxConfig,
@@ -1355,7 +1571,7 @@ impl RuntimeImpl {
         PendingRollbackGuard(Arc::clone(&self.pending_rollbacks))
     }
 
-    async fn wait_pending_rollbacks_async(
+    pub(crate) async fn wait_pending_rollbacks_async(
         &self,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<(), ()> {
@@ -1793,10 +2009,13 @@ impl RuntimeImpl {
             // `recover_boxes` could not backfill it afterwards (its branch only
             // fires on a box still marked Running). `inspect .State.ExitCode`
             // answered 0 for a command that exited 23.
-            record_main_command_exit(
-                &mut state,
-                &box_layout.container_exit_file(config.container.id.as_str()),
+            let exit_file = box_layout.container_exit_file(
+                state
+                    .container_id
+                    .as_ref()
+                    .map_or(config.container.id.as_str(), ContainerID::as_str),
             );
+            record_main_command_exit(&mut state, &exit_file);
             let _ = self.box_manager.save_box(&config.id, &state);
 
             let _ = std::fs::remove_file(box_layout.pid_file_path());
@@ -2434,12 +2653,16 @@ impl RuntimeImpl {
         // Create config with defaults + user options. Socket paths are NOT
         // stored — they derive from (box_home, id) at point of use via
         // BoxConfig::sockets(), so they can never go stale.
+        // Preserve an explicit empty list through both named reuse checks.
+        // Only newly stored port and IPv6 allows need an empty marker.
+        let mut stored = options.clone();
+        stored.deny_net = options.outbound_config().for_storage().deny_net;
         let config = BoxConfig {
             id: box_id,
             name,
             created_at: now,
             container,
-            options: options.clone(),
+            options: stored,
             engine_kind: options.advanced.vmm.unwrap_or_default(),
             box_home,
         };
@@ -2889,6 +3112,7 @@ impl RuntimeImpl {
         let original_started_at = state.started_at;
         let original_lock_id = state.lock_id;
         let original_pending_memory_restore = state.pending_memory_restore;
+        let original_pending_app_restore = state.pending_app_restore;
         if state.lock_id.is_none() {
             let lock_id = self.lock_manager.allocate()?;
             if let Err(e) = self.disk_lock_manager.allocate_and_retrieve(lock_id) {
@@ -2925,8 +3149,10 @@ impl RuntimeImpl {
             }
         };
         let pid_reader = PidFileReader::at(&pid_path);
-        let strict_unverified =
-            has_checkpoint || state.pending_memory_restore || state.status == BoxStatus::Paused;
+        let strict_unverified = has_checkpoint
+            || state.pending_memory_restore
+            || state.pending_app_restore
+            || state.status == BoxStatus::Paused;
         let shim = if strict_unverified {
             match pid_reader.inspect_for_pid(state.pid) {
                 PausedShimState::Live(record) => Some(record.identity()),
@@ -2954,11 +3180,17 @@ impl RuntimeImpl {
             pid_reader.live_shim().map(|record| record.identity())
         };
 
+        let is_uncommitted_app_restore = !has_checkpoint
+            && !state.pending_memory_restore
+            && state.pending_app_restore
+            && original_started_at.is_none();
         let mut retire_checkpoint = false;
+        let mut remove_uncommitted_app_disk = false;
         match shim {
             Some(record) => {
                 if state.status == BoxStatus::Paused
                     || (has_checkpoint && state.status != BoxStatus::Running)
+                    || (state.pending_app_restore && state.status != BoxStatus::Running)
                 {
                     let vm = crate::vmm::VmHandle::from_pid(crate::vmm::VmIdentity {
                         box_id: box_id.clone(),
@@ -2986,21 +3218,34 @@ impl RuntimeImpl {
                         });
                     match cleanup {
                         Ok(()) => {
-                            state.set_status(BoxStatus::Stopped);
-                            state.set_pid(None);
-                            state.started_at = None;
-                            state.pending_memory_restore = false;
-                            state.pending_memory_restore_guest_rootfs = None;
+                            if is_uncommitted_app_restore {
+                                settle_uncommitted_app_restore_failed(
+                                    &mut state,
+                                    "uncommitted app snapshot restore stopped during recovery",
+                                );
+                                remove_uncommitted_app_disk = true;
+                            } else {
+                                state.set_status(BoxStatus::Stopped);
+                                state.set_pid(None);
+                                state.started_at = None;
+                                state.pending_memory_restore = false;
+                                state.pending_memory_restore_guest_rootfs = None;
+                                state.pending_app_restore = false;
+                            }
                             self.box_manager.save_box(&box_id, &state)?;
                             let _ = std::fs::remove_file(&pid_path);
                             if has_checkpoint {
                                 clear_aborted_checkpoint(&box_id, &checkpoint_dir);
                             }
+                            if remove_uncommitted_app_disk {
+                                remove_uncommitted_app_restore_disk(&box_id, &box_layout);
+                            }
                             tracing::info!(
                                 box_id = %box_id,
                                 pid = record.pid,
                                 has_checkpoint,
-                                "Stopped live uncommitted checkpoint or paused shim and marked Stopped during recovery"
+                                is_uncommitted_app_restore,
+                                "Stopped live uncommitted checkpoint, app restore, or paused shim during recovery"
                             );
                         }
                         Err(error) => {
@@ -3044,21 +3289,34 @@ impl RuntimeImpl {
                         Err(BoxliteError::InvalidState(reason)) => {
                             match cgroup_reap(&box_id) {
                                 Ok(()) => {
-                                    state.set_status(BoxStatus::Stopped);
-                                    state.set_pid(None);
-                                    state.started_at = None;
-                                    state.pending_memory_restore = false;
-                                    state.pending_memory_restore_guest_rootfs = None;
+                                    if is_uncommitted_app_restore {
+                                        settle_uncommitted_app_restore_failed(
+                                            &mut state,
+                                            "uncommitted app snapshot restore cgroup reaped during recovery",
+                                        );
+                                        remove_uncommitted_app_disk = true;
+                                    } else {
+                                        state.set_status(BoxStatus::Stopped);
+                                        state.set_pid(None);
+                                        state.started_at = None;
+                                        state.pending_memory_restore = false;
+                                        state.pending_memory_restore_guest_rootfs = None;
+                                        state.pending_app_restore = false;
+                                    }
                                     self.box_manager.save_box(&box_id, &state)?;
                                     let _ = std::fs::remove_file(&pid_path);
                                     if has_checkpoint {
                                         clear_aborted_checkpoint(&box_id, &checkpoint_dir);
                                     }
+                                    if remove_uncommitted_app_disk {
+                                        remove_uncommitted_app_restore_disk(&box_id, &box_layout);
+                                    }
                                     tracing::info!(
                                         box_id = %box_id,
                                         reason = %reason,
                                         has_checkpoint,
-                                        "Reaped live jailed box cgroup after shim exit and marked Stopped during recovery"
+                                        is_uncommitted_app_restore,
+                                        "Reaped live jailed box cgroup after shim exit during recovery"
                                     );
                                 }
                                 Err(reap_error) => {
@@ -3135,31 +3393,55 @@ impl RuntimeImpl {
                     // — this process was not running at the time. Take the
                     // exit code from the record the guest left behind.
                     //
-                    // The container id lives in the box *config*
-                    // (BoxState.container_id is never persisted).
-                    record_main_command_exit(
-                        &mut state,
-                        &box_layout.container_exit_file(config.container.id.as_str()),
-                    );
-                    retire_checkpoint = true;
+                    // App-snapshot restored boxes persist their active container id in
+                    // BoxState.container_id; cold-booted boxes fall back to config.
+                    if is_uncommitted_app_restore {
+                        settle_uncommitted_app_restore_failed(
+                            &mut state,
+                            "uncommitted app snapshot restore exited before commit",
+                        );
+                        remove_uncommitted_app_disk = true;
+                        retire_checkpoint = true;
+                    } else {
+                        let exit_file = box_layout.container_exit_file(
+                            state
+                                .container_id
+                                .as_ref()
+                                .map_or(config.container.id.as_str(), ContainerID::as_str),
+                        );
+                        record_main_command_exit(&mut state, &exit_file);
+                        retire_checkpoint = true;
+                    }
                     tracing::warn!(
                         box_id = %box_id,
                         exit_code = ?state.exit_code,
+                        is_uncommitted_app_restore,
                         "Shim not verifiable (file missing, process dead, or PID reuse); \
-                         marked Stopped"
+                         settling box during recovery"
                     );
                 } else if !restore_not_spawned
-                    && (has_checkpoint || had_pid_file || state.status != BoxStatus::Configured)
+                    && (has_checkpoint
+                        || had_pid_file
+                        || state.status != BoxStatus::Configured
+                        || state.pending_app_restore)
                 {
                     retire_checkpoint = true;
-                    match state.status {
-                        BoxStatus::Configured | BoxStatus::Paused | BoxStatus::Stopping => {
-                            state.mark_stop();
+                    if is_uncommitted_app_restore {
+                        settle_uncommitted_app_restore_failed(
+                            &mut state,
+                            "uncommitted app snapshot restore cleared during recovery",
+                        );
+                        remove_uncommitted_app_disk = true;
+                    } else {
+                        match state.status {
+                            BoxStatus::Configured | BoxStatus::Paused | BoxStatus::Stopping => {
+                                state.mark_stop();
+                            }
+                            _ if state.pid.is_some() => {
+                                state.set_pid(None);
+                            }
+                            _ => {}
                         }
-                        _ if state.pid.is_some() => {
-                            state.set_pid(None);
-                        }
-                        _ => {}
                     }
                 }
             }
@@ -3168,17 +3450,28 @@ impl RuntimeImpl {
         if retire_checkpoint {
             state.pending_memory_restore = false;
             state.pending_memory_restore_guest_rootfs = None;
+            if is_uncommitted_app_restore {
+                state.container_id = None;
+                state.rootfs_initialized = Some(false);
+                state.resolved_image = None;
+                remove_uncommitted_app_disk = true;
+            }
+            state.pending_app_restore = false;
         }
         // Save updated state to database before removing checkpoint evidence.
         if state.status != original_status
             || state.pid != original_pid
             || state.lock_id != original_lock_id
             || state.pending_memory_restore != original_pending_memory_restore
+            || state.pending_app_restore != original_pending_app_restore
         {
             self.box_manager.save_box(&box_id, &state)?;
         }
         if retire_checkpoint && has_checkpoint {
             clear_aborted_checkpoint(&box_id, &checkpoint_dir);
+        }
+        if remove_uncommitted_app_disk {
+            remove_uncommitted_app_restore_disk(&box_id, &box_layout);
         }
         if shim.is_none() && had_pid_file {
             let _ = std::fs::remove_file(&pid_path);
@@ -3504,7 +3797,7 @@ fn reject_local_unsupported_options(options: &BoxOptions) -> BoxliteResult<()> {
     Ok(())
 }
 
-async fn sanitize_local_options(
+pub(crate) async fn sanitize_local_options(
     features: &ExperimentalFeatures,
     options: BoxOptions,
 ) -> BoxliteResult<BoxOptions> {
@@ -3542,6 +3835,7 @@ impl super::backend::RuntimeBackend for LocalRuntime {
         name: Option<String>,
         key: String,
     ) -> BoxliteResult<LiteBox> {
+        self.0.ensure_app_snapshots_prepared().await;
         let options =
             sanitize_local_options(&self.0.experimental_features, options.try_into()?).await?;
         let (bx, _) = self
@@ -4102,6 +4396,54 @@ mod tests {
             }
             other => panic!("expected Unsupported, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn named_reuse_checks_current_outbound_policy_without_replacing_it() {
+        use crate::{NetworkSpec, OutboundNetworkConfig};
+
+        let (runtime, _dir) = create_test_runtime();
+        let local = LocalRuntime(Arc::clone(&runtime));
+        let mut config = test_box_config_in_layout(false, &runtime);
+        config.name = Some("worker".into());
+        let mut state = BoxState::new();
+        state.outbound_policy = Some(OutboundNetworkConfig {
+            mode: crate::NetworkMode::Enabled,
+            deny_net: Some(vec!["blocked.example".into()]),
+            ..Default::default()
+        });
+        runtime.box_manager.add_box(&config, &state).unwrap();
+        let reuse = |allow_net, deny_net| {
+            RuntimeBackend::get_or_create(
+                &local,
+                BoxOptions {
+                    network: NetworkSpec::Enabled { allow_net },
+                    deny_net,
+                    ..Default::default()
+                }
+                .into_entries(),
+                config.name.clone(),
+            )
+        };
+        for (allow, deny) in [
+            (vec![], Some(vec![])),
+            (vec![], Some(vec!["other.example".into()])),
+            (vec!["api.example:443".into()], None),
+            (vec!["2001:db8::1".into()], None),
+            ((0..11).map(|n| format!("host{n}.example")).collect(), None),
+        ] {
+            assert!(matches!(
+                reuse(allow, deny).await,
+                Err(BoxliteError::Unsupported(_))
+            ));
+        }
+        for deny in [None, Some(vec![" blocked.example ".into()])] {
+            let (bx, created) = reuse(vec![], deny).await.unwrap();
+            assert!(!created);
+            assert_eq!(bx.id(), &config.id);
+        }
+        let (_, saved) = runtime.box_manager.box_by_id(&config.id).unwrap().unwrap();
+        assert_eq!(saved.outbound_policy, state.outbound_policy);
     }
 
     #[tokio::test]
@@ -6004,9 +6346,10 @@ mod tests {
             elapsed
         );
 
-        // mark_stop runs for non-Configured states; Failed -> Stopped.
+        // Unstarted Failed boxes stay Failed on stop() so failure state and
+        // uninitialized rootfs metadata are not rewritten to Stopped.
         let (_, db_state) = runtime.box_manager.box_by_id(&config.id).unwrap().unwrap();
-        assert_eq!(db_state.status, BoxStatus::Stopped);
+        assert_eq!(db_state.status, BoxStatus::Failed);
     }
     #[tokio::test]
     #[cfg(target_os = "linux")]

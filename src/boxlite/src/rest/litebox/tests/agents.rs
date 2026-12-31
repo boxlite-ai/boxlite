@@ -112,7 +112,7 @@ async fn remote_agent_send_preserves_optional_request_values() {
         let resource = r#"{"id":"ses_test","agent":"opencode","state":null,"config":{"tools":[],"mcp":[]},"capabilities":{"operations":["agent.send"],"input_kinds":["text"],"max_queued_turns":null,"max_pending_steering":null,"idempotency_retention_seconds":null}}"#;
         let turn = r#"{"id":"msg_test","agent_id":"ses_test","status":"queued","cursor":null,"result":null,"requests":[],"steering":[]}"#;
         let mut requests = Vec::new();
-        for response in [resource, turn, turn, turn, turn] {
+        for response in [resource, turn, turn, turn, turn, turn] {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut header = Vec::new();
             while !header.ends_with(b"\r\n\r\n") {
@@ -161,6 +161,7 @@ async fn remote_agent_send_preserves_optional_request_values() {
                 mode: AgentSendMode::Reject,
                 data: Some(serde_json::value::to_raw_value(&serde_json::json!(false)).unwrap()),
                 idempotency_key: Some("retry-1".into()),
+                ..Default::default()
             },
         )
         .await
@@ -170,6 +171,17 @@ async fn remote_agent_send_preserves_optional_request_values() {
             "raw",
             AgentSendOptions {
                 data: Some(serde_json::value::RawValue::from_string(RAW_DATA.into()).unwrap()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    agent
+        .send(
+            "hello",
+            AgentSendOptions {
+                model: Some("fake/other".into()),
+                reasoning: Some("high".into()),
                 ..Default::default()
             },
         )
@@ -189,6 +201,10 @@ async fn remote_agent_send_preserves_optional_request_values() {
     assert_eq!(
         body(3),
         serde_json::json!({"text":"hello", "options":{"mode":"reject","data":false}})
+    );
+    assert_eq!(
+        body(5),
+        serde_json::json!({"text":"hello", "options":{"model":"fake/other","reasoning":"high"}})
     );
     assert!(
         requests[3]
@@ -543,6 +559,8 @@ async fn remote_agent_reads_state_items_and_list() {
                 items.to_owned(),
             ),
         ];
+        let models = r#"{"models":[{"id":"fake/m","name":"M","reasoning_levels":["low"]}]}"#;
+        script.push((format!("GET {AGENT}/models "), models.to_owned()));
         // Omitted paging sends no query, so the server applies its defaults.
         script.push((format!("GET {AGENT}/items "), items.to_owned()));
         let path = "GET /v1/boxes/remote-box/agents?agent=opencode";
@@ -591,6 +609,12 @@ async fn remote_agent_reads_state_items_and_list() {
     assert_eq!(tool.kind, AgentToolKind::Execute);
     let input = tool.input.as_ref().unwrap();
     assert_eq!(input.to_string(), r#"{"n":9007199254740993}"#);
+
+    let models = agent.models().await.unwrap();
+    assert_eq!(
+        (models[0].id.as_str(), &models[0].reasoning_levels),
+        ("fake/m", &vec!["low".to_owned()])
+    );
 
     agent.items(Default::default()).await.unwrap();
 

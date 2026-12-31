@@ -1,6 +1,7 @@
 // Copyright 2026 BoxLite AI
 // SPDX-License-Identifier: AGPL-3.0
 
+import { restoreBinding } from '../outbound-proxy/proxy-disk'
 import { Injectable, Logger, Optional } from '@nestjs/common'
 import { EventEmitter2 } from '@nestjs/event-emitter'
 import { Cron, CronExpression } from '@nestjs/schedule'
@@ -33,12 +34,194 @@ import { failureCodeOf, sanitizeBoxError } from '../utils/sanitize-error.util'
 /** Both arms are capped per tick so a flood of stuck rows cannot grow without bound. */
 const RECONCILE_BATCH = 100
 const MAX_CHECKPOINT_ERROR_SUMMARY_LENGTH = 240
+const MAX_CHECKPOINT_ERROR_SCAN_LENGTH = 4096
 
-function redactCheckpointErrorSummary(raw: string | null | undefined): string | null {
-  if (!raw) return null
-  const reason = sanitizeBoxError(raw).errorReason
-  if (typeof reason !== 'string') return null
-  const redacted = reason
+const CHECKPOINT_INTERNAL_DEPENDENCY_ERROR =
+  /^(?:the database is temporarily unavailable\.?|a dependency is temporarily unavailable\.?)$|\b(?:econnrefused|econnreset|etimedout|enotfound|ehostunreach|maxretriesperrequesterror|clusterallfailederror|rediss?|postgres(?:ql)?|typeorm|queryfailederror|pg_hba|sqlstate|connection pool|database (?:error|connection)|query failed|timeout exceeded when trying to connect|dial tcp[46]?|no such host|connection refused|connection reset by peer)\b|\blookup\b.{0,120}(?:no such host|i\/o timeout)/i
+
+// Strict static allowlist for tenant-visible checkpoint.errorReason.
+// Never echo arbitrary substrings from runner or control-plane error text.
+const EXPORT_ALLOWLIST_REASONS: ReadonlyArray<{ pattern: RegExp; reason: string }> = [
+  {
+    pattern: /full memory checkpoint export is not supported by the libkrun engine/i,
+    reason: 'Checkpoint export failed: full memory checkpoint export is not supported by the libkrun engine',
+  },
+  {
+    pattern: /full memory checkpoint export is not supported by the firecracker engine/i,
+    reason: 'Checkpoint export failed: full memory checkpoint export is not supported by the firecracker engine',
+  },
+  {
+    pattern: /full memory checkpoint export is not supported by the\b/i,
+    reason: 'Checkpoint export failed: full memory checkpoint export is not supported by this Box engine',
+  },
+  {
+    pattern: /full memory checkpoint export is not enabled on this platform/i,
+    reason: 'Checkpoint export failed: full memory checkpoint export is not enabled on this platform',
+  },
+  {
+    pattern: /full memory checkpoint export does not support nested virtualization/i,
+    reason: 'Checkpoint export failed: full memory checkpoint export does not support nested virtualization',
+  },
+  {
+    pattern: /active hot mount/i,
+    reason:
+      'Checkpoint export failed: full memory checkpoints do not support active hot mounts; unmount them before exporting',
+  },
+  {
+    pattern: /full memory checkpoint export is not supported for boxes with secrets/i,
+    reason: 'Checkpoint export failed: full memory checkpoints are not supported for Boxes with secrets',
+  },
+  {
+    pattern:
+      /memory resize\b.{0,120}pending|hotplug memory is not converged|persisted memory target\b.{0,120}differs from boot ram|invalid vmm hotplug memory target/i,
+    reason: 'Checkpoint export failed: online memory resize is pending or not converged',
+  },
+  {
+    pattern:
+      /full memory checkpoint export requires a running box|checkpoint source must be running|shim process\b.{0,64}is not alive|running without a shim pid/i,
+    reason: 'Checkpoint export failed: source Box must be running',
+  },
+  {
+    pattern: /checkpoint source must be stopped/i,
+    reason: 'Checkpoint export failed: source Box must be stopped',
+  },
+  {
+    pattern: /checkpoint source requires a recorded sha-256 image build/i,
+    reason: 'Checkpoint export failed: source Box requires a pinned SHA-256 image digest',
+  },
+  {
+    pattern: /checkpoint needs the original vm launch|checkpoint disk generation unavailable/i,
+    reason: 'Checkpoint export failed: Box runtime state does not support full checkpoints',
+  },
+  {
+    pattern: /vm resume failed after checkpoint capture|remains fenced as paused/i,
+    reason: 'Checkpoint export failed: VM resume failed after capture; stop the Box to recover',
+  },
+  {
+    pattern: /no space left on device|\benospc\b/i,
+    reason: 'Checkpoint export failed: insufficient disk space on runner',
+  },
+  {
+    pattern: /checkpoint cancelled/i,
+    reason: 'Checkpoint export failed: checkpoint capture was cancelled',
+  },
+  {
+    pattern: /timed out|deadline exceeded/i,
+    reason: 'Checkpoint export failed: export timed out',
+  },
+]
+
+const UPLOAD_ALLOWLIST_REASONS: ReadonlyArray<{ pattern: RegExp; reason: string }> = [
+  {
+    pattern: /timed out|deadline exceeded/i,
+    reason: 'Checkpoint upload failed: upload timed out',
+  },
+]
+
+// Log-only failure code allowlist for server-side checkpoint_job_failed warnings.
+const KNOWN_CHECKPOINT_FAILURE_CODES = new Set([
+  'engine_unavailable',
+  'image_pull_failed',
+  'invalid_argument',
+  'invalid_state',
+  'resource_exhausted',
+  'internal',
+  'unsupported',
+  'checkpoint_unsupported',
+  'not_found',
+  'timeout',
+  'cancelled',
+  'permission_denied',
+  'storage_error',
+])
+
+function replaceNulWithSpace(value: string): string {
+  return value.replace(/\0/g, ' ')
+}
+
+function truncateSafely(value: string, maxLength: number): string {
+  if (value.length <= maxLength) return value
+  let end = 0
+  while (end < value.length) {
+    const code = value.codePointAt(end)
+    const width = code !== undefined && code > 0xffff ? 2 : 1
+    if (end + width > maxLength) break
+    end += width
+  }
+  return value.slice(0, end)
+}
+
+function isUnknownJsonPayload(text: string): boolean {
+  const trimmed = text.trim()
+  if (trimmed.startsWith('{') || trimmed.startsWith('"')) return true
+  return trimmed.startsWith('[') && !trimmed.toLowerCase().startsWith('[redacted')
+}
+
+function findContainerEnd(text: string, start: number, open: string, close: string): number {
+  let depth = 0
+  let inString = false
+  let escaped = false
+  for (let j = start; j < text.length; j += 1) {
+    const ch = text[j]
+    if (inString) {
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') inString = true
+    else if (ch === open) depth += 1
+    else if (ch === close) {
+      depth -= 1
+      if (depth === 0) return j
+    }
+  }
+  return -1
+}
+
+function isJsonArrayStart(text: string, openIndex: number): boolean {
+  let j = openIndex + 1
+  while (j < text.length && /\s/.test(text[j])) j += 1
+  if (j >= text.length) return false
+  if (text.slice(j, j + 8).toLowerCase() === 'redacted') return false
+  const ch = text[j]
+  if (ch === '"' || ch === '{' || ch === '[' || ch === '-' || (ch >= '0' && ch <= '9')) return true
+  return text.startsWith('null', j) || text.startsWith('true', j) || text.startsWith('false', j)
+}
+
+function redactEmbeddedJson(text: string): string {
+  const lastColon = text.lastIndexOf(':')
+  const lastQuote = text.lastIndexOf('"')
+  const chunks: string[] = []
+  let plainStart = 0
+  let i = 0
+  while (i < text.length) {
+    const ch = text[i]
+    if (ch === '{' && (i < lastColon || i < lastQuote)) {
+      chunks.push(text.slice(plainStart, i), '[redacted-json]')
+      const close = findContainerEnd(text, i, '{', '}')
+      if (close === -1) return chunks.join('')
+      i = close + 1
+      plainStart = i
+      continue
+    }
+    if (ch === '[' && isJsonArrayStart(text, i)) {
+      chunks.push(text.slice(plainStart, i), '[redacted-json]')
+      const close = findContainerEnd(text, i, '[', ']')
+      if (close === -1) return chunks.join('')
+      i = close + 1
+      plainStart = i
+      continue
+    }
+    i += 1
+  }
+  if (plainStart === 0) return text
+  chunks.push(text.slice(plainStart))
+  return chunks.join('')
+}
+
+function redactCheckpointErrorSummary(rawReason: string): string | null {
+  const redacted = rawReason
     .replace(/\b(authorization)\s*[:=]\s*(?:(?:bearer|basic|token)\s+)?(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '$1=[redacted]')
     .replace(
       /\b(arc_?path|archive|bucket|key|object|path|token|secret|password)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
@@ -48,12 +231,73 @@ function redactCheckpointErrorSummary(raw: string | null | undefined): string | 
     .replace(/\b(?:s3|gs|https?|file):\/\/[^\s"'<>]+/gi, '[redacted-uri]')
     .replace(/(?<![\w.-])\/(?:[\w.@+-]+\/)+[\w.@+-]*/g, '[redacted-path]')
     .replace(/(?<![\w.-])\/[\w.-]+\.[\w.-]+/g, '[redacted-path]')
+    .replace(/\0/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
   if (!redacted) return null
-  return redacted.length > MAX_CHECKPOINT_ERROR_SUMMARY_LENGTH
-    ? redacted.slice(0, MAX_CHECKPOINT_ERROR_SUMMARY_LENGTH)
-    : redacted
+  return truncateSafely(redacted, MAX_CHECKPOINT_ERROR_SUMMARY_LENGTH)
+}
+
+function isInternalDependencyFailureCode(rawCode: string | undefined): boolean {
+  if (typeof rawCode !== 'string') return false
+  return (
+    rawCode === 'database_error' ||
+    rawCode === 'engine_unavailable' ||
+    CHECKPOINT_INTERNAL_DEPENDENCY_ERROR.test(rawCode)
+  )
+}
+
+function summarizeCheckpointError(raw: string | null | undefined): {
+  line: string | null
+  failureCode: string | null
+  isUnknownJson: boolean
+  isInternalDependencyCode: boolean
+  logSummary: string | null
+} {
+  if (!raw) {
+    return { line: null, failureCode: null, isUnknownJson: false, isInternalDependencyCode: false, logSummary: null }
+  }
+  const sanitized = sanitizeBoxError(raw)
+  const rawCode = failureCodeOf(sanitized)
+  const failureCode = typeof rawCode === 'string' && KNOWN_CHECKPOINT_FAILURE_CODES.has(rawCode) ? rawCode : null
+  const isInternalDependencyCode = isInternalDependencyFailureCode(rawCode)
+  if (typeof sanitized.errorReason !== 'string') {
+    return { line: null, failureCode, isUnknownJson: false, isInternalDependencyCode, logSummary: null }
+  }
+  // Replace NUL with space after JSON decoding so escaped `\u0000` never reaches Postgres or merges words.
+  const cleaned = replaceNulWithSpace(sanitized.errorReason)
+  const firstLine = cleaned
+    .split(/\r?\n/)
+    .find((entry) => entry.trim().length > 0)
+    ?.trim()
+  const boundedLine = firstLine ? truncateSafely(firstLine, MAX_CHECKPOINT_ERROR_SCAN_LENGTH) : null
+  // Always classify raw JSON containers even inside runnerReported envelopes.
+  const isUnknownJson = boundedLine ? isUnknownJsonPayload(boundedLine) : false
+  return {
+    line: boundedLine,
+    failureCode,
+    isUnknownJson,
+    isInternalDependencyCode,
+    logSummary: isUnknownJson ? null : redactCheckpointErrorSummary(sanitized.errorReason),
+  }
+}
+
+function checkpointFailureReason(
+  exporting: boolean,
+  rawLine: string | null,
+  isUnknownJson: boolean,
+  isInternalDependencyCode: boolean,
+): string {
+  const fallback = exporting ? 'Checkpoint export failed' : 'Checkpoint upload failed'
+  if (!rawLine || isUnknownJson || isInternalDependencyCode) return fallback
+  // Isolate embedded JSON before dependency and allowlist matching.
+  const isolated = redactEmbeddedJson(rawLine)
+  if (CHECKPOINT_INTERNAL_DEPENDENCY_ERROR.test(isolated)) return fallback
+  const rules = exporting ? EXPORT_ALLOWLIST_REASONS : UPLOAD_ALLOWLIST_REASONS
+  for (const rule of rules) {
+    if (rule.pattern.test(isolated)) return rule.reason
+  }
+  return fallback
 }
 
 export function isCheckpointJobType(type: JobType): boolean {
@@ -138,16 +382,20 @@ export class CheckpointJobReceiver {
         archive.kind === (checkpoint.archive.kind ?? 'disk') &&
         archive.memorySizeBytes === checkpoint.archive.memorySizeBytes
       if (job.status === JobStatus.FAILED || !archive || (!exporting && !unchangedArchive)) {
+        const {
+          line: rawLine,
+          failureCode,
+          isUnknownJson,
+          isInternalDependencyCode,
+          logSummary: errorMessage,
+        } = summarizeCheckpointError(job.errorMessage)
         checkpoint.state = 'failed'
         checkpoint.activeJobId = null
         checkpoint.errorReason =
           job.status === JobStatus.FAILED
-            ? `Checkpoint ${exporting ? 'export' : 'upload'} failed`
+            ? checkpointFailureReason(exporting, rawLine, isUnknownJson, isInternalDependencyCode)
             : 'Checkpoint job returned invalid archive metadata'
         await manager.save(Checkpoint, checkpoint)
-        const sanitized = job.errorMessage ? sanitizeBoxError(job.errorMessage) : null
-        const failureCode = sanitized ? (failureCodeOf(sanitized) ?? null) : null
-        const errorMessage = redactCheckpointErrorSummary(job.errorMessage)
         this.logger.warn({
           event: 'checkpoint_job_failed',
           checkpointId: checkpoint.id,
@@ -314,6 +562,8 @@ export class CheckpointJobReceiver {
         }
         operation.state = 'completed'
         operation.nativeId = result.nativeId as string
+        if (checkpoint.environment?.outboundProxy)
+          await restoreBinding(manager, box, checkpoint, operation.id, operation.sequence, operation.nativeId)
         operation.errorReason = null
       } else {
         // Keep the use reservation and ownership until the Box is deleted.

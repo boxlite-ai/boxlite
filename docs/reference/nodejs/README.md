@@ -210,7 +210,7 @@ Configuration options for creating a box.
 | `workingDir` | `string` | `"/root"` | Working directory inside container |
 | `env` | `JsEnvVar[]` | `[]` | Environment variables |
 | `volumes` | `JsVolumeSpec[]` | `[]` | Volume mounts |
-| `network` | `NetworkSpec` | `{ mode: "enabled" }` | Structured network configuration |
+| `network` | `NetworkSpec` | Outbound enabled, inbound disabled | Structured network configuration |
 | `ports` | `JsPortSpec[]` | `[]` | Local TCP port mappings; omit `hostPort` for automatic allocation |
 | `secrets` | `Secret[]` | `[]` | Secrets rendered into configured headers of outbound HTTPS requests |
 | `advanced` | `AdvancedBoxOptions` | `{}` | Expert-only options, including `vmm` (`BoxVmm`: `"libkrun" \| "native"`, local runtime only), `privileged`, and `capabilities` |
@@ -238,12 +238,41 @@ const options = {
 
 ```typescript
 interface NetworkSpec {
+  outbound?: OutboundNetworkSpec;
+  inbound?: InboundNetworkSpec;
+  /** @deprecated Use outbound instead of these two fields. */
+  mode?: "enabled" | "disabled";
+  allowNet?: string[];
+}
+
+interface OutboundNetworkSpec {
+  mode: "enabled" | "disabled";
+  allowNet?: string[];
+  denyNet?: string[];
+}
+
+interface InboundNetworkSpec {
   mode: "enabled" | "disabled";
   allowNet?: string[];
 }
 ```
 
-Use `allowNet` only when `mode: "enabled"`. Empty or omitted `allowNet` means full outbound access. A host matched by a configured secret is additionally reachable on port 443 without a rule of its own, so `allowNet` is not the only egress gate. The connection is dialed by name, and under a non-empty allowlist an answer in a private, loopback or CGNAT range is refused unless an IP or CIDR rule covers it. `mode: "disabled"` removes the guest network interface entirely.
+Use `network.outbound` for new code. The deprecated flat fields cannot be mixed with `outbound`. Inbound access follows its own mode and rejects nonempty allowlists.
+
+With outbound enabled, an empty or omitted `allowNet` still enforces `denyNet`. Denials override both allows and a secret's HTTPS grant on port 443. When filtering by name, a private, loopback or CGNAT answer needs an explicit address grant.
+
+Use camelCase in JavaScript, including `denyNet`. To replace a policy with active denials, send the denials again or explicitly clear them with `denyNet: []`. An omitted `allowNet` clears the allowlist on replacement.
+
+`getOrCreate` keeps an existing Box's settings. If you supply `denyNet` (including `[]`), port rules, IPv6 rules or more than ten allow rules, the reported outbound policy must match.
+Cloud details can be stale until the 10-second cache entry expires, so [named reuse](../../guides/networking.md#reusing-a-named-box) can briefly accept or reject the wrong policy.
+
+```typescript
+await box.network.updateOutbound({
+  mode: "enabled",
+  allowNet: ["*.example.com"],
+  denyNet: ["private.example.com:443"],
+});
+```
 
 #### `JsEnvVar`
 
@@ -347,8 +376,8 @@ Handle to a running or stopped box.
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `info()` | `() => Promise<JsBoxInfo>` | Get box metadata |
-| `exec()` | `(cmd, args?, env?, tty?) => Promise<JsExecution>` | Execute command |
-| `execSync()` | `(cmd, args?, env?, user?, timeoutSecs?, workingDir?, maxOutputBytes?) => Promise<SyncExecResult>` | Execute non-interactive command synchronously with bounded output (native binding returns `JsSyncExecResult`, exported as `SyncExecResult`) |
+| `exec()` | `(cmd, args?, env?, tty?, user?, timeoutSecs?, workingDir?) => Promise<JsExecution>` | Execute command |
+| `exec()` with `sync: true` | `(cmd, args, env, tty, user, timeoutSecs, workingDir, true, maxOutputBytes?) => Promise<SyncExecResult>` | Wait for a non-interactive command and return bounded output; `tty` must not be `true` |
 | `executions()` | `() => JsExecutionsHandle` | Live session inventory and recovery; never starts a box |
 | `stop()` | `() => Promise<void>` | Stop the box |
 | `resize()` | `(options?: ResizeOptions) => Promise<BoxResources>` | Resize CPU, memory, and/or root disk (or query current allocation when omitted) |
@@ -388,8 +417,13 @@ Metadata about a box.
 
 ```typescript
 interface JsOutboundNetworkInfo {
-// (JsInboundNetworkInfo has the same shape)
-  mode: string;
+  mode: "enabled" | "disabled";
+  allowNet: string[];
+  denyNet?: string[];
+}
+
+interface JsInboundNetworkInfo {
+  mode: "enabled" | "disabled";
   allowNet: string[];
 }
 
@@ -697,7 +731,7 @@ try {
 }
 ```
 
-The `options` parameter (`ExecOptions`) accepts `{ cwd?: string; user?: string; timeoutSecs?: number; sync?: boolean; maxOutputBytes?: number }`. Setting `maxOutputBytes` without `sync: true` throws an error. For low-level bounded synchronous execution on a native box handle, use `JsBox.execSync()`.
+The `options` parameter (`ExecOptions`) accepts `{ cwd?: string; user?: string; timeoutSecs?: number; sync?: boolean; maxOutputBytes?: number }`. Setting `maxOutputBytes` without `sync: true` throws an error. For low-level bounded synchronous execution on a native box handle, pass `true` as the eighth argument (`sync`) of `JsBox.exec()`.
 
 ---
 
@@ -1193,7 +1227,7 @@ interface ExecOptions {
 
 ### `SyncExecResult`
 
-Result from `JsBox.execSync()`.
+Result from `JsBox.exec()` with `sync` set to `true`.
 
 ```typescript
 interface SyncExecResult {

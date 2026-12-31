@@ -265,8 +265,14 @@ int blood_boxlite_exec(Session *s, const char *command, const uint64_t *args,
                         .env_pairs = pairs,
                         .env_count = (int)env_len,
                         .timeout_secs = timeout};
-  int code =
-      boxlite_box_exec_sync(s->box, &cmd, limit, executed, s, &s->immediate);
+  const CExecOptions options = {.sync = 1, .max_output_bytes = limit};
+  CExecutionHandle *execution = NULL;
+  int code = boxlite_box_exec_with_options(s->box, &cmd, &options, &execution,
+                                           &s->immediate);
+  if (code == Ok)
+    code = boxlite_execution_on_result(execution, executed, s, &s->immediate);
+  // The submitted command and its callback outlive this handle.
+  boxlite_execution_free(execution);
   free(argv);
   free(pairs);
   code = wait_for(s, code);

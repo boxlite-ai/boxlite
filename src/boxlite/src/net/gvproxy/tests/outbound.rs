@@ -22,7 +22,7 @@ fn control_peer(
     let config = NetworkBackendConfig {
         outbound_disabled: false,
         socket_path: dir.path().join("net.sock"),
-        allow_net: vec![],
+        allow_net: vec![].into(),
         secrets: vec![],
         ca_dir: dir.path().to_path_buf(),
         rate_limit: Default::default(),

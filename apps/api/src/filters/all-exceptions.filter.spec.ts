@@ -48,6 +48,7 @@ describe('AllExceptionsFilter', () => {
     ['/.well-known/oauth-protected-resource/mcp', false],
     // Express routes ignore case, so this reaches the metadata route too.
     ['/.WELL-KNOWN/oauth-protected-resource/mcp', false],
+    ['/assets/Agent-DhTEUTBh.js', false],
     ['/boxes/some-client-route', true],
   ])('answers a missing %s with the dashboard: %p', async (path, dashboard) => {
     const { filter, host, status, sendFile } = setup(path)

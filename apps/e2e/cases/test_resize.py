@@ -9,7 +9,8 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from conftest import DEFAULT_IMAGE, drain, e2e_box_name
+from conftest import DEFAULT_IMAGE, STAGE_IS_REMOTE, drain, e2e_box_name
+from native_vmm import skip_unless_native_vmm
 
 import boxlite
 
@@ -38,7 +39,8 @@ async def test_online_and_offline_box_resize(rt):
         assert current.disk_size_gb >= 10
 
         # Online multi-dimension resize while running.
-        resized = await box.resize(cpus=2, memory_mib=1024, disk_size_gb=12)
+        with skip_unless_native_vmm(remote=STAGE_IS_REMOTE):
+            resized = await box.resize(cpus=2, memory_mib=1024, disk_size_gb=12)
         assert resized.cpus == pytest.approx(2.0)
         assert resized.memory_mib == 1024
         assert resized.disk_size_gb == 12

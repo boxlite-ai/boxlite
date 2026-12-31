@@ -120,6 +120,7 @@ func registerAgentRoutes(group *gin.RouterGroup, shutdown context.Context, looku
 	reads.GET("/:boxId/agents", running.list)
 	reads.GET(agent+"/state", running.getState)
 	reads.GET(agent+"/items", running.items)
+	reads.GET(agent+"/models", running.models)
 	group.PATCH(agent, renameAgent)
 	group.POST(turn+"/promote", promoteAgentTurn)
 	group.POST(turn+"/remove", removeQueuedAgentTurn)

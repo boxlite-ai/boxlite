@@ -618,6 +618,17 @@ Platform operators register and manage runners through the administrator API. Ru
 | `GET`    | `/jobs/{jobId}`                    | Gets a job by ID.                                              |
 | `POST`   | `/jobs/{jobId}/status`             | Reports job progress, success, or failure. A completed CREATE_BOX may carry `reportedImage.digest` — the build the runner resolved — which pins that image for the reporting runner so later creations skip the registry manifest check. |
 
+Workers send a comma-separated `capabilities` query on job lists, polls
+and individual reads. Jobs with extended outbound rules require
+`extended-outbound`. Polling and startup recovery also require
+`extended_dual_stack` for native IPv6 rules, except when exporting a Box
+or exporting or uploading a checkpoint.
+
+Recovery lists omit direct dispatches that are still awaiting confirmation.
+An individual read returns 404 if the worker lacks a required capability
+or the extended startup assignment is stale. Status responses for extended
+jobs omit the payload.
+
 </details>
 
 <details>
@@ -1089,10 +1100,13 @@ Two more routes serve the Dashboard's queue: `POST …/agents/{agent_id}/turns/{
 message to the running turn, and `POST …/turns/{turn_id}/remove` [takes it back](../../../../apps/runner/README.md#agent-turns-and-event-streams).
 Both require `write:boxes`. Remove also works for an account that may not start new work.
 
-The twelve [hosted Agent operations](../../../reference/agents.md#hosted-api)
+The thirteen [hosted Agent operations](../../../reference/agents.md#hosted-api)
 use the same Box lookup and runner credentials. Each requires `write:boxes`.
 
-MCP clients can call eleven operations with an API key.
+The API answers `GET …/agents/{agent_id}/models` itself for a Box that runs on an account's key: it asks the Runner,
+then keeps [what the account offers](../../../../apps/api/README.md#models-of-a-running-agent).
+
+MCP clients can call twelve operations with an API key.
 To subscribe to events, use the REST SSE route `GET /api/v1/{prefix}/boxes/{box_id}/agents/{agent_id}/events`.
 
 The events route streams directly from the runner. Agent POST routes accept one
@@ -1200,6 +1214,18 @@ with `code: "invalid_state"`. The runner checks again under its source-operation
 lock before native export. Full restores are routed only to runners with
 `memory_checkpoint`. Turning off memory checkpoint admission blocks new full
 captures and restores without changing access to retained checkpoint metadata.
+
+When an export or upload job fails, tenant-visible `error_reason` is chosen
+from a strict static allowlist of known actionable failures (such as engine or
+nested-virtualization limits, active hot mounts, boxes with secrets, pending
+memory resize, source state mismatches, insufficient disk space, cancellation,
+or timeout). Arbitrary runner or control-plane error text, unknown JSON
+payloads, and internal dependency errors are never echoed in `error_reason` and
+fall back to `Checkpoint export failed` or `Checkpoint upload failed`. Invalid
+archive metadata keeps `Checkpoint job returned invalid archive metadata`.
+Redacted summaries (with NUL bytes replaced by spaces and UTF-16-safe
+truncation to 240 code units) are written only to server-side
+`checkpoint_job_failed` warning logs.
 
 Capture, creation from a checkpoint, and deletion require `write:boxes`; reads require
 organization membership. Turning off checkpoint admission leaves reads, deletion, and

@@ -35,6 +35,7 @@ mod instance;
 pub(crate) mod link;
 #[cfg(feature = "gvproxy")]
 mod logging;
+pub(crate) mod managed;
 mod services;
 mod stats;
 

@@ -24,7 +24,9 @@ one feature does not enable any other present or future RC feature.
 `--kernel-format` defaults to `auto`. Supported explicit values are `raw`,
 `elf`, `pe-gz`, `image-bz2`, `image-gz`, and `image-zstd`; availability is
 architecture-dependent. `--initramfs` and `--kernel-args` require `--kernel`.
-Boot files are copied into the box before the shim starts.
+Cold-booted boxes copy boot files into the box before the shim starts
+(application-level snapshot fast-restore hits defer staging until fallback or
+restart).
 
 On Linux x86_64, the native engine boots the standard pinned ELF64 kernel and
 uncompressed `newc` cpio initramfs embedded directly into `boxlite-shim`'s
@@ -111,8 +113,13 @@ box, err := rt.Create(ctx, "alpine:3.21", boxlite.WithAdvancedOptions(advanced))
 Formats are auto-detected. These bindings currently expose the kernel file
 only; Rust/CLI retain their additional initramfs and command-line options.
 Reconstructing the runtime to restart a custom-kernel Box requires the same
-feature opt-in. Files are staged per Box; changing the source file does not
-replace an existing Box's staged kernel. A trusted archive records the source
-path, so install that kernel on the destination before import.
+feature opt-in. Cold-booted Boxes stage boot files per Box before the shim
+starts; changing the source file does not replace an existing Box's staged
+kernel. Boxes that hit an application-level snapshot fast restore defer
+per-Box kernel staging until a cold-boot fallback or the first
+`stop()`/`start()` restart; keep the host kernel source file intact until
+that materialization occurs, after which the Box's staged copy is permanently
+independent of the source file. A trusted archive records the source path, so
+install that kernel on the destination before import.
 
 For hosted deployment, see [Runner kernel operations](../../apps/infra/docs/runners.md#cloud-kernel).

@@ -180,6 +180,8 @@ impl JsBox {
     /// * `user` - Run as specified user (optional)
     /// * `timeoutSecs` - Execution timeout in seconds (optional)
     /// * `workingDir` - Working directory inside the container (optional)
+    /// * `sync` - Resolve with the finished, bounded result instead of a live execution (optional)
+    /// * `maxOutputBytes` - Capture limit in bytes per stream; requires `sync` (optional)
     #[napi]
     #[allow(clippy::too_many_arguments)]
     pub async fn exec(
@@ -191,7 +193,16 @@ impl JsBox {
         user: Option<String>,
         timeout_secs: Option<f64>,
         working_dir: Option<String>,
-    ) -> Result<JsExecution> {
+        sync: Option<bool>,
+        max_output_bytes: Option<f64>,
+    ) -> Result<Either<JsExecution, JsSyncExecResult>> {
+        let sync = sync.unwrap_or(false);
+        if !sync && max_output_bytes.is_some() {
+            return Err(map_err(boxlite::BoxliteError::InvalidArgument(
+                "maxOutputBytes requires sync: true".into(),
+            )));
+        }
+        let limit = parse_max_output_bytes(max_output_bytes)?;
         let handle = Arc::clone(&self.handle);
         let cmd = build_box_command(
             command,
@@ -203,46 +214,20 @@ impl JsBox {
             working_dir,
         )?;
 
+        if sync {
+            let mut cmd = cmd.sync();
+            if let Some(limit) = limit {
+                cmd = cmd.max_output_bytes(limit);
+            }
+            let result = cmd.run(&handle).await.map_err(map_err)?;
+            return Ok(Either::B(JsSyncExecResult::from(result)));
+        }
+
         let execution = handle.exec(cmd).await.map_err(map_err)?;
 
-        Ok(JsExecution {
+        Ok(Either::A(JsExecution {
             execution: Arc::new(tokio::sync::Mutex::new(execution)),
-        })
-    }
-
-    /// Execute a command synchronously inside the box and return collected output.
-    ///
-    /// # Arguments
-    /// * `command` - Command to execute (path or name)
-    /// * `args` - Command arguments (optional)
-    /// * `env` - Environment variables as array of [key, value] tuples (optional)
-    /// * `user` - Run as specified user (optional)
-    /// * `timeoutSecs` - Execution timeout in seconds (optional)
-    /// * `workingDir` - Working directory inside the container (optional)
-    /// * `maxOutputBytes` - Maximum bytes to capture for stdout/stderr (optional)
-    #[napi(js_name = "execSync")]
-    #[allow(clippy::too_many_arguments)]
-    pub async fn exec_sync(
-        &self,
-        command: String,
-        args: Option<Vec<String>>,
-        env: Option<Vec<Vec<String>>>,
-        user: Option<String>,
-        timeout_secs: Option<f64>,
-        working_dir: Option<String>,
-        max_output_bytes: Option<f64>,
-    ) -> Result<JsSyncExecResult> {
-        let limit = parse_max_output_bytes(max_output_bytes)?;
-        let cmd = build_box_command(command, args, env, false, user, timeout_secs, working_dir)?;
-        let handle = Arc::clone(&self.handle);
-
-        let result = match limit {
-            Some(max_bytes) => handle.exec_sync_with_limit(cmd, max_bytes).await,
-            None => handle.exec_sync(cmd).await,
-        }
-        .map_err(map_err)?;
-
-        Ok(JsSyncExecResult::from(result))
+        }))
     }
 
     /// Get the snapshot handle for this box.

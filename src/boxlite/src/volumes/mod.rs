@@ -14,6 +14,7 @@ mod store;
 pub use container_volume::{ContainerMount, ContainerVolumeManager};
 pub(crate) use container_volume::{ContainerMountPayload, MountRecord};
 pub use guest_volume::GuestVolumeManager;
+pub(crate) use guest_volume::validate_aggregate_exports;
 pub(crate) use local_store::{
     LocalVolumeStore, ResolvedLocalMount, ResolvedLocalMountPayload, VolumeReferenceMode,
 };

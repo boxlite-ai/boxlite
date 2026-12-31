@@ -49,12 +49,14 @@ Structured network configuration for outbound connectivity.
 
 **Shape:**
 - `mode`: `"enabled"` or `"disabled"`
-- `allow_net`: optional outbound allowlist used only when `mode="enabled"`
+- `allow_net` lists destinations to allow when outbound is enabled.
+- `deny_net` lists destinations to block.
 
 **Notes:**
 - `"enabled"` gives the guest outbound connectivity.
-- `"disabled"` removes the guest network interface entirely.
-- An empty or omitted `allow_net` permits outbound traffic subject to the address checks below.
+- Creating with `"disabled"` omits the Guest network interface. Disabling a running Box blocks traffic on the existing interface.
+- Denials take precedence over grants. Send `deny_net: []` to clear existing denials. A replacement that omits active denials is rejected.
+- An empty or omitted `allow_net` leaves the platform restrictions in effect.
 - A non-empty `allow_net` restricts both TCP and UDP egress. IP and CIDR rules
   match the destination address and apply to both. Hostname rules are enforced
   by inspecting TLS SNI / HTTP Host, which only TCP carries, so an `allow_net`
@@ -107,10 +109,17 @@ Managed dual-stack Guests use the GCP resolver for external AAAA queries. IPv4 r
 **Supported patterns:**
 - Exact hostname: `"api.openai.com"`
 - Wildcard hostname: `"*.example.com"`
-- Exact IPv4: `"192.168.1.10"`
-- IPv4 CIDR range: `"10.0.0.0/8"`
+- IPv4 address or prefix, such as `192.168.1.10` or `10.0.0.0/8`
+- IPv6 address or prefix, such as `2001:db8::1` or `2001:db8::/32`
+- With a destination port, use `example.com:443`, `192.0.2.1:80` or `[2001:db8::1]:443`.
 
-Create and runtime updates reject any other rule, such as `"example.com:443"`.
+A bare hostname allows HTTP on 80 and TLS on 443. A hostname denial covers
+every port unless restricted to one. UDP carries no Host or SNI, so it
+cannot pass a hostname denial on that port.
+
+Restarting or importing keeps historical hostname rules intact. Submitting
+a new rule with a port restricts it to that port. See
+[local destination rules](../guides/networking.md#local-rust-destination-rules).
 
 ### `secrets`
 
@@ -524,6 +533,94 @@ Override default runtime home directory.
 export BOXLITE_HOME=/custom/boxlite
 python script.py
 ```
+
+### `BOXLITE_APP_SNAPSHOTS`
+
+Internal environment variable enabling lazy template pre-warming on the runtime's first `create()` / `get_or_create()` call (via `tokio::sync::OnceCell`) and read-only fast restore of application-level snapshots for matching Linux x86_64 Native VMM boxes.
+
+The value is a JSON object. Both the top-level object and each entry in `profiles` reject unrecognized keys (`deny_unknown_fields`).
+
+**Default:** unset (disabled)
+
+**Top-level JSON fields:**
+
+| Field | Type | Default | Constraints and description |
+| --- | --- | --- | --- |
+| `enabled` | `bool` | `true` | Optional when `profiles` is non-empty; explicit `false` disables pre-warming and template matching |
+| `dir` | `string \| null` | `null` | Optional absolute directory for published templates; defaults to `{BOXLITE_HOME}/app-snapshots` (`<app_snapshots_dir>`) |
+| `kernel` | `string \| null` | `null` | Optional ELF guest kernel override path; when `null`, falls back to trimmed non-empty `BOXLITE_NATIVE_KERNEL_PATH` |
+| `security_enabled` | `bool` | `true` | Applies default jailer and security settings to builder boxes; setting `false` disables them (for environments without bubblewrap permissions) |
+| `profiles` | `Profile[]` | `[]` | Allowlist of fixed image, resource, and boot-limit profiles; must be non-empty when `enabled` is `true` |
+
+**`profiles[]` JSON fields:**
+
+| Field | Type | Default | Constraints and description |
+| --- | --- | --- | --- |
+| `image` | `string` | required | Non-empty OCI image reference matched against `RootfsSpec::Image` |
+| `cpus` | `float` | required | CPU core count validated as `CpuCount` (millicpu precision); matched strictly against effective `options.cpus.unwrap_or(1.0)` |
+| `memory_mib` | `int` | required | Memory allocation in MiB (`>= 1`); matched strictly against effective `options.memory_mib.unwrap_or(1024)` |
+| `disk_size_gb` | `int \| null` | `null` | Optional virtual disk capacity in GiB (`> 0` when set); matched strictly against `options.disk_size_gb` (`None` matches only `None`, `Some(v)` matches only `Some(v)`) |
+| `max_cpus` | `int \| null` | `null` | Optional CPU reservation ceiling; when set, requires `cpus <= v <= 64` and matches `options.max_cpus` strictly |
+| `boot_memory_limit_mib` | `int \| null` | `null` | Optional memory reservation ceiling in MiB; when set, requires `v >= memory_mib` and matches `options.advanced.boot_memory_limit_mib` strictly |
+| `network_enabled` | `bool` | `false` | Outbound network enablement matched strictly against `matches!(options.network, NetworkSpec::Enabled { .. })` |
+| `nested_virtualization` | `bool` | `false` | Nested virtualization enablement matched strictly against `options.advanced.nested_virtualization`; included in template key hashing so `true` and `false` templates stay strictly isolated |
+| `warmup_cmd` | `string[] \| null` | `null` | Pre-warming command run inside the temporary builder box before capture; excluded from matching, included in template key hashing; rejects empty list or blank `cmd[0]` |
+| `warmup_timeout_secs` | `int \| null` | `null` (`60`) | Optional timeout in seconds for `warmup_cmd` (defaults to `60`, rejects `0`); excluded from matching and template key hashing |
+
+**Fail-open parsing behavior:**
+
+Parsed synchronously during runtime initialization:
+
+| `BOXLITE_APP_SNAPSHOTS` value | Result | Behavior |
+| --- | --- | --- |
+| Unset, empty, `0`, `false`, or `off` (trimmed, case-insensitive) | Disabled | Zero overhead; skips pre-warming and template matching |
+| Valid JSON with `enabled: false` or empty `profiles` | Disabled | Same as above |
+| Valid JSON passing config and directory validation | Enabled | Validated (including template directory path checks) and stored immutably on the runtime without pulling images, booting VMs, building templates, or spawning threads; lazily pre-warms all configured profiles once via `tokio::sync::OnceCell` on the first `create()` / `get_or_create()` call |
+| Invalid JSON or field/directory validation failure | Fail-open (disabled) | Logs a structured `tracing::warn!` and continues `BoxliteRuntime::new()` normally |
+
+**Profile matching, uniqueness, and directory checks:**
+
+- Only `RootfsSpec::Image(_)` is eligible; `RootfsSpec::RootfsPath(_)` never matches.
+- Exact string and normalized OCI reference matching run first (using the runtime's search registries). When a request references an image by `@sha256:` digest, same-repository `(registry, repository)` candidates pass preflight and are accepted only after the full 32-field template key (including the resolved `image_manifest_digest`) matches an intact on-disk template.
+- `max_cpus` and `boot_memory_limit_mib` match strictly, and profile uniqueness includes the tuple `(image, CpuCount(cpus), memory_mib, disk_size_gb, max_cpus, boot_memory_limit_mib, network_enabled, nested_virtualization)`. Multiple profiles with identical base specs and distinct `(max_cpus, boot_memory_limit_mib)` ceilings can coexist in `profiles`.
+- Container-level overrides never match a pre-warmed template. Boxes setting any of these 7 fields are excluded:
+  1. `options.cmd` (`is_some()`, including `Some(vec![])`)
+  2. `options.entrypoint` (`is_some()`, including `Some(vec![])`)
+  3. `options.working_dir` (`is_some()`)
+  4. `options.user` (`is_some()`)
+  5. `options.tty` (`true`)
+  6. `options.advanced.privileged` (`true`)
+  7. `options.advanced.capabilities` (non-empty)
+- `options.env`, plain host `options.volumes` (read-only or read-write, directory or single-file), `outbound_policy` (fresh host-side gvproxy created per restore), and `inbound_network` (metadata field) remain eligible and are excluded from the template key. Dynamic volumes and `env` are applied after restore via `Container.PostRestore` (with merged `env` affecting subsequent `exec` calls, not the already-running PID 1). Mount declarations may contain only plain creation-time host directory or single-file volumes (`Mounts::has_only_plain_creation_volumes()`); managed volumes, `sub_path`, cloud volumes, and runtime mount changes are rejected at preflight and profile matching. Dynamic `PostRestore` mounts do not run cold-boot auto-idmap, and warm restore hits clear `ctx.confirmed` so creation-time volumes require stopping the box before removal. `options.mounts`, `ports`, and `secrets` remain gated.
+- Directory overlap checks normalize `..` segments and canonicalize existing ancestor symlinks so that none of `{BOXLITE_HOME}/tmp`, `{BOXLITE_HOME}/boxes`, `{BOXLITE_HOME}/bases`, or `{BOXLITE_HOME}/images` contains or is contained by `dir`.
+- Newly created template directories are initialized with mode `0700`; an existing custom directory must already be a real non-symlink directory with private permissions (`mode & 0o077 == 0`) and, on Unix, owned by the current effective UID (`uid == geteuid()`). Shared parent directories such as `/tmp` are exempt from this check.
+- Outcomes are emitted via standard `tracing` logs (`tracing::info!` with `image`, `key`, `reused`, and `template_dir` on success; `tracing::warn!` on fail-open failures). No auxiliary status files are written.
+
+**Example:**
+```bash
+export BOXLITE_APP_SNAPSHOTS='{
+  "enabled": true,
+  "dir": null,
+  "kernel": null,
+  "security_enabled": true,
+  "profiles": [
+    {
+      "image": "ghcr.io/boxlite-ai/boxlite-agent-node:v0.1.0",
+      "cpus": 1,
+      "memory_mib": 256,
+      "disk_size_gb": 10,
+      "max_cpus": 4,
+      "boot_memory_limit_mib": 8192,
+      "network_enabled": true,
+      "nested_virtualization": false,
+      "warmup_cmd": null,
+      "warmup_timeout_secs": 60
+    }
+  ]
+}'
+```
+
+See [File formats](file-formats.md#application-snapshot-templates) for the on-disk layout and [Native VMM engine](../guides/native-vmm.md#application-level-snapshot-fast-create) for lazy pre-warming, restore, and fallback behavior.
 
 ### `BOXLITE_TELEMETRY_URL`
 

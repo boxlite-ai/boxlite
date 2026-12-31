@@ -355,6 +355,7 @@ describe('CheckpointJobReceiver failed job logging', () => {
       errorReason: 'Checkpoint upload failed',
       failureCode: null,
     })
+    expect(checkpoint.errorReason).toBe('Checkpoint upload failed')
     expect(entry.errorMessage).toContain('AccessDenied')
     expect(entry.errorMessage).not.toContain('/var/lib/boxlite')
     expect(entry.errorMessage).not.toContain('prod-bucket')
@@ -398,8 +399,10 @@ describe('CheckpointJobReceiver failed job logging', () => {
     const entry = warnSpy.mock.calls[0][0] as { failureCode: string | null; errorMessage: string }
     expect(entry.failureCode).toBeNull()
     expect(entry.errorMessage).toContain('deadline exceeded')
+    expect(checkpoint.errorReason).toBe('Checkpoint upload failed: upload timed out')
     for (const leak of leaks) {
       expect(entry.errorMessage).not.toContain(leak)
+      expect(checkpoint.errorReason).not.toContain(leak)
     }
   })
 
@@ -440,6 +443,7 @@ describe('CheckpointJobReceiver failed job logging', () => {
     expect(entry.errorMessage).not.toContain('storage.example.com')
     expect(entry.errorMessage).not.toContain('/opt/boxlite')
     expect(entry.errorMessage.length).toBe(240)
+    expect(checkpoint.errorReason).toBe('Checkpoint export failed: Box runtime state does not support full checkpoints')
   })
 
   it('redacts auth schemes, quoted values with spaces, single-segment paths, and arcPath keys', async () => {
@@ -515,6 +519,7 @@ describe('CheckpointJobReceiver failed job logging', () => {
     for (const leak of ['bucket', 'key', 'alpha', 'beta', 'foo', 'bar', 'gs://', 's3://']) {
       expect(entry.errorMessage).not.toContain(leak)
     }
+    expect(checkpoint.errorReason).toBe('Checkpoint upload failed')
   })
 
   it.each([
@@ -545,6 +550,7 @@ describe('CheckpointJobReceiver failed job logging', () => {
     const entry = warnSpy.mock.calls[0][0] as { failureCode: string | null; errorMessage: string }
     expect(entry.failureCode).toBeNull()
     expect(entry.errorMessage).toBe('failed to fetch [redacted-uri]')
+    expect(checkpoint.errorReason).toBe('Checkpoint upload failed')
     for (const leak of leaks) {
       expect(entry.errorMessage).not.toContain(leak)
     }
@@ -586,5 +592,496 @@ describe('CheckpointJobReceiver failed job logging', () => {
       failureCode: null,
       errorMessage: null,
     })
+  })
+
+  it.each([
+    [
+      'libkrun engine unsupported',
+      'full memory checkpoint export is not supported by the libkrun engine',
+      'Checkpoint export failed: full memory checkpoint export is not supported by the libkrun engine',
+    ],
+    [
+      'firecracker engine unsupported',
+      'full memory checkpoint export is not supported by the firecracker engine',
+      'Checkpoint export failed: full memory checkpoint export is not supported by the firecracker engine',
+    ],
+    [
+      'other engine unsupported',
+      'full memory checkpoint export is not supported by the custom engine',
+      'Checkpoint export failed: full memory checkpoint export is not supported by this Box engine',
+    ],
+    [
+      'platform not enabled',
+      'full memory checkpoint export is not enabled on this platform',
+      'Checkpoint export failed: full memory checkpoint export is not enabled on this platform',
+    ],
+    [
+      'nested virtualization unsupported',
+      'full memory checkpoint export does not support nested virtualization',
+      'Checkpoint export failed: full memory checkpoint export does not support nested virtualization',
+    ],
+    [
+      'active hot mounts',
+      'box has active hot mounts; unmount them before exporting',
+      'Checkpoint export failed: full memory checkpoints do not support active hot mounts; unmount them before exporting',
+    ],
+    [
+      'boxes with secrets',
+      'full memory checkpoint export is not supported for boxes with secrets',
+      'Checkpoint export failed: full memory checkpoints are not supported for Boxes with secrets',
+    ],
+    [
+      'online memory resize pending',
+      'cannot export checkpoint while online memory resize is pending',
+      'Checkpoint export failed: online memory resize is pending or not converged',
+    ],
+    [
+      'hotplug memory not converged',
+      'hotplug memory is not converged',
+      'Checkpoint export failed: online memory resize is pending or not converged',
+    ],
+    [
+      'memory target differs from boot RAM',
+      'persisted memory target 4096 MiB differs from boot RAM 2048 MiB',
+      'Checkpoint export failed: online memory resize is pending or not converged',
+    ],
+    [
+      'invalid VMM hotplug memory target',
+      'invalid VMM hotplug memory target',
+      'Checkpoint export failed: online memory resize is pending or not converged',
+    ],
+    [
+      'box not running',
+      'full memory checkpoint export requires a running box',
+      'Checkpoint export failed: source Box must be running',
+    ],
+    [
+      'source must be running',
+      'checkpoint source must be running',
+      'Checkpoint export failed: source Box must be running',
+    ],
+    [
+      'shim process not alive',
+      'shim process 12345 is not alive',
+      'Checkpoint export failed: source Box must be running',
+    ],
+    [
+      'running without shim PID',
+      'box is running without a shim PID',
+      'Checkpoint export failed: source Box must be running',
+    ],
+    [
+      'source must be stopped',
+      'checkpoint source must be stopped',
+      'Checkpoint export failed: source Box must be stopped',
+    ],
+    [
+      'source missing SHA-256 digest',
+      'checkpoint source requires a recorded SHA-256 image build or an already pinned image',
+      'Checkpoint export failed: source Box requires a pinned SHA-256 image digest',
+    ],
+    [
+      'original VM launch',
+      'checkpoint needs the original VM launch',
+      'Checkpoint export failed: Box runtime state does not support full checkpoints',
+    ],
+    [
+      'disk generation unavailable',
+      'checkpoint disk generation unavailable',
+      'Checkpoint export failed: Box runtime state does not support full checkpoints',
+    ],
+    [
+      'VM resume failed',
+      'VM resume failed after checkpoint capture',
+      'Checkpoint export failed: VM resume failed after capture; stop the Box to recover',
+    ],
+    [
+      'remains fenced as paused',
+      'box remains fenced as paused',
+      'Checkpoint export failed: VM resume failed after capture; stop the Box to recover',
+    ],
+    [
+      'no space left on device',
+      'write /var/lib/boxlite/ckpt: no space left on device',
+      'Checkpoint export failed: insufficient disk space on runner',
+    ],
+    ['ENOSPC', 'failed to copy disk: ENOSPC', 'Checkpoint export failed: insufficient disk space on runner'],
+    [
+      'checkpoint cancelled',
+      'checkpoint cancelled by caller',
+      'Checkpoint export failed: checkpoint capture was cancelled',
+    ],
+    ['export timed out', 'export operation timed out', 'Checkpoint export failed: export timed out'],
+  ])('maps allowlisted export rejection reason (%s)', async (_label, rawError, expectedReason) => {
+    const { manager, service } = makeHarness()
+    const checkpoint = makeCheckpoint()
+    const job = new Job({
+      type: JobType.EXPORT_CHECKPOINT,
+      runnerId: checkpoint.sourceRunnerId,
+      resourceType: ResourceType.BOX,
+      resourceId: checkpoint.sourceBoxId,
+      status: JobStatus.FAILED,
+      errorMessage: rawError,
+    })
+    job.id = jobId
+    manager.findOneBy.mockResolvedValue(job)
+    manager.findOne.mockImplementation((entity: unknown) => {
+      if (entity === Checkpoint) return checkpoint
+      return null
+    })
+    jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined)
+
+    await service.handleJobCompletion(job)
+
+    expect(checkpoint.state).toBe('failed')
+    expect(checkpoint.errorReason).toBe(expectedReason)
+    expect(checkpoint.errorReason?.length).toBeLessThanOrEqual(240)
+  })
+
+  it.each([
+    [JobType.EXPORT_CHECKPOINT, ResourceType.BOX, 'box-1', 'Checkpoint export failed', null],
+    [JobType.EXPORT_CHECKPOINT, ResourceType.BOX, 'box-1', 'Checkpoint export failed', ''],
+    [JobType.EXPORT_CHECKPOINT, ResourceType.BOX, 'box-1', 'Checkpoint export failed', '   \n  '],
+    [
+      JobType.EXPORT_CHECKPOINT,
+      ResourceType.BOX,
+      'box-1',
+      'Checkpoint export failed',
+      'The database is temporarily unavailable.',
+    ],
+    [
+      JobType.EXPORT_CHECKPOINT,
+      ResourceType.BOX,
+      'box-1',
+      'Checkpoint export failed',
+      'MaxRetriesPerRequestError: Reached the max retries per request limit',
+    ],
+    [
+      JobType.EXPORT_CHECKPOINT,
+      ResourceType.BOX,
+      'box-1',
+      'Checkpoint export failed',
+      'timeout exceeded when trying to connect',
+    ],
+    [
+      JobType.EXPORT_CHECKPOINT,
+      ResourceType.BOX,
+      'box-1',
+      'Checkpoint export failed',
+      'dial tcp4: lookup db.internal: i/o timeout',
+    ],
+    [
+      JobType.EXPORT_CHECKPOINT,
+      ResourceType.BOX,
+      'box-1',
+      'Checkpoint export failed',
+      'connect ECONNREFUSED 10.0.0.7:5432',
+    ],
+    [
+      JobType.UPLOAD_CHECKPOINT,
+      ResourceType.CHECKPOINT,
+      'cp-fail-1',
+      'Checkpoint upload failed',
+      JSON.stringify({ access_token: 'secret-value', bucket: 'prod-bucket' }),
+    ],
+    [
+      JobType.UPLOAD_CHECKPOINT,
+      ResourceType.CHECKPOINT,
+      'cp-fail-1',
+      'Checkpoint upload failed',
+      '[1,"deadline exceeded","example"]',
+    ],
+    [
+      JobType.UPLOAD_CHECKPOINT,
+      ResourceType.CHECKPOINT,
+      'cp-fail-1',
+      'Checkpoint upload failed',
+      'upstream: ["deadline exceeded"]',
+    ],
+    [
+      JobType.UPLOAD_CHECKPOINT,
+      ResourceType.CHECKPOINT,
+      'cp-fail-1',
+      'Checkpoint upload failed',
+      'upstream: [null,"example"]',
+    ],
+    [
+      JobType.UPLOAD_CHECKPOINT,
+      ResourceType.CHECKPOINT,
+      'cp-fail-1',
+      'Checkpoint upload failed',
+      'upstream: ["]","example"]',
+    ],
+    [
+      JobType.UPLOAD_CHECKPOINT,
+      ResourceType.CHECKPOINT,
+      'cp-fail-1',
+      'Checkpoint upload failed',
+      '{"recoverable":false,"errorReason":"[1,\\"deadline exceeded\\",\\"example\\"]"}',
+    ],
+    [
+      JobType.UPLOAD_CHECKPOINT,
+      ResourceType.CHECKPOINT,
+      'cp-fail-1',
+      'Checkpoint upload failed',
+      'Proxy-Authorization: Negotiate EXAMPLE X-API-Key=xapikey123 Authorization: AWS4-HMAC-SHA256 Credential=AKIA',
+    ],
+    [
+      JobType.UPLOAD_CHECKPOINT,
+      ResourceType.CHECKPOINT,
+      'cp-fail-1',
+      'Checkpoint upload failed',
+      'failed to connect to rediss://:secretpw@10.0.0.5:6379/0',
+    ],
+  ])(
+    'falls back to generic tenant errorReason for unknown, JSON, or dependency errors (%s, %j)',
+    async (jobType, resourceType, resourceId, expectedReason, rawError) => {
+      const { manager, service } = makeHarness()
+      const checkpoint = makeCheckpoint()
+      const job = new Job({
+        type: jobType,
+        runnerId: checkpoint.sourceRunnerId,
+        resourceType,
+        resourceId,
+        status: JobStatus.FAILED,
+        errorMessage: rawError,
+      })
+      job.id = jobId
+      manager.findOneBy.mockResolvedValue(job)
+      manager.findOne.mockImplementation((entity: unknown) => {
+        if (entity === Checkpoint) return checkpoint
+        return null
+      })
+      jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined)
+
+      await service.handleJobCompletion(job)
+
+      expect(checkpoint.state).toBe('failed')
+      expect(checkpoint.errorReason).toBe(expectedReason)
+      expect(checkpoint.errorReason).not.toContain('\0')
+    },
+  )
+
+  it('preserves HEAD log redaction across multiline, oversized, NUL, and surrogate inputs', async () => {
+    const { manager, service } = makeHarness()
+    for (const [rawError, expectedLog] of [
+      ['denied token="DEMO_VALUE\nmore"', 'denied token=[redacted]'],
+      [`token="alpha beta ${'z'.repeat(4096)}"`, 'token=[redacted]'],
+      ['{"recoverable":false,"errorReason":"a\\u0000token=DEMO"}', 'a token=[redacted]'],
+      ['{"recoverable":false,"errorReason":"password=prefix\\u0000DEMO"}', 'password=[redacted]'],
+      ['{"recoverable":false,"errorReason":"token=alpha\\u0000BETA"}', 'token=[redacted]'],
+      [`${' '.repeat(4095)}😀`, '😀'],
+    ] as const) {
+      const checkpoint = makeCheckpoint()
+      const job = new Job({
+        type: JobType.UPLOAD_CHECKPOINT,
+        runnerId: checkpoint.sourceRunnerId,
+        resourceType: ResourceType.CHECKPOINT,
+        resourceId: checkpoint.id,
+        status: JobStatus.FAILED,
+        errorMessage: rawError,
+      })
+      job.id = jobId
+      manager.findOneBy.mockResolvedValue(job)
+      manager.findOne.mockImplementation((entity: unknown) => {
+        if (entity === Checkpoint) return checkpoint
+        return null
+      })
+      const warnSpy = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined)
+      warnSpy.mockClear()
+
+      await service.handleJobCompletion(job)
+
+      const entry = warnSpy.mock.calls[0][0] as { errorMessage: string }
+      expect(checkpoint.errorReason).toBe('Checkpoint upload failed')
+      expect(entry.errorMessage).toBe(expectedLog)
+      expect(entry.errorMessage).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/)
+    }
+  })
+
+  it.each([
+    [
+      'embedded JSON object containing closing brace and deadline exceeded',
+      'upstream: {"a":"}","msg":"deadline exceeded"}',
+      'Checkpoint upload failed',
+    ],
+    [
+      'embedded redis JSON does not hide top-level deadline exceeded',
+      'deadline exceeded details={"cache":"redis"}',
+      'Checkpoint upload failed: upload timed out',
+    ],
+    [
+      'database_error code overrides deadline exceeded text',
+      '{"code":"database_error","errorReason":"deadline exceeded"}',
+      'Checkpoint upload failed',
+    ],
+    [
+      'engine_unavailable code overrides deadline exceeded text',
+      '{"code":"engine_unavailable","errorReason":"deadline exceeded"}',
+      'Checkpoint upload failed',
+    ],
+  ])('isolates embedded JSON and dependency codes during tenant classification (%s)', async (_label, raw, expected) => {
+    const { manager, service } = makeHarness()
+    const checkpoint = makeCheckpoint()
+    const job = new Job({
+      type: JobType.UPLOAD_CHECKPOINT,
+      runnerId: checkpoint.sourceRunnerId,
+      resourceType: ResourceType.CHECKPOINT,
+      resourceId: checkpoint.id,
+      status: JobStatus.FAILED,
+      errorMessage: raw,
+    })
+    job.id = jobId
+    manager.findOneBy.mockResolvedValue(job)
+    manager.findOne.mockImplementation((entity: unknown) => {
+      if (entity === Checkpoint) return checkpoint
+      return null
+    })
+    jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined)
+
+    await service.handleJobCompletion(job)
+
+    expect(checkpoint.state).toBe('failed')
+    expect(checkpoint.errorReason).toBe(expected)
+  })
+
+  it.each([
+    ['decoded NUL in errorReason', '{"recoverable":false,"errorReason":"disk\\u0000full"}', null, 'disk full'],
+    [
+      'non-allowlisted colon code',
+      '{"recoverable":false,"code":"X-API-Key:EXAMPLE","errorReason":"export rejected"}',
+      null,
+      'export rejected',
+    ],
+    [
+      'NUL in code',
+      '{"recoverable":false,"code":"X-API-Key=EXAMPLE\\u0000","errorReason":"export rejected"}',
+      null,
+      'export rejected',
+    ],
+    [
+      'unknown JSON array in runnerReported envelope',
+      '{"recoverable":false,"errorReason":"[1,\\"deadline exceeded\\",\\"example\\"]"}',
+      null,
+      null,
+    ],
+  ])('sanitizes failureCode, NUL bytes, and raw JSON envelopes (%s)', async (_label, rawError, code, log) => {
+    const { manager, service } = makeHarness()
+    const checkpoint = makeCheckpoint()
+    const job = new Job({
+      type: JobType.EXPORT_CHECKPOINT,
+      runnerId: checkpoint.sourceRunnerId,
+      resourceType: ResourceType.BOX,
+      resourceId: checkpoint.sourceBoxId,
+      status: JobStatus.FAILED,
+      errorMessage: rawError,
+    })
+    job.id = jobId
+    manager.findOneBy.mockResolvedValue(job)
+    manager.findOne.mockImplementation((entity: unknown) => {
+      if (entity === Checkpoint) return checkpoint
+      return null
+    })
+    const warnSpy = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined)
+
+    await service.handleJobCompletion(job)
+
+    const entry = warnSpy.mock.calls[0][0] as { failureCode: string | null; errorMessage: string | null }
+    expect(checkpoint.errorReason).toBe('Checkpoint export failed')
+    expect(entry.failureCode).toBe(code)
+    expect(entry.errorMessage).toBe(log)
+    expect(entry.errorMessage ?? '').not.toContain('\0')
+  })
+
+  it('keeps the invalid archive metadata reason for invalid export and mismatched upload metadata', async () => {
+    const { manager, service } = makeHarness()
+    const exportCheckpoint = makeCheckpoint()
+    const badExport = new Job({
+      type: JobType.EXPORT_CHECKPOINT,
+      runnerId: exportCheckpoint.sourceRunnerId,
+      resourceType: ResourceType.BOX,
+      resourceId: exportCheckpoint.sourceBoxId,
+      status: JobStatus.COMPLETED,
+    })
+    badExport.id = jobId
+    badExport.resultMetadata = JSON.stringify({ invalid: true })
+    manager.findOneBy.mockResolvedValue(badExport)
+    manager.findOne.mockImplementation((entity: unknown) => {
+      if (entity === Checkpoint) return exportCheckpoint
+      return null
+    })
+    jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined)
+
+    await service.handleJobCompletion(badExport)
+    expect(exportCheckpoint.state).toBe('failed')
+    expect(exportCheckpoint.activeJobId).toBeNull()
+    expect(exportCheckpoint.errorReason).toBe('Checkpoint job returned invalid archive metadata')
+
+    const uploadCheckpoint = makeCheckpoint({
+      archive: {
+        checkpointId: 'cp-fail-1',
+        exportJobId: jobId,
+        sourceBoxId: 'box-1',
+        arcPath: 'archive/org-1/cp-fail-1/archive.boxlite',
+        sizeBytes: 1024,
+        sha256: 'a'.repeat(64),
+        pinnedImage: `image@sha256:${'b'.repeat(64)}`,
+        kind: 'disk',
+      },
+    })
+    const badUpload = new Job({
+      type: JobType.UPLOAD_CHECKPOINT,
+      runnerId: uploadCheckpoint.sourceRunnerId,
+      resourceType: ResourceType.CHECKPOINT,
+      resourceId: uploadCheckpoint.id,
+      status: JobStatus.COMPLETED,
+    })
+    badUpload.id = jobId
+    badUpload.resultMetadata = JSON.stringify({
+      checkpointId: uploadCheckpoint.id,
+      exportJobId: uploadCheckpoint.exportJobId,
+      sourceBoxId: uploadCheckpoint.sourceBoxId,
+      arcPath: uploadCheckpoint.arcPath,
+      sizeBytes: 2048,
+      sha256: 'c'.repeat(64),
+      pinnedImage: `image@sha256:${'b'.repeat(64)}`,
+    })
+    manager.findOneBy.mockResolvedValue(badUpload)
+    manager.findOne.mockImplementation((entity: unknown) => {
+      if (entity === Checkpoint) return uploadCheckpoint
+      return null
+    })
+
+    await service.handleJobCompletion(badUpload)
+    expect(uploadCheckpoint.state).toBe('failed')
+    expect(uploadCheckpoint.activeJobId).toBeNull()
+    expect(uploadCheckpoint.errorReason).toBe('Checkpoint job returned invalid archive metadata')
+  })
+
+  it('truncates log summaries at 240 UTF-16 code units without splitting surrogate pairs', async () => {
+    const { manager, service } = makeHarness()
+    const checkpoint = makeCheckpoint()
+    const job = new Job({
+      type: JobType.EXPORT_CHECKPOINT,
+      runnerId: checkpoint.sourceRunnerId,
+      resourceType: ResourceType.BOX,
+      resourceId: checkpoint.sourceBoxId,
+      status: JobStatus.FAILED,
+      errorMessage: `${'a'.repeat(239)}😀tail`,
+    })
+    job.id = jobId
+    manager.findOneBy.mockResolvedValue(job)
+    manager.findOne.mockImplementation((entity: unknown) => {
+      if (entity === Checkpoint) return checkpoint
+      return null
+    })
+    const warnSpy = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined)
+
+    await service.handleJobCompletion(job)
+
+    const entry = warnSpy.mock.calls[0][0] as { errorMessage: string }
+    expect(checkpoint.errorReason).toBe('Checkpoint export failed')
+    expect(entry.errorMessage.length).toBe(239)
+    expect(entry.errorMessage).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/)
   })
 })

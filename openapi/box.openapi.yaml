@@ -1854,12 +1854,13 @@ paths:
       operationId: updateOutboundNetwork
       summary: Replace a running box's outbound policy
       description: |
-        Replaces mode and the entire allow_net list without changing inbound.
-        Enabled with an omitted or empty list clears allowlist restrictions.
-        Disabled with a non-empty list is invalid. Requires a running box
+        Replaces mode, allow_net and deny_net without changing inbound.
+        Include active denials or explicitly send deny_net: [] to clear them.
+        Enabled with an omitted or empty allow_net clears allowlist restrictions.
+        Disabled with a non-empty allow_net is invalid. Requires a running box
         created with a NIC; unsupported backends return an explicit error.
 
-        New TCP/UDP flows use the replacement allowlist. Existing flows retain
+        New TCP/UDP flows use the replacement rules. Existing flows retain
         their policy. Disabled suspends NIC traffic, including DNS and inbound,
         while preserving the control channel for re-enabling.
 
@@ -2025,6 +2026,37 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/AgentState"}
               example: {id: ses_01, status: busy, cursor: null, active_turn_id: msg_01, queued_turn_ids: [], requests: [], steering: []}
+        "400": {$ref: "#/components/responses/AgentBadRequest"}
+        "401": {$ref: "#/components/responses/AgentUnauthorized"}
+        "404": {$ref: "#/components/responses/AgentNotFound"}
+        "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
+        "503": {$ref: "#/components/responses/AgentUnavailable"}
+
+  /{prefix}/boxes/{box_id}/agents/{agent_id}/models:
+    parameters:
+      - $ref: "#/components/parameters/prefix"
+      - $ref: "#/components/parameters/boxId"
+      - $ref: "#/components/parameters/agentId"
+    get:
+      operationId: listAgentModels
+      tags: [Agents]
+      summary: List the models an agent can switch to
+      description: |
+        The models that sendAgentTurn accepts for this agent, as the agent
+        reports them. An agent that runs on a connected account lists only the
+        models of that account, and one on a named key only its own model.
+        The Box must be running: this read never starts one and does not count
+        as activity.
+      responses:
+        "200":
+          description: Models of the agent's current provider
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentModels"}
+              example: {models: [{id: openai/gpt-6.2-sol, name: GPT-6.2 Sol, reasoning_levels: [default, low, high]}]}
         "400": {$ref: "#/components/responses/AgentBadRequest"}
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
@@ -3417,6 +3449,19 @@ components:
           properties:
             mode: {type: string, enum: [queue, reject]}
             data: {}
+            model:
+              type: string
+              minLength: 1
+              description: |
+                Model for this turn and later ones, by an id that listAgentModels
+                returns. Omit it to keep the current model. A different model is
+                refused with 409 while a turn runs or waits.
+            reasoning:
+              type: string
+              minLength: 1
+              description: |
+                One of the model's reasoning_levels, with the same rule. A
+                different model without it starts at that model's default.
 
     AgentSteerRequest:
       type: object
@@ -3498,6 +3543,23 @@ components:
         queued_turn_ids: {type: array, items: {type: string}}
         requests: {type: array, items: {$ref: "#/components/schemas/AgentRequest"}}
         steering: {type: array, items: {$ref: "#/components/schemas/AgentSteeringReceipt"}}
+
+    AgentModels:
+      type: object
+      required: [models]
+      properties:
+        models:
+          type: array
+          items:
+            type: object
+            required: [id, name, reasoning_levels]
+            properties:
+              id: {type: string}
+              name: {type: string}
+              reasoning_levels:
+                type: array
+                description: Empty when the model has no choice of reasoning effort.
+                items: {type: string}
 
     AgentPage:
       type: object
@@ -4742,20 +4804,29 @@ components:
           type: string
           enum: [enabled, disabled]
           description: |
-            `enabled` allows guest networking. `disabled` removes the guest network interface.
+            `enabled` allows guest networking. Creating a box with `disabled`
+            omits the interface. A runtime update suspends traffic on the existing interface.
         allow_net:
           type: array
           items:
             type: string
           description: |
             Optional outbound allowlist used only when `mode=enabled`.
-            Empty or omitted means full outbound access.
-            Supports hostnames, wildcard hostnames, IPs, and CIDRs.
+            An empty or omitted list permits destinations outside deny_net.
+            Accepts hosts, wildcard hosts, IPs and CIDRs with optional destination ports.
             A host matched by a configured secret is additionally reachable on
             port 443 without a rule of its own, so this is not the only egress
             gate. That connection is dialed by name, and under a non-empty
             list an answer in a private, loopback or CGNAT range is refused
             unless an IP or CIDR rule covers it.
+        deny_net:
+          type: array
+          items:
+            type: string
+          description: |
+            Denials override allows and secret grants for new flows.
+            On PUT include existing denials or send
+            an empty array to clear them. Omitting a saved nonempty list fails.
 
     InboundNetworkSpec:
       type: object

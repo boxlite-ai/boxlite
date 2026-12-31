@@ -54,9 +54,19 @@ struct Activity {
     thread: Option<String>,
     active: Option<String>,
     completed: VecDeque<String>,
+    settings: Settings,
 }
 
+/// The model and effort of a thread, as far as they are known.
+pub(super) type Settings = (Option<String>, Option<String>);
+
 impl Activity {
+    fn configure(&mut self, (model, reasoning): Settings) {
+        let (now, effort) = &mut self.settings;
+        *now = model.or(now.take());
+        *effort = reasoning.or(effort.take());
+    }
+
     fn started(&mut self, id: &str) {
         if !self.completed.iter().any(|done| done == id) {
             self.active = Some(id.to_owned());
@@ -164,6 +174,14 @@ impl Client {
 
     pub(super) fn bind(&self, thread: &str) {
         self.activity.lock().thread = Some(thread.to_owned());
+    }
+
+    pub(super) fn settings(&self) -> Settings {
+        self.activity.lock().settings.clone()
+    }
+
+    pub(super) fn configure(&self, settings: Settings) {
+        self.activity.lock().configure(settings);
     }
 
     pub(super) fn active(&self) -> Option<String> {
@@ -274,6 +292,7 @@ async fn drive<S: AsyncRead + AsyncWrite + Unpin>(
     let admission = sleep(TIMEOUT);
     tokio::pin!(admission);
     let mut awaiting_start = false;
+    let mut starting = Settings::default();
     loop {
         let outgoing = tokio::select! {
             _ = &mut admission, if awaiting_start => break,
@@ -291,6 +310,8 @@ async fn drive<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 if method == "turn/start" {
                     awaiting_start = true;
+                    let asked = |field: &str| params[field].as_str().map(str::to_owned);
+                    starting = (asked("model"), asked("effort"));
                     admission.as_mut().reset(Instant::now() + TIMEOUT);
                 }
                 sequence += 1;
@@ -332,6 +353,7 @@ async fn drive<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                     let result = response(method, msg);
                     if method == "turn/start" && let Ok(value) = &result {
+                        activity.lock().configure(std::mem::take(&mut starting));
                         let turn = &value["turn"];
                         if turn["status"] == "inProgress" && let Some(id) = turn["id"].as_str() {
                             activity.lock().started(id);

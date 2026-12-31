@@ -2,6 +2,7 @@
 //!
 //! Provides lazy initialization and execution capabilities for isolated boxes.
 
+pub(crate) mod app_snapshot_capture;
 pub(crate) mod archive;
 mod attach;
 use crate::telemetry::usage::{Operation, options as usage_options};
@@ -13,7 +14,7 @@ pub mod copy;
 mod crash_report;
 mod exec;
 mod executions;
-mod init;
+pub(crate) mod init;
 pub(crate) mod local_snapshot;
 mod manager;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -35,7 +36,8 @@ pub use exec::{
     BoxCommand, DEFAULT_SYNC_EXEC_MAX_OUTPUT_BYTES, DEFAULT_SYNC_EXEC_TIMEOUT_SECS, ExecResult,
     ExecStderr, ExecStdin, ExecStdout, Execution, ExecutionId, ExecutionInfo,
     MAX_SYNC_EXEC_MAX_OUTPUT_BYTES, MAX_SYNC_EXEC_TIMEOUT_SECS, MIN_SYNC_EXEC_MAX_OUTPUT_BYTES,
-    MIN_SYNC_EXEC_TIMEOUT_SECS, SyncExecResult, collect_sync_execution, validate_sync_exec,
+    MIN_SYNC_EXEC_TIMEOUT_SECS, SyncCommand, SyncExecResult, collect_sync_execution,
+    validate_sync_exec,
 };
 pub use executions::ExecutionsHandle;
 pub(crate) use manager::BoxManager;
@@ -87,6 +89,21 @@ pub struct LiteBox {
 }
 
 impl LiteBox {
+    /// Host-only control over the assigned native Box. No forwarding to REST.
+    #[cfg(feature = "runner-internal")]
+    #[doc(hidden)]
+    pub async fn runner_proxy(&self, request: &str) -> BoxliteResult<String> {
+        let local = Arc::clone(&self.box_backend)
+            .as_any_arc()
+            .downcast::<box_impl::BoxImpl>()
+            .map_err(|_| {
+                boxlite_shared::BoxliteError::Unsupported(
+                    "Proxy control requires a native Box".into(),
+                )
+            })?;
+        local.runner_proxy(request).await
+    }
+
     /// Check host-only restore provenance against this exact native identity.
     #[cfg(feature = "runner-internal")]
     #[doc(hidden)]
@@ -194,33 +211,6 @@ impl LiteBox {
         self.usage.count(&keys);
         execution.usage = self.usage.clone();
         Ok(execution)
-    }
-
-    /// Run a non-interactive command to completion with a 1 MiB capture limit per stream.
-    /// The command timeout defaults to 30 seconds.
-    pub async fn exec_sync(&self, command: BoxCommand) -> BoxliteResult<SyncExecResult> {
-        self.run_sync(command, None).await
-    }
-
-    /// Run a non-interactive command with a custom capture limit per stream.
-    /// The limit must be between 1 KiB and 10 MiB, inclusive.
-    pub async fn exec_sync_with_limit(
-        &self,
-        command: BoxCommand,
-        max_output_bytes: usize,
-    ) -> BoxliteResult<SyncExecResult> {
-        self.run_sync(command, Some(max_output_bytes)).await
-    }
-
-    async fn run_sync(
-        &self,
-        command: BoxCommand,
-        limit: Option<usize>,
-    ) -> BoxliteResult<SyncExecResult> {
-        let keys = usage_options::exec(&command, true, limit.is_some());
-        let result = self.box_backend.exec_sync(command, limit).await?;
-        self.usage.count(&keys);
-        Ok(result)
     }
 
     /// Get the live execution namespace without starting the box.

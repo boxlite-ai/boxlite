@@ -209,16 +209,37 @@ checks that `GET /v1/config` reports `memory_checkpoints_enabled: true`.
 ```bash
 # Use a REST context, or pass --url with the selected server.
 boxlite --url https://api.example.com stop source
-boxlite --url https://api.example.com checkpoint create source --name dev-base
+# Wait until ready before creating boxes from the checkpoint:
+boxlite --url https://api.example.com checkpoint create source --name dev-base --wait --timeout 600
+# Or return immediately (prints ID; stderr hints if state is creating):
+# boxlite --url https://api.example.com checkpoint create source --name dev-base
 boxlite --url https://api.example.com checkpoint list
-boxlite --url https://api.example.com checkpoint get dev-base
+boxlite --url https://api.example.com checkpoint inspect dev-base
 
 # Saved execution settings are inherited; only --name may accompany --checkpoint.
 boxlite --url https://api.example.com create --checkpoint dev-base --name worker
 boxlite --url https://api.example.com checkpoint delete dev-base
 ```
 
-A capture can initially report `creating`; wait for `ready` before use.
+A capture can initially report `creating`; wait for `ready` before use. Without
+`--wait`, `checkpoint create` still prints only the checkpoint ID to stdout and,
+when the returned state is `creating`, writes a short hint to stderr pointing to
+`boxlite checkpoint inspect <id>` or `--wait`. If the initial state is `failed`,
+the command exits non-zero with the ID and `error_reason`.
+
+Pass `--wait` to poll until the checkpoint reaches a terminal state (`ready`
+prints the ID and exits 0; `failed`, unexpected states, timeouts, or Ctrl-C exit
+non-zero without printing an ID to stdout). `--timeout SECONDS` (default `300`,
+range `1..=86400`) requires `--wait`.
+
+`checkpoint list` shows checkpoints in all states by default, including
+`creating` and `failed`. In table output, `creating` and `failed` rows with
+`size_bytes == 0` render `SIZE` as `-`. When any listed row is `failed` or has a
+non-empty `error_reason`, the table adds an `ERROR` column with collapsed
+whitespace truncated to 60 characters (`-` for healthy rows); `--format json`,
+`--format yaml`, and `-q`/`--quiet` are unchanged. Use `checkpoint inspect <id>`
+(alias for `get`) to view the full `error_reason`.
+
 Capture never automatically stops a Box. `create --checkpoint` refuses an image,
 `--rootfs` and every other create option before sending a request. Deleting a
 checkpoint leaves boxes created from it intact; `--force` tolerates absence and
@@ -326,15 +347,17 @@ use. Executing invocations reject unsupported options; Clap's `--help` and
 ```bash
 boxlite network inbound mybox enabled
 boxlite network outbound mybox enabled --allow-net '*.example.com'
-boxlite network outbound mybox enabled  # default empty list: unrestricted
+boxlite network outbound mybox enabled --deny-net 'private.example.com:443'
+boxlite network outbound mybox enabled --clear-deny-net
 boxlite network outbound mybox disabled
 boxlite inspect mybox
 ```
 
-The box and mode are required. Repeat `--allow-net` for multiple outbound rules.
-Omit `--allow-net` for the default empty list; `''` is rejected, as at create.
-Inbound accepts no list; disabled outbound accepts no `--allow-net`. Each command replaces
-one direction without retaining earlier rules. See [networking](../../docs/guides/networking.md#updating-a-running-box)
+Each command replaces one direction. Repeat `--allow-net` and `--deny-net` for multiple outbound rules.
+Omitting `--allow-net` clears the allowlist.
+
+Include the denials to retain, or specify `--clear-deny-net` to remove them all.
+Inbound accepts no list and disabled outbound accepts no `--allow-net`. See [networking](../../docs/guides/networking.md#updating-a-running-box)
 for runtime support, connection lifetime and persistence.
 
 ### Resource resize
@@ -613,7 +636,8 @@ as completed executions with status `126` or `127`.
 | `--cap-add CAPABILITY` | | Add a Linux capability (repeatable; accepts `CAP_` prefix or `ALL`) |
 | `--cap-drop CAPABILITY` | | Drop a Linux capability (repeatable; accepts `CAP_` prefix or `ALL`) |
 | `--network <enabled\|disabled>` | | Outbound network mode (default `enabled`) |
-| `--allow-net HOST` | | Restrict egress to an exact host, wildcard domain, IPv4, or IPv4 CIDR; repeatable and implies enabled networking |
+| `--allow-net RULE` | | Allow a hostname, wildcard subdomain, IP or CIDR with an optional port. Repeat for multiple rules. |
+| `--deny-net RULE` | | Deny a destination, overriding grants. Name denials also block UDP and unnamed TCP on matching ports. |
 | `--inbound <enabled\|disabled>` | | Inbound network mode (default `disabled`) |
 | `--net-tx-kbps KBPS` | | Cap what the box sends, in kilobits/sec; `0` or unset is uncapped. Local runtime only; verified on Linux |
 | `--net-rx-kbps KBPS` | | Cap what reaches the box, in kilobits/sec; `0` or unset is uncapped. Local runtime only; verified on Linux |
@@ -678,7 +702,8 @@ default, and `exec` still starts it on demand.
 | `--cap-add CAPABILITY` | | Add a Linux capability (repeatable; accepts `CAP_` prefix or `ALL`) |
 | `--cap-drop CAPABILITY` | | Drop a Linux capability (repeatable; accepts `CAP_` prefix or `ALL`) |
 | `--network <enabled\|disabled>` | | Outbound network mode (default `enabled`) |
-| `--allow-net HOST` | | Restrict egress to an exact host, wildcard domain, IPv4, or IPv4 CIDR; repeatable and implies enabled networking |
+| `--allow-net RULE` | | Allow a hostname, wildcard subdomain, IP or CIDR with an optional port. Repeat for multiple rules. |
+| `--deny-net RULE` | | Deny a destination, overriding grants. Name denials also block UDP and unnamed TCP on matching ports. |
 | `--inbound <enabled\|disabled>` | | Inbound network mode (default `disabled`) |
 | `--net-tx-kbps KBPS` | | Cap what the box sends, in kilobits/sec; `0` or unset is uncapped. Local runtime only; verified on Linux |
 | `--net-rx-kbps KBPS` | | Cap what reaches the box, in kilobits/sec; `0` or unset is uncapped. Local runtime only; verified on Linux |

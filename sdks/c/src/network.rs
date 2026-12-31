@@ -95,7 +95,9 @@ pub unsafe extern "C" fn boxlite_network_update_inbound(
 }
 
 /// Replace outbound policy from {"mode":"enabled","allow_net":["example.com"]}.
-/// An empty enabled allowlist clears restrictions. Blocks until applied or rejected.
+/// An empty allowlist removes only the allowlist restriction. Include active
+/// denials in deny_net or pass deny_net: [] to clear them explicitly.
+/// Blocks until applied or rejected.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn boxlite_network_update_outbound(
     network: *mut CBoxNetworkHandle,

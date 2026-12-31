@@ -41,6 +41,13 @@ omitted. `KRUN_USE_THP=1` only takes effect on **Linux x86_64 (non-TEE)** hosts,
 and THP backing depends on the host kernel (on managed hosts, pairing it with
 `transparent_hugepage/defrag=defer` or `never` is recommended).
 
+For the native VMM, `BwrapSandbox` forwards `BOXLITE_VMM_USE_THP=1` and read-only
+bind-mounts `/sys/kernel/mm/transparent_hugepage/enabled` only when that host
+file reports `[always]` or `[madvise]`; inside the sandbox, Linux treats that
+file as the single source of truth, applies `MADV_HUGEPAGE` to cold guest RAM,
+and selects sparse anonymous `MADV_HUGEPAGE` snapshot restore (failing closed to
+`MAP_PRIVATE` if the file is unreadable or `[never]`).
+
 ## Host and engine contracts
 
 The SDK uses a [host handle](../../../../src/boxlite/src/vmm/handle.rs) for each
@@ -760,7 +767,7 @@ remaining ID. A mismatch or a failed retirement that closed resizing returns
 `InvalidState` before device capture or file creation.
 
 Legacy devices, reporting balloon, virtio-blk, virtio-console, virtio-net,
-vsock, active virtio-fs and virtio-mem support snapshots.
+vsock, active virtio-fs, and virtio-mem support snapshots.
 
 Pause parks vCPUs after pending I/O, pauses workers and quiesces devices.
 The driver captures device states, then VM platform state. If capture fails,
@@ -845,31 +852,40 @@ vCPU and IRQ chip order, device configuration, RAM layout, and KVM GPA limit.
 Each file must end at its declared payload boundary.
 
 The constructor checks that `memory_path` is a regular file matching the
-header's `ram_len` plus the plugged blocks. It reads those blocks into
-anonymous memory and maps boot RAM from the read-only file with `MAP_PRIVATE`
-(`PROT_READ | PROT_WRITE`). Restored VMs share clean pages on demand and
-isolate writes through copy-on-write.
+header's `ram_len` (plus any plugged virtio-mem blocks in V3, V4, or V5
+snapshots). By default (or when host THP is `[never]` / unavailable), it opens
+the file read-only and maps its boot RAM prefix with `MAP_PRIVATE`
+(`PROT_READ | PROT_WRITE`) on demand, so multiple restored VMs share clean file
+pages while guest writes stay isolated via copy-on-write without modifying the
+snapshot file. On Linux, when `BOXLITE_VMM_USE_THP=1` and
+`/sys/kernel/mm/transparent_hugepage/enabled` is readable with active mode
+`[always]` or `[madvise]`, it instead allocates private anonymous memory,
+applies `MADV_HUGEPAGE` before first touch, and sparsely copies non-hole data
+extents (`SEEK_DATA`/`SEEK_HOLE` in 2 MiB chunks) for lower concurrent restore
+latency. When `bwrap` forwards `BOXLITE_VMM_USE_THP=1`, it also read-only
+bind-mounts that single status file into the sandbox; the VMM fails closed to
+`MAP_PRIVATE` whenever it is unreadable or `[never]`. It reads any plugged
+blocks into private anonymous memory, creates the host VM, registers RAM, and
+restores devices with worker dispatch paused.
 
-The constructor creates the host VM, registers RAM, and restores devices with
-worker dispatch paused. Snapshots advertising VMX/SVM without `nested_state`
-(including V2/V3/V4) fail closed with `Unsupported`.
-`RestoreConfig.nested_virtualization` must match the snapshot (`false` with a
-nested snapshot fails with `Unsupported`; `true` with a non-nested snapshot
-fails with `InvalidInput`). For nested snapshots, host preflight checks
-`KVM_CAP_NESTED_STATE` capacity and matching-vendor nested KVM via
-`/sys/module/kvm_{intel,amd}/parameters/nested` and supported CPUID (including
-AMD `LEAF_SVM` `0x8000_000a`), and restores `Lifecycle.nesting` from
+Snapshots advertising VMX/SVM without `nested_state` (including V2/V3/V4) fail
+closed with `Unsupported`. `RestoreConfig.nested_virtualization` must match
+the snapshot (`false` with a nested snapshot fails with `Unsupported`; `true`
+with a non-nested snapshot fails with `InvalidInput`). For nested snapshots,
+host preflight checks `KVM_CAP_NESTED_STATE` capacity and matching-vendor nested
+KVM via `/sys/module/kvm_{intel,amd}/parameters/nested` and supported CPUID
+(including AMD `LEAF_SVM` `0x8000_000a`), and restores `Lifecycle.nesting` from
 `machine.nesting()` so restored nested VMs support subsequent export rounds. A
 successful import returns a VM in `Created`.
 
-Because the mapping is demand-paged rather than pre-read, underlying I/O errors
-on later page faults occur at access time instead of being returned by
-`Vm::from_state`. The backing snapshot memory inode must not be modified in
-place or truncated while any restored VM or any retained guest memory mapping
-remains live in the process address space—for example, when `unmap` fails or
-virtio worker shutdown times out and `Vm::drop` returns early—(remove with
-`unlink`, replace with `rename`), otherwise unfaulted reads may observe
-corrupted data or raise `SIGBUS`.
+In `MAP_PRIVATE` file-backed mode, because the mapping is demand-paged rather
+than pre-read, underlying I/O errors on later page faults occur at access time
+instead of being returned by `Vm::from_state`. The backing snapshot memory inode
+must not be modified in place or truncated while any restored VM or any retained
+guest memory mapping remains live in the process address space—for example,
+when `unmap` fails or virtio worker shutdown times out and `Vm::drop` returns
+early—(remove with `unlink`, replace with `rename`), otherwise unfaulted reads
+may observe corrupted data or raise `SIGBUS`.
 
 `RestoreConfig.filesystem` supplies the boot `FsConfig` tag, share names and
 read-only policy. Roots open with the boot flags into `Fs::restoring`, which
@@ -1351,8 +1367,24 @@ and the shim controller:
   `unsupported_requests()` drops the `advanced.kernel` requirement while keeping
   the disk rootfs and non-datagram network checks. `build_restore_config()`
   forwards `nested_virtualization: spec.nested_virtualization` and sets
-  `RestoreConfig::rebind_fs_roots = true` whenever `fs_shares` is non-empty;
-  only an empty share list keeps `rebind_fs_roots = false`.
+  `RestoreConfig::rebind_fs_roots = true` whenever `fs_shares` is non-empty (an
+  empty share list keeps `rebind_fs_roots = false` so strict `(dev, ino)`
+  verification remains active). When `rebind_root == true`,
+  `AggregateFs::restore` accepts a superset of saved exports and appends
+  additional `fs_shares` directories (such as `uservol0..N`) in ascending name
+  order after restoring saved allocators, while still strictly validating
+  presence and `read_only` consistency for every saved export; when
+  `rebind_root == false`, exact export-count matching remains enforced. For
+  app-snapshot restores carrying dynamic `options.volumes` or `options.env`,
+  `VmmSpawnTask` invokes `Container.PostRestore` after `wait_for_guest_ready`
+  to bind-mount directory and single-file volumes inside the container mount
+  namespace (reusing `open_tree` + `mount_setattr(MOUNT_ATTR_RDONLY)` +
+  `clone3`/`setns`/`move_mount`) and merge `options.env` into `Container.env`
+  for subsequent `exec` calls (falling back to cold boot via
+  `RestoreFailure::CanFallback` on failure when only read-only mounts or env
+  overrides are present, or failing closed via
+  `RestoreFailure::PostRestoreFailed` without cold-boot fallback when a writable
+  host volume is attached).
 
 ## References
 

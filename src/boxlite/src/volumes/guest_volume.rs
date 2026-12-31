@@ -221,7 +221,46 @@ impl GuestVolumeManager {
 
         volumes
     }
+}
 
+/// Validate that an aggregate virtio-fs device tag, export keys, and resolved
+/// host roots are valid and mutually disjoint (after canonicalizing symlinks).
+pub(crate) fn validate_aggregate_exports<'a>(
+    device_tag: &str,
+    shares: impl IntoIterator<Item = (&'a str, &'a Path)>,
+) -> BoxliteResult<()> {
+    if device_tag.is_empty() || device_tag.len() > 36 || device_tag.contains('\0') {
+        return Err(BoxliteError::Storage("Invalid aggregate device tag".into()));
+    }
+    let mut names = std::collections::HashSet::new();
+    let mut roots: Vec<(&str, PathBuf)> = Vec::new();
+    for (tag, host_path) in shares {
+        if tag.is_empty()
+            || tag == "."
+            || tag == ".."
+            || tag.contains(['/', '\0'])
+            || !names.insert(tag)
+        {
+            return Err(BoxliteError::Storage(format!(
+                "Invalid or duplicate aggregate export key: {tag:?}"
+            )));
+        }
+        let root = host_path.canonicalize().map_err(|error| {
+            BoxliteError::Storage(format!("Cannot resolve aggregate export {tag:?}: {error}"))
+        })?;
+        for (other_tag, other_root) in &roots {
+            if root.starts_with(other_root) || other_root.starts_with(&root) {
+                return Err(BoxliteError::Storage(format!(
+                    "Overlapping aggregate exports {other_tag:?} and {tag:?}"
+                )));
+            }
+        }
+        roots.push((tag, root));
+    }
+    Ok(())
+}
+
+impl GuestVolumeManager {
     /// Build matching exports and mount instructions for one aggregate device.
     ///
     /// Export keys preserve logical share names; legacy builders remain per-tag.
@@ -229,41 +268,12 @@ impl GuestVolumeManager {
     /// resolving symlinks. Reject overlaps rather than exposing a share through
     /// another export with different access policy or isolation boundaries.
     pub fn build_aggregate_mounts(&self, device_tag: &str) -> BoxliteResult<AggregateMountConfig> {
-        if device_tag.is_empty() || device_tag.len() > 36 || device_tag.contains('\0') {
-            return Err(BoxliteError::Storage("Invalid aggregate device tag".into()));
-        }
-        let mut names = std::collections::HashSet::new();
-        for share in &self.fs_shares {
-            if share.tag.is_empty()
-                || share.tag == "."
-                || share.tag == ".."
-                || share.tag.contains(['/', '\0'])
-                || !names.insert(&share.tag)
-            {
-                return Err(BoxliteError::Storage(format!(
-                    "Invalid or duplicate aggregate export key: {:?}",
-                    share.tag
-                )));
-            }
-        }
-        let mut roots: Vec<(&str, PathBuf)> = Vec::with_capacity(self.fs_shares.len());
-        for share in &self.fs_shares {
-            let root = share.host_path.canonicalize().map_err(|error| {
-                BoxliteError::Storage(format!(
-                    "Cannot resolve aggregate export {:?}: {error}",
-                    share.tag
-                ))
-            })?;
-            for (tag, other) in &roots {
-                if root.starts_with(other) || other.starts_with(&root) {
-                    return Err(BoxliteError::Storage(format!(
-                        "Overlapping aggregate exports {:?} and {:?}",
-                        tag, share.tag
-                    )));
-                }
-            }
-            roots.push((&share.tag, root));
-        }
+        validate_aggregate_exports(
+            device_tag,
+            self.fs_shares
+                .iter()
+                .map(|share| (share.tag.as_str(), share.host_path.as_path())),
+        )?;
         let mut mounts = self.build_guest_mounts();
         for mount in &mut mounts {
             if let VolumeConfig::Virtiofs {
