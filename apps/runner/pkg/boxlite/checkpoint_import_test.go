@@ -139,6 +139,31 @@ func TestMigrationAgentMount(t *testing.T) {
 			}
 		}
 	})
+	t.Run("full migration preserves both export positions", func(t *testing.T) {
+		rec := artifact
+		rec.Kind = checkpoint.KindFull
+		out, err := client.checkpointImportManifest(pair(openCode, codex), rec, env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parsed struct {
+			Options struct {
+				Volumes []migrationBind `json:"volumes"`
+			} `json:"box_options"`
+		}
+		if err := json.Unmarshal(out, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		if len(parsed.Options.Volumes) != 2 {
+			t.Fatalf("expected two saved exports, got %v", parsed.Options.Volumes)
+		}
+		for i, guest := range []string{openCodeTarget, codexTarget} {
+			v := parsed.Options.Volumes[i]
+			if v.Host != filepath.Join(client.testAgentRoot, guest) || v.Guest != guest || !v.ReadOnly {
+				t.Fatalf("uservol%d changed: %+v", i, v)
+			}
+		}
+	})
 	t.Run("ordinary checkpoint rebinds the split pair before validation", func(t *testing.T) {
 		rec := artifact
 		rec.SourceNativeID = ""

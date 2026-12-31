@@ -367,12 +367,13 @@ func (c *Client) checkpointImportManifest(data []byte, artifact checkpoint.Artif
 	if err := json.Unmarshal(manifest["box_options"], &options); err != nil || options == nil {
 		return nil, fmt.Errorf("checkpoint manifest has no editable box_options")
 	}
+	full := artifact.NormalizedKind() == checkpoint.KindFull
 	// Only migration exports retain the captured native ID.
 	if artifact.SourceNativeID != "" {
-		if err := c.rebindMigrationAgents(options); err != nil {
+		if err := c.rebindMigrationAgents(options, full); err != nil {
 			return nil, err
 		}
-	} else if _, err := c.rebindCheckpointVolumes(options); err != nil {
+	} else if _, err := c.rebindCheckpointVolumes(options, full); err != nil {
 		return nil, err
 	}
 	if err := validateImportMounts(options); err != nil {
@@ -490,13 +491,21 @@ func (c *Client) prepareMigrationAgents() (agentMounts, error) {
 	return plan, nil
 }
 
-func (c *Client) rebindMigrationAgents(options map[string]json.RawMessage) error {
+func (c *Client) rebindMigrationAgents(options map[string]json.RawMessage, full bool) error {
 	binds, err := c.migrationBinds(options)
 	if err != nil || len(binds) == 0 {
 		return err
 	}
 	plan, err := c.prepareMigrationAgents()
 	if err != nil {
+		return err
+	}
+	if full && len(binds) == 2 {
+		root, _ := c.agentRoot()
+		for i := range binds {
+			binds[i].Host = filepath.Join(root, binds[i].Guest)
+		}
+		options["volumes"], err = json.Marshal(binds)
 		return err
 	}
 	options["volumes"], err = json.Marshal([]migrationBind{{

@@ -5,6 +5,7 @@ package boxlite
 import (
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"slices"
 )
@@ -33,8 +34,7 @@ func isAgentBundle(volume map[string]json.RawMessage) bool {
 }
 
 // splitAgentLayout returns the positions of a source-host pair of versioned
-// tool directories, or -1 for both. Only the destination's shared Agent
-// directory serves both guests; every other volume is left alone.
+// tool directories, or -1 for both. Every other volume is left alone.
 func (c *Client) splitAgentLayout(volumes []map[string]json.RawMessage) (int, int) {
 	var pair [2]migrationBind
 	var indices [2]int
@@ -74,7 +74,7 @@ func (c *Client) rebindAgentBundle(data []byte) ([]byte, error) {
 			return nil, err
 		}
 	}
-	updated, err := c.rebindCheckpointVolumes(options)
+	updated, err := c.rebindCheckpointVolumes(options, string(manifest["format"]) == `"full"`)
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +85,7 @@ func (c *Client) rebindAgentBundle(data []byte) ([]byte, error) {
 	return json.Marshal(manifest)
 }
 
-func (c *Client) rebindCheckpointVolumes(options map[string]json.RawMessage) (bool, error) {
+func (c *Client) rebindCheckpointVolumes(options map[string]json.RawMessage, full bool) (bool, error) {
 	var volumes []map[string]json.RawMessage
 	if raw := options["volumes"]; raw != nil {
 		if err := json.Unmarshal(raw, &volumes); err != nil {
@@ -102,14 +102,25 @@ func (c *Client) rebindCheckpointVolumes(options map[string]json.RawMessage) (bo
 		if err != nil {
 			return false, err
 		}
-		host, _ := json.Marshal(plan.source)
-		shared := map[string]json.RawMessage{
-			"host_path": host, "guest_path": json.RawMessage(`"` + agentTarget + `"`),
-			"read_only": json.RawMessage("true"), "cloud_volume": json.RawMessage("false"),
+		if full {
+			// The saved VM names filesystem exports by volume index (uservolN).
+			// Rebind only the roots so later user exports keep their names too.
+			root, _ := c.agentRoot()
+			for _, i := range []int{first, second} {
+				var guest string
+				if err := json.Unmarshal(volumes[i]["guest_path"], &guest); err != nil {
+					return false, err
+				}
+				volumes[i]["host_path"], _ = json.Marshal(filepath.Join(root, guest))
+			}
+		} else {
+			host, _ := json.Marshal(plan.source)
+			volumes[first] = map[string]json.RawMessage{
+				"host_path": host, "guest_path": json.RawMessage(`"` + agentTarget + `"`),
+				"read_only": json.RawMessage("true"), "cloud_volume": json.RawMessage("false"),
+			}
+			volumes = slices.Delete(volumes, second, second+1)
 		}
-		// Replace the pair in place so other volumes keep their mount order.
-		volumes[first] = shared
-		volumes = slices.Delete(volumes, second, second+1)
 	} else {
 		plan, err := c.planAgentMounts(nil)
 		if err != nil {

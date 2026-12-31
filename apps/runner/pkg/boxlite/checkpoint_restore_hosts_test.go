@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -122,28 +123,36 @@ func TestCheckpointImportRewritesSourceHostAgentPaths(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				binds := importedVolumes(t, output)
-				if len(binds) != 1 || binds[0]["host_path"] != plan.source || binds[0]["guest_path"] != agentTarget || binds[0]["read_only"] != true || binds[0]["cloud_volume"] != false {
-					t.Fatalf("source-host path survived: %v", binds)
+				want := []map[string]any{{"host_path": plan.source, "guest_path": agentTarget, "read_only": true, "cloud_volume": false}}
+				if kind == checkpoint.KindFull && layout == "split" {
+					want = nil
+					for _, guest := range []string{openCodeTarget, codexTarget} {
+						want = append(want, map[string]any{"host_path": filepath.Join(client.testAgentRoot, guest), "guest_path": guest, "read_only": true, "cloud_volume": false})
+					}
+				}
+				if binds := importedVolumes(t, output); !reflect.DeepEqual(binds, want) {
+					t.Fatalf("got exports %v, want %v", binds, want)
 				}
 				replayed, err := client.checkpointImportArchive(&checkpoint.DownloadedArchive{Path: output, Artifact: source.Artifact}, env)
 				if err != nil {
 					t.Fatalf("rewritten archive is not importable again: %v", err)
 				}
-				if replay := importedVolumes(t, replayed); len(replay) != 1 || replay[0]["host_path"] != plan.source {
+				if replay := importedVolumes(t, replayed); !reflect.DeepEqual(replay, want) {
 					t.Fatalf("second rewrite changed the bind: %v", replay)
 				}
 				if layout != "split" {
 					return
 				}
-				// An unrelated user volume must survive beside the pair.
-				mixed := hostedArchive(t, kind, `[`+`{"host_path":"`+present+`","guest_path":"/workspace","read_only":false},`+strings.TrimSuffix(strings.TrimPrefix(volumes(client.testAgentRoot), `[`), `]`)+`]`)
+				// The user export between the two tools must keep its saved slot.
+				user := map[string]any{"host_path": present, "guest_path": "/workspace", "read_only": false}
+				raw, _ := json.Marshal(user)
+				mixed := hostedArchive(t, kind, strings.Replace(volumes(client.testAgentRoot), `},{`, `},`+string(raw)+`,{`, 1))
 				mixedOut, err := client.checkpointImportArchive(mixed, env)
 				if err != nil {
 					t.Fatal(err)
 				}
-				binds = importedVolumes(t, mixedOut)
-				if len(binds) != 2 || binds[0]["guest_path"] != "/workspace" || binds[0]["host_path"] != present || binds[1]["host_path"] != plan.source || binds[1]["guest_path"] != agentTarget {
+				want = append([]map[string]any{want[0], user}, want[1:]...)
+				if binds := importedVolumes(t, mixedOut); !reflect.DeepEqual(binds, want) {
 					t.Fatalf("split layout with a user volume was not preserved: %v", binds)
 				}
 			})
