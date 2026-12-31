@@ -1087,6 +1087,17 @@ and allowed models under `/v1/{prefix}/agent-keys`.
 Both sets of routes require `write:boxes`.
 They are left out of the OpenAPI document and answer 404 unless `AGENTS_CONSOLE_ENABLED=true`.
 
+Only the signed-in launcher with `write:boxes` can inspect or change the payer for the whole Box.
+These Dashboard routes reject API keys.
+
+| Method | Path | Result |
+| --- | --- | --- |
+| `GET` | `/v1/{prefix}/agent-keys/boxes/{boxId}` | Reports the current payer and, after quota exhaustion, the eligible next key's label, scope and revision under `next`. |
+| `POST` | `/v1/{prefix}/agent-keys/boxes/{boxId}/switch` | Accepts only `revision` for a started Box. Returns 204 on confirmation or 409 for a stale choice. |
+
+[Confirming a payer](../../../../apps/api/README.md#switch-after-a-quota-report) starts no model request.
+The launcher sends a separate follow-up.
+
 The [agent model relay](../../../../apps/api/README.md#agent-model-relay) serves `POST /agent-model/v1/responses`,
 `/messages` and `/chat/completions`, and `GET /agent-model/v1/models`, to agents inside Boxes. It accepts only the key of a running
 Box, never a user's token or API key.
