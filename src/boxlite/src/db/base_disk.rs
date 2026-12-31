@@ -87,6 +87,26 @@ impl BaseDiskStore {
         Self { db }
     }
 
+    pub(crate) fn backing_dependencies(&self) -> super::BackingDependencyStore {
+        super::BackingDependencyStore::new(self.db.clone())
+    }
+
+    /// Clone bases with no registered box references, including after a crash.
+    pub(crate) fn unreferenced_clone_bases(&self) -> BoxliteResult<Vec<BaseDiskInfo>> {
+        let conn = self.db.conn();
+        let mut stmt = db_err!(conn.prepare(
+            "SELECT id, source_box_id, name, kind, base_path, created_at, json
+             FROM base_disk b WHERE kind = 'clone_base'
+             AND NOT EXISTS (SELECT 1 FROM base_disk_ref r WHERE r.base_disk_id = b.id)"
+        ))?;
+        let rows = db_err!(stmt.query_map([], row_to_record))?;
+        let mut bases = Vec::new();
+        for row in rows {
+            bases.push(db_err!(row)?);
+        }
+        Ok(bases)
+    }
+
     /// Insert a new base disk record.
     ///
     /// Serializes `BaseDisk` to JSON and extracts queryable columns.

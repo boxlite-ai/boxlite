@@ -6,6 +6,7 @@
 //!
 //! Uses JSON blob pattern for flexibility with queryable columns for performance.
 
+pub(crate) mod backing_dependency;
 pub(crate) mod base_disk;
 mod boxes;
 mod images;
@@ -23,6 +24,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
+pub(crate) use backing_dependency::{BackingDependencyStore, BackingIntent};
 pub(crate) use base_disk::BaseDiskStore;
 pub(crate) use boxes::BoxOrigin;
 pub use boxes::BoxStore;
@@ -39,6 +41,21 @@ macro_rules! db_err {
 }
 
 pub(crate) use db_err;
+
+/// Run a database write with SQLite's full durability guarantees, then restore
+/// the connection's previous synchronous setting.
+pub(crate) fn with_full_sync<T>(
+    conn: &Connection,
+    operation: impl FnOnce() -> BoxliteResult<T>,
+) -> BoxliteResult<T> {
+    let previous: i64 = db_err!(conn.pragma_query_value(None, "synchronous", |row| row.get(0)))?;
+    db_err!(conn.pragma_update(None, "synchronous", 2_i64))?;
+    let result = operation();
+    if let Err(error) = conn.pragma_update(None, "synchronous", previous) {
+        tracing::warn!(%error, "Could not restore SQLite synchronous mode after durable write");
+    }
+    result
+}
 
 /// SQLite database handle.
 ///
@@ -64,7 +81,8 @@ impl Database {
 
         // SQLite configuration (matches Podman patterns)
         // - WAL mode: Better concurrent read performance
-        // - NORMAL sync: Avoids syncing the WAL on every commit
+        // - NORMAL sync: Avoids syncing the WAL on every metadata commit
+        //   (backing dependency intent lifecycle writes temporarily use FULL)
         // - Foreign keys: Referential integrity
         // - Busy timeout: 100s to handle long operations (Podman uses 100s)
         db_err!(conn.execute_batch(
@@ -216,6 +234,27 @@ mod tests {
 
         assert_eq!(journal_mode, "wal");
         assert_eq!(synchronous, 1);
+    }
+
+    #[test]
+    fn full_sync_temporarily_enables_full_durability() {
+        let temp_dir = TempDir::new().unwrap();
+        let db = Database::open(&temp_dir.path().join("test.db")).unwrap();
+        let conn = db.conn();
+
+        let previous: i64 = conn
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap();
+        let during: i64 = with_full_sync(&conn, || {
+            db_err!(conn.pragma_query_value(None, "synchronous", |row| row.get(0)))
+        })
+        .unwrap();
+        let after: i64 = conn
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap();
+
+        assert_eq!(during, 2, "durable writes must run with FULL sync");
+        assert_eq!(after, previous, "restore the previous connection setting");
     }
 
     #[test]
