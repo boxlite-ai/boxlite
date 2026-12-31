@@ -20,17 +20,6 @@ pub mod controller;
 pub mod engine;
 pub mod exit_info;
 pub mod factory;
-#[cfg_attr(
-    not(any(
-        test,
-        feature = "krun",
-        all(target_os = "linux", target_arch = "x86_64")
-    )),
-    expect(
-        dead_code,
-        reason = "only the engines and native command-line budgeting rewrite the guest arguments"
-    )
-)]
 pub(crate) mod guest_args;
 pub(crate) mod guest_artifacts;
 pub mod guest_binary;
@@ -51,6 +40,8 @@ pub mod native;
 )]
 pub(crate) mod native_cmdline;
 pub mod registry;
+#[doc(hidden)]
+pub mod shim_launch;
 #[cfg(unix)]
 pub(crate) mod vmm_socket;
 
@@ -196,7 +187,7 @@ impl VmmKind {
                 "full memory checkpoint {action} is not enabled on this platform"
             ))
         })?;
-        if nested_virtualization {
+        if nested_virtualization && !caps.nested_virtualization {
             return Err(BoxliteError::Unsupported(format!(
                 "full memory checkpoint {action} does not support nested virtualization"
             )));
@@ -393,6 +384,10 @@ pub struct InstanceSpec {
     /// Optional dual-file checkpoint paths to restore from instead of cold booting.
     #[serde(default)]
     pub checkpoint_restore: Option<CheckpointFiles>,
+    /// When restoring from a checkpoint, signal `ready_transport` right after
+    /// the guest gate opens so `GuestConnectTask` wakes immediately.
+    #[serde(default)]
+    pub signal_ready_on_restore: bool,
 }
 
 /// Entrypoint configuration that the guest should run.
@@ -445,6 +440,7 @@ pub(crate) mod tests {
             home_dir,
             detach: true,
             checkpoint_restore: None,
+            signal_ready_on_restore: false,
         }
     }
 

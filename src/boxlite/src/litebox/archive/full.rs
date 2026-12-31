@@ -124,6 +124,12 @@ impl Serialize for FullCheckpointManifest {
 impl<'de> Deserialize<'de> for FullCheckpointManifest {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let r = FullCheckpointRaw::deserialize(d)?;
+        if r.box_options.deny_net.is_some() {
+            r.box_options
+                .outbound_config()
+                .validate()
+                .map_err(serde::de::Error::custom)?;
+        }
         if r.format != "full"
             || !(1..=MAX_SUPPORTED_FULL_VERSION).contains(&r.format_version)
             || r.version.is_some()

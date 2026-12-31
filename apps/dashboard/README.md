@@ -118,7 +118,7 @@ Choose **Open full page → Logs** to inspect persisted non-TTY `main` process a
 - **Filters**: select a time range (**15m**, **1h**, **6h**, **24h**, or **3d**), source (**All sources**, **Main process**, or **Exec commands**), and output stream (**All output**, **stdout**, or **stderr only**).
 - **Row details**: each row shows single-line `Time`, `Source`, `Stream`, and `Output`. Select a row to open the **Log entry** side sheet with full unwrapped output, UTC and local timestamps, copy actions, and a one-click **Filter this execution** button for `exec` rows.
 - **Export and refresh**: use the top-right actions to download visible lines as a `.log` file or refresh the selected range.
-- **Organization gate**: organizations without `runtime_logs_enabled` receive `403` from `GET /api/box/:boxIdOrName/logs` and see an informational empty state.
+- **Organization gate**: organizations without `runtime_logs_enabled` receive `403` from `GET /api/box/:boxIdOrName/logs` and see an informational empty state with a `support@boxlite.ai` contact link.
 
 See [Box runtime logs storage and ingestion](../infra/docs/clickhouse.md#box-runtime-logs-storage-and-ingestion) for the ClickHouse schema, query parameters, and retention policy.
 
@@ -251,6 +251,17 @@ Ignore errors from a previous visit.
 Only the latest list refresh can update the list and its saved selection.
 Track organization switches separately so a background refresh cannot cancel a switch.
 Only the latest switch can save the active session and notify listeners.
+
+A deployment replaces the page files, so an open tab can ask for a file that is gone. The server answers `404` for a missing file under `/assets/`.
+
+```text
+page file missing → ask the server for its build ─┬─ another build → reload once → page opens
+                                                  └─ same build, no answer or already tried → error dialog
+```
+
+`src/lib/stale-build.ts` compares the start-up scripts named in `index.html`. Each change of build reloads a tab once, so two servers with different builds cannot cause a loop.
+
+Catch the error of an optional file where it is used, as the code highlighting does. An uncaught one reloads the page.
 
 To investigate a slow first row, compare the end of each response with the start of the next request in the Network panel.
 In the fleet preview, also check the `boxlite-fleet-ready` mark. It tracks the named fixture `worker-4` with no open dialog.
@@ -1566,12 +1577,30 @@ tab, or a URL with another `preview` value, to switch fixtures.
 
 ## Billing usage and cost
 
-Owners can open **Usage** to see **Settled cost**. Opening this tab requests
-the daily series for the last 30 days. Focus the chart and use the left and
-right arrow keys to inspect a day. **List** requests the last 24 hours and
-shows each hour's quota and wallet amounts. The total follows the selected
-window. Switching organizations clears the previous organization's figures
-while the next request loads.
+Owners with a plan see **Subscription** at the top of **Billing → Usage**.
+For a plan with $250 included and $62.50 spent, **Credit Remaining**
+shows $187.50 and **Credit used** shows $62.50. Unused credit expires at the
+end of each cycle. Unlimited plans show **Unlimited** and omit the credit meter.
+
+**Credit cost** appears above **Usage & Cost** so owners see consumed credit
+before the per-Box estimates. **Chart** plots credit use by source for the last
+30 days. Plan uses the theme's primary color, matching the selected plan in
+Billing. Grant stays cyan and Purchase stays gray in both themes. Shading
+fades toward zero. Overlapping fills preserve each source's daily amount.
+Use the left and right arrow keys on the chart to inspect a day. **List** loads
+the last 24 hours and shows each hour's amounts.
+
+| Source | Credit used | Field in `GET /organization/:id/usage/series` (cents) |
+| --- | --- | --- |
+| Plan | Subscription allowance | `creditFromSubscription` |
+| Grant | Grants and coupons | `creditFromGrant` |
+| Purchase | Purchased credit | `creditFromPurchase` |
+
+The total sums these three sources over the selected period. For example,
+$1.00 of plan credit, $0.60 of grants and $1.50 of purchased credit total $3.10.
+Outstanding debt is excluded. Switching organizations clears the previous
+organization's figures while the next request loads. The billing service must
+supply all three fields, including zeros, for the breakdown to load.
 
 The owner’s **Usage & Cost** card labels per-Box costs as estimates at list price.
 It reads resource usage from `GET /organizations/:id/usage/boxes`
@@ -1819,7 +1848,21 @@ Choose **CI** under **Applications** in the sidebar. CI keeps its route tabs on 
 Each row shows status, vCPU, memory, disk capacity, image and a link to the Box.
 A state-accented cube accompanies status text and appears in the empty view.
 
-Socket events drive updates. Transitions poll every three seconds, with a five-second fallback for socket loss or errors.
+The first socket event opens a fixed window. Later events in the window share the same refresh.
+
+```text
+First event → wait 500 ms → refresh or join an ongoing poll
+                              │
+More changes during the read → read settles → wait 500 ms → refresh once
+```
+
+Other cached pages for the organization become stale and refresh when opened.
+Leaving the panel cancels its timer and aborts reads that have no other subscribers.
+
+If a socket refresh is pending, the panel marks the organization's runner data stale.
+Reopening Runners then refreshes the list immediately, even within ten seconds of the last read.
+
+Transitions poll every three seconds, with a five-second fallback for socket loss or errors.
 Journal-only capacity changes refresh every ten seconds.
 
 The 380×36px search field accepts up to 128 characters and matches literal substrings across pages without case sensitivity.
@@ -2680,16 +2723,32 @@ the organization list as well.
 
 In **Agents**, choose a program, account and model. Check who pays for model usage,
 describe the task, optionally add a public GitHub repository as `owner/name`, then select **Start**.
-The Dashboard follows setup and opens chat or the program's terminal in its own Box.
+
+The task and settings stay fixed during submission. If setup fails, select **Edit and try again** to revise the task.
+When setup finishes, the Dashboard opens chat or the program's terminal in its own Box.
+
+The **Agents** heading includes an **Agent accounts** link. Use it to set up a provider even when the task has no account picker.
+Use the back arrow on **Agent accounts** to return to **Agents**.
+
+In the **Account** menu, use Home and End to reach the first and last entries. Arrow keys move between entries.
+Escape closes the menu and returns focus to the account button.
+
+On a phone, the task settings wrap above **Start**. Each agent shows its repository when available, with any request for input and the update time underneath.
+
+Inside a conversation, the view controls and Box link share a row. Long drafts, queued messages and attachments scroll within the reply area so you can keep reading the conversation.
+
+Expand a command or file change to read the full command or path. To scroll a large results table, press Tab to focus it, then use the arrow keys.
 
 Where a personal sign-in is available inside the Box, the task is optional. Choose **Open** and sign in
 in the terminal. After a stop, the Box keeps your files but you need to sign in there again.
 
 ### Choose who pays
 
-From **Account → Manage agent accounts**, select **Add named key**. Choose a provider, name the key
+Open **Agent accounts** from **Agents** or the profile menu. You can also choose **Manage agent accounts** in the task's account picker.
+Select **Add named key**. Choose a provider, name the key
 and enter the provider's settings. Available programs and models depend on what the server enables for that account.
 
+For Microsoft Foundry, enter the resource name and at least one OpenAI or Claude deployment name.
 For an OpenAI-compatible server, choose **Chat Completions** or
 **Responses**. For Ollama, leave the server blank for Ollama Cloud or enter an HTTPS address ending in
 `/v1`.
@@ -2709,10 +2768,27 @@ Changing the model clears your selection. Two Foundry keys can match for one dep
 Personal subscriptions and OpenCode Go do not offer fallback. Use **Turn off fallback** to clear the list before launch.
 
 The person who started the agent can see which named key is active, any switch and any usage or reset
-time the provider reports. If quota runs out, return to the same chat or terminal after reset. Check
-what the agent already did and send a follow-up there.
+time the provider reports. If quota runs out, return to the same chat or terminal after reset.
 
-The Dashboard never replays a partial turn.
+After a quota failure, **Switch and continue** appears if a fallback is available and no work is running or queued.
+Check the name and scope first. The switch changes who pays for the whole Box.
+
+Switching keeps the conversation, files and draft. It never sends a message or replays a partial turn.
+Review the work already done, check the current payer and send a new message when ready.
+
+The Dashboard checks who pays after you switch. When a check fails, the timing determines whether you can send.
+
+| When the check fails | What happens to your draft |
+| --- | --- |
+| Before the Dashboard confirms the new payer | You can keep editing. **Send** stays disabled until the next successful check. |
+| After the Dashboard confirms the new payer | You can keep editing and use **Send**. |
+
+If the choice changed or the switch went unconfirmed, the Dashboard checks the current payer again.
+If the same fallback remains, **Confirm switch again** retries the switch.
+**Back to message** returns to your draft without retrying.
+
+A delayed switch can still finish, so check who pays before sending after reset.
+
 If the provider rejects a key, replace it or ask the organization owner to replace it, then continue.
 
 ### Server endpoints
@@ -2727,7 +2803,8 @@ The page reads the hosted agent routes above and these. [Agent accounts](../api/
 | `POST /agent-accounts/chatgpt/complete` | Finishes the sign-in when ChatGPT sends the person back to **Agent accounts** |
 | `POST /agent-accounts/{provider}/test`, `DELETE /agent-accounts/{provider}` | **Test** and **Remove** |
 | `POST /agent-keys`, `POST /agent-keys/{id}/test`, `DELETE /agent-keys/{id}` | Add, replace, test and remove a named key |
-| `GET /agent-keys/boxes/{boxId}` | Active named key and recovery status for the person who started the agent |
+| `GET /agent-keys/boxes/{boxId}` | Active named key, recovery status and any next fallback for the person who started the agent |
+| `POST /agent-keys/boxes/{boxId}/switch` | Switch to the fallback shown for this `revision`. A stale choice returns 409 |
 | `POST /agent-starts/terminal` | Start a program that asks for a personal sign-in inside the Box |
 | `POST /agent-starts`, `GET /agent-starts/{id}` | Start an agent, then follow its phase until `done` or `error` |
 
@@ -2789,9 +2866,21 @@ Queued messages:
 
 - **Send now** marks a message **At the next step**. After a reload it shows **Next** until the agent reads it.
 - **Edit** and **Remove** only reach a message that still waits. One that started runs on, and the page says so.
+- **Edit** puts the selected message above your draft. **Remove** leaves your draft untouched.
+  If two messages have identical text, the other one keeps its place in the queue.
 - **Edit** is offered up to 20 KB, because the agent can list a longer message shortened.
 - After **Stop**, queued messages show **Waiting** and the agent is idle. **Send now** starts one; a new message runs after them.
 - The browser keeps the Enter choice for every agent (`AgentFollowUps`).
+
+### Change the model
+
+The message field shows the agent's model and effort. `src/components/agents/ModelSettings.tsx` draws both pickers.
+
+- A new choice goes with the next message and [stays for later ones](../../docs/reference/agents.md#models-and-effort).
+- While the agent works or messages wait, both show what is in use and cannot change.
+- A message that fails keeps your choice.
+- The model shows only when there are two or more, and the effort only for a model that has levels.
+- An agent whose models cannot be read shows neither. Older Boxes are one such case.
 
 ### Attach files
 
@@ -2813,7 +2902,7 @@ An idle or waiting agent's Box can therefore stop by itself, and the agent then 
 
 ### Read an agent
 
-The page uses two [public reads](../../docs/reference/agents.md) and never sees a record in the agent's own format:
+The page follows an agent with two [public reads](../../docs/reference/agents.md) and never sees a record in the agent's own format:
 
 | Read                           | Tells                                                 | How often                                                 |
 | ------------------------------ | ----------------------------------------------------- | --------------------------------------------------------- |

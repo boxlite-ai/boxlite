@@ -133,7 +133,8 @@ defines its credential-address format and rotation behavior. Keep passwords out 
 Provision the [telemetry schema](../clickhouse/otel-schema-v0.144.0.sql), the
 [Box history table](../clickhouse/box-metric.sql), the
 [Box runtime logs table](../clickhouse/box-log.sql) and appropriate reader/writer
-grants before deploying; the collector does not create tables automatically.
+grants (verifying `INSERT` on `otel.box_log` for the writer role) before deploying;
+the collector does not create tables automatically.
 
 ## Retained data
 
@@ -156,10 +157,12 @@ Box runtime logs (`main` and non-TTY `exec` / SSH command output) are stored in
 `otel.box_log` and ingested through the existing `otel-collector` service:
 
 - **Schema**: [box-log.sql](../clickhouse/box-log.sql) creates `otel.box_log`
-  (`MergeTree`, 7 columns: `organization_id`, `box_id`, `timestamp`, `source`,
-  `stream`, `execution_id`, `body`; `PARTITION BY toDate(timestamp)`,
-  `ORDER BY (organization_id, box_id, timestamp)`, `TTL toDateTime(timestamp) + INTERVAL 3 DAY DELETE`,
-  `ttl_only_drop_parts = 1`).
+  (`MergeTree`, 7 columns: `organization_id`, `box_id`, `timestamp` as monotonic
+  `DateTime64(9, 'UTC')`, `source`, `stream`, `execution_id`, `body`;
+  `PARTITION BY toDate(timestamp)`, `ORDER BY (organization_id, box_id, timestamp)`,
+  `TTL toDateTime(timestamp) + INTERVAL 3 DAY DELETE`, `ttl_only_drop_parts = 1`).
+  Each Box stamps lines with strictly monotonic nanosecond timestamps so multi-line
+  bursts within the same millisecond preserve exact emission order.
 - **Collector processor**: `apps/otel-collector/config.yaml` attaches the `boxlogs`
   processor to the standard OTLP/HTTP (`4318`) `logs` pipeline. ClickHouse-enabled
   stacks explicitly set `BOXLITE_RUNTIME_LOGS_COLLECTOR_URL` on the Runner to the
@@ -174,7 +177,9 @@ Box runtime logs (`main` and non-TTY `exec` / SSH command output) are stored in
 - **Organization allowlist**: `organization.runtime_logs_enabled` defaults to `false`
   and is managed exclusively by platform admins via
   `GET/PUT /api/admin/organizations/{organizationId}/runtime-logs`. Enabled organizations
-  bypass the warm pool so log subscriptions arm before VM boot.
+  bypass the warm pool so log subscriptions arm before VM boot (including post-restore
+  reattachment on memory checkpoint restores); boxes already running when the flag is
+  enabled begin collecting on their next restart or restore.
 - **Query API**: `GET /api/box/:boxIdOrName/logs` ([box-log.controller.ts](../../api/src/box/controllers/box-log.controller.ts),
   [box-runtime-logs.sql](../../api/src/assets/box-runtime-logs.sql)) serves the Dashboard
   **Logs** tab. It authenticates the organization member, checks ClickHouse availability

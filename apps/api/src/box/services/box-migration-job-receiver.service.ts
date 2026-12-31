@@ -1,6 +1,7 @@
 // Copyright 2026 BoxLite AI
 // SPDX-License-Identifier: AGPL-3.0
 
+import { moveBinding } from '../outbound-proxy/proxy-disk'
 import { Injectable } from '@nestjs/common'
 import { DataSource, EntityManager } from 'typeorm'
 import { Box } from '../entities/box.entity'
@@ -106,7 +107,11 @@ export class BoxMigrationJobReceiver {
             result?.targetSequence === m.targetSequence &&
             typeof result?.nativeId === 'string' &&
             result.nativeId.length > 0
-          if (!undisturbed || !canReceive(box, target) || (success && !valid)) {
+          if (
+            !undisturbed ||
+            !canReceive(box, target) ||
+            (success && (!valid || !target || !(await moveBinding(em, box, m, target, result.nativeId as string))))
+          ) {
             m.state = State.PENDING_ROLLBACK
             if (success && !valid) reason = 'Invalid migration import receipt'
           } else if (success) {

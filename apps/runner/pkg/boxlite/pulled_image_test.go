@@ -33,19 +33,13 @@ func TestPulledImageIsReadAfterTheBoxStarts(t *testing.T) {
 	if create == nil || positionOfSelfCall(create, "createWithMounts") == token.NoPos {
 		t.Fatal("Client.Create must delegate to the checked creation path")
 	}
-	for _, wrapper := range []string{"Start", "StartWithRuntimeLogs"} {
-		fn := findMethod(parsed, "Client", wrapper)
-		if fn == nil || positionOfSelfCall(fn, "start") == token.NoPos {
-			t.Fatalf("Client.%s must delegate to the checked start path", wrapper)
-		}
-	}
-	for _, method := range []string{"createWithMounts", "start"} {
+	for _, method := range []string{"createWithMounts", "Start"} {
 		fn := findMethod(parsed, "Client", method)
 		if fn == nil {
 			t.Fatalf("Client.%s not found in client.go; update this guard if it was renamed", method)
 		}
 
-		startPos := positionOfCall(fn, "bx", "Start")
+		startPos := positionOfCall(fn, "bx", "StartWithLimits")
 		if startPos == token.NoPos {
 			t.Fatalf("Client.%s no longer starts the box; this guard assumes it does", method)
 		}
@@ -59,7 +53,7 @@ func TestPulledImageIsReadAfterTheBoxStarts(t *testing.T) {
 		}
 		if recordPos < startPos {
 			t.Errorf(
-				"Client.%s reads the pulled image at %s, before bx.Start at %s. Nothing is "+
+				"Client.%s reads the pulled image at %s, before bx.StartWithLimits at %s. Nothing is "+
 					"pulled until the box starts, so that read always comes back empty.",
 				method,
 				fileSet.Position(recordPos),

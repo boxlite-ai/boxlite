@@ -104,6 +104,7 @@ static void onMount(const char *json, const CBoxliteError *err, void *ud) {
     goBoxliteOnMount((char *)json, (CBoxliteError *)err, ud);
 }
 CBoxMountCb cbMount(void) { return onMount; }
+CBoxResizeCb cbResize(void) { return onMount; }
 
 CBoxMetricsCb cbBoxMetrics(void) { return (CBoxMetricsCb)goBoxliteOnBoxMetrics; }
 CRuntimeMetricsCb cbRuntimeMetrics(void) { return (CRuntimeMetricsCb)goBoxliteOnRuntimeMetrics; }

@@ -130,6 +130,7 @@ func TestManagedProxyChangeRequiresExplicitRouteAndPredecessor(t *testing.T) {
 	}
 	valid := proxyUpdateBody(t, "enabled", gate.Epoch, before.attempt, "new", nil)
 	send(strings.Replace(valid, `,"route":null`, "", 1), http.StatusBadRequest)
+	send(strings.Replace(valid, `"route":null`, `"route":"keep"`, 1), http.StatusPreconditionFailed)
 	send(proxyUpdateBody(t, "enabled", gate.Epoch, "stale", "new", nil), http.StatusPreconditionFailed)
 	if tap.policy.active.Load() != before {
 		t.Fatal("refused change replaced route")

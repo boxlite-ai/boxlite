@@ -115,6 +115,31 @@ and guest layout preparation) before binding its RPC listener. After bind,
 `serve_after_bind` initiates the host notification and immediately enters
 `serve.await` so RPCs can be accepted without delay.
 
+### Runtime log collection (`runner-internal`)
+
+`boxlite::litebox::logs` (`LiteBox::configure_runtime_logs`, gated behind the internal
+`runner-internal` Cargo feature) lets the Runner observe non-TTY `main`, ordinary
+`exec`, and `SshWorkload::Exec` stdout/stderr without taking the single `Attach`
+consumer lease. PTY sessions, SSH shells, SFTP, and streamlocal forwarding are
+marked ineligible at `ExecutionState` construction and excluded on both cold boot
+and post-restore reattachment.
+
+- **Subscription modes**: Cold boots open `Execution.SubscribeLogs` over an
+  independent gRPC channel (`replace = false`) before `Guest.Init` / `Container.Init`
+  so short-lived workloads lose no leading bytes. Memory checkpoint restores
+  (`pending_memory_restore`) and warm app-snapshot restores (`skip_guest_init`)
+  open `SubscribeLogs` with `replace = true` right after guest readiness, cancelling
+  any frozen pre-snapshot observer and attaching tail cursors (`log_stream_from_tail`)
+  to live eligible executions so pre-snapshot ring bytes are not replayed.
+- **Offsets and bounded queues**: Each guest reader maintains an independent cursor on
+  `OutputManager`'s 1 MiB ring. `offset` is the starting byte position of each chunk;
+  track `expected_next = offset + data.len()` per `(execution_id, stream)` and detect
+  overwritten bytes via `offset - expected_next` (plus final `total_bytes` on the
+  empty EOF marker when `Exit.output_failed` is false). The host buffers up to 64 data
+  frames (256 hard cap for control frames, 2 MiB total, 64 KiB max frame) with
+  drop-oldest eviction for data frames, and acknowledges `Drained(true)` within a 2 s
+  shutdown handoff budget after `sync()`.
+
 ### Reader/writer locks
 
 `LockGuard::new_async` and `ReadLockGuard::new_async` first await a shared per-ID
@@ -349,7 +374,11 @@ process, and a missing or corrupt `shim.pid` alongside a live recorded PID is
 refused before mutating tokens, caches, or `checkpoint/`. `finish_stop` clears
 `pending_memory_restore` and deletes the entire `checkpoint/` directory on a
 non-`Configured` stop after persisting the DB state; a box that stays
-`Configured` keeps its staged checkpoint.
+`Configured` keeps its staged checkpoint. When `finish_stop` receives an
+explicit stop request on a `Failed` box with no `started_at`, it transitions
+the box to `Stopped` only when an initialized `disk.qcow2` exists to reuse
+(`rootfs_initialized.unwrap_or(true)`) and there is no pending uncommitted
+app-snapshot or memory restore; otherwise it keeps the box `Failed`.
 
 After committing `Stopped`, the watcher releases the lifecycle lock. For automatic
 removal, cleanup takes the disk lock, then reacquires the lifecycle lock using the

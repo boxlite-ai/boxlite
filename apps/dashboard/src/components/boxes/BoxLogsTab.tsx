@@ -10,11 +10,9 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
-import { BoxliteError } from '@/api/errors'
-import { type BoxLogEntry, type BoxLogSource, type BoxLogStream, useBoxLogs } from '@/hooks/useBoxLogs'
+import { type BoxLogEntry, type BoxLogSource, type BoxLogStream, getHttpStatus, useBoxLogs } from '@/hooks/useBoxLogs'
 import { cn } from '@/lib/utils'
 import { type Box } from '@boxlite-ai/api-client'
-import { isAxiosError } from 'axios'
 import { subHours, subMinutes } from 'date-fns'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BoxLogDetailsSheet } from './BoxLogDetailsSheet'
@@ -60,14 +58,6 @@ export function isRateLimitNotice(entry: BoxLogEntry) {
   return entry.body.startsWith('[boxlite] logs rate-limited')
 }
 
-function getHttpStatus(error: unknown): number | undefined {
-  if (error instanceof BoxliteError) {
-    if (typeof error.statusCode === 'number') return error.statusCode
-    if (isAxiosError(error.cause)) return error.cause.response?.status
-  }
-  return isAxiosError(error) ? error.response?.status : undefined
-}
-
 function nextRefreshDate(prev: Date) {
   const now = Date.now()
   return now > prev.getTime() ? new Date(now) : new Date(prev.getTime() + 1)
@@ -111,7 +101,7 @@ export function BoxLogsTab({ box, refreshSignal }: { box: Box; refreshSignal?: n
   const resolvedFrom = useMemo(() => activePreset.computeFrom(now), [activePreset, now])
   const multiDay = range === '3d'
 
-  const { data, isLoading, isError, error, refetch, isFetching } = useBoxLogs(box.id, {
+  const { data, isLoading, isError, error, isFetching, isPlaceholderData } = useBoxLogs(box.id, {
     from: resolvedFrom,
     to: now,
     source: source === 'all' ? undefined : source,
@@ -258,7 +248,7 @@ export function BoxLogsTab({ box, refreshSignal }: { box: Box; refreshSignal?: n
             variant="quiet"
             size="icon"
             type="button"
-            disabled={!allItems.length}
+            disabled={!allItems.length || isPlaceholderData}
             onClick={handleDownload}
             aria-label="Download logs"
             title="Download logs (.log)"
@@ -295,7 +285,14 @@ export function BoxLogsTab({ box, refreshSignal }: { box: Box; refreshSignal?: n
               </EmptyMedia>
               <EmptyTitle>Runtime logs are not enabled</EmptyTitle>
               <EmptyDescription>
-                Runtime log collection is not enabled for this organization. Contact BoxLite support to enable it.
+                Runtime log collection is not enabled for this organization. Contact{' '}
+                <a
+                  href="mailto:support@boxlite.ai?subject=Enable%20runtime%20logs"
+                  className="rounded-inset focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                >
+                  support@boxlite.ai
+                </a>{' '}
+                to enable it.
               </EmptyDescription>
             </EmptyHeader>
           </Empty>
@@ -315,7 +312,7 @@ export function BoxLogsTab({ box, refreshSignal }: { box: Box; refreshSignal?: n
               <EmptyTitle>Failed to load logs</EmptyTitle>
               <EmptyDescription>Something went wrong while fetching runtime logs.</EmptyDescription>
             </EmptyHeader>
-            <Button variant="outline" size="sm" onClick={() => void refetch()}>
+            <Button variant="outline" size="sm" onClick={() => setNow((prev) => nextRefreshDate(prev))}>
               <RefreshCw className="size-4" />
               Retry
             </Button>

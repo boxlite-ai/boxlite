@@ -105,6 +105,26 @@ func (lookup agentBoxLookup) getState(c *gin.Context) {
 	c.JSON(http.StatusOK, record)
 }
 
+func (lookup agentBoxLookup) models(c *gin.Context) {
+	if c.Request.URL.RawQuery != "" {
+		invalidAgentInput(c, errors.New("agent models take no query parameters"))
+		return
+	}
+	ctx := c.Request.Context()
+	box, agent, err := lookup.resolve(ctx, c.Param("boxId"), c.Param("agentId"))
+	if err != nil {
+		writeAgentError(c, err)
+		return
+	}
+	defer runtime.KeepAlive(box)
+	models, err := agent.Models(ctx)
+	if err != nil {
+		writeAgentError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"models": models})
+}
+
 func (lookup agentBoxLookup) items(c *gin.Context) {
 	options, _, err := readAgentPageQuery(c.Request.URL.RawQuery)
 	if err != nil {

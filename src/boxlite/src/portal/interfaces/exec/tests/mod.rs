@@ -166,7 +166,7 @@ async fn runtime_logs_unsupported_guest_reports_error_without_attaching() {
     let session =
         crate::portal::GuestSession::new(boxlite_shared::BoxTransport::Tcp { port: fixture.port });
     let (tx, mut logs) = crate::litebox::logs::channel();
-    crate::litebox::logs::subscribe(&session, tx).await;
+    crate::litebox::logs::subscribe(&session, tx, false).await;
     assert!(matches!(
         logs.recv().await,
         Some(Err(BoxliteError::Unsupported(_)))

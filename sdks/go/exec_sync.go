@@ -103,12 +103,12 @@ func validateSyncExecArgs(name string, args []string, opts *syncExecConfig) (syn
 	return cfg, nil
 }
 
-// execSync executes a non-interactive command synchronously to completion and
+// runSync executes a non-interactive command synchronously to completion and
 // returns bounded stdout/stderr output.
 //
 // Canceling ctx stops waiting for the result and returns ctx.Err(), but does
 // not cancel the execution already submitted to the runtime or remote server.
-func (b *Box) execSync(
+func (b *Box) runSync(
 	ctx context.Context,
 	name string,
 	args []string,
@@ -157,6 +157,7 @@ func (b *Box) execSync(
 		timeout_secs: C.double(cfg.Timeout.Seconds()),
 		tty:          0,
 	}
+	options := C.CExecOptions{sync: 1, max_output_bytes: C.size_t(cfg.MaxOutputBytes)}
 
 	handle, unlock, err := b.acquire()
 	if err != nil {
@@ -187,17 +188,18 @@ func (b *Box) execSync(
 		(*hook)(name)
 	}
 
+	var execution *C.CExecutionHandle
+	var cerr C.CBoxliteError
+	if code := C.boxlite_box_exec_with_options(handle, &cCommand, &options, &execution, &cerr); code != C.Ok {
+		b.runtime.agentMu.RUnlock()
+		unlock()
+		return nil, freeError(&cerr)
+	}
 	ch := make(chan syncExecResultMsg, 1)
 	h := registerHandleForDispatch(cgo.NewHandle(ch))
-	var cerr C.CBoxliteError
-	code := C.boxlite_box_exec_sync(
-		handle,
-		&cCommand,
-		C.size_t(cfg.MaxOutputBytes),
-		C.cbBoxSyncExec(),
-		handleToPtr(h),
-		&cerr,
-	)
+	code := C.boxlite_execution_on_result(execution, C.cbBoxSyncExec(), handleToPtr(h), &cerr)
+	// The submitted command and its callback outlive this handle.
+	C.boxlite_execution_free(execution)
 	b.runtime.agentMu.RUnlock()
 	unlock()
 	if code != C.Ok {

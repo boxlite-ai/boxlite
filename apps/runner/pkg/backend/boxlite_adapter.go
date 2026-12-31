@@ -6,7 +6,9 @@ package backend
 
 import (
 	"context"
+	sdk "github.com/boxlite-ai/boxlite/sdks/go"
 
+	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
 	blclient "github.com/boxlite-ai/runner/pkg/boxlite"
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
@@ -17,6 +19,10 @@ import (
 // BoxliteAdapter wraps the BoxLite Client to implement BoxBackend.
 type BoxliteAdapter struct {
 	client *blclient.Client
+}
+
+func (a *BoxliteAdapter) SavedBoxInfo(ctx context.Context, id string) (*sdk.BoxInfo, error) {
+	return a.client.SavedBoxInfo(ctx, id)
 }
 
 func NewBoxliteAdapter(c *blclient.Client) *BoxliteAdapter {
@@ -40,12 +46,8 @@ func (a *BoxliteAdapter) PendingImageReport(boxId string) (blclient.PulledImage,
 	return a.client.PendingImageReport(boxId)
 }
 
-func (a *BoxliteAdapter) Start(ctx context.Context, boxId string, authToken *string, metadata map[string]string) (string, error) {
-	return a.client.Start(ctx, boxId, authToken, metadata)
-}
-
-func (a *BoxliteAdapter) StartWithRuntimeLogs(ctx context.Context, boxId string, authToken *string, metadata map[string]string, runtimeLogsEnabled bool) (string, error) {
-	return a.client.StartWithRuntimeLogs(ctx, boxId, authToken, metadata, runtimeLogsEnabled)
+func (a *BoxliteAdapter) Start(ctx context.Context, boxId string, opts dto.StartBoxOptions) (string, error) {
+	return a.client.Start(ctx, boxId, opts)
 }
 
 func (a *BoxliteAdapter) Stop(ctx context.Context, boxId string, force bool) error {
@@ -105,4 +107,16 @@ func (a *BoxliteAdapter) CancelMigration(ctx context.Context, req checkpoint.Res
 }
 func (a *BoxliteAdapter) DiscardMigrationSource(ctx context.Context, target, nativeID string) error {
 	return a.client.DiscardMigrationSource(ctx, target, nativeID)
+}
+
+func (a *BoxliteAdapter) Resize(ctx context.Context, boxId string, opts boxlite.ResizeOptions) (boxlite.BoxResources, error) {
+	return a.client.Resize(ctx, boxId, opts)
+}
+
+func (a *BoxliteAdapter) MountVolume(ctx context.Context, boxId string, vol dto.VolumeDTO) (boxlite.MountInfo, error) {
+	return a.client.MountVolume(ctx, boxId, vol)
+}
+
+func (a *BoxliteAdapter) UnmountVolume(ctx context.Context, boxId string, mountPath string) error {
+	return a.client.UnmountVolume(ctx, boxId, mountPath)
 }

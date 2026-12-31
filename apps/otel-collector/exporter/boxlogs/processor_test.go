@@ -169,6 +169,9 @@ func TestBoxLogsBulkOwnershipFilterAndClickHouseInsert(t *testing.T) {
 	if len(inserted) != 1 || inserted[0].OrganizationID != "org-1" || inserted[0].BoxID != "box-enabled" || inserted[0].Body != "hello" {
 		t.Fatalf("unexpected inserted rows: %+v", inserted)
 	}
+	if len(inserted[0].Timestamp) != len("2006-01-02 15:04:05.000000000") {
+		t.Fatalf("expected 9-digit nanosecond timestamp format, got %q", inserted[0].Timestamp)
+	}
 	if !strings.Contains(lastQuery, "INSERT+INTO+otel.box_log") || !strings.Contains(lastQuery, "wait_for_async_insert=1") {
 		t.Fatalf("unexpected ClickHouse query: %q", lastQuery)
 	}

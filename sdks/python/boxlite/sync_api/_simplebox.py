@@ -218,13 +218,14 @@ class SyncSimpleBox:
         if sync:
             if not self._started or self._box is None:
                 raise RuntimeError("SimpleBox is not running")
-            res = self._box.exec_sync(
+            res = self._box.exec(
                 cmd,
                 args=arg_list,
                 env=env_list,
                 user=user,
                 timeout_secs=timeout,
                 cwd=cwd,
+                sync=True,
                 max_output_bytes=max_output_bytes,
             )
             return ExecResult(
@@ -352,3 +353,21 @@ class SyncSimpleBox:
                 "or call 'box.start()' first."
             )
         return self._box.metrics()
+
+    def resize(
+        self,
+        *,
+        cpus: float | None = None,
+        memory_mib: int | None = None,
+        disk_size_gb: int | None = None,
+    ):
+        """Resize CPU, memory, and/or root disk resources (or query current resources when all args are None)."""
+        if self._box is None:
+            raise RuntimeError(
+                "Box not started. Use 'with SyncSimpleBox(...) as box:' first."
+            )
+        return self._box.resize(
+            cpus=cpus,
+            memory_mib=memory_mib,
+            disk_size_gb=disk_size_gb,
+        )

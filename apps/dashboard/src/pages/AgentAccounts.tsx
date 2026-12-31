@@ -1,10 +1,10 @@
 // Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
 import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { useSearchParams } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import type { AgentAccount, SignInAnswer } from '@/api/agents'
 import { accountId, day, payer, problem, provider, usageText } from '@/components/agents/catalog'
-import { ConnectAccountDialog, NamedKeyDialog } from '@/components/agents/ConnectAccountDialog'
+import { ConnectAccountDialog, NamedKeyDialog, useAccountDialogFocus } from '@/components/agents/ConnectAccountDialog'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -16,7 +16,9 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
+import { ArrowLeft, Check, Plus } from '@/components/ui/icon'
 import { Skeleton } from '@/components/ui/skeleton'
+import { RoutePath } from '@/enums/RoutePath'
 import { agentKeys, useAgentAccounts, useAgentList, useAgentsApi } from '@/hooks/useAgents'
 import { usePageTitle } from '@/hooks/usePageTitle'
 
@@ -49,6 +51,8 @@ function AccountRow({
   const { Mark, name: kind, short, use, key } = provider(account.provider, account.name)
   const name = account.id ? `${payer(account)} · ${short}` : kind
   const [removing, setRemoving] = useState(false)
+  const { focus, forgetTrigger } = useAccountDialogFocus()
+  const description = describe(account, use, used)
   const test = useMutation({
     mutationFn: () => (account.id ? api.testKey(account.id) : api.test(account.provider)),
     onSettled: () => (account.id ? cache.invalidateQueries({ queryKey: agentKeys.accounts(org) }) : undefined),
@@ -67,15 +71,20 @@ function AccountRow({
   const saved = usable || (account.status === 'unavailable' && !!(account.id || account.connected_at))
   const failure = test.error ?? remove.error
   return (
-    <li className="flex flex-wrap items-center gap-x-4 gap-y-3 p-4">
-      <Mark aria-hidden className="size-6 shrink-0" />
-      <div className="min-w-0 flex-1 basis-52 [overflow-wrap:anywhere]">
+    <li className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-2 p-3 sm:grid-cols-[auto_minmax(0,1fr)_auto] sm:p-4">
+      <span className="agent-mark">
+        <Mark aria-hidden className="size-5" />
+      </span>
+      <div className="space-y-0.5 [overflow-wrap:anywhere]">
         <h3 className="text-body font-semibold">{name}</h3>
         <p className="text-meta text-muted-foreground">
           {account.status === 'expired' && (
-            <span className="text-warning-foreground">{key ? 'Key stopped working' : 'Sign-in expired'} · </span>
+            <span className="text-warning-foreground">
+              {key ? 'Key stopped working' : 'Sign-in expired'}
+              {description && ' · '}
+            </span>
           )}
-          {describe(account, use, used)}
+          {description}
         </p>
         {account.status === 'connected' && !Object.values(account.models).some((models) => models.length) && (
           <p className="text-meta text-warning-foreground">
@@ -95,9 +104,14 @@ function AccountRow({
       </div>
       {!readOnly &&
         (saved ? (
-          <div className="flex flex-wrap items-center gap-2">
+          <fieldset
+            disabled={remove.isPending}
+            aria-label={name}
+            className="col-start-2 flex min-w-0 flex-wrap items-center gap-2 sm:col-start-3"
+          >
             {test.isSuccess && (
-              <span role="status" className="text-meta text-success-foreground">
+              <span role="status" className="inline-flex items-center gap-1 text-meta text-success-foreground">
+                <Check aria-hidden className="size-4" />
                 Works
               </span>
             )}
@@ -123,21 +137,27 @@ function AccountRow({
                 </Button>
               )
             )}
-            <Button size="sm" variant="danger" aria-label={'Remove ' + name} onClick={() => setRemoving(true)}>
-              Remove
+            <Button size="sm" variant="quiet-danger" aria-label={'Remove ' + name} onClick={() => setRemoving(true)}>
+              {remove.isPending ? 'Removing…' : 'Remove'}
             </Button>
-          </div>
+          </fieldset>
         ) : (
           account.status === 'none' && (
-            <Button size="sm" aria-label={'Connect ' + name} onClick={signIn}>
+            <Button
+              size="sm"
+              variant="outline"
+              className="col-start-2 justify-self-start sm:col-start-3"
+              aria-label={'Connect ' + name}
+              onClick={signIn}
+            >
               Connect
             </Button>
           )
         ))}
       <AlertDialog open={removing} onOpenChange={setRemoving}>
-        <AlertDialogContent>
+        <AlertDialogContent className="sm:max-w-md" {...focus}>
           <AlertDialogHeader>
-            <AlertDialogTitle>Remove {name}?</AlertDialogTitle>
+            <AlertDialogTitle className="[overflow-wrap:anywhere]">Remove {name}?</AlertDialogTitle>
             <AlertDialogDescription>
               {account.id
                 ? 'Agents using this key, even as a fallback, lose access. Their Boxes and files stay.'
@@ -146,7 +166,16 @@ function AccountRow({
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Keep it</AlertDialogCancel>
-            <AlertDialogAction onClick={() => remove.mutate()}>Remove</AlertDialogAction>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={() => {
+                // The row can disappear after the dialog closes.
+                forgetTrigger()
+                remove.mutate()
+              }}
+            >
+              Remove
+            </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
@@ -199,6 +228,7 @@ function answerIn(query: URLSearchParams): SignInAnswer | { error: string } | un
 
 export default function AgentAccounts() {
   usePageTitle('Agent accounts')
+  const title = useRef<HTMLHeadingElement>(null)
   const accounts = useAgentAccounts()
   const { agents } = useAgentList()
   const [connecting, setConnecting] = useState<string | null>(null)
@@ -217,9 +247,24 @@ export default function AgentAccounts() {
     { title: 'API keys', items: keys },
   ]
   return (
-    <main className="mx-auto w-full max-w-3xl px-4 py-10">
-      <h1 className="resource-title">Agent accounts</h1>
-      <p className="mb-6 mt-1 text-body text-muted-foreground">
+    <main className="agent-page">
+      <header className="resource-page-header mb-2">
+        <Button asChild variant="quiet" size="icon-sm">
+          <Link to={RoutePath.AGENTS} aria-label="Back to agents">
+            <ArrowLeft />
+          </Link>
+        </Button>
+        <h1 className="resource-title" ref={title} tabIndex={-1}>
+          Agent accounts
+        </h1>
+        {!!providers.length && accounts.data?.can_manage !== undefined && (
+          <Button size="sm" onClick={() => setEditing('new')}>
+            <Plus aria-hidden />
+            Add named key
+          </Button>
+        )}
+      </header>
+      <p className="mb-6 text-body text-muted-foreground">
         {accounts.data?.shared
           ? 'Members can use organization keys. Anyone with access to a Box can spend on its key.'
           : 'Choose which account pays when starting an agent.'}
@@ -228,25 +273,27 @@ export default function AgentAccounts() {
       {accounts.isError && !managed ? (
         <div role="alert" className="flex flex-wrap items-center gap-3 text-body">
           <p className="text-destructive-foreground">{problem(accounts.error)}</p>
-          <Button size="sm" variant="outline" onClick={() => accounts.refetch()}>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              title.current?.focus()
+              void accounts.refetch()
+            }}
+          >
             Try again
           </Button>
         </div>
       ) : !managed ? (
         <Skeleton role="status" aria-label="Loading accounts" className="h-48" />
       ) : (
-        <div className="grid gap-8">
-          {!!providers.length && accounts.data?.can_manage !== undefined && (
-            <Button className="justify-self-start" size="sm" onClick={() => setEditing('new')}>
-              Add named key
-            </Button>
-          )}
+        <div className="grid grid-cols-1 gap-6">
           {groups.map(
             ({ title, items }) =>
               !!items?.length && (
                 <section key={title} aria-label={title}>
-                  <h2 className="mb-2 text-body font-semibold">{title}</h2>
-                  <ul className="divide-y divide-border rounded-surface border border-border">
+                  <h2 className="agent-group-title">{title}</h2>
+                  <ul className="agent-list">
                     {items.map((account) => (
                       <AccountRow
                         key={accountId(account)}

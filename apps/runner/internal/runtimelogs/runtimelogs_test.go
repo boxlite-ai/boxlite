@@ -65,16 +65,16 @@ func TestManagerGlobalCapMultiBoxBatchAndRetry(t *testing.T) {
 		CollectorEndpoint: "http://collector.test:4318",
 		RunnerToken:       "tok",
 		MaxQueueBytes:     220, // fits 2 entries (~80B each), drops 3rd
-		FlushInterval:     50 * time.Millisecond,
+		FlushInterval:     time.Hour,
 		HTTPClient:        httpClient,
 	})
 
-	if dropped := mgr.Enqueue("box-1", []Entry{{TimestampMS: 1000, Source: "main", Stream: "stdout", Body: "hello"}}); dropped != 0 {
+	if dropped := mgr.Enqueue("box-1", []Entry{{TimestampNS: 1_700_000_000_000_000_001, Source: "main", Stream: "stdout", Body: "hello"}}); dropped != 0 {
 		t.Fatalf("unexpected drop: %d", dropped)
 	}
 	if dropped := mgr.Enqueue("box-2", []Entry{
-		{TimestampMS: 1001, Source: "main", Stream: "stdout", Body: "world"},
-		{TimestampMS: 1002, Source: "main", Stream: "stdout", Body: strings.Repeat("x", 200)},
+		{TimestampNS: 1_700_000_000_000_000_002, Source: "main", Stream: "stdout", Body: "world"},
+		{TimestampNS: 1_700_000_000_000_000_003, Source: "main", Stream: "stdout", Body: strings.Repeat("x", 200)},
 	}); dropped != 1 {
 		t.Fatalf("expected 1 dropped entry over global cap, got %d", dropped)
 	}
@@ -151,7 +151,7 @@ func TestManagerShutdownDrainsAfterParentContextCanceled(t *testing.T) {
 		HTTPClient:        httpClient,
 	})
 
-	mgr.Enqueue("box-tail", []Entry{{TimestampMS: 2000, Source: "main", Stream: "stdout", Body: "final line"}})
+	mgr.Enqueue("box-tail", []Entry{{TimestampNS: 2_000_000_000, Source: "main", Stream: "stdout", Body: "final line"}})
 	parentCancel()
 	// Give cancellation a moment to propagate if uploadLoop were mistakenly bound to parentCtx.
 	time.Sleep(25 * time.Millisecond)
@@ -202,7 +202,7 @@ func TestManagerTakeBatchCapsDistinctBoxesAt128(t *testing.T) {
 		HTTPClient:        httpClient,
 	})
 	for i := 0; i < 150; i++ {
-		mgr.Enqueue(fmt.Sprintf("box-%03d", i), []Entry{{TimestampMS: int64(1000 + i), Source: "main", Stream: "stdout", Body: "hi"}})
+		mgr.Enqueue(fmt.Sprintf("box-%03d", i), []Entry{{TimestampNS: int64(1_000_000_000 + i), Source: "main", Stream: "stdout", Body: "hi"}})
 	}
 
 	mgr.Shutdown(5 * time.Second)

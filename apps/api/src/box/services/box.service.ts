@@ -154,7 +154,7 @@ import {
   requiresExtendedOutbound,
   supportsExtendedOutbound,
 } from '../utils/extended-outbound'
-import { OutboundPolicy, setRunnerOutbound } from '../runner-adapter/network-policy'
+import { assertOutboundFits, OutboundPolicy, setRunnerOutbound } from '../runner-adapter/network-policy'
 import { isCuratedSelector, withoutRegistryProxy } from '../../image/utils/image-ref.util'
 import { failureCodeOf, sanitizeBoxError } from '../utils/sanitize-error.util'
 import {
@@ -489,10 +489,11 @@ export class BoxService {
     const extended = extendedRequest(createBoxDto)
     const denies = this.resolveOutboundAllowNet(createBoxDto.outboundDenyNet ?? [])
     const stored = storedDenies(createBoxDto.outboundAllowNet, denies)
-    if (extended) this.resolveOutboundAllowNet(createBoxDto.outboundAllowNet ?? [])
+    const allows = this.resolveOutboundAllowNet(createBoxDto.outboundAllowNet ?? [])
     if (hasDisabledOutboundRules(outboundEnabled ? 'enabled' : 'disabled', createBoxDto.outboundAllowNet)) {
       throw new BadRequestError(DISABLED_OUTBOUND_RULES_ERROR)
     }
+    assertOutboundFits({ mode: outboundEnabled ? 'enabled' : 'disabled', allow_net: allows ?? [], deny_net: denies })
     if (regionResult.status === 'rejected') throw regionResult.reason
     const region = regionResult.value
     const resolvedOptions = { ...options, maxCreatedBoxes }
@@ -670,7 +671,7 @@ export class BoxService {
       box.outboundDenyNet = stored
 
       if (createBoxDto.outboundAllowNet !== undefined) {
-        box.outboundAllowNet = this.resolveOutboundAllowNet(createBoxDto.outboundAllowNet)
+        box.outboundAllowNet = allows
       }
 
       const lifecyclePolicy = this.resolveLifecyclePolicy({
@@ -2130,6 +2131,7 @@ export class BoxService {
       allow_net: allowNet,
       ...(policy.deny_net !== undefined && { deny_net: this.resolveOutboundAllowNet(policy.deny_net) ?? [] }),
     }
+    assertOutboundFits(resolved)
     return this.boxRepository.replaceOutbound(box.id, organizationId, resolved, async (locked, next) => {
       const runner = await this.runnerService.findOne(locked.runnerId)
       if (!runner) throw new ConflictException('Box runner is unavailable')

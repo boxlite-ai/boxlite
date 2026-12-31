@@ -28,22 +28,43 @@ enum State {
 
 struct Session {
     events: mpsc::Sender<LogEvent>,
+    cancel: watch::Sender<bool>,
     skipped: Arc<AtomicU64>,
     ack: oneshot::Receiver<()>,
 }
 
-pub(crate) struct Reader(mpsc::Sender<LogEvent>);
+pub(crate) struct Reader {
+    events: mpsc::Sender<LogEvent>,
+    cancel: watch::Receiver<bool>,
+}
+
+pub(crate) fn is_workload_log_eligible(tty: bool, workload: Option<&SshWorkload>) -> bool {
+    !tty && matches!(workload, None | Some(SshWorkload::Exec { .. }))
+}
 
 impl Logs {
+    #[cfg(test)]
     #[allow(clippy::result_large_err)]
     pub(super) fn subscribe(
         &self,
+        requests: impl futures::Stream<Item = Result<LogRequest, Status>> + Send + Unpin + 'static,
+    ) -> Result<BoxStream<'static, Result<LogEvent, Status>>, Status> {
+        self.subscribe_with_mode(requests, false)
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub(super) fn subscribe_with_mode(
+        &self,
         mut requests: impl futures::Stream<Item = Result<LogRequest, Status>> + Send + Unpin + 'static,
+        replace: bool,
     ) -> Result<BoxStream<'static, Result<LogEvent, Status>>, Status> {
         let mut slot = self.0.lock().unwrap();
         match &*slot {
             State::Active(s) if !s.events.is_closed() => {
-                return Err(Status::already_exists("log observer already connected"));
+                if !replace {
+                    return Err(Status::already_exists("log observer already connected"));
+                }
+                let _ = s.cancel.send(true);
             }
             State::Finishing(_) => {
                 return Err(Status::failed_precondition("log observer is shutting down"));
@@ -51,16 +72,19 @@ impl Logs {
             State::Idle | State::Active(_) => {}
         }
         let (events, mut rx) = mpsc::channel(32);
+        let (cancel, mut cancel_rx) = watch::channel(false);
         let (done, ack) = oneshot::channel();
         let skipped = Arc::new(AtomicU64::new(0));
         *slot = State::Active(Session {
             events,
+            cancel,
             skipped: skipped.clone(),
             ack,
         });
         Ok(Box::pin(async_stream::try_stream! {
             loop {
                 let next = tokio::select! {
+                    _ = cancel_rx.changed() => break,
                     event = rx.recv() => event,
                     _ = requests.next() => break,
                 };
@@ -71,9 +95,15 @@ impl Logs {
                 match next {
                     Some(event) => yield event,
                     None => {
+                        if *cancel_rx.borrow() {
+                            break;
+                        }
                         // Closing admission drops the last sender once every reader has finished.
                         yield LogEvent { event: Some(Event::Drained(true)), ..Default::default() };
-                        if matches!(requests.next().await, Some(Ok(LogRequest { acknowledge: true }))) {
+                        if matches!(
+                            requests.next().await,
+                            Some(Ok(LogRequest { acknowledge: true, .. }))
+                        ) {
                             let _ = done.send(());
                         }
                         break;
@@ -83,15 +113,20 @@ impl Logs {
         }))
     }
 
+    #[cfg(test)]
     pub(crate) fn reader(&self, tty: bool, workload: Option<&SshWorkload>) -> Option<Reader> {
-        if tty || !matches!(workload, None | Some(SshWorkload::Exec { .. })) {
+        if !is_workload_log_eligible(tty, workload) {
             return None;
         }
+        self.acquire_reader()
+    }
+
+    pub(crate) fn acquire_reader(&self) -> Option<Reader> {
         let slot = self.0.lock().unwrap();
         let State::Active(session) = &*slot else {
             return None;
         };
-        if session.events.is_closed() {
+        if session.events.is_closed() || *session.cancel.borrow() {
             return None;
         }
         // One sender belongs to the session and one to each active reader.
@@ -100,11 +135,14 @@ impl Logs {
             session.skipped.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        Some(Reader(session.events.clone()))
+        Some(Reader {
+            events: session.events.clone(),
+            cancel: session.cancel.subscribe(),
+        })
     }
 
     pub(crate) fn active(&self) -> bool {
-        matches!(&*self.0.lock().unwrap(), State::Active(s) if !s.events.is_closed())
+        matches!(&*self.0.lock().unwrap(), State::Active(s) if !s.events.is_closed() && !*s.cancel.borrow())
     }
 
     pub(crate) async fn finish(&self) {
@@ -161,9 +199,20 @@ impl Reader {
         main: bool,
         started: Instant,
     ) {
-        self.follow_with_grace(state, execution_id, main, started, EXIT_OUTPUT_GRACE);
+        self.follow_inner(state, execution_id, main, started, EXIT_OUTPUT_GRACE, false);
     }
 
+    pub(crate) fn follow_from_tail(
+        self,
+        state: ExecutionState,
+        execution_id: String,
+        main: bool,
+        started: Instant,
+    ) {
+        self.follow_inner(state, execution_id, main, started, EXIT_OUTPUT_GRACE, true);
+    }
+
+    #[cfg(test)]
     pub(super) fn follow_with_grace(
         self,
         state: ExecutionState,
@@ -172,13 +221,32 @@ impl Reader {
         started: Instant,
         grace_period: Duration,
     ) {
+        self.follow_inner(state, execution_id, main, started, grace_period, false);
+    }
+
+    fn follow_inner(
+        mut self,
+        state: ExecutionState,
+        execution_id: String,
+        main: bool,
+        started: Instant,
+        grace_period: Duration,
+        from_tail: bool,
+    ) {
         tokio::spawn(async move {
+            if *self.cancel.borrow() {
+                return;
+            }
             let frame = |event| LogEvent {
                 execution_id: execution_id.clone(),
                 main,
                 event: Some(event),
             };
-            let mut stream = state.log_stream().await;
+            let mut stream = if from_tail {
+                state.log_stream_from_tail().await
+            } else {
+                state.log_stream().await
+            };
             let exit = async {
                 let code = state.wait_process().await.shell_code();
                 (code, started.elapsed().as_millis() as u64)
@@ -191,7 +259,8 @@ impl Reader {
 
             loop {
                 tokio::select! {
-                    _ = self.0.closed() => return,
+                    _ = self.cancel.changed() => return,
+                    _ = self.events.closed() => return,
                     res = &mut exit, if exit_result.is_none() => {
                         exit_result = Some(res);
                         if !output_done {
@@ -200,7 +269,7 @@ impl Reader {
                     }
                     item = stream.next(), if !output_done => match item {
                         Some(Ok(chunk)) => {
-                            if self.0.send(frame(Event::Output(chunk))).await.is_err() {
+                            if self.events.send(frame(Event::Output(chunk))).await.is_err() {
                                 return;
                             }
                             tokio::task::yield_now().await;
@@ -228,7 +297,7 @@ impl Reader {
                 if output_done {
                     if let Some((exit_code, duration_ms)) = exit_result {
                         let _ = self
-                            .0
+                            .events
                             .send(frame(Event::Exit(LogExit {
                                 exit_code,
                                 duration_ms,

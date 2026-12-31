@@ -31,7 +31,6 @@ The Rust SDK is the core implementation of BoxLite. It provides async-first APIs
 - [Network Tunnels](#network-tunnels)
 - [Agent API](../agents.md) — Box-owned agents, turns, events and interaction.
 - [Command Execution](#command-execution)
-  - [Runtime logs](#runtime-logs)
   - [BoxCommand](#boxcommand)
   - [Execution](#execution)
   - [ExecStdin](#execstdin)
@@ -516,13 +515,28 @@ HTTP contract, reconfiguration, disable, and generation semantics.
 
 #### Synchronous exec
 
-`LiteBox::exec_sync(command)` waits for the command to finish and returns its
-exit code and bounded stdout/stderr. Use `exec_sync_with_limit(command, bytes)`
-to change the capture limit per stream (default 1 MiB). The timeout defaults to
+`BoxCommand::sync()` turns a command into a `SyncCommand`. Its `run(&litebox)`
+waits for the command to finish and returns a `SyncExecResult` with the exit
+code and bounded stdout/stderr. `max_output_bytes(bytes)` changes the capture
+limit per stream (default 1 MiB, from 1 KiB to 10 MiB).
+
+```rust
+let result = BoxCommand::new("ls")
+    .arg("-la")
+    .sync()
+    .max_output_bytes(4096)
+    .run(&litebox)
+    .await?;
+println!("{} {}", result.exit_code, result.stdout);
+```
+
+The timeout defaults to
 30 seconds and must be between 0.1 and 300 seconds inclusive. The same deadline
 covers starting the command, waiting for exit, and collecting output. Each
 stream's `*_truncated` flag reports bytes lost to either the capture limit or
-the guest output buffer. Sync exec does not support TTY or stdin input: the
+the guest output buffer.
+
+Sync exec does not support TTY or stdin input: the
 command receives EOF on stdin. Over HTTP, an out-of-range timeout or non-null
 inline `stdin` returns `400`.
 
@@ -591,6 +605,7 @@ Shrink → set guest quota and online CPUs → retire vCPUs → set host quota �
 
 The SDK sends one guest request and skips the VMM resize when the rounded
 target matches the live vCPU count. The host quota applies only with the jailer enabled.
+`BoxInfo.disk_size_gb` reflects the effective root disk capacity alongside `cpus` and `memory_mib`.
 
 Use `bx.resize(ResizeOptions::default())` to read the last saved CPU allocation.
 Restart and disk copies use that allocation and preserve the original ceiling.
@@ -674,20 +689,22 @@ format without virtio-mem and V3 with virtio-mem.
 
 REST full export returns `Unsupported` without sending a request.
 
-`ArchiveManifest` is the disk-only manifest type (it does not carry a
-`memory_checkpoint` field). `FullCheckpointManifest`
-(`FullCheckpointManifest::FORMAT_VERSION = 1`) and `MemoryCheckpointMetadata`
-(carrying `memory_size_bytes`, `engine` (`"native"`), `platform`,
-`container_id`, `state_checksum` using `sha256:`, `state_size_bytes`,
-`memory_checksum` using `sparse-sha256:`, optional `guest_rootfs_checksum`
-(omitted for initramfs native checkpoints), and optional
-`outbound_disabled`) are separate types for full memory checkpoint manifests;
-all three are exported at the crate root.
-Disk-only import rejects `format: "full"`
-manifests, as well as legacy draft `version: 8` or legacy manifests with
-non-null `memory_checkpoint`, with `Unsupported` during preflight (`format:
-"disk"` manifests with any `memory_checkpoint`, including `null`, are rejected
-as invalid format); disk-only archives are supported through v7. See
+`ArchiveManifest` describes a disk-only archive and omits `memory_checkpoint`.
+`FullCheckpointManifest` uses `FullCheckpointManifest::FORMAT_VERSION = 1`
+and includes `MemoryCheckpointMetadata`. The crate root exports all three types.
+
+The metadata includes `memory_size_bytes`, `engine` (`"native"`), `platform`,
+`container_id` and `state_size_bytes`. The `state_checksum` uses `sha256:`
+and `memory_checksum` uses `sparse-sha256:`. Both `outbound_disabled` and
+`guest_rootfs_checksum` are optional, with initramfs native checkpoints
+omitting the latter.
+
+Disk-only import accepts untagged versions 1–7 and
+tagged `format: "disk"`, `format_version: 8` for extended outbound rules.
+Tagged disk manifests with any `memory_checkpoint` field, including `null`, fail format validation.
+
+Preflight returns `Unsupported` for `format: "full"`, bare `version: 8` and
+legacy manifests with non-null `memory_checkpoint`. See
 [Box archive formats](../../concepts/storage.md#box-archive-formats).
 
 Rust source migration: replace `ExportOptions {}` with `ExportOptions::default()`
@@ -697,6 +714,7 @@ for disk-only export.
 
 Local Linux x86_64 native Boxes enable online memory resize automatically with an internal default ceiling of `min(boot_mib * 8, 32768)` MiB, rounded down to 128 MiB increments from boot RAM (for example, 512 MiB → 4096 MiB, 1024 MiB → 8192 MiB).
 When less than 128 MiB remains below the local ceiling, the Box keeps its boot RAM until the next cold start.
+Cloud uses the organization's effective single-Box limits at creation and cold start. A plan upgrade can require a restart to expand an existing VM's reservation.
 Use the [qualified BoxLite ELF kernel](../../../src/vmm/boot/README.md) and a guest agent with memory observation and container cgroup limit update support.
 
 A custom kernel without automatic memory onlining can still boot normally when there is no prior completed resize target to restore; calling `resize` with a `memory_mib` target returns `Unsupported`.
@@ -743,6 +761,12 @@ Directories added through [MountHandle](#mounthandle) are also restored at start
 | Deadline expires | The pending target and last completed target are retained. | Query progress or retry the same target. |
 | Memory converges | After the VMM, guest, and container cgroup `memory.max` all converge, the runtime saves the completed target and clears pending (a cgroup limit failure retains `pending_memory_mib` for idempotent retry of the same target). | Request another target if needed. |
 | Fresh VM starts | The runtime reads the last completed target from the prior run. | Restore it before starting the workload. |
+
+Boxes started via an application-level snapshot fast restore skip startup
+baseline probing and capture their memory baseline lazily on the first
+`resize()` call (when no baseline is persisted). That capture requires the
+live hotplug window to be converged and empty; otherwise `resize()` returns
+`InvalidState`.
 
 Use `..Default::default()` in `BoxOptions` and `ResizeOptions` literals that omit optional fields.
 Use `..` when destructuring only part of a resource result.
@@ -1009,7 +1033,12 @@ pub struct BoxInfo {
 }
 
 pub struct OutboundNetworkInfo {
-// (InboundNetworkInfo has the same shape)
+    pub mode: NetworkMode,
+    pub allow_net: Vec<String>,
+    pub deny_net: Option<Vec<String>>,
+}
+
+pub struct InboundNetworkInfo {
     pub mode: NetworkMode,
     pub allow_net: Vec<String>,
 }
@@ -1124,7 +1153,7 @@ pub struct BoxState {
 |-----------|-----------|-------------|
 | Get handle | `LiteBox::network(&self) -> NetworkHandle` | Get box-scoped network operations |
 | Update inbound | `NetworkHandle::update_inbound(InboundNetworkConfig).await -> BoxliteResult<()>` | Replace inbound mode; cloud only |
-| Update outbound | `NetworkHandle::update_outbound(OutboundNetworkConfig).await -> BoxliteResult<()>` | Replace outbound mode and allowlist |
+| Update outbound | `NetworkHandle::update_outbound(OutboundNetworkConfig).await -> BoxliteResult<()>` | Replace outbound mode and destination rules |
 | Tunnel | `async fn tunnel(&self, target: SocketAddr, options: TunnelOptions) -> BoxliteResult<BoxTunnel>` | Prepare a one-shot tunnel to a TCP service; `target` must be localhost (`127.0.0.1:3000`) or the guest IP for now. `TunnelOptions::default()` is public, `TunnelOptions { is_public: false }` requests a private cloud tunnel |
 | Token | `BoxTunnel::token(&self) -> Option<&str>` | Full on creation, masked on later preparations; `is_public()` reports the mode |
 | Revoke | `async fn revoke_tunnel(&self, port: u16) -> BoxliteResult<()>` | Withdraw the port's tunnel; a no-op on a local box |
@@ -1150,52 +1179,6 @@ Dropping the final handle requests cancellation.
 ---
 
 ## Command execution
-
-### Runtime logs
-
-Call `LiteBox::configure_runtime_logs(true)` on a fresh local handle before starting it.
-The call arms one receiver for the next boot through that handle, including implicit
-boot by `exec`. It does not start the VM. Passing `false` cancels a pending subscription
-and returns `None`. Logging defaults to off.
-
-For example, given a configured box whose main command prints a message and exits,
-count its stdout bytes without attaching.
-
-```rust
-use boxlite::litebox::logs::{LogOutput, LogRecord};
-
-let mut logs = handle.configure_runtime_logs(true).await?.unwrap();
-handle.start().await?;
-let mut bytes = 0;
-while let Some(frame) = logs.recv().await {
-    let frame = frame?;
-    if frame.main
-        && let Some(LogRecord::Output(output)) = frame.event
-        && let Some(LogOutput::Stdout(chunk)) = output.event
-    {
-        bytes += chunk.data.len();
-    }
-}
-println!("Received {bytes} stdout bytes");
-```
-
-The receiver includes non-TTY main, ordinary exec and SSH command output.
-PTYs, SSH shells, SFTP and Unix socket forwarding are excluded.
-The stream omits argument and environment metadata. Treat output as sensitive.
-
-- Track byte offsets separately for each execution ID and stream. A jump from 4 to 12 indicates eight missing bytes.
-- When output capture succeeds, each open stream ends with an empty frame carrying `total_bytes`. Check this value even when no data arrived; if `Exit.output_failed` is set, treat missing totals as incomplete.
-- `Exit` reports shell status, elapsed milliseconds and read failure. `Skipped` counts executions omitted at the concurrent reader limit.
-
-Each cursor reads the existing 1 MiB execution ring and feeds a shared bounded drop-oldest local queue (64-frame soft cap for data frames, 256-frame hard cap for control frames). A noisy execution or stalled consumer can lose old data frames without blocking shutdown; if control or exit frames exceed the hard cap, the next `recv()` returns an error reporting the drop count.
-After a process exits, the guest waits up to 500 ms for open inherited pipes to reach EOF before reporting `output_failed = true`, and waits up to two seconds for the host to accept the final frames during shutdown.
-A successful handoff means local queue delivery. Persist data separately if needed.
-
-A second pending subscription or configuration after boot returns an error.
-Memory checkpoint restore returns `Unsupported` because the resumed guest skips `Container.Init`; disk restore supports reconfiguration before boot.
-An unsupported guest reports an error through the receiver and boot continues.
-Dropping the receiver stops observation. Reconfigure on a fresh handle for each restart,
-disk restore or clone. A live snapshot leaves the source receiver intact.
 
 ### BoxCommand
 
@@ -1403,6 +1386,9 @@ pub struct BoxOptions {
 
     /// Network policy, per direction
     pub network: NetworkSpec,
+
+    /// Outbound destination exclusions for local Boxes
+    pub deny_net: Option<Vec<String>>,
 
     /// Inbound reachability of exposed services
     pub inbound_network: NetworkSpec,
@@ -1654,18 +1640,56 @@ unaffected.
 
 ### NetworkSpec
 
-Guest egress policy — unchanged by the outbound/inbound split.
+On local Boxes, `BoxOptions.network` selects the outbound mode and allow list.
+Set `BoxOptions.deny_net` separately to exclude destinations.
+
+**Migrating Rust struct literals**. Adding `deny_net` breaks exhaustive literals for `CreateBoxOptions` (including
+`BoxOptions`), `OutboundNetworkConfig` and `OutboundNetworkInfo`. Add
+`deny_net: None` to omit the field or use struct update syntax where the
+remaining defaults are appropriate. Use `..` in patterns that ignore extra fields.
+
+```rust
+use boxlite::{NetworkMode, OutboundNetworkConfig, OutboundNetworkInfo};
+
+let policy = OutboundNetworkConfig {
+    mode: NetworkMode::Enabled,
+    allow_net: vec!["example.org".into()],
+    ..Default::default()
+};
+let saved = OutboundNetworkInfo {
+    mode: policy.mode,
+    allow_net: policy.allow_net,
+    deny_net: None,
+};
+```
+
+During replacement, `None` omits denials and fails if active denials could
+be lost. Send `Some(vec![])` only to request an explicit clear.
 
 ```rust
 pub enum NetworkSpec {
     Enabled {
-        allow_net: Vec<String>, // empty = full access
+        allow_net: Vec<String>, // empty permits destinations subject to deny rules
     },
     Disabled,                   // no guest network interface at all
 }
 ```
 
-`allow_net` supports exact hosts, wildcard hosts, IPv4 addresses, and IPv4 CIDRs; create and `update_outbound` reject anything else. It restricts both TCP and UDP egress. Hostname rules rely on TLS SNI / HTTP Host inspection, which only TCP carries, so an `allow_net` holding only hostnames denies all UDP egress — add the IP or CIDR to keep UDP open. A host matched by a configured `Secret` is additionally reachable on port 443 without a rule of its own, so `allow_net` is not the only egress gate. The connection is dialed by name, and under a non-empty allowlist an answer in a private, loopback or CGNAT range is refused unless an IP or CIDR rule covers it. `Disabled` removes the guest network interface entirely.
+For creation and `update_outbound`, use IPv4 or IPv6 addresses, CIDRs,
+exact ASCII hostnames or subdomain wildcards, optionally
+with a port from 1 to 65535. Bracket IPv6 when adding a port, as in `[2001:db8::1]:443`.
+
+A deny overrides an allow, including a secret's TLS grant on port 443.
+Address rules cover TCP and UDP. Name checks use the initial HTTP Host or TLS
+SNI, so a name allow cannot authorize UDP and an applicable name deny blocks UDP.
+
+Under filtering, a private DNS answer needs an explicit address grant for
+the same port. Use `deny_net: Some(vec![])` to clear exclusions on replacement.
+
+Box details retain `Some(vec![])` on port or IPv6 allows without exclusions.
+Ordinary policies without exclusions return `None`.
+See [Local Rust destination rules](../../guides/networking.md#local-rust-destination-rules)
+for omitted fields and protocol matching.
 
 The inbound direction — whether services the box exposes are reachable from
 outside it — is the sibling field `BoxOptions::inbound_network`, which reuses

@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { useQuery, type UseQueryOptions } from '@tanstack/react-query'
+import { useQuery, useQueryClient, type UseQueryOptions } from '@tanstack/react-query'
+import { isAxiosError } from 'axios'
+import { BoxliteError } from '@/api/errors'
 import { useApi } from '@/hooks/useApi'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { queryKeys } from '@/hooks/queries/queryKeys'
@@ -33,13 +35,23 @@ export interface BoxLogsQueryParams {
   limit?: number
 }
 
+export function getHttpStatus(error: unknown): number | undefined {
+  if (error instanceof BoxliteError) {
+    if (typeof error.statusCode === 'number') return error.statusCode
+    if (isAxiosError(error.cause)) return error.cause.response?.status
+  }
+  return isAxiosError(error) ? error.response?.status : undefined
+}
+
 export function useBoxLogs(
   boxId: string | undefined,
   params: BoxLogsQueryParams,
   options?: Omit<UseQueryOptions<BoxLogsResponse>, 'queryKey' | 'queryFn'>,
 ) {
   const api = useApi()
+  const queryClient = useQueryClient()
   const { selectedOrganization } = useSelectedOrganization()
+  const defaultRetry = queryClient.getDefaultOptions().queries?.retry
 
   return useQuery<BoxLogsResponse>({
     queryKey: queryKeys.telemetry.logs(boxId ?? '', {
@@ -69,6 +81,26 @@ export function useBoxLogs(
     },
     enabled: !!boxId && !!selectedOrganization,
     staleTime: 4_000,
+    retry:
+      defaultRetry === false
+        ? false
+        : (failureCount, error) => {
+            const status = getHttpStatus(error)
+            if (status !== undefined && ((status >= 400 && status < 500) || status === 503)) {
+              return false
+            }
+            return failureCount < 3
+          },
+    placeholderData: (previousData, previousQuery) => {
+      const prevKey = previousQuery?.queryKey
+      const prevOrg = (prevKey?.[3] as { org?: string } | undefined)?.org
+      return prevKey?.[0] === 'telemetry' &&
+        prevKey?.[1] === (boxId ?? '') &&
+        prevKey?.[2] === 'logs' &&
+        prevOrg === selectedOrganization?.id
+        ? previousData
+        : undefined
+    },
     ...options,
   })
 }

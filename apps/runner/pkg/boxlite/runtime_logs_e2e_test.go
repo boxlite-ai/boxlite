@@ -188,16 +188,17 @@ func TestRuntimeLogsEndToEndRealBoxToClickHouse(t *testing.T) {
 			BatchFlushMS: 100,
 		},
 	})
-	defer mgr.Shutdown(5 * time.Second)
 
 	blClient, err := NewClient(ctx, ClientConfig{
 		HomeDir:     t.TempDir(),
 		RuntimeLogs: mgr,
 	})
 	if err != nil {
+		mgr.Shutdown(5 * time.Second)
 		t.Fatalf("NewClient failed: %v", err)
 	}
 	defer blClient.Close()
+	defer mgr.Shutdown(5 * time.Second)
 
 	orgID := fmt.Sprintf("org-e2e-%d", time.Now().UnixNano())
 	boxID := "e2e-runtime-logs"

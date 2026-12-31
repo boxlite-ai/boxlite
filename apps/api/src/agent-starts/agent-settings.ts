@@ -14,6 +14,31 @@ export const PROGRAMS: Record<AgentKind, string> = {
 
 const KEY_FILE = '.boxlite-agent/model-key'
 
+// OpenCode 2.2.2 can dispatch several shell calls from one reply in parallel. Reserve the
+// first before it runs. Throwing here gives each duplicate its own failed tool result.
+const MESSAGES_PLUGIN = `export default {
+  id: 'boxlite-messages',
+  async setup({ tool, session }) {
+    const replies = new Map()
+    await tool.hook('execute.before', ({ tool, sessionID, messageID, input }) => {
+      if (tool !== 'shell' || typeof input?.command !== 'string') return
+      let reply = replies.get(sessionID)
+      if (reply?.messageID !== messageID) {
+        reply = { messageID, commands: new Set() }
+        replies.set(sessionID, reply)
+      }
+      const { command, workdir, background = false, timeout = background ? 0 : 120000 } = input
+      const key = JSON.stringify([command, workdir, background, timeout])
+      if (reply.commands.has(key)) throw new Error('Skipped duplicate shell command in this reply. Check the first result.')
+      reply.commands.add(key)
+    })
+    await session.hook('experimental.idle', ({ sessionID }) => {
+      replies.delete(sessionID)
+    })
+  },
+}
+`
+
 // Codex's sandbox ends every process a command leaves behind, so an app would stop before anyone sees it.
 const CODEX_GUIDE = `# Running apps and servers
 Background processes (&, nohup, setsid) are stopped as soon as the command that started them ends.
@@ -42,10 +67,10 @@ export function settingsFiles(
     url,
     account,
     fields = {},
-    model,
+    models,
     api,
     cwd,
-  }: { key: string; url: string; account: string; fields?: Fields; model: string; api: string; cwd: string },
+  }: { key: string; url: string; account: string; fields?: Fields; models: string[]; api: string; cwd: string },
 ): Record<string, string> {
   const text = JSON.stringify
   if (agent === 'codex')
@@ -70,20 +95,26 @@ command = "cat"
 args = ["/home/boxlite/${KEY_FILE}"]
 `,
     }
-  const format = keyProvider(account)?.speaks?.(model, fields)
   const local = account === 'openai' && api !== OPENAI_API
-  // OpenCode looks up what a model can do. It has to be told for a server it does not know.
-  const limit = (format && { context: 131_072, output: 32_000 }) || (local && { context: 65536, output: 8192 })
+  const entry = (model: string) => {
+    const format = keyProvider(account)?.speaks?.(model, fields)
+    // OpenCode looks up what a model can do. It has to be told for a server it does not know.
+    const limit = (format && { context: 131_072, output: 32_000 }) || (local && { context: 65536, output: 8192 })
+    return {
+      name: model,
+      ...(format && { package: PACKAGES[format] }),
+      ...(limit && { capabilities: { tools: true }, limit }),
+    }
+  }
   const provider = {
-    ...(format && { package: PACKAGES[format] }),
     settings: { baseURL: url, apiKey: `{file:/home/boxlite/${KEY_FILE}}` },
-    // Naming the model lets OpenCode use one it has not heard of, such as one that came out today.
-    ...((limit || keyProvider(account)) && {
-      models: { [model]: { name: model, ...(limit && { capabilities: { tools: true }, limit }) } },
-    }),
+    // Listing a model lets the agent switch to it, even to one OpenCode has not heard of, such as one from today.
+    // It already knows how to call the models of OpenAI itself.
+    ...((local || keyProvider(account)) && { models: Object.fromEntries(models.map((id) => [id, entry(id)])) }),
   }
   return {
     [KEY_FILE]: key,
+    ...(account === 'anthropic-compatible' && { '.config/opencode/plugins/boxlite-messages.js': MESSAGES_PLUGIN }),
     '.config/opencode/opencode.jsonc': text({
       // `BOX_ENV` also hides the repository's guide, which is only text, so it is listed here.
       instructions: [`${cwd}/AGENTS.md`],

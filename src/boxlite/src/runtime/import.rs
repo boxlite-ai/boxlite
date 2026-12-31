@@ -100,6 +100,7 @@ async fn import_box_inner(
             let outbound = mem.outbound_disabled.then_some(OutboundNetworkConfig {
                 mode: NetworkMode::Disabled,
                 allow_net: Vec::new(),
+                deny_net: options.deny_net.clone(),
             });
             Some((cid, outbound, mem.guest_rootfs_checksum.is_some()))
         }
@@ -238,9 +239,10 @@ fn validate_full_checkpoint_manifest(
                     "full memory checkpoint restore requires the native engine".into(),
                 ));
             }
-            if nested_virtualization {
+            if nested_virtualization && test_platform != "linux-x86_64-kvm" {
                 return Err(BoxliteError::Unsupported(
-                    "full memory checkpoint restore does not support nested virtualization".into(),
+                    "full memory checkpoint restore does not support nested virtualization on this platform"
+                        .into(),
                 ));
             }
             test_platform

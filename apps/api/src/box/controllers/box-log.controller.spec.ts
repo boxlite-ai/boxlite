@@ -229,6 +229,9 @@ describe('BoxLogController', () => {
         expect(sql).toContain(col)
         expect(ddl).toContain(col)
       }
+      expect(ddl).toContain("DateTime64(9, 'UTC')")
+      expect(sql).toContain('timestamp < fromUnixTimestamp64Milli({to_ms:Int64} + 1)')
+      expect(sql).toContain('timestamp > now64(9) - INTERVAL 3 DAY')
     })
 
     it('enforces real OrganizationResourceActionGuard membership and blocks runner credentials', async () => {

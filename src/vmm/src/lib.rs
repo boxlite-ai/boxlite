@@ -87,7 +87,7 @@ pub use config::{
     BootBlob, DiskConfig, DiskFormat, FsConfig, FsShareConfig, NetConfig, RestoreConfig, VmConfig,
     VsockConfig,
 };
-pub use control::VmControl;
+pub use control::{OpenedDisk, VmControl};
 pub use devices::mem::MemoryStatus;
 pub use error::{ControlReason, Error, Result};
 pub use lifecycle::VmStatus;

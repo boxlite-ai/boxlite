@@ -24,7 +24,7 @@ const (
 // Record is one assembled runtime log line queued for upload.
 type Record struct {
 	BoxID       string
-	TimestampMS int64
+	TimestampNS int64
 	Source      string
 	Stream      string
 	ExecutionID string
@@ -88,8 +88,12 @@ func EncodeOTLPBatch(records []Record) ([]byte, error) {
 			order = append(order, r.BoxID)
 		}
 		body := r.Body
+		ts := r.TimestampNS
+		if ts < 0 {
+			ts = 0
+		}
 		byBox[r.BoxID] = append(byBox[r.BoxID], otlpLogRecord{
-			TimeUnixNano: strconv.FormatInt(r.TimestampMS*1_000_000, 10),
+			TimeUnixNano: strconv.FormatInt(ts, 10),
 			Body:         otlpAnyValue{StringValue: &body},
 			Attributes: []otlpKeyValue{
 				kvStr(AttrLogSource, r.Source),

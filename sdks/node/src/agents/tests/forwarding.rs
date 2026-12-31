@@ -149,6 +149,15 @@ fn agent_bindings_forward_to_core_test_backend() {
                 .is_err()
         );
         assert!(agent.send("bad".into(), Some(json!(7))).await.is_err());
+        // The test backend takes this choice only, or none.
+        let choice = json!({"model": "fake/model", "reasoning": "high"});
+        agent.send("hello".into(), Some(choice)).await.unwrap();
+        let other = Some(json!({"model": "other"}));
+        assert!(agent.send("hello".into(), other).await.is_err());
+        assert_eq!(
+            agent.models().await.unwrap()["models"][0]["id"],
+            "fake/model"
+        );
         assert!(
             agent
                 .send("bad".into(), Some(json!({"extra":true})))

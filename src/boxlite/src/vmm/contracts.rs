@@ -22,15 +22,8 @@ impl InstanceSpec {
         if self.hotplug_mib != 0 && !caps.dynamic_memory {
             return Err(VmmError::Unsupported("memory hotplug reserve"));
         }
-        if self.checkpoint_restore.is_some() {
-            if !caps.checkpoint_restore {
-                return Err(VmmError::Unsupported("checkpoint restore"));
-            }
-            if self.nested_virtualization {
-                return Err(VmmError::Unsupported(
-                    "checkpoint restore with nested virtualization",
-                ));
-            }
+        if self.checkpoint_restore.is_some() && !caps.checkpoint_restore {
+            return Err(VmmError::Unsupported("checkpoint restore"));
         }
         if self.nested_virtualization && !caps.nested_virtualization {
             return Err(VmmError::Unsupported("nested virtualization"));

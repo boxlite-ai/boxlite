@@ -37,7 +37,7 @@ import { registryProxyHost } from '../../registry/utils/registry-proxy.util'
 import { matchingCredential } from '../../registry/utils/matching-credential'
 import { parseImageRef, upstreamRefOf } from '../../image/utils/image-ref.util'
 import { storedDenies, EXTENDED_OUTBOUND } from '../utils/extended-outbound'
-import { OutboundPolicy } from '../runner-adapter/network-policy'
+import { canReplayOutbound, OutboundPolicy } from '../runner-adapter/network-policy'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION, BOX_CREATE_TIMEOUT_ERROR_REASON } from '../constants/box.constants'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
@@ -182,6 +182,12 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       if (box.outboundDenyNet?.length && policy.deny_net === undefined) {
         throw new ConflictException('Specify deny_net explicitly to replace an existing deny list')
       }
+      // The first binding and ordinary PUT share this row lock.
+      const pins = await manager.query(
+        `SELECT 1 FROM job WHERE "resourceType"='BOX' AND type='OUTBOUND_PROXY' AND "resourceId"=$1 LIMIT 1`,
+        [box.id],
+      )
+      if (box.outboundProxyId || pins.length) throw new ProxyCoordinationRequired()
       const previous: OutboundPolicy = {
         mode: box.outboundEnabled ? 'enabled' : 'disabled',
         allow_net: box.outboundAllowNet ?? [],
@@ -207,7 +213,10 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         if (rawUpdatedAt) box.updatedAt = rawUpdatedAt
       } catch (error) {
         try {
-          if (box.outboundDenyNet == null && previous.allow_net.some((rule) => rule.includes(':'))) {
+          if (
+            !canReplayOutbound(previous) ||
+            (box.outboundDenyNet == null && previous.allow_net.some((rule) => rule.includes(':')))
+          ) {
             throw new Error('Cannot safely replay historical allow rules')
           }
           await apply(box, previous)
@@ -801,6 +810,23 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         // of this write is the authoritative projection for the write-through.
         const stampedRow = result.raw?.[0] as Partial<Box> | undefined
         if (stampedRow) Object.assign(box, stampedRow)
+        if (updateData.state === BoxState.DESTROYED && previousBox.runnerId) {
+          const [released] = await entityManager.query(
+            `WITH released AS (
+              DELETE FROM job j WHERE j."resourceType"='BOX' AND j.type='OUTBOUND_PROXY' AND j."resourceId"=$1 AND j."runnerId"=$2
+              AND j."completedAt" IS NOT NULL AND j."resultMetadata"::jsonb->>'phase'='stopped'
+              AND NOT EXISTS (SELECT 1 FROM job p WHERE p."resourceType"='BOX' AND p.type='OUTBOUND_PROXY'
+                 AND p."resourceId"=$1 AND p."completedAt" IS NULL)
+              RETURNING j.payload::jsonb->>'pin' AS pin
+            ), cleared AS (
+              UPDATE box SET "outboundProxyId"=NULL,"outboundProxyUdp"=false FROM released
+              WHERE id=$1 AND "outboundProxyId"::text=released.pin RETURNING id
+            ) SELECT id FROM cleared`,
+            [id, previousBox.runnerId],
+          )
+          if (released) Object.assign(box, { outboundProxyId: null, outboundProxyUdp: false })
+          else if (previousBox.outboundProxyId) throw new BoxConflictError()
+        }
 
         if (activityChanged) {
           await this.upsertLastActivity(entityManager, id, box.updatedAt)
@@ -817,11 +843,18 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       void this.creationQuota.trackCommitted(box.organizationId, box.id)
     }
 
-    await this.invalidateLookupCacheOnUpdate(box, previousBox)
-    this.emitUpdateEvents(box, previousBox, params.cause)
-    await this.afterBoxWrite(box, previousBox)
-
+    await this.publishCommittedUpdate(box, previousBox, params.cause)
     return box
+  }
+
+  async publishCommittedUpdate(
+    box: Box,
+    previousBox: OrganizationActivitySource & Pick<Box, 'name' | 'authToken' | 'inboundEnabled'>,
+    cause?: BoxStateCause,
+  ): Promise<void> {
+    await this.invalidateLookupCacheOnUpdate(box, previousBox)
+    this.emitUpdateEvents(box, previousBox, cause)
+    await this.afterBoxWrite(box, previousBox)
   }
 
   private async withCreationAdmission(
@@ -1971,5 +2004,11 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         new BoxOrganizationUpdatedEvent(updatedBox, previousBox.organizationId, updatedBox.organizationId),
       )
     }
+  }
+}
+
+export class ProxyCoordinationRequired extends ConflictException {
+  constructor() {
+    super('An outbound proxy owns this Box')
   }
 }

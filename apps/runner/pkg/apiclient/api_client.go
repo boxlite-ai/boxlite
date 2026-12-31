@@ -12,8 +12,6 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
 
-var apiClient *apiclient.APIClient
-
 const BoxliteSourceHeader = "X-BoxLite-Source"
 
 func GetApiClient() (*apiclient.APIClient, error) {
@@ -21,8 +19,6 @@ func GetApiClient() (*apiclient.APIClient, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	var newApiClient *apiclient.APIClient
 
 	serverUrl := c.BoxliteApiUrl
 
@@ -37,12 +33,11 @@ func GetApiClient() (*apiclient.APIClient, error) {
 
 	clientConfig.AddDefaultHeader(BoxliteSourceHeader, "runner")
 
-	newApiClient = apiclient.NewAPIClient(clientConfig)
+	newApiClient := apiclient.NewAPIClient(clientConfig)
 
 	newApiClient.GetConfig().HTTPClient = &http.Client{
 		Transport: otelhttp.NewTransport(http.DefaultTransport),
 	}
 
-	apiClient = newApiClient
-	return apiClient, nil
+	return newApiClient, nil
 }

@@ -10,10 +10,12 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -29,6 +31,53 @@ import (
 
 type archiveSource struct{ Path, SHA256, PinnedImage string }
 
+func TestNativeStartupObservationDatabaseRead(t *testing.T) {
+	home := t.TempDir()
+	rt, err := sdk.NewRuntime(sdk.WithHomeDir(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	policy := &dto.OutboundNetworkPolicy{Mode: "enabled", AllowNet: []string{}, DenyNet: []string{"example.org:443"}}
+	seed := checkpointPolicyFixture(t, "example.invalid/app@sha256:"+strings.Repeat("a", 64), "", policy)
+	box, err := rt.Import(t.Context(), seed.Path, "target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer box.Close()
+	sql := func(query string) {
+		t.Helper()
+		if output, err := exec.Command("sqlite3", filepath.Join(home, "db", "boxlite.db"), query).CombinedOutput(); err != nil {
+			t.Fatalf("test state: %v %s", err, output)
+		}
+	}
+	sql("CREATE TABLE original AS SELECT id,json FROM box_state")
+	for _, repair := range []bool{false, true} {
+		sql("UPDATE box_state SET json = 'invalid'")
+		calls := 0
+		_, obs := dto.ObserveStartup(t.Context(), policy)
+		err := obs.Before(t.Context(), observedRead(func(ctx context.Context) (*sdk.BoxInfo, error) {
+			calls++
+			info, err := box.Info(ctx)
+			if calls == 1 || !repair {
+				var native *sdk.Error
+				if !errors.As(err, &native) || native.Code != sdk.ErrDatabase {
+					t.Fatalf("native database error: %v", err)
+				}
+				if repair {
+					sql("UPDATE box_state SET json = (SELECT json FROM original WHERE original.id=box_state.id)")
+				}
+			} else if err != nil || info.ID != box.ID() {
+				t.Fatalf("identity after repair: %v %v", info, err)
+			}
+			return info, err
+		}))
+		if calls != 2 || (err == nil) != repair {
+			t.Errorf("repair=%v reads=%d err=%v", repair, calls, err)
+		}
+	}
+}
+
 func checkpointDigest(data []byte) string {
 	digest := sha256.Sum256(data)
 	return hex.EncodeToString(digest[:])
@@ -39,6 +88,10 @@ func checkpointSourceFixture(t *testing.T, image string, volumes ...map[string]a
 }
 
 func checkpointFixtureWithOrigin(t *testing.T, image, forgedKey string, volumes ...map[string]any) archiveSource {
+	return checkpointPolicyFixture(t, image, forgedKey, nil, volumes...)
+}
+
+func checkpointPolicyFixture(t *testing.T, image, forgedKey string, policy *dto.OutboundNetworkPolicy, volumes ...map[string]any) archiveSource {
 	if volumes == nil {
 		volumes = []map[string]any{}
 	}
@@ -60,7 +113,7 @@ func checkpointFixtureWithOrigin(t *testing.T, image, forgedKey string, volumes 
 	for i := 0; i < 4; i++ {
 		binary.BigEndian.PutUint16(disk[2*cluster+2*i:], 1)
 	}
-	manifest, err := json.Marshal(map[string]any{
+	metadata := map[string]any{
 		"version": 3, "box_name": "source", "image": image, "restore_key": forgedKey,
 		"box_options": map[string]any{
 			"rootfs": map[string]string{"Image": image}, "cpus": 1, "memory_mib": 128,
@@ -69,7 +122,15 @@ func checkpointFixtureWithOrigin(t *testing.T, image, forgedKey string, volumes 
 		},
 		"guest_disk_checksum": "", "container_disk_checksum": "sha256:" + checkpointDigest(disk),
 		"exported_at": time.Now().UTC().Format(time.RFC3339),
-	})
+	}
+	if policy != nil {
+		delete(metadata, "version")
+		metadata["format"], metadata["format_version"] = "disk", 8
+		options := metadata["box_options"].(map[string]any)
+		options["network"] = map[string]any{"Enabled": map[string]any{"allow_net": policy.AllowNet}}
+		options["deny_net"] = policy.DenyNet
+	}
+	manifest, err := json.Marshal(metadata)
 	if err != nil {
 		t.Fatal(err)
 	}

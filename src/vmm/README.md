@@ -903,8 +903,10 @@ The driver orders and checks all CPU records before encoding them and
 creating either file.
 
 Following `boxlite-hypervisor`'s capture
-exclusions, x86 machine state excludes nested virtualization, Hyper-V SynIC, and
-guest-debug state. Pausing stops vCPUs and quiesces userspace devices, but not
+exclusions, x86 machine state excludes Hyper-V SynIC and guest-debug state.
+When nested virtualization is enabled, x86 machine state captures VMX/SVM
+nested state per vCPU as `X86NestedState` in V5 snapshots (including 128-byte
+header-only states). Pausing stops vCPUs and quiesces userspace devices, but not
 KVM's in-kernel timers, so platform capture is non-atomic; PIT restore loses
 sub-tick phase and can re-arm one-shot modes (0, 1, and 4).
 
@@ -941,10 +943,16 @@ their records in ID order, platform state and named device snapshots
 | V2 | All CPUs | None |
 | V3 | All CPUs | Required virtio-mem state |
 | V4 | Fewer than all CPUs | Optional virtio-mem state, then the grant as a `u8` |
+| V5 | `1..=N` CPUs (nested virtualization) | Optional virtio-mem state, `u8` grant, then `N` `X86NestedState` entries |
 
-The virtio-mem state records the window base, `requested` target and per-slot
-plugged-block bitmaps. Older readers reject V4. Grant all CPUs and export
-again for a reader that supports the corresponding full-grant format.
+V2, V3, V4, and V5 share the 12-field core `VcpuRecord` prefix via
+`x86_vcpu_core_serde`, keeping non-nested V2/V3/V4 snapshots decodable. Export
+selects V5 whenever vCPUs carry `nested_state` and rejects mixed presence across
+vCPUs. The virtio-mem state records the window base, `requested` target and
+per-slot plugged-block bitmaps. Older readers reject V4 and V5. For non-nested
+snapshots, grant all CPUs and export again to produce V2 or V3 for a reader
+that supports the corresponding full-grant format; nested snapshots always use
+V5 regardless of grant count.
 
 The MMIO payload bound is 4096 bytes plus the device's bound, including 64 MiB
 for fs. The `MachineState` writer and reader cap the complete encoding at
@@ -963,31 +971,54 @@ Machine state targets the same host and KVM environment.
 
 ### Restoring a snapshot
 
-Restore rejects any vCPU advertising VMX or SVM before host preparation
-or RAM loading. These experimental images lack nested execution state.
-Cold boot from a disk copy if available, losing any unsaved memory.
+Snapshots whose CPUID advertises VMX or SVM without `nested_state` (including
+V2, V3, and V4) fail closed with `Unsupported` ("snapshot lacks nested CPU
+state; cold boot from disk instead"). Cold boot from a disk copy if available.
+V5 requires `1 ≤ granted ≤ max_vcpus ≤ 64`, `nested_states.len() == max_vcpus`,
+uniform VMX or SVM nesting across all vCPUs matching each `X86NestedState`
+format, and rejects `nested_state` when CPUID omits VMX/SVM.
+
+`RestoreConfig.nested_virtualization` (default `false`) must match the
+snapshot: `false` with a nested snapshot fails with `Unsupported`, and `true`
+with a non-nested snapshot fails with `InvalidInput`. For nested snapshots, host
+preflight requires `KVM_CAP_NESTED_STATE` of at least
+`max(128, max_snapshot_nested_len)` and matching-vendor nested KVM enabled via
+`/sys/module/kvm_{intel,amd}/parameters/nested` and supported CPUID (including
+AMD `LEAF_SVM` `0x8000_000a` subset checks). Restored VMs rebuild
+`Lifecycle.nesting` from `machine.nesting()` so subsequent export/restore rounds
+preserve nesting.
 
 On Linux x86_64,
 `Vm::from_state(state_path, memory_path, config: RestoreConfig, console)`
 imports the files written by `control.export(state_path, memory_path)`.
 The constructor validates both file lengths, machine state, disk and filesystem
 layout, and KVM GPA and slot limits. Before mapping RAM, V4 requires
-`1 ≤ granted < max_vcpus ≤ 64`.
+`1 ≤ granted < max_vcpus ≤ 64` and V5 requires `1 ≤ granted ≤ max_vcpus ≤ 64`.
 
-`memory_path` must be a regular file of exactly `ram_len` bytes plus the
-plugged hotplug bytes. The constructor opens it read-only and maps boot RAM
-with `MAP_PRIVATE` (`PROT_READ | PROT_WRITE`). Restored VMs share clean pages
-and isolate writes through copy-on-write.
+`memory_path` must be a regular file of exactly `ram_len` bytes plus any
+plugged hotplug bytes. By default (or when host THP is
+inactive/unavailable), the constructor opens `memory_path` read-only and maps
+its boot RAM prefix with `MAP_PRIVATE` (`PROT_READ | PROT_WRITE`) on demand so
+restored VMs share clean pages and isolate writes through copy-on-write. On
+Linux, when `BOXLITE_VMM_USE_THP=1` and
+`/sys/kernel/mm/transparent_hugepage/enabled` is readable with active mode
+`[always]` or `[madvise]`, it instead allocates private anonymous memory,
+applies `MADV_HUGEPAGE`, and sparsely copies non-hole data extents in 2 MiB
+chunks eagerly during construction. When `bwrap` forwards
+`BOXLITE_VMM_USE_THP=1`, it also read-only bind-mounts that single status file
+into the sandbox; the VMM treats it as the single source of truth and fails
+closed to `MAP_PRIVATE` if it is unreadable or `[never]`.
 
-Boot RAM faults can report I/O errors at access time. The constructor reads
-plugged blocks into private anonymous slots immediately and reports read
-errors before returning. It publishes those slots in `GuestMemoryView` before
-`chipset.restore_state` validates virtqueues in hotplug memory.
+In `MAP_PRIVATE` file-backed mode, boot RAM faults can report I/O errors at
+access time. In both modes, the constructor reads plugged blocks into private
+anonymous slots immediately and reports read errors before returning. It
+publishes those slots in `GuestMemoryView` before `chipset.restore_state`
+validates virtqueues in hotplug memory.
 
-Keep the backing inode intact while a restored VM or retained mapping exists.
-Even after `Vm::drop`, failed unmaps and worker shutdown timeouts can leave
-mappings live. Use `unlink` or `rename` because in-place changes and truncation
-can corrupt reads or cause `SIGBUS`.
+In `MAP_PRIVATE` file-backed mode, keep the backing inode intact while a
+restored VM or retained mapping exists. Even after `Vm::drop`, failed unmaps
+and worker shutdown timeouts can leave mappings live. Use `unlink` or `rename`
+because in-place changes and truncation can corrupt reads or cause `SIGBUS`.
 
 Balloon free-page reporting uses `MADV_DONTNEED` on private file-backed
 mappings to discard COW dirty pages without modifying the snapshot file.
@@ -1004,18 +1035,22 @@ because the VMM skips content hashing.
 Image I/O, host VM creation, RAM registration, and device restoration errors are
 returned by the constructor.
 
-`RestoreConfig.filesystem` supplies the same `FsConfig` tag, share names and
-read-only policy as boot. The builder opens share roots with the boot flags
-into `Fs::restoring`; restoration installs the FUSE session and both queues
-before activation. An inactive saved fs transport is refused.
+`RestoreConfig.filesystem` must match the saved `FsConfig` tag and retain every
+saved export's name and read-only policy. When `rebind_fs_roots` is `false`,
+exact export-count matching is enforced; when `rebind_fs_roots` is `true`,
+additional host export directories may be appended. The builder opens share
+roots with the boot flags into `Fs::restoring`; restoration installs the FUSE
+session and both queues before activation. An inactive saved fs transport is
+refused.
 `RestoreConfig.rebind_fs_roots` defaults to `false`; setting it to `true`
 rebinds export roots and live children to the supplied directories' current
-host `(dev, ino)` identities while keeping guest inode numbers, skipping
-source-box identity pre-population, syncing stale nodes that share a rebound
-live node's guest identity, and degrading missing, `Invalid`, or
-symlink-escape children to `ESTALE`. Serialized `.`/`..` path components are
-rejected by `state::decode`; direct `open_beneath` callers also reject them and
-degrade the node to `ESTALE`.
+host `(dev, ino)` identities while keeping guest inode numbers, skips
+source-box identity pre-population, syncs stale nodes that share a rebound
+live node's guest identity, degrades missing, `Invalid`, or symlink-escape
+children to `ESTALE`, and appends any additional directories (for example
+`uservol0..N`) as new exports allocated from the restored counters in ascending
+name order. Serialized `.`/`..` path components are rejected by `state::decode`;
+direct `open_beneath` callers also reject them and degrade the node to `ESTALE`.
 
 During `vm.run()`, the driver calls `restore_before_vcpus` before starting
 the vCPU threads. Each vCPU calls `restore_state` and `notify_guest_stopped`
@@ -1176,7 +1211,8 @@ feature leaf on every vCPU.
 
 Set the field to `true` to require nested KVM and the matching vendor
 extension in the supported CPUID. The VM exposes that extension on each vCPU
-and rejects `VmControl::export` because the CPU image omits nested state.
+and supports `VmControl::export` using V5 snapshots carrying per-vCPU
+`X86NestedState`.
 
 `cpu_features::vcpu_cpuid(supported, index, count, nesting)` turns KVM's supported
 CPUID into vCPU `index`'s. KVM passes the host's APIC ID through and reports

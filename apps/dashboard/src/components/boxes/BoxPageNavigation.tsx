@@ -31,8 +31,13 @@ export function BoxPageNavigation({
     if (!nav) return
     const keepCurrentVisible = () => {
       const active = nav.querySelector<HTMLElement>('a[aria-current="page"]')
-      if (active && typeof active.scrollIntoView === 'function') {
-        active.scrollIntoView({ inline: 'nearest', block: 'nearest' })
+      if (!active) return
+      const navRect = nav.getBoundingClientRect()
+      const tabRect = active.getBoundingClientRect()
+      if (tabRect.left < navRect.left) {
+        nav.scrollLeft += tabRect.left - navRect.left
+      } else if (tabRect.right > navRect.right) {
+        nav.scrollLeft += tabRect.right - navRect.right
       }
     }
     keepCurrentVisible()

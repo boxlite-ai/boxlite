@@ -48,7 +48,7 @@ type RunnerRuntimeLogConfig struct {
 
 // RunnerLogEntry is one assembled log line from Rust.
 type RunnerLogEntry struct {
-	TimestampMS int64  `json:"timestamp_ms"`
+	TimestampNS int64  `json:"timestamp_ns"`
 	Source      string `json:"source"`
 	Stream      string `json:"stream"`
 	ExecutionID string `json:"execution_id"`

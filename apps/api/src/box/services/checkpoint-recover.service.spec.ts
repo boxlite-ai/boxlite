@@ -117,6 +117,24 @@ describe('CheckpointRecoverService CPU fingerprint matching', () => {
     expect(jobs.notifyRunner).toHaveBeenCalledWith(runner.id, 'job-1')
   })
 
+  it('restores an extended full checkpoint only while the runner retains both capabilities', async () => {
+    const checkpoint = makeCheckpoint()
+    checkpoint.environment.outboundDenyNet = ['example.org']
+    const runner = makeRunner({ capabilities: ['memory_checkpoint', 'extended-outbound'] })
+    const { service, jobs } = makeHarness(checkpoint, runner)
+    await service.createBox(organization, checkpoint.id, 'restored', undefined)
+    expect(jobs.notifyRunner).toHaveBeenCalledWith(runner.id, 'job-1')
+    for (const capabilities of [['memory_checkpoint'], ['extended-outbound']]) {
+      const drifted = makeHarness(checkpoint, runner, makeRunner({ capabilities }))
+      await expect(drifted.service.createBox(organization, checkpoint.id, 'restored', undefined)).rejects.toMatchObject(
+        {
+          status: 503,
+        },
+      )
+      expect(drifted.jobs.createJob).not.toHaveBeenCalled()
+    }
+  })
+
   it('rejects a runner with a mismatched cpuFingerprint inside the transaction', async () => {
     const checkpoint = makeCheckpoint({ sourceCpuFingerprint: 'fp-intel' })
     const selected = makeRunner({ cpuFingerprint: 'fp-intel' })

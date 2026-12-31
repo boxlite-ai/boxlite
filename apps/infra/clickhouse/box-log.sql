@@ -6,7 +6,7 @@ CREATE TABLE IF NOT EXISTS otel.box_log
 (
     organization_id String CODEC(ZSTD(1)),
     box_id String CODEC(ZSTD(1)),
-    timestamp DateTime64(3, 'UTC') CODEC(Delta(8), ZSTD(1)),
+    timestamp DateTime64(9, 'UTC') CODEC(Delta(8), ZSTD(1)),
     source LowCardinality(String),
     stream LowCardinality(String),
     execution_id String CODEC(ZSTD(1)),

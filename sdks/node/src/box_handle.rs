@@ -1,8 +1,40 @@
 use std::sync::Arc;
 
-use boxlite::{BoxCommand, BoxliteError, CloneOptions, ExportOptions, LiteBox};
+use boxlite::{
+    BoxCommand, BoxResources, BoxliteError, CloneOptions, ExportOptions, LiteBox, ResizeOptions,
+};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
+
+#[napi(object)]
+#[derive(Clone, Debug, Default)]
+pub struct JsResizeOptions {
+    pub cpus: Option<f64>,
+    #[napi(js_name = "memoryMib")]
+    pub memory_mib: Option<u32>,
+    #[napi(js_name = "diskSizeGb")]
+    pub disk_size_gb: Option<i64>,
+}
+
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct JsBoxResources {
+    #[napi(js_name = "diskSizeGb")]
+    pub disk_size_gb: i64,
+    #[napi(js_name = "memoryMib")]
+    pub memory_mib: Option<u32>,
+    pub cpus: Option<f64>,
+}
+
+impl From<BoxResources> for JsBoxResources {
+    fn from(res: BoxResources) -> Self {
+        Self {
+            disk_size_gb: i64::try_from(res.disk_size_gb).unwrap_or(i64::MAX),
+            memory_mib: res.memory_mib,
+            cpus: res.cpus.map(|c| c.cores()),
+        }
+    }
+}
 
 use crate::copy::{JsCopyOptions, into_copy_options};
 use crate::exec::{JsExecution, JsSyncExecResult};
@@ -102,6 +134,32 @@ impl JsBox {
         Ok(JsBoxInfo::from(info))
     }
 
+    /// Resize CPU, memory, and/or root disk (or query current resources).
+    #[napi]
+    pub async fn resize(&self, options: Option<JsResizeOptions>) -> Result<JsBoxResources> {
+        let opts = match options {
+            Some(opts) => {
+                let disk_size_gb = match opts.disk_size_gb {
+                    Some(v) if v < 0 => {
+                        return Err(map_err(BoxliteError::InvalidArgument(
+                            "diskSizeGb must be a non-negative integer".into(),
+                        )));
+                    }
+                    Some(v) => Some(v as u64),
+                    None => None,
+                };
+                ResizeOptions {
+                    cpus: opts.cpus,
+                    memory_mib: opts.memory_mib,
+                    disk_size_gb,
+                }
+            }
+            None => ResizeOptions::default(),
+        };
+        let res = self.handle.resize(opts).await.map_err(map_err)?;
+        Ok(JsBoxResources::from(res))
+    }
+
     /// Get the live execution namespace without starting the box.
     ///
     /// Usage: `await box.executions().list()`, `await box.executions().get(id)`.
@@ -122,6 +180,8 @@ impl JsBox {
     /// * `user` - Run as specified user (optional)
     /// * `timeoutSecs` - Execution timeout in seconds (optional)
     /// * `workingDir` - Working directory inside the container (optional)
+    /// * `sync` - Resolve with the finished, bounded result instead of a live execution (optional)
+    /// * `maxOutputBytes` - Capture limit in bytes per stream; requires `sync` (optional)
     #[napi]
     #[allow(clippy::too_many_arguments)]
     pub async fn exec(
@@ -133,7 +193,16 @@ impl JsBox {
         user: Option<String>,
         timeout_secs: Option<f64>,
         working_dir: Option<String>,
-    ) -> Result<JsExecution> {
+        sync: Option<bool>,
+        max_output_bytes: Option<f64>,
+    ) -> Result<Either<JsExecution, JsSyncExecResult>> {
+        let sync = sync.unwrap_or(false);
+        if !sync && max_output_bytes.is_some() {
+            return Err(map_err(boxlite::BoxliteError::InvalidArgument(
+                "maxOutputBytes requires sync: true".into(),
+            )));
+        }
+        let limit = parse_max_output_bytes(max_output_bytes)?;
         let handle = Arc::clone(&self.handle);
         let cmd = build_box_command(
             command,
@@ -145,46 +214,20 @@ impl JsBox {
             working_dir,
         )?;
 
+        if sync {
+            let mut cmd = cmd.sync();
+            if let Some(limit) = limit {
+                cmd = cmd.max_output_bytes(limit);
+            }
+            let result = cmd.run(&handle).await.map_err(map_err)?;
+            return Ok(Either::B(JsSyncExecResult::from(result)));
+        }
+
         let execution = handle.exec(cmd).await.map_err(map_err)?;
 
-        Ok(JsExecution {
+        Ok(Either::A(JsExecution {
             execution: Arc::new(tokio::sync::Mutex::new(execution)),
-        })
-    }
-
-    /// Execute a command synchronously inside the box and return collected output.
-    ///
-    /// # Arguments
-    /// * `command` - Command to execute (path or name)
-    /// * `args` - Command arguments (optional)
-    /// * `env` - Environment variables as array of [key, value] tuples (optional)
-    /// * `user` - Run as specified user (optional)
-    /// * `timeoutSecs` - Execution timeout in seconds (optional)
-    /// * `workingDir` - Working directory inside the container (optional)
-    /// * `maxOutputBytes` - Maximum bytes to capture for stdout/stderr (optional)
-    #[napi(js_name = "execSync")]
-    #[allow(clippy::too_many_arguments)]
-    pub async fn exec_sync(
-        &self,
-        command: String,
-        args: Option<Vec<String>>,
-        env: Option<Vec<Vec<String>>>,
-        user: Option<String>,
-        timeout_secs: Option<f64>,
-        working_dir: Option<String>,
-        max_output_bytes: Option<f64>,
-    ) -> Result<JsSyncExecResult> {
-        let limit = parse_max_output_bytes(max_output_bytes)?;
-        let cmd = build_box_command(command, args, env, false, user, timeout_secs, working_dir)?;
-        let handle = Arc::clone(&self.handle);
-
-        let result = match limit {
-            Some(max_bytes) => handle.exec_sync_with_limit(cmd, max_bytes).await,
-            None => handle.exec_sync(cmd).await,
-        }
-        .map_err(map_err)?;
-
-        Ok(JsSyncExecResult::from(result))
+        }))
     }
 
     /// Get the snapshot handle for this box.

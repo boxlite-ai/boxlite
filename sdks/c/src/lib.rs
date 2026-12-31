@@ -88,6 +88,7 @@ pub type CRegistryCredential = registries::CRegistryCredential;
 pub type CRegistryCredentialList = registries::CRegistryCredentialList;
 pub type CRuntimeMetrics = metrics::CRuntimeMetrics;
 pub type BoxliteCommand = exec::BoxliteCommand;
+pub type CExecOptions = exec::CExecOptions;
 pub type CAdvancedBoxOptions = advanced_options::AdvancedBoxOptionsHandle;
 
 pub use advanced_options::*;

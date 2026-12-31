@@ -51,6 +51,31 @@ impl PipelineTask<InitCtx> for GuestRootfsTask {
     }
 }
 
+/// Lazily initialize and return the shared minimal guest rootfs.
+async fn ensure_minimal_guest_rootfs(runtime: &SharedRuntimeImpl) -> BoxliteResult<GuestRootfs> {
+    runtime
+        .guest_rootfs
+        .get_or_try_init(|| async {
+            tracing::info!("Initializing minimal guest rootfs (first time only)");
+
+            let runtime = runtime.clone();
+            let span = tracing::Span::current();
+            let guest_rootfs = tokio::task::spawn_blocking(move || {
+                span.in_scope(|| runtime.guest_rootfs_mgr.get_or_create_minimal())
+            })
+            .await
+            .map_err(|e| {
+                BoxliteError::Storage(format!("minimal rootfs init task failed: {e}"))
+            })??;
+
+            tracing::info!("Minimal guest rootfs ready: {:?}", guest_rootfs.strategy);
+
+            Ok::<_, BoxliteError>(guest_rootfs)
+        })
+        .await
+        .cloned()
+}
+
 /// Get or initialize bootstrap guest rootfs (ext4 for libkrun; native boots from
 /// its built-in initramfs and only cleans up legacy per-box overlays).
 async fn run_guest_rootfs(
@@ -67,26 +92,7 @@ async fn run_guest_rootfs(
         }
         _ => {
             // Initialize the shared minimal guest rootfs (the default boot rootfs).
-            let _ = runtime
-                .guest_rootfs
-                .get_or_try_init(|| async {
-                    tracing::info!("Initializing minimal guest rootfs (first time only)");
-
-                    let runtime = runtime.clone();
-                    let span = tracing::Span::current();
-                    let guest_rootfs = tokio::task::spawn_blocking(move || {
-                        span.in_scope(|| runtime.guest_rootfs_mgr.get_or_create_minimal())
-                    })
-                    .await
-                    .map_err(|e| {
-                        BoxliteError::Storage(format!("minimal rootfs init task failed: {e}"))
-                    })??;
-
-                    tracing::info!("Minimal guest rootfs ready: {:?}", guest_rootfs.strategy);
-
-                    Ok::<_, BoxliteError>(guest_rootfs)
-                })
-                .await?;
+            let _ = ensure_minimal_guest_rootfs(runtime).await?;
         }
     }
 

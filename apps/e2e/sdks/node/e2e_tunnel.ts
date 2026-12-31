@@ -149,10 +149,15 @@ async function main(): Promise<void> {
           return record.reachable
         }
         assert((await reaches(allowed)) && (await reaches(denied)), 'Node egress control failed')
-        await box.network.updateOutbound({ mode: 'enabled', allowNet: [new URL(allowed).hostname] })
+        // URL retains IPv6 brackets, but a host-only rule takes the bare address.
+        const hostname = new URL(allowed).hostname
+        const ipv6 = hostname.startsWith('[')
+        const allowNet = [ipv6 ? hostname.slice(1, -1) : hostname]
+        await box.network.updateOutbound({ mode: 'enabled', allowNet })
         assert.deepEqual((await box.info()).network?.outbound, {
           mode: 'enabled',
-          allowNet: [new URL(allowed).hostname],
+          allowNet,
+          ...(ipv6 ? { denyNet: [] } : {}),
         })
         assert(await reaches(allowed))
         assert.equal(await reaches(denied), false)

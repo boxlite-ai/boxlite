@@ -15,7 +15,8 @@ use boxlite_shared::{
     container_init_response, container_start_response, rootfs_init, BindMount, BindMountKind,
     Container as ContainerService, ContainerDetachRequest, ContainerDetachResponse,
     ContainerInitError, ContainerInitErrorKind, ContainerInitRequest, ContainerInitResponse,
-    ContainerInitSuccess, ContainerMountRequest, ContainerMountResponse, ContainerStartRequest,
+    ContainerInitSuccess, ContainerMountRequest, ContainerMountResponse, ContainerPostRestoreMount,
+    ContainerPostRestoreRequest, ContainerPostRestoreResponse, ContainerStartRequest,
     ContainerStartResponse, ContainerStartSuccess, Filesystem, RootfsInit,
 };
 use nix::mount::{mount, MsFlags};
@@ -356,6 +357,78 @@ fn checked_mount(request: &ContainerMountRequest) -> Result<(MountSource, PathBu
     let destination = PathBuf::from(&request.destination);
     validate_destination(&destination).map_err(BoxliteError::into_validation_status)?;
     Ok((source, destination))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CheckedPostRestoreMount {
+    device_tag: String,
+    export_key: String,
+    source_subpath: String,
+    destination: PathBuf,
+    read_only: bool,
+    is_file: bool,
+}
+
+#[allow(clippy::result_large_err)]
+fn checked_post_restore_mount(
+    mount: &ContainerPostRestoreMount,
+) -> Result<CheckedPostRestoreMount, Status> {
+    if mount.device_tag.is_empty()
+        || mount.device_tag.len() > VIRTIO_FS_TAG_LEN
+        || mount.device_tag.contains('\0')
+    {
+        return Err(Status::invalid_argument(format!(
+            "post-restore mount requires a device tag of 1..={VIRTIO_FS_TAG_LEN} bytes"
+        )));
+    }
+    if !one_component(&mount.export_key) {
+        return Err(Status::invalid_argument(format!(
+            "export_key must be one component, not a path: {:?}",
+            mount.export_key
+        )));
+    }
+    if mount.is_file {
+        if !one_component(&mount.source_subpath) {
+            return Err(Status::invalid_argument(format!(
+                "file post-restore mount requires source_subpath to be one component: {:?}",
+                mount.source_subpath
+            )));
+        }
+    } else if !mount.source_subpath.is_empty() {
+        return Err(Status::invalid_argument(format!(
+            "directory post-restore mount must have an empty source_subpath: {:?}",
+            mount.source_subpath
+        )));
+    }
+    let destination = PathBuf::from(&mount.destination);
+    validate_destination(&destination).map_err(BoxliteError::into_validation_status)?;
+    Ok(CheckedPostRestoreMount {
+        device_tag: mount.device_tag.clone(),
+        export_key: mount.export_key.clone(),
+        source_subpath: mount.source_subpath.clone(),
+        destination,
+        read_only: mount.read_only,
+        is_file: mount.is_file,
+    })
+}
+
+/// Validate `Container.PostRestore` env overrides against the same key/value
+/// constraints enforced by `runner::process` when spawning `exec`.
+#[allow(clippy::result_large_err)]
+fn checked_post_restore_env(env: &HashMap<String, String>) -> Result<(), Status> {
+    for (key, value) in env {
+        if key.is_empty() || key.contains(['=', '\0']) {
+            return Err(Status::invalid_argument(format!(
+                "invalid environment variable name in PostRestore request: {key:?}"
+            )));
+        }
+        if value.contains('\0') {
+            return Err(Status::invalid_argument(format!(
+                "environment variable {key:?} value contains NUL byte"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Report a failed attach: caller mistakes stay `INVALID_ARGUMENT`; a
@@ -819,7 +892,6 @@ impl ContainerService for GuestServer {
                 // container.
                 let init_exit = match container.take_init_exec_handle() {
                     Ok(Some(handle)) => {
-                        let reader = self.registry.logs.reader(init_tty, None);
                         let process =
                             crate::service::exec::process_instance::ProcessInstance::capture(
                                 handle.pid(),
@@ -914,7 +986,8 @@ impl ContainerService for GuestServer {
                             started_at: init_started_at,
                             tty: init_tty,
                             is_main_session: true,
-                        });
+                        })
+                        .with_log_eligible(!init_tty);
                         if !self
                             .registry
                             .register(init_execution_id.clone(), state.clone())
@@ -932,14 +1005,6 @@ impl ContainerService for GuestServer {
                                     ),
                                 )),
                             }));
-                        }
-                        if let Some(reader) = reader {
-                            reader.follow(
-                                state,
-                                init_execution_id.clone(),
-                                true,
-                                std::time::Instant::now(),
-                            );
                         }
                         exit
                     }
@@ -1219,6 +1284,113 @@ impl ContainerService for GuestServer {
         info!(container_id = %container_id, destination = %request.destination, "Detached a container mount");
         Ok(Response::new(ContainerDetachResponse {}))
     }
+
+    async fn post_restore(
+        &self,
+        request: Request<ContainerPostRestoreRequest>,
+    ) -> Result<Response<ContainerPostRestoreResponse>, Status> {
+        let request = request.into_inner();
+        let container_id = request.container_id;
+        if container_id.is_empty() {
+            return Err(Status::invalid_argument(
+                "Missing container_id in PostRestore request",
+            ));
+        }
+
+        let checked_mounts: Vec<CheckedPostRestoreMount> = request
+            .mounts
+            .iter()
+            .map(checked_post_restore_mount)
+            .collect::<Result<_, _>>()?;
+        checked_post_restore_env(&request.env)?;
+        let env_overrides = request.env;
+
+        let Some(container_arc) = self.containers.lock().await.get(&container_id).cloned() else {
+            return Err(Status::not_found(format!(
+                "No such container: {container_id}"
+            )));
+        };
+
+        let mut planned_mounts = Vec::with_capacity(checked_mounts.len());
+        for mount in checked_mounts {
+            let root = aggregate_root(&mount.device_tag).ok_or_else(|| {
+                Status::failed_precondition(format!(
+                    "no aggregate root registered for device tag {}",
+                    mount.device_tag
+                ))
+            })?;
+            let mut source = root.join(&mount.export_key);
+            if !mount.source_subpath.is_empty() {
+                source.push(&mount.source_subpath);
+            }
+            planned_mounts.push((source, mount.destination, mount.read_only, mount.is_file));
+        }
+
+        let (target, attacher) = {
+            let container = container_arc.lock().await;
+            let init = container
+                .init_pid()
+                .filter(|_| container.is_running())
+                .ok_or_else(|| {
+                    Status::failed_precondition(format!("container {container_id} is not running"))
+                })?;
+            let target = Target::open(init).map_err(mount_status)?;
+            (target, container.attacher())
+        };
+
+        let mount_count = planned_mounts.len();
+        let env_count = env_overrides.len();
+        let apply = tokio::spawn(async move {
+            let mut attacher = attacher.write_owned().await;
+            let (attacher, mounted_destinations, mount_result) =
+                tokio::task::spawn_blocking(move || {
+                    let mut mounted = Vec::with_capacity(planned_mounts.len());
+                    let mut result = Ok(());
+                    for (source, destination, read_only, is_file) in planned_mounts {
+                        match attacher.attach_post_restore(
+                            &source,
+                            &target,
+                            &destination,
+                            read_only,
+                            is_file,
+                        ) {
+                            Ok(()) => mounted.push(destination),
+                            Err(error) => {
+                                result = Err(error);
+                                break;
+                            }
+                        }
+                    }
+                    (attacher, mounted, result)
+                })
+                .await
+                .map_err(|error| Status::internal(format!("post-restore task failed: {error}")))?;
+            if !mounted_destinations.is_empty()
+                || (mount_result.is_ok() && !env_overrides.is_empty())
+            {
+                let mut container = container_arc.lock().await;
+                for destination in mounted_destinations {
+                    container.record_mount_destination(destination);
+                }
+                if mount_result.is_ok() && !env_overrides.is_empty() {
+                    container.merge_env(env_overrides);
+                }
+            }
+            drop(attacher);
+            mount_result.map_err(mount_status)
+        });
+        apply
+            .await
+            .map_err(|error| Status::internal(format!("post-restore task failed: {error}")))??;
+
+        info!(
+            container_id = %container_id,
+            mount_count,
+            env_count,
+            "Applied post-restore mounts and env overrides"
+        );
+        Ok(Response::new(ContainerPostRestoreResponse {}))
+    }
 }
 
 impl GuestServer {
@@ -1460,6 +1632,120 @@ mod tests {
         ] {
             let status = checked_mount(&request).unwrap_err();
             assert_eq!(status.code(), Code::InvalidArgument, "{}", status.message());
+        }
+    }
+
+    fn post_restore_mount(
+        export_key: &str,
+        source_subpath: &str,
+        destination: &str,
+        is_file: bool,
+    ) -> ContainerPostRestoreMount {
+        ContainerPostRestoreMount {
+            device_tag: boxlite_shared::constants::mount_tags::AGGREGATE.to_string(),
+            export_key: export_key.to_string(),
+            source_subpath: source_subpath.to_string(),
+            destination: destination.to_string(),
+            read_only: false,
+            is_file,
+        }
+    }
+
+    #[test]
+    fn post_restore_accepts_valid_dir_and_file_mounts() {
+        let dir = checked_post_restore_mount(&post_restore_mount("uservol0", "", "/data", false))
+            .unwrap();
+        assert!(!dir.is_file);
+        assert_eq!(dir.export_key, "uservol0");
+        assert!(dir.source_subpath.is_empty());
+        assert_eq!(dir.destination, PathBuf::from("/data"));
+
+        let file = checked_post_restore_mount(&post_restore_mount(
+            "uservol1",
+            "config.yaml",
+            "/etc/app/config.yaml",
+            true,
+        ))
+        .unwrap();
+        assert!(file.is_file);
+        assert_eq!(file.export_key, "uservol1");
+        assert_eq!(file.source_subpath, "config.yaml");
+        assert_eq!(file.destination, PathBuf::from("/etc/app/config.yaml"));
+    }
+
+    #[test]
+    fn post_restore_rejects_invalid_keys_subpaths_destinations_and_kind_mismatch() {
+        let bad_cases = [
+            // Invalid device_tag
+            ContainerPostRestoreMount {
+                device_tag: String::new(),
+                ..post_restore_mount("uservol0", "", "/data", false)
+            },
+            ContainerPostRestoreMount {
+                device_tag: "a".repeat(VIRTIO_FS_TAG_LEN + 1),
+                ..post_restore_mount("uservol0", "", "/data", false)
+            },
+            // Invalid export_key
+            post_restore_mount("", "", "/data", false),
+            post_restore_mount(".", "", "/data", false),
+            post_restore_mount("..", "", "/data", false),
+            post_restore_mount("a/b", "", "/data", false),
+            post_restore_mount("a\0b", "", "/data", false),
+            // Directory mount with non-empty source_subpath
+            post_restore_mount("uservol0", "config.yaml", "/data", false),
+            // File mount with empty or path source_subpath
+            post_restore_mount("uservol0", "", "/etc/config.yaml", true),
+            post_restore_mount("uservol0", ".", "/etc/config.yaml", true),
+            post_restore_mount("uservol0", "..", "/etc/config.yaml", true),
+            post_restore_mount("uservol0", "sub/config.yaml", "/etc/config.yaml", true),
+            post_restore_mount("uservol0", "a\0b", "/etc/config.yaml", true),
+            // Invalid destination
+            post_restore_mount("uservol0", "", "relative", false),
+            post_restore_mount("uservol0", "", "/", false),
+            post_restore_mount("uservol0", "", "/etc/../shadow", false),
+        ];
+        for mount in bad_cases {
+            let status = checked_post_restore_mount(&mount).unwrap_err();
+            assert_eq!(
+                status.code(),
+                Code::InvalidArgument,
+                "{mount:?}: {}",
+                status.message()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn post_restore_rejects_invalid_env_entries_before_container_lookup() {
+        let root = tempfile::tempdir().unwrap();
+        let server = GuestServer::new(GuestLayout::with_base(root.path()));
+
+        let valid = HashMap::from([
+            ("FOO".to_string(), "bar=baz".to_string()),
+            ("EMPTY_VAL".to_string(), String::new()),
+        ]);
+        checked_post_restore_env(&valid).unwrap();
+
+        for (key, value) in [
+            ("", "value"),
+            ("BAD=KEY", "value"),
+            ("BAD\0KEY", "value"),
+            ("GOOD_KEY", "bad\0value"),
+        ] {
+            let req = ContainerPostRestoreRequest {
+                container_id: "missing-box".to_string(),
+                mounts: Vec::new(),
+                env: HashMap::from([(key.to_string(), value.to_string())]),
+            };
+            let status = ContainerService::post_restore(&server, Request::new(req))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                status.code(),
+                Code::InvalidArgument,
+                "({key:?}, {value:?}): {}",
+                status.message()
+            );
         }
     }
 

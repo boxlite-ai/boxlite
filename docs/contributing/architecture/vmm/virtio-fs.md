@@ -457,9 +457,12 @@ The builder opens those roots with the boot flags and passes them to
 `Fs::restoring`, which starts without configured exports.
 
 `RestoreConfig.rebind_fs_roots` defaults to `false`. When `true`,
-`AggregateFs::restore` still validates export count, unique names, `read_only`
-flags, directory fds (`S_IFDIR`), and root node presence, while skipping
-`(dev, ino)` and file-handle verification on roots and live children. It skips
+`AggregateFs::restore` allows a superset of saved exports (requiring every
+saved export to remain present with unique names and matching `read_only`
+flags), validates directory fds (`S_IFDIR`) and root node presence, skips
+`(dev, ino)` and file-handle verification on roots and live children, and
+appends any extra directories (such as `uservol0..N`) as new exports allocated
+from the restored counters in ascending name order. It skips
 pre-populating `saved.identities` so source-box `(dev, ino, mount_id)` entries
 cannot collide or linger, records each reopened live child's new
 `(dev, ino, mnt_id)` while preserving its guest `st_ino`, and syncs the saved
@@ -471,8 +474,8 @@ snapshots containing `.` or `..` path components are rejected during
 `AggregateFs::restore` is called directly, degrading that node to `StaleNode`.
 
 Exports added through `register_fd` are listed as shares with their
-directories; a session whose exports do not match the supplied directories is
-refused.
+directories; when `rebind_fs_roots` is `false`, a session whose exports do not
+match the supplied directories by count, name, and `read_only` flag is refused.
 
 `Fs::restore_state` requires a cold device and an active saved transport;
 inactive virtio-fs snapshots are refused. It validates the transport-restored
@@ -506,10 +509,12 @@ limit. Oversized exports fail before either output file is created.
 
 A new aggregate is then built beside the old one:
 
-1. Match the supplied directories to all saved exports by count, name and
-   read-only flag. Each directory must be usable and its root node present.
-   When `rebind_root` is `false`, verify each root's device, inode and any
-   saved file-system handle.
+1. Match the supplied directories to all saved exports by name and read-only
+   flag. When `rebind_root` is `false`, require exact count matching and verify
+   each root's device, inode and any saved file-system handle. When
+   `rebind_root` is `true`, allow a superset of directories and append extra
+   directories as new exports after restoring saved allocators (in ascending
+   name order). Each directory must be usable and its root node present.
 2. Reopen each non-root node beneath its export in one `openat2` call with
    `O_PATH | O_NOFOLLOW` and `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`, keeping
    the entire walk confined even across concurrent host directory renames.

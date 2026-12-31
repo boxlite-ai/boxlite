@@ -29,6 +29,7 @@ from conftest import (
 )
 from e2e_auth import auth_context, request_json
 from filestore import check_filestore_create
+from native_vmm import skip_unless_native_vmm
 
 import boxlite
 
@@ -799,3 +800,30 @@ async def test_stopped_box_keeps_volume_reference(rt, managed_volume):
             request_json, "DELETE", _volume_path(f"/{volume_id}")
         )
         assert status == 409, body
+
+
+@pytest.mark.asyncio
+@mount_backends
+async def test_runtime_mount_and_unmount_managed_volume(rt, managed_volume):
+    volume_id = managed_volume["id"]
+    target = "/mnt/runtime-dynamic"
+    async with _mounted_box(rt, mounts=[]) as box:
+        with skip_unless_native_vmm(remote=STAGE_IS_REMOTE):
+            added = await box.mount.add(
+                boxlite.MountOptions(
+                    managed_volume=volume_id,
+                    target=target,
+                    sub_path="dynamic/app",
+                    read_only=False,
+                )
+            )
+        assert added.managed_volume == volume_id
+        assert added.target == target
+
+        await _exec_ok(box, f"echo hot-mounted > {target}/probe.txt")
+        listed = await box.mount.list()
+        assert any(m.target == target and m.managed_volume == volume_id for m in listed)
+
+        await box.mount.remove(target)
+        listed_after = await box.mount.list()
+        assert all(m.target != target for m in listed_after)

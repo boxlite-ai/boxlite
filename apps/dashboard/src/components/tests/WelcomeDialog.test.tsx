@@ -201,7 +201,7 @@ it('stays hidden for members who are not owners, even without a card', async () 
   expect(dialog()).toBeNull()
 })
 
-it('offers every eligible trial plan, cheapest chosen first, and opens the picked plan’s confirmation', async () => {
+it('offers every eligible trial plan and goes straight to Stripe without a second prompt', async () => {
   billingWithoutCard()
   state.offers = [
     { name: 'Team', eligible: true, durationSeconds: 259_200 },
@@ -230,6 +230,13 @@ it('offers every eligible trial plan, cheapest chosen first, and opens the picke
   expect(state.location.href).toBe('https://checkout.stripe.com/c/pay/cs_test_setup')
   expect(state.connectCard).not.toHaveBeenCalled()
   expect(state.navigate).not.toHaveBeenCalled()
+
+  // Stripe can still be loading when the dashboard renders again with a cardless wallet.
+  await mount()
+  expect(dialog()).toBeNull()
+  await remount()
+  expect(dialog()?.querySelector('h2')?.textContent).toBe('Try Starter or Team free for 3 days')
+  expect(state.upgrade).toHaveBeenCalledTimes(1)
 })
 
 it('names the single eligible plan in the title on later visits', async () => {

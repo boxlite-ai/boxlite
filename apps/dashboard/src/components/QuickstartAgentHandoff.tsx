@@ -23,6 +23,7 @@ import {
 import { cn } from '@/lib/utils'
 import { isInboundEnabled } from '@/lib/box-shape'
 import { RoutePath } from '@/enums/RoutePath'
+import { Button } from '@/components/ui/button'
 import { ArrowUpRight } from '@/components/ui/icon'
 import type { OnboardingProgress } from '@/lib/onboarding-progress'
 import {
@@ -413,18 +414,20 @@ Verify that the credentials are valid and authorized for this task before execut
     const handedOff = copiedRequest === `${identity}:${request}`
     return (
       <section className="min-w-0 pb-8 font-display">
-        <div className="mb-7 flex flex-wrap items-center gap-6 text-muted-foreground" aria-label="Local coding agents">
-          {CODING_AGENT_MARKS.map(({ label, Mark }) => (
-            <span key={label} title={label} className="inline-flex size-8 items-center justify-center">
-              <Mark className="size-7 object-contain" />
-            </span>
-          ))}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 className="text-section font-semibold tracking-tight">What would you like to build?</h2>
+          <div role="group" aria-label="Local coding agents" className="flex flex-wrap gap-3 text-muted-foreground">
+            {CODING_AGENT_MARKS.map(({ label, Mark }) => (
+              <span key={label} title={label}>
+                <Mark className="size-5 object-contain" />
+              </span>
+            ))}
+          </div>
         </div>
-        <h2 className="text-section font-semibold tracking-tight">What would you like to build?</h2>
         <p className="mt-2 text-body text-muted-foreground">
           Describe your app. Your coding agent will build and deploy it in a Box, with a public URL you can share.
         </p>
-        <div className="mt-5 rounded-none bg-card p-4 focus-within:ring-1 focus-within:ring-brand/50 sm:p-5">
+        <div className="agent-composer mt-5">
           <textarea
             aria-label="Application request"
             placeholder="An app that…"
@@ -443,14 +446,14 @@ Verify that the credentials are valid and authorized for this task before execut
               if (draft.ready) void draft.flush().catch(() => {})
             }}
             rows={3}
-            className="w-full resize-y bg-transparent text-em leading-relaxed outline-none placeholder:text-muted-foreground/60"
+            className="block w-full resize-y bg-transparent px-1.5 py-1 text-em leading-relaxed outline-none placeholder:text-muted-foreground"
           />
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-4">
-            <span className="text-meta text-muted-foreground" role="status">
+          <div className="agent-composer-tools justify-between">
+            <span className="pl-1.5 text-meta text-muted-foreground" role="status">
               {draft.error ? (
                 <>
                   {draft.error}{' '}
-                  <button onClick={() => void draft.retry().catch(() => {})} className="underline">
+                  <button onClick={() => void draft.retry().catch(() => {})} className="min-h-6 underline">
                     Retry
                   </button>
                 </>
@@ -462,14 +465,14 @@ Verify that the credentials are valid and authorized for this task before execut
                 'Saved'
               )}
             </span>
-            <button
+            <Button
               type="button"
               disabled={!handoff || !draft.ready || !request.trim() || copying}
               data-console-action={
                 preparedRequest === request ? 'quickstart_prompt_copied' : 'quickstart_prompt_prepared'
               }
               onClick={() => void (preparedRequest === request ? copy() : prepare())}
-              className="rounded-none bg-foreground px-5 py-2.5 text-body font-medium text-background transition-opacity hover:opacity-85 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-35"
+              className="ml-auto"
             >
               {copying
                 ? preparedRequest === request
@@ -480,19 +483,21 @@ Verify that the credentials are valid and authorized for this task before execut
                   : handedOff
                     ? 'Copy again'
                     : 'Copy prompt'}
-            </button>
+            </Button>
           </div>
         </div>
-        <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-meta text-muted-foreground">
+        <div className="mt-3 flex flex-wrap items-center gap-2 text-meta text-muted-foreground">
           <span>Try an idea</span>
           {[
             ['Internal dashboard', 'Build an internal dashboard to track projects, owners, and deadlines.'],
             ['API service', 'Build a REST API for a task list with persistent storage.'],
             ['Personal website', 'Build a personal portfolio website with projects and a contact page.'],
           ].map(([label, value]) => (
-            <button
+            <Button
               key={label}
               type="button"
+              variant="outline"
+              size="sm"
               onClick={() => {
                 copiedSubmission.current = null
                 setRequest(value)
@@ -501,16 +506,15 @@ Verify that the credentials are valid and authorized for this task before execut
                 setConfirmationFailed(false)
                 setCopied(null)
               }}
-              className="underline decoration-muted-foreground/30 underline-offset-4 hover:text-foreground focus-visible:outline-brand"
             >
               {label}
-            </button>
+            </Button>
           ))}
         </div>
         {(failed || permissionsTimedOut) && (
-          <p className="mt-4 text-body text-destructive">
+          <p className="mt-4 text-body text-destructive-foreground">
             Could not prepare your key.{' '}
-            <button type="button" onClick={retry} className="underline">
+            <button type="button" onClick={retry} className="min-h-6 underline">
               Try again
             </button>
           </p>
@@ -521,29 +525,33 @@ Verify that the credentials are valid and authorized for this task before execut
           </p>
         )}
         {copied === 'failed' && (
-          <p role="alert" className="mt-4 text-body text-destructive">
+          <p role="alert" className="mt-4 text-body text-destructive-foreground">
             Could not save or copy the prompt. Your text is still here. Try again.
           </p>
         )}
         {confirmationFailed && (
           <p role="status" className="mt-4 text-body text-muted-foreground">
             Prompt copied, but confirmation could not be saved.{' '}
-            <button type="button" className="underline" onClick={() => void confirmCopy()}>
+            <button type="button" className="min-h-6 underline" onClick={() => void confirmCopy()}>
               Retry confirmation
             </button>
           </p>
         )}
         {handedOff && (
-          <div role="status" className="mt-6 bg-brand/[0.06] px-5 py-4">
-            <p className="text-body font-medium">Prompt copied. Continue in your coding agent.</p>
+          <div role="status" className="mt-4 rounded-surface border border-success-separator bg-success-background p-4">
+            <p className="text-body font-semibold text-success-foreground">
+              Prompt copied. Continue in your coding agent.
+            </p>
             <p className="mt-1 text-body text-muted-foreground">
               Paste the prompt into your local coding agent’s chat and review the proposed actions.
             </p>
           </div>
         )}
-        <details className="mt-6 text-body text-muted-foreground">
-          <summary className="w-fit cursor-pointer hover:text-foreground">View prompt</summary>
-          <pre className="mt-3 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-none quickstart-code-surface p-4 font-mono text-meta leading-relaxed text-foreground">
+        <details className="mt-4 text-meta text-muted-foreground">
+          <summary className="w-fit cursor-pointer rounded-control py-1 font-semibold hover:text-foreground">
+            View prompt
+          </summary>
+          <pre className="quickstart-code-surface mt-2 max-h-72 overflow-auto whitespace-pre-wrap rounded-surface p-4 font-mono leading-relaxed text-foreground [overflow-wrap:anywhere]">
             {handoff ? shownPrompt : 'Preparing your key…'}
           </pre>
         </details>

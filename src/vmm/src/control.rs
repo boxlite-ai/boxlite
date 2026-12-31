@@ -20,6 +20,49 @@ use std::sync::mpsc;
 mod memory;
 pub(crate) use memory::{MemoryRequest, MemoryRequests};
 
+/// Pre-opened disk backend validated outside device restore.
+pub struct OpenedDisk {
+    #[cfg_attr(
+        not(any(test, all(target_os = "linux", target_arch = "x86_64"))),
+        expect(
+            dead_code,
+            reason = "Only Linux x86_64 injects pre-opened disks on restore yet."
+        )
+    )]
+    backend: std::sync::Mutex<Box<dyn crate::virtio::blk::backend::DiskBackend>>,
+}
+
+impl std::fmt::Debug for OpenedDisk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenedDisk").finish_non_exhaustive()
+    }
+}
+
+impl OpenedDisk {
+    /// Opens `path` as `format`, writable unless `read_only`, using the same
+    /// backend path loader as cold boot so restore can open disks separately
+    /// from device restoration.
+    pub fn open(path: &Path, format: crate::DiskFormat, read_only: bool) -> io::Result<Self> {
+        let backend = crate::virtio::blk::imago::ImagoBackend::open(path, format, read_only)?;
+        Ok(Self {
+            backend: std::sync::Mutex::new(Box::new(backend)),
+        })
+    }
+
+    #[cfg_attr(
+        not(any(test, all(target_os = "linux", target_arch = "x86_64"))),
+        expect(
+            dead_code,
+            reason = "Only Linux x86_64 injects pre-opened disks on restore yet."
+        )
+    )]
+    pub(crate) fn into_backend(self) -> Box<dyn crate::virtio::blk::backend::DiskBackend> {
+        self.backend
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CpuOperation {
@@ -320,3 +363,21 @@ impl ControlRegistry {
 #[cfg(all(test, not(all(target_os = "linux", target_arch = "x86_64"))))]
 #[path = "../tests/snapshot/image.rs"]
 mod snapshot_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::OpenedDisk;
+
+    #[test]
+    fn opened_disk_is_send_sync_and_implements_debug() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<OpenedDisk>();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("disk.raw");
+        std::fs::write(&path, vec![0u8; 4096]).unwrap();
+        let opened = OpenedDisk::open(&path, crate::DiskFormat::Raw, true).unwrap();
+        let debug = format!("{opened:?}");
+        assert!(debug.contains("OpenedDisk"), "unexpected debug: {debug}");
+    }
+}

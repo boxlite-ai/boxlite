@@ -233,6 +233,8 @@ func (n nativeCheckpointRecovery) Remove(ctx context.Context, nativeID string) e
 	n.client.mu.Lock()
 	if cached := n.client.boxes[n.target]; cached != nil && cached.ID() == nativeID {
 		delete(n.client.boxes, n.target)
+		delete(n.client.unbootedHandles, n.target)
+		delete(n.client.armedHandles, n.target)
 	}
 	delete(n.client.pendingImageReports, n.target)
 	n.client.mu.Unlock()

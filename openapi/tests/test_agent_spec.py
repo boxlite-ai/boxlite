@@ -39,7 +39,7 @@ class AgentSpecTest(unittest.TestCase):
         self.assertEqual(operations, {
             "createAgent", "getAgent", "getAgentTurn", "closeAgent", "sendAgentTurn",
             "getAgentEvents", "respondAgentRequest", "steerAgentTurn", "interruptAgentTurn",
-            "listAgents", "getAgentState", "listAgentItems",
+            "listAgents", "getAgentState", "listAgentItems", "listAgentModels",
         })
 
     def test_agent_examples(self):
@@ -121,6 +121,7 @@ class AgentSpecTest(unittest.TestCase):
     def test_turn_request_boundaries(self):
         for schema, body in (
             ("AgentSendRequest", {"text": "", "options": {"mode": "queue", "data": {"zero": 0, "empty": [], "null": None}}}),
+            ("AgentSendRequest", {"text": "x", "options": {"model": "p/m", "reasoning": "high"}}),
             ("AgentRespondRequest", {"response": {"type": "permission", "approved": False}}),
             ("AgentRespondRequest", {"response": {"type": "answer", "text": "ok", "data": {}}}),
             ("AgentSteerRequest", {"text": "focus"}),
@@ -132,6 +133,8 @@ class AgentSpecTest(unittest.TestCase):
         for schema, body in (
             ("AgentSendRequest", {"text": "x", "options": None}),
             ("AgentSendRequest", {"text": "x", "options": {"mode": "unknown"}}),
+            ("AgentSendRequest", {"text": "x", "options": {"model": None}}),
+            ("AgentSendRequest", {"text": "x", "options": {"reasoning": ""}}),
             ("AgentRespondRequest", {"response": {"type": "permission", "approved": None}}),
             ("AgentRespondRequest", {"response": {"type": "unknown"}}),
             ("AgentSteerRequest", {"text": "x", "extra": True}),

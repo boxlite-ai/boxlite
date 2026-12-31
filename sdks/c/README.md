@@ -703,8 +703,8 @@ BoxliteErrorCode boxlite_execution_resize_tty(CExecutionHandle* execution, int r
 void boxlite_execution_free(CExecutionHandle* execution);
 ```
 
-> **Strict `BoxliteCommand` validation:** Both `boxlite_box_exec` (streaming)
-> and `boxlite_box_exec_sync` (sync) reject `NULL` or invalid UTF-8 `command`,
+> **Strict `BoxliteCommand` validation:** Both `boxlite_box_exec`
+> and `boxlite_box_exec_with_options` reject `NULL` or invalid UTF-8 `command`,
 > negative `argc`/`env_count` (or positive counts with `NULL` pointers, including
 > `env_count == 1`), any `NULL` or invalid UTF-8 entry in `args[0..argc)` or
 > paired `env_pairs[0..env_count-(env_count%2))` (`env_count` counts string
@@ -735,12 +735,24 @@ if (boxlite_execute(box, &cmd, my_callback, NULL, &execution, &error) == Ok) {
 
 #### Synchronous Non-Interactive Execution
 
-`boxlite_box_exec_sync(box, &cmd, max_output_bytes, cb, user_data, &error)` runs a
-non-interactive command to completion and delivers a `CSyncExecResult*` via the
-runtime event queue (`boxlite_runtime_drain`). Pass `0` for `max_output_bytes`
-to use the 1 MiB default (valid non-zero range: `1024..=10485760`), and `0.0`
-for `cmd->timeout_secs` to use the default 30-second timeout (valid non-zero
-range: `0.1..=300.0` seconds; `cmd->tty` must be `0`).
+Set `sync` in `CExecOptions` to run a non-interactive command to completion:
+
+```c
+CExecOptions options = {.sync = 1, .max_output_bytes = 4096};
+CExecutionHandle* execution = NULL;
+if (boxlite_box_exec_with_options(box, &cmd, &options, &execution, &error) == Ok) {
+    boxlite_execution_on_result(execution, on_result, user_data, &error);
+    boxlite_execution_free(execution);  // the command keeps running
+}
+```
+
+`on_result` receives one `CSyncExecResult*` via the runtime event queue
+(`boxlite_runtime_drain`). These fields apply, and `cmd->tty` must be `0`:
+
+| Field | `0` means | Other valid values |
+|-------|-----------|--------------------|
+| `options.max_output_bytes` | 1 MiB per stream | `1024..=10485760` |
+| `cmd->timeout_secs` | 30 seconds | `0.1..=300.0` seconds |
 
 On success, the callback owns `result`, where `stdout_text` and `stderr_text`
 are always non-NULL and NUL-terminated (`len + 1` bytes allocated), while
@@ -973,6 +985,14 @@ keep working; they are borrowed views and must not be freed separately. A `NULL`
 a non-`NULL` list with `count == 0` means there are no active publications, and
 a populated list contains typed `CPublishedPort` entries with `guest_port`,
 `host_ip`, `host_port`, and `protocol`.
+
+Call `boxlite_options_add_network_deny(opts, "private.example.com:443")` to
+add an exclusion. A denial takes precedence over an allow. Read the saved
+exclusions from `info->network->deny_net` and `info->network->deny_net_count`.
+
+For `boxlite_network_update_outbound`, include active denials or explicitly
+clear both lists with `{"mode":"enabled","allow_net":[],"deny_net":[]}`.
+Omitting `allow_net` also clears the allowlist.
 
 The network pointer and every nested array and string are borrowed from their
 enclosing `CBoxInfo`; do not free them separately. Info callbacks own their
@@ -1307,6 +1327,15 @@ Callbacks are invoked on the **calling thread**. Do not block in callbacks.
 ## Migration Guide
 
 ### Unreleased
+
+**Breaking change for sync exec:** `boxlite_box_exec_sync` is replaced by
+`boxlite_box_exec_with_options` plus `boxlite_execution_on_result`. See
+[Synchronous Non-Interactive Execution](#synchronous-non-interactive-execution).
+`boxlite_box_exec` and `BoxliteCommand` are unchanged, so its callers need no edits.
+
+**Breaking change for agents:** `CAgentSendOptions` gains `model` and `reasoning`
+at its end, changing the struct layout. Recompile any consumer that passes it,
+and set both to `NULL` to keep the agent's model.
 
 **Breaking Changes:**
 

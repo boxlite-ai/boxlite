@@ -15,6 +15,7 @@ import (
 	"time"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 	runnerapiclient "github.com/boxlite-ai/runner/pkg/apiclient"
 	"github.com/boxlite-ai/runner/pkg/runner/v2/executor"
 )
@@ -59,9 +60,15 @@ func NewService(cfg *PollerServiceConfig) (*Service, error) {
 }
 
 // A replacement Runner can inherit jobs assigned to a more capable binary.
-// Leave unsupported migrations for a worker that can finish their cleanup.
+// Leave unsupported jobs for a worker that can finish their cleanup.
 func (s *Service) canRecover(kind apiclient.JobType) bool {
 	switch kind {
+	case apiclient.JOBTYPE_UNKNOWN_DEFAULT_OPEN_API:
+		return false
+	case apiclient.JOBTYPE_RESIZE_BOX:
+		return slices.Contains(s.capabilities, dto.BoxResizeCapability)
+	case apiclient.JOBTYPE_MOUNT_VOLUME, apiclient.JOBTYPE_UNMOUNT_VOLUME:
+		return slices.Contains(s.capabilities, dto.RuntimeMountsCapability)
 	case apiclient.JOBTYPE_EXPORT_BOX, apiclient.JOBTYPE_IMPORT_BOX,
 		apiclient.JOBTYPE_ROLLBACK_EXPORT_BOX, apiclient.JOBTYPE_ROLLBACK_IMPORT_BOX,
 		apiclient.JOBTYPE_DISCARD_EXPORTED_BOX:
@@ -84,7 +91,11 @@ func (s *Service) Start(ctx, intake context.Context) {
 	}
 	for _, id := range ids {
 		job, err := readStartup(intake, s.log, func(attempt context.Context) (*apiclient.Job, *http.Response, error) {
-			job, response, err := s.client.JobsAPI.GetJob(attempt, id).Execute()
+			req := s.client.JobsAPI.GetJob(attempt, id)
+			if len(s.capabilities) > 0 {
+				req = req.Capabilities(strings.Join(dto.LiveCapabilities(s.capabilities), ","))
+			}
+			job, response, err := req.Execute()
 			if response != nil && response.StatusCode == http.StatusNotFound {
 				return nil, response, nil
 			}
@@ -136,8 +147,12 @@ func (s *Service) listStartupJobs(ctx context.Context) ([]string, error) {
 	var ids []string
 	for {
 		page, err := readStartup(ctx, s.log, func(attempt context.Context) (*apiclient.PaginatedJobs, *http.Response, error) {
-			page, response, err := s.client.JobsAPI.ListJobs(attempt).
-				Status(apiclient.JOBSTATUS_IN_PROGRESS).AfterId(cursor).Limit(pageSize).Execute()
+			req := s.client.JobsAPI.ListJobs(attempt).
+				Status(apiclient.JOBSTATUS_IN_PROGRESS).AfterId(cursor).Limit(pageSize)
+			if len(s.capabilities) > 0 {
+				req = req.Capabilities(strings.Join(dto.LiveCapabilities(s.capabilities), ","))
+			}
+			page, response, err := req.Execute()
 			if err == nil && page == nil {
 				return nil, response, fmt.Errorf("empty startup job page")
 			}
@@ -204,7 +219,7 @@ func (s *Service) pollJobs(ctx context.Context) ([]apiclient.Job, error) {
 	// healthcheck report: the poll is the claim, so the binary on the other
 	// end must state what it can do at claim time.
 	if len(s.capabilities) > 0 {
-		req = req.Capabilities(strings.Join(s.capabilities, ","))
+		req = req.Capabilities(strings.Join(dto.LiveCapabilities(s.capabilities), ","))
 	}
 
 	// Execute poll request

@@ -242,11 +242,16 @@ typedef struct CAgentControlOptions {
 // The error pointer is borrowed for callback dispatch only.
 typedef void (*CAgentDoneCb)(const CBoxliteError*, void*);
 
-// Optional JSON accompanies positional message text.
+// Optional JSON accompanies positional message text. model and reasoning
+// apply to this turn and later ones; null keeps the current value, except
+// that another model without a reasoning starts at its own default if known.
+// Zero-initialize this struct: later versions append fields.
 typedef struct CAgentSendOptions {
   int32_t mode;
   const char *data_json;
   const char *idempotency_key;
+  const char *model;
+  const char *reasoning;
 } CAgentSendOptions;
 
 // On success, receives an owned turn; release it with boxlite_agent_turn_free.
@@ -377,8 +382,8 @@ typedef struct ExecutionHandle CExecutionHandle;
 // C-compatible command descriptor with all BoxCommand options.
 //
 // All string fields are nullable — NULL means "use default".
-// `timeout_secs` of 0.0 means no timeout for streaming exec (`boxlite_box_exec`),
-// or the default 30.0s timeout for sync exec (`boxlite_box_exec_sync`).
+// `timeout_secs` of 0.0 means no timeout for streaming exec,
+// or the default 30.0s timeout when `CExecOptions.sync` is set.
 typedef struct BoxliteCommand {
   // Command to execute (required, must not be NULL).
   const char *command;
@@ -400,6 +405,18 @@ typedef struct BoxliteCommand {
   int tty;
 } BoxliteCommand;
 
+// Options for `boxlite_box_exec_with_options`. Zero-initialize it; all zeroes
+// mean streaming, as with `boxlite_box_exec`.
+typedef struct CExecOptions {
+  // Non-zero runs the command to completion with stdin at EOF and delivers
+  // one result through `boxlite_execution_on_result`. The command must not
+  // set `tty`.
+  int sync;
+  // Capture limit in bytes for each output stream, 1024 to 10485760. 0 means
+  // 1 MiB. Must be 0 unless `sync` is set.
+  size_t max_output_bytes;
+} CExecOptions;
+
 // Streaming stdout chunk callback.
 typedef void (*CBoxStdoutCb)(const uint8_t*, size_t, void*);
 
@@ -408,6 +425,30 @@ typedef void (*CBoxStderrCb)(const uint8_t*, size_t, void*);
 
 // Process exit callback (fired once per execution).
 typedef void (*CBoxExitCb)(int, void*);
+
+// Exit status and bounded output of a synchronous non-interactive execution.
+//
+// `stdout_text` and `stderr_text` are always non-NULL and NUL-terminated
+// (`len + 1` bytes allocated), while `stdout_len` and `stderr_len` record the
+// exact byte length (preserving any interior NULs for binary-aware callers).
+// `error_message` is NULL when no error message is present.
+//
+// Release with `boxlite_free_sync_exec_result`.
+typedef struct CSyncExecResult {
+  int exit_code;
+  char *stdout_text;
+  size_t stdout_len;
+  char *stderr_text;
+  size_t stderr_len;
+  bool stdout_truncated;
+  bool stderr_truncated;
+  char *error_message;
+} CSyncExecResult;
+
+// Sync exec completion. On success, the callback owns the non-null result
+// and must release it with `boxlite_free_sync_exec_result`; on failure it is
+// null. The error pointer is borrowed for callback dispatch only.
+typedef void (*CBoxSyncExecCb)(struct CSyncExecResult*, CBoxliteError*, void*);
 
 // Execution wait completion (carries exit code on success).
 typedef void (*CExecutionWaitCb)(int, CBoxliteError*, void*);
@@ -455,30 +496,6 @@ typedef struct ExecResult {
 } ExecResult;
 
 typedef struct ExecResult CBoxliteExecResult;
-
-// Exit status and bounded output of a synchronous non-interactive execution.
-//
-// `stdout_text` and `stderr_text` are always non-NULL and NUL-terminated
-// (`len + 1` bytes allocated), while `stdout_len` and `stderr_len` record the
-// exact byte length (preserving any interior NULs for binary-aware callers).
-// `error_message` is NULL when no error message is present.
-//
-// Release with `boxlite_free_sync_exec_result`.
-typedef struct CSyncExecResult {
-  int exit_code;
-  char *stdout_text;
-  size_t stdout_len;
-  char *stderr_text;
-  size_t stderr_len;
-  bool stdout_truncated;
-  bool stderr_truncated;
-  char *error_message;
-} CSyncExecResult;
-
-// Sync exec completion. On success, the callback owns the non-null result
-// and must release it with `boxlite_free_sync_exec_result`; on failure it is
-// null. The error pointer is borrowed for callback dispatch only.
-typedef void (*CBoxSyncExecCb)(struct CSyncExecResult*, CBoxliteError*, void*);
 
 typedef struct ImageHandle CBoxliteImageHandle;
 
@@ -660,6 +677,9 @@ typedef struct CNetworkInfo {
   struct CPublishedPortList *published_ports;
   struct COutboundNetworkInfo outbound;
   struct CInboundNetworkInfo inbound;
+  // Owned outbound exclusions. A present empty list marks extended allows.
+  char **deny_net;
+  int deny_net_count;
 } CNetworkInfo;
 
 typedef struct CBoxInfo {
@@ -671,6 +691,8 @@ typedef struct CBoxInfo {
   int pid;
   double cpus;
   int memory_mib;
+  // Configured or resized virtual root disk size in GiB (`0` when absent/unknown).
+  uint64_t disk_size_gb;
   uint32_t auto_stop;
   uint32_t auto_delete;
   int auto_resume;
@@ -763,6 +785,10 @@ typedef void (*CRuntimeMetricsCb)(struct CRuntimeMetrics*, CBoxliteError*, void*
 // Mount completion on the drain thread. Both pointers are borrowed for the
 // duration of the callback. Copy the JSON to keep it beyond that call.
 typedef void (*CBoxMountCb)(const char*, const CBoxliteError*, void*);
+
+// Resize completion on the drain thread. Both pointers are borrowed for the
+// duration of the callback. Copy the JSON to keep it beyond that call.
+typedef void (*CBoxResizeCb)(const char*, const CBoxliteError*, void*);
 
 typedef struct BoxNetworkHandle CBoxNetworkHandle;
 
@@ -1034,6 +1060,14 @@ enum BoxliteErrorCode boxlite_agent_get_state(struct CAgent *agent_arg,
                                               CAgentJsonCb callback_arg,
                                               void *user_data_arg,
                                               CBoxliteError *out_error);
+
+// Read the models the agent can switch to.
+// The callback receives {"models": [{"id", "name", "reasoning_levels"}]}.
+// out_error may be null or writable.
+enum BoxliteErrorCode boxlite_agent_models(struct CAgent *agent_arg,
+                                           CAgentJsonCb callback_arg,
+                                           void *user_data_arg,
+                                           CBoxliteError *out_error);
 
 // Read one page of the conversation, newest item first.
 // The callback receives {"items": [...], "turns": [...], "next_page_token": ...}.
@@ -1547,6 +1581,25 @@ enum BoxliteErrorCode boxlite_box_exec(CBoxHandle *handle,
                                        CExecutionHandle **out_execution,
                                        CBoxliteError *out_error);
 
+// Run a command with options. NULL `options` behaves as `boxlite_box_exec`.
+//
+// With `options.sync` set, this validates and submits the command, then returns
+// without waiting for it. Register `boxlite_execution_on_result` on the handle
+// to receive the result. Every other call on that handle except
+// `boxlite_execution_free` returns `InvalidState`, and `boxlite_execution_id`
+// returns NULL. Freeing the handle never stops the command.
+//
+// # Safety
+//
+// - Pointers follow the rules of `boxlite_box_exec`.
+// - If non-NULL, `options` must point to an initialized `CExecOptions`. It is
+//   read only during this call.
+enum BoxliteErrorCode boxlite_box_exec_with_options(CBoxHandle *handle,
+                                                    const struct BoxliteCommand *cmd,
+                                                    const struct CExecOptions *options,
+                                                    CExecutionHandle **out_execution,
+                                                    CBoxliteError *out_error);
+
 enum BoxliteErrorCode boxlite_execution_on_stdout(CExecutionHandle *execution,
                                                   CBoxStdoutCb cb,
                                                   void *user_data,
@@ -1561,6 +1614,25 @@ enum BoxliteErrorCode boxlite_execution_on_exit(CExecutionHandle *execution,
                                                 CBoxExitCb cb,
                                                 void *user_data,
                                                 CBoxliteError *out_error);
+
+// Deliver the result of a command started with `sync` set, once, through
+// `boxlite_runtime_drain`. The command keeps running if the handle is freed
+// before or after this call. Each handle accepts one result callback; a
+// streaming handle returns `InvalidState`.
+//
+// # Safety
+//
+// - If non-NULL, `execution` must be a live handle from
+//   `boxlite_box_exec_with_options`.
+// - After this call returns `Ok`, `user_data` must stay valid until `cb` has
+//   finished running, or, if the caller stops draining, until
+//   `boxlite_runtime_free` has returned and all in-flight
+//   `boxlite_runtime_drain` calls have exited.
+// - If non-NULL, `out_error` must point to writable `CBoxliteError` storage.
+enum BoxliteErrorCode boxlite_execution_on_result(CExecutionHandle *execution,
+                                                  CBoxSyncExecCb cb,
+                                                  void *user_data,
+                                                  CBoxliteError *out_error);
 
 enum BoxliteErrorCode boxlite_execution_stdin_write(CExecutionHandle *execution,
                                                     const uint8_t *data,
@@ -1632,42 +1704,15 @@ void boxlite_simple_free(CBoxliteSimple *box_runner);
 
 void boxlite_result_free(CBoxliteExecResult *result);
 
-// Free a `CSyncExecResult` allocated by `boxlite_box_exec_sync`. Passing NULL
-// is a no-op.
+// Free a `CSyncExecResult` delivered by `boxlite_execution_on_result`. Passing
+// NULL is a no-op.
 //
 // # Safety
 //
-// `result` must be either NULL or a pointer previously returned by
-// `boxlite_box_exec_sync` that has not already been freed, and whose `stdout_text`/`stdout_len`/`stderr_text`/`stderr_len`/
+// `result` must be either NULL or a pointer previously delivered by
+// `boxlite_execution_on_result` that has not already been freed, and whose `stdout_text`/`stdout_len`/`stderr_text`/`stderr_len`/
 // `error_message` fields have not been mutated by the caller.
 void boxlite_free_sync_exec_result(struct CSyncExecResult *result);
-
-// Execute a non-interactive command synchronously to completion and deliver
-// the result via the runtime event queue (`boxlite_runtime_drain`).
-//
-// `cmd->timeout_secs == 0.0` uses the default 30-second timeout (not no timeout).
-// `max_output_bytes == 0` uses the runtime default (1 MiB).
-// On success, the callback receives an owned `CSyncExecResult*` that must be
-// freed with `boxlite_free_sync_exec_result`.
-//
-// # Safety
-//
-// - If non-NULL, `handle` must point to a valid live `CBoxHandle`.
-// - If non-NULL, `cmd` must point to a valid `BoxliteCommand` whose non-NULL
-//   string and array pointers remain valid for the duration of this call
-//   (they are copied before returning and need not outlive submission).
-// - `user_data` is forwarded verbatim to `cb` on completion dispatch. After
-//   this call returns `Ok`, `user_data` must remain valid until `cb` has
-//   finished running, or — if the caller stops draining — until
-//   `boxlite_runtime_free` has returned and all in-flight
-//   `boxlite_runtime_drain` calls have exited.
-// - If non-NULL, `out_error` must point to writable `CBoxliteError` storage.
-enum BoxliteErrorCode boxlite_box_exec_sync(CBoxHandle *handle,
-                                            const struct BoxliteCommand *cmd,
-                                            size_t max_output_bytes,
-                                            CBoxSyncExecCb cb,
-                                            void *user_data,
-                                            CBoxliteError *out_error);
 
 enum BoxliteErrorCode boxlite_image_pull(CBoxliteImageHandle *handle,
                                          const char *image_ref,
@@ -1839,6 +1884,27 @@ enum BoxliteErrorCode boxlite_box_mount_add(CBoxHandle *handle,
                                             void *user_data,
                                             CBoxliteError *out_error);
 
+// Deliver a host directory (optionally a safe relative `sub_path` beneath it)
+// to a Box. When `sub_path` is NULL, behaves identically to
+// `boxlite_box_mount_add`.
+enum BoxliteErrorCode boxlite_box_mount_add_with_subpath(CBoxHandle *handle,
+                                                         const char *source,
+                                                         const char *sub_path,
+                                                         const char *target,
+                                                         bool read_only,
+                                                         CBoxMountCb cb,
+                                                         void *user_data,
+                                                         CBoxliteError *out_error);
+
+// Resize CPU, memory, and/or root disk of a Box (or query current resources
+// when `options_json` is NULL or `"{}"`). The callback receives the resulting
+// `BoxResources` JSON on the drain thread.
+enum BoxliteErrorCode boxlite_box_resize(CBoxHandle *handle,
+                                         const char *options_json,
+                                         CBoxResizeCb cb,
+                                         void *user_data,
+                                         CBoxliteError *out_error);
+
 // Deliver a local managed volume, selected by id or name, to a Box. The
 // callback receives JSON with source (empty), target, read_only, state,
 // managed_volume (the volume id), and sub_path (when the mount delivers one
@@ -1901,7 +1967,9 @@ enum BoxliteErrorCode boxlite_network_update_inbound(CBoxNetworkHandle *network,
                                                      CBoxliteError *out_error);
 
 // Replace outbound policy from {"mode":"enabled","allow_net":["example.com"]}.
-// An empty enabled allowlist clears restrictions. Blocks until applied or rejected.
+// An empty allowlist removes only the allowlist restriction. Include active
+// denials in deny_net or pass deny_net: [] to clear them explicitly.
+// Blocks until applied or rejected.
 enum BoxliteErrorCode boxlite_network_update_outbound(CBoxNetworkHandle *network,
                                                       const char *policy_json,
                                                       CBoxliteError *out_error);
@@ -2101,6 +2169,9 @@ void boxlite_options_set_network_disabled(CBoxliteOptions *opts);
 // and under a non-empty allowlist an answer in a private, loopback or CGNAT
 // range is refused unless an IP or CIDR rule covers it.
 void boxlite_options_add_network_allow(CBoxliteOptions *opts, const char *host);
+
+// Adds a destination exclusion. Pass NULL for host to initialize an empty list.
+void boxlite_options_add_network_deny(CBoxliteOptions *opts, const char *host);
 
 // Enables exposed services subject to each tunnel's access policy.
 // Mirrors `boxlite_options_set_network_enabled` for the inbound direction.
@@ -2539,6 +2610,16 @@ enum BoxliteErrorCode boxlite_volume_create(CBoxliteVolumeHandle *handle,
                                             CBoxVolumeCreateCb cb,
                                             void *user_data,
                                             CBoxliteError *out_error);
+
+// Queue asynchronous volume creation with an optional `storage_backend`
+// (`"standard"` or `"performance"`). Passing NULL for `storage_backend`
+// behaves identically to `boxlite_volume_create`.
+enum BoxliteErrorCode boxlite_volume_create_with_backend(CBoxliteVolumeHandle *handle,
+                                                         const char *name,
+                                                         const char *storage_backend,
+                                                         CBoxVolumeCreateCb cb,
+                                                         void *user_data,
+                                                         CBoxliteError *out_error);
 
 // Queue asynchronous volume listing with the same dispatch, concurrency, and
 // `user_data` contract as [`boxlite_volume_create`].

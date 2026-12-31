@@ -13,8 +13,8 @@ FROM otel.box_log
 WHERE organization_id = {org:String}
   AND box_id = {box:String}
   AND timestamp >= fromUnixTimestamp64Milli({from_ms:Int64})
-  AND timestamp <= fromUnixTimestamp64Milli({to_ms:Int64})
-  AND timestamp > now64(3) - INTERVAL 3 DAY
+  AND timestamp < fromUnixTimestamp64Milli({to_ms:Int64} + 1)
+  AND timestamp > now64(9) - INTERVAL 3 DAY
   AND ({source:String} = '' OR source = {source:String})
   AND ({stream:String} = '' OR stream = {stream:String})
   AND ({execution_id:String} = '' OR execution_id = {execution_id:String})

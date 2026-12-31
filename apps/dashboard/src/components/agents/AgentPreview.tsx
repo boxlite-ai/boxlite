@@ -4,7 +4,7 @@ import { useMutation, useQuery } from '@tanstack/react-query'
 import { z } from 'zod'
 import { NetworkMode, type Box } from '@boxlite-ai/api-client'
 import { Button } from '@/components/ui/button'
-import { ExternalLink } from '@/components/ui/icon'
+import { ExternalLink, Globe, Monitor } from '@/components/ui/icon'
 import { LocalStorageKey } from '@/enums/LocalStorageKey'
 import { useBoxQuery } from '@/hooks/queries/useBoxQuery'
 import { useAgentsApi } from '@/hooks/useAgents'
@@ -95,7 +95,8 @@ export function AgentPreview({ boxId, active, working }: { boxId: string; active
   )
   if (port === undefined)
     return (
-      <div className="m-auto max-w-sm p-8 text-center">
+      <div className="m-auto grid max-w-sm justify-items-center gap-3 p-6 text-center">
+        <Monitor aria-hidden className="size-7 text-muted-foreground" />
         {alert || (
           <p role="status" className="text-body text-muted-foreground">
             {ports.data
@@ -107,8 +108,8 @@ export function AgentPreview({ boxId, active, working }: { boxId: string; active
     )
   const link = links[port]
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex flex-wrap items-center gap-1 border-b border-border px-4 py-2">
+    <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+      <div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2 sm:px-4">
         <div role="group" aria-label="Port" className="flex flex-wrap gap-1">
           {ports.data?.map((item) => (
             <Button
@@ -124,7 +125,10 @@ export function AgentPreview({ boxId, active, working }: { boxId: string; active
         </div>
         {link && (
           <div className="ml-auto flex flex-wrap items-center gap-1">
-            <span className="px-2 text-meta text-muted-foreground">Public link</span>
+            <span className="inline-flex items-center gap-1.5 px-2 text-meta text-muted-foreground">
+              <Globe aria-hidden className="size-4" />
+              Public link
+            </span>
             {!closed && (
               <Button asChild size="sm" variant="quiet">
                 <a href={link} target="_blank" rel="noreferrer">
@@ -152,13 +156,17 @@ export function AgentPreview({ boxId, active, working }: { boxId: string; active
           />
         </>
       ) : (
-        <div className="m-auto grid max-w-sm justify-items-center gap-4 p-8 text-center text-body">
+        <div className="m-auto grid max-w-sm justify-items-center gap-4 p-6 text-center text-body">
+          <Globe aria-hidden className="size-7 text-muted-foreground" />
           <p>
             An app is running on port {port}. To show it here, BoxLite makes a public link that anyone who has it can
             open.
           </p>
           {closed && (
-            <p role="status">
+            <p
+              role="status"
+              className="rounded-control border border-warning-separator bg-warning-background p-3 text-warning-foreground"
+            >
               This also turns on inbound access for the Box. Public links made earlier for its other ports open again.
             </p>
           )}

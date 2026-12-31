@@ -7,6 +7,8 @@ export interface StateRecord {
   version: string
   schema: number
   payload: Json
+  /** The active marker has a JSON organization but lacks its indexed copy. */
+  needsOrganizationProjection?: true
 }
 
 /** A single update can retain its proposed version for conditional cleanup if the commit reply is lost. */

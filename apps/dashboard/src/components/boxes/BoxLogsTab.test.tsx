@@ -6,12 +6,14 @@
 
 import React, { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { MemoryRouter } from 'react-router-dom'
+import { keepPreviousData, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { AxiosError, AxiosHeaders } from 'axios'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BoxState, type Box } from '@boxlite-ai/api-client'
 import { BoxliteError } from '@/api/errors'
 import { BoxLogsTab } from './BoxLogsTab'
+import { BoxPageNavigation } from './BoxPageNavigation'
 import type { BoxLogsResponse } from '@/hooks/useBoxLogs'
 
 const mocks = vi.hoisted(() => ({
@@ -191,7 +193,7 @@ describe('BoxLogsTab', () => {
     expect(mocks.get).toHaveBeenCalledTimes(2)
   })
 
-  it('shows the disabled state when the organization returns 403 via BoxliteError', async () => {
+  it('shows the disabled state with a support mailto link and does not retry 403 BoxliteErrors', async () => {
     const axiosErr = new AxiosError('Forbidden', 'ERR_BAD_REQUEST', undefined, undefined, {
       status: 403,
       statusText: 'Forbidden',
@@ -201,13 +203,32 @@ describe('BoxLogsTab', () => {
     })
     mocks.get.mockRejectedValue(BoxliteError.fromString('Forbidden', { statusCode: 403, cause: axiosErr }))
 
-    await renderTab()
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: {
+          retryDelay: 0,
+          placeholderData: keepPreviousData,
+        },
+      },
+    })
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <BoxLogsTab box={makeBox()} />
+        </QueryClientProvider>,
+      )
+    })
+    await flush()
 
+    expect(mocks.get).toHaveBeenCalledTimes(1)
     expect(container.textContent).toContain('Runtime logs are not enabled')
-    expect(container.textContent).toContain('Contact BoxLite support')
+    expect(container.textContent).toContain('support@boxlite.ai')
+    const mailto = container.querySelector('a[href^="mailto:support@boxlite.ai"]')
+    expect(mailto).not.toBeNull()
+    expect(mailto?.getAttribute('href')).toBe('mailto:support@boxlite.ai?subject=Enable%20runtime%20logs')
   })
 
-  it('shows the unavailable state without retry when the server returns 503 via BoxliteError', async () => {
+  it('shows the unavailable state without retrying 503 BoxliteErrors', async () => {
     const axiosErr = new AxiosError('Service Unavailable', 'ERR_BAD_RESPONSE', undefined, undefined, {
       status: 503,
       statusText: 'Service Unavailable',
@@ -217,10 +238,139 @@ describe('BoxLogsTab', () => {
     })
     mocks.get.mockRejectedValue(BoxliteError.fromString('Service Unavailable', { statusCode: 503, cause: axiosErr }))
 
-    await renderTab()
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: {
+          retryDelay: 0,
+          placeholderData: keepPreviousData,
+        },
+      },
+    })
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <BoxLogsTab box={makeBox()} />
+        </QueryClientProvider>,
+      )
+    })
+    await flush()
 
+    expect(mocks.get).toHaveBeenCalledTimes(1)
     expect(container.textContent).toContain('Runtime logs are unavailable')
     expect(container.textContent).not.toContain('Retry')
+  })
+
+  it('isolates placeholderData per box so switching boxes never flashes or exports another box logs', async () => {
+    let resolveBox2: ((value: { data: BoxLogsResponse }) => void) | undefined
+    mocks.get.mockImplementation((url: string) => {
+      if (url === '/box/box-1/logs') {
+        return Promise.resolve({ data: SAMPLE_RESPONSE })
+      }
+      return new Promise((resolve) => {
+        resolveBox2 = resolve
+      })
+    })
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: {
+          retry: false,
+          placeholderData: keepPreviousData,
+        },
+      },
+    })
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <BoxLogsTab box={makeBox({ id: 'box-1' })} />
+        </QueryClientProvider>,
+      )
+    })
+    await flush()
+    expect(container.textContent).toContain('Listening on :3000')
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <BoxLogsTab box={makeBox({ id: 'box-2' })} />
+        </QueryClientProvider>,
+      )
+    })
+    await flush()
+
+    expect(container.textContent).not.toContain('Listening on :3000')
+    expect(container.querySelector('[aria-label="Loading logs"]')).not.toBeNull()
+    const downloadBtn = container.querySelector('button[aria-label="Download logs"]') as HTMLButtonElement | null
+    expect(downloadBtn?.disabled).toBe(true)
+
+    await act(async () => {
+      resolveBox2?.({ data: { items: [], hasMore: false } })
+    })
+    await flush()
+    expect(container.textContent).toContain('No logs yet')
+  })
+
+  it('scrolls BoxPageNavigation horizontally without invoking ancestor scrollIntoView', async () => {
+    const scrollIntoViewSpy = vi.fn()
+    const origScrollIntoView = HTMLElement.prototype.scrollIntoView
+    HTMLElement.prototype.scrollIntoView = scrollIntoViewSpy
+    try {
+      await act(async () => {
+        root.render(
+          <MemoryRouter>
+            <BoxPageNavigation boxId="box-1" current="logs" showAuditLogs />
+          </MemoryRouter>,
+        )
+      })
+      const nav = container.querySelector('nav[aria-label="Box pages"]') as HTMLElement | null
+      const active = container.querySelector('a[aria-current="page"]') as HTMLElement | null
+      if (!nav || !active) throw new Error('Expected nav and active link')
+
+      nav.scrollLeft = 10
+      vi.spyOn(nav, 'getBoundingClientRect').mockReturnValue({
+        left: 0,
+        right: 200,
+        top: 0,
+        bottom: 40,
+        width: 200,
+        height: 40,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      })
+      vi.spyOn(active, 'getBoundingClientRect').mockImplementation(() => ({
+        left: 190 - nav.scrollLeft,
+        right: 270 - nav.scrollLeft,
+        top: 0,
+        bottom: 40,
+        width: 80,
+        height: 40,
+        x: 190 - nav.scrollLeft,
+        y: 0,
+        toJSON: () => ({}),
+      }))
+
+      await act(async () => {
+        root.render(
+          <MemoryRouter>
+            <BoxPageNavigation boxId="box-1" current="logs" showAuditLogs={false} />
+          </MemoryRouter>,
+        )
+      })
+      await act(async () => {
+        root.render(
+          <MemoryRouter>
+            <BoxPageNavigation boxId="box-1" current="logs" showAuditLogs />
+          </MemoryRouter>,
+        )
+      })
+
+      expect(scrollIntoViewSpy).not.toHaveBeenCalled()
+      expect(nav.scrollLeft).toBe(70)
+    } finally {
+      HTMLElement.prototype.scrollIntoView = origScrollIntoView
+    }
   })
 
   it('requests exactly 72 elapsed hours for the 3d preset and downloads logs', async () => {
