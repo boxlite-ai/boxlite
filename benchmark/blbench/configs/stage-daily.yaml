@@ -1,14 +1,16 @@
 schema: blbench-config/4
 
 # The stage round perf-blbench.yml runs. The platform URL must stay in sync
-# with the workflow's API_URL default (vars.BOXLITE_STAGE_API_URL); the key is
-# the same stage key the ComputeSDK TTI benchmark uses — blbench rides that
-# run's organization.
+# with the workflow's API_URL default (vars.BOXLITE_STAGE_API_URL, unset —
+# both fall back to https://api.stage.boxlite.ai); the key is the same stage
+# key the ComputeSDK TTI benchmark uses — blbench rides that run's
+# organization.
 #
 # Shared-org contract: never set clean_start here (it wipes every box in the
-# org, including cloud E2E's and the TTI benchmark's). cleanup: delete removes
-# only this run's own blb- boxes, and the workflow sweeps blb- residue before
-# each round for anything a killed run left behind.
+# org, including cloud E2E's and the TTI benchmark's). cleanup: keep leaves
+# this run's fleet standing so the gate suite can read against it; the
+# workflow sweeps the blb- prefix before the round (crash residue from a
+# killed run) and after the round (this run's fleet).
 
 run:
   name: stage-daily
@@ -26,7 +28,7 @@ suites:
       concurrency_cap: 100
       target_boxes: 100
       verify: "count+ready"
-      cleanup: delete
+      cleanup: keep
 
   - name: link-api-gate
     enabled: true

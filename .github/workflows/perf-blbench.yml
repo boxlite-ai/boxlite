@@ -70,8 +70,8 @@ jobs:
           SUITE: ${{ inputs.suite }}
           # The same stage key the ComputeSDK TTI benchmark uses — blbench
           # rides that run's organization. The round config never sets
-          # clean_start (it wipes the whole org), and cleanup: delete removes
-          # only this run's own blb- boxes.
+          # clean_start (it wipes the whole org), and every blb- box this
+          # round builds is swept when the round ends.
           BOXLITE_API_KEY: ${{ secrets.BOXLITE_STAGE_API_KEY }}
         run: |
           [[ -n "$BOXLITE_API_KEY" ]] ||
@@ -85,6 +85,9 @@ jobs:
           else
             ./target/release/blbench daily --config "$config"
           fi
+          # cleanup: keep holds the fleet through the gate suite; the round is
+          # over, so sweep this run's boxes now.
+          ./target/release/blbench sweep --config "$config" --apply
 
       - name: Build the report
         if: always()

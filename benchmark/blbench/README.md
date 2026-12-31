@@ -223,13 +223,13 @@ debugging. Contracts:
 
 - **Shared-org safety.** The organization also holds cloud E2E and TTI boxes,
   so the round config never sets `clean_start` (it wipes every box in the
-  org). `cleanup: delete` removes only this run's own `blb-{run id}-…` boxes,
-  and reconcile counts by the same prefix. A run killed before its own
-  cleanup leaves residue in the org — each round starts with
-  `blbench sweep --config configs/stage-daily.yaml --apply`, which deletes
-  exactly the `blb-` boxes and refuses any wider prefix.
+  org). `cleanup: keep` leaves this run's fleet standing so the gate suite
+  can read against it, and reconcile counts by the `blb-{run id}-` prefix.
+  The workflow sweeps the `blb-` prefix before the round (residue from a run
+  killed before its own cleanup — its ledger dies with the worker) and after
+  the round (this run's fleet). The sweep refuses any prefix outside `blb-`.
 - **Config.** `configs/stage-daily.yaml`: the create ramp (10 → 20 boxes/s,
-  target 100, `cleanup: delete`) followed by the read-only `link-api-gate`.
+  target 100, `cleanup: keep`) followed by the read-only `link-api-gate`.
   The round's shape lives in the config file, never in code; edit it to
   change the round.
 - **Transport.** The startup line prints `API transport: HTTP/2` — the pooled
