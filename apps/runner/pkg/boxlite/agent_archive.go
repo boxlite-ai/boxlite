@@ -75,8 +75,11 @@ func (c *Client) rebindAgentBundle(data []byte) ([]byte, error) {
 		}
 	}
 	updated, err := c.rebindCheckpointVolumes(options)
-	if err != nil || !updated {
-		return data, err
+	if err != nil {
+		return nil, err
+	}
+	if !updated {
+		return data, nil
 	}
 	manifest["box_options"], _ = json.Marshal(options)
 	return json.Marshal(manifest)
