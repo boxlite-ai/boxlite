@@ -481,19 +481,6 @@ fn configured_box_reuses_disk_only_when_rootfs_initialized_is_explicitly_true() 
         (false, false, true)
     );
 
-    for status in [BoxStatus::Configured, BoxStatus::Stopped, BoxStatus::Failed] {
-        let mut app_restoring = BoxState::new();
-        app_restoring.status = status;
-        app_restoring.started_at = None;
-        app_restoring.rootfs_initialized = Some(true);
-        app_restoring.pending_app_restore = true;
-        assert_eq!(
-            BoxBuilder::resolve_init_flags(&app_restoring, true),
-            (false, false, false),
-            "uncommitted app restore in {status} must not reuse disk"
-        );
-    }
-
     // Also verify prepare_context checks disk existence for Configured + Some(true).
     let home = tempfile::tempdir().unwrap();
     let runtime = crate::runtime::rt_impl::RuntimeImpl::new_for_test(BoxliteOptions {
@@ -520,6 +507,18 @@ fn configured_box_reuses_disk_only_when_rootfs_initialized_is_explicitly_true() 
     state.status = BoxStatus::Configured;
     state.rootfs_initialized = Some(true);
     runtime.box_manager.add_box(&config, &state).unwrap();
+
+    let mut paused = state.clone();
+    paused.status = BoxStatus::Paused;
+    let err = BoxBuilder::new(Arc::clone(&runtime), config.clone(), paused, None)
+        .unwrap()
+        .prepare_context()
+        .err()
+        .expect("prepare_context must reject Paused restore fence");
+    assert!(
+        matches!(&err, BoxliteError::InvalidState(msg) if msg.contains("unresolved checkpoint restore")),
+        "unexpected error: {err:?}"
+    );
 
     let (_, ctx) = BoxBuilder::new(runtime, config, state, None)
         .unwrap()

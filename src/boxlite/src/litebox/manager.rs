@@ -275,23 +275,31 @@ impl BoxManager {
         self.store.set_container_id(id.as_str(), container_id)
     }
 
-    /// Atomically record app-snapshot restore launch metadata (`container_id`,
-    /// `rootfs_initialized = true`, and `resolved_image` when present) before
-    /// launching the detached restore shim.
+    /// Atomically fence an app-snapshot restore launch with `status = Paused`,
+    /// `pid`, `container_id`, `rootfs_initialized = true`, and `resolved_image`
+    /// (when present) before launching the detached restore shim.
     pub fn record_app_restore_launch(
         &self,
         id: &BoxID,
+        pid: u32,
         container_id: &crate::runtime::types::ContainerID,
         resolved_image: Option<&crate::images::ResolvedImage>,
     ) -> BoxliteResult<()> {
         self.store
-            .record_app_restore_launch(id.as_str(), container_id, resolved_image)
+            .record_app_restore_launch(id.as_str(), pid, container_id, resolved_image)
     }
 
-    /// Atomically reset app-snapshot restore launch metadata after confirmed
-    /// stop and disk removal ahead of cold-boot fallback.
-    pub fn clear_app_restore_launch(&self, id: &BoxID) -> BoxliteResult<()> {
-        self.store.clear_app_restore_launch(id.as_str())
+    /// Atomically release a confirmed-stopped app-snapshot restore fence
+    /// (`status = Failed`, `pid = None`) while keeping `container_id`,
+    /// `rootfs_initialized`, and `resolved_image` intact.
+    pub fn clear_app_restore_fence(&self, id: &BoxID) -> BoxliteResult<()> {
+        self.store.clear_app_restore_fence(id.as_str())
+    }
+
+    /// Normalize legacy rows carrying `$.pending_app_restore` in
+    /// `box_state.json`.
+    pub fn normalize_legacy_pending_app_restore(&self) -> BoxliteResult<()> {
+        self.store.normalize_legacy_pending_app_restore()
     }
 
     // ========================================================================

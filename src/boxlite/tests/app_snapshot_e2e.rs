@@ -1926,8 +1926,8 @@ mod kvm_e2e {
         let pr_rw_disk = pr_rw_box_dir.join("disks").join("disk.qcow2");
         let pr_rw_pid = pr_rw_box_dir.join("shim.pid");
         assert!(
-            !pr_rw_disk.exists(),
-            "failed writable PostRestore must remove COW disk {} before remove()",
+            pr_rw_disk.exists(),
+            "failed writable PostRestore must preserve COW disk {} until remove()",
             pr_rw_disk.display()
         );
         assert!(

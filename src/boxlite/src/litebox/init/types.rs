@@ -634,28 +634,9 @@ impl CleanupPayload {
                         state.rootfs_initialized = Some(true);
                     }
                 } else {
-                    // Only clear pre-launch restore provenance before a run has
-                    // committed `Running + started_at`. Post-save rollbacks keep
-                    // `started_at` and the persistent `disk.qcow2`, so wiping
-                    // `resolved_image` / `rootfs_initialized` would make the
-                    // next start reuse the disk without its image digest.
-                    if stopped
-                        && self.preserve_unstopped_vm_on_stop_failure
-                        && state.started_at.is_none()
-                    {
-                        state.container_id = None;
-                        state.rootfs_initialized = Some(false);
-                        state.resolved_image = None;
-                        self.resolved_image = None;
-                        self.rootfs_initialized = false;
-                    } else {
-                        state.record_resolved_image(self.resolved_image.take());
-                        if self.rootfs_initialized {
-                            state.rootfs_initialized = Some(true);
-                        }
-                    }
-                    if stopped {
-                        state.pending_app_restore = false;
+                    state.record_resolved_image(self.resolved_image.take());
+                    if self.rootfs_initialized {
+                        state.rootfs_initialized = Some(true);
                     }
                     state.mark_failed(reason);
                 }
@@ -783,6 +764,7 @@ impl CleanupPayload {
         let isolate_unstopped_vm =
             self.checkpoint_restore_spawned || self.preserve_unstopped_vm_on_stop_failure;
         let target_pid = self.target.as_ref().and_then(RollbackTarget::pid);
+        let expected_pid = target_pid.or(self.unstopped_pid);
         let (stopped, paused_pid) = if let Some(target) = self.target.take() {
             let vm_stopped = target
                 .finish_stop(final_stop)
@@ -791,19 +773,27 @@ impl CleanupPayload {
                 })
                 .is_ok();
             if isolate_unstopped_vm {
-                let live = self.layout.as_ref().and_then(|layout| {
-                    crate::util::PidFileReader::at(layout.pid_file_path()).live_shim()
-                });
-                if vm_stopped && live.is_none() {
-                    if self.verify_cgroup_empty_if_required() {
-                        (true, None)
-                    } else {
-                        (false, target_pid.or(self.unstopped_pid))
+                let shim_state = self
+                    .layout
+                    .as_ref()
+                    .map(|layout| {
+                        crate::util::PidFileReader::at(layout.pid_file_path())
+                            .inspect_for_pid(expected_pid)
+                    })
+                    .unwrap_or(crate::util::PausedShimState::Exited);
+                match shim_state {
+                    crate::util::PausedShimState::Exited if vm_stopped => {
+                        if self.verify_cgroup_empty_if_required() {
+                            (true, None)
+                        } else {
+                            (false, expected_pid)
+                        }
                     }
-                } else if let Some(live) = live {
-                    (false, Some(live.identity().pid))
-                } else {
-                    (false, target_pid.or(self.unstopped_pid))
+                    crate::util::PausedShimState::Live(record) => {
+                        (false, Some(record.identity().pid))
+                    }
+                    crate::util::PausedShimState::UnverifiedLive
+                    | crate::util::PausedShimState::Exited => (false, expected_pid),
                 }
             } else {
                 (vm_stopped, target_pid)
@@ -814,12 +804,18 @@ impl CleanupPayload {
                 .as_ref()
                 .map(|layout| crate::util::PidFileReader::at(layout.pid_file_path()))
             {
-                Some(reader) => match reader.live_shim() {
-                    Some(live) => (false, Some(live.identity().pid)),
-                    None if self.unstopped_pid.is_some() => (false, self.unstopped_pid),
-                    None if reader
-                        .read_shim()
-                        .is_ok_and(|record| record.identity().start_time.is_some()) =>
+                Some(reader) => match reader.inspect_for_pid(self.unstopped_pid) {
+                    crate::util::PausedShimState::Live(record) => {
+                        (false, Some(record.identity().pid))
+                    }
+                    crate::util::PausedShimState::UnverifiedLive => (false, self.unstopped_pid),
+                    crate::util::PausedShimState::Exited if self.unstopped_pid.is_some() => {
+                        (false, self.unstopped_pid)
+                    }
+                    crate::util::PausedShimState::Exited
+                        if reader
+                            .read_shim()
+                            .is_ok_and(|record| record.identity().start_time.is_some()) =>
                     {
                         if self.verify_cgroup_empty_if_required() {
                             (true, None)
@@ -827,7 +823,7 @@ impl CleanupPayload {
                             (false, None)
                         }
                     }
-                    None => (false, None),
+                    crate::util::PausedShimState::Exited => (false, None),
                 },
                 None => (false, self.unstopped_pid),
             }
@@ -839,13 +835,15 @@ impl CleanupPayload {
         let persisted = self.persist_failed_state(stopped, paused_pid);
 
         // Remove checkpoint artifacts and shim.pid only after DB persistence
-        // confirms Failed(pending=false, pid=None) and the shim is stopped.
-        if self.checkpoint_restore_spawned
+        // confirms Failed(pid=None) and the shim is stopped. App-snapshot
+        // restores keep their initialized `disk.qcow2` and shared template dir.
+        if isolate_unstopped_vm
             && stopped
             && persisted
             && let Some(layout) = &self.layout
         {
-            if let Err(error) = std::fs::remove_dir_all(layout.checkpoint_dir())
+            if self.checkpoint_restore_spawned
+                && let Err(error) = std::fs::remove_dir_all(layout.checkpoint_dir())
                 && error.kind() != std::io::ErrorKind::NotFound
             {
                 tracing::warn!(box_id = %self.box_id, %error, "failed to clean stopped restore");
@@ -2149,7 +2147,7 @@ mod tests {
         assert_eq!(persisted_corrupt.pid, Some(535353));
         assert_eq!(persisted_corrupt.container_id.as_ref(), Some(&restored_cid));
 
-        // (c) Confirmed stopped restore cleanup clears uncommitted container_id and marks Failed.
+        // (c) Confirmed stopped restore cleanup preserves container_id (cleared only on cold restart) and marks Failed.
         let (box_id_stopped, layout_stopped) = seed_box(&restored_cid);
         let mut guard_stopped = CleanupGuard::new(runtime.clone(), box_id_stopped.clone());
         guard_stopped.set_layout(layout_stopped);
@@ -2161,7 +2159,7 @@ mod tests {
 
         let persisted_stopped = runtime.box_manager.update_box(&box_id_stopped).unwrap();
         assert_eq!(persisted_stopped.status, BoxStatus::Failed);
-        assert_eq!(persisted_stopped.container_id, None);
+        assert_eq!(persisted_stopped.container_id.as_ref(), Some(&restored_cid));
     }
 
     #[tokio::test]
@@ -2183,7 +2181,7 @@ mod tests {
         })
         .expect("create runtime");
 
-        let seed = |cid: &ContainerID, img: &crate::images::ResolvedImage| {
+        let seed = |pid: u32, cid: &ContainerID, img: &crate::images::ResolvedImage| {
             let box_id = BoxIDMint::mint();
             let layout = runtime
                 .layout
@@ -2210,7 +2208,7 @@ mod tests {
                 .expect("seed box");
             runtime
                 .box_manager
-                .record_app_restore_launch(&box_id, cid, Some(img))
+                .record_app_restore_launch(&box_id, pid, cid, Some(img))
                 .expect("record restore launch");
             let (mut child, vm) =
                 crate::vmm::controller::stand_in_shim(&layout, &box_id, VmmKind::Native);
@@ -2231,9 +2229,9 @@ mod tests {
 
         // Case 1: Generic rollback (cancelling wait_for_guest_ready) with non-empty cgroup
         // must fail closed to Paused + Some(pid) and preserve launch metadata.
-        let (box_id_busy, layout_busy, vm_busy, pid_busy) = seed(&restored_cid, &img);
+        let (box_id_busy, layout_busy, vm_busy, pid_busy) = seed(10101, &restored_cid, &img);
         let mut guard_busy = CleanupGuard::new(runtime.clone(), box_id_busy.clone());
-        guard_busy.set_layout(layout_busy);
+        guard_busy.set_layout(layout_busy.clone());
         guard_busy.set_vm(vm_busy);
         guard_busy.mark_preserve_unstopped_vm_on_stop_failure();
         guard_busy.mark_require_cgroup_empty_on_stop();
@@ -2251,15 +2249,18 @@ mod tests {
             "generic rollback of jailed app restore must keep Paused when cgroup is not empty"
         );
         assert_eq!(state_busy.pid, Some(pid_busy));
-        assert!(state_busy.pending_app_restore);
         assert_eq!(state_busy.container_id.as_ref(), Some(&restored_cid));
         assert_eq!(state_busy.rootfs_initialized, Some(true));
         assert_eq!(state_busy.resolved_image.as_ref(), Some(&img));
+        assert!(layout_busy.pid_file_path().exists());
 
-        // Case 2: Generic rollback when cgroup verification succeeds allows Failed transition.
-        let (box_id_empty, layout_empty, vm_empty, pid_empty) = seed(&restored_cid, &img);
+        // Case 2: Generic rollback when cgroup verification succeeds transitions
+        // to Failed(pid=None), removes shim.pid, and preserves disk.qcow2 and provenance.
+        let (box_id_empty, layout_empty, vm_empty, pid_empty) = seed(20202, &restored_cid, &img);
+        let disk_empty = layout_empty.disk_path();
+        std::fs::write(&disk_empty, b"keep-disk").unwrap();
         let mut guard_empty = CleanupGuard::new(runtime.clone(), box_id_empty.clone());
-        guard_empty.set_layout(layout_empty);
+        guard_empty.set_layout(layout_empty.clone());
         guard_empty.set_vm(vm_empty);
         guard_empty.mark_preserve_unstopped_vm_on_stop_failure();
         guard_empty.mark_require_cgroup_empty_on_stop();
@@ -2270,9 +2271,11 @@ mod tests {
 
         let state_empty = runtime.box_manager.update_box(&box_id_empty).unwrap();
         assert_eq!(state_empty.status, BoxStatus::Failed);
-        assert!(!state_empty.pending_app_restore);
-        assert_eq!(state_empty.container_id, None);
-        assert_eq!(state_empty.rootfs_initialized, Some(false));
-        assert_eq!(state_empty.resolved_image, None);
+        assert_eq!(state_empty.pid, None);
+        assert_eq!(state_empty.container_id.as_ref(), Some(&restored_cid));
+        assert_eq!(state_empty.rootfs_initialized, Some(true));
+        assert_eq!(state_empty.resolved_image.as_ref(), Some(&img));
+        assert!(disk_empty.exists());
+        assert!(!layout_empty.pid_file_path().exists());
     }
 }
