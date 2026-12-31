@@ -270,20 +270,27 @@ Lighthouse simulates paint times separately.
 
 ## Create Box sizing
 
-New Box presents six named presets from 0.125 to 4 vCPU, retaining the existing
-1 vCPU / 1 GiB / 10 GiB default. Sub-core presets pair CPU and memory at 1:2 (0.125/0.25, 0.25/0.5, 0.5/1), with 10 GiB disk;
-the names identify configurations, not guaranteed workload suitability.
-Each card shows its effective organization-capped configuration and complete hourly
-estimate from the existing usage-price query. Adjusted cards are labelled before
-selection; unavailable rates are never presented as a free quote.
+New Box offers six presets from 0.125 to 4 vCPU. The default is 1 vCPU, 1 GiB
+of RAM and 10 GiB of disk. Sub-core presets pair CPU and memory at 1:2
+(0.125/0.25, 0.25/0.5, 0.5/1), with 10 GiB of disk.
+
+Preset names identify configurations and carry no workload guarantees.
+Each card shows the resources available under the organization's limits and the
+hourly estimate from the usage-price query when rates are available.
+A check mark identifies the selected size, and **Adjusted** indicates an organization limit.
 
 **Larger or custom box** opens the inline resource editor, scrolls it into view,
 and focuses CPU. It retains three-decimal CPU input. Its +/- controls move between 0.125, 0.25,
-0.5, 1, 2, 4, 8 and 16 vCPU, respecting a lower organization ceiling. CPU, memory
-and disk show separate estimated contributions, with the total beside Create Box.
-The fixed total includes a **Price breakdown** button that opens the CPU, memory
-and disk calculation above the footer, without scrolling through the form. The
-panel follows the current configuration and supports Escape to return to its trigger.
+0.5, 1, 2, 4, 8 and 16 vCPU, respecting a lower organization ceiling.
+
+Invalid names and custom CPU or memory values show guidance beside the affected
+field until corrected. At viewport heights
+of 480px or less, the whole dialog scrolls so the footer cannot cover the fields.
+
+The footer shows the total beside **Create Box** and keeps missing rates distinct from free usage.
+**Price breakdown** shows the estimated costs of CPU, memory and disk for the current
+configuration. Scroll the panel with the arrow keys and press Escape to return to the button.
+
 A valid Custom draft survives preset comparisons within the open dialog and is
 clamped to current limits when restored. Closing or changing organization clears
 that saved draft. Creation still uses the existing REST mutation and server validation.
@@ -786,13 +793,26 @@ resource ID (or key name for API keys), all drawn from the same list and sent as
 organization-wide, so filtering by a key name can combine events from different members' keys.
 Historical name-based Box deletes and failed stops stored the supplied Box name instead of the
 Box ID; exact Box ID searches omit those older records, which can still be found by searching
-their stored name in the organization Audit view. Changing the filter scope drops previous rows
-while the new query loads and closes any open event details; paging within the same scope keeps
-the current rows until the next page arrives. Changing the type clears its action and ID; the ID
-applies after typing pauses. The Box tab fixes the type and ID, so it offers only actions, and
-the Box's Refresh button reloads its events. Pages hold 25 events; the table scrolls inside the
-page so the pager stays in view, and a new page or filter returns it to the first row. Direct
-jumps past OpenSearch's 10,000-hit offset window are disabled until cursor pagination reaches
+their stored name in the organization Audit view.
+
+Changing filters closes event details and clears previous rows while the new query loads.
+Paging within the same scope keeps the current rows until the next page arrives.
+Changing the type clears its action and ID, and the ID applies after typing pauses.
+
+The Box tab fixes the type and ID. Filter by date range or action and use the Box's
+**Refresh** button to reload events. On narrow screens the date picker stacks
+quick ranges above the calendar and events appear as cards.
+
+**No matching events** describes an empty filtered result without fetching the full
+history. With no filters, an empty first page shows **No events for this Box**.
+If the initial request fails, use **Retry**.
+
+Press Escape in event details to return to **View details**. The pager follows the
+last row of a short Box history. Long lists scroll inside the page, and a new page
+or filter returns the list to the first row.
+
+Pages hold 25 events. Direct jumps past OpenSearch's 10,000-hit offset window
+are disabled until cursor pagination reaches
 the adjacent page. `start:mock` serves events of every shown type across several pages.
 
 ## ASCII action buttons
@@ -1677,7 +1697,7 @@ On phones, filters fill the row and use 16px input text in a 44px field. From 76
 
 Usage on Images and Domains wraps as needed. Private registries supports local filtering by host, prefix and username, with a clear action.
 
-Billing pagers retain Previous on a failed later page with unknown totals. Cached Images refresh failures identify the retained rows as previously loaded data. Unknown invoice statuses preserve the upstream text. Create Box pricing and validation scroll inside the body while header and action footer remain visible.
+Billing pagers retain Previous on a failed later page with unknown totals. Cached Images refresh failures identify the retained rows as previously loaded data. Unknown invoice statuses preserve the upstream text. See [Create Box sizing](#create-box-sizing) for pricing and short-screen behavior.
 
 ### Sign in to BoxLite
 
