@@ -7,6 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+cp-common.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 thiserror.workspace = true

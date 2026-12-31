@@ -248,7 +248,43 @@ impl<D: Dispatch> DispatchClient<D> {
             }
             _ => (&self.submit, self.cfg.timeout),
         };
-        self.request(msg, slot, budget).await
+        use cp_common::telemetry::client::CallResult;
+        // Dispatch is extensible. Only protocol method names can become labels.
+        const METHODS: &[&str] = &[
+            "Submit",
+            "PollRunner",
+            "QueryOperationProgress",
+            "ConfirmResult",
+            "CloseAttempt",
+            "ListInstances",
+            "ListUnconfirmedResults",
+            "Exec",
+            "RegisterRunner",
+            "ReportCapacityEvents",
+            "ReportImageDigest",
+        ];
+        let method = METHODS
+            .iter()
+            .copied()
+            .find(|name| *name == msg.name())
+            .unwrap_or("Unknown");
+        let call = self.cfg.metrics.rpc(method);
+        let reply = self.request(msg, slot, budget).await;
+        call.finish(match &reply {
+            Ok(_) => CallResult::Ok,
+            Err(e)
+                if e.kind() == io::ErrorKind::TimedOut
+                    || matches!(
+                        e.get_ref()
+                            .and_then(|e| e.downcast_ref::<client::RpcError>()),
+                        Some(client::RpcError::DeadlineExceeded)
+                    ) =>
+            {
+                CallResult::Timeout
+            }
+            Err(_) => CallResult::Error,
+        });
+        reply
     }
     async fn request(&self, msg: D, slot: &Semaphore, budget: Duration) -> io::Result<D::Reply> {
         let mut ctx = context::current();

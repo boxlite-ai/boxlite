@@ -84,6 +84,47 @@ Each SDK provider starts on its own shutdown worker before serving requests.
 Dropping its owner also requests final collection. Inspect
 `stats().failed_exports` for transport errors and rejected metric batches.
 
+### Client call metrics
+
+The native API and Runner create one `ClientMetrics` from the process meter.
+Clones and reconnects reuse its instruments.
+
+With no Runner endpoint the
+default handle records nothing. Trace sampling does not affect these counts.
+
+| Instrument | Labels | Recorded value |
+| --- | --- | --- |
+| `cp.rpc.client.calls` | method | Starts of typed dispatch calls, before the permit wait |
+| `cp.rpc.client.inflight` | method | Active calls, including waiters |
+| `cp.rpc.client.duration` | method, result | Milliseconds through reply, failure or cancellation |
+| `cp.db.calls` | system, operation | Starts at the boundaries below |
+| `cp.db.duration` | system, operation, result | Milliseconds per completed or cancelled call |
+
+Each duration contributes one sample with `ok`, `error`, `timeout`,
+`unknown` or `cancelled`. An interrupted write can have an unknown outcome.
+Cancellation describes the caller, even when a Valkey worker continues
+waiting for a reply.
+
+A pipeline with a server error keeps each command's
+reply and reports an error for the call.
+
+| System | Operation | Batch histogram and input unit |
+| --- | --- | --- |
+| valkey | pipeline, eval | `cp.db.valkey.batch_size` counts commands before permit acquisition, including one per EVAL |
+| postgresql | begin | Includes pool acquisition, with no batch sample |
+| postgresql | transaction | `cp.db.postgresql.batch_size` counts writer input rows after begin, before locks |
+| sqlite | transaction | `cp.db.sqlite.batch_size` counts journal jobs grouped by the writer |
+
+A Submit with ten items and a cancelled resend yields two starts, two
+duration samples and zero remaining active calls.
+
+A replay can submit the
+same PostgreSQL row twice. The transaction timer ends at commit or failure,
+before any readback. Input rows do not establish how many rows were inserted.
+
+Run `make cp-test CRATE=cp-integration-tests CP_TEST_ARGS="--test client_metrics"`
+to inspect these boundaries with loopback RPC, Valkey and OTLP peers.
+
 ### Queued signals
 
 Clones share an exporter queue. Begin a span with `start(stage,

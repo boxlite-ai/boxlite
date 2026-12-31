@@ -47,11 +47,13 @@ impl Clients {
             Default::default(),
         )
         .map_err(|_| io::Error::other("invalid Commerce configuration"))?;
+        let metrics = &cfg.settings.rpc.metrics;
         let db = Database::connect(&cfg.db, &Default::default())
             .await
-            .map_err(|_| io::Error::other("database unavailable"))?;
+            .map_err(|_| io::Error::other("database unavailable"))?
+            .with_metrics(metrics.clone());
         let cache = match Valkey::connect(&cfg.cache, &Default::default()).await {
-            Ok(cache) => Arc::new(cache),
+            Ok(cache) => Arc::new(cache.with_metrics(metrics.clone())),
             Err(_) => {
                 let _ = db.close().await;
                 return Err(io::Error::other("Valkey unavailable"));
@@ -90,7 +92,8 @@ pub async fn run() -> io::Result<()> {
     result
 }
 
-async fn serve(cfg: Config, telemetry: Telemetry) -> io::Result<()> {
+async fn serve(mut cfg: Config, telemetry: Telemetry) -> io::Result<()> {
+    cfg.settings.rpc.metrics = cp_common::telemetry::client::ClientMetrics::new(telemetry.meter());
     let mut clients = Clients::connect(&cfg).await?;
     clients.telemetry = Some(telemetry.clone());
     let (boxes, ingress) = match cfg.boxes(&clients) {

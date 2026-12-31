@@ -151,6 +151,9 @@ async fn run(telemetry: Option<cp_common::telemetry::Telemetry>) -> io::Result<(
         c.queue,
     );
     settings.host = c.host;
+    if let Some(t) = &telemetry {
+        settings.rpc.metrics = cp_common::telemetry::client::ClientMetrics::new(t.meter());
+    }
     let transport = cp_rpc::DispatchClient::authenticated(
         c.api,
         settings.rpc.clone(),
@@ -161,7 +164,11 @@ async fn run(telemetry: Option<cp_common::telemetry::Telemetry>) -> io::Result<(
         native::NativeControl::new(transport, &settings.environment, native::IDENTITY.into())?;
     control.telemetry = telemetry.clone();
     let api = Arc::new(control);
-    let heartbeat = Arc::new(RedisHeartbeat::connect(&required("RUNNER_REDIS_URL")?).await?);
+    let heartbeat = Arc::new(
+        RedisHeartbeat::connect(&required("RUNNER_REDIS_URL")?)
+            .await?
+            .with_metrics(settings.rpc.metrics.clone()),
+    );
     let sampler = Arc::new(LinuxSampler::new(
         c.data_dir.clone(),
         c.cgroup_parent.clone(),

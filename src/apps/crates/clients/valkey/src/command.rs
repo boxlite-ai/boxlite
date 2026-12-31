@@ -1,4 +1,5 @@
 use crate::{Error, Valkey, error::timed_out};
+use cp_common::telemetry::client::{CallResult, DatabaseCall};
 use cp_contracts::redis::slot;
 use redis::{Arg, Cmd, Value};
 
@@ -15,12 +16,22 @@ impl Valkey {
         if commands.is_empty() || commands.len() > self.config.max_commands {
             return Err(Error::InvalidCommand);
         }
-        let mut pipe = redis::Pipeline::with_capacity(commands.len());
+        let count = commands.len();
+        let mut pipe = redis::Pipeline::with_capacity(count);
         for command in commands {
             validate_command(&command, effect)?;
             pipe.add_command(command);
         }
-        self.send(pipe, effect).await
+        let call = self.metrics.database(DatabaseCall::Pipeline(count));
+        let reply = self.send(pipe, effect).await;
+        call.finish(match &reply {
+            Ok(values) if values.iter().any(|v| matches!(v, Value::ServerError(_))) => {
+                CallResult::Error
+            }
+            Ok(_) => CallResult::Ok,
+            Err(e) => failure(e),
+        });
+        reply
     }
 
     /// Use EVAL directly. The proxy can send EVALSHA and SCRIPT LOAD to different nodes.
@@ -32,13 +43,29 @@ impl Valkey {
             .arg(keys.len())
             .arg(keys)
             .arg(args);
-        let mut values = self.send(pipe, Effect::Write).await?;
-        // A Lua runtime error can occur after a partial mutation.
-        values
-            .pop()
-            .ok_or_else(|| Error::UnknownWrite(timed_out()))?
-            .extract_error()
-            .map_err(Error::UnknownWrite)
+        let call = self.metrics.database(DatabaseCall::Eval);
+        let result = self.send(pipe, Effect::Write).await.and_then(|mut values| {
+            // A Lua runtime error can occur after a partial mutation.
+            values
+                .pop()
+                .ok_or_else(|| Error::UnknownWrite(timed_out()))?
+                .extract_error()
+                .map_err(Error::UnknownWrite)
+        });
+        call.finish(match &result {
+            Ok(_) => CallResult::Ok,
+            Err(e) => failure(e),
+        });
+        result
+    }
+}
+
+fn failure(error: &Error) -> CallResult {
+    match error {
+        Error::Busy => CallResult::Timeout,
+        Error::RetryRead(e) if e.is_timeout() => CallResult::Timeout,
+        Error::UnknownWrite(_) => CallResult::Unknown,
+        _ => CallResult::Error,
     }
 }
 

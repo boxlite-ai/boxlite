@@ -10,6 +10,7 @@ use tokio::time::timeout;
 mod api;
 mod contract;
 mod delivery_limits;
+mod journal_metrics;
 mod metrics;
 mod prewarm;
 mod recovery;

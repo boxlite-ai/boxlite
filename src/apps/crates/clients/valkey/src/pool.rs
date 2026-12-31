@@ -1,4 +1,5 @@
 use crate::{Config, Effect, Error, error::timed_out};
+use cp_common::telemetry::client::ClientMetrics;
 use redis::{
     Client, Pipeline, Value,
     aio::{ConnectionManager, ConnectionManagerConfig},
@@ -42,6 +43,7 @@ impl Lane {
 }
 
 pub struct Valkey {
+    pub(super) metrics: ClientMetrics,
     client: Client,
     pub(super) config: Config,
     active: RwLock<Vec<Lane>>,
@@ -58,6 +60,11 @@ impl fmt::Debug for Valkey {
 }
 
 impl Valkey {
+    pub fn with_metrics(mut self, metrics: ClientMetrics) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
     pub async fn connect(url: &str, config: &Config) -> Result<Self, Error> {
         let config = *config;
         config.validate()?;
@@ -67,6 +74,7 @@ impl Valkey {
             lanes.push(Lane::open(&client, config).await?);
         }
         Ok(Self {
+            metrics: ClientMetrics::default(),
             client,
             config,
             active: RwLock::new(lanes),

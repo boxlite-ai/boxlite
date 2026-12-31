@@ -911,6 +911,7 @@ dependencies = [
 name = "cp-database"
 version = "0.17.3"
 dependencies = [
+ "cp-common",
  "sqlx",
  "thiserror 2.0.18",
  "tokio",
@@ -998,6 +999,7 @@ name = "cp-rpc"
 version = "0.17.3"
 dependencies = [
  "bytes",
+ "cp-common",
  "cp-contracts",
  "futures",
  "rcgen",
@@ -1073,6 +1075,7 @@ dependencies = [
 name = "cp-valkey"
 version = "0.17.3"
 dependencies = [
+ "cp-common",
  "cp-contracts",
  "redis",
  "thiserror 2.0.18",

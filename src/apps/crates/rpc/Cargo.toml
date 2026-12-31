@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+cp-common.workspace = true
 bytes.workspace = true
 cp-contracts.workspace = true
 futures.workspace = true
