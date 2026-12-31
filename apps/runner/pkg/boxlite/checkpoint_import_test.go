@@ -139,12 +139,12 @@ func TestMigrationAgentMount(t *testing.T) {
 			}
 		}
 	})
-	t.Run("ordinary checkpoint keeps separate mounts", func(t *testing.T) {
+	t.Run("ordinary checkpoint rebinds the split pair before validation", func(t *testing.T) {
 		rec := artifact
 		rec.SourceNativeID = ""
 		out, err := client.checkpointImportManifest(split, rec, env)
-		if err != nil || !bytes.Contains(out, []byte("["+codex+","+openCode+"]")) {
-			t.Fatalf("rewrote ordinary checkpoint mounts: %s, %v", out, err)
+		if err != nil || !bytes.Contains(out, []byte(`"host_path":"`+filepath.Join(client.testAgentRoot, agentTarget)+`"`)) || bytes.Contains(out, []byte(codexDir)) || bytes.Contains(out, []byte(openCodeDir)) {
+			t.Fatalf("expected destination Agent mount: %s, %v", out, err)
 		}
 	})
 	for name, input := range map[string][]byte{

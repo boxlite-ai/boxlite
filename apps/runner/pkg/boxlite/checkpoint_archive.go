@@ -229,14 +229,6 @@ func (c *Client) checkpointImportArchive(source *checkpoint.DownloadedArchive, e
 		if err := validateCheckpointImportMemory(data, source.Artifact); err != nil {
 			return nil, err
 		}
-		// Only migration exports retain the captured native ID and rebind
-		// through checkpointImportManifest instead.
-		if source.Artifact.SourceNativeID == "" {
-			var err error
-			if data, err = c.rebindAgentBundle(data); err != nil {
-				return nil, err
-			}
-		}
 		return c.checkpointImportManifest(data, source.Artifact, env)
 	})
 }
@@ -352,6 +344,8 @@ func (c *Client) checkpointImportManifest(data []byte, artifact checkpoint.Artif
 		if err := c.rebindMigrationAgents(options); err != nil {
 			return nil, err
 		}
+	} else if _, err := c.rebindCheckpointVolumes(options); err != nil {
+		return nil, err
 	}
 	if err := validateImportMounts(options["volumes"]); err != nil {
 		return nil, err

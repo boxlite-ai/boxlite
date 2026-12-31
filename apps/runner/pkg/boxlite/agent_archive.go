@@ -74,21 +74,30 @@ func (c *Client) rebindAgentBundle(data []byte) ([]byte, error) {
 			return nil, err
 		}
 	}
+	updated, err := c.rebindCheckpointVolumes(options)
+	if err != nil || !updated {
+		return data, err
+	}
+	manifest["box_options"], _ = json.Marshal(options)
+	return json.Marshal(manifest)
+}
+
+func (c *Client) rebindCheckpointVolumes(options map[string]json.RawMessage) (bool, error) {
 	var volumes []map[string]json.RawMessage
 	if raw := options["volumes"]; raw != nil {
 		if err := json.Unmarshal(raw, &volumes); err != nil {
-			return nil, err
+			return false, err
 		}
 	}
 	bundle := slices.ContainsFunc(volumes, isAgentBundle)
 	first, second := c.splitAgentLayout(volumes)
 	if !bundle && first < 0 {
-		return data, nil
+		return false, nil
 	}
 	if !bundle {
 		plan, err := c.prepareMigrationAgents()
 		if err != nil {
-			return nil, err
+			return false, err
 		}
 		host, _ := json.Marshal(plan.source)
 		shared := map[string]json.RawMessage{
@@ -101,10 +110,10 @@ func (c *Client) rebindAgentBundle(data []byte) ([]byte, error) {
 	} else {
 		plan, err := c.planAgentMounts(nil)
 		if err != nil {
-			return nil, err
+			return false, err
 		}
 		if plan.source == "" {
-			return nil, fmt.Errorf("restoring an Agent bundle requires a destination installation")
+			return false, fmt.Errorf("restoring an Agent bundle requires a destination installation")
 		}
 		for _, volume := range volumes {
 			if isAgentBundle(volume) {
@@ -113,6 +122,5 @@ func (c *Client) rebindAgentBundle(data []byte) ([]byte, error) {
 		}
 	}
 	options["volumes"], _ = json.Marshal(volumes)
-	manifest["box_options"], _ = json.Marshal(options)
-	return json.Marshal(manifest)
+	return true, nil
 }
