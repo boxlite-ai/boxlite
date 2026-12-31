@@ -3,6 +3,9 @@ use crate::store::operation::{Phase, Target};
 use serde_json::json;
 use uuid::Uuid;
 
+#[path = "../../../../crates/clients/database/tests/support/mod.rs"]
+mod support;
+
 type Test<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 async fn fixture() -> Test<(LifecycleStore, Operation, ExecutionResult)> {
@@ -116,6 +119,17 @@ async fn fresh_creation_skips_the_primary_read() -> Test {
     let (store, op, started) = fixture().await?;
     store.commit_creation(&op, &started).await?;
     // One connection sees every statement, including prepared statement reuse.
+    let locks: i64 = sqlx::query_scalar(
+        "SELECT coalesce(sum(generic_plans + custom_plans),0)::bigint
+         FROM pg_prepared_statements WHERE statement LIKE '%pg_advisory_xact_lock%'
+         AND statement NOT LIKE '%pg_prepared_statements%'",
+    )
+    .fetch_one(store.db.pool())
+    .await?;
+    assert_eq!(
+        locks, 0,
+        "Create must not execute an advisory lock statement"
+    );
     let reads = || {
         sqlx::query_scalar::<_, i64>(
             "SELECT coalesce(sum(generic_plans + custom_plans),0)::bigint
@@ -127,6 +141,139 @@ async fn fresh_creation_skips_the_primary_read() -> Test {
     assert_eq!(store.creation(&op).await?.unwrap().result, started);
     assert_eq!((fresh, reads().await?), (0, 1));
     store.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated CP_DATABASE_URL"]
+async fn creation_preserves_full_proof_and_optional_name() -> Test {
+    for name in [
+        None,
+        Some(json!(null)),
+        Some(json!("build-box")),
+        Some(json!(42)),
+    ] {
+        let (store, mut op, started) = fixture().await?;
+        op.body["metadata"] = json!({"labels":["build","test"],"nested":{"enabled":true}});
+        if let Some(name) = name {
+            op.body["name"] = name;
+        }
+        assert!(store.commit_creation(&op, &started).await?.is_none());
+        let saved_name: Option<String> =
+            sqlx::query_scalar("SELECT name FROM box_lifecycle WHERE box_id=$1")
+                .bind(&op.box_id)
+                .fetch_one(store.db.pool())
+                .await?;
+        assert_eq!(saved_name.as_deref(), op.body["name"].as_str());
+        let saved = store.creation(&op).await?.unwrap();
+        assert_eq!(saved.result, started);
+        assert_eq!(saved.response(), &op.body);
+        assert!(saved.matches(&op)?);
+        assert_eq!(saved.recovery().status, 201);
+        let replay = store.commit_creation(&op, &started).await?.unwrap();
+        assert_eq!(replay.result, started);
+        assert_eq!(replay.response(), &op.body);
+        op.body["metadata"] = json!({"different":true});
+        assert!(store.commit_creation(&op, &started).await.is_err());
+        store.close().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated CP_DATABASE_URL"]
+async fn failed_creation_preserves_its_null_body_for_replay() -> Test {
+    let (store, mut op, mut result) = fixture().await?;
+    op.body = Value::Null;
+    result.outcome = ExecutionOutcome::Failed as i32;
+    result.error_code = "startup_failed".into();
+    result.instance_id.clear();
+    for _ in 0..2 {
+        let saved = store.commit_creation(&op, &result).await?.unwrap();
+        assert_eq!(saved.result, result);
+        assert_eq!(saved.response(), &Value::Null);
+        assert_eq!(saved.recovery().status, 503);
+    }
+    store.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated CP_DATABASE_URL"]
+async fn admitted_creation_survives_a_disconnected_waiter() -> Test {
+    let (store, mut op, started) = fixture().await?;
+    op.body["name"] = json!("disconnected-box");
+    op.body["metadata"] = json!({"labels":["retained"]});
+    let held = store.db.pool().acquire().await?;
+    {
+        let mut pending = Box::pin(store.commit_creation(&op, &started));
+        assert!(futures::poll!(&mut pending).is_pending());
+    }
+    drop(held);
+    store.close().await;
+    let saved = store.creation(&op).await?.unwrap();
+    assert_eq!(saved.result, started);
+    assert_eq!(saved.response(), &op.body);
+    assert_eq!(saved.recovery().status, 201);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated CP_DATABASE_URL"]
+async fn lost_creation_commit_ack_recovers_the_full_proof() -> Test {
+    recover_creation(false).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated CP_DATABASE_URL"]
+async fn stalled_creation_reply_frees_the_only_connection_for_recovery() -> Test {
+    tokio::time::timeout(std::time::Duration::from_secs(10), recover_creation(true)).await?
+}
+
+async fn recover_creation(stall: bool) -> Test {
+    use std::{net::SocketAddr, time::Duration};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let (store, mut op, started) = fixture().await?;
+    store.close().await;
+    store.db.close().await?;
+    op.body["name"] = json!("recovered-box");
+    op.body["metadata"] = json!({"labels":["retained"]});
+    let mut url = support::local_url();
+    let primary = SocketAddr::from(([127, 0, 0, 1], url.port().unwrap()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    url.set_port(Some(listener.local_addr()?.port())).unwrap();
+    url.set_query(Some("sslmode=disable"));
+    let fault = tokio::spawn(async move {
+        if stall {
+            // Keep the client socket open without sending ReadyForQuery.
+            let (mut client, _) = listener.accept().await?;
+            assert!(support::forward_until_commit(&mut client, primary, b"INSERT ").await?);
+            tokio::io::copy(&mut client, &mut tokio::io::sink()).await?;
+        } else {
+            support::drop_commit_ack(&listener, primary, b"INSERT ").await?;
+        }
+        let (mut downstream, _) = listener.accept().await?;
+        let mut upstream = TcpStream::connect(primary).await?;
+        tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await
+    });
+    let db = Database::connect(
+        url.as_str(),
+        &cp_database::Config {
+            max_connections: 1,
+            statement_timeout: Duration::from_secs(1),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let store = LifecycleStore::primary(db, "local".into(), 8)?;
+    let saved = store.commit_creation(&op, &started).await?.unwrap();
+    assert_eq!(saved.result, started);
+    assert_eq!(saved.response(), &op.body);
+    assert_eq!(saved.recovery().status, 201);
+    store.close().await;
+    store.db.close().await?;
+    tokio::time::timeout(Duration::from_secs(5), fault).await???;
     Ok(())
 }
 
@@ -206,6 +353,91 @@ async fn fresh_creation_warms_only_an_empty_generation() -> Test {
 
 #[tokio::test]
 #[ignore = "requires isolated CP_DATABASE_URL"]
+async fn concurrent_writers_recover_the_same_creation() -> Test {
+    let (store, mut op, started) = fixture().await?;
+    let other = Database::connect(&std::env::var("CP_DATABASE_URL")?, &Default::default()).await?;
+    let peer = LifecycleStore::primary(other, "local".into(), 8)?;
+    op.body["name"] = json!("concurrent-box");
+    op.body["metadata"] = json!({"labels":["original"]});
+    let (first, second) = tokio::try_join!(
+        store.commit_creation(&op, &started),
+        peer.commit_creation(&op, &started),
+    )?;
+    assert_eq!(
+        usize::from(first.is_none()) + usize::from(second.is_none()),
+        1
+    );
+    let saved = first.or(second).unwrap();
+    assert_eq!(saved.result, started);
+    assert_eq!(saved.response(), &op.body);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM box_lifecycle WHERE org_id=$1::text::uuid AND operation_id=$2",
+    )
+    .bind(&op.org)
+    .bind(&op.id)
+    .fetch_one(store.db.pool())
+    .await?;
+    assert_eq!(count, 1);
+    store.close().await;
+    peer.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated CP_DATABASE_URL"]
+async fn box_id_collision_cannot_replay_another_operation() -> Test {
+    let (store, op, started) = fixture().await?;
+    store.commit_creation(&op, &started).await?;
+    let mut other = op.clone();
+    other.id = "another-create".into();
+    other.body["name"] = json!("collision");
+    let mut result = started.clone();
+    result.operation_id = other.id.clone();
+    result.result_id = "collision".into();
+    assert_eq!(
+        store
+            .commit_creation(&other, &result)
+            .await
+            .err()
+            .unwrap()
+            .status,
+        422
+    );
+    assert!(store.creation(&other).await?.is_none());
+    let original = store.creation(&op).await?.unwrap();
+    assert_eq!(original.result, started);
+    assert_eq!(original.response(), &op.body);
+    store.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated CP_DATABASE_URL"]
+async fn constraint_failure_does_not_discard_a_healthy_creation() -> Test {
+    let (store, op, started) = fixture().await?;
+    let mut invalid = op.clone();
+    invalid.id.clear();
+    invalid.box_id = Uuid::new_v4().simple().to_string()[..12].to_string();
+    invalid.body["box_id"] = json!(invalid.box_id);
+    let mut result = started.clone();
+    result.operation_id.clear();
+    result.box_id = invalid.box_id.clone();
+    let (failed, healthy) = tokio::join!(
+        store.commit_creation(&invalid, &result),
+        store.commit_creation(&op, &started),
+    );
+    assert_eq!(failed.err().unwrap().status, 503);
+    assert!(healthy?.is_none());
+    let saved = store.creation(&op).await?.unwrap();
+    assert_eq!(saved.result, started);
+    assert_eq!(saved.response(), &op.body);
+    assert!(store.creation(&invalid).await?.is_none());
+    store.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated CP_DATABASE_URL"]
 async fn late_stop_cannot_change_the_committed_create_reply() -> Test {
     let (store, op, started) = fixture().await?;
     store.commit_creation(&op, &started).await?;
@@ -213,6 +445,25 @@ async fn late_stop_cannot_change_the_committed_create_reply() -> Test {
     store.intend(&stop).await?;
     assert!(store.has_intent(&stop).await?);
     assert_eq!(store.creation(&op).await?.unwrap().recovery().status, 201);
+    let mut stop = stop;
+    let owner = store.read(&op.org, &op.box_id).await?.unwrap();
+    stop.runner = owner.runner;
+    stop.instance = owner.instance;
+    stop.epoch = owner.epoch;
+    stop.body["status"] = json!("stopped");
+    let mut stopped = started.clone();
+    stopped.operation_id = stop.id.clone();
+    stopped.result_id = "stopped".into();
+    stopped.box_op_seq = stop.box_op_seq;
+    store.commit_change(&stop, &stopped).await?;
+    assert_eq!(
+        store.read(&op.org, &op.box_id).await?.unwrap().state,
+        "STOPPED"
+    );
+    let saved = store.commit_creation(&op, &started).await?.unwrap();
+    assert_eq!(saved.result, started);
+    assert_eq!(saved.response(), &op.body);
+    assert_eq!(saved.recovery().status, 201);
     store.close().await;
     Ok(())
 }
@@ -237,7 +488,7 @@ async fn old_rows_still_recover_from_intents() -> Test {
 
 #[tokio::test]
 #[ignore = "requires isolated CP_DATABASE_URL"]
-async fn early_delete_is_decided_at_commit_even_if_cancelled() -> Test {
+async fn visible_delete_is_saved_by_creation_even_if_cancelled_later() -> Test {
     for before_commit in [false, true] {
         let (store, op, started) = fixture().await?;
         let delete = follow(&op, Action::Delete);
@@ -281,23 +532,35 @@ async fn orphan_checks_live_claims_after_an_early_stop() -> Test {
 
 #[tokio::test]
 #[ignore = "requires isolated CP_DATABASE_URL"]
-async fn early_stop_waits_for_the_create_lock() -> Test {
-    let (store, op, _) = fixture().await?;
+async fn early_intent_lock_blocks_stop_but_not_creation() -> Test {
+    let (store, op, started) = fixture().await?;
     let stop = follow(&op, Action::Stop);
     let other = Database::connect(&std::env::var("CP_DATABASE_URL")?, &Default::default()).await?;
+    let intents = LifecycleStore::primary(other.clone(), "local".into(), 8)?;
     let mut tx = other.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
         .bind(format!("{}:{}", op.org, op.box_id))
         .execute(&mut *tx)
         .await?;
-    let mut write = std::pin::pin!(store.intend(&stop));
+    let mut write = std::pin::pin!(intents.intend(&stop));
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(150), &mut write)
             .await
             .is_err()
     );
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            store.commit_creation(&op, &started),
+        )
+        .await??
+        .is_none()
+    );
     tx.rollback().await?;
     write.await?;
+    assert_eq!(store.creation(&op).await?.unwrap().recovery().status, 201);
+    intents.close().await;
+    other.close().await?;
     store.close().await;
     Ok(())
 }

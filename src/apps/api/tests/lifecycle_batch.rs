@@ -127,7 +127,9 @@ async fn one_transaction_for_backlog_and_readback_only_for_conflicts() {
     .unwrap();
     let org = Uuid::new_v4().to_string();
     let stable_id = id();
-    let old = Request::new(&org, "existing", &stable_id);
+    let mut old = Request::new(&org, "existing", &stable_id);
+    old.2["name"] = json!("original-box");
+    old.2["metadata"] = json!({"labels":["original"],"nested":{"enabled":true}});
     // A single result never waits for the ten-second batch budget.
     assert_eq!(
         timeout(Duration::from_secs(2), old.send(&writer))
@@ -149,14 +151,30 @@ async fn one_transaction_for_backlog_and_readback_only_for_conflicts() {
     assert_eq!(replay.unwrap(), old.2);
     assert_eq!(mismatch.unwrap_err().code, "idempotency_request_mismatch");
     assert_eq!(transactions(&db, &org).await, 2);
+    let names: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT operation_id,name FROM box_lifecycle WHERE org_id=$1::text::uuid ORDER BY operation_id")
+            .bind(&org)
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        names,
+        vec![
+            ("a".into(), None),
+            ("b".into(), None),
+            ("existing".into(), Some("original-box".into())),
+        ]
+    );
 
-    // A primary-key failure is not an operation replay. Its healthy neighbour survives.
+    // A Box ID collision is not a replay. Its healthy neighbour still commits.
     let bad = Request::new(&org, "wrong", &stable_id);
     let good = Request::new(&org, "good", &id());
     let (failed, success) = tokio::join!(biased;bad.send(&writer),good.send(&writer));
-    assert!(failed.is_err());
+    assert_eq!(failed.unwrap_err().status, 422);
     assert_eq!(success.unwrap(), good.2);
     assert!(lookup(&db, &bad.0).await.unwrap().is_none());
+    assert_eq!(lookup(&db, &old.0).await.unwrap(), Some(old.2.clone()));
+    assert_eq!(transactions(&db, &org).await, 3);
 
     let last = Request::new(&org, "last", &id());
     let another = writer.clone();
@@ -215,7 +233,9 @@ async fn lost_batch_ack_reconnects_and_verifies_each_primary_result() {
         ..Default::default()
     };
     let fault = tokio::spawn(async move {
-        support::drop_commit_ack(&listener, primary).await.unwrap();
+        support::drop_commit_ack(&listener, primary, b"INSERT ")
+            .await
+            .unwrap();
         let (mut downstream, _) = listener.accept().await.unwrap();
         let mut upstream = TcpStream::connect(primary).await.unwrap();
         tokio::io::copy_bidirectional(&mut downstream, &mut upstream)

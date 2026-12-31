@@ -258,7 +258,7 @@ impl LifecycleStore {
             UNAVAILABLE
         })?;
         // A missing owner lets Stop/Delete claim sequence number 2 before Create.
-        // Use the writer's lock for both the claim and its cancellation.
+        // Serialize early claims and cancellations with each other, not Create.
         // READ COMMITTED gives the next statement a fresh snapshot after waiting.
         if op.box_op_seq == 2
             && op.instance.is_empty()
