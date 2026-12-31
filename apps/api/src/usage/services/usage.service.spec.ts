@@ -7,6 +7,7 @@ import { EVENT_LISTENER_METADATA } from '@nestjs/event-emitter/dist/constants'
 import { FindOperator, IsNull } from 'typeorm'
 import { BoxEvents } from '../../box/constants/box-events.constants'
 import { Box } from '../../box/entities/box.entity'
+import { BoxCreationAdmission } from '../../box/enums/box-creation-admission.enum'
 import { BoxDesiredState } from '../../box/enums/box-desired-state.enum'
 import { BoxState } from '../../box/enums/box-state.enum'
 import { BoxCreatedEvent } from '../../box/events/box-create.event'
@@ -636,5 +637,102 @@ describe('UsageService lease lifecycle', () => {
     expect(usageExportOutboxService.enqueue).toHaveBeenCalledTimes(1)
     expect(committed).toBe(false)
     expect(lease.release).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('UsageService reconciliation from ERROR', () => {
+  const makeInsertBuilder = () => {
+    const execute = jest.fn().mockResolvedValue(undefined)
+    const onConflict = jest.fn().mockReturnValue({ execute })
+    const values = jest.fn().mockReturnValue({ onConflict })
+    const into = jest.fn().mockReturnValue({ values })
+    const insert = jest.fn().mockReturnValue({ into })
+    return { builder: { insert }, insert, into, values, onConflict, execute }
+  }
+
+  it('reopens disk-only billing idempotently on ERROR -> STOPPED when the live row is admitted and not destroyed', async () => {
+    const { service, boxRepository, usagePeriodRepository } = makeService()
+    const qb = makeInsertBuilder()
+    usagePeriodRepository.createQueryBuilder.mockReturnValue(qb.builder)
+    const live = {
+      ...box,
+      state: BoxState.STOPPED,
+      desiredState: BoxDesiredState.STOPPED,
+      creationAdmission: BoxCreationAdmission.ADMITTED,
+    } as Box
+    boxRepository.findOne.mockResolvedValue(live)
+
+    await service.handleBoxStateUpdate(new BoxStateUpdatedEvent(live, BoxState.ERROR, BoxState.STOPPED))
+    await service.handleBoxStateUpdate(new BoxStateUpdatedEvent(live, BoxState.ERROR, BoxState.STOPPED))
+
+    expect(boxRepository.findOne).toHaveBeenCalledWith({ where: { id: box.id } })
+    expect(usagePeriodRepository.save).not.toHaveBeenCalled()
+    expect(qb.values).toHaveBeenCalledWith(expect.objectContaining({ boxId: box.id, cpu: 0, gpu: 0, mem: 0, disk: 10 }))
+    expect(qb.onConflict).toHaveBeenCalledWith('("boxId") WHERE "endAt" IS NULL DO NOTHING')
+    expect(qb.execute).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([
+    ['DESTROYED state', { state: BoxState.DESTROYED, desiredState: BoxDesiredState.DESTROYED }],
+    ['DESTROYED desiredState', { state: BoxState.STOPPED, desiredState: BoxDesiredState.DESTROYED }],
+    ['STARTED state', { state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED }],
+    [
+      'PENDING admission',
+      {
+        state: BoxState.STOPPED,
+        desiredState: BoxDesiredState.STOPPED,
+        creationAdmission: BoxCreationAdmission.PENDING,
+      },
+    ],
+  ])('opens zero disk usage periods on ERROR -> STOPPED when live row has %s', async (_label, liveOverrides) => {
+    const { service, boxRepository, usagePeriodRepository } = makeService()
+    const qb = makeInsertBuilder()
+    usagePeriodRepository.createQueryBuilder.mockReturnValue(qb.builder)
+    boxRepository.findOne.mockResolvedValue({
+      ...box,
+      creationAdmission: BoxCreationAdmission.ADMITTED,
+      ...liveOverrides,
+    })
+
+    await service.handleBoxStateUpdate(new BoxStateUpdatedEvent(box, BoxState.ERROR, BoxState.STOPPED))
+
+    expect(qb.execute).not.toHaveBeenCalled()
+    expect(usagePeriodRepository.save).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['DESTROYED state', { state: BoxState.DESTROYED, desiredState: BoxDesiredState.DESTROYED }],
+    ['DESTROYED desiredState', { state: BoxState.STARTED, desiredState: BoxDesiredState.DESTROYED }],
+    ['STOPPED state', { state: BoxState.STOPPED, desiredState: BoxDesiredState.STOPPED }],
+    ['missing row', null],
+  ])('opens zero compute usage periods on ERROR -> STARTED when live row is %s', async (_label, liveOverrides) => {
+    const { service, boxRepository, usagePeriodRepository } = makeService()
+    boxRepository.findOne.mockResolvedValue(
+      liveOverrides === null ? null : { ...box, creationAdmission: BoxCreationAdmission.ADMITTED, ...liveOverrides },
+    )
+    const admittedSnapshot = { ...box, creationAdmission: BoxCreationAdmission.ADMITTED } as Box
+
+    await service.handleBoxStateUpdate(new BoxStateUpdatedEvent(admittedSnapshot, BoxState.ERROR, BoxState.STARTED))
+
+    expect(boxRepository.findOne).toHaveBeenCalledWith({ where: { id: box.id } })
+    expect(usagePeriodRepository.save).not.toHaveBeenCalled()
+  })
+
+  it('reopens compute billing on ERROR -> STARTED when the live row is admitted, STARTED, and not destroyed', async () => {
+    const { service, boxRepository, usagePeriodRepository } = makeService()
+    const live = {
+      ...box,
+      state: BoxState.STARTED,
+      desiredState: BoxDesiredState.STARTED,
+      creationAdmission: BoxCreationAdmission.ADMITTED,
+    } as Box
+    boxRepository.findOne.mockResolvedValue(live)
+
+    await service.handleBoxStateUpdate(new BoxStateUpdatedEvent(live, BoxState.ERROR, BoxState.STARTED))
+
+    expect(boxRepository.findOne).toHaveBeenCalledWith({ where: { id: box.id } })
+    expect(usagePeriodRepository.save).toHaveBeenCalledWith(
+      expect.objectContaining({ boxId: box.id, cpu: 2, gpu: 1, mem: 4, disk: 10, endAt: null }),
+    )
   })
 })

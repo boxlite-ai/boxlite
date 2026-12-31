@@ -55,10 +55,12 @@ fmt\:check\:all:
 fmt\:rust:
 	@echo "🔧 Formatting Rust code..."
 	@cargo fmt --all
+	@cd benchmark/blbench && cargo fmt --all
 
 fmt\:check\:rust:
 	@echo "🔍 Checking Rust formatting..."
 	@cargo fmt --all -- --check
+	@cd benchmark/blbench && cargo fmt --all -- --check
 
 fmt\:python: _ensure-python-deps
 	@echo "🔧 Formatting Python SDK..."
@@ -275,3 +277,4 @@ clippy: _ensure-python-deps
 	else \
 		BOXLITE_DEPS_STUB=1 cargo clippy --workspace --all-targets --all-features -- -D warnings; \
 	fi
+	@cd benchmark/blbench && cargo clippy --all-targets -- -D warnings

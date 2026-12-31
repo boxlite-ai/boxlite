@@ -49,6 +49,10 @@ import (
 // empty, so a large frame body does arrive as a single Read.
 const maxFrameBytes = 65549
 
+// maxOneTimeBurstBytes aligns with JS Number.MAX_SAFE_INTEGER (2^53 - 1),
+// which fits in int64 and stays exact across JSON/SDK/REST boundaries.
+const maxOneTimeBurstBytes int64 = (1 << 53) - 1
+
 // ---------------------------------------------------------------------------
 // configuration
 // ---------------------------------------------------------------------------
@@ -80,7 +84,19 @@ func (t *TokenBucketConfig) refillNs() int64 { return t.RefillTimeMs * int64(tim
 func (t *TokenBucketConfig) bytesPerSec() int64 { return t.Size * 1000 / t.RefillTimeMs }
 
 func (t *TokenBucketConfig) validate(dir string) error {
-	if t.unlimited() {
+	if t == nil {
+		return nil
+	}
+	if t.OneTimeBurst < 0 {
+		return fmt.Errorf("rate_limit.%s.one_time_burst must not be negative (got %d)", dir, t.OneTimeBurst)
+	}
+	if t.OneTimeBurst > maxOneTimeBurstBytes {
+		return fmt.Errorf("rate_limit.%s.one_time_burst must be at most %d (got %d)", dir, maxOneTimeBurstBytes, t.OneTimeBurst)
+	}
+	if t.Size == 0 {
+		if t.OneTimeBurst > 0 {
+			return fmt.Errorf("rate_limit.%s.one_time_burst requires a positive size (got %d)", dir, t.OneTimeBurst)
+		}
 		return nil
 	}
 	if t.Size < 0 {
@@ -98,9 +114,6 @@ func (t *TokenBucketConfig) validate(dir string) error {
 	// Guards bytesPerSec and the refill arithmetic below.
 	if t.Size > (1<<62)/1000 {
 		return fmt.Errorf("rate_limit.%s.size is too large (got %d)", dir, t.Size)
-	}
-	if t.OneTimeBurst < 0 {
-		return fmt.Errorf("rate_limit.%s.one_time_burst must not be negative (got %d)", dir, t.OneTimeBurst)
 	}
 	return nil
 }
@@ -164,13 +177,20 @@ func mulDiv(a, b, d int64) (int64, bool) {
 	return int64(q), true
 }
 
-func newTokenBucket(cfg *TokenBucketConfig, now func() time.Time) *tokenBucket {
+// newTokenBucket constructs a token bucket with capacity floored at
+// minCapacity (clamped to at least 1). Byte bandwidth buckets pass
+// maxFrameBytes (65,549) so a maximum-size frame cannot starve; discrete
+// limiters such as CPS buckets pass 1.
+func newTokenBucket(cfg *TokenBucketConfig, minCapacity int64, now func() time.Time) *tokenBucket {
 	if now == nil {
 		now = time.Now
 	}
+	if minCapacity < 1 {
+		minCapacity = 1
+	}
 	capacity := cfg.Size
-	if capacity < maxFrameBytes {
-		capacity = maxFrameBytes
+	if capacity < minCapacity {
+		capacity = minCapacity
 	}
 	return &tokenBucket{
 		bytesPerRefill: cfg.Size,
@@ -352,10 +372,13 @@ func (f *framer) decodeLen() int {
 // counters
 // ---------------------------------------------------------------------------
 
-// shaperStats stays internal to the bridge for now. The live stats path (GET
-// /stats over the control socket) is gvproxy's own handler, which controlMux
-// passes through unchanged, and the FFI stats path has no callers on the Rust
-// side. Surfacing these belongs with that plumbing, not here.
+// shaperStats holds cumulative per-box shaping counters updated atomically on
+// the guest link data plane and read by GET /stats and gvproxy_get_stats.
+//
+// TxThrottledNs and RxThrottledNs record estimated throttle wait time in
+// nanoseconds computed from the token-bucket deficit at each throttle event
+// (not actual wall-clock sleep duration, which may end earlier on deadline or
+// connection close).
 type shaperStats struct {
 	txThrottledEvents atomic.Int64
 	txThrottledNs     atomic.Int64
@@ -366,14 +389,16 @@ type shaperStats struct {
 	rxDeliveredBytes  atomic.Int64
 }
 
+// shaperSnapshot is the JSON-serialized form emitted under the "Shaper" key of
+// GET /stats and gvproxy_get_stats.
 type shaperSnapshot struct {
-	TxThrottledEvents int64
-	TxThrottledNs     int64
-	RxThrottledEvents int64
-	RxThrottledNs     int64
-	RxDroppedFrames   int64
-	RxDroppedBytes    int64
-	RxDeliveredBytes  int64
+	TxThrottledEvents int64 `json:"TxThrottledEvents"`
+	TxThrottledNs     int64 `json:"TxThrottledNs"`
+	RxThrottledEvents int64 `json:"RxThrottledEvents"`
+	RxThrottledNs     int64 `json:"RxThrottledNs"`
+	RxDroppedFrames   int64 `json:"RxDroppedFrames"`
+	RxDroppedBytes    int64 `json:"RxDroppedBytes"`
+	RxDeliveredBytes  int64 `json:"RxDeliveredBytes"`
 }
 
 func (s *shaperStats) snapshot() shaperSnapshot {
@@ -429,7 +454,7 @@ type shapedConn struct {
 
 	stop      chan struct{} // closed once by Close; every wait in the shaper selects on it
 	closeOnce sync.Once
-	stats     shaperStats
+	stats     *shaperStats
 }
 
 // wrapConn is the single place a connection becomes shaped; main.go and the test
@@ -438,24 +463,36 @@ type shapedConn struct {
 // An unlimited configuration returns the connection untouched, so a box with no
 // limit pays nothing, not even an interface indirection.
 func wrapConn(conn net.Conn, prefixLen int, cfg *RateLimitConfig) net.Conn {
+	return wrapConnWithStats(conn, prefixLen, cfg, nil)
+}
+
+func wrapConnWithStats(conn net.Conn, prefixLen int, cfg *RateLimitConfig, stats *shaperStats) net.Conn {
 	if cfg.unlimited() {
 		return conn
 	}
-	return newShapedConn(conn, prefixLen, cfg, nil)
+	return newShapedConnWithStats(conn, prefixLen, cfg, nil, stats)
 }
 
 func newShapedConn(conn net.Conn, prefixLen int, cfg *RateLimitConfig, now func() time.Time) *shapedConn {
+	return newShapedConnWithStats(conn, prefixLen, cfg, now, nil)
+}
+
+func newShapedConnWithStats(conn net.Conn, prefixLen int, cfg *RateLimitConfig, now func() time.Time, stats *shaperStats) *shapedConn {
+	if stats == nil {
+		stats = new(shaperStats)
+	}
 	c := &shapedConn{
 		Conn:                conn,
 		framer:              framer{prefixLen: prefixLen},
 		stop:                make(chan struct{}),
 		readDeadlineChanged: make(chan struct{}),
+		stats:               stats,
 	}
 	if !cfg.TX.unlimited() {
-		c.txTokenBucket = newTokenBucket(cfg.TX, now)
+		c.txTokenBucket = newTokenBucket(cfg.TX, maxFrameBytes, now)
 	}
 	if !cfg.RX.unlimited() {
-		c.rxTokenBucket = newTokenBucket(cfg.RX, now)
+		c.rxTokenBucket = newTokenBucket(cfg.RX, maxFrameBytes, now)
 		queueBytes, queueFrames := queueBounds(cfg.RX)
 		c.maxQueueBytes = queueBytes
 		c.queue = make(chan queuedFrame, queueFrames)
@@ -890,10 +927,7 @@ func (c *shapedConn) Close() error {
 		close(c.stop)
 		err = c.Conn.Close()
 
-		// The only reader of these counters. There is no path from here to the
-		// control socket's /stats (gvproxy's own handler, passed through by
-		// controlMux), so without this line an RX queue overflow would leave no
-		// trace anywhere.
+		// Log final cumulative counters at close in addition to /stats polling.
 		s := c.stats.snapshot()
 		logrus.WithFields(logrus.Fields{
 			"tx_throttled_events": s.TxThrottledEvents,

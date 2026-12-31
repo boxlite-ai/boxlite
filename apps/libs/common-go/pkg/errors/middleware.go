@@ -72,13 +72,21 @@ func NewErrorMiddleware(defaultErrorHandler func(ctx *gin.Context, err error) Er
 			slog.Error("Internal Server Error",
 				"path", ctx.Request.URL.Path,
 				"method", ctx.Request.Method,
+				"code", body.Code,
+				"box_id", body.BoxID,
 				"error", body.Message,
 			)
 		} else {
-			slog.Error("API ERROR",
+			logFn := slog.Warn
+			if body.StatusCode >= http.StatusInternalServerError {
+				logFn = slog.Error
+			}
+			logFn("API ERROR",
 				"method", ctx.Request.Method,
 				"URI", ctx.Request.URL.Path,
 				"status", body.StatusCode,
+				"code", body.Code,
+				"box_id", body.BoxID,
 				"error", body.Message,
 			)
 		}

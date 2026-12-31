@@ -253,11 +253,30 @@ pub struct DnsRecordSpec {
     pub ip: String,
 }
 
+/// Shaper throttle counters reported by a network backend.
+///
+/// Directions are named from the box's perspective (`tx_*` = guest → host,
+/// `rx_*` = host → guest), contrasting with gvproxy's host-centric
+/// `bytes_sent` (host → guest; Box RX) and `bytes_received` (guest → host;
+/// Box TX). `*_throttled_ms` values convert cumulative estimated deficit wait
+/// time from nanoseconds to milliseconds via integer division (`/ 1_000_000`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct NetworkThrottleStats {
+    pub tx_throttled_events: u64,
+    pub tx_throttled_ms: u64,
+    pub rx_throttled_events: u64,
+    pub rx_throttled_ms: u64,
+    pub rx_dropped_frames: u64,
+    pub rx_dropped_bytes: u64,
+    pub rx_delivered_bytes: u64,
+}
+
 /// Backend-neutral network statistics — bytes moved plus TCP health counters.
 ///
 /// Produced by [`NetworkBackend::stats`] and read through typed getters only (no
 /// opaque blob). A backend maps its own counters onto these known fields; gvproxy
-/// maps its `/stats` `BytesSent`/`BytesReceived` + `TCP` group. Fields are
+/// maps its `/stats` `BytesSent`/`BytesReceived` + `TCP` group (and optional
+/// `Shaper` object when emitted by `gvproxy-bridge`). Fields are
 /// `pub(crate)` so backends assemble one with a self-documenting struct literal,
 /// while external callers see getters only.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -269,6 +288,8 @@ pub struct NetworkBackendStats {
     pub(crate) tcp_retransmits: u64,
     pub(crate) tcp_timeouts: u64,
     pub(crate) tcp_forward_max_inflight_drop: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) throttle: Option<NetworkThrottleStats>,
 }
 
 impl NetworkBackendStats {
@@ -299,6 +320,10 @@ impl NetworkBackendStats {
     /// SYNs dropped because the forwarder's max-in-flight limit was hit.
     pub fn tcp_forward_max_inflight_drop(&self) -> u64 {
         self.tcp_forward_max_inflight_drop
+    }
+    /// Optional shaper throttle counters; `None` when the backend did not emit `"Shaper"`.
+    pub fn throttle(&self) -> Option<NetworkThrottleStats> {
+        self.throttle
     }
 }
 

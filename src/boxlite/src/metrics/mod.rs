@@ -36,5 +36,7 @@ mod box_metrics;
 mod runtime_metrics;
 
 pub(crate) use box_metrics::LiveMetricsSample;
+#[doc(hidden)]
+pub use box_metrics::NetworkThrottleMetrics;
 pub use box_metrics::{BoxMetrics, BoxMetricsStorage};
 pub use runtime_metrics::{RuntimeMetrics, RuntimeMetricsStorage};

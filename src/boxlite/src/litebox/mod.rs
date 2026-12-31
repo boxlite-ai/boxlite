@@ -262,6 +262,14 @@ impl LiteBox {
             .inspect(|_| self.usage.count(&["box.metrics"]))
     }
 
+    /// Internal Runner-only network shaper throttle metrics.
+    #[doc(hidden)]
+    pub async fn runner_network_throttle_metrics(
+        &self,
+    ) -> BoxliteResult<crate::metrics::NetworkThrottleMetrics> {
+        self.box_backend.runner_network_throttle_metrics().await
+    }
+
     pub async fn stop(&self) -> BoxliteResult<()> {
         self.box_backend.stop().await?;
         self.usage.operation(Operation::Stop(&self.id));
