@@ -6,7 +6,7 @@ use cp_autoscaler::{
     leader_election::{Election, Grant},
     plan_store::{NewPlan, Store},
 };
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Receipt {
@@ -353,10 +353,10 @@ async fn finish_pause(
     store: &Store,
     grant: &Grant,
     resumed: &Target,
-    paused: &AtomicBool,
+    reports: &PeriodicReports,
 ) -> Test {
     assert!(!store.complete_pause(grant).await?);
-    let open = next_heartbeat(rig, paused, |(i, s, l)| {
+    let open = next_heartbeat(rig, reports, |(i, s, l)| {
         i.control_rev == resumed.control_rev && i.can_create(s, l, now()) && s.accepting_start
     })
     .await?;
@@ -385,11 +385,11 @@ async fn finish_pause(
     Ok(())
 }
 
-async fn retry_stop(rig: &Rig, store: &Store, grant: &Grant, paused: &AtomicBool) -> Test {
+async fn retry_stop(rig: &Rig, store: &Store, grant: &Grant, reports: &PeriodicReports) -> Test {
     let state = store.snapshot().await?;
     let plan = &state.plans[0];
     let target: Target = serde_json::from_value(plan.summary["target"].clone())?;
-    let behind = pending_delivery(rig, paused, &target, 2).await?;
+    let behind = pending_delivery(rig, reports, &target, 2).await?;
     assert!(behind.0.draining);
     let mut caller = executor(&target, &behind);
     caller.authority.writer_term = grant.id().into();
@@ -426,7 +426,7 @@ async fn retry_stop(rig: &Rig, store: &Store, grant: &Grant, paused: &AtomicBool
     );
     assert_eq!(store.snapshot().await?, state);
     if target.stage == Stage::Planned {
-        let ready = next_heartbeat(rig, paused, |(i, s, l)| {
+        let ready = next_heartbeat(rig, reports, |(i, s, l)| {
             i.drain_confirmed(s, now()) && i.sample_matches(s, l, now())
         })
         .await?;
@@ -446,7 +446,7 @@ async fn retry_stop(rig: &Rig, store: &Store, grant: &Grant, paused: &AtomicBool
 async fn rotate_at_drain(action: &'static str, timing: Handoff) -> Test {
     // Keep the last adopted snapshot stable while choosing the exact
     // handoff point. Only the real Runner can publish the next decision.
-    let (mut rig, paused) = paused_runner().await?;
+    let (mut rig, reports) = paused_runner().await?;
     let ready = native::observe(&rig, |(i, s, l)| {
         i.can_create(s, l, now()) && s.accepting_start
     })
@@ -473,7 +473,7 @@ async fn rotate_at_drain(action: &'static str, timing: Handoff) -> Test {
         let stopped = api
             .advance(&planned, &ready, now(), Intent::Proceed)
             .await?;
-        let drained = next_heartbeat(&rig, &paused, |(i, s, l)| {
+        let drained = next_heartbeat(&rig, &reports, |(i, s, l)| {
             i.drain_confirmed(s, now()) && i.sample_matches(s, l, now())
         })
         .await?;
@@ -611,9 +611,9 @@ async fn rotate_at_drain(action: &'static str, timing: Handoff) -> Test {
             pause_pool(&rig, &store, &grant).await?;
         }
         rig.server = Some(rig.runner.listen(addr).await?);
-        retry_stop(&rig, &store, &grant, &paused).await?;
+        retry_stop(&rig, &store, &grant, &reports).await?;
     }
-    paused.store(false, Ordering::Release);
+    reports.resume();
     // A fresh request by the old term must fail even after a lost response.
     response(
         endpoint
@@ -640,7 +640,7 @@ async fn rotate_at_drain(action: &'static str, timing: Handoff) -> Test {
         return rig.shutdown().await;
     }
 
-    let latest = next_heartbeat(&rig, &paused, |(i, s, l)| {
+    let latest = next_heartbeat(&rig, &reports, |(i, s, l)| {
         i.control_rev == revision
             && i.sample_matches(s, l, now())
             && if stopped {
@@ -677,7 +677,7 @@ async fn rotate_at_drain(action: &'static str, timing: Handoff) -> Test {
         .scaler(reader.token)?
         .advance(&current, &latest, now(), intent)
         .await?;
-    paused.store(false, Ordering::Release);
+    reports.resume();
     let (status, stage, applied) = if timing == Handoff::ResumeBeforeStopLands {
         ("resuming", Stage::Resuming, 2)
     } else if current.stage == Stage::Cancelling {
@@ -696,7 +696,7 @@ async fn rotate_at_drain(action: &'static str, timing: Handoff) -> Test {
     assert_eq!(row["drain_plan_id"], current.plan_id);
     eprintln!("{action} {timing:?} persisted in {:?}", at.elapsed());
     if timing == Handoff::PauseWithLostStop {
-        finish_pause(&rig, &store, &grant, &next, &paused).await?;
+        finish_pause(&rig, &store, &grant, &next, &reports).await?;
     }
     drop(api);
     second.shutdown().await;

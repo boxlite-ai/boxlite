@@ -19,10 +19,8 @@ use cp_autoscaler::{
     drain::{Api, Intent, Stage, Target},
 };
 use cp_contracts::{redis::Key, runner::drain::Origin};
-use std::{
-    fs,
-    sync::{Arc, atomic::AtomicBool},
-};
+use ledger::PeriodicReports;
+use std::{fs, sync::Arc};
 use support::{Executor, LOCAL, recorder};
 
 struct Endpoint {
@@ -166,7 +164,7 @@ async fn runner() -> Test<Rig> {
     .await
 }
 
-async fn paused_runner() -> Test<(Rig, Arc<AtomicBool>)> {
+async fn paused_runner() -> Test<(Rig, Arc<PeriodicReports>)> {
     ledger::paused_runner(
         runner_capacity(),
         format!("local-ops{}", Uuid::new_v4().simple()),
@@ -178,14 +176,14 @@ async fn paused_runner() -> Test<(Rig, Arc<AtomicBool>)> {
 // and adopt it while the test prepares the next request.
 async fn next_heartbeat(
     rig: &Rig,
-    paused: &AtomicBool,
+    reports: &PeriodicReports,
     ready: impl Fn(&Sample) -> bool,
 ) -> Test<Sample> {
-    paused.store(false, Ordering::Release);
+    reports.resume();
     tokio::time::timeout(Duration::from_secs(6), async {
         loop {
             let sample = native::observe(rig, &ready).await?;
-            paused.store(true, Ordering::Release);
+            reports.pause().await;
             // Consecutive heartbeats can share a deadline. An in-flight
             // publication can also supersede the sample at the pause.
             let id = &sample.0.runner_id;
@@ -205,11 +203,11 @@ async fn next_heartbeat(
 
 async fn pending_delivery(
     rig: &Rig,
-    paused: &AtomicBool,
+    reports: &PeriodicReports,
     target: &Target,
     revision: u64,
 ) -> Test<Sample> {
-    let pending = next_heartbeat(rig, paused, |(i, s, l)| i.pending_control(s, l, now())).await?;
+    let pending = next_heartbeat(rig, reports, |(i, s, l)| i.pending_control(s, l, now())).await?;
     assert!(target.matches(&pending.0));
     assert_eq!(pending.0.control_rev, revision);
     assert_eq!(pending.1.applied_control_rev, Some(revision - 1));

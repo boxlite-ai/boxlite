@@ -8,7 +8,11 @@ enum Decision {
     CancelBeforeStop,
 }
 
-async fn prepare(rig: &Rig, paused: &AtomicBool, decision: Decision) -> Test<(Executor, Target)> {
+async fn prepare(
+    rig: &Rig,
+    reports: &PeriodicReports,
+    decision: Decision,
+) -> Test<(Executor, Target)> {
     let mut sample = native::observe(rig, |(i, s, l)| i.can_create(s, l, now())).await?;
     let mut target = Target::new(&Uuid::new_v4().to_string(), "host", &sample.0)?;
     let mut caller = executor(&target, &sample);
@@ -23,7 +27,7 @@ async fn prepare(rig: &Rig, paused: &AtomicBool, decision: Decision) -> Test<(Ex
             .advance(&target, &sample, now(), Intent::Proceed)
             .await?;
         persist_stage(rig, &mut caller, &target, "draining").await?;
-        sample = next_heartbeat(rig, paused, |(i, s, l)| {
+        sample = next_heartbeat(rig, reports, |(i, s, l)| {
             i.drain_confirmed(s, now()) && i.sample_matches(s, l, now())
         })
         .await?;
@@ -76,8 +80,8 @@ async fn disconnect(rig: &mut Rig, caller: &Executor, target: &Target, action: &
 }
 
 async fn interrupted(decision: Decision) -> Test {
-    let (mut rig, paused) = paused_runner().await?;
-    let (mut caller, mut target) = prepare(&rig, &paused, decision).await?;
+    let (mut rig, reports) = paused_runner().await?;
+    let (mut caller, mut target) = prepare(&rig, &reports, decision).await?;
     let (action, intent) = if decision == Decision::Stop {
         ("drain/stop", Intent::Proceed)
     } else {
@@ -94,7 +98,7 @@ async fn interrupted(decision: Decision) -> Test {
                 .push((name.into(), serde_json::to_vec(&target)?));
         }
     }
-    let behind = pending_delivery(&rig, &paused, &target, rev).await?;
+    let behind = pending_delivery(&rig, &reports, &target, rev).await?;
     assert!(!behind.0.sample_matches(&behind.1, &behind.2, now()));
     assert!(!behind.0.can_create(&behind.1, &behind.2, now()));
     if decision == Decision::Resume {
@@ -158,7 +162,7 @@ async fn interrupted(decision: Decision) -> Test {
         rev.to_string()
     );
 
-    let applied = next_heartbeat(&rig, &paused, |(i, s, l)| {
+    let applied = next_heartbeat(&rig, &reports, |(i, s, l)| {
         s.applied_control_rev == Some(rev) && i.sample_matches(s, l, now())
     })
     .await?;
