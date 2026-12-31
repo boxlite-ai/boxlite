@@ -1702,6 +1702,13 @@ lifecycle admission. This blocks both delayed starts and implicit boots,
 including after a Runner restart. Upload checks the same IDs even when
 reusing an archive.
 
+Only an explicit START_BOX that encounters this restriction can supersede
+the capture. The Runner rechecks that job with the `migration-start`
+capability on GetJob. The API verifies the source owner, live job and newer
+start intent against the original migration version. It returns the transfer
+identity for that request only. The Runner must match both IDs before
+releasing the restriction. Implicit boots and stale jobs cannot release it.
+
 Rollback releases only the matching source after retiring the export.
 After handoff, the source stays offline until the Runner verifies shutdown
 again and removes that native ID. Retry interrupted cleanup on a Runner

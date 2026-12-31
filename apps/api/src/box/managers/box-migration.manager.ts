@@ -187,7 +187,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
     return !!result.affected
   }
 
-  private async releaseUnclaimed(em: EntityManager, m: BoxMigration, box: Box, job: Job) {
+  private async releaseUnclaimed(em: EntityManager, m: BoxMigration, box: Box, job: Job, undisturbed: boolean) {
     if (job.status !== JobStatus.PENDING || job.startedAt) return false
     if (job.type === JobType.EXPORT_BOX) {
       if (
@@ -198,11 +198,12 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
       )
         return false
       const source = await em.findOneBy(Runner, { id: m.sourceRunnerId })
-      if (source?.draining) {
+      if (undisturbed && source?.draining) {
         if (!supportsMigration(source)) m.blockReason = CAPTURE_BLOCK
         return false
       }
-      if (!(await this.failUnclaimed(em, job.id, 'Drain canceled before export was claimed'))) return false
+      const reason = undisturbed ? 'Drain canceled before export was claimed' : 'Box changed before export was claimed'
+      if (!(await this.failUnclaimed(em, job.id, reason))) return false
       // The source never received this capture. There is no archive to roll back.
       await em.delete(BoxMigration, m.boxId)
       return true
@@ -217,7 +218,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
     )
       return false
     const target = await em.findOneBy(Runner, { id: job.runnerId })
-    if (canReceive(box, target)) return false
+    if (undisturbed && canReceive(box, target)) return false
 
     const prior = await em.existsBy(Job, {
       id: Not(job.id),
@@ -229,7 +230,9 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
     })
     if (prior) return false
 
-    const reason = 'Target became ineligible before the first import was claimed'
+    const reason = undisturbed
+      ? 'Target became ineligible before the first import was claimed'
+      : 'Box changed before the first import was claimed'
     if (!(await this.failUnclaimed(em, job.id, reason))) return false
     m.runnerId = null
     m.activeJobId = null
@@ -277,7 +280,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
         // A pending capture can become claimable again, or be claimed
         // between scans. Only clear the temporary capability warning.
         if (m.state === State.PENDING_EXPORT && m.blockReason === CAPTURE_BLOCK) m.blockReason = null
-        if (await this.releaseUnclaimed(em, m, box, receipt)) return
+        if (await this.releaseUnclaimed(em, m, box, receipt, undisturbed)) return
         await em.update(BoxMigration, m.boxId, { checkedAt: m.checkedAt, blockReason: m.blockReason })
         return { receipt }
       }

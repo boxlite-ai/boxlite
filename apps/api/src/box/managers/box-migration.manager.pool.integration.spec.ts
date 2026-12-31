@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { RunnerContext } from '../../common/interfaces/runner-context.interface'
+import { JobController } from '../controllers/job.controller'
 import { createProxySchema, seedProxyJob, readProxyOwner } from '../tests/proxy-schema'
 import { BOX_CREATE_TIMEOUT_ERROR_REASON, BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
@@ -227,19 +229,29 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     expect(await repository().markParkedBoxesForExport([drainingRunnerId])).toBe(0)
   })
 
-  it('rejects manual and proxy starts on a draining source and allows them after cancellation', async () => {
+  it.each(['manual', 'proxy'])('lets a %s start supersede a queued drain without a migration lookup', async (mode) => {
     const box = await parked()
     const repo = repository()
-    const start = () =>
-      repo.updateWhere(box.id, {
-        updateData: { pending: true, desiredState: BoxDesiredState.STARTED },
-        whereCondition: { state: BoxState.STOPPED, pending: false },
-      })
-    await expect(start()).rejects.toMatchObject({ status: 409 })
-    expect(await repo.conditionalStartForProxy(box.id, organizationId)).toBeNull()
-    expect((await boxes.findOneByOrFail({ id: box.id })).updatedAt).toEqual(box.updatedAt)
-    await dataSource.getRepository(Runner).update(drainingRunnerId, { draining: false })
-    await expect(start()).resolves.toMatchObject({ desiredState: BoxDesiredState.STARTED })
+    const start = startReconciler()
+    const queries = jest.spyOn(dataSource.logger, 'logQuery')
+    try {
+      const intent =
+        mode === 'manual'
+          ? await repo.updateWhere(box.id, {
+              updateData: { pending: true, desiredState: BoxDesiredState.STARTED },
+              whereCondition: { state: BoxState.STOPPED, pending: false },
+            })
+          : await repo.conditionalStartForProxy(box.id, organizationId)
+      expect(intent).toMatchObject({ runnerId: drainingRunnerId, pending: true, desiredState: BoxDesiredState.STARTED })
+      await start.sync(box.id)
+      expect(start.run).toHaveBeenCalledTimes(1)
+      expect(queries.mock.calls.map(([sql]) => sql).join('\n')).not.toMatch(/\b(?:box_migration|runner)\b/i)
+    } finally {
+      queries.mockRestore()
+    }
+    await makeManager().submitMigrationJobs()
+    expect(await jobs.countBy({ type: JobType.EXPORT_BOX })).toBe(0)
+    expect(await migrations.findOneBy({ boxId: box.id })).toBeNull()
   })
 
   it('opens migration for a spontaneous exit only while draining', async () => {
@@ -2325,7 +2337,68 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     return { run, sync: (id: string) => manager.syncInstanceState(id) }
   }
 
-  it('defers a proxy wake until source rollback succeeds after drain cancellation', async () => {
+  it.each([JobType.EXPORT_BOX, JobType.IMPORT_BOX])(
+    'retires an unclaimed %s after a source start supersedes the migration',
+    async (type) => {
+      const box = await parked()
+      const manager = makeManager()
+      if (type === JobType.IMPORT_BOX) await exportBox(manager, box)
+      await manager.submitMigrationJobs()
+      const job = await jobs.findOneByOrFail({ resourceId: box.id, type, status: JobStatus.PENDING })
+      await boxes.update(box.id, { pending: true, desiredState: BoxDesiredState.STARTED })
+      await manager.submitMigrationJobs()
+      expect(await jobs.findOneByOrFail({ id: job.id })).toMatchObject({ status: JobStatus.FAILED, startedAt: null })
+      if (type === JobType.EXPORT_BOX) {
+        expect(await migrations.findOneBy({ boxId: box.id })).toBeNull()
+      } else {
+        expect(await migrations.findOneByOrFail({ boxId: box.id })).toMatchObject({
+          state: BoxMigrationState.PENDING_ROLLBACK,
+          runnerId: null,
+          activeJobId: null,
+        })
+      }
+      await manager.submitRollbackJobs()
+      expect(await jobs.countBy({ type: JobType.ROLLBACK_IMPORT_BOX })).toBe(0)
+      expect(await jobs.countBy({ type: JobType.ROLLBACK_EXPORT_BOX })).toBe(type === JobType.IMPORT_BOX ? 1 : 0)
+    },
+  )
+
+  it('authorizes only the current source start to supersede its captured disk', async () => {
+    const box = await parked()
+    const manager = makeManager()
+    await exportBox(manager, box)
+    const migration = await migrations.findOneByOrFail({ boxId: box.id })
+    const job = new Job({
+      type: JobType.START_BOX,
+      status: JobStatus.IN_PROGRESS,
+      runnerId: drainingRunnerId,
+      resourceType: ResourceType.BOX,
+      resourceId: box.id,
+      startedAt: new Date(),
+      payload: JSON.stringify({ metadata: {} }),
+    })
+    await jobs.insert(job)
+    const caller = { runnerId: drainingRunnerId } as RunnerContext
+    const controller = new JobController(makeJobService())
+    const lookup = () => controller.getJob(caller, job.id, 'checkpoint-migration-v2,migration-start')
+    await expect(lookup()).rejects.toMatchObject({ status: 404 })
+    await boxes.update(box.id, { pending: true, desiredState: BoxDesiredState.STARTED })
+    const key = migration.operationId + ':' + migration.exportJobId
+    await expect(lookup()).resolves.toMatchObject({ payload: JSON.stringify({ migrationKey: key }) })
+    expect((await controller.getJob(caller, job.id)).payload).toEqual(job.payload)
+    await boxes.update(box.id, { state: BoxState.STARTING })
+    await expect(lookup()).resolves.toMatchObject({ payload: JSON.stringify({ migrationKey: key }) })
+    await expect(
+      controller.getJob({ runnerId: targetRunnerId } as RunnerContext, job.id, 'migration-start'),
+    ).rejects.toMatchObject({ status: 404 })
+    await boxes.update(box.id, { runnerId: targetRunnerId })
+    await expect(lookup()).rejects.toMatchObject({ status: 404 })
+    await boxes.update(box.id, { runnerId: drainingRunnerId })
+    await jobs.update(job.id, { status: JobStatus.FAILED, completedAt: new Date() })
+    await expect(lookup()).rejects.toMatchObject({ status: 404 })
+  })
+
+  it('dispatches a proxy wake before source rollback after drain cancellation', async () => {
     const box = await parked()
     const manager = makeManager()
     await exportBox(manager, box)
@@ -2334,27 +2407,23 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     expect(wake).toMatchObject({ pending: true, desiredState: BoxDesiredState.STARTED })
     const start = startReconciler()
     await start.sync(box.id)
-    expect(start.run).not.toHaveBeenCalled()
+    expect(start.run).toHaveBeenCalledTimes(1)
+    expect(start.run.mock.calls[0][0].runnerId).toBe(drainingRunnerId)
     await manager.submitMigrationJobs()
     for (const status of [JobStatus.FAILED, JobStatus.COMPLETED]) {
       await manager.submitRollbackJobs()
       const undo = await jobs.findOneByOrFail({ type: JobType.ROLLBACK_EXPORT_BOX, status: JobStatus.PENDING })
-      await start.sync(box.id)
-      expect(start.run).not.toHaveBeenCalled()
       await jobs.update(undo.id, { status, completedAt: new Date() })
       await manager.submitRollbackJobs()
     }
-    await start.sync(box.id)
-    expect(start.run).toHaveBeenCalledTimes(1)
-    expect(start.run.mock.calls[0][0]).toMatchObject({
+    expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({
       runnerId: drainingRunnerId,
-      state: BoxState.STOPPED,
       desiredState: BoxDesiredState.STARTED,
       pending: true,
     })
   })
 
-  it('keeps a manual start pending and reclaims B then the archive after a valid import receipt', async () => {
+  it('starts on A while draining and rolls back a late successful import on B', async () => {
     const box = await parked()
     const manager = makeManager()
     await exportBox(manager, box)
@@ -2362,7 +2431,6 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     const job = await jobs.findOneByOrFail({ resourceId: box.id, type: JobType.IMPORT_BOX, status: JobStatus.PENDING })
     expect(job.runnerId).toBe(targetRunnerId)
     await jobs.update(job.id, { status: JobStatus.IN_PROGRESS, startedAt: new Date() })
-    await dataSource.getRepository(Runner).update(drainingRunnerId, { draining: false })
     const started = await repository().updateWhere(box.id, {
       updateData: { pending: true, desiredState: BoxDesiredState.STARTED },
       whereCondition: { state: BoxState.STOPPED, pending: false, runnerId: drainingRunnerId },
@@ -2377,7 +2445,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject(source)
     const start = startReconciler()
     await start.sync(box.id)
-    expect(start.run).not.toHaveBeenCalled()
+    expect(start.run).toHaveBeenCalledTimes(1)
     const { operationId, targetSequence } = job.getPayload()
     expect(operationId).toBeTruthy()
     expect(targetSequence).toBeGreaterThan(0)
@@ -2399,16 +2467,12 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
       await manager.submitRollbackJobs()
       const undo = await jobs.findOneByOrFail({ type, resourceId: box.id, status: JobStatus.PENDING })
       expect(undo.runnerId).toEqual(runnerId)
-      await start.sync(box.id)
-      expect(start.run).not.toHaveBeenCalled()
       await jobs.update(undo.id, { status: JobStatus.COMPLETED, completedAt: new Date() })
       await manager.submitRollbackJobs()
     }
     await manager.submitRollbackJobs()
     expect(await migrations.findOneBy({ boxId: box.id })).toBeNull()
     expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject(source)
-    await start.sync(box.id)
-    expect(start.run).toHaveBeenCalledTimes(1)
   })
 
   it('keeps an actual capture out of probe expiry', async () => {

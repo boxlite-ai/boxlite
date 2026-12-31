@@ -1299,7 +1299,11 @@ func openMigrationRunner(t *testing.T, home string) *Client {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &Client{runtime: rt, homeDir: home, boxes: make(map[string]*sdk.Box), logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	c := &Client{
+		runtime: rt, homeDir: home, boxes: make(map[string]*sdk.Box),
+		pendingImageReports: make(map[string]PulledImage),
+		logger:              slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
 	t.Cleanup(func() { _ = c.Close() })
 	return c
 }
@@ -1716,10 +1720,72 @@ func TestMigrationWrittenLegacy(t *testing.T) {
 	testMigrationOfflineRestart(t, sdk.StateFailed, true)
 }
 
+func TestMigrationStartBeforeSourceRollback(t *testing.T) {
+	ctx, id := t.Context(), uuid.NewString()
+	client := migrationRunner(t)
+	fixture := checkpointSourceFixture(t, "example.invalid/app:1")
+	bx, err := client.runtime.Import(ctx, fixture.Path, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bx.Close()
+	ref := migrationRef(id)
+	if _, err := bx.RunnerExport(ctx, t.TempDir(), ref.MigrationKey()); err != nil {
+		t.Fatal(err)
+	}
+	// Stop at mount validation to exercise admission without booting the synthetic disk.
+	opts := dto.StartBoxOptions{Metadata: map[string]string{"volumes": `[{"volumeId":"vol-a","mountPath":"/data","filestore":{}}]`}}
+	for _, test := range []string{"no authorization", "denied", "stale key", "canceled"} {
+		t.Run(test, func(t *testing.T) {
+			startCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			rejected := opts
+			if test != "no authorization" {
+				rejected.AuthorizeMigrationStart = func(context.Context) (string, error) {
+					switch test {
+					case "denied":
+						return "", errors.New("not assigned")
+					case "stale key":
+						return ref.CheckpointID + ":" + uuid.NewString(), nil
+					default:
+						cancel()
+						return ref.MigrationKey(), nil
+					}
+				}
+			}
+			if _, err := client.Start(startCtx, id, rejected); err == nil || isFilestoreVolumePreparationError(err) {
+				t.Fatalf("unauthorized start passed admission: %v", err)
+			}
+			if err := bx.RunnerCheckMigration(ctx, ref.MigrationKey()); err != nil {
+				t.Fatalf("source lost its migration guard: %v", err)
+			}
+		})
+	}
+	opts.AuthorizeMigrationStart = func(context.Context) (string, error) { return ref.MigrationKey(), nil }
+	if _, err := client.Start(ctx, id, opts); !isFilestoreVolumePreparationError(err) {
+		t.Fatalf("authorized start did not reach volume preparation before rollback: %v", err)
+	}
+	if err := bx.RunnerCheckStart(ctx); err != nil {
+		t.Fatalf("authorized start left the source held: %v", err)
+	}
+	opts.AuthorizeMigrationStart = func(context.Context) (string, error) {
+		t.Fatal("ordinary start requested migration authorization")
+		return "", nil
+	}
+	if _, err := client.Start(ctx, id, opts); !isFilestoreVolumePreparationError(err) {
+		t.Fatalf("ordinary start failed admission: %v", err)
+	}
+}
+
 func TestMigrationSourceRestartProtection(t *testing.T) {
 	if os.Getenv("BOXLITE_TEST_MIGRATION_VM") != "1" || os.Getenv("BOXLITE_TEST_REGISTRY") == "" {
 		t.Skip("requires the migration VM and local registry")
 	}
+	t.Run("rollback first", func(t *testing.T) { testMigrationSourceRestart(t, false) })
+	t.Run("authorized start first", func(t *testing.T) { testMigrationSourceRestart(t, true) })
+}
+
+func testMigrationSourceRestart(t *testing.T, startFirst bool) {
 	ctx, id := t.Context(), uuid.NewString()
 	a := migrationRunner(t)
 	bx, err := a.runtime.Create(ctx, migrationGuestImage(), sdk.WithName(id), sdk.WithAutoRemove(false))
@@ -1760,12 +1826,24 @@ func TestMigrationSourceRestartProtection(t *testing.T) {
 	if err := bx.RunnerCheckMigration(ctx, ref.MigrationKey()); err != nil {
 		t.Fatalf("stale rollback cleared current restriction: %v", err)
 	}
+	if startFirst {
+		opts := dto.StartBoxOptions{AuthorizeMigrationStart: func(context.Context) (string, error) {
+			return ref.MigrationKey(), nil
+		}}
+		if _, err := a.Start(ctx, id, opts); err != nil {
+			t.Fatalf("authorized start before rollback: %v", err)
+		}
+	}
 	for range 2 {
 		if err := a.ReleaseMigrationSource(ctx, ref); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := bx.Start(ctx); err != nil {
+	if startFirst {
+		if info, err := bx.Info(ctx); err != nil || info.State != sdk.StateRunning {
+			t.Fatalf("late rollback disrupted the running source: %+v, %v", info, err)
+		}
+	} else if err := bx.Start(ctx); err != nil {
 		t.Fatalf("matching rollback did not restore start: %v", err)
 	}
 	if result, err := bx.Exec(ctx, "test", "!", "-e", "/after-export"); err != nil || result.ExitCode != 0 {

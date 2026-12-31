@@ -7,7 +7,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,6 +30,91 @@ type startErrorBackend struct {
 	*fakeBackend
 	err      error
 	metadata map[string]string
+}
+
+type migrationStartBackend struct {
+	*fakeBackend
+	held bool
+	key  string
+}
+
+func (b *migrationStartBackend) Start(ctx context.Context, _ string, opts dto.StartBoxOptions) (string, error) {
+	if !b.held {
+		return "boxlite", nil
+	}
+	key, err := opts.AuthorizeMigrationStart(ctx)
+	b.key = key
+	return "boxlite", err
+}
+
+func TestMigrationStartAuthorization(t *testing.T) {
+	key := uuid.NewString() + ":" + uuid.NewString()
+	for _, name := range []string{
+		"ordinary", "authorized", "wrong-job", "wrong-box", "wrong-type", "wrong-resource",
+		"finished", "missing", "malformed", "mixed", "echo", "denied", "canceled",
+	} {
+		t.Run(name, func(t *testing.T) {
+			job := apiclient.NewJob(testJobId, apiclient.JOBTYPE_START_BOX, apiclient.JOBSTATUS_IN_PROGRESS, "BOX", testBoxId, time.Now().Format(time.RFC3339Nano))
+			job.SetPayload(`{"bootLimits":{"cpus":1},"migrationKey":"untrusted","authorizeMigrationStart":"untrusted"}`)
+			reply := *job
+			reply.SetPayload(`{"migrationKey":"` + key + `"}`)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			switch name {
+			case "wrong-job":
+				reply.Id = "other"
+			case "wrong-box":
+				reply.ResourceId = "other"
+			case "wrong-type":
+				reply.Type = apiclient.JOBTYPE_CREATE_BOX
+			case "wrong-resource":
+				reply.ResourceType = "BACKUP"
+			case "finished":
+				reply.Status = apiclient.JOBSTATUS_COMPLETED
+			case "missing":
+				reply.Payload = nil
+			case "malformed":
+				reply.SetPayload(`{"migrationKey":1}`)
+			case "mixed":
+				reply.SetPayload(`{"migrationKey":"` + key + `","other":"unexpected"}`)
+			case "echo":
+				job.SetPayload(`{"migrationKey":"` + key + `"}`)
+				reply.Payload = job.Payload
+			case "canceled":
+				cancel()
+			}
+			var requests atomic.Int32
+			caps := strings.Join(append(dto.LiveCapabilities(dto.CompiledCapabilities()), "migration-start"), ",")
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if r.Method != http.MethodGet || r.URL.Path != "/jobs/"+testJobId || r.URL.Query().Get("capabilities") != caps {
+					t.Errorf("unexpected authorization request %s %s", r.Method, r.URL)
+				}
+				if name == "denied" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(w).Encode(reply)
+			}))
+			defer server.Close()
+			cfg := apiclient.NewConfiguration()
+			cfg.Servers = apiclient.ServerConfigurations{{URL: server.URL}}
+			backend := &migrationStartBackend{held: name != "ordinary"}
+			e := Executor{client: apiclient.NewAPIClient(cfg), backend: backend}
+			_, err := e.startBox(ctx, job)
+			wantKey, wantRequests := "", int32(1)
+			if name == "ordinary" || name == "canceled" {
+				wantRequests = 0
+			}
+			if name == "authorized" {
+				wantKey = key
+			}
+			if (err == nil) != (name == "ordinary" || name == "authorized") || backend.key != wantKey || requests.Load() != wantRequests {
+				t.Fatalf("requests=%d key=%q err=%v", requests.Load(), backend.key, err)
+			}
+		})
+	}
 }
 
 type migrationCheckBackend struct {

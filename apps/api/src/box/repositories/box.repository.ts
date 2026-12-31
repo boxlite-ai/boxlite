@@ -102,12 +102,6 @@ export const BOX_CREATION_LIMIT_EXCLUDED_STATES = [
   BoxState.ARCHIVED,
 ]
 
-class DrainStartConflict extends ConflictException {
-  constructor() {
-    super('Box is on a draining runner. Retry after migration or drain cancellation.')
-  }
-}
-
 // A box the migration marker may claim, with the stamp its claim copies.
 type ParkedBox = { id: string }
 
@@ -1181,12 +1175,6 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         throw new BoxConflictError()
       }
 
-      if (
-        box.state === BoxState.STOPPED &&
-        updateData.desiredState === BoxDesiredState.STARTED &&
-        (await this.isDraining(entityManager, box.runnerId))
-      )
-        throw new DrainStartConflict()
       if (box.desiredState !== BoxDesiredState.STARTED && updateData.desiredState === BoxDesiredState.STARTED)
         await requireMayRun(entityManager, box)
       await params.onLocked?.(entityManager, box)
@@ -1241,11 +1229,6 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     return updatedBox
   }
 
-  // Export sets the path before dispatch. A successful source rollback clears it.
-  hasPendingSourceExport(boxId: string, sourceRunnerId: string): Promise<boolean> {
-    return this.manager.existsBy(BoxMigration, { boxId, sourceRunnerId, arcPath: Not('') })
-  }
-
   private async isDraining(manager: EntityManager, runnerId?: string | null): Promise<boolean> {
     if (!runnerId) return false
     const runner = await manager.findOne(Runner, {
@@ -1289,9 +1272,6 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
 
         const raw = (result.raw as Box[])[0]
         if (!raw) return null
-        // Check the owner returned by the locked write, including a concurrent
-        // switch to B. Throwing rolls back the proxy intent and its timestamp.
-        if (await this.isDraining(entityManager, raw.runnerId)) throw new DrainStartConflict()
         await requireMayRun(entityManager, raw)
 
         // RETURNING * yields a plain pg row; hydrate it into a real Box so the
@@ -1313,7 +1293,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       // Lock wait exceeded lock_timeout: the row is being started/stopped
       // concurrently, so we lost the race. No-op — same semantics as a zero-row
       // match. Any other DB error propagates for the caller to handle.
-      if (err instanceof DrainStartConflict || (err as { code?: string }).code === PG_LOCK_TIMEOUT_CODE) {
+      if ((err as { code?: string }).code === PG_LOCK_TIMEOUT_CODE) {
         return null
       }
       throw err

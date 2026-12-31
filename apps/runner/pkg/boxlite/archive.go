@@ -126,8 +126,8 @@ func (c *Client) ExportMigration(ctx context.Context, ref checkpoint.Reference, 
 		RequiresImage: source.RequiresImage, RequiresAgents: source.AgentMounts == "required"}, nil
 }
 
-// The source restriction cannot be released until the archive has been
-// retired. Upload checks retirement under the same lock that records it.
+// A newer start can supersede this capture before archive cleanup.
+// Verify the native ID and export identity again before upload.
 func (c *Client) CheckMigrationSource(ctx context.Context, archive checkpoint.Artifact) error {
 	bx, err := c.publishedBox(ctx, archive.SourceBoxID)
 	if err != nil {

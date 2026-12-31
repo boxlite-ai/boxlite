@@ -4,6 +4,8 @@
 
 package dto
 
+import "context"
+
 // BootLimits is supplied only by trusted create and start jobs. Both fields are
 // positive integers (zero means unset) and may exceed what the runtime can
 // reserve; the runtime enforces its technical ceiling.
@@ -16,6 +18,8 @@ type StartBoxOptions struct {
 	BootLimits BootLimits        `json:"bootLimits"`
 	AuthToken  *string           `json:"authToken,omitempty"`
 	Metadata   map[string]string `json:"metadata,omitempty"`
+	// Only the START_BOX executor can authorize release of a held migration source.
+	AuthorizeMigrationStart func(context.Context) (string, error) `json:"-"`
 }
 
 // CreateBoxDTO carries two unrelated "user" fields. OsUser is a Daytona-era
