@@ -376,8 +376,8 @@ Handle to a running or stopped box.
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `info()` | `() => Promise<JsBoxInfo>` | Get box metadata |
-| `exec()` | `(cmd, args?, env?, tty?) => Promise<JsExecution>` | Execute command |
-| `execSync()` | `(cmd, args?, env?, user?, timeoutSecs?, workingDir?, maxOutputBytes?) => Promise<SyncExecResult>` | Execute non-interactive command synchronously with bounded output (native binding returns `JsSyncExecResult`, exported as `SyncExecResult`) |
+| `exec()` | `(cmd, args?, env?, tty?, user?, timeoutSecs?, workingDir?) => Promise<JsExecution>` | Execute command |
+| `exec()` with `sync: true` | `(cmd, args, env, tty, user, timeoutSecs, workingDir, true, maxOutputBytes?) => Promise<SyncExecResult>` | Wait for a non-interactive command and return bounded output; `tty` must not be `true` |
 | `executions()` | `() => JsExecutionsHandle` | Live session inventory and recovery; never starts a box |
 | `stop()` | `() => Promise<void>` | Stop the box |
 | `resize()` | `(options?: ResizeOptions) => Promise<BoxResources>` | Resize CPU, memory, and/or root disk (or query current allocation when omitted) |
@@ -731,7 +731,7 @@ try {
 }
 ```
 
-The `options` parameter (`ExecOptions`) accepts `{ cwd?: string; user?: string; timeoutSecs?: number; sync?: boolean; maxOutputBytes?: number }`. Setting `maxOutputBytes` without `sync: true` throws an error. For low-level bounded synchronous execution on a native box handle, use `JsBox.execSync()`.
+The `options` parameter (`ExecOptions`) accepts `{ cwd?: string; user?: string; timeoutSecs?: number; sync?: boolean; maxOutputBytes?: number }`. Setting `maxOutputBytes` without `sync: true` throws an error. For low-level bounded synchronous execution on a native box handle, pass `true` as the eighth argument (`sync`) of `JsBox.exec()`.
 
 ---
 
@@ -1227,7 +1227,7 @@ interface ExecOptions {
 
 ### `SyncExecResult`
 
-Result from `JsBox.execSync()`.
+Result from `JsBox.exec()` with `sync` set to `true`.
 
 ```typescript
 interface SyncExecResult {

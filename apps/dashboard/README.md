@@ -241,6 +241,17 @@ Only the latest list refresh can update the list and its saved selection.
 Track organization switches separately so a background refresh cannot cancel a switch.
 Only the latest switch can save the active session and notify listeners.
 
+A deployment replaces the page files, so an open tab can ask for a file that is gone. The server answers `404` for a missing file under `/assets/`.
+
+```text
+page file missing → ask the server for its build ─┬─ another build → reload once → page opens
+                                                  └─ same build, no answer or already tried → error dialog
+```
+
+`src/lib/stale-build.ts` compares the start-up scripts named in `index.html`. Each change of build reloads a tab once, so two servers with different builds cannot cause a loop.
+
+Catch the error of an optional file where it is used, as the code highlighting does. An uncaught one reloads the page.
+
 To investigate a slow first row, compare the end of each response with the start of the next request in the Network panel.
 In the fleet preview, also check the `boxlite-fleet-ready` mark. It tracks the named fixture `worker-4` with no open dialog.
 
@@ -2746,10 +2757,27 @@ Changing the model clears your selection. Two Foundry keys can match for one dep
 Personal subscriptions and OpenCode Go do not offer fallback. Use **Turn off fallback** to clear the list before launch.
 
 The person who started the agent can see which named key is active, any switch and any usage or reset
-time the provider reports. If quota runs out, return to the same chat or terminal after reset. Check
-what the agent already did and send a follow-up there.
+time the provider reports. If quota runs out, return to the same chat or terminal after reset.
 
-The Dashboard never replays a partial turn.
+After a quota failure, **Switch and continue** appears if a fallback is available and no work is running or queued.
+Check the name and scope first. The switch changes who pays for the whole Box.
+
+Switching keeps the conversation, files and draft. It never sends a message or replays a partial turn.
+Review the work already done, check the current payer and send a new message when ready.
+
+The Dashboard checks who pays after you switch. When a check fails, the timing determines whether you can send.
+
+| When the check fails | What happens to your draft |
+| --- | --- |
+| Before the Dashboard confirms the new payer | You can keep editing. **Send** stays disabled until the next successful check. |
+| After the Dashboard confirms the new payer | You can keep editing and use **Send**. |
+
+If the choice changed or the switch went unconfirmed, the Dashboard checks the current payer again.
+If the same fallback remains, **Confirm switch again** retries the switch.
+**Back to message** returns to your draft without retrying.
+
+A delayed switch can still finish, so check who pays before sending after reset.
+
 If the provider rejects a key, replace it or ask the organization owner to replace it, then continue.
 
 ### Server endpoints
@@ -2764,7 +2792,8 @@ The page reads the hosted agent routes above and these. [Agent accounts](../api/
 | `POST /agent-accounts/chatgpt/complete` | Finishes the sign-in when ChatGPT sends the person back to **Agent accounts** |
 | `POST /agent-accounts/{provider}/test`, `DELETE /agent-accounts/{provider}` | **Test** and **Remove** |
 | `POST /agent-keys`, `POST /agent-keys/{id}/test`, `DELETE /agent-keys/{id}` | Add, replace, test and remove a named key |
-| `GET /agent-keys/boxes/{boxId}` | Active named key and recovery status for the person who started the agent |
+| `GET /agent-keys/boxes/{boxId}` | Active named key, recovery status and any next fallback for the person who started the agent |
+| `POST /agent-keys/boxes/{boxId}/switch` | Switch to the fallback shown for this `revision`. A stale choice returns 409 |
 | `POST /agent-starts/terminal` | Start a program that asks for a personal sign-in inside the Box |
 | `POST /agent-starts`, `GET /agent-starts/{id}` | Start an agent, then follow its phase until `done` or `error` |
 

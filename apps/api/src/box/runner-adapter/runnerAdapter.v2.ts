@@ -193,9 +193,13 @@ export class RunnerAdapterV2 implements RunnerAdapter {
         if (job.status === JobStatus.FAILED) return box.state
         return BoxState.CREATING
       case JobType.START_BOX:
-        return job.status === JobStatus.COMPLETED ? BoxState.STARTED : BoxState.STARTING
+        if (job.status === JobStatus.COMPLETED) return BoxState.STARTED
+        if (job.status === JobStatus.FAILED) return box.state
+        return BoxState.STARTING
       case JobType.STOP_BOX:
-        return job.status === JobStatus.COMPLETED ? BoxState.STOPPED : BoxState.STOPPING
+        if (job.status === JobStatus.COMPLETED) return BoxState.STOPPED
+        if (job.status === JobStatus.FAILED) return box.state
+        return BoxState.STOPPING
       case JobType.DESTROY_BOX:
         return job.status === JobStatus.COMPLETED ? BoxState.DESTROYED : BoxState.DESTROYING
       default:

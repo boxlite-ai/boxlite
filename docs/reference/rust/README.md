@@ -515,13 +515,28 @@ HTTP contract, reconfiguration, disable, and generation semantics.
 
 #### Synchronous exec
 
-`LiteBox::exec_sync(command)` waits for the command to finish and returns its
-exit code and bounded stdout/stderr. Use `exec_sync_with_limit(command, bytes)`
-to change the capture limit per stream (default 1 MiB). The timeout defaults to
+`BoxCommand::sync()` turns a command into a `SyncCommand`. Its `run(&litebox)`
+waits for the command to finish and returns a `SyncExecResult` with the exit
+code and bounded stdout/stderr. `max_output_bytes(bytes)` changes the capture
+limit per stream (default 1 MiB, from 1 KiB to 10 MiB).
+
+```rust
+let result = BoxCommand::new("ls")
+    .arg("-la")
+    .sync()
+    .max_output_bytes(4096)
+    .run(&litebox)
+    .await?;
+println!("{} {}", result.exit_code, result.stdout);
+```
+
+The timeout defaults to
 30 seconds and must be between 0.1 and 300 seconds inclusive. The same deadline
 covers starting the command, waiting for exit, and collecting output. Each
 stream's `*_truncated` flag reports bytes lost to either the capture limit or
-the guest output buffer. Sync exec does not support TTY or stdin input: the
+the guest output buffer.
+
+Sync exec does not support TTY or stdin input: the
 command receives EOF on stdin. Over HTTP, an out-of-range timeout or non-null
 inline `stdin` returns `400`.
 

@@ -7,8 +7,8 @@ use crate::util::c_str_to_string;
 /// C-compatible command descriptor with all BoxCommand options.
 ///
 /// All string fields are nullable — NULL means "use default".
-/// `timeout_secs` of 0.0 means no timeout for streaming exec (`boxlite_box_exec`),
-/// or the default 30.0s timeout for sync exec (`boxlite_box_exec_sync`).
+/// `timeout_secs` of 0.0 means no timeout for streaming exec,
+/// or the default 30.0s timeout when `CExecOptions.sync` is set.
 #[repr(C)]
 pub struct BoxliteCommand {
     /// Command to execute (required, must not be NULL).
@@ -121,10 +121,49 @@ pub(super) unsafe fn parse_boxlite_command_with_name(
     }
 }
 
+/// Options for `boxlite_box_exec_with_options`. Zero-initialize it; all zeroes
+/// mean streaming, as with `boxlite_box_exec`.
+#[repr(C)]
+pub struct CExecOptions {
+    /// Non-zero runs the command to completion with stdin at EOF and delivers
+    /// one result through `boxlite_execution_on_result`. The command must not
+    /// set `tty`.
+    pub sync: c_int,
+    /// Capture limit in bytes for each output stream, 1024 to 10485760. 0 means
+    /// 1 MiB. Must be 0 unless `sync` is set.
+    pub max_output_bytes: usize,
+}
+
+/// A validated command, split by how it runs.
+#[derive(Debug)]
+pub(super) enum ParsedCommand {
+    Streaming(boxlite::BoxCommand),
+    Sync(boxlite::SyncCommand),
+}
+
 pub(super) unsafe fn parse_boxlite_command(
     cmd: &BoxliteCommand,
-) -> Result<boxlite::BoxCommand, BoxliteError> {
-    unsafe { parse_boxlite_command_with_name(cmd).map(|(box_cmd, _)| box_cmd) }
+    options: Option<&CExecOptions>,
+) -> Result<ParsedCommand, BoxliteError> {
+    let (box_cmd, name) = unsafe { parse_boxlite_command_with_name(cmd) }?;
+    let limit = options
+        .map(|options| options.max_output_bytes)
+        .filter(|limit| *limit != 0);
+    if !options.is_some_and(|options| options.sync != 0) {
+        if limit.is_some() {
+            return Err(BoxliteError::InvalidArgument(
+                "max_output_bytes requires sync".to_string(),
+            ));
+        }
+        return Ok(ParsedCommand::Streaming(box_cmd));
+    }
+    let timeout = (cmd.timeout_secs != 0.0).then_some(cmd.timeout_secs);
+    boxlite::validate_sync_exec(&name, cmd.tty != 0, timeout, limit)?;
+    let mut sync_cmd = box_cmd.sync();
+    if let Some(limit) = limit {
+        sync_cmd = sync_cmd.max_output_bytes(limit);
+    }
+    Ok(ParsedCommand::Sync(sync_cmd))
 }
 
 #[cfg(test)]
@@ -151,8 +190,8 @@ mod tests {
                 tty: 0,
             };
 
-            let err =
-                unsafe { parse_boxlite_command(&cmd) }.expect_err("invalid timeout should fail");
+            let err = unsafe { parse_boxlite_command(&cmd, None) }
+                .expect_err("invalid timeout should fail");
             assert!(
                 matches!(err, BoxliteError::InvalidArgument(ref msg) if msg.contains("timeout_seconds")),
                 "unexpected error for {timeout_secs:?}: {err}"
@@ -181,7 +220,7 @@ mod tests {
             timeout_secs: 0.0,
             tty: 0,
         };
-        let err = unsafe { parse_boxlite_command(&cmd_bad_arg) }
+        let err = unsafe { parse_boxlite_command(&cmd_bad_arg, None) }
             .expect_err("invalid UTF-8 arg should fail");
         assert!(matches!(err, BoxliteError::InvalidArgument(_)));
 
@@ -203,7 +242,7 @@ mod tests {
             timeout_secs: 0.0,
             tty: 0,
         };
-        let err = unsafe { parse_boxlite_command(&cmd_bad_env) }
+        let err = unsafe { parse_boxlite_command(&cmd_bad_env, None) }
             .expect_err("invalid UTF-8 env should fail");
         assert!(matches!(err, BoxliteError::InvalidArgument(_)));
     }
@@ -225,7 +264,7 @@ mod tests {
             timeout_secs: 0.0,
             tty: 0,
         };
-        let err = unsafe { parse_boxlite_command(&cmd_bad_command) }
+        let err = unsafe { parse_boxlite_command(&cmd_bad_command, None) }
             .expect_err("invalid UTF-8 command should fail");
         assert!(matches!(err, BoxliteError::InvalidArgument(_)));
 
@@ -240,7 +279,7 @@ mod tests {
             timeout_secs: 0.0,
             tty: 0,
         };
-        let err = unsafe { parse_boxlite_command(&cmd_bad_workdir) }
+        let err = unsafe { parse_boxlite_command(&cmd_bad_workdir, None) }
             .expect_err("invalid UTF-8 workdir should fail");
         assert!(matches!(err, BoxliteError::InvalidArgument(_)));
 
@@ -255,7 +294,7 @@ mod tests {
             timeout_secs: 0.0,
             tty: 0,
         };
-        let err = unsafe { parse_boxlite_command(&cmd_bad_user) }
+        let err = unsafe { parse_boxlite_command(&cmd_bad_user, None) }
             .expect_err("invalid UTF-8 user should fail");
         assert!(matches!(err, BoxliteError::InvalidArgument(_)));
     }
@@ -276,7 +315,7 @@ mod tests {
             timeout_secs: 0.0,
             tty: 0,
         };
-        let err = unsafe { parse_boxlite_command(&cmd_null_args) }
+        let err = unsafe { parse_boxlite_command(&cmd_null_args, None) }
             .expect_err("null args with positive argc should fail");
         assert!(matches!(err, BoxliteError::InvalidArgument(_)));
 
@@ -292,8 +331,8 @@ mod tests {
             timeout_secs: 0.0,
             tty: 0,
         };
-        let err =
-            unsafe { parse_boxlite_command(&cmd_neg_argc) }.expect_err("negative argc should fail");
+        let err = unsafe { parse_boxlite_command(&cmd_neg_argc, None) }
+            .expect_err("negative argc should fail");
         assert!(matches!(err, BoxliteError::InvalidArgument(_)));
 
         // env_pairs == NULL && env_count > 0
@@ -308,7 +347,7 @@ mod tests {
             timeout_secs: 0.0,
             tty: 0,
         };
-        let err = unsafe { parse_boxlite_command(&cmd_null_env) }
+        let err = unsafe { parse_boxlite_command(&cmd_null_env, None) }
             .expect_err("null env_pairs with positive env_count should fail");
         assert!(matches!(err, BoxliteError::InvalidArgument(_)));
 
@@ -324,7 +363,7 @@ mod tests {
             timeout_secs: 0.0,
             tty: 0,
         };
-        let err = unsafe { parse_boxlite_command(&cmd_neg_env) }
+        let err = unsafe { parse_boxlite_command(&cmd_neg_env, None) }
             .expect_err("negative env_count should fail");
         assert!(matches!(err, BoxliteError::InvalidArgument(_)));
 
@@ -344,6 +383,71 @@ mod tests {
             timeout_secs: 0.0,
             tty: 0,
         };
-        unsafe { parse_boxlite_command(&cmd_odd_env) }.expect("odd env_count should succeed");
+        unsafe { parse_boxlite_command(&cmd_odd_env, None) }.expect("odd env_count should succeed");
+    }
+
+    #[test]
+    fn parse_boxlite_command_selects_the_mode_from_options() {
+        let name = CString::new("echo").expect("command cstring");
+        let empty = CString::new("").expect("empty cstring");
+        let base = || BoxliteCommand {
+            command: name.as_ptr(),
+            args: ptr::null(),
+            argc: 0,
+            env_pairs: ptr::null(),
+            env_count: 0,
+            workdir: ptr::null(),
+            user: ptr::null(),
+            timeout_secs: 0.0,
+            tty: 0,
+        };
+        let parse = |cmd: BoxliteCommand, sync, max_output_bytes| unsafe {
+            parse_boxlite_command(
+                &cmd,
+                Some(&CExecOptions {
+                    sync,
+                    max_output_bytes,
+                }),
+            )
+        };
+
+        assert!(matches!(
+            unsafe { parse_boxlite_command(&base(), None) },
+            Ok(ParsedCommand::Streaming(_))
+        ));
+        assert!(matches!(
+            parse(base(), 0, 0),
+            Ok(ParsedCommand::Streaming(_))
+        ));
+        for limit in [0, 1024, 4096, 10 * 1024 * 1024] {
+            assert!(matches!(
+                parse(base(), 1, limit),
+                Ok(ParsedCommand::Sync(_))
+            ));
+        }
+
+        let with_timeout = |timeout_secs| BoxliteCommand {
+            timeout_secs,
+            ..base()
+        };
+        let with_command = |command| BoxliteCommand { command, ..base() };
+        for (cmd, sync, limit, reason) in [
+            (base(), 0, 4096, "limit without sync"),
+            (BoxliteCommand { tty: 1, ..base() }, 1, 0, "tty"),
+            (with_timeout(0.05), 1, 0, "timeout below 0.1"),
+            (with_timeout(301.0), 1, 0, "timeout above 300"),
+            (base(), 1, 1023, "limit below 1 KiB"),
+            (base(), 1, 10 * 1024 * 1024 + 1, "limit above 10 MiB"),
+            (with_command(empty.as_ptr()), 1, 0, "empty command"),
+            (with_command(ptr::null()), 1, 0, "NULL command"),
+        ] {
+            assert!(
+                matches!(
+                    parse(cmd, sync, limit),
+                    Err(BoxliteError::InvalidArgument(_))
+                ),
+                "{reason} must be rejected"
+            );
+        }
     }
 }

@@ -83,6 +83,8 @@ for (const [name, job, runner] of [
   ['test.yml', 'nix', 'boxlite-4vcpu-16gbmem-64gbdisk'],
   ['test.yml', 'serve-rest-e2e', 'boxlite-4vcpu-16gbmem-64gbdisk'],
   ['build-box-images.yml', 'build', 'boxlite-4vcpu-16gbmem-64gbdisk'],
+  ['perf-cloud.yml', 'tti', 'boxlite-4vcpu-8gbmem-30gbdisk'],
+  ['perf-blbench.yml', 'blbench', 'boxlite-4vcpu-8gbmem-30gbdisk'],
 ] as const) {
   test(`${name}/${job} can switch its qualified BoxLite runner to hosted Ubuntu`, () => {
     assertRunner(workflow(name).jobs[job]['runs-on'], runner)

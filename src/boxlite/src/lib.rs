@@ -2,6 +2,8 @@
 //!
 //! This crate provides the host-side API for managing Boxlite sandboxes.
 
+#![recursion_limit = "256"]
+
 use std::path::Path;
 use std::sync::OnceLock;
 use tracing_subscriber::EnvFilter;
@@ -64,8 +66,8 @@ pub use litebox::snapshot_mgr::SnapshotInfo;
 pub use litebox::{
     AttachOptions, BoxCommand, CopyOptions, ExecResult, ExecStderr, ExecStdin, ExecStdout,
     Execution, ExecutionId, ExecutionInfo, ExecutionsHandle, HealthState, HealthStatus,
-    MountHandle, MountInfo, MountOptions, MountState, SyncExecResult, collect_sync_execution,
-    validate_sync_exec,
+    MountHandle, MountInfo, MountOptions, MountState, SyncCommand, SyncExecResult,
+    collect_sync_execution, validate_sync_exec,
 };
 pub use litebox::{
     SshAccount, SshCaConfig, SshConfig, SshHandle, SshStatus, SshUsageBatch, SshUsageEvent,

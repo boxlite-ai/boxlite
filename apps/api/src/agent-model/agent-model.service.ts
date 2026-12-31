@@ -185,7 +185,7 @@ export class AgentModelService {
     res.once('close', () => gone.abort())
     let size = 0
     try {
-      const answer = await this.withBody(caller, req, res, async (body) => {
+      const { answer, observer } = await this.withBody(caller, req, res, async (body) => {
         if ('hash' in caller)
           return namedRequest(this.keys, caller, path, req.headers, body, gone.signal, (grant, checked) => {
             gone.signal.throwIfAborted()
@@ -198,7 +198,7 @@ export class AgentModelService {
               signal: gone.signal,
             })
           })
-        return this.ask(caller, req, send, body, gone.signal)
+        return { answer: await this.ask(caller, req, send, body, gone.signal), observer: undefined }
       })
       res.writeHead(answer.statusCode ?? 502, {
         ...pick(answer.headers, RESPONSE_HEADERS),
@@ -206,7 +206,8 @@ export class AgentModelService {
       })
       res.flushHeaders()
       answer.on('data', (chunk: Buffer) => (size += chunk.length))
-      await pipeline(answer, res)
+      if (observer) await pipeline(answer, observer, res)
+      else await pipeline(answer, res)
     } finally {
       clearInterval(heartbeat)
       await this.redis.zrem(slots(caller.boxId), slot).catch(() => undefined)

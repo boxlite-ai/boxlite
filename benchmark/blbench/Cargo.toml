@@ -1,0 +1,23 @@
+[package]
+name = "blbench"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "BoxLite link/density load-test runner: open-model rate executor with bounded concurrency, JSONL event ledger, and a Python read-side report."
+publish = false
+
+# Standalone crate: the empty [workspace] section declares this directory as its
+# own workspace root, so it never joins the boxlite root build. The root
+# workspace member list does not include benchmark/ either — double guard.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+clap = { version = "4", features = ["derive"] }
+futures = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }

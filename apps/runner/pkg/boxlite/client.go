@@ -1346,6 +1346,26 @@ func (c *Client) BoxMetrics(ctx context.Context, boxId string) (*boxlite.BoxMetr
 	return bx.Metrics(ctx)
 }
 
+// BoxMetricsWithThrottle returns per-box metrics along with internal network
+// shaper throttle counters (nil when unavailable or unsupported).
+func (c *Client) BoxMetricsWithThrottle(ctx context.Context, boxId string) (*boxlite.BoxMetrics, *boxlite.NetworkThrottleMetrics, error) {
+	bx, err := c.runningBox(ctx, boxId)
+	if err != nil {
+		return nil, nil, err
+	}
+	metrics, err := bx.Metrics(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	throttle, err := bx.RunnerNetworkThrottleMetrics(ctx)
+	if err != nil {
+		// Degrade unavailable/unsupported throttle stats to nil (JSON null)
+		// without failing the metrics endpoint.
+		return metrics, nil, nil
+	}
+	return metrics, throttle, nil
+}
+
 // ListInfo returns info for all boxes managed by this runtime.
 func (c *Client) ListInfo(ctx context.Context) ([]boxlite.BoxInfo, error) {
 	return c.listPublicBoxes(ctx)

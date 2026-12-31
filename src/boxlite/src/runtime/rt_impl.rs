@@ -594,7 +594,8 @@ impl RuntimeImpl {
         }
         self.app_snapshot_prepared
             .get_or_init(|| async {
-                super::app_snapshot_prepare::prepare_configured_profiles_fail_open(self).await;
+                Box::pin(super::app_snapshot_prepare::prepare_configured_profiles_fail_open(self))
+                    .await;
             })
             .await;
     }

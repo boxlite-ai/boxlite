@@ -85,7 +85,11 @@ describe('default organization membership semantics', () => {
     expect(dto.personal).toBe(true)
   })
 
-  it('creates signup default organizations as normal organizations with a default owner membership', async () => {
+  it.each([
+    ['ada.l+dev@example.com', "Ada.l+dev's Project"],
+    ['a@example.com', "A's Project"],
+    ['', 'Personal Project'],
+  ])('names the signup organization for "%s" and keeps the owner membership default', async (email, expectedName) => {
     const { entityManager, saved } = createEntityManager()
     const service = createOrganizationService()
 
@@ -94,13 +98,15 @@ describe('default organization membership semantics', () => {
         entityManager as never,
         {
           id: 'user-1',
+          name: 'Ada Lovelace',
+          email,
           emailVerified: true,
           role: SystemRole.USER,
         } as never,
       ),
     )
 
-    expect(organization.name).toBe('Default Organization')
+    expect(organization.name).toBe(expectedName)
     expect(organization).not.toHaveProperty('personal')
     expect(organization.users).toHaveLength(1)
     expect(organization.users[0]).toMatchObject({

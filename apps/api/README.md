@@ -467,7 +467,8 @@ sign-ins in single-member organizations. OpenCode Go keys work in teams only as 
 | `POST /agent-keys` | Send `label`, `scope` (`personal` or `organization`), `provider`, `key`, optional `fields`, `is_default` and `allowed_models` (provider IDs). Returns `id`. Include the ID to reconnect the same account |
 | `POST /agent-keys/{id}/test` | Refresh the provider's model list |
 | `DELETE /agent-keys/{id}` | End every Box grant containing this key. To change the endpoint or model policy, remove the key and create a new one |
-| `GET /agent-keys/boxes/{boxId}` | Read the current payer, switch status and reported request limits for a Box you started |
+| `GET /agent-keys/boxes/{boxId}` | Read the payer, status, reported limits and any eligible next payer for a Box you started |
+| `POST /agent-keys/boxes/{boxId}/switch` | Confirm the next payer for the whole Box with `{"revision":"…"}`. Only the winning confirmation returns 204 |
 
 Pass the named key's `credential_id` to [agent starts](#agent-starts). Switching is off unless you
 include `fallback_ids`, an ordered list of up to four additional API key IDs.
@@ -484,8 +485,16 @@ may finish and incur a charge.
 
 A complete JSON `402` or `429` refusal with `error.code` equal to
 `insufficient_quota`, `quota_exhausted` or `credits_exhausted` can advance one step.
+For OpenAI, a `429` with [`credit_balance_exhausted`](https://developers.openai.com/api/docs/guides/error-codes/)
+also qualifies. With switching off, the original refusal reaches the agent and the payer shows `quota`.
 Simultaneous refusals on A each retry their own inference on B after rechecking access.
-Throttles, network errors and partial streams never trigger a switch.
+Throttles, spending caps, network errors and streams never trigger an automatic switch.
+
+An OpenAI Responses stream can start with HTTP 200 and end in a failed turn.
+The relay checks complete, uncompressed events up to 64 KiB for the four quota codes above.
+It reads `code` or `error.code` on an `error` event and `response.error.code` on `response.failed`.
+Even if both events arrive, the relay records quota once and forwards the original bytes without replay.
+A new request with a successful `response.completed` can clear the warning. Headers alone cannot.
 
 ```text
 Request 1   A refuses → advance A to B → authorize B → retry request 1
@@ -494,8 +503,40 @@ Late reply  A accepts earlier request → keep the newer refusal and its reset
 Revocation  remove B  → grant deleted → deny further requests
 ```
 
-After a partial reply, check the files and continue in the same conversation. If the last key runs out,
-wait for the reported reset when available, then send a follow-up. A rejected key needs reconnection.
+#### Switch after a quota report
+
+The signed-in launcher can wait for reset or choose **Switch and continue**.
+Switching changes the payer for the whole Box without making a model request.
+Check any partial edits before sending a new message in the same conversation.
+
+For a started Box with a recorded quota refusal and an eligible next key, the read includes
+`next.label`, `next.scope` and an opaque `next.revision`. Send only that revision to confirm.
+
+After a lost reply or a 409, read the current payer again. A later refusal, a changed connection
+or another switch invalidates the previous choice. A rejected key needs reconnection.
+
+Switching, reconnection and removal lock keys before updating grants.
+Launch, confirmation and default changes lock multiple keys in ID order, even when the launcher's payer order differs.
+The relay still follows the launcher's order.
+
+The conditional update checks the refusal version so two confirmations
+cannot skip a key. The relay checks access again before spending.
+
+```text
+Time   Tab 1                       Tab 2                       Box
+  1    Reads A → B                 Reads A → B                 A at quota
+  2    Confirms B                  Confirms B                  A at quota
+  3    Update wins, receives 204   Waits for the grant         B active
+  4                                Stale update, receives 409  B active
+  5    Sends a new message         Reads current payer B       Relay checks B
+```
+
+When B is the default and the launcher reconnects A as the new default, both operations need A and B.
+
+| First lock holder | While the other operation waits | After commit |
+| --- | --- | --- |
+| Reconnection | Replaces A and changes the default | Confirmation sees the new generation and returns 409 |
+| Confirmation | Advances the payer to B | Reconnecting A changes the default for future starts. B keeps paying for this Box |
 
 Before rollback, stop new starts, drain Boxes using named keys and verify `agent_key_grant` is empty.
 Keep `agent_key` and the encryption keys for re-upgrade.
@@ -604,6 +645,17 @@ Who can do what:
 - **Repository settings:** OpenCode ignores a repository's own settings and plugins, which could send the Box's key elsewhere. It still reads its `AGENTS.md`.
 - Managed sessions stop after 30 minutes without activity. A message wakes them. Terminal sessions use the eight-hour idle window below.
 - **Analytics:** the job's calls have `client.source` `dashboard`, not `mcp`.
+
+#### Repeated shell calls in Anthropic-compatible Messages
+
+New OpenCode Boxes using an `anthropic-compatible` account or named key run a shell command at most once per uninterrupted
+assistant reply. A managed plugin compares the exact command, supplied working directory, background mode and effective timeout.
+Each repeated call gets its own tool error, even if the first call is still running or fails.
+
+For example, `printf X >> marker`, `pwd`, then the same append in one reply adds one `X`.
+This applies to reads too. To repeat a command intentionally, use a loop or ask again in a later reply.
+
+The plugin keeps its reservations in memory. If OpenCode restarts during a reply, recovery can repeat an interrupted command.
 
 #### Models of a running agent
 

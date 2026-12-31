@@ -1020,6 +1020,8 @@ apps/e2e/
 ├── run.sh                   # bootstrap + fixture_setup + pytest
 ├── sweep.py                 # Reclaim boxes earlier runs stranded (cloud)
 ├── computesdk/tti.mjs       # ComputeSDK's startup case for perf-cloud.yml, without its packages
+├── computesdk/http2.mjs     # ComputeSDK's provider HTTP/2 transport, copied by sync-http2.sh
+├── computesdk/sync-http2.sh # Regenerate http2.mjs from a ComputeSDK commit
 ├── two_sided.sh             # Validates that test catches bug + PR fixes it
 ├── pytest.ini
 ├── lib/
@@ -1108,6 +1110,10 @@ The summary shows the ready count, median, p95, p99 and slowest box. The raw JSO
 kept as an artifact.
 **Logs and results are public**, because this repository is public.
 
+The job runs on a BoxLite CI worker with 4 vCPU and 8 GiB, `boxlite-4vcpu-8gbmem-30gbdisk`,
+or on hosted Ubuntu while `BOXLITE_CI_DISABLE` pauses BoxLite CI. The load generator's machine
+and network are part of every measured time, so compare runs on the same runner.
+
 As specified in the [benchmark design update](https://github.com/boxlite-ai/boxlite/issues/3900#issuecomment-8090201315),
 `computesdk/tti.mjs` reproduces the
 [ComputeSDK case](https://github.com/computesdk/benchmarks/blob/f011b92f914a71e3c7b048484b92b164d6fcc434/benchmarks/sandbox/tti.bench.ts)
@@ -1117,6 +1123,22 @@ with Node alone, so no third-party package runs with the stage's key. It keeps:
 - the timing: from the create request until `node -v` succeeds, without the delete
 - the limits: 120 seconds to create, 30 for the command and 15 to delete
 - the statistics: successful boxes only, with 5% dropped from each end
+
+The case sends every request through `computesdk/http2.mjs`, ComputeSDK's own provider transport
+([computesdk/computesdk#1592](https://github.com/computesdk/computesdk/pull/1592)) with its types
+stripped: for an HTTPS API, a pool of `node:http2` sessions, so the 100 creates leave the runner
+on one connection. `fetch` opens one TCP connection per concurrent request, and each connection
+pays DNS, TCP and TLS before its request reaches the API. In the [first Stage run with `fetch`](https://github.com/boxlite-ai/boxlite/actions/runs/52625931125)
+the per-box times spread from 618 to 1793 ms, while a local run of the same case shows `fetch`
+opening 100 connections for 100 requests where the pool opens one. An API that does not negotiate
+HTTP/2, or a plain `http://` URL, goes through `fetch` as before. Each limit below is the
+request's inactivity bound; a request whose session died before it was sent, or that the server
+refused before processing it, is sent once more, and one that may have reached the API is never
+replayed.
+
+The file is generated, not edited. After an upstream change, run
+`apps/e2e/computesdk/sync-http2.sh <computesdk commit>` and commit the result. See
+[Client transport](../../docs/reference/README.md#client-transport).
 
 If ComputeSDK changes its case, update the script and the commit linked here and in it by hand.
 

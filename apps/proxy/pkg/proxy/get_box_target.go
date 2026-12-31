@@ -481,18 +481,31 @@ func (p *Proxy) updateLastActivity(ctx context.Context, boxId string, shouldPoll
 	if !cached {
 		headers := owner.activityHeaders()
 		response, err := p.serviceRequest(updateCtx, http.MethodPost, headers, "box", boxId, "last-activity")
-		if err == nil {
-			response.Body.Close()
-			if response.StatusCode >= 300 {
-				err = fmt.Errorf("HTTP %d", response.StatusCode)
-			}
-		}
 		if err != nil {
 			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-				slog.ErrorContext(updateCtx, "failed to update last activity", "box", boxId, "error", err)
+				slog.ErrorContext(updateCtx, "failed to update last activity", "stage", "last_activity", "box", boxId, "error", err)
 			}
 			return
 		}
+		if response.StatusCode >= 300 {
+			body := readAPIError(response)
+			response.Body.Close()
+			logFn := slog.ErrorContext
+			if response.StatusCode == http.StatusForbidden &&
+				body.Code == errInsufficientBalance.Code &&
+				!proxyCredentialRejected(response.StatusCode, body) {
+				logFn = slog.WarnContext
+			}
+			logFn(updateCtx, "failed to update last activity",
+				"stage", "last_activity",
+				"box", boxId,
+				"status", response.StatusCode,
+				"code", body.Code,
+				"error", fmt.Errorf("HTTP %d", response.StatusCode),
+			)
+			return
+		}
+		response.Body.Close()
 		if err := p.boxLastActivityUpdateCache.Set(updateCtx, boxId, true, pollInterval-5*time.Second); err != nil {
 			slog.ErrorContext(updateCtx, "failed to cache last activity update", "box", boxId, "error", err)
 		}

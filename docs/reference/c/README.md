@@ -878,9 +878,14 @@ local-only host listener that accepts repeated connections.
 
 ### Command execution
 
-#### Synchronous execution (`boxlite_box_exec_sync`)
+#### Synchronous execution
 
 ```c
+typedef struct CExecOptions {
+    int sync;                 // Non-zero: run to completion, one result
+    size_t max_output_bytes;  // Per stream; 0 = 1 MiB; requires sync
+} CExecOptions;
+
 typedef struct CSyncExecResult {
     int exit_code;
     char* stdout_text;     // Always non-NULL, NUL-terminated (stdout_len + 1 bytes)
@@ -898,10 +903,16 @@ typedef void (*CBoxSyncExecCb)(
     void* user_data
 );
 
-BoxliteErrorCode boxlite_box_exec_sync(
+BoxliteErrorCode boxlite_box_exec_with_options(
     CBoxHandle* handle,
     const BoxliteCommand* cmd,
-    size_t max_output_bytes,
+    const CExecOptions* options,   // NULL = same as boxlite_box_exec
+    CExecutionHandle** out_execution,
+    CBoxliteError* out_error
+);
+
+BoxliteErrorCode boxlite_execution_on_result(
+    CExecutionHandle* execution,
     CBoxSyncExecCb cb,
     void* user_data,
     CBoxliteError* out_error
@@ -910,28 +921,61 @@ BoxliteErrorCode boxlite_box_exec_sync(
 void boxlite_free_sync_exec_result(CSyncExecResult* result);
 ```
 
-Queues a non-interactive execution (`cmd->tty` must be `0`) and delivers the
-result via `boxlite_runtime_drain`. `cmd->timeout_secs == 0.0` uses the default
-30-second timeout (not no timeout); non-zero `timeout_secs` must be in
-`0.1..=300.0`. Pass `0` for `max_output_bytes` to use the 1 MiB default;
-non-zero `max_output_bytes` must be in `1024..=10485760` (1 KiB to 10 MiB). On
-success, the callback owns `result` and must free it with
+```c
+BoxliteCommand cmd = {.command = "ls"};
+CExecOptions options = {.sync = 1, .max_output_bytes = 4096};
+CExecutionHandle* execution = NULL;
+if (boxlite_box_exec_with_options(box, &cmd, &options, &execution, &error) == Ok) {
+    boxlite_execution_on_result(execution, on_result, user_data, &error);
+    boxlite_execution_free(execution);  // the command keeps running
+}
+// boxlite_runtime_drain() later calls on_result once.
+```
+
+`boxlite_box_exec_with_options` validates and submits the command, then returns
+without waiting for it. The command gets EOF on stdin.
+
+| Field | With `sync` set |
+|-------|-----------------|
+| `cmd->tty` | Must be `0` |
+| `cmd->timeout_secs` | `0.0` uses the default 30-second timeout (not no timeout); other values must be in `0.1..=300.0` |
+| `options->max_output_bytes` | `0` uses the 1 MiB default; other values must be in `1024..=10485760` (1 KiB to 10 MiB). Rejected without `sync` |
+
+`boxlite_execution_on_result` delivers one result through
+`boxlite_runtime_drain`. Register it at any time before freeing the handle: a
+result that arrives first is kept. Freeing the handle never stops the command
+and does not cancel a registered callback, but freeing it without registering
+discards the result.
+
+The handle of a sync command accepts only `boxlite_execution_on_result` and
+`boxlite_execution_free`. Stdin, stream and exit callbacks, wait, kill, signal
+and resize return `InvalidState`, and `boxlite_execution_id` returns `NULL`. A
+second `boxlite_execution_on_result`, or one on a streaming handle, also returns
+`InvalidState`.
+
+On success, the callback owns `result` and must free it with
 `boxlite_free_sync_exec_result` (NULL-safe). On failure (including timeout),
 `result` is `NULL` and `error` is borrowed; check `error` before reading
-`result`. Shares the strict `BoxliteCommand` validation contract documented
+`result`.
+
+Shares the strict `BoxliteCommand` validation contract documented
 under [BoxliteCommand validation](#boxlitecommand-validation).
 
 #### BoxliteCommand validation
 
-Both `boxlite_box_exec` (streaming) and `boxlite_box_exec_sync` (synchronous)
-share strict `BoxliteCommand` validation and return `InvalidArgument` before
-starting the command when: `cmd->command` is `NULL` or invalid UTF-8; `argc` or
-`env_count` is negative, or positive with a `NULL` array pointer (including
-`env_count == 1`, where `env_pairs` must still be non-`NULL`); any entry in
-`args[0..argc)` or paired `env_pairs[0..env_count-(env_count%2))` is `NULL` or
-invalid UTF-8 (`env_count` counts string entries, not key/value pairs, and an
-odd trailing element is not read); or non-`NULL` `workdir` or `user` is invalid
-UTF-8.
+`boxlite_box_exec` and `boxlite_box_exec_with_options` share strict
+`BoxliteCommand` validation. They return `InvalidArgument` before starting the
+command in these cases:
+
+- `cmd->command` is `NULL` or invalid UTF-8.
+- `argc` or `env_count` is negative, or positive with a `NULL` array pointer.
+  This includes `env_count == 1`, where `env_pairs` must still be non-`NULL`.
+- An entry in `args[0..argc)` or in the paired
+  `env_pairs[0..env_count-(env_count%2))` is `NULL` or invalid UTF-8.
+- Non-`NULL` `workdir` or `user` is invalid UTF-8.
+
+`env_count` counts string entries, not key/value pairs. An odd trailing element
+is not read.
 
 ```c
 BoxliteErrorCode boxlite_box_exec(

@@ -117,7 +117,7 @@ async def test_provider_idle_resume(rt, image, e2e_auth):
     options = boxlite.BoxOptions(image=image, auto_stop=60, auto_delete=600, auto_resume=True)
     box = await rt.create(options)
     try:
-        result = await box.exec_sync("sh", ["-c", "printf persisted > /workspace/resume-marker"])
+        result = await box.exec("sh", ["-c", "printf persisted > /workspace/resume-marker"], sync=True)
         assert result.exit_code == 0
         await wait_for_box_state(rt, box.id, "stopped", timeout=120)
         await _read_after_resume(e2e_auth, box.id, "idle")
