@@ -111,12 +111,13 @@ exec "$AUDIT_TEST_NODE" --import "$AUDIT_TEST_LOADER" --conditions=development "
 
 for (const manager of ['npm', 'yarn'] as const) {
   for (const unavailable of [false, true]) {
-    test(`${manager} audit ${unavailable ? 'service failure' : 'finding'} exits 65 before building`, (t) => {
+    test(`${manager} audit ${unavailable ? 'service failure' : 'finding'} warns and publication proceeds`, (t) => {
       const probe = fixture(t, manager)
       if (unavailable) {
         probe.env.AUDIT_TEST_STDOUT = ''
         probe.env.AUDIT_TEST_STDERR = 'registry unavailable'
       }
+      probe.script('docker', 'if [ "$1" = login ]; then cat >/dev/null; exit 0; fi; echo docker >> "$AUDIT_TEST_CALLS"')
       const result = probe.run(process.execPath, [
         '--import',
         loader,
@@ -131,8 +132,8 @@ for (const manager of ['npm', 'yarn'] as const) {
       assert.match(result.stderr, new RegExp(`${manager} audit did not pass`))
       assert.match(result.stderr, new RegExp(probe.env.AUDIT_TEST_STDERR))
       if (!unavailable) assert.match(result.stderr, /high severity advisory/)
-      assert.deepEqual(probe.calls(), ['audit'], 'no image command may follow a failed audit')
-      assert.equal(result.status, 65, result.stderr)
+      assert.deepEqual(probe.calls(), ['audit', 'docker', 'docker'])
+      assert.equal(result.status, 0, result.stderr)
     })
   }
 }
@@ -150,15 +151,16 @@ for (const [filename, job] of [
   const shell = steps.find((step) => step.name === 'Build and upload')!.run!
 
   for (const manager of ['npm', 'yarn'] as const) {
-    test(`${filename} stops after one failed ${manager} audit without backoff`, (t) => {
+    test(`${filename} ${manager} audit warning publishes without retries or annotations`, (t) => {
       const probe = fixture(t, manager)
       if (filename === 'mbuild-release.yml')
         probe.env.MSTAGE_CONFIG = join(probe.env.MSTAGE_ENV_CONFIG, 'no-cloud-stage')
+      probe.script('docker', 'if [ "$1" = login ]; then cat >/dev/null; exit 0; fi; echo docker >> "$AUDIT_TEST_CALLS"')
       const result = probe.run('bash', ['-c', shell])
-      assert.equal(result.status, filename === 'mbuild-release.yml' ? 65 : 1, result.stderr)
+      assert.equal(result.status, 0, result.stderr)
       assert.match(result.stderr, new RegExp(`${manager} audit did not pass`))
-      assert.deepEqual(probe.calls(), ['audit'])
-      if (filename === 'mbuild.yml') assert.match(result.stdout, /dependency audit/)
+      assert.deepEqual(probe.calls(), ['audit', 'docker', 'docker'])
+      assert.doesNotMatch(result.stdout, /::error/)
       assert.doesNotMatch(result.stdout, /retrying/)
     })
   }

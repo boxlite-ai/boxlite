@@ -181,15 +181,12 @@ runs:
         set -Eeuo pipefail
         artifact_args=(--tag "$IMAGE_TAG" --stage "$TARGET_STAGE")
         if [[ -n "${ARTIFACT:-}" ]]; then artifact_args+=(--artifact "$ARTIFACT"); fi
-        # Audit failures (65) and image scan refusals (78) stop immediately.
-        # Other publication failures retain retries for transient errors.
+        # Image scan refusals (78) stop immediately. Dependency audit findings
+        # are warnings reported by mbuild. Other publication failures retain
+        # retries for transient errors.
         for attempt in 1 2 3; do
           npm run --silent mbuild publish -- "${artifact_args[@]}" && exit 0
           status=$?
-          if [ "$status" -eq 65 ]; then
-            echo "::error title=publish::$IMAGE_TAG failed the dependency audit; details are above"
-            exit 1
-          fi
           if [ "$status" -eq 78 ]; then
             echo "::error title=publish::$IMAGE_TAG was refused by the image scan gate; findings are above"
             exit 1

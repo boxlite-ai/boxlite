@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import test, { after } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { onlyArtifact } from '../src/config.ts'
-import { AuditFailedError, publish, type Run } from '../src/publish.ts'
+import { publish, type Run } from '../src/publish.ts'
 import { config, credentials, ghcr, manifest, ok, response, tag } from './ghcr-fixture.ts'
 
 const runnerTemp = mkdtempSync(join(tmpdir(), 'mbuild-publish-'))
@@ -48,15 +48,18 @@ test('controlled GHCR publication audits, builds missing artifacts and reuses ex
   assert.ok(p.calls.filter(({ args }) => args[0] === 'push').every(({ args }) => args.includes('linux/amd64')))
 })
 
-test('partial publication resumes only missing images and audit failure prevents builds', async () => {
+test('partial publication resumes only missing images and audit failure only warns', async () => {
   const p = probe()
   const options = { stage: 'ghcr', registry: ghcr, tag, run: p.run, log: () => {} }
   await publish({ ...options, config: onlyArtifact(config, 'api') })
   const outcomes = await publish({ ...options, config })
   assert.deepEqual(outcomes.map(({ artifact, built }) => ({ artifact, built })), [{ artifact: 'api', built: false }, { artifact: 'proxy', built: true }])
-  const refused = probe({ auditFails: true })
-  await assert.rejects(publish({ ...options, config, run: refused.run }), AuditFailedError)
-  assert.equal(refused.calls.some(({ args }) => args[0] === 'build' || args[0] === 'push'), false)
+  const warned = probe({ auditFails: true })
+  const logs: string[] = []
+  const published = await publish({ ...options, config, run: warned.run, log: (line) => logs.push(line) })
+  assert.equal(published.every(({ built }) => built), true)
+  assert.equal(warned.calls.filter(({ command }) => command === 'npm').length, 1)
+  assert.ok(logs.some((line) => line.includes('audit did not pass') && line.includes('audit unavailable')))
 })
 
 test('unapproved publication contexts fail before registry access', async () => {

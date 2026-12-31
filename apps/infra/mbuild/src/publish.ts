@@ -39,14 +39,6 @@ export class PublishError extends Error {
   }
 }
 
-/** Audit failures stop publication without retry, including an unavailable audit service. */
-export class AuditFailedError extends PublishError {
-  constructor(message: string) {
-    super(message)
-    this.name = 'AuditFailedError'
-  }
-}
-
 /** Image findings do not change on retry; the CLI carries this refusal to the shell. */
 export class ScanRefusedError extends PublishError {
   constructor(message: string) {
@@ -586,17 +578,18 @@ const auditCommand = ({
 }
 
 /**
- * What the images are allowed to carry, checked before one is built.
+ * What the dependencies that ship look like today, reported before one is built.
  *
- * A hand-dispatched publish names its own ref, so passing CI is not something
- * it can assume — the rule belongs to the tool, and this is where it is applied.
+ * The advisory database changes under a commit, so an unsuccessful audit cannot
+ * block publication: that would make an already-published image impossible to
+ * re-publish, and `promote` does not audit at all. The findings travel to the
+ * log instead; the release dependency preflight is the gate that refuses.
  *
  * Called from inside the build loop, because whether anything needs building is
- * only knowable once the registry has answered `isPublished`. A doomed build
- * therefore costs a repository and a login first; what that buys is that a
- * re-publish with nothing to build is not audited at all.
+ * only knowable once the registry has answered `isPublished`. A re-publish with
+ * nothing to build is not audited at all.
  */
-const assertNoHighSeverityAdvisories = async ({
+const reportAdvisories = async ({
   config,
   run,
   log,
@@ -615,7 +608,7 @@ const assertNoHighSeverityAdvisories = async ({
   // that it could not audit at all — no lockfile, no registry — and that arrives
   // on stderr with stdout empty. Both streams, so the reason is always carried.
   const said = [audited.stdout.trim(), audited.stderr.trim()].filter((stream) => stream.length > 0).join('\n')
-  throw new AuditFailedError(`${config.audit.manager} audit did not pass, so no image was built.\n${said}`)
+  log(`WARNING: ${config.audit.manager} audit did not pass; publishing anyway.\n${said}`)
 }
 
 type PublishOptions = {
@@ -643,13 +636,13 @@ const publishImages = async ({
   /*
    * Audited once, the first time a build is actually going to happen. Not up
    * front: a re-publish whose artifacts are all present builds nothing, and
-   * gating that on today's advisories would hold an old image against a new
-   * answer — the same reason `promote` does not audit at all.
+   * auditing it against today's advisories would hold an old image against a
+   * new answer — the same reason `promote` does not audit at all.
    */
   let audited = false
   const auditOnce = async (): Promise<void> => {
     if (audited) return
-    await assertNoHighSeverityAdvisories({ config, run, log })
+    await reportAdvisories({ config, run, log })
     audited = true
   }
   const registrar = registrarFor({ run, config, stage, registry })

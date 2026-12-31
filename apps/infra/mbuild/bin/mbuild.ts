@@ -23,7 +23,6 @@ import { deploymentArtifacts, loadArtifactConfig, loadBuildConfig, onlyArtifact,
 import { assertTag, ghcrRegistryFor, MissingImageDigestError, releaseImageDigests, releaseTagFor, resolveRegistry } from '../src/address.ts'
 import { assertPromotable, coordinatesOf, type Coordinates } from '../src/coordinates.ts'
 import {
-  AuditFailedError,
   NotPublishedError,
   promote,
   publish,
@@ -31,9 +30,6 @@ import {
   verifyPublished,
 } from '../src/publish.ts'
 import { run } from '../src/run.ts'
-
-/** Every unsuccessful dependency audit stops publication without automatic retries. */
-const AUDIT_FAILED_EXIT = 65
 
 /**
  * The exit code a scan refusal reports.
@@ -328,7 +324,6 @@ const main = async (): Promise<number> => {
 
 /** Everything a caller branches on. Every other failure is a plain 1. */
 const exitCodeFor = (error: unknown): number => {
-  if (error instanceof AuditFailedError) return AUDIT_FAILED_EXIT
   if (error instanceof ScanRefusedError) return SCAN_REFUSED_EXIT
   if (error instanceof NotPublishedError || error instanceof MissingImageDigestError) return NOT_PUBLISHED_EXIT
   return 1

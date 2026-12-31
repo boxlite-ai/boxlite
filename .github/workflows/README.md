@@ -574,11 +574,11 @@ The separate workflow leaves the existing Test workflow's triggers unchanged.
 
 The job runs `make audit:apps` with Node 22, using the pinned Yarn version without
 installing dependencies. It applies the same production, high/critical audit as
-[mbuild publication](../../apps/infra/mbuild/README.md#dependency-audit-failures).
+[mbuild publication](../../apps/infra/mbuild/README.md#dependency-audit-warnings).
 Findings and registry/service failures fail the check and retain their diagnostics.
 Every PR runs the shared classifier on a Linux runner. Only a matching PR sets up the audit tools
-and runs the audit. Merge groups skip this job before runner allocation. Publication retains its
-own audit because advisory data can change after the PR check.
+and runs the audit. Publication retains its own audit, reported as a warning, because
+advisory data can change after the PR check and a published image must stay re-publishable.
 
 After the workflow lands and produces a check run, require `Release dependency audit`
 from GitHub Actions in the `main` ruleset. Until enabled, a failure is visible but does

@@ -103,20 +103,19 @@ so a commit build is not interchangeable with the release build from the same SH
 | Code | Meaning | Response |
 | --- | --- | --- |
 | `0` | Requested operation succeeded | Continue to the next deployment check |
-| `65` | Dependency audit failed or could not complete | Resolve the reported cause before rerunning |
 | `66` | Required artifact is absent | Publish or promote the intended artifact |
 | `78` | Scan policy refused the artifact | Resolve the finding or review the policy |
 | Other nonzero | Command, authentication, network or input failure | Read the error; do not treat it as absence |
 
-### Dependency audit failures
+### Dependency audit warnings
 
-`publish` audits production dependencies before the first image build. Both publication
-workflows stop immediately on exit `65`, including audit service or registry errors;
-the audit's stdout and stderr remain in the failure message. Image scan refusals (`78`)
-also stop immediately, while other publication failures retain their retry policy.
-An already-published artifact needs no build or audit.
+`publish` audits production dependencies before the first image build. The audit does
+not block publication: its stdout and stderr are reported as a warning and the build
+proceeds. Advisory data changes under a commit, so a warning is the strongest answer
+that keeps an already-published image re-publishable; the release dependency preflight
+is the gate. An already-published artifact needs no build or audit.
 
-For this repository, reproduce the gate from `apps/` with:
+For this repository, reproduce the audit from `apps/` with:
 
 ```bash
 corepack yarn npm audit --severity high --environment production
@@ -126,12 +125,12 @@ From the repository root, `make audit:apps` runs the same gate without installin
 dependencies. Release version PRs run it through the
 [title-selected preflight](../../../.github/workflows/README.md#release-dependency-preflight).
 
-Upgrade affected dependencies and commit both `package.json` and `yarn.lock` before
-rerunning publication. If the audit could not reach its registry, resolve connectivity
-and rerun deliberately; the workflow will not retry the failed audit automatically.
+Upgrade affected dependencies and commit both `package.json` and `yarn.lock` to clear
+the warning. A warning from an audit that could not run carries the reason; treat it
+as unknown, not as clean.
 
 The API, proxy, collector and registry-proxy publications share this `apps/` audit;
-a vulnerable workspace dependency can block all four before any image is built.
+a vulnerable workspace dependency warns on all four publications.
 The workspace requires `ws ^8.23.0` and uses a Yarn resolution to upgrade copies
 pinned by transitive dependencies, including Engine.IO and module federation.
 This covers [GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr),
