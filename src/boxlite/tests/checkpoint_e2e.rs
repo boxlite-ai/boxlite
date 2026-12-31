@@ -451,19 +451,19 @@ async fn natural_exit_removes_auto_deleted_jailed_box_cgroup_directory() {
     );
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    while cgroup_dir.exists() {
+    loop {
+        let cgroup_removed = !cgroup_dir.exists();
+        let box_removed = runtime.list_info().await.expect("list boxes").is_empty();
+        if cgroup_removed && box_removed {
+            break;
+        }
         assert!(
             Instant::now() < deadline,
-            "natural exit left the per-box cgroup directory: {}",
-            cgroup_dir.display()
+            "natural exit cleanup did not finish for cgroup directory {}",
+            cgroup_dir.display(),
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-
-    assert!(
-        runtime.list_info().await.expect("list boxes").is_empty(),
-        "auto-delete must remove the naturally exited box"
-    );
 }
 
 fn native_kernel_opts() -> boxlite::runtime::options::BoxOptions {
