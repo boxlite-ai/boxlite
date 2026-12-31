@@ -3,6 +3,11 @@
 
 //! KVM operations. The initial implementation targets Linux x86_64.
 
+// Intel KVM reserves three pages below 4 GiB for real-mode emulation. Keep
+// them in the architecture's MMIO hole, clear of RAM and devices.
+#[cfg(target_arch = "x86_64")]
+pub(super) const X86_TSS_ADDRESS: usize = 0xfffb_d000;
+
 #[cfg(target_arch = "x86_64")]
 mod kick;
 

@@ -85,7 +85,7 @@ assembly, and persistence.
 | Image | Captured state |
 | --- | --- |
 | `X86VmState` | PIC master and slave, IOAPIC, PIT, and KVM clock |
-| `X86VcpuState` | General and special registers, FPU, CPUID, filtered MSRs, host-sized XSAVE, XCRs, debug registers, events, MP state, LAPIC, TSC frequency, and optional VMX/SVM nested virtualization state (`X86NestedState`) |
+| `X86VcpuState` | General and special registers, FPU, CPUID, filtered MSRs, host-sized XSAVE, XCRs, debug registers, events, MP state, LAPIC, TSC frequency, optional VMX/SVM nested virtualization state (`X86NestedState`), and optional guest shadow stack pointer (SSP) |
 
 ### Save
 
@@ -124,6 +124,12 @@ L1 `VMXON` without `vmcs12` or SVM with `GIF=0`). Non-nested vCPUs skip
 `KVM_GET_NESTED_STATE` and store `nested_state: None`, so hosts reporting
 `KVM_CAP_NESTED_STATE == 0` stay unaffected.
 
+VM creation probes a short-lived vCPU with the supported CPUID and checks
+`KVM_GET_REG_LIST` for the KVM-defined SSP register; `X86Vm::supports_shstk_snapshot`
+reports true only when that probe succeeds, and `vmm` otherwise keeps SHSTK
+masked. When guest CPUID advertises CET shadow stack (SHSTK), `save_state`
+checks `KVM_GET_REG_LIST` again and reads SSP through `KVM_GET_ONE_REG`.
+
 ### Restore
 
 Restore into an identically configured VM with fresh, never-entered vCPUs.
@@ -152,7 +158,12 @@ Restore into an identically configured VM with fresh, never-entered vCPUs.
    (`0x485`). When present, `KVM_SET_NESTED_STATE` runs after `set_cpuid2`,
    `set_sregs`, `set_lapic`, and all `set_msrs` (before and after TSC restore),
    and before `set_xcrs`, `set_xsave`/`set_xsave2`, `set_debug_regs`,
-   `set_regs`, `set_mp_state`, and `set_vcpu_events`.
+   `set_regs`, `set_mp_state`, and `set_vcpu_events`. Restore requires SSP to
+   be present exactly when guest CPUID advertises SHSTK, probes SSP for the
+   snapshot CPUID on a temporary vCPU before writing any destination state, and
+   writes it through `KVM_SET_ONE_REG` after CPUID, MSRs, and XSAVE. A host
+   that does not list or read SSP rejects SHSTK snapshots as `Unsupported`
+   without partially restoring the destination vCPU.
 4. Call `X86Vm::restore_after_vcpus` after all vCPUs are restored. It validates
    IRQ chip IDs, restores the chips, then restores the PIT if present.
 5. Call `Vcpu::notify_guest_stopped` on each owning thread before `Vcpu::run`.
@@ -170,10 +181,13 @@ Hyper-V SynIC, MCE bank setup, guest-debug configuration, IRQ routing, and
 device or irqfd configuration are outside the snapshot images.
 VMX and SVM nested virtualization state is captured via `X86NestedState` (raw
 bytes validated up to 64 KiB). `x86_vcpu_core_serde` encodes only the 12 core
-fields of `X86VcpuState` and decodes with `nested_state: None` for formats that
-frame nested state separately.
-Capture and restore reject paged 32-bit PAE and CET shadow stack (SHSTK), as
-well as CPUID advertising both VMX and SVM simultaneously.
+fields of `X86VcpuState` and decodes with `nested_state: None` and `ssp: None`
+for formats that frame them separately.
+Capture and restore reject paged 32-bit PAE, as well as CPUID advertising both
+VMX and SVM simultaneously. The rest of CET state already travels in the MSR
+image because KVM advertises `IA32_U_CET`, `IA32_S_CET`, `IA32_PL0_SSP` through
+`IA32_PL3_SSP` and `IA32_INT_SSP_TAB`; user CET state also appears in XSAVE,
+while SSP is the separate current shadow stack register.
 Keep host XSTATE permissions fixed after vCPU creation.
 
 Capture gates and restore validates CPUID-gated MSRs against guest CPUID.
@@ -182,6 +196,10 @@ nonzero architectural PMU version.
 
 - `make test:unit:vmm` runs unit tests without hardware.
 - `make test:integration:vmm:kvm` runs restoration tests on Linux x86_64 with `/dev/kvm`.
+  `snapshot_round_trips_shstk_guest_ssp` also needs a CET SHSTK CPU and Linux 6.18+ KVM;
+  other hosts skip it. On a SHSTK-capable host, `CI` or
+  `BOXLITE_REQUIRE_SHSTK_SNAPSHOT=1` fails the test instead of skipping when KVM
+  cannot snapshot SSP. CI runs it through `make coverage:vmm:kvm` on Linux x64.
 
 ## Host execution
 

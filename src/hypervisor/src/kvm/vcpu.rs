@@ -15,19 +15,20 @@ use std::{
 };
 
 use kvm_bindings::{
-    KVM_EXIT_HLT, KVM_EXIT_INTR, KVM_EXIT_IO, KVM_EXIT_IO_IN, KVM_EXIT_IO_OUT, KVM_EXIT_MMIO,
-    KVM_EXIT_SHUTDOWN, KVM_EXIT_SYSTEM_EVENT, KVM_SYSTEM_EVENT_RESET, KVM_SYSTEM_EVENT_SHUTDOWN,
-    KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET, Msrs, kvm_device_attr, kvm_msr_entry, kvm_run,
-    kvm_sregs,
+    CpuId, KVM_EXIT_HLT, KVM_EXIT_INTR, KVM_EXIT_IO, KVM_EXIT_IO_IN, KVM_EXIT_IO_OUT,
+    KVM_EXIT_MMIO, KVM_EXIT_SHUTDOWN, KVM_EXIT_SYSTEM_EVENT, KVM_SYSTEM_EVENT_RESET,
+    KVM_SYSTEM_EVENT_SHUTDOWN, KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET, Msrs, kvm_device_attr,
+    kvm_msr_entry, kvm_run, kvm_sregs,
 };
-use kvm_ioctls::{VcpuFd, VmFd};
+use kvm_ioctls::{Kvm, VcpuFd, VmFd};
 
 use super::{
     KvmVcpuHandle,
     features::{
-        CpuidNesting, MAX_MSR_BATCH_ENTRIES, MSR_IA32_TSC, check_written, cpuid_nesting,
-        extra_cpuid_gated_msr_indices, order_msrs_for_restore, snapshot_cpuid, snapshot_msrs,
-        validate_cpuid_count, validate_restore_msrs, validate_snapshot_cpuid_features,
+        CpuidNesting, MAX_MSR_BATCH_ENTRIES, MSR_IA32_TSC, capture_guest_ssp, check_written,
+        cpuid_nesting, extra_cpuid_gated_msr_indices, order_msrs_for_restore, set_guest_ssp,
+        snapshot_cpuid, snapshot_msrs, validate_cpuid_count, validate_restore_msrs,
+        validate_snapshot_ssp,
     },
     kick::WorkerSignal,
     nested::{
@@ -261,9 +262,15 @@ fn scaled_tsc_anchor(
 
 #[derive(Debug)]
 pub(super) struct VcpuSnapshotShared {
+    pub(super) kvm: Arc<Kvm>,
     vm_fd: Arc<VmFd>,
     msr_indices: std::result::Result<Arc<[u32]>, CachedIoError>,
     nested_state_size: std::result::Result<usize, CachedIoError>,
+    /// Whether KVM can snapshot guest SHSTK state, including the guest SSP
+    /// through one-register ioctls. Fixed for the VM's lifetime.
+    shstk_snapshot: bool,
+    #[cfg(test)]
+    ssp_probe_cpuid: Option<CpuId>,
     wall_clock_lock: Mutex<()>,
     tsc_save_anchor: TscSaveAnchor,
     tsc_restore_anchor: TscRestoreAnchor,
@@ -271,14 +278,20 @@ pub(super) struct VcpuSnapshotShared {
 
 impl VcpuSnapshotShared {
     pub(super) fn new(
+        kvm: Arc<Kvm>,
         vm_fd: Arc<VmFd>,
         msr_indices: std::result::Result<Arc<[u32]>, CachedIoError>,
         nested_state_size: std::result::Result<usize, CachedIoError>,
+        shstk_snapshot: bool,
     ) -> Self {
         Self {
+            kvm,
             vm_fd,
             msr_indices,
             nested_state_size,
+            shstk_snapshot,
+            #[cfg(test)]
+            ssp_probe_cpuid: None,
             wall_clock_lock: Mutex::default(),
             tsc_save_anchor: TscSaveAnchor::default(),
             tsc_restore_anchor: TscRestoreAnchor::default(),
@@ -294,6 +307,18 @@ impl VcpuSnapshotShared {
             .as_ref()
             .copied()
             .map_err(CachedIoError::to_io)
+    }
+
+    fn supports_shstk(&self) -> bool {
+        self.shstk_snapshot
+    }
+
+    fn guest_ssp_is_exposed_for(&self, cpuid: &CpuId) -> io::Result<bool> {
+        #[cfg(test)]
+        if let Some(probe_cpuid) = &self.ssp_probe_cpuid {
+            return super::features::probe_guest_ssp(&self.kvm, probe_cpuid);
+        }
+        super::features::probe_guest_ssp(&self.kvm, cpuid)
     }
 
     pub(super) fn record_tsc_save_clock(&self, clock_ns: u64) {
@@ -782,7 +807,6 @@ impl KvmVcpuFd {
             let read_cpuid = |fd: &VcpuFd| -> io::Result<_> {
                 let cpuid = fd.get_cpuid2(kvm_bindings::KVM_MAX_CPUID_ENTRIES)?;
                 validate_cpuid_count(cpuid.as_slice().len())?;
-                validate_snapshot_cpuid_features(cpuid.as_slice())?;
                 let nesting = cpuid_nesting(cpuid.as_slice())?;
                 Ok((cpuid, nesting))
             };
@@ -807,6 +831,7 @@ impl KvmVcpuFd {
             } else {
                 None
             };
+            let ssp = capture_guest_ssp(self, cpuid, self.snapshot.supports_shstk())?;
             let sregs = self.get_sregs()?;
             validate_snapshot_paging(&sregs)?;
             if xsave_size == 0 {
@@ -841,6 +866,7 @@ impl KvmVcpuFd {
                 lapic: self.get_lapic()?,
                 tsc_khz,
                 nested_state: None,
+                ssp,
             };
             if let Some(cap) = nested_cap {
                 let nested = get_nested_state(self, cap)?;
@@ -898,6 +924,8 @@ impl KvmVcpu {
     /// XCRS/XSAVE so the restored nested mode is active without triggering
     /// `-EBUSY` or `-EINVAL` on VMX MSRs, `RTIT_CTL`, or L2 `CR4.VMXE=0`.
     /// KVM_SET_XSAVE restores the authoritative x87, SSE and extended state.
+    /// When present, the guest SSP is validated through a probe vCPU before
+    /// any write, then written after MSRs and XSAVE.
     /// Debug/REGS follow nested and mode setup, MP state and events are last
     /// (LAPIC/SREGS/nested setup can change pending events).
     ///
@@ -911,7 +939,7 @@ impl KvmVcpu {
                 return Err(invalid("restore requires a fresh, never-entered vCPU"));
             }
             let cpuid = snapshot_cpuid(&state.cpuid)?;
-            validate_snapshot_cpuid_features(&state.cpuid)?;
+            validate_snapshot_ssp(&state.cpuid, state.ssp, self.fd.snapshot.supports_shstk())?;
             let nesting = cpuid_nesting(&state.cpuid)?;
             validate_snapshot_paging(&state.sregs)?;
             if state.tsc_khz == 0 {
@@ -976,6 +1004,20 @@ impl KvmVcpu {
                 .copy_from_slice(&state.xsave[XSAVE_REGION_WORDS..]);
             let current_khz = get_tsc_khz(&self.fd)?;
             let plan = order_msrs_for_restore(&state.msrs);
+            // Probe SSP availability with the snapshot CPUID on a temporary
+            // vCPU before committing any state to the destination vCPU.
+            if state.ssp.is_some() {
+                match self.fd.snapshot.guest_ssp_is_exposed_for(&cpuid) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "CET shadow stack (SHSTK) state cannot be snapshotted",
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             self.fd.clear_tsc_save_anchor();
             self.fd.restore_started = true;
             self.fd.set_cpuid2(&cpuid)?;
@@ -1004,6 +1046,9 @@ impl KvmVcpu {
                     self.fd.set_xsave2(&xsave)
                 }
             }?;
+            if let Some(ssp) = state.ssp {
+                set_guest_ssp(&self.fd, ssp)?;
+            }
             self.fd.set_debug_regs(&state.debug_regs)?;
             self.fd.set_regs(&state.regs)?;
             self.fd.set_mp_state(state.mp_state)?;
@@ -1033,7 +1078,10 @@ impl KvmVcpuFd {
 mod tests {
     use super::super::{
         KvmVm,
-        features::{build_snapshot_msr_indices, kvm_msr_index_list},
+        features::{
+            build_snapshot_msr_indices, get_guest_ssp, guest_ssp_is_exposed, kvm_msr_index_list,
+            set_guest_ssp,
+        },
     };
     use super::*;
 
@@ -1042,6 +1090,31 @@ mod tests {
         let mut cpu = vm.create_vcpu(0).unwrap();
         cpu.set_cpu_features(&cpuid, &[]).unwrap();
         cpu
+    }
+
+    fn require_or_skip_shstk_snapshot(test: &str, vm: &KvmVm) -> bool {
+        if vm.supports_shstk_snapshot() {
+            return true;
+        }
+        // The KVM backend runs only on x86_64, where CPUID leaf 7 exists.
+        let host_shstk = core::arch::x86_64::__cpuid_count(7, 0).ecx & (1 << 7) != 0;
+        let env_set = |name: &str| {
+            std::env::var_os(name).is_some_and(|value| !value.is_empty() && value != "0")
+        };
+        // A SHSTK-capable host that cannot snapshot SSP indicates an unsupported
+        // KVM or an older kernel; fail in CI so the test cannot silently skip.
+        if host_shstk {
+            assert!(
+                !(env_set("CI") || env_set("BOXLITE_REQUIRE_SHSTK_SNAPSHOT")),
+                "{test} requires KVM CET shadow stack snapshot support on a SHSTK-capable host"
+            );
+            eprintln!(
+                "skipping {test}: host CPU supports SHSTK but KVM cannot snapshot SSP (needs Linux 6.18+)"
+            );
+        } else {
+            eprintln!("skipping {test}: host CPU does not support CET shadow stack state");
+        }
+        false
     }
 
     #[test]
@@ -1492,7 +1565,8 @@ mod tests {
                         1 if clear_pdcm => entry.ecx &= !(1 << 15),
                         0xa if clear_pmu => entry.eax &= !0xff,
                         7 if !entry.subleaf_required || entry.subleaf == 0 => {
-                            entry.ecx &= !(1 << 7); // SHSTK is outside the snapshot contract.
+                            // Keep this PMU test independent of host SHSTK support.
+                            entry.ecx &= !(1 << 7);
                         }
                         _ => {}
                     }
@@ -1573,13 +1647,16 @@ mod tests {
         let mut cpu = snapshot_cpu(&vm);
         let platform = vm.save_state().unwrap();
         let valid = cpu.save_state().unwrap();
+        assert_eq!(valid.ssp, None);
         vm.restore_before_vcpus(&platform).unwrap();
-        let mut shstk = valid.clone();
-        shstk.cpuid = vec![kvm_bindings::kvm_cpuid_entry2 {
+        let mut missing_ssp = valid.clone();
+        missing_ssp.cpuid = vec![kvm_bindings::kvm_cpuid_entry2 {
             function: 7,
             ecx: 1 << 7,
             ..Default::default()
         }];
+        let mut unexpected_ssp = valid.clone();
+        unexpected_ssp.ssp = Some(0x7fff_ffff_0000);
         let mut pae = valid.clone();
         pae.sregs.cr0 |= 1 << 31;
         pae.sregs.cr4 |= 1 << 5;
@@ -1593,9 +1670,14 @@ mod tests {
         });
         for (mut state, kind, message) in [
             (
-                shstk,
-                io::ErrorKind::Unsupported,
-                "CET shadow stack (SHSTK) state cannot be snapshotted",
+                missing_ssp,
+                io::ErrorKind::InvalidInput,
+                "snapshot SSP must be present exactly when CPUID advertises SHSTK",
+            ),
+            (
+                unexpected_ssp,
+                io::ErrorKind::InvalidInput,
+                "snapshot SSP must be present exactly when CPUID advertises SHSTK",
             ),
             (
                 pae,
@@ -1636,6 +1718,143 @@ mod tests {
         assert!(matches!(error, Error::ConfigureVcpu { ref source, .. }
             if source.kind() == io::ErrorKind::InvalidInput
                 && source.to_string() == "restore requires a fresh, never-entered vCPU"));
+    }
+
+    /// Checks that a guest SSP survives snapshot and restore through KVM's
+    /// one-register interface. It does not run guest shadow-stack code, so it
+    /// proves the register and image round trip, not CET instruction behavior.
+    #[test]
+    #[ignore = "requires Linux x86_64 with /dev/kvm and host CET shadow stack support"]
+    fn snapshot_round_trips_shstk_guest_ssp() {
+        let (platform, state, ssp) = {
+            let vm = KvmVm::new().unwrap();
+            if !require_or_skip_shstk_snapshot("snapshot_round_trips_shstk_guest_ssp", &vm) {
+                return;
+            }
+            let cpuid = vm.supported_cpuid().to_vec();
+            let mut cpu = vm.create_vcpu(0).unwrap();
+            cpu.set_cpu_features(&cpuid, &[]).unwrap();
+            // A nonzero canonical user address catches an omitted restore.
+            let ssp = 0x0000_7fff_ffff_0000;
+            set_guest_ssp(&cpu.fd, ssp).unwrap();
+            assert_eq!(get_guest_ssp(&cpu.fd).unwrap(), ssp);
+            assert!(guest_ssp_is_exposed(&cpu.fd).unwrap());
+            let platform = vm.save_state().unwrap();
+            let state = cpu.save_state().unwrap();
+            assert_eq!(state.ssp, Some(ssp));
+            (platform, state, ssp)
+        };
+
+        let vm = KvmVm::new().unwrap();
+        vm.restore_before_vcpus(&platform).unwrap();
+        let mut cpu = vm.create_vcpu(0).unwrap();
+        cpu.restore_state(&state).unwrap();
+        vm.restore_after_vcpus(&platform).unwrap();
+        assert_eq!(get_guest_ssp(&cpu.fd).unwrap(), ssp);
+    }
+
+    #[test]
+    #[ignore = "requires Linux x86_64 with access to /dev/kvm"]
+    fn snapshot_restore_rejects_ssp_when_destination_host_cannot_snapshot_shstk() {
+        let vm = KvmVm::new().unwrap();
+        let mut cpu = snapshot_cpu(&vm);
+        vm.save_state().unwrap();
+        let mut state = cpu.save_state().unwrap();
+        let leaf7 = state
+            .cpuid
+            .iter_mut()
+            .find(|entry| {
+                entry.function == 7
+                    && (entry.flags & kvm_bindings::KVM_CPUID_FLAG_SIGNIFCANT_INDEX == 0
+                        || entry.index == 0)
+            })
+            .expect("KVM CPUID must include leaf 7 subleaf 0");
+        leaf7.ecx |= 1 << 7;
+        state.ssp = Some(0x0000_7fff_ffff_0000);
+        // Force the destination capability flag off so this rejection runs on
+        // CET-capable hosts too.
+        let snapshot = &cpu.fd.snapshot;
+        let msr_indices = snapshot
+            .msr_indices
+            .as_ref()
+            .map(Arc::clone)
+            .map_err(|error| CachedIoError::from_io(error.to_io()));
+        cpu.fd.snapshot = Arc::new(VcpuSnapshotShared::new(
+            Arc::clone(&snapshot.kvm),
+            Arc::clone(&snapshot.vm_fd),
+            msr_indices,
+            snapshot.nested_state_size().map_err(CachedIoError::from_io),
+            false,
+        ));
+        let error = cpu.restore_state(&state).unwrap_err();
+        assert!(
+            matches!(error, Error::ConfigureVcpu { ref source, .. }
+                if source.kind() == io::ErrorKind::Unsupported
+                    && source.to_string() == "CET shadow stack (SHSTK) state cannot be snapshotted"),
+            "{error:?}"
+        );
+        assert!(!cpu.fd.restore_started);
+    }
+
+    #[test]
+    #[ignore = "requires Linux x86_64 with access to /dev/kvm"]
+    fn snapshot_restore_probes_ssp_exposure_before_writing_destination_state() {
+        let vm = KvmVm::new().unwrap();
+        let mut cpu = snapshot_cpu(&vm);
+        vm.save_state().unwrap();
+        let mut state = cpu.save_state().unwrap();
+        let no_shstk_cpuid = state.cpuid.clone();
+        let original_regs = cpu.fd.get_regs().unwrap();
+        let original_cpuid = cpu
+            .fd
+            .get_cpuid2(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
+            .unwrap();
+        let leaf7 = state
+            .cpuid
+            .iter_mut()
+            .find(|entry| {
+                entry.function == 7
+                    && (entry.flags & kvm_bindings::KVM_CPUID_FLAG_SIGNIFCANT_INDEX == 0
+                        || entry.index == 0)
+            })
+            .expect("KVM CPUID must include leaf 7 subleaf 0");
+        leaf7.ecx |= 1 << 7;
+        state.ssp = Some(0x0000_7fff_ffff_0000);
+        state.regs.rax = original_regs.rax ^ 1;
+        // The cached flag permits SSP, but the probe uses a guest CPUID
+        // without SHSTK so KVM's real KVM_GET_REG_LIST reports no SSP.
+        let probe_cpuid = snapshot_cpuid(&no_shstk_cpuid).unwrap();
+        let snapshot = &cpu.fd.snapshot;
+        let msr_indices = snapshot
+            .msr_indices
+            .as_ref()
+            .map(Arc::clone)
+            .map_err(|error| CachedIoError::from_io(error.to_io()));
+        let mut shared = VcpuSnapshotShared::new(
+            Arc::clone(&snapshot.kvm),
+            Arc::clone(&snapshot.vm_fd),
+            msr_indices,
+            snapshot.nested_state_size().map_err(CachedIoError::from_io),
+            true,
+        );
+        shared.ssp_probe_cpuid = Some(probe_cpuid);
+        cpu.fd.snapshot = Arc::new(shared);
+        let error = cpu.restore_state(&state).unwrap_err();
+        assert!(
+            matches!(error, Error::ConfigureVcpu { ref source, .. }
+                if source.kind() == io::ErrorKind::Unsupported
+                    && source.to_string() == "CET shadow stack (SHSTK) state cannot be snapshotted"),
+            "{error:?}"
+        );
+        assert!(!cpu.fd.restore_started);
+        assert_eq!(cpu.fd.get_regs().unwrap(), original_regs);
+        assert_eq!(
+            cpu.fd
+                .get_cpuid2(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
+                .unwrap()
+                .as_slice(),
+            original_cpuid.as_slice()
+        );
     }
 
     #[test]

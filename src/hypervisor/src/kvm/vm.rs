@@ -30,6 +30,7 @@ pub struct KvmVm {
     run_size: usize,
     kick_signal: i32,
     cpuid: Vec<crate::X86CpuidEntry>,
+    shstk_snapshot: bool,
     vcpu_snapshot: Arc<VcpuSnapshotShared>,
 }
 
@@ -200,10 +201,18 @@ impl PreparedKvm {
             memory_slots,
             nested_state_size,
         } = self;
+        // Snapshotting SHSTK requires KVM one-register access to the guest
+        // SSP (Linux 6.18+) and an actual probe that KVM lists SSP for a vCPU
+        // with SHSTK in its guest CPUID.
+        let shstk_snapshot = kvm.check_extension(Cap::OneReg)
+            && super::features::supported_cpuid_supports_shstk(&cpuid)
+            && super::features::cpuid_buffer(&cpuid)
+                .and_then(|cpuid| super::features::probe_guest_ssp(&kvm, &cpuid))
+                .unwrap_or(false);
+        let kvm = Arc::new(kvm);
         let fd = kvm.create_vm().map_err(io::Error::from)?;
-        // Intel KVM reserves three pages below 4 GiB for real-mode emulation.
-        // Keep them in the architecture's MMIO hole, clear of RAM and devices.
-        fd.set_tss_address(0xfffb_d000).map_err(io::Error::from)?;
+        fd.set_tss_address(super::X86_TSS_ADDRESS)
+            .map_err(io::Error::from)?;
         // x86 KVM requires the IRQ chip before creating any vCPU.
         fd.create_irq_chip().map_err(io::Error::from)?;
         fd.create_pit2(kvm_pit_config {
@@ -216,9 +225,11 @@ impl PreparedKvm {
             .map_err(CachedIoError::from_io);
         let fd = Arc::new(fd);
         let vcpu_snapshot = Arc::new(VcpuSnapshotShared::new(
+            Arc::clone(&kvm),
             Arc::clone(&fd),
             msr_indices,
             nested_state_size,
+            shstk_snapshot,
         ));
         Ok(KvmVm {
             fd,
@@ -226,6 +237,7 @@ impl PreparedKvm {
             run_size: kvm.get_vcpu_mmap_size().map_err(io::Error::from)?,
             kick_signal,
             cpuid,
+            shstk_snapshot,
             vcpu_snapshot,
         })
     }
@@ -365,6 +377,11 @@ impl KvmVm {
     /// or `0` when the host does not advertise nested state support.
     pub fn nested_state_size(&self) -> io::Result<usize> {
         self.vcpu_snapshot.nested_state_size()
+    }
+
+    /// Whether KVM can capture and restore guest CET shadow stack (SHSTK) state.
+    pub fn supports_shstk_snapshot(&self) -> bool {
+        self.shstk_snapshot
     }
 
     /// Creates a vCPU on the thread that will run it, in KVM's reset state.
@@ -507,6 +524,10 @@ impl crate::X86Vm for KvmVm {
     fn supported_cpuid(&self) -> &[crate::X86CpuidEntry] {
         Self::supported_cpuid(self)
     }
+
+    fn supports_shstk_snapshot(&self) -> bool {
+        Self::supports_shstk_snapshot(self)
+    }
 }
 
 #[cfg(test)]
@@ -528,7 +549,9 @@ pub(super) mod tests {
 
     use kvm_bindings::{Msrs, kvm_irqchip, kvm_msr_entry, kvm_regs};
 
-    use super::super::features::{MSR_IA32_TSC, MSR_IA32_TSC_DEADLINE, snapshot_msrs};
+    use super::super::features::{
+        MSR_IA32_TSC, MSR_IA32_TSC_DEADLINE, guest_ssp_is_exposed, snapshot_msrs,
+    };
     use super::*;
     use crate::{VcpuExit, VcpuHandle, X86Msr};
 
@@ -536,7 +559,8 @@ pub(super) mod tests {
         let mut cpuid = vm.supported_cpuid().to_vec();
         for entry in &mut cpuid {
             if entry.leaf == 7 && (!entry.subleaf_required || entry.subleaf == 0) {
-                entry.ecx &= !(1 << 7); // CET shadow stack is outside the snapshot contract.
+                // Keep tests that do not focus on CET independent of host SHSTK support.
+                entry.ecx &= !(1 << 7);
             }
         }
         cpuid
@@ -557,6 +581,21 @@ pub(super) mod tests {
             if source.kind() == io::ErrorKind::Other && source.to_string() == message),
             "{error:?}"
         );
+    }
+
+    #[test]
+    #[ignore = "requires Linux x86_64 with access to /dev/kvm"]
+    fn supports_shstk_snapshot_matches_guest_ssp_register_exposure() {
+        let vm = KvmVm::new().unwrap();
+        let expected = if vm.vcpu_snapshot.kvm.check_extension(Cap::OneReg) {
+            let cpuid = vm.supported_cpuid().to_vec();
+            let mut cpu = vm.create_vcpu(0).unwrap();
+            cpu.set_cpu_features(&cpuid, &[]).unwrap();
+            guest_ssp_is_exposed(&cpu.fd).unwrap()
+        } else {
+            false
+        };
+        assert_eq!(vm.supports_shstk_snapshot(), expected);
     }
 
     #[test]
@@ -734,11 +773,13 @@ pub(super) mod tests {
         unsafe { vm.map_memory(&ram.region()) }.unwrap();
         let nested_state_size = vm.nested_state_size().map_err(CachedIoError::from_io);
         vm.vcpu_snapshot = Arc::new(VcpuSnapshotShared::new(
+            Arc::clone(&vm.vcpu_snapshot.kvm),
             Arc::clone(&vm.fd),
             Err(CachedIoError::from_io(io::Error::from_raw_os_error(
                 libc::EPERM,
             ))),
             nested_state_size,
+            vm.shstk_snapshot,
         ));
         let mut cpu = vm.create_vcpu(0).unwrap();
         cpu.set_cpu_features(&snapshot_cpuid(&vm), &[]).unwrap();

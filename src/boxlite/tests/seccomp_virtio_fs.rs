@@ -95,11 +95,11 @@ fn filter_status(vmm_filter: &[u64], call: impl FnOnce()) -> i32 {
 }
 
 /// Fails with `name` when the filtered child dies instead of returning.
-fn survives_the_filter(vmm_filter: &[u64], name: &str, call: impl FnOnce()) {
-    let status = filter_status(vmm_filter, call);
+fn survives_the_filter(filter: &[u64], name: &str, call: impl FnOnce()) {
+    let status = filter_status(filter, call);
     assert!(
         libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
-        "{name} is trapped by the VMM filter (SIGSYS=31): status {status}"
+        "{name} is trapped by the seccomp filter (SIGSYS=31): status {status}"
     );
 }
 
@@ -266,6 +266,81 @@ fn test_vmm_filter_allows_only_append_pwritev2() {
         );
     }
     assert_eq!(std::fs::read(&path).unwrap(), b"before-after");
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn test_vcpu_filter_allows_kvm_register_ioctls() {
+    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/seccomp_filter.bpf"));
+    let filters = deserialize_binary(&bytes[..]).expect("deserialize embedded filter");
+    let vcpu_filter = get_filter(&filters, SeccompRole::Vcpu).expect("vcpu filter present");
+    for (name, request) in [
+        ("KVM_GET_ONE_REG", 0x4010_aeab_u64),
+        ("KVM_SET_ONE_REG", 0x4010_aeac_u64),
+        ("KVM_GET_REG_LIST", 0xc008_aeb0_u64),
+    ] {
+        let mut value = 0u64;
+        survives_the_filter(vcpu_filter, name, || {
+            // SAFETY: the ioctl only reads the pointer after finding a valid fd;
+            // fd -1 makes an allowed call return EBADF without touching it.
+            let result = unsafe {
+                libc::syscall(
+                    libc::SYS_ioctl,
+                    -1 as libc::c_long,
+                    request as libc::c_long,
+                    &mut value as *mut u64,
+                )
+            };
+            if result != -1 {
+                unsafe { libc::_exit(3) };
+            }
+        });
+    }
+}
+
+#[test]
+fn test_x86_linux_vcpu_profiles_allow_kvm_register_ioctls() {
+    use std::path::Path;
+
+    for profile_name in PROFILE_NAMES {
+        if !profile_name.starts_with("x86_64") {
+            continue;
+        }
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("resources/seccomp")
+            .join(profile_name);
+        let profile: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display())),
+        )
+        .unwrap_or_else(|error| panic!("failed to parse {}: {error}", path.display()));
+        let rules = profile["vcpu"]["filter"]
+            .as_array()
+            .expect("vcpu filter is an array");
+        for (comment, val) in [
+            ("KVM_GET_ONE_REG", 0x4010_aeab_u64),
+            ("KVM_SET_ONE_REG", 0x4010_aeac),
+            ("KVM_GET_REG_LIST", 0xc008_aeb0),
+        ] {
+            let rule = rules
+                .iter()
+                .find(|rule| {
+                    rule["syscall"] == "ioctl" && rule["args"][0]["val"].as_u64() == Some(val)
+                })
+                .unwrap_or_else(|| panic!("{profile_name}: vcpu filter must allow {comment}"));
+            assert_eq!(
+                rule["args"],
+                serde_json::json!([{
+                    "index": 1,
+                    "type": "dword",
+                    "op": "eq",
+                    "val": val,
+                    "comment": comment
+                }]),
+                "{profile_name}: {comment} rule"
+            );
+        }
+    }
 }
 
 #[test]

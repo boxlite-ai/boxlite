@@ -52,6 +52,7 @@ fn machine(count: u8) -> MachineState {
                     lapic: Default::default(),
                     tsc_khz: 1000,
                     nested_state: None,
+                    ssp: None,
                 };
                 let mut record = VcpuRecord { id, state };
                 record.state.regs.rax = u64::from(id) + 10;
@@ -195,6 +196,7 @@ fn malformed_headers_and_machine_records_fail_before_host_preparation() {
         (0, 0),   // magic
         (8, 1),   // legacy v1 version rejected
         (8, 6),   // unknown future version
+        (8, 7),   // future version after V6
         (12, 0),  // zero vCPUs
         (12, 65), // too many vCPUs
         (12, 1),  // count disagrees with Postcard
@@ -1225,6 +1227,206 @@ fn v5_decode_rejects_malformed_nested_state_matrix() {
     mismatch.vcpus[1].state.cpuid = nested_cpuid(0x8000_0001, 1 << 2);
     mismatch.vcpus[1].state.nested_state = Some(svm_state);
     assert!(reject(&mismatch.encode().unwrap()).contains("modes do not match"));
+}
+
+fn shstk_cpuid() -> Vec<kvm_cpuid_entry2> {
+    vec![kvm_cpuid_entry2 {
+        function: 7,
+        index: 0,
+        ecx: 1 << 7,
+        ..Default::default()
+    }]
+}
+
+#[test]
+fn v6_round_trips_ssp_with_full_partial_grant_nested_state_and_hotplug() {
+    use crate::{
+        bus::{DeviceSnapshot, NamedDeviceSnapshot},
+        hotplug::HotplugSnapshot,
+    };
+
+    let guest_len = NESTED_STATE_HEADER_BYTES + NESTED_STATE_VMCS_BYTES;
+    let cases = [
+        (1, 1, true, None, false),
+        (2, 1, true, None, true),
+        (
+            2,
+            2,
+            true,
+            Some((NESTED_STATE_FORMAT_VMX, guest_len)),
+            false,
+        ),
+    ];
+
+    for (count, granted, with_ssp, nested, with_hotplug) in cases {
+        let mut source = if let Some((format, len)) = nested {
+            nested_machine(count, granted, format, len, true)
+        } else {
+            let mut m = machine(count);
+            m.granted = granted;
+            m
+        };
+        if with_ssp {
+            for (idx, cpu) in source.vcpus.iter_mut().enumerate() {
+                cpu.state.cpuid.extend(shstk_cpuid());
+                cpu.state.ssp = Some(0x0000_7fff_ffff_0000 + idx as u64 * 0x1000);
+            }
+        }
+        if with_hotplug {
+            source.devices.push(NamedDeviceSnapshot {
+                name: "virtio-mem".into(),
+                state: DeviceSnapshot {
+                    format: 1,
+                    version: 1,
+                    payload: vec![],
+                },
+            });
+            source.hotplug = Some(HotplugSnapshot {
+                base: 1 << 32,
+                requested: 0,
+                slot_bitmaps: vec![0b1],
+            });
+        }
+        assert_eq!(source.version(), image::VERSION_V6);
+        let payload = source.encode().unwrap();
+        let (state, _) = framed_snapshot(u32::from(count), image::VERSION_V6, &payload);
+        let mut reader = state.as_slice();
+        let header = image::Header::read(&mut reader).unwrap();
+        assert_eq!(header.version, image::VERSION_V6);
+        let restored = header.read_machine(&mut reader).unwrap();
+        assert_eq!(restored.granted, granted);
+        assert_eq!(restored.hotplug.is_some(), with_hotplug);
+        assert_eq!(restored.vcpus.len(), usize::from(count));
+        for (idx, record) in restored.vcpus.iter().enumerate() {
+            assert_eq!(record.state.regs.rax, idx as u64 + 10);
+            if with_ssp {
+                assert_eq!(
+                    record.state.ssp,
+                    Some(0x0000_7fff_ffff_0000 + idx as u64 * 0x1000)
+                );
+            } else {
+                assert_eq!(record.state.ssp, None);
+            }
+            assert_eq!(record.state.nested_state.is_some(), nested.is_some());
+        }
+    }
+
+    // Any SSP selects V6; individual absent SSP entries stay absent.
+    let mut mixed = machine(2);
+    mixed.vcpus[1].state.cpuid = shstk_cpuid();
+    mixed.vcpus[1].state.ssp = Some(0x1234_5678);
+    assert_eq!(mixed.version(), image::VERSION_V6);
+    let restored = MachineState::decode(&mixed.encode().unwrap(), 2, image::VERSION_V6).unwrap();
+    assert_eq!(restored.vcpus[0].state.ssp, None);
+    assert_eq!(restored.vcpus[1].state.ssp, Some(0x1234_5678));
+
+    // Nested state without SSP stays V5; earlier versions decode SSP as absent.
+    let nested_only = nested_machine(
+        2,
+        2,
+        NESTED_STATE_FORMAT_VMX,
+        NESTED_STATE_HEADER_BYTES,
+        false,
+    );
+    assert_eq!(nested_only.version(), image::VERSION_V5);
+    let nested_bytes = nested_only.encode().unwrap();
+    let decoded = MachineState::decode(&nested_bytes, 2, image::VERSION_V5).unwrap();
+    assert!(
+        decoded
+            .vcpus
+            .iter()
+            .all(|record| record.state.ssp.is_none())
+    );
+}
+
+#[test]
+fn v6_decode_rejects_malformed_ssp_vectors() {
+    let reject = |payload: &[u8]| {
+        let (state, _) = framed_snapshot(2, image::VERSION_V6, payload);
+        let err = reject_before_host_prepare(state.as_slice());
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        err.to_string()
+    };
+
+    let mut source = machine(2);
+    for cpu in &mut source.vcpus {
+        cpu.state.cpuid = shstk_cpuid();
+        cpu.state.ssp = Some(0x1000);
+    }
+    let base = (&source.vcpus, &source.platform, &source.devices);
+    let nested: Vec<&X86NestedState> = vec![];
+    let ssps = vec![Some(0x1000u64), Some(0x2000u64)];
+
+    // Valid control payload decodes.
+    let valid =
+        postcard::to_allocvec(&(base, &source.hotplug, source.granted, &nested, &ssps)).unwrap();
+    assert_eq!(
+        MachineState::decode(&valid, 2, image::VERSION_V6)
+            .unwrap()
+            .vcpus[1]
+            .state
+            .ssp,
+        Some(0x2000)
+    );
+
+    // Wrong SSP count (1 != 2).
+    let short_ssps = vec![Some(0x1000u64)];
+    let short =
+        postcard::to_allocvec(&(base, &source.hotplug, source.granted, &nested, &short_ssps))
+            .unwrap();
+    assert!(reject(&short).contains("SSP count"));
+
+    // Excessive SSP length prefix must be rejected before allocation.
+    let mut huge =
+        postcard::to_allocvec(&(base, &source.hotplug, source.granted, &nested)).unwrap();
+    huge.extend_from_slice(&postcard::to_allocvec(&usize::MAX).unwrap());
+    assert!(reject(&huge).contains("SSP count"));
+
+    // Trailing bytes after the SSP vector.
+    let mut trailing = valid.clone();
+    trailing.push(0);
+    assert!(reject(&trailing).contains("trailing bytes"));
+
+    // Nested-state vector with partial presence is invalid even in V6.
+    let mut nested_source = nested_machine(
+        2,
+        2,
+        NESTED_STATE_FORMAT_VMX,
+        NESTED_STATE_HEADER_BYTES,
+        false,
+    );
+    for cpu in &mut nested_source.vcpus {
+        cpu.state.cpuid.extend(shstk_cpuid());
+        cpu.state.ssp = Some(0x1000);
+    }
+    let nested_base = (
+        &nested_source.vcpus,
+        &nested_source.platform,
+        &nested_source.devices,
+    );
+    let nested_states = vec![nested_source.vcpus[0].state.nested_state.as_ref().unwrap()];
+    let malformed_nested = postcard::to_allocvec(&(
+        nested_base,
+        &nested_source.hotplug,
+        nested_source.granted,
+        &nested_states,
+        &ssps,
+    ))
+    .unwrap();
+    assert!(reject(&malformed_nested).contains("nested state count"));
+
+    // A V5 payload (no SSP vector) is rejected when decoded as V6.
+    let v5_source = nested_machine(
+        2,
+        2,
+        NESTED_STATE_FORMAT_VMX,
+        NESTED_STATE_HEADER_BYTES,
+        false,
+    );
+    let v5_payload = v5_source.encode().unwrap();
+    let (v6_state, _) = framed_snapshot(2, image::VERSION_V6, &v5_payload);
+    let error = reject_before_host_prepare(v6_state.as_slice());
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
 
 trait CloneMachine {

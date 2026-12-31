@@ -135,7 +135,13 @@ impl<H: X86Vm> Workers<'_, H> {
         let mut vcpu = self.host_vm.create_vcpu(id.into())?;
         match self.startup {
             Startup::Boot(regs, nesting) => {
-                let cpuid = vcpu_cpuid(self.host_vm.supported_cpuid(), id, self.max_vcpus, nesting);
+                let cpuid = vcpu_cpuid(
+                    self.host_vm.supported_cpuid(),
+                    id,
+                    self.max_vcpus,
+                    nesting,
+                    self.host_vm.supports_shstk_snapshot(),
+                );
                 vcpu.set_cpu_features(&cpuid, &BOOT_MSRS)?;
                 // The other vCPUs wait in their reset state for INIT and SIPI.
                 if id == 0 {

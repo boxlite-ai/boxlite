@@ -624,8 +624,8 @@ impl GuestRam {
     /// including when the file is unreadable or `[never]`, it fails closed and
     /// maps `[0..sum(ranges))` from the read-only file with `MAP_PRIVATE`
     /// (`PROT_READ | PROT_WRITE`) for demand-paged clean-page sharing.
-    /// Callers read any snapshot tail (for example, v3 hotplug blocks) at or
-    /// after `sum(ranges)`.
+    /// Callers read any snapshot tail (for example, virtio-mem hotplug blocks)
+    /// at or after `sum(ranges)`.
     #[cfg_attr(
         not(all(target_os = "linux", target_arch = "x86_64")),
         expect(dead_code, reason = "Only Linux x86_64 restores snapshots yet.")

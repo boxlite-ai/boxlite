@@ -135,6 +135,14 @@ pub trait X86Vm: Vm<Vcpu: X86Vcpu> {
     /// Host-supported CPUID values, before the VMM applies guest topology and
     /// policy. They are a ceiling: a guest must not see features beyond them.
     fn supported_cpuid(&self) -> &[X86CpuidEntry];
+
+    /// Whether the guest may advertise CET shadow stack (SHSTK): the host
+    /// supports reading and writing the guest's shadow stack pointer and
+    /// snapshots include it. Backends without snapshot support return false,
+    /// so the VMM keeps SHSTK masked.
+    fn supports_shstk_snapshot(&self) -> bool {
+        false
+    }
 }
 
 /// Boot configuration and paused-state transfer for an x86 vCPU.
@@ -315,8 +323,11 @@ impl PartialEq for X86IrqchipState {
 /// retain reset state, never arbitrary destination state. Do not enable dynamic
 /// host XSTATE permissions after creating either the source or destination vCPU.
 /// Capture and restore reject paged 32-bit PAE because SREGS omits cached PDPTRs.
-/// They also reject CPUID that exposes CET shadow stack (SHSTK) because the
-/// image cannot represent its complete state. Both require a nonempty CPUID.
+/// When guest CPUID advertises CET shadow stack (SHSTK), the image also stores
+/// the guest shadow stack pointer (SSP), read and written through
+/// `KVM_GET_ONE_REG` and `KVM_SET_ONE_REG`. A host without that capability
+/// cannot snapshot SHSTK, so capture fails and the VMM keeps SHSTK masked.
+/// Capture and restore both require a nonempty CPUID.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct X86VcpuState {
@@ -356,6 +367,9 @@ pub struct X86VcpuState {
     /// Raw KVM nested virtualization state (`struct kvm_nested_state` header
     /// plus variable tail) when CPUID advertises VMX or SVM.
     pub nested_state: Option<X86NestedState>,
+    /// Guest CET shadow stack pointer (SSP), present only when `cpuid`
+    /// advertises SHSTK. Restore writes it after CPUID, MSRs and XSAVE.
+    pub ssp: Option<u64>,
 }
 
 /// Fixed header size of Linux's `struct kvm_nested_state` ABI.
@@ -479,9 +493,9 @@ impl<'de> serde::Deserialize<'de> for X86NestedState {
 }
 
 /// Serde adapter for the 12 core [`X86VcpuState`] fields (excluding
-/// `nested_state`), matching the pre-V5 snapshot wire prefix.
+/// `nested_state` and `ssp`), matching the pre-V5 snapshot wire prefix.
 ///
-/// Deserializing produces `nested_state: None`.
+/// Deserializing produces `nested_state: None` and `ssp: None`.
 #[cfg(target_os = "linux")]
 pub mod x86_vcpu_core_serde {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -582,6 +596,7 @@ pub mod x86_vcpu_core_serde {
             lapic: core.lapic,
             tsc_khz: core.tsc_khz,
             nested_state: None,
+            ssp: None,
         })
     }
 }

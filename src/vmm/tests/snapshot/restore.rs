@@ -4361,7 +4361,7 @@ fn nested_kvm_export_restore_and_reexport() {
     let host_cpuid = prepared.supported_cpuid().to_vec();
     let kvm_vm = KvmVm::from_prepared(prepared).unwrap();
     let mut vcpu = kvm_vm.create_vcpu(0).unwrap();
-    let cpuid = vcpu_cpuid(&host_cpuid, 0, 1, nesting);
+    let cpuid = vcpu_cpuid(&host_cpuid, 0, 1, nesting, false);
     vcpu.set_cpu_features(&cpuid, &crate::cpu_features::BOOT_MSRS)
         .unwrap();
     let ram = GuestRam::new(&[(GuestAddress(0), 1 << 20)]).unwrap();

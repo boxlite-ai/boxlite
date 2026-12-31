@@ -8,9 +8,9 @@ use kvm_bindings::{
     KVM_CPUID_FLAG_STATEFUL_FUNC, KVM_MAX_CPUID_ENTRIES, KVM_MAX_MSR_ENTRIES, Msrs,
     kvm_cpuid_entry2, kvm_msr_entry,
 };
-use kvm_ioctls::Kvm;
+use kvm_ioctls::{Cap, Kvm};
 
-use super::KvmVcpu;
+use super::{KvmVcpu, X86_TSS_ADDRESS};
 use crate::x86::MAX_SNAPSHOT_MSR_ENTRIES;
 use crate::{Error, Result, X86CpuidEntry, X86Msr};
 
@@ -52,6 +52,17 @@ const KVM_GET_MSR_INDEX_LIST: libc::c_ulong = 0xc004_ae02;
 /// reaches `KVM_MAX_MSR_ENTRIES` (256) with `E2BIG`, so one ioctl carries at
 /// most 255 entries.
 pub(super) const MAX_MSR_BATCH_ENTRIES: usize = KVM_MAX_MSR_ENTRIES - 1;
+
+// Linux x86_64 ioctl numbers for struct kvm_one_reg. Both use _IOW because
+// the register value is passed through the structure's user pointer.
+const KVM_GET_ONE_REG: libc::c_ulong = 0x4010_aeab;
+const KVM_SET_ONE_REG: libc::c_ulong = 0x4010_aeac;
+// Linux x86_64 _IOWR(KVMIO, 0xb0, struct kvm_reg_list).
+const KVM_GET_REG_LIST: libc::c_ulong = 0xc008_aeb0;
+// KVM_X86_REG_KVM(KVM_REG_GUEST_SSP): x86 register type 3 (KVM-defined),
+// 64-bit size and index 0, as defined by Linux 6.18.
+const KVM_REG_GUEST_SSP: u64 = 0x2030_0003_0000_0000;
+const MAX_ONE_REG_LIST_ENTRIES: usize = 64;
 
 pub(super) fn kvm_msr_index_list(kvm: &Kvm) -> io::Result<Vec<u32>> {
     query_msr_index_list_with(MAX_SNAPSHOT_MSR_ENTRIES, |buf| {
@@ -307,7 +318,7 @@ pub(super) fn check_written(msrs: &Msrs, written: usize) -> io::Result<()> {
     }
 }
 
-fn cpuid_buffer(entries: &[X86CpuidEntry]) -> io::Result<CpuId> {
+pub(super) fn cpuid_buffer(entries: &[X86CpuidEntry]) -> io::Result<CpuId> {
     if entries.is_empty() || entries.len() > KVM_MAX_CPUID_ENTRIES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -423,8 +434,33 @@ fn cpuid_leaf_subleaf0(entries: &[kvm_cpuid_entry2], leaf: u32) -> Option<&kvm_c
     })
 }
 
-pub(super) fn validate_snapshot_cpuid_features(entries: &[kvm_cpuid_entry2]) -> io::Result<()> {
-    if cpuid_leaf_subleaf0(entries, 7).is_some_and(|entry| entry.ecx & (1 << 7) != 0) {
+pub(super) fn cpuid_supports_shstk(entries: &[kvm_cpuid_entry2]) -> bool {
+    cpuid_leaf_subleaf0(entries, 7).is_some_and(|entry| entry.ecx & (1 << 7) != 0)
+}
+
+pub(super) fn supported_cpuid_supports_shstk(entries: &[X86CpuidEntry]) -> bool {
+    entries.iter().any(|entry| {
+        entry.leaf == 7
+            && (!entry.subleaf_required || entry.subleaf == 0)
+            && entry.ecx & (1 << 7) != 0
+    })
+}
+
+/// Checks that an image's SSP field matches its CPUID and that the host can
+/// restore SHSTK state. Call this before writing any restore state.
+pub(super) fn validate_snapshot_ssp(
+    cpuid: &[kvm_cpuid_entry2],
+    ssp: Option<u64>,
+    shstk_supported: bool,
+) -> io::Result<()> {
+    let has_shstk = cpuid_supports_shstk(cpuid);
+    if has_shstk != ssp.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "snapshot SSP must be present exactly when CPUID advertises SHSTK",
+        ));
+    }
+    if has_shstk && !shstk_supported {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "CET shadow stack (SHSTK) state cannot be snapshotted",
@@ -452,6 +488,123 @@ pub(super) fn cpuid_nesting(cpuid: &[kvm_cpuid_entry2]) -> io::Result<CpuidNesti
             io::ErrorKind::InvalidInput,
             "CPUID cannot advertise both VMX and SVM",
         )),
+    }
+}
+
+fn query_reg_list_with(
+    max_entries: usize,
+    mut ioctl: impl FnMut(&mut [u64]) -> io::Result<()>,
+) -> io::Result<Vec<u64>> {
+    let mut cap = 1;
+    let mut retries = 4;
+    loop {
+        let mut buf = vec![0u64; 1 + cap];
+        buf[0] = cap as u64;
+        match ioctl(&mut buf) {
+            Ok(()) => {
+                let count = buf[0] as usize;
+                if count > cap {
+                    return Err(io::Error::other("KVM returned an invalid register count"));
+                }
+                buf.copy_within(1..1 + count, 0);
+                buf.truncate(count);
+                return Ok(buf);
+            }
+            Err(error) => {
+                let needed = buf[0] as usize;
+                if error.raw_os_error() != Some(libc::E2BIG)
+                    || needed <= cap
+                    || needed > max_entries
+                    || retries == 0
+                {
+                    return Err(error);
+                }
+                retries -= 1;
+                cap = needed;
+            }
+        }
+    }
+}
+
+/// Reports whether KVM lists `KVM_REG_GUEST_SSP` for this vCPU. KVM lists it
+/// only when guest CPUID advertises SHSTK, so callers must set or read CPUID
+/// first.
+pub(super) fn guest_ssp_is_exposed(fd: &kvm_ioctls::VcpuFd) -> io::Result<bool> {
+    let regs = query_reg_list_with(MAX_ONE_REG_LIST_ENTRIES, |buf| {
+        // SAFETY: `buf` is 8-byte aligned and holds the u64 count plus the
+        // capacity u64 entries that the synchronous ioctl reads and writes.
+        if unsafe { libc::ioctl(fd.as_raw_fd(), KVM_GET_REG_LIST as _, buf.as_mut_ptr()) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    })?;
+    Ok(regs.contains(&KVM_REG_GUEST_SSP))
+}
+
+/// Checks whether KVM actually exposes `KVM_REG_GUEST_SSP` for `cpuid`, using
+/// a short-lived probe VM and vCPU. KVM lists the register only when the
+/// vCPU's guest CPUID advertises SHSTK, so the probe installs CPUID first.
+pub(super) fn probe_guest_ssp(kvm: &Kvm, cpuid: &CpuId) -> io::Result<bool> {
+    if !kvm.check_extension(Cap::OneReg) {
+        return Ok(false);
+    }
+    let vm = kvm.create_vm().map_err(io::Error::from)?;
+    vm.set_tss_address(X86_TSS_ADDRESS)
+        .map_err(io::Error::from)?;
+    // x86 KVM requires the IRQ chip before creating any vCPU.
+    vm.create_irq_chip().map_err(io::Error::from)?;
+    let vcpu = vm.create_vcpu(0).map_err(io::Error::from)?;
+    vcpu.set_cpuid2(cpuid).map_err(io::Error::from)?;
+    guest_ssp_is_exposed(&vcpu)
+}
+
+/// Reads the guest shadow stack pointer when guest CPUID advertises SHSTK.
+/// Returns `None` otherwise. A host that does not list or cannot read SSP as
+/// a KVM-defined register rejects the image instead of silently omitting it.
+pub(super) fn capture_guest_ssp(
+    fd: &kvm_ioctls::VcpuFd,
+    cpuid: &[kvm_cpuid_entry2],
+    shstk_supported: bool,
+) -> io::Result<Option<u64>> {
+    if !cpuid_supports_shstk(cpuid) {
+        return Ok(None);
+    }
+    if !shstk_supported || !guest_ssp_is_exposed(fd)? {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "CET shadow stack (SHSTK) state cannot be snapshotted",
+        ));
+    }
+    get_guest_ssp(fd).map(Some)
+}
+
+pub(super) fn get_guest_ssp(fd: &kvm_ioctls::VcpuFd) -> io::Result<u64> {
+    let mut value = 0u64;
+    let reg = kvm_bindings::kvm_one_reg {
+        id: KVM_REG_GUEST_SSP,
+        addr: (&raw mut value) as u64,
+    };
+    // SAFETY: `reg` has the kernel's 16-byte layout and `addr` points to a
+    // writable u64 that outlives this synchronous ioctl. KVM writes 8 bytes.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), KVM_GET_ONE_REG as _, &reg) } == 0 {
+        Ok(value)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+pub(super) fn set_guest_ssp(fd: &kvm_ioctls::VcpuFd, value: u64) -> io::Result<()> {
+    let reg = kvm_bindings::kvm_one_reg {
+        id: KVM_REG_GUEST_SSP,
+        addr: (&raw const value) as u64,
+    };
+    // SAFETY: `reg` has the kernel's 16-byte layout and `addr` points to the
+    // u64 that outlives this synchronous ioctl. KVM reads 8 bytes.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), KVM_SET_ONE_REG as _, &reg) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
@@ -640,29 +793,128 @@ mod tests {
     }
 
     #[test]
-    fn shstk_is_rejected_for_leaf_seven_subleaf_zero() {
+    fn register_ioctl_constants_match_the_kvm_abi() {
+        assert_eq!(size_of::<kvm_bindings::kvm_one_reg>(), 16);
+        let ioc = |direction: libc::c_ulong, nr: libc::c_ulong, size: usize| {
+            (direction << 30) | ((size as libc::c_ulong) << 16) | (0xae << 8) | nr
+        };
+        let iow = |nr: libc::c_ulong| ioc(1, nr, size_of::<kvm_bindings::kvm_one_reg>());
+        assert_eq!(KVM_GET_ONE_REG, iow(0xab));
+        assert_eq!(KVM_SET_ONE_REG, iow(0xac));
+        // struct kvm_reg_list starts with one u64 count field.
+        assert_eq!(KVM_GET_REG_LIST, ioc(3, 0xb0, size_of::<u64>()));
+        // KVM_REG_X86, KVM_X86_REG_TYPE_KVM (3), KVM_REG_SIZE_U64, index 0.
+        assert_eq!(KVM_REG_GUEST_SSP, 0x2030_0003_0000_0000);
+    }
+
+    #[test]
+    fn shstk_detection_uses_leaf_seven_subleaf_zero_only() {
         let mut entry = kvm_cpuid_entry2 {
             function: 7,
             flags: KVM_CPUID_FLAG_SIGNIFCANT_INDEX,
             ecx: 1 << 7,
             ..Default::default()
         };
-        assert_eq!(
-            validate_snapshot_cpuid_features(&[entry])
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::Unsupported
-        );
+        assert!(cpuid_supports_shstk(&[entry]));
         entry.index = 1;
-        assert!(validate_snapshot_cpuid_features(&[entry]).is_ok());
+        assert!(!cpuid_supports_shstk(&[entry]));
         entry.flags = 0;
+        assert!(cpuid_supports_shstk(&[entry]));
+        assert!(!cpuid_supports_shstk(&[]));
+    }
+
+    #[test]
+    fn supported_cpuid_shstk_detection_uses_leaf_seven_subleaf_zero_only() {
+        let mut entry = X86CpuidEntry {
+            leaf: 7,
+            subleaf: 0,
+            subleaf_required: true,
+            ecx: 1 << 7,
+            ..Default::default()
+        };
+        assert!(supported_cpuid_supports_shstk(&[entry]));
+        entry.subleaf = 1;
+        assert!(!supported_cpuid_supports_shstk(&[entry]));
+        entry.subleaf_required = false;
+        assert!(supported_cpuid_supports_shstk(&[entry]));
+        entry.ecx = 0;
+        assert!(!supported_cpuid_supports_shstk(&[entry]));
+        assert!(!supported_cpuid_supports_shstk(&[]));
+    }
+
+    #[test]
+    fn reg_list_query_retries_on_e2big_and_rejects_bad_counts() {
+        let mut calls = 0;
+        let regs = query_reg_list_with(8, |buf| {
+            calls += 1;
+            match buf.len() - 1 {
+                1 => {
+                    buf[0] = 2;
+                    Err(io::Error::from_raw_os_error(libc::E2BIG))
+                }
+                2 => {
+                    buf[0] = 2;
+                    buf[1] = 0x1000;
+                    buf[2] = KVM_REG_GUEST_SSP;
+                    Ok(())
+                }
+                other => panic!("unexpected register list capacity {other}"),
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(regs, [0x1000, KVM_REG_GUEST_SSP]);
+
+        let error = query_reg_list_with(8, |buf| {
+            buf[0] = (buf.len() - 1) as u64 + 1;
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "KVM returned an invalid register count");
+
+        let error = query_reg_list_with(1, |buf| {
+            buf[0] = 2;
+            Err(io::Error::from_raw_os_error(libc::E2BIG))
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::E2BIG));
+    }
+
+    #[test]
+    fn snapshot_ssp_matches_shstk_and_host_one_reg_support() {
+        let shstk = [kvm_cpuid_entry2 {
+            function: 7,
+            flags: KVM_CPUID_FLAG_SIGNIFCANT_INDEX,
+            ecx: 1 << 7,
+            ..Default::default()
+        }];
+        let no_shstk = [kvm_cpuid_entry2 {
+            function: 7,
+            flags: KVM_CPUID_FLAG_SIGNIFCANT_INDEX,
+            ecx: 0,
+            ..Default::default()
+        }];
+        assert!(validate_snapshot_ssp(&no_shstk, None, false).is_ok());
+        assert!(validate_snapshot_ssp(&shstk, Some(0x7fff_ffff_0000), true).is_ok());
+        for (cpuid, ssp, shstk_supported) in [
+            (&shstk[..], None, true),
+            (&no_shstk[..], Some(0x1000), true),
+            (&[], Some(0x1000), true),
+        ] {
+            let error = validate_snapshot_ssp(cpuid, ssp, shstk_supported).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(
+                error
+                    .to_string()
+                    .contains("SSP must be present exactly when CPUID advertises SHSTK")
+            );
+        }
+        let error = validate_snapshot_ssp(&shstk, Some(0x1000), false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
         assert_eq!(
-            validate_snapshot_cpuid_features(&[entry])
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::Unsupported
+            error.to_string(),
+            "CET shadow stack (SHSTK) state cannot be snapshotted"
         );
-        assert!(validate_snapshot_cpuid_features(&[]).is_ok());
     }
 
     #[test]
@@ -785,6 +1037,18 @@ mod tests {
             .collect();
         assert_eq!(expected.len(), 28 + 2);
         assert_eq!(&*indices, expected);
+    }
+
+    #[test]
+    fn build_snapshot_msr_indices_keeps_cet_msrs_kvm_advertises() {
+        // IA32_U_CET, IA32_S_CET, IA32_PL0_SSP..IA32_PL3_SSP and
+        // IA32_INT_SSP_TAB. KVM advertises these only when the guest can use
+        // CET, and dropping one would restore a partly configured shadow stack.
+        let cet_msrs = [0x6a0, 0x6a2, 0x6a4, 0x6a5, 0x6a6, 0x6a7, 0x6a8];
+        let indices = build_snapshot_msr_indices(&cet_msrs);
+        for index in cet_msrs {
+            assert!(indices.contains(&index), "CET MSR {index:#x} was dropped");
+        }
     }
 
     #[test]
