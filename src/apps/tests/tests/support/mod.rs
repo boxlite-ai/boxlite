@@ -738,6 +738,7 @@ pub(super) fn inventory(
 ) -> Arc<Inventory> {
     let id = verified.runner_id(environment);
     Arc::new(Inventory {
+        executor: None,
         org,
         other: Uuid::new_v4().to_string(),
         runner: RegisterRunnerRequest {

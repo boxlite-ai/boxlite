@@ -572,3 +572,69 @@ async fn capacity_report_rechecks_unconfirmed_attachment() {
     .await;
     assert!(r.shutdown().await);
 }
+
+#[tokio::test]
+async fn a_resuming_full_runner_should_not_advertise_two_open_launch_paths() {
+    let dir = TempDir::new().unwrap();
+    let peer = Arc::new(Peer::default());
+    let mut settings = cfg(&dir);
+    settings.admission = 1;
+    settings.report_interval = Duration::from_secs(300);
+    let host = Host::register(settings, &peer).await;
+    host.runner.recover().await.unwrap();
+    let api = host.connect();
+    assert_eq!(
+        run(&host.runner, create("existing")).await.outcome(),
+        ExecutionOutcome::Succeeded
+    );
+    assert_eq!(
+        run(&host.runner, target("existing", Kind::Stop, 2, 1))
+            .await
+            .outcome(),
+        ExecutionOutcome::Succeeded
+    );
+    peer.block.store(true, SeqCst);
+    assert_eq!(
+        api.submit_one(&create("busy")).await.outcome(),
+        AdmissionOutcome::Accepted
+    );
+    for (version, draining) in [(1, true), (2, false)] {
+        let reply = api
+            .rpc(Q::Submit(SubmitRequest {
+                target_runner_process_id: api.process(),
+                control: Some(ControlState {
+                    control_version: version,
+                    draining,
+                    retiring: false,
+                }),
+                ..Default::default()
+            }))
+            .await;
+        assert!(matches!(reply, A::Submit(_)));
+        if draining {
+            let stopped = host.heartbeat(10).await;
+            assert!(!stopped.accepting_start && !stopped.accepting_create);
+            assert_eq!(stopped.applied_control_rev, Some(1));
+        }
+    }
+    let beat = host.heartbeat(11).await;
+    assert_eq!(beat.applied_control_rev, Some(2));
+    assert_eq!(beat.runner_process_id, api.process());
+    let create_reason = api.submit_one(&create("other")).await.reason();
+    let start_reason = api
+        .submit_one(&target("existing", Kind::Start, 3, 1))
+        .await
+        .reason();
+    peer.release.notify_one();
+    wait_for(|| host.runner.progress().inflight == 0 && host.runner.0.scheduler.idle()).await;
+    let free = host.heartbeat(12).await;
+    assert!(free.accepting_start && free.accepting_create);
+    host.shutdown().await;
+    assert_eq!(create_reason, Reject::AdmissionFull);
+    assert_eq!(start_reason, Reject::AdmissionFull);
+    assert_eq!(
+        (beat.accepting_create, beat.accepting_start),
+        (false, false),
+        "fresh resumed heartbeat while both new admissions were rejected with AdmissionFull"
+    );
+}

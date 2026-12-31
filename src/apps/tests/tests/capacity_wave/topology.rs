@@ -39,6 +39,21 @@ impl Access for Pool {
             .verify_runner(r)
             .await
     }
+    async fn runner_authority(
+        &self,
+        _: &str,
+        _: &str,
+        _: &[u8],
+    ) -> Result<cp_api::RunnerAuthority, ApiError> {
+        Err(ApiError::new(403, "plan_forbidden"))
+    }
+    async fn removal_checks(
+        &self,
+        _: &cp_api::RunnerAuthority,
+        _: &cp_api::Deletion,
+    ) -> Result<cp_api::RemovalChecks, ApiError> {
+        Err(ApiError::new(403, "plan_forbidden"))
+    }
     fn authorize_drain(&self, _: &cp_api::DrainChange) -> Result<(), ApiError> {
         Err(ApiError::new(403, "plan_forbidden"))
     }
