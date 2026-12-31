@@ -14,6 +14,114 @@ use tokio::{
     sync::mpsc,
 };
 
+fn config(tuning: serde_json::Value) -> super::Config {
+    let mut value = serde_json::json!({
+        "data_dir": "/data", "cgroup_parent": "/sys/fs/cgroup/boxlite",
+        "runner_id": "host", "disk_identity": "disk", "image_digest": "image",
+        "identity_proof": [], "environment": "test", "listen": "10.0.0.1:50051",
+        "api": "10.0.0.2:50052", "capabilities": ["kvm"],
+        "host": {
+            "supports_privileged": false, "nested_virtualization_enabled": true,
+            "data_disk_provider": "gce", "data_disk_project": "example-ultra",
+            "data_disk_zone": "us-east5-a", "data_disk_name": "data",
+            "data_disk_type": "hyperdisk-balanced", "domain": "runner",
+            "api_url": "https://api.ultra.internal:8443", "proxy_url": "",
+            "reserved_cpu_milli": 500, "reserved_mem_mib": 512
+        },
+        "cpu_milli": 8000, "mem_mib": 16384, "disk_bytes": 1000000, "queue": 1024,
+        "results": {"items": 4096, "bytes": 67108864, "age_seconds": 120},
+        "events": {"items": 8192, "bytes": 67108864, "age_seconds": 120}
+    });
+    value
+        .as_object_mut()
+        .unwrap()
+        .extend(tuning.as_object().unwrap().clone());
+    serde_json::from_value(value).unwrap()
+}
+
+fn settings(c: super::Config) -> cp_runner::next::Settings {
+    let mut settings = cp_runner::next::Settings::new(
+        c.data_dir.join("runner.sqlite"),
+        RegisterRunnerRequest::default(),
+        c.environment,
+        c.results.into(),
+        c.events.into(),
+        c.queue,
+    );
+    c.tuning.apply(&mut settings);
+    settings
+}
+
+#[test]
+fn native_concurrency_and_timeout_defaults_and_overrides() {
+    let defaults = settings(config(serde_json::json!({})));
+    assert_eq!(
+        (defaults.admission, defaults.starts, defaults.processing),
+        (8192, 2048, 2048)
+    );
+    assert_eq!(defaults.wait_max.as_secs(), 120);
+    assert_eq!(defaults.runtime_timeout.as_secs(), 120);
+    assert_eq!(defaults.drain_wait.as_secs(), 60);
+    let overridden = settings(config(serde_json::json!({
+        "admission": 9000, "starts": 3000, "processing": 1500,
+        "wait_max_seconds": 17, "runtime_timeout_seconds": 23, "drain_wait_seconds": 31
+    })));
+    assert_eq!(
+        (
+            overridden.admission,
+            overridden.starts,
+            overridden.processing
+        ),
+        (9000, 3000, 1500)
+    );
+    assert_eq!(overridden.wait_max.as_secs(), 17);
+    assert_eq!(overridden.runtime_timeout.as_secs(), 23);
+    assert_eq!(overridden.drain_wait.as_secs(), 31);
+    let partial = settings(config(
+        serde_json::json!({"starts": 7, "drain_wait_seconds": 0}),
+    ));
+    assert_eq!(
+        (partial.admission, partial.starts, partial.processing),
+        (8192, 7, 2048)
+    );
+    assert_eq!(partial.wait_max.as_secs(), 120);
+    assert_eq!(partial.runtime_timeout.as_secs(), 120);
+    assert!(partial.drain_wait.is_zero());
+}
+
+#[test]
+fn native_tuning_rejects_wrong_types_and_timeout_overflow() {
+    for field in [
+        "admission",
+        "starts",
+        "processing",
+        "wait_max_seconds",
+        "runtime_timeout_seconds",
+        "drain_wait_seconds",
+    ] {
+        for value in [
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!(true),
+            serde_json::json!("2048"),
+        ] {
+            let input = serde_json::json!({field: value});
+            assert!(serde_json::from_value::<super::Tuning>(input).is_err());
+        }
+    }
+    for field in [
+        "wait_max_seconds",
+        "runtime_timeout_seconds",
+        "drain_wait_seconds",
+    ] {
+        let input = serde_json::json!({field: u64::from(u32::MAX) + 1});
+        assert!(serde_json::from_value::<super::Tuning>(input).is_err());
+        let c = settings(config(serde_json::json!({field: u32::MAX})));
+        let durations = [c.wait_max, c.runtime_timeout, c.drain_wait];
+        assert!(durations.iter().any(|d| d.as_secs() == u64::from(u32::MAX)));
+    }
+}
+
 #[tokio::test]
 async fn registration_retry_refreshes_only_the_gce_proof() {
     let (tx, mut seen) = mpsc::unbounded_channel();

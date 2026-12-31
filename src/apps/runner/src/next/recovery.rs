@@ -51,10 +51,13 @@ impl Runner {
                 cfg.starts,
                 cfg.admission,
                 cfg.processing,
-                cfg.waiters,
             ]
             .iter()
             .any(|&n| n == 0 || n > Semaphore::MAX_PERMITS)
+            || cfg
+                .starts
+                .checked_add(cfg.processing)
+                .is_none_or(|n| n > Semaphore::MAX_PERMITS)
             || cfg.report_interval.is_zero()
             || cfg.heartbeat_interval.is_zero()
             || cfg.rpc.frame_bytes < 65536
@@ -120,7 +123,6 @@ impl Runner {
             scheduler: scheduler::Scheduler::new(&cfg),
             activity: Activity::default(),
             session_budget: sessions::Budget::new(),
-            executions: Semaphore::new(64),
             output: Semaphore::new(512 << 20),
             capacity: Default::default(),
             ready: false.into(),

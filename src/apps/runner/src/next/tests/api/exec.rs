@@ -156,7 +156,6 @@ async fn cancellation_before_and_after_runner_handoff() {
         session: None,
         traceparent: String::new(),
     };
-    let slots = runner.0.executions.available_permits();
     let memory = runner.0.output.available_permits();
     peer.block.store(true, Ordering::SeqCst);
     // A single-threaded runtime cannot poll the worker before this drop.
@@ -171,16 +170,17 @@ async fn cancellation_before_and_after_runner_handoff() {
     wait_for(|| peer.exec_started.load(Ordering::SeqCst) == 1).await;
     drop(late);
     assert!(!runner.activity().try_stop("busy", 1, u64::MAX));
-    let held: Vec<_> = (1..8)
-        .map(|_| runner.activity().command(&request).unwrap())
-        .collect();
+    let held = runner
+        .0
+        .output
+        .try_acquire_many(runner.0.output.available_permits() as u32)
+        .unwrap();
     assert_eq!(runner.0.exec(request).await.error, "resource_exhausted");
     drop(held);
     let stop = run(&runner, target("busy", Kind::Stop, 2, 1)).await;
     assert_eq!(stop.outcome(), ExecutionOutcome::Succeeded);
     peer.exec_resume.notify_one();
     wait_for(|| peer.exec_done.load(Ordering::SeqCst)).await;
-    assert_eq!(runner.0.executions.available_permits(), slots);
     assert_eq!(runner.0.output.available_permits(), memory);
     assert_eq!(peer.exec_started.load(Ordering::SeqCst), 1);
     runner.shutdown().await;
@@ -200,6 +200,38 @@ fn binding(runner: &Runner, bx: &ExecutionResult) -> ExecRequest {
         accept_until_ms: now() + 5000,
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn concurrent_commands_exceed_host_and_box_counts_and_keep_activity() {
+    let dir = TempDir::new().unwrap();
+    let peer = Arc::new(Peer::default());
+    let runner = open(cfg(&dir), &peer).await;
+    let bx = run(&runner, create("busy")).await;
+    let memory = runner.0.output.available_permits();
+    peer.block.store(true, Ordering::SeqCst);
+    let mut commands = Vec::new();
+    for count in 1..=65 {
+        let request = ExecRequest {
+            command: Some(command("true")),
+            ..binding(&runner, &bx)
+        };
+        let mut pending = Box::pin(runner.0.exec(request));
+        assert!(futures::poll!(&mut pending).is_pending());
+        wait_for(|| peer.exec_started.load(Ordering::SeqCst) == count).await;
+        commands.push(pending);
+    }
+    assert!(!runner.activity().try_stop("busy", 1, u64::MAX));
+    assert!(runner.0.output.available_permits() < memory);
+    peer.block.store(false, Ordering::SeqCst);
+    peer.exec_resume.notify_waiters();
+    for pending in commands {
+        // The test runtime returns Unsupported after the command reaches it.
+        assert_eq!(pending.await.error, "unsupported");
+    }
+    assert_eq!(runner.0.output.available_permits(), memory);
+    assert!(runner.activity().try_stop("busy", 1, u64::MAX));
+    runner.shutdown().await;
 }
 
 #[tokio::test]

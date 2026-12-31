@@ -150,9 +150,10 @@ lifecycle reply limit stays 8 MiB.
 
 [Admission](src/next/exec.rs) checks the Runner process, organisation, Box,
 instance, owner version, `box_op_seq` and run epoch. An execution uses the
-current binding and creates no lifecycle or capacity event. Runner allows
-up to 64 commands per host and eight active users per Box for this path.
-Output reservations can reduce these limits.
+current binding and creates no lifecycle or capacity event. Runner tracks
+active commands for automatic Stop without a per-host or per-Box command
+count limit. Commands share a 512 MiB output budget; each reserves
+`max_output_bytes * 8 + 256 KiB` until its Runtime call completes.
 
 For example, Stop and Start may reuse the instance ID while advancing
 `run_epoch` from 1 to 2. A request for run 1 fails even if its socket path
@@ -167,7 +168,7 @@ increment the error counters. A nonzero exit or timeout after the guest
 acknowledges a start leaves those counters unchanged. Runner reports error
 categories to the API without forwarding raw guest or host error strings.
 Exhausted guest execution slots return 503 `upstream_unavailable`. Runner
-admission limits and general SDK resource limits return 429 `resource_exhausted`.
+output and session budgets and general SDK resource limits return 429 `resource_exhausted`.
 The Runner checks each stream against the requested limit. The protobuf
 result, including `error_message`, and its encoded copy share the reserved
 output memory. A result that exceeds this budget has an unknown outcome;
@@ -537,6 +538,34 @@ make cp-run CRATE=cp-runner CP_RUN_ARGS='--bin cp-runner -- /path/to/runner.json
   in the current ledger. For example, after a switch to ledger 8, an
   acknowledgement for ledger 7 cannot delete events. Replayed events retain
   the producer UUID and carry the sending ledger's epoch.
+
+The following optional top-level JSON fields configure lifecycle concurrency
+and timeouts. Omitted fields use these defaults:
+
+| Field | Default | Meaning |
+| --- | ---: | --- |
+| `admission` | 8192 | Accepted, unfinished Create/Start operations combined |
+| `starts` | 2048 | Concurrent Create/Start startup work |
+| `processing` | 2048 | Concurrent Stop/Destroy execution and background cleanup |
+| `wait_max_seconds` | 120 | Maximum pre-admission wait; Create/Start also respect the request deadline |
+| `runtime_timeout_seconds` | 120 | Timeout for each lifecycle Runtime call |
+| `drain_wait_seconds` | 60 | Shutdown wait for in-flight operations before cancellation |
+
+Counts must be positive and fit Tokio's semaphore capacity. Pre-admission
+waiter capacity is always `starts + processing`: 4096 with the defaults.
+The sum must also fit the semaphore; there is no separate `waiters` field.
+Timeouts are whole seconds from 0 through 4294967295; zero provides no
+waiting budget rather than disabling the timeout.
+
+Running Boxes do not consume startup slots. Stop/Destroy do not consume
+`admission`. Accepted work waiting for an execution slot has no separate
+slot timeout. `drain_wait_seconds` does not include subsequent cleanup.
+Failed-Create cleanup performed directly by the startup path does not
+consume `processing`.
+
+The same fields are accepted in the deployment
+[`native.profile`](../deploy/README.md#native-runner-inputs) and take effect
+when Runner starts.
 
 ```mermaid
 sequenceDiagram

@@ -44,7 +44,7 @@ impl Scheduler {
         Self {
             starts: Semaphore::new(c.starts),
             processing: Semaphore::new(c.processing),
-            waiting: Semaphore::new(c.waiters),
+            waiting: Semaphore::new(c.starts + c.processing),
             pending: Mutex::default(),
             owners: Mutex::default(),
             #[cfg(test)]
@@ -402,6 +402,31 @@ impl State {
                 Ok(None) => return true,
                 Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waiter_capacity_tracks_start_and_processing_slots() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut cfg = super::super::tests::cfg(&dir);
+        for (starts, processing) in [(2048, 2048), (1, 2), (7, 3)] {
+            cfg.starts = starts;
+            cfg.processing = processing;
+            let scheduler = Scheduler::new(&cfg);
+            assert_eq!(scheduler.starts.available_permits(), starts);
+            assert_eq!(scheduler.processing.available_permits(), processing);
+            let held = scheduler
+                .waiting
+                .try_acquire_many((starts + processing) as u32)
+                .unwrap();
+            assert!(scheduler.waiting.try_acquire().is_err());
+            drop(held);
+            assert_eq!(scheduler.waiting.available_permits(), starts + processing);
         }
     }
 }

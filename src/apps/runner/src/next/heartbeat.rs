@@ -224,9 +224,6 @@ impl Activity {
     ) -> Result<Access<'_>, &'static str> {
         let mut index = self.0.lock().unwrap();
         let r = index.verify(id, instance, epoch, target)?;
-        if target.is_some() && r.users >= 8 {
-            return Err("resource_exhausted");
-        }
         r.users += 1;
         r.last = now();
         index.refresh(id);

@@ -712,11 +712,21 @@ Match capabilities, reserves and backlog limits to the pool.
   "api_port": 50052, "listen_port": 50051,
   "audience": "https://api.{environment}.internal/runner",
   "capabilities": ["kvm"], "queue": 1024,
+  "admission": 8192, "starts": 2048, "processing": 2048,
+  "wait_max_seconds": 120, "runtime_timeout_seconds": 120, "drain_wait_seconds": 60,
   "reserved_cpu_milli": 500, "reserved_mem_mib": 512,
   "results": {"items": 4096, "bytes": 67108864, "age_seconds": 120},
   "events": {"items": 8192, "bytes": 67108864, "age_seconds": 120}
 }
 ```
+
+`admission`, `starts`, `processing` and the three `_seconds` fields are
+optional. Omitting them uses the defaults shown above. The boot program
+validates supplied values and forwards them to Runner's startup JSON.
+Waiter capacity is derived as `starts + processing` (4096 by default);
+do not add a separate `waiters` key. See
+[Runner launcher configuration](../runner/README.md#launcher-configuration)
+for each field's scope and valid range.
 
 The Runner VM needs Python 3.10+ with SSL, SQLite 3.37+, OpenSSL 3,
 util-linux, e2fsprogs, KVM, PSI and writable CPU, memory and PID controllers
