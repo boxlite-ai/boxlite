@@ -12,6 +12,32 @@ import (
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 )
 
+func TestRunnerAdoptionRequiresMatchingBandwidth(t *testing.T) {
+	ctx := t.Context()
+	rt, err := boxlite.NewRuntime(boxlite.WithHomeDir(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	const image = "example.invalid/app:1"
+	policy := boxlite.RunnerNetworkPolicy{TxKbps: 20_000, RxKbps: 200_000, TxBurstBytes: 5_242_880, RxBurstBytes: 5_242_880, TxPps: 15_000, RxPps: 25_000, MaxActiveConnections: 1024, MaxNewCps: 100, CpsBurst: 64}
+	name := boxlite.WithName("network-replay")
+	first, created, err := rt.RunnerGetOrCreate(ctx, image, policy, name)
+	if err != nil || !created {
+		t.Fatalf("first admission: created=%v err=%v", created, err)
+	}
+	defer first.Close()
+	policy.TxBurstBytes = 1
+	replay, created, err := rt.RunnerGetOrCreate(ctx, image, policy, name)
+	if err != nil || created || first.ID() != replay.ID() {
+		t.Fatalf("same-bandwidth replay: created=%v err=%v", created, err)
+	}
+	replay.Close()
+	policy.TxKbps = 10_000
+	if _, _, err := rt.RunnerGetOrCreate(ctx, image, policy, name); err == nil {
+		t.Fatal("reused a Box that exceeds the requested bandwidth")
+	}
+}
 func TestCheckpointNativeRunnerOwnership(t *testing.T) {
 	ctx := t.Context()
 	rt, err := boxlite.NewRuntime(boxlite.WithHomeDir(t.TempDir()))

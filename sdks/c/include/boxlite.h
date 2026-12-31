@@ -195,6 +195,19 @@ typedef struct VolumeHandle VolumeHandle;
 
 typedef struct AdvancedBoxOptionsHandle CAdvancedBoxOptions;
 
+// Bandwidth caps for a box's network interface, from the box's point of view:
+// `tx_kbps` limits what the box sends (guest to internet), `rx_kbps` what
+// reaches it (internet to guest).
+//
+// Zero leaves a direction unset. Burst allowances, packet-rate and connection
+// limits are platform policy and have no field here.
+typedef struct CNetworkRateLimit {
+  // Guest to internet cap in kilobits per second (0 = unset).
+  uint64_t tx_kbps;
+  // Internet to guest cap in kilobits per second (0 = unset).
+  uint64_t rx_kbps;
+} CNetworkRateLimit;
+
 // Extended error information for C API.
 //
 // Contains both an error code (for programmatic handling)
@@ -735,6 +748,10 @@ typedef struct CBoxInfo {
   // Null when unknown (for example from an older REST server that does not
   // report it). Owned and freed with the rest of this struct.
   char *vmm;
+  // Bandwidth caps applied to this box; each direction is `0` when that
+  // direction is uncapped. Null when the box is uncapped or the backend
+  // does not report caps. Owned and freed with the rest of this struct.
+  struct CNetworkRateLimit *network_rate_limit;
 } CBoxInfo;
 
 // Box info completion. On success the callback owns the non-null metadata and
@@ -956,6 +973,15 @@ typedef void (*CBoxVolumeRemoveCb)(CBoxliteError*, void*);
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
+
+// Set per-direction bandwidth caps on `opts`.
+//
+// Passing `NULL` for `limit` clears any previously configured caps. A value
+// the bridge cannot represent returns `InvalidArgument`, writes an error to
+// `out_error`, and leaves the previous caps unchanged.
+enum BoxliteErrorCode boxlite_advanced_options_set_network_rate_limit(CAdvancedBoxOptions *opts,
+                                                                      const struct CNetworkRateLimit *limit,
+                                                                      CBoxliteError *out_error);
 
 // Select the VMM backend for a new box (`"libkrun"` or `"native"`).
 //

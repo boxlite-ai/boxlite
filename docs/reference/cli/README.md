@@ -1570,15 +1570,18 @@ Used by `run` and `create` (defined in `src/cli/src/cli.rs`).
 | `--allow-net RULE` | Allow a hostname, wildcard subdomain, IP or CIDR with an optional port. Repeat for multiple destinations. Requires enabled networking. |
 | `--deny-net RULE` | Deny a destination even when allowed. Name denials also block UDP and unnamed TCP on matching ports. Repeat for multiple rules. |
 | `--inbound <enabled\|disabled>` | Inbound mode; default `disabled` (services exposed by the box are unreachable from outside). |
-| `--net-tx-kbps KBPS` | Cap what the box sends (guest to internet), in kilobits/sec. `0` or unset leaves it uncapped. |
-| `--net-rx-kbps KBPS` | Cap what reaches the box (internet to guest), in kilobits/sec. `0` or unset leaves it uncapped. |
+| `--net-tx-kbps KBPS` | Cap what the box sends (guest to internet), in kilobits/sec. Local runtime: `0` or unset is uncapped. Remote server: `0` or unset inherits the organization's limit. |
+| `--net-rx-kbps KBPS` | Cap what reaches the box (internet to guest), in kilobits/sec. Local runtime: `0` or unset is uncapped. Remote server: `0` or unset inherits the organization's limit. |
 
 Bandwidth caps are enforced below IP by the local gvproxy bridge, so a single
 budget per direction covers TCP, UDP, ICMP and ARP together, and inbound
 port-forward traffic counts against the same budget as outbound requests —
 the cap is on the box's interface, not on a connection's direction.
 Directions are named from the box's point of view, matching Firecracker.
-Remote runtimes reject these flags: the server owns its own network policy.
+A remote server applies the caps against its own limits: a hosted server
+rejects a cap above the organization's limit, and a local `serve` leaves an
+unset direction uncapped. Burst, packet-rate and connection limits are platform
+policy and have no flag.
 Verified on Linux; on macOS the guest link is a datagram socket whose sender
 behaviour under backpressure is not yet verified, so `--net-tx-kbps` may drop
 frames there instead of slowing the guest.

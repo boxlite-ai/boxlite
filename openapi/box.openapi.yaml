@@ -4240,6 +4240,8 @@ components:
             The box's effective network policy, both directions. Absent from
             a server that predates the field; a client then reports network
             metadata as unknown rather than as any particular policy.
+        network_rate_limit:
+          $ref: "#/components/schemas/NetworkRateLimit"
 
     NetworkInfo:
       type: object
@@ -4518,6 +4520,47 @@ components:
           description: Full guest capabilities and writable guest kernel mounts. Does not relax the host sandbox. Conflicts with explicit capabilities; requires privileged_enabled.
         capabilities:
           $ref: "#/components/schemas/CreateContainerCapabilities"
+        network_rate_limit:
+          $ref: "#/components/schemas/NetworkRateLimit"
+
+    NetworkRateLimit:
+      type: object
+      description: |
+        Bandwidth caps for the box's network interface. Directions are named
+        from the box's point of view, not the host's: `tx` is what the box
+        sends (guest to internet), `rx` is what reaches it (internet to
+        guest). Which side opened the connection does not matter.
+
+        On create, omit a direction or set it to `0` to leave it to the server:
+        a hosted server applies the organisation's limit, a self-hosted one
+        leaves it uncapped. A positive value may only lower the hosted limit;
+        a higher one is rejected with 400. Burst allowances, packet-rate and
+        connection limits are platform policy with no public field; the server
+        rejects any other key, under either spelling, with 400.
+
+        In responses the object is the limit actually applied, so only
+        positive values appear. It is omitted when the box has no network, is
+        uncapped, or the server predates the field. It is a configured cap,
+        not a measurement.
+      additionalProperties: false
+      properties:
+        tx_kbps:
+          type: integer
+          minimum: 0
+          maximum: 368934881474191
+          description: |
+            Upload bandwidth cap in kilobits per second. On create, 0 or omitted
+            leaves it to the server; in a response, the cap actually applied.
+          example: 20000
+        rx_kbps:
+          type: integer
+          minimum: 0
+          maximum: 368934881474191
+          description: |
+            Download bandwidth cap in kilobits per second. On create, 0 or
+            omitted leaves it to the server; in a response, the cap actually
+            applied.
+          example: 200000
 
     CreateContainerCapabilities:
       type: object

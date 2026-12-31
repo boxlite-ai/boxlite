@@ -83,6 +83,7 @@ impl BoxBackend for Guest {
             cpus: 1.,
             memory_mib: 1024,
             disk_size_gb: None,
+            network_rate_limit: None,
             privileged: None,
             vmm: None,
             network: None,

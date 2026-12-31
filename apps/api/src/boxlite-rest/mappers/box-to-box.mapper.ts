@@ -36,6 +36,10 @@ export function boxToBoxResponse(box: BoxDto): BoxResponseDto {
     // here would report every clean exit as "no exit code recorded".
     exit_code: box.exitCode,
     network: box.network,
+    network_rate_limit: box.networkRateLimit && {
+      tx_kbps: box.networkRateLimit.txKbps,
+      rx_kbps: box.networkRateLimit.rxKbps,
+    },
   }
 }
 
@@ -52,6 +56,8 @@ export function createBoxToCreateBox(dto: RestCreateBoxDto, target?: string): Cr
   createDto.user = dto.user
   createDto.runAsUser = dto.user
   createDto.privileged = dto.advanced?.privileged ?? false
+  const rateLimit = dto.advanced?.network_rate_limit
+  createDto.networkRateLimit = rateLimit && { txKbps: rateLimit.tx_kbps, rxKbps: rateLimit.rx_kbps }
   createDto.workingDir = dto.working_dir
   createDto.entrypoint = dto.entrypoint
   createDto.cmd = dto.cmd

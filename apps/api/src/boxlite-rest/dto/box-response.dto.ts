@@ -6,6 +6,7 @@
 
 import { ApiProperty, ApiPropertyOptional, ApiSchema } from '@nestjs/swagger'
 import { NetworkInfoResponseDto } from '../../box/dto/network-info.dto'
+import { NetworkRateLimitDto } from './create-box.dto'
 
 @ApiSchema({ name: 'Box' })
 export class BoxResponseDto {
@@ -125,6 +126,13 @@ export class BoxResponseDto {
     type: NetworkInfoResponseDto,
   })
   network?: NetworkInfoResponseDto
+
+  // Optional like OpenAPI: omitted when the Box has no outbound network or is unlimited.
+  @ApiPropertyOptional({
+    description: 'The bandwidth limits in effect; platform protection values are never returned',
+    type: NetworkRateLimitDto,
+  })
+  network_rate_limit?: NetworkRateLimitDto
 }
 
 @ApiSchema({ name: 'ListBoxesResponse' })

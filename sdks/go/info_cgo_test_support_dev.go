@@ -131,6 +131,14 @@ func cBoxInfoResolvedImageTestFixtures() (known, unknown BoxInfo) {
 	return cBoxInfoToGo(&withDigest), cBoxInfoToGo(&withoutDigest)
 }
 
+// cBoxInfoNetworkRateLimitTestFixtures converts native BoxInfo structs with
+// applied caps and without any.
+func cBoxInfoNetworkRateLimitTestFixtures() (limited, unlimited BoxInfo) {
+	withLimit := C.CBoxInfo{network_rate_limit: &C.CNetworkRateLimit{tx_kbps: 20000, rx_kbps: 200000}}
+	withoutLimit := C.CBoxInfo{}
+	return cBoxInfoToGo(&withLimit), cBoxInfoToGo(&withoutLimit)
+}
+
 // cBoxInfoVmmTestFixtures converts native BoxInfo structs carrying libkrun,
 // native, and null vmm values.
 func cBoxInfoVmmTestFixtures() (libkrun, native, unknown BoxInfo) {

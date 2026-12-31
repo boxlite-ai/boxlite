@@ -325,6 +325,7 @@ const box = new SimpleBox({
       add: ['NET_ADMIN'],
       drop: ['NET_RAW'],
     },
+    networkRateLimit: { txKbps: 20_000, rxKbps: 200_000 },
   },
   env: { FOO: 'bar' },
   volumes: [
@@ -395,6 +396,15 @@ await box.stop();
 guest mode and local VMM (`"libkrun"` or `"native"`) saved at creation. Local
 metadata reports both values; REST runtimes reject `advanced.vmm` and report
 `vmm` as `undefined` (and `privileged` as `undefined` when omitted by the server).
+
+`advanced.networkRateLimit` takes `txKbps` (what the box sends) and `rxKbps`
+(what reaches it) in kilobits per second, as non-negative safe integers. `0` or
+an omitted direction leaves it unset: uncapped on a local runtime, the
+organization's limit on a hosted server, which rejects a higher cap. Burst
+allowances, packet-rate and connection limits are platform policy with no field
+here. `info()`, `getInfo()`, and `listInfo()` expose the caps actually applied as
+`networkRateLimit` (`undefined` when the box is uncapped or the server does not
+report them).
 
 ### Guest SSH Control
 

@@ -781,6 +781,13 @@ impl TryFrom<JsBoxOptions> for CreateBoxOptions {
             .and_then(|a| a.vmm.as_deref())
             .map(boxlite::VmmKind::parse_selectable)
             .transpose()?;
+        let network_rate_limit = js_opts
+            .advanced
+            .as_ref()
+            .and_then(|advanced| advanced.network_rate_limit)
+            .map(boxlite::runtime::advanced_options::NetworkRateLimit::try_from)
+            .transpose()?
+            .unwrap_or_default();
         let capabilities: Option<ContainerCapabilities> = js_opts
             .advanced
             .and_then(|advanced| advanced.capabilities)
@@ -805,6 +812,7 @@ impl TryFrom<JsBoxOptions> for CreateBoxOptions {
         advanced.set_privileged(privileged);
         advanced.set_capabilities(capabilities)?;
         advanced.vmm = vmm;
+        advanced.network_rate_limit = network_rate_limit;
         advanced.security = security;
         advanced.health_check = health_check;
 
@@ -1324,6 +1332,7 @@ mod tests {
                 drop: Some(vec!["MKNOD".into(), "NET_RAW".into()]),
             }),
             vmm: None,
+            network_rate_limit: None,
         });
         let with_capabilities = CreateBoxOptions::try_from(with_capabilities).unwrap();
         let capabilities = with_capabilities
@@ -1338,6 +1347,7 @@ mod tests {
             privileged: Some(true),
             capabilities: None,
             vmm: None,
+            network_rate_limit: None,
         });
         let privileged = CreateBoxOptions::try_from(privileged).unwrap();
         assert!(privileged.advanced.privileged);
@@ -1354,6 +1364,7 @@ mod tests {
                 privileged: None,
                 capabilities: None,
                 vmm: Some(raw.into()),
+                network_rate_limit: None,
             });
             let converted = CreateBoxOptions::try_from(with_vmm).unwrap();
             assert_eq!(converted.advanced.vmm, Some(expected));
@@ -1365,6 +1376,7 @@ mod tests {
                 privileged: None,
                 capabilities: None,
                 vmm: Some(invalid.into()),
+                network_rate_limit: None,
             });
             let err = CreateBoxOptions::try_from(with_invalid_vmm)
                 .expect_err("invalid vmm must fail conversion");

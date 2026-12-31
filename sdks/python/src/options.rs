@@ -891,6 +891,11 @@ impl TryFrom<PyBoxOptions> for CreateBoxOptions {
             if let Some(vmm) = advanced.vmm {
                 opts.advanced.vmm = Some(boxlite::VmmKind::parse_selectable(&vmm)?);
             }
+            if let Some(limit) = advanced.network_rate_limit {
+                let limit = boxlite::runtime::advanced_options::NetworkRateLimit::from(limit);
+                limit.validate()?;
+                opts.advanced.network_rate_limit = limit;
+            }
         }
 
         let mut options = Self::from(opts);
@@ -1512,6 +1517,7 @@ mod tests {
             health_check: None,
             capabilities: None,
             vmm: None,
+            network_rate_limit: None,
         };
 
         let opts = CreateBoxOptions::try_from(py_box_options_with_advanced(advanced))
@@ -1537,6 +1543,7 @@ mod tests {
                 drop: vec![],
             }),
             vmm: None,
+            network_rate_limit: None,
         };
 
         let opts = CreateBoxOptions::try_from(py_box_options_with_advanced(advanced))
@@ -1557,6 +1564,7 @@ mod tests {
             health_check: None,
             capabilities: None,
             vmm: None,
+            network_rate_limit: None,
         };
         let opts = CreateBoxOptions::try_from(py_box_options_with_advanced(advanced)).unwrap();
         assert!(opts.advanced.privileged);
@@ -1573,6 +1581,7 @@ mod tests {
                 health_check: None,
                 capabilities: None,
                 vmm: None,
+                network_rate_limit: None,
             }))
             .unwrap();
         assert_eq!(unset.advanced.vmm, None);
@@ -1587,6 +1596,7 @@ mod tests {
                 health_check: None,
                 capabilities: None,
                 vmm: Some(raw.to_string()),
+                network_rate_limit: None,
             };
             let opts = CreateBoxOptions::try_from(py_box_options_with_advanced(advanced)).unwrap();
             assert_eq!(opts.advanced.vmm, Some(expected));
@@ -1602,6 +1612,7 @@ mod tests {
                 health_check: None,
                 capabilities: None,
                 vmm: Some(invalid.to_string()),
+                network_rate_limit: None,
             };
             let err = CreateBoxOptions::try_from(py_box_options_with_advanced(advanced))
                 .expect_err("invalid vmm must fail conversion");
@@ -1621,6 +1632,7 @@ mod tests {
                 health_check: None,
                 capabilities: None,
                 vmm: vmm.map(str::to_string),
+                network_rate_limit: None,
             });
             options.checkpoint = Some("base".into());
             let err = CreateBoxOptions::try_from(options)
@@ -1630,6 +1642,36 @@ mod tests {
                 "expected InvalidArgument for checkpoint + vmm={vmm:?}, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn network_rate_limit_reaches_the_core_options_and_validates() {
+        use crate::advanced_options::PyNetworkRateLimit;
+
+        let with = |limit| PyAdvancedBoxOptions {
+            security: None,
+            privileged: false,
+            health_check: None,
+            capabilities: None,
+            vmm: None,
+            network_rate_limit: Some(limit),
+        };
+        let opts =
+            CreateBoxOptions::try_from(py_box_options_with_advanced(with(PyNetworkRateLimit {
+                tx_kbps: Some(20_000),
+                rx_kbps: Some(200_000),
+            })))
+            .unwrap();
+        assert_eq!(opts.advanced.network_rate_limit.tx_kbps, Some(20_000));
+        assert_eq!(opts.advanced.network_rate_limit.rx_kbps, Some(200_000));
+
+        let err =
+            CreateBoxOptions::try_from(py_box_options_with_advanced(with(PyNetworkRateLimit {
+                tx_kbps: Some(u64::MAX),
+                rx_kbps: None,
+            })))
+            .expect_err("a cap above the bridge ceiling must fail conversion");
+        assert!(matches!(err, boxlite::BoxliteError::InvalidArgument(_)));
     }
 
     /// A managed volume is taken verbatim — by id or by name alike. The server

@@ -402,4 +402,25 @@ describe("SimpleBoxOptions", () => {
 
     expect(opts.secrets?.[0].placeholder).toBe("<CUSTOM_SECRET>");
   });
+
+  test("forwards advanced network rate limit", async () => {
+    const { SimpleBox } = await import("../lib/simplebox.js");
+    const box = new SimpleBox({
+      advanced: { networkRateLimit: { txKbps: 20_000, rxKbps: 200_000 } },
+    });
+    const nativeOptions = (box as any)._boxOpts;
+    expect(nativeOptions.advanced.networkRateLimit).toEqual({
+      txKbps: 20_000,
+      rxKbps: 200_000,
+    });
+  });
+
+  test("JsBoxInfo exposes optional networkRateLimit", () => {
+    const info: Pick<JsBoxInfo, "networkRateLimit"> = {
+      networkRateLimit: { txKbps: 20_000, rxKbps: 200_000 },
+    };
+    expect(info.networkRateLimit?.rxKbps).toBe(200_000);
+    const absent: Pick<JsBoxInfo, "networkRateLimit"> = {};
+    expect(absent.networkRateLimit).toBeUndefined();
+  });
 });

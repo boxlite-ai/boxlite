@@ -114,6 +114,10 @@ type BoxInfo struct {
 	// VmmNative), or empty when unknown (for example from an older REST
 	// server that does not report it).
 	Vmm Vmm
+	// NetworkRateLimit is the bandwidth caps applied to this box; a
+	// direction is 0 when it is uncapped. Nil when the box is uncapped or
+	// the backend does not report caps.
+	NetworkRateLimit *NetworkRateLimit
 }
 
 // ResolvedImage names an image build the way its registry does.
@@ -263,11 +267,24 @@ func cBoxInfoToGo(info *C.CBoxInfo) BoxInfo {
 		AutoResume: info.auto_resume != 0,
 		CreatedAt:  time.Unix(int64(info.created_at), 0),
 
-		StartedAt:      boxStartedAt,
-		LastActivityAt: boxLastActivityAt,
-		ExitCode:       boxExitCode,
-		ResolvedImage:  cResolvedImageToGo(info),
-		Vmm:            Vmm(cString(info.vmm)),
+		StartedAt:        boxStartedAt,
+		LastActivityAt:   boxLastActivityAt,
+		ExitCode:         boxExitCode,
+		ResolvedImage:    cResolvedImageToGo(info),
+		Vmm:              Vmm(cString(info.vmm)),
+		NetworkRateLimit: cNetworkRateLimitToGo(info),
+	}
+}
+
+// cNetworkRateLimitToGo reads the applied caps off a native BoxInfo; a null
+// pointer means the box is uncapped or the backend does not report caps.
+func cNetworkRateLimitToGo(info *C.CBoxInfo) *NetworkRateLimit {
+	if info.network_rate_limit == nil {
+		return nil
+	}
+	return &NetworkRateLimit{
+		TxKbps: uint64(info.network_rate_limit.tx_kbps),
+		RxKbps: uint64(info.network_rate_limit.rx_kbps),
 	}
 }
 

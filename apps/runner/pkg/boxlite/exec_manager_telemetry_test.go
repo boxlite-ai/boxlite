@@ -249,7 +249,6 @@ func TestCreateInstrumentsNativePreparationGetOrCreateAndStart(t *testing.T) {
 		`ctx = context.WithoutCancel(parentCtx)`,
 		`startSpanCtx, startSpan :=`,
 		`bx.StartWithLimits(startSpanCtx,`,
-		`c.runtime.GetOrCreate(ctx, boxDto.Image, opts...)`,
 	} {
 		if !strings.Contains(source, fragment) {
 			t.Errorf("Client.Create is missing native telemetry fragment %s", fragment)

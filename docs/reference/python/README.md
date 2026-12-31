@@ -232,7 +232,7 @@ Configuration options for creating a box.
 | `network` | `NetworkSpec \| None` | `None` | Structured network configuration. Omit for default enabled networking. |
 | `ports` | `List[Tuple \| Dict]` | `[]` | Local TCP forwarding; omit `host_port` in a dict for automatic allocation |
 | `secrets` | `list` | `[]` | Inline `Secret` objects and hosted organization references such as `{"secret": "openai"}` for outbound HTTPS headers |
-| `advanced` | `AdvancedBoxOptions \| None` | `None` | Expert-only options, including `vmm` (`"libkrun"` or `"native"`, local runtime only, raising `InvalidArgumentError` on invalid values), `privileged`, and `capabilities` |
+| `advanced` | `AdvancedBoxOptions \| None` | `None` | Expert-only options, including `vmm` (`"libkrun"` or `"native"`, local runtime only, raising `InvalidArgumentError` on invalid values), `privileged`, `capabilities`, and `network_rate_limit` |
 | `auto_delete` | `int \| None` | `None` | `0` keeps the box after stop; above `0`, a REST runtime deletes it that many seconds after stop and a local runtime at stop. `None` keeps the runtime's default (`auto_remove` locally) |
 | `auto_stop` | `int \| None` | `None` | Idle seconds. Omission uses the server default, off in Cloud. Set `900` for 15 minutes or `0` to disable. |
 | `auto_remove` | `bool` | `True` | Deprecated: use `auto_delete`. Auto cleanup when stopped |
@@ -254,6 +254,28 @@ options = BoxOptions(
     ),
 )
 ```
+
+#### `NetworkRateLimit`
+
+```python
+from boxlite import AdvancedBoxOptions, BoxOptions, NetworkRateLimit
+
+options = BoxOptions(
+    image="alpine:latest",
+    advanced=AdvancedBoxOptions(
+        network_rate_limit=NetworkRateLimit(tx_kbps=20_000, rx_kbps=200_000),
+    ),
+)
+```
+
+`NetworkRateLimit(tx_kbps=None, rx_kbps=None)` caps the bandwidth of the box's network
+interface in kilobits per second, from the box's point of view: `tx_kbps` is what the box
+sends, `rx_kbps` is what reaches it. `None` or `0` leaves a direction unset: uncapped on a
+local runtime, the organization's limit on a hosted server, which rejects a request above
+that limit. Values above what the bridge can represent raise `InvalidArgumentError`. Burst
+allowances, packet-rate and connection limits are platform policy and have no attribute here.
+`BoxInfo.network_rate_limit` reports the caps actually applied, or `None` when the box is
+uncapped or the server does not report them.
 
 #### `NetworkSpec`
 
@@ -438,6 +460,7 @@ Metadata about a box.
 | `memory_mib` | `int` | Allocated memory in MiB |
 | `vmm` | `str \| None` | VMM running this box (`"libkrun"` or `"native"`) locally, or `None` over REST |
 | `network` | `NetworkInfo \| None` | Current network configuration and resolved local publications |
+| `network_rate_limit` | `NetworkRateLimit \| None` | Bandwidth caps applied to the box (`tx_kbps`, `rx_kbps`); `None` when uncapped or not reported |
 
 `NetworkInfo` has `outbound: OutboundNetworkInfo`, `inbound:
 InboundNetworkInfo`, and `published_ports: List[PublishedPort] | None`; each

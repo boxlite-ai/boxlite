@@ -305,6 +305,7 @@ mod tests {
             privileged: None,
             vmm: None,
             network: None,
+            network_rate_limit: None,
             labels: HashMap::new(),
             auto_stop: 0,
             auto_delete: 0,

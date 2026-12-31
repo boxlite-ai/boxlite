@@ -1255,6 +1255,14 @@ boxes, or `NULL` over REST; it is freed with the rest of `CBoxInfo` by
 `boxlite_free_box_info()`. `boxlite_advanced_options_set_vmm()` is supported by
 the local runtime only.
 
+`info->network_rate_limit` is an owned `CNetworkRateLimit*` (`tx_kbps`, `rx_kbps`
+in kilobits per second, `0` for an uncapped direction) or `NULL` when the box is
+uncapped or the backend does not report caps; it is freed with the rest of
+`CBoxInfo`. `boxlite_advanced_options_set_network_rate_limit(advanced, &limit, &error)`
+sets the caps for a new box (`NULL` clears; `0` leaves a direction unset — uncapped
+on a local runtime, the organization's limit on a hosted server). Burst,
+packet-rate and connection limits are platform policy with no C field.
+
 `info->network` is an owned `CNetworkInfo*` freed with the rest of `CBoxInfo`.
 It is `NULL` when network information is unavailable. Otherwise it contains a
 `COutboundNetworkInfo`/`CInboundNetworkInfo` per direction (`outbound`, `inbound`), each with a

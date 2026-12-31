@@ -40,6 +40,7 @@ fn checkpoint_conversion_rejects_explicit_defaults_and_empty_collections() {
                 privileged: Some(false),
                 capabilities: None,
                 vmm: None,
+                network_rate_limit: None,
             })
         },
         |o| {
@@ -47,6 +48,7 @@ fn checkpoint_conversion_rejects_explicit_defaults_and_empty_collections() {
                 privileged: None,
                 capabilities: None,
                 vmm: Some("libkrun".into()),
+                network_rate_limit: None,
             })
         },
         |o| {
@@ -54,6 +56,7 @@ fn checkpoint_conversion_rejects_explicit_defaults_and_empty_collections() {
                 privileged: None,
                 capabilities: None,
                 vmm: Some("native".into()),
+                network_rate_limit: None,
             })
         },
         |o| o.env = Some(vec![]),

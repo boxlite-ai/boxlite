@@ -67,6 +67,7 @@ export type {
   JsExportOptions,
   JsResizeOptions,
   JsNetworkInfo,
+  JsNetworkRateLimit,
   JsOptions,
   JsPublishedPort,
 } from "./native-contracts.js";
@@ -138,6 +139,7 @@ export {
   type TunnelOptions,
   type AdvancedBoxOptions,
   type ContainerCapabilities,
+  type NetworkRateLimit,
   type SimpleBoxOptions,
   type SecurityOptions,
   type Secret,

@@ -114,6 +114,15 @@ func (r *Runtime) RunnerRestore(ctx context.Context, path, name, key string, pol
 	})
 }
 
+// RunnerGetOrCreate is GetOrCreate for a trusted Runner task. A Box this call
+// creates persists the policy; an adopted Box keeps its saved configuration.
+func (r *Runtime) RunnerGetOrCreate(ctx context.Context, image string, policy RunnerNetworkPolicy, opts ...BoxOption) (*Box, bool, error) {
+	cPolicy := policy.toC()
+	return r.getOrCreate(ctx, image, opts, func(options *C.CBoxliteOptions, handle cgo.Handle, cerr *C.CBoxliteError) C.enum_BoxliteErrorCode {
+		return C.boxlite_internal_runner_get_or_create(r.handle, options, &cPolicy, C.cbGetOrCreateBox(), handleToPtr(handle), cerr)
+	})
+}
+
 // RunnerMatchesRestore checks the exact native row without starting the Box.
 func (b *Box) RunnerMatchesRestore(key string) bool {
 	if validateArchiveArgument(key, "restore key", false) != nil {

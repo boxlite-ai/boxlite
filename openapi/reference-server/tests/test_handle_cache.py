@@ -34,6 +34,10 @@ def _install_boxlite_stub() -> None:
         def __init__(self, *args, **kwargs):
             pass
 
+    class _KwargsRecorder:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
     # BoxOptions does NOT get the permissive stub. The real thing is PyBoxOptions,
     # whose #[pyo3(signature = (...))] enumerates every accepted keyword and has
     # no **kwargs catch-all — so a name the SDK does not declare is a TypeError
@@ -99,8 +103,9 @@ def _install_boxlite_stub() -> None:
     module.Options = _Options
     module.ImageRegistry = _ImageRegistry
     module.BoxOptions = _BoxOptions
-    module.AdvancedBoxOptions = _Noop
-    module.ContainerCapabilities = _Noop
+    module.AdvancedBoxOptions = _KwargsRecorder
+    module.ContainerCapabilities = _KwargsRecorder
+    module.NetworkRateLimit = _KwargsRecorder
     module.CloneOptions = _Noop
     module.ExportOptions = _Noop
     module.SnapshotOptions = _Noop
@@ -128,6 +133,7 @@ def _make_box_info(box_id: str, *, name: str = "test-box", status: str = "create
         cpus=2,
         memory_mib=512,
         privileged=None,
+        network_rate_limit=None,
     )
 
 
@@ -360,7 +366,9 @@ class HandleCacheTests(unittest.IsolatedAsyncioTestCase):
             drop=["CAP_NET_RAW"],
         )
         advanced_constructor.assert_called_once_with(
-            capabilities=capabilities, privileged=False
+            capabilities=capabilities,
+            privileged=False,
+            network_rate_limit=None,
         )
         constructor.assert_called_once_with(
             image="alpine:latest",
@@ -1295,6 +1303,69 @@ class WebSocketAttachTests(unittest.IsolatedAsyncioTestCase):
         )
         for frame in text_frames:
             self.assertNotIn(secret, frame["message"])
+
+
+class NetworkRateLimitMappingTests(unittest.TestCase):
+    def test_build_box_options_passes_positive_caps_only(self):
+        req = SERVER.CreateBoxRequest(
+            image="alpine:latest",
+            advanced=SERVER.CreateBoxAdvancedOptions(
+                network_rate_limit=SERVER.NetworkRateLimit(tx_kbps=10_000, rx_kbps=0)
+            ),
+        )
+        advanced = SERVER.build_box_options(req).kwargs["advanced"]
+        self.assertEqual(advanced.kwargs["network_rate_limit"].kwargs, {"tx_kbps": 10_000})
+
+    def test_zero_caps_are_left_to_the_runtime_default(self):
+        req = SERVER.CreateBoxRequest(
+            image="alpine:latest",
+            advanced=SERVER.CreateBoxAdvancedOptions(
+                network_rate_limit=SERVER.NetworkRateLimit(tx_kbps=0, rx_kbps=None)
+            ),
+        )
+        advanced = SERVER.build_box_options(req).kwargs["advanced"]
+        self.assertEqual(advanced.kwargs["network_rate_limit"].kwargs, {})
+
+    def test_caps_require_a_network(self):
+        req = SERVER.CreateBoxRequest(
+            image="alpine:latest",
+            network=SERVER.NetworkSpec(mode="disabled", allow_net=[]),
+            advanced=SERVER.CreateBoxAdvancedOptions(
+                network_rate_limit=SERVER.NetworkRateLimit(tx_kbps=10_000)
+            ),
+        )
+        with patch.object(SERVER.boxlite, "NetworkSpec", create=True):
+            with self.assertRaises(ValueError):
+                SERVER.build_box_options(req)
+
+    def test_platform_only_fields_are_refused_under_both_spellings(self):
+        import pydantic
+
+        for field in (
+            "tx_burst_bytes",
+            "rx_burst_bytes",
+            "tx_pps",
+            "rx_pps",
+            "max_active_connections",
+            "max_new_cps",
+            "cps_burst",
+            "txBurstBytes",
+            "rxBurstBytes",
+            "txPps",
+            "rxPps",
+            "maxActiveConnections",
+            "maxNewCps",
+            "cpsBurst",
+        ):
+            for value in (0, 5242880):
+                with self.subTest(field=field, value=value):
+                    with self.assertRaises(pydantic.ValidationError):
+                        SERVER.CreateBoxRequest(
+                            image="alpine:latest",
+                            advanced=SERVER.CreateBoxAdvancedOptions(
+                                network_rate_limit={"tx_kbps": 1000, field: value}
+                            ),
+                        )
 
 
 if __name__ == "__main__":

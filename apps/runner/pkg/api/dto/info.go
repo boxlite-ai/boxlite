@@ -10,6 +10,7 @@ const (
 	SyncExecCapability           = "sync-exec"
 	BoxResizeCapability          = "box-resize"
 	RuntimeMountsCapability      = "runtime-mounts"
+	NetworkRateLimitCapability   = "network-rate-limit"
 )
 
 const DirectCreateCapability = "direct-create-v1"
@@ -26,6 +27,7 @@ func CompiledCapabilities() []string {
 		ExtendedOutboundCapability,
 		BoxResizeCapability,
 		RuntimeMountsCapability,
+		NetworkRateLimitCapability,
 	}
 }
 

@@ -41,6 +41,39 @@ type ContainerCapabilities struct {
 	Drop []string
 }
 
+// NetworkRateLimit caps the bandwidth of a box's network interface, in
+// kilobits per second, from the box's point of view: TxKbps is what the box
+// sends (guest to internet), RxKbps is what reaches it (internet to guest).
+//
+// Zero leaves a direction unset. Burst allowances, packet-rate and connection
+// limits are platform policy and have no field here.
+type NetworkRateLimit struct {
+	TxKbps uint64
+	RxKbps uint64
+}
+
+// SetNetworkRateLimit sets the bandwidth caps for subsequently created boxes.
+// A zero-valued limit clears any previously set caps. A value the bridge cannot
+// represent fails with ErrInvalidArgument and leaves the previous caps unchanged.
+//
+// Against a local runtime an unset direction is uncapped; against a hosted
+// server it inherits the organisation's limit, and a cap above that limit
+// fails the create.
+func (a *AdvancedBoxOptions) SetNetworkRateLimit(limit NetworkRateLimit) error {
+	if a == nil || a.handle == nil {
+		return fmt.Errorf("boxlite: advanced options handle is closed")
+	}
+	cLimit := C.CNetworkRateLimit{
+		tx_kbps: C.uint64_t(limit.TxKbps),
+		rx_kbps: C.uint64_t(limit.RxKbps),
+	}
+	var cerr C.CBoxliteError
+	if C.boxlite_advanced_options_set_network_rate_limit(a.handle, &cLimit, &cerr) != C.Ok {
+		return freeError(&cerr)
+	}
+	return nil
+}
+
 // SetVmm selects the VMM backend for subsequently created boxes.
 // An empty vmm ("") resets the selection to the runtime default (VmmLibkrun).
 // Invalid VMM names fail without modifying the previous selection.

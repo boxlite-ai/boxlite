@@ -149,6 +149,10 @@ pub struct CBoxInfo {
     /// Null when unknown (for example from an older REST server that does not
     /// report it). Owned and freed with the rest of this struct.
     pub vmm: *mut c_char,
+    /// Bandwidth caps applied to this box; each direction is `0` when that
+    /// direction is uncapped. Null when the box is uncapped or the backend
+    /// does not report caps. Owned and freed with the rest of this struct.
+    pub network_rate_limit: *mut crate::CNetworkRateLimit,
 }
 
 #[repr(C)]
@@ -359,6 +363,13 @@ pub(crate) unsafe fn free_exit_code(exit_code: *mut c_int) {
     unsafe { drop(Box::from_raw(exit_code)) };
 }
 
+unsafe fn free_network_rate_limit(limit: *mut crate::CNetworkRateLimit) {
+    if limit.is_null() {
+        return;
+    }
+    unsafe { drop(Box::from_raw(limit)) };
+}
+
 impl CBoxInfo {
     pub fn from_box_info(info: &boxlite::runtime::types::BoxInfo) -> Self {
         CBoxInfo {
@@ -399,6 +410,12 @@ impl CBoxInfo {
                 .vmm
                 .map(|vmm| to_c_str(vmm.as_str()))
                 .unwrap_or(ptr::null_mut()),
+            network_rate_limit: info
+                .network_rate_limit
+                .map(crate::CNetworkRateLimit::from_applied)
+                .map(Box::new)
+                .map(Box::into_raw)
+                .unwrap_or(ptr::null_mut()),
         }
     }
 }
@@ -417,6 +434,7 @@ pub unsafe fn free_box_info(info: *mut CBoxInfo) {
         free_str(info_ref.vmm);
         free_network_info(info_ref.network);
         free_exit_code(info_ref.exit_code);
+        free_network_rate_limit(info_ref.network_rate_limit);
     }
 }
 
@@ -928,6 +946,7 @@ mod tests {
             last_activity_at: None,
             resolved_image: None,
             vmm: None,
+            network_rate_limit: None,
         }
     }
 
@@ -967,6 +986,29 @@ mod tests {
                 "vmm string must be freed with CBoxInfo"
             );
         }
+    }
+
+    /// Caps arrive as a struct with one field per direction, `0` for an
+    /// uncapped one; an uncapped or unreporting box is a null pointer.
+    #[test]
+    fn box_info_carries_the_network_rate_limit() {
+        use boxlite::runtime::advanced_options::NetworkRateLimit;
+
+        let _guard = FREE_STR_LOCK.lock().unwrap();
+
+        let mut rust_info = box_info_with_exit_code(None);
+        let mut c_info = CBoxInfo::from_box_info(&rust_info);
+        assert!(c_info.network_rate_limit.is_null());
+        unsafe { free_box_info(&mut c_info) };
+
+        rust_info.network_rate_limit = Some(NetworkRateLimit {
+            tx_kbps: Some(20_000),
+            rx_kbps: None,
+        });
+        let mut c_info = CBoxInfo::from_box_info(&rust_info);
+        let limit = unsafe { &*c_info.network_rate_limit };
+        assert_eq!((limit.tx_kbps, limit.rx_kbps), (20_000, 0));
+        unsafe { free_box_info(&mut c_info) };
     }
 
     // The C struct is where `Option<i32>` crosses into C, and `0` is a real

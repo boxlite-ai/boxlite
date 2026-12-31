@@ -1,4 +1,6 @@
-use boxlite::runtime::advanced_options::{ContainerCapabilities, ResourceLimits, SecurityOptions};
+use boxlite::runtime::advanced_options::{
+    ContainerCapabilities, NetworkRateLimit, ResourceLimits, SecurityOptions,
+};
 use napi_derive::napi;
 
 // ============================================================================
@@ -109,6 +111,61 @@ impl From<JsContainerCapabilities> for ContainerCapabilities {
     }
 }
 
+/// Bandwidth caps for a box's network interface, in kilobits per second, from
+/// the box's point of view: `txKbps` is what the box sends (guest to
+/// internet), `rxKbps` is what reaches it (internet to guest).
+///
+/// Omitted or `0` leaves a direction unset: uncapped on a local runtime, the
+/// organisation's limit on a hosted server, which rejects a higher cap. Burst
+/// allowances, packet-rate and connection limits are platform policy and have
+/// no field here.
+#[napi(object)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct JsNetworkRateLimit {
+    /// Guest to internet cap in kilobits per second.
+    pub tx_kbps: Option<f64>,
+    /// Internet to guest cap in kilobits per second.
+    pub rx_kbps: Option<f64>,
+}
+
+impl TryFrom<JsNetworkRateLimit> for NetworkRateLimit {
+    type Error = boxlite::BoxliteError;
+
+    fn try_from(js: JsNetworkRateLimit) -> Result<Self, Self::Error> {
+        let limit = Self {
+            tx_kbps: parse_kbps(js.tx_kbps, "tx_kbps")?,
+            rx_kbps: parse_kbps(js.rx_kbps, "rx_kbps")?,
+        };
+        limit.validate()?;
+        Ok(limit)
+    }
+}
+
+/// A JS number is an integer cap only when it is a non-negative safe integer.
+/// `0` is the JS spelling of "unset".
+fn parse_kbps(value: Option<f64>, field: &str) -> boxlite::BoxliteResult<Option<u64>> {
+    value
+        .filter(|kbps| *kbps != 0.0)
+        .map(|kbps| {
+            coerce_u64_limit(kbps).ok_or_else(|| {
+                boxlite::BoxliteError::InvalidArgument(format!(
+                    "advanced.network_rate_limit.{field} must be a non-negative safe integer \
+                     (got {kbps})"
+                ))
+            })
+        })
+        .transpose()
+}
+
+impl From<NetworkRateLimit> for JsNetworkRateLimit {
+    fn from(limit: NetworkRateLimit) -> Self {
+        Self {
+            tx_kbps: limit.tx_kbps.map(|kbps| kbps as f64),
+            rx_kbps: limit.rx_kbps.map(|kbps| kbps as f64),
+        }
+    }
+}
+
 /// Expert-only box options. Released top-level security and health-check
 /// fields remain on `JsBoxOptions`; new capability policy is nested here.
 #[napi(object)]
@@ -120,11 +177,48 @@ pub struct JsAdvancedBoxOptions {
     /// VMM backend (`"libkrun"` or `"native"`). Omit for runtime default.
     #[napi(ts_type = "\"libkrun\" | \"native\"")]
     pub vmm: Option<String>,
+    /// Bandwidth caps for the box's network interface.
+    pub network_rate_limit: Option<JsNetworkRateLimit>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_rate_limit_converts_safe_integer_caps_and_reads_zero_as_unset() {
+        use boxlite::runtime::advanced_options::NetworkRateLimit;
+
+        let converted = NetworkRateLimit::try_from(JsNetworkRateLimit {
+            tx_kbps: Some(20_000.0),
+            rx_kbps: Some(0.0),
+        })
+        .unwrap();
+        assert_eq!(converted.tx_kbps, Some(20_000));
+        assert_eq!(converted.rx_kbps, None);
+
+        let read_back = JsNetworkRateLimit::from(NetworkRateLimit {
+            tx_kbps: Some(20_000),
+            rx_kbps: None,
+        });
+        assert_eq!(read_back.tx_kbps, Some(20_000.0));
+        assert_eq!(read_back.rx_kbps, None);
+    }
+
+    #[test]
+    fn network_rate_limit_rejects_numbers_that_are_not_non_negative_safe_integers() {
+        for invalid in [-1.0, 12.5, f64::NAN, f64::INFINITY] {
+            let err = NetworkRateLimit::try_from(JsNetworkRateLimit {
+                tx_kbps: Some(invalid),
+                rx_kbps: None,
+            })
+            .expect_err("an invalid cap must be refused, not rounded");
+            assert!(
+                matches!(err, boxlite::BoxliteError::InvalidArgument(_)),
+                "{invalid}: {err:?}"
+            );
+        }
+    }
 
     #[test]
     fn coerces_safe_integer_number_limit() {

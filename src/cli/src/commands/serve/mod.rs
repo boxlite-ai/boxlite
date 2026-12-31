@@ -1282,6 +1282,7 @@ fn box_info_to_response(info: &BoxInfo) -> BoxResponse {
         auto_resume: info.auto_resume,
         exit_code: info.exit_code,
         network: info.network.as_ref().map(NetworkInfoResponse::from),
+        network_rate_limit: info.network_rate_limit,
     }
 }
 
@@ -1510,6 +1511,9 @@ fn build_box_options(req: &CreateBoxRequest) -> Result<BoxOptions, boxlite::Boxl
             });
             advanced.set_capabilities(capabilities)?;
             advanced.set_privileged(req.advanced.privileged);
+            if let Some(limit) = &req.advanced.network_rate_limit {
+                advanced.network_rate_limit = limit.parse()?;
+            }
             advanced
         },
         // Neither deadline is forwarded; `serve` holds both and sweeps them.
@@ -5800,6 +5804,91 @@ mod tests {
         assert!(
             !surviving.contains_key("exec-1"),
             "an orphaned exec past the lifetime cap must still be killed and evicted"
+        );
+    }
+    #[test]
+    fn build_box_options_applies_public_network_rate_limit() {
+        use boxlite::runtime::advanced_options::NetworkRateLimit;
+
+        let req: CreateBoxRequest = serde_json::from_value(serde_json::json!({
+            "image": "alpine:latest",
+            "advanced": {"network_rate_limit": {"tx_kbps": 100000, "rx_kbps": 200000}}
+        }))
+        .unwrap();
+        let options = build_box_options(&req).expect("public caps must build");
+        assert_eq!(
+            options.advanced.network_rate_limit,
+            NetworkRateLimit {
+                tx_kbps: Some(100_000),
+                rx_kbps: Some(200_000),
+            }
+        );
+
+        // `0` and `null` both spell "no cap" on a local server.
+        let req: CreateBoxRequest = serde_json::from_value(serde_json::json!({
+            "image": "alpine:latest",
+            "advanced": {"network_rate_limit": {"tx_kbps": 0, "rx_kbps": null}}
+        }))
+        .unwrap();
+        let options = build_box_options(&req).expect("zero caps must build");
+        assert!(options.advanced.network_rate_limit.is_unlimited());
+    }
+
+    /// Every platform-only limit is refused under both spellings, zero or not,
+    /// and the message names the field without echoing its value.
+    #[test]
+    fn build_box_options_refuses_internal_network_rate_limit_fields() {
+        for field in [
+            "tx_burst_bytes",
+            "rx_burst_bytes",
+            "tx_pps",
+            "rx_pps",
+            "max_active_connections",
+            "max_new_cps",
+            "cps_burst",
+            "txBurstBytes",
+            "rxBurstBytes",
+            "txPps",
+            "rxPps",
+            "maxActiveConnections",
+            "maxNewCps",
+            "cpsBurst",
+        ] {
+            for value in [serde_json::json!(0), serde_json::json!(5_242_880)] {
+                let req: CreateBoxRequest = serde_json::from_value(serde_json::json!({
+                    "image": "alpine:latest",
+                    "advanced": {"network_rate_limit": {field: value}}
+                }))
+                .expect("the body deserializes; refusal happens in build_box_options");
+                let err = build_box_options(&req)
+                    .err()
+                    .unwrap_or_else(|| panic!("{field}={value} must be refused"));
+                assert!(
+                    matches!(&err, boxlite::BoxliteError::InvalidArgument(msg) if msg.contains(field)),
+                    "{field}: {err:?}"
+                );
+                assert!(
+                    !err.to_string().contains("5242880"),
+                    "{field}: the refused value must not be echoed: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn box_info_to_response_reports_only_positive_network_caps() {
+        let mut info = info_as_the_runtime_reports_it("running");
+        let unlimited = serde_json::to_value(box_info_to_response(&info)).unwrap();
+        assert!(unlimited.get("network_rate_limit").is_none(), "{unlimited}");
+
+        info.network_rate_limit = Some(boxlite::runtime::advanced_options::NetworkRateLimit {
+            tx_kbps: Some(100_000),
+            rx_kbps: None,
+        });
+        let limited = serde_json::to_value(box_info_to_response(&info)).unwrap();
+        assert_eq!(
+            limited["network_rate_limit"],
+            serde_json::json!({"tx_kbps": 100_000})
         );
     }
 }

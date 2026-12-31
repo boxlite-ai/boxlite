@@ -118,6 +118,8 @@ const stoppedBox = {
   pending: false,
 }
 
+// The platform policy a warm pool Box boots with; no organization is involved.
+const platformNetwork = { maxNetTxKbpsPerBox: 100_000, maxNetRxKbpsPerBox: 200_000, maxNetBurstBytesPerBox: 5_242_880 }
 describe('BoxService.ensureStartedForProxy', () => {
   // The control plane never writes box.state directly; like start(), it flips
   // desiredState and lets the runner's reported state catch up. The proxied
@@ -633,7 +635,10 @@ describe('BoxService inbound defaults', () => {
           .fn()
           .mockResolvedValue({ nestedVirtualizationEnabled: false, nativeVmmEnabled: false }),
       },
-      organizationBoxLimits: { resolve: jest.fn(async (organization) => organization) },
+      organizationBoxLimits: {
+        resolve: jest.fn(async (organization) => organization),
+        configuredNetworkLimits: () => platformNetwork,
+      },
       redis: { exists: jest.fn().mockResolvedValue(1) },
       logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
       warmPoolService,
@@ -944,6 +949,59 @@ describe('BoxService inbound defaults', () => {
       }),
     )
     expect(workSpec.persistedAdmission).toBe(BoxCreationAdmission.ADMITTED)
+  })
+
+  it('asks the pool for a Box shaped exactly like this request and records the request on the claimed Box', async () => {
+    const runner = { id: 'runner-1', draining: false, state: RunnerState.READY, apiVersion: '2' }
+    const policy = {
+      maxCpuPerBox: 4,
+      maxMemoryPerBox: 8,
+      maxDiskPerBox: 10,
+      maxNetTxKbpsPerBox: 100_000,
+      maxNetRxKbpsPerBox: 200_000,
+      maxNetBurstBytesPerBox: 5_242_880,
+    }
+    const { service, warmPoolService, boxRepository, runnerService } = makeCreateService({
+      organizationBoxLimits: {
+        resolve: jest.fn().mockResolvedValue(policy),
+        configuredNetworkLimits: () => platformNetwork,
+      },
+      runnerService: { getRandomAvailableRunner: jest.fn().mockResolvedValue(runner) },
+      imageResolverService: {
+        resolve: jest.fn().mockResolvedValue({ ref: 'quay.io/acme/app@sha256:resolved', isOrgOwned: false }),
+      },
+      redis: { exists: jest.fn().mockResolvedValue(0) },
+      boxLookupCacheInvalidationService: { invalidate: jest.fn(), invalidateOrgId: jest.fn() },
+    })
+    const effective = { txKbps: 100_000, rxKbps: 200_000, txBurstBytes: 5_242_880, rxBurstBytes: 5_242_880 }
+    warmPoolService.fetchWarmPoolBox.mockResolvedValue({
+      id: 'pool-1',
+      runnerId: runner.id,
+      cpu: 2,
+      networkRateLimit: { requested: {}, effective },
+    })
+
+    await service.create(
+      { image: 'quay.io/acme/app:v1', networkRateLimit: { txKbps: 20_000 } } as any,
+      { id: 'org-1' } as any,
+      Context.user(),
+    )
+
+    // The pool is asked for the policy this request resolves to, so a Box
+    // shaped with another policy is left for the request that matches it.
+    expect(warmPoolService.fetchWarmPoolBox).toHaveBeenCalledWith(
+      expect.objectContaining({ networkRateLimit: { ...effective, txKbps: 20_000 } }),
+    )
+    expect(boxRepository.update).toHaveBeenCalledWith(
+      'pool-1',
+      expect.objectContaining({
+        updateData: expect.objectContaining({
+          networkRateLimit: { requested: { txKbps: 20_000 }, effective },
+        }),
+      }),
+    )
+    expect(runnerService.getRandomAvailableRunner).not.toHaveBeenCalled()
+    expect(boxRepository.insert).not.toHaveBeenCalled()
   })
 
   it('starts creation policy, region and per-box limit reads together', async () => {
@@ -1670,7 +1728,7 @@ describe('BoxService inbound defaults', () => {
   })
 
   it('fills a warm pool row that names a curated image', async () => {
-    const { service, boxRepository } = makeCreateService()
+    const { service, boxRepository, runnerService } = makeCreateService()
 
     await service.createForWarmPool({
       id: 'pool-8',
@@ -1685,7 +1743,18 @@ describe('BoxService inbound defaults', () => {
       env: {},
     } as any)
 
-    expect(boxRepository.insert).toHaveBeenCalledWith(expect.objectContaining({ osUser: 'pool-user' }))
+    expect(boxRepository.insert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        osUser: 'pool-user',
+        networkRateLimit: {
+          requested: {},
+          effective: { txKbps: 100_000, rxKbps: 200_000, txBurstBytes: 5_242_880, rxBurstBytes: 5_242_880 },
+        },
+      }),
+    )
+    expect(runnerService.getRandomAvailableRunner).toHaveBeenCalledWith(
+      expect.objectContaining({ requiresNetworkRateLimit: true }),
+    )
   })
 
   it('asks admission before the resolver, and spends the budget on its answer', async () => {
@@ -2670,7 +2739,10 @@ describe('BoxService volume reference resolution', () => {
           .fn()
           .mockResolvedValue({ nestedVirtualizationEnabled: false, nativeVmmEnabled: false }),
       },
-      organizationBoxLimits: { resolve: jest.fn(async (organization) => organization) },
+      organizationBoxLimits: {
+        resolve: jest.fn(async (organization) => organization),
+        configuredNetworkLimits: () => platformNetwork,
+      },
       redis: { exists: jest.fn().mockResolvedValue(1) },
       logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
       warmPoolService: { fetchWarmPoolBox: jest.fn().mockResolvedValue(undefined) },

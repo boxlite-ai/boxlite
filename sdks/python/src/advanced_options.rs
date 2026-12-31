@@ -1,6 +1,6 @@
 use boxlite::VmmKind;
 use boxlite::runtime::advanced_options::{
-    ContainerCapabilities, HealthCheckOptions, ResourceLimits, SecurityOptions,
+    ContainerCapabilities, HealthCheckOptions, NetworkRateLimit, ResourceLimits, SecurityOptions,
 };
 use pyo3::prelude::*;
 
@@ -296,6 +296,60 @@ impl From<PyContainerCapabilities> for ContainerCapabilities {
     }
 }
 
+/// Bandwidth caps for a box's network interface, in kilobits per second, from
+/// the box's point of view: `tx_kbps` is what the box sends (guest to
+/// internet), `rx_kbps` is what reaches it (internet to guest).
+///
+/// `None` or `0` leaves a direction unset: uncapped on a local runtime, the
+/// organisation's limit on a hosted server, which rejects a higher cap. Burst
+/// allowances, packet-rate and connection limits are platform policy and have
+/// no attribute here.
+#[pyclass(name = "NetworkRateLimit")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PyNetworkRateLimit {
+    #[pyo3(get, set)]
+    pub tx_kbps: Option<u64>,
+    #[pyo3(get, set)]
+    pub rx_kbps: Option<u64>,
+}
+
+#[pymethods]
+impl PyNetworkRateLimit {
+    #[new]
+    #[pyo3(signature = (tx_kbps=None, rx_kbps=None))]
+    fn new(tx_kbps: Option<u64>, rx_kbps: Option<u64>) -> PyResult<Self> {
+        NetworkRateLimit::from(Self { tx_kbps, rx_kbps })
+            .validate()
+            .map_err(map_err)?;
+        Ok(Self { tx_kbps, rx_kbps })
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "NetworkRateLimit(tx_kbps={:?}, rx_kbps={:?})",
+            self.tx_kbps, self.rx_kbps
+        )
+    }
+}
+
+impl From<PyNetworkRateLimit> for NetworkRateLimit {
+    fn from(limit: PyNetworkRateLimit) -> Self {
+        Self {
+            tx_kbps: limit.tx_kbps,
+            rx_kbps: limit.rx_kbps,
+        }
+    }
+}
+
+impl From<NetworkRateLimit> for PyNetworkRateLimit {
+    fn from(limit: NetworkRateLimit) -> Self {
+        Self {
+            tx_kbps: limit.tx_kbps,
+            rx_kbps: limit.rx_kbps,
+        }
+    }
+}
+
 /// Advanced options for expert users.
 ///
 /// Entry-level users can ignore this — defaults are compatibility-focused.
@@ -326,6 +380,11 @@ pub struct PyAdvancedBoxOptions {
 
     /// VMM backend (`"libkrun"` or `"native"`). `None` uses the runtime default.
     pub vmm: Option<String>,
+
+    /// Bandwidth caps for the box's network interface. `None` leaves both
+    /// directions to the runtime.
+    #[pyo3(get, set)]
+    pub network_rate_limit: Option<PyNetworkRateLimit>,
 }
 
 fn validate_vmm(vmm: Option<String>) -> boxlite::BoxliteResult<Option<String>> {
@@ -341,13 +400,14 @@ fn validate_vmm(vmm: Option<String>) -> boxlite::BoxliteResult<Option<String>> {
 #[pymethods]
 impl PyAdvancedBoxOptions {
     #[new]
-    #[pyo3(signature = (security=None, health_check=None, capabilities=None, privileged=false, vmm=None))]
+    #[pyo3(signature = (security=None, health_check=None, capabilities=None, privileged=false, vmm=None, network_rate_limit=None))]
     fn new(
         security: Option<PySecurityOptions>,
         health_check: Option<PyHealthCheckOptions>,
         capabilities: Option<PyContainerCapabilities>,
         privileged: bool,
         vmm: Option<String>,
+        network_rate_limit: Option<PyNetworkRateLimit>,
     ) -> PyResult<Self> {
         let vmm = validate_vmm(vmm).map_err(map_err)?;
         Ok(Self {
@@ -356,6 +416,7 @@ impl PyAdvancedBoxOptions {
             capabilities,
             privileged,
             vmm,
+            network_rate_limit,
         })
     }
 
@@ -385,12 +446,12 @@ mod tests {
 
     #[test]
     fn vmm_defaults_to_none_and_accepts_selectable_values() {
-        let default_opts = PyAdvancedBoxOptions::new(None, None, None, false, None).unwrap();
+        let default_opts = PyAdvancedBoxOptions::new(None, None, None, false, None, None).unwrap();
         assert_eq!(default_opts.vmm(), None);
 
         for vmm in ["libkrun", "native"] {
             let opts =
-                PyAdvancedBoxOptions::new(None, None, None, false, Some(vmm.into())).unwrap();
+                PyAdvancedBoxOptions::new(None, None, None, false, Some(vmm.into()), None).unwrap();
             assert_eq!(opts.vmm().as_deref(), Some(vmm));
         }
     }
@@ -398,7 +459,8 @@ mod tests {
     #[test]
     fn vmm_setter_updates_and_resets_to_none() {
         let mut opts =
-            PyAdvancedBoxOptions::new(None, None, None, false, Some("libkrun".into())).unwrap();
+            PyAdvancedBoxOptions::new(None, None, None, false, Some("libkrun".into()), None)
+                .unwrap();
         assert_eq!(opts.vmm().as_deref(), Some("libkrun"));
 
         opts.set_vmm(Some("native".into())).unwrap();
@@ -413,13 +475,20 @@ mod tests {
         Python::attach(|py| {
             put_package_on_import_path(py);
             for invalid in ["", "firecracker", "NATIVE", "Libkrun", "bogus"] {
-                let err = PyAdvancedBoxOptions::new(None, None, None, false, Some(invalid.into()))
-                    .expect_err("invalid vmm must fail constructor");
+                let err =
+                    PyAdvancedBoxOptions::new(None, None, None, false, Some(invalid.into()), None)
+                        .expect_err("invalid vmm must fail constructor");
                 assert_eq!(err.get_type(py).name().unwrap(), "InvalidArgumentError");
 
-                let mut opts =
-                    PyAdvancedBoxOptions::new(None, None, None, false, Some("libkrun".into()))
-                        .unwrap();
+                let mut opts = PyAdvancedBoxOptions::new(
+                    None,
+                    None,
+                    None,
+                    false,
+                    Some("libkrun".into()),
+                    None,
+                )
+                .unwrap();
                 let err = opts
                     .set_vmm(Some(invalid.into()))
                     .expect_err("invalid vmm must fail setter");
