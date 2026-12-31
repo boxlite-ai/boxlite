@@ -2254,7 +2254,9 @@ The eraser clears the display and scrollback while keeping the current line and 
 On a phone, tap the keyboard icon after the terminal connects. Type directly into the running shell or program. Tap the icon again to dismiss the keyboard.
 
 At normal zoom, the terminal fits above the keyboard and returns to its previous size when the keyboard closes.
-**Restore terminal** dismisses the keyboard and returns to the page. Pinch zoom stays under browser control.
+Pinch zoom stays under browser control.
+
+Tap **Restore terminal** to dismiss the keyboard and return to the page. If you already hid the keyboard while maximized, it stays closed.
 
 Keep the display gutters outside the element measured by xterm. Padding that element can push the last row beyond the frame.
 

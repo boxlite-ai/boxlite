@@ -31,6 +31,10 @@ const STATUS_LINE: Record<Exclude<Status, 'insufficient-balance'>, string> = {
 }
 const FONT_SIZES = [12, 13, 14, 16]
 
+function hasCoarsePointer() {
+  return window.matchMedia?.('(pointer: coarse)').matches
+}
+
 // xterm resolves colors when assigned, so a change to the root theme class needs a fresh palette.
 function followTerminalTheme(terminal: Terminal) {
   const root = document.documentElement
@@ -287,7 +291,7 @@ export function BoxTerminal({
           setStatus('open')
           scheduleFit()
           // A phone keyboard needs a user gesture. Leave the input ready for the first tap.
-          if (!window.matchMedia?.('(pointer: coarse)').matches) terminal.focus()
+          if (!hasCoarsePointer()) terminal.focus()
         }
         socket.onmessage = (event) => {
           if (stopped) return
@@ -521,9 +525,11 @@ export function BoxTerminal({
             aria-label={expanded ? 'Restore terminal' : 'Maximize terminal'}
             title={`${expanded ? 'Restore terminal' : 'Maximize terminal'} (Ctrl+Shift+F6 to focus)`}
             aria-pressed={expanded}
-            onClick={() => {
+            onClick={(event) => {
               setMaximized(!expanded)
-              if (keyboardOpen) terminalRef.current?.blur()
+              // Tapping Restore must not reopen the keyboard. Enter and Space have detail 0.
+              const touchRestore = expanded && event.detail > 0 && hasCoarsePointer()
+              if (keyboardOpen || touchRestore) terminalRef.current?.blur()
               else terminalRef.current?.focus()
             }}
           >

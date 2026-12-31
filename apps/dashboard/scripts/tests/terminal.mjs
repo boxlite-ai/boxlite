@@ -6,22 +6,38 @@ async function checkPhoneInput(page, terminal, input) {
   await page.setViewportSize({ width: 375, height: 740 })
   const field = terminal.locator('.xterm-helper-textarea')
   const original = await field.elementHandle()
-  await terminal.locator('.xterm-screen').tap()
-  // Simulate a keyboard that pans and shrinks only the visible viewport.
-  await page.evaluate(() => {
-    Object.defineProperties(visualViewport, {
-      height: { configurable: true, value: 340 },
-      offsetTop: { configurable: true, value: 20 },
-    })
-    visualViewport.dispatchEvent(new Event('resize'))
+  // The phone can reopen the keyboard on every focus, including during Restore.
+  const keyboard = await field.evaluateHandle((el) => {
+    const controller = new AbortController()
+    el.addEventListener(
+      'focus',
+      () => {
+        Object.defineProperties(visualViewport, {
+          height: { configurable: true, value: 340 },
+          offsetTop: { configurable: true, value: 20 },
+        })
+        visualViewport.dispatchEvent(new Event('resize'))
+      },
+      { signal: controller.signal },
+    )
+    el.addEventListener(
+      'blur',
+      () => {
+        delete visualViewport.height
+        delete visualViewport.offsetTop
+        visualViewport.dispatchEvent(new Event('resize'))
+      },
+      { signal: controller.signal },
+    )
+    return controller
   })
+  await terminal.locator('.xterm-screen').tap()
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
   const frame = await terminal.boundingBox()
   assert.ok(frame.y >= 20 && frame.y + frame.height <= 360, 'Phone keyboard covers the prompt or controls')
   await terminal.getByRole('button', { name: 'Hide keyboard' }).tap()
   assert.ok(await field.evaluate((el) => el !== document.activeElement), 'Dismiss the keyboard on tap')
-  const keyboard = terminal.getByRole('button', { name: 'Show keyboard' })
-  await keyboard.tap()
+  await terminal.getByRole('button', { name: 'Show keyboard' }).tap()
   assert.ok(await field.evaluate((el) => el === document.activeElement && !el.readOnly))
   await page.keyboard.insertText('echo café')
   await page.keyboard.press('Enter')
@@ -29,11 +45,22 @@ async function checkPhoneInput(page, terminal, input) {
   assert.equal(input.join(''), 'echo café\r', 'Send the text and Enter exactly once')
   await terminal.getByRole('button', { name: 'Restore terminal' }).tap()
   assert.ok(await original.evaluate((el) => el.isConnected && el !== document.activeElement))
-  await page.evaluate(() => {
-    delete visualViewport.height
-    delete visualViewport.offsetTop
-    visualViewport.dispatchEvent(new Event('resize'))
-  })
+
+  await terminal.getByRole('button', { name: 'Maximize terminal' }).tap()
+  await terminal.getByRole('button', { name: 'Hide keyboard' }).tap()
+  await terminal.getByRole('button', { name: 'Restore terminal' }).tap()
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  assert.equal(await terminal.getAttribute('data-maximized'), null, 'Touch Restore reopened the keyboard')
+  assert.ok(await original.evaluate((el) => el.isConnected && el !== document.activeElement))
+  await keyboard.evaluate((controller) => controller.abort())
+
+  await field.focus()
+  for (const label of ['Maximize terminal', 'Restore terminal']) {
+    await page.keyboard.press('Control+Shift+F6')
+    assert.ok(await terminal.getByRole('button', { name: label }).evaluate((el) => el === document.activeElement))
+    await page.keyboard.press('Enter')
+    assert.ok(await field.evaluate((el) => el === document.activeElement), 'Return hardware keyboard focus to xterm')
+  }
 }
 
 export async function checkTerminal(browser, fleetUrl, checkAccessibility) {
