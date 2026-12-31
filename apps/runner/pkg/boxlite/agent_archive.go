@@ -3,10 +3,10 @@
 package boxlite
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 )
 
 var legacyAgentPath = regexp.MustCompile("^" + agentTarget + `/\.bundles/[0-9a-f]{64}$`)
@@ -32,10 +32,39 @@ func isAgentBundle(volume map[string]json.RawMessage) bool {
 	return json.Unmarshal(volume["host_path"], &host) == nil && legacyAgentPath.MatchString(host)
 }
 
-func (c *Client) rebindAgentBundle(data []byte) ([]byte, error) {
-	if !bytes.Contains(data, []byte(".bundles/")) {
-		return data, nil
+// splitAgentLayout returns the positions of a source-host pair of versioned
+// tool directories, or -1 for both. Only the destination's shared Agent
+// directory serves both guests; every other volume is left alone.
+func (c *Client) splitAgentLayout(volumes []map[string]json.RawMessage) (int, int) {
+	var pair [2]migrationBind
+	var indices [2]int
+	n := 0
+	for i, volume := range volumes {
+		guest := string(volume["guest_path"])
+		if guest != `"`+codexTarget+`"` && guest != `"`+openCodeTarget+`"` {
+			continue
+		}
+		if n == len(pair) || len(volume) != 4 {
+			return -1, -1
+		}
+		raw, err := json.Marshal(volume)
+		if err != nil || json.Unmarshal(raw, &pair[n]) != nil {
+			return -1, -1
+		}
+		indices[n] = i
+		n++
 	}
+	root, _ := c.agentRoot()
+	if n != len(pair) || !migrationAgentBinds(root, pair[:]) {
+		return -1, -1
+	}
+	return indices[0], indices[1]
+}
+
+// A snapshot captured on another host keeps that host's Agent paths. Every
+// checkpoint kind rebinds them to this Runner's installation before native
+// restore validates mounts.
+func (c *Client) rebindAgentBundle(data []byte) ([]byte, error) {
 	var manifest, options map[string]json.RawMessage
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		return nil, err
@@ -51,10 +80,25 @@ func (c *Client) rebindAgentBundle(data []byte) ([]byte, error) {
 			return nil, err
 		}
 	}
-	for _, volume := range volumes {
-		if !isAgentBundle(volume) {
-			continue
+	bundle := slices.ContainsFunc(volumes, isAgentBundle)
+	first, second := c.splitAgentLayout(volumes)
+	if !bundle && first < 0 {
+		return data, nil
+	}
+	if !bundle {
+		plan, err := c.prepareMigrationAgents()
+		if err != nil {
+			return nil, err
 		}
+		host, _ := json.Marshal(plan.source)
+		shared := map[string]json.RawMessage{
+			"host_path": host, "guest_path": json.RawMessage(`"` + agentTarget + `"`),
+			"read_only": json.RawMessage("true"), "cloud_volume": json.RawMessage("false"),
+		}
+		// Replace the pair in place so other volumes keep their mount order.
+		volumes[first] = shared
+		volumes = slices.Delete(volumes, second, second+1)
+	} else {
 		plan, err := c.planAgentMounts(nil)
 		if err != nil {
 			return nil, err
@@ -62,10 +106,13 @@ func (c *Client) rebindAgentBundle(data []byte) ([]byte, error) {
 		if plan.source == "" {
 			return nil, fmt.Errorf("restoring an Agent bundle requires a destination installation")
 		}
-		volume["host_path"], _ = json.Marshal(plan.source)
-		options["volumes"], _ = json.Marshal(volumes)
-		manifest["box_options"], _ = json.Marshal(options)
-		return json.Marshal(manifest)
+		for _, volume := range volumes {
+			if isAgentBundle(volume) {
+				volume["host_path"], _ = json.Marshal(plan.source)
+			}
+		}
 	}
-	return data, nil
+	options["volumes"], _ = json.Marshal(volumes)
+	manifest["box_options"], _ = json.Marshal(options)
+	return json.Marshal(manifest)
 }

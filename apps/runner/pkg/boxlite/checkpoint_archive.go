@@ -229,15 +229,42 @@ func (c *Client) checkpointImportArchive(source *checkpoint.DownloadedArchive, e
 		if err := validateCheckpointImportMemory(data, source.Artifact); err != nil {
 			return nil, err
 		}
-		if source.Artifact.NormalizedKind() == checkpoint.KindDisk && source.Artifact.SourceNativeID == "" {
+		// Only migration exports retain the captured native ID and rebind
+		// through checkpointImportManifest instead.
+		if source.Artifact.SourceNativeID == "" {
 			var err error
-			data, err = c.rebindAgentBundle(data)
-			if err != nil {
+			if data, err = c.rebindAgentBundle(data); err != nil {
 				return nil, err
 			}
 		}
 		return c.checkpointImportManifest(data, source.Artifact, env)
 	})
+}
+
+// Local binds must exist at boot, even for writable mounts. Cloud and managed
+// storage have their own resolution rules. Report only the guest path.
+func validateImportMounts(raw json.RawMessage) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	var volumes []struct {
+		Host    string  `json:"host_path"`
+		Guest   string  `json:"guest_path"`
+		Cloud   bool    `json:"cloud_volume"`
+		Managed *string `json:"managed_volume"`
+	}
+	if err := json.Unmarshal(raw, &volumes); err != nil {
+		return err
+	}
+	for _, volume := range volumes {
+		if volume.Cloud || volume.Managed != nil || volume.Host == "" {
+			continue
+		}
+		if _, err := os.Stat(volume.Host); err != nil {
+			return fmt.Errorf("checkpoint mount %s is unavailable on this Runner", volume.Guest)
+		}
+	}
+	return nil
 }
 
 // Native export writes manifest.json first. Replace only that member, then copy
@@ -325,6 +352,9 @@ func (c *Client) checkpointImportManifest(data []byte, artifact checkpoint.Artif
 		if err := c.rebindMigrationAgents(options); err != nil {
 			return nil, err
 		}
+	}
+	if err := validateImportMounts(options["volumes"]); err != nil {
+		return nil, err
 	}
 	var variables [][2]string
 	if err := json.Unmarshal(options["env"], &variables); err != nil && len(options["env"]) != 0 {
