@@ -35,7 +35,11 @@ Without a writable project, retain the selection in the conversation; OAuth need
 
 ## Cloud OAuth
 
-Authorize the bundled `boxlite` connection through the host. For an independent Codex connection, use:
+For Marketplace OAuth, verify the BoxLite tools on the shared `codex_apps` server.
+Record that server name for transfers.
+The host supplies the installed connector descriptor, which can be absent from a submission ZIP or source checkout.
+
+For the bundled dedicated connection authorize `boxlite` through the host. For an independent Codex connection, use:
 
 ```sh
 codex mcp add boxlite-oauth --url https://api.boxlite.ai/mcp
@@ -75,7 +79,7 @@ A web-only host cannot provide Local mode: explain the missing capability and pr
 ## File transfer prerequisites
 
 Cloud file transfer needs Python 3.9+ and host shell/filesystem access.
-Claude Code must load the marketplace plugin's registered upload and download tools in the current session.
+Codex must support `mcpServerStatus/list` and `mcpServer/tool/call` on the same thread.
 
 Use the [file workflow](../boxlite/references/cloud.md#files) to select an existing Codex or Claude MCP connection.
 The selected host owns credentials and sends MCP requests; the helper handles local bytes and host-control messages only.

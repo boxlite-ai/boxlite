@@ -56,6 +56,145 @@ class FileTransferTests(unittest.TestCase):
     def fault(self, name):
         (self.root / 'fault').write_text(name)
 
+    def marketplace(self):
+        (self.root / 'marketplace').touch()
+        plugin = self.root / 'installed'
+        scripts = plugin / 'skills/boxlite/scripts'
+        shutil.copytree(SCRIPTS, scripts)
+        descriptor = plugin / '.app.json'
+        descriptor.write_text(json.dumps({'apps': {'boxlite': {'id': 'fixture-owner'}}}))
+        (self.root / '.app.json').write_text(json.dumps({'apps': {'boxlite': {'id': 'wrong-owner'}}}))
+        location = patch.object(transfer_hosts, '__file__', str(scripts / 'transfer_hosts.py'))
+        location.start()
+        self.addCleanup(location.stop)
+        return descriptor
+
+    def test_marketplace_transfers_on_selected_thread(self):
+        descriptor = self.marketplace()
+        payload = bytes(range(61))
+        source = self.root / 'report'
+        source.write_bytes(payload)
+        script = descriptor.parent / 'skills/boxlite/scripts/transfer.py'
+        for op, src, dst in [('upload', source, '/workspace/report'),
+                             ('download', '/workspace/report', self.destination)]:
+            with self.subTest(op=op):
+                result = subprocess.run(
+                    [sys.executable, str(script), '--host', 'codex', '--server', 'codex_apps', op,
+                     '--box', 'box-1', '--source', str(src), '--destination', str(dst)],
+                    cwd=self.root, capture_output=True, text=True, timeout=10)
+                rejected = self.root / 'rejected.jsonl'
+                self.assertEqual(result.returncode, 0, rejected.read_text() if rejected.exists() else result.stderr)
+                self.assertEqual(json.loads(result.stdout)['status'], 'completed')
+        self.assertEqual([c['tool'] for c in self.calls()], ['boxlite.uploadFiles', 'boxlite.downloadFiles'])
+        self.assertEqual((self.destination / 'report').read_bytes(), payload)
+
+    def test_catalog_pages_pin_the_registration_before_dispatch(self):
+        self.marketplace()
+        tool = {'name': 'boxlite.uploadFiles', '_meta': {'connector_id': 'fixture-owner'}}
+        selected = {'name': 'codex_apps', 'environmentId': 'local', 'tools': {tool['name']: tool}}
+        pages = {'first': {'data': [], 'nextCursor': 'opaque'},
+                 'opaque': {'data': [selected], 'nextCursor': None}}
+        (self.root / 'pages.json').write_text(json.dumps(pages))
+        try:
+            with transfer_hosts.CodexHost('codex_apps', self.root) as client:
+                transfer.upload(client, 'box-1', self.source, '/workspace/fresh')
+        finally:
+            self.assertEqual([(c['tool'], c.get('environmentId')) for c in self.calls()],
+                             [('boxlite.uploadFiles', 'local')])
+
+    def test_unsafe_catalog_never_dispatches_files(self):
+        descriptor = self.marketplace()
+        name = 'boxlite.uploadFiles'
+        tool = {'name': name, '_meta': {'connector_id': 'fixture-owner'}}
+        selected = {'name': 'codex_apps', 'tools': {name: tool}}
+        conflict = {**selected, 'tools': {name: {**tool, '_meta': {'connector_id': 'other'}}}}
+        cases = {
+            'wrong server': {**selected, 'name': 'other'},
+            'missing tool': {**selected, 'tools': {}},
+            'wrong key': {**selected, 'tools': {'uploadFiles': tool}},
+            'aliased name': {**selected, 'tools': {name: tool, 'other': tool}},
+            'missing name': {**selected, 'tools': {name: {'_meta': tool['_meta']}}},
+            'wrong name': {**selected, 'tools': {name: {**tool, 'name': 'uploadFiles'}}},
+            'missing owner': {**selected, 'tools': {name: {'name': name}}},
+            'wrong owner': conflict,
+            'conflicting owner': {**selected, 'tools': {name: {**tool, '_meta': {
+                'connector_id': 'fixture-owner', 'connectorId': 'another'}}}},
+            'discovery failed': {**selected, 'toolsError': 'private detail'},
+        }
+        end = {'data': [selected], 'nextCursor': None}
+        pages = {key: {'first': {**end, 'data': [entry]}} for key, entry in cases.items()}
+        for key, last in [('conflict', {**end, 'data': [conflict]}), ('duplicate', end),
+                          ('malformed', {'data': None}), ('bad server', {**end, 'data': [None]}),
+                          ('missing cursor', {'data': []}),
+                          ('invalid cursor', {'data': [], 'nextCursor': 3}),
+                          ('cursor loop', {'data': [], 'nextCursor': 'next'})]:
+            pages[key] = {'first': {**end, 'nextCursor': 'next'}, 'next': last}
+        for key, page in pages.items():
+            with self.subTest(case=key):
+                (self.root / 'pages.json').write_text(json.dumps(page))
+                self.assert_no_dispatch()
+        (self.root / 'pages.json').unlink()
+        for invalid in (None, '{', '{}', '{"apps":{"boxlite":{"id":""}}}', '{"apps":{"boxlite":{"id":"other"}}}'):
+            with self.subTest(descriptor=invalid):
+                if invalid is None:
+                    descriptor.unlink()
+                else:
+                    descriptor.write_text(invalid)
+                self.assert_no_dispatch()
+
+    def assert_no_dispatch(self):
+        before = len(self.calls())
+        with transfer_hosts.CodexHost('codex_apps', self.root) as client:
+            with self.assertRaises(transfer_hosts.TransferError) as error:
+                client.call('uploadFiles', {})
+            self.assertNotIn('private detail', str(error.exception))
+        self.assertEqual(len(self.calls()) - before, 0)
+
+    def test_catalog_errors_and_timeouts_never_dispatch(self):
+        self.marketplace()
+        for fault in ('catalog-error', 'timeout'):
+            with self.subTest(fault=fault), patch.object(transfer_hosts, 'TIMEOUT', 1):
+                self.fault(fault)
+                self.assert_no_dispatch()
+
+    def test_catalog_deadline_covers_all_pages(self):
+        self.marketplace()
+        tool = {'name': 'boxlite.uploadFiles', '_meta': {'connector_id': 'fixture-owner'}}
+        selected = {'name': 'codex_apps', 'tools': {tool['name']: tool}}
+        pages = {'first': {'data': [], 'nextCursor': 'a'}, 'a': {'data': [], 'nextCursor': 'b'},
+                 'b': {'data': [selected], 'nextCursor': None}}
+        (self.root / 'pages.json').write_text(json.dumps(pages))
+        with transfer_hosts.CodexHost('codex_apps', self.root) as client:
+            receive = client.channel.receive
+            with patch.object(transfer_hosts, 'time') as clock:
+                clock.monotonic.return_value = 0
+
+                def slow_page():
+                    reply = receive()
+                    clock.monotonic.return_value += transfer_hosts.TIMEOUT * 0.6
+                    return reply
+
+                with patch.object(client.channel, 'receive', slow_page), self.assertRaisesRegex(
+                        transfer_hosts.TransferError, 'timed out'):
+                    client.call('uploadFiles', {})
+        self.assertFalse(self.calls())
+
+    def test_codex_file_diagnostics_follow_the_operation(self):
+        for server in ('chosen-server', 'codex_apps'):
+            if server == 'codex_apps':
+                self.marketplace()
+            for name, fault, expected in [('uploadFiles', 'forbidden', 'refused the upload'),
+                                          ('downloadFiles', 'forbidden', 'refused the download.*write:boxes'),
+                                          ('downloadFiles', 'oversize', '8 MiB')]:
+                with self.subTest(server=server, name=name, fault=fault):
+                    self.fault(fault)
+                    before = len(self.calls())
+                    with transfer_hosts.CodexHost(server, self.root) as client, self.assertRaisesRegex(
+                            transfer_hosts.TransferError, expected) as error:
+                        client.call(name, {})
+                    self.assertNotIn('/private', str(error.exception))
+                    self.assertEqual(len(self.calls()), before + 1)
+
     def test_standalone_claude_cli_cannot_upload_outside_calling_session(self):
         result = subprocess.run(
             [sys.executable, str(SCRIPTS / 'transfer.py'), '--host', 'claude',
@@ -104,7 +243,7 @@ class FileTransferTests(unittest.TestCase):
             with self.client() as client, self.assertRaises(transfer_hosts.TransferError):
                 transfer.upload(client, 'box-1', self.source, '/workspace/fresh')
             self.assertIsNotNone(client.channel.process.poll())
-        self.assertFalse(self.calls())
+        self.assertEqual([call['tool'] for call in self.calls()], ['uploadFiles'] * 4)
 
     def test_codex_distinguishes_upload_refusal_from_unknown_completion(self):
         client = self.client()
@@ -114,7 +253,12 @@ class FileTransferTests(unittest.TestCase):
             ({'structuredContent': {'statusCode': 403, 'message': 'private detail'}}, 'Server refused the upload'),
             ({'content': [{'type': 'text', 'text': 'upstream mentioned HTTP 403: private detail'}]}, 'completion is unknown'),
         ):
-            with self.subTest(reply=reply), patch.object(client, 'request', return_value={'isError': True, **reply}):
+            def respond(method, params, **kwargs):
+                if method == 'mcpServerStatus/list':
+                    return {'data': [{'name': 'chosen-server', 'tools': {'uploadFiles': {'name': 'uploadFiles'}}}],
+                            'nextCursor': None}
+                return {'isError': True, **reply}
+            with self.subTest(reply=reply), patch.object(client, 'request', side_effect=respond):
                 with self.assertRaisesRegex(transfer_hosts.TransferError, expected) as error:
                     transfer.upload(client, 'box-1', self.source, '/workspace/fresh')
                 self.assertNotIn('private detail', str(error.exception))

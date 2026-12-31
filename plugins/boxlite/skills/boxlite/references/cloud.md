@@ -49,6 +49,13 @@ The worker accepts a saved result only when it can identify a single matching do
 Use the packaged helper with the selected server in the Codex app-server configuration.
 Resolve `SKILL_DIR` to this installed skill.
 
+For Marketplace transfers select `codex_apps` only when the installed BoxLite connector is the intended connection.
+The helper checks `boxlite.uploadFiles` or `boxlite.downloadFiles` against the connector ID in the installed plugin's `.app.json`.
+Dedicated servers advertise bare names and need no descriptor.
+
+The helper reads every catalog page on the selected thread before sending files.
+If discovery fails or ownership is ambiguous, stop and verify the installation and selected connection.
+
 ```sh
 python3 SKILL_DIR/scripts/transfer.py --host codex --server SELECTED_SERVER upload --box BOX_ID --source /absolute/reviewed-source --destination /workspace/new-release
 python3 SKILL_DIR/scripts/transfer.py --host codex --server SELECTED_SERVER download --box BOX_ID --source /workspace/new-release/. --destination /absolute/new-download
