@@ -11,14 +11,16 @@ import { JobStatus } from '../enums/job-status.enum'
 const RUNNER_VM_READINESS_TIMEOUT_RE = /timed out.*waiting for it to become ready/i
 const CONTROL_PLANE_START_TIMEOUT_REASON = 'Timeout while starting box'
 
+/** Matches a control-plane timeout reason recorded without a Runner failure report. */
+export function isControlPlaneTimeout(errorReason?: string | null): boolean {
+  if (!errorReason) return false
+  return errorReason === STALE_JOB_ERROR_REASON || errorReason.startsWith(CONTROL_PLANE_START_TIMEOUT_REASON)
+}
+
 /** Matches a Runner-reported VM startup readiness timeout, excluding control-plane timeout reasons. */
 export function isRunnerVmReadinessTimeout(errorReason?: string | null): boolean {
   if (!errorReason) return false
-  return (
-    errorReason !== STALE_JOB_ERROR_REASON &&
-    !errorReason.startsWith(CONTROL_PLANE_START_TIMEOUT_REASON) &&
-    RUNNER_VM_READINESS_TIMEOUT_RE.test(errorReason)
-  )
+  return !isControlPlaneTimeout(errorReason) && RUNNER_VM_READINESS_TIMEOUT_RE.test(errorReason)
 }
 
 // The answer each recorded cause of a Box failure gets. A cause this control
@@ -46,11 +48,7 @@ export type BoxFailure = {
  */
 function unrecordedCodeOf(failure: BoxFailure): string {
   if (isExplainedPullFailure(failure.errorReason)) return 'image_pull_failed'
-  if (
-    isRunnerVmReadinessTimeout(failure.errorReason) ||
-    failure.errorReason === STALE_JOB_ERROR_REASON ||
-    failure.errorReason?.startsWith(CONTROL_PLANE_START_TIMEOUT_REASON)
-  ) {
+  if (isRunnerVmReadinessTimeout(failure.errorReason) || isControlPlaneTimeout(failure.errorReason)) {
     return 'engine_unavailable'
   }
   return failure.recoverable ? 'resource_exhausted' : 'internal'

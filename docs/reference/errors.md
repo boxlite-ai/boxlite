@@ -57,10 +57,11 @@ a recorded code, an explained image pull failure is `image_pull_failed`, a
 startup or stale-job timeout is `engine_unavailable`, a failure marked
 recoverable is `resource_exhausted`, and anything else is `internal`.
 
-When a `START_BOX` or `STOP_BOX` job timed out before the Runner's report
-arrived, the control plane reconciles the Box back to `started` or `stopped`
-once the assigned Runner reports the live VM state (leaving create, delete,
-checkpoint, and extended-outbound failures in `error`). When a Runner reports a
+When a `START_BOX` or `STOP_BOX` job ended in `error`, the control plane
+reconciles the Box back to `started` if the assigned Runner reports a live VM
+(except extended-outbound Boxes), and reconciles it back to `stopped` when the
+failure was a control-plane timeout (leaving explicit Runner-reported failures,
+create, delete, and checkpoint failures in `error`). When a Runner reports a
 transient VM startup readiness timeout, `start` and auto-resume (`exec`,
 `attach`, and preview) automatically retry starting the existing disk up to
 twice within 15 minutes with a 15-second cooldown, unless the organization is

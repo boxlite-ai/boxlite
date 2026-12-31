@@ -254,32 +254,36 @@ describe('BoxController.updateBoxState callerRunnerId wiring', () => {
 
 describe('BoxService.updateState ERROR reconciliation', () => {
   it.each([
-    [BoxState.STOPPED, JobType.STOP_BOX],
-    [BoxState.STARTED, JobType.START_BOX],
-  ])('reconciles ERROR -> %s when all 7 guards pass and releases lease with LockCode', async (target, jobType) => {
-    const h = makeHarness(makeErrorBox({ desiredState: BoxDesiredState.STOPPED }), {
-      latestJob: makeSettledJob({ type: jobType }),
-    })
+    [BoxState.STOPPED, JobType.STOP_BOX, STALE_JOB_ERROR_REASON],
+    [BoxState.STOPPED, JobType.START_BOX, 'Timeout while starting box'],
+    [BoxState.STARTED, JobType.START_BOX, VM_READINESS_TIMEOUT],
+  ])(
+    'reconciles ERROR -> %s for %s when all guards pass and releases lease with LockCode',
+    async (target, jobType, errorReason) => {
+      const h = makeHarness(makeErrorBox({ desiredState: BoxDesiredState.STOPPED, errorReason }), {
+        latestJob: makeSettledJob({ type: jobType }),
+      })
 
-    await expect(
-      h.service.updateState('box-1', target, false, undefined, undefined, undefined, undefined, 'runner-1'),
-    ).resolves.toBeUndefined()
+      await expect(
+        h.service.updateState('box-1', target, false, undefined, undefined, undefined, undefined, 'runner-1'),
+      ).resolves.toBeUndefined()
 
-    expect(h.locks.lock).toHaveBeenCalledWith('box:box-1:state-change', 30, expect.any(LockCode))
-    const usedLockCode = h.locks.lock.mock.calls[0][2]
-    expect(h.locks.releaseLease).toHaveBeenCalledWith('box:box-1:state-change', usedLockCode)
-    expect(h.locks.unlock).not.toHaveBeenCalled()
-    expect(h.locks.isHeld('box:box-1:state-change')).toBe(false)
-    expect(h.boxRepository.reconcileFromError).toHaveBeenCalledWith(
-      'box-1',
-      BoxDesiredState.STOPPED,
-      'runner-1',
-      target,
-    )
-  })
+      expect(h.locks.lock).toHaveBeenCalledWith('box:box-1:state-change', 30, expect.any(LockCode))
+      const usedLockCode = h.locks.lock.mock.calls[0][2]
+      expect(h.locks.releaseLease).toHaveBeenCalledWith('box:box-1:state-change', usedLockCode)
+      expect(h.locks.unlock).not.toHaveBeenCalled()
+      expect(h.locks.isHeld('box:box-1:state-change')).toBe(false)
+      expect(h.boxRepository.reconcileFromError).toHaveBeenCalledWith(
+        'box-1',
+        BoxDesiredState.STOPPED,
+        'runner-1',
+        target,
+      )
+    },
+  )
 
   it('returns 200 no-op without locking when callerRunnerId is missing or target is not STARTED/STOPPED', async () => {
-    const h = makeHarness()
+    const h = makeHarness(makeErrorBox({ errorReason: STALE_JOB_ERROR_REASON }))
 
     await expect(h.service.updateState('box-1', BoxState.STOPPED)).resolves.toBeUndefined()
     await expect(
@@ -291,7 +295,7 @@ describe('BoxService.updateState ERROR reconciliation', () => {
   })
 
   it('returns 200 no-op on lock contention and fail-closed on Redis lock error', async () => {
-    const h = makeHarness()
+    const h = makeHarness(makeErrorBox({ errorReason: STALE_JOB_ERROR_REASON }))
     h.locks.forceHold('box:box-1:state-change')
 
     await expect(
@@ -320,11 +324,26 @@ describe('BoxService.updateState ERROR reconciliation', () => {
     ['latest job is DESTROY_BOX', { latestJob: makeSettledJob({ type: JobType.DESTROY_BOX }) }],
     ['latest job is EXPORT_CHECKPOINT', { latestJob: makeSettledJob({ type: JobType.EXPORT_CHECKPOINT }) }],
     [
+      'explicit START_BOX failure on STOPPED report',
+      { boxOverrides: { errorReason: 'Failed to mount filestore volume' } },
+    ],
+    [
+      'Runner readiness timeout on STOPPED report (keeps bounded retry state)',
+      { boxOverrides: { errorReason: VM_READINESS_TIMEOUT } },
+    ],
+    [
+      'explicit STOP_BOX failure on STOPPED report',
+      {
+        boxOverrides: { errorReason: 'Failed to stop container' },
+        latestJob: makeSettledJob({ type: JobType.STOP_BOX }),
+      },
+    ],
+    [
       'extended outbound on STARTED report',
       { target: BoxState.STARTED, boxOverrides: { outboundDenyNet: ['10.0.0.0/8'] } },
     ],
   ])('returns 200 no-op when guard fails: %s', async (_label, scenario: any) => {
-    const h = makeHarness(makeErrorBox(scenario.boxOverrides), {
+    const h = makeHarness(makeErrorBox({ errorReason: STALE_JOB_ERROR_REASON, ...scenario.boxOverrides }), {
       checkpointActiveJobId: scenario.checkpointActiveJobId,
       incompleteJob: scenario.incompleteJob,
       latestJob: scenario.latestJob,

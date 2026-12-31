@@ -345,9 +345,9 @@ func (s *BoxSyncService) PerformSync(ctx context.Context) error {
 			statusCode, err := s.syncBoxStateWithResources(ctx, boxId, local, specMismatch)
 			if err != nil {
 				if remote.state == apiclient.BOXSTATE_ERROR && statusCode == http.StatusBadRequest {
-					s.log.WarnContext(ctx, "Control plane rejected error-state reconciliation; skipping until API supports it", "boxId", boxId, "localState", local.state, "error", err)
+					s.log.WarnContext(ctx, "Control plane rejected error-state reconciliation; skipping until API supports it", "boxId", boxId, "localState", local.state, "statusCode", statusCode)
 				} else {
-					s.log.ErrorContext(ctx, "Failed to sync state for box", "boxId", boxId, "error", err)
+					s.log.ErrorContext(ctx, "Failed to sync state for box", "boxId", boxId, "localState", local.state, "statusCode", statusCode)
 				}
 				if remote.state == apiclient.BOXSTATE_STOPPED {
 					stoppedFailed = true

@@ -58,7 +58,12 @@ import { chargedNativeTombstone, pendingDeletionTarget } from '../constants/chec
 import { GetRunnerParams, RunnerService } from './runner.service'
 import { BoxExitCodeService } from './box-exit-code.service'
 import { BoxError } from '../../exceptions/box-error.exception'
-import { BoxReadinessError, isRunnerVmReadinessTimeout, type BoxFailure } from '../errors/box-readiness.error'
+import {
+  BoxReadinessError,
+  isControlPlaneTimeout,
+  isRunnerVmReadinessTimeout,
+  type BoxFailure,
+} from '../errors/box-readiness.error'
 import { LockCode, RedisLockProvider } from '../common/redis-lock.provider'
 import { RunnerState } from '../enums/runner-state.enum'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
@@ -2425,6 +2430,7 @@ export class BoxService {
         return
       }
       if (newState === BoxState.STARTED && requiresExtendedOutbound(loaded.box)) return
+      if (newState === BoxState.STOPPED && !isControlPlaneTimeout(loaded.box.errorReason)) return
       const job = await this.findLatestSettledBoxJob(loaded.box.id)
       if (!job || (job.type !== JobType.STOP_BOX && job.type !== JobType.START_BOX)) return
       await this.boxRepository.reconcileFromError(loaded.box.id, loaded.box.desiredState, runnerId, newState)

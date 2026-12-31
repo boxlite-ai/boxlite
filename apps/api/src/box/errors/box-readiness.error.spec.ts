@@ -4,7 +4,27 @@
  */
 
 import { STALE_JOB_ERROR_REASON } from '../constants/box.constants'
-import { BoxReadinessError, isRunnerVmReadinessTimeout } from './box-readiness.error'
+import { BoxReadinessError, isControlPlaneTimeout, isRunnerVmReadinessTimeout } from './box-readiness.error'
+
+describe('isControlPlaneTimeout', () => {
+  it.each([
+    STALE_JOB_ERROR_REASON,
+    'Timeout while starting box',
+    'Timeout while starting box: Box is in unknown state on runner',
+  ])('matches %p', (reason) => {
+    expect(isControlPlaneTimeout(reason)).toBe(true)
+  })
+
+  it.each([
+    null,
+    undefined,
+    '',
+    'The VM failed to start: timed out after 30s waiting for it to become ready. (code=12)',
+    'Failed to mount filestore volume',
+  ])('rejects %p', (reason) => {
+    expect(isControlPlaneTimeout(reason)).toBe(false)
+  })
+})
 
 describe('isRunnerVmReadinessTimeout', () => {
   it('matches Runner VM readiness timeout messages', () => {
