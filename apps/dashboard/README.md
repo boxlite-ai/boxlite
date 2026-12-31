@@ -287,8 +287,7 @@ and focuses CPU. It retains three-decimal CPU input. Its +/- controls move betwe
 0.5, 1, 2, 4, 8 and 16 vCPU, respecting a lower organization ceiling.
 
 Invalid names and custom CPU or memory values show guidance beside the affected
-field until corrected. At viewport heights
-of 480px or less, the whole dialog scrolls so the footer cannot cover the fields.
+field until corrected.
 
 The footer shows the total beside **Create Box** and keeps missing rates distinct from free usage.
 **Price breakdown** shows the estimated costs of CPU, memory and disk for the current
@@ -777,6 +776,9 @@ from it, so adding an event is one edit. It covers Box create, start, stop and d
 key, Volume and invitation create and delete; member removal and role change. Exec, file
 transfer, SSH, tunnels and platform administration stay in the store but are not shown.
 Box delete and stop record the Box's ID even when the caller names the Box.
+
+On short screens, scroll past the filters to reach the event list. Both Audit views
+reserve space for events so the filters and pagination cannot squeeze the list out of view.
 
 Rows show time, actor, a verb such as **Created** or **Invited**, the target type and ID,
 and **Succeeded**, **Failed**, or **Unknown** for a request still running or one that ended
@@ -1830,6 +1832,10 @@ spinner.
 
 **Hit targets.** A control is at least 24px in each direction. Small glyph buttons (copy, close)
 keep their glyph size and get a 24px box. Links inside a sentence are exempt.
+
+**Dialogs.** At viewport heights of 480px or less, scroll the whole dialog to reach its actions.
+On taller screens, forms such as **New Box** keep the footer visible while the fields scroll.
+Dialogs with extra settings, such as GitHub sign-in, scroll when their content outgrows the available space.
 
 **Phone widths.** A list that cannot fit keeps its columns with a `min-w` and scrolls sideways
 inside its own box; the page never scrolls sideways. Volumes, Images, Private registries and API

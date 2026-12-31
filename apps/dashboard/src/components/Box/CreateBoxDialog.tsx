@@ -834,19 +834,13 @@ export const CreateBoxDialog = ({
     <Dialog open={open} onOpenChange={setOpen}>
       {children && <DialogTrigger asChild>{children}</DialogTrigger>}
 
-      <DialogContent
-        className={cn(
-          'sm:max-w-[760px] [@media(max-height:480px)]:max-h-[calc(100svh-1rem)] [@media(max-height:480px)]:overflow-y-auto',
-          className,
-        )}
-        onCloseAutoFocus={onCloseAutoFocus}
-      >
+      <DialogContent className={cn('sm:max-w-[760px]', className)} onCloseAutoFocus={onCloseAutoFocus}>
         <DialogHeader className="px-4 py-4 sm:px-6">
           <DialogTitle data-replay-label="New Box">New Box</DialogTitle>
           <DialogDescription className="sr-only">Create a Box for your agent.</DialogDescription>
         </DialogHeader>
 
-        <FormDialogBody className="space-y-4 px-4 py-4 sm:px-6 [@media(max-height:480px)]:flex-none [@media(max-height:480px)]:overflow-visible">
+        <FormDialogBody className="space-y-4 px-4 py-4 sm:px-6">
           <div className="grid gap-4 sm:grid-cols-[2fr_3fr]">
             <div className="flex min-w-0 flex-col gap-1.5">
               <label htmlFor={nameId} className="text-body font-medium">
