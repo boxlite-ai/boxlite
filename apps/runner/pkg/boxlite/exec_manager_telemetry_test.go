@@ -248,7 +248,7 @@ func TestCreateInstrumentsNativePreparationGetOrCreateAndStart(t *testing.T) {
 		`parentCtx := ctx`,
 		`ctx = context.WithoutCancel(parentCtx)`,
 		`startSpanCtx, startSpan :=`,
-		`bx.StartWithLimits(startSpanCtx,`,
+		`startNative(startSpanCtx, bx, boxDto.BootLimits)`,
 		`c.runtime.GetOrCreate(ctx, boxDto.Image, opts...)`,
 	} {
 		if !strings.Contains(source, fragment) {

@@ -97,6 +97,27 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
     jobStateHandlerService.handleJobCompletion.mockClear()
   })
 
+  it.each(['read', 'list', 'requeue', 'runner completion', 'internal completion', 'failure'])(
+    'excludes proxy reservations from ordinary Job %s',
+    async (operation) => {
+      const job = await insertJob(JobStatus.IN_PROGRESS, '{}', undefined, 'OUTBOUND_PROXY' as JobType)
+      if (operation === 'read') expect(await service.findOne(job.id)).toBeNull()
+      else if (operation === 'list') expect((await service.findJobsForRunner(runnerId)).total).toBe(0)
+      else if (operation === 'requeue') expect(await service.requeueDirectCreateJob(job.id, runnerId)).toBe(false)
+      else {
+        const request =
+          operation === 'runner completion'
+            ? updateRunnerJobStatus(service, job.id, runnerId, JobStatus.COMPLETED)
+            : operation === 'internal completion'
+              ? service.updateJobStatus(job.id, JobStatus.COMPLETED)
+              : service.failJobWithoutCompletion(job.id, 'cancel')
+        await expect(request).rejects.toBeInstanceOf(NotFoundException)
+      }
+      expect((await repository.findOneByOrFail({ id: job.id })).status).toBe(JobStatus.IN_PROGRESS)
+      expect(jobStateHandlerService.handleJobCompletion).not.toHaveBeenCalled()
+    },
+  )
+
   async function insertJob(
     status: JobStatus,
     payload: string | null = null,
