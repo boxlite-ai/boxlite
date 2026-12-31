@@ -5,7 +5,15 @@ sign-in. Everyone else enters Boxes. `/dashboard/welcome` redirects to Quickstar
 older links.
 
 The Boxes page also forwards to Quickstart when a fresh count confirms the organization has no Boxes.
-The navigation marks Boxes as current there. Owners can change the default organization name in Settings.
+The navigation marks Boxes as current there.
+
+BoxLite names the default organization after the part of the signup email before `@`.
+For example, `ada.l+dev@example.com` gets **Ada.l+dev's Project**.
+Accounts without an email start with **Personal Project**.
+
+Existing organizations keep their names.
+Owners can rename their organization in **Organization → General** and invite members.
+Renaming an organization leaves the default membership unchanged.
 
 ## Welcome dialog
 

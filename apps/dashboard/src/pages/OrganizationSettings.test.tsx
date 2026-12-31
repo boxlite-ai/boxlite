@@ -592,6 +592,15 @@ describe('Organization settings', () => {
     expect(document.querySelector('table')).toBeNull()
   })
 
+  it('shows Personal Project for an empty name without enabling Save', async () => {
+    mocks.selection.selectedOrganization.name = ''
+    await renderPage()
+
+    expect(screen.getByText('Personal Project')).toBeTruthy()
+    expect(screen.getByRole('textbox', { name: 'Organization name' })).toHaveProperty('value', 'Personal Project')
+    expect(screen.getByRole('button', { name: 'Save' })).toHaveProperty('disabled', true)
+  })
+
   it('shows a pending rename and disables editing until the request finishes', async () => {
     const rename = Promise.withResolvers<void>()
     mocks.api.axiosInstance.patch.mockReturnValueOnce(rename.promise)

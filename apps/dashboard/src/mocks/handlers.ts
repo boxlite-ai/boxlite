@@ -95,7 +95,7 @@ const starterPreview =
 const mockOrganizations =
   import.meta.env.VITE_MOCK_MULTIPLE_ORGANIZATIONS === 'true'
     ? [
-        { ...MOCK_ORGANIZATION, name: 'Personal organization' },
+        { ...MOCK_ORGANIZATION, name: "Jordan's Project" },
         { ...MOCK_ORGANIZATION, id: 'demo-acme', name: 'Acme AI', isDefaultForAuthenticatedUser: false },
         {
           ...MOCK_ORGANIZATION,
