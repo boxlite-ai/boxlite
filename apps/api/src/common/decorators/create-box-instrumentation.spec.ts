@@ -601,6 +601,8 @@ describe('create box instrumentation contracts', () => {
       assertCommerciallyAdmitted: jest.fn(),
       assertDeletionNotFailed: jest.fn(),
       assertBoxNotErrored: jest.fn(),
+      assertLifecycleStatesValid: jest.fn(),
+      logger: { log: jest.fn() },
       regionService: { findOne: jest.fn().mockResolvedValue({ id: 'us' }) },
       organizationService: { assertOrganizationIsNotSuspended: jest.fn() },
       boxRepository: {

@@ -67,6 +67,7 @@ function lifecycle() {
   Object.assign(service, {
     findOneByIdOrName: async () => box,
     boxRepository: repo,
+    logger: { log: jest.fn() },
     organizationService: { assertOrganizationIsNotSuspended: jest.fn() },
     eventEmitter: events,
   })

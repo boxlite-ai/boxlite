@@ -1743,7 +1743,6 @@ export class BoxService {
       throw noEffect(new ConflictException('Box state change in progress'))
     }
 
-    this.logger.log(`Stop of box ${box.id} from state ${box.state}/${box.desiredState}: dispatching stop job`)
     const updateData: Partial<Box> = {
       pending: true,
       desiredState: BoxDesiredState.STOPPED,
@@ -1761,6 +1760,7 @@ export class BoxService {
       BoxEvents.STOPPED,
       new BoxStoppedEvent(updatedBox, force, new BoxStateRequest(updatedBox, ctx)),
     )
+    this.logger.log(`Stop requested for box ${box.id} from state ${box.state}/${box.desiredState}`)
 
     return updatedBox
   }
