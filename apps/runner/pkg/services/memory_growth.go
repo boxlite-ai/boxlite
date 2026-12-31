@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	sdkboxlite "github.com/boxlite-ai/boxlite/sdks/go"
@@ -183,8 +184,7 @@ func (s *MemoryGrowthServer) acceptLoop(ctx context.Context) {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
-			var netErr net.Error
-			if !errors.As(err, &netErr) || !netErr.Temporary() {
+			if !recoverableAcceptError(err) {
 				s.log.ErrorContext(ctx, "Guest memory growth VSOCK accept failed", "error", err)
 				return
 			}
@@ -211,6 +211,17 @@ func (s *MemoryGrowthServer) acceptLoop(ctx context.Context) {
 			s.serveGuest(blclient.WithMemoryResizePeer(ctx, peer), conn, peer.Name)
 		})
 	}
+}
+
+func recoverableAcceptError(err error) bool {
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Temporary() {
+		return true
+	}
+	return errors.Is(err, syscall.EMFILE) ||
+		errors.Is(err, syscall.ENFILE) ||
+		errors.Is(err, syscall.ENOBUFS) ||
+		errors.Is(err, syscall.ENOMEM)
 }
 
 func (s *MemoryGrowthServer) serveGuest(ctx context.Context, conn net.Conn, boxID string) {

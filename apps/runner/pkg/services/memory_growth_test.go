@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"syscall"
 	"testing"
 	"time"
 
@@ -157,6 +158,29 @@ func TestMemoryGrowthRetriesTemporaryAcceptFailure(t *testing.T) {
 	server.acceptLoop(t.Context())
 	if listener.calls != 2 {
 		t.Fatalf("Accept called %d times; transient errors must not disable resize", listener.calls)
+	}
+}
+
+type resourceRetryListener struct {
+	net.Listener
+	calls int
+}
+
+func (l *resourceRetryListener) Accept() (net.Conn, error) {
+	l.calls++
+	if l.calls == 1 {
+		return nil, &net.OpError{Op: "accept", Net: "vsock", Err: syscall.ENOBUFS}
+	}
+	return nil, net.ErrClosed
+}
+
+func TestMemoryGrowthRetriesRecoverableResourceAcceptFailure(t *testing.T) {
+	listener := &resourceRetryListener{}
+	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{})
+	server.listener = listener
+	server.acceptLoop(t.Context())
+	if listener.calls != 2 {
+		t.Fatalf("Accept called %d times; recoverable resource errors must not disable resize", listener.calls)
 	}
 }
 
