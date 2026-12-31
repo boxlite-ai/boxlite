@@ -72,7 +72,7 @@ async fn registration_requires_a_discoverable_runner() {
     store.cache.db.close().await.unwrap();
 }
 
-async fn isolated_store() -> RunnerStore {
+pub(crate) async fn isolated_store() -> RunnerStore {
     let url = std::env::var("CP_VALKEY_URL").unwrap();
     assert_eq!(url::Url::parse(&url).unwrap().host_str(), Some("127.0.0.1"));
     let db = cp_valkey::Valkey::connect(&url, &Default::default())

@@ -33,6 +33,7 @@ struct Creation {
     state: String,
     instance_id: Option<String>,
     typed: bool,
+    persistence: Option<Arc<crate::completion::Persistence>>,
     allocation: Option<[i64; 3]>,
     digest: String,
     proof: Vec<u8>,
@@ -83,6 +84,7 @@ impl Creation {
             state: terminal.kind,
             instance_id: terminal.instance_id,
             typed: false,
+            persistence: None,
             allocation: None,
             digest: format!("{:x}", Sha256::digest(&event.result_bytes)),
             proof,
@@ -158,6 +160,7 @@ impl Writer {
         op: &Operation,
         result: &ExecutionResult,
         region: &str,
+        persistence: Option<Arc<crate::completion::Persistence>>,
     ) -> Result<(), ApiError> {
         let t = op.target()?;
         let raw = result.encode_to_vec();
@@ -186,6 +189,7 @@ impl Writer {
             state: if success { "STARTED" } else { "FAILED" }.into(),
             instance_id: success.then(|| result.instance_id.clone()),
             typed: true,
+            persistence,
             allocation: success.then_some([
                 bigint(op.amount.cpu_milli)?,
                 bigint(op.amount.memory_mib)?,
@@ -371,7 +375,9 @@ async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failur
             );
         }
     };
-    let mut confirmed: HashMap<Key, (String, bool)> = match db.commit(tx).await {
+    let committed = db.commit(tx).await;
+    let committed_at = std::time::Instant::now();
+    let mut confirmed: HashMap<Key, (String, bool)> = match committed {
         Ok(()) => inserted
             .into_iter()
             .map(|row| {
@@ -401,6 +407,11 @@ async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failur
         let decision = confirmed
             .remove(&row.key())
             .and_then(|(id, superseded)| (id == row.binding.box_id).then_some(superseded));
+        if decision.is_some()
+            && let Some(write) = &row.persistence
+        {
+            write.inserted(committed_at);
+        }
         match decision {
             Some(false) if row.typed => replies.push(Ok(Value::Null)),
             Some(false) => replies.push(Ok(row.response.clone())),

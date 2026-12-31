@@ -32,4 +32,5 @@ if release == 'prior' then
         redis.call('hset',attempt,'released_launch',launch)
     elseif not get('released_launch') then return 0 end
 end
+if get('kind') == 'Create' and seq ~= '0' and redis.call('hsetnx',attempt,'occupancy_verified',1) == 1 then return 2 end
 return 1

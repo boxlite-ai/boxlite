@@ -241,6 +241,8 @@ pub(crate) async fn serve<B: Backend>(
                 } else {
                     error(ApiError::new(429, "resource_exhausted"))
                 };
+                let response_at = std::time::Instant::now();
+                crate::completion::response(output.status().as_u16(), response_at);
                 let id = HeaderValue::from_str(&audit.id.to_string()).expect("UUID header");
                 output.headers_mut().insert("x-request-id", id);
                 let trace_id = span.map(|span| {
@@ -262,7 +264,9 @@ pub(crate) async fn serve<B: Backend>(
                 Ok(output)
             }
         }));
-    service.oneshot(request).await
+    crate::completion::TIMES
+        .scope(Default::default(), service.oneshot(request))
+        .await
 }
 
 async fn dispatch<B: Backend>(

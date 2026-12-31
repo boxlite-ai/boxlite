@@ -335,3 +335,5 @@ async fn cancelling_before_or_after_intent_insert_releases_only_that_sequence_nu
     store.db.close().await?;
     Ok(())
 }
+
+mod completion;

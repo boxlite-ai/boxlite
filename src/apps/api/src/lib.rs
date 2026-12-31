@@ -1,5 +1,6 @@
 //! Synchronous box lifecycle and the control-plane HTTP boundary.
 mod app;
+mod completion;
 pub mod http;
 pub mod middleware;
 #[cfg(test)]

@@ -1,6 +1,6 @@
 mod registration;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use super::{Cache, operation::Target};
 use crate::{Overcommit, ResultOf, UNAVAILABLE, middleware::ScheduleStep::BindRunner};

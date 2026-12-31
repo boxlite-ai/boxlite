@@ -125,6 +125,9 @@ impl HttpServer {
             }
             Signals::Disabled => (None, None),
         };
+        if let (Some(boxes), Some(signals)) = (backend.native(), telemetry.as_ref()) {
+            boxes.init_completion_metrics(signals);
+        }
         let audit_stats = audit.stats.clone();
         let state = State {
             audit,
