@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { apiEnvironmentFrom } from '../src/api-environment.ts'
-import { gcpApiProvider } from '../stack/providers/gcp/api.ts'
+import { gcpApiProvider, pinnedApiMinInstancesFor } from '../stack/providers/gcp/api.ts'
 import * as gcpSdk from '@pulumi/gcp'
 import { componentTargets } from '../src/components.ts'
 
@@ -21,7 +21,13 @@ const unwrap = (input: any): any =>
         ? Object.fromEntries(Object.entries(input).map(([key, item]) => [key, unwrap(item)]))
         : input
 
-function capture(configured: boolean, minInstances?: number, instance?: { cpu: number; memoryMiB: number }, maxInstances?: number) {
+function capture(
+  configured: boolean,
+  minInstances?: number,
+  instance?: { cpu: number; memoryMiB: number },
+  maxInstances?: number,
+  stage = 'ci-test',
+) {
   const records: { type: string; name: string; args: any }[] = []
   const namespace = (path: string): any =>
     new Proxy(function () {}, {
@@ -50,7 +56,7 @@ function capture(configured: boolean, minInstances?: number, instance?: { cpu: n
       },
     })
   Object.assign(globalThis, {
-    $app: { name: 'boxlite', stage: 'ci-test' },
+    $app: { name: 'boxlite', stage },
     $util: { output: value, secret: value },
     $resolve: (items: any[]) => value(items.map(unwrap)),
     gcp: namespace('gcp'),
@@ -80,7 +86,7 @@ function capture(configured: boolean, minInstances?: number, instance?: { cpu: n
       where: '/test/mstage.config.json',
     },
     region: 'us-east5',
-    stage: 'ci-test',
+    stage,
     home: 'gcp',
   })
   gcpApiProvider({
@@ -150,6 +156,21 @@ test('the configured service minimum overrides the hosted CI default', () => {
   const { service } = capture(true, undefined, undefined, 15)
   assert.deepEqual(service.scaling, { minInstanceCount: 1, maxInstanceCount: 15 })
   assert.deepEqual(service.template.scaling, { maxInstanceCount: 15 })
+})
+
+test('the stage pins its API minimum above its declaration', () => {
+  const pinned = capture(true, 0, undefined, undefined, 'stage').service
+  assert.deepEqual(pinned.scaling, { minInstanceCount: 5 })
+  assert.equal(pinned.template.scaling, undefined)
+  const declared = capture(true, 0).service
+  assert.deepEqual(declared.scaling, { minInstanceCount: 0 })
+})
+
+test('the pinned API minimum applies to the stage and to no other stage', () => {
+  assert.equal(pinnedApiMinInstancesFor('stage'), 5)
+  for (const stage of ['dev', 'dev2', 'prod', 'ci-test', 'staging', '']) {
+    assert.equal(pinnedApiMinInstancesFor(stage), null, stage)
+  }
 })
 
 test('Cloud Run receives instance limits only when a stage specifies them', () => {
