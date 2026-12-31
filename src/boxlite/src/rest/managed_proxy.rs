@@ -118,7 +118,13 @@ impl OutboundProxyBackend for ApiClient {
             .send()
             .await
             .map_err(|_| BoxliteError::Network("proxy registry read failed".into()))?;
-        public_registration(public_json(response).await?)
+        let registration = public_registration(public_json(response).await?)?;
+        if registration.name != name {
+            return Err(BoxliteError::Network(
+                "unexpected proxy registration name".into(),
+            ));
+        }
+        Ok(registration)
     }
 
     async fn create(
@@ -209,6 +215,41 @@ impl OutboundProxyBackend for ApiClient {
     }
 }
 
+#[derive(PartialEq)]
+enum BindingEvidence {
+    Confirmed,
+    Incomplete,
+    Conflict,
+}
+
+fn binding_evidence(
+    outbound: Option<&serde_json::Value>,
+    proxy: Option<&str>,
+    udp: Option<crate::OutboundUdpMode>,
+) -> BindingEvidence {
+    let name = outbound.and_then(|v| v.get("proxy"));
+    let preference = outbound.and_then(|v| v.get("udp"));
+    let Some(expected) = proxy else {
+        return if name.is_none() && preference.is_none() {
+            BindingEvidence::Confirmed
+        } else {
+            BindingEvidence::Conflict
+        };
+    };
+    // Inspect both fields before falling back. Explicit null is not an omitted field.
+    if name.is_some_and(|v| v != expected)
+        || preference.is_some_and(|v| {
+            v != &serde_json::json!(udp.unwrap_or(crate::OutboundUdpMode::Blocked))
+        })
+    {
+        BindingEvidence::Conflict
+    } else if name.is_none() || (udp.is_some() && preference.is_none()) {
+        BindingEvidence::Incomplete
+    } else {
+        BindingEvidence::Confirmed
+    }
+}
+
 impl ApiClient {
     pub(super) async fn replace_managed_policy(
         &self,
@@ -281,10 +322,7 @@ impl ApiClient {
         Ok(ProxyMutation::new(state, Some(status)))
     }
 
-    pub(super) async fn read_managed_proxy_status(
-        &self,
-        id: &str,
-    ) -> BoxliteResult<crate::ManagedProxyStatus> {
+    async fn read_managed_outbound(&self, id: &str) -> BoxliteResult<serde_json::Value> {
         #[derive(Deserialize)]
         struct Details {
             box_id: String,
@@ -292,7 +330,7 @@ impl ApiClient {
         }
         #[derive(Deserialize)]
         struct Network {
-            outbound: crate::ManagedProxyStatus,
+            outbound: serde_json::Value,
         }
         let response = self
             .managed_request(Method::GET, &format!("/boxes/{id}"))
@@ -301,12 +339,23 @@ impl ApiClient {
             .await
             .map_err(|_| BoxliteError::Network("Box details unavailable".into()))?;
         let details: Details = public_json(response).await?;
-        let binding = details.network.outbound;
-        if details.box_id != id
-            || binding
-                .proxy
-                .as_deref()
-                .is_some_and(|s| proxy_name(s).is_err())
+        if details.box_id != id {
+            return Err(BoxliteError::Network("invalid Box binding".into()));
+        }
+        Ok(details.network.outbound)
+    }
+
+    pub(super) async fn read_managed_proxy_status(
+        &self,
+        id: &str,
+    ) -> BoxliteResult<crate::ManagedProxyStatus> {
+        let binding: crate::ManagedProxyStatus =
+            serde_json::from_value(self.read_managed_outbound(id).await?)
+                .map_err(|_| BoxliteError::Network("invalid Box binding".into()))?;
+        if binding
+            .proxy
+            .as_deref()
+            .is_some_and(|s| proxy_name(s).is_err())
         {
             return Err(BoxliteError::Network("invalid Box binding".into()));
         }
@@ -347,20 +396,14 @@ impl ApiClient {
         let (admission, source) = if status.is_success() {
             // The startup waiter can return a Box without joined proxy metadata.
             // Verify that case on the authorized detail route, never by repeating create.
-            let reported = evidence.pointer("/network/outbound/proxy");
-            let preference = evidence.pointer("/network/outbound/udp");
-            let matches = match (proxy, reported, &box_id) {
-                (None, None, _) => preference.is_none(),
-                (Some(name), Some(value), _) if value.as_str() != Some(name) => false,
-                (Some(_), Some(_), _) if udp.is_none() || preference.is_some() => {
-                    udp.is_none_or(|expected| preference == Some(&serde_json::json!(expected)))
-                }
-                (Some(name), _, Some(id)) => self
-                    .read_managed_proxy_status(id.as_str())
+            let binding = binding_evidence(evidence.pointer("/network/outbound"), proxy, udp);
+            let matches = match (binding, &box_id) {
+                (BindingEvidence::Confirmed, _) => true,
+                (BindingEvidence::Incomplete, Some(id)) => self
+                    .read_managed_outbound(id.as_str())
                     .await
-                    .is_ok_and(|binding| {
-                        binding.proxy.as_deref() == Some(name)
-                            && udp.is_none_or(|value| binding.udp == Some(value))
+                    .is_ok_and(|outbound| {
+                        binding_evidence(Some(&outbound), proxy, udp) == BindingEvidence::Confirmed
                     }),
                 _ => false,
             };

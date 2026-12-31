@@ -30,34 +30,38 @@ pub struct JsBoxlite {
 #[napi]
 impl JsBoxlite {
     #[napi]
-    pub fn outbound_proxies(&self) -> Result<JsOutboundProxyHandle> {
-        self.runtime
-            .outbound_proxies()
-            .map(|handle| JsOutboundProxyHandle { handle })
-            .map_err(map_err)
+    pub fn outbound_proxies<'env>(&self, env: &'env Env) -> Result<Object<'env>> {
+        let handle = self.runtime.outbound_proxies().map_err(map_err)?;
+        JsOutboundProxyHandle { handle }.into_object(env)
     }
 
     #[napi]
-    pub async fn create_with_outbound_proxy(
+    pub fn create_with_outbound_proxy<'env>(
         &self,
+        env: &'env Env,
         options: JsBoxOptions,
         proxy: Option<String>,
         name: Option<String>,
         udp: Option<String>,
-    ) -> Result<JsManagedCreateResult> {
-        let udp = udp
-            .as_deref()
-            .map(str::parse)
-            .transpose()
-            .map_err(map_err)?;
-        let options = boxlite::CreateBoxOptions::try_from(options).map_err(map_err)?;
-        let result = self
-            .runtime
-            .create_with_proxy_preference(options, name, proxy.as_deref(), udp)
-            .await;
-        Ok(JsManagedCreateResult {
-            result: result.map(Arc::new),
-        })
+    ) -> Result<PromiseRaw<'env, Object<'env>>> {
+        let runtime = Arc::clone(&self.runtime);
+        env.spawn_future_with_callback(
+            async move {
+                let udp = udp
+                    .as_deref()
+                    .map(str::parse)
+                    .transpose()
+                    .map_err(map_err)?;
+                let options = boxlite::CreateBoxOptions::try_from(options).map_err(map_err)?;
+                let result = runtime
+                    .create_with_proxy_preference(options, name, proxy.as_deref(), udp)
+                    .await;
+                Ok(JsManagedCreateResult {
+                    result: result.map(Arc::new),
+                })
+            },
+            |env, result| result.into_object(env),
+        )
     }
     /// Create a new runtime with custom options.
     ///
@@ -458,8 +462,7 @@ impl std::fmt::Debug for JsManagedCreateFailure {
     }
 }
 
-#[napi]
-pub struct JsManagedCreateResult {
+struct JsManagedCreateResult {
     result: std::result::Result<Arc<boxlite::LiteBox>, boxlite::ManagedCreateError>,
 }
 
@@ -471,17 +474,29 @@ impl std::fmt::Debug for JsManagedCreateResult {
     }
 }
 
-#[napi]
 impl JsManagedCreateResult {
-    #[napi(getter, js_name = "box")]
-    pub fn get_box(&self) -> Option<JsBox> {
+    fn into_object(self, env: &Env) -> Result<Object<'_>> {
+        let mut object = Object::new(env)?;
+        let result = std::rc::Rc::new(self);
+        let created = result.clone();
+        object.define_properties(&[
+            napi::Property::new()
+                .with_utf8_name("box")?
+                .with_getter_closure(move |_, _| Ok(created.get_box())),
+            napi::Property::new()
+                .with_utf8_name("error")?
+                .with_getter_closure(move |_, _| Ok(result.error())),
+        ])?;
+        Ok(object)
+    }
+
+    fn get_box(&self) -> Option<JsBox> {
         self.result.as_ref().ok().map(|handle| JsBox {
             handle: Arc::clone(handle),
         })
     }
 
-    #[napi(getter)]
-    pub fn error(&self) -> Option<JsManagedCreateFailure> {
+    fn error(&self) -> Option<JsManagedCreateFailure> {
         self.result
             .as_ref()
             .err()

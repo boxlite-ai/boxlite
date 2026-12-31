@@ -116,6 +116,7 @@ async fn managed_proxy_registry_reads_validate_every_record() {
         ("", serde_json::json!({"proxies":[record,invalid]})),
         ("/office", unsafe_endpoint),
         ("/office", serde_json::json!({"name":"office"})),
+        ("/other", record.clone()),
     ];
     let worker = tokio::spawn(async move {
         for (suffix, reply) in replies {
@@ -146,6 +147,7 @@ async fn managed_proxy_registry_reads_validate_every_record() {
     assert!(registry.list().await.is_err());
     assert!(registry.get("office").await.is_err());
     assert!(registry.get("office").await.is_err());
+    assert!(registry.get("other").await.is_err());
     worker.await.unwrap();
 }
 
@@ -625,8 +627,86 @@ async fn managed_proxy_create_returns_box_on_valid_acknowledgement() {
 }
 
 #[tokio::test]
+async fn managed_proxy_create_rejects_contradictions_before_detail_lookup() {
+    use crate::{BoxOptions, BoxliteRuntime, OutboundUdpMode};
+    macro_rules! created {
+        ($fields:literal) => {
+            concat!(r#"{"box_id":"created-box","status":"running","created_at":"","updated_at":"","image":"alpine","cpus":1,"memory_mib":512,"network":{"inbound":{"mode":"disabled"},"outbound":{"mode":"enabled","#,
+                $fields, "}}}")
+        };
+    }
+    for (body, udp, accepted) in [
+        (created!(r#""proxy":"blue","udp":"proxy""#), None, false),
+        (created!(r#""proxy":"blue","udp":null"#), None, false),
+        (created!(r#""udp":"proxy""#), None, false),
+        (
+            created!(r#""udp":"blocked""#),
+            Some(OutboundUdpMode::Proxy),
+            false,
+        ),
+        (created!(r#""proxy":"blue","udp":"blocked""#), None, true),
+        (created!(r#""proxy":"blue""#), None, true),
+    ] {
+        let (url, peer) = scripted_peer(vec![(200, "", MANAGED_CAPABILITY), (201, "", body)]).await;
+        let runtime = BoxliteRuntime::rest(authenticated(&url)).unwrap();
+        let result = runtime
+            .create_with_proxy_preference(BoxOptions::default(), None, Some("blue"), udp)
+            .await;
+        assert_eq!(result.is_ok(), accepted, "{body}");
+        if let Err(error) = result {
+            assert_eq!(error.admission, ManagedCreateAdmission::Unknown);
+            assert_eq!(error.box_id.unwrap().as_str(), "created-box");
+        }
+        let requests = peer.await.unwrap();
+        assert_json_write(&requests[1].0, "POST /v1/boxes");
+    }
+}
+
+#[tokio::test]
+async fn managed_proxy_detail_confirms_binding_before_fractional_cpu_error() {
+    let (url, peer) = scripted_peer(vec![
+        (200, "", MANAGED_CAPABILITY),
+        (201, "", BOX),
+        (
+            200,
+            "",
+            r#"{"box_id":"created-box","network":{"outbound":{"proxy":"blue","udp":"blocked"}}}"#,
+        ),
+    ])
+    .await;
+    let runtime = crate::BoxliteRuntime::rest(authenticated(&url)).unwrap();
+    let options = crate::BoxOptions {
+        cpus: Some(0.125),
+        ..Default::default()
+    };
+    let error = runtime
+        .create_with_managed_outbound_proxy(options, None, Some("blue"))
+        .await
+        .err()
+        .expect("wrong CPU allocation");
+    assert_eq!(error.admission, ManagedCreateAdmission::Admitted);
+    assert_eq!(error.box_id.unwrap().as_str(), "created-box");
+    assert!(matches!(error.source, BoxliteError::Unsupported(_)));
+    let requests = peer.await.unwrap();
+    assert_json_write(&requests[1].0, "POST /v1/boxes");
+    assert!(requests[2].0.starts_with("GET /v1/boxes/created-box "));
+}
+
+#[tokio::test]
 async fn managed_proxy_waiter_response_is_verified_by_box_id_without_recreating() {
     for (details, expected) in [
+        (
+            r#"{"box_id":"created-box","network":{"outbound":{"proxy":"blue","udp":"proxy"}}}"#,
+            false,
+        ),
+        (
+            r#"{"box_id":"created-box","network":{"outbound":{"proxy":"blue","udp":null}}}"#,
+            false,
+        ),
+        (
+            r#"{"box_id":"created-box","network":{"outbound":{"proxy":"blue","udp":"blocked"}}}"#,
+            true,
+        ),
         (
             r#"{"box_id":"created-box","network":{"outbound":{"proxy":"blue","mode":"enabled"}}}"#,
             true,

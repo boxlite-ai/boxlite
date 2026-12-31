@@ -73,7 +73,14 @@ test("managed_proxy checks replacement identity before opening the transport", a
     new BoxliteRestOptions({ url: "http://127.0.0.1:1" }),
   );
   try {
+    const pending = runtime.outboundProxies().list();
+    globalThis.gc?.();
+    await expect(pending).rejects.toThrow(/HTTPS/);
     const registry = runtime.outboundProxies();
+    await expect(registry.get("office")).rejects.toThrow(/HTTPS/);
+    await expect(
+      registry.create("office", "https://proxy.example"),
+    ).rejects.toThrow(/HTTPS/);
     const credential = { username: "example", password: "placeholder" };
     await expect(
       registry.create("office", "https://proxy.example", null),
@@ -180,7 +187,10 @@ test("managed_proxy native create preserves admission and omits an unset proxy",
     );
     expect(writes[1]).toMatchObject({ proxy: "office", udp: "proxy" });
     expect(created.error == null).toBe(true);
+    expect(Reflect.set(created, "box", null)).toBe(false);
+    expect(Reflect.set(result, "error", null)).toBe(false);
     const box = created.box;
+    globalThis.gc?.();
     expect(box?.id).toBe("created-box");
     expect(created.box?.id).toBe(box?.id);
     expect(result.error?.boxId).toBe("existing-box");

@@ -424,16 +424,20 @@ First binding blocks external UDP by default. Use `--outbound-udp proxy` on
 To change UDP routing on a bound Box, include the full policy when replacing rules.
 Include any existing denials you want to retain.
 
-This example allows only `example.org` and forwards UDP through the bound proxy.
+UDP datagrams carry no hostname, so a domain rule alone cannot allow them.
+Allow the destination IP or CIDR and port. Replace the example address below
+with your target's public IP to forward UDP on port 443 through the bound proxy.
 
 ```bash
-boxlite network outbound mybox enabled --allow-net example.org --udp proxy
+boxlite network outbound mybox enabled --allow-net 192.0.2.1:443 --udp proxy
 ```
 
 Use `--udp blocked` to block external datagrams or omit the flag to keep the current setting.
 
 If creation times out or the server cannot confirm fractional CPUs, inspect
-the returned Box ID before creating another Box.
+the returned Box ID before creating another Box. If you received no ID, run
+`boxlite list -a` and look for the name you supplied (`mybox` here) before retrying.
+
 Check the saved binding after an uncertain update. A missing acknowledgement
 does not establish that the request failed.
 
