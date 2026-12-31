@@ -20,6 +20,117 @@ async fn upload(
     .await
 }
 
+#[tokio::test]
+async fn failed_single_upload_never_publishes_the_first_entry() {
+    let bytes = archive_of(&[("payload", Regular, "")])
+        .next()
+        .await
+        .unwrap()
+        .unwrap();
+    for exists in [true, false] {
+        for source in [
+            archive_of(&[("a", Regular, ""), ("b", Regular, "")]),
+            Box::pin(futures::stream::iter([Ok(bytes[..514].to_vec())])),
+            Box::pin(futures::stream::iter([
+                Ok(bytes.clone()),
+                Err(io::Error::other("reset")),
+            ])),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let dest = tmp.path().join("out");
+            if exists {
+                std::fs::write(&dest, b"original").unwrap();
+            }
+            let result = unpack_stream_owned(
+                source,
+                dest.clone(),
+                default_unpack(true),
+                tmp.path().to_owned(),
+                (Uid::current().as_raw(), Gid::current().as_raw()),
+                |_| Ok(()),
+            )
+            .await;
+            assert!(result.is_err());
+            if exists {
+                assert_eq!(std::fs::read(&dest).unwrap(), b"original");
+            }
+            assert_eq!(
+                std::fs::read_dir(tmp.path()).unwrap().count(),
+                usize::from(exists)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn truncated_directory_upload_preserves_complete_files_only() {
+    let tmp = TempDir::new().unwrap();
+    let bytes = archive_of(&[("one", Regular, ""), ("two", Regular, "")])
+        .next()
+        .await
+        .unwrap()
+        .unwrap();
+    let stream = Box::pin(futures::stream::iter([Ok(bytes[..1537].to_vec())]));
+    let result = unpack_stream_owned(
+        stream,
+        tmp.path().to_owned(),
+        default_unpack(true),
+        tmp.path().to_owned(),
+        (Uid::current().as_raw(), Gid::current().as_raw()),
+        |_| Ok(()),
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(tmp.path().join("one")).unwrap(), b"one");
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn malformed_header_never_echoes_payload() {
+    let tmp = TempDir::new().unwrap();
+    let stream = Box::pin(futures::stream::iter([Ok(b"private-marker".repeat(64))]));
+    let err = unpack_stream_owned(
+        stream,
+        tmp.path().join("out"),
+        default_unpack(true),
+        tmp.path().to_owned(),
+        (Uid::current().as_raw(), Gid::current().as_raw()),
+        |_| Ok(()),
+    )
+    .await
+    .unwrap_err();
+    assert!(!err.to_string().contains("private-marker"));
+    assert!(matches!(err, BoxliteError::InvalidArgument(_)));
+}
+
+#[tokio::test]
+async fn fifo_is_refused_before_streaming_with_or_without_writer() {
+    use nix::sys::stat::Mode;
+    let tmp = TempDir::new().unwrap();
+    let fifo = tmp.path().join("pipe");
+    nix::unistd::mkfifo(&fifo, Mode::S_IRWXU).unwrap();
+    for writer in [false, true] {
+        let _open = writer.then(|| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&fifo)
+                .unwrap()
+        });
+        assert!(matches!(
+            pack_stream(fifo.clone(), default_pack()).await,
+            Err(BoxliteError::InvalidArgument(_))
+        ));
+    }
+}
+
+#[test]
+fn failed_pack_does_not_emit_a_success_trailer() {
+    let tmp = TempDir::new().unwrap();
+    let mut output = Vec::new();
+    assert!(pack_blocking(&tmp.path().join("missing"), &mut output, &default_pack()).is_err());
+    assert!(output.is_empty());
+}
 async fn check_destination(absolute: bool, tree: bool) {
     let tmp = copy_policy_tempdir();
     let root = tmp.path().join("root");
