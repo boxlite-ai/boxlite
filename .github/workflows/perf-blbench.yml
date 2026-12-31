@@ -1,0 +1,129 @@
+# Runs blbench (benchmark/blbench), the link/density load-test executor,
+# against the stage API. It rides the ComputeSDK TTI benchmark's environment:
+# the same fixed 4 vCPU / 8 GiB BoxLite worker, the same stage key and
+# organization, and it chains strictly after a stage TTI run — see
+# benchmark/blbench/README.md#deployed-stage-round for the full contract.
+name: Perf blbench
+run-name: blbench stage round
+
+on:
+  workflow_run:
+    # Strict chain: when a ComputeSDK TTI run finishes, this workflow starts
+    # immediately. The job-level gate below keeps only the successful stage
+    # runs (the run title spells the stage: "ComputeSDK TTI against stage");
+    # dev and prod TTI runs skip without touching the stage queue.
+    workflows: ["Perf cloud"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Single suite to run (debug); empty runs the full round
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  API_URL: ${{ vars.BOXLITE_STAGE_API_URL || 'https://api.stage.boxlite.ai' }}
+
+# The stage queue e2e-cloud.yml and perf-cloud.yml use: blbench, cloud E2E and
+# the TTI benchmark all create boxes on stage, so they wait for each other.
+# Job-level, so a run whose gate below skips never enters the queue.
+jobs:
+  blbench:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       contains(github.event.workflow_run.display_title, 'stage'))
+    name: blbench stage round
+    concurrency:
+      group: e2e-cloud-stage
+      cancel-in-progress: false
+      queue: max
+    runs-on: ${{ vars.BOXLITE_CI_DISABLE == 'true' && 'ubuntu-latest' || 'boxlite-4vcpu-8gbmem-30gbdisk' }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Probe API health
+        run: |
+          curl -fsS --proto '=https' --retry 6 --retry-delay 5 --retry-all-errors --max-time 10 -o /dev/null "$API_URL/health"
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          # blbench is its own workspace: cache its tree, not the root's
+          cache-workspaces: 'benchmark/blbench -> benchmark/blbench/target'
+
+      - uses: ./.github/actions/sccache
+
+      - name: Build the executor
+        working-directory: benchmark/blbench
+        run: cargo build --release
+
+      - name: Run
+        working-directory: benchmark/blbench
+        env:
+          SUITE: ${{ inputs.suite }}
+          # The same stage key the ComputeSDK TTI benchmark uses — blbench
+          # rides that run's organization. The round config never sets
+          # clean_start (it wipes the whole org), and every blb- box this
+          # round builds is swept when the round ends.
+          BOXLITE_API_KEY: ${{ secrets.BOXLITE_STAGE_API_KEY }}
+        run: |
+          [[ -n "$BOXLITE_API_KEY" ]] ||
+            { echo '::error::Repository secret BOXLITE_STAGE_API_KEY is not set'; exit 1; }
+          config=configs/stage-daily.yaml
+          # A run killed before its own cleanup leaves blb- boxes in the shared
+          # org with its ledger gone; sweep them before this round builds.
+          ./target/release/blbench sweep --config "$config" --apply
+          if [[ -n "$SUITE" ]]; then
+            ./target/release/blbench suite --config "$config" --name "$SUITE" --with-deps
+          else
+            ./target/release/blbench daily --config "$config"
+          fi
+
+      - name: Sweep the round's fleet
+        # cleanup: keep holds the fleet through the gate suite; the round is
+        # over, so sweep this run's boxes now. Runs even when the round failed
+        # mid-way, so a partial fleet does not outlive the job; when the
+        # build itself failed there is no binary and the next chained round's
+        # pre-sweep takes the residue.
+        if: always()
+        working-directory: benchmark/blbench
+        run: |
+          [[ -x target/release/blbench ]] || { echo 'no executor binary; next round sweeps the residue'; exit 0; }
+          ./target/release/blbench sweep --config configs/stage-daily.yaml --apply
+
+      - name: Build the report
+        if: always()
+        working-directory: benchmark/blbench
+        run: |
+          shopt -s nullglob
+          dirs=(runs/*/)
+          if [[ ${#dirs[@]} -eq 0 ]]; then
+            echo 'no run directory was produced'
+            exit 0
+          fi
+          dir="${dirs[${#dirs[@]} - 1]}"
+          python3 report/run.py "$dir"
+          cat "$dir/report.md" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo '<details><summary>report.json (full metrics)</summary>'
+            echo ''
+            echo '```json'
+            cat "$dir/report.json"
+            echo '```'
+            echo '</details>'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the run ledgers
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: blbench-stage-${{ github.run_attempt }}
+          path: benchmark/blbench/runs/
+          if-no-files-found: warn
