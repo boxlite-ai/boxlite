@@ -9,6 +9,7 @@ use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
@@ -45,8 +46,14 @@ use crate::net::socket_path::ensure_owned_private_dir;
 pub struct FileLockManager {
     lock_dir: PathBuf,
     allocated: RwLock<HashSet<LockId>>,
+    // All IDs below this bound are allocated. Access only while holding
+    // `allocated`; an atomic lets the disk allocator retain its read guard.
+    // The existing locks supply ordering, so relaxed loads/stores suffice.
+    scan_start: AtomicU32,
     alloc_lock: Mutex<()>,
     gates: LockGates,
+    #[cfg(test)]
+    scan_steps: std::sync::atomic::AtomicUsize,
 }
 
 impl FileLockManager {
@@ -84,8 +91,11 @@ impl FileLockManager {
         Ok(Self {
             lock_dir,
             allocated: RwLock::new(allocated),
+            scan_start: AtomicU32::new(0),
             alloc_lock: Mutex::new(()),
             gates: LockGates::default(),
+            #[cfg(test)]
+            scan_steps: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -115,11 +125,31 @@ impl FileLockManager {
     /// Find the next available lock ID.
     fn next_available_id(&self) -> LockId {
         let allocated = self.allocated.read().unwrap();
-        let mut id = 0u32;
+        self.next_available_in(&allocated)
+    }
+
+    /// Caller holds `allocated` and serializes searches with `alloc_lock`.
+    fn next_available_in(&self, allocated: &HashSet<LockId>) -> LockId {
+        let mut id = self.scan_start.load(Ordering::Relaxed);
         while allocated.contains(&LockId(id)) {
+            #[cfg(test)]
+            self.scan_steps.fetch_add(1, Ordering::Relaxed);
             id = id.checked_add(1).expect("lock ID overflow");
         }
+        // Cache the candidate, not its successor: disk file creation can fail
+        // before this ID is inserted, and explicit reservations may leave holes.
+        self.scan_start.store(id, Ordering::Relaxed);
         LockId(id)
+    }
+
+    fn release_id(&self, id: LockId) -> bool {
+        let mut allocated = self.allocated.write().unwrap();
+        if !allocated.remove(&id) {
+            return false;
+        }
+        let start = self.scan_start.load(Ordering::Relaxed);
+        self.scan_start.store(start.min(id.0), Ordering::Relaxed);
+        true
     }
 }
 
@@ -231,11 +261,8 @@ impl LockManager for FileLockManager {
         let path = self.lock_path(id);
 
         // Remove from tracking
-        {
-            let mut allocated = self.allocated.write().unwrap();
-            if !allocated.remove(&id) {
-                return Err(lock_not_allocated(id));
-            }
+        if !self.release_id(id) {
+            return Err(lock_not_allocated(id));
         }
 
         // Delete lock file
@@ -266,6 +293,7 @@ impl LockManager for FileLockManager {
         }
 
         allocated.clear();
+        self.scan_start.store(0, Ordering::Relaxed);
         self.gates.clear();
         Ok(())
     }
@@ -286,6 +314,7 @@ impl LockManager for FileLockManager {
         {
             let mut allocated = self.allocated.write().unwrap();
             allocated.clear();
+            self.scan_start.store(0, Ordering::Relaxed);
         }
 
         // Remove all lock files (only numeric IDs)
@@ -448,12 +477,9 @@ impl TmpFileLockManager {
         let inner = &self.inner;
         let _guard = inner.alloc_lock.lock().unwrap();
         let mut allocated = inner.allocated.write().unwrap();
-        let mut id = 0u32;
-        while allocated.contains(&LockId(id)) {
-            id = id.checked_add(1).expect("lock ID overflow");
-        }
-        allocated.insert(LockId(id));
-        LockId(id)
+        let id = inner.next_available_in(&allocated);
+        allocated.insert(id);
+        id
     }
 
     /// Create the lock file at `path` outside the allocation lock, so that one
@@ -553,7 +579,7 @@ impl Reservation<'_> {
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.manager.allocated.write().unwrap().remove(&self.id);
+            self.manager.release_id(self.id);
         }
     }
 }
@@ -1459,3 +1485,7 @@ mod flock_errno_tests;
 #[cfg(test)]
 #[path = "tests/benchmark.rs"]
 mod benchmark_tests;
+
+#[cfg(test)]
+#[path = "tests/allocation_cursor.rs"]
+mod allocation_cursor_tests;
