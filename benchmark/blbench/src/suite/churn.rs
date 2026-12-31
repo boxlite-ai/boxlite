@@ -306,7 +306,7 @@ failed (delete {del_fail} / create {create_fail}), wall {wall_secs:.1}s, fleet e
             "missed_no_candidate": missed_no_candidate,
             "completed": create_ok, "failed_delete": del_fail, "failed_create": create_fail,
             "wall_secs": wall_secs,
-            "achieved_per_s": (wall_secs > 0.0).then(|| create_ok as f64 / wall_secs),
+            "achieved_per_s": (wall_secs > 0.0).then_some(create_ok as f64 / wall_secs),
             "min_stock": counters.min_stock.load(Ordering::SeqCst),
             "max_inflight_strict": counters.max_inflight_strict.load(Ordering::SeqCst),
             "fleet_size_end": final_fleet.len(), "health": health,

@@ -232,7 +232,7 @@ pub async fn run(ctx: SharedCtx) -> Result<()> {
         rows.push(
             json!({"name": m.name, "box_id": m.box_id, "attempts": round.attempts,
             "successes": round.successes, "complete": round.complete,
-            "rate": (round.attempts > 0).then(|| round.successes as f64 / round.attempts as f64)}),
+            "rate": (round.attempts > 0).then_some(round.successes as f64 / round.attempts as f64)}),
         );
     }
     let payload = json!({"test_id": test_id, "boxes": rows});
@@ -240,7 +240,7 @@ pub async fn run(ctx: SharedCtx) -> Result<()> {
         ctx.rundir.root.join("s1_boxes.json"),
         serde_json::to_string_pretty(&payload)?,
     )?;
-    let rate = (attempts > 0).then(|| successes as f64 / attempts as f64);
+    let rate = (attempts > 0).then_some(successes as f64 / attempts as f64);
     record(
         &ctx,
         SUITE,
