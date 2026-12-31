@@ -313,6 +313,28 @@ impl BoxStore {
         policy: &OutboundNetworkConfig,
     ) -> BoxliteResult<()> {
         let current = self.proxy_pin(id)?;
+        if let Some(pin @ Pin::Installed { operation, .. }) = current.as_ref()
+            && predecessor.as_ref() == Some(operation)
+        {
+            // An undelivered update leaves the predecessor and its relay intact.
+            // Record only the abort, conditional on the exact stopped route.
+            let receipt = owner.update_receipt(Some(pin), policy)?;
+            let rows = db_err!(self.db.conn().execute(
+                "UPDATE box_state SET json=json_set(json,'$.proxy_abort',?4)
+                 WHERE id=?1 AND pid IS NULL AND status IN ('stopped','failed')
+                   AND json_extract(json,'$.protected_boot') IS ?2
+                   AND json_extract(json,'$.outbound_policy') IS ?3
+                   AND (json_extract(json,'$.proxy_abort') IS NULL
+                        OR json_extract(json,'$.proxy_abort') IS ?4)",
+                params![
+                    id,
+                    encode_pin(Some(pin))?,
+                    serde_json::to_string(policy).map_err(|_| conflict())?,
+                    receipt
+                ],
+            ))?;
+            return if rows == 1 { Ok(()) } else { Err(conflict()) };
+        }
         let restored = predecessor.map(|operation| Pin::Installed {
             operation,
             relay: None,

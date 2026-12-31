@@ -235,11 +235,19 @@ func TestProxyNativeRetireBeforeAllocation(t *testing.T) {
 }
 
 func TestProxyNativeRestartAfterLostAcknowledgement(t *testing.T) {
-	checkProxyRestart(t, false)
+	checkProxyRestart(t, "stop")
+}
+
+func TestProxyNativeRestartAfterVerifiedExit(t *testing.T) {
+	checkProxyRestart(t, "verify_exit")
+}
+
+func TestProxyNativeRestartAfterUndeliveredUpdate(t *testing.T) {
+	checkProxyRestart(t, "abort_update")
 }
 
 func TestProxyNativeRestartWithFilestore(t *testing.T) {
-	checkProxyRestart(t, true)
+	checkProxyRestart(t, "filestore")
 }
 
 func prepareProxyVolume(t *testing.T, c *Client, create *dto.CreateBoxDTO, metadata map[string]string) (*fakeFilestoreMounts, string) {
@@ -263,8 +271,9 @@ func prepareProxyVolume(t *testing.T, c *Client, create *dto.CreateBoxDTO, metad
 	return mounts, marker
 }
 
-func checkProxyRestart(t *testing.T, withVolume bool) {
+func checkProxyRestart(t *testing.T, scenario string) {
 	t.Helper()
+	withVolume := scenario == "filestore"
 	metadata := make(map[string]string)
 	ctx, c, ticket, create, issue := nativeProxyFixture(t, metadata)
 	var mounts *fakeFilestoreMounts
@@ -337,7 +346,23 @@ func checkProxyRestart(t *testing.T, withVolume bool) {
 			}
 		}
 		// The primary committed, but both response deliveries were lost.
-		// Its subsequent stop grant carries the same verified boot identity.
+		if scenario == "abort_update" && round == 0 {
+			// The update grant was also lost. Its abort is the only exit proof.
+			if err := bx.Stop(ctx); err != nil {
+				t.Fatal(err)
+			}
+			previous = ticket.Attempt
+			ticket.Attempt = uuid.NewString()
+			next := object{"runner": ticket.Runner, "organization": ticket.Organization,
+				"attempt": ticket.Attempt, "gate": gate, "binding": nil, "udp": nil}
+			abort := object{"operation": "abort_update", "owner": next, "previous": previous,
+				"predecessor": owner, "expected": opened["policy"]}
+			if issue(abort, nil)["outcome"] != "aborted" {
+				t.Fatal("missing abort proof")
+			}
+			create = nil
+			continue
+		}
 		check := object{"operation": "verify_exit", "owner": owner}
 		rawCheck, _ := json.Marshal(check)
 		if _, err := c.RunProxy(ctx, *ticket, rawCheck, nil, nil); err == nil {
@@ -346,9 +371,21 @@ func checkProxyRestart(t *testing.T, withVolume bool) {
 		if live := issue(object{"operation": "inspect"}, nil); live["attempt"] != ticket.Attempt {
 			t.Fatal("exit verification interrupted a live boot")
 		}
-		stopped := issue(object{"operation": "stop", "owner": owner}, nil)
-		if stopped["outcome"] != "stopped" {
-			t.Fatal("missing stop proof")
+		var stopped object
+		if scenario == "verify_exit" && round == 0 {
+			// Stop the guest without delivering a proxy stop command.
+			if err := bx.Stop(ctx); err != nil {
+				t.Fatal(err)
+			}
+			stopped = issue(check, nil)
+			if stopped["outcome"] != "exited" {
+				t.Fatal("missing exit proof")
+			}
+		} else {
+			stopped = issue(object{"operation": "stop", "owner": owner}, nil)
+			if stopped["outcome"] != "stopped" {
+				t.Fatal("missing stop proof")
+			}
 		}
 		if issue(check, nil)["outcome"] != "exited" {
 			t.Fatal("missing independent exit proof")
@@ -394,6 +431,53 @@ func checkProxyRestart(t *testing.T, withVolume bool) {
 
 func TestProxyNativeAbortRevokedBinding(t *testing.T) {
 	checkProxyAbort(t, false)
+}
+
+func TestProxyNativeAbortUndeliveredBoundUpdate(t *testing.T) {
+	for _, udp := range []string{"blocked", "proxy"} {
+		t.Run(udp, func(t *testing.T) {
+			ctx, c, ticket, create, issue := nativeProxyFixture(t, nil)
+			if _, _, err := c.Create(DirectV2(ctx), *create); err != nil {
+				t.Fatal(err)
+			}
+			ticket.Attempt = uuid.NewString()
+			live := issue(proxyObject{"operation": "inspect"}, nil)
+			initial := live["recovery_gate"].(proxyObject)
+			gate := proxyObject{"epoch": initial["epoch"], "generation": initial["generation"]}
+			binding := proxyObject{"epoch": gate["epoch"], "registration_id": uuid.NewString()}
+			old := proxyObject{"runner": ticket.Runner, "organization": ticket.Organization,
+				"attempt": ticket.Attempt, "binding": binding, "udp": udp, "gate": gate}
+			route := proxyObject{"binding": binding, "scheme": "https", "host": "proxy.example.org",
+				"port": 443, "doh_url": "https://dns.google/dns-query", "doh_address": "8.8.8.8:443"}
+			policy := proxyObject{"mode": "enabled", "allow_net": []string{"example.org:443"}, "udp": udp}
+			installed := issue(proxyObject{"operation": "apply", "owner": old, "previous": live["attempt"],
+				"expected": live["policy"], "policy": policy, "route": route}, nil)
+			if udp == "proxy" {
+				relay := installed["proxy_udp"].(proxyObject)
+				issue(proxyObject{"operation": "gate", "action": "release_udp", "owner": old,
+					"relay": proxyObject{"epoch": relay["epoch"], "generation": relay["generation"]}}, nil)
+			}
+			if err := c.Stop(ctx, ticket.Box, false); err != nil {
+				t.Fatal(err)
+			}
+			ticket.Attempt = uuid.NewString()
+			next := proxyObject{"runner": ticket.Runner, "organization": ticket.Organization,
+				"attempt": ticket.Attempt, "gate": gate, "binding": nil, "udp": nil}
+			abort := proxyObject{"operation": "abort_update", "owner": next, "previous": installed["attempt"],
+				"predecessor": old, "expected": proxyObject{"mode": "enabled", "allow_net": []string{}, "udp": udp}}
+			raw, _ := json.Marshal(abort)
+			if _, err := c.RunProxy(ctx, *ticket, raw, nil, nil); err == nil {
+				t.Fatal("accepted another policy for the stopped predecessor")
+			}
+			abort["expected"] = installed["policy"]
+			for range 2 {
+				proof := issue(abort, nil)
+				if proof["outcome"] != "aborted" || !reflect.DeepEqual(proof["predecessor"], old) {
+					t.Fatal("missing predecessor proof")
+				}
+			}
+		})
+	}
 }
 
 func TestProxyNativeAbortAfterFailedExit(t *testing.T) {

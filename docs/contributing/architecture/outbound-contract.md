@@ -680,6 +680,7 @@ grant but cannot receive fresh credentials.
 | --- | --- | --- |
 | Reserved without a grant | No route change authorized | Recheck the reservation under the Box lock |
 | Granted but undelivered | Inspect the running Box without changing its route | Match the previous attempt, boot and full policy |
+| Granted but undelivered before a bound Box exited | Preserve the installed route and UDP relay record, then save the abort receipt | Verify exit, the exact predecessor and the stored policy. A retry must match the receipt |
 | Granted and installed | Stop the matching Box and restore its previous binding and policy | Verify the stop receipt for the exact attempt and predecessor |
 
 If the stop receipt is lost, the Runtime can confirm the same abort again.
@@ -714,6 +715,10 @@ Each fresh proxy allocation records its owner with the disk so cleanup can recov
 Recovery requires the same Box, Runner, boot and attempt, a configured disk and no running process.
 
 An exit report alone cannot release a binding. The assigned Runner verifies the stopped or failed boot before the API accepts the exit.
+
+If the Runner misses the API's boot acknowledgement, it confirms that boot in the journal before returning the exit receipt.
+This also applies when an aborted update provides the only proof of exit.
+The next start can then claim the same disk with a new boot identity.
 
 If a restart grant never arrives, the Runner can prove that the previous boot is still stopped.
 For an imported disk, the native ID and restore key must both match.

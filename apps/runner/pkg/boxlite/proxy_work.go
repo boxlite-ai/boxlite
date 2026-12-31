@@ -127,6 +127,16 @@ func (t ProxyTicket) validate(cmd ProxyCommand) (checkpoint.ProxyBoot, error) {
 	return checkpoint.ProxyBoot{Box: t.Box, Runner: t.Runner, Attempt: t.Attempt, Epoch: owner.Gate.Epoch}, nil
 }
 
+func (cmd ProxyCommand) confirmBoot(lease *checkpoint.TargetLease, boot checkpoint.ProxyBoot) error {
+	var installed proxyOwner
+	if json.Unmarshal(cmd.Owner, &installed) != nil {
+		return checkpoint.ErrProxyOwner
+	}
+	// A later route update has its own attempt but retains the boot generation.
+	boot.Attempt = installed.Gate.Generation
+	return lease.ConfirmInstalledBoot(boot)
+}
+
 func (c *Client) RunProxy(ctx context.Context, t ProxyTicket, raw json.RawMessage, create *dto.CreateBoxDTO, metadata map[string]string) (json.RawMessage, error) {
 	var cmd ProxyCommand
 	if json.Unmarshal(raw, &cmd) != nil {
@@ -168,13 +178,7 @@ func (c *Client) RunProxy(ctx context.Context, t ProxyTicket, raw json.RawMessag
 	}
 	owner.Native = bx.ID()
 	if cmd.Operation == "stop" || cmd.Operation == "apply" {
-		var installed proxyOwner
-		if json.Unmarshal(cmd.Owner, &installed) != nil {
-			return nil, checkpoint.ErrProxyOwner
-		}
-		boot := owner
-		boot.Attempt = installed.Gate.Generation
-		if err = lease.ConfirmInstalledBoot(boot); err != nil {
+		if err = cmd.confirmBoot(lease, owner); err != nil {
 			return nil, err
 		}
 	}
@@ -192,6 +196,11 @@ func (c *Client) RunProxy(ctx context.Context, t ProxyTicket, raw json.RawMessag
 			// The grant never reached this boot. The primary verifies the
 			// complete live predecessor, including rules and relay identity.
 			return proof, nil
+		}
+		// A stopped abort can be the only proof of exit when the update
+		// never arrived. The next boot still needs the original claim settled.
+		if err = cmd.confirmBoot(lease, owner); err != nil {
+			return nil, err
 		}
 		c.evictBox(t.Box, bx)
 		return json.Marshal(map[string]any{"box_id": t.Box, "owner": cmd.Owner, "outcome": "aborted",
@@ -215,11 +224,14 @@ func (c *Client) RunProxy(ctx context.Context, t ProxyTicket, raw json.RawMessag
 		if _, err = bx.RunnerProxy(ctx, raw); err != nil {
 			return nil, err
 		}
-		c.evictBox(t.Box, bx)
 		outcome := "stopped"
 		if cmd.Operation == "verify_exit" {
+			if err = cmd.confirmBoot(lease, owner); err != nil {
+				return nil, err
+			}
 			outcome = "exited"
 		}
+		c.evictBox(t.Box, bx)
 		return json.Marshal(map[string]any{"box_id": t.Box, "owner": cmd.Owner, "outcome": outcome})
 	case "inspect", "apply", "gate":
 	default:
