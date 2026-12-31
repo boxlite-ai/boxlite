@@ -53,6 +53,11 @@ cargo clippy --all-targets
 cargo build --release  # prefer release for real load (tool-side latency pollutes measurements)
 ```
 
+CI covers this crate too: a change under `benchmark/` selects the Test
+workflow's Rust suite (which runs `cargo test` here) and the Lint workflow's
+Rust jobs (which format- and clippy-check it through `make fmt:check:rust` /
+`make clippy`).
+
 ## Suites (cases)
 
 Cases land incrementally: this PR ships the framework plus the implemented
