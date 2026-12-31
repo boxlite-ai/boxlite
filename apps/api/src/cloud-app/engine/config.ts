@@ -16,4 +16,6 @@ export interface Config {
   chromiumPath?: string
   oauth?: Partial<Record<string, { clientId: string; clientSecret: string }>>
   smtpDevSink?: string
+  /** Shared secret with the proxy (`proxy.apiKey`); signs the public host for the Box tunnel hop. */
+  proxyApiKey?: string
 }

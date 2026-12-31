@@ -4,7 +4,9 @@ import { balanceError } from '../billing'
 import type { AppRow, EnvRow } from '../db'
 import type { Ctx } from '../ctx'
 import { forwardHeaders } from '../supervisor'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { badGatewayPage, notDeployedPage, notRunningPage, startingPage, timeoutPage } from './pages'
+import { PUBLIC_HOST_HEADER, publicHostProof } from './public-host'
 
 /**
  * Forwarding one request to the env's supervisor gateway through the Box tunnel, waking a stopped
@@ -68,6 +70,7 @@ export function isPlatformHeader(key: string): boolean {
     key === 'x-boxlite-gateway' ||
     key === 'x-boxlite-control' ||
     key === 'x-boxlite-identity' ||
+    key === PUBLIC_HOST_HEADER ||
     key.startsWith('x-boxlite-user-') ||
     key.startsWith('x-forwarded-')
   )
@@ -87,12 +90,22 @@ export function appCookies(header: string): string | null {
 
 // ---- forwarding ----------------------------------------------------------------------
 
-function insufficientBalanceResponse(): Response {
+export function insufficientBalanceResponse(): Response {
   const error = balanceError()
   return Response.json(error.toBody(), {
     status: error.status,
     headers: { 'X-BoxLite-Error-Code': error.code },
   })
+}
+
+/** Wakes a Box the status cache or the tunnel reports stopped; null once it is starting and the request may go on. */
+async function wakeStopped(ctx: Ctx, app: AppRow, env: EnvRow, req: ForwardRequest): Promise<Response | null> {
+  if (billingAdmission.isBlocked(app.org_id)) return insufficientBalanceResponse()
+  const outcome = await ctx.resources.wake(env.active_box_id)
+  if (outcome === 'insufficient_balance') return insufficientBalanceResponse()
+  // A wake that failed at once is told now; the next request after 30 s tries again.
+  if (outcome === 'failed') return notRunningPage(ctx, app, env, 'wake_failed', req.headers)
+  return null
 }
 
 export interface ForwardRequest {
@@ -109,6 +122,8 @@ export interface ForwardRequest {
   identity?: Record<string, string>
   /** How long the app may take to start answering (response headers); default RESPONSE_TIMEOUT_MS. */
   timeoutMs?: number
+  /** How long a bodyless request that just woke the app retries while its port opens; default READY_WINDOW_MS. */
+  readyMs?: number
 }
 
 /**
@@ -117,11 +132,15 @@ export interface ForwardRequest {
  */
 const RESPONSE_TIMEOUT_MS = 100_000
 
+/** A request that woke the app waits this long for its port, so the usual cold start answers with the app itself. */
+const READY_WINDOW_MS = 4_000
+const READY_RETRY_MS = 400
+
 const STARTUP_BODY_LIMIT = 4096
 const STARTUP_PROBE_MS = 250
 
-// Inspect only complete, small proxy errors. The original stream still belongs to the caller.
-async function startupCode(res: Response): Promise<unknown> {
+/** Inspect only complete, small proxy errors. The original stream still belongs to the caller. */
+export async function startupCode(res: Response): Promise<unknown> {
   if (Number(res.headers.get('content-length')) > STARTUP_BODY_LIMIT) return undefined
   const reader = res.clone().body?.getReader()
   if (!reader) return undefined
@@ -162,6 +181,21 @@ async function startupCode(res: Response): Promise<unknown> {
   }
 }
 
+/** What the tunnel's own status says: the Box stopped, the app's port not open yet (only its trusted marker says so), or nothing. */
+export async function startupSignal(
+  res: Response,
+  status: string,
+): Promise<'stopped' | 'port_closed' | 'unreachable' | 'none'> {
+  if (res.status === 409 && res.headers.get('X-BoxLite-Error-Code') === 'stopped') return 'stopped'
+  if (res.status !== 502 && res.status !== 503 && res.status !== 504) return 'none'
+  const code = res.status === 503 ? await startupCode(res) : undefined
+  if (code === 'BOX_STOPPED') return 'stopped'
+  if (code === 'box_starting' || code === 'BOX_STARTING') return 'port_closed'
+  // An application's own 503 is its answer, not a startup page.
+  if (res.status === 503 || status === 'running') return 'none'
+  return 'unreachable'
+}
+
 /**
  * Sends one request to the env's supervisor gateway through the Box tunnel. Also used by the
  * scheduler and the CLI probe, so they wake a sleeping Box the same way a visitor does.
@@ -171,23 +205,26 @@ export async function forward(ctx: Ctx, app: AppRow, env: EnvRow, req: ForwardRe
     return notDeployedPage(ctx, app, env, req.headers)
   }
   if (billingAdmission.isBlocked(app.org_id)) return insufficientBalanceResponse()
+  const boxId = env.active_box_id
   let status = 'unknown'
   try {
-    status = await ctx.resources.boxStatus(env.active_box_id)
+    status = await ctx.resources.boxStatus(boxId)
   } catch (err) {
-    console.error(`[proxy] box status ${env.active_box_id}: ${(err as Error).message}`)
+    console.error(`[proxy] box status ${boxId}: ${(err as Error).message}`)
   }
   // Neither waits for anything: say so, instead of a "Starting…" page that never ends.
   if (status === 'missing') return notRunningPage(ctx, app, env, 'box_missing', req.headers)
-  if (status === 'stopped') {
-    if (ctx.resources.wakeFailure(env.active_box_id)) return notRunningPage(ctx, app, env, 'wake_failed', req.headers)
-    if (billingAdmission.isBlocked(app.org_id)) return insufficientBalanceResponse()
-    if (await ctx.resources.wake(env.active_box_id)) return insufficientBalanceResponse()
-    return startingPage(app, env, req.headers)
+  const woken = status === 'stopped'
+  const safe = req.method === 'GET' || req.method === 'HEAD'
+  if (woken) {
+    const answer = await wakeStopped(ctx, app, env, req)
+    if (answer) return answer
+    if (!safe) return startingPage(app, env, req.headers)
   }
 
   const appUrl = await ctx.resources.appUrl(app.name, env.name)
   const origin = new URL(appUrl)
+  const publicHost = req.publicHost ?? origin.host
   const headers = new Headers()
   req.headers.forEach((v, k) => {
     const key = k.toLowerCase()
@@ -202,64 +239,74 @@ export async function forward(ctx: Ctx, app: AppRow, env: EnvRow, req: ForwardRe
   for (const [k, v] of Object.entries((await ctx.tunnelHeaders?.(env.box_url)) ?? {})) headers.set(k, v)
   for (const [k, v] of Object.entries(forwardHeaders(env))) headers.set(k, v)
   for (const [k, v] of Object.entries(req.identity ?? {})) headers.set(k, v)
-  headers.set('x-forwarded-host', req.publicHost ?? origin.host)
+  headers.set('x-forwarded-host', publicHost)
   headers.set('x-forwarded-proto', req.publicProto ?? origin.protocol.replace(':', ''))
+  const proof = publicHostProof(publicHost, ctx.config?.proxyApiKey)
+  if (proof) headers.set(PUBLIC_HOST_HEADER, proof)
   const xff = req.headers.get('x-forwarded-for')
   if (req.clientIp) headers.set('x-forwarded-for', xff ? `${xff}, ${req.clientIp}` : req.clientIp)
   else if (xff) headers.set('x-forwarded-for', xff)
 
   const hasBody = req.method !== 'GET' && req.method !== 'HEAD' && req.body !== null
-  let res: Response
+  const windowMs = req.readyMs ?? READY_WINDOW_MS
+  let readyUntil = woken ? Date.now() + windowMs : 0
+  const mayRetry = () => safe && Date.now() < readyUntil
+  const stillBooting = async () => woken || (await ctx.resources.recentlyWoken(boxId))
   const deadline = new AbortController()
   const timeoutMs = req.timeoutMs ?? RESPONSE_TIMEOUT_MS
-  const timer = setTimeout(() => deadline.abort(), timeoutMs)
-  try {
+  for (;;) {
     if (billingAdmission.isBlocked(app.org_id)) return insufficientBalanceResponse()
-    res = await fetch(env.box_url + req.path, {
-      method: req.method,
-      headers,
-      body: hasBody ? req.body : undefined,
-      redirect: 'manual',
-      signal: deadline.signal,
-      // Node's fetch needs this to stream a request body.
-      ...(hasBody ? { duplex: 'half' } : {}),
-    } as RequestInit)
-  } catch (err) {
-    if (deadline.signal.aborted) {
-      return timeoutPage(ctx, app, env, Math.round(timeoutMs / 1000), req.headers)
+    const timer = setTimeout(() => deadline.abort(), timeoutMs)
+    let res: Response
+    try {
+      res = await fetch(env.box_url + req.path, {
+        method: req.method,
+        headers,
+        body: hasBody ? req.body : undefined,
+        redirect: 'manual',
+        signal: deadline.signal,
+        // Node's fetch needs this to stream a request body.
+        ...(hasBody ? { duplex: 'half' } : {}),
+      } as RequestInit)
+    } catch (err) {
+      if (deadline.signal.aborted) {
+        clearTimeout(timer)
+        return timeoutPage(ctx, app, env, Math.round(timeoutMs / 1000), req.headers)
+      }
+      clearTimeout(timer)
+      if (mayRetry()) {
+        await sleep(READY_RETRY_MS)
+        continue
+      }
+      if (await stillBooting()) return startingPage(app, env, req.headers)
+      return badGatewayPage(ctx, app, env, (err as Error).message, req.headers)
     }
-    if (ctx.resources.recentlyWoken(env.active_box_id) || status !== 'running')
-      return startingPage(app, env, req.headers)
-    return badGatewayPage(ctx, app, env, (err as Error).message, req.headers)
-  } finally {
     clearTimeout(timer)
-  }
-
-  const stopped = res.status === 409 && res.headers.get('X-BoxLite-Error-Code') === 'stopped'
-  if (stopped || res.status === 502 || res.status === 503 || res.status === 504) {
-    const code = res.status === 503 ? await startupCode(res) : undefined
-    if (stopped || code === 'BOX_STOPPED') {
-      await res.body?.cancel().catch(() => undefined)
-      if (billingAdmission.isBlocked(app.org_id)) return insufficientBalanceResponse()
-      if (await ctx.resources.wake(env.active_box_id)) return insufficientBalanceResponse()
-      return startingPage(app, env, req.headers)
+    const signal = await startupSignal(res, status)
+    if (signal === 'none')
+      return new Response(req.method === 'HEAD' ? null : res.body, {
+        status: res.status,
+        statusText: res.statusText,
+        headers: responseHeaders(res, env.box_url, appUrl),
+      })
+    await res.body?.cancel().catch(() => undefined)
+    if (signal === 'stopped' && !readyUntil) {
+      const answer = await wakeStopped(ctx, app, env, req)
+      if (answer) return answer
+      readyUntil = Date.now() + windowMs
     }
-    if (
-      code === 'box_starting' ||
-      code === 'BOX_STARTING' ||
-      (res.status !== 503 && (ctx.resources.recentlyWoken(env.active_box_id) || status !== 'running'))
-    ) {
-      await res.body?.cancel().catch(() => undefined)
-      return startingPage(app, env, req.headers)
+    if (signal === 'port_closed') readyUntil ||= Date.now() + windowMs
+    if (mayRetry()) {
+      await sleep(READY_RETRY_MS)
+      continue
     }
+    if (signal !== 'unreachable' || (await stillBooting())) return startingPage(app, env, req.headers)
+    return badGatewayPage(ctx, app, env, `${res.status} ${res.statusText}`, req.headers)
   }
-
-  return new Response(req.method === 'HEAD' ? null : res.body, {
-    status: res.status,
-    statusText: res.statusText,
-    headers: responseHeaders(res, env.box_url, appUrl),
-  })
 }
+
+/** The platform's own response markers: set by this CP only, never relayed from an application. */
+const FORGED_PLATFORM_HEADERS = new Set(['x-boxlite-starting', 'x-boxlite-error-code', 'x-boxlite-proxy-token'])
 
 function responseHeaders(res: Response, boxUrl: string, appUrl: string): Headers {
   const out = new Headers()
@@ -267,6 +314,7 @@ function responseHeaders(res: Response, boxUrl: string, appUrl: string): Headers
     const key = k.toLowerCase()
     // fetch() already decoded the body, so the upstream encoding/length no longer apply.
     if (HOP_BY_HOP.has(key) || key === 'content-encoding' || key === 'set-cookie') return
+    if (FORGED_PLATFORM_HEADERS.has(key)) return
     if (key === 'location') out.set('location', rewriteLocation(v, boxUrl, appUrl))
     else out.set(k, v)
   })
