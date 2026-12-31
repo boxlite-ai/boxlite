@@ -8,7 +8,6 @@ import type { ExecOptions, ExecResult, SyncExecResult } from "../lib/exec.js";
 const mocks = vi.hoisted(() => ({
   create: vi.fn<() => Promise<unknown>>(),
   exec: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
-  execSync: vi.fn<(...args: unknown[]) => Promise<SyncExecResult>>(),
 }));
 
 vi.mock("../lib/native.js", () => ({
@@ -67,18 +66,14 @@ describe("SimpleBox.exec with sync option", () => {
       stderr: async () => null,
       wait: async () => ({ exitCode: 0 }),
     });
-    mocks.create.mockResolvedValue({
-      exec: mocks.exec,
-      execSync: mocks.execSync,
-    });
-    mocks.execSync.mockResolvedValue(sampleSyncResult());
+    mocks.create.mockResolvedValue({ exec: mocks.exec });
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
-  test("default exec uses streaming and does not call execSync", async () => {
+  test("default exec uses streaming", async () => {
     const box = new SimpleBox({ image: "alpine:latest" });
     const res = await box.exec("echo", "hello", "world");
 
@@ -88,7 +83,7 @@ describe("SimpleBox.exec with sync option", () => {
       stderr: "",
     });
     expect(mocks.exec).toHaveBeenCalledTimes(1);
-    expect(mocks.execSync).not.toHaveBeenCalled();
+    expect(mocks.exec.mock.calls[0]).toHaveLength(7);
   });
 
   test("rejects maxOutputBytes without sync: true before creating box", async () => {
@@ -104,7 +99,6 @@ describe("SimpleBox.exec with sync option", () => {
     ).rejects.toThrow("maxOutputBytes requires sync: true");
     expect(mocks.create).not.toHaveBeenCalled();
     expect(mocks.exec).not.toHaveBeenCalled();
-    expect(mocks.execSync).not.toHaveBeenCalled();
   });
 
   test("array form with omitted env or sync: false uses streaming and snapshots args", async () => {
@@ -127,7 +121,7 @@ describe("SimpleBox.exec with sync option", () => {
     args.push("mutated");
     args[0] = "changed";
 
-    resolveCreate({ exec: mocks.exec, execSync: mocks.execSync });
+    resolveCreate({ exec: mocks.exec });
     await promise;
 
     expect(mocks.exec).toHaveBeenCalledWith(
@@ -139,7 +133,6 @@ describe("SimpleBox.exec with sync option", () => {
       5,
       "/tmp",
     );
-    expect(mocks.execSync).not.toHaveBeenCalled();
 
     // Array overload with omitted env & options also compiles and uses streaming.
     await box.exec("echo", ["two-arg"]);
@@ -165,19 +158,22 @@ describe("SimpleBox.exec with sync option", () => {
 
     const box = new SimpleBox({ image: "alpine:latest" });
     const args = ["snap"];
+    mocks.exec.mockResolvedValueOnce(sampleSyncResult());
     const promise = box.exec("echo", args, undefined, { sync: true });
     args[0] = "mutated";
 
-    resolveCreate({ exec: mocks.exec, execSync: mocks.execSync });
+    resolveCreate({ exec: mocks.exec });
     await promise;
 
-    expect(mocks.execSync).toHaveBeenCalledWith(
+    expect(mocks.exec).toHaveBeenCalledWith(
       "echo",
       ["snap"],
       undefined,
+      false,
       undefined,
       undefined,
       undefined,
+      true,
       undefined,
     );
   });
@@ -196,38 +192,42 @@ describe("SimpleBox.exec with sync option", () => {
       stdoutTruncated: true,
       errorMessage: "truncated",
     });
-    mocks.execSync.mockResolvedValueOnce(expected);
+    mocks.exec.mockResolvedValueOnce(expected);
 
     const res = await box.exec("sh", ["-c", "pwd"], { KEY: "VAL" }, opts);
 
     expect(res).toEqual(expected);
-    expect(mocks.execSync).toHaveBeenCalledWith(
+    expect(mocks.exec).toHaveBeenCalledExactlyOnceWith(
       "sh",
       ["-c", "pwd"],
       [["KEY", "VAL"]],
+      false,
       "1000:1000",
       12.5,
       "/workspace",
+      true,
       4096,
     );
-    expect(mocks.exec).not.toHaveBeenCalled();
   });
 
   test("forwards undefined env with ExecOptions and sync: true", async () => {
     const box = new SimpleBox({ image: "alpine:latest" });
+    mocks.exec.mockResolvedValueOnce(sampleSyncResult());
     await box.exec("pwd", [], undefined, {
       cwd: "/tmp",
       sync: true,
       maxOutputBytes: 2048,
     });
 
-    expect(mocks.execSync).toHaveBeenCalledWith(
+    expect(mocks.exec).toHaveBeenCalledWith(
       "pwd",
       [],
       undefined,
+      false,
       undefined,
       undefined,
       "/tmp",
+      true,
       2048,
     );
   });

@@ -31,7 +31,7 @@ function fixture() {
     execute,
   }
   const manager = {
-    query: jest.fn().mockResolvedValue(undefined),
+    query: jest.fn().mockResolvedValue([]),
     findOne: jest.fn().mockResolvedValue(box),
     createQueryBuilder: jest.fn(() => builder),
   }
@@ -52,6 +52,42 @@ function fixture() {
 }
 
 describe('outbound policy persistence', () => {
+  it.each([
+    ['enabled', 0],
+    ['enabled', 1],
+    ['disabled', 0],
+    ['disabled', 1],
+  ] as const)('checks Runtime clear space after %s (%i bytes over)', async (mode, over) => {
+    const { repository, box, execute } = fixture()
+    box.outboundAllowNet = Array(4092).fill('a.example.org')
+    const previous = { mode: 'enabled', allow_net: box.outboundAllowNet }
+    const clearSize = () => Buffer.byteLength(JSON.stringify({ ...previous, deny_net: [] }))
+    box.outboundAllowNet[0] += 'x'.repeat(65536 + over - clearSize())
+    expect(clearSize()).toBe(65536 + over)
+    expect(Buffer.byteLength(JSON.stringify({ outbound: previous }))).toBeLessThanOrEqual(65536)
+    const apply = jest.fn().mockResolvedValue(undefined)
+    execute.mockRejectedValueOnce(new Error('save failed'))
+    const policy = { mode, allow_net: mode === 'enabled' ? ['allowed.example'] : [] }
+    const result = repository.replaceOutbound('box1', 'org1', policy, apply)
+    await expect(result).rejects.toThrow(over ? 'live policy is uncertain' : 'save failed')
+    expect(apply).toHaveBeenCalledTimes(over ? 1 : 2)
+    expect(box.outboundAllowNet).toEqual(previous.allow_net)
+    if (!over) expect(apply).toHaveBeenLastCalledWith(box, previous)
+  })
+
+  it.each(['enabled', 'disabled'] as const)('does not replay an oversized predecessor after %s', async (mode) => {
+    const { repository, box, execute } = fixture()
+    const installed = Array(18000).fill('api.example.com')
+    box.outboundAllowNet = installed
+    const apply = jest.fn().mockResolvedValue(undefined)
+    const policy = { mode, allow_net: mode === 'enabled' ? ['allowed.example'] : [] }
+    execute.mockRejectedValueOnce(new Error('save failed'))
+    await expect(repository.replaceOutbound('box1', 'org1', policy, apply)).rejects.toThrow('live policy is uncertain')
+    expect(apply).toHaveBeenCalledTimes(1)
+    expect(apply).toHaveBeenCalledWith(box, policy)
+    expect(box.outboundAllowNet).toEqual(installed)
+  })
+
   it('invalidates by identity alone when commit confirmation is lost', async () => {
     const { repository, manager, transaction, cache } = fixture()
     transaction.mockImplementationOnce(async (fn) => {
@@ -95,6 +131,23 @@ describe('outbound policy persistence', () => {
     ).rejects.toThrow('write failed')
     expect(apply).toHaveBeenCalledTimes(2)
     expect(apply.mock.calls[1][1]).toEqual({ mode: 'enabled', allow_net: ['old.example'], deny_net: [] })
+  })
+
+  it.each([false, true])('only replays a port grant with an explicit denial marker (marked=%s)', async (marked) => {
+    const { repository, box, execute } = fixture()
+    box.outboundAllowNet = ['api.example.com:8443']
+    if (marked) Object.assign(box, { outboundDenyNet: [] })
+    execute.mockRejectedValueOnce(new Error('write failed'))
+    const apply = jest.fn()
+    const policy = { mode: 'enabled' as const, allow_net: [], deny_net: ['example.org:443'] }
+    await expect(repository.replaceOutbound('box1', 'org1', policy, apply)).rejects.toThrow(
+      marked ? 'write failed' : 'uncertain',
+    )
+    expect(apply).toHaveBeenCalledTimes(marked ? 2 : 1)
+    expect(apply.mock.calls[0][1]).toEqual(policy)
+    if (marked) {
+      expect(apply.mock.calls[1][1]).toEqual({ mode: 'enabled', allow_net: ['api.example.com:8443'], deny_net: [] })
+    }
   })
 
   it('applies before persistence and clears an old list', async () => {

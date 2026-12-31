@@ -25,7 +25,7 @@ import { useCopyToClipboard } from '@/hooks/useCopyToClipboard'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { RoutePath } from '@/enums/RoutePath'
 import { getBoxDisplayName, getBoxPublicIdLabel, getBoxRouteId } from '@/lib/box-identity'
-import { isRecoverable, isStartable, isStoppable } from '@/lib/utils/box'
+import { isRecoverable, isStartable, isStoppable, outboundPolicyState } from '@/lib/utils/box'
 import type { BoxTableProps } from './types'
 import { useRefreshFocus } from './useRefreshFocus'
 
@@ -43,6 +43,13 @@ interface InspectorProps extends Pick<BoxTableProps, 'handleStart' | 'handleStop
   busy: boolean
   onMove: (delta: number) => void
   onClose: () => void
+}
+
+const outboundLabels = {
+  disabled: 'Outbound disabled',
+  unknown: 'Not available',
+  restricted: 'Restricted outbound',
+  empty: 'Enabled · No user rules',
 }
 
 export function BoxInspector({
@@ -124,6 +131,9 @@ export function BoxInspector({
             </a>
           </h2>
           <BoxStatusIndicator box={box} />
+          <span className="text-meta text-muted-foreground">
+            {outboundLabels[outboundPolicyState(box.network?.outbound)]}
+          </span>
         </div>
         <div className="box-id">
           <span>{name === id ? 'Box ID' : id}</span>

@@ -105,14 +105,14 @@ describe('cycleFacts', () => {
     expect(cycleFacts(plan, new Date('2026-09-20T12:00:00.000Z')).daysLeft).toBe(0)
   })
 
-  it('reads a null grant as unlimited — a negotiated deal, not zero quota', () => {
+  it('reads a null grant as unlimited credit', () => {
     const custom = { ...plan, includedQuotaCents: null, quotaRemainingCents: null }
     expect(cycleFacts(custom, now).unlimited).toBe(true)
   })
 
-  it('notes a cancellation with the date the quota survives to', () => {
+  it('shows how long credit stays usable after cancellation', () => {
     const facts = cycleFacts({ ...plan, status: 'canceled' }, now)
-    expect(facts.note).toBe('Canceled — quota stays usable until Sep 5, then pay-as-you-go from the wallet')
+    expect(facts.note).toBe('Canceled — credit stays usable until Sep 5, then pay-as-you-go from the wallet')
   })
 
   it('notes a queued downgrade with the roll date, cancellation taking precedence', () => {
@@ -128,14 +128,14 @@ describe('cycleFacts', () => {
   // simultaneously promise the queued downgrade happens at the same roll.
   it('lets a cancellation outrank the downgrade queued behind it', () => {
     expect(cycleFacts({ ...plan, pendingPlanId: 'starter', cancelAtPeriodEnd: true }, now, catalog).note).toBe(
-      'Ends Sep 5 — quota stays usable until the roll, then pay-as-you-go from the wallet',
+      'Ends Sep 5 — credit stays usable until the roll, then pay-as-you-go from the wallet',
     )
   })
 
   // New copy: this state used to produce no note at all.
   it('states a scheduled cancellation even with no downgrade queued behind it', () => {
     expect(cycleFacts({ ...plan, cancelAtPeriodEnd: true }, now, catalog).note).toBe(
-      'Ends Sep 5 — quota stays usable until the roll, then pay-as-you-go from the wallet',
+      'Ends Sep 5 — credit stays usable until the roll, then pay-as-you-go from the wallet',
     )
   })
 

@@ -24,6 +24,11 @@ name = "native_dind_worker"
 path = "tests/native_dind/worker.rs"
 required-features = ["native"]
 
+[[test]]
+name = "runtime_logs"
+path = "tests/runtime_logs.rs"
+required-features = ["runner-internal"]
+
 [features]
 default = ["embedded-runtime", "krunfw", "e2fsprogs", "bubblewrap"]
 gvproxy = ["dep:libgvproxy-sys"]                             # Shim-side libgvproxy CGO shared library

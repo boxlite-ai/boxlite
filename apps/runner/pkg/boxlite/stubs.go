@@ -21,8 +21,12 @@ func (c *Client) RecoverBox(ctx context.Context, boxId string, recoverDto dto.Re
 	// Check before Destroy: a request that cannot be recreated must not cost
 	// the box it was meant to recover.
 	createDto := recoverCreateDto(boxId, recoverDto)
-	if _, err := dto.CPUAllocation(createDto.CpuQuota); err != nil {
+	cores, err := dto.CPUAllocation(createDto.CpuQuota)
+	if err != nil {
 		return errdefs.ErrInvalidArgument.WithMessage(err.Error())
+	}
+	if cores > 255 {
+		return errdefs.ErrInvalidArgument.WithMessage("cpuQuota must be at most 255 cores")
 	}
 	if _, err := dto.MemoryMiB(createDto.MemoryQuota); err != nil {
 		return errdefs.ErrInvalidArgument.WithMessage(err.Error())

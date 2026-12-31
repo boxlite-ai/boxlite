@@ -19,7 +19,7 @@ use crate::error::{BoxliteErrorCode, FFIError, null_pointer_error, write_error};
 use crate::event_queue::{
     CBoxRunnerLogsBatchCb, CBoxRunnerLogsConfigureCb, OwnedFfiPtr, RuntimeEvent, push_event,
 };
-use processor::{LogProcessor, RunnerLogBatch, RunnerLogConfig, now_unix_ms};
+use processor::{LogProcessor, RunnerLogBatch, RunnerLogConfig, now_unix_ns};
 
 /// Bounded batch channel between the Rust consumer task and Go pull loop.
 const BATCH_CHANNEL_CAPACITY: usize = 8;
@@ -67,10 +67,10 @@ fn spawn_consumer(
                 biased;
                 item = logs.recv() => {
                     let now = Instant::now();
-                    let now_ms = now_unix_ms();
+                    let now_ns = now_unix_ns();
                     match item {
                         Some(ev) => {
-                            processor.handle_item(ev, now, now_ms);
+                            processor.handle_item(ev, now, now_ns);
                             while processor.should_flush_batch(now) {
                                 let Some(batch) = processor.take_batch() else {
                                     break;
@@ -86,7 +86,7 @@ fn spawn_consumer(
                             }
                         }
                         None => {
-                            processor.finish(now, now_ms);
+                            processor.finish(now, now_ns);
                             while let Some(batch) = processor.take_batch() {
                                 if tx.send(batch).await.is_err() {
                                     return;

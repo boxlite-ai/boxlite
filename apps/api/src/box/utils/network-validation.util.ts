@@ -5,8 +5,6 @@
  */
 import { isIPv4, isIPv6 } from 'net'
 
-export const MAX_NETWORK_ALLOW_LIST_ENTRIES = 10
-const MAX_EXTENDED_RULES = 64
 export const DISABLED_OUTBOUND_RULES_ERROR = 'disabled outbound cannot include allow_net'
 
 // Field validators handle types and rule syntax; this checks their combination.
@@ -20,15 +18,10 @@ const HOSTNAME_LABEL_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/
 /**
  * Validates network allow list entries accepted by the Box API/core contract:
  * IPs, CIDRs, exact and wildcard names with optional destination ports.
- * Count before normalizing so repeated entries cannot evade the limit.
  */
 export function validateNetworkAllowList(allowNet: string[]): void {
-  if (allowNet.length > MAX_EXTENDED_RULES) {
-    throw new Error(`Network allow list cannot contain more than ${MAX_EXTENDED_RULES} networks`)
-  }
-
   for (const network of allowNet) {
-    if (!isValidOutboundRule(network)) {
+    if (!isValidNetworkAllowEntry(network)) {
       throw new Error(
         `Invalid network allow list entry: "${network}". Expected an IP, CIDR or hostname with an optional port`,
       )
@@ -36,12 +29,7 @@ export function validateNetworkAllowList(allowNet: string[]): void {
   }
 }
 
-// The public DTO accepts only hostnames and IPv4 rules.
 export function isValidNetworkAllowEntry(entry: string): boolean {
-  return !entry.includes(':') && isValidOutboundRule(entry)
-}
-
-function isValidOutboundRule(entry: string): boolean {
   const network = entry.trim()
   if (validAddress(network)) return true
   const split = network.lastIndexOf(':')

@@ -410,7 +410,7 @@ Configuration options for creating a box.
 **Parameters:**
 
 - `image: str` - OCI image URI (default: `"python:slim"`)
-- `cpus: float` - CPU allocation (default: 1, range: 0.125–16, step: 0.001); fractions require a Linux execution host
+- `cpus: float` - CPU allocation (default: 1, minimum: 0.125, step: 0.001); fractions require a Linux execution host
 - `memory_mib: int` - Memory in MiB (default: 512, range: 128-65536)
 - `disk_size_gb: int | None` - Container disk size in GB, never smaller than the image (default: None, the image size)
 - `working_dir: str | None` - Defaults to `None`, which uses the image's `WORKDIR` or `/` if the image specifies none.
@@ -454,7 +454,11 @@ open. A host matched by a configured `Secret` is additionally reachable on port
 connection is dialed by name, and under a non-empty `allow_net` an answer in a
 private, loopback or CGNAT range is refused unless an IP or CIDR rule covers it.
 
-`mode="disabled"` removes the guest network interface entirely.
+Set `OutboundNetworkSpec(deny_net=["api.example.org:443"])` to deny a destination even when an allow rule or secret grants it.
+Pass `deny_net=[]` to clear denials explicitly.
+Read the saved list from `(await box.info()).network.outbound.deny_net`.
+
+Creating a Box with `mode="disabled"` omits the network interface. Disabling a running Box suspends the existing interface.
 
 **Example:**
 
@@ -514,8 +518,8 @@ Handle to a running or stopped box.
 - `exec(command, args=None, env=None, tty=False, user=None, timeout_secs=None, cwd=None) -> Execution`
   Execute a command in the box (async); `args` is a list
 
-- `exec_sync(command, args=None, env=None, user=None, timeout_secs=None, cwd=None, max_output_bytes=None) -> SyncExecResult`
-  Execute a non-interactive command synchronously and return bounded output (async).
+- `exec(..., sync=True, max_output_bytes=None) -> SyncExecResult`
+  Wait for a non-interactive command and return bounded output (async). `tty` must be `False`.
   - `timeout_secs`: Execution timeout in seconds (`0.1..=300.0`, default: `30.0`)
   - `max_output_bytes`: Per-stream capture limit in bytes (`1024..=10485760`, default: `1048576`)
   - Returns `SyncExecResult(exit_code, stdout, stderr, stdout_truncated, stderr_truncated, error_message)`
@@ -658,7 +662,7 @@ Context manager for basic execution with automatic cleanup.
   - `cwd`: Working directory inside the container
   - `sync`: If `True`, use the synchronous non-interactive fast path (default: `False`)
   - `max_output_bytes`: Per-stream capture limit in bytes when `sync=True` (`1024..=10485760`, default: `1048576`; raises `ValueError` if set when `sync=False`)
-  - Low-level bounded synchronous execution is also available via `Box.exec_sync(...)` and `SyncBox.exec_sync(...)`
+  - Low-level bounded synchronous execution is also available via `sync=True` on `Box.exec(...)` and `SyncBox.exec(...)`
 
 **Example:**
 

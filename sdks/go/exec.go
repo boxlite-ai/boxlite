@@ -661,7 +661,7 @@ func (c *Cmd) Exec(ctx context.Context) (*ExecResult, error) {
 		return nil, errBoxClosed
 	}
 	if c.Sync {
-		res, err := c.box.execSync(ctx, c.Path, c.Args, &syncExecConfig{
+		res, err := c.box.runSync(ctx, c.Path, c.Args, &syncExecConfig{
 			Env:            c.Env,
 			WorkingDir:     c.Dir,
 			User:           c.User,

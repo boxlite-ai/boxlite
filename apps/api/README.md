@@ -467,7 +467,8 @@ sign-ins in single-member organizations. OpenCode Go keys work in teams only as 
 | `POST /agent-keys` | Send `label`, `scope` (`personal` or `organization`), `provider`, `key`, optional `fields`, `is_default` and `allowed_models` (provider IDs). Returns `id`. Include the ID to reconnect the same account |
 | `POST /agent-keys/{id}/test` | Refresh the provider's model list |
 | `DELETE /agent-keys/{id}` | End every Box grant containing this key. To change the endpoint or model policy, remove the key and create a new one |
-| `GET /agent-keys/boxes/{boxId}` | Read the current payer, switch status and reported request limits for a Box you started |
+| `GET /agent-keys/boxes/{boxId}` | Read the payer, status, reported limits and any eligible next payer for a Box you started |
+| `POST /agent-keys/boxes/{boxId}/switch` | Confirm the next payer for the whole Box with `{"revision":"…"}`. Only the winning confirmation returns 204 |
 
 Pass the named key's `credential_id` to [agent starts](#agent-starts). Switching is off unless you
 include `fallback_ids`, an ordered list of up to four additional API key IDs.
@@ -484,8 +485,16 @@ may finish and incur a charge.
 
 A complete JSON `402` or `429` refusal with `error.code` equal to
 `insufficient_quota`, `quota_exhausted` or `credits_exhausted` can advance one step.
+For OpenAI, a `429` with [`credit_balance_exhausted`](https://developers.openai.com/api/docs/guides/error-codes/)
+also qualifies. With switching off, the original refusal reaches the agent and the payer shows `quota`.
 Simultaneous refusals on A each retry their own inference on B after rechecking access.
-Throttles, network errors and partial streams never trigger a switch.
+Throttles, spending caps, network errors and streams never trigger an automatic switch.
+
+An OpenAI Responses stream can start with HTTP 200 and end in a failed turn.
+The relay checks complete, uncompressed events up to 64 KiB for the four quota codes above.
+It reads `code` or `error.code` on an `error` event and `response.error.code` on `response.failed`.
+Even if both events arrive, the relay records quota once and forwards the original bytes without replay.
+A new request with a successful `response.completed` can clear the warning. Headers alone cannot.
 
 ```text
 Request 1   A refuses → advance A to B → authorize B → retry request 1
@@ -494,8 +503,40 @@ Late reply  A accepts earlier request → keep the newer refusal and its reset
 Revocation  remove B  → grant deleted → deny further requests
 ```
 
-After a partial reply, check the files and continue in the same conversation. If the last key runs out,
-wait for the reported reset when available, then send a follow-up. A rejected key needs reconnection.
+#### Switch after a quota report
+
+The signed-in launcher can wait for reset or choose **Switch and continue**.
+Switching changes the payer for the whole Box without making a model request.
+Check any partial edits before sending a new message in the same conversation.
+
+For a started Box with a recorded quota refusal and an eligible next key, the read includes
+`next.label`, `next.scope` and an opaque `next.revision`. Send only that revision to confirm.
+
+After a lost reply or a 409, read the current payer again. A later refusal, a changed connection
+or another switch invalidates the previous choice. A rejected key needs reconnection.
+
+Switching, reconnection and removal lock keys before updating grants.
+Launch, confirmation and default changes lock multiple keys in ID order, even when the launcher's payer order differs.
+The relay still follows the launcher's order.
+
+The conditional update checks the refusal version so two confirmations
+cannot skip a key. The relay checks access again before spending.
+
+```text
+Time   Tab 1                       Tab 2                       Box
+  1    Reads A → B                 Reads A → B                 A at quota
+  2    Confirms B                  Confirms B                  A at quota
+  3    Update wins, receives 204   Waits for the grant         B active
+  4                                Stale update, receives 409  B active
+  5    Sends a new message         Reads current payer B       Relay checks B
+```
+
+When B is the default and the launcher reconnects A as the new default, both operations need A and B.
+
+| First lock holder | While the other operation waits | After commit |
+| --- | --- | --- |
+| Reconnection | Replaces A and changes the default | Confirmation sees the new generation and returns 409 |
+| Confirmation | Advances the payer to B | Reconnecting A changes the default for future starts. B keeps paying for this Box |
 
 Before rollback, stop new starts, drain Boxes using named keys and verify `agent_key_grant` is empty.
 Keep `agent_key` and the encryption keys for re-upgrade.
@@ -605,7 +646,28 @@ Who can do what:
 - Managed sessions stop after 30 minutes without activity. A message wakes them. Terminal sessions use the eight-hour idle window below.
 - **Analytics:** the job's calls have `client.source` `dashboard`, not `mcp`.
 
-When something goes wrong:
+#### Repeated shell calls in Anthropic-compatible Messages
+
+New OpenCode Boxes using an `anthropic-compatible` account or named key run a shell command at most once per uninterrupted
+assistant reply. A managed plugin compares the exact command, supplied working directory, background mode and effective timeout.
+Each repeated call gets its own tool error, even if the first call is still running or fails.
+
+For example, `printf X >> marker`, `pwd`, then the same append in one reply adds one `X`.
+This applies to reads too. To repeat a command intentionally, use a loop or ask again in a later reply.
+
+The plugin keeps its reservations in memory. If OpenCode restarts during a reply, recovery can repeat an interrupted command.
+
+#### Models of a running agent
+
+The agent page can switch the model between turns. [`BoxModels`](src/agent-model/box-models.service.ts) decides what it may choose:
+
+- **At the start:** the settings of an OpenCode agent list every model of the account, each with the request format it needs. OpenCode already knows OpenAI's own models. A named key lists its one model.
+- **Reading the list:** the API asks the account and the agent, and offers what both know. Codex also runs models that it does not list; those come without effort levels.
+- **Named keys:** a message that names another model than the key's gets `409`, and the Runner never sees it. Neither does it see a message that is not sent as `application/json`, which gets `400`.
+- **Account unreadable:** the read fails, and the page then shows no picker.
+- **OpenCode agents started earlier** have only their first model in their settings. When the account's other models are missing there, the page shows no picker.
+
+#### Failed and repeated starts
 
 - **Failure:** the response carries `error`, and the job deletes its Box.
 - **Interruption:** the row is refreshed every 15 seconds. After two minutes of silence, `cleanUp` ends the start.
@@ -1540,7 +1602,7 @@ result.
 REST creation persists the Box before starting its 30-second wait for `STARTED`.
 If a REST wait is still pending after 2 seconds, it checks PostgreSQL directly.
 At the notification deadline, the shared waiter stops listening for that request
-and uses the existing organization-scoped Box lookup. This lookup uses the
+and uses the existing organization-scoped Box lookup. Admitted lookups use the
 normal query cache and shared PostgreSQL pool. REST gives the lookup and response
 enrichment 2 seconds to finish before returning HTTP 408.
 
@@ -1569,6 +1631,61 @@ initialization. `SKIP_CONNECTIONS=true` skips starting the subscriber at boot.
 The shared subscriber probes Redis every 5 seconds. A probe with no
 reply within 1 second closes that connection. The client then reconnects and
 subscribes again so new Box notifications reach active waiters.
+
+### Speculative creation and startup failure
+
+The create waiter and its failure diagnostic read the exact Box ID and
+organization from PostgreSQL while admission is pending. Public reads still
+require admission. A cancellation can race a startup failure, so the API
+allows up to two seconds to retrieve the saved error before falling back.
+
+```mermaid
+sequenceDiagram
+    participant C as Caller
+    participant A as API
+    participant D as Database
+    participant R as Runner
+    A->>D: Create pending Box for organization
+    par Admission
+        A->>D: Finalize or reject admission
+    and Startup
+        A->>R: Start Box
+        A->>D: Wait by exact tenant and ID
+    end
+    alt Startup fails first
+        A->>A: Cancel pending admission
+        A-->>C: Report startup failure
+    else Admission conflict or cancellation
+        A->>D: Read recorded error within two seconds
+        A-->>C: Use recorded failure or original fallback
+    else Genuine commercial rejection
+        A-->>C: Preserve rejection
+    else Both succeed
+        A-->>C: Hand off admitted Box
+    end
+```
+
+A detail lookup by name reads fresh data so remote callers can verify an
+explicit denial list on reuse. A matching ID lookup can use the query cache.
+These checks describe the saved rules at the time of the read.
+
+### Extended startup attempts
+
+Deploy the API first and drain older extended jobs before updating Runners.
+Older APIs can acknowledge one attempt more than once and leave acknowledged
+jobs outside the expiry sweep. Resume extended traffic after both sides support
+the same protocol.
+
+The Runner consumes the dispatch marker once, while the attempt is fresh.
+A lost acknowledgement can prevent execution. The ten-minute expiry sweep
+rechecks ownership and age under lock and commits the Box and job changes
+together.
+
+After reassignment it fails only the expired job and leaves the
+successor's Box and reservation intact.
+
+See [Runner recovery and shutdown](../runner/README.md#extended-outbound-startup-and-shutdown)
+for retry guidance.
 
 ## Create hot path: pool retention, warmup, runner-only auth, and create snapshots
 
@@ -3491,12 +3608,14 @@ job ID and starts background processing before returning 202. Other eligible
 work, including checkpoint recovery, uses `PENDING` insertion, Redis notification
 and long polling.
 
-The direct POST is not retried by the API. A rejection the runner itself answered — a
-status other than 202, 404, 502, 503, and 504 — marks the job FAILED under the same
-transactional transition guard as completion handling, which frees the box's incomplete-job
-slot at once so the create can be retried; the Box error state is written exactly once, by
-the sync loop's catch, and the error that reaches the tenant-visible box error reason
-carries neither internal identifiers nor the raw AxiosError. If persisting the FAILED row
+The API sends the direct POST once. A Runner response outside 202, 404, 502, 503 and 504
+marks the job FAILED under the same transaction guard as completion.
+This frees the Box's incomplete-job slot for a retry.
+
+The sync loop writes the Box error state once. The tenant sees neither internal
+identifiers nor the raw AxiosError.
+
+If persisting the FAILED row
 itself fails, the job stays
 `IN_PROGRESS` and the create call resolves, leaving convergence to the callback or the
 stale-job sweep. A failure that provably left no intake behind — a connection that was
@@ -3520,8 +3639,17 @@ Extended creates retain the flag after a direct 202 or ambiguous delivery.
 A polled extended create or start also sets the flag on claim. The Runner
 must acknowledge execution before the API clears it.
 
-The recovery listing excludes extended work for callers without
-`extended-outbound`. Unacknowledged startups expire through the sweep.
+The recovery listing and job detail route check the calling worker's
+capabilities. Extended jobs require `extended-outbound`. Applying a native
+IPv6 rule also requires current dual-stack support, while exporting a source
+archive only preserves the policy.
+
+Workers declaring capabilities must include `checkpoint-migration` for
+migration jobs. Older workers that omit the declaration can still retrieve
+ordinary jobs. Unacknowledged startups expire through the sweep.
+
+A restarted Runner fails an acknowledged attempt if it cannot confirm the
+outcome. See [Extended startup attempts](#extended-startup-attempts).
 
 The replay listing only
 excludes flagged rows once every API instance runs this version. During a rolling
@@ -3529,6 +3657,7 @@ deploy, an older API instance still lists direct-dispatched rows to a Runner tha
 restarts, so a row whose dispatch has not resolved can re-enter the restarted
 runner's replay. Deploy all API instances first, then roll the Runner restarts, so
 every replay runs against the filtered view.
+
 Turning the switch off affects only new jobs. The job completes through the same
 callback as polled work, so completion handling and recovery are unchanged.
 
@@ -4047,10 +4176,38 @@ transaction validates scope and allocation records without borrowing a leader le
 broken references or provider failures return errors rather than a zero/unlimited guess.
 Owner writes retain the existing PATCH settings endpoint and authority checks.
 
-The list drives from the hosted CI ledger's per-Box records through the namespace
-primary-key range, so one read touches only that organization's CI Boxes. One
-statement returns the page and the exact total together. A page past the end
-counts the same small set once instead.
+The list probes the [partial index](src/migrations/README.md#hosted-ci-runner-inventory)
+separately for the requested BoxLite organization and for untagged markers in the
+hosted namespace. Historical rows skew the table-wide null fraction.
+
+Ordering the null branch by `active_scope_organization` lets PostgreSQL seek that
+group directly. Every null ties, so `WITH TIES` keeps all untagged markers until
+the [Listener fills them](../libs/ci-listener/README.md#conditional-admission-writes).
+
+The read-only list verifies each candidate's original scope
+before reading the worker range through the `(namespace, record_key)` primary key.
+The fixed `active-worker/%` prefix helps PostgreSQL estimate the number of workers.
+The lower and upper bounds select only workers in the verified scope.
+
+The query keeps each worker range tied to its scope and looks up each distinct
+ledger Box ID by primary key. This avoids scanning unrelated Boxes when other
+organizations have many active workers.
+
+```text
+active-scope/<scope> (organization or NULL) → scope/<scope> → check original organization
+  → active-worker/<scope>/<worker> → box-native/<worker> → check scope
+  → Box by original ID → check current organization and state → filter and page
+```
+
+The Box and its ledger entry commit together, so the list can show the Box
+before the worker journal records its ID. A reservation alone has no row.
+
+The page query returns the exact total. A page past the end counts the same
+active candidates again. Historical ledger entries remain available for recovery.
+
+Before rollout, compare visible Box IDs from the full ledger and the active
+memberships in the same snapshot for each organization. Investigate any ID
+missing from either set and repeat the check before deploying.
 
 `PATCH /api/v1/{organization-prefix}/ci/connections/{bindingId}` accepts only
 `{ "allow_private_repositories": boolean }`, with the same owner and Box write/delete
@@ -4126,18 +4283,18 @@ promised. Deployment and dev data reset remain operator actions.
      'AddCiListenerState1793700000000',
      'AddCiWebConnect1793786400000',
      'AddCiAccountSelection1793894400000',
-     'AddCiWebTarget1794000000000'
+     'AddCiWebTarget1794000000000',
+     'AddCiActiveScopeOrganizationIndex1798620000000',
+     'AddCiActiveScopeOrganizationIndex1798621000000'
    );
    COMMIT;
    ```
 
 3. Before starting the new API, run the complete
    [pre-deploy migration set](src/migrations/README.md#migration-scripts) with the same `DB_*` settings.
-   The five entries above restore the connection tables, Listener journal, web OAuth
-   fields, account-selection state and web target, respectively.
-   Other tables and migration records remain intact; retained CI history would
-   incorrectly make these migrations appear already applied.
-   Match exact names, since unrelated migrations can share a timestamp.
+   These entries restore the connection tables, Listener journal, web OAuth
+   fields, account selection, web target and active-scope index.
+   Match exact names, including the dev expression-index migration, to preserve unrelated migrations with the same timestamp.
 4. For standalone state, move the cleaned old `CI_STATE_DIR` aside and start with
    an empty private state directory; PostgreSQL reset steps do not apply to SQLite.
 5. Restart the configured hosts and reconnect the GitHub installations.

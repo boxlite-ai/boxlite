@@ -3,15 +3,19 @@
 
 use std::{collections::HashSet, io};
 
-use boxlite_hypervisor::{X86VcpuState, X86VmState};
+use boxlite_hypervisor::{
+    NESTED_STATE_FORMAT_SVM, NESTED_STATE_FORMAT_VMX, X86NestedState, X86VcpuState, X86VmState,
+    x86_vcpu_core_serde,
+};
 use serde::{Deserialize, Serialize};
 
-use super::image::{MAX_MACHINE_STATE_LEN, VERSION_V2, VERSION_V3, VERSION_V4};
+use super::image::{MAX_MACHINE_STATE_LEN, VERSION_V2, VERSION_V3, VERSION_V4, VERSION_V5};
 use crate::{
     Error, Result,
     bus::NamedDeviceSnapshot,
     config::MAX_VCPUS,
     hotplug::HotplugSnapshot,
+    lifecycle::Nesting,
     virtio::{fs::state::MAX_PAYLOAD_BYTES, mmio::MAX_MMIO_SNAPSHOT_PAYLOAD_LEN},
 };
 
@@ -37,12 +41,36 @@ pub(crate) struct MachineState {
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct VcpuRecord {
     pub(crate) id: u8,
+    #[serde(with = "x86_vcpu_core_serde")]
     pub(crate) state: X86VcpuState,
 }
 
 impl MachineState {
+    fn has_nested_state(&self) -> bool {
+        self.vcpus
+            .iter()
+            .any(|record| record.state.nested_state.is_some())
+    }
+
+    pub(crate) fn nesting(&self) -> Nesting {
+        match self
+            .vcpus
+            .first()
+            .and_then(|record| record.state.nested_state.as_ref())
+        {
+            Some(nested) => match nested.format() {
+                NESTED_STATE_FORMAT_VMX => Nesting::Vmx,
+                NESTED_STATE_FORMAT_SVM => Nesting::Svm,
+                _ => unreachable!("validated X86NestedState format"),
+            },
+            None => Nesting::Disabled,
+        }
+    }
+
     pub(super) fn version(&self) -> u32 {
-        if usize::from(self.granted) != self.vcpus.len() {
+        if self.has_nested_state() {
+            VERSION_V5
+        } else if usize::from(self.granted) != self.vcpus.len() {
             VERSION_V4
         } else if self.hotplug.is_some() {
             VERSION_V3
@@ -52,6 +80,17 @@ impl MachineState {
     }
 
     pub(crate) fn encode(&self) -> Result<Vec<u8>> {
+        let nested_count = self
+            .vcpus
+            .iter()
+            .filter(|record| record.state.nested_state.is_some())
+            .count();
+        if nested_count != 0 && nested_count != self.vcpus.len() {
+            return Err(Error::Snapshot(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "mixed nested_state presence across vCPUs",
+            )));
+        }
         // Postcard tuples concatenate their fields without framing. Each version
         // extends the preceding wire layout, independent of the Rust struct.
         let base = (&self.vcpus, &self.platform, &self.devices);
@@ -59,6 +98,20 @@ impl MachineState {
             VERSION_V2 => postcard::to_allocvec(&base),
             VERSION_V3 => postcard::to_allocvec(&(base, &self.hotplug)),
             VERSION_V4 => postcard::to_allocvec(&(base, &self.hotplug, self.granted)),
+            VERSION_V5 => {
+                let nested_states: Vec<&X86NestedState> = self
+                    .vcpus
+                    .iter()
+                    .map(|record| {
+                        record
+                            .state
+                            .nested_state
+                            .as_ref()
+                            .expect("checked all vCPUs have nested_state")
+                    })
+                    .collect();
+                postcard::to_allocvec(&(base, &self.hotplug, self.granted, &nested_states))
+            }
             _ => unreachable!(),
         }
         .map_err(|error| Error::Snapshot(std::io::Error::other(error)))?;
@@ -80,22 +133,52 @@ impl MachineState {
         if !(1..=usize::from(MAX_VCPUS)).contains(&count) || count != expected as usize {
             return Err(invalid("invalid machine vCPU count"));
         }
-        let ((vcpus, platform, devices), tail) =
+        let ((mut vcpus, platform, devices), tail): ((Vec<VcpuRecord>, _, _), _) =
             postcard::take_from_bytes(bytes).map_err(decode_error)?;
         let (hotplug, tail) = match version {
             VERSION_V2 => (None, tail),
-            VERSION_V3 | VERSION_V4 => postcard::take_from_bytes(tail).map_err(decode_error)?,
+            VERSION_V3 | VERSION_V4 | VERSION_V5 => {
+                postcard::take_from_bytes(tail).map_err(decode_error)?
+            }
             _ => return Err(invalid("unsupported snapshot version")),
         };
-        let (granted, trailing) = if version == VERSION_V4 {
-            let (grant, trailing) = postcard::take_from_bytes::<u8>(tail).map_err(decode_error)?;
-            if !(1..count).contains(&usize::from(grant)) {
-                return Err(invalid("invalid partial vCPU grant"));
+        let (granted, nested_states, trailing) = match version {
+            VERSION_V4 => {
+                let (grant, trailing) =
+                    postcard::take_from_bytes::<u8>(tail).map_err(decode_error)?;
+                if !(1..count).contains(&usize::from(grant)) {
+                    return Err(invalid("invalid partial vCPU grant"));
+                }
+                (grant, None, trailing)
             }
-            (grant, trailing)
-        } else {
-            (count as u8, tail)
+            VERSION_V5 => {
+                let (grant, tail) = postcard::take_from_bytes::<u8>(tail).map_err(decode_error)?;
+                if !(1..=count).contains(&usize::from(grant)) {
+                    return Err(invalid("invalid vCPU grant"));
+                }
+                // Check length before allocating the nested state vector.
+                let (nested_count, _) =
+                    postcard::take_from_bytes::<usize>(tail).map_err(decode_error)?;
+                if nested_count != count {
+                    return Err(invalid("nested state count does not match vCPU count"));
+                }
+                let (nested, trailing): (Vec<X86NestedState>, _) =
+                    postcard::take_from_bytes(tail).map_err(decode_error)?;
+                if nested.len() != count {
+                    return Err(invalid("nested state count does not match vCPU count"));
+                }
+                (grant, Some(nested), trailing)
+            }
+            _ => (count as u8, None, tail),
         };
+        if !trailing.is_empty() {
+            return Err(invalid("trailing bytes in machine state"));
+        }
+        if let Some(nested_states) = nested_states {
+            for (record, nested) in vcpus.iter_mut().zip(nested_states) {
+                record.state.nested_state = Some(nested);
+            }
+        }
         let state = Self {
             vcpus,
             platform,
@@ -103,9 +186,7 @@ impl MachineState {
             hotplug,
             granted,
         };
-        if !trailing.is_empty() {
-            return Err(invalid("trailing bytes in machine state"));
-        }
+        let mut uniform_nesting = None;
         for (id, record) in state.vcpus.iter().enumerate() {
             if usize::from(record.id) != id {
                 return Err(invalid("vCPU records must be contiguous and ordered by id"));
@@ -113,6 +194,33 @@ impl MachineState {
             let sregs = &record.state.sregs;
             if sregs.cr0 & CR0_PG != 0 && sregs.cr4 & CR4_PAE != 0 && sregs.efer & EFER_LMA == 0 {
                 return Err(invalid("32-bit paged PAE vCPU state is unsupported"));
+            }
+            let cpuid_nesting = crate::cpu_features::kvm_cpuid_nesting(&record.state.cpuid)
+                .map_err(Error::Snapshot)?;
+            match (&record.state.nested_state, cpuid_nesting) {
+                (None, Nesting::Vmx | Nesting::Svm) => {
+                    return Err(Error::Snapshot(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "snapshot lacks nested CPU state; cold boot from disk instead",
+                    )));
+                }
+                (Some(_), Nesting::Disabled) => {
+                    return Err(invalid("nested state present without VMX/SVM CPUID"));
+                }
+                (Some(nested), Nesting::Vmx) if nested.format() != NESTED_STATE_FORMAT_VMX => {
+                    return Err(invalid("nested state format does not match VMX CPUID"));
+                }
+                (Some(nested), Nesting::Svm) if nested.format() != NESTED_STATE_FORMAT_SVM => {
+                    return Err(invalid("nested state format does not match SVM CPUID"));
+                }
+                (None, Nesting::Disabled) | (Some(_), Nesting::Vmx | Nesting::Svm) => {}
+            }
+            match uniform_nesting {
+                Some(expected_nesting) if cpuid_nesting != expected_nesting => {
+                    return Err(invalid("vCPU nested virtualization modes do not match"));
+                }
+                None => uniform_nesting = Some(cpuid_nesting),
+                _ => {}
             }
         }
         let irqchip_ids = state

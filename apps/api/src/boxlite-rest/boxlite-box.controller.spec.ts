@@ -26,20 +26,27 @@ import { BoxState } from '../box/enums/box-state.enum'
 import { Organization } from '../organization/entities/organization.entity'
 
 describe('BoxliteBoxController existing box lookup', () => {
-  it.each([false, true])('reads the existing box for current policy=%s', async (enabled) => {
-    const box = new Box('region-1', 'saved-box')
+  it.each([
+    ['name', 'saved-box', false],
+    ['ID-shaped name', 'abcdefghijkl', true],
+    ['ID', 'saved-box', true],
+  ] as const)('uses one default lookup by %s', async (kind, name, enabled) => {
+    const box = new Box('region-1', name)
+    const key = kind === 'ID' ? box.id : box.name
     const organization = new Organization()
+    organization.id = 'org'
     organization.nestedVirtualizationEnabled = enabled
     const boxService = {
       findOneByIdOrName: jest.fn().mockResolvedValue(box),
       toBoxDtoWithExitCode: jest.fn().mockResolvedValue({ id: box.id, name: box.name, state: 'started' }),
     }
     const controller = new BoxliteBoxController(boxService as any, {} as any, {} as any, {} as any, {} as any)
-    const response = await controller.getBox({ organizationId: organization.id, organization } as any, box.name)
+    const response = await controller.getBox({ organizationId: organization.id, organization } as any, key)
     expect(response.box_id).toBe(box.id)
     expect(response).not.toHaveProperty('reuse_error')
     expect(box).not.toHaveProperty('nestedVirtualization')
-    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith(box.name, organization.id)
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(1)
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith(key, organization.id)
     expect(boxService.toBoxDtoWithExitCode).toHaveBeenCalledWith(box)
   })
 })

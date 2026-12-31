@@ -223,13 +223,16 @@ describe('topUpWallet', () => {
 })
 
 describe('getUsageFundingSeries', () => {
-  it('sends granularity and ISO bounds, and maps bucket bounds to Dates', async () => {
+  it('sends ISO bounds and reads only the three consumed credit sources in cents', async () => {
     const api = serve([
       {
         from: '2026-08-13T00:00:00.000Z',
         to: '2026-08-14T00:00:00.000Z',
-        quotaCoveredCents: 2985,
-        fromWalletCents: 15,
+        quotaCoveredCents: 100,
+        fromWalletCents: 250,
+        creditFromSubscription: 100,
+        creditFromGrant: 60,
+        creditFromPurchase: 150,
       },
     ])
     const from = new Date('2026-07-15T00:00:00.000Z')
@@ -244,10 +247,18 @@ describe('getUsageFundingSeries', () => {
       {
         from: new Date('2026-08-13T00:00:00.000Z'),
         to: new Date('2026-08-14T00:00:00.000Z'),
-        quotaCoveredCents: 2985,
-        fromWalletCents: 15,
+        creditFromSubscription: 100,
+        creditFromGrant: 60,
+        creditFromPurchase: 150,
       },
     ])
+  })
+
+  it('rejects an incomplete credit breakdown instead of reporting zero usage', async () => {
+    const from = new Date('2026-08-13T00:00:00.000Z')
+    const to = new Date('2026-08-13T01:00:00.000Z')
+    const api = serve([{ from, to, quotaCoveredCents: 5, fromWalletCents: 0 }])
+    await expect(api.getUsageFundingSeries('org-1', 'hour', from, to)).rejects.toThrow(/credit/i)
   })
 })
 

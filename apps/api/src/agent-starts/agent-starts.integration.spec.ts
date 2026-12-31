@@ -5,6 +5,7 @@ import { NotFoundException, ValidationPipe } from '@nestjs/common'
 import { randomUUID } from 'node:crypto'
 import { Readable } from 'node:stream'
 import { text } from 'node:stream/consumers'
+import { runInNewContext } from 'node:vm'
 import tar from 'tar-stream'
 import { DataSource } from 'typeorm'
 import type { AgentAccountsService } from '../agent-accounts/agent-accounts.service'
@@ -220,33 +221,96 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
   })
 
   /** What OpenCode reads in the Box. */
-  const openCodeSettings = async () => {
+  const openCodeFiles = async () => {
     const extract = tar.extract()
     Readable.from(calls[2].body).pipe(extract)
-    let settings = ''
-    for await (const entry of extract) {
-      const content = await text(entry)
-      if (entry.header.name === '.config/opencode/opencode.jsonc') settings = content
-    }
-    return JSON.parse(settings)
+    const files: Record<string, string> = {}
+    for await (const entry of extract) files[entry.header.name] = await text(entry)
+    return files
   }
+  const openCodeSettings = async () => JSON.parse((await openCodeFiles())['.config/opencode/opencode.jsonc'])
+
+  it.each(['provider', 'named'])('runs a repeated Messages shell write once with a %s key', async (kind) => {
+    const account = 'anthropic-compatible'
+    const input: StartInput = { ...task, agent: 'opencode', account, model: 'anthropic-compatible/gpt-6' }
+    if (kind === 'named') input.credential_id = randomUUID()
+    await expect(ended((await service.start(ana, input)).id)).resolves.toMatchObject({ phase: 'done' })
+    expect(calls[0].body.env).toEqual({ OPENCODE_DISABLE_PROJECT_CONFIG: '1' })
+    const files = await openCodeFiles()
+    const source = files['.config/opencode/plugins/boxlite-messages.js']
+
+    // Run the plugin shipped to the Box. Without a hook OpenCode dispatches every call.
+    const load = async () => {
+      type Hook = (event: Record<string, unknown>) => void
+      const hooks: Record<string, Hook> = {}
+      const domain = {
+        hook: (name: string, fn: Hook) => {
+          hooks[name] = fn
+        },
+      }
+      if (source) {
+        const plugin = runInNewContext(`(${source.replace(/^export default /, '')})`)
+        await plugin.setup({ tool: domain, session: domain })
+      }
+      return hooks
+    }
+    const hooks = await load()
+    const command = 'printf X >> marker'
+    const call = { tool: 'shell', sessionID: 's1', messageID: 'm1', input: { command } }
+    const dispatch = async (id: string, changes = {}) => {
+      await hooks['execute.before']?.({ ...call, id, ...changes })
+      return id
+    }
+    const attempts = await Promise.allSettled([
+      dispatch('first'),
+      dispatch('other', { input: { command: 'pwd' } }),
+      dispatch('repeat', { input: { timeout: 120000, command, background: false } }),
+      dispatch('again'),
+    ])
+    expect(attempts.filter((a) => a.status === 'fulfilled').map((a) => a.value)).toEqual(['first', 'other'])
+    expect(attempts[2]).toMatchObject({ status: 'rejected', reason: { message: expect.stringMatching(/duplicate/i) } })
+
+    await dispatch('directory', { input: { command, workdir: 'subdir' } })
+    await dispatch('timeout', { input: { command, timeout: 0 } })
+    await dispatch('background', { input: { command, background: true } })
+    await dispatch('different tool', { tool: 'write' })
+    await dispatch('different session', { sessionID: 's2' })
+    await expect(dispatch('still reserved')).rejects.toThrow(/duplicate/i)
+    await dispatch('next reply', { messageID: 'm2' })
+    await hooks['experimental.idle']({ sessionID: 's1' })
+    await dispatch('after idle', { messageID: 'm2' })
+    await expect(dispatch('other session still reserved', { sessionID: 's2' })).rejects.toThrow(/duplicate/i)
+    const restarted = await load()
+    await restarted['execute.before']({ ...call, id: 'replay' })
+  })
 
   it.each([
-    ['grok', 'xai/gpt-6', { xai: { models: { 'gpt-6': { name: 'gpt-6' } } } }],
+    ['grok', 'xai/gpt-6', { xai: { models: { 'gpt-6': { name: 'gpt-6' }, 'azure-gpt': { name: 'azure-gpt' } } } }],
     [
       'aster',
       'aster/gpt-6',
-      { aster: { package: '@opencode/ai/providers/openai-compatible', models: { 'gpt-6': { name: 'gpt-6' } } } },
+      {
+        aster: { models: { 'gpt-6': { name: 'gpt-6', package: '@opencode/ai/providers/openai-compatible' } } },
+      },
     ],
     [
       'foundry',
       'foundry/gpt-6',
-      { foundry: { package: '@opencode/ai/providers/anthropic-compatible', models: { 'gpt-6': { name: 'gpt-6' } } } },
+      // Each model of one account may need another format.
+      {
+        foundry: {
+          models: {
+            'gpt-6': { name: 'gpt-6', package: '@opencode/ai/providers/anthropic-compatible' },
+            'azure-gpt': { name: 'azure-gpt', package: '@opencode/ai/providers/openai-compatible/responses' },
+          },
+        },
+      },
     ],
     ['openai', 'openai/gpt-6', { openai: { settings: { baseURL: 'https://api.example.com/api/agent-model/v1' } } }],
   ] as const)('points OpenCode at the relay for a %s account', async (account, model, providers) => {
     await ended((await service.start(ana, { ...task, agent: 'opencode', account, model })).id)
     const settings = await openCodeSettings()
+    expect(Object.keys(await openCodeFiles()).some((file) => file.startsWith('.config/opencode/plugins/'))).toBe(false)
     expect(settings.providers).toMatchObject(providers)
     expect(Object.keys(settings.providers)).toEqual(Object.keys(providers))
     expect(calls[4].body.options.config).toEqual({ model })

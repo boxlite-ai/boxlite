@@ -305,7 +305,10 @@ impl ExecutionService for FakeLogService {
                     };
                     let acked = matches!(
                         reqs.next().await,
-                        Some(Ok(LogRequest { acknowledge: true }))
+                        Some(Ok(LogRequest {
+                            acknowledge: true,
+                            replace: false,
+                        }))
                     );
                     if let Some(tx) = ack_tx {
                         let _ = tx.send(acked);
@@ -378,7 +381,7 @@ async fn subscribe_streams_frames_and_acknowledges_drained() {
         start_fake_server(FakeMode::DrainWithAck(std::sync::Mutex::new(Some(ack_tx)))).await;
     let session = GuestSession::new(BoxTransport::Tcp { port });
     let (tx, mut logs) = channel();
-    subscribe(&session, tx).await;
+    subscribe(&session, tx, false).await;
 
     let first = logs.recv().await.unwrap().unwrap();
     assert!(matches!(first.event, Some(LogRecord::Output(_))));
@@ -402,7 +405,7 @@ async fn subscribe_reports_early_guest_close_and_stream_errors() {
     let (port, server) = start_fake_server(FakeMode::CloseEarly).await;
     let session = GuestSession::new(BoxTransport::Tcp { port });
     let (tx, mut logs) = channel();
-    subscribe(&session, tx).await;
+    subscribe(&session, tx, false).await;
     assert!(matches!(
         logs.recv().await.unwrap().unwrap().event,
         Some(LogRecord::Output(_))
@@ -415,7 +418,7 @@ async fn subscribe_reports_early_guest_close_and_stream_errors() {
     let (port, server) = start_fake_server(FakeMode::StreamError).await;
     let session = GuestSession::new(BoxTransport::Tcp { port });
     let (tx, mut logs) = channel();
-    subscribe(&session, tx).await;
+    subscribe(&session, tx, false).await;
     let err = logs.recv().await.unwrap().unwrap_err();
     assert!(err.to_string().contains("transport boom"));
     assert!(logs.recv().await.is_none());
@@ -472,7 +475,7 @@ async fn subscribe_rejects_malformed_and_oversized_guest_frames() {
         let (port, server) = start_fake_server(mode).await;
         let session = GuestSession::new(BoxTransport::Tcp { port });
         let (tx, mut logs) = channel();
-        subscribe(&session, tx).await;
+        subscribe(&session, tx, false).await;
         let err = logs.recv().await.unwrap().unwrap_err();
         assert!(
             err.to_string().to_lowercase().contains(expected),
@@ -488,7 +491,7 @@ async fn subscribe_maps_unimplemented_rpc_errors_and_open_timeout() {
     let (port, server) = start_fake_server(FakeMode::Unimplemented).await;
     let session = GuestSession::new(BoxTransport::Tcp { port });
     let (tx, mut logs) = channel();
-    subscribe(&session, tx).await;
+    subscribe(&session, tx, false).await;
     let err = logs.recv().await.unwrap().unwrap_err();
     assert!(matches!(err, BoxliteError::Unsupported(_)));
     server.abort();
@@ -496,7 +499,7 @@ async fn subscribe_maps_unimplemented_rpc_errors_and_open_timeout() {
     let (port, server) = start_fake_server(FakeMode::FailedPrecondition).await;
     let session = GuestSession::new(BoxTransport::Tcp { port });
     let (tx, mut logs) = channel();
-    subscribe(&session, tx).await;
+    subscribe(&session, tx, false).await;
     let err = logs.recv().await.unwrap().unwrap_err();
     assert!(err.to_string().contains("already initialized"));
     server.abort();
@@ -504,7 +507,7 @@ async fn subscribe_maps_unimplemented_rpc_errors_and_open_timeout() {
     let (port, server) = start_fake_server(FakeMode::HangOpen).await;
     let session = GuestSession::new(BoxTransport::Tcp { port });
     let (tx, mut logs) = channel();
-    subscribe(&session, tx).await;
+    subscribe(&session, tx, false).await;
     let err = logs.recv().await.unwrap().unwrap_err();
     assert!(err.to_string().contains("timed out"));
     server.abort();
@@ -532,7 +535,7 @@ impl BoxBackend for NonLocalBox {
     async fn exec(&self, _: BoxCommand) -> BoxliteResult<Execution> {
         unreachable!()
     }
-    async fn exec_sync(&self, _: BoxCommand, _: Option<usize>) -> BoxliteResult<SyncExecResult> {
+    async fn run_sync(&self, _: BoxCommand, _: Option<usize>) -> BoxliteResult<SyncExecResult> {
         unreachable!()
     }
     async fn list_executions(&self) -> BoxliteResult<Vec<crate::ExecutionInfo>> {
@@ -677,7 +680,7 @@ async fn configure_runtime_logs_enforces_local_fresh_handle_lifecycle() {
         .downcast::<BoxImpl>()
         .unwrap();
 
-    // Memory checkpoint restore is explicitly rejected with Unsupported.
+    // Memory checkpoint restore handles can arm runtime logs for post-restore attachment.
     {
         let mut state = local.runtime.box_manager.update_box(local.id()).unwrap();
         state.pending_memory_restore = true;
@@ -687,11 +690,12 @@ async fn configure_runtime_logs_enforces_local_fresh_handle_lifecycle() {
             .save_box(local.id(), &state)
             .unwrap();
     }
-    let mem_restore_err = bx.configure_runtime_logs(true).await.err().unwrap();
-    assert!(
-        matches!(mem_restore_err, BoxliteError::Unsupported(_)),
-        "expected Unsupported, got {mem_restore_err:?}"
-    );
+    let rx_restore = bx
+        .configure_runtime_logs(true)
+        .await
+        .unwrap()
+        .expect("memory checkpoint restore handles accept runtime logs");
+    drop(rx_restore);
     {
         let mut state = local.runtime.box_manager.update_box(local.id()).unwrap();
         state.pending_memory_restore = false;
@@ -809,11 +813,48 @@ async fn removing_configured_box_releases_pending_runtime_logs_while_handle_reta
 
     let first = tokio::time::timeout(Duration::from_secs(1), rx.recv())
         .await
-        .expect("removing a Configured box must release pending_logs even if LiteBox is retained");
-    if let Some(item) = first {
-        let err = item.unwrap_err();
-        assert!(err.to_string().contains("ended before drain"));
-        assert!(rx.recv().await.is_none());
-    }
+        .expect("removing a Configured box must release pending_logs even if LiteBox is retained")
+        .expect("unexpected clean EOF on box removal");
+    let err = first.unwrap_err();
+    assert!(err.to_string().contains("ended before drain"));
+    assert!(rx.recv().await.is_none());
+    drop(bx);
+}
+
+#[tokio::test]
+async fn runtime_shutdown_releases_pending_runtime_logs_on_detached_box() {
+    let temp = TempDir::new_in("/tmp").unwrap();
+    let runtime = BoxliteRuntime::new_for_test(BoxliteOptions {
+        home_dir: temp.path().to_path_buf(),
+        image_registries: vec![],
+        ..Default::default()
+    })
+    .unwrap();
+    let bx = runtime
+        .create(
+            BoxOptions {
+                detach: true,
+                auto_delete: Some(0),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let mut rx = bx
+        .configure_runtime_logs(true)
+        .await
+        .unwrap()
+        .expect("enabling returns receiver");
+
+    runtime.shutdown(None).await.unwrap();
+
+    let err = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("runtime.shutdown() must release pending_logs on detached unbooted box")
+        .expect("unexpected clean EOF on runtime shutdown")
+        .unwrap_err();
+    assert!(err.to_string().contains("ended before drain"));
+    assert!(rx.recv().await.is_none());
     drop(bx);
 }

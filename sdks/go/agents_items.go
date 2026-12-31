@@ -120,6 +120,19 @@ func parseAgentItemPage(data []byte) (*AgentItemPage, error) {
 	return page, nil
 }
 
+func parseAgentModels(data []byte) ([]AgentModel, error) {
+	var record struct {
+		Models []AgentModel `json:"models"`
+	}
+	if err := decodeAgentRecord(data, &record); err != nil {
+		return nil, err
+	}
+	for i := range record.Models {
+		record.Models[i].ReasoningLevels = agentSlice(record.Models[i].ReasoningLevels)
+	}
+	return agentSlice(record.Models), nil
+}
+
 func parseAgentPage(data []byte) (*AgentPage, error) {
 	page := &AgentPage{}
 	if err := decodeAgentRecord(data, page); err != nil {

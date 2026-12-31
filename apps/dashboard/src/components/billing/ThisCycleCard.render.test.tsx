@@ -38,7 +38,7 @@ vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({ selectedOrganization: { id: 'org-1' } }),
 }))
 
-describe('ThisCycleCard quota summary', () => {
+describe('ThisCycleCard credit summary', () => {
   let root: Root | null = null
 
   beforeAll(() => {
@@ -53,7 +53,7 @@ describe('ThisCycleCard quota summary', () => {
     vi.useRealTimers()
   })
 
-  it('renders quota remaining from the plan response', () => {
+  it('renders remaining credit from the plan response', () => {
     const host = document.createElement('div')
     document.body.appendChild(host)
 
@@ -63,13 +63,14 @@ describe('ThisCycleCard quota summary', () => {
     })
 
     const label = [...document.querySelectorAll('span')].find((element) =>
-      element.textContent?.includes('Quota Remaining'),
+      element.textContent?.includes('Credit Remaining'),
     )
 
     expect(label).toBeDefined()
     expect(label?.parentElement?.textContent).toContain('$187.50')
     expect(label?.parentElement?.textContent).not.toContain('$62.50')
-    expect(document.body.textContent).not.toContain('Quota consumed')
+    expect(document.body.textContent).toContain('Unused credit expires at the end of each cycle.')
+    expect(document.body.textContent).not.toMatch(/quota/i)
   })
 
   it('trial countdown renders the trial deadline instead of the monthly cycle', () => {

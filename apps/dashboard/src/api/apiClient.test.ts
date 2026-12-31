@@ -602,6 +602,16 @@ describe('ApiClient 401 -> bounded re-login recovery', () => {
     expect(requests[0].params).toEqual({ page: 2, limit: 25 })
     expect(requests[1].params).toEqual({ page: 1, limit: 25, name: 'CI-JIT-%' })
   })
+  it('prevents canceled runner reads from reaching the HTTP adapter', async () => {
+    const requests: unknown[] = []
+    const api = await makeClient(vi.fn(), 200, {}, requests)
+    const controller = new AbortController()
+    controller.abort()
+    await expect(api.getCiRunners('org', 1, 25, undefined, controller.signal)).rejects.toMatchObject({
+      cause: { code: 'ERR_CANCELED' },
+    })
+    expect(requests).toHaveLength(0)
+  })
   it('scopes repository pages and account actions to the captured organization and encoded grant', async () => {
     const requests: any[] = []
     const api = await makeClient(vi.fn(), 200, {}, requests)

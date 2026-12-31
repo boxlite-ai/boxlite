@@ -51,7 +51,12 @@ async fn drain_waits_for_readers_then_for_acknowledgement() {
         Some(Event::Drained(true))
     );
     assert!(futures::poll!(&mut finish).is_pending());
-    tx.send(Ok(LogRequest { acknowledge: true })).await.unwrap();
+    tx.send(Ok(LogRequest {
+        acknowledge: true,
+        replace: false,
+    }))
+    .await
+    .unwrap();
     assert!(stream.next().await.is_none());
     assert!(futures::poll!(&mut finish).is_ready());
 }
@@ -80,7 +85,12 @@ async fn concurrent_finish_callers_share_the_same_handoff_completion() {
     );
     assert!(futures::poll!(&mut second).is_pending());
 
-    tx.send(Ok(LogRequest { acknowledge: true })).await.unwrap();
+    tx.send(Ok(LogRequest {
+        acknowledge: true,
+        replace: false,
+    }))
+    .await
+    .unwrap();
     assert!(stream.next().await.is_none());
     assert!(futures::poll!(&mut first).is_ready());
     assert!(futures::poll!(&mut second).is_ready());
@@ -160,7 +170,10 @@ async fn shutdown_drains_wakes_log_reader_and_unblocks_finish() {
         tokio::join!(logs.finish(), async {
             let ev = stream.next().await.unwrap().unwrap().event;
             ack_tx
-                .send(Ok(LogRequest { acknowledge: true }))
+                .send(Ok(LogRequest {
+                    acknowledge: true,
+                    replace: false,
+                }))
                 .await
                 .unwrap();
             assert!(stream.next().await.is_none());
@@ -214,7 +227,10 @@ async fn exited_process_with_inherited_open_pipe_emits_exit_after_grace() {
         tokio::join!(logs.finish(), async {
             let ev = stream.next().await.unwrap().unwrap().event;
             ack_tx
-                .send(Ok(LogRequest { acknowledge: true }))
+                .send(Ok(LogRequest {
+                    acknowledge: true,
+                    replace: false,
+                }))
                 .await
                 .unwrap();
             assert!(stream.next().await.is_none());
@@ -287,4 +303,124 @@ async fn follow_streams_stdout_and_stderr_then_emits_clean_exit_on_eof() {
     let exit = saw_exit.expect("clean exit frame must follow EOF");
     assert_eq!(exit.exit_code, 0);
     assert!(!exit.output_failed);
+}
+
+#[tokio::test]
+async fn subscribe_replace_cancels_stale_observer_and_attaches_live_eligible_from_tail() {
+    use crate::reaper::ExitSlot;
+    use crate::service::exec::exec_handle::{ExecHandle, ExitStatus};
+    use crate::service::exec::registry::ExecutionRegistry;
+    use boxlite_shared::exec_output::Event as OutputEvent;
+    use boxlite_shared::ExecutionInfo;
+    use nix::unistd::{pipe, write, Pid};
+
+    let registry = ExecutionRegistry::new();
+    let (_old_req_tx, old_req_rx) = mpsc::channel(1);
+    let mut stale_stream = registry
+        .subscribe_logs(ReceiverStream::new(old_req_rx), false)
+        .await
+        .unwrap();
+
+    // Live main execution: writes pre-checkpoint bytes, then stays running across restore.
+    let (_main_in_peer, main_in) = pipe().unwrap();
+    let (main_out, main_out_peer) = pipe().unwrap();
+    let (main_err, main_err_peer) = pipe().unwrap();
+    let (main_exit, main_exit_tx) = ExitSlot::pending_for_test();
+    let main_handle =
+        ExecHandle::new(Pid::from_raw(999_101), main_in, main_out, Some(main_err)).unwrap();
+    let main_state = ExecutionState::new_for_test(main_handle, main_exit)
+        .with_metadata(ExecutionInfo {
+            execution_id: "main-1".into(),
+            argv: vec!["app".into()],
+            started_at: 1,
+            tty: false,
+            is_main_session: true,
+        })
+        .with_log_eligible(true);
+    assert!(registry.register("main-1".into(), main_state).await);
+
+    // Live SFTP helper (tty == false, but log_eligible == false) must NEVER be attached on restore.
+    let (_sftp_in_peer, sftp_in) = pipe().unwrap();
+    let (sftp_out, sftp_out_peer) = pipe().unwrap();
+    let (sftp_exit, _sftp_exit_tx) = ExitSlot::pending_for_test();
+    let sftp_handle = ExecHandle::new(Pid::from_raw(999_102), sftp_in, sftp_out, None).unwrap();
+    let sftp_state = ExecutionState::new_for_test(sftp_handle, sftp_exit)
+        .with_metadata(ExecutionInfo {
+            execution_id: "sftp-1".into(),
+            argv: vec!["sftp-server".into()],
+            started_at: 2,
+            tty: false,
+            is_main_session: false,
+        })
+        .with_log_eligible(false);
+    assert!(registry.register("sftp-1".into(), sftp_state).await);
+
+    // Pre-checkpoint output arrives on the stale observer and is buffered in OutputManager's ring.
+    write(&main_out_peer, b"before-checkpoint\n").unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(2), stale_stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.execution_id, "main-1");
+
+    // Ordinary non-replace subscription still rejects duplicate active observer.
+    assert_eq!(
+        registry
+            .subscribe_logs(stream::pending(), false)
+            .await
+            .err()
+            .unwrap()
+            .code(),
+        tonic::Code::AlreadyExists
+    );
+
+    // Post-restore replace subscription cancels stale stream without emitting Drained and attaches from tail.
+    let (_new_req_tx, new_req_rx) = mpsc::channel(1);
+    let mut restored_stream = registry
+        .subscribe_logs(ReceiverStream::new(new_req_rx), true)
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), stale_stream.next())
+            .await
+            .unwrap()
+            .is_none(),
+        "replaced observer must terminate cleanly without Drained"
+    );
+
+    // Post-restore writes: SFTP binary traffic is ignored; main's new output & exit arrive cleanly.
+    write(&sftp_out_peer, b"\x00\x01sftp-payload\n").unwrap();
+    write(&main_out_peer, b"after-restore\n").unwrap();
+    drop(main_out_peer);
+    drop(main_err_peer);
+    let _ = main_exit_tx.send(Some(ExitStatus::Code(0)));
+
+    let mut post_restore_out = Vec::new();
+    let mut saw_exit = false;
+    while let Ok(Some(Ok(frame))) =
+        tokio::time::timeout(Duration::from_secs(2), restored_stream.next()).await
+    {
+        assert_eq!(
+            frame.execution_id, "main-1",
+            "non-eligible SFTP session must never emit log frames"
+        );
+        assert!(frame.main);
+        match frame.event {
+            Some(Event::Output(o)) => {
+                if let Some(OutputEvent::Stdout(s)) = o.event {
+                    post_restore_out.extend_from_slice(&s.data);
+                }
+            }
+            Some(Event::Exit(exit)) => {
+                assert_eq!(exit.exit_code, 0);
+                saw_exit = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(post_restore_out, b"after-restore\n");
+    assert!(saw_exit);
+    drop(sftp_out_peer);
 }

@@ -19,6 +19,9 @@ mod registers;
 mod features;
 
 #[cfg(target_arch = "x86_64")]
+mod nested;
+
+#[cfg(target_arch = "x86_64")]
 mod vcpu;
 
 #[cfg(target_arch = "x86_64")]
@@ -26,6 +29,9 @@ mod vm;
 
 #[cfg(target_arch = "x86_64")]
 mod detached;
+
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) use nested::parse_nested_state_cap;
 
 #[cfg(target_arch = "x86_64")]
 pub use detached::DetachedKvmVcpu;

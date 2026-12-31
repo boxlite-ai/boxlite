@@ -14,7 +14,7 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 use super::watchdog;
 
-/// Files `krun_check_nested_virt` reads on Linux to decide whether the loaded
+/// Files libkrun and the native VMM read on Linux to decide whether the loaded
 /// KVM module allows nesting. Absent on macOS, where the probe is a syscall.
 const NESTED_VIRT_PROBE_PATHS: [&str; 2] = [
     "/sys/module/kvm_intel/parameters/nested",
@@ -128,9 +128,17 @@ impl SpawnedChild {
 /// ownership is transferred to `SpawnedShim`.
 struct ChildGuard(Option<SpawnedChild>);
 
-/// Runtime supplies this only for a restore. It cannot outlive the caller's
-/// cleanup guard and is consumed immediately before the first config write.
-pub(super) type BeforeWrite<'a> = Box<dyn FnOnce(u32) -> BoxliteResult<()> + Send + 'a>;
+pub(super) type RestorePermit<'a> = Box<dyn FnOnce(u32) -> BoxliteResult<()> + Send + 'a>;
+pub(super) type ChildRecorder = Box<dyn FnOnce(u32) -> BoxliteResult<()> + Send + 'static>;
+
+/// Restore borrows the caller's cleanup guard. Managed boot owns its SQLite write.
+pub(super) enum BeforeWrite<'a> {
+    Inline(RestorePermit<'a>),
+    RecordChild {
+        restore: Option<RestorePermit<'a>>,
+        record: ChildRecorder,
+    },
+}
 
 impl ChildGuard {
     fn new(child: SpawnedChild) -> Self {
@@ -306,8 +314,8 @@ impl<'a> ShimSpawner<'a> {
         Ok(())
     }
 
-    /// Grant the confined shim the host files libkrun probes before enabling
-    /// nested virtualization. The caller passes the value from the VM request
+    /// Grant the confined shim the host files libkrun and the native VMM probe
+    /// for nested virtualization. The caller passes the value from the VM request
     /// it is about to serialize, which is the authority on what the shim runs.
     pub fn with_nested_virtualization(mut self, enabled: bool) -> Self {
         self.nested_virtualization = enabled;
@@ -501,13 +509,28 @@ impl<'a> ShimSpawner<'a> {
     ) -> BoxliteResult<()> {
         let Some(stdin) = stdin else {
             return if permit.is_some() {
-                Err(BoxliteError::Engine("missing restore config pipe".into()))
+                Err(BoxliteError::Engine(
+                    "missing authorized config pipe".into(),
+                ))
             } else {
                 Ok(())
             };
         };
         if let Some(permit) = permit {
-            permit(guard.0.as_ref().expect("new child").id())?;
+            let pid = guard.0.as_ref().expect("new child").id();
+            match permit {
+                BeforeWrite::Inline(check) => check(pid)?,
+                BeforeWrite::RecordChild { restore, record } => {
+                    if let Some(permit) = restore {
+                        permit(pid)?;
+                    }
+                    tokio::task::spawn_blocking(move || record(pid))
+                        .await
+                        .map_err(|e| {
+                            BoxliteError::Internal(format!("Recording shim PID failed: {e}"))
+                        })??
+                }
+            }
         }
         // write_all runs on the first poll; only error diagnostics suspend.
         self.write_config_stdin_async(guard, stdin, config_json)
@@ -542,7 +565,8 @@ impl<'a> ShimSpawner<'a> {
         config_json: &str,
         detach: bool,
     ) -> BoxliteResult<SpawnedShim> {
-        self.spawn_with_permit(config_json, detach, None).await
+        self.spawn_with_permit(config_json, detach, None, false)
+            .await
     }
 
     pub(super) async fn spawn_with_permit(
@@ -550,8 +574,9 @@ impl<'a> ShimSpawner<'a> {
         config_json: &str,
         detach: bool,
         permit: Option<BeforeWrite<'_>>,
+        restoring: bool,
     ) -> BoxliteResult<SpawnedShim> {
-        let require_cgroup = permit.is_some() && self.options.advanced.security.jailer_enabled;
+        let require_cgroup = restoring && self.options.advanced.security.jailer_enabled;
         let (jail, keepalive, child_setup) = self.build_jail_and_watchdog(detach)?;
         let prepare = async {
             jail.prepare_async(require_cgroup).await?;
@@ -797,7 +822,7 @@ mod tests {
         options.advanced.security.jailer_enabled = false;
         let missing = home.path().join("absent-shim");
         let spawner = ShimSpawner::new(&missing, &layout, "box", &options);
-        let permit = || -> BeforeWrite<'static> { Box::new(|_| panic!("no child")) };
+        let permit = || BeforeWrite::Inline(Box::new(|_| panic!("no child")));
         tokio::select! {
             biased;
             _ = spawner.finish_spawn_async(std::future::pending(), None, None, "config", Some(permit())) => panic!(),
@@ -806,9 +831,42 @@ mod tests {
         // Make stderr_file_path a directory so spawn_child fails before fork/exec on all platforms.
         std::fs::create_dir_all(layout.stderr_file_path()).unwrap();
         let failed = spawner
-            .spawn_with_permit("config", true, Some(permit()))
+            .spawn_with_permit("config", true, Some(permit()), true)
             .await;
         assert!(failed.is_err());
+    }
+
+    #[tokio::test]
+    async fn managed_child_recording_runs_off_the_executor_before_delivery() {
+        use std::io::Read;
+        let layout = test_layout();
+        let options = BoxOptions::default();
+        let spawner = ShimSpawner::new(Path::new("/bin/cat"), &layout, "test-box", &options);
+        let mut child = std::process::Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = ChildStdinHandle::Std(child.stdin.take().unwrap());
+        let mut stdout = child.stdout.take().unwrap();
+        let mut guard = ChildGuard::new(SpawnedChild::Std(child));
+        let executor = std::thread::current().id();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let record = BeforeWrite::RecordChild {
+            restore: None,
+            record: Box::new(move |_| {
+                tx.send(std::thread::current().id()).unwrap();
+                Err(BoxliteError::InvalidState("record refused".into()))
+            }),
+        };
+        let result = spawner
+            .deliver_config(&mut guard, Some(stdin), "config", Some(record))
+            .await;
+        assert!(result.is_err());
+        assert_ne!(rx.await.unwrap(), executor);
+        let mut received = String::new();
+        stdout.read_to_string(&mut received).unwrap();
+        assert!(received.is_empty());
     }
 
     #[tokio::test]
@@ -817,7 +875,7 @@ mod tests {
         let layout = test_layout();
         let options = BoxOptions::default();
         let spawner = ShimSpawner::new(Path::new("/bin/cat"), &layout, "test-box", &options);
-        for allow in [false, true] {
+        for (allow, managed) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut child = std::process::Command::new("/bin/cat")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -827,21 +885,38 @@ mod tests {
             let stdin = ChildStdinHandle::Std(child.stdin.take().unwrap());
             let mut stdout = child.stdout.take().unwrap();
             let mut guard = ChildGuard::new(SpawnedChild::Std(child));
-            let no_pipe =
-                spawner.deliver_config(&mut guard, None, "config", Some(Box::new(|_| panic!())));
+            let no_pipe = spawner.deliver_config(
+                &mut guard,
+                None,
+                "config",
+                Some(BeforeWrite::Inline(Box::new(|_| panic!()))),
+            );
             assert!(no_pipe.await.is_err());
             let mut admitted = None;
-            let permit: BeforeWrite<'_> = Box::new(|actual| {
+            let restore: RestorePermit<'_> = Box::new(|actual| {
                 admitted = Some(actual);
                 if !allow {
                     return Err(BoxliteError::InvalidState("refused".into()));
                 }
                 Ok(())
             });
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            let permit = if managed {
+                BeforeWrite::RecordChild {
+                    restore: Some(restore),
+                    record: Box::new(move |actual| {
+                        tx.send(actual).unwrap();
+                        Ok(())
+                    }),
+                }
+            } else {
+                BeforeWrite::Inline(restore)
+            };
             let result = spawner
                 .deliver_config(&mut guard, Some(stdin), "config", Some(permit))
                 .await;
             assert_eq!(admitted, Some(pid));
+            assert_eq!(rx.try_recv().ok(), (allow && managed).then_some(pid));
             assert_eq!(result.is_ok(), allow);
             let mut received = String::new();
             stdout.read_to_string(&mut received).unwrap();

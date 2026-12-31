@@ -141,9 +141,13 @@ impl KernelFormat {
 
 /// Release-candidate direct Linux boot configuration for a box.
 ///
-/// The kernel and optional initramfs are copied into the box's private boot
-/// directory before the shim starts. `command_line`, when set, replaces
-/// libkrun's default kernel command line.
+/// For cold-booted boxes, the kernel and optional initramfs are copied into
+/// the box's private boot directory before the shim starts. Boxes that hit an
+/// application-level snapshot fast restore defer staging until a cold-boot
+/// fallback or the first `stop()`/`start()` restart; keep the host kernel
+/// source file intact until that materialization occurs, after which the
+/// staged copy is permanently independent of the source file. `command_line`,
+/// when set, replaces libkrun's default kernel command line.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KernelOptions {
     pub path: PathBuf,

@@ -94,7 +94,7 @@ func (f *fakeBackend) Create(context.Context, dto.CreateBoxDTO) (string, string,
 	return "", "", fmt.Errorf("Create must not be called by a migration job")
 }
 
-func (f *fakeBackend) Start(context.Context, string, *string, map[string]string) (string, error) {
+func (f *fakeBackend) Start(context.Context, string, dto.StartBoxOptions) (string, error) {
 	return "", fmt.Errorf("Start must not be called by a migration job")
 }
 
@@ -318,7 +318,7 @@ func TestMigrationReportRequiresMatchingJob(t *testing.T) {
 		return jobStatusResponse(req, http.StatusOK, "")
 	})
 	job := migrationJob(t, apiclient.JOBTYPE_EXPORT_BOX, checkpoint.Reference{CheckpointID: uuid.NewString()})
-	if err := e.updateJobStatus(t.Context(), job, apiclient.JOBSTATUS_COMPLETED, nil, nil); err == nil {
+	if err := e.updateJobStatus(t.Context(), job, &jobResult{status: apiclient.JOBSTATUS_COMPLETED}); err == nil {
 		t.Fatal("another job's terminal status acknowledged the migration export")
 	}
 }

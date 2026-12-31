@@ -65,7 +65,7 @@ impl RunnerLogConfig {
 /// One assembled log line handed across the private CGO bridge.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunnerLogEntry {
-    pub timestamp_ms: i64,
+    pub timestamp_ns: i64,
     pub source: String,
     pub stream: String,
     pub execution_id: String,
@@ -177,6 +177,7 @@ pub struct LogProcessor {
     out_entries: VecDeque<RunnerLogEntry>,
     out_bytes: usize,
     batch_started: Option<Instant>,
+    last_timestamp_ns: i64,
 }
 
 impl LogProcessor {
@@ -190,6 +191,7 @@ impl LogProcessor {
             out_entries: VecDeque::new(),
             out_bytes: 0,
             batch_started: None,
+            last_timestamp_ns: 0,
         }
     }
 
@@ -198,7 +200,7 @@ impl LogProcessor {
     }
 
     /// Process one item yielded by `RuntimeLogs::recv()`.
-    pub fn handle_item(&mut self, item: BoxliteResult<LogEvent>, now: Instant, now_ms: i64) {
+    pub fn handle_item(&mut self, item: BoxliteResult<LogEvent>, now: Instant, now_ns: i64) {
         let event = match item {
             Ok(event) => event,
             Err(err) => {
@@ -216,9 +218,9 @@ impl LogProcessor {
                     },
                     &chunk.data,
                     chunk.offset,
-                    chunk.total_bytes.is_some(),
+                    chunk.total_bytes,
                     now,
-                    now_ms,
+                    now_ns,
                 ),
                 Some(LogOutput::Stderr(chunk)) => self.handle_chunk(
                     StreamKey {
@@ -228,9 +230,9 @@ impl LogProcessor {
                     },
                     &chunk.data,
                     chunk.offset,
-                    chunk.total_bytes.is_some(),
+                    chunk.total_bytes,
                     now,
-                    now_ms,
+                    now_ns,
                 ),
                 None => {}
             },
@@ -242,7 +244,7 @@ impl LogProcessor {
                         stream,
                     };
                     if let Some(mut state) = self.streams.remove(&key) {
-                        self.flush_eof(&key, &mut state, now, now_ms);
+                        self.flush_eof(&key, &mut state, now, now_ns);
                     }
                 }
             }
@@ -255,10 +257,11 @@ impl LogProcessor {
         key: StreamKey,
         data: &[u8],
         offset: Option<u64>,
-        eof: bool,
+        total_bytes: Option<u64>,
         now: Instant,
-        now_ms: i64,
+        now_ns: i64,
     ) {
+        let eof = total_bytes.is_some();
         if eof && data.is_empty() && !self.streams.contains_key(&key) {
             return;
         }
@@ -271,7 +274,7 @@ impl LogProcessor {
                 .map(|(k, _)| k.clone())
             && let Some(mut evicted) = self.streams.remove(&evict_key)
         {
-            self.flush_eof(&evict_key, &mut evicted, now, now_ms);
+            self.flush_eof(&evict_key, &mut evicted, now, now_ns);
         }
         let mut state = self
             .streams
@@ -296,14 +299,19 @@ impl LogProcessor {
             } else {
                 if state.rate_limited {
                     state.rate_limited = false;
-                    self.push_line(&key, RATE_LIMITED_NOTICE.into(), now, now_ms);
+                    self.push_line(&key, RATE_LIMITED_NOTICE.into(), now, now_ns);
                 }
-                self.consume_bytes(&key, &mut state, data, now, now_ms);
+                self.consume_bytes(&key, &mut state, data, now, now_ns);
             }
+        } else if let (Some(expected), Some(final_pos)) =
+            (state.next_offset, total_bytes.or(offset))
+            && final_pos > expected
+        {
+            state.clear_partial();
         }
 
         if eof {
-            self.flush_eof(&key, &mut state, now, now_ms);
+            self.flush_eof(&key, &mut state, now, now_ns);
         } else {
             self.streams.insert(key, state);
         }
@@ -315,7 +323,7 @@ impl LogProcessor {
         state: &mut StreamState,
         data: &[u8],
         now: Instant,
-        now_ms: i64,
+        now_ns: i64,
     ) {
         let mut combined: Vec<u8>;
         let mut remaining: &[u8] = if state.utf8_len > 0 {
@@ -331,7 +339,7 @@ impl LogProcessor {
         while !remaining.is_empty() {
             match std::str::from_utf8(remaining) {
                 Ok(valid) => {
-                    self.consume_str(key, state, valid, now, now_ms);
+                    self.consume_str(key, state, valid, now, now_ns);
                     break;
                 }
                 Err(err) => {
@@ -340,12 +348,12 @@ impl LogProcessor {
                         // SAFETY: from_utf8 verified [..valid_up_to] is valid UTF-8.
                         let valid =
                             unsafe { std::str::from_utf8_unchecked(&remaining[..valid_up_to]) };
-                        self.consume_str(key, state, valid, now, now_ms);
+                        self.consume_str(key, state, valid, now, now_ns);
                     }
                     remaining = &remaining[valid_up_to..];
                     match err.error_len() {
                         Some(invalid_len) => {
-                            self.consume_str(key, state, "\u{FFFD}", now, now_ms);
+                            self.consume_str(key, state, "\u{FFFD}", now, now_ns);
                             remaining = &remaining[invalid_len..];
                         }
                         None => {
@@ -366,7 +374,7 @@ impl LogProcessor {
         state: &mut StreamState,
         text: &str,
         now: Instant,
-        now_ms: i64,
+        now_ns: i64,
     ) {
         let max_line = self.cfg.max_line_bytes;
         for ch in text.chars() {
@@ -379,7 +387,7 @@ impl LogProcessor {
                     body.push_str(TRUNCATED_SUFFIX);
                     state.dropping_overlong = false;
                 }
-                self.push_line(key, body, now, now_ms);
+                self.push_line(key, body, now, now_ns);
                 continue;
             }
             if state.dropping_overlong {
@@ -393,10 +401,10 @@ impl LogProcessor {
         }
     }
 
-    fn flush_eof(&mut self, key: &StreamKey, state: &mut StreamState, now: Instant, now_ms: i64) {
+    fn flush_eof(&mut self, key: &StreamKey, state: &mut StreamState, now: Instant, now_ns: i64) {
         if state.rate_limited {
             state.rate_limited = false;
-            self.push_line(key, RATE_LIMITED_NOTICE.into(), now, now_ms);
+            self.push_line(key, RATE_LIMITED_NOTICE.into(), now, now_ns);
         }
         if state.utf8_len > 0 {
             state.utf8_len = 0;
@@ -415,13 +423,15 @@ impl LogProcessor {
                 body.push_str(TRUNCATED_SUFFIX);
                 state.dropping_overlong = false;
             }
-            self.push_line(key, body, now, now_ms);
+            self.push_line(key, body, now, now_ns);
         }
     }
 
-    fn push_line(&mut self, key: &StreamKey, body: String, now: Instant, now_ms: i64) {
+    fn push_line(&mut self, key: &StreamKey, body: String, now: Instant, now_ns: i64) {
+        let timestamp_ns = now_ns.max(self.last_timestamp_ns.saturating_add(1));
+        self.last_timestamp_ns = timestamp_ns;
         let entry = RunnerLogEntry {
-            timestamp_ms: now_ms,
+            timestamp_ns,
             source: if key.main { "main" } else { "exec" }.into(),
             stream: key.stream.as_str().into(),
             execution_id: key.execution_id.clone(),
@@ -435,11 +445,11 @@ impl LogProcessor {
     }
 
     /// Flush all remaining stream buffers at end-of-stream.
-    pub fn finish(&mut self, now: Instant, now_ms: i64) {
+    pub fn finish(&mut self, now: Instant, now_ns: i64) {
         let keys: Vec<StreamKey> = self.streams.keys().cloned().collect();
         for key in keys {
             if let Some(mut state) = self.streams.remove(&key) {
-                self.flush_eof(&key, &mut state, now, now_ms);
+                self.flush_eof(&key, &mut state, now, now_ns);
             }
         }
     }
@@ -482,10 +492,10 @@ impl LogProcessor {
     }
 }
 
-pub fn now_unix_ms() -> i64 {
+pub fn now_unix_ns() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
         .unwrap_or(0)
 }
 
@@ -720,5 +730,53 @@ mod tests {
         let batch = p.take_batch().unwrap();
         assert_eq!(batch.entries.len(), 1);
         assert_eq!(batch.entries[0].body, "prefix-suffix");
+    }
+
+    #[test]
+    fn assigns_strictly_monotonic_nanosecond_timestamps_and_clears_partial_on_empty_eof_gap() {
+        let t0 = Instant::now();
+        let mut p = LogProcessor::new(
+            RunnerLogConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            t0,
+        );
+        p.handle_item(
+            Ok(stdout_ev("m", true, b"line-1\nline-2\nline-3\n", false)),
+            t0,
+            1_700_000_000_123_000_000,
+        );
+        let entries = p.take_batch().unwrap().entries;
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].timestamp_ns, 1_700_000_000_123_000_000);
+        assert_eq!(entries[1].timestamp_ns, 1_700_000_000_123_000_001);
+        assert_eq!(entries[2].timestamp_ns, 1_700_000_000_123_000_002);
+
+        // Partial line followed by an empty EOF frame whose total_bytes reveals dropped tail bytes.
+        p.handle_item(
+            Ok(stdout_ev_at("e", false, b"auth=", Some(0), false)),
+            t0,
+            1_700_000_000_124_000_000,
+        );
+        p.handle_item(
+            Ok(LogEvent {
+                execution_id: "e".into(),
+                main: false,
+                event: Some(LogRecord::Output(ExecOutput {
+                    event: Some(LogOutput::Stdout(Stdout {
+                        data: Vec::new(),
+                        offset: None,
+                        total_bytes: Some(12),
+                    })),
+                })),
+            }),
+            t0,
+            1_700_000_000_124_000_000,
+        );
+        assert!(
+            p.take_batch().is_none(),
+            "truncated partial line before EOF gap must not be emitted"
+        );
     }
 }

@@ -1478,12 +1478,14 @@ mod owned_ffi_ptr_nested_leak_tests {
             pid: 0,
             cpus: 1.0,
             memory_mib: 256,
+            disk_size_gb: 0,
             auto_stop: 900,
             auto_delete: 0,
             auto_resume: 1,
             created_at: 0,
             network: crate::info::network_to_c_ptr(&Some(NetworkInfo::new(
                 OutboundNetworkInfo {
+                    deny_net: None,
                     mode: NetworkMode::Enabled,
                     allow_net: vec!["api.example.com".to_string()],
                 },
@@ -1570,6 +1572,7 @@ mod owned_ffi_ptr_nested_leak_tests {
             pid: 0,
             cpus: 2.0,
             memory_mib: 512,
+            disk_size_gb: 0,
             auto_stop: 900,
             auto_delete: 0,
             auto_resume: 1,

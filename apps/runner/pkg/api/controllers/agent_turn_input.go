@@ -97,7 +97,7 @@ func readAgentSend(r io.Reader) (string, boxlite.AgentSendOptions, error) {
 	if err != nil || body["options"] == nil {
 		return text, options, err
 	}
-	fields, err := readAgentObject(bytes.NewReader(body["options"]), "mode", "data")
+	fields, err := readAgentObject(bytes.NewReader(body["options"]), "mode", "data", "model", "reasoning")
 	if err != nil {
 		return "", options, err
 	}
@@ -109,6 +109,14 @@ func readAgentSend(r io.Reader) (string, boxlite.AgentSendOptions, error) {
 		options.Mode = boxlite.AgentSendMode(mode)
 	}
 	options.Data = fields["data"]
+	for key, target := range map[string]*string{"model": &options.Model, "reasoning": &options.Reasoning} {
+		if fields[key] == nil {
+			continue
+		}
+		if *target, err = requiredAgentField[string](fields, key); err != nil || *target == "" {
+			return "", options, fmt.Errorf("%s must be a non-empty string", key)
+		}
+	}
 	return text, options, nil
 }
 

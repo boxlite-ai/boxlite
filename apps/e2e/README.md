@@ -169,6 +169,28 @@ BOXLITE_E2E_REQUIRE_FULL_CHECKPOINT=1 BOXLITE_E2E_SKIP_PATH_VERIFY=1 \
   make test:rest:e2e AUTH=api-key FILTER=full_memory_checkpoint
 ```
 
+### Native VMM features (box resize and runtime mounts)
+
+`cases/test_resize.py::test_online_and_offline_box_resize` and
+`cases/test_volumes.py::test_runtime_mount_and_unmount_managed_volume` require a
+Native Linux `x86_64` VMM (`VmmKind::Native`). Both share `lib/native_vmm.py`:
+
+- On remote stages (`STAGE_IS_REMOTE`), they skip by default **only** when the
+  Runner returns a structured `UnsupportedError` matching the verified
+  non-native VMM rejection contract (`CPU resize requires Native Linux x86_64`,
+  `resize requires the native Linux VMM`, or
+  `runtime directory mounts need the native VMM; box <id> runs <non-Native>`).
+- Generic errors (such as `"server does not support box resize"`), `CAP_SYS_ADMIN`
+  refusals, broken Native builds (`runs Native`), 404s, and 500s always fail.
+- Local stacks (`not STAGE_IS_REMOTE`) never skip.
+- Set `BOXLITE_E2E_REQUIRE_NATIVE_VMM=1` on Native-VMM-enabled remote stages so
+  a non-native VMM rejection fails loudly instead of skipping:
+
+```bash
+BOXLITE_E2E_REQUIRE_NATIVE_VMM=1 BOXLITE_E2E_SKIP_PATH_VERIFY=1 \
+  make test:rest:e2e AUTH=api-key FILTER='test_online_and_offline_box_resize or test_runtime_mount_and_unmount_managed_volume'
+```
+
 ### Agents console rollout
 
 Use a hosted profile with Box write access. Set the expected value independently
@@ -443,6 +465,11 @@ export BOXLITE_E2E_TAG_IMAGE_NEW=docker.io/library/alpine:3.20
 # Only for a stack that predates the image catalog: skip that case instead of
 # failing. Without it a 404 on /images is treated as the regression it is:
 export BOXLITE_E2E_ALLOW_MISSING_CATALOG=1
+
+# On a remote stage whose organization runs Native VMM, turn non-native VMM
+# rejections in box resize and runtime-mount cases into hard failures instead
+# of skips:
+export BOXLITE_E2E_REQUIRE_NATIVE_VMM=1
 
 # The live disk-expansion case (test_disk_expansion.py) runs only with both
 # set, after an operator has already grown the runner's data disk in GCP —
@@ -993,12 +1020,15 @@ apps/e2e/
 ├── run.sh                   # bootstrap + fixture_setup + pytest
 ├── sweep.py                 # Reclaim boxes earlier runs stranded (cloud)
 ├── computesdk/tti.mjs       # ComputeSDK's startup case for perf-cloud.yml, without its packages
+├── computesdk/http2.mjs     # ComputeSDK's provider HTTP/2 transport, copied by sync-http2.sh
+├── computesdk/sync-http2.sh # Regenerate http2.mjs from a ComputeSDK commit
 ├── two_sided.sh             # Validates that test catches bug + PR fixes it
 ├── pytest.ini
 ├── lib/
 │   ├── catalog_boxes.py     # Boxes against the catalog: pull budget, report window
 │   ├── e2e_auth.py          # Auth context: API-key / OIDC, env vars / profile
 │   ├── images.py            # Curated ref derived from apps/box-images/VERSION
+│   ├── native_vmm.py        # Remote non-native VMM skip gate (BOXLITE_E2E_REQUIRE_NATIVE_VMM)
 │   └── path_verification.py # Helpers that prove SDK→API→Runner was the route
 ├── sdks/
 │   ├── node/                # TypeScript drivers (fallback: scripts/test/image.js)
@@ -1080,6 +1110,10 @@ The summary shows the ready count, median, p95, p99 and slowest box. The raw JSO
 kept as an artifact.
 **Logs and results are public**, because this repository is public.
 
+The job runs on a BoxLite CI worker with 4 vCPU and 8 GiB, `boxlite-4vcpu-8gbmem-30gbdisk`,
+or on hosted Ubuntu while `BOXLITE_CI_DISABLE` pauses BoxLite CI. The load generator's machine
+and network are part of every measured time, so compare runs on the same runner.
+
 As specified in the [benchmark design update](https://github.com/boxlite-ai/boxlite/issues/3900#issuecomment-8090201315),
 `computesdk/tti.mjs` reproduces the
 [ComputeSDK case](https://github.com/computesdk/benchmarks/blob/f011b92f914a71e3c7b048484b92b164d6fcc434/benchmarks/sandbox/tti.bench.ts)
@@ -1089,6 +1123,22 @@ with Node alone, so no third-party package runs with the stage's key. It keeps:
 - the timing: from the create request until `node -v` succeeds, without the delete
 - the limits: 120 seconds to create, 30 for the command and 15 to delete
 - the statistics: successful boxes only, with 5% dropped from each end
+
+The case sends every request through `computesdk/http2.mjs`, ComputeSDK's own provider transport
+([computesdk/computesdk#1592](https://github.com/computesdk/computesdk/pull/1592)) with its types
+stripped: for an HTTPS API, a pool of `node:http2` sessions, so the 100 creates leave the runner
+on one connection. `fetch` opens one TCP connection per concurrent request, and each connection
+pays DNS, TCP and TLS before its request reaches the API. In the [first Stage run with `fetch`](https://github.com/boxlite-ai/boxlite/actions/runs/52625931125)
+the per-box times spread from 618 to 1793 ms, while a local run of the same case shows `fetch`
+opening 100 connections for 100 requests where the pool opens one. An API that does not negotiate
+HTTP/2, or a plain `http://` URL, goes through `fetch` as before. Each limit below is the
+request's inactivity bound; a request whose session died before it was sent, or that the server
+refused before processing it, is sent once more, and one that may have reached the API is never
+replayed.
+
+The file is generated, not edited. After an upstream change, run
+`apps/e2e/computesdk/sync-http2.sh <computesdk commit>` and commit the result. See
+[Client transport](../../docs/reference/README.md#client-transport).
 
 If ComputeSDK changes its case, update the script and the commit linked here and in it by hand.
 

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"os/exec"
 	"os/user"
@@ -59,9 +60,12 @@ type Client struct {
 	// simply gone, and the control plane re-resolves on the next create.
 	pendingImageReports map[string]PulledImage
 	runtimeLogs         *runtimelogs.Manager
-	pendingRuntimeLogs  map[string]bool
+	runtimeLogsEnabled  map[string]bool
+	unbootedHandles     map[string]*boxlite.Box
+	armedHandles        map[string]*boxlite.Box
 	runtimeLogsLocks    map[string]*sync.Mutex
 	armRuntimeLogsSeam  func(ctx context.Context, boxId string, enabled bool, bx *boxlite.Box) bool
+	disarmRuntimeSeam   func(ctx context.Context, boxId string, bx *boxlite.Box)
 	awsRegion           string
 	awsEndpointUrl      string
 	awsAccessKeyId      string
@@ -139,11 +143,16 @@ func networkSpec(boxDto dto.CreateBoxDTO) (boxlite.NetworkSpec, error) {
 		return boxlite.NetworkSpec{}, errMissingOutboundPolicy
 	}
 	policy := dto.OutboundNetworkPolicy{Mode: boxlite.NetworkModeEnabled, AllowNet: boxDto.OutboundAllowNet}
-	if !*boxDto.OutboundEnabled {
+	if boxDto.OutboundEnabled != nil && !*boxDto.OutboundEnabled {
 		policy.Mode = boxlite.NetworkModeDisabled
 	}
 	if err := policy.Validate(); err != nil {
 		return boxlite.NetworkSpec{}, err
+	}
+	if boxDto.OutboundDenyNet != nil {
+		return boxlite.NetworkSpec{Outbound: boxlite.OutboundNetworkSpec{
+			Mode: policy.Mode, AllowNet: allowNetEntries(policy.AllowNet), DenyNet: boxDto.OutboundDenyNet,
+		}}, nil
 	}
 	return boxlite.NetworkSpec{Mode: policy.Mode, AllowNet: allowNetEntries(policy.AllowNet)}, nil
 }
@@ -479,7 +488,9 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		boxes:               make(map[string]*boxlite.Box),
 		pendingImageReports: make(map[string]PulledImage),
 		runtimeLogs:         config.RuntimeLogs,
-		pendingRuntimeLogs:  make(map[string]bool),
+		runtimeLogsEnabled:  make(map[string]bool),
+		unbootedHandles:     make(map[string]*boxlite.Box),
+		armedHandles:        make(map[string]*boxlite.Box),
 		runtimeLogsLocks:    make(map[string]*sync.Mutex),
 		awsRegion:           config.AWSRegion,
 		awsEndpointUrl:      config.AWSEndpointUrl,
@@ -566,11 +577,14 @@ func (c *Client) HostCPUIdentity() HostCPUIdentity {
 	return c.hostCPU
 }
 
-// MemoryCheckpointEnabled reports whether this runner supports cloud full memory
-// checkpoints: host OS/arch is linux/amd64, host CPU identity is valid, and
-// either BOXLITE_VMM=native (which uses the embedded kernel or an optional
+// MemoryCheckpointEnabled reports the runner-level memory_checkpoint capability:
+// host OS/arch is linux/amd64, host CPU identity is valid, and either
+// BOXLITE_VMM=native (using the embedded kernel or an optional
 // BOXLITE_NATIVE_KERNEL_PATH) or a libkrun runner has BOXLITE_KERNEL_PATH
-// configured.
+// configured. A default libkrun runner with BOXLITE_KERNEL_PATH advertises this
+// capability so hybrid runners can serve per-box native VMM boxes; whether a
+// specific box supports a full memory checkpoint is enforced authoritatively by
+// the runtime engine (Rust core) on export.
 func (c *Client) MemoryCheckpointEnabled() bool {
 	return memoryCheckpointEnabled(runtime.GOOS, runtime.GOARCH, c.vmm, c.kernelPath, c.hostCPU)
 }
@@ -773,10 +787,10 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		return "", "", err
 	}
 	var bx *boxlite.Box
+	var created bool
 	if boxDto.RequireExisting || id != boxDto.Id {
 		bx, err = c.getResolvedBox(ctx, boxDto.Id, id)
 	}
-	// The target lease excludes HTTP destruction until adoption/start finishes.
 	// Never recreate a replay target whose single-use credential was skipped.
 	if boxDto.RequireExisting && bx == nil {
 		if len(volumeMounts) > 0 && boxlite.IsNotFound(err) {
@@ -799,7 +813,6 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		}
 		ctx, getOrCreateSpan := otel.Tracer("runner").Start(ctx, "box.get_or_create")
 		getOrCreateSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
-		var created bool
 		bx, created, err = c.getOrCreateBox(ctx, boxDto, replacementKey, opts)
 		if err == nil && created {
 			if recordErr := operation.PublishReplacement(bx.ID()); recordErr != nil {
@@ -828,6 +841,25 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		return "", "", fmt.Errorf("failed to create box: %w", err)
 	}
 
+	// The target lease excludes HTTP destruction until adoption/start finishes.
+	if !created && (boxDto.OutboundDenyNet != nil || len(boxDto.OutboundAllowNet) > 10) {
+		info, lookupErr := dto.ReadStartupInfo(parentCtx, func(readCtx context.Context) (*boxlite.BoxInfo, error) {
+			return c.nativeBoxInfo(readCtx, boxDto.Id)
+		})
+		outbound := network.Outbound
+		if boxDto.OutboundDenyNet == nil {
+			outbound = boxlite.OutboundNetworkSpec{Mode: network.Mode, AllowNet: network.AllowNet}
+		}
+		expected := dto.OutboundNetworkPolicy{
+			Mode: outbound.Mode, AllowNet: outbound.AllowNet, DenyNet: outbound.DenyNet,
+			Unmarked: boxDto.OutboundDenyNet == nil,
+		}
+		if lookupErr != nil || info == nil || info.ID != bx.ID() || !expected.Matches(info.Network) {
+			bx.Close()
+			return "", "", fmt.Errorf("existing box outbound policy mismatch")
+		}
+	}
+
 	c.mu.Lock()
 	c.boxes[boxDto.Id] = bx
 	c.mu.Unlock()
@@ -853,13 +885,23 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	// an error, and the two would disagree with no way to tell which is right.
 	// TestCreateHasNoFallibleStepAfterStart enforces this.
 	skipStart := boxDto.SkipStart != nil && *boxDto.SkipStart
+	c.recordCreateRuntimeLogsPolicy(boxDto.Id, boxDto.RuntimeLogsEnabled, skipStart, bx)
 	if !skipStart {
 		// Arm opt-in runtime logs before boot; failures degrade cleanly and never fail Create.
 		armedLogs := c.armRuntimeLogsBeforeBoot(ctx, boxDto.Id, boxDto.RuntimeLogsEnabled, bx)
 		startSpanCtx, startSpan := otel.Tracer("runner").Start(ctx, "box.start")
 		startSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
-		if err := bx.Start(startSpanCtx); err != nil {
-			if armedLogs {
+		observation := dto.StartupObservationFrom(ctx)
+		if err := observation.Before(startSpanCtx, bx); err != nil {
+			if armedLogs && c.runtimeLogs != nil {
+				c.runtimeLogs.DetachBox(boxDto.Id)
+			}
+			startSpan.End()
+			return bx.ID(), "", err
+		}
+		cpus, memoryMiB := bootReservation(boxDto.BootLimits)
+		if err := bx.StartWithLimits(startSpanCtx, cpus, memoryMiB); err != nil {
+			if armedLogs && c.runtimeLogs != nil {
 				c.runtimeLogs.DetachBox(boxDto.Id)
 			}
 			startSpan.RecordError(err)
@@ -868,11 +910,8 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 			return bx.ID(), "", fmt.Errorf("failed to start box: %w", classifyMountStartError(err))
 		}
 		startSpan.End()
+		observation.After(startSpanCtx, bx)
 		c.recordPulledImage(ctx, boxDto.Id, bx)
-	} else if boxDto.RuntimeLogsEnabled {
-		c.mu.Lock()
-		c.pendingRuntimeLogs[boxDto.Id] = true
-		c.mu.Unlock()
 	}
 
 	return bx.ID(), "boxlite", nil
@@ -984,17 +1023,16 @@ func boxLookupError(err error) error {
 	return err
 }
 
-// StartWithRuntimeLogs starts a stopped box after arming opt-in runtime logs when enabled.
-func (c *Client) StartWithRuntimeLogs(ctx context.Context, boxId string, authToken *string, metadata map[string]string, runtimeLogsEnabled bool) (string, error) {
-	return c.start(ctx, boxId, authToken, metadata, &runtimeLogsEnabled)
+// bootReservation narrows a job's boot limits to the widths the SDK reservation
+// takes. A value beyond a width is capped there, not rejected: the runtime
+// applies its own technical ceiling. Zero stays zero, which selects the local
+// default.
+func bootReservation(limits dto.BootLimits) (uint8, uint32) {
+	return uint8(min(limits.CPUs, math.MaxUint8)), uint32(min(limits.MemoryMiB, math.MaxUint32))
 }
 
 // Start starts a stopped box and returns the runtime version.
-func (c *Client) Start(ctx context.Context, boxId string, authToken *string, metadata map[string]string) (string, error) {
-	return c.start(ctx, boxId, authToken, metadata, nil)
-}
-
-func (c *Client) start(ctx context.Context, boxId string, authToken *string, metadata map[string]string, runtimeLogsOverride *bool) (string, error) {
+func (c *Client) Start(ctx context.Context, boxId string, opts dto.StartBoxOptions) (string, error) {
 	// Same boundary check as Create: Start replays the volume mount record
 	// write from metadata and looks the box up by name, so a
 	// traversal-shaped id is rejected before any of that runs.
@@ -1008,7 +1046,7 @@ func (c *Client) start(ctx context.Context, boxId string, authToken *string, met
 	}
 	defer operation.Close()
 	ctx = context.WithoutCancel(ctx)
-	if err := c.ensureVolumeMountsFromMetadata(ctx, boxId, metadata); err != nil {
+	if err := c.ensureVolumeMountsFromMetadata(ctx, boxId, opts.Metadata); err != nil {
 		if isFilestoreVolumePreparationError(err) {
 			return "", err
 		}
@@ -1018,18 +1056,26 @@ func (c *Client) start(ctx context.Context, boxId string, authToken *string, met
 		c.logger.ErrorContext(ctx, "failed to ensure volume mounts", "box", boxId, "error", err)
 	}
 
-	bx, err := c.getOrFetchBoxRaw(ctx, boxId)
+	bx, armedLogs, err := c.prepareBoxForBoot(ctx, boxId, opts.RuntimeLogsEnabled)
 	if err != nil {
 		return "", err
 	}
-
-	armedLogs := c.armPendingRuntimeLogs(ctx, boxId, runtimeLogsOverride, bx)
-	if err := bx.Start(ctx); err != nil {
+	observation := dto.StartupObservationFrom(ctx)
+	if err := observation.Before(ctx, bx); err != nil {
 		if armedLogs {
-			c.runtimeLogs.DetachBox(boxId)
+			c.clearArmedRuntimeLogs(boxId, bx)
+		}
+		return "", err
+	}
+	cpus, memoryMiB := bootReservation(opts.BootLimits)
+	if err := bx.StartWithLimits(ctx, cpus, memoryMiB); err != nil {
+		if armedLogs {
+			c.clearArmedRuntimeLogs(boxId, bx)
 		}
 		return "", classifyMountStartError(err)
 	}
+	c.markRuntimeLogsBooted(boxId, bx)
+	observation.After(ctx, bx)
 	// The other place a box is first started: one created with SkipStart has
 	// pulled nothing until now.
 	c.recordPulledImage(ctx, boxId, bx)
@@ -1048,7 +1094,7 @@ func (a *runnerLogsReaderAdapter) NextBatch(ctx context.Context) ([]runtimelogs.
 	entries := make([]runtimelogs.Entry, len(batch.Entries))
 	for i, e := range batch.Entries {
 		entries[i] = runtimelogs.Entry{
-			TimestampMS: e.TimestampMS,
+			TimestampNS: e.TimestampNS,
 			Source:      e.Source,
 			Stream:      e.Stream,
 			ExecutionID: e.ExecutionID,
@@ -1059,6 +1105,54 @@ func (a *runnerLogsReaderAdapter) NextBatch(ctx context.Context) ([]runtimelogs.
 }
 
 func (a *runnerLogsReaderAdapter) Close() error { return a.inner.Close() }
+
+func (c *Client) runtimeLogsActive() bool {
+	return (c.runtimeLogs != nil && c.runtimeLogs.Enabled()) || c.armRuntimeLogsSeam != nil || c.disarmRuntimeSeam != nil
+}
+
+func (c *Client) recordCreateRuntimeLogsPolicy(boxId string, enabled, skipStart bool, bx *boxlite.Box) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.runtimeLogsEnabled == nil {
+		c.runtimeLogsEnabled = make(map[string]bool)
+	}
+	if enabled {
+		c.runtimeLogsEnabled[boxId] = true
+	} else {
+		delete(c.runtimeLogsEnabled, boxId)
+	}
+	if skipStart {
+		if c.unbootedHandles == nil {
+			c.unbootedHandles = make(map[string]*boxlite.Box)
+		}
+		c.unbootedHandles[boxId] = bx
+	} else {
+		delete(c.unbootedHandles, boxId)
+	}
+	delete(c.armedHandles, boxId)
+}
+
+func (c *Client) markRuntimeLogsBooted(boxId string, bx *boxlite.Box) {
+	c.mu.Lock()
+	if c.unbootedHandles[boxId] == bx {
+		delete(c.unbootedHandles, boxId)
+	}
+	if c.armedHandles[boxId] == bx {
+		delete(c.armedHandles, boxId)
+	}
+	c.mu.Unlock()
+}
+
+func (c *Client) clearArmedRuntimeLogs(boxId string, bx *boxlite.Box) {
+	c.mu.Lock()
+	if c.armedHandles[boxId] == bx {
+		delete(c.armedHandles, boxId)
+	}
+	c.mu.Unlock()
+	if c.runtimeLogs != nil {
+		c.runtimeLogs.DetachBox(boxId)
+	}
+}
 
 func (c *Client) lockRuntimeLogsBox(boxId string) func() {
 	c.mu.Lock()
@@ -1075,36 +1169,74 @@ func (c *Client) lockRuntimeLogsBox(boxId string) func() {
 	return mu.Unlock
 }
 
-// armPendingRuntimeLogs serializes pending flag consumption and pre-boot
-// configuration per box so a concurrent implicit boot (e.g. Exec/Copy) cannot
-// observe the cleared flag and boot the VM before configuration completes.
-func (c *Client) armPendingRuntimeLogs(ctx context.Context, boxId string, override *bool, bx *boxlite.Box) bool {
-	unlock := c.lockRuntimeLogsBox(boxId)
-	defer unlock()
-
+// syncUnbootedRuntimeLogsLocked reconciles pre-boot log collection for a single
+// unbooted handle while holding lockRuntimeLogsBox(boxId), preventing duplicate
+// arming across concurrent implicit boots and disarming when policy turns off.
+func (c *Client) syncUnbootedRuntimeLogsLocked(ctx context.Context, boxId string, override *bool, bx *boxlite.Box) bool {
 	c.mu.Lock()
-	enabled := c.pendingRuntimeLogs[boxId]
-	delete(c.pendingRuntimeLogs, boxId)
-	c.mu.Unlock()
-	if override != nil {
-		enabled = *override
+	if c.runtimeLogsEnabled == nil {
+		c.runtimeLogsEnabled = make(map[string]bool)
 	}
-	if !enabled {
+	if c.armedHandles == nil {
+		c.armedHandles = make(map[string]*boxlite.Box)
+	}
+	if override != nil {
+		if *override {
+			c.runtimeLogsEnabled[boxId] = true
+		} else {
+			delete(c.runtimeLogsEnabled, boxId)
+		}
+	}
+	enabled := c.runtimeLogsEnabled[boxId]
+	alreadyArmed := bx != nil && c.armedHandles[boxId] == bx
+	c.mu.Unlock()
+
+	if enabled {
+		if alreadyArmed {
+			return false
+		}
+		if c.armRuntimeLogsBeforeBoot(ctx, boxId, true, bx) {
+			if bx != nil {
+				c.mu.Lock()
+				c.armedHandles[boxId] = bx
+				c.mu.Unlock()
+			}
+			return true
+		}
 		return false
 	}
-	return c.armRuntimeLogsBeforeBoot(ctx, boxId, true, bx)
+
+	if alreadyArmed {
+		c.disarmRuntimeLogsBeforeBoot(ctx, boxId, bx)
+		c.mu.Lock()
+		if c.armedHandles[boxId] == bx {
+			delete(c.armedHandles, boxId)
+		}
+		c.mu.Unlock()
+	}
+	return false
+}
+
+func (c *Client) disarmRuntimeLogsBeforeBoot(ctx context.Context, boxId string, bx *boxlite.Box) {
+	if c.disarmRuntimeSeam != nil {
+		c.disarmRuntimeSeam(ctx, boxId, bx)
+		return
+	}
+	if bx != nil {
+		_, _ = bx.RunnerConfigureRuntimeLogs(ctx, boxlite.RunnerRuntimeLogConfig{Enabled: false})
+	}
+	if c.runtimeLogs != nil {
+		c.runtimeLogs.DetachBox(boxId)
+	}
 }
 
 func (c *Client) armRuntimeLogsBeforeBoot(ctx context.Context, boxId string, enabled bool, bx *boxlite.Box) bool {
 	if c.armRuntimeLogsSeam != nil {
 		return c.armRuntimeLogsSeam(ctx, boxId, enabled, bx)
 	}
-	if c.runtimeLogs == nil || !c.runtimeLogs.Enabled() || !enabled {
+	if c.runtimeLogs == nil || !c.runtimeLogs.Enabled() || !enabled || bx == nil {
 		return false
 	}
-	c.mu.Lock()
-	delete(c.pendingRuntimeLogs, boxId)
-	c.mu.Unlock()
 
 	rl := c.runtimeLogs.RateLimitConfig()
 	rustCfg := boxlite.RunnerRuntimeLogConfig{
@@ -1442,13 +1574,88 @@ func (c *Client) GetBox(ctx context.Context, boxId string) (*boxlite.Box, error)
 // That is the auto-restart the control plane depends on: its reaper stops idle
 // boxes and the next call is expected to bring them back.
 func (c *Client) getOrFetchBox(ctx context.Context, boxId string) (*boxlite.Box, error) {
-	bx, err := c.getOrFetchBoxRaw(ctx, boxId)
-	if err != nil {
-		return nil, err
+	if !c.runtimeLogsActive() {
+		return c.getOrFetchBoxRaw(ctx, boxId)
 	}
-	// Arm any pending runtime-logs flag before an implicit boot (e.g. Exec/Copy after SkipStart).
-	c.armPendingRuntimeLogs(ctx, boxId, nil, bx)
-	return bx, nil
+	bx, _, err := c.prepareBoxForBoot(ctx, boxId, nil)
+	return bx, err
+}
+
+func (c *Client) prepareBoxForBoot(ctx context.Context, boxId string, override *bool) (*boxlite.Box, bool, error) {
+	id, err := c.nativeBoxID(boxId)
+	if err != nil {
+		return nil, false, err
+	}
+
+	// Fast path for active VMs when no policy override is being applied: zero
+	// per-box mutex locking and zero CGO configuration calls.
+	if override == nil {
+		c.mu.RLock()
+		cached, ok := c.boxes[boxId]
+		c.mu.RUnlock()
+		if ok && (id == boxId || cached.ID() == id) {
+			info, err := cached.Info(ctx)
+			if err != nil {
+				return nil, false, boxLookupError(err)
+			}
+			if info.State == boxlite.StateRunning || info.State == boxlite.StatePaused {
+				c.markRuntimeLogsBooted(boxId, cached)
+				return cached, false, nil
+			}
+		}
+	}
+
+	unlock := c.lockRuntimeLogsBox(boxId)
+	defer unlock()
+
+	c.mu.RLock()
+	cached, ok := c.boxes[boxId]
+	unbooted := c.unbootedHandles[boxId]
+	c.mu.RUnlock()
+
+	if ok && (id == boxId || cached.ID() == id) {
+		info, err := cached.Info(ctx)
+		if err != nil {
+			return nil, false, boxLookupError(err)
+		}
+		if info.State == boxlite.StateRunning || info.State == boxlite.StatePaused {
+			if override != nil {
+				c.mu.Lock()
+				if c.runtimeLogsEnabled == nil {
+					c.runtimeLogsEnabled = make(map[string]bool)
+				}
+				if *override {
+					c.runtimeLogsEnabled[boxId] = true
+				} else {
+					delete(c.runtimeLogsEnabled, boxId)
+				}
+				c.mu.Unlock()
+			}
+			c.markRuntimeLogsBooted(boxId, cached)
+			return cached, false, nil
+		}
+		if unbooted == cached {
+			armed := c.syncUnbootedRuntimeLogsLocked(ctx, boxId, override, cached)
+			return cached, armed, nil
+		}
+		c.evictBox(boxId, cached)
+	}
+
+	bx, err := c.getResolvedBox(ctx, boxId, id)
+	if err != nil {
+		return nil, false, boxLookupError(fmt.Errorf("box %s not found: %w", boxId, err))
+	}
+
+	c.mu.Lock()
+	if c.unbootedHandles == nil {
+		c.unbootedHandles = make(map[string]*boxlite.Box)
+	}
+	c.boxes[boxId] = bx
+	c.unbootedHandles[boxId] = bx
+	c.mu.Unlock()
+
+	armed := c.syncUnbootedRuntimeLogsLocked(ctx, boxId, override, bx)
+	return bx, armed, nil
 }
 
 func (c *Client) getOrFetchBoxRaw(ctx context.Context, boxId string) (*boxlite.Box, error) {
@@ -1508,8 +1715,9 @@ func (c *Client) forgetBox(boxId string) {
 	bx := c.boxes[boxId]
 	delete(c.boxes, boxId)
 	delete(c.pendingImageReports, boxId)
-	delete(c.pendingRuntimeLogs, boxId)
-	delete(c.runtimeLogsLocks, boxId)
+	delete(c.runtimeLogsEnabled, boxId)
+	delete(c.unbootedHandles, boxId)
+	delete(c.armedHandles, boxId)
 	c.mu.Unlock()
 
 	if c.runtimeLogs != nil {
@@ -1537,6 +1745,12 @@ func (c *Client) evictBox(boxId string, stale *boxlite.Box) {
 	if current, ok := c.boxes[boxId]; ok && current == stale {
 		c.cancelFileUploadsLocked(boxId)
 		delete(c.boxes, boxId)
+		if c.unbootedHandles[boxId] == stale {
+			delete(c.unbootedHandles, boxId)
+		}
+		if c.armedHandles[boxId] == stale {
+			delete(c.armedHandles, boxId)
+		}
 	}
 }
 

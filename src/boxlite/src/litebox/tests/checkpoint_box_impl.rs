@@ -676,21 +676,22 @@ async fn full_checkpoint_export_fails_closed_when_engine_or_platform_unsupported
                 .unwrap(),
             "linux-x86_64-kvm"
         );
-        let nested_err = VmmKind::Native
-            .validate_memory_checkpoint("export", true)
-            .unwrap_err();
-        assert!(
-            matches!(nested_err, BoxliteError::Unsupported(ref message) if message.contains("nested virtualization")),
-            "{nested_err:?}"
+        assert_eq!(
+            VmmKind::Native
+                .validate_memory_checkpoint("export", true)
+                .unwrap(),
+            "linux-x86_64-kvm"
         );
     } else {
-        let native_err = VmmKind::Native
-            .validate_memory_checkpoint("export", false)
-            .unwrap_err();
-        assert!(
-            matches!(native_err, BoxliteError::Unsupported(ref message) if message == "full memory checkpoint export is not supported by the native engine"),
-            "{native_err:?}"
-        );
+        for nested in [false, true] {
+            let native_err = VmmKind::Native
+                .validate_memory_checkpoint("export", nested)
+                .unwrap_err();
+            assert!(
+                matches!(native_err, BoxliteError::Unsupported(ref message) if message == "full memory checkpoint export is not supported by the native engine"),
+                "{native_err:?}"
+            );
+        }
     }
 }
 
@@ -763,6 +764,7 @@ async fn do_export_full_finalize_and_import_round_trip() {
         outbound_policy: Some(OutboundNetworkConfig {
             mode: NetworkMode::Disabled,
             allow_net: Vec::new(),
+            deny_net: None,
         }),
     };
     let out_dir = tempfile::tempdir().unwrap();

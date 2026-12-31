@@ -63,20 +63,18 @@ impl BoxImpl {
         network.ok_or_else(|| BoxliteError::Unsupported("box networking is disabled".into()))
     }
 
-    pub(super) async fn apply_outbound(&self, policy: OutboundNetworkConfig) -> BoxliteResult<()> {
-        policy.validate()?;
-        let lock_id = self.state.read().lock_id.ok_or_else(|| {
-            BoxliteError::Internal(format!("box {} is missing lock_id", self.id()))
-        })?;
-        let guard = OwnedLockGuard::new_async(self.runtime.lock_manager.retrieve(lock_id)?).await;
+    pub(super) async fn running_outbound(
+        &self,
+    ) -> BoxliteResult<(OwnedLockGuard, BoxState, Option<String>)> {
+        let guard = self.acquire_operation_lock().await?;
         let store = self.runtime.box_manager.store().clone();
         let id = self.id().to_string();
         let origin = self.origin;
         let pid_file = self.layout.pid_file_path();
-        let (store, id, current, control) = tokio::task::spawn_blocking(move || {
+        let (current, control) = tokio::task::spawn_blocking(move || {
             let (current, control) = store.prepare_outbound(&id, false)?;
             origin.check(&current, &pid_file)?;
-            Ok::<_, BoxliteError>((store, id, current, control))
+            Ok::<_, BoxliteError>((current, control))
         })
         .await
         .map_err(|error| BoxliteError::Database(format!("outbound preflight failed: {error}")))??;
@@ -94,8 +92,16 @@ impl BoxImpl {
                 "outbound policy updates require a running box".into(),
             ));
         }
-        let backend = self.outbound_backend(&effective)?;
-        if matches!(origin, HandleOrigin::Recovered(..)) {
+        Ok((guard, effective, control))
+    }
+
+    pub(super) async fn apply_outbound(&self, policy: OutboundNetworkConfig) -> BoxliteResult<()> {
+        policy.validate_write()?;
+        let (guard, current, control) = self.running_outbound().await?;
+        let store = self.runtime.box_manager.store().clone();
+        let id = self.id().to_string();
+        let backend = self.outbound_backend(&current)?;
+        if matches!(self.origin, HandleOrigin::Recovered(..)) {
             crate::net::gvproxy::link::verify_recovered(
                 &self.layout.net_backend_socket_path(),
                 &id,
@@ -108,13 +114,33 @@ impl BoxImpl {
             Err(BoxliteError::Network(message)) if message == crate::net::NIC_UNCERTAIN => None,
             Err(error) => return Err(error),
         };
+        let saved_denies = current.outbound_policy.as_ref().map_or_else(
+            || {
+                self.config
+                    .options
+                    .deny_net
+                    .as_ref()
+                    .is_some_and(|d| !d.is_empty())
+            },
+            OutboundNetworkConfig::has_denies,
+        );
+        if policy.deny_net.is_none()
+            && (saved_denies
+                || previous
+                    .as_ref()
+                    .is_none_or(OutboundNetworkConfig::has_denies))
+        {
+            return Err(BoxliteError::InvalidArgument(
+                "specify deny_net to replace the outbound policy".into(),
+            ));
+        }
+        // Keep both the Box admission and its Runtime home lock until the
+        // last write finishes, even if the caller drops the update future.
+        let ownership = (guard, self.runtime.clone());
         let state = self.state.clone();
         #[cfg(test)]
         let pause = self.outbound_before_persist.clone();
 
-        // A cancelled caller may drop the last detached Box. Keep both the
-        // Box guard and the Runtime home lock through save and compensation.
-        let ownership = (guard, self.runtime.clone());
         tokio::spawn(async move {
             match backend.set_outbound(&policy).await {
                 Err(BoxliteError::Network(reason)) if reason == NATIVE_REJECTED => {
@@ -124,6 +150,7 @@ impl BoxImpl {
                 }
                 result => result?,
             }
+            let policy = policy.for_storage();
             #[cfg(test)]
             if let Some(barrier) = pause {
                 barrier.wait().await;
@@ -143,7 +170,10 @@ impl BoxImpl {
                     Ok(())
                 }
                 Err(SaveError::NotApplied(error)) => {
-                    Err(restore_outbound(backend.as_ref(), previous, error).await)
+                    Err(
+                        restore_outbound(backend.as_ref(), previous, policy.has_denies(), error)
+                            .await,
+                    )
                 }
                 Err(unknown) => Err(unknown.error()),
             }
@@ -158,15 +188,23 @@ impl BoxImpl {
 async fn restore_outbound(
     backend: &dyn NetworkBackend,
     previous: Option<OutboundNetworkConfig>,
+    clear_denies: bool,
     error: BoxliteError,
 ) -> BoxliteError {
-    if let Some(prior) = previous.filter(|p| p.validate().is_ok()) {
+    // Replaying an unmarked legacy port as a strict grant can open a different port.
+    let mut replay =
+        previous.filter(|p| p.validate().is_ok() && (p.deny_net.is_some() || p.valid_legacy()));
+    if clear_denies && let Some(prior) = replay.as_mut() {
+        prior.deny_net.get_or_insert_default();
+    }
+    if let Some(prior) = replay.filter(|p| p.wire_body().is_ok()) {
         match backend.set_outbound(&prior).await {
             Ok(()) => return error,
             Err(BoxliteError::Network(reason)) if reason == NATIVE_REJECTED => {
                 // A confirmed pre-apply rejection leaves the unsaved policy live.
                 let closed = OutboundNetworkConfig {
                     mode: NetworkMode::Disabled,
+                    deny_net: clear_denies.then(Vec::new),
                     ..Default::default()
                 };
                 if backend.set_outbound(&closed).await.is_ok() {

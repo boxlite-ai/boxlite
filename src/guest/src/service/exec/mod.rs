@@ -256,15 +256,21 @@ impl Execution for GuestServer {
         request: Request<Streaming<boxlite_shared::LogRequest>>,
     ) -> Result<Response<Self::SubscribeLogsStream>, Status> {
         let mut requests = request.into_inner();
-        if requests.message().await?.is_none_or(|r| r.acknowledge) {
+        let Some(open) = requests.message().await? else {
+            return Err(Status::invalid_argument("expected log subscription"));
+        };
+        if open.acknowledge {
             return Err(Status::invalid_argument("expected log subscription"));
         }
-        if self.init_state.lock().await.initialized || self.registry.is_shutting_down().await {
+        if !open.replace && self.init_state.lock().await.initialized {
             return Err(Status::failed_precondition(
                 "subscribe before guest initialization",
             ));
         }
-        self.registry.logs.subscribe(requests).map(Response::new)
+        self.registry
+            .subscribe_logs(requests, open.replace)
+            .await
+            .map(Response::new)
     }
 
     type AttachStream = Pin<Box<dyn Stream<Item = Result<ExecOutput, Status>> + Send + 'static>>;
@@ -534,11 +540,7 @@ async fn spawn_execution(
     reservation: Option<&registry::ExecutionReservation>,
 ) -> Result<ExecResponse, ExecResponse> {
     let started_at_ms = now_ms();
-
-    let reader = server
-        .registry
-        .logs
-        .reader(req.tty.is_some(), ssh_workload.as_ref());
+    let log_eligible = logs::is_workload_log_eligible(req.tty.is_some(), ssh_workload.as_ref());
     let spawned_at = std::time::Instant::now();
 
     let (state, pid, process) = match spawn_with_executor(server, &req, &execution_id, ssh_workload)
@@ -571,15 +573,18 @@ async fn spawn_execution(
             (state, pid, process)
         }
     };
-    let state = state.with_metadata(boxlite_shared::ExecutionInfo {
-        execution_id: execution_id.clone(),
-        argv: std::iter::once(req.program.clone())
-            .chain(req.args.iter().cloned())
-            .collect(),
-        started_at: started_at_ms,
-        tty: req.tty.is_some(),
-        is_main_session: false,
-    });
+    let state = state
+        .with_metadata(boxlite_shared::ExecutionInfo {
+            execution_id: execution_id.clone(),
+            argv: std::iter::once(req.program.clone())
+                .chain(req.args.iter().cloned())
+                .collect(),
+            started_at: started_at_ms,
+            tty: req.tty.is_some(),
+            is_main_session: false,
+        })
+        .with_spawned_at(spawned_at)
+        .with_log_eligible(log_eligible);
     if let Some(reservation) = reservation {
         if !server.registry.publish(reservation, state.clone()).await {
             state.abort_unpublished().await;
@@ -600,10 +605,6 @@ async fn spawn_execution(
             "execution_cancelled",
             "Execution registry is shutting down",
         ));
-    }
-
-    if let Some(reader) = reader {
-        reader.follow(state.clone(), execution_id.clone(), false, spawned_at);
     }
 
     // Step 3: Start timeout watcher (if requested)

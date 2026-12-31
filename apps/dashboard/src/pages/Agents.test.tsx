@@ -2,7 +2,7 @@
 // Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
 import { act, Fragment, StrictMode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import axios from 'axios'
 import { delay, http, HttpResponse } from 'msw'
 import { setupServer } from 'msw/node'
@@ -11,7 +11,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vite
 import { BoxliteError } from '@/api/errors'
 import { LocalStorageKey } from '@/enums/LocalStorageKey'
 import { RoutePath } from '@/enums/RoutePath'
-import type { AgentItem, AgentRequest } from '@/api/agents'
+import type { AgentItem, AgentRequest, SendOptions } from '@/api/agents'
 import { mockItem, type MockTurn } from '@/mocks/agent-fixtures'
 import { createAgentHandlers, itemsOf, stateOf } from '@/mocks/agent-handlers'
 import Agent from './Agent'
@@ -156,6 +156,18 @@ it('groups agents by what they need', async () => {
   expect(groups).toEqual(['Needs input1', 'Idle1'])
 })
 
+it('opens Agent accounts from the page even when there is no account picker', async () => {
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items: [] }), { once: true }))
+  await open(RoutePath.AGENTS)
+  await sees('Approval needed')
+  expect(button('Account: ChatGPT')).toBeUndefined()
+  expect(button('Start')).toHaveProperty('disabled', true)
+  await click('Agent accounts')
+  expect(where()).toBe(RoutePath.AGENT_ACCOUNTS)
+  await click('Back to agents')
+  expect(where()).toBe(RoutePath.AGENTS)
+})
+
 it('starts an agent with the chosen account and opens it', async () => {
   await open(RoutePath.AGENTS)
   await until(() => expect(button('Account: ChatGPT')).toBeTruthy())
@@ -277,13 +289,26 @@ it('answers an approval and carries on', async () => {
   await sees('Working')
 })
 
-async function pick(picker: string, option: string) {
+async function openPicker(picker: string) {
   await until(() => expect(button(picker), picker).toBeTruthy())
   await act(async () => button(picker)?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
+}
+async function pick(picker: string, option: string) {
+  await openPicker(picker)
   const find = () => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((e) => nameOf(e) === option)
   await until(() => expect(find(), option).toBeTruthy())
   await act(async () => find()?.click())
 }
+
+it('keeps a keyboard target when the account menu opens by pointer', async () => {
+  await open(RoutePath.AGENTS)
+  await until(() => expect(button('Account: ChatGPT')).toBeTruthy())
+  const down = new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 })
+  await act(async () => button('Account: ChatGPT')?.dispatchEvent(down))
+  const menu = document.querySelector<HTMLElement>('[role="menu"]')
+  expect(menu).toBeTruthy()
+  expect(menu?.tabIndex).toBe(0)
+})
 
 it('takes a message while an approval waits', async () => {
   await open(OPENCODE)
@@ -294,6 +319,22 @@ it('takes a message while an approval waits', async () => {
     expect(document.querySelector('[aria-label="Queued messages"]')?.textContent).toContain('Use the staging table'),
   )
   expect(button('Allow once')).toBeTruthy()
+})
+
+it.each([
+  ['Edit message', 'Then add docs\n\nAnd tests'],
+  ['Remove message', 'And tests'],
+])('retires a newly queued reply after %s', async (control, draft) => {
+  await open(OPENCODE)
+  await sees('Allow this command?')
+  await type('Message', 'Then add docs')
+  await click('Queue')
+  await until(() => expect(button(control)).toHaveProperty('disabled', false))
+  await type('Message', 'And tests')
+  await click(control)
+  await until(() => expect(client.isMutating()).toBe(0))
+  await until(() => expect(field('Message')).toBe(draft))
+  expect(document.querySelector('[aria-label="Queued messages"]')?.textContent).toBeUndefined()
 })
 
 it('starts Codex with its own name for the chosen model', async () => {
@@ -434,11 +475,20 @@ it.each([
 })
 
 it('keeps the task when the server cannot start agents yet', async () => {
-  server.use(http.post(url('/agent-starts'), () => HttpResponse.json({ message: 'Not Found' }, { status: 404 })))
+  const start = Promise.withResolvers<void>()
+  server.use(
+    http.post(url('/agent-starts'), async () => {
+      await start.promise
+      return HttpResponse.json({ message: 'Not Found' }, { status: 404 })
+    }),
+  )
   await open(RoutePath.AGENTS)
   await type('Task', 'Fix the tests')
   await click('Start')
+  await until(() => expect(document.querySelector('textarea')?.readOnly).toBe(true))
+  start.resolve()
   await until(() => expect(document.querySelector('[role="alert"]')).toBeTruthy())
+  expect(document.querySelector('textarea')?.readOnly).toBe(false)
   expect(document.querySelector('textarea')?.value).toBe('Fix the tests')
 })
 
@@ -547,6 +597,92 @@ it('cannot stop or steer an agent before it has read the turn', async () => {
   await press('Enter')
   await act(() => delay(100))
   expect(asked).toEqual([])
+})
+
+it('keeps the pending reply when a different turn has identical text', async () => {
+  const queue: { id: string; text: string }[] = []
+  serveAgent({ queue })
+  server.use(
+    http.post(url('/boxes/b/agents/a/turns'), () => {
+      queue.push({ id: 'other', text: 'Repeat' })
+      return HttpResponse.json({ id: 'mine' })
+    }),
+  )
+  await open(AGENT)
+  await until(() => expect(button('Queue')).toBeTruthy())
+  await type('Message', 'Repeat')
+  await click('Queue')
+  await until(() => expect(button('Edit message')).toBeTruthy())
+  const rows = () => document.querySelectorAll('[aria-label="Queued messages"] li')
+  expect(rows()).toHaveLength(2)
+  expect(rows()[1].querySelector('button')?.disabled).toBe(true)
+  queue.push({ id: 'mine', text: 'Repeat' })
+  await act(() => client.invalidateQueries())
+  await until(() => expect(rows()[1]?.querySelector('button')?.disabled).toBe(false))
+  expect(rows()).toHaveLength(2)
+})
+
+it.each(['running', 'queued'])('remembers a %s turn that disappeared before the send response', async (status) => {
+  const answer = Promise.withResolvers<void>()
+  const turns: MockTurn[] = [{ id: 't', status: 'running', items: [said('t', 'Go')] }]
+  const queue: { id: string; text: string }[] = []
+  serveAgent({})
+  server.use(
+    ...serveSaved(() => ({ turns, queue }), '/boxes/b/agents/a'),
+    http.post(url('/boxes/b/agents/a/turns'), async () => {
+      await answer.promise
+      return HttpResponse.json({ id: 'm' })
+    }),
+    http.post(url('/boxes/b/agents/a/turns/m/remove'), () => {
+      queue.pop()
+      return HttpResponse.json({ id: 'm', status: 'removed' })
+    }),
+  )
+  await open(AGENT)
+  await until(() => expect(button('Queue')).toBeTruthy())
+  await type('Message', 'Then add docs')
+  await click('Queue')
+  await until(() => expect(button('Remove message')).toHaveProperty('disabled', true))
+  if (status === 'queued') queue.push({ id: 'm', text: 'Then add docs' })
+  else turns[0] = { id: 'm', status: 'running', items: [said('m', 'Then add docs')] }
+  await act(() => client.invalidateQueries())
+  if (status === 'queued') {
+    await click('Edit message')
+    await until(() => expect(field('Message')).toBe('Then add docs'))
+  } else {
+    await until(() => expect(button('Remove message')).toBeUndefined())
+    turns[0] = { id: 'other', status: 'running', items: [said('other', 'Next task')] }
+    await act(() => client.invalidateQueries())
+    await sees('Next task')
+  }
+  answer.resolve()
+  await until(() => expect(client.isMutating()).toBe(0))
+  await act(() => client.invalidateQueries())
+  expect(document.querySelector('[aria-label="Queued messages"]')?.textContent).toBeUndefined()
+})
+
+it('keeps the newer pending reply when an earlier send fails', async () => {
+  const first = Promise.withResolvers<void>()
+  serveAgent({})
+  let calls = 0
+  server.use(
+    http.post(url('/boxes/b/agents/a/turns'), async () => {
+      if (++calls === 2) return HttpResponse.json({ id: 'later' })
+      await first.promise
+      return HttpResponse.json({}, { status: 504 })
+    }),
+  )
+  await open(AGENT)
+  await until(() => expect(button('Queue')).toBeTruthy())
+  for (const text of ['First reply', 'Second reply']) {
+    await type('Message', text)
+    await click('Queue')
+    await until(() => expect(field('Message')).toBe(''))
+  }
+  await until(() => expect(calls).toBe(2))
+  first.resolve()
+  await until(() => expect(field('Message')).toBe('First reply'))
+  expect(document.querySelector('[aria-label="Queued messages"]')?.textContent ?? '').toContain('Second reply')
 })
 
 it('moves a queued message into the running turn', async () => {
@@ -1419,6 +1555,23 @@ it('asks to try again when the accounts could not be loaded', async () => {
   expect(document.querySelector('[role="alert"]')).toBeNull()
 })
 
+it.each(['Add named key', 'Connect OpenAI API key', 'Remove ChatGPT subscription'])(
+  'returns focus to %s when the dialog is dismissed',
+  async (name) => {
+    await open(RoutePath.AGENT_ACCOUNTS)
+    await until(() => expect(button(name)).toBeTruthy())
+    const trigger = button(name)
+    trigger?.focus()
+    await click(name)
+    const dialog = document.querySelector('[role="dialog"], [role="alertdialog"]')
+    await until(() => expect(dialog?.contains(document.activeElement)).toBe(true))
+    await act(async () =>
+      document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
+    )
+    await until(() => expect(document.activeElement === trigger).toBe(true), 800)
+  },
+)
+
 it('tests and removes an account, and says which are not available', async () => {
   await open(RoutePath.AGENT_ACCOUNTS)
   await sees('Used by 1 agent')
@@ -1446,11 +1599,13 @@ it('says so when the provider did not confirm the end of a removed sign-in', asy
 
 it('connects an API key, and keeps it out of everything but that one request', async () => {
   const keys: unknown[] = []
+  const check = Promise.withResolvers<void>()
   let status = 'none'
   server.use(
     http.get(url('/agent-accounts'), () => HttpResponse.json({ items: [{ provider: 'openai', status, models: {} }] })),
     http.post(url('/agent-accounts/openai/connect'), async ({ request }) => {
       keys.push(await request.json())
+      await check.promise
       if (keys.length === 1) return HttpResponse.json({ message: 'OpenAI did not accept this key.' }, { status: 400 })
       status = 'connected'
       return HttpResponse.json({})
@@ -1469,7 +1624,12 @@ it('connects an API key, and keeps it out of everything but that one request', a
   expect(button('Connect')).toHaveProperty('disabled', true)
   await enter('sk-wrong')
   await click('Connect')
+  await sees('Checking…')
+  expect(input.matches(':disabled')).toBe(true)
+  check.resolve()
   await sees('status code 400')
+  expect(input.matches(':disabled')).toBe(false)
+  expect(input.value).toBe('sk-wrong')
   await enter(' sk-secret ')
   expect(document.querySelector('[role="alert"]')).toBeNull()
   await click('Connect')
@@ -1519,16 +1679,21 @@ it('does not say that a new sign-in works because the last one did', async () =>
 })
 
 it('asks only for approval when the provider needs no code', async () => {
+  const link = Promise.withResolvers<void>()
   server.use(
     http.get(url('/agent-accounts'), () =>
       HttpResponse.json({ items: [{ provider: 'chatgpt', status: 'none', models: {} }] }),
     ),
-    http.post(url('/agent-accounts/chatgpt/connect'), () =>
-      HttpResponse.json({ url: 'https://provider.test/approve' }),
-    ),
+    http.post(url('/agent-accounts/chatgpt/connect'), async () => {
+      await link.promise
+      return HttpResponse.json({ url: 'https://provider.test/approve' })
+    }),
   )
   await open(RoutePath.AGENT_ACCOUNTS)
   await click('Connect ChatGPT subscription')
+  await sees('Connect your ChatGPT')
+  expect(page()).not.toContain('Copy this code')
+  link.resolve()
   await sees('Open ChatGPT and approve.')
   expect(document.querySelector('a[href="https://provider.test/approve"]')).toBeTruthy()
   expect(page()).not.toContain('Copy this code')
@@ -1744,6 +1909,171 @@ it('finds a model by a part of its name when an account has many', async () => {
       expect.objectContaining({ agent: 'opencode', account: 'openrouter', model: 'openrouter/other/tiny:free' }),
     ]),
   )
+})
+
+/** An agent that can switch between two models, of which only the first has effort levels. It answers at once. */
+function serveModels({
+  status = 'completed',
+  models = ['openai/big', 'openai/small'],
+  queue = [] as Saved['queue'],
+} = {}) {
+  let current: SendOptions = { model: models[0], reasoning: 'default' }
+  const turns: MockTurn[] = [{ id: 't', status, items: [said('t', 'Go')] }]
+  const sent: { text: string; options?: SendOptions }[] = []
+  serveAgent({})
+  server.use(
+    ...serveSaved(() => ({ turns, queue }), '/boxes/b/agents/a'),
+    http.get(url('/boxes/b/agents/a'), () => HttpResponse.json({ config: current })),
+    http.get(url('/boxes/b/agents/a/models'), () =>
+      HttpResponse.json({
+        models: models.map((id) => ({
+          id,
+          name: id,
+          reasoning_levels: id.endsWith('big') ? ['default', 'xhigh'] : [],
+        })),
+      }),
+    ),
+    http.post(url('/boxes/b/agents/a/turns'), async ({ request }) => {
+      const message = (await request.json()) as (typeof sent)[number]
+      sent.push(message)
+      if (status === 'running') return HttpResponse.json({ id: 'waits' })
+      const id = `t${sent.length}`
+      turns.push({ id, status, items: [said(id, message.text), wrote(id, 'Done')] })
+      current = message.options ?? current
+      return HttpResponse.json({ id })
+    }),
+  )
+  return sent
+}
+
+it('sends the picked model and effort once, and then shows them as the ones of the agent', async () => {
+  const sent = serveModels()
+  await open(AGENT)
+  await pick('Effort: Default', 'Extra high')
+  await type('Message', 'Think hard')
+  await click('Send')
+  await until(() => expect(button('Effort: Extra high')).toHaveProperty('disabled', false))
+  await pick('Model: big', 'small')
+  expect(button('Effort: Extra high')).toBeUndefined()
+  await type('Message', 'Now quick')
+  await click('Send')
+  await until(() => expect(button('Model: small')).toHaveProperty('disabled', false))
+  await type('Message', 'Thanks')
+  await click('Send')
+  await until(() =>
+    expect(sent).toEqual([
+      { text: 'Think hard', options: { model: 'openai/big', reasoning: 'xhigh' } },
+      { text: 'Now quick', options: { model: 'openai/small' } },
+      { text: 'Thanks' },
+    ]),
+  )
+})
+
+it('does not go back to the old model when a read from before the message ends after it', async () => {
+  serveModels()
+  await open(AGENT)
+  await until(() => expect(button('Model: big')).toBeTruthy())
+  let answer = () => {}
+  const held = new Promise<void>((resolve) => (answer = resolve))
+  server.use(
+    http.get(
+      url('/boxes/b/agents/a'),
+      async () => {
+        await held
+        return HttpResponse.json({ config: { model: 'openai/big', reasoning: 'default' } })
+      },
+      { once: true },
+    ),
+    http.post(url('/boxes/b/agents/a/turns'), async () => void (await delay('infinite'))),
+  )
+  // Opening the picker reads the list again.
+  await pick('Model: big', 'small')
+  await type('Message', 'Go on')
+  await click('Send')
+  answer()
+  await act(() => delay(200))
+  expect(button('Model: small')).toBeTruthy()
+})
+
+it('keeps the picked model when its message was refused, and names the old one when the person goes back', async () => {
+  const sent = serveModels()
+  server.use(http.post(url('/boxes/b/agents/a/turns'), () => new HttpResponse(null, { status: 400 }), { once: true }))
+  await open(AGENT)
+  await pick('Model: big', 'small')
+  await type('Message', 'Go on')
+  await click('Send')
+  await until(() => expect(document.querySelector('[role="alert"]')).toBeTruthy())
+  await until(() => expect(button('Model: small')).toHaveProperty('disabled', false))
+  expect(field('Message')).toBe('Go on')
+  await pick('Model: small', 'big')
+  await openPicker('Effort: Default')
+  await until(() =>
+    expect(document.querySelector('[aria-label="Selected"]')?.parentElement?.textContent).toBe('Default'),
+  )
+  await act(async () =>
+    document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
+  )
+  await click('Send')
+  // The refused message may have switched the agent, so the old model is sent too.
+  const options = { model: 'openai/big', reasoning: 'default' }
+  await until(() => expect(sent).toEqual([{ text: 'Go on', options }]))
+})
+
+it('still sends a picked model after a refused message whose follow-up read failed too', async () => {
+  const sent = serveModels()
+  await open(AGENT)
+  await pick('Model: big', 'small')
+  server.use(
+    http.post(url('/boxes/b/agents/a/turns'), () => new HttpResponse(null, { status: 400 }), { once: true }),
+    http.get(url('/boxes/b/agents/a/models'), () => new HttpResponse(null, { status: 503 })),
+  )
+  await type('Message', 'Go on')
+  await click('Send')
+  await until(() => expect(document.querySelector('[role="alert"]')).toBeTruthy())
+  await until(() => expect(button('Model: small')).toHaveProperty('disabled', false))
+  await pick('Model: small', 'big')
+  await pick('Model: big', 'small')
+  await click('Send')
+  await until(() => expect(sent).toEqual([{ text: 'Go on', options: { model: 'openai/small' } }]))
+})
+
+it('cannot change the model while the agent works, and says why', async () => {
+  const sent = serveModels({ status: 'running' })
+  await open(AGENT)
+  await until(() => expect(button('Model: big')).toHaveProperty('disabled', true))
+  expect(button('Effort: Default')).toHaveProperty('disabled', true)
+  expect(button('Model: big')?.title).toBe('You can change this when the agent is done')
+  await type('Message', 'Then add docs')
+  await click('Queue')
+  await until(() => expect(sent).toEqual([{ text: 'Then add docs' }]))
+})
+
+it('says that waiting messages keep the model as it is', async () => {
+  serveModels({ status: 'cancelled', queue: [{ id: 'm1', text: 'Then add docs' }] })
+  await open(AGENT)
+  await sees('Waiting')
+  await until(() => expect(button('Model: big')?.title).toBe('Send or remove the waiting messages first'))
+  expect(button('Model: big')).toHaveProperty('disabled', true)
+})
+
+it('offers no choice where there is none', async () => {
+  serveModels({ models: ['openai/small'] })
+  await open(AGENT)
+  await until(() => expect(client.getQueryData(['agent-models', 'org-1', 'a'])).toBeTruthy())
+  await until(() => expect(button('Send')).toBeTruthy())
+  expect(document.querySelector('[aria-label^="Model"], [aria-label^="Effort"]')).toBeNull()
+})
+
+it('sends to an agent whose models cannot be listed', async () => {
+  const calls = serveAgent({ status: 'completed' })
+  server.use(http.get(url('/boxes/b/agents/a/models'), () => new HttpResponse(null, { status: 404 })))
+  await open(AGENT)
+  await until(() => expect(button('Send')).toBeTruthy())
+  await type('Message', 'Go on')
+  await click('Send')
+  await until(() => expect(calls).toEqual([['/agents/a/turns', { text: 'Go on' }]]))
+  expect(document.querySelector('[aria-label^="Model"]')).toBeNull()
+  expect(document.querySelector('[role="alert"]')).toBeNull()
 })
 
 const TERMINAL_ENTRY = {
@@ -2054,12 +2384,219 @@ it('reports a switched key, quota and reconnect separately without replaying a t
   await open(AGENT)
   await sees('Switched to Build · Organization.')
   await sees('Quota reached. Continue here after')
+  expect(button('Switch and continue')).toBeUndefined()
   expect(page()).not.toContain('This agent can no longer use its account')
   status = 'expired'
   await act(() => client.refetchQueries({ queryKey: ['agent-session-key'] }))
   await sees('Key rejected.')
   expect(page()).not.toContain('Quota reached')
   expect(calls).toEqual([])
+})
+
+const quotaKey = {
+  label: 'My key',
+  scope: 'personal',
+  switched: false,
+  status: 'quota',
+  reset_at: '2026-12-30T08:00:00Z',
+  next: { label: 'Build', scope: 'organization', revision: 'offer-1' },
+}
+const switchedKey = { label: 'Build', scope: 'organization', switched: true, status: 'active' }
+const switchPath = '/agent-keys/boxes/b'
+
+it.each(['codex', 'opencode'])('switches a %s payer on quota and waits for a new message', async (provider) => {
+  const calls = serveAgent({ account: 'openai', status: 'failed', provider })
+  const reply = Promise.withResolvers<void>()
+  const switches: unknown[] = []
+  let switched = false
+  server.use(
+    http.get(url(switchPath), () => HttpResponse.json(switched ? switchedKey : quotaKey)),
+    http.post(url(switchPath + '/switch'), async ({ request }) => {
+      switches.push(await request.json())
+      await reply.promise
+      switched = true
+      return new HttpResponse(null, { status: 204 })
+    }),
+  )
+  await open(AGENT)
+  await sees('Quota reached')
+  expect(page()).toContain('Build · Organization')
+  expect(page()).toContain('whole Box')
+  expect(page()).toContain('after ')
+  await type('Message', 'Check the files first')
+  await click('Switch and continue')
+  await until(() => expect(switches).toEqual([{ revision: 'offer-1' }]))
+  expect(button('Send')).toHaveProperty('disabled', true)
+  await press('Enter')
+  await press('Enter', { altKey: true })
+  expect(field('Message')).toBe('Check the files first')
+  expect(calls).toEqual([])
+  reply.resolve()
+  await sees('Switched to Build · Organization.')
+  await until(() => expect(document.activeElement?.getAttribute('aria-label')).toBe('Message'))
+  expect(page()).toContain('Go')
+  expect(button('Switch and continue')).toBeUndefined()
+  expect(field('Message')).toBe('Check the files first')
+  expect(calls).toEqual([])
+  await click('Send')
+  await until(() => expect(calls).toEqual([['/agents/a/turns', { text: 'Check the files first' }]]))
+  expect(switches).toHaveLength(1)
+})
+
+it.each(['immediate', 'delayed'])(
+  'keeps Send available after %s quota switch confirmation and a failed poll',
+  async (confirmation) => {
+    const calls = serveAgent({ account: 'openai', status: 'failed' })
+    let switches = 0
+    let offline = confirmation === 'delayed'
+    server.use(
+      http.get(url(switchPath), () => {
+        if (!switches) return HttpResponse.json(quotaKey)
+        return offline ? HttpResponse.error() : HttpResponse.json(switchedKey)
+      }),
+      http.post(url(switchPath + '/switch'), () => {
+        switches++
+        return new HttpResponse(null, { status: 204 })
+      }),
+    )
+    const poll = () =>
+      act(async () => {
+        await client.refetchQueries({ queryKey: ['agent-session-key'] })
+        // Let the query notify the page before checking what stayed enabled.
+        await delay(0)
+      })
+    await open(AGENT)
+    await sees('Quota reached')
+    await type('Message', 'Check the files first')
+    await click('Switch and continue')
+    if (offline) {
+      await sees('Waiting for the Box to confirm')
+      expect(button('Send')).toHaveProperty('disabled', true)
+      await press('Enter')
+      expect(field('Message')).toBe('Check the files first')
+      offline = false
+      await poll()
+    }
+    await sees('Switched to Build · Organization.')
+    expect(button('Send')).toHaveProperty('disabled', false)
+    offline = true
+    await poll()
+    expect(button('Send')).toHaveProperty('disabled', false)
+    expect(page()).not.toContain('Waiting for the Box to confirm')
+    expect(field('Message')).toBe('Check the files first')
+    expect(calls).toEqual([])
+    await click('Send')
+    await until(() => expect(calls).toEqual([['/agents/a/turns', { text: 'Check the files first' }]]))
+    expect(switches).toBe(1)
+  },
+)
+
+it.each([409, 504])('refreshes the payer on a %s switch response without replaying', async (status) => {
+  const calls = serveAgent({ account: 'openai', status: 'failed' })
+  let switches = 0
+  server.use(
+    http.get(url(switchPath), () => HttpResponse.json(switches ? switchedKey : quotaKey)),
+    http.post(url(switchPath + '/switch'), () => {
+      switches++
+      return HttpResponse.json({}, { status })
+    }),
+  )
+  await open(AGENT)
+  await sees('Quota reached')
+  await type('Message', 'New turn')
+  await click('Switch and continue')
+  await sees('Switched to Build · Organization.')
+  await sees(status === 409 ? 'Payer choice changed' : 'Switch not confirmed')
+  expect(switches).toBe(1)
+  expect(button('Switch and continue')).toBeUndefined()
+  expect(field('Message')).toBe('New turn')
+  expect(calls).toEqual([])
+})
+
+it('requires confirmation to retry a quota switch after a lost reply with the same offer', async () => {
+  const calls = serveAgent({ account: 'openai', status: 'failed' })
+  const switches: unknown[] = []
+  let reads = 0
+  server.use(
+    http.get(url(switchPath), () => {
+      reads++
+      return HttpResponse.json(switches.length === 2 ? switchedKey : quotaKey)
+    }),
+    http.post(url(switchPath + '/switch'), async ({ request }) => {
+      switches.push(await request.json())
+      return switches.length === 1 ? HttpResponse.error() : new HttpResponse(null, { status: 204 })
+    }),
+  )
+  await open(AGENT)
+  await sees('Quota reached')
+  await type('Message', 'Review the changes')
+  const before = reads
+  await click('Switch and continue')
+  await sees('Switch not confirmed')
+  expect(reads).toBeGreaterThan(before)
+  expect(button('Switch and continue')).toBeUndefined()
+  expect(switches).toEqual([{ revision: 'offer-1' }])
+  expect(button('Send')).toHaveProperty('disabled', true)
+  expect(button('Confirm switch again')).toBeTruthy()
+  await click('Confirm switch again')
+  await sees('Switched to Build · Organization.')
+  expect(switches).toEqual([{ revision: 'offer-1' }, { revision: 'offer-1' }])
+  expect(button('Send')).toHaveProperty('disabled', false)
+  expect(field('Message')).toBe('Review the changes')
+  expect(calls).toEqual([])
+})
+
+it.each(['lost', 409, 504])('allows a follow-up after reset without repeating a %s quota switch', async (status) => {
+  const calls = serveAgent({ account: 'openai', status: 'failed' })
+  let switches = 0
+  server.use(
+    http.get(url(switchPath), () => HttpResponse.json({ ...quotaKey, reset_at: '2020-01-01T00:00:00Z' })),
+    http.post(url(switchPath + '/switch'), () => {
+      switches++
+      return status === 'lost' ? HttpResponse.error() : HttpResponse.json({}, { status: Number(status) })
+    }),
+  )
+  await open(AGENT)
+  await sees('Quota reached')
+  await type('Message', 'Continue after reset')
+  await click('Switch and continue')
+  await sees(status === 409 ? 'Payer choice changed' : 'Switch not confirmed')
+  expect(button('Send')).toHaveProperty('disabled', true)
+  expect(button('Back to message')).toBeTruthy()
+  await click('Back to message')
+  await until(() => expect(button('Send')).toHaveProperty('disabled', false))
+  expect(field('Message')).toBe('Continue after reset')
+  expect(page()).toContain('Using My key')
+  expect(calls).toEqual([])
+  await click('Send')
+  await until(() => expect(calls).toEqual([['/agents/a/turns', { text: 'Continue after reset' }]]))
+  expect(switches).toBe(1)
+})
+
+it('does not offer a quota switch on a failed turn when quota was not exhausted', async () => {
+  serveAgent({ account: 'openai', status: 'failed' })
+  server.use(http.get(url(switchPath), () => HttpResponse.json({ ...quotaKey, status: 'active' })))
+  await open(AGENT)
+  await sees('Using My key')
+  await sees('Go')
+  expect(button('Switch and continue')).toBeUndefined()
+})
+
+it('does not offer a quota switch with messages waiting after the failure', async () => {
+  serveAgent({ account: 'openai', status: 'failed', queue: [{ id: 'q', text: 'Review my draft' }] })
+  server.use(http.get(url(switchPath), () => HttpResponse.json(quotaKey)))
+  await open(AGENT)
+  await sees('Quota reached')
+  await sees('Review my draft')
+  expect(button('Switch and continue')).toBeUndefined()
+})
+
+it.each(['running', 'completed'])('does not offer a quota switch for a %s turn', async (status) => {
+  serveAgent({ account: 'openai', status })
+  server.use(http.get(url(switchPath), () => HttpResponse.json(quotaKey)))
+  await open(AGENT)
+  await sees('Quota reached')
+  expect(button('Switch and continue')).toBeUndefined()
 })
 
 it('keeps a terminal sign-in separate from a named key for the same agent', async () => {
@@ -2195,6 +2732,98 @@ it('hides fallback when no server eligibility list is available', async () => {
   expect(page()).not.toContain('Fallback')
 })
 
+it.each([
+  ['ChatGPT subscription', '/agent-accounts/chatgpt'],
+  ['Platform · Organization · Bedrock', '/agent-keys/team'],
+])('returns to the page while removal of %s waits for a connection', async (name, path) => {
+  let requests = 0
+  const items = [namedKey, { provider: 'chatgpt', status: 'connected', models: {} }]
+  server.use(
+    http.get(url('/agent-accounts'), () => HttpResponse.json({ items, can_manage: true })),
+    http.delete(url(path), () => {
+      requests++
+      return HttpResponse.json({})
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  const action = 'Remove ' + name
+  await click(action)
+  const trigger = button(action)
+  onlineManager.setOnline(false)
+  try {
+    await click('Remove')
+    await until(() => expect(document.querySelector('[role="alertdialog"]')).toBeNull(), 800)
+    expect(trigger?.matches(':disabled')).toBe(true)
+    expect(requests).toBe(0)
+  } finally {
+    onlineManager.setOnline(true)
+  }
+  await until(() => expect(requests).toBe(1))
+  await until(() => expect(trigger?.matches(':disabled')).toBe(false))
+})
+
+it('keeps focus on the accounts page when the last named key disappears', async () => {
+  let items = [namedKey]
+  server.use(
+    http.get(url('/agent-accounts'), () => HttpResponse.json({ items, can_manage: true })),
+    http.delete(url('/agent-keys/team'), () => {
+      items = []
+      return HttpResponse.json({})
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  const name = 'Remove Platform · Organization · Bedrock'
+  await until(() => expect(button(name)).toBeTruthy())
+  button(name)?.focus()
+  await click(name)
+  await click('Remove')
+  await until(() => expect(button(name)).toBeUndefined())
+  await until(() => expect(document.querySelector('main')?.contains(document.activeElement)).toBe(true), 800)
+})
+
+it('reports a named key validation error without blaming the password', async () => {
+  server.use(http.post(url('/agent-keys'), () => HttpResponse.json({ message: 'Unknown model' }, { status: 422 })))
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Add named key')
+  await enterValue('Key name', 'Team')
+  await enterValue('Allowed models', 'unknown')
+  await enterValue('API key', 'sample-test-key')
+  await click('Connect')
+  await until(() => expect(document.getElementById('agent-key-problem')?.textContent).toBeTruthy())
+  expect(inputFor('API key').getAttribute('aria-invalid')).not.toBe('true')
+})
+
+it('keeps the provider fixed while a named key is saving', async () => {
+  const save = Promise.withResolvers<void>()
+  server.use(
+    http.post(url('/agent-keys'), async () => {
+      await save.promise
+      return HttpResponse.json({}, { status: 422 })
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Add named key')
+  await enterValue('Key name', 'Team')
+  await enterValue('API key', 'sample-test-key')
+  await click('Connect')
+  await sees('Checking…')
+  const provider = document.querySelector('[role="dialog"] select')
+  expect(provider?.matches(':disabled')).toBe(true)
+  save.resolve()
+  await until(() => expect(provider?.matches(':disabled')).toBe(false))
+})
+
+it.each(['OpenAI deployments', 'Claude deployments'])('accepts %s alone for Foundry', async (label) => {
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Connect Microsoft Foundry key')
+  await enterValue('Resource name', 'my-resource')
+  await enterValue('API key', 'sample-test-key')
+  await enterValue(label, '  , , ')
+  expect(button('Connect')).toHaveProperty('disabled', true)
+  await enterValue(label, 'my-deployment')
+  expect(button('Connect')).toHaveProperty('disabled', false)
+})
+
 it('replaces a named key by ID without changing its scope or allowed models', async () => {
   const body: unknown[] = []
   const items = [{ ...namedKey, allowed_models: ['sonnet'] }]
@@ -2210,6 +2839,8 @@ it('replaces a named key by ID without changing its scope or allowed models', as
   expect(inputFor('Key name').readOnly).toBe(true)
   expect(inputFor('Share with the organization').disabled).toBe(true)
   expect(inputFor('Allowed models').readOnly).toBe(true)
+  expect(page()).not.toContain('Separate provider model IDs')
+  expect(document.activeElement === inputFor('Key name')).toBe(false)
   await enterValue('Region', 'us-east-1')
   await enterValue('Bedrock API key', 'replacement')
   await click('Replace')

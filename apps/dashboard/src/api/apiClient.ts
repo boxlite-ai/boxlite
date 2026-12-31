@@ -200,11 +200,18 @@ export class ApiClient {
     ).data
   }
 
-  public async getCiRunners(organization: string, page: number, limit: number, name?: string): Promise<CiRunners> {
+  public async getCiRunners(
+    organization: string,
+    page: number,
+    limit: number,
+    name?: string,
+    signal?: AbortSignal,
+  ): Promise<CiRunners> {
     return (
       await this.http.get(`/v1/${encodeURIComponent(organization)}/ci/runners`, {
         ...this.v1Config(),
         params: { page, limit, ...(name?.trim() ? { name: name.trim() } : {}) },
+        signal,
       })
     ).data
   }

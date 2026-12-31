@@ -35,7 +35,7 @@ type RateLimitConfig struct {
 
 // Entry is one assembled log line yielded by the per-box reader.
 type Entry struct {
-	TimestampMS int64
+	TimestampNS int64
 	Source      string
 	Stream      string
 	ExecutionID string
@@ -159,7 +159,7 @@ func (m *Manager) AttachReader(boxID string, reader BatchReader) {
 		prev.cancel()
 		delete(m.active, boxID)
 	}
-	runCtx, cancel := context.WithCancel(m.rootCtx)
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(m.rootCtx))
 	run := &activeRun{cancel: cancel, done: make(chan struct{})}
 	m.active[boxID] = run
 	m.mu.Unlock()
@@ -199,7 +199,7 @@ func (m *Manager) Enqueue(boxID string, entries []Entry) (dropped int) {
 	for _, e := range entries {
 		rec := Record{
 			BoxID:       boxID,
-			TimestampMS: e.TimestampMS,
+			TimestampNS: e.TimestampNS,
 			Source:      e.Source,
 			Stream:      e.Stream,
 			ExecutionID: e.ExecutionID,

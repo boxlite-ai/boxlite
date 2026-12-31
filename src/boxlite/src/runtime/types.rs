@@ -333,9 +333,12 @@ pub struct PublishedPort {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboundNetworkInfo {
     pub mode: NetworkMode,
-    /// Empty means unrestricted outbound access.
+    /// Empty permits destinations outside the deny list when enabled.
     #[serde(default)]
     pub allow_net: Vec<String>,
+    /// Saved destination exclusions. A denial takes precedence over an allow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deny_net: Option<Vec<String>>,
 }
 
 /// Network configuration for inbound (internet → guest) traffic.
@@ -421,8 +424,8 @@ impl NetworkInfo {
 /// directions and the pre-split flat fields. A payload carrying only
 /// `mode`/`allow_net` predates the split and described egress, so it folds
 /// into `outbound`.
-#[derive(Deserialize)]
-struct NetworkInfoWire {
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct NetworkInfoWire {
     #[serde(default)]
     outbound: Option<OutboundNetworkInfo>,
     #[serde(default)]
@@ -435,9 +438,17 @@ struct NetworkInfoWire {
     allow_net: Option<Vec<String>>,
 }
 
+#[cfg(feature = "rest")]
+impl NetworkInfoWire {
+    pub(crate) fn has_outbound_mode(&self) -> bool {
+        self.outbound.is_some() || self.mode.is_some()
+    }
+}
+
 impl From<NetworkInfoWire> for NetworkInfo {
     fn from(wire: NetworkInfoWire) -> Self {
         let outbound = wire.outbound.unwrap_or_else(|| OutboundNetworkInfo {
+            deny_net: None,
             mode: wire.mode.unwrap_or_default(),
             allow_net: wire.allow_net.unwrap_or_default(),
         });
@@ -479,6 +490,11 @@ pub struct BoxInfo {
 
     /// Allocated memory in MiB.
     pub memory_mib: u32,
+
+    /// Configured or resized virtual root disk size in GiB. `None` when not
+    /// explicitly set and not reported by a remote server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_size_gb: Option<u64>,
 
     /// Guest privilege recorded at creation. `None` means a remote server did
     /// not report the mode; local metadata always contains the stored value.
@@ -561,6 +577,7 @@ impl BoxInfo {
 
         let mut network_config =
             NetworkConfig::from_specs(&config.options.network, &config.options.inbound_network);
+        network_config.outbound.deny_net = config.options.deny_net.clone();
         if let Some(outbound) = &state.outbound_policy {
             network_config.outbound = outbound.clone();
         }
@@ -583,12 +600,14 @@ impl BoxInfo {
                 .or(config.options.cpus)
                 .unwrap_or(f64::from(DEFAULT_CPUS)),
             memory_mib: state.effective_memory_mib(config.options.memory_mib),
+            disk_size_gb: state.disk_size_gb.or(config.options.disk_size_gb),
             privileged: Some(config.options.advanced.privileged),
             vmm: Some(config.engine_kind),
             network: Some(NetworkInfo::new(
                 OutboundNetworkInfo {
                     mode: network_config.outbound.mode,
                     allow_net: network_config.outbound.allow_net,
+                    deny_net: network_config.outbound.deny_net,
                 },
                 InboundNetworkInfo {
                     mode: network_config.inbound.mode,
@@ -621,6 +640,7 @@ impl PartialEq for BoxInfo {
             && self.image == other.image
             && self.cpus == other.cpus
             && self.memory_mib == other.memory_mib
+            && self.disk_size_gb == other.disk_size_gb
             && self.privileged == other.privileged
             && self.vmm == other.vmm
             && self.network == other.network
@@ -848,6 +868,7 @@ mod tests {
     fn network_info_serializes_both_shapes() {
         let network = NetworkInfo::new(
             OutboundNetworkInfo {
+                deny_net: None,
                 mode: NetworkMode::Enabled,
                 allow_net: vec!["api.example.com".to_string()],
             },

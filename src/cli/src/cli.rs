@@ -421,6 +421,11 @@ const COMMAND_SCOPES: &[CommandScope] = &[
         children: &[],
     },
     CommandScope {
+        name: "resize",
+        globals: BOX_GLOBALS,
+        children: &[],
+    },
+    CommandScope {
         name: "restart",
         globals: BOX_GLOBALS,
         children: &[],
@@ -901,6 +906,9 @@ pub enum Commands {
 
     /// Stop one or more running boxes
     Stop(crate::commands::stop::StopArgs),
+
+    /// Resize CPU, memory, and/or root disk of a box
+    Resize(crate::commands::resize::ResizeArgs),
 
     /// Restart one or more boxes
     Restart(crate::commands::restart::RestartArgs),
@@ -1449,7 +1457,7 @@ impl CapabilityFlags {
 
 #[derive(Args, Debug, Clone)]
 pub struct ResourceFlags {
-    /// CPU allocation (0.125-16); fractional values require a Linux execution host
+    /// CPU allocation (minimum 0.125). Fractional values require a Linux execution host
     #[arg(long, value_parser = clap::value_parser!(f64))]
     pub cpus: Option<f64>,
 
@@ -1600,14 +1608,15 @@ pub struct NetworkFlags {
     #[arg(long = "network", value_name = "MODE")]
     pub network: Option<String>,
 
-    /// Restrict TCP and UDP egress to the listed hosts/IPs (repeatable).
-    /// Bound secrets also allow HTTPS to their hosts on port 443. Implies network=enabled.
-    /// Patterns: exact host, "*.example.com", IPv4, or IPv4 CIDR. Hostname
-    /// rules need TLS SNI / HTTP Host inspection, so a hostname-only list
-    /// denies all UDP; add the IP or CIDR to keep UDP open. Incompatible with
-    /// `--network disabled`.
-    #[arg(long = "allow-net", value_name = "HOST")]
+    /// Allow a host, wildcard, IP or CIDR with optional port (repeatable).
+    /// Hostnames require TCP name inspection. UDP needs an address rule.
+    #[arg(long = "allow-net", value_name = "RULE")]
     pub allow_net: Vec<String>,
+
+    /// Deny a destination, overriding grants (repeatable). A hostname denial
+    /// also blocks UDP and unnamed TCP on the matching ports.
+    #[arg(long = "deny-net", value_name = "RULE")]
+    pub deny_net: Vec<String>,
 
     /// Inbound mode: "enabled" (services the box exposes are reachable
     /// through the remote proxy under each tunnel's access policy) or
@@ -1645,7 +1654,11 @@ impl NetworkFlags {
         // Leave BoxOptions::default() (outbound Enabled/full access, inbound
         // Disabled/private) untouched when no flag is given, so a bare `run`
         // behaves as before.
-        if self.network.is_none() && self.allow_net.is_empty() && self.inbound.is_none() {
+        if self.network.is_none()
+            && self.allow_net.is_empty()
+            && self.deny_net.is_empty()
+            && self.inbound.is_none()
+        {
             return Ok(());
         }
         let mode = match self.network.as_deref() {
@@ -1656,10 +1669,14 @@ impl NetworkFlags {
             Some(value) => value.parse::<NetworkMode>()?,
             None => NetworkMode::Disabled,
         };
-        opts.network = NetworkSpec::try_from(OutboundNetworkConfig {
+        let mut policy = OutboundNetworkConfig {
+            deny_net: (!self.deny_net.is_empty()).then(|| self.deny_net.clone()),
             mode,
             allow_net: self.allow_net.clone(),
-        })?;
+        };
+        policy.validate()?;
+        opts.deny_net = policy.deny_net.take();
+        opts.network = NetworkSpec::try_from(policy)?;
         opts.inbound_network = NetworkSpec::try_from(InboundNetworkConfig {
             mode: inbound_mode,
             allow_net: Vec::new(),
@@ -2717,6 +2734,7 @@ mod tests {
         NetworkFlags {
             network: network.map(str::to_string),
             allow_net: allow_net.iter().map(|s| s.to_string()).collect(),
+            deny_net: Vec::new(),
             inbound: None,
             net_tx_kbps: None,
             net_rx_kbps: None,
@@ -2781,6 +2799,17 @@ mod tests {
         assert!(matches!(opts.network, NetworkSpec::Disabled));
         // Without --inbound, inbound stays disabled.
         assert!(matches!(opts.inbound_network, NetworkSpec::Disabled));
+    }
+
+    #[test]
+    fn test_network_flags_deny_only() {
+        let mut flags = network_flags(None, &[]);
+        flags.deny_net = vec!["[2001:db8::1]:53".into()];
+        let mut opts = boxlite::BoxOptions::default();
+        flags.apply_to(&mut opts).unwrap();
+        assert_eq!(opts.deny_net, Some(flags.deny_net.clone()));
+        flags.deny_net.push("example.org:0".into());
+        assert!(flags.apply_to(&mut opts).is_err());
     }
 
     #[test]

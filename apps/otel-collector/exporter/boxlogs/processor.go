@@ -246,7 +246,7 @@ func (h *handler) store(ctx context.Context, ld plog.Logs, auth string) error {
 				}
 				rows = append(rows, clickHouseRow{
 					BoxID:       boxID,
-					Timestamp:   ts.Format("2006-01-02 15:04:05.000"),
+					Timestamp:   ts.Format("2006-01-02 15:04:05.000000000"),
 					Source:      source,
 					Stream:      stream,
 					ExecutionID: executionID,

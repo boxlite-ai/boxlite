@@ -6,6 +6,7 @@
 import { randomUUID } from 'node:crypto'
 import { DataSource } from 'typeorm'
 import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
+import { NetworkInfoResponseDto } from '../dto/network-info.dto'
 import { Box } from '../entities/box.entity'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { BoxMigration } from '../entities/box-migration.entity'
@@ -14,6 +15,7 @@ import { BoxState } from '../enums/box-state.enum'
 import { BoxLookupCacheInvalidationService } from '../services/box-lookup-cache-invalidation.service'
 import { BoxService } from '../services/box.service'
 import { BOX_LOOKUP_CACHE_TTL_MS } from '../utils/box-lookup-cache.util'
+import { createProxySchema } from '../tests/proxy-schema'
 import { BoxRepository } from './box.repository'
 
 const withPostgres = process.env.DB_HOST ? describe : describe.skip
@@ -41,6 +43,7 @@ withPostgres('outbound replacement commit acknowledgement', () => {
     await db.query(`CREATE SCHEMA "${schema}"`)
     created = true
     await db.synchronize()
+    await createProxySchema(db)
   })
 
   afterAll(async () => {
@@ -50,6 +53,26 @@ withPostgres('outbound replacement commit acknowledgement', () => {
     } finally {
       await db.destroy()
     }
+  })
+
+  it('ignores a job with the same resource ID outside the Box namespace', async () => {
+    const box = new Box('us', 'outbound-' + randomUUID())
+    box.organizationId = randomUUID()
+    box.osUser = 'boxlite'
+    box.runnerId = randomUUID()
+    box.state = BoxState.STARTED
+    box.desiredState = BoxDesiredState.STARTED
+    await db.getRepository(Box).insert(box)
+    await db.query(
+      `INSERT INTO job (version, type, status, "runnerId", "resourceType", "resourceId")
+       VALUES (1, 'OUTBOUND_PROXY', 'PENDING', $1, 'ARTIFACT', $2)`,
+      [box.runnerId, box.id],
+    )
+    const cache = new BoxLookupCacheInvalidationService(db, { del: jest.fn().mockResolvedValue(0) } as any)
+    const repository = new BoxRepository(db, { emit: jest.fn() } as any, cache)
+    const apply = jest.fn()
+    await repository.replaceOutbound(box.id, box.organizationId, { mode: 'enabled', allow_net: [] }, apply)
+    expect(apply).toHaveBeenCalledTimes(1)
   })
 
   it.each([true, false])(
@@ -63,6 +86,7 @@ withPostgres('outbound replacement commit acknowledgement', () => {
       box.desiredState = BoxDesiredState.STARTED
       box.outboundEnabled = true
       box.outboundAllowNet = ['a.example']
+      box.outboundDenyNet = ['blocked.example']
       await db.getRepository(Box).insert(box)
 
       // Exercise the real lookup TTL with a stalled cache delete and a separate database reader.
@@ -74,10 +98,10 @@ withPostgres('outbound replacement commit acknowledgement', () => {
       const details = async () => {
         const byId = await service.findOneByIdOrName(box.id, box.organizationId)
         const byName = await service.findOneByIdOrName(box.name, box.organizationId)
-        return [byId.outboundAllowNet, byName.outboundAllowNet]
+        return [byId, byName].map((row) => NetworkInfoResponseDto.fromBox(row).outbound)
       }
-      const old = [['a.example'], ['a.example']]
-      expect(await details()).toEqual(old)
+      const old = { mode: 'enabled', allow_net: ['a.example'], deny_net: ['blocked.example'] }
+      expect(await details()).toEqual([old, old])
       const reader = db.createQueryRunner()
       await reader.connect()
       const apply = jest.fn().mockResolvedValue(undefined)
@@ -89,20 +113,21 @@ withPostgres('outbound replacement commit acknowledgement', () => {
       })
       const tx = jest.spyOn(db, 'createQueryRunner').mockReturnValueOnce(writer)
       try {
-        await expect(
-          repository.replaceOutbound(box.id, box.organizationId, { mode: 'enabled', allow_net: ['b.example'] }, apply),
-        ).rejects.toThrow('uncertain')
+        const policy = { mode: 'enabled' as const, allow_net: ['b.example'], deny_net: [] }
+        await expect(repository.replaceOutbound(box.id, box.organizationId, policy, apply)).rejects.toThrow('uncertain')
         expect(apply).toHaveBeenCalledTimes(1)
         expect(invalidate).toHaveBeenCalledWith({ id: box.id, organizationId: box.organizationId, name: box.name })
         expect(redis.del).toHaveBeenCalled()
         expect(redis.pipeline).not.toHaveBeenCalled()
         const saved = await reader.manager.findOneByOrFail(Box, { id: box.id })
         expect(saved.outboundAllowNet).toEqual([commit ? 'b.example' : 'a.example'])
-        expect(await details()).toEqual(old)
+        expect(saved.outboundDenyNet).toEqual(commit ? null : old.deny_net)
+        expect(await details()).toEqual([old, old])
         const now = Date.now()
         const clock = jest.spyOn(Date, 'now').mockReturnValue(now + BOX_LOOKUP_CACHE_TTL_MS + 1)
         try {
-          expect(await details()).toEqual([saved.outboundAllowNet, saved.outboundAllowNet])
+          const current = commit ? { mode: 'enabled', allow_net: ['b.example'] } : old
+          expect(await details()).toEqual([current, current])
         } finally {
           clock.mockRestore()
         }

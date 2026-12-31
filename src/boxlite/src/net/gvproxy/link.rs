@@ -76,7 +76,9 @@ pub(crate) async fn launch(config: &crate::vmm::InstanceSpec) -> BoxliteResult<O
         let native = scope.get("runner_ipv6").is_some()
             && match &config.kernel {
                 Some(kernel) => kernel_matches(kernel.path.to_path_buf(), KERNEL).await,
-                None => false,
+                // Memory restores resume the saved kernel. Only the restored
+                // Guest can confirm that its address and route are present.
+                None => config.checkpoint_restore.is_some(),
             };
         scope["box"] = json!(config.box_id);
         fields["cloud_scope"] = scope;
@@ -257,12 +259,12 @@ fn validate_link(
             "gvproxy deployment scope mismatch".into(),
         ));
     }
-    // A local restore can resume IPv4 before Guest confirmation. The bridge
-    // checks both policies under its write lock before admitting native rules.
-    if purpose == LinkUse::Disable || (purpose == LinkUse::Recovered && expected.is_none()) {
+    // After ownership checks, let the bridge enforce native rules under its
+    // write lock. IPv4 updates must not depend on Guest confirmation.
+    if purpose != LinkUse::Launch {
         return Ok(None);
     }
-    if link.launch.is_some() && link.confirmed != (purpose == LinkUse::Recovered) {
+    if link.launch.is_some() && link.confirmed {
         return Err(BoxliteError::Network(
             "stale or unconfirmed IPv6 link".into(),
         ));
@@ -318,11 +320,13 @@ mod tests {
         };
         assert!(!valid(&status, "box2", Disable));
         assert!(valid(&status, "box1", Disable));
-        assert!(!valid(&status, "box1", Recovered));
+        assert!(!valid(&status, "box2", Recovered));
+        assert!(valid(&status, "box1", Recovered));
         status["confirmed"] = json!(true);
         assert!(valid(&status, "box1", Recovered));
         status["scope"]["runner_ipv6"] = json!("2600:1901::/64");
         assert!(!valid(&status, "box1", Disable));
+        assert!(!valid(&status, "box1", Recovered));
     }
 
     #[tokio::test]

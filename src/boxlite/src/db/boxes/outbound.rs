@@ -84,7 +84,7 @@ impl Control {
                 || token == "initial"
                 || token == &attempt.expected
                 || !revisions.insert(token)
-                || attempt.candidate.policy.validate().is_err()
+                || !attempt.candidate.policy.valid_legacy()
             {
                 return Err(invalid());
             }
@@ -219,7 +219,8 @@ impl BoxStore {
         let conn = self.outbound_connection().map_err(before)?;
         let mut statement = conn.prepare(
             "UPDATE box_state SET json=json_remove(json_set(json, '$.outbound_policy', json(?1)), '$.outbound_control')
-             WHERE id=?2 AND (json -> '$.outbound_control') IS ?3"
+             WHERE id=?2 AND (json -> '$.outbound_control') IS ?3
+               AND json_extract(json, '$.protected_boot') IS NULL"
         ).map_err(before)?;
         // An execution error can arrive after the implicit commit. Never guess from error text.
         let result = statement.execute(params![body, id, control]);

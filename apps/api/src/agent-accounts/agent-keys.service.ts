@@ -55,6 +55,7 @@ type Selection = {
   credential_id: string
   fallback_ids?: string[] | null
 }
+type Launcher = Person & Pick<OrganizationAuthContext, 'apiKey'>
 type Identity = { id: string; org_id: string; user_id: string | null; provider: KeyAccount }
 type IdentityWithSecret = Identity & { credential: string }
 type Row = IdentityWithSecret & {
@@ -66,6 +67,7 @@ type Row = IdentityWithSecret & {
   is_default: boolean
   usage?: Usage
 }
+type Payer = Row & { key_hash: string; position: number; generation: number; quota_version: number; status: Status }
 export type NamedGrant = Person & {
   boxId: string
   provider: KeyAccount
@@ -198,11 +200,17 @@ export class AgentKeysService {
     const sealed = this.keys().seal(JSON.stringify(value), binding(identity))
     await this.db.transaction(async (tx) => {
       await this.manage(who, owner, tx)
-      if (input.is_default)
-        await tx.query(
-          'UPDATE agent_key SET is_default=false WHERE org_id=$1 AND user_id IS NOT DISTINCT FROM $2 AND provider=$3 AND is_default',
-          [org, owner, provider],
+      if (input.is_default) {
+        // Lock both keys in ID order, even when the old default is the second payer.
+        const locked: { id: string }[] = await tx.query(
+          `SELECT id FROM agent_key WHERE org_id=$1 AND user_id IS NOT DISTINCT FROM $2 AND provider=$3
+             AND (is_default OR id=$4) ORDER BY id FOR UPDATE`,
+          [org, owner, provider, identity.id],
         )
+        await tx.query('UPDATE agent_key SET is_default=false WHERE id=ANY($1::uuid[]) AND is_default', [
+          locked.map(({ id }) => id),
+        ])
+      }
       if (previous) {
         const [updated] = await tx.query(
           `UPDATE agent_key SET credential=$2, models=$3, expired=false, connected_at=now(),
@@ -251,21 +259,56 @@ export class AgentKeysService {
     })
   }
 
-  async get(who: Person & Pick<OrganizationAuthContext, 'apiKey'>, boxId: string) {
+  private async payer(who: Launcher, boxId: string, tx?: EntityManager): Promise<Payer | undefined> {
     if (who.apiKey) throw new ForbiddenException('Sign in to the Dashboard to see the paying account.')
-    const [row] = await this.db.query(
-      `SELECT k.*, g.position, g.status, g.usage FROM agent_key_grant g JOIN agent_key k ON k.id=g.key_ids[g.position+1]
+    const [row] = await (tx ?? this.db).query(
+      `SELECT k.*, g.key_hash, g.position, g.generation, g.quota_version, g.status, g.usage
+       FROM agent_key_grant g JOIN agent_key k ON k.id=g.key_ids[g.position+1]
        WHERE g.org_id=$1 AND g.user_id=$2 AND g.box_id=$3`,
       [who.organizationId, who.userId, boxId],
     )
-    if (!row || sharedPlan(row)) return null
+    if (row && !sharedPlan(row)) return row
+  }
+
+  async get(who: Launcher, boxId: string) {
+    const row = await this.payer(who, boxId)
+    if (!row) return null
+    const choice = await this.choice(row)
     return {
       label: row.label,
       scope: scope(row),
       switched: row.position > 0,
       status: !this.enabled(row.provider) ? 'revoked' : row.expired ? 'expired' : row.status,
       ...(row.usage && { usage: row.usage, reset_at: row.usage.reset_at }),
+      ...(choice && { next: choice.preview }),
     }
+  }
+
+  async switchPayer(who: Launcher, boxId: string, revision: string): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      const payer = await this.payer(who, boxId, tx)
+      const choice = await this.choice(payer, tx)
+      if (!choice || choice.preview.revision !== revision || !(await this.move(choice.active, choice.nextId, { tx })))
+        throw new ConflictException('The paying account or quota changed. Check the current account before continuing.')
+    })
+  }
+
+  private async choice(row?: Payer, tx?: EntityManager) {
+    if (row?.status !== 'quota') return
+    // Lock in the same order as a default change, independent of the launcher's payer order.
+    if (tx)
+      await tx.query(
+        `SELECT k.id FROM agent_key_grant g JOIN agent_key k ON k.id IN (g.key_ids[g.position+1], g.key_ids[g.position+2])
+         WHERE g.key_hash=$1 AND g.generation=$2 ORDER BY k.id FOR SHARE OF k`,
+        [row.key_hash, row.generation],
+      )
+    const active = (await this.lookup(row.key_hash, 0, tx))?.grant
+    if (!active || active.generation !== row.generation || active.quotaVersion !== row.quota_version) return
+    const next = await this.lookup(row.key_hash, 1, tx)
+    if (!next || next.grant.generation !== row.generation || next.grant.quotaVersion !== row.quota_version) return
+    const report = [active.hash, active.generation, active.quotaVersion, active.id, next.grant.id, next.connection]
+    const revision = createHash('sha256').update(JSON.stringify(report)).digest('hex')
+    return { active, nextId: next.grant.id, preview: { label: next.label, scope: next.scope, revision } }
   }
 
   async prepare(who: Person, input: Selection): Promise<Credential> {
@@ -289,24 +332,30 @@ export class AgentKeysService {
   }
 
   async resolve(hash: string): Promise<NamedGrant | undefined> {
-    return this.lookup(hash, 0)
+    return (await this.lookup(hash, 0))?.grant
   }
 
-  private async lookup(hash: string, offset: 0 | 1): Promise<NamedGrant | undefined> {
-    const [row] = await this.db.query(
-      `SELECT k.*,g.box_id,g.user_id AS actor,g.agent,g.model,g.position,g.generation,g.quota_version FROM agent_key_grant g
+  private async lookup(
+    hash: string,
+    offset: 0 | 1,
+    tx?: EntityManager,
+  ): Promise<{ grant: NamedGrant; label: string; scope: Scope; connection: string } | undefined> {
+    const [row] = await (tx ?? this.db).query(
+      `SELECT k.*,extract(epoch FROM k.connected_at)::text AS connection,
+       g.box_id,g.user_id AS actor,g.agent,g.model,g.position,g.generation,g.quota_version FROM agent_key_grant g
        JOIN agent_key k ON k.id=g.key_ids[g.position+1+$2] AND k.org_id=g.org_id AND (k.user_id=g.user_id OR k.user_id IS NULL)
        JOIN organization_user u ON u."organizationId"=g.org_id AND u."userId"=g.user_id
        JOIN organization o ON o.id=g.org_id
        JOIN box b ON b.id=g.box_id AND b."organizationId"=g.org_id AND b.state='started' AND b."desiredState"<>'destroyed'
-       WHERE g.key_hash=$1 AND g.status<>'expired' AND NOT k.expired AND ${maySpend}`,
+       WHERE g.key_hash=$1 AND g.status<>'expired' AND NOT k.expired AND ${maySpend}
+       ${tx ? 'FOR SHARE OF u,b,o' : ''}`,
       [hash, offset],
     )
     if (!row || sharedPlan(row) || !this.enabled(row.provider)) return
     const value = this.open(row)
     const model = row.agent === 'opencode' ? `${openCodeProvider(row.provider)}/${row.model}` : row.model
     if (!value || !this.models(row, value.fields)[row.agent]?.includes(model)) return
-    return {
+    const grant: NamedGrant = {
       boxId: row.box_id,
       organizationId: row.org_id,
       userId: row.actor,
@@ -320,6 +369,7 @@ export class AgentKeysService {
       generation: row.generation,
       quotaVersion: row.quota_version,
     }
+    return { grant, label: row.label, scope: scope(row), connection: row.connection }
   }
 
   async report(grant: NamedGrant, status: Status, usage?: Usage): Promise<void> {
@@ -334,17 +384,23 @@ export class AgentKeysService {
     )
   }
 
+  private async move(grant: NamedGrant, nextId: string, confirmation?: { tx: EntityManager }): Promise<boolean> {
+    // Manual confirmation refers to a specific report. A relay request predates its own report.
+    const [, changed] = await (confirmation?.tx ?? this.db).query(
+      `UPDATE agent_key_grant SET position=position+1,generation=generation+1,status='active',usage=NULL,reported_at=NULL
+         WHERE key_hash=$1 AND generation=$2 AND key_ids[position+1]=$3 AND key_ids[position+2]=$4 AND status='quota'
+           AND ($5::integer IS NULL OR quota_version=$5)
+           AND (SELECT count(*) FROM agent_key WHERE id IN ($3,$4) AND NOT expired)=2`,
+      [grant.hash, grant.generation, grant.id, nextId, confirmation ? grant.quotaVersion : null],
+    )
+    return changed === 1
+  }
+
   /** Only the credential generation that saw a quota refusal can switch the payer. */
   async advance(grant: NamedGrant): Promise<NamedGrant | undefined> {
     const [active, candidate] = await Promise.all([this.resolve(grant.hash), this.lookup(grant.hash, 1)])
-    if (active?.generation === grant.generation && candidate?.generation === grant.generation) {
-      await this.db.query(
-        `UPDATE agent_key_grant SET position=position+1,generation=generation+1,status='active',usage=NULL,reported_at=NULL
-         WHERE key_hash=$1 AND generation=$2 AND key_ids[position+1]=$3 AND key_ids[position+2]=$4 AND status='quota'
-           AND (SELECT count(*) FROM agent_key WHERE id IN ($3,$4) AND NOT expired)=2`,
-        [grant.hash, grant.generation, grant.id, candidate.id],
-      )
-    }
+    if (active?.generation === grant.generation && candidate?.grant.generation === grant.generation)
+      await this.move(grant, candidate.grant.id)
     // The winner and a concurrent loser must both re-authorize, and neither may skip a payer.
     const next = await this.resolve(grant.hash)
     return next?.generation === grant.generation + 1 && next.index === grant.index + 1 ? next : undefined
@@ -389,11 +445,11 @@ export class AgentKeysService {
     )
       throw new ConflictException('Choose compatible API keys without duplicates.')
     const rows: Row[] = await (tx ?? this.db).query(
-      `SELECT k.* FROM agent_key k JOIN organization o ON o.id=k.org_id
+      `SELECT * FROM (SELECT k.* FROM agent_key k JOIN organization o ON o.id=k.org_id
        JOIN organization_user u ON u."organizationId"=k.org_id AND u."userId"=$2
        WHERE k.org_id=$1 AND (k.user_id=$2 OR k.user_id IS NULL) AND k.id=ANY($3::uuid[])
        AND k.provider=$4 AND NOT k.expired AND ${maySpend}
-       ORDER BY array_position($3::uuid[],k.id) FOR SHARE OF k,u`,
+       ORDER BY k.id FOR SHARE OF k,u) locked ORDER BY array_position($3::uuid[],locked.id)`,
       [who.organizationId, who.userId, ids, account],
     )
     if (rows.length !== ids.length || rows.some(sharedPlan)) throw new AccountNotConnected()

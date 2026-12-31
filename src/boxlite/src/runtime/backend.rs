@@ -126,7 +126,7 @@ pub(crate) trait BoxBackend: Send + Sync + Any {
 
     async fn exec(&self, command: BoxCommand) -> BoxliteResult<Execution>;
 
-    async fn exec_sync(
+    async fn run_sync(
         &self,
         command: BoxCommand,
         max_output_bytes: Option<usize>,

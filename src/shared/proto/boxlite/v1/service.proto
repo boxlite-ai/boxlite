@@ -33,6 +33,10 @@ service Container {
   // leaves the container's mount table while file descriptors opened before
   // the detach keep working. Runtime directory delivery only.
   rpc Detach(ContainerDetachRequest) returns (ContainerDetachResponse);
+
+  // Attach initial directory or single-file mounts and merge environment
+  // overrides into a running container immediately after snapshot restore.
+  rpc PostRestore(ContainerPostRestoreRequest) returns (ContainerPostRestoreResponse);
 }
 
 // Guest agent management
@@ -525,6 +529,32 @@ message ContainerDetachRequest {
 
 message ContainerDetachResponse {}
 
+// A directory or single-file bind mount applied right after snapshot restore.
+message ContainerPostRestoreMount {
+  // The virtio-fs device whose aggregate root holds the export (e.g., "boxlite").
+  string device_tag = 1;
+  // One path component beneath the aggregate root (e.g., "uservol0").
+  string export_key = 2;
+  // Empty for directory mounts; one file-name component for single-file mounts.
+  string source_subpath = 3;
+  // Absolute target path inside the container.
+  string destination = 4;
+  // Bind mount read-only mode.
+  bool read_only = 5;
+  // True for a single-file bind mount, false for a directory bind mount.
+  bool is_file = 6;
+}
+
+message ContainerPostRestoreRequest {
+  string container_id = 1;
+  repeated ContainerPostRestoreMount mounts = 2;
+  // Environment variable overrides merged into the container env (matching
+  // keys overwrite image defaults; remaining image entries are preserved).
+  map<string, string> env = 3;
+}
+
+message ContainerPostRestoreResponse {}
+
 message ContainerStartResponse {
   oneof result {
     ContainerStartSuccess success = 1;
@@ -775,6 +805,8 @@ message ExecStreamOutputFinished {
 // Open first. Acknowledge only after receiving drained.
 message LogRequest {
   bool acknowledge = 1;
+  // Replace a stale pre-restore observer and attach live eligible executions from tail.
+  bool replace = 2;
 }
 
 message LogEvent {

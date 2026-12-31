@@ -2,7 +2,9 @@
 import { generatePath, Link } from 'react-router-dom'
 import { AgentPrompt } from '@/components/agents/AgentPrompt'
 import { ago, harness, problem, STATUS, STATUS_ORDER } from '@/components/agents/catalog'
+import { badgeVariants } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { ChevronRight, KeyRound } from '@/components/ui/icon'
 import { Skeleton } from '@/components/ui/skeleton'
 import { RoutePath } from '@/enums/RoutePath'
 import { useAgentList, type ListedAgent } from '@/hooks/useAgents'
@@ -16,23 +18,30 @@ function AgentRow({ agent }: { agent: ListedAgent }) {
     <li>
       <Link
         to={generatePath(RoutePath.AGENT_DETAILS, { boxId: agent.box_id, agentId: agent.agent_id })}
-        className="flex items-center gap-3 px-4 py-3 hover:bg-control-hover focus-visible:-outline-offset-4"
+        className="group flex items-center gap-3 p-3 hover:bg-control-hover focus-visible:-outline-offset-4 sm:p-4"
       >
-        <Mark aria-hidden className="size-4 shrink-0 text-muted-foreground" />
-        <span className="min-w-0 flex-1">
-          <span className="block truncate text-body font-semibold">
-            {agent.title || (terminal ? name : 'Untitled agent')}
+        <span className="agent-mark">
+          <Mark aria-hidden className="size-5" />
+        </span>
+        <span className="flex min-w-0 flex-1 flex-col items-start gap-1.5 sm:flex-row sm:items-center sm:gap-4">
+          <span className="grid w-full min-w-0 gap-0.5 sm:flex-1">
+            <span className="truncate text-body font-semibold" title={agent.title ?? undefined}>
+              {agent.title || (terminal ? name : 'Untitled agent')}
+            </span>
+            <span className="text-meta text-muted-foreground [overflow-wrap:anywhere]">
+              {[terminal ? agent.box_name : name, agent.repository, agent.box_state === 'started' ? '' : 'Box asleep']
+                .filter(Boolean)
+                .join(' · ')}
+            </span>
           </span>
-          <span className="block truncate text-meta text-muted-foreground">
-            {[terminal ? agent.box_name : name, agent.repository, agent.box_state === 'started' ? '' : 'Box asleep']
-              .filter(Boolean)
-              .join(' · ')}
+          <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            {agent.need && <span className={badgeVariants({ variant: 'warning' })}>{agent.need}</span>}
+            <time dateTime={agent.updated_at} className="text-meta tabular-nums text-muted-foreground">
+              {ago(agent.updated_at)}
+            </time>
           </span>
         </span>
-        {agent.need && <span className="shrink-0 text-meta text-warning-foreground">{agent.need}</span>}
-        <time dateTime={agent.updated_at} className="hidden shrink-0 text-meta text-muted-foreground sm:block">
-          {ago(agent.updated_at)}
-        </time>
+        <ChevronRight aria-hidden className="size-4 shrink-0 text-muted-foreground group-hover:text-primary" />
       </Link>
     </li>
   )
@@ -61,12 +70,14 @@ function AgentList() {
     if (!rows.length) return null
     return (
       <section key={status} aria-labelledby={'agents-' + status}>
-        <h2 id={'agents-' + status} className="mb-2 flex items-center gap-2 text-body font-semibold">
-          <span className={cn('size-2 rounded-full', STATUS[status].dot)} />
+        <h2 id={'agents-' + status} className="agent-group-title">
+          <span aria-hidden className={cn('size-2 rounded-full', STATUS[status].dot)} />
           {STATUS[status].name}
-          <span className="font-normal tabular-nums text-muted-foreground">{rows.length}</span>
+          <span className="rounded-control bg-muted px-1.5 text-meta tabular-nums text-muted-foreground">
+            {rows.length}
+          </span>
         </h2>
-        <ul className="divide-y divide-border overflow-hidden rounded-surface border border-border">
+        <ul className="agent-list">
           {rows.map((agent) => (
             <AgentRow key={agent.box_id + agent.agent_id} agent={agent} />
           ))}
@@ -79,10 +90,18 @@ function AgentList() {
 export default function Agents() {
   usePageTitle('Agents')
   return (
-    <main className="mx-auto w-full max-w-3xl px-4 py-10 sm:py-16">
-      <h1 className="resource-title mb-6">What should your agent work on?</h1>
+    <main className="agent-page">
+      <header className="resource-page-header">
+        <h1 className="resource-title">Agents</h1>
+        <Button asChild variant="outline" size="sm">
+          <Link to={RoutePath.AGENT_ACCOUNTS}>
+            <KeyRound aria-hidden />
+            Agent accounts
+          </Link>
+        </Button>
+      </header>
       <AgentPrompt />
-      <div className="mt-10 grid grid-cols-1 gap-8">
+      <div className="mt-8 grid grid-cols-1 gap-6">
         <AgentList />
       </div>
     </main>

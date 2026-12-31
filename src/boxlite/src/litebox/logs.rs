@@ -1,18 +1,24 @@
 //! Opt-in process output for one local VM run.
+#[cfg(any(test, feature = "runner-internal"))]
 use super::{LiteBox, box_impl::BoxImpl};
 use crate::portal::GuestSession;
 use boxlite_shared::{BoxliteError, BoxliteResult, ExecutionClient, LogRequest};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
+#[cfg(any(test, feature = "runner-internal"))]
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
+#[cfg(any(test, feature = "runner-internal"))]
+#[doc(hidden)]
 pub use boxlite_shared::{
     LogEvent, LogExit, exec_output::Event as LogOutput, log_event::Event as LogRecord,
 };
+#[cfg(not(any(test, feature = "runner-internal")))]
+use boxlite_shared::{LogEvent, exec_output::Event as LogOutput, log_event::Event as LogRecord};
 
 /// Soft cap on buffered host frames before evicting the oldest data frame.
 const HOST_QUEUE_CAPACITY: usize = 64;
@@ -45,10 +51,13 @@ struct QueueInner {
 }
 
 /// Frames in guest delivery order. An error indicates incomplete collection.
+#[cfg(any(test, feature = "runner-internal"))]
+#[doc(hidden)]
 pub struct RuntimeLogs {
     inner: Arc<QueueInner>,
 }
 
+#[cfg(any(test, feature = "runner-internal"))]
 impl fmt::Debug for RuntimeLogs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let state = self.inner.state.lock();
@@ -64,6 +73,7 @@ pub(crate) struct LogSender {
     inner: Arc<QueueInner>,
 }
 
+#[cfg(any(test, feature = "runner-internal"))]
 pub(crate) fn channel() -> (LogSender, RuntimeLogs) {
     let inner = Arc::new(QueueInner {
         state: Mutex::new(QueueState {
@@ -85,6 +95,7 @@ pub(crate) fn channel() -> (LogSender, RuntimeLogs) {
     )
 }
 
+#[cfg(any(test, feature = "runner-internal"))]
 impl RuntimeLogs {
     /// Receive the next log event, or `None` after the guest finishes draining.
     pub async fn recv(&mut self) -> Option<BoxliteResult<LogEvent>> {
@@ -110,6 +121,7 @@ impl RuntimeLogs {
     }
 }
 
+#[cfg(any(test, feature = "runner-internal"))]
 impl Drop for RuntimeLogs {
     fn drop(&mut self) {
         let mut state = self.inner.state.lock();
@@ -167,6 +179,15 @@ impl LogSender {
             return false;
         }
 
+        if incoming_bytes > HOST_QUEUE_MAX_BYTES {
+            if !is_droppable_data(&item) {
+                state.dropped_control_frames = state.dropped_control_frames.saturating_add(1);
+                drop(state);
+                self.inner.item_ready.notify_one();
+            }
+            return true;
+        }
+
         // First evict oldest droppable data frames to make room under soft count and byte caps.
         while state.items.len() >= HOST_QUEUE_CAPACITY
             || state.buffered_bytes.saturating_add(incoming_bytes) > HOST_QUEUE_MAX_BYTES
@@ -202,12 +223,6 @@ impl LogSender {
                     self.inner.item_ready.notify_one();
                     return true;
                 }
-            }
-            if incoming_bytes > HOST_QUEUE_MAX_BYTES {
-                state.dropped_control_frames = state.dropped_control_frames.saturating_add(1);
-                drop(state);
-                self.inner.item_ready.notify_one();
-                return true;
             }
         }
 
@@ -287,9 +302,11 @@ fn is_droppable_data(item: &BoxliteResult<LogEvent>) -> bool {
     )
 }
 
+#[cfg(any(test, feature = "runner-internal"))]
 impl LiteBox {
     /// Arm one non-terminal output receiver before the next local boot on this handle.
     /// Disabled by default. Dropping the receiver ends collection.
+    #[doc(hidden)]
     pub async fn configure_runtime_logs(
         &self,
         runtime_logs_enabled: bool,
@@ -314,11 +331,6 @@ impl LiteBox {
                     }
                     return Ok(None);
                 }
-                if local.is_pending_memory_restore() {
-                    return Err(BoxliteError::Unsupported(
-                        "runtime logs are not supported for memory checkpoint restore".into(),
-                    ));
-                }
                 if pending.as_ref().is_some_and(|sender| !sender.is_closed()) {
                     return Err(BoxliteError::InvalidState(
                         "runtime logs already configured".into(),
@@ -332,15 +344,19 @@ impl LiteBox {
     }
 }
 
-/// Registration precedes Bootstrap, which can start init in the same RPC.
+/// Registration precedes Bootstrap on cold boot (`replace = false`), or replaces any stale
+/// pre-checkpoint observer after a memory restore (`replace = true`).
 /// Transport shutdown, independent of the ordinary stop token, owns the reader.
-pub(crate) async fn subscribe(session: &GuestSession, tx: LogSender) {
+pub(crate) async fn subscribe(session: &GuestSession, tx: LogSender, replace: bool) {
     let (requests, rx) = mpsc::channel(LOG_REQUEST_CHANNEL_CAPACITY);
     let open = async {
         let mut client = ExecutionClient::new(session.log_channel().await?)
             .max_decoding_message_size(HOST_MAX_FRAME_BYTES);
         requests
-            .try_send(LogRequest { acknowledge: false })
+            .try_send(LogRequest {
+                acknowledge: false,
+                replace,
+            })
             .expect("empty request stream");
         client
             .subscribe_logs(ReceiverStream::new(rx))
@@ -376,7 +392,12 @@ pub(crate) async fn subscribe(session: &GuestSession, tx: LogSender) {
             };
             match message {
                 Ok(Some(frame)) if matches!(frame.event, Some(LogRecord::Drained(true))) => {
-                    let _ = requests.send(LogRequest { acknowledge: true }).await;
+                    let _ = requests
+                        .send(LogRequest {
+                            acknowledge: true,
+                            replace: false,
+                        })
+                        .await;
                     // Keep the request stream alive until the peer consumes the ACK.
                     let _ = tokio::time::timeout(DRAIN_ACK_WAIT_TIMEOUT, stream.message()).await;
                     tx.finish();
