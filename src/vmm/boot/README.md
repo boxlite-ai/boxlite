@@ -40,7 +40,11 @@ Every run extracts and compiles in a fresh temporary directory. `kernel.config`
 includes built-in virtio-mmio command-line discovery, virtio-blk for disks, and
 FUSE and virtio-fs for aggregate host sharing. It is applied over `allnoconfig`; any fragment line Kconfig changed or dropped fails
 the build. Address randomization is off, so the ELF entry must equal
-`CONFIG_PHYSICAL_START=0x1000000`. The outputs are `vmlinux` (ELF64 x86-64),
+`CONFIG_PHYSICAL_START=0x1000000`. Before publishing, `build-vmm-boot.sh` strips
+debug sections from `vmlinux` (`--strip-debug`) with an x86_64-capable strip
+tool (`x86_64-linux-gnu-strip`, `llvm-strip`, or host `strip` on x86_64) and
+re-verifies the ELF header, warning and leaving `vmlinux` unstripped if none is
+installed. The outputs are `vmlinux` (ELF64 x86-64),
 `kernel.config` (effective configuration), `build-info.txt` (source, input and
 toolchain identity) and `SHA256SUMS`. Only those four names are written, after
 every build check passes; a failure while they are copied, such as a full disk,

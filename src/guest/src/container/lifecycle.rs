@@ -226,6 +226,14 @@ impl Container {
         ZYGOTE.get().expect("zygote not started").run_init(&self.id)
     }
 
+    /// Update the container cgroup's `memory.max` limit in bytes.
+    pub fn set_memory_max(&self, bytes: u64) -> BoxliteResult<()> {
+        ZYGOTE
+            .get()
+            .ok_or_else(|| BoxliteError::Internal("zygote not started".into()))?
+            .set_memory_max(&self.id, bytes)
+    }
+
     fn status(&self) -> Status {
         #[cfg(test)]
         if let Some(status) = self.test_status {
@@ -391,6 +399,14 @@ impl Container {
             }
         };
         Ok(Some(handle))
+    }
+
+    /// Merge environment variable overrides into the container env.
+    ///
+    /// Overrides replace matching image keys while preserving all other entries,
+    /// matching cold-boot `ContainerImageConfig::merge_env` semantics.
+    pub fn merge_env(&mut self, overrides: impl IntoIterator<Item = (String, String)>) {
+        self.env.extend(overrides);
     }
 
     /// Create a command builder for executing processes in this container
@@ -722,6 +738,47 @@ mod tests {
         );
         container.remove_mount_destination(Path::new("/absent"));
         assert_eq!(container.mount_destinations().len(), 3);
+    }
+
+    #[test]
+    fn merge_env_overrides_matching_keys_and_preserves_image_defaults() {
+        let root = tempfile::tempdir().unwrap();
+        let mut container = Container::for_unit_test(
+            "env-merge",
+            root.path().to_path_buf(),
+            root.path().join("b"),
+        );
+        container
+            .env
+            .insert("PATH".into(), "/usr/local/bin:/usr/bin".into());
+        container.env.insert("APP_MODE".into(), "default".into());
+        container.env.insert("KEEP".into(), "image-value".into());
+
+        container.merge_env([
+            ("APP_MODE".into(), "override".into()),
+            ("NEW_KEY".into(), "new-value".into()),
+        ]);
+
+        assert_eq!(
+            container.env.get("PATH").map(String::as_str),
+            Some("/usr/local/bin:/usr/bin")
+        );
+        assert_eq!(
+            container.env.get("KEEP").map(String::as_str),
+            Some("image-value")
+        );
+        assert_eq!(
+            container.env.get("APP_MODE").map(String::as_str),
+            Some("override")
+        );
+        assert_eq!(
+            container.env.get("NEW_KEY").map(String::as_str),
+            Some("new-value")
+        );
+
+        let len_before = container.env.len();
+        container.merge_env(std::iter::empty());
+        assert_eq!(container.env.len(), len_before);
     }
 
     #[test]

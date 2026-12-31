@@ -76,7 +76,8 @@ pub struct X86RestoreOptions {
 pub trait X86Vm: Vm<Vcpu: X86Vcpu> {
     /// Captures VM-global state and starts a snapshot round with all vCPUs and
     /// IRQ producers stopped. Complete pending userspace I/O first, then save
-    /// the VM and call [`X86Vcpu::save_state`] once per vCPU in the round.
+    /// the VM and call [`X86Vcpu::save_state`] or [`X86DetachedVcpu::save_state`]
+    /// once per vCPU in the round.
     /// Non-snapshot backends report Unsupported.
     #[cfg(target_os = "linux")]
     fn save_state(&self) -> Result<X86VmState> {
@@ -306,9 +307,10 @@ impl PartialEq for X86IrqchipState {
 /// IA32_FEATURE_CONTROL, TSC_DEADLINE, then RTIT_CTL. APICv requires the host
 /// kernel fix `9cfec6d097c6` or its backport for LAPIC transfer.
 ///
-/// Requires completed userspace I/O and a stopped vCPU. Nested virtualization,
-/// Hyper-V SynIC, guest-debug configuration, VM clock/irqchip/PIT state and RAM
-/// are intentionally outside this image; restore those separately if used.
+/// Requires completed userspace I/O and a stopped vCPU. `nested_state` carries
+/// KVM nested state when CPUID advertises VMX or SVM. Hyper-V SynIC,
+/// guest-debug configuration, VM clock/irqchip/PIT state and RAM are
+/// intentionally outside this image; restore those separately if used.
 /// Restore requires a fresh, never-entered vCPU so omitted optional facilities
 /// retain reset state, never arbitrary destination state. Do not enable dynamic
 /// host XSTATE permissions after creating either the source or destination vCPU.
@@ -351,6 +353,237 @@ pub struct X86VcpuState {
     #[serde(with = "exact_abi_serde")]
     pub lapic: kvm_bindings::kvm_lapic_state,
     pub tsc_khz: u32,
+    /// Raw KVM nested virtualization state (`struct kvm_nested_state` header
+    /// plus variable tail) when CPUID advertises VMX or SVM.
+    pub nested_state: Option<X86NestedState>,
+}
+
+/// Fixed header size of Linux's `struct kvm_nested_state` ABI.
+#[cfg(target_os = "linux")]
+pub const NESTED_STATE_HEADER_BYTES: usize = 128;
+/// Maximum serialized `X86NestedState` size permitted by BoxLite (64 KiB).
+#[cfg(target_os = "linux")]
+pub const MAX_NESTED_STATE_BYTES: usize = 65_536;
+/// `KVM_STATE_NESTED_FORMAT_VMX`.
+#[cfg(target_os = "linux")]
+pub const NESTED_STATE_FORMAT_VMX: u16 = 0;
+/// `KVM_STATE_NESTED_FORMAT_SVM`.
+#[cfg(target_os = "linux")]
+pub const NESTED_STATE_FORMAT_SVM: u16 = 1;
+/// `KVM_STATE_NESTED_GUEST_MODE`.
+#[cfg(target_os = "linux")]
+pub const NESTED_STATE_FLAG_GUEST_MODE: u16 = 0x1;
+/// `KVM_STATE_NESTED_RUN_PENDING`.
+#[cfg(target_os = "linux")]
+pub const NESTED_STATE_FLAG_RUN_PENDING: u16 = 0x2;
+/// Size of `vmcs12` / `vmcb12` payload in `kvm_nested_state.data`.
+#[cfg(target_os = "linux")]
+pub const NESTED_STATE_VMCS_BYTES: usize = 4096;
+
+/// Raw Linux KVM `struct kvm_nested_state` image (header plus variable tail).
+///
+/// Preserves the exact kernel byte layout, including 128-byte header-only forms
+/// (L1 `VMXON` without `vmcs12`, and SVM with `GIF=0`) as well as newer kernel
+/// header fields stored in `hdr.pad`.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct X86NestedState(Vec<u8>);
+
+#[cfg(target_os = "linux")]
+impl X86NestedState {
+    /// Validates and wraps a raw `kvm_nested_state` byte image.
+    pub fn from_bytes(bytes: Vec<u8>) -> std::io::Result<Self> {
+        let state = Self(bytes);
+        state.validate_static()?;
+        Ok(state)
+    }
+
+    /// Raw ABI bytes (`hdr` followed by any variable-length `data` tail).
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// `hdr.flags` (little-endian `u16` at offset 0).
+    pub fn flags(&self) -> u16 {
+        u16::from_le_bytes([self.0[0], self.0[1]])
+    }
+
+    /// `hdr.format` (little-endian `u16` at offset 2).
+    pub fn format(&self) -> u16 {
+        u16::from_le_bytes([self.0[2], self.0[3]])
+    }
+
+    /// `hdr.size` (little-endian `u32` at offset 4).
+    pub fn size(&self) -> u32 {
+        u32::from_le_bytes([self.0[4], self.0[5], self.0[6], self.0[7]])
+    }
+
+    /// Checks core `kvm_nested_state` ABI invariants without rejecting unknown
+    /// future kernel flag bits or private `hdr.vmx`/`hdr.svm` subfields.
+    pub fn validate_static(&self) -> std::io::Result<()> {
+        fn invalid(msg: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> std::io::Error {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
+        }
+        let len = self.0.len();
+        if !(NESTED_STATE_HEADER_BYTES..=MAX_NESTED_STATE_BYTES).contains(&len) {
+            return Err(invalid(format!(
+                "nested state length {len} outside {NESTED_STATE_HEADER_BYTES}..={MAX_NESTED_STATE_BYTES}"
+            )));
+        }
+        let header_size = self.size() as usize;
+        if header_size != len {
+            return Err(invalid(format!(
+                "nested state header size {header_size} does not match byte length {len}"
+            )));
+        }
+        let format = self.format();
+        if !matches!(format, NESTED_STATE_FORMAT_VMX | NESTED_STATE_FORMAT_SVM) {
+            return Err(invalid(format!("unsupported nested state format {format}")));
+        }
+        let flags = self.flags();
+        let guest_mode = flags & NESTED_STATE_FLAG_GUEST_MODE != 0;
+        let run_pending = flags & NESTED_STATE_FLAG_RUN_PENDING != 0;
+        if run_pending && !guest_mode {
+            return Err(invalid("nested state sets RUN_PENDING without GUEST_MODE"));
+        }
+        let min_guest_bytes = NESTED_STATE_HEADER_BYTES + NESTED_STATE_VMCS_BYTES;
+        if guest_mode && len < min_guest_bytes {
+            return Err(invalid(format!(
+                "GUEST_MODE nested state length {len} below minimum {min_guest_bytes}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl serde::Serialize for X86NestedState {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_bytes(&self.0)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<'de> serde::Deserialize<'de> for X86NestedState {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        // Borrow first: reject oversized payloads before allocating.
+        let bytes = <&[u8] as serde::Deserialize>::deserialize(d)?;
+        if bytes.len() > MAX_NESTED_STATE_BYTES {
+            return Err(serde::de::Error::custom(format!(
+                "nested state size {} exceeds {MAX_NESTED_STATE_BYTES}-byte limit",
+                bytes.len()
+            )));
+        }
+        Self::from_bytes(bytes.to_vec()).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Serde adapter for the 12 core [`X86VcpuState`] fields (excluding
+/// `nested_state`), matching the pre-V5 snapshot wire prefix.
+///
+/// Deserializing produces `nested_state: None`.
+#[cfg(target_os = "linux")]
+pub mod x86_vcpu_core_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::{
+        MAX_SNAPSHOT_MSR_ENTRIES, X86VcpuState, exact_abi_serde, fpu_serde, vcpu_state_serde,
+    };
+
+    struct FpuRef<'a>(&'a kvm_bindings::kvm_fpu);
+
+    impl Serialize for FpuRef<'_> {
+        fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+            fpu_serde::serialize(self.0, s)
+        }
+    }
+
+    #[derive(Serialize)]
+    struct CoreRef<'a> {
+        regs: &'a kvm_bindings::kvm_regs,
+        sregs: &'a kvm_bindings::kvm_sregs,
+        fpu: FpuRef<'a>,
+        xsave: &'a [u32],
+        cpuid: &'a [kvm_bindings::kvm_cpuid_entry2],
+        msrs: &'a [kvm_bindings::kvm_msr_entry],
+        xcrs: &'a kvm_bindings::kvm_xcrs,
+        debug_regs: &'a kvm_bindings::kvm_debugregs,
+        events: &'a kvm_bindings::kvm_vcpu_events,
+        mp_state: &'a kvm_bindings::kvm_mp_state,
+        lapic: &'a kvm_bindings::kvm_lapic_state,
+        tsc_khz: u32,
+    }
+
+    #[derive(Deserialize)]
+    struct CoreOwned {
+        #[serde(deserialize_with = "exact_abi_serde::deserialize")]
+        regs: kvm_bindings::kvm_regs,
+        #[serde(deserialize_with = "exact_abi_serde::deserialize")]
+        sregs: kvm_bindings::kvm_sregs,
+        #[serde(deserialize_with = "fpu_serde::deserialize")]
+        fpu: kvm_bindings::kvm_fpu,
+        #[serde(deserialize_with = "vcpu_state_serde::words::<_, _, 65536>")]
+        xsave: Vec<u32>,
+        #[serde(
+            deserialize_with = "vcpu_state_serde::entries::<_, _, { kvm_bindings::KVM_MAX_CPUID_ENTRIES }>"
+        )]
+        cpuid: Vec<kvm_bindings::kvm_cpuid_entry2>,
+        #[serde(deserialize_with = "vcpu_state_serde::entries::<_, _, MAX_SNAPSHOT_MSR_ENTRIES>")]
+        msrs: Vec<kvm_bindings::kvm_msr_entry>,
+        #[serde(deserialize_with = "exact_abi_serde::deserialize")]
+        xcrs: kvm_bindings::kvm_xcrs,
+        #[serde(deserialize_with = "exact_abi_serde::deserialize")]
+        debug_regs: kvm_bindings::kvm_debugregs,
+        #[serde(deserialize_with = "exact_abi_serde::deserialize")]
+        events: kvm_bindings::kvm_vcpu_events,
+        #[serde(deserialize_with = "exact_abi_serde::deserialize")]
+        mp_state: kvm_bindings::kvm_mp_state,
+        #[serde(deserialize_with = "exact_abi_serde::deserialize")]
+        lapic: kvm_bindings::kvm_lapic_state,
+        tsc_khz: u32,
+    }
+
+    pub fn serialize<S: Serializer>(
+        state: &X86VcpuState,
+        s: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        CoreRef {
+            regs: &state.regs,
+            sregs: &state.sregs,
+            fpu: FpuRef(&state.fpu),
+            xsave: &state.xsave,
+            cpuid: &state.cpuid,
+            msrs: &state.msrs,
+            xcrs: &state.xcrs,
+            debug_regs: &state.debug_regs,
+            events: &state.events,
+            mp_state: &state.mp_state,
+            lapic: &state.lapic,
+            tsc_khz: state.tsc_khz,
+        }
+        .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> std::result::Result<X86VcpuState, D::Error> {
+        let core = CoreOwned::deserialize(d)?;
+        Ok(X86VcpuState {
+            regs: core.regs,
+            sregs: core.sregs,
+            fpu: core.fpu,
+            xsave: core.xsave,
+            cpuid: core.cpuid,
+            msrs: core.msrs,
+            xcrs: core.xcrs,
+            debug_regs: core.debug_regs,
+            events: core.events,
+            mp_state: core.mp_state,
+            lapic: core.lapic,
+            tsc_khz: core.tsc_khz,
+            nested_state: None,
+        })
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -763,6 +996,17 @@ pub trait X86DetachedVcpu: Send {
     /// Whether the backend reports a halt or a state waiting for startup.
     /// Use the guest CPU operation to confirm the CPU's online state.
     fn is_quiescent(&self) -> Result<bool>;
+
+    /// Capture this parked CPU in the same [`X86Vm::save_state`] round as
+    /// the bound CPUs. Keep it detached and never enter the guest.
+    #[cfg(target_os = "linux")]
+    fn save_state(&mut self) -> Result<X86VcpuState> {
+        Err(crate::Error::ConfigureVcpu {
+            id: 0,
+            operation: "save CPU state (unsupported backend)",
+            source: std::io::Error::from(std::io::ErrorKind::Unsupported),
+        })
+    }
 
     /// Binds the vCPU to the calling thread, preserving pending startup events.
     fn bind(self: Box<Self>) -> Result<Self::Vcpu>;

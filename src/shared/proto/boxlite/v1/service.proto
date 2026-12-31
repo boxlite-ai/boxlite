@@ -33,6 +33,10 @@ service Container {
   // leaves the container's mount table while file descriptors opened before
   // the detach keep working. Runtime directory delivery only.
   rpc Detach(ContainerDetachRequest) returns (ContainerDetachResponse);
+
+  // Attach initial directory or single-file mounts and merge environment
+  // overrides into a running container immediately after snapshot restore.
+  rpc PostRestore(ContainerPostRestoreRequest) returns (ContainerPostRestoreResponse);
 }
 
 // Guest agent management
@@ -74,6 +78,21 @@ service Guest {
 
   // Grow the container root filesystem after its block device has grown.
   rpc ResizeFilesystem(ResizeFilesystemRequest) returns (ResizeFilesystemResponse);
+
+  // Bring guest CPUs online or offline so the lowest `count` present CPUs
+  // are online. Grant host vCPUs before raising the count, and revoke them
+  // only after lowering it. A write still in flight after the 15-second
+  // deadline retains admission until it completes. A concurrent call returns
+  // UNAVAILABLE and can be retried.
+  rpc SetOnlineCpus(SetOnlineCpusRequest) returns (SetOnlineCpusResponse);
+
+  // Host-only observation for the native memory resize protocol.
+  rpc MemoryObservation(MemoryObservationRequest) returns (MemoryObservationResponse);
+
+  // Host-only update of a running container's cgroup memory.max after online memory resize.
+  rpc SetContainerMemoryLimit(SetContainerMemoryLimitRequest) returns (SetContainerMemoryLimitResponse);
+  // Apply the container quota and online CPU count in one guest request.
+  rpc CpuResources(CpuResourcesRequest) returns (CpuResourcesResponse);
 }
 
 // Persistent SSH desired state and live listener control.
@@ -319,6 +338,26 @@ message ResizeFilesystemRequest {
 
 message ResizeFilesystemResponse {}
 
+message CpuResourcesRequest {
+  string container_id = 1;
+  uint64 quota_us = 2;
+  uint32 online_count = 3;
+}
+
+message CpuResourcesResponse {
+  repeated uint32 online = 2;
+}
+
+message SetOnlineCpusRequest {
+  // CPUs to keep online, from 1 to the number present
+  uint32 count = 1;
+}
+
+message SetOnlineCpusResponse {
+  // IDs of the online CPUs after the change
+  repeated uint32 online = 1;
+}
+
 // ============================================================================
 // SSH runtime configuration
 // ============================================================================
@@ -457,6 +496,32 @@ message ContainerDetachRequest {
 }
 
 message ContainerDetachResponse {}
+
+// A directory or single-file bind mount applied right after snapshot restore.
+message ContainerPostRestoreMount {
+  // The virtio-fs device whose aggregate root holds the export (e.g., "boxlite").
+  string device_tag = 1;
+  // One path component beneath the aggregate root (e.g., "uservol0").
+  string export_key = 2;
+  // Empty for directory mounts; one file-name component for single-file mounts.
+  string source_subpath = 3;
+  // Absolute target path inside the container.
+  string destination = 4;
+  // Bind mount read-only mode.
+  bool read_only = 5;
+  // True for a single-file bind mount, false for a directory bind mount.
+  bool is_file = 6;
+}
+
+message ContainerPostRestoreRequest {
+  string container_id = 1;
+  repeated ContainerPostRestoreMount mounts = 2;
+  // Environment variable overrides merged into the container env (matching
+  // keys overwrite image defaults; remaining image entries are preserved).
+  map<string, string> env = 3;
+}
+
+message ContainerPostRestoreResponse {}
 
 message ContainerStartResponse {
   oneof result {
@@ -841,3 +906,19 @@ message DownloadChunk {
   reserved 2;
   reserved "source_is_dir";
 }
+
+message MemoryObservationRequest {
+  bool qualify = 1;
+}
+
+message MemoryObservationResponse {
+  uint32 version = 1;
+  uint64 managed_bytes = 2;
+}
+
+message SetContainerMemoryLimitRequest {
+  string container_id = 1;
+  uint64 memory_limit_bytes = 2;
+}
+
+message SetContainerMemoryLimitResponse {}

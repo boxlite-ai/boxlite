@@ -4,8 +4,8 @@
 //! Parked KVM vCPUs: a vCPU the host has not granted keeps its descriptor but
 //! has no worker thread, so no thread can enter the guest on its behalf.
 //!
-//! KVM can latch INIT and SIPI while a vCPU is parked. The next worker
-//! can process those events when it enters the guest.
+//! KVM can latch INIT and SIPI while a vCPU is parked. Reading MP state
+//! during capture can apply those events before the next guest entry.
 
 use kvm_bindings::{KVM_MP_STATE_HALTED, KVM_MP_STATE_INIT_RECEIVED, KVM_MP_STATE_UNINITIALIZED};
 use std::os::fd::AsRawFd;
@@ -60,6 +60,10 @@ impl crate::X86DetachedVcpu for DetachedKvmVcpu {
             state.mp_state,
             KVM_MP_STATE_HALTED | KVM_MP_STATE_UNINITIALIZED | KVM_MP_STATE_INIT_RECEIVED
         ))
+    }
+
+    fn save_state(&mut self) -> Result<crate::X86VcpuState> {
+        self.fd.save_state()
     }
 
     fn bind(self: Box<Self>) -> Result<KvmVcpu> {

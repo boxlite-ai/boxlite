@@ -19,7 +19,7 @@ impl InstanceSpec {
             .into());
         }
         let caps = EngineCapabilities::for_engine(self.engine);
-        if self.hotplug_mib != 0 {
+        if self.hotplug_mib != 0 && !caps.dynamic_memory {
             return Err(VmmError::Unsupported("memory hotplug reserve"));
         }
         if self.checkpoint_restore.is_some() && !caps.checkpoint_restore {
@@ -28,15 +28,24 @@ impl InstanceSpec {
         if self.nested_virtualization && !caps.nested_virtualization {
             return Err(VmmError::Unsupported("nested virtualization"));
         }
-        match self.guest_rootfs.strategy {
-            Strategy::Disk { .. } if caps.disk_rootfs => Ok(()),
-            Strategy::Disk { .. } => Err(VmmError::Unsupported("disk rootfs")),
-            _ if caps.shared_rootfs => Ok(()),
-            _ if self.engine == VmmKind::Native && self.kernel.is_none() => Err(
-                VmmError::Unsupported("booting without advanced.kernel and a virtio-fs root"),
-            ),
-            _ => Err(VmmError::Unsupported("shared rootfs")),
+        let is_restore = self.checkpoint_restore.is_some();
+        match self.guest_rootfs.as_ref().map(|rootfs| &rootfs.strategy) {
+            Some(Strategy::Disk { .. }) if caps.disk_rootfs || is_restore => {}
+            Some(Strategy::Disk { .. }) => return Err(VmmError::Unsupported("disk rootfs")),
+            Some(_) if caps.shared_rootfs => {}
+            Some(_) if !caps.builtin_kernel && self.kernel.is_none() => {
+                return Err(VmmError::Unsupported(
+                    "booting without advanced.kernel and a virtio-fs root",
+                ));
+            }
+            Some(_) => return Err(VmmError::Unsupported("shared rootfs")),
+            None if caps.builtin_initramfs => {}
+            None => return Err(VmmError::Unsupported("builtin initramfs")),
         }
+        if self.kernel.is_none() && !caps.builtin_kernel {
+            return Err(VmmError::Unsupported("builtin kernel"));
+        }
+        Ok(())
     }
 
     pub fn network(&self) -> NetworkIntent<'_> {
@@ -53,7 +62,10 @@ impl InstanceSpec {
 pub struct EngineCapabilities {
     pub builtin_kernel: bool,
     pub disk_rootfs: bool,
+    pub builtin_initramfs: bool,
     pub shared_rootfs: bool,
+    /// Stop requests can be sent over the shim's `vmm.sock` control listener.
+    pub control_stop: bool,
     pub clock_sync: bool,
     pub nested_virtualization: bool,
     pub disk_resize: bool,
@@ -83,13 +95,19 @@ impl EngineCapabilities {
                 ..Self::default()
             },
             VmmKind::Native => Self {
-                disk_rootfs: linux_x86,
+                builtin_kernel: linux_x86,
+                control_stop: true,
+                builtin_initramfs: linux_x86,
                 clock_sync: linux_x86,
                 aggregate_mounts: linux_x86,
                 persisted_mounts: linux_x86,
                 nested_virtualization: linux_x86,
                 disk_resize: linux_x86,
+                dynamic_memory: linux_x86,
+                dynamic_vcpus: linux_x86,
                 hot_mounts: linux_x86 && cfg!(feature = "native"),
+                checkpoint_export: linux_x86 && cfg!(feature = "native"),
+                checkpoint_restore: linux_x86 && cfg!(feature = "native"),
                 ..Self::default()
             },
             VmmKind::Firecracker => Self::default(),
@@ -102,6 +120,7 @@ impl From<VmmError> for boxlite_shared::BoxliteError {
         match error {
             VmmError::Runtime(err) => err,
             VmmError::Unsupported(reason) => Self::Unsupported(reason.into()),
+            VmmError::PauseCancelled(message) => Self::Engine(message),
             VmmError::Io(err) | VmmError::Unavailable(err) => err.into(),
             VmmError::Worker(err) => Self::Internal(err.to_string()),
         }
@@ -114,6 +133,8 @@ pub type VmmResult<T> = Result<T, VmmError>;
 pub enum VmmError {
     #[error("unsupported operation: {0}")]
     Unsupported(&'static str),
+    #[error("{0}")]
+    PauseCancelled(String),
     #[error("control unavailable: {0}")]
     Unavailable(#[source] io::Error),
     #[error(transparent)]
@@ -151,22 +172,64 @@ pub struct ControlMount {
     pub read_only: bool,
 }
 
-/// Absolute whole-VM totals. Missing observations are unknown.
+/// Hotplug-window memory state relative to boot RAM, in MiB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryStatus {
-    pub boot_mib: u32,
-    pub max_mib: u32,
-    pub target_mib: u32,
-    pub plugged_mib: Option<u32>,
-    pub mapped_mib: Option<u32>,
+    pub requested_mib: u32,
+    pub plugged_mib: u32,
+    pub mapped_mib: u32,
+    pub retained_empty_mib: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VcpuStatus {
+    /// Number of vCPUs currently granted by the VMM.
     pub target: u32,
     pub online: Option<u32>,
 }
 
-/// An exclusive staging directory allocated by the host for one export.
-pub struct CheckpointTarget(pub PathBuf);
+/// Dual-file checkpoint paths (`state` metadata + raw guest `memory`) shared
+/// by the host launcher, shim sandbox, and VMM restore path.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CheckpointFiles {
+    pub state_path: PathBuf,
+    pub memory_path: PathBuf,
+}
+
+impl CheckpointFiles {
+    pub fn in_dir(dir: impl AsRef<std::path::Path>) -> Self {
+        let dir = dir.as_ref();
+        Self {
+            state_path: dir.join(crate::litebox::archive::STATE_FILENAME),
+            memory_path: dir.join(crate::litebox::archive::MEMORY_FILENAME),
+        }
+    }
+}
+
+/// Dual-file output paths allocated for a single checkpoint capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointTarget {
+    pub state_path: PathBuf,
+    pub memory_path: PathBuf,
+}
+
+impl CheckpointTarget {
+    #[allow(dead_code, reason = "used by native checkpoint capture wiring")]
+    pub fn new(state_path: PathBuf, memory_path: PathBuf) -> Self {
+        Self {
+            state_path,
+            memory_path,
+        }
+    }
+
+    pub fn in_dir(dir: impl AsRef<std::path::Path>) -> Self {
+        let dir = dir.as_ref();
+        Self {
+            state_path: dir.join(crate::litebox::archive::STATE_FILENAME),
+            memory_path: dir.join(crate::litebox::archive::MEMORY_FILENAME),
+        }
+    }
+}
 
 /// Shared across the shim's control and signal threads.
 /// Each operation returns `Unsupported` unless the engine implements it.
@@ -215,10 +278,12 @@ pub trait VmControl: Send + Sync {
         Err(VmmError::Unsupported("remove_mount"))
     }
 
-    fn set_memory_target_mib(&self, _total_mib: u32, _timeout: Duration) -> VmmResult<()> {
+    /// Publish a hotplug memory target relative to boot RAM, in MiB.
+    fn set_memory_target_mib(&self, _added_mib: u32, _timeout: Duration) -> VmmResult<()> {
         Err(VmmError::Unsupported("set_memory_target_mib"))
     }
 
+    /// Query hotplug-window memory state relative to boot RAM, in MiB.
     fn memory_status(&self, _timeout: Duration) -> VmmResult<MemoryStatus> {
         Err(VmmError::Unsupported("memory_status"))
     }

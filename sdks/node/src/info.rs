@@ -337,6 +337,7 @@ mod tests {
             image: "alpine:latest".to_string(),
             cpus: 2.0,
             memory_mib: 512,
+            disk_size_gb: None,
             privileged: None,
             network,
             labels: HashMap::new(),

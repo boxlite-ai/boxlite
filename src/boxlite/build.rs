@@ -386,6 +386,7 @@ struct PrebuiltRuntime {
 
 impl PrebuiltRuntime {
     const FILE_MANIFEST: &'static str = ".boxlite-runtime-files";
+    const MANIFEST_HEADER: &'static str = "# boxlite-runtime-files v2";
     const TARBALL_NAME: &'static str = "boxlite-runtime.tar.gz";
 
     /// Create a handle for an extracted prebuilt runtime directory.
@@ -429,7 +430,8 @@ impl PrebuiltRuntime {
             ));
         }
 
-        let mut contents = String::new();
+        let mut contents = String::from(Self::MANIFEST_HEADER);
+        contents.push('\n');
         for file in &files {
             contents.push_str(file);
             contents.push('\n');
@@ -442,8 +444,14 @@ impl PrebuiltRuntime {
     /// Read the artifact-defined runtime file manifest.
     fn read_file_manifest(&self) -> io::Result<Vec<String>> {
         let contents = fs::read_to_string(self.manifest_path())?;
-        Ok(contents
-            .lines()
+        let mut lines = contents.lines();
+        if lines.next() != Some(Self::MANIFEST_HEADER) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "outdated prebuilt runtime manifest version",
+            ));
+        }
+        Ok(lines
             .map(str::trim)
             .filter(|line| !line.is_empty())
             .map(ToOwned::to_owned)
@@ -468,14 +476,35 @@ impl PrebuiltRuntime {
             return vec!["prebuilt runtime manifest is empty".to_string()];
         }
 
-        files
-            .into_iter()
+        let mut reasons: Vec<String> = files
+            .iter()
             .filter(|name| !self.runtime_dir.join(name).exists())
             .map(|name| format!("missing manifest entry {name}"))
-            .collect()
+            .collect();
+
+        let expected: std::collections::BTreeSet<&str> = files.iter().map(String::as_str).collect();
+        match self.scan_file_names() {
+            Ok(actual) => {
+                for name in actual {
+                    if !expected.contains(name.as_str()) {
+                        reasons.push(format!("unexpected file in prebuilt runtime: {name}"));
+                    }
+                }
+            }
+            Err(e) => reasons.push(format!("failed to scan prebuilt runtime directory: {e}")),
+        }
+
+        if fs::symlink_metadata(self.runtime_dir.join(Self::TARBALL_NAME)).is_ok() {
+            reasons.push(format!(
+                "unexpected file in prebuilt runtime: {}",
+                Self::TARBALL_NAME
+            ));
+        }
+
+        reasons
     }
 
-    /// Return true when every manifest-listed runtime file exists.
+    /// Return true when the runtime directory matches the current manifest exactly.
     fn is_complete(&self) -> bool {
         self.incomplete_reasons().is_empty()
     }
@@ -516,6 +545,25 @@ impl PrebuiltRuntime {
             )));
         }
 
+        Ok(())
+    }
+
+    /// Remove prior runtime entries except `TARBALL_NAME` before extracting
+    /// a prebuilt tarball so artifacts from a previous Source build cannot leak
+    /// into the prebuilt manifest.
+    fn clear_except_tarball(&self) -> io::Result<()> {
+        for entry in fs::read_dir(&self.runtime_dir)? {
+            let entry = entry?;
+            if entry.file_name() == Self::TARBALL_NAME {
+                continue;
+            }
+            let path = entry.path();
+            if fs::symlink_metadata(&path)?.is_dir() {
+                fs::remove_dir_all(&path)?;
+            } else {
+                fs::remove_file(&path)?;
+            }
+        }
         Ok(())
     }
 
@@ -633,10 +681,26 @@ impl PrebuiltRuntime {
             }
         }
 
+        if let Err(e) = self.clear_except_tarball() {
+            fs::remove_file(&tarball_path).ok();
+            println!(
+                "cargo:warning=Failed to clear runtime directory before prebuilt extraction: {}",
+                e
+            );
+            return false;
+        }
+
         match self.extract_tarball(&tarball_path) {
             Ok(()) => {
                 // Clean up tarball before listing
-                fs::remove_file(&tarball_path).ok();
+                if let Err(e) = fs::remove_file(&tarball_path) {
+                    println!(
+                        "cargo:warning=Failed to remove prebuilt runtime tarball {}: {}",
+                        tarball_path.display(),
+                        e
+                    );
+                    return false;
+                }
 
                 // Create unversioned symlinks for build-time linking
                 self.create_library_symlinks();
@@ -719,6 +783,9 @@ struct EmbeddedManifest {
 }
 
 impl EmbeddedManifest {
+    const EXCLUDED_BOOT_ASSETS: &'static [&'static str] =
+        &["guest-vmlinux", "guest-initramfs.cpio"];
+
     /// Create a manifest generator for the given runtime directory.
     fn new(runtime_dir: &Path) -> Self {
         Self {
@@ -726,7 +793,8 @@ impl EmbeddedManifest {
         }
     }
 
-    /// Scan `runtime_dir` for regular files (skipping symlinks/directories).
+    /// Scan `runtime_dir` for regular files (skipping symlinks, directories,
+    /// and standalone boot asset filenames).
     fn scan_entries(&self) -> Vec<(String, PathBuf, u32)> {
         let mut entries = Vec::new();
         if self.runtime_dir.exists() {
@@ -736,7 +804,10 @@ impl EmbeddedManifest {
                 let entry = entry.unwrap();
                 let path = entry.path();
                 let name = entry.file_name().to_string_lossy().to_string();
-                if name == PrebuiltRuntime::FILE_MANIFEST {
+                if name == PrebuiltRuntime::FILE_MANIFEST
+                    || name == PrebuiltRuntime::TARBALL_NAME
+                    || Self::EXCLUDED_BOOT_ASSETS.contains(&name.as_str())
+                {
                     continue;
                 }
 
@@ -894,33 +965,36 @@ impl EmbeddedManifest {
             .unwrap_or_else(|e| panic!("Failed to create runtime directory: {}", e));
 
         let profile = env::var("PROFILE").unwrap();
+        let target_dir = CargoBuildContext::target_dir_for_workspace(Some(workspace_root))
+            .unwrap_or_else(|| workspace_root.join("target"));
 
         self.copy_prebuilt_binary(
-            workspace_root,
             "boxlite-shim",
-            &profile,
-            Self::find_prebuilt_shim,
+            Self::find_prebuilt_shim(&target_dir, &profile).as_deref(),
         );
-        self.copy_prebuilt_binary(
-            workspace_root,
-            "boxlite-guest",
-            &profile,
-            Self::find_prebuilt_guest,
-        );
-        // Guest e2fsprogs tools, embedded under distinct names so they never
+        // Lock a single guest architecture for boxlite-guest and its e2fsprogs
+        // tools so binaries from different architectures are never mixed.
+        // Guest e2fsprogs tools are embedded under distinct names so they never
         // shadow the host mke2fs bundled by bundle_boxlite_deps (disk/ext4.rs).
-        self.copy_prebuilt_binary(
-            workspace_root,
-            "guest-mke2fs",
-            &profile,
-            Self::find_prebuilt_guest_mke2fs,
-        );
-        self.copy_prebuilt_binary(
-            workspace_root,
-            "guest-resize2fs",
-            &profile,
-            Self::find_prebuilt_guest_resize2fs,
-        );
+        let (guest_dir, watched_guest_inputs) =
+            Self::resolve_prebuilt_guest_dir(&target_dir, &profile);
+        for path in watched_guest_inputs {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+        for (dest_name, src_name) in [
+            ("boxlite-guest", "boxlite-guest"),
+            ("guest-mke2fs", "mke2fs"),
+            ("guest-resize2fs", "resize2fs"),
+        ] {
+            let source = guest_dir
+                .as_deref()
+                .map(|dir| dir.join(src_name))
+                .filter(|path| path.is_file());
+            if source.is_none() {
+                remove_file_if_exists(&self.runtime_dir.join(dest_name));
+            }
+            self.copy_prebuilt_binary(dest_name, source.as_deref());
+        }
 
         let entries = self.scan_entries();
         Self::emit_manifest(&manifest_path, &entries);
@@ -932,17 +1006,11 @@ impl EmbeddedManifest {
     /// is rebuilt. Emits `cargo:rerun-if-changed` for the source path so cargo
     /// re-runs build.rs when the binary changes.
     ///
-    /// Uses the provided `finder` function to locate the binary. If not found,
-    /// warns and skips — this happens when building boxlite-shim itself (the
-    /// binary doesn't exist yet). The embedded manifest will simply omit it.
-    fn copy_prebuilt_binary(
-        &self,
-        workspace_root: &Path,
-        name: &str,
-        profile: &str,
-        finder: fn(&Path, &str) -> Option<PathBuf>,
-    ) {
-        let Some(source) = finder(workspace_root, profile) else {
+    /// If `source` is `None`, warns and skips — this happens when building
+    /// boxlite-shim itself (the binary doesn't exist yet). The embedded manifest
+    /// will simply omit it.
+    fn copy_prebuilt_binary(&self, name: &str, source: Option<&Path>) {
+        let Some(source) = source else {
             println!("cargo:warning={} not found, skipping embed", name);
             return;
         };
@@ -951,7 +1019,7 @@ impl EmbeddedManifest {
         println!("cargo:rerun-if-changed={}", source.display());
 
         let dest = self.runtime_dir.join(name);
-        fs::copy(&source, &dest).unwrap_or_else(|e| {
+        fs::copy(source, &dest).unwrap_or_else(|e| {
             panic!(
                 "Failed to copy {} -> {}: {}",
                 source.display(),
@@ -982,9 +1050,7 @@ impl EmbeddedManifest {
     /// Search order:
     /// 1. Native: `target/{profile}/boxlite-shim` (macOS)
     /// 2. Linux gnu: `target/{arch}-unknown-linux-gnu/{profile}/boxlite-shim` (static glibc)
-    fn find_prebuilt_shim(workspace_root: &Path, profile: &str) -> Option<PathBuf> {
-        let target_dir = workspace_root.join("target");
-
+    fn find_prebuilt_shim(target_dir: &Path, profile: &str) -> Option<PathBuf> {
         // Native path (macOS)
         let native = target_dir.join(profile).join("boxlite-shim");
         if native.is_file() {
@@ -1007,57 +1073,35 @@ impl EmbeddedManifest {
         None
     }
 
-    /// Find pre-built boxlite-guest binary for the given build profile.
+    /// Resolve a single musl guest output directory for `boxlite-guest` and its
+    /// companion e2fsprogs tools (`mke2fs`, `resize2fs`), along with all
+    /// candidate paths examined so Cargo re-runs when missing inputs appear.
     ///
-    /// Checks matching architecture first to avoid picking wrong binary on
-    /// multi-arch machines (e.g., x86_64 guest embedded into aarch64 build).
-    fn find_prebuilt_guest(workspace_root: &Path, profile: &str) -> Option<PathBuf> {
-        let target_dir = workspace_root.join("target");
-
-        // Check matching architecture first, then fall back to others
-        for arch in Self::preferred_arches() {
-            let path = target_dir
-                .join(format!("{}-unknown-linux-musl", arch))
-                .join(profile)
-                .join("boxlite-guest");
-            if path.is_file() {
-                return Some(path);
-            }
-        }
-
-        None
-    }
-
-    /// Find a pre-built guest e2fsprogs tool for the given build profile.
-    ///
-    /// Same musl-triple + arch-preference logic as `find_prebuilt_guest`, but for
-    /// the standalone `mke2fs`/`resize2fs` emitted by build-guest-deps.sh.
-    fn find_prebuilt_guest_mke2fs(workspace_root: &Path, profile: &str) -> Option<PathBuf> {
-        Self::find_prebuilt_guest_tool(workspace_root, profile, "mke2fs")
-    }
-
-    fn find_prebuilt_guest_resize2fs(workspace_root: &Path, profile: &str) -> Option<PathBuf> {
-        Self::find_prebuilt_guest_tool(workspace_root, profile, "resize2fs")
-    }
-
-    fn find_prebuilt_guest_tool(
-        workspace_root: &Path,
+    /// Locks the first architecture in `preferred_arches()` that contains at
+    /// least one candidate file so a partial preferred-arch build never falls
+    /// through to a different architecture.
+    fn resolve_prebuilt_guest_dir(
+        target_dir: &Path,
         profile: &str,
-        name: &str,
-    ) -> Option<PathBuf> {
-        let target_dir = workspace_root.join("target");
-
+    ) -> (Option<PathBuf>, Vec<PathBuf>) {
+        let mut watched = Vec::new();
         for arch in Self::preferred_arches() {
-            let path = target_dir
-                .join(format!("{}-unknown-linux-musl", arch))
-                .join(profile)
-                .join(name);
-            if path.is_file() {
-                return Some(path);
+            let dir = target_dir
+                .join(format!("{arch}-unknown-linux-musl"))
+                .join(profile);
+            let candidates = [
+                dir.join("boxlite-guest"),
+                dir.join("mke2fs"),
+                dir.join("resize2fs"),
+            ];
+            let has_any = candidates.iter().any(|path| path.is_file());
+            watched.extend(candidates);
+            if has_any {
+                return (Some(dir), watched);
             }
         }
 
-        None
+        (None, watched)
     }
 
     /// Return architecture list with the build target's arch first.
@@ -1171,6 +1215,25 @@ fn embed_runtime_binaries() -> bool {
     }
 }
 
+/// Remove `path` if it exists, ignoring `NotFound`.
+fn remove_file_if_exists(path: &Path) {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => panic!(
+            "Failed to remove stale runtime file {}: {e}",
+            path.display()
+        ),
+    }
+}
+
+/// Remove standalone boot asset files from a Source runtime directory.
+fn remove_excluded_boot_assets(runtime_dir: &Path) {
+    for name in EmbeddedManifest::EXCLUDED_BOOT_ASSETS {
+        remove_file_if_exists(&runtime_dir.join(name));
+    }
+}
+
 /// Collects all FFI dependencies into a single runtime directory.
 /// This directory can be used by downstream crates (e.g., Python SDK) to
 /// bundle all required libraries and binaries together.
@@ -1232,18 +1295,12 @@ fn main() {
             );
         }
         DepsMode::Source => {
-            // Normal: -sys crates built from source, bundle outputs
+            // Normal: decide whether to reuse or fetch a prebuilt runtime before
+            // copying any Source-mode outputs so the two sources never mix.
             fs::create_dir_all(&runtime_dir)
                 .unwrap_or_else(|e| panic!("Failed to create runtime directory: {}", e));
-            let collected = bundle_boxlite_deps(&runtime_dir);
-            if !collected.is_empty() {
-                let names: Vec<_> = collected.iter().map(|(name, _)| name.as_str()).collect();
-                println!("cargo:warning=Bundled: {}", names.join(", "));
-            }
-            if embed_runtime_binaries()
-                && cargo.is_dependency_build()
-                && !prebuilt_runtime.is_complete()
-            {
+            let reuse_prebuilt = cargo.is_dependency_build() && prebuilt_runtime.is_complete();
+            if embed_runtime_binaries() && cargo.is_dependency_build() && !reuse_prebuilt {
                 let incomplete = prebuilt_runtime.incomplete_reasons();
                 println!(
                     "cargo:warning=Dependency build has incomplete runtime [{}]; downloading prebuilt runtime",
@@ -1254,6 +1311,19 @@ fn main() {
                         "Failed to prepare complete prebuilt BoxLite runtime in {}",
                         runtime_dir.display()
                     );
+                }
+            } else if reuse_prebuilt {
+                println!(
+                    "cargo:warning=Reusing complete prebuilt runtime in {}",
+                    runtime_dir.display()
+                );
+            } else {
+                remove_file_if_exists(&prebuilt_runtime.manifest_path());
+                remove_excluded_boot_assets(&runtime_dir);
+                let collected = bundle_boxlite_deps(&runtime_dir);
+                if !collected.is_empty() {
+                    let names: Vec<_> = collected.iter().map(|(name, _)| name.as_str()).collect();
+                    println!("cargo:warning=Bundled: {}", names.join(", "));
                 }
             }
         }

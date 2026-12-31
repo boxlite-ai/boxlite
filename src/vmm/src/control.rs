@@ -20,10 +20,60 @@ use std::sync::mpsc;
 mod memory;
 pub(crate) use memory::{MemoryRequest, MemoryRequests};
 
+/// Pre-opened disk backend validated outside device restore.
+pub struct OpenedDisk {
+    #[cfg_attr(
+        not(any(test, all(target_os = "linux", target_arch = "x86_64"))),
+        expect(
+            dead_code,
+            reason = "Only Linux x86_64 injects pre-opened disks on restore yet."
+        )
+    )]
+    backend: std::sync::Mutex<Box<dyn crate::virtio::blk::backend::DiskBackend>>,
+}
+
+impl std::fmt::Debug for OpenedDisk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenedDisk").finish_non_exhaustive()
+    }
+}
+
+impl OpenedDisk {
+    /// Opens `path` as `format`, writable unless `read_only`, using the same
+    /// backend path loader as cold boot so restore can open disks separately
+    /// from device restoration.
+    pub fn open(path: &Path, format: crate::DiskFormat, read_only: bool) -> io::Result<Self> {
+        let backend = crate::virtio::blk::imago::ImagoBackend::open(path, format, read_only)?;
+        Ok(Self {
+            backend: std::sync::Mutex::new(Box::new(backend)),
+        })
+    }
+
+    #[cfg_attr(
+        not(any(test, all(target_os = "linux", target_arch = "x86_64"))),
+        expect(
+            dead_code,
+            reason = "Only Linux x86_64 injects pre-opened disks on restore yet."
+        )
+    )]
+    pub(crate) fn into_backend(self) -> Box<dyn crate::virtio::blk::backend::DiskBackend> {
+        self.backend
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CpuOperation {
+    Query,
+    Resize(u8),
+}
+
 #[cfg(target_arch = "x86_64")]
 #[derive(Debug)]
 pub(crate) struct CpuRequest {
-    pub(crate) target: u8,
+    pub(crate) operation: CpuOperation,
     pub(crate) reply: mpsc::SyncSender<Result<u8>>,
 }
 
@@ -76,8 +126,9 @@ impl VmControl {
     /// in-kernel timers, so platform capture is non-atomic; PIT restore loses
     /// sub-tick phase and can re-arm one-shot modes (0, 1, and 4).
     ///
-    /// The pause must include every possible vCPU. If a worker is absent,
-    /// export returns `InvalidState` before capture or file creation.
+    /// Export saves all vCPUs and preserves the current worker grant. The
+    /// granted workers must be paused and every other slot must be parked.
+    /// A lost slot or failed retirement returns `InvalidState` before capture.
     ///
     /// While export is pending or active, `request_pause`, `resume`, and another
     /// `export` are rejected. File writeout is synchronous and is not interrupted
@@ -121,6 +172,18 @@ impl VmControl {
         }
     }
 
+    /// Requests a pause and waits up to `timeout` for every vCPU to park.
+    ///
+    /// Only if `Park` is still unconsumed when timeout handling reacquires the
+    /// lifecycle lock does it cancel that request and advance the lifecycle
+    /// epoch so later requests cannot reuse the cancelled epoch. Concurrent
+    /// [`Self::wait_paused`] waiters observing that cancelled epoch return
+    /// `InvalidState` even if a later epoch completes before they reacquire
+    /// the lock. An already accepted `Pausing` transition is left intact.
+    pub fn pause(&self, timeout: Duration) -> Result<()> {
+        self.lifecycle.pause(timeout)
+    }
+
     /// Waits for the current pause epoch, including a reserved or queued pause.
     /// A zero timeout checks the current condition while holding the lock.
     ///
@@ -129,6 +192,15 @@ impl VmControl {
     /// [`Self::resume`] calls on cloned handles.
     pub fn wait_paused(&self, timeout: Duration) -> Result<()> {
         self.lifecycle.wait_paused(timeout)
+    }
+
+    /// Read the running VM's worker count. The guest controls its own online CPUs.
+    /// Queries share the command slot and busy errors with `set_online_vcpus`.
+    #[cfg(target_arch = "x86_64")]
+    pub fn granted_vcpus(&self) -> Result<u8> {
+        self.enqueue_cpu(CpuOperation::Query)?
+            .recv()
+            .map_err(|_| Error::VmNotRunning)?
     }
 
     /// Grants exactly the lowest `count` vCPUs of a running VM.
@@ -151,11 +223,13 @@ impl VmControl {
         if !(1..=self.max_vcpus).contains(&count) {
             return Err(Error::InvalidVcpuCount(count));
         }
+        self.enqueue_cpu(CpuOperation::Resize(count))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn enqueue_cpu(&self, operation: CpuOperation) -> Result<mpsc::Receiver<Result<u8>>> {
         let (reply, answer) = mpsc::sync_channel(1);
-        self.lifecycle.submit_cpu(CpuRequest {
-            target: count,
-            reply,
-        })?;
+        self.lifecycle.submit_cpu(CpuRequest { operation, reply })?;
         Ok(answer)
     }
 
@@ -178,7 +252,9 @@ impl VmControl {
 
     /// Sets the hotplug target above boot RAM, in MiB. Success means the
     /// effective target was published; the guest plugs or unplugs afterward.
-    /// An inactive device or full queue returns `WouldBlock`. A timeout
+    /// Returns `WouldBlock` immediately while the VM is `Paused`, while a
+    /// cold-restored VM is in `Created` or reserved-pause before resume, or
+    /// when the device is inactive or the control queue is full. A timeout
     /// does not cancel an admitted command.
     pub fn set_memory_target_mib(&self, added_mib: u32, timeout: Duration) -> io::Result<()> {
         self.memory()?
@@ -189,8 +265,37 @@ impl VmControl {
     }
 
     /// Reads hotplug capacity, target, and actual sizes from the active device.
+    /// Returns `WouldBlock` immediately while the VM is `Paused`, while a
+    /// cold-restored VM is in `Created` or reserved-pause before resume, or
+    /// when the device is inactive or the control queue is full.
     pub fn memory_status(&self, timeout: Duration) -> io::Result<MemoryStatus> {
+        self.memory_status_with_retained_mappings(timeout)
+            .map(|(status, _)| status)
+    }
+
+    /// Reads memory status and the MiB in empty slots still registered with KVM.
+    /// Both values are sampled in the same device control operation.
+    /// Returns `WouldBlock` immediately while the VM is `Paused`, while a
+    /// cold-restored VM is in `Created` or reserved-pause before resume, or
+    /// when the device is inactive or the control queue is full.
+    pub fn memory_status_with_retained_mappings(
+        &self,
+        timeout: Duration,
+    ) -> io::Result<(MemoryStatus, u32)> {
         self.memory()?.request(timeout, MemoryRequest::Status)
+    }
+
+    /// Reads memory status and retained empty slot MiB when the device is active.
+    /// Returns `Ok(None)` only when the device is neither closed nor paused, is
+    /// inactive, and has zero requested, plugged, and retained-empty mapped memory.
+    /// Otherwise returns `WouldBlock` while paused, while cold-restored before
+    /// resume, while inactive with non-zero hotplug state, or when the control
+    /// queue is full.
+    pub fn memory_status_if_active(
+        &self,
+        timeout: Duration,
+    ) -> io::Result<Option<(MemoryStatus, u32)>> {
+        self.memory()?.request_status_if_active(timeout)
     }
 
     fn memory(&self) -> io::Result<&memory::MemorySender> {
@@ -258,3 +363,21 @@ impl ControlRegistry {
 #[cfg(all(test, not(all(target_os = "linux", target_arch = "x86_64"))))]
 #[path = "../tests/snapshot/image.rs"]
 mod snapshot_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::OpenedDisk;
+
+    #[test]
+    fn opened_disk_is_send_sync_and_implements_debug() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<OpenedDisk>();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("disk.raw");
+        std::fs::write(&path, vec![0u8; 4096]).unwrap();
+        let opened = OpenedDisk::open(&path, crate::DiskFormat::Raw, true).unwrap();
+        let debug = format!("{opened:?}");
+        assert!(debug.contains("OpenedDisk"), "unexpected debug: {debug}");
+    }
+}

@@ -29,8 +29,12 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--nested", action="store_true")
     mode.add_argument("--api", action="store_true")
+    mode.add_argument("--snapshot", action="store_true")
     options = parser.parse_args()
-    if options.api:
+    if options.snapshot:
+        crate, target = "boxlite", "--features native --test app_snapshot_e2e"
+        test = "kvm_e2e::runner_snapshot_create"
+    elif options.api:
         crate, target = "cp-integration-tests", "--test api_runner_kvm"
         test = "http_create_stop_start_destroy_qcow2"
     else:
@@ -41,19 +45,26 @@ def main():
         sys.exit("Unset BOXLITE_DEPS_STUB for Runner KVM")
     groups = Path(os.environ.get("RUNNER_CGROUP_PARENT", ""))
     parent = groups if groups.exists() else groups.parent
-    if not groups.is_absolute() or not (parent / "cgroup.controllers").is_file() or not os.access(parent, os.W_OK):
+    if not options.snapshot and (not groups.is_absolute() or not (parent / "cgroup.controllers").is_file()
+                                 or not os.access(parent, os.W_OK)):
         sys.exit("Set RUNNER_CGROUP_PARENT to Runtime's absolute BoxLite cgroup v2 directory")
     with tempfile.TemporaryDirectory() as runtime:
         stage_runtime(Path(runtime))
         args = f"{target} {test} -- --ignored --exact --nocapture --format pretty"
+        command = ["make", "cp-test", f"CRATE={crate}", f"CP_TEST_ARGS={args}",
+                   f"BOXLITE_RUNTIME_DIR={runtime}"]
+        if options.snapshot:
+            command.append("CP_MANIFEST=--manifest-path Cargo.toml --locked")
         result = subprocess.run(
-            ["make", "cp-test", f"CRATE={crate}", f"CP_TEST_ARGS={args}",
-             f"BOXLITE_RUNTIME_DIR={runtime}"], cwd=ROOT,
+            command, cwd=ROOT,
             stdout=subprocess.PIPE, text=True,
         )
         print(result.stdout, end="")
         if result.returncode or "test result: ok. 1 passed; 0 failed; 0 ignored;" not in result.stdout:
             sys.exit(f"Runner KVM requires one passing test: {test}")
+        if options.snapshot and not all(f"snapshot restored {label} " in result.stdout
+                                        for label in ("first", "second")):
+            sys.exit("Missing first or second in-memory snapshot restore evidence")
 
 
 if __name__ == "__main__":

@@ -38,8 +38,10 @@ impl PipelineTask<InitCtx> for FilesystemTask {
             .in_scope(|| layout.prepare())
             .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
+        let mut ctx = ctx.lock().await;
+        ctx.guard.set_layout(layout.clone());
         #[cfg(target_os = "linux")]
-        let bind_mount = if isolate_mounts {
+        if isolate_mounts {
             use crate::fs::{BindMountConfig, create_bind_mount};
             let mount = boot_span!("box.bind_mount")
                 .in_scope(|| {
@@ -49,18 +51,9 @@ impl PipelineTask<InitCtx> for FilesystemTask {
                     )
                 })
                 .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
-            Some(mount)
-        } else {
-            None
-        };
-
-        let mut ctx = ctx.lock().await;
-        ctx.guard.set_layout(layout.clone());
-        ctx.layout = Some(layout);
-        #[cfg(target_os = "linux")]
-        {
-            ctx.bind_mount = bind_mount;
+            ctx.guard.set_bind_mount(mount);
         }
+        ctx.layout = Some(layout);
 
         Ok(())
     }

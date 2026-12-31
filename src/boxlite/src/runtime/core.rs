@@ -80,6 +80,9 @@ pub struct BoxliteRuntime {
     /// Organization domains — `Some` only for REST, like `auth_backend`.
     /// Surfaced via `domains()`.
     domain_backend: Option<Arc<dyn crate::runtime::domains::DomainBackend>>,
+    /// Direct handle to the local `RuntimeImpl` for crate-internal unit tests.
+    #[cfg(test)]
+    local_impl: Option<Arc<RuntimeImpl>>,
 }
 
 // ============================================================================
@@ -218,12 +221,14 @@ impl BoxliteRuntime {
         options: BoxliteOptions,
         features: ExperimentalFeatures,
     ) -> BoxliteResult<Self> {
-        Ok(Self::from_local(LocalRuntime(RuntimeImpl::initialize(
-            options, features,
-        )?)))
+        Ok(Self::from_local(LocalRuntime(
+            RuntimeImpl::new_for_test_with_features(options, features)?,
+        )))
     }
 
     pub(super) fn from_local(local: LocalRuntime) -> Self {
+        #[cfg(test)]
+        let local_impl = Some(Arc::clone(&local.0));
         let backend_arc = Arc::new(local);
         let image_backend = Arc::clone(&backend_arc) as Arc<dyn ImageBackend>;
         let volume_backend = Arc::clone(&backend_arc) as Arc<dyn VolumeBackend>;
@@ -235,7 +240,14 @@ impl BoxliteRuntime {
             auth_backend: None,
             registry_backend: None,
             domain_backend: None,
+            #[cfg(test)]
+            local_impl,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_impl_for_test(&self) -> Option<Arc<RuntimeImpl>> {
+        self.local_impl.as_ref().map(Arc::clone)
     }
 
     /// Create a REST-backed runtime connecting to a remote BoxLite API server.
@@ -273,6 +285,8 @@ impl BoxliteRuntime {
             auth_backend: Some(auth_backend),
             registry_backend: Some(registry_backend),
             domain_backend: Some(domain_backend),
+            #[cfg(test)]
+            local_impl: None,
         })
     }
 
@@ -432,6 +446,19 @@ impl BoxliteRuntime {
         self.backend.create(options.into_entries(), name).await
     }
 
+    /// Persist a replacement under a trusted Runner key. Never adopt by name.
+    #[cfg(feature = "runner-internal")]
+    #[doc(hidden)]
+    pub async fn create_for_runner(
+        &self,
+        options: CreateBoxOptions,
+        name: Option<String>,
+        key: String,
+    ) -> BoxliteResult<LiteBox> {
+        options.sanitize_create()?;
+        self.backend.create_for_runner(options, name, key).await
+    }
+
     /// Get an existing box by name, or create a new one if it doesn't exist.
     ///
     /// Returns `(LiteBox, true)` if a new box was created, or `(LiteBox, false)`
@@ -543,6 +570,11 @@ impl BoxliteRuntime {
     /// ```
     pub async fn shutdown(&self, timeout: Option<i32>) -> BoxliteResult<()> {
         self.backend.shutdown(timeout).await
+    }
+
+    #[doc(hidden)]
+    pub async fn drain_pending_rollbacks(timeout: Option<i32>) -> BoxliteResult<()> {
+        super::rt_impl::wait_all_pending_rollbacks(timeout).await
     }
 
     // ========================================================================
@@ -702,6 +734,18 @@ const _: () = {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn runtime_builder_build_for_test_disables_app_snapshots() {
+        let temp_dir = TempDir::new_in("/tmp").expect("temp dir");
+        let rt = crate::experimental::RuntimeBuilder::new(BoxliteOptions {
+            home_dir: temp_dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .build_for_test()
+        .expect("build_for_test");
+        assert!(!rt.local_impl.as_ref().unwrap().app_snapshots().enabled);
+    }
 
     fn local_runtime() -> (BoxliteRuntime, TempDir) {
         let temp_dir = TempDir::new_in("/tmp").expect("temp dir");

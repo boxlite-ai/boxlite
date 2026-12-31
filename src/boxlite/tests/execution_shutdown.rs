@@ -1807,3 +1807,95 @@ async fn test_wait_returns_immediately_on_force_remove() {
 
     let _ = runtime.shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT)).await;
 }
+
+/// Mid-boot cancellation of `start()` must asynchronously roll back the real
+/// `boxlite-shim` subprocess, persist `BoxStatus::Failed`, and release
+/// `op_lock` and `RuntimeLock` before `runtime.shutdown()` returns so the same
+/// home directory can be reopened immediately.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cancelled_vm_start_cleanup_completes_before_shutdown_and_reopen() {
+    let home = boxlite_test_utils::home::PerTestBoxHome::new();
+    let options = BoxliteOptions {
+        home_dir: home.path.clone(),
+        image_registries: common::test_registries(),
+        ..Default::default()
+    };
+    let runtime = BoxliteRuntime::new(options.clone()).expect("create runtime");
+    let handle = runtime.create(common::alpine_opts(), None).await.unwrap();
+    let id = handle.id().to_string();
+    let pid_file = home.path.join("boxes").join(&id).join("shim.pid");
+
+    let shim_pid = {
+        let start_fut = handle.start();
+        tokio::pin!(start_fut);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Ok(record) = boxlite::util::PidFileReader::at(&pid_file).read() {
+                    break record.pid;
+                }
+                tokio::select! {
+                    biased;
+                    result = &mut start_fut => panic!(
+                        "start() completed before shim.pid was written: {result:?}"
+                    ),
+                    _ = tokio::task::yield_now() => {}
+                }
+            }
+        })
+        .await
+        .expect("boxlite-shim must write shim.pid while start() is pending")
+    };
+    // `start_fut` was dropped above, triggering `CleanupGuard::drop` background rollback.
+    // Drop `handle` before `shutdown()` so `runtime.shutdown()` waits on the
+    // pending-rollback barrier directly rather than invoking `box_impl.stop()`
+    // (which would overwrite `BoxStatus::Failed` with `BoxStatus::Stopped`).
+    drop(handle);
+
+    runtime
+        .shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT))
+        .await
+        .expect("runtime.shutdown() must wait for cancelled start rollback");
+    drop(runtime);
+
+    // 1. Real `boxlite-shim` process must have exited completely (no lingering process).
+    let pid = libc::pid_t::try_from(shim_pid).expect("shim pid must fit in libc::pid_t");
+    // SAFETY: `kill(pid, 0)` only probes process existence without sending a signal.
+    let kill_rc = unsafe { libc::kill(pid, 0) };
+    let kill_errno = std::io::Error::last_os_error().raw_os_error();
+    assert_eq!(
+        kill_rc, -1,
+        "boxlite-shim pid {shim_pid} must be dead after shutdown, kill(pid, 0) returned {kill_rc}"
+    );
+    assert_eq!(
+        kill_errno,
+        Some(libc::ESRCH),
+        "expected ESRCH for dead boxlite-shim pid {shim_pid}, got errno {kill_errno:?}"
+    );
+
+    // 2. Immediately reopening the same home directory must succeed (RuntimeLock released).
+    let reopened = BoxliteRuntime::new(options)
+        .expect("reopening same home_dir immediately after shutdown must succeed");
+
+    // 3. Persisted box status must be `BoxStatus::Failed`.
+    let info = reopened
+        .get_info(&id)
+        .await
+        .expect("get_info must succeed after reopen")
+        .expect("cancelled box record must remain persisted");
+    assert_eq!(
+        info.status,
+        boxlite::BoxStatus::Failed,
+        "mid-boot cancelled box must persist as BoxStatus::Failed"
+    );
+
+    // 4. `op_lock` must be released and the failed box removable without force.
+    reopened
+        .remove(&id, false)
+        .await
+        .expect("remove(force=false) must succeed on Failed box after rollback");
+
+    reopened
+        .shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT))
+        .await
+        .expect("reopened runtime shutdown must succeed");
+}

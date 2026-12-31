@@ -11,8 +11,8 @@ pub use binary_finder::{RuntimeBinaryFinder, find_binary};
 pub(crate) use diagnostic::HostDiagnostic;
 #[cfg(test)]
 pub(crate) use diagnostic::assert_client_safe;
+pub(crate) use pid_file::{PausedShimState, PidFileWriter, ShimPidRecord};
 pub use pid_file::{PidFileReader, PidRecord, ProcessIdentity};
-pub(crate) use pid_file::{PidFileWriter, ShimPidRecord};
 pub(crate) use unix_stream::NoSigpipeUnixStream;
 #[cfg(target_os = "linux")]
 pub(crate) use unix_stream::poll_send_nosignal;

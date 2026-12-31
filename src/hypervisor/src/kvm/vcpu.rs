@@ -25,11 +25,15 @@ use kvm_ioctls::{VcpuFd, VmFd};
 use super::{
     KvmVcpuHandle,
     features::{
-        MAX_MSR_BATCH_ENTRIES, MSR_IA32_TSC, check_written, extra_cpuid_gated_msr_indices,
-        order_msrs_for_restore, snapshot_cpuid, snapshot_msrs, validate_cpuid_count,
-        validate_restore_msrs, validate_snapshot_cpuid_features,
+        CpuidNesting, MAX_MSR_BATCH_ENTRIES, MSR_IA32_TSC, check_written, cpuid_nesting,
+        extra_cpuid_gated_msr_indices, order_msrs_for_restore, snapshot_cpuid, snapshot_msrs,
+        validate_cpuid_count, validate_restore_msrs, validate_snapshot_cpuid_features,
     },
     kick::WorkerSignal,
+    nested::{
+        get_nested_state, prepare_nested_state_buffer, set_nested_state,
+        validate_host_nested_state_size, validate_nested_state_format,
+    },
 };
 use crate::{
     Error, IoCompletion, Result, VcpuExit,
@@ -105,7 +109,7 @@ impl CachedIoError {
         }
     }
 
-    fn to_io(&self) -> io::Error {
+    pub(super) fn to_io(&self) -> io::Error {
         match self.raw_os_error {
             Some(errno) => io::Error::from_raw_os_error(errno),
             None => io::Error::new(self.kind, self.message.clone()),
@@ -259,6 +263,7 @@ fn scaled_tsc_anchor(
 pub(super) struct VcpuSnapshotShared {
     vm_fd: Arc<VmFd>,
     msr_indices: std::result::Result<Arc<[u32]>, CachedIoError>,
+    nested_state_size: std::result::Result<usize, CachedIoError>,
     wall_clock_lock: Mutex<()>,
     tsc_save_anchor: TscSaveAnchor,
     tsc_restore_anchor: TscRestoreAnchor,
@@ -268,10 +273,12 @@ impl VcpuSnapshotShared {
     pub(super) fn new(
         vm_fd: Arc<VmFd>,
         msr_indices: std::result::Result<Arc<[u32]>, CachedIoError>,
+        nested_state_size: std::result::Result<usize, CachedIoError>,
     ) -> Self {
         Self {
             vm_fd,
             msr_indices,
+            nested_state_size,
             wall_clock_lock: Mutex::default(),
             tsc_save_anchor: TscSaveAnchor::default(),
             tsc_restore_anchor: TscRestoreAnchor::default(),
@@ -280,6 +287,13 @@ impl VcpuSnapshotShared {
 
     fn msr_indices(&self) -> io::Result<&Arc<[u32]>> {
         self.msr_indices.as_ref().map_err(CachedIoError::to_io)
+    }
+
+    pub(super) fn nested_state_size(&self) -> io::Result<usize> {
+        self.nested_state_size
+            .as_ref()
+            .copied()
+            .map_err(CachedIoError::to_io)
     }
 
     pub(super) fn record_tsc_save_clock(&self, clock_ns: u64) {
@@ -624,38 +638,37 @@ fn validate_snapshot_paging(sregs: &kvm_sregs) -> io::Result<()> {
     Ok(())
 }
 
-impl KvmVcpu {
+impl KvmVcpuFd {
     fn xsave_size(&self) -> io::Result<usize> {
-        self.fd
-            .xsave_size
+        self.xsave_size
             .as_ref()
             .copied()
             .map_err(CachedIoError::to_io)
     }
 
     pub(super) fn has_tsc_offset(&mut self) -> io::Result<bool> {
-        if let Some(supported) = self.fd.tsc_offset {
+        if let Some(supported) = self.tsc_offset {
             return Ok(supported);
         }
-        let supported = tsc_offset_ioctl(&self.fd, KVM_HAS_DEVICE_ATTR, 0)?;
-        self.fd.tsc_offset = Some(supported);
+        let supported = tsc_offset_ioctl(self, KVM_HAS_DEVICE_ATTR, 0)?;
+        self.tsc_offset = Some(supported);
         Ok(supported)
     }
 
     pub(super) fn get_tsc_offset(&self) -> io::Result<Option<u64>> {
-        if self.fd.tsc_offset != Some(true) {
+        if self.tsc_offset != Some(true) {
             return Ok(None);
         }
         let mut offset = 0u64;
-        tsc_offset_ioctl(&self.fd, KVM_GET_DEVICE_ATTR, &raw mut offset as u64)
+        tsc_offset_ioctl(self, KVM_GET_DEVICE_ATTR, &raw mut offset as u64)
             .map(|supported| supported.then_some(offset))
     }
 
     pub(super) fn set_tsc_offset(&self, offset: u64) -> io::Result<bool> {
-        if self.fd.tsc_offset != Some(true) {
+        if self.tsc_offset != Some(true) {
             return Ok(false);
         }
-        tsc_offset_ioctl(&self.fd, KVM_SET_DEVICE_ATTR, &raw const offset as u64)
+        tsc_offset_ioctl(self, KVM_SET_DEVICE_ATTR, &raw const offset as u64)
     }
 
     fn sample_scaled_tsc(
@@ -665,7 +678,7 @@ impl KvmVcpu {
         anchor_ns: Option<u64>,
     ) -> io::Result<u64> {
         let read_scaled_tsc = || {
-            let msrs = snapshot_msrs(&self.fd, &[MSR_IA32_TSC])?;
+            let msrs = snapshot_msrs(self, &[MSR_IA32_TSC])?;
             msrs.first()
                 .map(|tsc| tsc.data.wrapping_sub(offset))
                 .ok_or_else(|| io::Error::other("KVM did not return IA32_TSC"))
@@ -673,7 +686,7 @@ impl KvmVcpu {
         let Some(anchor_ns) = anchor_ns else {
             return read_scaled_tsc();
         };
-        let vm_fd = &self.fd.snapshot.vm_fd;
+        let vm_fd = &self.snapshot.vm_fd;
         sample_scaled_tsc_with(anchor_ns, tsc_khz, || {
             let before = vm_fd.get_clock()?.clock;
             let scaled_now = read_scaled_tsc()?;
@@ -683,10 +696,9 @@ impl KvmVcpu {
     }
 
     fn commit_saved_state(&self, msrs: &mut [kvm_msr_entry], tsc_khz: u32) -> io::Result<()> {
-        self.fd
-            .snapshot
+        self.snapshot
             .tsc_save_anchor
-            .commit_vcpu_save(self.fd.id, |clock_ns, per_freq| {
+            .commit_vcpu_save(self.id, |clock_ns, per_freq| {
                 let Some(tsc) = msrs.iter_mut().find(|entry| entry.index == MSR_IA32_TSC) else {
                     return Ok(());
                 };
@@ -702,7 +714,9 @@ impl KvmVcpu {
                 Ok(())
             })
     }
+}
 
+impl KvmVcpu {
     fn restore_tsc(&self, tsc: kvm_msr_entry, tsc_khz: u32) -> io::Result<()> {
         if self.fd.tsc_offset != Some(true) {
             return self.write_msr_batches(&[tsc]);
@@ -716,14 +730,15 @@ impl KvmVcpu {
             .unwrap_or_else(|e| e.into_inner());
         let clock_ns = state.target_clock_ns;
         let Some(host_tsc) = scaled_tsc_anchor(&mut state.per_freq, tsc_khz, || {
-            self.get_tsc_offset()?
-                .map(|offset| self.sample_scaled_tsc(offset, tsc_khz, clock_ns))
+            self.fd
+                .get_tsc_offset()?
+                .map(|offset| self.fd.sample_scaled_tsc(offset, tsc_khz, clock_ns))
                 .transpose()
         })?
         else {
             return self.write_msr_batches(&[tsc]);
         };
-        if self.set_tsc_offset(tsc.data.wrapping_sub(host_tsc))? {
+        if self.fd.set_tsc_offset(tsc.data.wrapping_sub(host_tsc))? {
             Ok(())
         } else {
             self.write_msr_batches(&[tsc])
@@ -753,87 +768,110 @@ impl KvmVcpu {
         }
         Ok(())
     }
+}
 
-    /// Captures an architecture- and host-version-specific CPU image.
-    /// Complete pending I/O and stop all VM state producers before saving VM
-    /// state, then capture each vCPU once. A failed capture can be retried in the
-    /// same round. Capture never enters KVM_RUN.
-    ///
+impl KvmVcpuFd {
     /// After preflight, read `KVM_GET_MP_STATE` so `kvm_apic_accept_events()` can apply
     /// pending INIT/SIPI events and update `CS:RIP` and related state. Then read
     /// `KVM_GET_VCPU_EVENTS` before `sregs` and `debug_regs` to capture any pending
     /// `#PF`/`#DB` payload materialized into `CR2`/`DR6`. Capture CPUID after
     /// these reads so runtime bits such as OSXSAVE match the saved registers.
-    pub fn save_state(&mut self) -> Result<crate::X86VcpuState> {
+    pub(super) fn save_state(&mut self) -> Result<crate::X86VcpuState> {
         let mut save = || -> io::Result<crate::X86VcpuState> {
-            if self.pending_io.0 {
-                return Err(io::Error::other("complete pending I/O before saving"));
-            }
-            self.fd
-                .snapshot
-                .tsc_save_anchor
-                .check_vcpu_save(self.fd.id)?;
+            self.snapshot.tsc_save_anchor.check_vcpu_save(self.id)?;
             let read_cpuid = |fd: &VcpuFd| -> io::Result<_> {
                 let cpuid = fd.get_cpuid2(kvm_bindings::KVM_MAX_CPUID_ENTRIES)?;
                 validate_cpuid_count(cpuid.as_slice().len())?;
                 validate_snapshot_cpuid_features(cpuid.as_slice())?;
-                Ok(cpuid)
+                let nesting = cpuid_nesting(cpuid.as_slice())?;
+                Ok((cpuid, nesting))
             };
-            read_cpuid(&self.fd)?;
+            let (_, preflight_nesting) = read_cpuid(self)?;
+            if preflight_nesting != CpuidNesting::None {
+                let cap = self.snapshot.nested_state_size()?;
+                validate_host_nested_state_size(cap)?;
+            }
             let xsave_size = self.xsave_size()?;
             self.has_tsc_offset()?;
-            let base_msr_indices = self.fd.snapshot.msr_indices()?;
-            let tsc_khz = get_tsc_khz(&self.fd)?;
+            let base_msr_indices = self.snapshot.msr_indices()?;
+            let tsc_khz = get_tsc_khz(self)?;
             let mut xsave = Self::xsave_buffer(xsave_size)?;
-            let mp_state = self.fd.get_mp_state()?;
-            let events = self.fd.get_vcpu_events()?;
-            let cpuid = read_cpuid(&self.fd)?;
+            let mp_state = self.get_mp_state()?;
+            let events = self.get_vcpu_events()?;
+            let (cpuid, nesting) = read_cpuid(self)?;
             let cpuid = cpuid.as_slice();
-            let sregs = self.fd.get_sregs()?;
+            let nested_cap = if nesting != CpuidNesting::None {
+                Some(validate_host_nested_state_size(
+                    self.snapshot.nested_state_size()?,
+                )?)
+            } else {
+                None
+            };
+            let sregs = self.get_sregs()?;
             validate_snapshot_paging(&sregs)?;
             if xsave_size == 0 {
                 // SAFETY: this branch uses the fixed-size GET_XSAVE ioctl.
-                unsafe { xsave.as_mut_fam_struct().xsave = self.fd.get_xsave()? };
+                unsafe { xsave.as_mut_fam_struct().xsave = self.get_xsave()? };
             } else {
                 // SAFETY: buffer covers the VM's KVM_CAP_XSAVE2 size. The API
                 // contract forbids enabling dynamic XSTATE permissions later.
-                unsafe { self.fd.get_xsave2(&mut xsave) }?;
+                unsafe { self.get_xsave2(&mut xsave) }?;
             }
             let mut words = Vec::with_capacity(XSAVE_REGION_WORDS + xsave.as_slice().len());
             words.extend_from_slice(&xsave.as_fam_struct_ref().xsave.region);
             words.extend_from_slice(xsave.as_slice());
             // Sample timer MSRs before LAPIC state so an intervening timer
             // expiration can be reflected in the captured interrupt state.
-            let mut msrs = snapshot_msrs(&self.fd, base_msr_indices)?;
-            msrs.extend(snapshot_msrs(
-                &self.fd,
-                &extra_cpuid_gated_msr_indices(cpuid),
-            )?);
+            let mut msrs = snapshot_msrs(self, base_msr_indices)?;
+            msrs.extend(snapshot_msrs(self, &extra_cpuid_gated_msr_indices(cpuid))?);
             if msrs.len() > MAX_SNAPSHOT_MSR_ENTRIES {
                 return Err(io::Error::other("snapshot MSR count exceeds the limit"));
             }
             let mut state = crate::X86VcpuState {
-                regs: self.fd.get_regs()?,
+                regs: self.get_regs()?,
                 sregs,
-                fpu: self.fd.get_fpu()?,
+                fpu: self.get_fpu()?,
                 cpuid: cpuid.to_vec(),
                 msrs,
                 xsave: words,
-                xcrs: self.fd.get_xcrs()?,
-                debug_regs: self.fd.get_debug_regs()?,
+                xcrs: self.get_xcrs()?,
+                debug_regs: self.get_debug_regs()?,
                 events,
                 mp_state,
-                lapic: self.fd.get_lapic()?,
+                lapic: self.get_lapic()?,
                 tsc_khz,
+                nested_state: None,
             };
+            if let Some(cap) = nested_cap {
+                let nested = get_nested_state(self, cap)?;
+                validate_nested_state_format(&nested, nesting)?;
+                state.nested_state = Some(nested);
+            }
             self.commit_saved_state(&mut state.msrs, state.tsc_khz)?;
             Ok(state)
         };
         save().map_err(|source| Error::ConfigureVcpu {
-            id: self.fd.id,
+            id: self.id,
             operation: "save CPU state",
             source,
         })
+    }
+}
+
+impl KvmVcpu {
+    /// Captures an architecture- and host-version-specific CPU image.
+    /// Complete pending I/O and stop all VM state producers before saving VM
+    /// state, then capture each vCPU once. A failed capture can be retried in the
+    /// same round. Capture never enters KVM_RUN.
+    pub fn save_state(&mut self) -> Result<crate::X86VcpuState> {
+        if self.pending_io.0 {
+            return Err(Error::ConfigureVcpu {
+                id: self.fd.id,
+                operation: "save CPU state",
+                source: io::Error::other("complete pending I/O before saving"),
+            });
+        }
+        self.fd.save_state()
     }
 
     #[cfg(test)]
@@ -855,10 +893,13 @@ impl KvmVcpu {
     /// saved TSC deadline. TSC_ADJUST precedes the TSC offset. The async page-fault
     /// interrupt vector precedes its enable MSR, and SGX launch key hashes precede
     /// IA32_FEATURE_CONTROL. IA32_PERF_CAPABILITIES precedes the other PMU MSRs.
-    /// MSRs (including XSS/XFD) precede XCRS/XSAVE. KVM_SET_XSAVE restores the
-    /// authoritative x87, SSE and extended state.
-    /// Debug/REGS follow mode setup, MP state and events are last (LAPIC/SREGS
-    /// can change pending events).
+    /// MSRs (including XSS/XFD, VMX capability MSRs, FEAT_CTL, TSC_DEADLINE,
+    /// and RTIT_CTL) precede `KVM_SET_NESTED_STATE`, which in turn precedes
+    /// XCRS/XSAVE so the restored nested mode is active without triggering
+    /// `-EBUSY` or `-EINVAL` on VMX MSRs, `RTIT_CTL`, or L2 `CR4.VMXE=0`.
+    /// KVM_SET_XSAVE restores the authoritative x87, SSE and extended state.
+    /// Debug/REGS follow nested and mode setup, MP state and events are last
+    /// (LAPIC/SREGS/nested setup can change pending events).
     ///
     /// MSR_KVM_WALL_CLOCK and MSR_KVM_WALL_CLOCK_NEW update the VM-global
     /// wall_clock and write the epoch into guest RAM. Call
@@ -871,14 +912,49 @@ impl KvmVcpu {
             }
             let cpuid = snapshot_cpuid(&state.cpuid)?;
             validate_snapshot_cpuid_features(&state.cpuid)?;
+            let nesting = cpuid_nesting(&state.cpuid)?;
             validate_snapshot_paging(&state.sregs)?;
             if state.tsc_khz == 0 {
                 return Err(invalid("TSC frequency must be nonzero"));
             }
             validate_restore_msrs(&state.msrs, &state.cpuid)?;
-            let xsave_size = self.xsave_size()?;
-            self.has_tsc_offset()?;
-            let mut xsave = Self::xsave_buffer(xsave_size)?;
+            let nested_buf = match (nesting, &state.nested_state) {
+                (CpuidNesting::None, None) => None,
+                (CpuidNesting::None, Some(_)) => {
+                    return Err(invalid(
+                        "snapshot contains nested state without VMX/SVM CPUID",
+                    ));
+                }
+                (CpuidNesting::Vmx | CpuidNesting::Svm, None) => {
+                    return Err(invalid(
+                        "snapshot lacks nested state required by VMX/SVM CPUID",
+                    ));
+                }
+                (nesting, Some(nested)) => {
+                    nested.validate_static()?;
+                    validate_nested_state_format(nested, nesting)?;
+                    let host_nested_max = self.fd.snapshot.nested_state_size()?;
+                    if host_nested_max == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "host KVM does not support KVM_CAP_NESTED_STATE",
+                        ));
+                    }
+                    if host_nested_max < nested.as_bytes().len() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            format!(
+                                "host KVM nested state size {host_nested_max} is smaller than snapshot size {}",
+                                nested.as_bytes().len()
+                            ),
+                        ));
+                    }
+                    Some(prepare_nested_state_buffer(nested))
+                }
+            };
+            let xsave_size = self.fd.xsave_size()?;
+            self.fd.has_tsc_offset()?;
+            let mut xsave = KvmVcpuFd::xsave_buffer(xsave_size)?;
             if state.xsave.len() != XSAVE_REGION_WORDS + xsave.as_slice().len()
                 || state.xcrs.nr_xcrs as usize > state.xcrs.xcrs.len()
                 || state.xcrs.flags != 0
@@ -913,6 +989,9 @@ impl KvmVcpu {
                 self.restore_tsc(tsc, state.tsc_khz)?;
             }
             self.write_msr_batches(&plan.after_tsc)?;
+            if let Some(words) = &nested_buf {
+                set_nested_state(&self.fd, words)?;
+            }
             if state.xcrs.nr_xcrs > 0 {
                 self.fd.set_xcrs(&state.xcrs)?;
             }
@@ -939,7 +1018,9 @@ impl KvmVcpu {
             source,
         })
     }
+}
 
+impl KvmVcpuFd {
     fn xsave_buffer(xsave_size: usize) -> io::Result<kvm_bindings::Xsave> {
         let size = xsave_size.max(size_of::<kvm_bindings::kvm_xsave>());
         let extra_words = (size - size_of::<kvm_bindings::kvm_xsave>()).div_ceil(size_of::<u32>());
@@ -957,12 +1038,7 @@ mod tests {
     use super::*;
 
     fn snapshot_cpu(vm: &KvmVm) -> KvmVcpu {
-        let mut cpuid = vm.supported_cpuid().to_vec();
-        for entry in &mut cpuid {
-            if entry.leaf == 7 && (!entry.subleaf_required || entry.subleaf == 0) {
-                entry.ecx &= !(1 << 7); // CET shadow stack is outside the snapshot contract.
-            }
-        }
+        let cpuid = super::super::vm::tests::snapshot_cpuid(vm);
         let mut cpu = vm.create_vcpu(0).unwrap();
         cpu.set_cpu_features(&cpuid, &[]).unwrap();
         cpu
@@ -1674,12 +1750,12 @@ mod tests {
 
         let platform = vm.save_state().unwrap();
         let snapshot = Arc::clone(&cpu.fd.snapshot);
-        let xsave_size = cpu.xsave_size().unwrap();
+        let xsave_size = cpu.fd.xsave_size().unwrap();
         let detached = cpu.detach().unwrap();
         std::thread::spawn(move || {
             let mut cpu = detached.bind().unwrap();
             assert!(Arc::ptr_eq(&cpu.fd.snapshot, &snapshot));
-            assert_eq!(cpu.xsave_size().unwrap(), xsave_size);
+            assert_eq!(cpu.fd.xsave_size().unwrap(), xsave_size);
             assert_eq!(
                 cpu.fd
                     .snapshot
@@ -1868,10 +1944,8 @@ mod tests {
         assert_eq!(state.xsave, fixed.region);
         for extra_bytes in [1, 4, 5] {
             let xsave_size = size_of::<kvm_bindings::kvm_xsave>() + extra_bytes;
-            assert_eq!(
-                KvmVcpu::xsave_buffer(xsave_size).unwrap().as_slice().len(),
-                extra_bytes.div_ceil(4)
-            );
+            let xsave = KvmVcpuFd::xsave_buffer(xsave_size).unwrap();
+            assert_eq!(xsave.as_slice().len(), extra_bytes.div_ceil(4));
         }
     }
 

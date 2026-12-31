@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import sqlite3
 import ssl
 import subprocess
@@ -38,6 +39,61 @@ def profile():
 
 
 class NativeBoot(TestCase):
+    def test_pinned_runner_env_survives_systemd_quoting_and_does_not_leak_into_registration(self):
+        self.launch_mocks()
+        item = dict(image="docker.io/library/node@sha256:" + "a" * 64, cpus=1, memory_mib=128,
+                    max_cpus=16, boot_memory_limit_mib=32768, disk_size_gb=10, network_enabled=True,
+                    nested_virtualization=False, warmup_cmd=["node", "-e", r"""console.log("a\\b ' $HOME")"""])
+        settings = dict(enabled=True, profiles=[item])
+        flags = dict(BOXLITE_EXPERIMENTAL="nested-virtualization", BOXLITE_VMM_USE_THP="1",
+                     BOXLITE_SSH_USAGE_ENABLED="true", KRUN_USE_THP="1")
+        self.verify.return_value = dict(profile(), capabilities=["kvm", "nested-virtualization"],
+                                        runner_env=flags | {boot.SNAPSHOTS: json.dumps(settings)})
+        boot.validate_profile(self.verify.return_value)
+        boot.configure(self.attrs.__getitem__)
+        config = json.loads((boot.RUN / "runner.json").read_bytes())
+        self.assertNotIn("runner_env", config)
+        self.assertNotIn("warmup_cmd", json.dumps(config))
+        body = (boot.RUN / "runner.env").read_text()
+        env = dict(entry.split("=", 1) for entry in shlex.split(body))
+        self.assertEqual(len(body.splitlines()), len(env))
+        self.assertEqual({k: env[k] for k in flags}, flags)
+        self.assertEqual(json.loads(env[boot.SNAPSHOTS]), settings)
+        self.assertEqual(env["BOXLITE_NATIVE_KERNEL_PATH"], boot.ARTIFACTS["kernel"])
+        self.assertEqual(env["VMM_KERNEL"], boot.ARTIFACTS["kernel"])
+        self.assertEqual(env["CP_OTLP_URL"], self.attrs["instance/attributes/boxlite-otlp"])
+        self.assertEqual(env["RUNNER_REDIS_URL"], self.attrs["instance/attributes/boxlite-envoy"])
+        self.assertNotIn("BOXLITE_RUNNER_ENV", env)
+        self.journal(config["runner_id"], config["disk_identity"])
+        self.verify.return_value = profile()
+        boot.configure(self.attrs.__getitem__)
+        self.assertEqual({entry.split("=", 1)[0] for entry in (boot.RUN / "runner.env").read_text().splitlines()},
+                         {"BOXLITE_RUNTIME_DIR", "VMM_KERNEL", "CP_OTLP_URL", "RUNNER_REDIS_URL"})
+
+    def test_runner_env_rejects_injection_and_unauthorized_capabilities(self):
+        for values in (None, [], "{}", {"VMM_KERNEL": "foo"}, {"BOXLITE_NATIVE_KERNEL_PATH": "foo"},
+                       {"RUNNER_REDIS_URL": "foo"}, {"CP_OTLP_URL": "foo"}, {"LD_PRELOAD": "/tmp/test"},
+                       {"KRUN_USE_THP": 1}, {"BOXLITE_VMM_USE_THP": "1\nOTHER=x"}, {"BOXLITE_RUNNER_ENV": "{}"},
+                       {"BOXLITE_SSH_USAGE_ENABLED": "1"}, {"BOXLITE_EXPERIMENTAL": "nested-virtualization"},
+                       {boot.SNAPSHOTS: "{"}, {boot.SNAPSHOTS: '{"enabled":true,"enabled":false}'}):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                boot.validate_profile(dict(profile(), runner_env=values))
+
+    def test_snapshot_allowlist_rejects_unpinned_host_settings_and_invalid_resources(self):
+        item = dict(image="node", cpus=1, memory_mib=128)
+        for extra in (dict(kernel="/tmp/untrusted"), dict(dir="/var/log"), dict(security_enabled=False),
+                      dict(enabled=1), dict(profiles=[]), dict(profiles=[None])):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                boot.validate_profile(dict(profile(), runner_env={
+                    boot.SNAPSHOTS: json.dumps(dict(profiles=[item]) | extra)}))
+        for extra in (dict(nested_virtualization=True), dict(cpus=True), dict(cpus=0.001), dict(cpus=1.2345),
+                      dict(max_cpus=0), dict(max_cpus=65), dict(boot_memory_limit_mib=127), dict(memory_mib=0),
+                      dict(disk_size_gb=0), dict(network_enabled=1), dict(warmup_cmd=["node", "\0"]),
+                      dict(warmup_cmd=[]), dict(warmup_timeout_secs=0), dict(unknown=0)):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                boot.validate_profile(dict(profile(), runner_env={
+                    boot.SNAPSHOTS: json.dumps(dict(profiles=[item | extra]))}))
+
     def test_optional_runner_tuning_is_validated_and_forwarded(self):
         self.enterContext(patch.object(boot, "reachable", return_value="10.0.0.9:50052"))
         base = profile()

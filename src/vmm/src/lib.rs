@@ -84,14 +84,15 @@ mod x86_boot_layout;
 
 pub use chipset::{BusKind, Conflict};
 pub use config::{
-    DiskConfig, DiskFormat, FsConfig, FsShareConfig, NetConfig, RestoreConfig, VmConfig,
+    BootBlob, DiskConfig, DiskFormat, FsConfig, FsShareConfig, NetConfig, RestoreConfig, VmConfig,
     VsockConfig,
 };
-pub use control::VmControl;
+pub use control::{OpenedDisk, VmControl};
 pub use devices::mem::MemoryStatus;
 pub use error::{ControlReason, Error, Result};
 pub use lifecycle::VmStatus;
 pub use memory::ReclaimPolicy;
+pub use virtio::blk::imago::grow_qcow2_offline;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use virtio::fs::{AggregateFs, Share, insert_aggregate, lookup_aggregate};
 pub use vm::{StopHandle, Vm, VmExit};

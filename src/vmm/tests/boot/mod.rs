@@ -29,7 +29,7 @@ use super::{BOOT_LEAF, prepare};
 use crate::{
     VmExit,
     boot::elf::tests::{ENTRY, fixture},
-    config::VmConfig,
+    config::{BootBlob, VmConfig},
     cpu_features::preflight_x86,
     devices::{
         console::{ConsoleWorker, DEFAULT_QUEUE_BYTES},
@@ -41,6 +41,7 @@ use crate::{
 };
 
 mod balloon;
+mod cpu_scaling;
 mod hotplug;
 mod initramfs;
 
@@ -76,8 +77,9 @@ impl Drop for TempFile {
 fn config(kernel: PathBuf, cmdline: &str) -> VmConfig {
     VmConfig {
         vcpu_count: 1,
+        max_vcpus: 1,
         memory_mib: MEMORY_MIB,
-        kernel,
+        kernel: kernel.into(),
         cmdline: cmdline.into(),
         initramfs: None,
         disks: Vec::new(),
@@ -130,7 +132,7 @@ fn loads_the_initramfs_at_the_top_of_ram_and_records_it() {
     let initramfs = TempFile::new("initramfs.cpio", &archive);
     let ram = ram();
     let config = VmConfig {
-        initramfs: Some(initramfs.0.clone()),
+        initramfs: Some(initramfs.0.clone().into()),
         ..config(kernel.0.clone(), CMDLINE)
     };
 
@@ -165,7 +167,7 @@ fn a_failure_names_its_step_and_keeps_the_io_cause() {
         ),
         (
             VmConfig {
-                initramfs: Some(missing_initramfs.clone()),
+                initramfs: Some(missing_initramfs.clone().into()),
                 ..config(kernel.0.clone(), CMDLINE)
             },
             format!(
@@ -201,6 +203,113 @@ fn a_failure_names_its_step_and_keeps_the_io_cause() {
     }
 }
 
+#[test]
+fn loads_builtin_kernel_and_initramfs_from_static_slices() {
+    let kernel: &'static [u8] = Box::leak(fixture().into_boxed_slice());
+    let archive: &'static [u8] = Box::leak(
+        (0..3000)
+            .map(|index| index as u8)
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    );
+    let ram = ram();
+    let config = VmConfig {
+        vcpu_count: 1,
+        max_vcpus: 1,
+        memory_mib: MEMORY_MIB,
+        kernel: BootBlob::Bytes(kernel),
+        cmdline: CMDLINE.into(),
+        initramfs: Some(BootBlob::Bytes(archive)),
+        disks: Vec::new(),
+        filesystem: None,
+        vsock: None,
+        network: None,
+        virtio_console: false,
+        nested_virtualization: false,
+        hotplug_mib: 0,
+    };
+
+    let leaf = PageSize::Mib.checked(false).unwrap();
+    let regs = prepare(&ram, &config, leaf).unwrap().boot_regs;
+
+    assert_eq!((regs.rip, regs.rsi), (ENTRY, 0x7000));
+    let memory = ram.memory().memory();
+    let mut code = [0; 8];
+    memory.read_slice(&mut code, GuestAddress(ENTRY)).unwrap();
+    assert_eq!(&code, b"CODE1234");
+    let params: boot_params = memory.read_obj(GuestAddress(regs.rsi)).unwrap();
+    let hdr = params.hdr;
+    assert_eq!((hdr.ramdisk_image, hdr.ramdisk_size), (0x1f_f000, 3000));
+    let mut loaded = vec![0; archive.len()];
+    memory
+        .read_slice(&mut loaded, GuestAddress(0x1f_f000))
+        .unwrap();
+    assert_eq!(loaded.as_slice(), archive);
+}
+
+#[test]
+fn reports_builtin_kernel_and_initramfs_failures() {
+    let valid_kernel: &'static [u8] = Box::leak(fixture().into_boxed_slice());
+    let leaf = PageSize::Mib.checked(false).unwrap();
+
+    for (kernel, initramfs, expected, kind, is_kernel) in [
+        (
+            BootBlob::Bytes(b"not-elf"),
+            None,
+            "failed to load the kernel <builtin>",
+            io::ErrorKind::UnexpectedEof,
+            true,
+        ),
+        (
+            BootBlob::Bytes(valid_kernel),
+            Some(BootBlob::Bytes(&[])),
+            "failed to load the initramfs <builtin>",
+            io::ErrorKind::InvalidInput,
+            false,
+        ),
+    ] {
+        let config = VmConfig {
+            vcpu_count: 1,
+            max_vcpus: 1,
+            memory_mib: MEMORY_MIB,
+            kernel,
+            cmdline: CMDLINE.into(),
+            initramfs,
+            disks: Vec::new(),
+            filesystem: None,
+            vsock: None,
+            network: None,
+            virtio_console: false,
+            nested_virtualization: false,
+            hotplug_mib: 0,
+        };
+        let error = prepare(&ram(), &config, leaf).unwrap_err();
+        if is_kernel {
+            assert!(matches!(
+                error,
+                Error::LoadKernel {
+                    artifact: BootBlob::Bytes(_),
+                    ..
+                }
+            ));
+        } else {
+            assert!(matches!(
+                error,
+                Error::LoadInitramfs {
+                    artifact: BootBlob::Bytes(_),
+                    ..
+                }
+            ));
+        }
+        assert_eq!(error.to_string(), expected);
+        let cause = error
+            .source()
+            .and_then(|cause| cause.downcast_ref::<io::Error>())
+            .expect("I/O cause");
+        assert_eq!(cause.kind(), kind);
+    }
+}
+
 /// The real-kernel tests boot `VMM_KERNEL` with one of these command lines:
 /// the early console, which polls the UART, or the 8250 driver's console.
 const LINUX_CMDLINE: &str = "earlycon=uart8250,io,0x3f8 keep_bootcon panic=-1 reboot=k";
@@ -214,14 +323,17 @@ const CMOS_TIME: i64 = 1_767_323_045_000_000_000;
 /// `vcpu_count` vCPUs and 256 MiB of RAM for `kernel` and `initramfs`,
 /// booted with `cmdline`.
 fn linux_config(vcpu_count: u8, cmdline: &str, initramfs: Option<PathBuf>) -> VmConfig {
-    let kernel = std::env::var_os("VMM_KERNEL")
-        .expect("set VMM_KERNEL or run make test:integration:vmm:linux");
+    let kernel = PathBuf::from(
+        std::env::var_os("VMM_KERNEL")
+            .expect("set VMM_KERNEL or run make test:integration:vmm:linux"),
+    );
     let config = VmConfig {
         vcpu_count,
+        max_vcpus: vcpu_count,
         memory_mib: 256,
         kernel: kernel.into(),
         cmdline: cmdline.into(),
-        initramfs,
+        initramfs: initramfs.map(Into::into),
         disks: Vec::new(),
         filesystem: None,
         vsock: None,

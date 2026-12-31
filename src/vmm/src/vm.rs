@@ -78,6 +78,8 @@ pub struct Vm<H: HostVm> {
     boot_regs: BootRegisters,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     restore: Option<Box<MachineState>>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    post_gate_release_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     vcpu_count: u8,
     lifecycle: Arc<Lifecycle>,
     devices_paused: bool,
@@ -116,8 +118,33 @@ impl Vm<boxlite_hypervisor::KvmVm> {
     /// `config.vsock` must repeat the source's CID and connect
     /// mappings; its listen paths must be free, so a restore beside the running
     /// source needs different ones.
-    /// Import allocates and fills anonymous host RAM sized by the snapshot header's
-    /// logical `ram_len`, so callers should check their memory budget before importing.
+    /// By default (or when host THP is inactive/unavailable), import opens
+    /// `memory_path` read-only and maps its boot RAM prefix with `MAP_PRIVATE`
+    /// (`PROT_READ | PROT_WRITE`, demand-paged, sharing clean file pages across
+    /// VMs and isolating guest writes via copy-on-write without modifying the
+    /// snapshot file). On Linux, when `BOXLITE_VMM_USE_THP=1` and
+    /// `/sys/kernel/mm/transparent_hugepage/enabled` is readable with active
+    /// mode `[always]` or `[madvise]`, import instead allocates private
+    /// anonymous memory, applies `MADV_HUGEPAGE`, and sparsely copies non-hole
+    /// data extents in 2 MiB chunks eagerly during construction. (When `bwrap`
+    /// forwards `BOXLITE_VMM_USE_THP=1`, it also read-only bind-mounts that
+    /// status file into the sandbox; the VMM fails closed to `MAP_PRIVATE` when
+    /// the file is unreadable or `[never]`.) `memory_path` must be a regular file
+    /// whose length matches the snapshot header's `ram_len` plus any plugged
+    /// virtio-mem blocks in V3, V4, or V5 snapshots. Any virtio-mem device in
+    /// the snapshot is restored automatically with its original hotplug window
+    /// and plugged blocks (loaded into private anonymous slots). V5 snapshots
+    /// also carry per-vCPU nested KVM state; `config.nested_virtualization`
+    /// must match the snapshot's nesting mode. In `MAP_PRIVATE` file-backed
+    /// mode, because boot RAM pages are faulted on demand rather than pre-read,
+    /// underlying I/O errors during later page faults occur at access time
+    /// instead of being returned by `Vm::from_state`, and the backing inode
+    /// must not be modified in place or truncated while any restored VM or any
+    /// retained guest memory mapping remains live in the process address space
+    /// (for example, if `unmap` fails or virtio worker shutdown times out and
+    /// `Vm::drop` returns early); remove with `unlink` and replace with
+    /// `rename`, otherwise unfaulted reads may observe corrupted data or raise
+    /// `SIGBUS`.
     ///
     /// Call [`Self::run`] to install saved CPU and platform state, resume devices,
     /// and execute the guest. Reserve a pause through [`Self::control`] before
@@ -131,6 +158,24 @@ impl Vm<boxlite_hypervisor::KvmVm> {
         restore::from_paths(state_path.as_ref(), memory_path.as_ref(), config, console)
     }
 
+    /// Imports a snapshot into a VM in `Created`, injecting pre-opened disk
+    /// backends keyed by `DiskConfig::block_id` instead of opening paths.
+    pub fn from_state_with_opened_disks(
+        state_path: impl AsRef<Path>,
+        memory_path: impl AsRef<Path>,
+        config: RestoreConfig,
+        console: Box<dyn std::io::Write + Send>,
+        opened_disks: std::collections::HashMap<String, crate::OpenedDisk>,
+    ) -> Result<Self> {
+        restore::from_paths_with_opened_disks(
+            state_path.as_ref(),
+            memory_path.as_ref(),
+            config,
+            console,
+            opened_disks,
+        )
+    }
+
     /// Test-only counterpart to [`Self::new_device_less`] for device-less
     /// snapshots.
     #[cfg(test)]
@@ -139,6 +184,22 @@ impl Vm<boxlite_hypervisor::KvmVm> {
         memory_path: impl AsRef<Path>,
     ) -> Result<Self> {
         restore::from_paths_device_less(state_path.as_ref(), memory_path.as_ref())
+    }
+
+    /// Test-only counterpart to [`Self::from_state_device_less`] pinning the
+    /// restore backing mode so tests stay deterministic regardless of
+    /// `BOXLITE_VMM_USE_THP`.
+    #[cfg(test)]
+    pub(crate) fn from_state_device_less_in_mode(
+        state_path: impl AsRef<Path>,
+        memory_path: impl AsRef<Path>,
+        backing_mode: crate::memory::RestoreBackingMode,
+    ) -> Result<Self> {
+        restore::from_paths_device_less_in_mode(
+            state_path.as_ref(),
+            memory_path.as_ref(),
+            backing_mode,
+        )
     }
 
     /// Builds a KVM VM with an empty chipset and no console worker.
@@ -288,10 +349,17 @@ impl<H: HostVm> Vm<H> {
             create_workers,
             |chipset, ctx, host_vm| devices(chipset, ctx, &mut config, host_vm),
         )?;
+        // Device setup can adjust a fixed CPU count before the topology is built.
+        if config.vcpu_count != vm.vcpu_count {
+            if config.max_vcpus == vm.vcpu_count {
+                config.max_vcpus = config.vcpu_count;
+            }
+            config.validate()?;
+        }
         vm.vcpu_count = config.vcpu_count;
         #[cfg(target_arch = "x86_64")]
         {
-            vm.control.max_vcpus = config.vcpu_count;
+            vm.control.max_vcpus = config.max_vcpus;
         }
         vm.boot_regs = boot(&vm.ram, &config)?;
         Ok(vm)
@@ -307,33 +375,67 @@ impl<H: HostVm> Vm<H> {
     where
         H: 'static,
     {
-        Self::with_restored_ram_with_devices(ram, machine, create, None, |_, _, _| Ok(()))
+        Self::with_restored_ram_with_devices(ram, machine, None, create, None, |_, _, _, _| {
+            Ok(None)
+        })
     }
 
-    /// Builds a VM around a validated snapshot image, optional console worker,
-    /// and device builder, restoring any saved device states in paused state.
+    /// Builds a VM around a validated snapshot image, optional hotplug RAM,
+    /// optional console worker, and device builder, restoring any saved device
+    /// states in paused state.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn with_restored_ram_with_devices(
         ram: GuestRam,
         mut machine: MachineState,
+        restored_hotplug: Option<crate::hotplug::RestoredHotplug>,
         create: impl FnOnce() -> boxlite_hypervisor::Result<H>,
         console: Option<ConsoleWorker>,
-        devices: impl FnOnce(&mut ChipsetBuilder, DeviceContext<'_>, &Arc<H>) -> Result<()>,
+        devices: impl FnOnce(
+            &mut ChipsetBuilder,
+            DeviceContext<'_>,
+            &Arc<H>,
+            Option<crate::hotplug::HotplugWindow>,
+        ) -> Result<Option<crate::devices::mem::VirtioMemHandle<H>>>,
     ) -> Result<Self>
     where
         H: 'static,
     {
         let device_states = std::mem::take(&mut machine.devices);
+        let hotplug_window = restored_hotplug
+            .as_ref()
+            .map(crate::hotplug::RestoredHotplug::window);
+        let mut virtio_mem = None;
+        let nesting = machine.nesting();
         let mut vm = Self::with_ram(
             ram,
-            machine.vcpus.len() as u8,
+            machine.granted,
             create,
             true,
-            Nesting::Disabled,
+            nesting,
             VirtioWorkers::new,
-            devices,
+            |chipset, ctx, host_vm| {
+                virtio_mem = devices(chipset, ctx, host_vm, hotplug_window)?;
+                Ok(())
+            },
         )?;
         vm.console = Mutex::new(console);
+        if let Some(restored) = restored_hotplug {
+            let mem = virtio_mem
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .ok_or_else(|| {
+                    Error::Snapshot(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "missing virtio-mem device for restored hotplug memory",
+                    ))
+                })?;
+            mem.lock()
+                .map_err(|_| {
+                    Error::Snapshot(std::io::Error::other("virtio-mem device lock is poisoned"))
+                })?
+                .install_restored_memory(restored)
+                .map_err(Error::Snapshot)?;
+        }
         let chipset = vm.chipset.as_ref().expect("live VM has a chipset");
         if !chipset.is_empty() || !device_states.is_empty() {
             if !chipset.is_empty() {
@@ -348,7 +450,7 @@ impl<H: HostVm> Vm<H> {
                 vm.devices_paused = true;
             }
         }
-        vm.control.max_vcpus = vm.vcpu_count;
+        vm.control.max_vcpus = machine.vcpus.len() as u8;
         vm.restore = Some(Box::new(machine));
         Ok(vm)
     }
@@ -418,11 +520,23 @@ impl<H: HostVm> Vm<H> {
             boot_regs: BootRegisters::default(),
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             restore: None,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            post_gate_release_hook: Mutex::new(None),
             vcpu_count,
             fresh_vm,
             host_vm: Some(host_vm),
             ram,
         })
+    }
+
+    /// Registers a one-shot hook executed immediately after snapshot restore
+    /// completes startup and releases the vCPU entry gate.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn set_post_gate_release_hook(&mut self, hook: Box<dyn FnOnce() + Send>) {
+        *self
+            .post_gate_release_hook
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner) = Some(hook);
     }
 
     /// A handle that stops this VM from another thread, even before
@@ -440,6 +554,11 @@ impl<H: HostVm> Vm<H> {
     pub(crate) fn lifecycle(&self) -> &Arc<Lifecycle> {
         &self.lifecycle
     }
+
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn ram(&self) -> &GuestRam {
+        &self.ram
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -454,7 +573,6 @@ impl<H: boxlite_hypervisor::X86Vm> Vm<H> {
         };
 
         let host_vm = self.host_vm.as_deref().expect("live VM has a host VM");
-
         let exit_from_event = |event| match event {
             Event::StopRequested => Ok(VmExit::StopRequested),
             Event::GuestShutdown => Ok(VmExit::GuestShutdown),
@@ -484,6 +602,7 @@ impl<H: boxlite_hypervisor::X86Vm> Vm<H> {
         let vcpus = Workers {
             host_vm,
             boot_count: self.vcpu_count,
+            max_vcpus: self.control.max_vcpus,
             startup,
             chipset: self.chipset.as_ref().expect("live VM has a chipset"),
             sender: &self.sender,
@@ -502,7 +621,7 @@ impl<H: boxlite_hypervisor::X86Vm> Vm<H> {
                 {
                     break Ok::<_, Error>(event);
                 }
-                match workers.drive(scope, || {
+                let action = workers.drive(scope, || {
                     #[cfg(target_os = "linux")]
                     if let Startup::Restore(machine) = vcpus.startup {
                         install_platform(|| host_vm.restore_after_vcpus(&machine.platform))?;
@@ -513,7 +632,19 @@ impl<H: boxlite_hypervisor::X86Vm> Vm<H> {
                         }
                     }
                     Ok(())
-                }) {
+                });
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                if matches!(vcpus.startup, Startup::Restore(_))
+                    && self.lifecycle.startup_phase() == crate::lifecycle::StartupPhase::Checkpoint
+                    && let Some(hook) = self
+                        .post_gate_release_hook
+                        .get_mut()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take()
+                {
+                    hook();
+                }
+                match action {
                     DriveAction::Idle | DriveAction::KickVcpus => {}
                     DriveAction::PauseDevices(epoch) => {
                         let workers = self.workers.as_ref().expect("live VM has virtio workers");
@@ -540,13 +671,7 @@ impl<H: boxlite_hypervisor::X86Vm> Vm<H> {
                     }
                 }
                 #[cfg(target_os = "linux")]
-                export::drive(
-                    vcpus.lifecycle,
-                    vcpus.chipset,
-                    vcpus.host_vm,
-                    &self.ram,
-                    self.control.max_vcpus,
-                );
+                export::drive(&vcpus, &mut workers, &self.ram);
             }
         })?;
         exit_from_event(event)

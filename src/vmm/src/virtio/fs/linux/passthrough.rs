@@ -596,7 +596,11 @@ impl PassthroughFs {
         }
         let mut joined = Vec::new();
         for (index, bytes) in path.iter().enumerate() {
-            if bytes.is_empty() || bytes.contains(&b'/') || bytes.contains(&0) {
+            if bytes.is_empty()
+                || bytes.contains(&b'/')
+                || bytes.contains(&0)
+                || matches!(bytes.as_slice(), b"." | b"..")
+            {
                 return Err(errno(libc::EINVAL));
             }
             if index > 0 {

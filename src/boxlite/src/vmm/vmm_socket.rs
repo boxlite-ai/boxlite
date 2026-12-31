@@ -46,6 +46,7 @@ use {
     std::{
         cell::{Cell, RefCell},
         convert::Infallible,
+        os::fd::AsRawFd,
         os::unix::net::{UnixListener, UnixStream},
     },
     tokio::{
@@ -61,6 +62,9 @@ use super::controller::mount_control::{ControlMount, MountRequestId};
 use crate::util::suppress_sigpipe;
 mod transport;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const MEMORY_PATH: &str = "/v1/memory";
+const CPU_PATH: &str = "/v1/vcpus";
 const RESIZE_PATH: &str = "/v1/resize-disk";
 const CHECKPOINT_PATH: &str = "/v1/vm-control";
 const MAX_CHECKPOINT_BODY: usize = 64 * 1024;
@@ -105,9 +109,30 @@ const ACCEPT_RETRY_MAX: Duration = Duration::from_millis(50);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CpuRequest {
+    target: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ResizeDiskRequest {
     block_id: String,
     bytes: u64,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryRequest {
+    target_mib: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MemoryObservation {
+    pub requested_mib: u32,
+    pub plugged_mib: u32,
+    pub mapped_mib: u32,
+    pub retained_empty_mib: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,10 +233,17 @@ impl From<VmReply> for VmReplyWire {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum ControlOp {
+    Vcpus {
+        target: Option<u32>,
+    },
     /// Grows the disk with the configured `block_id` to `bytes`.
     ResizeDisk {
         block_id: String,
         bytes: u64,
+    },
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    Memory {
+        target_mib: Option<u32>,
     },
     Vm {
         command: VmCommand,
@@ -238,8 +270,14 @@ pub(crate) enum ControlOp {
 impl ControlOp {
     pub(super) fn supported_by(&self, caps: &super::EngineCapabilities) -> bool {
         match self {
+            Self::Vm {
+                command: VmCommand::Save,
+            } => caps.checkpoint_export,
             Self::Vm { .. } => true,
+            Self::Vcpus { .. } => caps.dynamic_vcpus,
             Self::ResizeDisk { .. } => caps.disk_resize,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Self::Memory { .. } => caps.dynamic_memory,
             #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
             Self::RegisterMount { .. }
             | Self::ListMounts
@@ -258,6 +296,10 @@ pub(crate) type ControlResponse = Result<ControlReply, ControlError>;
 pub(crate) enum ControlReply {
     /// The disk's size in bytes after the operation.
     DiskSize(u64),
+    MemoryTargetPublished,
+    Memory(MemoryObservation),
+    Vcpus(super::VcpuStatus),
+    VcpusUpdated,
     Vm(VmReply),
     #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
     MountRegistered(ControlMount),
@@ -277,6 +319,12 @@ pub(crate) enum ControlError {
     Unsupported(String),
     #[error("invalid request: {0}")]
     InvalidInput(String),
+    #[error("invalid state: {0}")]
+    InvalidState(String),
+    #[error("timed out: {0}")]
+    TimedOut(String),
+    #[error("{0}")]
+    PauseCancelled(String),
     #[error("{0}")]
     Failed(String),
     #[error("{0}")]
@@ -296,9 +344,16 @@ pub(super) mod dispatch;
 #[cfg(test)]
 pub(crate) fn serve(
     path: &Path,
-    handle: impl FnMut(ControlOp, Option<File>) -> ControlResponse + Send + 'static,
+    mut handle: impl FnMut(ControlOp, Option<File>) -> ControlResponse + Send + 'static,
 ) -> io::Result<()> {
-    serve_until(path, std::future::pending::<()>(), handle)
+    serve_until(path, std::future::pending::<()>(), move |op, file, _| {
+        handle(op, file)
+    })
+}
+
+#[cfg(test)]
+pub(super) fn peer_closed(stream: &UnixStream) -> bool {
+    transport::peer_closed_fd(stream.as_raw_fd())
 }
 
 #[cfg(any(
@@ -309,7 +364,7 @@ pub(crate) fn serve(
 fn serve_until(
     path: &Path,
     mut closed: impl Future + Unpin + Send + 'static,
-    handle: impl FnMut(ControlOp, Option<File>) -> ControlResponse + Send + 'static,
+    handle: impl FnMut(ControlOp, Option<File>, &dyn Fn() -> bool) -> ControlResponse + Send + 'static,
 ) -> io::Result<()> {
     if std::fs::symlink_metadata(path).is_ok() {
         std::fs::remove_file(path)?;
@@ -358,7 +413,7 @@ fn serve_connections(
     runtime: &Runtime,
     incoming: impl Iterator<Item = io::Result<UnixStream>>,
     owner: libc::uid_t,
-    mut handle: impl FnMut(ControlOp, Option<File>) -> ControlResponse,
+    mut handle: impl FnMut(ControlOp, Option<File>, &dyn Fn() -> bool) -> ControlResponse,
     mut sleep: impl FnMut(Duration),
 ) {
     use io::ErrorKind::{ConnectionAborted, Interrupted};
@@ -406,15 +461,18 @@ fn answer_with_shutdown(
     runtime: &Runtime,
     stream: UnixStream,
     owner: libc::uid_t,
-    handle: &mut impl FnMut(ControlOp, Option<File>) -> ControlResponse,
+    handle: &mut impl FnMut(ControlOp, Option<File>, &dyn Fn() -> bool) -> ControlResponse,
     shutdown: impl FnOnce(),
 ) -> io::Result<()> {
     let same_user = transport::same_user(&stream, owner);
     transport::prepare_stream(&stream)?;
     let terminate = Cell::new(false);
     let result = runtime.block_on(async {
+        let fd = stream.as_raw_fd();
         let stream = tokio::net::UnixStream::from_std(stream)?;
         let (stream, received) = transport::AncillaryIo::new(stream, None);
+        // `connection` owns `stream` for the entire synchronous dispatch call.
+        let is_peer_closed = || transport::peer_closed_fd(fd);
 
         // One request per connection. The listener owns the mutable handler
         // and lends it to Hyper only for synchronous dispatch.
@@ -434,7 +492,17 @@ fn answer_with_shutdown(
                         let file = received.take();
                         check_request(&op, file.is_some(), same_user.as_ref().copied())?;
                         let checkpoint = matches!(op, ControlOp::Vm { .. });
-                        let response = handle.borrow_mut()(op, file);
+                        if checkpoint && is_peer_closed() {
+                            tracing::debug!(
+                                ?op,
+                                "dropping stale VM control request for disconnected peer"
+                            );
+                            checkpoint_finished.notify_one();
+                            return Err(ControlError::TimedOut(
+                                "control client disconnected".into(),
+                            ));
+                        }
+                        let response = handle.borrow_mut()(op, file, &is_peer_closed);
                         if checkpoint {
                             checkpoint_finished.notify_one();
                         }
@@ -501,10 +569,19 @@ fn check_request(
             let _ = same_user;
             Ok(())
         }
-        ControlOp::Vm { .. } => {
+        #[cfg(all(not(feature = "native"), target_os = "linux", target_arch = "x86_64"))]
+        ControlOp::Memory { .. } if has_fd => Err(ControlError::InvalidInput(
+            "unexpected file descriptor in memory request".into(),
+        )),
+        #[cfg(all(not(feature = "native"), target_os = "linux", target_arch = "x86_64"))]
+        ControlOp::Memory { .. } => {
+            let _ = same_user;
+            Ok(())
+        }
+        ControlOp::Vm { .. } | ControlOp::Vcpus { .. } => {
             if has_fd {
                 return Err(ControlError::InvalidInput(
-                    "unexpected file descriptor in checkpoint request".into(),
+                    "unexpected file descriptor in VM control request".into(),
                 ));
             }
             let same_user = same_user.map_err(|error| {
@@ -546,7 +623,19 @@ async fn handle_http(
 ) -> Response<Full<Bytes>> {
     type ParseControlOp = fn(&[u8]) -> Result<ControlOp, ControlError>;
     let (parse, max_body): (ParseControlOp, _) = match request.uri().path() {
+        CPU_PATH => (
+            |body| {
+                serde_json::from_slice::<CpuRequest>(body)
+                    .map(|request| ControlOp::Vcpus {
+                        target: request.target,
+                    })
+                    .map_err(|err| ControlError::InvalidInput(err.to_string()))
+            },
+            MAX_BODY,
+        ),
         RESIZE_PATH => (parse_resize, MAX_BODY),
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        MEMORY_PATH => (parse_memory, MAX_BODY),
         CHECKPOINT_PATH => (parse_checkpoint, MAX_CHECKPOINT_BODY),
         #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
         MOUNT_PATH => (parse_mount, MAX_MOUNT_BODY),
@@ -589,6 +678,19 @@ fn parse_resize(body: &[u8]) -> Result<ControlOp, ControlError> {
     })
 }
 
+#[cfg(all(
+    any(test, feature = "krun", feature = "native"),
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+fn parse_memory(body: &[u8]) -> Result<ControlOp, ControlError> {
+    serde_json::from_slice::<MemoryRequest>(body)
+        .map(|request| ControlOp::Memory {
+            target_mib: request.target_mib,
+        })
+        .map_err(|error| ControlError::InvalidInput(error.to_string()))
+}
+
 #[cfg(any(
     test,
     feature = "krun",
@@ -604,7 +706,13 @@ fn parse_checkpoint(body: &[u8]) -> Result<ControlOp, ControlError> {
 fn parse_mount(body: &[u8]) -> Result<ControlOp, ControlError> {
     let op = serde_json::from_slice(body)
         .map_err(|error| ControlError::InvalidInput(error.to_string()))?;
-    if matches!(op, ControlOp::ResizeDisk { .. } | ControlOp::Vm { .. }) {
+    if matches!(
+        op,
+        ControlOp::ResizeDisk { .. }
+            | ControlOp::Memory { .. }
+            | ControlOp::Vm { .. }
+            | ControlOp::Vcpus { .. }
+    ) {
         return Err(ControlError::InvalidInput(
             "expected a mount operation".into(),
         ));
@@ -671,6 +779,10 @@ fn reply_status(reply: &ControlResponse) -> StatusCode {
         Ok(_) => StatusCode::OK,
         Err(ControlError::InvalidInput(_)) => StatusCode::BAD_REQUEST,
         Err(ControlError::Unsupported(_)) => StatusCode::NOT_IMPLEMENTED,
+        Err(ControlError::InvalidState(_)) => StatusCode::CONFLICT,
+        Err(ControlError::TimedOut(_)) | Err(ControlError::PauseCancelled(_)) => {
+            StatusCode::GATEWAY_TIMEOUT
+        }
         Err(ControlError::Failed(_)) | Err(ControlError::ShimShutdown(_)) => {
             StatusCode::INTERNAL_SERVER_ERROR
         }
@@ -775,18 +887,22 @@ pub(super) fn exchange_for_run(
     exchange_checked(&path, op, directory, timeout, Some(identity))
 }
 
-fn exchange_checked(
-    path: &Path,
-    op: ControlOp,
-    directory: Option<&File>,
-    timeout: Duration,
-    identity: Option<&super::VmIdentity>,
-) -> io::Result<ControlResponse> {
-    let deadline = std::time::Instant::now() + timeout;
-    let (route, body, max_body) = match op {
+fn encode_control_op(op: ControlOp) -> io::Result<(&'static str, Vec<u8>, usize)> {
+    Ok(match op {
+        ControlOp::Vcpus { target } => (
+            CPU_PATH,
+            serde_json::to_vec(&CpuRequest { target })?,
+            MAX_BODY,
+        ),
         ControlOp::ResizeDisk { block_id, bytes } => (
             RESIZE_PATH,
             serde_json::to_vec(&ResizeDiskRequest { block_id, bytes })?,
+            MAX_BODY,
+        ),
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        ControlOp::Memory { target_mib } => (
+            MEMORY_PATH,
+            serde_json::to_vec(&MemoryRequest { target_mib })?,
             MAX_BODY,
         ),
         ControlOp::Vm { command } => (
@@ -796,8 +912,96 @@ fn exchange_checked(
         ),
         #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
         op => (MOUNT_PATH, serde_json::to_vec(&op)?, MAX_MOUNT_BODY),
-    };
+    })
+}
+
+fn exchange_checked(
+    path: &Path,
+    op: ControlOp,
+    directory: Option<&File>,
+    timeout: Duration,
+    identity: Option<&super::VmIdentity>,
+) -> io::Result<ControlResponse> {
+    let deadline = std::time::Instant::now() + timeout;
+    let (route, body, max_body) = encode_control_op(op)?;
     exchange_blocking_http(path, route, body, max_body, directory, deadline, identity)
+}
+
+#[cfg(any(
+    test,
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+const CONNECT_RETRY_INITIAL: Duration = Duration::from_millis(5);
+#[cfg(any(
+    test,
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+const CONNECT_RETRY_MAX: Duration = Duration::from_millis(50);
+
+#[cfg(any(
+    test,
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+fn exchange_retry_with<F>(timeout: Duration, mut attempt: F) -> io::Result<ControlResponse>
+where
+    F: FnMut(std::time::Instant) -> io::Result<ControlResponse>,
+{
+    let deadline = std::time::Instant::now() + timeout;
+    let mut backoff = CONNECT_RETRY_INITIAL;
+    loop {
+        match attempt(deadline) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+                else {
+                    return Err(error);
+                };
+                if remaining <= backoff {
+                    if !remaining.is_zero() {
+                        std::thread::sleep(remaining);
+                    }
+                    return Err(error);
+                }
+                std::thread::sleep(backoff);
+                if std::time::Instant::now() >= deadline {
+                    return Err(error);
+                }
+                backoff = (backoff * 2).min(CONNECT_RETRY_MAX);
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Same as [`exchange`], retrying transient `NotFound`/`ConnectionRefused`
+/// errors while a freshly spawned shim is still binding `vmm.sock`.
+#[cfg(any(
+    test,
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+#[allow(dead_code)]
+pub(crate) fn exchange_retry(
+    path: &Path,
+    op: ControlOp,
+    directory: Option<&File>,
+    timeout: Duration,
+) -> io::Result<ControlResponse> {
+    let (route, body, max_body) = encode_control_op(op)?;
+    exchange_retry_with(timeout, |deadline| {
+        exchange_blocking_http(
+            path,
+            route,
+            body.clone(),
+            max_body,
+            directory,
+            deadline,
+            None,
+        )
+    })
 }
 
 fn exchange_blocking_http(
@@ -845,6 +1049,128 @@ fn exchange_blocking_http(
     })
 }
 
+#[cfg(any(
+    test,
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+fn map_control_error(error: ControlError) -> BoxliteError {
+    match error {
+        ControlError::Unsupported(message) => BoxliteError::Unsupported(message),
+        ControlError::InvalidInput(message) => BoxliteError::InvalidArgument(message),
+        ControlError::InvalidState(message) => BoxliteError::InvalidState(message),
+        ControlError::TimedOut(message) => BoxliteError::Engine(format!("timed out: {message}")),
+        ControlError::PauseCancelled(message) => BoxliteError::Engine(message),
+        ControlError::Failed(message) | ControlError::ShimShutdown(message) => {
+            BoxliteError::Engine(message)
+        }
+        #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+        ControlError::Mount(errno) => BoxliteError::Engine(format!("mount control errno {errno}")),
+    }
+}
+
+/// Sends a [`VmCommand`] over `vmm.sock`, retrying transient socket bind races.
+#[cfg(any(
+    test,
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+#[allow(dead_code)]
+pub(crate) async fn vm_command(
+    path: &Path,
+    command: VmCommand,
+    exchange_timeout: Duration,
+) -> boxlite_shared::BoxliteResult<VmReply> {
+    if exchange_timeout.is_zero() {
+        return Err(BoxliteError::InvalidArgument(
+            "invalid control timeout".into(),
+        ));
+    }
+    let sock_path = path.to_path_buf();
+    let response = tokio::task::spawn_blocking(move || {
+        exchange_retry(
+            &sock_path,
+            ControlOp::Vm { command },
+            None,
+            exchange_timeout,
+        )
+    })
+    .await
+    .map_err(|error| BoxliteError::Engine(format!("vm_command task failed: {error}")))?
+    .map_err(BoxliteError::from)?;
+    match response.map_err(map_control_error)? {
+        ControlReply::Vm(reply) => Ok(reply),
+        _ => Err(BoxliteError::Engine(format!(
+            "unexpected shim reply for {command:?}"
+        ))),
+    }
+}
+
+/// Pause the native VM via `vmm.sock`.
+#[cfg(any(
+    test,
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+#[allow(dead_code)]
+pub(crate) async fn pause(
+    path: &Path,
+    exchange_timeout: Duration,
+) -> boxlite_shared::BoxliteResult<()> {
+    match vm_command(path, VmCommand::Pause, exchange_timeout).await? {
+        VmReply::Paused => Ok(()),
+        other => Err(BoxliteError::Engine(format!(
+            "unexpected shim reply for pause: {other:?}"
+        ))),
+    }
+}
+
+/// Timeout budget for synchronous checkpoint capture scaled by guest RAM size.
+///
+/// Assumes a conservative ~8 MiB/s floor plus 20s overhead, with a 30s minimum,
+/// so 512 MiB gets 84s and 8 GiB gets 1044s.
+#[cfg(any(
+    test,
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+#[allow(dead_code)]
+pub(crate) fn snapshot_save_timeout(memory_mib: u32) -> Duration {
+    Duration::from_secs(30.max(u64::from(memory_mib) / 8 + 20))
+}
+
+/// Capture the paused native VM checkpoint via `vmm.sock`.
+#[cfg(any(
+    test,
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+#[allow(dead_code)]
+pub(crate) async fn save(
+    path: &Path,
+    exchange_timeout: Duration,
+) -> boxlite_shared::BoxliteResult<()> {
+    match vm_command(path, VmCommand::Save, exchange_timeout).await? {
+        VmReply::Saved => Ok(()),
+        other => Err(BoxliteError::Engine(format!(
+            "unexpected shim reply for save: {other:?}"
+        ))),
+    }
+}
+
+/// Resume the paused native VM via `vmm.sock`.
+#[cfg(any(
+    test,
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+#[allow(dead_code)]
+pub(crate) async fn resume(
+    path: &Path,
+    exchange_timeout: Duration,
+) -> boxlite_shared::BoxliteResult<()> {
+    match vm_command(path, VmCommand::Resume, exchange_timeout).await? {
+        VmReply::Resumed => Ok(()),
+        other => Err(BoxliteError::Engine(format!(
+            "unexpected shim reply for resume: {other:?}"
+        ))),
+    }
+}
+
 /// Sends a control operation to the shim with a deadline covering the whole exchange.
 #[cfg(test)]
 pub(crate) fn request(
@@ -858,15 +1184,7 @@ pub(crate) fn request(
             path.display()
         ))
     })?;
-    response.map_err(|error| match error {
-        ControlError::Unsupported(message) => BoxliteError::Unsupported(message),
-        ControlError::InvalidInput(message) => BoxliteError::InvalidArgument(message),
-        ControlError::Failed(message) | ControlError::ShimShutdown(message) => {
-            BoxliteError::Engine(message)
-        }
-        #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
-        ControlError::Mount(errno) => BoxliteError::Engine(format!("mount control errno {errno}")),
-    })
+    response.map_err(map_control_error)
 }
 
 #[cfg(test)]

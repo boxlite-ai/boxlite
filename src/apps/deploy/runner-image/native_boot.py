@@ -52,6 +52,13 @@ MAX_PACKAGE = MAX_PROGRAM + (1 << 20)
 BLOCK = 1 << 20
 RUNNER_TUNING = {"admission", "starts", "processing", "wait_max_seconds",
                  "runtime_timeout_seconds", "drain_wait_seconds"}
+RUNNER_FLAGS = {
+    "BOXLITE_EXPERIMENTAL": {"nested-virtualization"},
+    "BOXLITE_VMM_USE_THP": {"0", "1"},
+    "KRUN_USE_THP": {"0", "1"},
+    "BOXLITE_SSH_USAGE_ENABLED": {"true", "false"},
+}
+SNAPSHOTS = "BOXLITE_APP_SNAPSHOTS"
 # Native Runner targets 64-bit hosts; Tokio reserves three semaphore state bits.
 MAX_PERMITS = ((1 << 64) - 1) >> 3
 
@@ -65,8 +72,74 @@ def fields(data, names):
     require(isinstance(data, dict) and data.keys() == set(names), "invalid native configuration fields")
 
 
+def snapshot_settings(raw, nested):
+    def distinct(pairs):
+        obj = dict(pairs)
+        require(len(obj) == len(pairs), "duplicate snapshot field")
+        return obj
+
+    settings = json.loads(raw, object_pairs_hook=distinct)
+    # Directory, kernel and sandbox policy belong to the pinned host.
+    require(isinstance(settings, dict) and settings.keys() <= {"enabled", "profiles"}
+            and type(settings.get("enabled", True)) is bool, "invalid snapshot settings")
+    profiles = settings.get("profiles", [])
+    require(isinstance(profiles, list) and (profiles or not settings.get("enabled", True)),
+            "invalid snapshot profiles")
+    for item in profiles:
+        require(isinstance(item, dict) and item.keys() <= {
+            "image", "cpus", "memory_mib", "disk_size_gb", "max_cpus", "boot_memory_limit_mib",
+            "network_enabled", "nested_virtualization", "warmup_cmd", "warmup_timeout_secs",
+        }, "invalid snapshot profile")
+        cpu, memory = item.get("cpus"), item.get("memory_mib")
+        require(isinstance(item.get("image"), str) and item["image"].strip()
+                and type(cpu) in (int, float) and 0.125 <= cpu <= 255 and round(cpu * 1000) / 1000 == cpu
+                and type(memory) is int and 0 < memory < 1 << 32, "invalid snapshot image or resources")
+        for key, low, high in (("disk_size_gb", 1, (1 << 34) - 1), ("max_cpus", cpu, 64),
+                               ("boot_memory_limit_mib", memory, (1 << 32) - 1),
+                               ("warmup_timeout_secs", 1, (1 << 64) - 1)):
+            if key in item:
+                require(type(item[key]) is int and low <= item[key] <= high, "invalid snapshot " + key)
+        for key in ("network_enabled", "nested_virtualization"):
+            require(type(item.get(key, False)) is bool, "invalid snapshot " + key)
+        require(not item.get("nested_virtualization") or nested, "snapshot requires nested-virtualization")
+        if "warmup_cmd" in item:
+            cmd = item["warmup_cmd"]
+            require(isinstance(cmd, list) and cmd and all(isinstance(arg, str) and "\0" not in arg for arg in cmd)
+                    and cmd[0].strip(), "invalid snapshot warmup_cmd")
+    return json.dumps(settings, separators=(",", ":"), allow_nan=False)
+
+
+def runner_environment(profile):
+    values = profile.get("runner_env", {})
+    require(isinstance(values, dict) and values.keys() <= RUNNER_FLAGS.keys() | {SNAPSHOTS},
+            "invalid native runner_env keys")
+    nested = "nested-virtualization" in profile["capabilities"]
+    result = {}
+    for key, value in values.items():
+        require(isinstance(value, str) and value.isprintable(), "expected single-line runner_env strings")
+        if key == SNAPSHOTS:
+            result[key] = snapshot_settings(value, nested)
+            require(len(result[key]) <= 65536, "oversized snapshot configuration")
+            result["BOXLITE_NATIVE_KERNEL_PATH"] = ARTIFACTS["kernel"]
+        else:
+            require(value in RUNNER_FLAGS[key], "invalid native Runner flag")
+            require(key != "BOXLITE_EXPERIMENTAL" or nested, "missing nested-virtualization capability")
+            result[key] = value
+    return result
+
+
+def environment_file(env):
+    # systemd strips unescaped quotes and backslashes in EnvironmentFile.
+    lines = []
+    for key, value in env.items():
+        if key == SNAPSHOTS:
+            value = '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        lines.append(f"{key}={value}\n")
+    return "".join(lines)
+
+
 def validate_profile(profile):
-    optional = RUNNER_TUNING.intersection(profile) if isinstance(profile, dict) else set()
+    optional = (RUNNER_TUNING | {"runner_env"}).intersection(profile) if isinstance(profile, dict) else set()
     if isinstance(profile, dict) and "trust_pub_sha256" in profile:
         optional.add("trust_pub_sha256")
         pin = profile["trust_pub_sha256"]
@@ -89,6 +162,7 @@ def validate_profile(profile):
     require(isinstance(caps, list) and caps and all(
         isinstance(c, str) and re.fullmatch(r"[a-z][a-z0-9_.-]{0,62}", c) for c in caps)
         and len(set(caps)) == len(caps), "invalid native capabilities")
+    runner_environment(profile)
     for name in ("results", "events"):
         fields(profile[name], {"items", "bytes", "age_seconds"})
         require(all(type(v) is int and 0 < v < 1 << 53 for v in profile[name].values()),
@@ -362,8 +436,9 @@ def machine(read, profile):
                   listen=f"{ip}:{profile['listen_port']}")
     config.update({k: profile[k] for k in ("capabilities", "results", "events", "queue")})
     config.update({k: profile[k] for k in RUNNER_TUNING.intersection(profile)})
-    return config, dict(BOXLITE_RUNTIME_DIR=f"{ROOT / 'runtime'}:{HOST_TOOLS}", VMM_KERNEL=ARTIFACTS["kernel"],
-                        RUNNER_REDIS_URL=envoy, CP_OTLP_URL=otlp)
+    env_vars = dict(BOXLITE_RUNTIME_DIR=f"{ROOT / 'runtime'}:{HOST_TOOLS}", VMM_KERNEL=ARTIFACTS["kernel"],
+                    RUNNER_REDIS_URL=envoy, CP_OTLP_URL=otlp)
+    return config, env_vars | runner_environment(profile)
 
 
 def rpc_directory():
@@ -772,7 +847,7 @@ def configure(read=metadata):
     require(not RUN.is_symlink() and RUN.stat().st_uid == ROOT_UID and RUN.stat().st_mode & 0o077 == 0,
             "insecure runtime directory")
     config["disk_identity"] = disk_id or bind_disk(config["runner_id"])
-    for name, body in (("runner.json", json.dumps(config)), ("runner.env", "".join(f"{k}={v}\n" for k, v in env.items()))):
+    for name, body in (("runner.json", json.dumps(config)), ("runner.env", environment_file(env))):
         with tempfile.TemporaryDirectory(dir=RUN) as work:
             tmp = Path(work) / name
             synced_create(tmp, body.encode("ascii"))

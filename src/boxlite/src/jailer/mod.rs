@@ -111,6 +111,224 @@ pub(crate) fn reap_box(_box_id: &crate::runtime::id::BoxID) -> bool {
     false
 }
 
+/// Reap any OS processes still belonging to a box's sandbox, propagating
+/// unexpected `cgroup.kill` write failures.
+///
+/// Returns `Ok(true)` when the kill file was written, `Ok(false)` when no
+/// cgroup exists, `cgroup.kill` is unsupported on this host, or the platform
+/// has no host-side sandbox process tree to reap, and `Err(e)` when writing
+/// `cgroup.kill` fails for any other reason (for example `EACCES`, `EPERM`,
+/// `EIO`, `EROFS`, or `EISDIR`).
+#[cfg(target_os = "linux")]
+pub(crate) fn try_reap_box(box_id: &crate::runtime::id::BoxID) -> std::io::Result<bool> {
+    cgroup::try_kill_cgroup(box_id)
+}
+
+/// See the Linux variant. No host-side sandbox process tree to reap here.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn try_reap_box(_box_id: &crate::runtime::id::BoxID) -> std::io::Result<bool> {
+    Ok(false)
+}
+
+pub(super) const JAILED_RESTORE_UNSUPPORTED: &str =
+    "jailed checkpoint restore requires Linux cgroup v2";
+
+/// Verify that a jailed checkpoint restore can safely launch for `box_id`.
+///
+/// Requires Linux cgroup v2 and an absent or empty per-box `cgroup.procs` so
+/// no prior sandbox process tree can share the box cgroup.
+#[cfg(target_os = "linux")]
+pub(crate) fn verify_jailed_restore_ready(box_id: &crate::runtime::id::BoxID) -> BoxliteResult<()> {
+    cgroup::verify_box_cgroup_empty(box_id)
+}
+
+/// See the Linux variant. Jailed checkpoint restore is unsupported here.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn verify_jailed_restore_ready(
+    _box_id: &crate::runtime::id::BoxID,
+) -> BoxliteResult<()> {
+    Err(boxlite_shared::errors::BoxliteError::Unsupported(
+        JAILED_RESTORE_UNSUPPORTED.into(),
+    ))
+}
+
+/// Reap a box's cgroup process tree and wait up to `timeout` for `cgroup.procs`
+/// to drain empty.
+#[cfg(target_os = "linux")]
+pub(crate) async fn reap_box_and_verify_empty(
+    box_id: &crate::runtime::id::BoxID,
+    timeout: std::time::Duration,
+) -> BoxliteResult<()> {
+    reap_box(box_id);
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match cgroup::verify_box_cgroup_empty(box_id) {
+            Ok(()) => return Ok(()),
+            Err(err @ boxlite_shared::errors::BoxliteError::InvalidState(_)) => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(err);
+                }
+                tokio::time::sleep(remaining.min(std::time::Duration::from_millis(10))).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// See the Linux variant. Jailed checkpoint restore is unsupported here.
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub(crate) async fn reap_box_and_verify_empty(
+    _box_id: &crate::runtime::id::BoxID,
+    _timeout: std::time::Duration,
+) -> BoxliteResult<()> {
+    Err(boxlite_shared::errors::BoxliteError::Unsupported(
+        JAILED_RESTORE_UNSUPPORTED.into(),
+    ))
+}
+
+#[cfg(any(target_os = "linux", test))]
+async fn reap_box_and_verify_empty_dispatch<F, Fut, R>(
+    cgroup_v2_available: bool,
+    box_id: &crate::runtime::id::BoxID,
+    verify_empty: F,
+    reap_only: R,
+) -> BoxliteResult<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = BoxliteResult<()>>,
+    R: FnOnce(),
+{
+    if cgroup_v2_available {
+        verify_empty().await
+    } else {
+        tracing::warn!(
+            box_id = %box_id,
+            "cgroup v2 is unavailable; falling back to best-effort reap during stop"
+        );
+        reap_only();
+        Ok(())
+    }
+}
+
+/// Reap a box's sandbox process tree and verify `cgroup.procs` drains empty
+/// when Linux cgroup v2 is available; otherwise fall back to best-effort reap
+/// so stopping a paused jailed box does not deadlock on `Unsupported`.
+#[cfg(target_os = "linux")]
+pub(crate) async fn reap_box_and_verify_empty_if_available(
+    box_id: &crate::runtime::id::BoxID,
+    timeout: std::time::Duration,
+) -> BoxliteResult<()> {
+    reap_box_and_verify_empty_dispatch(
+        cgroup::is_cgroup_v2_available(),
+        box_id,
+        || reap_box_and_verify_empty(box_id, timeout),
+        || {
+            reap_box(box_id);
+        },
+    )
+    .await
+}
+
+/// See the Linux variant. No Linux cgroup v2 exists here, so fall back to best-effort reap.
+#[cfg(not(target_os = "linux"))]
+pub(crate) async fn reap_box_and_verify_empty_if_available(
+    box_id: &crate::runtime::id::BoxID,
+    _timeout: std::time::Duration,
+) -> BoxliteResult<()> {
+    reap_box(box_id);
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn reap_box_and_verify_empty_sync_dispatch<F, R>(
+    cgroup_v2_available: bool,
+    box_id: &crate::runtime::id::BoxID,
+    verify_empty: F,
+    reap_only: R,
+) -> BoxliteResult<()>
+where
+    F: FnOnce() -> BoxliteResult<()>,
+    R: FnOnce(),
+{
+    if cgroup_v2_available {
+        verify_empty()
+    } else {
+        tracing::warn!(
+            box_id = %box_id,
+            "cgroup v2 is unavailable; falling back to best-effort reap during sync cleanup"
+        );
+        reap_only();
+        Ok(())
+    }
+}
+
+/// Synchronously reap a box's sandbox process tree and verify `cgroup.procs`
+/// drains empty within `timeout` when Linux cgroup v2 is available; otherwise
+/// fall back to best-effort reap.
+#[cfg(target_os = "linux")]
+pub(crate) fn reap_box_and_verify_empty_sync_if_available(
+    box_id: &crate::runtime::id::BoxID,
+    timeout: std::time::Duration,
+) -> BoxliteResult<()> {
+    reap_box_and_verify_empty_sync_dispatch(
+        cgroup::is_cgroup_v2_available(),
+        box_id,
+        || {
+            reap_box(box_id);
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                match cgroup::verify_box_cgroup_empty(box_id) {
+                    Ok(()) => return Ok(()),
+                    Err(err @ boxlite_shared::errors::BoxliteError::InvalidState(_)) => {
+                        let remaining =
+                            deadline.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() {
+                            return Err(err);
+                        }
+                        std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        },
+        || {
+            reap_box(box_id);
+        },
+    )
+}
+
+/// See the Linux variant. No Linux cgroup v2 exists here, so fall back to best-effort reap.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn reap_box_and_verify_empty_sync_if_available(
+    box_id: &crate::runtime::id::BoxID,
+    _timeout: std::time::Duration,
+) -> BoxliteResult<()> {
+    reap_box(box_id);
+    Ok(())
+}
+
+/// Verify a jailed box's cgroup has no live processes when Linux cgroup v2 is
+/// available. Returns `Ok(())` on non-Linux hosts or when cgroup v2 is absent.
+#[cfg(target_os = "linux")]
+pub(crate) fn verify_jailed_cgroup_empty_if_available(
+    box_id: &crate::runtime::id::BoxID,
+) -> BoxliteResult<()> {
+    if !cgroup::is_cgroup_v2_available() {
+        return Ok(());
+    }
+    cgroup::verify_box_cgroup_empty(box_id)
+}
+
+/// See the Linux variant. No Linux cgroup v2 exists here.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn verify_jailed_cgroup_empty_if_available(
+    _box_id: &crate::runtime::id::BoxID,
+) -> BoxliteResult<()> {
+    Ok(())
+}
+
 // Volume specification (convenience re-export)
 pub use crate::runtime::options::VolumeSpec;
 use crate::runtime::options::{MountSpec, MountType};
@@ -536,12 +754,28 @@ impl<S: Sandbox> Jail for Jailer<S> {
     }
 
     fn try_command(&self, binary: &Path, args: &[String]) -> BoxliteResult<Command> {
+        self.try_command_with_cgroup(binary, args, false)
+    }
+}
+
+impl<S: Sandbox> Jailer<S> {
+    pub(crate) fn try_command_with_cgroup(
+        &self,
+        binary: &Path,
+        args: &[String],
+        require_cgroup: bool,
+    ) -> BoxliteResult<Command> {
         let (ctx, mut cmd) = self.prepare_base_command(binary, args)?;
 
         if self.security.jailer_enabled && self.sandbox.is_available() {
             tracing::info!(sandbox = self.sandbox.name(), "Applying sandbox isolation");
-            self.sandbox.apply(&ctx, &mut cmd);
+            self.sandbox.try_apply(&ctx, &mut cmd, require_cgroup)?;
         } else if self.security.jailer_enabled {
+            if require_cgroup {
+                return Err(boxlite_shared::errors::BoxliteError::Unsupported(
+                    "jailed checkpoint restore requires an available Linux sandbox".into(),
+                ));
+            }
             tracing::warn!("Sandbox not available, falling back to direct command");
         } else {
             tracing::info!("Jailer disabled, running shim without sandbox isolation");
@@ -550,7 +784,7 @@ impl<S: Sandbox> Jail for Jailer<S> {
         // Pre-exec hook: PID file, FD preservation, FD cleanup, rlimits. The
         // PID file goes first on purpose — see `pre_exec`'s module docs.
         // Sandbox-specific pre_exec hooks (cgroup, Landlock) are already added
-        // by sandbox.apply() above — Command supports multiple pre_exec closures.
+        // by sandbox.try_apply() above — Command supports multiple pre_exec closures.
         let resource_limits = self.security.resource_limits.clone();
         let pid_writer = self.pid_file_writer();
         pre_exec::add_pre_exec_hook(
@@ -562,9 +796,6 @@ impl<S: Sandbox> Jail for Jailer<S> {
         );
         Ok(cmd)
     }
-}
-
-impl<S: Sandbox> Jailer<S> {
     fn prepare_base_command(
         &self,
         binary: &Path,
@@ -686,6 +917,34 @@ impl<S: Sandbox> Jailer<S> {
 /// current process environment. `cmd.env_clear()` is not supported because
 /// `std::process::Command` does not expose whether the environment was cleared
 /// (matching current `Jailer` / `BwrapSandbox` behavior).
+#[cfg(any(test, target_os = "linux"))]
+fn resolve_spawn_cgroup_dir(
+    box_id: &str,
+    jailer_enabled: bool,
+    sandbox_available: bool,
+    cgroup_dir: Option<PathBuf>,
+    require_cgroup: bool,
+) -> BoxliteResult<Option<PathBuf>> {
+    if !jailer_enabled {
+        return Ok(None);
+    }
+    if !sandbox_available {
+        if require_cgroup {
+            return Err(boxlite_shared::errors::BoxliteError::Unsupported(
+                "jailed checkpoint restore requires an available Linux sandbox".into(),
+            ));
+        }
+        tracing::warn!("Sandbox not available, falling back to direct command");
+        return Ok(None);
+    }
+    if require_cgroup && cgroup_dir.is_none() {
+        return Err(boxlite_shared::errors::BoxliteError::Engine(format!(
+            "jailed checkpoint restore requires cgroup v2 directory for box {box_id}"
+        )));
+    }
+    Ok(cgroup_dir)
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) struct LinuxSpawnPlan {
     pub cmd: Command,
@@ -694,42 +953,55 @@ pub(crate) struct LinuxSpawnPlan {
     pub preserved_fds: Vec<(std::os::fd::RawFd, std::os::fd::RawFd)>,
     pub detach: bool,
     pub cgroup_dir: Option<PathBuf>,
+    pub require_cgroup: bool,
 }
 
 #[cfg(target_os = "linux")]
 impl Jailer<PlatformSandbox> {
-    pub(crate) async fn prepare_async(&self) -> BoxliteResult<()> {
+    pub(crate) async fn prepare_async(&self, require_cgroup: bool) -> BoxliteResult<()> {
         if !self.security.jailer_enabled {
             return Ok(());
         }
+        if require_cgroup && !self.sandbox.is_available() {
+            return Err(boxlite_shared::errors::BoxliteError::Unsupported(
+                "jailed checkpoint restore requires an available Linux sandbox".into(),
+            ));
+        }
         self.prepare_sockets()?;
-        self.sandbox.setup_async(&self.setup_context()).await
+        self.sandbox
+            .setup_async(&self.setup_context(), require_cgroup)
+            .await
     }
 
     pub(crate) fn build_linux_spawn_plan(
         &self,
         binary: &Path,
         args: &[String],
+        require_cgroup: bool,
     ) -> BoxliteResult<Option<LinuxSpawnPlan>> {
         if !self.sandbox.is_bwrap_only() {
             return Ok(None);
         }
 
         let (ctx, mut cmd) = self.prepare_base_command(binary, args)?;
-
-        let cgroup_dir = if self.security.jailer_enabled {
-            if self.sandbox.is_available() {
-                tracing::info!(sandbox = self.sandbox.name(), "Applying sandbox isolation");
-                self.sandbox.wrap_bwrap_command(&ctx, &mut cmd);
-                cgroup::is_cgroup_v2_available().then(|| cgroup::cgroup_path(&self.box_id))
-            } else {
-                tracing::warn!("Sandbox not available, falling back to direct command");
-                None
-            }
+        let sandbox_available = self.sandbox.is_available();
+        let candidate_cgroup = if self.security.jailer_enabled && sandbox_available {
+            tracing::info!(sandbox = self.sandbox.name(), "Applying sandbox isolation");
+            self.sandbox.wrap_bwrap_command(&ctx, &mut cmd);
+            cgroup::is_cgroup_v2_available().then(|| cgroup::cgroup_path(&self.box_id))
         } else {
-            tracing::info!("Jailer disabled, running shim without sandbox isolation");
+            if !self.security.jailer_enabled {
+                tracing::info!("Jailer disabled, running shim without sandbox isolation");
+            }
             None
         };
+        let cgroup_dir = resolve_spawn_cgroup_dir(
+            &self.box_id,
+            self.security.jailer_enabled,
+            sandbox_available,
+            candidate_cgroup,
+            require_cgroup,
+        )?;
 
         Ok(Some(LinuxSpawnPlan {
             cmd,
@@ -738,13 +1010,19 @@ impl Jailer<PlatformSandbox> {
             preserved_fds: self.preserved_fds.clone(),
             detach: self.detach,
             cgroup_dir,
+            require_cgroup,
         }))
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 impl Jailer<PlatformSandbox> {
-    pub(crate) async fn prepare_async(&self) -> BoxliteResult<()> {
+    pub(crate) async fn prepare_async(&self, require_cgroup: bool) -> BoxliteResult<()> {
+        if require_cgroup && self.security.jailer_enabled {
+            return Err(boxlite_shared::errors::BoxliteError::Unsupported(
+                JAILED_RESTORE_UNSUPPORTED.into(),
+            ));
+        }
         self.prepare()
     }
 }
@@ -831,7 +1109,7 @@ impl<S: Sandbox> Jailer<S> {
                     .map(|name| sockets.real_dir().join(name));
                 std::iter::once(binding).chain(real)
             };
-            let mut bind = vec![sockets.box_sock()];
+            let mut bind = vec![sockets.box_sock(), sockets.vmm_sock()];
             let mut connect = vec![sockets.ready_sock()];
             if self.network_backend_enabled {
                 bind.extend([
@@ -1774,6 +2052,8 @@ mod tests {
                 "net.sock",
                 "net.sock-krun.sock",
                 "net.sock-krun.sock",
+                "vmm.sock",
+                "vmm.sock",
             ]
         );
         assert_eq!(
@@ -1853,7 +2133,7 @@ mod tests {
 
         assert_eq!(
             socket_names(&ctx.unix_sockets.bind),
-            ["box.sock", "box.sock"]
+            ["box.sock", "box.sock", "vmm.sock", "vmm.sock"]
         );
         assert_eq!(
             socket_names(&ctx.unix_sockets.connect),
@@ -2035,6 +2315,371 @@ mod tests {
         assert!(
             !marker.exists(),
             "fail-closed command must not execute the target binary"
+        );
+    }
+
+    #[test]
+    fn x86_64_seccomp_vmm_profiles_allow_checkpoint_and_socket_syscalls() {
+        let profiles = [
+            (
+                "x86_64-unknown-linux-gnu.json",
+                include_str!("../../resources/seccomp/x86_64-unknown-linux-gnu.json"),
+            ),
+            (
+                "x86_64-unknown-linux-musl.json",
+                include_str!("../../resources/seccomp/x86_64-unknown-linux-musl.json"),
+            ),
+        ];
+        let required = [
+            "fchmodat",
+            "renameat2",
+            "rmdir",
+            "ftruncate",
+            "lseek",
+            "pread64",
+            "pwrite64",
+            "fsync",
+            "bind",
+            "listen",
+            "accept4",
+            "mmap",
+            "madvise",
+            "unlinkat",
+        ];
+
+        for (name, raw) in profiles {
+            let doc: serde_json::Value =
+                serde_json::from_str(raw).unwrap_or_else(|e| panic!("{name}: invalid json: {e}"));
+            let filter = doc["vmm"]["filter"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{name}: missing vmm.filter array"));
+
+            for syscall in required {
+                assert!(
+                    filter.iter().any(|entry| entry["syscall"] == syscall),
+                    "{name}: vmm.filter missing required syscall {syscall}"
+                );
+            }
+
+            assert!(
+                !filter.iter().any(|entry| entry["syscall"] == "faccessat"),
+                "{name}: vmm.filter must not allow unconstrained faccessat"
+            );
+
+            let faccessat2_rules: Vec<_> = filter
+                .iter()
+                .filter(|entry| entry["syscall"] == "faccessat2")
+                .collect();
+            assert!(
+                !faccessat2_rules.is_empty(),
+                "{name}: vmm.filter missing AT_EACCESS-bounded faccessat2 rule"
+            );
+            for rule in faccessat2_rules {
+                let args = rule["args"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{name}: faccessat2 rule must retain args bounds"));
+                for condition in [
+                    serde_json::json!({"index": 3, "type": "dword", "op": "eq", "val": 512}),
+                    serde_json::json!({"index": 2, "type": "dword", "op": "le", "val": 7}),
+                ] {
+                    assert!(
+                        args.contains(&condition),
+                        "{name}: faccessat2 rule missing bound {condition}: {rule}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_try_reap_box_absent_returns_ok_false() {
+        let box_id =
+            crate::runtime::id::BoxID::parse("nonexistentbox000000000000").expect("valid box id");
+        assert!(
+            !try_reap_box(&box_id).expect("absent box must return Ok(false)"),
+            "try_reap_box must return Ok(false) when no box cgroup exists"
+        );
+    }
+
+    #[test]
+    fn test_resolve_spawn_cgroup_dir_enforces_require_cgroup() {
+        let path = PathBuf::from("/sys/fs/cgroup/boxlite/test-box");
+
+        assert_eq!(
+            resolve_spawn_cgroup_dir("test-box", false, false, None, true).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_spawn_cgroup_dir("test-box", true, false, None, false).unwrap(),
+            None
+        );
+        assert!(matches!(
+            resolve_spawn_cgroup_dir("test-box", true, false, None, true),
+            Err(boxlite_shared::errors::BoxliteError::Unsupported(_))
+        ));
+        assert_eq!(
+            resolve_spawn_cgroup_dir("test-box", true, true, None, false).unwrap(),
+            None
+        );
+        assert!(matches!(
+            resolve_spawn_cgroup_dir("test-box", true, true, None, true),
+            Err(boxlite_shared::errors::BoxliteError::Engine(_))
+        ));
+        assert_eq!(
+            resolve_spawn_cgroup_dir("test-box", true, true, Some(path.clone()), true).unwrap(),
+            Some(path)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reap_box_and_verify_empty_dispatch_behavior() {
+        let box_id =
+            crate::runtime::id::BoxID::parse("nonexistentbox000000000000").expect("valid box id");
+
+        let mut reaped = false;
+        let err = reap_box_and_verify_empty_dispatch(
+            true,
+            &box_id,
+            || async {
+                Err(boxlite_shared::errors::BoxliteError::InvalidState(
+                    "cgroup still busy".into(),
+                ))
+            },
+            || reaped = true,
+        )
+        .await
+        .expect_err("available cgroup v2 must keep InvalidState fail-closed");
+        assert!(matches!(
+            err,
+            boxlite_shared::errors::BoxliteError::InvalidState(_)
+        ));
+        assert!(!reaped);
+
+        let mut reaped = false;
+        let err = reap_box_and_verify_empty_dispatch(
+            true,
+            &box_id,
+            || async {
+                Err(boxlite_shared::errors::BoxliteError::Engine(
+                    "cgroup unreadable".into(),
+                ))
+            },
+            || reaped = true,
+        )
+        .await
+        .expect_err("available cgroup v2 must keep Engine fail-closed");
+        assert!(matches!(
+            err,
+            boxlite_shared::errors::BoxliteError::Engine(_)
+        ));
+        assert!(!reaped);
+
+        let mut verify_called = false;
+        let mut reaped = false;
+        reap_box_and_verify_empty_dispatch(
+            false,
+            &box_id,
+            || {
+                verify_called = true;
+                async {
+                    Err(boxlite_shared::errors::BoxliteError::Unsupported(
+                        JAILED_RESTORE_UNSUPPORTED.into(),
+                    ))
+                }
+            },
+            || reaped = true,
+        )
+        .await
+        .expect("unavailable cgroup v2 must fall back to best-effort reap");
+        assert!(!verify_called);
+        assert!(reaped);
+    }
+
+    #[test]
+    fn test_reap_box_and_verify_empty_sync_dispatch_behavior() {
+        let box_id =
+            crate::runtime::id::BoxID::parse("nonexistentbox000000000000").expect("valid box id");
+
+        let mut reaped = false;
+        let err = reap_box_and_verify_empty_sync_dispatch(
+            true,
+            &box_id,
+            || {
+                Err(boxlite_shared::errors::BoxliteError::InvalidState(
+                    "cgroup still busy".into(),
+                ))
+            },
+            || reaped = true,
+        )
+        .expect_err("available cgroup v2 must keep InvalidState fail-closed");
+        assert!(matches!(
+            err,
+            boxlite_shared::errors::BoxliteError::InvalidState(_)
+        ));
+        assert!(!reaped);
+
+        let mut reaped = false;
+        let err = reap_box_and_verify_empty_sync_dispatch(
+            true,
+            &box_id,
+            || {
+                Err(boxlite_shared::errors::BoxliteError::Engine(
+                    "cgroup unreadable".into(),
+                ))
+            },
+            || reaped = true,
+        )
+        .expect_err("available cgroup v2 must keep Engine fail-closed");
+        assert!(matches!(
+            err,
+            boxlite_shared::errors::BoxliteError::Engine(_)
+        ));
+        assert!(!reaped);
+
+        let mut verify_called = false;
+        let mut reaped = false;
+        reap_box_and_verify_empty_sync_dispatch(
+            false,
+            &box_id,
+            || {
+                verify_called = true;
+                Err(boxlite_shared::errors::BoxliteError::Unsupported(
+                    JAILED_RESTORE_UNSUPPORTED.into(),
+                ))
+            },
+            || reaped = true,
+        )
+        .expect("unavailable cgroup v2 must fall back to best-effort reap");
+        assert!(!verify_called);
+        assert!(reaped);
+    }
+
+    #[test]
+    fn app_snapshot_restore_isolates_jailer_ro_paths_from_other_templates() {
+        use crate::litebox::archive::{MEMORY_FILENAME, STATE_FILENAME};
+        use crate::litebox::init::tasks::snapshot_template::{
+            TEMPLATE_ROOTS_DIR, publish_app_template, validate_app_template_dir,
+        };
+        use crate::vmm::checkpoint::checkpoint_capture_dir;
+
+        fn write_qcow2(path: &Path, backing_path: &str) {
+            let mut buf = vec![0u8; 1024];
+            buf[0..4].copy_from_slice(&0x514649fbu32.to_be_bytes());
+            buf[4..8].copy_from_slice(&3u32.to_be_bytes());
+            let backing_bytes = backing_path.as_bytes();
+            let backing_offset: u64 = 512;
+            let backing_size = backing_bytes.len() as u32;
+            buf[8..16].copy_from_slice(&backing_offset.to_be_bytes());
+            buf[16..20].copy_from_slice(&backing_size.to_be_bytes());
+            buf[backing_offset as usize..backing_offset as usize + backing_bytes.len()]
+                .copy_from_slice(backing_bytes);
+            std::fs::write(path, &buf).unwrap();
+        }
+
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let template_root = temp.path().join("app-snapshots");
+        let base_dir = temp.path().join("base-images");
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let base_disk = base_dir.join("base.ext4");
+        std::fs::write(&base_disk, b"shared-base-disk").unwrap();
+
+        let publish_one = |key: &str, suffix: &str| {
+            let box_tmp = temp.path().join(format!("box-tmp-{suffix}"));
+            let capture_dir = checkpoint_capture_dir(&box_tmp);
+            std::fs::create_dir_all(&capture_dir).unwrap();
+            std::fs::write(
+                capture_dir.join(STATE_FILENAME),
+                format!("state-{suffix}").as_bytes(),
+            )
+            .unwrap();
+            std::fs::write(
+                capture_dir.join(MEMORY_FILENAME),
+                format!("memory-{suffix}").as_bytes(),
+            )
+            .unwrap();
+            let root_staging = temp.path().join(format!("root-staging-{suffix}.qcow2"));
+            write_qcow2(&root_staging, &base_disk.to_string_lossy());
+            let cid = format!("{suffix}{}", "0".repeat(64 - suffix.len()));
+            publish_app_template(
+                &template_root,
+                key,
+                &box_tmp,
+                &root_staging,
+                &cid,
+                None,
+                &base_disk,
+            )
+            .unwrap()
+        };
+
+        let key_a = "app-v1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let key_b = "app-v1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        publish_one(key_a, "aa");
+        let meta_b = publish_one(key_b, "bb");
+
+        let validated_a = validate_app_template_dir(
+            &template_root,
+            &template_root.join(key_a),
+            key_a,
+            &base_disk,
+        )
+        .expect("template A must validate");
+        let gen_a_dir = validated_a.meta.generation_path(&template_root);
+        let gen_a_root = validated_a.meta.root_qcow2_path(&template_root);
+        let gen_b_dir = meta_b.generation_path(&template_root);
+        let roots_dir = template_root.join(TEMPLATE_ROOTS_DIR);
+
+        assert_eq!(
+            validated_a.checkpoint_files.state_path.parent(),
+            Some(gen_a_dir.as_path())
+        );
+        assert_eq!(
+            validated_a.checkpoint_files.memory_path.parent(),
+            Some(gen_a_dir.as_path())
+        );
+
+        let box_id = crate::runtime::id::BoxIDMint::mint();
+        let box_layout = BoxFilesystemLayout::new(
+            temp.path().join(box_id.as_str()),
+            crate::runtime::layout::FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        struct SocketSymlinkCleanup<'a>(&'a BoxFilesystemLayout);
+        impl Drop for SocketSymlinkCleanup<'_> {
+            fn drop(&mut self) {
+                self.0.sockets().remove();
+            }
+        }
+        let _socket_cleanup = SocketSymlinkCleanup(&box_layout);
+        box_layout.prepare().unwrap();
+        write_qcow2(&box_layout.disk_path(), &gen_a_root.to_string_lossy());
+
+        let access = build_path_access(&box_layout, &[], &[]).unwrap();
+        let ro_paths: Vec<&Path> = access
+            .iter()
+            .filter(|entry| !entry.writable)
+            .map(|entry| entry.path.as_path())
+            .collect();
+
+        assert!(
+            ro_paths.contains(&gen_a_dir.as_path()),
+            "template A gen dir must be granted RO: {ro_paths:?}"
+        );
+        assert!(
+            ro_paths.contains(&gen_a_root.as_path()),
+            "template A root.qcow2 must be granted RO: {ro_paths:?}"
+        );
+        assert!(
+            !ro_paths.contains(&roots_dir.as_path()),
+            "shared roots/ directory must NOT be granted RO: {ro_paths:?}"
+        );
+        assert!(
+            !ro_paths.contains(&template_root.as_path()),
+            "shared template_root must NOT be granted RO: {ro_paths:?}"
+        );
+        assert!(
+            ro_paths.iter().all(|path| !path.starts_with(&gen_b_dir)),
+            "template B artifacts must NOT be exposed to template A: {ro_paths:?}"
         );
     }
 }

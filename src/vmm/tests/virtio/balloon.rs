@@ -18,6 +18,15 @@ use crate::{
     },
 };
 
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::duplicate_mod,
+    reason = "Share smaps parser without exposing private production test modules."
+)]
+#[allow(dead_code)]
+#[path = "../memory/smaps.rs"]
+mod smaps;
+
 const DATA: u64 = 0x10_0000;
 const RAM_LEN: usize = 0x40_0000;
 const SIZE: u16 = 8;
@@ -1135,4 +1144,143 @@ fn snapshot_round_trips_without_reporting_feature_and_unready_q2() {
     assert_eq!(u32::from_le_bytes(actual), 42);
     // q2 is unready when REPORTING was not negotiated; kicks on q2 are ignored.
     b2.on_event(DeviceEvent::QueueKick(2)).unwrap();
+}
+
+#[test]
+fn balloon_reporting_reclaims_private_file_backed_cow_pages() {
+    use std::{
+        fs::{self, File},
+        io::{Read, Seek, SeekFrom, Write},
+        os::unix::fs::PermissionsExt as _,
+    };
+
+    const REPORT_PAGES: usize = 4;
+
+    let page = host_page_size().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let backing_path = dir.path().join("snapshot.memory");
+    let mut backing = vec![0x3cu8; RAM_LEN];
+    // Keep the virtqueue rings zeroed while data pages hold a nonzero pattern.
+    backing[0..DATA as usize].fill(0);
+    {
+        let mut file = File::create(&backing_path).unwrap();
+        file.write_all(&backing).unwrap();
+        file.sync_all().unwrap();
+    }
+    fs::set_permissions(&backing_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+    for policy in [ReclaimPolicy::Immediate, ReclaimPolicy::Lazy] {
+        let backing_file = File::open(&backing_path).unwrap();
+        #[cfg(target_os = "linux")]
+        let tmpfs = smaps::is_tmpfs(&backing_file);
+        let ram = crate::memory::GuestRam::from_file(&[(GuestAddress(0), RAM_LEN)], backing_file)
+            .unwrap();
+        let mem = Arc::clone(ram.boot_memory());
+        let (mut balloon, interrupt) = activated_with(&mem, policy);
+
+        // Submit the descriptor metadata before measuring so queue pages are
+        // separated from the COW data pages reclaimed by reporting.
+        write_desc(&mem, 2, 0, DATA, (REPORT_PAGES * page) as u32, WRITE, 0);
+        submit(&mem, 2, 0);
+        #[cfg(target_os = "linux")]
+        let (host_start, region_size, queue_baseline) = {
+            let region = ram.regions().next().unwrap();
+            let host_start = region.host_addr.as_ptr() as usize;
+            // Fault in the used-ring page before measuring so QueueKick(2) does
+            // not introduce an unrelated COW page while reclaiming DATA.
+            mem.write_obj(0u16, GuestAddress(used(2) + 2)).unwrap();
+            (
+                host_start,
+                region.size,
+                smaps::read_smaps_entry(host_start, region.size),
+            )
+        };
+
+        // Dirty COW pages at DATA and trigger free-page reporting on queue 2.
+        touch(&mem, DATA, REPORT_PAGES);
+        assert_eq!(mem.read_obj::<u8>(GuestAddress(DATA)).unwrap(), 0x5a);
+        #[cfg(target_os = "linux")]
+        let before_reclaim = {
+            let entry = smaps::read_smaps_entry(host_start, region_size);
+            let report_kb = REPORT_PAGES * (page / 1024);
+            assert!(
+                entry.private_dirty_kb > 0,
+                "expected Private_Dirty > 0 after COW write for {policy:?}: {entry:?}"
+            );
+            assert_eq!(
+                entry.anonymous_kb,
+                queue_baseline.anonymous_kb + report_kb,
+                "expected Anonymous to grow by {report_kb} kB for {policy:?}: baseline={queue_baseline:?} before={entry:?}"
+            );
+            if !tmpfs {
+                assert_eq!(
+                    entry.private_dirty_kb,
+                    queue_baseline.private_dirty_kb + report_kb,
+                    "expected Private_Dirty to grow by {report_kb} kB for {policy:?}"
+                );
+            }
+            entry
+        };
+
+        balloon.on_event(DeviceEvent::QueueKick(2)).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let after_reclaim = smaps::read_smaps_entry(host_start, region_size);
+            let report_kb = REPORT_PAGES * (page / 1024);
+            // Only the virtqueue ring pages remain COW-allocated in this single guest RAM VMA.
+            assert_eq!(
+                after_reclaim.anonymous_kb, queue_baseline.anonymous_kb,
+                "expected reported COW anonymous pages reclaimed for {policy:?}: baseline={queue_baseline:?} after={after_reclaim:?}"
+            );
+            if tmpfs {
+                assert!(
+                    before_reclaim.private_dirty_kb >= report_kb
+                        && after_reclaim.private_dirty_kb
+                            <= before_reclaim.private_dirty_kb - report_kb,
+                    "expected Private_Dirty to drop by at least {report_kb} kB on tmpfs for {policy:?}: before={before_reclaim:?} after={after_reclaim:?}"
+                );
+            } else {
+                assert_eq!(
+                    after_reclaim.private_dirty_kb, queue_baseline.private_dirty_kb,
+                    "expected reported COW pages reclaimed for {policy:?}: before={before_reclaim:?} after={after_reclaim:?}"
+                );
+            }
+            assert!(
+                after_reclaim.rss_kb < before_reclaim.rss_kb,
+                "expected Rss to drop after reporting for {policy:?}: before={before_reclaim:?} after={after_reclaim:?}"
+            );
+            assert_eq!(
+                before_reclaim.rss_kb - after_reclaim.rss_kb,
+                report_kb,
+                "expected Rss to drop by {report_kb} kB for {policy:?}: before={before_reclaim:?} after={after_reclaim:?}"
+            );
+        }
+
+        assert_eq!(read_u16(&mem, used(2) + 2), 1);
+        assert_eq!(interrupt.raised.load(Ordering::SeqCst), 1);
+        assert_eq!(interrupt.device_status() & crate::virtio::NEEDS_RESET, 0);
+
+        #[cfg(target_os = "linux")]
+        for index in 0..REPORT_PAGES {
+            assert_eq!(
+                mem.read_obj::<u8>(GuestAddress(DATA + (index * page) as u64))
+                    .unwrap(),
+                0x3c,
+                "reporting discards COW page {index} back to read-only backing file for {policy:?}"
+            );
+        }
+
+        // Subsequent guest writes to the reported page still succeed cleanly.
+        mem.write_obj(0x91u8, GuestAddress(DATA)).unwrap();
+        assert_eq!(mem.read_obj::<u8>(GuestAddress(DATA)).unwrap(), 0x91);
+    }
+
+    // Backing file on disk remains unmodified across the reported range.
+    let mut file = File::open(&backing_path).unwrap();
+    file.seek(SeekFrom::Start(DATA)).unwrap();
+    let mut bytes = vec![0u8; REPORT_PAGES * page];
+    file.read_exact(&mut bytes).unwrap();
+    assert!(bytes.iter().all(|&b| b == 0x3c));
+
+    fs::set_permissions(&backing_path, fs::Permissions::from_mode(0o644)).unwrap();
 }

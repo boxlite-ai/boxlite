@@ -91,6 +91,18 @@ pub(crate) trait BusDevice: Send {
             "device snapshot unsupported",
         )))
     }
+
+    /// Returns any hotplug memory snapshot owned by this device.
+    #[cfg_attr(
+        not(any(test, all(target_os = "linux", target_arch = "x86_64"))),
+        expect(
+            dead_code,
+            reason = "Only Linux x86_64 snapshot export reads hotplug state."
+        )
+    )]
+    fn hotplug_state(&self) -> crate::error::Result<Option<crate::hotplug::HotplugSnapshot>> {
+        Ok(None)
+    }
 }
 
 /// A non-empty range of bus addresses that does not wrap.

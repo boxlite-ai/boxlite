@@ -20,9 +20,13 @@ fn answer(
     owner: libc::uid_t,
     handler: &mut impl FnMut(ControlOp, Option<File>) -> ControlResponse,
 ) -> io::Result<()> {
-    answer_with_shutdown(runtime, stream, owner, handler, || {
-        panic!("unexpected shim shutdown")
-    })
+    answer_with_shutdown(
+        runtime,
+        stream,
+        owner,
+        &mut |op, file, _| handler(op, file),
+        || panic!("unexpected shim shutdown"),
+    )
 }
 
 fn echo_resize(op: ControlOp, directory: Option<File>) -> ControlResponse {
@@ -206,9 +210,13 @@ fn accept_recovers_from_temporary_errors_with_bounded_backoff() {
         panic!("the listener must stop accepting after EBADF")
     }));
     let mut waits = Vec::new();
-    serve_connections(&runtime(), incoming, owner_uid(), echo_resize, |delay| {
-        waits.push(delay)
-    });
+    serve_connections(
+        &runtime(),
+        incoming,
+        owner_uid(),
+        |op, file, _| echo_resize(op, file),
+        |delay| waits.push(delay),
+    );
 
     let reply = read_http(&client);
     assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
@@ -296,7 +304,7 @@ fn only_complete_first_requests_dispatch_when_clients_disconnect_before_accept()
         &runtime(),
         listener.incoming().take(3),
         owner_uid(),
-        |op, directory| {
+        |op, directory, _| {
             let reply = echo_resize(op, directory);
             match &reply {
                 Ok(ControlReply::DiskSize(bytes)) => submitted.push(*bytes),
@@ -670,7 +678,7 @@ fn terminal_checkpoint_failure_replies_before_shim_shutdown() {
         &runtime(),
         server,
         owner_uid(),
-        &mut |_, _| Err(ControlError::ShimShutdown("guest terminated".into())),
+        &mut |_, _, _| Err(ControlError::ShimShutdown("guest terminated".into())),
         || {
             let http = read_http(&client);
             assert!(http.starts_with("HTTP/1.1 500 "), "{http}");
@@ -708,7 +716,7 @@ fn checkpoint_roundtrips_and_enforces_peer_uid() {
             &runtime(),
             listener.incoming().take(1),
             foreign_owner,
-            |_, _| panic!("foreign peer must be rejected before handler"),
+            |_, _, _| panic!("foreign peer must be rejected before handler"),
             std::thread::sleep,
         );
     });
@@ -808,6 +816,88 @@ fn large_ancillary_write_times_out_when_peer_does_not_read() {
         elapsed >= timeout,
         "send timed out before the deadline: {elapsed:?}"
     );
+}
+
+#[test]
+fn peer_closed_distinguishes_open_half_closed_and_disconnected_peers() {
+    let (client, server) = UnixStream::pair().unwrap();
+    assert!(!peer_closed(&server));
+
+    // Half-closing the writer while awaiting a reply is not a disconnect.
+    client.shutdown(std::net::Shutdown::Write).unwrap();
+    assert!(!peer_closed(&server));
+
+    // Closing the peer socket is a disconnect.
+    drop(client);
+    assert!(peer_closed(&server));
+
+    // A disconnected peer with unread trailing bytes is still detected as closed.
+    let (client, server) = UnixStream::pair().unwrap();
+    write_http(&client, "POST", CHECKPOINT_PATH, CHECKPOINT_BODY);
+    drop(client);
+    assert!(peer_closed(&server));
+}
+
+#[test]
+fn stale_vm_command_is_dropped_when_peer_closed_before_dispatch() {
+    let (client, server) = UnixStream::pair().unwrap();
+    write_http(&client, "POST", CHECKPOINT_PATH, CHECKPOINT_BODY);
+    drop(client);
+
+    let mut dispatched = false;
+    let _ = answer(&runtime(), server, owner_uid(), &mut |_, _| {
+        dispatched = true;
+        Ok(PAUSED)
+    });
+    assert!(!dispatched, "stale VM command must not reach handler");
+}
+
+#[test]
+fn typed_control_errors_map_http_status_and_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vmm.sock");
+    serve(&path, |op, _| match op {
+        ControlOp::Vm {
+            command: VmCommand::Pause,
+        } => Err(ControlError::InvalidState("already paused".into())),
+        ControlOp::Vm {
+            command: VmCommand::Save,
+        } => Err(ControlError::TimedOut("save deadline".into())),
+        _ => Err(ControlError::Failed("generic failure".into())),
+    })
+    .unwrap();
+
+    let conflict = raw_http(&path, "POST", CHECKPOINT_PATH, br#"{"op":"pause"}"#);
+    assert!(conflict.starts_with("HTTP/1.1 409 "), "{conflict}");
+    assert!(matches!(
+        request(
+            &path,
+            ControlOp::Vm {
+                command: VmCommand::Pause,
+            },
+            TEST_TIMEOUT,
+        ),
+        Err(BoxliteError::InvalidState(msg)) if msg == "already paused"
+    ));
+
+    let timeout_reply = raw_http(&path, "POST", CHECKPOINT_PATH, br#"{"op":"save"}"#);
+    assert!(
+        timeout_reply.starts_with("HTTP/1.1 504 "),
+        "{timeout_reply}"
+    );
+    assert!(matches!(
+        request(
+            &path,
+            ControlOp::Vm {
+                command: VmCommand::Save,
+            },
+            TEST_TIMEOUT,
+        ),
+        Err(BoxliteError::Engine(msg)) if msg.contains("save deadline")
+    ));
+
+    let failed = raw_http(&path, "POST", CHECKPOINT_PATH, br#"{"op":"resume"}"#);
+    assert!(failed.starts_with("HTTP/1.1 500 "), "{failed}");
 }
 
 #[test]
@@ -925,9 +1015,10 @@ mod mounts {
             ControlOp::RemoveMount { export } => registry
                 .remove(tag, &export)
                 .map(|_| ControlReply::MountUpdated),
-            ControlOp::ResizeDisk { .. } | ControlOp::Vm { .. } => {
-                Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
-            }
+            ControlOp::ResizeDisk { .. }
+            | ControlOp::Memory { .. }
+            | ControlOp::Vm { .. }
+            | ControlOp::Vcpus { .. } => Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
         };
         reply.map_err(|error| ControlError::Mount(error.raw_os_error().unwrap()))
     }
@@ -1151,7 +1242,7 @@ mod mounts {
     }
 
     #[test]
-    fn another_uid_is_refused_mount_control() {
+    fn another_uid_is_refused_mount_and_memory_control() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let dir = tempfile::tempdir().unwrap();
@@ -1167,9 +1258,9 @@ mod mounts {
         std::thread::spawn(move || {
             serve_connections(
                 &runtime(),
-                listener.incoming().take(2),
+                listener.incoming().take(4),
                 owner,
-                move |op, directory| {
+                move |op, directory, _| {
                     seen.fetch_add(1, Ordering::SeqCst);
                     deliver(&mut registry, &tag, op, directory)
                 },
@@ -1177,6 +1268,13 @@ mod mounts {
             )
         });
         for (op, directory) in [
+            (ControlOp::Memory { target_mib: None }, None),
+            (
+                ControlOp::Memory {
+                    target_mib: Some(128),
+                },
+                None,
+            ),
             (ControlOp::ListMounts, None),
             (
                 registration("/data", REQUEST_ID),
@@ -1208,4 +1306,270 @@ mod mounts {
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
+}
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn http_memory_reaches_the_handler_and_rejects_invalid_bodies() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vmm.sock");
+    serve(&path, |op, _| match op {
+        ControlOp::Memory {
+            target_mib: Some(512),
+        } => Ok(ControlReply::MemoryTargetPublished),
+        ControlOp::Memory { target_mib: None } => Ok(ControlReply::Memory(MemoryObservation {
+            requested_mib: 512,
+            plugged_mib: 256,
+            mapped_mib: 256,
+            retained_empty_mib: 128,
+        })),
+        _ => Err(ControlError::InvalidInput("unexpected op".into())),
+    })
+    .unwrap();
+
+    let set_reply = raw_http(&path, "POST", MEMORY_PATH, br#"{"target_mib":512}"#);
+    assert!(set_reply.starts_with("HTTP/1.1 200 "), "{set_reply}");
+    assert!(
+        set_reply.ends_with(r#"{"Ok":"memory_target_published"}"#),
+        "{set_reply}"
+    );
+
+    let status_reply = raw_http(&path, "POST", MEMORY_PATH, br#"{"target_mib":null}"#);
+    assert!(status_reply.starts_with("HTTP/1.1 200 "), "{status_reply}");
+    assert!(
+        status_reply.contains(r#""requested_mib":512"#)
+            && status_reply.contains(r#""retained_empty_mib":128"#),
+        "{status_reply}"
+    );
+
+    let bad_field = raw_http(
+        &path,
+        "POST",
+        MEMORY_PATH,
+        br#"{"target_mib":512,"extra":1}"#,
+    );
+    assert!(bad_field.contains("invalid_input"), "{bad_field}");
+
+    #[cfg(feature = "native")]
+    {
+        let wrong_route_body = serde_json::to_vec(&ControlOp::Memory {
+            target_mib: Some(128),
+        })
+        .unwrap();
+        let wrong_route = raw_http(&path, "POST", MOUNT_PATH, &wrong_route_body);
+        assert!(
+            wrong_route.contains("expected a mount operation"),
+            "{wrong_route}"
+        );
+    }
+}
+
+#[test]
+fn encode_control_op_selects_route_payload_and_limit() {
+    let (route, body, max_body) = encode_control_op(ControlOp::ResizeDisk {
+        block_id: "vda".into(),
+        bytes: 8192,
+    })
+    .unwrap();
+    assert_eq!(route, RESIZE_PATH);
+    assert_eq!(max_body, MAX_BODY);
+    assert_eq!(body, br#"{"block_id":"vda","bytes":8192}"#);
+
+    for (command, expected_body) in [
+        (VmCommand::Pause, br#"{"op":"pause"}"#.as_slice()),
+        (VmCommand::Save, br#"{"op":"save"}"#.as_slice()),
+        (VmCommand::Resume, br#"{"op":"resume"}"#.as_slice()),
+    ] {
+        let (route, body, max_body) = encode_control_op(ControlOp::Vm { command }).unwrap();
+        assert_eq!(route, CHECKPOINT_PATH);
+        assert_eq!(max_body, MAX_CHECKPOINT_BODY);
+        assert_eq!(body, expected_body);
+    }
+}
+
+#[test]
+fn map_control_error_preserves_all_variants() {
+    assert!(matches!(
+        map_control_error(ControlError::Unsupported("u".into())),
+        BoxliteError::Unsupported(msg) if msg == "u"
+    ));
+    assert!(matches!(
+        map_control_error(ControlError::InvalidInput("i".into())),
+        BoxliteError::InvalidArgument(msg) if msg == "i"
+    ));
+    assert!(matches!(
+        map_control_error(ControlError::InvalidState("s".into())),
+        BoxliteError::InvalidState(msg) if msg == "s"
+    ));
+    assert!(matches!(
+        map_control_error(ControlError::TimedOut("t".into())),
+        BoxliteError::Engine(msg) if msg == "timed out: t"
+    ));
+    assert!(matches!(
+        map_control_error(ControlError::PauseCancelled("p".into())),
+        BoxliteError::Engine(msg) if msg == "p"
+    ));
+    assert!(matches!(
+        map_control_error(ControlError::Failed("f".into())),
+        BoxliteError::Engine(msg) if msg == "f"
+    ));
+    assert!(matches!(
+        map_control_error(ControlError::ShimShutdown("d".into())),
+        BoxliteError::Engine(msg) if msg == "d"
+    ));
+}
+
+#[test]
+fn snapshot_save_timeout_scales_with_memory_floor_and_overhead() {
+    assert_eq!(snapshot_save_timeout(0), Duration::from_secs(30));
+    assert_eq!(snapshot_save_timeout(80), Duration::from_secs(30));
+    assert_eq!(snapshot_save_timeout(512), Duration::from_secs(84));
+    assert_eq!(snapshot_save_timeout(8192), Duration::from_secs(1044));
+}
+
+#[test]
+fn exchange_retry_recovers_from_not_found_and_connection_refused() {
+    for start_refused in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vmm.sock");
+        if start_refused {
+            drop(UnixListener::bind(&path).unwrap());
+            assert_eq!(
+                UnixStream::connect(&path).unwrap_err().kind(),
+                io::ErrorKind::ConnectionRefused
+            );
+        } else {
+            assert_eq!(
+                UnixStream::connect(&path).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+        }
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server_path = path.clone();
+        let binder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(12));
+            if server_path.exists() {
+                std::fs::remove_file(&server_path).unwrap();
+            }
+            serve(&server_path, |op, _| match op {
+                ControlOp::Vm {
+                    command: VmCommand::Pause,
+                } => Ok(ControlReply::Vm(VmReply::Paused)),
+                other => panic!("unexpected op: {other:?}"),
+            })
+            .unwrap();
+            let _ = done_rx.recv();
+        });
+
+        let response = exchange_retry(
+            &path,
+            ControlOp::Vm {
+                command: VmCommand::Pause,
+            },
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        drop(done_tx);
+        assert_eq!(response, Ok(ControlReply::Vm(VmReply::Paused)));
+        binder.join().unwrap();
+    }
+}
+
+#[test]
+fn exchange_retry_obeys_deadline_and_fails_fast_on_non_retryable_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.sock");
+    let started = std::time::Instant::now();
+    let err = exchange_retry(
+        &missing,
+        ControlOp::Vm {
+            command: VmCommand::Pause,
+        },
+        None,
+        Duration::from_millis(25),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    assert!(started.elapsed() >= Duration::from_millis(20));
+
+    let file = dir.path().join("not-a-dir");
+    std::fs::write(&file, b"").unwrap();
+    let started = std::time::Instant::now();
+    let err = exchange_retry(
+        &file.join("vmm.sock"),
+        ControlOp::Vm {
+            command: VmCommand::Pause,
+        },
+        None,
+        Duration::from_secs(2),
+    )
+    .unwrap_err();
+    assert_ne!(err.kind(), io::ErrorKind::NotFound);
+    assert_ne!(err.kind(), io::ErrorKind::ConnectionRefused);
+    assert!(started.elapsed() < Duration::from_millis(200));
+}
+
+#[test]
+fn exchange_retry_returns_last_retryable_error_when_deadline_hits_during_backoff() {
+    let started = std::time::Instant::now();
+    let err = exchange_retry_with(Duration::from_millis(25), |deadline| {
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "VMM control deadline",
+            ));
+        }
+        Err(io::Error::new(io::ErrorKind::NotFound, "missing.sock"))
+    })
+    .unwrap_err();
+    assert_eq!(
+        err.kind(),
+        io::ErrorKind::NotFound,
+        "retry loop must return last NotFound instead of re-entering connect past deadline"
+    );
+    assert!(started.elapsed() >= Duration::from_millis(20));
+}
+
+#[tokio::test]
+async fn pause_save_resume_round_trip_and_reject_bad_timeout_or_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vmm.sock");
+    serve(&path, |op, _| match op {
+        ControlOp::Vm {
+            command: VmCommand::Pause,
+        } => Ok(ControlReply::Vm(VmReply::Paused)),
+        ControlOp::Vm {
+            command: VmCommand::Save,
+        } => Ok(ControlReply::Vm(VmReply::Saved)),
+        ControlOp::Vm {
+            command: VmCommand::Resume,
+        } => Ok(ControlReply::Vm(VmReply::Resumed)),
+        other => panic!("unexpected op: {other:?}"),
+    })
+    .unwrap();
+
+    pause(&path, TEST_TIMEOUT).await.unwrap();
+    save(&path, TEST_TIMEOUT).await.unwrap();
+    resume(&path, TEST_TIMEOUT).await.unwrap();
+
+    let err = pause(&path, Duration::ZERO).await.unwrap_err();
+    assert!(matches!(err, BoxliteError::InvalidArgument(_)), "{err:?}");
+
+    let wrong_path = dir.path().join("wrong.sock");
+    serve(&wrong_path, |_, _| Ok(ControlReply::Vm(VmReply::Resumed))).unwrap();
+    assert!(matches!(
+        pause(&wrong_path, TEST_TIMEOUT).await,
+        Err(BoxliteError::Engine(msg)) if msg.contains("unexpected shim reply for pause")
+    ));
+    assert!(matches!(
+        save(&wrong_path, TEST_TIMEOUT).await,
+        Err(BoxliteError::Engine(msg)) if msg.contains("unexpected shim reply for save")
+    ));
+    let wrong_resume = dir.path().join("wrong-resume.sock");
+    serve(&wrong_resume, |_, _| Ok(ControlReply::Vm(VmReply::Paused))).unwrap();
+    assert!(matches!(
+        resume(&wrong_resume, TEST_TIMEOUT).await,
+        Err(BoxliteError::Engine(msg)) if msg.contains("unexpected shim reply for resume")
+    ));
 }

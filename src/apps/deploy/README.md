@@ -728,6 +728,57 @@ do not add a separate `waiters` key. See
 [Runner launcher configuration](../runner/README.md#launcher-configuration)
 for each field's scope and valid range.
 
+#### Optional Native Runner environment
+
+Set `native.profile.runner_env` in the private build specification to a JSON
+object of single-line strings. The default is empty. To import an existing
+`BOXLITE_RUNNER_ENV` string, decode it once with `jq` and inspect the resulting
+map before pinning a new private profile. Preserve existing keys unless you
+intend to replace them.
+
+```sh
+jq --argjson updates "$BOXLITE_RUNNER_ENV" \
+  '.native.profile.runner_env = ((.native.profile.runner_env // {}) + $updates)' \
+  "$PRIVATE_SPEC" > "$NEW_PRIVATE_SPEC"
+```
+
+The image builder validates and pins this map. Changing it requires a new
+host image. The boot script writes each variable to the private systemd
+`EnvironmentFile` on every launch. A binary-only update retains the pinned
+settings. Keep secrets out of this map and any warmup command.
+
+| Allowed key | Accepted value and effect |
+| --- | --- |
+| `BOXLITE_VMM_USE_THP` | `"1"` requests Native VMM transparent huge pages, `"0"` disables the request. Host kernel policy still applies. |
+| `BOXLITE_APP_SNAPSHOTS` | A JSON **string** with `enabled` and `profiles`. The builder uses the pinned guest kernel, default private template directory and jailer. |
+| `BOXLITE_EXPERIMENTAL` | `"nested-virtualization"` only if the host already has that exact capability. Runner grants still come from `capabilities`. |
+| `KRUN_USE_THP` | `"0"` or `"1"` for libkrun compatibility. Native VMM uses its own flag. |
+| `BOXLITE_SSH_USAGE_ENABLED` | `"true"` or `"false"` for compatibility with Go Runner settings. This does not enable SSH usage metering in Native Runner. |
+
+For example, the following map requests a Node template. Use the approved
+image digest and match the Box's effective CPU, memory, disk, vCPU and boot
+memory limits, network mode and nested virtualization setting exactly.
+Omit optional limits if the request omits them. A mismatched profile cold boots.
+
+```json
+{
+  "BOXLITE_VMM_USE_THP": "1",
+  "BOXLITE_APP_SNAPSHOTS": "{\"enabled\":true,\"profiles\":[{\"image\":\"docker.io/library/node@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"cpus\":1,\"memory_mib\":128,\"disk_size_gb\":10,\"network_enabled\":true,\"nested_virtualization\":false,\"warmup_cmd\":[\"node\",\"-v\"]}]}"
+}
+```
+
+On a supported Linux x86_64 runtime the first create prepares templates.
+Check Runner logs for `App snapshot template ready` and verify subsequent
+restore behavior separately. A successful create can also be a cold boot.
+
+Run `make cp-native-runtime` on a fresh Linux x86_64 KVM builder, then
+`make cp-snapshot-kvm`. The smoke test reserves two Alpine Boxes using the
+Runner inventory, starts each at epoch 1 and verifies a warmup marker on
+guest tmpfs survives both restores. A private write in the first Box must
+leave the second marker unchanged. CI runs with THP requested both off and
+on. The host kernel determines whether huge pages are available. This
+isolated Runtime check uses no jailer, API account or deployed Runner.
+
 The Runner VM needs Python 3.10+ with SSL, SQLite 3.37+, OpenSSL 3,
 util-linux, e2fsprogs, KVM, PSI and writable CPU, memory and PID controllers
 under cgroup v2. The native shim uses the pinned ELF kernel. Host disk

@@ -79,6 +79,23 @@ pub trait Sandbox: Send + Sync {
     /// if needed (e.g., to wrap with bwrap).
     fn apply(&self, ctx: &SandboxContext, cmd: &mut Command);
 
+    /// Apply sandbox isolation, failing if `require_cgroup` is true and
+    /// cgroup membership cannot be enforced.
+    fn try_apply(
+        &self,
+        ctx: &SandboxContext,
+        cmd: &mut Command,
+        require_cgroup: bool,
+    ) -> BoxliteResult<()> {
+        if require_cgroup {
+            return Err(boxlite_shared::errors::BoxliteError::Unsupported(
+                crate::jailer::JAILED_RESTORE_UNSUPPORTED.into(),
+            ));
+        }
+        self.apply(ctx, cmd);
+        Ok(())
+    }
+
     /// Name for logging.
     fn name(&self) -> &'static str;
 }

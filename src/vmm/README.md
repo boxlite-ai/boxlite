@@ -42,7 +42,7 @@ boxlite-vmm
 | `error` | VMM errors that keep the hypervisor's cause chain, including a virtio device that cannot continue |
 | `memory` | `GuestRam`: owned guest RAM, the RAM layout, and the registration lifetime rules |
 | `hotplug` | `HotplugMemory` places a window after boot RAM, plugs 2 MiB blocks and maps 128 MiB slots |
-| `snapshot` | Linux x86_64 whole-VM snapshot export and cold restore, including machine state, named device snapshots, and packed boot RAM |
+| `snapshot` | Linux x86_64 whole-VM snapshot export and cold restore, including machine state, named device snapshots, packed boot RAM, and plugged `virtio-mem` blocks |
 | `cpu_features` | x86_64 guest-memory capability preflight, CPUID for each vCPU, and the boot MSRs |
 | `vcpu` | x86_64 vCPU workers create and configure each vCPU, wait for `Lifecycle` to release them, check for pause or stop before guest entry, and dispatch guest exits |
 | `chipset` | `ChipsetBuilder`, the one registry of ranges and interrupt lines, and `Chipset`, the read-only machine it builds |
@@ -82,9 +82,24 @@ mounted export.
 Guest LOOKUP and accepted READDIRPLUS entries retain root inodes independently
 of open handles. FORGET releases those references; rejected READDIRPLUS entries
 and plain READDIR create no persistent lookup ownership.
-Disk order remains `vda` (container) then
-`vdb` (read-only guest root). The guest runs as PID 1, reports readiness over
-vsock and receives aggregate mount instructions before container startup.
+Disk order attaches `vda` (container) and, for disk-backed guest roots,
+`vdb` (read-only guest root); diskless native boots (`InstanceSpec.guest_rootfs`
+is `None`) attach only `vda`, load the uncompressed `newc` cpio initramfs
+embedded into `boxlite-shim`'s `.rodata` at compile time via `include_bytes!`
+(unless overridden by `kernel.initramfs`), and boot the guest directly from the
+initramfs via `rdinit=` (omitted when a custom `kernel.initramfs` is supplied
+without an explicit `rdinit=`). On Linux x86_64, `boxlite-shim` also embeds the
+pinned ELF64 guest kernel (sourced at build time from `VMM_KERNEL` or
+`target/vmm/boot/x86_64/vmlinux`) directly into its `.rodata` via
+`include_bytes!`; neither asset is written as a sidecar file in `runtime/` or
+`shim_cache`, and neither is duplicated into `libboxlite`. When
+`advanced.kernel` is unset, `vmm/native` uses the embedded kernel, and an
+explicit `advanced.kernel` always overrides it. `EngineCapabilities` reports
+`builtin_kernel` and `builtin_initramfs` as `true` for Native on Linux x86_64
+and leaves Libkrun unchanged. The guest
+runs as PID 1, promotes the initramfs root and remounts both the initial and
+promoted root mounts read-only, reports readiness over vsock, and receives
+aggregate mount instructions before container startup.
 Linux arm64 and macOS arm64 remain separate M2 qualification gates; x86_64
 results alone do not establish complete M2 acceptance.
 Neither new crate depends on `boxlite-shared`; the release workflow publishes
@@ -316,9 +331,11 @@ Design: [#2882](https://github.com/boxlite-ai/boxlite/issues/2882).
 - Unplugging blocks discards them with `MADV_DONTNEED` while other blocks in
   that slot remain plugged. An emptied slot retained after a failed unmap
   retains its contents.
-- A failed slot map unregisters the slots that plug added and leaves every
-  block unplugged. A failed unmap keeps the slot mapped and visible; `Drop`
-  leaks a slot whose unmap fails.
+- A failed slot map rolls back the slots that plug added and leaves every
+  block unplugged. If rollback cannot unregister a slot, the window retains
+  ownership of that unpublished mapping and refuses requests that would reuse it.
+  A still-visible slot can be reused after failed unplug, and `Drop` keeps
+  backing alive while KVM holds its registration.
 
 ### Virtio-mem device and control
 
@@ -332,13 +349,25 @@ Caller kernel parameters can override these defaults. Arguments after
 
 `vm.control().set_memory_target_mib(256, timeout)` publishes a target of 256 MiB
 above boot RAM and notifies the guest, which plugs or unplugs blocks afterward.
-Targets are multiples of 128 MiB up to the configured capacity.
+Targets are multiples of 128 MiB up to the configured capacity. While the VM is
+`Paused` (or while a cold-restored VM is in `Created` or reserved-pause before
+resume), `set_memory_target_mib`, `memory_status`, and
+`memory_status_with_retained_mappings` return `WouldBlock` immediately; admission
+reopens when the device resumes.
 
 Use `memory_status(timeout)` to read the capacity, target, plugged and mapped
 MiB. Shrinking is best effort, so the plugged size may stay above the target.
 
-`WouldBlock` means the device is inactive or the control queue is full. An
-accepted command can still run after the caller times out.
+`memory_status_with_retained_mappings(timeout)` also reports empty slots
+still registered with KVM, sampled in the same operation. Occupied slots
+count toward mapped capacity regardless of how many blocks they contain.
+
+The native shim exposes target and status requests on `/v1/memory`.
+It accepts those requests from peers with the same effective user ID.
+
+`WouldBlock` means the device is inactive, control admission is closed while the
+VM is `Paused` (or in `Created` / reserved-pause before resume), or the control
+queue is full. An accepted command can still run after the caller times out.
 
 Reset discards queued commands. After VM exit, both operations return
 `BrokenPipe` for an enabled device.
@@ -409,14 +438,15 @@ keeps the I/O cause. `Vm::new` calls `prepare` once RAM is registered.
 
 Without ACPI, Linux learns the vCPUs and the IOAPIC from the MP table, and
 turns off SMP and the IOAPIC without one. `boot::mptable::write_mptable(ram,
-vcpu_count)` writes the floating pointer at `0x9_FC00`, where Linux scans the
+max_vcpus)` writes the floating pointer at `0x9_FC00`, where Linux scans the
 last KiB below 640 KiB, and the configuration table right after it. It lists
 the same entries as Firecracker:
 
-- one processor per vCPU, with APIC ID equal to its index as `vcpu_cpuid`
-  assigns it, and vCPU 0 as the bootstrap processor;
+- one processor per possible vCPU, `max_vcpus` of them. vCPU 0 is the
+  bootstrap processor, and each APIC ID equals its index, as `vcpu_cpuid`
+  assigns it;
 - an ISA bus and KVM's in-kernel IOAPIC at `0xFEC0_0000` with ID
-  `vcpu_count + 1`;
+  `max_vcpus + 1`;
 - ISA IRQ k on IOAPIC pin k for 0 to 23, the GSI routing KVM sets up;
 - ExtINT on the boot vCPU's LINT0 and NMI on every LINT1.
 
@@ -429,15 +459,14 @@ SIPI; on KVM each waiting vCPU's `run` returns `Interrupted` once, for the
 
 ## Initramfs
 
-`boot::initramfs::load_initramfs(ram, image, size)` reads the archive into the
-highest 4 KiB-aligned slot of the RAM region at 0, as Firecracker and
-cloud-hypervisor do, and returns its start. An empty archive, or one larger
-than that region, fails with `InvalidInput` before anything is written.
-
-Like those VMMs, it does not check that the slot stays clear of the kernel.
-Only tests boot an initramfs; production boots from a disk. Their inputs are
-fixed, and the KVM boot test below fails if the archive overwrites the kernel.
-Accepting an initramfs from production configuration would need that check.
+`boot::initramfs::load_initramfs(ram, ranges, kernel, image, size)` reads the
+archive into the highest 4 KiB-aligned slot of the RAM region at 0, as
+Firecracker and cloud-hypervisor do, and returns its start. Before writing any
+bytes to guest RAM, it delegates to `x86_boot_layout::initramfs_slot(ranges,
+kernel, size)`, which rejects an empty or oversized archive, any slot that
+would enter reserved low memory below `HIGH_RAM_START` or overlap the loaded
+`kernel` interval, or any slot exceeding the 32-bit `boot_params` ramdisk
+fields with `InvalidInput`.
 
 Linux ignores `initrd_addr_max`, so
 the archive may sit anywhere in RAM; it must be uncompressed newc, since the
@@ -744,8 +773,7 @@ device-less test helper returns
 
 `request_pause()` requires a snapshot-capable chipset (see
 [Exporting a paused VM](#exporting-a-paused-vm)). If the VM includes any
-unsupported device (`virtio-mem`), it
-returns `Error::Control` with
+unsupported device, it returns `Error::Control` with
 `ControlReason::UnsupportedDevice`.
 
 In `Created`, the first `request_pause()` reserves the initial pause and
@@ -836,20 +864,23 @@ controls, including when the VM never ran.
 On Linux x86_64, call `control.export(state_path, memory_path)` from a control
 thread while a snapshot-capable VM is paused.
 
-Export requires this pause to include every vCPU in the boot topology.
-If any worker is absent, export returns `InvalidState` before capture or file
-creation. Resume the VM, grant the full set and pause again to export.
-A V2 restore grants all recorded vCPUs. The guest retains its own online
-CPU set, which can be smaller than the host grant.
+Export preserves both the worker grant and `max_vcpus`. For example, after
+shrinking from four CPUs to two, restore starts workers 0 and 1 and leaves
+CPUs 2 and 3 parked. The guest retains its own online CPU set, which can be
+smaller than the grant.
+
+The paused workers must cover the lowest granted IDs
+and every other slot must hold a detached vCPU. A missing slot or a failed
+retirement that closed resizing returns `InvalidState` before capture.
 
 Snapshot support is determined by the composed chipset: `Serial8250`, `CmosRtc`,
-`I8042`, `VirtioBalloon`, `VirtioBlk`, `VirtioConsole`, `Net`, `Vsock`, and active `Fs`
-support stop-and-copy snapshots. Block devices support raw or qcow2 images and
+`I8042`, `VirtioBalloon`, `VirtioBlk`, `VirtioConsole`, `Net`, `Vsock`, active
+`Fs`, and `VirtioMem` (preserving the hotplug window, plugged 2 MiB blocks, and
+`requested` target, including across `Status = 0` reset snapshots) support
+stop-and-copy snapshots. Block devices support raw or qcow2 images and
 inactive `FEATURES_OK` states without `DRIVER_OK`.
 
-Unactivated fs export and inactive fs restore are refused. VMs configured with
-`virtio-mem` reject `request_pause` and `export` with
-`ControlReason::UnsupportedDevice`. Other hosts return
+Unactivated fs export and inactive fs restore are refused. Other hosts return
 `ControlReason::Unsupported`.
 
 Other handles can observe the pause during capture and I/O. A competing
@@ -864,11 +895,18 @@ driver resumes chipset devices (`chipset.resume_devices()`) and then virtio
 workers (`workers.resume()`) before reopening guest entry (`VmStatus::Running`).
 
 During export, the driver saves chipset device states (`chipset.save_state()`)
-and platform state first. If both succeed, each parked vCPU saves its state on
-its owning thread. The driver collects all replies and sorts the vCPU records
-by ID before writing either file. Following `boxlite-hypervisor`'s capture
-exclusions, x86 machine state excludes nested virtualization, Hyper-V SynIC, and
-guest-debug state. Pausing stops vCPUs and quiesces userspace devices, but not
+and platform state first. Each paused worker saves its own vCPU. Once all
+replies succeed, the driver reads the parked vCPUs directly without binding
+or running them.
+
+The driver orders and checks all CPU records before encoding them and
+creating either file.
+
+Following `boxlite-hypervisor`'s capture
+exclusions, x86 machine state excludes Hyper-V SynIC and guest-debug state.
+When nested virtualization is enabled, x86 machine state captures VMX/SVM
+nested state per vCPU as `X86NestedState` in V5 snapshots (including 128-byte
+header-only states). Pausing stops vCPUs and quiesces userspace devices, but not
 KVM's in-kernel timers, so platform capture is non-atomic; PIT restore loses
 sub-tick phase and can re-arm one-shot modes (0, 1, and 4).
 
@@ -887,64 +925,143 @@ fails after creating a file, `boxlite-vmm` leaves it in place, even if partially
 written. The caller (runtime or runner) is responsible for cleanup, for example
 by exporting into a temporary directory and atomically renaming it on success.
 
-Capture and I/O failures leave a live VM paused. File writeout is synchronous
-and is not interrupted by a stop request. The driver handles the stop after
-an in-flight platform `save_state` or file writeout finishes. If stop is
-requested during a vCPU's `save_state`, the driver abandons the capture request
-so `export()` returns `TerminalOutcome` without waiting, but `run()` still waits
-for the vCPU thread to exit. If the VM is terminal at the final lifecycle check,
+Capture and I/O failures leave a live VM paused. A stop waits for an in-flight
+platform read, parked vCPU read or synchronous file writeout to finish.
+The driver checks for stop between parked reads and before writing.
+
+During worker capture, a stop lets the driver abandon outstanding replies.
+`run()` still waits for the vCPU threads to exit. If the VM is terminal at the final lifecycle check,
 `finish_export` returns `TerminalOutcome`.
 
 The state file starts with a 32-byte little-endian header with the magic
-`BXLVMST1` and `u32` version `2`, followed by Postcard machine state with vCPU
-records in ID order and named device snapshots (`<= 32` devices, unique
-non-empty names).
+`BXLVMST1`. The header always counts all configured CPUs. Postcard encodes
+their records in ID order, platform state and named device snapshots
+(`<= 32` devices, unique non-empty names).
+
+| Version | Worker grant | Fields after device snapshots |
+| --- | --- | --- |
+| V2 | All CPUs | None |
+| V3 | All CPUs | Required virtio-mem state |
+| V4 | Fewer than all CPUs | Optional virtio-mem state, then the grant as a `u8` |
+| V5 | `1..=N` CPUs (nested virtualization) | Optional virtio-mem state, `u8` grant, then `N` `X86NestedState` entries |
+
+V2, V3, V4, and V5 share the 12-field core `VcpuRecord` prefix via
+`x86_vcpu_core_serde`, keeping non-nested V2/V3/V4 snapshots decodable. Export
+selects V5 whenever vCPUs carry `nested_state` and rejects mixed presence across
+vCPUs. The virtio-mem state records the window base, `requested` target and
+per-slot plugged-block bitmaps. Older readers reject V4 and V5. For non-nested
+snapshots, grant all CPUs and export again to produce V2 or V3 for a reader
+that supports the corresponding full-grant format; nested snapshots always use
+V5 regardless of grant count.
 
 The MMIO payload bound is 4096 bytes plus the device's bound, including 64 MiB
 for fs. The `MachineState` writer and reader cap the complete encoding at
 32 MiB. Oversized exports fail before either output file is created.
 
-The memory file contains exactly the header's declared RAM byte count.
-Raw RAM starts at offset zero and follows guest physical address order,
-skipping the `[3 GiB, 4 GiB)` PCI hole. Machine state targets the same host
-and KVM environment.
+The memory file contains the header's declared boot RAM byte count starting at
+offset zero in guest physical address order (skipping the `[3 GiB, 4 GiB)` PCI
+hole), followed for virtio-mem by the plugged 2 MiB hotplug blocks in ascending
+`(slot, block)` order (empty slots and retained empty slots write zero bytes,
+and unplugged blocks in partially filled slots stay untouched zero pages).
+Snapshot export writes `memory` as a sparse file (4 KiB blocks, skipping
+all-zero blocks and setting the final file length with `set_len`) while
+preserving the exact logical size, remaining compatible with `MAP_PRIVATE` and
+sequential-read restore.
+Machine state targets the same host and KVM environment.
 
 ### Restoring a snapshot
 
-Restore rejects any vCPU advertising VMX or SVM before host preparation
-or RAM loading. These experimental images lack nested execution state.
-Cold boot from a disk copy if available, losing any unsaved memory.
+Snapshots whose CPUID advertises VMX or SVM without `nested_state` (including
+V2, V3, and V4) fail closed with `Unsupported` ("snapshot lacks nested CPU
+state; cold boot from disk instead"). Cold boot from a disk copy if available.
+V5 requires `1 ≤ granted ≤ max_vcpus ≤ 64`, `nested_states.len() == max_vcpus`,
+uniform VMX or SVM nesting across all vCPUs matching each `X86NestedState`
+format, and rejects `nested_state` when CPUID omits VMX/SVM.
+
+`RestoreConfig.nested_virtualization` (default `false`) must match the
+snapshot: `false` with a nested snapshot fails with `Unsupported`, and `true`
+with a non-nested snapshot fails with `InvalidInput`. For nested snapshots, host
+preflight requires `KVM_CAP_NESTED_STATE` of at least
+`max(128, max_snapshot_nested_len)` and matching-vendor nested KVM enabled via
+`/sys/module/kvm_{intel,amd}/parameters/nested` and supported CPUID (including
+AMD `LEAF_SVM` `0x8000_000a` subset checks). Restored VMs rebuild
+`Lifecycle.nesting` from `machine.nesting()` so subsequent export/restore rounds
+preserve nesting.
 
 On Linux x86_64,
 `Vm::from_state(state_path, memory_path, config: RestoreConfig, console)`
-imports the files written by `control.export(state_path, memory_path)`. The
-constructor checks the exact file boundaries, machine state, `RestoreConfig`
-disk and filesystem layout, and KVM GPA limit.
-The constructor loads and registers RAM, then attaches devices in boot slot
-order: legacy devices, `config.disks`, reporting balloon, `config.filesystem`,
-`config.vsock`, and `config.network`, then `virtio-console` when the state file
-holds its snapshot.
-It preserves the kernel command line, pauses virtio workers, and restores all
-saved device states while paused. Each active `virtio-blk` slot validates its
-saved `block_id` and disk geometry so swapped slots are rejected; verifying
-that each supplied disk copy or qcow2 overlay belongs to the same checkpoint
-is the snapshot caller's responsibility, since `boxlite-vmm` does not hash
-image contents on pause or restore.
+imports the files written by `control.export(state_path, memory_path)`.
+The constructor validates both file lengths, machine state, disk and filesystem
+layout, and KVM GPA and slot limits. Before mapping RAM, V4 requires
+`1 ≤ granted < max_vcpus ≤ 64` and V5 requires `1 ≤ granted ≤ max_vcpus ≤ 64`.
+
+`memory_path` must be a regular file of exactly `ram_len` bytes plus any
+plugged hotplug bytes. By default (or when host THP is
+inactive/unavailable), the constructor opens `memory_path` read-only and maps
+its boot RAM prefix with `MAP_PRIVATE` (`PROT_READ | PROT_WRITE`) on demand so
+restored VMs share clean pages and isolate writes through copy-on-write. On
+Linux, when `BOXLITE_VMM_USE_THP=1` and
+`/sys/kernel/mm/transparent_hugepage/enabled` is readable with active mode
+`[always]` or `[madvise]`, it instead allocates private anonymous memory,
+applies `MADV_HUGEPAGE`, and sparsely copies non-hole data extents in 2 MiB
+chunks eagerly during construction. When `bwrap` forwards
+`BOXLITE_VMM_USE_THP=1`, it also read-only bind-mounts that single status file
+into the sandbox; the VMM treats it as the single source of truth and fails
+closed to `MAP_PRIVATE` if it is unreadable or `[never]`.
+
+In `MAP_PRIVATE` file-backed mode, boot RAM faults can report I/O errors at
+access time. In both modes, the constructor reads plugged blocks into private
+anonymous slots immediately and reports read errors before returning. It
+publishes those slots in `GuestMemoryView` before `chipset.restore_state`
+validates virtqueues in hotplug memory.
+
+In `MAP_PRIVATE` file-backed mode, keep the backing inode intact while a
+restored VM or retained mapping exists. Even after `Vm::drop`, failed unmaps
+and worker shutdown timeouts can leave mappings live. Use `unlink` or `rename`
+because in-place changes and truncation can corrupt reads or cause `SIGBUS`.
+
+Balloon free-page reporting uses `MADV_DONTNEED` on private file-backed
+mappings to discard COW dirty pages without modifying the snapshot file.
+
+The constructor registers boot RAM and preserves the kernel command line.
+It attaches legacy devices, disks, reporting balloon, filesystem, vsock and
+network in boot slot order. Saved console and virtio-mem devices follow.
+
+The constructor restores device state with virtio workers paused.
+Active `virtio-blk` slots check `block_id` and geometry to reject swapped slots.
+The caller must verify disk copies and qcow2 overlays belong to the checkpoint
+because the VMM skips content hashing.
+
 Image I/O, host VM creation, RAM registration, and device restoration errors are
 returned by the constructor.
 
-`RestoreConfig.filesystem` supplies the same `FsConfig` tag, share names and
-read-only policy as boot. The builder opens share roots with the boot flags
-into `Fs::restoring`; restoration installs the FUSE session and both queues
-before activation. An inactive saved fs transport is refused.
+`RestoreConfig.filesystem` must match the saved `FsConfig` tag and retain every
+saved export's name and read-only policy. When `rebind_fs_roots` is `false`,
+exact export-count matching is enforced; when `rebind_fs_roots` is `true`,
+additional host export directories may be appended. The builder opens share
+roots with the boot flags into `Fs::restoring`; restoration installs the FUSE
+session and both queues before activation. An inactive saved fs transport is
+refused.
+`RestoreConfig.rebind_fs_roots` defaults to `false`; setting it to `true`
+rebinds export roots and live children to the supplied directories' current
+host `(dev, ino)` identities while keeping guest inode numbers, skips
+source-box identity pre-population, syncs stale nodes that share a rebound
+live node's guest identity, degrades missing, `Invalid`, or symlink-escape
+children to `ESTALE`, and appends any additional directories (for example
+`uservol0..N`) as new exports allocated from the restored counters in ascending
+name order. Serialized `.`/`..` path components are rejected by `state::decode`;
+direct `open_beneath` callers also reject them and degrade the node to `ESTALE`.
 
 During `vm.run()`, the driver calls `restore_before_vcpus` before starting
 the vCPU threads. Each vCPU calls `restore_state` and `notify_guest_stopped`
-on its owning thread. The event loop calls `restore_after_vcpus` when all vCPUs
-are waiting for startup and no stop is pending. If no initial pause was
+on its owning thread. CPUs outside the grant detach and their threads exit.
+
+The driver joins them before calling `restore_after_vcpus` with the granted
+workers waiting and no stop pending. If no initial pause was
 reserved (`VmStatus::Running`), the driver then resumes the restored chipset
 devices and virtio workers before releasing the vCPUs. If an initial pause
 was reserved (`VmStatus::Pausing`), devices remain paused until `control.resume()`.
+
 A setup error keeps the guest from entering, and `run()` returns the error
 after joining every started vCPU and publishing `Exited`.
 
@@ -963,16 +1080,31 @@ virtio-console, virtio-net and virtio-vsock pause/export/resume/restore E2E test
 
 ## vCPU scaling
 
-On Linux x86 KVM the boot count sets the upper bound on grants.
-A four-CPU guest can shrink to two and expand back to four.
-The guest must offline the highest CPUs before the host retires their workers.
-When growing, grant CPUs on the host before bringing them online in the guest.
+On Linux x86 KVM, set `VmConfig::max_vcpus` to the possible CPU count and
+`vcpu_count` to the boot count. Fixed-count VMs use equal counts.
+
+When `vcpu_count < max_vcpus`, the VMM prepends `maxcpus=<vcpu_count>`
+and preserves the caller's command line. Avoid conflicting CPU options such
+as a second `maxcpus=` or a smaller `nr_cpus=`. The VMM passes these through
+without checking them.
+
+Startup briefly creates workers for all possible CPUs. Once every kick
+handle is ready, `Lifecycle` releases only the surplus workers to detach.
+The driver joins them before it releases the boot CPUs to their first
+checkpoint. [Design](https://github.com/boxlite-ai/boxlite/issues/3078)
 
 Use `VmControl::set_online_vcpus(n)` on a running VM to grant exactly CPU IDs
 below `n`. An ungranted vCPU keeps its KVM descriptor while it has no worker.
 
-During startup, resize returns `VcpuResizeBusy` until `Lifecycle` completes
-startup. Once running, the driver handles a resize and any rollback in one
+Use `VmControl::granted_vcpus()` to read the driver's current grant count.
+The VM run thread answers through the same command slot as a resize.
+The guest controls which of these CPUs are online.
+
+For growth, grant first, then promptly bring the CPUs online in the guest.
+For shrink, wait for guest confirmation before revoking host workers.
+
+During startup, queries and resizes return `VcpuResizeBusy` until surplus workers have
+joined. Once running, the driver handles a resize and any rollback in one
 call to `drive()` on the VM run thread.
 
 The driver waits for each new worker to bind and each retiring worker to
@@ -984,8 +1116,8 @@ Both waits recheck for terminal events with delays of up to 10 ms. Stop,
 guest shutdown or reset, and fatal worker or device errors interrupt the
 wait so the VM loop can handle the queued event.
 
-A resize occupies the lifecycle command slot until the driver replies.
-During that time another resize returns `VcpuResizeBusy`, and a pause request
+A CPU command occupies the lifecycle command slot until the driver replies.
+During that time another CPU command returns `VcpuResizeBusy`, and a pause request
 on a snapshot-capable VM returns `InvalidState`. Request pause after resize
 completes so only the attached CPUs acknowledge it.
 
@@ -1038,6 +1170,10 @@ If joining a retiring worker, detaching its vCPU or reading its execution
 state fails, the resize returns `VcpuResizeUnsettled`. The VM rejects
 further resizes, but the remaining workers can still pause.
 
+A guest write that outlives its RPC deadline keeps the resize permit, so a
+concurrent call returns `UNAVAILABLE`. Retry the same guest target and
+confirm its result before revoking host grants.
+
 ## Long-mode entry
 
 On Linux x86_64, `boot::entry::long_mode_entry(ram, entry, boot_params, plan)`
@@ -1075,7 +1211,8 @@ feature leaf on every vCPU.
 
 Set the field to `true` to require nested KVM and the matching vendor
 extension in the supported CPUID. The VM exposes that extension on each vCPU
-and rejects `VmControl::export` because the CPU image omits nested state.
+and supports `VmControl::export` using V5 snapshots carrying per-vCPU
+`X86NestedState`.
 
 `cpu_features::vcpu_cpuid(supported, index, count, nesting)` turns KVM's supported
 CPUID into vCPU `index`'s. KVM passes the host's APIC ID through and reports
@@ -1498,14 +1635,16 @@ The control snapshot includes both event-index fields even when EVENT_IDX is
 not negotiated. A ring at a RAM-region tail therefore also needs those two
 extra bytes in the same region; activation rejects it otherwise.
 
-The RAM owner supports only owned private-anonymous backing. It queries the real
+The RAM owner supports owned private backing (anonymous or file-backed). It queries the real
 host page size once per device and prepares inward complete host pages before
 the first syscall. Empty interiors skip `madvise`. `ReclaimPolicy`, passed to
 the device's constructor, selects the advice. `Immediate` (the default)
 discards the pages with `MADV_DONTNEED`
-before used length zero is published. `Lazy` marks them with `MADV_FREE` on
-Linux, so the kernel discards them only under memory pressure and a guest that
-reuses them first does not fault; on other hosts it falls back to `Immediate`.
+before used length zero is published. `Lazy` marks private anonymous pages with
+`MADV_FREE` on Linux, so the kernel discards them only under memory pressure and
+a guest that reuses them first does not fault; private file-backed mappings and
+other hosts use `MADV_DONTNEED` (`Immediate`), discarding COW dirty pages
+without modifying the backing file.
 With `Lazy`, used zero means the advice was applied, not that the backing is
 gone: an already-reported page that the guest never reuses may stay resident
 until pressure. Linux may skip a range that covers only part of a large folio;

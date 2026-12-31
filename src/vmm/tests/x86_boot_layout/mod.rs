@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, io};
 
 use vm_memory::GuestAddress;
 
-use super::{PageSize, TablePlan, e820_ram_ranges, initramfs_slot, plan};
+use super::{HIGH_RAM_START, PageSize, TablePlan, e820_ram_ranges, initramfs_slot, plan};
 use crate::memory::X86_LAYOUT;
 
 #[test]
@@ -47,7 +47,7 @@ fn e820_reports_two_ranges_below_the_mmio_hole() {
 #[test]
 fn slots_the_archive_in_the_low_ram_band_when_high_ram_exists() {
     let ranges = X86_LAYOUT.ranges(6144 << 20).unwrap();
-    let start = initramfs_slot(&ranges, 5000).unwrap();
+    let start = initramfs_slot(&ranges, (0x10_0000, 0x20_0000), 5000).unwrap();
 
     assert_eq!(start, GuestAddress(0xBFFF_E000));
     assert!(start.0 < 0x1_0000_0000);
@@ -56,18 +56,98 @@ fn slots_the_archive_in_the_low_ram_band_when_high_ram_exists() {
 #[test]
 fn refuses_an_archive_larger_than_the_low_ram_band() {
     let ranges = X86_LAYOUT.ranges(6144 << 20).unwrap();
+    let kernel = (0x10_0000, 0x20_0000);
 
     assert_eq!(
-        initramfs_slot(&ranges, 0xC000_0000 + 1).unwrap_err().kind(),
+        initramfs_slot(&ranges, kernel, 0).unwrap_err().kind(),
         io::ErrorKind::InvalidInput
     );
     assert_eq!(
-        initramfs_slot(&[], 1).unwrap_err().kind(),
+        initramfs_slot(&ranges, kernel, 0xC000_0000 + 1)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        initramfs_slot(&[], kernel, 1).unwrap_err().kind(),
         io::ErrorKind::InvalidInput
     );
     // The slot must be in the low band containing GPA 0, even if high RAM is large enough.
     assert_eq!(
-        initramfs_slot(&ranges[1..], 1).unwrap_err().kind(),
+        initramfs_slot(&ranges[1..], kernel, 1).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+}
+
+#[test]
+fn initramfs_slot_allows_exact_adjacency_to_high_ram_start_and_kernel_end() {
+    let ranges = X86_LAYOUT.ranges(4 << 20).unwrap();
+
+    // Flush against HIGH_RAM_START with an empty kernel interval.
+    assert_eq!(
+        initramfs_slot(&ranges, (0, 0), 0x30_0000).unwrap(),
+        GuestAddress(HIGH_RAM_START)
+    );
+    // Flush against kernel.end with a page-aligned archive.
+    assert_eq!(
+        initramfs_slot(&ranges, (0x10_0000, 0x20_0000), 0x20_0000).unwrap(),
+        GuestAddress(0x20_0000)
+    );
+    // Flush against kernel.end after rounding start down to a 4 KiB page.
+    assert_eq!(
+        initramfs_slot(&ranges, (0x10_0000, 0x3f_e000), 5000).unwrap(),
+        GuestAddress(0x3f_e000)
+    );
+}
+
+#[test]
+fn initramfs_slot_rejects_low_memory_and_kernel_overlap() {
+    let ranges = X86_LAYOUT.ranges(4 << 20).unwrap();
+
+    // Enters [0, HIGH_RAM_START) by one page after alignment, or fills all RAM.
+    for size in [0x30_0001, 4 << 20] {
+        assert_eq!(
+            initramfs_slot(&ranges, (0, 0), size).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+            "{size:#x}"
+        );
+    }
+    // Overlaps the kernel directly.
+    assert_eq!(
+        initramfs_slot(&ranges, (0x10_0000, 0x20_0000), 0x20_0001)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    // Unaligned `len - size` (0x3f_ec78) is above kernel.end (0x3f_e800),
+    // but 4 KiB downward alignment moves start to 0x3f_e000 and overlaps.
+    assert_eq!(
+        initramfs_slot(&ranges, (0x10_0000, 0x3f_e800), 5000)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+}
+
+#[test]
+fn initramfs_slot_ignores_high_ram_kernel_and_rejects_32bit_overflow() {
+    let ranges = X86_LAYOUT.ranges(6 * GIB).unwrap();
+    let start = initramfs_slot(&ranges, (0x1_0000_0000, 0x1_1000_0000), 5000).unwrap();
+    assert_eq!(start, GuestAddress(0xBFFF_E000));
+
+    let wide = [(GuestAddress(0), (5 * GIB) as usize)];
+    // Start above u32::MAX.
+    assert_eq!(
+        initramfs_slot(&wide, (0x10_0000, 0x20_0000), KIB4 as usize)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    // Size above u32::MAX.
+    assert_eq!(
+        initramfs_slot(&wide, (0x10_0000, 0x20_0000), (4 * GIB) as usize)
+            .unwrap_err()
+            .kind(),
         io::ErrorKind::InvalidInput
     );
 }
@@ -259,7 +339,7 @@ mod windows {
     fn large_ram_places_the_tables_after_elf_bss_and_before_the_initramfs() {
         let ranges = X86_LAYOUT.ranges(24 * GIB).unwrap();
         let kernel = (0x10_0000, 0x10_3080);
-        let archive = initramfs_slot(&ranges, 5000).unwrap();
+        let archive = initramfs_slot(&ranges, kernel, 5000).unwrap();
         let with_archive =
             plan_boot_tables(&ranges, kernel, Some((archive, 5000)), PageSize::Mib).unwrap();
         assert_eq!(with_archive.tables().0, 0x10_4000);

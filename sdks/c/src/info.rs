@@ -853,6 +853,7 @@ mod tests {
             image: "alpine:latest".to_string(),
             cpus: 1.0,
             memory_mib: 256,
+            disk_size_gb: None,
             privileged: None,
             network: None,
             labels: HashMap::new(),

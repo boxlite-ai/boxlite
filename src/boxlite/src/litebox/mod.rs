@@ -2,9 +2,11 @@
 //!
 //! Provides lazy initialization and execution capabilities for isolated boxes.
 
+pub(crate) mod app_snapshot_capture;
 pub(crate) mod archive;
 mod attach;
 pub(crate) mod box_impl;
+pub(crate) mod checkpoint;
 mod clone_export;
 pub(crate) mod config;
 pub mod copy;
@@ -13,9 +15,11 @@ mod exec;
 mod runner_exec;
 pub use runner_exec::{RunControl, RunEvent, RunExecution, RunMode, RunOutput, RunSession};
 mod executions;
-mod init;
+pub(crate) mod init;
 pub(crate) mod local_snapshot;
 mod manager;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod memory_resize;
 pub(crate) mod mounts;
 mod network;
 pub(crate) mod ports;
@@ -23,7 +27,7 @@ mod resize;
 mod snapshot;
 pub(crate) mod snapshot_mgr;
 mod ssh;
-mod state;
+pub(crate) mod state;
 mod watcher;
 
 pub use attach::AttachOptions;
@@ -85,6 +89,24 @@ pub struct LiteBox {
 }
 
 impl LiteBox {
+    /// Check host-only restore provenance against this exact native identity.
+    #[cfg(feature = "runner-internal")]
+    #[doc(hidden)]
+    pub fn matches_runner_restore(&self, key: &str) -> bool {
+        let Ok(local) = Arc::clone(&self.box_backend)
+            .as_any_arc()
+            .downcast::<box_impl::BoxImpl>()
+        else {
+            return false;
+        };
+        local
+            .runtime
+            .box_manager
+            .store()
+            .matches_restore(self.id(), key)
+            .unwrap_or(false)
+    }
+
     /// Create a LiteBox from backend implementations.
     pub(crate) fn new(
         box_backend: Arc<dyn BoxBackend>,
@@ -150,18 +172,30 @@ impl LiteBox {
     /// A Running VM may still have an unstarted container; this starts its main command once.
     /// Also called implicitly by exec() if the box is not running.
     pub async fn start(&self) -> BoxliteResult<()> {
-        self.box_backend.start().await
+        self.box_backend.start(None).await
     }
 
-    /// Grow a running native Linux box's root disk, or query its allocation.
+    /// Reserve hotplug capacity for a cold boot. Zero keeps the local default.
+    #[cfg(feature = "runner-internal")]
+    #[doc(hidden)]
+    pub async fn start_with_limits(&self, cpus: u8, memory_mib: u32) -> BoxliteResult<()> {
+        self.box_backend
+            .start(Some(state::BootLimits { cpus, memory_mib }))
+            .await
+    }
+
+    /// Resize a native Linux x86_64 Box (running or stopped) or query its resources.
     ///
-    /// Explicit targets are 1–1024 GiB and cannot shrink the disk. The runtime
-    /// saves the target in box state after device and guest filesystem growth succeed.
+    /// Explicit disk targets are 1–1024 GiB and cannot shrink the disk. Multiple
+    /// dimensions (`memory_mib`, `cpus`, `disk_size_gb`) may be passed in one
+    /// call and are applied sequentially (`memory → cpu → disk`), persisting
+    /// each completed step immediately. On a stopped or configured box, changes
+    /// are persisted (and the QCOW2 root disk grown offline if present) to take
+    /// effect on the next `start()`.
     ///
     /// Retry the same target after a partial or uncertain result. The operation
     /// continues if the caller cancels its wait.
     pub async fn resize(&self, options: ResizeOptions) -> BoxliteResult<BoxResources> {
-        options.validate()?;
         let backend = Arc::clone(&self.box_backend);
         tokio::spawn(async move { backend.resize(options).await })
             .await

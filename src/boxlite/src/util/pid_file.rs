@@ -243,6 +243,70 @@ impl PidFileReader {
             .filter(|shim| shim.identity().start_time.is_some())
     }
 
+    /// Classify the recorded shim relative to an optional persisted DB PID.
+    ///
+    /// Returns [`PausedShimState::Exited`] only when no live process can be
+    /// the recorded shim (dead PID or explicit OS start-time mismatch proving
+    /// PID reuse). Any ambiguity while a recorded PID is alive yields
+    /// [`PausedShimState::UnverifiedLive`].
+    pub(crate) fn inspect_for_pid(&self, expected_pid: Option<u32>) -> PausedShimState {
+        self.inspect_for_pid_with(
+            expected_pid,
+            crate::util::is_process_alive,
+            crate::util::process_start_time,
+        )
+    }
+
+    fn inspect_for_pid_with(
+        &self,
+        expected_pid: Option<u32>,
+        is_alive: impl Fn(u32) -> bool,
+        start_time: impl Fn(u32) -> Option<u64>,
+    ) -> PausedShimState {
+        let shim_record = self.read_shim().ok();
+        let mut dead_record_pid = None;
+
+        if let Some(shim) = shim_record {
+            let record = shim.identity();
+            if is_alive(record.pid) {
+                let Some(expected_start) = record.start_time else {
+                    return PausedShimState::UnverifiedLive;
+                };
+                // Sample OS start time at most once per PID so a transient None
+                // followed by Some cannot fall through to Exited.
+                return match start_time(record.pid) {
+                    Some(actual_start) if actual_start == expected_start => {
+                        if expected_pid.is_none() || expected_pid == Some(record.pid) {
+                            PausedShimState::Live(shim)
+                        } else {
+                            // DB PID disagrees with the verified live shim.pid
+                            // (whether alive or dead); refuse to drop either identity.
+                            PausedShimState::UnverifiedLive
+                        }
+                    }
+                    Some(_) => {
+                        // Explicit start-time mismatch proves record.pid was reused.
+                        if expected_pid
+                            .is_some_and(|db_pid| db_pid != record.pid && is_alive(db_pid))
+                        {
+                            PausedShimState::UnverifiedLive
+                        } else {
+                            PausedShimState::Exited
+                        }
+                    }
+                    None => PausedShimState::UnverifiedLive,
+                };
+            }
+            dead_record_pid = Some(record.pid);
+        }
+
+        if expected_pid.is_some_and(|db_pid| Some(db_pid) != dead_record_pid && is_alive(db_pid)) {
+            return PausedShimState::UnverifiedLive;
+        }
+
+        PausedShimState::Exited
+    }
+
     /// Read the PID file and classify the recorded process against the
     /// live OS view. `Absent` collapses three failure modes (file gone,
     /// process dead, fingerprint mismatch) — all map to "nothing to act on".
@@ -278,6 +342,24 @@ pub enum ProcessIdentity {
     /// No actionable shim: file missing, process dead, or fingerprint
     /// differs (PID reuse).
     Absent,
+}
+
+/// Classification of a box's `shim.pid` together with its persisted DB PID.
+///
+/// Only [`PausedShimState::Exited`] permits callers to treat the shim as gone
+/// (mutating disks offline, retiring checkpoints, or marking the box stopped).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PausedShimState {
+    /// `shim.pid` names a live process whose OS start-time fingerprint matches
+    /// (and matches `expected_pid` when provided).
+    Live(ShimPidRecord),
+    /// No live recorded shim remains; any live `expected_pid` is proven to be
+    /// a different process generation via an explicit OS start-time mismatch.
+    Exited,
+    /// A PID may still be alive, but its identity cannot be verified (missing
+    /// or corrupt `shim.pid`, mismatched PID record, missing start-time
+    /// fingerprint, or unreadable OS start time).
+    UnverifiedLive,
 }
 
 // ============================================================================
@@ -706,5 +788,167 @@ mod tests {
         let p = std::path::PathBuf::from("/tmp/\0bad");
         let err = PidFileWriter::at(&p).unwrap_err();
         assert!(matches!(err, BoxliteError::Storage(_)));
+    }
+
+    // ---- inspect_for_pid ----------------------------------------------------
+
+    #[test]
+    fn inspect_live_verified_shim_matches_expected_or_none() {
+        let f = temp_with("100\n555\n");
+        let reader = PidFileReader::at(f.path());
+        let state_none = reader.inspect_for_pid_with(None, |pid| pid == 100, |_| Some(555));
+        let state_same = reader.inspect_for_pid_with(Some(100), |pid| pid == 100, |_| Some(555));
+        assert!(matches!(
+            state_none,
+            PausedShimState::Live(record) if record.identity() == PidRecord { pid: 100, start_time: Some(555) }
+        ));
+        assert!(matches!(
+            state_same,
+            PausedShimState::Live(record) if record.identity() == PidRecord { pid: 100, start_time: Some(555) }
+        ));
+    }
+
+    #[test]
+    fn inspect_dead_process_is_exited() {
+        let f = temp_with("100\n555\n");
+        let reader = PidFileReader::at(f.path());
+        assert_eq!(
+            reader.inspect_for_pid_with(Some(100), |_| false, |_| None),
+            PausedShimState::Exited
+        );
+        let missing = PidFileReader::at("/nonexistent/shim.pid");
+        assert_eq!(
+            missing.inspect_for_pid_with(None, |_| false, |_| None),
+            PausedShimState::Exited
+        );
+        assert_eq!(
+            missing.inspect_for_pid_with(Some(100), |_| false, |_| None),
+            PausedShimState::Exited
+        );
+    }
+
+    #[test]
+    fn inspect_explicit_start_time_mismatch_is_exited() {
+        let f = temp_with("100\n555\n");
+        let reader = PidFileReader::at(f.path());
+        assert_eq!(
+            reader.inspect_for_pid_with(Some(100), |pid| pid == 100, |_| Some(999)),
+            PausedShimState::Exited
+        );
+        assert_eq!(
+            reader.inspect_for_pid_with(None, |pid| pid == 100, |_| Some(999)),
+            PausedShimState::Exited
+        );
+    }
+
+    #[test]
+    fn inspect_live_db_pid_with_dead_shim_pid_is_unverified_live() {
+        let f = temp_with("200\n555\n");
+        let reader = PidFileReader::at(f.path());
+        assert_eq!(
+            reader.inspect_for_pid_with(Some(100), |pid| pid == 100, |_| Some(555)),
+            PausedShimState::UnverifiedLive
+        );
+    }
+
+    #[test]
+    fn inspect_verified_live_shim_disagreeing_with_db_pid_is_unverified_live() {
+        let f = temp_with("200\n555\n");
+        let reader = PidFileReader::at(f.path());
+        // Both DB PID 100 and shim.pid 200 are alive.
+        assert_eq!(
+            reader.inspect_for_pid_with(Some(100), |pid| pid == 100 || pid == 200, |_| Some(555)),
+            PausedShimState::UnverifiedLive
+        );
+        // DB PID 100 is dead, but shim.pid 200 is a verified live process.
+        assert_eq!(
+            reader.inspect_for_pid_with(Some(100), |pid| pid == 200, |_| Some(555)),
+            PausedShimState::UnverifiedLive
+        );
+    }
+
+    #[test]
+    fn inspect_missing_or_corrupt_shim_pid_with_live_db_pid_is_unverified_live() {
+        let missing = PidFileReader::at("/nonexistent/shim.pid");
+        assert_eq!(
+            missing.inspect_for_pid_with(Some(100), |pid| pid == 100, |_| Some(555)),
+            PausedShimState::UnverifiedLive
+        );
+        let corrupt = temp_with("not-a-pid\n");
+        assert_eq!(
+            PidFileReader::at(corrupt.path()).inspect_for_pid_with(
+                Some(100),
+                |pid| pid == 100,
+                |_| Some(555)
+            ),
+            PausedShimState::UnverifiedLive
+        );
+    }
+
+    #[test]
+    fn inspect_missing_start_time_or_unreadable_os_start_time_is_unverified_live() {
+        let legacy = temp_with("100\n");
+        let legacy_reader = PidFileReader::at(legacy.path());
+        assert_eq!(
+            legacy_reader.inspect_for_pid_with(Some(100), |pid| pid == 100, |_| Some(555)),
+            PausedShimState::UnverifiedLive
+        );
+        assert_eq!(
+            legacy_reader.inspect_for_pid_with(None, |pid| pid == 100, |_| Some(555)),
+            PausedShimState::UnverifiedLive
+        );
+
+        let fingerprinted = temp_with("100\n555\n");
+        let fp_reader = PidFileReader::at(fingerprinted.path());
+        assert_eq!(
+            fp_reader.inspect_for_pid_with(Some(100), |pid| pid == 100, |_| None),
+            PausedShimState::UnverifiedLive
+        );
+        assert_eq!(
+            fp_reader.inspect_for_pid_with(None, |pid| pid == 100, |_| None),
+            PausedShimState::UnverifiedLive
+        );
+    }
+
+    #[test]
+    fn inspect_samples_start_time_once_per_pid() {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+
+        let f = temp_with("100\n555\n");
+        let reader = PidFileReader::at(f.path());
+        let calls = RefCell::new(HashMap::<u32, usize>::new());
+
+        // First call returns None, second call would return Some(555).
+        // Sampling once must keep UnverifiedLive rather than falling through to Exited.
+        let state = reader.inspect_for_pid_with(
+            Some(100),
+            |pid| pid == 100,
+            |pid| {
+                let mut map = calls.borrow_mut();
+                let count = map.entry(pid).or_insert(0);
+                *count += 1;
+                if *count == 1 { None } else { Some(555) }
+            },
+        );
+        assert_eq!(state, PausedShimState::UnverifiedLive);
+        assert_eq!(calls.borrow().get(&100), Some(&1));
+
+        // Explicit mismatch on shim.pid 100 while a different DB PID 200 is alive
+        // must still report UnverifiedLive and sample PID 100 only once.
+        let calls = RefCell::new(HashMap::<u32, usize>::new());
+        let state = reader.inspect_for_pid_with(
+            Some(200),
+            |pid| pid == 100 || pid == 200,
+            |pid| {
+                let mut map = calls.borrow_mut();
+                let count = map.entry(pid).or_insert(0);
+                *count += 1;
+                Some(999)
+            },
+        );
+        assert_eq!(state, PausedShimState::UnverifiedLive);
+        assert_eq!(calls.borrow().get(&100), Some(&1));
+        assert_eq!(calls.borrow().get(&200), None);
     }
 }

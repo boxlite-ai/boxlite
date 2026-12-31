@@ -17,10 +17,7 @@ fn spec() -> InstanceSpec {
     spec.engine = ENGINE;
     if NATIVE {
         spec.nested_virtualization = true;
-        spec.guest_rootfs.strategy = crate::rootfs::guest::Strategy::Disk {
-            disk_path: "root.ext4".into(),
-            device_path: None,
-        };
+        spec.guest_rootfs = None;
     }
     spec
 }
@@ -75,8 +72,24 @@ fn requires_one_matching_registration_and_valid_input() {
         matches!(create(absent), Err(VmmError::Unsupported(id)) if id == missing.as_checkpoint_engine_id())
     );
     let mut input = spec();
-    input.checkpoint_restore = Some("checkpoint".into());
-    assert!(matches!(create(input), Err(VmmError::Unsupported(_))));
+    input.checkpoint_restore = Some(crate::vmm::CheckpointFiles::in_dir("checkpoint"));
+    if NATIVE && cfg!(feature = "native") {
+        // Nested checkpoint restore is valid on native Linux x86_64 and
+        // reaches the test factory (which returns ENOMEM when NEXT is empty).
+        assert!(
+            matches!(create(input), Err(VmmError::Io(e)) if e.raw_os_error() == Some(libc::ENOMEM))
+        );
+    } else {
+        assert!(matches!(create(input), Err(VmmError::Unsupported(_))));
+    }
+    let mut invalid = spec();
+    invalid.cpus = Some(0);
+    assert!(matches!(
+        create(invalid),
+        Err(VmmError::Runtime(
+            boxlite_shared::BoxliteError::InvalidArgument(_)
+        ))
+    ));
 }
 
 #[test]
@@ -274,6 +287,7 @@ fn signal_stop_only_dispatches_to_a_registered_control() {
         &state,
         control,
         &dir.path().join("vm.sock"),
+        dir.path(),
         VmmKind::Libkrun,
     )
     .unwrap();

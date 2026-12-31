@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-# The external boxlite-shim owns the native VMM and its device backends.
 boxlite = { path = "../../boxlite", default-features = false }
 futures.workspace = true
 libc.workspace = true
@@ -33,6 +32,10 @@ async-trait.workspace = true
 tracing-opentelemetry = { version = "0.33", default-features = false }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 uuid.workspace = true
+
+# Snapshot preparation runs in the host Runtime. The shim still owns each VM.
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+boxlite = { path = "../../boxlite", default-features = false, features = ["native"] }
 
 [dev-dependencies]
 tempfile.workspace = true

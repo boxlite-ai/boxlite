@@ -392,6 +392,34 @@ impl Chipset {
         Ok(())
     }
 
+    /// Returns the single hotplug memory snapshot across registered devices, if any.
+    #[cfg_attr(
+        not(any(test, all(target_os = "linux", target_arch = "x86_64"))),
+        expect(
+            dead_code,
+            reason = "Only Linux x86_64 snapshot export reads hotplug state."
+        )
+    )]
+    pub(crate) fn hotplug_state(&self) -> Result<Option<crate::hotplug::HotplugSnapshot>> {
+        let mut found = None;
+        for (_, device) in &self._devices {
+            if let Some(snapshot) = device
+                .lock()
+                .map_err(|_| Error::Snapshot(io::Error::other("device lock poisoned")))?
+                .hotplug_state()?
+            {
+                if found.is_some() {
+                    return Err(Error::Snapshot(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "multiple hotplug memory devices are unsupported",
+                    )));
+                }
+                found = Some(snapshot);
+            }
+        }
+        Ok(found)
+    }
+
     /// Saves every registered device's state in registration order.
     pub(crate) fn save_state(&self) -> Result<Vec<NamedDeviceSnapshot>> {
         let mut states = Vec::with_capacity(self._devices.len());

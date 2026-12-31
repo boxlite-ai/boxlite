@@ -36,6 +36,7 @@ impl Sandbox for BwrapSandbox {
         Self::handle_cgroup_setup_result(
             ctx.id,
             cgroup::setup_cgroup_for_sandbox(ctx.id, &cgroup_config),
+            false,
         )
     }
 
@@ -45,18 +46,49 @@ impl Sandbox for BwrapSandbox {
 
     fn apply(&self, ctx: &SandboxContext, cmd: &mut Command) {
         self.wrap_command(ctx, cmd);
-
-        // Add cgroup join as a pre_exec hook (async-signal-safe).
-        if let Some(cgroup_procs) = cgroup::build_cgroup_procs_path(ctx.id) {
-            use std::os::unix::process::CommandExt;
-            unsafe {
-                cmd.pre_exec(move || {
-                    let _ = cgroup::add_self_to_cgroup_raw(&cgroup_procs);
-                    Ok(())
-                });
-            }
-        }
+        let _ = apply_cgroup_pre_exec(cgroup::build_cgroup_procs_path(ctx.id), ctx.id, cmd, false);
     }
+
+    fn try_apply(
+        &self,
+        ctx: &SandboxContext,
+        cmd: &mut Command,
+        require_cgroup: bool,
+    ) -> BoxliteResult<()> {
+        if !require_cgroup {
+            self.apply(ctx, cmd);
+            return Ok(());
+        }
+        self.wrap_command(ctx, cmd);
+        apply_cgroup_pre_exec(cgroup::build_cgroup_procs_path(ctx.id), ctx.id, cmd, true)
+    }
+}
+
+fn apply_cgroup_pre_exec(
+    cgroup_procs: Option<std::ffi::CString>,
+    box_id: &str,
+    cmd: &mut Command,
+    require_cgroup: bool,
+) -> BoxliteResult<()> {
+    let Some(cgroup_procs) = cgroup_procs else {
+        if require_cgroup {
+            return Err(BoxliteError::Engine(format!(
+                "jailed checkpoint restore requires cgroup.procs path for box {box_id}"
+            )));
+        }
+        return Ok(());
+    };
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        cmd.pre_exec(
+            move || match cgroup::add_self_to_cgroup_raw(&cgroup_procs) {
+                Ok(()) => Ok(()),
+                Err(errno) if require_cgroup => Err(std::io::Error::from_raw_os_error(errno)),
+                Err(_) => Ok(()),
+            },
+        );
+    }
+    Ok(())
 }
 
 impl BwrapSandbox {
@@ -80,6 +112,7 @@ impl BwrapSandbox {
     fn handle_cgroup_setup_result(
         box_id: &str,
         result: Result<PathBuf, cgroup::CgroupSetupError>,
+        require_cgroup: bool,
     ) -> BoxliteResult<()> {
         match result {
             Ok(path) => {
@@ -93,6 +126,16 @@ impl BwrapSandbox {
                 tracing::error!(id = %box_id, error = %detail, "{}", diagnostic.operator());
                 return Err(BoxliteError::Engine(diagnostic.into_client()));
             }
+            Err(cgroup::CgroupSetupError::Unavailable(e)) if require_cgroup => {
+                tracing::error!(
+                    id = %box_id,
+                    error = %e,
+                    "Cgroup setup failed for jailed checkpoint restore"
+                );
+                return Err(BoxliteError::Engine(format!(
+                    "jailed checkpoint restore requires cgroup v2 setup for box {box_id}: {e}"
+                )));
+            }
             Err(cgroup::CgroupSetupError::Unavailable(e)) => {
                 tracing::warn!(id = %box_id, error = %e,
                     "Cgroup setup failed (continuing without cgroup limits)");
@@ -101,12 +144,17 @@ impl BwrapSandbox {
         Ok(())
     }
 
-    pub(crate) async fn setup_async(&self, ctx: &SandboxContext<'_>) -> BoxliteResult<()> {
+    pub(crate) async fn setup_async(
+        &self,
+        ctx: &SandboxContext<'_>,
+        require_cgroup: bool,
+    ) -> BoxliteResult<()> {
         self.preflight_userns()?;
         let cgroup_config = cgroup::CgroupConfig::from(ctx.resource_limits);
         Self::handle_cgroup_setup_result(
             ctx.id,
             cgroup::setup_cgroup_for_sandbox_async(ctx.id, &cgroup_config).await,
+            require_cgroup,
         )
     }
 
@@ -244,6 +292,10 @@ impl BwrapSandbox {
             bwrap_cmd.setenv("RUST_BACKTRACE", rust_backtrace);
         }
         apply_thp_env(&mut bwrap_cmd, std::env::var_os("KRUN_USE_THP").as_deref());
+        bwrap::apply_vmm_thp_env(
+            &mut bwrap_cmd,
+            std::env::var_os("BOXLITE_VMM_USE_THP").as_deref(),
+        );
         apply_shim_timing_env(
             &mut bwrap_cmd,
             std::env::var_os("BOXLITE_SHIM_TIMING").as_deref(),
@@ -612,6 +664,68 @@ mod tests {
     }
 
     #[test]
+    fn apply_vmm_thp_env_gates_on_host_thp_status() {
+        use std::ffi::OsStr;
+
+        const THP_PATH: &str = "/sys/kernel/mm/transparent_hugepage/enabled";
+        let build_args = |val: Option<&OsStr>, host_thp: Option<&str>| -> Vec<String> {
+            let mut bwrap_cmd = bwrap::BwrapCommand::new();
+            bwrap::apply_vmm_thp_env_with(&mut bwrap_cmd, val, || host_thp.map(str::to_owned));
+            bwrap_cmd.get_args().to_vec()
+        };
+        let has_thp_ro_bind = |args: &[String]| {
+            args.windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[1] == THP_PATH && w[2] == THP_PATH)
+        };
+
+        for active in ["[always] madvise never\n", "always [madvise] never\n"] {
+            let args = build_args(Some(OsStr::new("1")), Some(active));
+            assert!(
+                has_thp_ro_bind(&args),
+                "expected --ro-bind {THP_PATH} for host_thp={active:?}"
+            );
+            assert!(
+                args.windows(3)
+                    .any(|w| w[0] == "--setenv" && w[1] == "BOXLITE_VMM_USE_THP" && w[2] == "1"),
+                "expected BOXLITE_VMM_USE_THP=1 for host_thp={active:?}"
+            );
+        }
+
+        for inactive in [
+            None,
+            Some("always madvise [never]\n"),
+            Some(""),
+            Some("always madvise never\n"),
+            Some("[unknown]\n"),
+            Some("[always] [never]\n"),
+        ] {
+            let args = build_args(Some(OsStr::new("1")), inactive);
+            assert!(
+                !args
+                    .windows(2)
+                    .any(|w| w[0] == "--setenv" && w[1] == "BOXLITE_VMM_USE_THP"),
+                "unexpected BOXLITE_VMM_USE_THP for host_thp={inactive:?}"
+            );
+            assert!(
+                !has_thp_ro_bind(&args),
+                "unexpected --ro-bind {THP_PATH} for host_thp={inactive:?}"
+            );
+        }
+
+        let mut bwrap_cmd = bwrap::BwrapCommand::new();
+        bwrap::apply_vmm_thp_env_with(&mut bwrap_cmd, Some(OsStr::new("0")), || {
+            panic!("host THP sysfs must not be read when BOXLITE_VMM_USE_THP=0")
+        });
+        assert!(
+            !bwrap_cmd
+                .get_args()
+                .windows(2)
+                .any(|w| w[0] == "--setenv" && w[1] == "BOXLITE_VMM_USE_THP")
+        );
+        assert!(!has_thp_ro_bind(bwrap_cmd.get_args()));
+    }
+
+    #[test]
     fn apply_shim_timing_env_forwards_only_explicit_one() {
         use std::ffi::OsStr;
 
@@ -642,6 +756,46 @@ mod tests {
                 "unexpected BOXLITE_SHIM_TIMING for {disabled:?}"
             );
         }
+    }
+
+    #[test]
+    fn handle_cgroup_setup_result_fails_closed_when_cgroup_required() {
+        let err = || {
+            Err(cgroup::CgroupSetupError::Unavailable(
+                crate::jailer::JailerError::Cgroup("delegation unavailable".into()),
+            ))
+        };
+        BwrapSandbox::handle_cgroup_setup_result("box-cold", err(), false).unwrap();
+        let failed = BwrapSandbox::handle_cgroup_setup_result("box-restore", err(), true)
+            .expect_err("jailed restore must not degrade when cgroup setup is unavailable");
+        assert!(matches!(failed, BoxliteError::Engine(_)));
+        assert!(failed.to_string().contains("box-restore"));
+    }
+
+    #[test]
+    fn apply_cgroup_pre_exec_fails_closed_when_cgroup_required() {
+        use std::ffi::CString;
+
+        let mut cold_cmd = Command::new("/bin/true");
+        apply_cgroup_pre_exec(None, "box-cold", &mut cold_cmd, false).unwrap();
+
+        let mut restore_cmd = Command::new("/bin/true");
+        let err = apply_cgroup_pre_exec(None, "box-restore", &mut restore_cmd, true)
+            .expect_err("jailed restore must reject missing cgroup.procs path");
+        assert!(matches!(err, BoxliteError::Engine(_)));
+        assert!(err.to_string().contains("box-restore"));
+
+        let missing = CString::new("/nonexistent-boxlite-cgroup/cgroup.procs").unwrap();
+        let mut cold_missing = Command::new("/bin/true");
+        apply_cgroup_pre_exec(Some(missing.clone()), "box-cold", &mut cold_missing, false).unwrap();
+        assert!(cold_missing.status().unwrap().success());
+
+        let mut restore_missing = Command::new("/bin/true");
+        apply_cgroup_pre_exec(Some(missing), "box-restore", &mut restore_missing, true).unwrap();
+        assert!(
+            restore_missing.status().is_err(),
+            "jailed restore pre_exec must fail when cgroup.procs write fails"
+        );
     }
 }
 

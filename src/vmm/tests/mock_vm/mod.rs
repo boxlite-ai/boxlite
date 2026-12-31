@@ -61,6 +61,7 @@ pub(crate) fn capture_warnings<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
 pub(crate) enum CpuOperation {
     Bind,
     ObservePark,
+    Detach,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -76,7 +77,6 @@ pub(crate) enum MockMpState {
 #[cfg(target_arch = "x86_64")]
 #[derive(Debug)]
 pub(crate) struct CpuPause {
-    skip_first: std::sync::atomic::AtomicBool,
     id: u32,
     operation: CpuOperation,
     entered: mpsc::SyncSender<()>,
@@ -93,7 +93,6 @@ impl CpuPause {
         let (release, resume) = mpsc::sync_channel(1);
         (
             Arc::new(Self {
-                skip_first: false.into(),
                 id,
                 operation,
                 entered,
@@ -104,26 +103,8 @@ impl CpuPause {
         )
     }
 
-    // When testing rollback the setup shrink also observes this CPU being parked.
-    pub(crate) fn after_setup(
-        id: u32,
-        operation: CpuOperation,
-        skip_first: bool,
-    ) -> (Arc<Self>, mpsc::Receiver<()>, mpsc::SyncSender<()>) {
-        let channels = Self::new(id, operation);
-        channels
-            .0
-            .skip_first
-            .store(skip_first, std::sync::atomic::Ordering::Relaxed);
-        channels
-    }
-
     fn pause(&self, id: u32, operation: CpuOperation) {
-        if (self.id, self.operation) == (id, operation)
-            && !self
-                .skip_first
-                .swap(false, std::sync::atomic::Ordering::Relaxed)
-        {
+        if (self.id, self.operation) == (id, operation) {
             let _ = self.entered.send(());
             let _ = self.resume.lock().unwrap().recv();
         }
@@ -598,6 +579,9 @@ impl boxlite_hypervisor::X86Vm for MockVm {
 #[cfg(target_arch = "x86_64")]
 impl boxlite_hypervisor::X86Vcpu for MockVcpu {
     fn detach(self) -> boxlite_hypervisor::VcpuDetach<Self> {
+        if let Some(pause) = &self.pause {
+            pause.pause(self.id, CpuOperation::Detach);
+        }
         self.record(Call::ParkVcpu { id: self.id });
         Ok(Box::new(ParkedMockVcpu(self)))
     }

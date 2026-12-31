@@ -4,6 +4,7 @@
 
 use crate::ContainerID;
 use crate::lock::LockId;
+use crate::runtime::cpu_count::CpuCount;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -202,18 +203,86 @@ impl std::fmt::Display for BoxStatus {
     }
 }
 
-/// Virtual disk capacity in binary GiB.
+fn is_zero_capacity(value: &u8) -> bool {
+    *value == 0
+}
+
+/// Current resources of a running native Box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoxResources {
+    /// Current virtual root disk capacity in binary GiB.
     pub disk_size_gb: u64,
+    /// Last completed VM memory total in MiB when online memory resize is enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u32>,
+    /// Target VM memory total in MiB currently requested from the VMM.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_memory_mib: Option<u32>,
+    /// Hotplug memory currently plugged in MiB above boot RAM.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugged_hotplug_memory_mib: Option<u32>,
+    /// Target VM memory total in MiB recorded before sending to the VMM while completion is still pending.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_memory_mib: Option<u32>,
+    /// Last committed CPU allocation, absent in disk-only responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<CpuCount>,
+    /// Fixed vCPU capacity. Zero indicates a legacy disk-only response.
+    #[serde(default, skip_serializing_if = "is_zero_capacity")]
+    pub max_cpus: u8,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct MemoryResizeState {
+    pub(crate) shim: crate::util::PidRecord,
+    pub(crate) baseline_bytes: u64,
+    pub(crate) completed_mib: u32,
+    pub(crate) pending_mib: Option<u32>,
+}
+
+/// Read-only projection of `$.memory_resize` deserialized onto `BoxState` so
+/// `BoxInfo::new` reflects online memory resize without an extra DB query.
+/// Never serialized back from `BoxState` (`BoxStore::write_state` preserves
+/// the full `$.memory_resize` blob in SQLite).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub(crate) struct MemoryResizeSummary {
+    pub(crate) completed_mib: u32,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 impl BoxResources {
-    pub(crate) fn from_disk(path: &std::path::Path) -> boxlite_shared::BoxliteResult<Self> {
-        let bytes = crate::disk::Qcow2Helper::qcow2_virtual_size(path)?;
+    pub(crate) fn disk_only(disk_size_gb: u64) -> Self {
+        Self {
+            disk_size_gb,
+            cpus: None,
+            max_cpus: 0,
+            memory_mib: None,
+            requested_memory_mib: None,
+            plugged_hotplug_memory_mib: None,
+            pending_memory_mib: None,
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn from_disk(
+        path: &std::path::Path,
+        options: &crate::BoxOptions,
+        state: &BoxState,
+        engine: crate::vmm::VmmKind,
+    ) -> boxlite_shared::BoxliteResult<Self> {
+        let disk_size_gb = if path.exists() {
+            crate::disk::Qcow2Helper::qcow2_virtual_size(path)?.div_ceil(1 << 30)
+        } else {
+            state
+                .disk_size_gb
+                .or(options.disk_size_gb)
+                .unwrap_or(crate::runtime::constants::vm_defaults::DEFAULT_DISK_SIZE_GB)
+        };
         Ok(Self {
-            disk_size_gb: bytes.div_ceil(1 << 30),
+            cpus: Some(state.cpu_allocation.unwrap_or(options.allocation()?)),
+            max_cpus: options.native_cpu_ceiling(engine)?,
+            ..Self::disk_only(disk_size_gb)
         })
     }
 }
@@ -231,9 +300,21 @@ pub struct BoxState {
     /// whether the VM has a NIC; an override never adds or removes the device.
     #[serde(default)]
     pub outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
-    /// Last completed online resize target in GiB.
+    /// Last completed resize disk target in GiB.
     #[serde(default)]
     pub disk_size_gb: Option<u64>,
+    /// Last completed offline memory target in MiB (overrides boot RAM on next start).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u32>,
+    /// Read-only projection of `$.memory_resize` for `BoxInfo` reporting.
+    #[serde(default, skip_serializing)]
+    pub(crate) memory_resize: Option<MemoryResizeSummary>,
+    /// Fixed for the lifetime of the VM, including Runner reattachment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) boot_limits: Option<BootLimits>,
+    /// Last completed CPU target.
+    #[serde(default)]
+    pub cpu_allocation: Option<CpuCount>,
     /// Current lifecycle status.
     pub status: BoxStatus,
     pub pid: Option<u32>,
@@ -293,6 +374,27 @@ pub struct BoxState {
     /// Serde default keeps existing DB rows readable without migration.
     #[serde(default)]
     pub resolved_image: Option<crate::images::ResolvedImage>,
+    /// Whether the next start should restore staged VM checkpoint state.
+    /// Cleared atomically by `BoxStore::consume_memory_restore` before the
+    /// shim reads its launch configuration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_memory_restore: bool,
+    /// Expected presence of `checkpoint/guest-rootfs.ext4` for a pending
+    /// full memory restore (`Some(true)` for disk-backed archives, `Some(false)`
+    /// for diskless initramfs archives). `None` indicates legacy rows created
+    /// before this field existed, which default to expecting `guest-rootfs.ext4`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_memory_restore_guest_rootfs: Option<bool>,
+    /// Persisted before launching an app-snapshot restore shim so crash recovery
+    /// stops and fences an uncommitted shim instead of adopting it as `Running`
+    /// if the process crashes before `commit_built_box` saves `Running + started_at`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_app_restore: bool,
+    /// Whether the container disk has been initialized in this box or supplied
+    /// by clone or import. `None` indicates legacy rows created before this
+    /// flag existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rootfs_initialized: Option<bool>,
 }
 
 /// Evidence for the last launch requested by the exclusive journal owner.
@@ -397,7 +499,59 @@ pub enum HealthState {
     Unhealthy,
 }
 
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub(crate) struct BootLimits {
+    pub cpus: u8,
+    pub memory_mib: u32,
+}
+
+impl BootLimits {
+    pub(crate) fn apply(
+        self,
+        options: &mut crate::BoxOptions,
+        current_mib: u32,
+    ) -> BoxliteResult<()> {
+        if self.cpus > 0 {
+            options.max_cpus = Some(self.cpus.min(64).max(options.allocation()?.vcpus()));
+        }
+        if self.memory_mib > 0 {
+            options.advanced.boot_memory_limit_mib = Some(self.memory_mib.max(current_mib));
+        }
+        Ok(())
+    }
+}
+
 impl BoxState {
+    /// Resolve the effective memory allocation in MiB (online resize > offline override > config > default).
+    pub(crate) fn effective_memory_mib(&self, configured: Option<u32>) -> u32 {
+        self.memory_resize
+            .map(|m| m.completed_mib)
+            .or(self.memory_mib)
+            .or(configured)
+            .unwrap_or(crate::runtime::constants::vm_defaults::DEFAULT_MEMORY_MIB)
+    }
+
+    /// Apply any persisted offline memory override to boot options.
+    pub(crate) fn apply_memory_override(&self, options: &mut crate::BoxOptions) {
+        if let Some(memory_mib) = self.memory_mib {
+            options.memory_mib = Some(memory_mib);
+        }
+    }
+
+    /// Resolve the ceiling before replacing the initial allocation.
+    pub(crate) fn apply_cpu_allocation(
+        &self,
+        options: &mut crate::BoxOptions,
+        engine: crate::vmm::VmmKind,
+    ) -> BoxliteResult<()> {
+        if let Some(cpu) = self.cpu_allocation {
+            let ceiling = options.native_cpu_ceiling(engine)?;
+            options.max_cpus = Some(ceiling.max(cpu.vcpus()).min(64));
+            options.cpus = Some(cpu.cores());
+        }
+        Ok(())
+    }
+
     /// Create initial state for a new box.
     /// Box starts in Configured status (persisted, no VM yet).
     pub fn new() -> Self {
@@ -406,6 +560,10 @@ impl BoxState {
             runner_launch: None,
             outbound_policy: None,
             disk_size_gb: None,
+            memory_mib: None,
+            memory_resize: None,
+            boot_limits: None,
+            cpu_allocation: None,
             pid: None,
             container_id: None,
             last_updated: Utc::now(),
@@ -415,6 +573,10 @@ impl BoxState {
             exit_code: None,
             started_at: None,
             resolved_image: None,
+            pending_memory_restore: false,
+            pending_memory_restore_guest_rootfs: None,
+            pending_app_restore: false,
+            rootfs_initialized: Some(false),
         }
     }
 
@@ -437,6 +599,7 @@ impl BoxState {
             self.runner_launch = Some(RunnerLaunch::Started(epoch));
         }
         self.started_at = Some(now);
+        self.rootfs_initialized = Some(true);
         self.last_updated = now;
     }
 
@@ -446,12 +609,15 @@ impl BoxState {
     /// matching Running transition—for example, when a crash occurs between the
     /// shim writing its PID file and this row being saved. A `started_at` written
     /// for the PID we are replacing cannot describe the adopted one, so recovery
-    /// clears it. This keeps the PID and timestamp safe to read together as one
-    /// snapshot.
+    /// clears it, and clears `pending_memory_restore` because the restored shim
+    /// is already running so later stop/start cold restarts normally.
     pub fn adopt_recovered_shim(&mut self, pid: u32) {
         if self.pid != Some(pid) {
             self.started_at = None;
         }
+        self.pending_memory_restore = false;
+        self.pending_memory_restore_guest_rootfs = None;
+        self.pending_app_restore = false;
         self.set_pid(Some(pid));
         self.set_status(BoxStatus::Running);
     }
@@ -569,6 +735,33 @@ impl Default for BoxState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn resize_boot_limits_preserve_allocation_and_align_hotplug() {
+        let mut opts = crate::BoxOptions {
+            cpus: Some(2.0),
+            memory_mib: Some(512),
+            ..Default::default()
+        };
+        for (cpus, memory_mib, expected) in [
+            (16, 32768, (16, 32256)),
+            (1, 1024, (2, 1536)),
+            (4, 2112, (4, 1536)),
+        ] {
+            BootLimits { cpus, memory_mib }
+                .apply(&mut opts, 2048)
+                .unwrap();
+            assert_eq!(
+                (
+                    opts.max_cpus.unwrap(),
+                    opts.native_hotplug_mib(crate::vmm::VmmKind::Native)
+                ),
+                expected
+            );
+            assert_eq!((opts.cpus, opts.memory_mib), (Some(2.0), Some(512)));
+        }
+    }
 
     #[test]
     fn test_status_is_active() {

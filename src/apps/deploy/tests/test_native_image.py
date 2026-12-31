@@ -176,6 +176,23 @@ class NativeImage(TestCase):
         self.execute.assert_not_called()
         self.publish.assert_not_called()
 
+    def test_runner_env_is_pinned_and_validated_before_disk_build(self):
+        baseline = self.build()
+        profile = self.spec["native"]["profile"]
+        profile["runner_env"] = {"BOXLITE_VMM_USE_THP": "1"}
+        self.assertFalse(builder.reusable_runner(dict(runner_next=baseline), self.spec))
+        changed = self.build("v2")
+        self.assertNotEqual(changed["native_sha256"], baseline["native_sha256"])
+        self.assertNotIn("runner_env", json.dumps(changed))
+        self.assertEqual(json.loads(self.disk["/opt/boxlite/native.json"])["profile"], profile)
+        self.execute.reset_mock()
+        self.publish.reset_mock()
+        profile["runner_env"]["PATH"] = "/tmp"
+        with self.assertRaisesRegex(ValueError, "runner_env"):
+            self.build("invalid")
+        self.execute.assert_not_called()
+        self.publish.assert_not_called()
+
     def test_binary_symlink_rejected_before_hashing_target(self):
         path = self.binary.rename(self.root / "target")
         self.binary.symlink_to(path)

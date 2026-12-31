@@ -111,6 +111,7 @@ pub struct PreparedKvm {
     cpuid: Vec<crate::X86CpuidEntry>,
     page_size: usize,
     memory_slots: usize,
+    nested_state_size: std::result::Result<usize, CachedIoError>,
 }
 
 impl PreparedKvm {
@@ -154,18 +155,30 @@ impl PreparedKvm {
             return Err(io::Error::other("cannot determine the host page size"));
         }
         let memory_slots = kvm.get_nr_memslots();
+        let nested_state_size =
+            super::nested::nested_state_size(&kvm).map_err(CachedIoError::from_io);
         Ok(Self {
             kvm,
             kick_signal,
             cpuid,
             page_size: page_size as usize,
             memory_slots,
+            nested_state_size,
         })
     }
 
     /// KVM-supported guest CPUID before the VMM applies guest topology/policy.
     pub fn supported_cpuid(&self) -> &[crate::X86CpuidEntry] {
         &self.cpuid
+    }
+
+    /// Maximum `kvm_nested_state` buffer size reported by `KVM_CAP_NESTED_STATE`,
+    /// or `0` when the host does not advertise nested state support.
+    pub fn nested_state_size(&self) -> io::Result<usize> {
+        self.nested_state_size
+            .as_ref()
+            .copied()
+            .map_err(CachedIoError::to_io)
     }
 
     /// Slots left after registering the supplied page-aligned RAM regions.
@@ -185,6 +198,7 @@ impl PreparedKvm {
             cpuid,
             page_size,
             memory_slots,
+            nested_state_size,
         } = self;
         let fd = kvm.create_vm().map_err(io::Error::from)?;
         // Intel KVM reserves three pages below 4 GiB for real-mode emulation.
@@ -201,7 +215,11 @@ impl PreparedKvm {
             .map(|list| build_snapshot_msr_indices(&list))
             .map_err(CachedIoError::from_io);
         let fd = Arc::new(fd);
-        let vcpu_snapshot = Arc::new(VcpuSnapshotShared::new(Arc::clone(&fd), msr_indices));
+        let vcpu_snapshot = Arc::new(VcpuSnapshotShared::new(
+            Arc::clone(&fd),
+            msr_indices,
+            nested_state_size,
+        ));
         Ok(KvmVm {
             fd,
             slots: Mutex::new(MemorySlots::new(memory_slots, page_size)),
@@ -341,6 +359,12 @@ impl KvmVm {
     /// KVM-supported guest CPUID before the VMM applies guest topology/policy.
     pub fn supported_cpuid(&self) -> &[crate::X86CpuidEntry] {
         &self.cpuid
+    }
+
+    /// Maximum `kvm_nested_state` buffer size reported by `KVM_CAP_NESTED_STATE`,
+    /// or `0` when the host does not advertise nested state support.
+    pub fn nested_state_size(&self) -> io::Result<usize> {
+        self.vcpu_snapshot.nested_state_size()
     }
 
     /// Creates a vCPU on the thread that will run it, in KVM's reset state.
@@ -490,7 +514,7 @@ impl crate::X86Vm for KvmVm {
 mod clock_capability;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::ptr::NonNull;
     use std::sync::{
         Barrier,
@@ -508,7 +532,7 @@ mod tests {
     use super::*;
     use crate::{VcpuExit, VcpuHandle, X86Msr};
 
-    pub(super) fn snapshot_cpuid(vm: &KvmVm) -> Vec<crate::X86CpuidEntry> {
+    pub(in crate::kvm) fn snapshot_cpuid(vm: &KvmVm) -> Vec<crate::X86CpuidEntry> {
         let mut cpuid = vm.supported_cpuid().to_vec();
         for entry in &mut cpuid {
             if entry.leaf == 7 && (!entry.subleaf_required || entry.subleaf == 0) {
@@ -708,11 +732,13 @@ mod tests {
         let mut vm = KvmVm::new().unwrap();
         // SAFETY: RAM outlives the VM and its vCPU.
         unsafe { vm.map_memory(&ram.region()) }.unwrap();
+        let nested_state_size = vm.nested_state_size().map_err(CachedIoError::from_io);
         vm.vcpu_snapshot = Arc::new(VcpuSnapshotShared::new(
             Arc::clone(&vm.fd),
             Err(CachedIoError::from_io(io::Error::from_raw_os_error(
                 libc::EPERM,
             ))),
+            nested_state_size,
         ));
         let mut cpu = vm.create_vcpu(0).unwrap();
         cpu.set_cpu_features(&snapshot_cpuid(&vm), &[]).unwrap();
@@ -831,9 +857,9 @@ mod tests {
                     };
                     let mut second = vm.create_vcpu(1).unwrap();
                     second.set_cpu_features(&snapshot_cpuid(vm), &[]).unwrap();
-                    assert!(second.has_tsc_offset().unwrap());
-                    assert!(second.set_tsc_offset(offset).unwrap());
-                    assert_eq!(second.get_tsc_offset().unwrap(), Some(offset));
+                    assert!(second.fd.has_tsc_offset().unwrap());
+                    assert!(second.fd.set_tsc_offset(offset).unwrap());
+                    assert_eq!(second.fd.get_tsc_offset().unwrap(), Some(offset));
                     ready.send(()).unwrap();
                     if wait_for_capture.recv().is_ok() {
                         if matches!(order, CaptureOrder::NoopIoCompletion) {
@@ -845,8 +871,8 @@ mod tests {
                 let capture_first = move || {
                     let mut first = vm.create_vcpu(0).unwrap();
                     first.set_cpu_features(&snapshot_cpuid(vm), &[]).unwrap();
-                    first.has_tsc_offset().unwrap();
-                    let offset = first.get_tsc_offset().unwrap()?;
+                    first.fd.has_tsc_offset().unwrap();
+                    let offset = first.fd.get_tsc_offset().unwrap()?;
                     let skew = u64::from(first.fd.get_tsc_khz().unwrap()) * skew_ms;
                     send_offset.send(offset.wrapping_add(skew)).unwrap();
                     prepared.recv().unwrap();
@@ -893,7 +919,7 @@ mod tests {
             let restore_offset = |id, state: &crate::X86VcpuState| {
                 let mut cpu = destination.create_vcpu(id).unwrap();
                 cpu.restore_state(state).unwrap();
-                cpu.get_tsc_offset().unwrap().unwrap()
+                cpu.fd.get_tsc_offset().unwrap().unwrap()
             };
             let (first_offset, second_offset) = thread::scope(|scope| {
                 let (restored_first, wait_for_first) = mpsc::channel();
@@ -923,7 +949,7 @@ mod tests {
         let vm = KvmVm::new().unwrap();
         let mut cpu = vm.create_vcpu(0).unwrap();
         cpu.set_cpu_features(&snapshot_cpuid(&vm), &[]).unwrap();
-        if !cpu.has_tsc_offset().unwrap() {
+        if !cpu.fd.has_tsc_offset().unwrap() {
             eprintln!("skipping clock correlation test: KVM does not expose TSC offset controls");
             return;
         }
@@ -957,8 +983,8 @@ mod tests {
             scope.spawn(move || {
                 let mut cpu = vm.create_vcpu(1).unwrap();
                 cpu.set_cpu_features(&snapshot_cpuid(vm), &[]).unwrap();
-                cpu.has_tsc_offset().unwrap();
-                ready.send(cpu.get_tsc_offset().unwrap()).unwrap();
+                cpu.fd.has_tsc_offset().unwrap();
+                ready.send(cpu.fd.get_tsc_offset().unwrap()).unwrap();
                 for () in wait_for_capture {
                     saved.send(cpu.save_state().unwrap()).unwrap();
                 }
@@ -970,9 +996,9 @@ mod tests {
                 first.save_state().unwrap_err(),
                 "save VM state before saving vCPU state",
             );
-            first.has_tsc_offset().unwrap();
+            first.fd.has_tsc_offset().unwrap();
             let (Some(first_offset), Some(second_offset)) =
-                (first.get_tsc_offset().unwrap(), second_offset)
+                (first.fd.get_tsc_offset().unwrap(), second_offset)
             else {
                 eprintln!(
                     "skipping clock correlation test: KVM does not expose TSC offset controls"
@@ -1022,7 +1048,7 @@ mod tests {
         let vm = KvmVm::new().unwrap();
         let mut cpu = vm.create_vcpu(0).unwrap();
         cpu.set_cpu_features(&snapshot_cpuid(&vm), &[]).unwrap();
-        if !cpu.has_tsc_offset().unwrap() {
+        if !cpu.fd.has_tsc_offset().unwrap() {
             eprintln!("skipping clock correlation test: KVM does not expose TSC offset controls");
             return;
         }

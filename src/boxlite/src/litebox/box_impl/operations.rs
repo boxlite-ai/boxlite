@@ -1,7 +1,7 @@
 //! Lifecycle admission, state refresh, and observer reports for one box.
 
 use super::*;
-use crate::lock::LockGuard;
+use crate::lock::{LockGuard, OwnedLockGuard};
 use crate::runtime::rt_impl::RuntimeImpl;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -51,6 +51,15 @@ impl BoxImpl {
     }
 
     pub(super) async fn enter_operation(&self) -> BoxliteResult<OwnedLockGuard> {
+        let guard = self.acquire_operation_lock().await?;
+        boot_span!("box.refresh_state").in_scope(|| self.refresh_state())?;
+        Ok(guard)
+    }
+
+    /// Acquire the box's exclusive lifecycle lock as an owned guard so it can be
+    /// transferred into `CleanupGuard` / `CleanupPayload` and held until rollback
+    /// finishes.
+    pub(in crate::litebox) async fn acquire_operation_lock(&self) -> BoxliteResult<OwnedLockGuard> {
         let lock_id = self.state.read().lock_id.ok_or_else(|| {
             BoxliteError::Internal(format!("box {} is missing lock_id", self.id()))
         })?;
@@ -60,7 +69,6 @@ impl BoxImpl {
         let guard = OwnedLockGuard::new_async(locker)
             .instrument(boot_span!("box.wait_lock"))
             .await;
-        boot_span!("box.refresh_state").in_scope(|| self.refresh_state())?;
         Ok(guard)
     }
 
@@ -73,7 +81,7 @@ impl BoxImpl {
         Ok(current)
     }
 
-    pub(super) fn refresh_cached_state(&self, current: &BoxState) -> BoxliteResult<()> {
+    pub(in crate::litebox) fn refresh_cached_state(&self, current: &BoxState) -> BoxliteResult<()> {
         let mut state = self.state.write();
         if self.live.initialized()
             && current.status == BoxStatus::Running

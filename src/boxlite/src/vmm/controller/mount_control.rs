@@ -38,6 +38,9 @@ impl MountControlClient {
             Err(ControlError::InvalidInput(message)) => {
                 Err(io::Error::new(io::ErrorKind::InvalidInput, message))
             }
+            Err(ControlError::TimedOut(message)) => {
+                Err(io::Error::new(io::ErrorKind::TimedOut, message))
+            }
             Err(error) => Err(io::Error::other(error)),
         }
     }

@@ -17,6 +17,10 @@ cp-kvm: _ensure-kvm _ensure-vmm-kernel
 cp-runner-kvm: _ensure-kvm _ensure-vmm-kernel
 	python3 -IB src/apps/ci/runner_kvm.py
 
+.PHONY: cp-snapshot-kvm
+cp-snapshot-kvm: _ensure-kvm _ensure-vmm-kernel
+	python3 -IB src/apps/ci/runner_kvm.py --snapshot
+
 cp-api-runner-kvm: _ensure-kvm _ensure-vmm-kernel
 	$(if $(CP_DATABASE_URL),,python3 -B src/apps/local/with_endpoints.py )python3 -IB src/apps/ci/runner_kvm.py --api
 

@@ -299,8 +299,6 @@ impl Qcow2Helper {
     ///
     /// Errors on compressed clusters (bit 62 in L2 entries).
     pub fn flatten(src: &Path, dst: &Path) -> BoxliteResult<()> {
-        use std::io::{Seek, SeekFrom, Write};
-
         tracing::info!(
             src = %src.display(),
             dst = %dst.display(),
@@ -308,7 +306,37 @@ impl Qcow2Helper {
         );
 
         // Open the full backing chain (top layer first, base last).
-        let mut chain = Self::open_flatten_chain(src)?;
+        Self::write_flattened(Self::open_flatten_chain(src)?, dst)
+    }
+
+    /// Read the frozen top and exactly the immutable files pinned at launch.
+    /// Never resolve a backing path again after the VM has resumed.
+    pub(crate) fn flatten_pinned(
+        top: &Path,
+        bases: &[(PathBuf, std::fs::File)],
+        dst: &Path,
+    ) -> BoxliteResult<()> {
+        let mut files = bases.iter();
+        let mut first = true;
+        let chain = Self::load_chain(top, |path| {
+            if first {
+                first = false;
+                return FlattenLayer::open(path);
+            }
+            let (_, file) = files
+                .next()
+                .filter(|(p, _)| p == path)
+                .ok_or_else(|| BoxliteError::Storage("unexpected checkpoint backing".into()))?;
+            FlattenLayer::from_file(path, file.try_clone()?)
+        })?;
+        if files.next().is_some() {
+            return Err(BoxliteError::Storage("incomplete checkpoint chain".into()));
+        }
+        Self::write_flattened(chain, dst)
+    }
+
+    fn write_flattened(mut chain: Vec<FlattenLayer>, dst: &Path) -> BoxliteResult<()> {
+        use std::io::{Seek, SeekFrom, Write};
 
         let (virtual_size, cluster_bits) = match &chain[0] {
             FlattenLayer::Qcow2 {
@@ -526,12 +554,19 @@ impl Qcow2Helper {
     ///
     /// Returns layers from top (index 0) to base (last index).
     fn open_flatten_chain(path: &Path) -> BoxliteResult<Vec<FlattenLayer>> {
+        Self::load_chain(path, FlattenLayer::open)
+    }
+
+    fn load_chain(
+        path: &Path,
+        mut open: impl FnMut(&Path) -> BoxliteResult<(FlattenLayer, Option<String>)>,
+    ) -> BoxliteResult<Vec<FlattenLayer>> {
         let mut chain = Vec::new();
         let mut current_path = path.to_path_buf();
         let mut expected_cluster_bits: Option<(PathBuf, u32)> = None;
 
         loop {
-            let (layer, backing) = FlattenLayer::open(&current_path)?;
+            let (layer, backing) = open(&current_path)?;
             if let FlattenLayer::Qcow2 { cluster_bits, .. } = &layer {
                 match &expected_cluster_bits {
                     None => {
@@ -923,12 +958,10 @@ impl std::fmt::Display for Qcow2HeaderError {
     }
 }
 
-/// Read the backing file path from a qcow2 header, classifying failures as a
-/// transient [`Io`](Qcow2HeaderError::Io) fault vs structural
-/// [`Corrupt`](Qcow2HeaderError::Corrupt)ion.
-///
-/// Returns `Ok(None)` for a valid qcow2 with no backing file.
-pub fn read_backing_file_path_checked(path: &Path) -> Result<Option<String>, Qcow2HeaderError> {
+pub(crate) fn read_backing_file_from_file_checked(
+    mut file: &std::fs::File,
+    path: &Path,
+) -> Result<Option<String>, Qcow2HeaderError> {
     use std::io::{ErrorKind, Read, Seek, SeekFrom};
 
     // A short read (UnexpectedEof) means the file is truncated — structural
@@ -941,7 +974,7 @@ pub fn read_backing_file_path_checked(path: &Path) -> Result<Option<String>, Qco
         }
     }
 
-    let mut file = std::fs::File::open(path).map_err(Qcow2HeaderError::Io)?;
+    file.rewind().map_err(Qcow2HeaderError::Io)?;
 
     // Read the first 20 bytes of the header
     let mut header = [0u8; 20];
@@ -950,7 +983,7 @@ pub fn read_backing_file_path_checked(path: &Path) -> Result<Option<String>, Qco
 
     // Verify magic
     let magic = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
-    if magic != 0x514649fb {
+    if magic != QCOW2_MAGIC {
         return Err(Qcow2HeaderError::Corrupt(format!(
             "Invalid qcow2 magic in {}: 0x{:08x}",
             path.display(),
@@ -986,6 +1019,30 @@ pub fn read_backing_file_path_checked(path: &Path) -> Result<Option<String>, Qco
     })?;
 
     Ok(Some(backing_path))
+}
+
+/// Read the backing file path from a qcow2 header, classifying failures as a
+/// transient [`Io`](Qcow2HeaderError::Io) fault vs structural
+/// [`Corrupt`](Qcow2HeaderError::Corrupt)ion.
+///
+/// Returns `Ok(None)` for a valid qcow2 with no backing file.
+pub fn read_backing_file_path_checked(path: &Path) -> Result<Option<String>, Qcow2HeaderError> {
+    let file = std::fs::File::open(path).map_err(Qcow2HeaderError::Io)?;
+    read_backing_file_from_file_checked(&file, path)
+}
+
+/// Read the backing file path from an already-open qcow2 descriptor without
+/// reopening `path`.
+pub(crate) fn read_backing_file_path_from_file(
+    file: &std::fs::File,
+    path: &Path,
+) -> BoxliteResult<Option<String>> {
+    read_backing_file_from_file_checked(file, path).map_err(|e| match e {
+        Qcow2HeaderError::Io(io) => {
+            BoxliteError::Storage(format!("Failed to read qcow2 {}: {io}", path.display()))
+        }
+        Qcow2HeaderError::Corrupt(msg) => BoxliteError::Storage(msg),
+    })
 }
 
 /// Read the backing file path from a qcow2 disk image header.
@@ -1184,14 +1241,17 @@ pub fn read_backing_chain(path: &Path) -> BoxliteResult<Vec<PathBuf>> {
     Ok(chain)
 }
 
-/// Return true when `path` starts with the QCOW2 magic (`QFI\xfb`).
-///
-/// Raw backing files are valid terminal nodes in a qcow2 backing chain, so a
-/// non-qcow2 magic is not an error here.
-fn has_qcow2_magic(path: &Path) -> BoxliteResult<bool> {
-    let mut file = std::fs::File::open(path)
-        .map_err(|e| BoxliteError::Storage(format!("Failed to open {}: {}", path.display(), e)))?;
+/// Return true when an already-open descriptor starts with the QCOW2 magic
+/// (`QFI\xfb`), without reopening `path`.
+pub(crate) fn has_qcow2_magic_from_file(
+    mut file: &std::fs::File,
+    path: &Path,
+) -> BoxliteResult<bool> {
+    use std::io::Seek;
 
+    file.rewind().map_err(|e| {
+        BoxliteError::Storage(format!("Failed to rewind {}: {}", path.display(), e))
+    })?;
     let mut magic_buf = [0u8; 4];
     match file.read_exact(&mut magic_buf) {
         Ok(()) => Ok(u32::from_be_bytes(magic_buf) == QCOW2_MAGIC),
@@ -1202,6 +1262,16 @@ fn has_qcow2_magic(path: &Path) -> BoxliteResult<bool> {
             e
         ))),
     }
+}
+
+/// Return true when `path` starts with the QCOW2 magic (`QFI\xfb`).
+///
+/// Raw backing files are valid terminal nodes in a qcow2 backing chain, so a
+/// non-qcow2 magic is not an error here.
+pub(crate) fn has_qcow2_magic(path: &Path) -> BoxliteResult<bool> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| BoxliteError::Storage(format!("Failed to open {}: {}", path.display(), e)))?;
+    has_qcow2_magic_from_file(&file, path)
 }
 
 /// Test a chain against a canonical candidate without treating failed reads as a negative.
@@ -1297,11 +1367,15 @@ impl FlattenLayer {
     /// For QCOW2: parses header and reads L1 table.
     /// For raw: just records file size.
     fn open(path: &Path) -> BoxliteResult<(Self, Option<String>)> {
-        use std::io::{Read, Seek, SeekFrom};
-
-        let mut file = std::fs::File::open(path).map_err(|e| {
+        let file = std::fs::File::open(path).map_err(|e| {
             BoxliteError::Storage(format!("Failed to open {}: {}", path.display(), e))
         })?;
+        Self::from_file(path, file)
+    }
+
+    fn from_file(path: &Path, mut file: std::fs::File) -> BoxliteResult<(Self, Option<String>)> {
+        use std::io::{Read, Seek, SeekFrom};
+        file.rewind()?;
 
         let mut magic_buf = [0u8; 4];
         file.read_exact(&mut magic_buf).map_err(|e| {

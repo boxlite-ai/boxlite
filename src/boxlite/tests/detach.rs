@@ -318,17 +318,21 @@ async fn detached_box_recoverable_after_restart() {
 
         let handle = runtime.get(&box_id).await.unwrap().unwrap();
         let export_dir = tempfile::tempdir().unwrap();
-        // The new handle must reattach on its first live operation, not require
-        // a start or exec before reaching the backend checkpoint hook.
+        // Capability rejection must leave the recovered VM stoppable.
         let result = handle
             .export(ExportOptions::full(), export_dir.path())
             .await;
         handle.stop().await.unwrap();
 
         let error = result.unwrap_err();
+        assert_eq!(std::fs::read_dir(export_dir.path()).unwrap().count(), 0);
+        let expected = if std::env::var("BOXLITE_TEST_ENGINE").as_deref() == Ok("native") {
+            "full memory checkpoint export is not supported by the native engine"
+        } else {
+            "full memory checkpoint export is not supported by the libkrun engine"
+        };
         assert!(
-            matches!(&error, BoxliteError::Unsupported(message)
-                if message == "full memory checkpoint capture is not supported by this VMM backend"),
+            matches!(&error, BoxliteError::Unsupported(message) if message == expected),
             "unexpected full export error: {error:?}"
         );
 

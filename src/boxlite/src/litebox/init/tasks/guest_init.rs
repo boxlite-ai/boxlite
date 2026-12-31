@@ -62,6 +62,44 @@ pub struct GuestInitTask {
 struct GuestBootstrapConfig {
     guest: GuestInitConfig,
     container: ContainerInitConfig,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    memory: Option<MemoryBootstrap>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+struct MemoryBootstrap {
+    runtime: crate::runtime::rt_impl::SharedRuntimeImpl,
+    config: crate::litebox::config::BoxConfig,
+    layout: crate::runtime::layout::BoxFilesystemLayout,
+    vm: crate::vmm::VmHandle,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl MemoryBootstrap {
+    fn for_options(
+        ctx: &crate::litebox::init::types::InitPipelineContext,
+    ) -> BoxliteResult<Option<Self>> {
+        if ctx.config.engine_kind != crate::vmm::VmmKind::Native {
+            return Ok(None);
+        }
+        let mut config = ctx.config.clone();
+        if let Some(ref override_cid) = ctx.app_snapshot_container_id {
+            config.container.id = override_cid.clone();
+        }
+        Ok(Some(Self {
+            runtime: ctx.runtime.clone(),
+            config,
+            layout: ctx
+                .layout
+                .clone()
+                .ok_or_else(|| BoxliteError::Internal("missing Box layout".into()))?,
+            vm: ctx
+                .guard
+                .vm()
+                .cloned()
+                .ok_or_else(|| BoxliteError::Internal("vmm_spawn task must run first".into()))?,
+        }))
+    }
 }
 
 #[async_trait]
@@ -76,20 +114,48 @@ impl PipelineTask<InitCtx> for GuestInitTask {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
 
-        let (guest_session, container_id, detach) = {
+        let (skip_guest_init, guest_session, container_id, detach) = {
             let ctx = ctx.lock().await;
-            let guest_session = ctx
-                .guest_session
-                .clone()
-                .ok_or_else(|| BoxliteError::Internal("connect task must run first".into()))?;
-            (
-                guest_session,
-                ctx.config.container.id.as_str().to_owned(),
-                ctx.config.options.detach,
-            )
+            let effective_cid = ctx
+                .app_snapshot_container_id
+                .as_ref()
+                .unwrap_or(&ctx.config.container.id)
+                .as_str()
+                .to_owned();
+            if ctx.skip_guest_init {
+                (true, None, effective_cid, false)
+            } else {
+                let guest_session = ctx
+                    .guest_session
+                    .clone()
+                    .ok_or_else(|| BoxliteError::Internal("connect task must run first".into()))?;
+                (
+                    false,
+                    Some(guest_session),
+                    effective_cid,
+                    ctx.config.options.detach,
+                )
+            }
         };
 
+        if skip_guest_init {
+            // Warm app-snapshot boots start from a clean template with an empty
+            // hotplug window and boot-sized cgroup limit; baseline capture is
+            // deferred to the first online memory resize call.
+            tracing::debug!(
+                box_id = %box_id,
+                container_id = %container_id,
+                "Skipping guest_init and memory baseline restore for warm boot"
+            );
+            self.started.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
+
+        let guest_session = guest_session
+            .ok_or_else(|| BoxliteError::Internal("connect task must run first".into()))?;
+
         if self.auto_start && self.shutdown_token.is_cancelled() {
+            guest_session.reset().await;
             let err = BoxliteError::Stopped(format!(
                 "Container bootstrap cancelled for container {container_id}"
             ));
@@ -100,14 +166,20 @@ impl PipelineTask<InitCtx> for GuestInitTask {
         // The ready socket has already fired, but the guest may still be
         // preparing to serve. Start the lazy channel handshake while assembling
         // the request; do not issue a guest RPC until both are complete.
-        let (guest_interface, bootstrap) = tokio::try_join!(biased;
+        let (guest_interface, bootstrap) = match tokio::try_join!(biased;
             guest_session.guest().instrument(boot_span!("guest.connect")),
             prepare_bootstrap(&ctx).instrument(boot_span!("guest.prepare_bootstrap"))
-        )
-        .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+        ) {
+            Ok(pair) => pair,
+            Err(e) => {
+                guest_session.reset().await;
+                log_task_error(&box_id, task_name, &e);
+                return Err(e);
+            }
+        };
 
         let outcome = run_guest_init_with_interface(
-            guest_session,
+            guest_session.clone(),
             guest_interface,
             bootstrap,
             self.auto_start,
@@ -161,6 +233,8 @@ async fn prepare_bootstrap(ctx: &InitCtx) -> BoxliteResult<GuestBootstrapConfig>
     };
     let advanced = ctx.config.options.advanced.resolve_container_security()?;
     Ok(GuestBootstrapConfig {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        memory: MemoryBootstrap::for_options(&ctx)?,
         guest: GuestInitConfig {
             volumes: if crate::vmm::VmHandle::engine_capabilities(ctx.config.engine_kind)
                 .aggregate_mounts
@@ -328,6 +402,20 @@ async fn run_guest_init_rpc(
         }
     };
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(memory) = bootstrap.memory
+        && let Some(active_mib) = crate::litebox::memory_resize::restore(
+            &memory.runtime.box_manager,
+            &memory.config,
+            &memory.layout,
+            &memory.vm,
+            &guest_session,
+        )
+        .await?
+    {
+        bootstrap.container.resources.memory_limit_bytes = i64::from(active_mib) << 20;
+    }
+
     let guest_init = GuestInitRequest::from(bootstrap.guest);
     let container_init = ContainerInitRequest::from(bootstrap.container);
     let container_id = container_init.container_id.clone();
@@ -396,7 +484,7 @@ async fn run_guest_init_rpc(
 /// really gets: unset options fall back to the VM defaults, and the CPU quota
 /// is the host jailer's, legacy `max_cpu_time` cap included. No guest pids
 /// limit is exposed yet, so `pids.max` stays `max`.
-fn container_resources(options: &BoxOptions) -> BoxliteResult<ContainerResources> {
+pub(crate) fn container_resources(options: &BoxOptions) -> BoxliteResult<ContainerResources> {
     let cpus = match options.cpu_count()? {
         Some(cpus) => cpus,
         None => CpuCount::new(f64::from(DEFAULT_CPUS))?,
@@ -607,6 +695,36 @@ mod tests {
             }))
         }
 
+        async fn cpu_resources(
+            &self,
+            _: tonic::Request<boxlite_shared::CpuResourcesRequest>,
+        ) -> Result<tonic::Response<boxlite_shared::CpuResourcesResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("CPU resources"))
+        }
+
+        async fn set_online_cpus(
+            &self,
+            _: tonic::Request<boxlite_shared::SetOnlineCpusRequest>,
+        ) -> Result<tonic::Response<boxlite_shared::SetOnlineCpusResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("not used by these tests"))
+        }
+
+        async fn memory_observation(
+            &self,
+            _: tonic::Request<boxlite_shared::MemoryObservationRequest>,
+        ) -> Result<tonic::Response<boxlite_shared::MemoryObservationResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("memory observation"))
+        }
+
+        async fn set_container_memory_limit(
+            &self,
+            _: tonic::Request<boxlite_shared::SetContainerMemoryLimitRequest>,
+        ) -> Result<tonic::Response<boxlite_shared::SetContainerMemoryLimitResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("not used by these tests"))
+        }
+
         async fn resize_filesystem(
             &self,
             _: tonic::Request<boxlite_shared::ResizeFilesystemRequest>,
@@ -665,10 +783,20 @@ mod tests {
         {
             Err(tonic::Status::unimplemented("not used by these tests"))
         }
+
+        async fn post_restore(
+            &self,
+            _: tonic::Request<boxlite_shared::ContainerPostRestoreRequest>,
+        ) -> Result<tonic::Response<boxlite_shared::ContainerPostRestoreResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("not used by these tests"))
+        }
     }
 
     pub(super) fn bootstrap_for_version_gate() -> GuestBootstrapConfig {
         GuestBootstrapConfig {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            memory: None,
             guest: GuestInitConfig {
                 volumes: vec![],
                 network: None,
@@ -995,6 +1123,136 @@ mod tests {
             ),
             (0, 0, 0)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn guest_init_aborts_preconnect_on_cancel_or_prepare_failure() {
+        use super::super::guest_connect::tests::test_connect_ctx;
+        for cancel in [true, false] {
+            let (_dir, ctx, _guard, [_, sock]) = test_connect_ctx(false);
+            let session = GuestSession::new(boxlite_shared::BoxTransport::unix(sock.clone()));
+            session.preconnect();
+            tokio::task::yield_now().await;
+            ctx.lock().await.guest_session = Some(session);
+            let shutdown_token = CancellationToken::new();
+            if cancel {
+                shutdown_token.cancel();
+            }
+            let started = Arc::new(AtomicBool::new(false));
+            let task = Box::new(GuestInitTask {
+                auto_start: true,
+                started,
+                shutdown_token,
+            });
+            assert!(task.run(ctx.clone()).await.is_err());
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let acc =
+                tokio::time::timeout(std::time::Duration::from_secs(1), listener.accept()).await;
+            assert!(acc.is_err(), "preconnect must stop (cancel={cancel})");
+            drop(ctx);
+        }
+    }
+
+    #[tokio::test]
+    async fn warm_skip_guest_init_sets_started_without_rpc_or_db_access() {
+        use super::super::guest_connect::tests::test_connect_ctx;
+
+        let (_dir, ctx, _guard, _paths) = test_connect_ctx(false);
+        let runtime = {
+            let mut guard = ctx.lock().await;
+            guard.config.engine_kind = crate::vmm::VmmKind::Native;
+            guard.skip_guest_init = true;
+            // Leave guest_session and guard.vm unset and box_state empty so any
+            // guest RPC, VMM IPC, or DB write would fail or leave a row.
+            Arc::clone(&guard.runtime)
+        };
+        let started = Arc::new(AtomicBool::new(false));
+        let task = Box::new(GuestInitTask {
+            auto_start: true,
+            started: Arc::clone(&started),
+            shutdown_token: CancellationToken::new(),
+        });
+
+        task.run(ctx).await.expect("warm skip_guest_init succeeds");
+        assert!(started.load(Ordering::Relaxed));
+        let rows: i64 = runtime
+            .box_manager
+            .db()
+            .conn()
+            .query_row("SELECT COUNT(*) FROM box_state", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    #[test]
+    fn container_resources_always_use_boot_memory_mib() {
+        let mut opts = BoxOptions {
+            memory_mib: Some(512),
+            ..Default::default()
+        };
+        opts.advanced.engine = Some(crate::vmm::VmmKind::Native);
+        assert_eq!(
+            container_resources(&opts).unwrap().memory_limit_bytes,
+            512 * 1024 * 1024
+        );
+
+        opts.memory_mib = None;
+        assert_eq!(
+            container_resources(&opts).unwrap().memory_limit_bytes,
+            i64::from(DEFAULT_MEMORY_MIB) << 20
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn memory_restore_runs_before_bootstrap_and_failure_blocks_bootstrap() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime = crate::runtime::rt_impl::RuntimeImpl::new_for_test(
+            crate::runtime::options::BoxliteOptions {
+                home_dir: home.path().to_path_buf(),
+                image_registries: vec![],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id = crate::runtime::id::BoxIDMint::mint();
+        let layout = runtime.layout.box_layout(id.as_str(), false).unwrap();
+        layout.prepare().unwrap();
+        let (child, vm) =
+            crate::vmm::controller::stand_in_shim(&layout, &id, crate::vmm::VmmKind::Native);
+        let _shim = crate::litebox::box_impl::ChildGuard(child);
+        std::fs::remove_file(layout.pid_file_path()).unwrap();
+        let config = crate::litebox::config::BoxConfig {
+            id,
+            name: None,
+            created_at: chrono::Utc::now(),
+            container: crate::litebox::config::ContainerRuntimeConfig {
+                id: crate::runtime::types::ContainerID::new(),
+            },
+            options: BoxOptions {
+                memory_mib: Some(512),
+                ..Default::default()
+            },
+            engine_kind: crate::vmm::VmmKind::Native,
+            box_home: layout.root().to_path_buf(),
+        };
+
+        let mut bootstrap = bootstrap_for_version_gate();
+        bootstrap.memory = Some(MemoryBootstrap {
+            runtime: Arc::clone(&runtime),
+            config,
+            layout,
+            vm,
+        });
+
+        let (result, served) = run_with_served_guest(
+            guest_with_bootstrap("0.15.0", true, tonic::Code::Ok),
+            bootstrap,
+            false,
+        )
+        .await;
+        assert!(matches!(result, Err(BoxliteError::InvalidState(_))));
+        assert_eq!(*served.bootstrap_calls.lock().unwrap(), 0);
     }
 }
 

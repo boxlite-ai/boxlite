@@ -8,11 +8,10 @@ struct Reporting;
 impl VmControl for Reporting {
     fn memory_status(&self, _: Duration) -> VmmResult<MemoryStatus> {
         Ok(MemoryStatus {
-            boot_mib: 512,
-            max_mib: 2048,
-            target_mib: 1024,
-            plugged_mib: Some(768),
-            mapped_mib: None,
+            requested_mib: 512,
+            plugged_mib: 256,
+            mapped_mib: 384,
+            retained_empty_mib: 128,
         })
     }
 }
@@ -47,13 +46,14 @@ fn vm_contract_all_controls_are_optional() {
     unsupported(vm.memory_status(timeout));
     unsupported(vm.set_vcpu_count(2, timeout));
     unsupported(vm.vcpu_status());
-    unsupported(vm.save_checkpoint(&CheckpointTarget("checkpoint".into())));
+    unsupported(vm.save_checkpoint(&CheckpointTarget::in_dir("checkpoint")));
     let reporting: &dyn VmControl = &Reporting;
     unsupported(reporting.stop());
     let status = reporting.memory_status(timeout).unwrap();
-    assert_eq!(status.target_mib, 1024);
-    assert_eq!(status.plugged_mib, Some(768));
-    assert_eq!(status.mapped_mib, None);
+    assert_eq!(status.requested_mib, 512);
+    assert_eq!(status.plugged_mib, 256);
+    assert_eq!(status.mapped_mib, 384);
+    assert_eq!(status.retained_empty_mib, 128);
 }
 
 use std::sync::mpsc;
@@ -234,7 +234,7 @@ async fn vm_contract_start_and_reconnect() {
     unsupported(vm.set_vcpu_count(2, timeout).await);
     unsupported(vm.vcpu_status().await);
     unsupported(
-        vm.save_checkpoint(&CheckpointTarget(dir.path().to_owned()), timeout)
+        vm.save_checkpoint(&CheckpointTarget::in_dir(dir.path()), timeout)
             .await,
     );
     unsupported(vm.resize_disk(4096, timeout).await);
@@ -351,9 +351,12 @@ async fn check_stop_fallback(blocked: bool) {
         release: std::sync::Mutex::new(gate),
         done: tx,
     });
-    let listener = serve_control(&layout.sockets().vmm_sock(), VmmKind::Native, move || {
-        Some(control.clone())
-    })
+    let listener = serve_control(
+        &layout.sockets().vmm_sock(),
+        &layout.tmp_dir(),
+        VmmKind::Native,
+        move || Some(control.clone()),
+    )
     .unwrap();
     if !blocked {
         release.send(()).unwrap();
@@ -398,9 +401,12 @@ async fn check_unconfirmed_shutdown(sync: bool) {
     let vm = reconnect_process(id, &layout, VmmKind::Native, process).await;
     let (tx, rx) = mpsc::channel();
     let control = Arc::new(Stop(tx));
-    let listener = serve_control(&layout.sockets().vmm_sock(), VmmKind::Native, move || {
-        Some(control.clone())
-    })
+    let listener = serve_control(
+        &layout.sockets().vmm_sock(),
+        &layout.tmp_dir(),
+        VmmKind::Native,
+        move || Some(control.clone()),
+    )
     .unwrap();
     if sync {
         vm.stop_with_timeout(Duration::from_secs(2)).unwrap();
@@ -501,4 +507,202 @@ async fn concurrent_stop_escalates_and_reaps_once_when_launcher_ignores_term() {
     assert!(start.elapsed() >= Duration::from_secs(2));
     assert_eq!(child.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
     layout.cleanup().unwrap();
+}
+
+#[tokio::test]
+async fn stop_by_signal_with_guard_retains_guard_until_worker_exits_and_drops_on_zero_budget() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct DropFlag {
+        dropped: Arc<AtomicBool>,
+        notify: Option<mpsc::Sender<()>>,
+    }
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Release);
+            if let Some(tx) = self.notify.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    struct TestChildGuard(std::process::Child);
+    impl Drop for TestChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let (_dir, id, layout) = test_layout();
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "trap '' TERM; echo ready; exec sleep 30"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready_line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut ready_line)
+        .unwrap();
+    assert_eq!(ready_line.trim(), "ready");
+    let pid = child.id();
+    let _child = TestChildGuard(child);
+
+    let process = PidRecord {
+        pid,
+        start_time: crate::util::process_start_time(pid),
+    };
+    let vm = reconnect_process(id, &layout, VmmKind::Libkrun, process).await;
+
+    // Zero budget returns early and drops the guard immediately without spawning a worker.
+    let zero_dropped = Arc::new(AtomicBool::new(false));
+    let zero_result = vm
+        .stop_by_signal_with_guard(
+            Some(Duration::ZERO),
+            DropFlag {
+                dropped: Arc::clone(&zero_dropped),
+                notify: None,
+            },
+        )
+        .await;
+    assert!(matches!(
+        zero_result,
+        Err(boxlite_shared::BoxliteError::Engine(_))
+    ));
+    assert!(
+        zero_dropped.load(Ordering::Acquire),
+        "zero-budget stop_by_signal_with_guard must drop guard immediately"
+    );
+
+    // Cancelling the future must keep the guard alive until the blocking worker finishes.
+    let worker_dropped = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel();
+    let timed_out = tokio::time::timeout(
+        Duration::from_millis(200),
+        vm.stop_by_signal_with_guard(
+            None,
+            DropFlag {
+                dropped: Arc::clone(&worker_dropped),
+                notify: Some(tx),
+            },
+        ),
+    )
+    .await;
+    assert!(timed_out.is_err(), "expected stop timeout during 2s grace");
+    assert!(
+        !worker_dropped.load(Ordering::Acquire),
+        "guard must remain alive while detached stop worker is still running"
+    );
+
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("detached stop worker should drop guard after finishing");
+    assert!(worker_dropped.load(Ordering::Acquire));
+    assert!(!crate::util::is_process_alive(pid));
+    layout.cleanup().unwrap();
+}
+
+#[test]
+fn vm_contract_validate_capabilities_checks_builtin_initramfs() {
+    let supported = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+
+    let mut native_spec = spec();
+    native_spec.engine = VmmKind::Native;
+    native_spec.guest_rootfs = None;
+    if supported {
+        native_spec.validate_capabilities().unwrap();
+    } else {
+        assert!(matches!(
+            native_spec.validate_capabilities(),
+            Err(VmmError::Unsupported("builtin initramfs"))
+        ));
+    }
+
+    let mut krun_spec = spec();
+    krun_spec.engine = VmmKind::Libkrun;
+    krun_spec.guest_rootfs = None;
+    assert!(matches!(
+        krun_spec.validate_capabilities(),
+        Err(VmmError::Unsupported("builtin initramfs"))
+    ));
+
+    let mut fc_spec = spec();
+    fc_spec.engine = VmmKind::Firecracker;
+    fc_spec.guest_rootfs = None;
+    assert!(matches!(
+        fc_spec.validate_capabilities(),
+        Err(VmmError::Unsupported("builtin initramfs"))
+    ));
+}
+
+#[test]
+fn vm_contract_validate_capabilities_checks_builtin_kernel() {
+    use crate::experimental::custom_kernel::KernelFormat;
+    use crate::rootfs::guest::{GuestRootfs, Strategy};
+    use crate::vmm::PreparedKernel;
+
+    let supported = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+    let disk_rootfs = || {
+        Some(GuestRootfs {
+            path: PathBuf::new(),
+            strategy: Strategy::Disk {
+                disk_path: PathBuf::from("guest.ext4"),
+                device_path: Some("/dev/vdb".to_string()),
+            },
+            kernel: None,
+            initrd: None,
+            env: Vec::new(),
+        })
+    };
+    let custom_kernel = || {
+        Some(PreparedKernel {
+            path: PathBuf::from("vmlinux"),
+            format: KernelFormat::Elf,
+            initramfs: None,
+            command_line: None,
+        })
+    };
+
+    for kernel in [None, custom_kernel()] {
+        let mut native_spec = spec();
+        native_spec.engine = VmmKind::Native;
+        native_spec.guest_rootfs = disk_rootfs();
+        native_spec.kernel = kernel.clone();
+        assert!(matches!(
+            native_spec.validate_capabilities(),
+            Err(VmmError::Unsupported("disk rootfs"))
+        ));
+
+        let mut krun_spec = spec();
+        krun_spec.engine = VmmKind::Libkrun;
+        krun_spec.guest_rootfs = disk_rootfs();
+        krun_spec.kernel = kernel.clone();
+        krun_spec.validate_capabilities().unwrap();
+
+        let mut fc_spec = spec();
+        fc_spec.engine = VmmKind::Firecracker;
+        fc_spec.guest_rootfs = disk_rootfs();
+        fc_spec.kernel = kernel.clone();
+        assert!(matches!(
+            fc_spec.validate_capabilities(),
+            Err(VmmError::Unsupported("disk rootfs"))
+        ));
+
+        // Native boots disklessly (guest_rootfs: None) on Linux x86_64 with
+        // either the built-in kernel or a custom kernel override.
+        let mut native_diskless = spec();
+        native_diskless.engine = VmmKind::Native;
+        native_diskless.guest_rootfs = None;
+        native_diskless.kernel = kernel;
+        if supported {
+            native_diskless.validate_capabilities().unwrap();
+        } else {
+            assert!(matches!(
+                native_diskless.validate_capabilities(),
+                Err(VmmError::Unsupported("builtin initramfs"))
+            ));
+        }
+    }
 }

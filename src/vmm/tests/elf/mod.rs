@@ -8,7 +8,7 @@ use vm_memory::GuestAddressSpace as _;
 
 use vm_memory::{Bytes, GuestAddress};
 
-use super::{LoadedKernel, load_elf};
+use super::{LoadedKernel, load_elf, load_elf_bytes};
 use crate::memory::{GuestMemoryMmap, GuestRam};
 
 /// Physical start, file offset, file size, memory size and flags of each
@@ -161,6 +161,41 @@ fn rejects_invalid_elf64_headers_and_overflowing_segments() {
     let error = load(ram.boot_memory().as_ref(), &image).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     assert_eq!(error.to_string(), "ELF64 segment end overflows");
+}
+
+#[test]
+fn loads_elf_bytes_and_rejects_invalid_or_truncated_slices() {
+    let valid = fixture();
+    let ram = ram(RAM_SIZE);
+    let memory = ram.boot_memory().as_ref();
+
+    let kernel = load_elf_bytes(memory, &valid).unwrap();
+    assert_eq!(kernel.entry, ENTRY);
+    assert_eq!(kernel.start, 0x10_0000);
+    assert_eq!(kernel.end, 0x10_3080);
+    assert_eq!(&read(memory, ENTRY, 8), b"CODE1234");
+    assert_eq!(&read(memory, 0x10_2000, 4), b"DATA");
+    assert!(read(memory, 0x10_3000, 0x80).iter().all(|&byte| byte == 0));
+
+    let mut invalid = valid.clone();
+    invalid[0] = 0;
+    let error = load_elf_bytes(memory, &invalid).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+
+    for slice in [&[][..], &valid[..header(2)]] {
+        let error = load_elf_bytes(memory, slice).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    let error = load_elf_bytes(memory, &valid[..valid.len() - 1]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+    assert!(
+        error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<linux_loader::loader::Error>())
+            .is_some(),
+        "the library error must remain available: {error}"
+    );
 }
 
 #[test]

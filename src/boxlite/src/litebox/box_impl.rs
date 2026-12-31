@@ -37,10 +37,12 @@ use crate::net::NetworkBackend;
 use crate::portal::GuestSession;
 use crate::runtime::layout::BoxFilesystemLayout;
 use crate::runtime::rt_impl::SharedRuntimeImpl;
-use crate::runtime::types::BoxStatus;
-use crate::vmm::{CheckpointTarget, VmHandle, VmmError};
+use crate::runtime::types::{BoxStatus, ContainerID};
+use crate::vmm::VmHandle;
 use crate::{BoxID, BoxInfo};
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod cpu;
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 pub(super) mod mounts;
 mod operations;
@@ -57,14 +59,13 @@ pub type SharedBoxImpl = Arc<BoxImpl>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InitPurpose {
-    Start,
+    Start {
+        epoch: Option<u64>,
+        skip_app_snapshot: bool,
+    },
     Attach,
     Stop,
 }
-
-/// Guest memory capture for a full checkpoint export. No engine provides it.
-const MEMORY_CHECKPOINT_UNSUPPORTED: &str =
-    "full memory checkpoint capture is not supported by this VMM backend";
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 #[path = "box_impl/tests/resize.rs"]
@@ -97,6 +98,11 @@ pub(crate) struct LiveState {
     /// Host access to this box's shim generation: stop, metrics and device control.
     pub(super) vm: VmHandle,
     pub(super) guest_session: GuestSession,
+    #[allow(
+        dead_code,
+        reason = "read by restore commit and full checkpoint capture"
+    )]
+    pub(super) checkpoint_disks: std::sync::OnceLock<Arc<super::checkpoint::RunningDisks>>,
 
     /// Host-side network control backend (gvproxy ServicesMux client), owned
     /// beside `guest_session`. `None` when the box was created network-disabled.
@@ -133,6 +139,17 @@ pub(crate) struct LiveState {
     )]
     agent_installs: tokio::sync::Mutex<()>,
     agents_mounted: OnceCell<()>,
+    /// Effective boot configuration for this live VM generation (including
+    /// offline CPU/memory overrides applied when the VM started).
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "x86_64")),
+        allow(dead_code)
+    )]
+    pub(super) boot_config: Option<BoxConfig>,
+
+    /// Restored container ID overriding `config.container.id` for app-level
+    /// snapshot boxes and their reattached handles.
+    container_id_override: Option<ContainerID>,
 }
 
 impl LiveState {
@@ -150,6 +167,7 @@ impl LiveState {
         Self {
             vm,
             guest_session,
+            checkpoint_disks: std::sync::OnceLock::new(),
             network: network.map(Arc::from),
             published_ports,
             metrics,
@@ -159,7 +177,17 @@ impl LiveState {
             bind_mount,
             agent_installs: tokio::sync::Mutex::new(()),
             agents_mounted: OnceCell::new(),
+            boot_config: None,
+            container_id_override: None,
         }
+    }
+
+    pub(crate) fn with_container_id_override(
+        mut self,
+        container_id_override: Option<ContainerID>,
+    ) -> Self {
+        self.container_id_override = container_id_override;
+        self
     }
 }
 
@@ -174,6 +202,9 @@ pub(crate) struct BoxImpl {
     // --- Always available ---
     pub(crate) config: BoxConfig,
     pub(crate) state: Arc<RwLock<BoxState>>,
+    // Persisted active container id observed when this handle was built; used
+    // before `live` is populated without locking `state`.
+    initial_container_id: Option<ContainerID>,
     // A later refresh can observe another VM before attachment succeeds.
     origin: outbound::HandleOrigin,
     pub(crate) runtime: SharedRuntimeImpl,
@@ -195,7 +226,8 @@ pub(crate) struct BoxImpl {
     live: OnceCell<LiveState>,
 
     /// Single-flights Container.Start across implicit and explicit callers.
-    /// Bootstrap and reattach pre-set the cell when init is already running.
+    /// Bootstrap, reattach, and checkpoint restore pre-set the cell when init
+    /// is already running or restored.
     container_start: Arc<OnceCell<()>>,
     /// Completion of the one background start scheduled by explicit callers.
     started_rx: Mutex<Option<oneshot::Receiver<()>>>,
@@ -208,6 +240,10 @@ pub(crate) struct BoxImpl {
     background_start_finished: Arc<tokio::sync::Notify>,
     #[cfg(test)]
     outbound_before_persist: Option<Arc<tokio::sync::Barrier>>,
+    #[cfg(test)]
+    pub(crate) commit_before_save_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) commit_before_disarm_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl BoxImpl {
@@ -237,10 +273,12 @@ impl BoxImpl {
                 "box_layout is structurally infallible — only warns on isolate_mounts mismatch",
             );
         let exec_shutdown_token = shutdown_token.child_token();
+        let initial_container_id = state.container_id.clone();
         Self {
             config,
             origin: outbound::HandleOrigin::from_state(&state, &layout),
             state: Arc::new(RwLock::new(state)),
+            initial_container_id,
             runtime,
             layout,
             shutdown_token,
@@ -258,6 +296,10 @@ impl BoxImpl {
             background_start_finished: Arc::new(tokio::sync::Notify::new()),
             #[cfg(test)]
             outbound_before_persist: None,
+            #[cfg(test)]
+            commit_before_save_hook: None,
+            #[cfg(test)]
+            commit_before_disarm_hook: None,
         }
     }
 
@@ -357,7 +399,44 @@ impl BoxImpl {
     }
 
     pub(crate) fn container_id(&self) -> &str {
-        self.config.container.id.as_str()
+        if let Some(live) = self.live.get() {
+            return live
+                .container_id_override
+                .as_ref()
+                .map_or_else(|| self.config.container.id.as_str(), ContainerID::as_str);
+        }
+        self.initial_container_id
+            .as_ref()
+            .map_or_else(|| self.config.container.id.as_str(), ContainerID::as_str)
+    }
+
+    fn container_id_for_state<'a>(&'a self, state: &'a BoxState) -> &'a str {
+        if let Some(live) = self.live.get() {
+            return live
+                .container_id_override
+                .as_ref()
+                .map_or_else(|| self.config.container.id.as_str(), ContainerID::as_str);
+        }
+        state
+            .container_id
+            .as_ref()
+            .map_or_else(|| self.config.container.id.as_str(), ContainerID::as_str)
+    }
+
+    fn effective_container_id(&self) -> String {
+        if let Some(live) = self.live.get() {
+            return live
+                .container_id_override
+                .as_ref()
+                .map_or_else(|| self.config.container.id.as_str(), ContainerID::as_str)
+                .to_owned();
+        }
+        self.state
+            .read()
+            .container_id
+            .as_ref()
+            .map_or_else(|| self.config.container.id.as_str(), ContainerID::as_str)
+            .to_owned()
     }
 
     /// Metadata for this box. Local reads are synchronous: everything comes
@@ -394,19 +473,47 @@ impl BoxImpl {
     // OPERATIONS (require LiveState)
     // ========================================================================
 
+    #[cfg(test)]
+    pub(crate) async fn start(&self) -> BoxliteResult<()> {
+        self.start_with_limits(None).await
+    }
+
     /// Start the box (initialize VM).
     ///
     /// For Configured boxes: full pipeline (filesystem, rootfs, spawn, connect, init)
     /// For Stopped boxes: restart pipeline (reuse rootfs, spawn, connect, init)
     ///
     /// A Running VM may still have an unstarted container; this starts its main command once.
-    pub(crate) async fn start(&self) -> BoxliteResult<()> {
-        self.start_with_epoch(None).await
+    pub(crate) async fn start_with_epoch(&self, epoch: Option<u64>) -> BoxliteResult<()> {
+        self.start_with_mode(None, false, epoch).await
     }
 
-    pub(crate) async fn start_with_epoch(&self, epoch: Option<u64>) -> BoxliteResult<()> {
+    pub(super) async fn start_with_limits(
+        &self,
+        limits: Option<super::state::BootLimits>,
+    ) -> BoxliteResult<()> {
+        self.start_with_mode(limits, false, None).await
+    }
+
+    #[cfg_attr(
+        not(all(feature = "native", target_os = "linux", target_arch = "x86_64")),
+        allow(dead_code)
+    )]
+    pub(crate) async fn start_cold_without_app_snapshot(
+        &self,
+        limits: Option<super::state::BootLimits>,
+    ) -> BoxliteResult<()> {
+        self.start_with_mode(limits, true, None).await
+    }
+
+    async fn start_with_mode(
+        &self,
+        limits: Option<super::state::BootLimits>,
+        skip_app_snapshot: bool,
+        epoch: Option<u64>,
+    ) -> BoxliteResult<()> {
         let t0 = Instant::now();
-        match self.start_inner(t0, epoch).await {
+        match self.start_inner(t0, limits, skip_app_snapshot, epoch).await {
             Ok(bootstrapped) => {
                 if bootstrapped {
                     for listener in &self.event_listeners {
@@ -431,8 +538,14 @@ impl BoxImpl {
     }
 
     /// Returns true if this call started init as part of Bootstrap.
-    async fn start_inner(&self, t0: Instant, epoch: Option<u64>) -> BoxliteResult<bool> {
-        let admission = Arc::new(self.enter_operation().await?);
+    async fn start_inner(
+        &self,
+        t0: Instant,
+        limits: Option<super::state::BootLimits>,
+        skip_app_snapshot: bool,
+        epoch: Option<u64>,
+    ) -> BoxliteResult<bool> {
+        let op_lock = self.enter_operation().await?;
         // Check if already shutdown (via stop() or runtime shutdown)
         if self.shutdown_token.is_cancelled() {
             return Err(BoxliteError::Stopped(
@@ -473,10 +586,26 @@ impl BoxImpl {
             )));
         }
 
+        if status != BoxStatus::Running && self.config.engine_kind == crate::vmm::VmmKind::Native {
+            let mut state = self.state.write();
+            if !state.pending_memory_restore {
+                state.boot_limits = limits;
+            }
+        }
+
         // A fresh default-command boot can start init inside Bootstrap. User
         // commands and containers already created by attach use Container.Start.
-        let (live, started_here) = self
-            .ensure_booted_with_start_locked(InitPurpose::Start, Some(&admission), epoch)
+        // Hold `_op_lock` (returned on success or already-running) until the
+        // background start check completes; on build failure or cancellation
+        // `CleanupGuard`/`CleanupPayload` retains it until rollback finishes.
+        let (live, started_here, _op_lock) = self
+            .ensure_booted_with_start_locked(
+                InitPurpose::Start {
+                    epoch,
+                    skip_app_snapshot,
+                },
+                op_lock,
+            )
             .await?;
         if started_here || self.is_started() {
             return Ok(started_here);
@@ -580,7 +709,10 @@ impl BoxImpl {
     /// refused (docker refuses `exec` on a non-running container too); a stopped
     /// *box* is still woken up.
     fn ensure_usable_without_rerunning_main(&self, op: &str) -> BoxliteResult<()> {
-        let status = self.state.read().status;
+        let (status, pending_memory_restore) = {
+            let state = self.state.read();
+            (state.status, state.pending_memory_restore)
+        };
 
         // Already up: nothing to boot, nothing to re-run.
         if status == BoxStatus::Running {
@@ -608,7 +740,8 @@ impl BoxImpl {
         // A box with no command of its own boots the image's default — the
         // cloud's agent daemon, the SDK's boot-and-exec — and waking that is the
         // whole point of the implicit start, so it stays.
-        if self.has_user_main_command() {
+        // A pending memory restore resumes the existing init instead of re-running it.
+        if !pending_memory_restore && self.has_user_main_command() {
             let already = if status == BoxStatus::Stopped {
                 "its main command has already run, and starting the box again would run it \
                  a second time"
@@ -675,10 +808,20 @@ impl BoxImpl {
 
         self.notify_exec_started(&command.command, &command.args);
 
+        let t_connect = Instant::now();
         let mut exec_interface = live.guest_session.execution().await?;
+        let execution_connect_ms = t_connect.elapsed().as_millis() as u64;
+        let t_rpc = Instant::now();
         let result = exec_interface
             .exec(command, self.exec_shutdown_token.clone())
             .await;
+        let exec_rpc_ms = t_rpc.elapsed().as_millis() as u64;
+        tracing::debug!(
+            box_id = %self.config.id,
+            execution_connect_ms,
+            exec_rpc_ms,
+            "exec: guest execution interface and RPC completed"
+        );
 
         self.record_exec_start(result.is_err());
         let components = result?;
@@ -725,7 +868,8 @@ impl BoxImpl {
         mut upstream: tokio::sync::mpsc::UnboundedReceiver<crate::litebox::ExecResult>,
     ) -> tokio::sync::mpsc::UnboundedReceiver<crate::litebox::ExecResult> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let exit_file = self.layout.container_exit_file(self.container_id());
+        let cid = self.effective_container_id();
+        let exit_file = self.layout.container_exit_file(&cid);
 
         tokio::spawn(async move {
             let mut result = tokio::select! {
@@ -920,33 +1064,28 @@ impl BoxImpl {
                 self.id()
             )));
         }
+        self.attach_live_state_locked(InitPurpose::Attach).await
+    }
+
+    /// Caller holds lifecycle admission. Reattach to an already-Running VM without
+    /// ever starting a new VM (so `CleanupGuard` is disarmed immediately and the
+    /// caller retains its lifecycle lock).
+    async fn attach_live_state_locked(&self, purpose: InitPurpose) -> BoxliteResult<&LiveState> {
+        if self.live.initialized() && self.state.read().status != BoxStatus::Running {
+            return Err(BoxliteError::Stopped(format!(
+                "Box {} is no longer running and this handle is spent — it still holds the \
+                 stopped VM, and cannot boot another. Drop it and call runtime.get() for a \
+                 fresh one; the runtime hands back the same handle while any reference to it \
+                 is alive.",
+                self.config.id
+            )));
+        }
         self.live
             .get_or_try_init(|| async {
-                let (live, _) = self
-                    .init_live_state(None, InitPurpose::Attach, None)
-                    .await?;
+                let (live, _, _) = self.init_live_state(purpose, None).await?;
                 Ok(live)
             })
             .await
-    }
-
-    /// Caller holds lifecycle admission. Reattach to a running VM if needed, never boot one.
-    pub(super) async fn capture_memory_checkpoint(
-        &self,
-        dest_dir: &std::path::Path,
-    ) -> BoxliteResult<()> {
-        let live = self.existing_live_state_locked().await?;
-        match live
-            .vm
-            .save_checkpoint(&CheckpointTarget(dest_dir.to_owned()), Duration::ZERO)
-            .await
-        {
-            Ok(()) => Ok(()),
-            Err(VmmError::Unsupported(_)) => Err(BoxliteError::Unsupported(
-                MEMORY_CHECKPOINT_UNSUPPORTED.into(),
-            )),
-            Err(error) => Err(error.into()),
-        }
     }
 
     pub(crate) async fn metrics(&self) -> BoxliteResult<BoxMetrics> {
@@ -985,7 +1124,12 @@ impl BoxImpl {
         &self,
         deadline: Option<tokio::time::Instant>,
     ) -> BoxliteResult<()> {
-        match self.with_operation(self.stop_inner(deadline)).await {
+        let result = async {
+            let op_guard = Arc::new(self.enter_operation().await?);
+            self.stop_inner_with_guard(deadline, Some(op_guard)).await
+        }
+        .await;
+        match result {
             Err(BoxliteError::NotFound(_))
                 if (self.auto_removed.load(Ordering::Acquire)
                     || (self.shutdown_token.is_cancelled()
@@ -998,21 +1142,114 @@ impl BoxImpl {
         }
     }
 
+    #[cfg(test)]
     async fn stop_inner(&self, deadline: Option<tokio::time::Instant>) -> BoxliteResult<()> {
+        self.stop_inner_with_guard(deadline, None).await
+    }
+
+    async fn stop_inner_with_guard(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+        op_guard: Option<Arc<crate::lock::OwnedLockGuard>>,
+    ) -> BoxliteResult<()> {
+        /// Keeps box and runtime locks plus the pending-rollback count held
+        /// until a detached stop worker returns from `stop_with_timeout`.
+        ///
+        /// Field drop order is significant:
+        /// 1. Release the per-box lifecycle lock first.
+        /// 2. Release the runtime home lock second.
+        /// 3. Decrement the pending-rollback count last so
+        ///    `drain_pending_rollbacks()` only returns after both locks are
+        ///    released (matching `CleanupPayload`).
+        struct StopWorkerGuard {
+            _op_guard: Option<Arc<crate::lock::OwnedLockGuard>>,
+            _runtime_lock: Arc<crate::runtime::lock::RuntimeLock>,
+            _pending_rollback: crate::runtime::rt_impl::PendingRollbackGuard,
+        }
+
+        let make_stop_guard = || StopWorkerGuard {
+            _op_guard: op_guard.as_ref().map(Arc::clone),
+            _runtime_lock: Arc::clone(&self.runtime._runtime_lock),
+            _pending_rollback: self.runtime.begin_rollback(),
+        };
+
         let t0 = Instant::now();
 
-        // Early exit if already stopped (idempotent, prevents double-counting)
+        let (status, state_pid, pending_app_restore, pending_memory_restore, run) = {
+            let state = self.state.read();
+            (
+                state.status,
+                state.pid,
+                state.pending_app_restore,
+                state.pending_memory_restore,
+                BoxRun::from_state(&state),
+            )
+        };
+        let has_checkpoint = status != BoxStatus::Running
+            && self.layout.checkpoint_dir().try_exists().unwrap_or(true);
+        // Pre-verify non-Running boxes that may still own a live shim,
+        // checkpoint, or uncommitted app restore before early exit or
+        // cancelling handle tokens so an identity refusal leaves the handle,
+        // shim.pid, checkpoint/, disk.qcow2, and DB state intact.
+        let non_running_shim = if status != BoxStatus::Running
+            && (status == BoxStatus::Paused
+                || state_pid.is_some()
+                || has_checkpoint
+                || pending_app_restore)
+        {
+            match crate::util::PidFileReader::at(self.layout.pid_file_path())
+                .inspect_for_pid(state_pid)
+            {
+                crate::util::PausedShimState::Live(shim) => Some(shim.identity()),
+                crate::util::PausedShimState::Exited => None,
+                crate::util::PausedShimState::UnverifiedLive => {
+                    return Err(BoxliteError::InvalidState(format!(
+                        "Box {} cannot stop {} shim without verified shim.pid identity",
+                        self.id(),
+                        status
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+        let remove_pid_file = || {
+            let pid_path = self.layout.pid_file_path();
+            match std::fs::remove_file(&pid_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!(
+                    box_id = %self.config.id,
+                    path = %pid_path.display(),
+                    error = %e,
+                    "Failed to remove PID file"
+                ),
+            }
+        };
+
+        // Early exit if already stopped with no live shim or pending restore
+        // (idempotent, prevents double-counting).
         // Note: We check status, not shutdown_token, because the token may be cancelled
         // by runtime.shutdown() before stop() is called on each box.
-        if self.state.read().status == BoxStatus::Stopped {
+        if status == BoxStatus::Stopped
+            && !pending_app_restore
+            && !pending_memory_restore
+            && non_running_shim.is_none()
+            && state_pid.is_none()
+        {
+            if has_checkpoint {
+                crate::runtime::rt_impl::clear_aborted_checkpoint(
+                    self.id(),
+                    &self.layout.checkpoint_dir(),
+                );
+                remove_pid_file();
+            }
             if self.config.options.removes_on_stop() && !self.auto_removed.load(Ordering::Acquire) {
                 self.runtime.remove_box_locked(self.id(), false)?;
                 self.auto_removed.store(true, Ordering::Release);
             }
             return Ok(());
         }
-
-        let run = BoxRun::from_state(&self.state.read());
         self.shutdown_token.cancel();
         self.exec_shutdown_token.cancel();
 
@@ -1020,9 +1257,10 @@ impl BoxImpl {
         // shim. Calling live_state() on Configured/Failed would route
         // through the restart pipeline and spawn a new VM — exactly what
         // stop() must NOT do.
-        let should_attach = self.state.read().status == BoxStatus::Running;
-        let exit_observed =
-            run.is_some_and(|run| self.runtime.watchers.exit_observed(self.id(), run));
+        let should_attach = status == BoxStatus::Running;
+        let exit_observed = status != BoxStatus::Paused
+            && non_running_shim.is_none()
+            && run.is_some_and(|run| self.runtime.watchers.exit_observed(self.id(), run));
         let mut stopped_by_handler = false;
         if exit_observed {
             crate::jailer::reap_box(self.id());
@@ -1032,7 +1270,7 @@ impl BoxImpl {
             // attached while its recorded PID is alive is left untouched:
             // committing `Stopped` would misreport a process this host cannot
             // identify, and the caller keeps a retryable error.
-            let live = match self.ensure_booted_locked(InitPurpose::Stop, None).await {
+            let live = match self.attach_live_state_locked(InitPurpose::Stop).await {
                 Ok(live) => Some(live),
                 Err(_) if !run.is_some_and(|run| crate::util::is_process_alive(run.pid)) => None,
                 Err(error) => {
@@ -1075,30 +1313,69 @@ impl BoxImpl {
                 // process signals nothing and keeps the original exit record.
                 let remaining = remaining.map(|left| left.saturating_sub(started.elapsed()));
                 if flushed {
-                    live.vm.stop_after_guest(remaining).await?;
+                    live.vm
+                        .stop_after_guest_with_guard(remaining, make_stop_guard())
+                        .await?;
                 } else {
-                    live.vm.stop_by_signal(remaining).await?;
+                    live.vm
+                        .stop_by_signal_with_guard(remaining, make_stop_guard())
+                        .await?;
                 }
                 stopped_by_handler = true;
             }
+        } else if let Some(process) = non_running_shim {
+            let remaining = deadline
+                .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()));
+            let vm = VmHandle::from_pid(crate::vmm::VmIdentity {
+                box_id: self.id().clone(),
+                layout: self.layout.clone(),
+                engine: self.config.engine_kind,
+                process,
+            });
+            vm.stop_by_signal_with_guard(remaining, make_stop_guard())
+                .await?;
+            match crate::util::PidFileReader::at(self.layout.pid_file_path())
+                .inspect_for_pid(state_pid)
+            {
+                crate::util::PausedShimState::Exited => {}
+                crate::util::PausedShimState::Live(_)
+                | crate::util::PausedShimState::UnverifiedLive => {
+                    return Err(BoxliteError::InvalidState(format!(
+                        "Box {} shim remained alive after stop",
+                        self.id()
+                    )));
+                }
+            }
+            stopped_by_handler = true;
+        } else if (status == BoxStatus::Paused
+            || (status != BoxStatus::Running && pending_app_restore))
+            && !(cfg!(target_os = "linux") && self.config.options.advanced.security.jailer_enabled)
+        {
+            // Reap any surviving detached sandbox process tree by box ID
+            // without signalling a potentially reused bare PID.
+            crate::jailer::reap_box(self.id());
         }
-        // If the shim is gone (attach found nothing to attach to), or the
-        // status was not Running, fall through to cleanup without a VM stop.
-
-        // Clean up PID file (single source of truth)
-        let pid_path = self.layout.pid_file_path();
-        match std::fs::remove_file(&pid_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => tracing::warn!(
-                box_id = %self.config.id,
-                path = %pid_path.display(),
-                error = %e,
-                "Failed to remove PID file"
-            ),
+        // Always drain and verify the cgroup process tree before settling
+        // a paused or uncommitted app-restore jailed Linux box, including
+        // after stopping a verified `non_running_shim` PID.
+        if (status == BoxStatus::Paused || (status != BoxStatus::Running && pending_app_restore))
+            && cfg!(target_os = "linux")
+            && self.config.options.advanced.security.jailer_enabled
+        {
+            let timeout = deadline
+                .map(|d| d.saturating_duration_since(tokio::time::Instant::now()))
+                .unwrap_or(Duration::from_secs(5));
+            crate::jailer::reap_box_and_verify_empty_if_available(self.id(), timeout).await?;
         }
-
+        // If the shim is gone (attach found nothing to attach to, or a
+        // non-Running shim is provably exited / PID-reused), fall through to
+        // cleanup without signalling an unrelated process.
         let commit = self.finish_stop(StopReason::Requested)?;
+        if !self.state.read().status.is_configured() {
+            // Clean up PID file only after DB persistence succeeds so a failed
+            // save keeps the start_time fingerprint available for retry.
+            remove_pid_file();
+        }
         let watcher_exit = run.and_then(|run| {
             if !stopped_by_handler {
                 // A shim that exited before attach can still be our waitable child.
@@ -1120,27 +1397,89 @@ impl BoxImpl {
     fn finish_stop(&self, reason: StopReason) -> BoxliteResult<StopCommit> {
         // Check if box was persisted
         let was_persisted = self.state.read().lock_id.is_some();
+        let disk_exists = self.layout.disk_path().exists();
 
         // Publish the terminal state only after persistence succeeds, so a failed
         // write cannot make this run look like a stale handle on the next retry.
-        {
+        let (remove_checkpoint, remove_uncommitted_app_disk, row_exists) = {
             let mut current = self.state.write();
             let mut state = current.clone();
+            let was_uncommitted_app_restore = state.pending_app_restore
+                && state.started_at.is_none()
+                && !state.pending_memory_restore;
 
-            let exit_file = self.layout.container_exit_file(self.container_id());
+            let exit_file = self
+                .layout
+                .container_exit_file(self.container_id_for_state(&current));
             match reason {
                 StopReason::Requested => {
+                    let has_reusable_rootfs = !was_uncommitted_app_restore
+                        && !state.pending_memory_restore
+                        && disk_exists
+                        && state.rootfs_initialized.unwrap_or(true);
                     state.clear_health_status();
                     // Only transition to Stopped if we were Running (or another active
-                    // state). A Configured box (never started) stays Configured so the
-                    // next start() triggers full initialization (creating disks).
-                    if !state.status.is_configured() {
+                    // state). A Configured box stays Configured so the next start()
+                    // triggers full initialization (or pending restore), while any
+                    // stale PID from a confirmed-exited shim is cleared.
+                    if state.status.is_configured() {
+                        if state.pid.is_some() {
+                            state.set_pid(None);
+                        }
+                        if was_uncommitted_app_restore {
+                            state.pending_app_restore = false;
+                            state.container_id = None;
+                            state.rootfs_initialized = Some(false);
+                            state.resolved_image = None;
+                            state.mark_failed(
+                                "uncommitted app snapshot restore stopped before commit",
+                            );
+                        }
+                    // Keep a never-started Failed box in Failed unless an
+                    // initialized rootfs disk exists to reuse with no pending
+                    // uncommitted app-snapshot or memory restore.
+                    } else if state.status == BoxStatus::Failed
+                        && state.started_at.is_none()
+                        && !has_reusable_rootfs
+                    {
+                        if state.pid.is_some() {
+                            state.set_pid(None);
+                        }
+                        state.pending_memory_restore = false;
+                        state.pending_memory_restore_guest_rootfs = None;
+                        state.pending_app_restore = false;
+                        if was_uncommitted_app_restore {
+                            state.container_id = None;
+                            state.rootfs_initialized = Some(false);
+                            state.resolved_image = None;
+                        }
+                    } else {
                         crate::runtime::rt_impl::record_main_command_exit(&mut state, &exit_file);
+                        state.pending_memory_restore = false;
+                        state.pending_memory_restore_guest_rootfs = None;
+                        state.pending_app_restore = false;
+                        if was_uncommitted_app_restore {
+                            state.container_id = None;
+                            state.rootfs_initialized = Some(false);
+                            state.resolved_image = None;
+                            state.mark_failed(
+                                "uncommitted app snapshot restore stopped before commit",
+                            );
+                        }
                     }
                 }
                 StopReason::Exited { health_checked } => {
                     if state.status.is_active() {
                         crate::runtime::rt_impl::record_main_command_exit(&mut state, &exit_file);
+                        state.pending_app_restore = false;
+                        if was_uncommitted_app_restore {
+                            state.container_id = None;
+                            state.rootfs_initialized = Some(false);
+                            state.resolved_image = None;
+                            state.mark_failed(
+                                "uncommitted app snapshot restore exited before commit",
+                            );
+                        }
                     } else if state.exit_code.is_none()
                         && let Some(record) = boxlite_shared::layout::ExitRecord::read(&exit_file)
                     {
@@ -1154,7 +1493,14 @@ impl BoxImpl {
                 }
             }
 
-            if was_persisted {
+            let remove_checkpoint = !state.status.is_configured();
+            if remove_checkpoint {
+                state.pending_memory_restore = false;
+                state.pending_memory_restore_guest_rootfs = None;
+                state.pending_app_restore = false;
+            }
+
+            let row_exists = if was_persisted {
                 // Box was persisted - sync to DB
                 // Note: If the box was already removed (e.g., by cleanup after init failure),
                 // this will return NotFound. We ignore that error since the box is already gone.
@@ -1167,22 +1513,56 @@ impl BoxImpl {
                     ),
                 };
                 match result {
-                    Ok(()) => {}
+                    Ok(()) => true,
                     Err(BoxliteError::NotFound(_)) => {
                         tracing::debug!(
                             box_id = %self.config.id,
                             "Box already removed from DB during stop (likely cleanup after init failure)"
                         );
-                        *current = state;
-                        return Ok(StopCommit::Settled);
+                        false
                     }
                     Err(e) => return Err(e),
                 }
             } else {
                 // Box was never started - persist now so it survives restarts
                 self.runtime.box_manager.add_box(&self.config, &state)?;
-            }
+                true
+            };
             *current = state;
+            (remove_checkpoint, was_uncommitted_app_restore, row_exists)
+        };
+
+        let had_checkpoint = self.layout.checkpoint_dir().exists();
+        // Reclaim the checkpoint directory (including guest-rootfs.ext4) only
+        // after DB persistence records the non-Configured stop.
+        if remove_checkpoint {
+            let path = self.layout.checkpoint_dir();
+            if let Err(error) = std::fs::remove_dir_all(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(
+                    box_id = %self.id(),
+                    path = %path.display(),
+                    %error,
+                    "Failed to remove checkpoint directory on stop"
+                );
+            }
+        }
+        if remove_uncommitted_app_disk && !had_checkpoint {
+            let disk_path = self.layout.disk_path();
+            if let Err(error) = std::fs::remove_file(&disk_path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(
+                    box_id = %self.id(),
+                    path = %disk_path.display(),
+                    %error,
+                    "Failed to remove uncommitted app snapshot disk on stop"
+                );
+            }
+        }
+        if !row_exists {
+            return Ok(StopCommit::Settled);
         }
 
         // Invalidate cache so new handles get fresh BoxImpl
@@ -1377,16 +1757,14 @@ impl BoxImpl {
                 "destination path cannot be empty".into(),
             ));
         }
-        // Own the session and id across stream polling; boxing the upload
-        // isolates its Send bounds from VM startup, as in copy_into.
-        let cid = self.container_id().to_string();
         // Isolate implicit VM boot from upload cancellation so cancelling a
         // copy-in cannot drop CleanupGuard mid-boot and mark the box Failed.
+        // Resolve the container id after live_state() so an app-snapshot
+        // restore override is visible before the upload starts.
         let this = std::sync::Arc::clone(&self);
-        let session = tokio::spawn(async move {
-            this.live_state()
-                .await
-                .map(|live| live.guest_session.clone())
+        let (session, cid) = tokio::spawn(async move {
+            let live = this.live_state().await?;
+            Ok::<_, BoxliteError>((live.guest_session.clone(), this.container_id().to_string()))
         })
         .await
         .map_err(|e| BoxliteError::Internal(format!("box startup task failed: {e}")))??;
@@ -1416,8 +1794,8 @@ impl BoxImpl {
         if container_src.is_empty() {
             return Err(BoxliteError::Config("source path cannot be empty".into()));
         }
-        let cid = self.container_id().to_string();
         let live = self.live_state().await?;
+        let cid = self.container_id().to_string();
         let mut files_iface = live.guest_session.files().await?;
         files_iface
             .download_stream(&container_src, Some(&cid), opts.follow_symlinks)
@@ -1469,17 +1847,25 @@ impl BoxImpl {
 
     /// Like `live_state`, but also rejects handles whose `exec_shutdown_token`
     /// was cancelled (e.g., by force remove) after acquiring the lifecycle lock
-    /// and before `ensure_booted_locked` can implicitly boot a new VM.
+    /// and before `ensure_booted_with_start_locked` can implicitly boot a new VM.
     async fn live_state_for_exec(&self) -> BoxliteResult<&LiveState> {
         self.live_state_inner(true).await
     }
 
     async fn live_state_inner(&self, check_exec_token: bool) -> BoxliteResult<&LiveState> {
         let live = {
-            let admission = self.enter_implicit_boot(check_exec_token).await?;
+            let op_lock = self.enter_implicit_boot(check_exec_token).await?;
             self.ensure_usable_without_rerunning_main("use")?;
-            self.ensure_booted_locked(InitPurpose::Start, Some(&admission))
-                .await?
+            let (live, _, _op_lock) = self
+                .ensure_booted_with_start_locked(
+                    InitPurpose::Start {
+                        epoch: None,
+                        skip_app_snapshot: false,
+                    },
+                    op_lock,
+                )
+                .await?;
+            live
         };
         self.ensure_container_started(live).await?;
         Ok(live)
@@ -1492,49 +1878,41 @@ impl BoxImpl {
     /// Stopped — and this `OnceCell` still holds that dead VM's `LiveState`.
     /// `OnceCell` cannot be re-initialized, so `get_or_try_init` would return the
     /// corpse and the promised restart would silently not happen. The guard lives
-    /// in `ensure_booted_locked`, shared by `live_state`, `start`, and `attach`.
+    /// in `ensure_booted_with_start_locked`, shared by `live_state`, `start`, and
+    /// `attach`.
     ///
     /// A `Stopped` box whose cell is empty is fine: that is a fresh handle, and
     /// booting it is the restart. Only an *initialized* cell on a box that is no
     /// longer Running means the VM behind it is dead.
     async fn ensure_booted(&self) -> BoxliteResult<&LiveState> {
-        let admission = self.enter_implicit_boot(true).await?;
-        self.ensure_booted_locked(InitPurpose::Attach, Some(&admission))
-            .await
+        let op_lock = self.enter_implicit_boot(true).await?;
+        let (live, _, _op_lock) = self
+            .ensure_booted_with_start_locked(InitPurpose::Attach, op_lock)
+            .await?;
+        Ok(live)
     }
 
-    async fn enter_implicit_boot(
-        &self,
-        check_exec_token: bool,
-    ) -> BoxliteResult<Arc<OwnedLockGuard>> {
-        let admission = Arc::new(self.enter_operation().await?);
+    async fn enter_implicit_boot(&self, check_exec_token: bool) -> BoxliteResult<OwnedLockGuard> {
+        let op_lock = self.enter_operation().await?;
         if self.shutdown_token.is_cancelled()
             || (check_exec_token && self.exec_shutdown_token.is_cancelled())
         {
             return Err(BoxliteError::Stopped("Box handle has been stopped".into()));
         }
-        Ok(admission)
-    }
-
-    /// Caller owns lifecycle admission, including when stop attaches for teardown.
-    async fn ensure_booted_locked(
-        &self,
-        purpose: InitPurpose,
-        admission: Option<&Arc<OwnedLockGuard>>,
-    ) -> BoxliteResult<&LiveState> {
-        let (live, _) = self
-            .ensure_booted_with_start_locked(purpose, admission, None)
-            .await?;
-        Ok(live)
+        Ok(op_lock)
     }
 
     /// Only the caller that initializes the cell can claim a Bootstrap start.
+    ///
+    /// Transfers `op_lock` into `CleanupGuard` when building a VM so rollback
+    /// keeps exclusive lifecycle admission until stop, cgroup reap, and `Failed`
+    /// persistence complete; returns the lock on success or when `self.live` was
+    /// already initialized.
     async fn ensure_booted_with_start_locked(
         &self,
         purpose: InitPurpose,
-        admission: Option<&Arc<OwnedLockGuard>>,
-        epoch: Option<u64>,
-    ) -> BoxliteResult<(&LiveState, bool)> {
+        op_lock: OwnedLockGuard,
+    ) -> BoxliteResult<(&LiveState, bool, Option<OwnedLockGuard>)> {
         if self.live.initialized() && self.state.read().status != BoxStatus::Running {
             return Err(BoxliteError::Stopped(format!(
                 "Box {} is no longer running and this handle is spent — it still holds the \
@@ -1545,17 +1923,19 @@ impl BoxImpl {
             )));
         }
 
+        let mut op_lock = Some(op_lock);
         let mut started_here = false;
         let live = self
             .live
             .get_or_try_init(|| async {
-                let (live, container_started) =
-                    self.init_live_state(admission, purpose, epoch).await?;
+                let (live, container_started, returned_lock) =
+                    self.init_live_state(purpose, op_lock.take()).await?;
                 started_here = container_started;
+                op_lock = returned_lock;
                 Ok::<_, BoxliteError>(live)
             })
             .await?;
-        Ok((live, started_here))
+        Ok((live, started_here, op_lock))
     }
 
     /// Hold the agent-install lock of this VM run, booting the Box if needed.
@@ -1602,8 +1982,9 @@ impl BoxImpl {
         self.container_start.initialized()
     }
 
-    /// Run the container's init exactly once. Bootstrap and reattach pre-set
-    /// the cell; otherwise it single-flights Container.Start.
+    /// Run the container's init exactly once. Bootstrap, reattach, and
+    /// checkpoint restore pre-set the cell; otherwise it single-flights
+    /// Container.Start.
     async fn ensure_container_started(&self, live: &LiveState) -> BoxliteResult<()> {
         if self.is_started() && !self.shutdown_token.is_cancelled() {
             return Ok(());
@@ -1673,6 +2054,37 @@ impl BoxImpl {
             .ok_or_else(|| BoxliteError::Unsupported("box networking is disabled".into()))
     }
 
+    /// Complete one-shot checkpoint restore housekeeping after `Running` is
+    /// persisted and the cleanup guard is disarmed.
+    ///
+    /// Deletes `checkpoint/state` and `checkpoint/memory` (safe on POSIX even
+    /// while mapped with `MAP_PRIVATE`) and keeps `checkpoint/guest-rootfs.ext4`
+    /// until `stop()`.
+    fn finish_checkpoint_restore(&self) {
+        let _ = self.container_start.set(());
+        for listener in &self.event_listeners {
+            listener.on_box_started(self.id());
+        }
+
+        let checkpoint_dir = self.layout.checkpoint_dir();
+        for name in [
+            super::archive::STATE_FILENAME,
+            super::archive::MEMORY_FILENAME,
+        ] {
+            let path = checkpoint_dir.join(name);
+            if let Err(error) = std::fs::remove_file(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(
+                    box_id = %self.id(),
+                    path = %path.display(),
+                    %error,
+                    "Failed to remove one-shot checkpoint artifact after restore"
+                );
+            }
+        }
+    }
+
     /// Return the cancellation token for VM/container bootstrap.
     ///
     /// Detached boxes ignore runtime shutdown during bootstrap so `runtime.get()`
@@ -1698,30 +2110,52 @@ impl BoxImpl {
     /// happens in create().
     async fn init_live_state(
         &self,
-        admission: Option<&Arc<OwnedLockGuard>>,
         purpose: InitPurpose,
-        epoch: Option<u64>,
-    ) -> BoxliteResult<(LiveState, bool)> {
-        use super::BoxBuilder;
-        use std::sync::Arc;
-
+        operation_lock: Option<OwnedLockGuard>,
+    ) -> BoxliteResult<(LiveState, bool, Option<OwnedLockGuard>)> {
         let state = self.state.read().clone();
-        if admission.is_none() && state.status != BoxStatus::Running {
+        if operation_lock.is_none() && state.status != BoxStatus::Running {
             return Err(BoxliteError::InvalidState(format!(
                 "Box {} is not running",
                 self.config.id
             )));
         }
-        let is_first_start = state.status == BoxStatus::Configured;
-        // Reattaching to a live box: its init is already running, so mark the
-        // container-start done up front — `ensure_container_started` must not try
-        // to run it a second time.
         let adopting_running = state.status == BoxStatus::Running;
+        let result = self
+            .build_live_state(state, adopting_running, purpose, operation_lock)
+            .await;
+        if result.is_err() {
+            // Spawn or cleanup may have persisted a newer state (for example,
+            // clearing pending_memory_restore or fencing as Paused/Failed).
+            let mut state = self.state.write();
+            if let Ok(persisted) = self.runtime.box_manager.update_box(self.id()) {
+                *state = persisted;
+            }
+        }
+        result
+    }
 
+    async fn build_live_state(
+        &self,
+        mut state: BoxState,
+        adopting_running: bool,
+        purpose: InitPurpose,
+        operation_lock: Option<OwnedLockGuard>,
+    ) -> BoxliteResult<(LiveState, bool, Option<OwnedLockGuard>)> {
+        use super::BoxBuilder;
+        use std::sync::Arc;
+
+        let is_first_start = state.status == BoxStatus::Configured;
         // Build the box (lock is held)
         // New and restarted VMs remain guarded until DB persistence succeeds.
         // Running adoption disarms cleanup before reconnecting to the live VM.
-        let mut state = state;
+        let (epoch, skip_app_snapshot) = match purpose {
+            InitPurpose::Start {
+                epoch,
+                skip_app_snapshot,
+            } => (epoch, skip_app_snapshot),
+            InitPurpose::Attach | InitPurpose::Stop => (None, false),
+        };
         let persisted = boot_span!("box.load_launch_state")
             .in_scope(|| self.runtime.box_manager.update_box(self.id()))?;
         if epoch.is_some()
@@ -1734,7 +2168,17 @@ impl BoxImpl {
             ));
         }
         state.outbound_policy = persisted.outbound_policy;
+        state.memory_resize = persisted.memory_resize;
+        state.cpu_allocation = persisted.cpu_allocation;
+        state.memory_mib = persisted.memory_mib;
+        state.disk_size_gb = persisted.disk_size_gb;
         let mut config = self.config.clone();
+        state.apply_cpu_allocation(&mut config.options, self.config.engine_kind)?;
+        state.apply_memory_override(&mut config.options);
+        if let Some(limits) = state.boot_limits {
+            let current_mib = state.effective_memory_mib(config.options.memory_mib);
+            limits.apply(&mut config.options, current_mib)?;
+        }
         config.options.disk_size_gb = persisted.disk_size_gb.or(config.options.disk_size_gb);
         // A Runner must still be able to stop a detached VM after revocation.
         // Only the identity-checked attach plan uses this copy. A later Start
@@ -1742,6 +2186,7 @@ impl BoxImpl {
         if purpose == InitPurpose::Stop && adopting_running && state.runner_launch.is_some() {
             config.options.advanced.nested_virtualization = false;
         }
+        let boot_config = config.clone();
         let mut builder = BoxBuilder::new(
             Arc::clone(&self.runtime),
             config,
@@ -1749,53 +2194,65 @@ impl BoxImpl {
             Some(Arc::clone(&self.state)),
         )?;
         builder.runner_epoch = epoch;
-        let auto_start = purpose == InitPurpose::Start && !self.has_user_main_command();
+        if let Some(op_lock) = operation_lock {
+            builder = builder.with_operation_lock(op_lock);
+        }
+        builder = builder.with_skip_app_snapshot(skip_app_snapshot);
+        let auto_start =
+            matches!(purpose, InitPurpose::Start { .. }) && !self.has_user_main_command();
         let built = builder
-            .build(
-                auto_start,
-                self.bootstrap_shutdown_token(),
-                admission.cloned(),
-            )
+            .build(auto_start, self.bootstrap_shutdown_token())
             .await?;
-        self.commit_built_box(built, adopting_running, is_first_start)
+        let (mut live_state, container_started, op_lock) = self
+            .commit_built_box(built, adopting_running, is_first_start)
+            .await?;
+        live_state.boot_config = Some(boot_config);
+        Ok((live_state, container_started, op_lock))
     }
 
     /// Persist a built box's PID and Running state, arm its watcher, and only
     /// then disarm the cleanup guard and move the VMM handler into `LiveState`.
     ///
-    /// Keeping `built` (and its armed guard + handler) alive across every
-    /// fallible step ensures a newly started VM — including a detached shim
+    /// Keeping `built` (and its armed guard + handler + `op_lock`) alive across
+    /// every fallible step ensures a newly started VM — including a detached shim
     /// whose default workload Bootstrap already launched — is stopped on error
-    /// or early drop, while disarmed adoption guards leave adopted VMs untouched.
+    /// or early drop while holding `op_lock` until cleanup completes, while
+    /// disarmed adoption guards leave adopted VMs untouched.
     /// Runtime shutdown aborts `commit_built_box` only for non-detached
     /// auto-started boots; detached boxes still publish `Running` so
     /// `runtime.get()` can reattach later.
-    fn commit_built_box(
+    async fn commit_built_box(
         &self,
         mut built: crate::litebox::init::BuiltBox,
         adopting_running: bool,
         is_first_start: bool,
-    ) -> BoxliteResult<(LiveState, bool)> {
+    ) -> BoxliteResult<(LiveState, bool, Option<OwnedLockGuard>)> {
         let container_started = built.container_started;
+        let restoring_checkpoint = !adopting_running && built.is_restoring_checkpoint();
+        let abort_on_shutdown = !adopting_running
+            && !self.config.options.detach
+            && (container_started || restoring_checkpoint);
 
         let commit_result: BoxliteResult<()> = (|| {
             // If shutdown cancelled a non-detached box after Bootstrap(auto_start=true)
-            // returned and before persistence, abort with the guard still armed
-            // so the newly started VM is torn down rather than committed Running.
+            // or checkpoint restore returned and before persistence, abort with the guard
+            // still armed so the newly started VM is torn down rather than committed Running.
             // Detached boxes continue committing Running so runtime.get() can adopt them.
-            if !adopting_running
-                && !self.config.options.detach
-                && container_started
-                && self.shutdown_token.is_cancelled()
-            {
+            if abort_on_shutdown && self.shutdown_token.is_cancelled() {
                 return Err(BoxliteError::Stopped(format!(
                     "Container start cancelled for container {}",
-                    self.container_id()
+                    built
+                        .container_id_override
+                        .as_ref()
+                        .map_or_else(|| self.container_id(), ContainerID::as_str)
                 )));
             }
 
             let record = boot_span!("box.verify_pid").in_scope(|| built.vm().checked_record())?;
             let pid = record.pid;
+            if restoring_checkpoint {
+                built.confirm_restore(&self.layout, pid)?;
+            }
 
             // Invariant: `state` stays scoped inside this closure so the write
             // lock is always released before `built` (and CleanupGuard::drop)
@@ -1815,10 +2272,31 @@ impl BoxImpl {
                     self.config.id, state.status
                 )));
             }
+            if restoring_checkpoint {
+                let durable = self.runtime.box_manager.update_box(self.id())?;
+                if durable.pid != Some(pid)
+                    || durable.pending_memory_restore
+                    || durable.status.is_active()
+                    || durable.status != state.status
+                {
+                    return Err(BoxliteError::InvalidState(
+                        "restore state changed before commit".into(),
+                    ));
+                }
+            } else if !adopting_running && state.pending_memory_restore {
+                return Err(BoxliteError::InvalidState(
+                    "cannot commit cold start while memory restore is pending".into(),
+                ));
+            }
             let mut next_state = state.clone();
             next_state.set_pid(Some(pid));
             next_state.set_status(BoxStatus::Running);
             next_state.error_reason = None;
+            if restoring_checkpoint {
+                next_state.pending_memory_restore = false;
+                next_state.pending_memory_restore_guest_rootfs = None;
+            }
+            next_state.pending_app_restore = false;
             // A box entering Running publishes its PID, status, and `started_at`
             // timestamp atomically. An adopted Running box is the same lifecycle,
             // so its existing Some/None value must be preserved.
@@ -1831,12 +2309,28 @@ impl BoxImpl {
             // clears ExitCode on start too). The guest drops its matching
             // exit file in Container.Init.
             next_state.exit_code = None;
+            next_state.container_id = built.container_id_override.clone();
 
             next_state.record_resolved_image(built.resolved_image.take());
 
             // Initialize health status if health check is configured
             if self.config.options.advanced.health_check.is_some() {
                 next_state.init_health_status();
+            }
+
+            #[cfg(test)]
+            if let Some(hook) = &self.commit_before_save_hook {
+                hook();
+            }
+
+            if abort_on_shutdown && self.shutdown_token.is_cancelled() {
+                return Err(BoxliteError::Stopped(format!(
+                    "Container start cancelled for container {}",
+                    built
+                        .container_id_override
+                        .as_ref()
+                        .map_or_else(|| self.container_id(), ContainerID::as_str)
+                )));
             }
 
             // Save to DB (cache for queries and recovery). A new VM of an engine
@@ -1894,13 +2388,26 @@ impl BoxImpl {
         })();
 
         if let Err(err) = commit_result {
-            built.set_last_error(&err);
+            built.cleanup(&err).await;
             return Err(err);
         }
 
-        // All operations succeeded - disarm the cleanup guard and move the
-        // handler into LiveState.
-        let live_state = built.disarm_into_live_state();
+        #[cfg(test)]
+        if let Some(hook) = &self.commit_before_disarm_hook {
+            hook();
+        }
+
+        if abort_on_shutdown && self.shutdown_token.is_cancelled() {
+            let err = BoxliteError::Stopped(format!(
+                "Container start cancelled for container {}",
+                self.effective_container_id()
+            ));
+            if let Some(run) = BoxRun::from_state(&self.state.read()) {
+                self.runtime.watchers.cancel(self.id(), run);
+            }
+            built.cleanup(&err).await;
+            return Err(err);
+        }
 
         // Archive any leftover crash artifact from a prior lifecycle so
         // the next attach preflight doesn't trip on stale evidence.
@@ -1911,12 +2418,373 @@ impl BoxImpl {
             let _ = self.container_start.set(());
         }
 
+        // All operations succeeded - disarm the cleanup guard and move the
+        // handler into LiveState, returning any transferred operation lock so
+        // the caller retains it until `self.live` finishes initializing.
+        let (live_state, op_lock) = built.disarm_into_live_state();
+        if restoring_checkpoint {
+            self.finish_checkpoint_restore();
+        }
+
         tracing::info!(
             box_id = %self.config.id,
             "Box booted successfully (first_start={})",
             is_first_start
         );
-        Ok((live_state, container_started))
+        Ok((live_state, container_started, op_lock))
+    }
+}
+
+/// Captured full checkpoint artifacts staged outside the box directory.
+///
+/// Produced under disk and lifecycle admission while the VM was atomically
+/// paused and resumed; callers finalize checksums and archive packaging
+/// after the VM has already resumed.
+pub(crate) struct CapturedFullCheckpoint {
+    pub(crate) _staging_dir: tempfile::TempDir,
+    pub(crate) disk_path: std::path::PathBuf,
+    pub(crate) state_path: std::path::PathBuf,
+    pub(crate) memory_path: std::path::PathBuf,
+    pub(crate) guest_rootfs_path: Option<std::path::PathBuf>,
+    pub(crate) state_size_bytes: u64,
+    pub(crate) memory_size_bytes: u64,
+    pub(crate) container_id: String,
+    pub(crate) outbound_disabled: bool,
+    pub(crate) engine: &'static str,
+    pub(crate) options: crate::runtime::options::BoxOptions,
+    pub(crate) platform: &'static str,
+    pub(crate) outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
+}
+
+/// Reject full checkpoint export when active hot mounts are present.
+/// Engines without hot-mount support (`VmmError::Unsupported`) are allowed;
+/// all other errors fail closed.
+pub(super) fn ensure_no_active_mounts(
+    result: crate::vmm::VmmResult<Vec<crate::vmm::ControlMount>>,
+) -> BoxliteResult<()> {
+    match result {
+        Ok(mounts) if mounts.is_empty() => Ok(()),
+        Ok(mounts) => Err(BoxliteError::Unsupported(format!(
+            "full memory checkpoint export is not supported while {} active hot mount(s) are \
+             attached; unmount them before exporting",
+            mounts.len()
+        ))),
+        Err(crate::vmm::VmmError::Unsupported(_)) => Ok(()),
+        Err(err) => Err(BoxliteError::from(err)),
+    }
+}
+
+fn fence_box_paused(
+    box_id: &BoxID,
+    state: &RwLock<BoxState>,
+    runtime: &crate::runtime::rt_impl::RuntimeImpl,
+) -> bool {
+    let mut guard = state.write();
+    let mut snapshot = guard.clone();
+    snapshot.force_status(BoxStatus::Paused);
+    if let Err(error) = runtime.box_manager.save_box(box_id, &snapshot) {
+        tracing::error!(
+            box_id = %box_id,
+            %error,
+            "failed to persist paused fence after checkpoint resume failure; keeping previous in-memory state"
+        );
+        return false;
+    }
+    *guard = snapshot;
+    true
+}
+
+fn paused_fence_error(error: BoxliteError, box_id: &BoxID, fence_persisted: bool) -> BoxliteError {
+    let note = if fence_persisted {
+        format!(
+            "box {box_id} remains fenced as paused because VM resume failed; call stop() to clean up"
+        )
+    } else {
+        format!(
+            "VM resume failed and persisting paused state for box {box_id} also failed; call stop() to clean up"
+        )
+    };
+    match error {
+        BoxliteError::Engine(msg) => BoxliteError::Engine(format!("{msg}; {note}")),
+        BoxliteError::InvalidState(msg) => BoxliteError::InvalidState(format!("{msg}; {note}")),
+        BoxliteError::Stopped(msg) => BoxliteError::Stopped(format!("{msg}; {note}")),
+        other => BoxliteError::InvalidState(format!("{other}; {note}")),
+    }
+}
+
+impl BoxImpl {
+    /// Run an app-snapshot capture inside an independent task owning `op_guard`
+    /// and the live VM handle, fencing the box as `Paused` on `ResumeFailed`
+    /// before releasing the lifecycle lock. Caller cancellation cannot abandon
+    /// a paused VM or let `fence_box_paused` race with concurrent `stop()`.
+    #[cfg(any(
+        test,
+        all(feature = "native", target_os = "linux", target_arch = "x86_64")
+    ))]
+    async fn run_guarded_app_snapshot_capture<T, F, Fut>(
+        &self,
+        op_guard: OwnedLockGuard,
+        capture: F,
+    ) -> BoxliteResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(BoxID) -> Fut + Send + 'static,
+        Fut: std::future::Future<
+                Output = Result<T, crate::litebox::app_snapshot_capture::AppSnapshotCaptureError>,
+            > + Send
+            + 'static,
+    {
+        use crate::litebox::app_snapshot_capture::AppSnapshotCaptureError;
+
+        let box_id = self.id().clone();
+        let state = Arc::clone(&self.state);
+        let runtime = Arc::clone(&self.runtime);
+        let vm = self.live.get().map(|live| live.vm.clone());
+        let join = tokio::spawn(async move {
+            let _op_guard = op_guard;
+            let _vm = vm;
+            match capture(box_id.clone()).await {
+                Ok(meta) => Ok(meta),
+                Err(AppSnapshotCaptureError::Failed(err)) => Err(err),
+                Err(AppSnapshotCaptureError::ResumeFailed(err)) => {
+                    // Fence as Paused so subsequent teardown skips Guest.Shutdown on a paused VM.
+                    let fence_persisted = fence_box_paused(&box_id, &state, &runtime);
+                    Err(paused_fence_error(err, &box_id, fence_persisted))
+                }
+            }
+        });
+        join.await.map_err(|err| {
+            BoxliteError::Engine(format!("app snapshot capture task failed: {err}"))
+        })?
+    }
+
+    /// Capture and atomically publish an app-level snapshot template from this
+    /// running, warmed-up builder box.
+    #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) async fn capture_app_snapshot_template(
+        &self,
+        target: crate::litebox::app_snapshot_capture::AppSnapshotCaptureTarget,
+    ) -> BoxliteResult<crate::litebox::init::tasks::snapshot_template::AppTemplateMeta> {
+        use crate::litebox::app_snapshot_capture::capture_and_publish_app_snapshot;
+        use crate::runtime::constants::vm_defaults::DEFAULT_MEMORY_MIB;
+
+        let op_guard = self.enter_operation().await?;
+
+        if self.shutdown_token.is_cancelled() {
+            return Err(BoxliteError::Stopped(
+                "Handle invalidated after stop(). Use runtime.get() to get a new handle.".into(),
+            ));
+        }
+
+        let status = self.state.read().status;
+        if status != BoxStatus::Running {
+            return Err(BoxliteError::InvalidState(format!(
+                "app snapshot capture requires a running builder box (box {} is {status})",
+                self.id()
+            )));
+        }
+
+        let live = self.live.get().ok_or_else(|| {
+            BoxliteError::InvalidState(format!(
+                "app snapshot builder box {} has no live VM handle",
+                self.id()
+            ))
+        })?;
+        self.ensure_container_started(live).await?;
+
+        let memory_mib = self.config.options.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB);
+        let vmm_sock = self.layout.sockets().vmm_sock();
+        let disk_path = self.layout.disk_path();
+        let box_tmp_dir = self.layout.tmp_dir();
+        let container_id = self.effective_container_id();
+        let guest_session = live.guest_session.clone();
+
+        self.run_guarded_app_snapshot_capture(op_guard, move |box_id| async move {
+            capture_and_publish_app_snapshot(
+                &box_id,
+                guest_session,
+                target,
+                memory_mib,
+                &vmm_sock,
+                &disk_path,
+                &box_tmp_dir,
+                &container_id,
+            )
+            .await
+        })
+        .await
+    }
+
+    /// Capture a full (disk + state + memory) checkpoint of this running box
+    /// into an isolated runtime staging directory.
+    pub(crate) async fn capture_full_checkpoint_to_dir(
+        &self,
+    ) -> BoxliteResult<CapturedFullCheckpoint> {
+        let platform = self.config.engine_kind.validate_memory_checkpoint(
+            "export",
+            self.config.options.advanced.nested_virtualization,
+        )?;
+        self.capture_full_checkpoint_with_platform(platform).await
+    }
+
+    /// Coordinate disk and lifecycle admission so no concurrent stop, snapshot,
+    /// or remove races with the pause transaction over `vmm.sock`.
+    pub(super) async fn capture_full_checkpoint_with_platform(
+        &self,
+        platform: &'static str,
+    ) -> BoxliteResult<CapturedFullCheckpoint> {
+        use crate::disk::constants::filenames as disk_filenames;
+        use crate::litebox::archive::{MEMORY_FILENAME, STATE_FILENAME};
+        use crate::runtime::options::NetworkMode;
+
+        let disk_locker = self.disk_locker()?;
+        let disk_guard = OwnedLockGuard::new_async(disk_locker).await;
+        self.ensure_box_exists()?;
+
+        let op_lock_id = self.state.read().lock_id.ok_or_else(|| {
+            BoxliteError::Internal(format!("box {} is missing lock_id", self.id()))
+        })?;
+        let op_locker = self.runtime.lock_manager.retrieve(op_lock_id)?;
+        let op_guard = OwnedLockGuard::new_async(op_locker).await;
+        self.refresh_state()?;
+
+        if self.shutdown_token.is_cancelled() {
+            return Err(BoxliteError::Stopped(
+                "Handle invalidated after stop(). Use runtime.get() to get a new handle.".into(),
+            ));
+        }
+
+        let (status, pid) = {
+            let state = self.state.read();
+            (state.status, state.pid)
+        };
+        if status != BoxStatus::Running {
+            return Err(BoxliteError::InvalidState(format!(
+                "full memory checkpoint export requires a running box (box {} is {})",
+                self.id(),
+                status
+            )));
+        }
+        let pid = pid.ok_or_else(|| {
+            BoxliteError::InvalidState(format!("box {} is running without a shim PID", self.id()))
+        })?;
+        if !crate::util::is_process_alive(pid) {
+            return Err(BoxliteError::InvalidState(format!(
+                "box {} shim process {pid} is not alive",
+                self.id()
+            )));
+        }
+        // Read persisted outbound policy and control under admission so
+        // cross-process or interrupted updates cannot export an uncommitted transition.
+        let (persisted_state, _) = {
+            let store = self.runtime.box_manager.store().clone();
+            let id = self.id().to_string();
+            tokio::task::spawn_blocking(move || store.prepare_outbound(&id, false))
+                .await
+                .map_err(|e| BoxliteError::Internal(format!("outbound state read failed: {e}")))??
+        };
+        let outbound_policy = persisted_state.outbound_policy;
+        let outbound_disabled = outbound_policy
+            .as_ref()
+            .is_some_and(|policy| policy.mode == NetworkMode::Disabled);
+
+        let live = self.live.get().ok_or_else(|| {
+            BoxliteError::Unsupported("checkpoint needs the original VM launch".into())
+        })?;
+        let disks = live.checkpoint_disks.get().cloned().ok_or_else(|| {
+            BoxliteError::Unsupported("checkpoint disk generation unavailable".into())
+        })?;
+        self.ensure_container_started(live).await?;
+        ensure_no_active_mounts(live.vm.list_mounts().await)?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        crate::litebox::memory_resize::ensure_checkpoint_ready(
+            &self.runtime.box_manager,
+            live.boot_config.as_ref().unwrap_or(&self.config),
+            &live.vm,
+        )
+        .await?;
+        let options = self.options_for_copy().await?;
+        let container_id = self.container_id().to_owned();
+        let engine = self.config.engine_kind.as_checkpoint_engine_id();
+        let guest = live.guest_session.clone();
+        let vm = live.vm.clone();
+        let runtime = self.runtime.clone();
+        let layout = self.layout.clone();
+        let box_id = self.id().clone();
+        let state = Arc::clone(&self.state);
+        let cancel = self.shutdown_token.child_token();
+        let _cancel_on_drop = cancel.clone().drop_guard();
+
+        // Executor shutdown can drop async tasks during an exchange or copy.
+        // The blocking owner itself retains both admissions and the home lock.
+        tokio::task::spawn_blocking(move || {
+            let _disk_guard = disk_guard;
+            let _op_guard = op_guard;
+            let _vm = vm;
+            let staging_dir = tempfile::Builder::new()
+                .prefix("export-ckpt-")
+                .tempdir_in(runtime.layout.temp_dir())?;
+            let resume_failed = AtomicBool::new(false);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                disks.capture(&layout, pid, staging_dir.path(), &cancel, &resume_failed)
+            }));
+
+            let vm_left_paused = resume_failed.load(Ordering::Acquire);
+            let fence_persisted = if vm_left_paused {
+                fence_box_paused(&box_id, &state, &runtime)
+            } else {
+                false
+            };
+
+            // Pause/resume can reset host vsock connections.
+            // Reset the cached H2 channel so subsequent RPCs on this handle reconnect.
+            tokio::runtime::Handle::current().block_on(guest.reset());
+            let result = match result {
+                Ok(inner) => inner,
+                Err(_) => Err(BoxliteError::Engine("checkpoint worker panicked".into())),
+            };
+            if vm_left_paused {
+                let error = result.err().unwrap_or_else(|| {
+                    BoxliteError::Engine("VM resume failed after checkpoint capture".into())
+                });
+                return Err(paused_fence_error(error, &box_id, fence_persisted));
+            }
+            let guest_rootfs_path = result?;
+
+            let disk_path = staging_dir.path().join(disk_filenames::CONTAINER_DISK);
+            let state_path = staging_dir.path().join(STATE_FILENAME);
+            let memory_path = staging_dir.path().join(MEMORY_FILENAME);
+            let state_size_bytes = std::fs::metadata(&state_path)?.len();
+            let memory_size_bytes = std::fs::metadata(&memory_path)?.len();
+            if state_size_bytes == 0 {
+                return Err(BoxliteError::Storage(
+                    "Captured checkpoint state is empty".into(),
+                ));
+            }
+            if memory_size_bytes == 0 {
+                return Err(BoxliteError::Storage(
+                    "Captured checkpoint memory is empty".into(),
+                ));
+            }
+
+            Ok(CapturedFullCheckpoint {
+                _staging_dir: staging_dir,
+                disk_path,
+                state_path,
+                memory_path,
+                guest_rootfs_path,
+                state_size_bytes,
+                memory_size_bytes,
+                container_id,
+                outbound_disabled,
+                engine,
+                options,
+                platform,
+                outbound_policy,
+            })
+        })
+        .await
+        .map_err(|e| BoxliteError::Internal(format!("checkpoint capture task panicked: {e}")))?
     }
 }
 
@@ -1974,6 +2842,9 @@ impl BoxImpl {
                     "Box is running but has no PID".to_string(),
                 ));
             }
+            // Refuse offline quiesce while a memory checkpoint restore is
+            // pending, the box is paused, or a non-Running box still has a live shim.
+            self.ensure_disk_mutable()?;
             // Not running — execute directly, no quiesce needed.
             return fut.await;
         };
@@ -2045,7 +2916,7 @@ impl BoxImpl {
     /// Best-effort guest filesystem quiesce (FIFREEZE) with timeout.
     /// Returns true if quiesce succeeded.
     async fn guest_quiesce(&self) -> bool {
-        let Ok(live) = self.ensure_booted_locked(InitPurpose::Attach, None).await else {
+        let Ok(live) = self.attach_live_state_locked(InitPurpose::Attach).await else {
             tracing::warn!("Cannot quiesce: LiveState not available");
             return false;
         };
@@ -2079,7 +2950,7 @@ impl BoxImpl {
 
     /// Best-effort guest filesystem thaw (FITHAW) with timeout.
     async fn guest_thaw(&self) {
-        let Ok(live) = self.ensure_booted_locked(InitPurpose::Attach, None).await else {
+        let Ok(live) = self.attach_live_state_locked(InitPurpose::Attach).await else {
             tracing::warn!("Cannot thaw: LiveState not available");
             return;
         };
@@ -2126,8 +2997,8 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
         Ok(BoxImpl::info(self))
     }
 
-    async fn start(&self) -> BoxliteResult<()> {
-        self.start().await
+    async fn start(&self, limits: Option<super::state::BootLimits>) -> BoxliteResult<()> {
+        self.start_with_limits(limits).await
     }
 
     async fn resize(&self, options: crate::ResizeOptions) -> BoxliteResult<crate::BoxResources> {
@@ -2335,9 +3206,7 @@ mod tests {
     use crate::litebox::config::ContainerRuntimeConfig;
     use crate::net::{NetworkBackendConfig, NetworkBackendFactory};
     use crate::runtime::id::BoxIDMint;
-    use crate::runtime::options::{
-        BoxOptions, BoxliteOptions, ExportOptions, PortProtocol, PortSpec, RootfsSpec,
-    };
+    use crate::runtime::options::{BoxOptions, BoxliteOptions, PortProtocol, PortSpec, RootfsSpec};
     use crate::runtime::rt_impl::RuntimeImpl;
     use crate::runtime::types::{ContainerID, PublishedPort};
     use crate::util::{PidFileWriter, PidRecord, ShimPidRecord, is_process_alive};
@@ -2375,62 +3244,11 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn full_checkpoint_export_requires_running_box() {
-        let fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
-        let mut state = fixture.box_impl.state.read().clone();
-        state.status = BoxStatus::Stopped;
-        fixture
-            .box_impl
-            .runtime
-            .box_manager
-            .save_box(fixture.box_impl.id(), &state)
-            .unwrap();
-        let error = fixture
-            .box_impl
-            .export_box(ExportOptions::full(), fixture._temp_dir.path())
-            .await
-            .unwrap_err();
-        assert!(matches!(error, BoxliteError::InvalidState(message)
-            if message == "full checkpoint export requires a running box"));
-    }
-
-    #[tokio::test]
-    async fn full_checkpoint_export_reports_unsupported_memory_capture() {
-        let fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
-        let dest = fixture._temp_dir.path().join("checkpoint.boxlite");
-        let error = fixture
-            .box_impl
-            .export_box(ExportOptions::full(), &dest)
-            .await
-            .unwrap_err();
-        assert!(matches!(error, BoxliteError::Unsupported(message)
-            if message == "full memory checkpoint capture is not supported by this VMM backend"));
-        assert!(!dest.exists());
-    }
-
-    #[tokio::test]
-    async fn full_checkpoint_export_rejects_cancelled_shutdown_token() {
-        let fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
-        fixture.box_impl.shutdown_token.cancel();
-        let dest = fixture.box_impl.runtime.layout.temp_dir();
-        let error = fixture
-            .box_impl
-            .export_box(ExportOptions::full(), &dest)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(&error, BoxliteError::Stopped(message)
-                if message == "Handle invalidated after stop(). Use runtime.get() to get a new handle."),
-            "unexpected error: {error:?}"
-        );
-    }
-
-    struct StartGate {
-        calls: AtomicUsize,
+    pub(super) struct StartGate {
+        pub(super) calls: AtomicUsize,
         should_fail: AtomicBool,
         entered: Semaphore,
-        release: Semaphore,
+        pub(super) release: Semaphore,
     }
 
     impl Default for StartGate {
@@ -2501,6 +3319,13 @@ mod tests {
         ) -> Result<Response<boxlite_shared::ContainerDetachResponse>, Status> {
             Err(Status::unimplemented("not used by these tests"))
         }
+
+        async fn post_restore(
+            &self,
+            _: Request<boxlite_shared::ContainerPostRestoreRequest>,
+        ) -> Result<Response<boxlite_shared::ContainerPostRestoreResponse>, Status> {
+            Err(Status::unimplemented("not used by these tests"))
+        }
     }
 
     #[derive(Default)]
@@ -2563,13 +3388,13 @@ mod tests {
         (GuestSession::new(BoxTransport::tcp(address.port())), server)
     }
 
-    struct StartFixture {
-        box_impl: Arc<BoxImpl>,
+    pub(super) struct StartFixture {
+        pub(super) box_impl: Arc<BoxImpl>,
         listener: Arc<StartedCounter>,
         /// The stand-in shim the fixture's live VM handle refers to.
         _shim: ChildGuard,
         _temp_dir: TempDir,
-        server: JoinHandle<()>,
+        pub(super) server: JoinHandle<()>,
     }
 
     impl Drop for StartFixture {
@@ -2578,7 +3403,7 @@ mod tests {
         }
     }
 
-    async fn running_box_for_start_test(gate: Arc<StartGate>) -> StartFixture {
+    pub(super) async fn running_box_for_start_test(gate: Arc<StartGate>) -> StartFixture {
         running_box_for_start_test_with_live(gate, |_| {}).await
     }
 
@@ -2871,6 +3696,21 @@ mod tests {
         ChildGuard,
         TempDir,
     ) {
+        commit_test_box_with_restore(status, detach, health_check, guest_session, false)
+    }
+
+    fn commit_test_box_with_restore(
+        status: BoxStatus,
+        detach: bool,
+        health_check: bool,
+        guest_session: GuestSession,
+        restoring_checkpoint: bool,
+    ) -> (
+        Arc<BoxImpl>,
+        crate::litebox::init::BuiltBox,
+        ChildGuard,
+        TempDir,
+    ) {
         let temp_dir = TempDir::new_in("/tmp").expect("create temp dir");
         let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
             home_dir: temp_dir.path().to_path_buf(),
@@ -2904,6 +3744,7 @@ mod tests {
 
         let mut state = BoxState::new();
         state.status = status;
+        state.pending_memory_restore = restoring_checkpoint;
         if status == BoxStatus::Running {
             state.mark_started();
         }
@@ -2936,6 +3777,32 @@ mod tests {
         );
         if status == BoxStatus::Running {
             ctx.guard.disarm();
+        }
+        if restoring_checkpoint {
+            std::fs::create_dir_all(box_impl.layout.disks_dir()).expect("create disks dir");
+            std::fs::create_dir_all(box_impl.layout.checkpoint_dir())
+                .expect("create checkpoint dir");
+            std::fs::create_dir_all(box_impl.runtime.layout.bases_dir()).expect("create bases dir");
+            crate::disk::Qcow2Helper::create_disk(&box_impl.layout.disk_path(), true)
+                .expect("create container disk")
+                .leak();
+            let guest = box_impl
+                .layout
+                .checkpoint_dir()
+                .join(crate::litebox::archive::GUEST_ROOTFS_FILENAME);
+            std::fs::write(&guest, b"guest").expect("create guest rootfs");
+            let disks = crate::litebox::checkpoint::LaunchDisks::open(
+                &box_impl.layout,
+                &box_impl.runtime.layout.bases_dir(),
+                &guest,
+            )
+            .expect("open restore disks");
+            let running = disks
+                .bind(&box_impl.layout, shim.id())
+                .expect("bind restore disks");
+            ctx.guard.set_layout(box_impl.layout.clone());
+            ctx.guard.mark_checkpoint_restore_spawned();
+            ctx.guard.checkpoint_disks = Some(running);
         }
         ctx.guard.set_box_state(Arc::clone(&box_impl.state));
         ctx.guard.set_vm(vm);
@@ -2974,6 +3841,7 @@ mod tests {
 
         let err = box_impl
             .commit_built_box(built, false, true)
+            .await
             .err()
             .expect("missing DB row must fail commit");
         assert!(matches!(err, BoxliteError::NotFound(_)), "{err:?}");
@@ -2992,8 +3860,20 @@ mod tests {
         );
 
         // Dropping BuiltBox before commit (e.g., if start is cancelled right
-        // after BoxBuilder::build returns) must tear down the detached handler.
+        // after BoxBuilder::build returns) must tear down the detached handler
+        // asynchronously via the non-blocking Drop fallback.
+        let pid = shim.0.id();
         drop(built);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if box_impl.state.read().status == BoxStatus::Failed
+                && !crate::util::is_process_alive(pid)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
 
         assert_shim_rolled_back(&mut shim);
         assert_eq!(box_impl.state.read().status, BoxStatus::Failed);
@@ -3018,6 +3898,7 @@ mod tests {
 
         let err = box_impl
             .commit_built_box(built, false, true)
+            .await
             .err()
             .expect("cancelled shutdown token must abort non-detached auto-started commit");
         assert!(matches!(err, BoxliteError::Stopped(_)), "{err:?}");
@@ -3045,6 +3926,7 @@ mod tests {
         std::fs::remove_file(box_impl.layout.pid_file_path()).expect("remove PID file");
         let err = box_impl
             .commit_built_box(built, true, false)
+            .await
             .err()
             .expect("missing PID file must fail adoption commit");
         assert!(!err.to_string().is_empty());
@@ -3067,8 +3949,9 @@ mod tests {
             GuestSession::new(boxlite_shared::BoxTransport::tcp(1)),
         );
 
-        let (_live_state, started) = box_impl
+        let (_live_state, started, _op_lock) = box_impl
             .commit_built_box(built, false, true)
+            .await
             .expect("commit succeeds");
         assert!(started);
         assert!(box_impl.is_started());
@@ -3080,6 +3963,756 @@ mod tests {
             .expect("query box")
             .expect("box record exists");
         assert_eq!(persisted.status, BoxStatus::Running);
+    }
+
+    #[tokio::test]
+    async fn commit_built_box_clears_pending_memory_restore_for_checkpoint_restore() {
+        let (box_impl, built, mut shim, _temp_dir) = commit_test_box_with_restore(
+            BoxStatus::Configured,
+            true,
+            false,
+            GuestSession::new(boxlite_shared::BoxTransport::tcp(1)),
+            true,
+        );
+        let pid = shim.0.id();
+        box_impl
+            .runtime
+            .box_manager
+            .consume_memory_restore(box_impl.id(), pid)
+            .expect("consume restore latch");
+        let durable = box_impl
+            .runtime
+            .box_manager
+            .update_box(box_impl.id())
+            .expect("query box");
+        assert!(!durable.pending_memory_restore);
+        assert_eq!(durable.pid, Some(pid));
+        assert!(built.is_restoring_checkpoint());
+        assert!(box_impl.state.read().pending_memory_restore);
+
+        let (_live_state, started, _op_lock) = box_impl
+            .commit_built_box(built, false, true)
+            .await
+            .expect("commit succeeds");
+        assert!(started);
+        assert_shim_untouched(&mut shim);
+        assert!(!box_impl.state.read().pending_memory_restore);
+        let (_, persisted) = box_impl
+            .runtime
+            .box_manager
+            .box_by_id(box_impl.id())
+            .expect("query box")
+            .expect("box record exists");
+        assert_eq!(persisted.status, BoxStatus::Running);
+        assert!(!persisted.pending_memory_restore);
+    }
+
+    #[tokio::test]
+    async fn app_restore_commits_runner_epoch_and_container_together() {
+        use crate::litebox::RunnerLaunch;
+        let (bx, mut built, mut shim, _temp_dir) = commit_test_box(
+            BoxStatus::Configured,
+            true,
+            false,
+            GuestSession::new(boxlite_shared::BoxTransport::tcp(1)),
+        );
+        let manager = &bx.runtime.box_manager;
+        let store = manager.store();
+        let cid = ContainerID::new();
+        {
+            let mut state = bx.state.write();
+            state.runner_launch = Some(RunnerLaunch::NotSpawned(0));
+            manager.save_box(bx.id(), &state).unwrap();
+        }
+        store.prewrite_spawn(bx.id().as_str(), 1).unwrap();
+        store
+            .record_app_restore_launch(bx.id().as_str(), &cid, None)
+            .unwrap();
+        let prepared = manager.update_box(bx.id()).unwrap();
+        assert_eq!(prepared.runner_launch, Some(RunnerLaunch::Spawning(1)));
+        assert!(prepared.pending_app_restore);
+        *bx.state.write() = prepared;
+        built.container_id_override = Some(cid.clone());
+        let (live, _, _) = bx.commit_built_box(built, false, true).await.unwrap();
+        assert!(bx.set_live_for_test(live));
+        let committed = manager.update_box(bx.id()).unwrap();
+        assert_eq!(committed.runner_launch, Some(RunnerLaunch::Started(1)));
+        assert_eq!(committed.status, BoxStatus::Running);
+        assert!(!committed.pending_app_restore);
+        assert_eq!(bx.container_id(), cid.as_str());
+        assert_eq!(committed.container_id, Some(cid));
+        assert!(bx.start_with_epoch(Some(1)).await.is_err());
+        assert_shim_untouched(&mut shim);
+    }
+
+    #[tokio::test]
+    async fn container_id_override_flows_through_restore_reattach_and_clears_on_cold_restart() {
+        let (box_impl, mut built, shim, temp_dir) = commit_test_box(
+            BoxStatus::Configured,
+            false,
+            false,
+            GuestSession::new(boxlite_shared::BoxTransport::tcp(0)),
+        );
+        let original_cid = box_impl.config.container.id.clone();
+        let override_cid = ContainerID::new();
+        assert_ne!(original_cid.as_str(), override_cid.as_str());
+
+        let pid = shim.0.id();
+        let pid_path = box_impl.layout.pid_file_path();
+        std::fs::create_dir_all(pid_path.parent().unwrap()).unwrap();
+        let st = crate::util::process_start_time(pid).unwrap();
+        std::fs::write(&pid_path, format!("{pid}\n{st}\n")).unwrap();
+
+        // 1. Fresh app-snapshot restore: BuiltBox -> commit_built_box -> LiveState -> container_id()
+        //    Does not mark formal checkpoint restore, so template dir is never touched.
+        assert!(!built.is_restoring_checkpoint());
+        box_impl.state.write().pending_app_restore = true;
+        built.container_id_override = Some(override_cid.clone());
+        let (live, _, _) = box_impl
+            .commit_built_box(built, false, true)
+            .await
+            .expect("commit fresh app snapshot restore");
+        assert!(!box_impl.state.read().pending_app_restore);
+        assert_eq!(
+            box_impl.state.read().container_id,
+            Some(override_cid.clone())
+        );
+        let (_, persisted) = box_impl
+            .runtime
+            .box_manager
+            .box_by_id(box_impl.id())
+            .expect("query box")
+            .expect("box row exists");
+        assert!(!persisted.pending_app_restore);
+        assert_eq!(persisted.container_id, Some(override_cid.clone()));
+        assert!(box_impl.set_live_for_test(live));
+        assert_eq!(box_impl.container_id(), override_cid.as_str());
+
+        // 2. Running reattach restores container_id_override from persisted BoxState.container_id.
+        let builder = crate::litebox::init::BoxBuilder::new(
+            Arc::clone(&box_impl.runtime),
+            box_impl.config.clone(),
+            persisted.clone(),
+            Some(Arc::clone(&box_impl.state)),
+        )
+        .expect("reattach builder");
+        let (status, ctx) = builder.prepare_context().expect("prepare reattach context");
+        assert_eq!(status, BoxStatus::Running);
+        assert_eq!(ctx.app_snapshot_container_id, Some(override_cid.clone()));
+
+        // 3. Stopped cold restart clears container_id_override and BoxState.container_id.
+        drop(shim);
+        let _ = std::fs::remove_file(&pid_path);
+        let mut stopped_state = persisted;
+        stopped_state.status = BoxStatus::Stopped;
+        stopped_state.pid = None;
+        let stopped_box = BoxImpl::new(
+            box_impl.config.clone(),
+            stopped_state.clone(),
+            Arc::clone(&box_impl.runtime),
+            CancellationToken::new(),
+        );
+        let cold_builder = crate::litebox::init::BoxBuilder::new(
+            Arc::clone(&stopped_box.runtime),
+            stopped_box.config.clone(),
+            stopped_state,
+            Some(Arc::clone(&stopped_box.state)),
+        )
+        .expect("cold restart builder");
+        let (cold_status, cold_ctx) = cold_builder
+            .prepare_context()
+            .expect("prepare cold restart context");
+        assert_eq!(cold_status, BoxStatus::Stopped);
+        assert_eq!(cold_ctx.app_snapshot_container_id, None);
+
+        let (cold_shim, cold_vm) = crate::vmm::controller::stand_in_shim(
+            &stopped_box.layout,
+            stopped_box.id(),
+            VmmKind::Libkrun,
+        );
+        let cold_pid = cold_shim.id();
+        let _cold_shim = ChildGuard(cold_shim);
+        let cold_st = crate::util::process_start_time(cold_pid).unwrap();
+        let _ = std::fs::remove_file(&pid_path);
+        std::fs::write(&pid_path, format!("{cold_pid}\n{cold_st}\n")).unwrap();
+        let mut cold_init_ctx = crate::litebox::init::InitPipelineContext::new(
+            stopped_box.config.clone(),
+            Arc::clone(&stopped_box.runtime),
+            true,
+            false,
+            None,
+        );
+        cold_init_ctx
+            .guard
+            .set_box_state(Arc::clone(&stopped_box.state));
+        cold_init_ctx.guard.set_vm(cold_vm);
+        cold_init_ctx.guest_session = Some(GuestSession::new(boxlite_shared::BoxTransport::tcp(0)));
+        cold_init_ctx.container_disk = Some(Disk::new(
+            temp_dir.path().join("cold-container.qcow2"),
+            DiskFormat::Qcow2,
+            true,
+        ));
+        cold_init_ctx.app_snapshot_container_id = cold_ctx.app_snapshot_container_id;
+        let cold_built = crate::litebox::init::BuiltBox::from_context(
+            &mut cold_init_ctx,
+            BoxStatus::Stopped,
+            BoxMetricsStorage::new(),
+            true,
+        )
+        .expect("build cold restart BuiltBox");
+        let (cold_live, _, _) = stopped_box
+            .commit_built_box(cold_built, false, false)
+            .await
+            .expect("commit cold restart");
+        assert_eq!(stopped_box.state.read().container_id, None);
+        let (_, persisted_after_cold) = stopped_box
+            .runtime
+            .box_manager
+            .box_by_id(stopped_box.id())
+            .expect("query box")
+            .expect("box row exists");
+        assert_eq!(persisted_after_cold.container_id, None);
+        assert!(stopped_box.set_live_for_test(cold_live));
+        assert_eq!(stopped_box.container_id(), original_cid.as_str());
+        drop(temp_dir);
+    }
+
+    #[tokio::test]
+    async fn commit_built_box_post_save_rollback_preserves_image_digest_for_disk_reuse() {
+        let temp_dir = tempfile::tempdir_in("/tmp").expect("create temp dir");
+        let runtime = crate::runtime::rt_impl::RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: temp_dir.path().join("home"),
+            image_registries: vec![],
+            ..Default::default()
+        })
+        .expect("create test runtime");
+
+        let id = crate::runtime::id::BoxIDMint::mint();
+        let config = BoxConfig {
+            id: id.clone(),
+            name: None,
+            created_at: chrono::Utc::now(),
+            container: crate::litebox::config::ContainerRuntimeConfig {
+                id: ContainerID::new(),
+            },
+            options: BoxOptions {
+                rootfs: crate::runtime::options::RootfsSpec::Image("alpine:latest".into()),
+                detach: false,
+                ..Default::default()
+            },
+            engine_kind: VmmKind::Native,
+            box_home: runtime.layout.boxes_dir().join(id.as_str()),
+        };
+        let layout = runtime
+            .layout
+            .box_layout(id.as_str(), false)
+            .expect("box layout");
+        layout.prepare().expect("prepare layout");
+
+        let mut state = BoxState::new();
+        let lock_id = runtime.lock_manager.allocate().expect("allocate lock");
+        runtime
+            .disk_lock_manager
+            .allocate_and_retrieve(lock_id)
+            .expect("allocate disk lock");
+        state.set_lock_id(lock_id);
+        runtime
+            .box_manager
+            .add_box(&config, &state)
+            .expect("seed box");
+
+        let shutdown = CancellationToken::new();
+        let mut box_impl = BoxImpl::new(config.clone(), state, runtime.clone(), shutdown.clone());
+        box_impl.commit_before_disarm_hook = Some(Arc::new(move || shutdown.cancel()));
+        let box_impl = Arc::new(box_impl);
+
+        let disk_path = layout.disk_path();
+        std::fs::create_dir_all(disk_path.parent().unwrap()).expect("create disk parent");
+        std::fs::write(&disk_path, b"persistent-cow-disk").expect("write disk");
+
+        let pinned_image = crate::images::ResolvedImage {
+            manifest_digest:
+                "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+                    .to_string(),
+            total_layer_size: 4096,
+        };
+        let override_cid = ContainerID::new();
+        let (shim, vm) =
+            crate::vmm::controller::stand_in_shim(&box_impl.layout, &id, VmmKind::Native);
+        let mut shim = ChildGuard(shim);
+        let mut init_ctx = crate::litebox::init::InitPipelineContext::new(
+            config.clone(),
+            Arc::clone(&runtime),
+            false,
+            false,
+            Some(pinned_image.clone()),
+        );
+        init_ctx.guard.set_layout(layout.clone());
+        init_ctx.guard.set_box_state(Arc::clone(&box_impl.state));
+        init_ctx.guard.set_vm(vm);
+        init_ctx.guard.mark_preserve_unstopped_vm_on_stop_failure();
+        init_ctx.guard.mark_rootfs_initialized();
+        init_ctx
+            .guard
+            .set_resolved_image(Some(pinned_image.clone()));
+        init_ctx.guest_session = Some(GuestSession::new(boxlite_shared::BoxTransport::tcp(0)));
+        init_ctx.container_disk = Some(Disk::new(disk_path.clone(), DiskFormat::Qcow2, true));
+        init_ctx.app_snapshot_container_id = Some(override_cid.clone());
+
+        let built = crate::litebox::init::BuiltBox::from_context(
+            &mut init_ctx,
+            BoxStatus::Configured,
+            BoxMetricsStorage::new(),
+            true,
+        )
+        .expect("build BuiltBox");
+
+        let err = box_impl
+            .commit_built_box(built, false, true)
+            .await
+            .err()
+            .expect("shutdown hook after save must roll back commit");
+        assert!(matches!(err, BoxliteError::Stopped(_)), "{err:?}");
+        assert_shim_rolled_back(&mut shim);
+
+        let after = runtime
+            .box_manager
+            .update_box(&id)
+            .expect("load rolled-back box");
+        assert_eq!(after.status, BoxStatus::Failed);
+        assert_eq!(after.pid, None);
+        assert!(after.started_at.is_some());
+        assert!(disk_path.exists());
+        assert_eq!(
+            after.rootfs_initialized,
+            Some(true),
+            "post-save rollback must keep rootfs_initialized consistent with preserved disk"
+        );
+        assert_eq!(
+            after.resolved_image.as_ref(),
+            Some(&pinned_image),
+            "post-save rollback must preserve resolved_image when disk.qcow2 and started_at are kept"
+        );
+        assert_eq!(after.container_id.as_ref(), Some(&override_cid));
+
+        let (_, retry_ctx) = crate::litebox::init::BoxBuilder::new(runtime, config, after, None)
+            .expect("retry builder")
+            .prepare_context()
+            .expect("prepare retry context");
+        assert!(retry_ctx.reuse_rootfs);
+        assert_eq!(retry_ctx.built_from.as_ref(), Some(&pinned_image));
+        assert!(retry_ctx.resolved_image.is_none());
+    }
+
+    #[tokio::test]
+    async fn persisted_container_id_is_used_without_live_state_and_for_exit_record() {
+        let (box_impl, _, shim, temp_dir) = commit_test_box(
+            BoxStatus::Running,
+            false,
+            false,
+            GuestSession::new(boxlite_shared::BoxTransport::tcp(0)),
+        );
+        let original_cid = box_impl.config.container.id.clone();
+        let restored_cid = ContainerID::new();
+        assert_ne!(original_cid.as_str(), restored_cid.as_str());
+
+        let mut persisted_state = box_impl.state.read().clone();
+        persisted_state.container_id = Some(restored_cid.clone());
+        let recovered = BoxImpl::new(
+            box_impl.config.clone(),
+            persisted_state,
+            Arc::clone(&box_impl.runtime),
+            CancellationToken::new(),
+        );
+        assert!(!recovered.is_live_initialized_for_test());
+        assert_eq!(recovered.container_id(), restored_cid.as_str());
+        assert_eq!(recovered.effective_container_id(), restored_cid.as_str());
+
+        // Write exit record under the restored container id (not config.container.id).
+        let exit_file = recovered.layout.container_exit_file(restored_cid.as_str());
+        std::fs::create_dir_all(exit_file.parent().unwrap()).unwrap();
+        boxlite_shared::layout::ExitRecord { exit_code: 42 }
+            .write(&exit_file)
+            .unwrap();
+
+        // Exit watcher reads the restored container id's exit file even without live state.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(tx);
+        let mut watched = recovered.exit_code_from_file_when_portal_has_none(rx);
+        let result = watched.recv().await.expect("exit code recovered from file");
+        assert_eq!(result.exit_code, 42);
+
+        // finish_stop also reads the restored container id's exit file without deadlocking.
+        let stop_commit = recovered
+            .finish_stop(StopReason::Exited {
+                health_checked: false,
+            })
+            .expect("finish_stop succeeds");
+        assert!(matches!(stop_commit, StopCommit::Settled));
+        assert_eq!(recovered.state.read().exit_code, Some(42));
+        assert_eq!(recovered.state.read().status, BoxStatus::Stopped);
+
+        drop(shim);
+        drop(temp_dir);
+    }
+
+    #[tokio::test]
+    async fn finish_stop_clears_uncommitted_app_restore_and_prevents_disk_reuse() {
+        let (box_impl, _built, shim, _temp_dir) = commit_test_box(
+            BoxStatus::Paused,
+            false,
+            false,
+            GuestSession::new(boxlite_shared::BoxTransport::tcp(0)),
+        );
+        let restored_cid = ContainerID::new();
+        let resolved_image = crate::images::ResolvedImage {
+            manifest_digest:
+                "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+                    .to_string(),
+            total_layer_size: 4096,
+        };
+        {
+            let mut state = box_impl.state.write();
+            state.status = BoxStatus::Paused;
+            state.started_at = None;
+            state.pending_app_restore = true;
+            state.container_id = Some(restored_cid);
+            state.rootfs_initialized = Some(true);
+            state.resolved_image = Some(resolved_image);
+            box_impl
+                .runtime
+                .box_manager
+                .save_box(box_impl.id(), &state)
+                .unwrap();
+        }
+        let disk_path = box_impl.layout.disk_path();
+        std::fs::create_dir_all(disk_path.parent().unwrap()).unwrap();
+        std::fs::write(&disk_path, b"uncommitted-template-cow").unwrap();
+
+        let _ = box_impl
+            .finish_stop(StopReason::Requested)
+            .expect("finish_stop succeeds");
+
+        let loaded = box_impl
+            .runtime
+            .box_manager
+            .update_box(box_impl.id())
+            .unwrap();
+        assert_eq!(loaded.status, BoxStatus::Failed);
+        assert!(!loaded.pending_app_restore);
+        assert_eq!(loaded.container_id, None);
+        assert_eq!(loaded.rootfs_initialized, Some(false));
+        assert_eq!(loaded.resolved_image, None);
+        assert!(!disk_path.exists());
+
+        drop(shim);
+        let _ = std::fs::remove_file(box_impl.layout.pid_file_path());
+        let (_status, next_ctx) = crate::litebox::init::BoxBuilder::new(
+            Arc::clone(&box_impl.runtime),
+            box_impl.config.clone(),
+            loaded,
+            None,
+        )
+        .expect("builder")
+        .prepare_context()
+        .expect("prepare_context");
+        assert!(!next_ctx.reuse_rootfs);
+    }
+
+    #[tokio::test]
+    async fn stop_uncommitted_app_restore_configured_without_pid_refuses_unverified_shim() {
+        let (box_impl, _built, shim, _temp_dir) = commit_test_box(
+            BoxStatus::Configured,
+            false,
+            false,
+            GuestSession::new(boxlite_shared::BoxTransport::tcp(0)),
+        );
+        let restored_cid = ContainerID::new();
+        {
+            let mut state = box_impl.state.write();
+            state.status = BoxStatus::Configured;
+            state.pid = None;
+            state.started_at = None;
+            state.pending_app_restore = true;
+            state.container_id = Some(restored_cid);
+            state.rootfs_initialized = Some(true);
+            box_impl
+                .runtime
+                .box_manager
+                .save_box(box_impl.id(), &state)
+                .unwrap();
+        }
+        let disk_path = box_impl.layout.disk_path();
+        std::fs::create_dir_all(disk_path.parent().unwrap()).unwrap();
+        std::fs::write(&disk_path, b"uncommitted-template-cow").unwrap();
+        // Legacy single-line PID file for a live process yields UnverifiedLive.
+        let pid_path = box_impl.layout.pid_file_path();
+        std::fs::write(&pid_path, format!("{}\n", shim.0.id())).unwrap();
+
+        let err = box_impl
+            .stop()
+            .await
+            .expect_err("stop must fail closed on UnverifiedLive pending app restore");
+        assert!(
+            matches!(&err, BoxliteError::InvalidState(msg) if msg.contains("without verified shim.pid identity")),
+            "unexpected error: {err:?}"
+        );
+        assert!(disk_path.exists());
+        assert!(pid_path.exists());
+        let still_pending = box_impl
+            .runtime
+            .box_manager
+            .update_box(box_impl.id())
+            .unwrap();
+        assert_eq!(still_pending.status, BoxStatus::Configured);
+        assert_eq!(still_pending.pid, None);
+        assert!(still_pending.pending_app_restore);
+        assert_eq!(still_pending.rootfs_initialized, Some(true));
+
+        // prepare_context must fail closed while pending_app_restore is set,
+        // both with an unverified shim.pid and after shim.pid is removed.
+        let start_err = crate::litebox::init::BoxBuilder::new(
+            Arc::clone(&box_impl.runtime),
+            box_impl.config.clone(),
+            still_pending.clone(),
+            None,
+        )
+        .expect("builder")
+        .prepare_context()
+        .err()
+        .expect("prepare_context must reject unresolved pending app restore");
+        assert!(
+            matches!(&start_err, BoxliteError::InvalidState(msg) if msg.contains("unresolved app snapshot restore")),
+            "unexpected error: {start_err:?}"
+        );
+
+        drop(shim);
+        let _ = std::fs::remove_file(&pid_path);
+        let start_err_no_pid = crate::litebox::init::BoxBuilder::new(
+            Arc::clone(&box_impl.runtime),
+            box_impl.config.clone(),
+            still_pending,
+            None,
+        )
+        .expect("builder")
+        .prepare_context()
+        .err()
+        .expect("prepare_context must still reject pending app restore without shim.pid");
+        assert!(
+            matches!(&start_err_no_pid, BoxliteError::InvalidState(msg) if msg.contains("unresolved app snapshot restore")),
+            "unexpected error: {start_err_no_pid:?}"
+        );
+
+        // Once the shim is confirmed gone, stop() settles to Failed and cleans up.
+        box_impl.stop().await.expect("stop after shim exit");
+        let settled = box_impl
+            .runtime
+            .box_manager
+            .update_box(box_impl.id())
+            .unwrap();
+        assert_eq!(settled.status, BoxStatus::Failed);
+        assert!(!settled.pending_app_restore);
+        assert_eq!(settled.rootfs_initialized, Some(false));
+        assert!(!disk_path.exists());
+    }
+
+    #[tokio::test]
+    async fn stop_twice_on_uncommitted_app_restore_stays_failed_and_prevents_disk_reuse() {
+        let (box_impl, _built, shim, _temp_dir) = commit_test_box(
+            BoxStatus::Paused,
+            false,
+            false,
+            GuestSession::new(boxlite_shared::BoxTransport::tcp(0)),
+        );
+        let restored_cid = ContainerID::new();
+        let resolved_image = crate::images::ResolvedImage {
+            manifest_digest:
+                "sha256:6666666666666666666666666666666666666666666666666666666666666666"
+                    .to_string(),
+            total_layer_size: 4096,
+        };
+        {
+            let mut state = box_impl.state.write();
+            state.status = BoxStatus::Paused;
+            state.pid = None;
+            state.started_at = None;
+            state.pending_app_restore = true;
+            state.container_id = Some(restored_cid);
+            state.rootfs_initialized = Some(true);
+            state.resolved_image = Some(resolved_image);
+            box_impl
+                .runtime
+                .box_manager
+                .save_box(box_impl.id(), &state)
+                .unwrap();
+        }
+        let disk_path = box_impl.layout.disk_path();
+        std::fs::create_dir_all(disk_path.parent().unwrap()).unwrap();
+        std::fs::write(&disk_path, b"uncommitted-template-cow").unwrap();
+        drop(shim);
+        let _ = std::fs::remove_file(box_impl.layout.pid_file_path());
+
+        box_impl.stop().await.expect("first stop succeeds");
+        box_impl.stop().await.expect("second stop stays idempotent");
+
+        let loaded = box_impl
+            .runtime
+            .box_manager
+            .update_box(box_impl.id())
+            .unwrap();
+        assert_eq!(loaded.status, BoxStatus::Failed);
+        assert!(!loaded.pending_app_restore);
+        assert_eq!(loaded.container_id, None);
+        assert_eq!(loaded.rootfs_initialized, Some(false));
+        assert_eq!(loaded.resolved_image, None);
+        assert!(!disk_path.exists());
+
+        let (_status, next_ctx) = crate::litebox::init::BoxBuilder::new(
+            Arc::clone(&box_impl.runtime),
+            box_impl.config.clone(),
+            loaded,
+            None,
+        )
+        .expect("builder")
+        .prepare_context_for_test()
+        .expect("prepare_context");
+        assert!(!next_ctx.reuse_rootfs);
+    }
+
+    #[tokio::test]
+    async fn stop_on_failed_cold_boot_with_initialized_rootfs_transitions_to_stopped() {
+        let resolved_image = crate::images::ResolvedImage {
+            manifest_digest:
+                "sha256:7777777777777777777777777777777777777777777777777777777777777777"
+                    .to_string(),
+            total_layer_size: 4096,
+        };
+        for expected_image in [Some(resolved_image), None] {
+            let (box_impl, built, shim, _temp_dir) = commit_test_box(
+                BoxStatus::Failed,
+                false,
+                false,
+                GuestSession::new(boxlite_shared::BoxTransport::tcp(0)),
+            );
+            let _ = built.disarm_into_live_state();
+            {
+                let mut state = box_impl.state.write();
+                state.status = BoxStatus::Failed;
+                state.pid = None;
+                state.started_at = None;
+                state.pending_app_restore = false;
+                state.pending_memory_restore = false;
+                state.rootfs_initialized = Some(true);
+                state.resolved_image = expected_image.clone();
+                state.error_reason = Some("startup cancelled".to_string());
+                box_impl
+                    .runtime
+                    .box_manager
+                    .save_box(box_impl.id(), &state)
+                    .unwrap();
+            }
+            let disk_path = box_impl.layout.disk_path();
+            std::fs::create_dir_all(disk_path.parent().unwrap()).unwrap();
+            std::fs::write(&disk_path, b"initialized-cold-boot-disk").unwrap();
+            drop(shim);
+            let _ = std::fs::remove_file(box_impl.layout.pid_file_path());
+
+            box_impl.stop().await.expect("stop succeeds");
+
+            let loaded = box_impl
+                .runtime
+                .box_manager
+                .update_box(box_impl.id())
+                .unwrap();
+            assert_eq!(loaded.status, BoxStatus::Stopped);
+            assert_eq!(loaded.pid, None);
+            assert_eq!(loaded.rootfs_initialized, Some(true));
+            assert_eq!(loaded.resolved_image, expected_image);
+            assert!(disk_path.exists());
+
+            let (_status, mut next_ctx) = crate::litebox::init::BoxBuilder::new(
+                Arc::clone(&box_impl.runtime),
+                box_impl.config.clone(),
+                loaded,
+                None,
+            )
+            .expect("builder")
+            .prepare_context_for_test()
+            .expect("prepare_context");
+            next_ctx.guard.disarm();
+            assert!(next_ctx.reuse_rootfs);
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_on_failed_box_without_disk_stays_failed_and_disables_reuse() {
+        let resolved_image = crate::images::ResolvedImage {
+            manifest_digest:
+                "sha256:8888888888888888888888888888888888888888888888888888888888888888"
+                    .to_string(),
+            total_layer_size: 4096,
+        };
+        let cases = [
+            (Some(true), Some(resolved_image.clone())),
+            (Some(true), None),
+            (Some(false), Some(resolved_image)),
+            (None, None),
+        ];
+        for (rootfs_initialized, expected_image) in cases {
+            let (box_impl, built, shim, _temp_dir) = commit_test_box(
+                BoxStatus::Failed,
+                false,
+                false,
+                GuestSession::new(boxlite_shared::BoxTransport::tcp(0)),
+            );
+            let _ = built.disarm_into_live_state();
+            {
+                let mut state = box_impl.state.write();
+                state.status = BoxStatus::Failed;
+                state.pid = None;
+                state.started_at = None;
+                state.pending_app_restore = false;
+                state.pending_memory_restore = false;
+                state.rootfs_initialized = rootfs_initialized;
+                state.resolved_image = expected_image.clone();
+                state.error_reason = Some("startup failed without disk".to_string());
+                box_impl
+                    .runtime
+                    .box_manager
+                    .save_box(box_impl.id(), &state)
+                    .unwrap();
+            }
+            let disk_path = box_impl.layout.disk_path();
+            assert!(!disk_path.exists());
+            drop(shim);
+            let _ = std::fs::remove_file(box_impl.layout.pid_file_path());
+
+            box_impl.stop().await.expect("stop succeeds");
+
+            let loaded = box_impl
+                .runtime
+                .box_manager
+                .update_box(box_impl.id())
+                .unwrap();
+            assert_eq!(
+                loaded.status,
+                BoxStatus::Failed,
+                "case rootfs_initialized={rootfs_initialized:?} image={expected_image:?}"
+            );
+            assert_eq!(loaded.pid, None);
+
+            let (_status, mut next_ctx) = crate::litebox::init::BoxBuilder::new(
+                Arc::clone(&box_impl.runtime),
+                box_impl.config.clone(),
+                loaded,
+                None,
+            )
+            .expect("builder")
+            .prepare_context_for_test()
+            .expect("prepare_context");
+            next_ctx.guard.disarm();
+            assert!(!next_ctx.reuse_rootfs);
+        }
     }
 
     // Regression test for the silent-orphan bug in stop().
@@ -3524,6 +5157,126 @@ mod tests {
 
         drop((litebox, child));
     }
+
+    fn with_save_box_failure<T>(bx: &BoxImpl, f: impl FnOnce() -> T) -> T {
+        let conn =
+            rusqlite::Connection::open(bx.runtime.layout.db_dir().join("boxlite.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_box_state_update BEFORE UPDATE ON box_state \
+             BEGIN SELECT RAISE(ABORT, 'injected save failure'); END;",
+        )
+        .unwrap();
+        let result = f();
+        conn.execute_batch("DROP TRIGGER fail_box_state_update;")
+            .unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn fence_box_paused_does_not_mutate_memory_when_db_save_fails() {
+        let gate = Arc::new(StartGate::default());
+        let fixture = running_box_for_start_test(gate).await;
+        let bx = &fixture.box_impl;
+        let before = bx.state.read().clone();
+        let db_before = bx.runtime.box_manager.update_box(bx.id()).unwrap();
+
+        let fence_persisted =
+            with_save_box_failure(bx, || fence_box_paused(bx.id(), &bx.state, &bx.runtime));
+        assert!(!fence_persisted);
+
+        let after = bx.state.read().clone();
+        assert_eq!(after.status, before.status);
+        assert_eq!(after.pid, before.pid);
+        assert_eq!(after.started_at, before.started_at);
+        let db_after = bx.runtime.box_manager.update_box(bx.id()).unwrap();
+        assert_eq!(db_after.status, db_before.status);
+        assert_eq!(db_after.pid, db_before.pid);
+        assert_eq!(db_after.started_at, db_before.started_at);
+
+        let unpersisted_err = paused_fence_error(
+            BoxliteError::Engine("resume failed".into()),
+            bx.id(),
+            fence_persisted,
+        );
+        let unpersisted_msg = unpersisted_err.to_string();
+        assert!(!unpersisted_msg.contains("remains fenced as paused"));
+        assert!(unpersisted_msg.contains("persisting paused state"));
+        assert!(unpersisted_msg.contains("also failed"));
+
+        let persisted_err =
+            paused_fence_error(BoxliteError::Engine("resume failed".into()), bx.id(), true);
+        let persisted_msg = persisted_err.to_string();
+        assert!(persisted_msg.contains("remains fenced as paused"));
+    }
+
+    #[tokio::test]
+    async fn guarded_app_snapshot_capture_fences_paused_on_cancel_and_blocks_stop() {
+        let gate = Arc::new(StartGate::default());
+        let fixture = running_box_for_start_test(gate).await;
+        let bx = Arc::clone(&fixture.box_impl);
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let started_bg = Arc::clone(&started);
+        let release_bg = Arc::clone(&release);
+
+        let op_guard = bx.enter_operation().await.expect("acquire op guard");
+        let mut capture_fut = Box::pin(bx.run_guarded_app_snapshot_capture(
+            op_guard,
+            move |_box_id| async move {
+                started_bg.notify_one();
+                release_bg.notified().await;
+                Err::<(), _>(
+                    crate::litebox::app_snapshot_capture::AppSnapshotCaptureError::ResumeFailed(
+                        BoxliteError::Engine("resume failed".into()),
+                    ),
+                )
+            },
+        ));
+
+        // Drive spawn, wait until capture task is running, then cancel caller future.
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(matches!(
+            capture_fut.as_mut().poll(&mut cx),
+            std::task::Poll::Pending
+        ));
+        started.notified().await;
+        drop(capture_fut);
+
+        // Concurrent stop()/lifecycle operation must stay blocked on op_guard.
+        let bx_waiter = Arc::clone(&bx);
+        let mut waiter = tokio::spawn(async move {
+            let _guard = bx_waiter
+                .enter_operation()
+                .await
+                .expect("waiter acquires op");
+            (
+                bx_waiter.state.read().status,
+                bx_waiter
+                    .runtime
+                    .box_manager
+                    .update_box(bx_waiter.id())
+                    .unwrap()
+                    .status,
+            )
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut waiter)
+                .await
+                .is_err(),
+            "concurrent lifecycle operation must wait until capture finishes fencing"
+        );
+
+        release.notify_one();
+        let (mem_status, db_status) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+                .await
+                .expect("waiter unblocks after capture exits")
+                .expect("waiter task ok");
+        assert_eq!(mem_status, BoxStatus::Paused);
+        assert_eq!(db_status, BoxStatus::Paused);
+    }
 }
 
 #[cfg(test)]
@@ -3533,3 +5286,11 @@ mod bootstrap_shutdown_tests;
 #[cfg(test)]
 #[path = "ssh_tests.rs"]
 mod ssh_tests;
+
+#[cfg(test)]
+#[path = "tests/checkpoint_box_impl.rs"]
+mod checkpoint_box_impl_tests;
+
+#[cfg(test)]
+#[path = "tests/checkpoint_restore_commit.rs"]
+mod checkpoint_restore_commit_tests;

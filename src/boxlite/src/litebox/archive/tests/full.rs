@@ -12,13 +12,16 @@ fn full_checkpoint_manifest_round_trips_and_omits_disk_fields() {
         box_options: BoxOptions::default(),
         memory_checkpoint: MemoryCheckpointMetadata {
             memory_size_bytes: 512 * 1024 * 1024,
-            engine: "libkrun".into(),
+            engine: "native".into(),
             platform: "linux-x86_64-kvm".into(),
             container_id: "a".repeat(64),
-            vmstate_checksum: "sparse-sha256:vmstate".into(),
-            vmstate_size_bytes: 512 * 1024 * 1024,
-            guest_rootfs_checksum: "sha256:guest".into(),
+            state_checksum: "sha256:state".into(),
+            state_size_bytes: 4096,
+            memory_checksum: "sparse-sha256:memory".into(),
+            guest_rootfs_checksum: Some("sha256:guest".into()),
             outbound_disabled: true,
+            cpu_model: Some("Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz".into()),
+            cpu_fingerprint: Some("v1:x86_64:GenuineIntel:f6m106s6:3ab310024e7909bf".into()),
         },
         container_disk_checksum: "sha256:deadbeef".into(),
         exported_at: "2026-07-26T00:00:00Z".into(),
@@ -30,6 +33,14 @@ fn full_checkpoint_manifest_round_trips_and_omits_disk_fields() {
     assert_eq!(value["format_version"], 1);
     assert!(value.get("version").is_none());
     assert!(value.get("guest_disk_checksum").is_none());
+    assert_eq!(
+        value["memory_checkpoint"]["cpu_model"],
+        "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz"
+    );
+    assert_eq!(
+        value["memory_checkpoint"]["cpu_fingerprint"],
+        "v1:x86_64:GenuineIntel:f6m106s6:3ab310024e7909bf"
+    );
 
     let decoded = FullCheckpointManifest::from_json_slice(&bytes).unwrap();
     assert_eq!(
@@ -65,13 +76,16 @@ fn full_checkpoint_manifest_wire_format_and_memory_size_bounds() {
             box_options: BoxOptions::default(),
             memory_checkpoint: MemoryCheckpointMetadata {
                 memory_size_bytes,
-                engine: "libkrun".into(),
+                engine: "native".into(),
                 platform: "linux-x86_64-kvm".into(),
                 container_id: "container".into(),
-                vmstate_checksum: "sparse-sha256:vmstate".into(),
-                vmstate_size_bytes: memory_size_bytes,
-                guest_rootfs_checksum: "sha256:guest".into(),
+                state_checksum: "sha256:state".into(),
+                state_size_bytes: 1024,
+                memory_checksum: "sparse-sha256:memory".into(),
+                guest_rootfs_checksum: Some("sha256:guest".into()),
                 outbound_disabled: false,
+                cpu_model: None,
+                cpu_fingerprint: None,
             },
             container_disk_checksum: "sha256:cafe".into(),
             exported_at: "2026-07-26T00:00:00Z".into(),
@@ -115,7 +129,7 @@ fn full_checkpoint_manifest_rejects_disk_v1_to_v7_and_legacy_drafts() {
     let extra_rejects = [
         r#"{"version":8,"image":"alpine:latest"}"#,
         r#"{"version":8,"image":"alpine:latest","memory_checkpoint":{"memory_size_bytes":1024}}"#,
-        r#"{"version":8,"image":"alpine:latest","memory_checkpoint":{"memory_size_bytes":1024,"engine":"libkrun","platform":"linux-x86_64-kvm","container_id":"container","vmstate_checksum":"sparse-sha256:vmstate","vmstate_size_bytes":1024,"guest_rootfs_checksum":"sha256:guest","outbound_disabled":false}}"#,
+        r#"{"version":8,"image":"alpine:latest","memory_checkpoint":{"memory_size_bytes":1024,"engine":"native","platform":"linux-x86_64-kvm","container_id":"container","state_checksum":"sha256:state","state_size_bytes":256,"memory_checksum":"sparse-sha256:memory","guest_rootfs_checksum":"sha256:guest","outbound_disabled":false}}"#,
         r#"{"version":8,"image":"alpine:latest","memory_checkpoint":"corrupted"}"#,
         r#"{"version":7,"image":"alpine:latest","memory_checkpoint":{"memory_size_bytes":1}}"#,
         r#"{"format":"disk","format_version":8,"image":"alpine:latest"}"#,
@@ -168,7 +182,7 @@ fn full_checkpoint_manifest_rejects_duplicate_and_malformed_discriminants() {
 fn full_checkpoint_manifest_serde_rejects_version_null_zero_and_non_full_format() {
     let base = |extra: &str| {
         format!(
-            r#"{{{extra},"box_name":null,"image":"alpine:latest","box_options":{{}},"memory_checkpoint":{{"memory_size_bytes":64,"engine":"libkrun","platform":"linux-x86_64-kvm","container_id":"container","vmstate_checksum":"sparse-sha256:vmstate","vmstate_size_bytes":64,"guest_rootfs_checksum":"sha256:guest"}},"container_disk_checksum":"","exported_at":"2026-07-26T00:00:00Z"}}"#
+            r#"{{{extra},"box_name":null,"image":"alpine:latest","box_options":{{}},"memory_checkpoint":{{"memory_size_bytes":64,"engine":"native","platform":"linux-x86_64-kvm","container_id":"container","state_checksum":"sha256:state","state_size_bytes":16,"memory_checksum":"sparse-sha256:memory","guest_rootfs_checksum":"sha256:guest"}},"container_disk_checksum":"","exported_at":"2026-07-26T00:00:00Z"}}"#
         )
     };
 
@@ -200,13 +214,16 @@ fn full_checkpoint_manifest_serialize_validates_format_version() {
         box_options: BoxOptions::default(),
         memory_checkpoint: MemoryCheckpointMetadata {
             memory_size_bytes: 64,
-            engine: "libkrun".into(),
+            engine: "native".into(),
             platform: "linux-x86_64-kvm".into(),
             container_id: "container".into(),
-            vmstate_checksum: "sparse-sha256:vmstate".into(),
-            vmstate_size_bytes: 64,
-            guest_rootfs_checksum: "sha256:guest".into(),
+            state_checksum: "sha256:state".into(),
+            state_size_bytes: 16,
+            memory_checksum: "sparse-sha256:memory".into(),
+            guest_rootfs_checksum: Some("sha256:guest".into()),
             outbound_disabled: false,
+            cpu_model: None,
+            cpu_fingerprint: None,
         },
         container_disk_checksum: String::new(),
         exported_at: "2026-07-26T00:00:00Z".into(),
@@ -255,7 +272,7 @@ fn manifest_precheck_rejects_invalid_utf8_in_ignored_field() {
     let mut raw = br#"{"format":"full","format_version":1,"ignored":""#.to_vec();
     raw.push(0xFF);
     raw.extend_from_slice(
-        br#"","box_name":null,"image":"alpine:latest","box_options":{},"memory_checkpoint":{"memory_size_bytes":64,"engine":"libkrun","platform":"linux-x86_64-kvm","container_id":"container","vmstate_checksum":"sparse-sha256:vmstate","vmstate_size_bytes":64,"guest_rootfs_checksum":"sha256:guest"},"container_disk_checksum":"","exported_at":"2026-07-26T00:00:00Z"}"#,
+        br#"","box_name":null,"image":"alpine:latest","box_options":{},"memory_checkpoint":{"memory_size_bytes":64,"engine":"native","platform":"linux-x86_64-kvm","container_id":"container","state_checksum":"sha256:state","state_size_bytes":16,"memory_checksum":"sparse-sha256:memory","guest_rootfs_checksum":"sha256:guest"},"container_disk_checksum":"","exported_at":"2026-07-26T00:00:00Z"}"#,
     );
     let err = FullCheckpointManifest::from_json_slice(&raw).unwrap_err();
     assert!(
@@ -271,7 +288,7 @@ fn build_full_archive_prechecks_manifest_and_roundtrips_payload() {
     use crate::litebox::archive::MANIFEST_FILENAME;
     use crate::litebox::archive::container::extract_with_manifest_precheck;
     use crate::litebox::archive::full::{
-        GUEST_ROOTFS_FILENAME, VMSTATE_FILENAME, build_full_archive,
+        GUEST_ROOTFS_FILENAME, MEMORY_FILENAME, STATE_FILENAME, build_full_archive,
     };
 
     let dir = tempfile::tempdir().unwrap();
@@ -280,10 +297,12 @@ fn build_full_archive_prechecks_manifest_and_roundtrips_payload() {
     std::fs::create_dir_all(&temp_root).unwrap();
 
     let container_path = dir.path().join("container.qcow2");
-    let vmstate_path = dir.path().join(VMSTATE_FILENAME);
+    let state_path = dir.path().join(STATE_FILENAME);
+    let memory_path = dir.path().join(MEMORY_FILENAME);
     let guest_rootfs_path = dir.path().join(GUEST_ROOTFS_FILENAME);
     std::fs::write(&container_path, b"disk-bytes").unwrap();
-    std::fs::write(&vmstate_path, b"vmstate-bytes").unwrap();
+    std::fs::write(&state_path, b"state-bytes").unwrap();
+    std::fs::write(&memory_path, b"memory-bytes").unwrap();
     std::fs::write(&guest_rootfs_path, b"guest-rootfs-bytes").unwrap();
 
     for outbound_disabled in [false, true] {
@@ -293,14 +312,17 @@ fn build_full_archive_prechecks_manifest_and_roundtrips_payload() {
             image: "alpine:latest".into(),
             box_options: BoxOptions::default(),
             memory_checkpoint: MemoryCheckpointMetadata {
-                memory_size_bytes: 13,
-                engine: "libkrun".into(),
+                memory_size_bytes: 12,
+                engine: "native".into(),
                 platform: "linux-x86_64-kvm".into(),
                 container_id: "container".into(),
-                vmstate_checksum: "sparse-sha256:vmstate".into(),
-                vmstate_size_bytes: 13,
-                guest_rootfs_checksum: "sha256:guest".into(),
+                state_checksum: "sha256:state".into(),
+                state_size_bytes: 11,
+                memory_checksum: "sparse-sha256:memory".into(),
+                guest_rootfs_checksum: Some("sha256:guest".into()),
                 outbound_disabled,
+                cpu_model: None,
+                cpu_fingerprint: None,
             },
             container_disk_checksum: "sha256:disk".into(),
             exported_at: "2026-11-25T00:00:00Z".into(),
@@ -310,16 +332,38 @@ fn build_full_archive_prechecks_manifest_and_roundtrips_payload() {
             &archive_path,
             &manifest,
             &container_path,
-            &vmstate_path,
-            &guest_rootfs_path,
+            &state_path,
+            &memory_path,
+            Some(&guest_rootfs_path),
             3,
         )
         .unwrap();
 
+        let member_names = {
+            let file = std::fs::File::open(&archive_path).unwrap();
+            let decoder = zstd::stream::read::Decoder::new(file).unwrap();
+            let mut tar = tar::Archive::new(decoder);
+            tar.entries()
+                .unwrap()
+                .map(|entry| entry.unwrap().path().unwrap().display().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            member_names,
+            vec![
+                MANIFEST_FILENAME,
+                disk_filenames::CONTAINER_DISK,
+                STATE_FILENAME,
+                MEMORY_FILENAME,
+                GUEST_ROOTFS_FILENAME,
+            ]
+        );
+
         let rejected = extract_with_manifest_precheck(&archive_path, &temp_root, |bytes| {
             let parsed = FullCheckpointManifest::from_json_slice(bytes)?;
             assert_eq!(parsed.format_version, 1);
-            assert_eq!(parsed.memory_checkpoint.vmstate_size_bytes, 13);
+            assert_eq!(parsed.memory_checkpoint.state_size_bytes, 11);
+            assert_eq!(parsed.memory_checkpoint.memory_size_bytes, 12);
             assert_eq!(std::fs::read_dir(&temp_root).unwrap().count(), 0);
             Err::<(), _>(BoxliteError::Storage("rejected checkpoint".into()))
         });
@@ -350,8 +394,12 @@ fn build_full_archive_prechecks_manifest_and_roundtrips_payload() {
             b"disk-bytes"
         );
         assert_eq!(
-            std::fs::read(extract_dir.join(VMSTATE_FILENAME)).unwrap(),
-            b"vmstate-bytes"
+            std::fs::read(extract_dir.join(STATE_FILENAME)).unwrap(),
+            b"state-bytes"
+        );
+        assert_eq!(
+            std::fs::read(extract_dir.join(MEMORY_FILENAME)).unwrap(),
+            b"memory-bytes"
         );
         assert_eq!(
             std::fs::read(extract_dir.join(GUEST_ROOTFS_FILENAME)).unwrap(),
@@ -365,16 +413,18 @@ fn build_full_archive_prechecks_manifest_and_roundtrips_payload() {
 fn build_full_archive_rejects_oversized_manifest_without_creating_output() {
     use crate::litebox::archive::MAX_MANIFEST_BYTES;
     use crate::litebox::archive::full::{
-        GUEST_ROOTFS_FILENAME, VMSTATE_FILENAME, build_full_archive,
+        GUEST_ROOTFS_FILENAME, MEMORY_FILENAME, STATE_FILENAME, build_full_archive,
     };
 
     let dir = tempfile::tempdir().unwrap();
     let output_path = dir.path().join("oversized-full.boxlite");
     let container_path = dir.path().join("container.qcow2");
-    let vmstate_path = dir.path().join(VMSTATE_FILENAME);
+    let state_path = dir.path().join(STATE_FILENAME);
+    let memory_path = dir.path().join(MEMORY_FILENAME);
     let guest_rootfs_path = dir.path().join(GUEST_ROOTFS_FILENAME);
     std::fs::write(&container_path, b"disk").unwrap();
-    std::fs::write(&vmstate_path, b"vmstate").unwrap();
+    std::fs::write(&state_path, b"state").unwrap();
+    std::fs::write(&memory_path, b"memory").unwrap();
     std::fs::write(&guest_rootfs_path, b"rootfs").unwrap();
 
     let manifest = FullCheckpointManifest {
@@ -383,14 +433,17 @@ fn build_full_archive_rejects_oversized_manifest_without_creating_output() {
         image: "alpine:latest".into(),
         box_options: BoxOptions::default(),
         memory_checkpoint: MemoryCheckpointMetadata {
-            memory_size_bytes: 1,
-            engine: "libkrun".into(),
+            memory_size_bytes: 6,
+            engine: "native".into(),
             platform: "linux-x86_64-kvm".into(),
             container_id: "container".into(),
-            vmstate_checksum: "sparse-sha256:vmstate".into(),
-            vmstate_size_bytes: 1,
-            guest_rootfs_checksum: "sha256:guest".into(),
+            state_checksum: "sha256:state".into(),
+            state_size_bytes: 5,
+            memory_checksum: "sparse-sha256:memory".into(),
+            guest_rootfs_checksum: Some("sha256:guest".into()),
             outbound_disabled: false,
+            cpu_model: None,
+            cpu_fingerprint: None,
         },
         container_disk_checksum: "sha256:disk".into(),
         exported_at: "2026-11-25T00:00:00Z".into(),
@@ -400,11 +453,47 @@ fn build_full_archive_rejects_oversized_manifest_without_creating_output() {
         &output_path,
         &manifest,
         &container_path,
-        &vmstate_path,
-        &guest_rootfs_path,
+        &state_path,
+        &memory_path,
+        Some(&guest_rootfs_path),
         1,
     )
     .expect_err("oversized full manifest must fail before creating output");
     assert!(matches!(err, BoxliteError::Storage(ref msg) if msg.contains("exceeds")));
     assert!(!output_path.exists());
+}
+
+#[test]
+fn full_checkpoint_manifest_omits_none_cpu_fields_and_accepts_legacy_json() {
+    let manifest = FullCheckpointManifest {
+        format_version: FullCheckpointManifest::FORMAT_VERSION,
+        box_name: None,
+        image: "alpine:latest".into(),
+        box_options: BoxOptions::default(),
+        memory_checkpoint: MemoryCheckpointMetadata {
+            memory_size_bytes: 64,
+            engine: "native".into(),
+            platform: "linux-x86_64-kvm".into(),
+            container_id: "container".into(),
+            state_checksum: "sha256:state".into(),
+            state_size_bytes: 16,
+            memory_checksum: "sparse-sha256:memory".into(),
+            guest_rootfs_checksum: Some("sha256:guest".into()),
+            outbound_disabled: false,
+            cpu_model: None,
+            cpu_fingerprint: None,
+        },
+        container_disk_checksum: "sha256:disk".into(),
+        exported_at: "2026-12-23T00:00:00Z".into(),
+    };
+
+    let bytes = manifest.to_json_bytes().unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(value["memory_checkpoint"].get("cpu_model").is_none());
+    assert!(value["memory_checkpoint"].get("cpu_fingerprint").is_none());
+
+    let legacy_json = br#"{"format":"full","format_version":1,"box_name":null,"image":"alpine:latest","box_options":{},"memory_checkpoint":{"memory_size_bytes":64,"engine":"native","platform":"linux-x86_64-kvm","container_id":"container","state_checksum":"sha256:state","state_size_bytes":16,"memory_checksum":"sparse-sha256:memory","guest_rootfs_checksum":"sha256:guest"},"container_disk_checksum":"sha256:disk","exported_at":"2026-12-23T00:00:00Z"}"#;
+    let decoded = FullCheckpointManifest::from_json_slice(legacy_json).unwrap();
+    assert_eq!(decoded.memory_checkpoint.cpu_model, None);
+    assert_eq!(decoded.memory_checkpoint.cpu_fingerprint, None);
 }

@@ -9,7 +9,9 @@
 use super::{InitCtx, log_task_error, task_start};
 use crate::disk::{BackingFormat, Disk, DiskFormat, Qcow2Helper};
 use crate::images::{ContainerImageConfig, ImageDiskManager, ImageManager, ResolvedImage};
-use crate::litebox::init::types::{ContainerRootfsPrepResult, USE_DISK_ROOTFS, USE_OVERLAYFS};
+use crate::litebox::init::types::{
+    ContainerBaseDisk, ContainerRootfsPrepResult, USE_DISK_ROOTFS, USE_OVERLAYFS,
+};
 use crate::pipeline::PipelineTask;
 use crate::runtime::layout::BoxFilesystemLayout;
 use crate::runtime::options::RootfsSpec;
@@ -43,6 +45,7 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
             user_override,
             working_dir_override,
             built_from,
+            defer_cow_disk,
         ) = {
             let ctx = ctx.lock().await;
             let layout = ctx
@@ -53,6 +56,8 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
             // Inject secret placeholder env vars (e.g., BOXLITE_SECRET_OPENAI=<BOXLITE_SECRET:openai>).
             // The MITM proxy injects real values into request headers on the host.
             env.extend(ctx.config.options.secrets.iter().map(|s| s.env_pair()));
+
+            let defer_cow_disk = super::snapshot_template::app_snapshot_preflight_eligible(&ctx);
 
             (
                 ctx.config.options.rootfs.clone(),
@@ -66,10 +71,12 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
                 ctx.config.options.user.clone(),
                 ctx.config.options.working_dir.clone(),
                 ctx.built_from.clone(),
+                defer_cow_disk,
             )
         };
 
-        let (container_image_config, disk, resolved_image) = run_container_rootfs(
+        let (container_image_config, disk, base_disk, resolved_image) = run_container_rootfs(
+            &ctx,
             &rootfs_spec,
             &env,
             &runtime,
@@ -81,15 +88,35 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
             user_override.as_deref(),
             working_dir_override.as_deref(),
             built_from.as_ref(),
+            defer_cow_disk,
         )
         .await
         .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
-        let mut ctx = ctx.lock().await;
-        ctx.container_image_config = Some(container_image_config);
-        ctx.container_disk = Some(disk);
-        ctx.guard.set_resolved_image(resolved_image.clone());
-        ctx.resolved_image = resolved_image;
+        let disk_published = !reuse_rootfs && disk.is_some();
+        let persisted_resolved_image = resolved_image.clone();
+        {
+            let mut ctx = ctx.lock().await;
+            apply_container_rootfs_outputs(
+                &mut ctx,
+                container_image_config,
+                disk,
+                base_disk,
+                resolved_image,
+                disk_published,
+                reuse_rootfs,
+            );
+        }
+
+        // Persist rootfs_initialized (and resolved_image for registry images)
+        // immediately after atomic disk publish so retries reuse the
+        // initialized disk even after a SIGKILL or a local RootfsPath failure
+        // before mark_started().
+        if disk_published {
+            persist_rootfs_initialized(&runtime, &box_id, persisted_resolved_image)
+                .await
+                .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+        }
 
         Ok(())
     }
@@ -99,9 +126,31 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
     }
 }
 
+fn apply_container_rootfs_outputs(
+    ctx: &mut crate::litebox::init::types::InitPipelineContext,
+    container_image_config: ContainerImageConfig,
+    disk: Option<Disk>,
+    base_disk: Option<ContainerBaseDisk>,
+    resolved_image: Option<ResolvedImage>,
+    disk_published: bool,
+    reuse_rootfs: bool,
+) {
+    ctx.container_image_config = Some(container_image_config);
+    ctx.container_disk = disk;
+    ctx.container_base_disk = base_disk;
+    if disk_published {
+        ctx.guard.mark_rootfs_initialized();
+    }
+    if disk_published || reuse_rootfs {
+        ctx.guard.set_resolved_image(resolved_image.clone());
+    }
+    ctx.resolved_image = resolved_image;
+}
+
 /// Pull image and prepare rootfs, then create or reuse COW disk.
 #[allow(clippy::too_many_arguments)]
 async fn run_container_rootfs(
+    ctx: &InitCtx,
     rootfs_spec: &RootfsSpec,
     env: &[(String, String)],
     runtime: &SharedRuntimeImpl,
@@ -113,7 +162,13 @@ async fn run_container_rootfs(
     user_override: Option<&str>,
     working_dir_override: Option<&str>,
     built_from: Option<&ResolvedImage>,
-) -> BoxliteResult<(ContainerImageConfig, Disk, Option<ResolvedImage>)> {
+    defer_cow_disk: bool,
+) -> BoxliteResult<(
+    ContainerImageConfig,
+    Option<Disk>,
+    Option<ContainerBaseDisk>,
+    Option<ResolvedImage>,
+)> {
     let disk_path = layout.disk_path();
 
     // For restart, reuse existing COW disk
@@ -169,7 +224,8 @@ async fn run_container_rootfs(
 
         return Ok((
             container_image_config,
-            disk,
+            Some(disk),
+            None,
             resolved_image_of(rootfs_spec, reuse_rootfs, &image),
         ));
     }
@@ -207,7 +263,8 @@ async fn run_container_rootfs(
     };
 
     let image_config = image.load_config_shared().await?;
-    let mut container_image_config = ContainerImageConfig::from_oci_config(&image_config)?;
+    let template_image_config = ContainerImageConfig::from_oci_config(&image_config)?;
+    let mut container_image_config = template_image_config.clone();
 
     if !env.is_empty() {
         container_image_config.merge_env(env.to_vec());
@@ -220,66 +277,172 @@ async fn run_container_rootfs(
         working_dir_override,
     );
 
+    let resolved_image = resolved_image_of(rootfs_spec, reuse_rootfs, &image);
+    if defer_cow_disk
+        && let ContainerRootfsPrepResult::DiskImage {
+            base_disk_path,
+            disk_size,
+        } = rootfs_result
+    {
+        let disk_virtual_size = target_disk_size(disk_size, disk_size_gb);
+        return Ok((
+            container_image_config,
+            None,
+            Some(ContainerBaseDisk {
+                base_disk_path,
+                disk_virtual_size,
+                image_manifest_digest: image.manifest_digest().to_string(),
+                resolved_image: resolved_image.clone(),
+                template_image_config,
+            }),
+            resolved_image,
+        ));
+    }
+
     let layout_clone = layout.clone();
     let span = boot_span!("container_disk.create_cow").or_current();
+    // Hold `InitCtx` across staged COW disk creation and atomic publish so
+    // direct cancellation cannot release `op_lock` before the blocking write
+    // finishes; dropping the temp disk on stage failure leaves the target path
+    // untouched. Record `rootfs_initialized` and `resolved_image` on `guard`
+    // immediately after publish.
+    let ctx_guard = std::sync::Arc::clone(ctx);
+    let resolved_for_guard = resolved_image.clone();
     let disk = tokio::task::spawn_blocking(move || {
-        span.in_scope(|| create_cow_disk(&rootfs_result, &layout_clone, disk_size_gb))
+        let staged =
+            span.in_scope(|| stage_cow_disk(&rootfs_result, &layout_clone, disk_size_gb))?;
+        let disk = staged.publish()?;
+        {
+            let mut guard_ctx = ctx_guard.blocking_lock();
+            guard_ctx.guard.mark_rootfs_initialized();
+            guard_ctx.guard.set_resolved_image(resolved_for_guard);
+        }
+        drop(ctx_guard);
+        Ok::<_, BoxliteError>(disk)
     })
     .await
     .map_err(|e| BoxliteError::Internal(format!("COW disk creation task failed: {e}")))??;
 
-    Ok((
-        container_image_config,
-        disk,
-        resolved_image_of(rootfs_spec, reuse_rootfs, &image),
-    ))
+    Ok((container_image_config, Some(disk), None, resolved_image))
 }
 
-/// Create COW disk from base rootfs.
+pub(super) async fn persist_rootfs_initialized(
+    runtime: &SharedRuntimeImpl,
+    box_id: &crate::runtime::id::BoxID,
+    resolved_image: Option<ResolvedImage>,
+) -> BoxliteResult<()> {
+    let runtime = runtime.clone();
+    let box_id = box_id.clone();
+    tokio::task::spawn_blocking(move || {
+        runtime
+            .box_manager
+            .mark_rootfs_initialized(&box_id, resolved_image.as_ref())
+    })
+    .await
+    .map_err(|e| BoxliteError::Database(format!("rootfs initialization persist failed: {e}")))?
+}
+
+struct StagedCowDisk {
+    temp_disk: Disk,
+    cow_disk_path: std::path::PathBuf,
+    base_disk_path: std::path::PathBuf,
+    target_disk_size: u64,
+}
+
+impl StagedCowDisk {
+    fn publish(self) -> BoxliteResult<Disk> {
+        let temp_path = self.temp_disk.path().to_path_buf();
+        std::fs::File::open(&temp_path)
+            .and_then(|file| file.sync_all())
+            .map_err(|e| {
+                BoxliteError::Storage(format!(
+                    "Failed to sync staged COW disk {}: {}",
+                    temp_path.display(),
+                    e
+                ))
+            })?;
+        std::fs::rename(&temp_path, &self.cow_disk_path).map_err(|e| {
+            BoxliteError::Storage(format!(
+                "Failed to replace COW disk {} from {}: {}",
+                self.cow_disk_path.display(),
+                temp_path.display(),
+                e
+            ))
+        })?;
+
+        // Keep the COW disk across box restarts; delete it only when the box is removed.
+        let _ = self.temp_disk.leak(); // Already moved to cow_disk_path
+        if let Some(parent) = self.cow_disk_path.parent() {
+            std::fs::File::open(parent)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|e| {
+                    BoxliteError::Storage(format!(
+                        "Failed to sync COW disk directory {}: {}",
+                        parent.display(),
+                        e
+                    ))
+                })?;
+        }
+        let disk = Disk::new(self.cow_disk_path.clone(), DiskFormat::Qcow2, true); // persistent=true
+
+        tracing::info!(
+            cow_disk = %self.cow_disk_path.display(),
+            base_disk = %self.base_disk_path.display(),
+            virtual_size_mb = self.target_disk_size / (1024 * 1024),
+            "Created container rootfs COW overlay (persistent)"
+        );
+
+        Ok(disk)
+    }
+}
+
+/// Stage a temporary COW disk from the base rootfs without replacing the target path.
 ///
 /// # Arguments
 /// * `rootfs_result` - Result of rootfs preparation (disk image or layers)
 /// * `layout` - Box filesystem layout for disk paths
 /// * `disk_size_gb` - Optional user-specified disk size in GB. If set, the COW disk
 ///   will have this virtual size (or the base disk size, whichever is larger).
-fn create_cow_disk(
+pub(crate) fn target_disk_size(base_disk_size: u64, disk_size_gb: Option<u64>) -> u64 {
+    if let Some(size_gb) = disk_size_gb {
+        let user_size_bytes = size_gb * 1024 * 1024 * 1024;
+        std::cmp::max(user_size_bytes, base_disk_size)
+    } else {
+        base_disk_size
+    }
+}
+
+fn stage_cow_disk(
     rootfs_result: &ContainerRootfsPrepResult,
     layout: &crate::runtime::layout::BoxFilesystemLayout,
     disk_size_gb: Option<u64>,
-) -> BoxliteResult<Disk> {
+) -> BoxliteResult<StagedCowDisk> {
     match rootfs_result {
         ContainerRootfsPrepResult::DiskImage {
             base_disk_path,
             disk_size: base_disk_size,
         } => {
             // Calculate target disk size: use max of user-specified size and base disk size
-            let target_disk_size = if let Some(size_gb) = disk_size_gb {
-                let user_size_bytes = size_gb * 1024 * 1024 * 1024;
-                std::cmp::max(user_size_bytes, *base_disk_size)
-            } else {
-                *base_disk_size
-            };
+            let target_disk_size = target_disk_size(*base_disk_size, disk_size_gb);
 
             let cow_disk_path = layout.disk_path();
+            let temp_path = temp_cow_disk_path(&cow_disk_path)?;
             let temp_disk = Qcow2Helper::create_cow_child_disk_unsynced(
                 base_disk_path,
                 BackingFormat::Raw,
-                &cow_disk_path,
+                &temp_path,
                 target_disk_size,
-            )?;
+            )
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&temp_path);
+            })?;
 
-            // Keep the COW disk across box restarts; delete it only when the box is removed.
-            let disk_path = temp_disk.leak(); // Prevent cleanup
-            let disk = Disk::new(disk_path, DiskFormat::Qcow2, true); // persistent=true
-
-            tracing::info!(
-                cow_disk = %cow_disk_path.display(),
-                base_disk = %base_disk_path.display(),
-                virtual_size_mb = target_disk_size / (1024 * 1024),
-                "Created container rootfs COW overlay (persistent)"
-            );
-
-            Ok(disk)
+            Ok(StagedCowDisk {
+                temp_disk,
+                cow_disk_path,
+                base_disk_path: base_disk_path.clone(),
+                target_disk_size,
+            })
         }
         ContainerRootfsPrepResult::Layers { .. } => Err(BoxliteError::Internal(
             "Layers mode requires overlayfs - disk creation not applicable".into(),
@@ -288,6 +451,37 @@ fn create_cow_disk(
             Err(BoxliteError::Internal("Merged mode not supported".into()))
         }
     }
+}
+
+#[cfg(test)]
+fn create_cow_disk(
+    rootfs_result: &ContainerRootfsPrepResult,
+    layout: &crate::runtime::layout::BoxFilesystemLayout,
+    disk_size_gb: Option<u64>,
+) -> BoxliteResult<Disk> {
+    stage_cow_disk(rootfs_result, layout, disk_size_gb)?.publish()
+}
+
+fn temp_cow_disk_path(cow_disk_path: &std::path::Path) -> BoxliteResult<std::path::PathBuf> {
+    let parent = cow_disk_path.parent().ok_or_else(|| {
+        BoxliteError::Storage(format!(
+            "COW disk path has no parent directory: {}",
+            cow_disk_path.display()
+        ))
+    })?;
+    let file_name = cow_disk_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            BoxliteError::Storage(format!(
+                "Invalid COW disk file name: {}",
+                cow_disk_path.display()
+            ))
+        })?;
+    Ok(parent.join(format!(
+        ".{file_name}.rebuild-{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    )))
 }
 
 /// Apply entrypoint, CMD, user, and working directory overrides to the
@@ -333,7 +527,7 @@ fn apply_user_overrides(
     name = "image.resolve",
     skip_all
 )]
-async fn image_for_new_disk(
+pub(crate) async fn image_for_new_disk(
     images: &ImageManager,
     image_ref: &str,
 ) -> BoxliteResult<crate::images::ImageObject> {
@@ -387,7 +581,7 @@ async fn image_for_restart(
 /// `image_ref` pinned to `digest`: its registry and repository, any tag or
 /// digest it carried replaced. Kept as written rather than normalised, so an
 /// unqualified ref still resolves through the configured search registries.
-fn pinned_ref(image_ref: &str, digest: &str) -> String {
+pub(crate) fn pinned_ref(image_ref: &str, digest: &str) -> String {
     let name = image_ref
         .split_once('@')
         .map_or(image_ref, |(name, _)| name);
@@ -497,6 +691,7 @@ async fn prepare_disk_rootfs(
 
 #[cfg(test)]
 mod tests {
+    use super::super::snapshot_template::app_snapshot_preflight_eligible_core;
     use super::{
         apply_user_overrides, image_for_new_disk, image_for_restart, names_one_build, pinned_ref,
         records_resolved_image, run_container_rootfs,
@@ -619,6 +814,397 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn new_disk_refreshes_mutable_tag_and_uses_cache_for_digest() {
+        let (_dir, images, host) = images_behind_a_404().await;
+        let tag = format!("{host}/acme/app:v1");
+        seed_cached_build(&images, &tag, FIRST).await;
+
+        let refreshed = image_for_new_disk(&images, &tag).await;
+        assert!(
+            refreshed.is_err(),
+            "new disks must refresh mutable tags from the registry even when cached"
+        );
+
+        let pinned = format!("{host}/acme/app@{FIRST}");
+        seed_cached_build(&images, &pinned, FIRST).await;
+        let cached = image_for_new_disk(&images, &pinned).await.unwrap();
+        assert_eq!(cached.manifest_digest(), FIRST);
+    }
+
+    #[tokio::test]
+    async fn app_snapshot_cache_eligibility_requires_all_core_preconditions() {
+        use crate::runtime::app_snapshot::{AppSnapshotConfig, AppSnapshotProfile};
+        use crate::runtime::constants::vm_defaults;
+
+        let home = tempfile::tempdir().unwrap();
+        let runtime = RuntimeImpl::new_for_test_with_app_snapshots(
+            BoxliteOptions {
+                home_dir: home.path().join("runtime"),
+                image_registries: vec![],
+                ..Default::default()
+            },
+            Some(AppSnapshotConfig {
+                enabled: true,
+                dir: None,
+                profiles: vec![AppSnapshotProfile {
+                    image: "alpine:latest".into(),
+                    cpus: f64::from(vm_defaults::DEFAULT_CPUS),
+                    memory_mib: vm_defaults::DEFAULT_MEMORY_MIB,
+                    disk_size_gb: None,
+                    max_cpus: None,
+                    boot_memory_limit_mib: None,
+                    network_enabled: false,
+                    nested_virtualization: false,
+                    warmup_cmd: None,
+                    warmup_timeout_secs: None,
+                }],
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let layout = BoxFilesystemLayout::new(
+            home.path().join("box"),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        let base_ctx = || {
+            let mut ctx = crate::litebox::init::types::InitPipelineContext::new(
+                crate::litebox::config::BoxConfig {
+                    id: crate::runtime::id::BoxIDMint::mint(),
+                    name: None,
+                    created_at: chrono::Utc::now(),
+                    container: crate::litebox::config::ContainerRuntimeConfig {
+                        id: crate::runtime::types::ContainerID::new(),
+                    },
+                    options: crate::runtime::options::BoxOptions {
+                        rootfs: RootfsSpec::Image("alpine:latest".into()),
+                        network: crate::runtime::options::NetworkSpec::Disabled,
+                        inbound_network: crate::runtime::options::NetworkSpec::Disabled,
+                        ..Default::default()
+                    },
+                    engine_kind: crate::vmm::VmmKind::Native,
+                    box_home: layout.root().to_path_buf(),
+                },
+                runtime.clone(),
+                false,
+                false,
+                None,
+            );
+            ctx.auto_start = true;
+            ctx.guard.disarm();
+            ctx
+        };
+
+        let eligible = base_ctx();
+        assert!(app_snapshot_preflight_eligible_core(&eligible));
+
+        let mut skip_snap = base_ctx();
+        skip_snap.skip_app_snapshot = true;
+        assert!(!app_snapshot_preflight_eligible_core(&skip_snap));
+
+        let mut reuse_rootfs = base_ctx();
+        reuse_rootfs.reuse_rootfs = true;
+        assert!(!app_snapshot_preflight_eligible_core(&reuse_rootfs));
+
+        let mut libkrun = base_ctx();
+        libkrun.config.engine_kind = crate::vmm::VmmKind::Libkrun;
+        assert!(!app_snapshot_preflight_eligible_core(&libkrun));
+
+        let mut no_auto_start = base_ctx();
+        no_auto_start.auto_start = false;
+        assert!(!app_snapshot_preflight_eligible_core(&no_auto_start));
+
+        let mut with_max_cpus = base_ctx();
+        with_max_cpus.config.options.max_cpus = Some(4);
+        assert!(!app_snapshot_preflight_eligible_core(&with_max_cpus));
+
+        let mut with_boot_mem_limit = base_ctx();
+        with_boot_mem_limit
+            .config
+            .options
+            .advanced
+            .boot_memory_limit_mib = Some(2048);
+        assert!(!app_snapshot_preflight_eligible_core(&with_boot_mem_limit));
+
+        let mut with_checkpoint = base_ctx();
+        with_checkpoint.checkpoint_restore = true;
+        assert!(!app_snapshot_preflight_eligible_core(&with_checkpoint));
+
+        let mut with_nested = base_ctx();
+        with_nested.config.options.advanced.nested_virtualization = true;
+        assert!(
+            !app_snapshot_preflight_eligible_core(&with_nested),
+            "nested box must not match non-nested profile"
+        );
+        let nested_home = tempfile::tempdir().unwrap();
+        let nested_runtime = RuntimeImpl::new_for_test_with_app_snapshots(
+            BoxliteOptions {
+                home_dir: nested_home.path().join("runtime"),
+                image_registries: vec![],
+                ..Default::default()
+            },
+            Some(AppSnapshotConfig {
+                enabled: true,
+                dir: None,
+                profiles: vec![AppSnapshotProfile {
+                    image: "alpine:latest".into(),
+                    cpus: f64::from(vm_defaults::DEFAULT_CPUS),
+                    memory_mib: vm_defaults::DEFAULT_MEMORY_MIB,
+                    disk_size_gb: None,
+                    max_cpus: None,
+                    boot_memory_limit_mib: None,
+                    network_enabled: false,
+                    nested_virtualization: true,
+                    warmup_cmd: None,
+                    warmup_timeout_secs: None,
+                }],
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let mut nested_ctx = base_ctx();
+        nested_ctx.runtime = std::sync::Arc::clone(&nested_runtime);
+        assert!(
+            !app_snapshot_preflight_eligible_core(&nested_ctx),
+            "non-nested box must not match nested profile"
+        );
+        nested_ctx.config.options.advanced.nested_virtualization = true;
+        assert!(
+            app_snapshot_preflight_eligible_core(&nested_ctx),
+            "nested box must pass preflight when matching nested profile"
+        );
+
+        // Same-repo `@sha256:` pinned request passes preflight for a tag profile.
+        let mut pinned_same_repo = base_ctx();
+        pinned_same_repo.config.options.rootfs = RootfsSpec::Image(
+            "docker.io/library/alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+        );
+        assert!(app_snapshot_preflight_eligible_core(&pinned_same_repo));
+
+        let mut pinned_other_repo = base_ctx();
+        pinned_other_repo.config.options.rootfs = RootfsSpec::Image(
+            "docker.io/library/busybox@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+        );
+        assert!(!app_snapshot_preflight_eligible_core(&pinned_other_repo));
+
+        // BootLimits must match strictly: profile with None/None rejects Some(_),
+        // while profile with matching limits passes preflight.
+        let limits_home = tempfile::tempdir().unwrap();
+        let limits_runtime = RuntimeImpl::new_for_test_with_app_snapshots(
+            BoxliteOptions {
+                home_dir: limits_home.path().join("runtime"),
+                image_registries: vec![],
+                ..Default::default()
+            },
+            Some(AppSnapshotConfig {
+                enabled: true,
+                dir: None,
+                profiles: vec![AppSnapshotProfile {
+                    image: "alpine:latest".into(),
+                    cpus: f64::from(vm_defaults::DEFAULT_CPUS),
+                    memory_mib: vm_defaults::DEFAULT_MEMORY_MIB,
+                    disk_size_gb: None,
+                    max_cpus: Some(4),
+                    boot_memory_limit_mib: Some(2048),
+                    network_enabled: false,
+                    nested_virtualization: false,
+                    warmup_cmd: None,
+                    warmup_timeout_secs: None,
+                }],
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let mut limits_ctx = base_ctx();
+        limits_ctx.runtime = limits_runtime;
+        assert!(!app_snapshot_preflight_eligible_core(&limits_ctx));
+        limits_ctx.config.options.max_cpus = Some(4);
+        limits_ctx.config.options.advanced.boot_memory_limit_mib = Some(2048);
+        assert!(app_snapshot_preflight_eligible_core(&limits_ctx));
+
+        let mut with_outbound = base_ctx();
+        with_outbound.outbound_policy =
+            Some(crate::runtime::options::OutboundNetworkConfig::default());
+        assert!(app_snapshot_preflight_eligible_core(&with_outbound));
+
+        let mut with_inbound = base_ctx();
+        with_inbound.config.options.inbound_network =
+            crate::runtime::options::NetworkSpec::Enabled { allow_net: vec![] };
+        assert!(app_snapshot_preflight_eligible_core(&with_inbound));
+
+        let mut with_env = base_ctx();
+        with_env.config.options.env = vec![("BOXLITE_BOX_ID".into(), "box-123".into())];
+        assert!(app_snapshot_preflight_eligible_core(&with_env));
+
+        let mut with_port = base_ctx();
+        with_port
+            .config
+            .options
+            .ports
+            .push(crate::runtime::options::PortSpec {
+                host_port: Some(8080),
+                guest_port: 80,
+                protocol: crate::runtime::options::PortProtocol::Tcp,
+                host_ip: None,
+            });
+        assert!(!app_snapshot_preflight_eligible_core(&with_port));
+
+        let mut with_secret = base_ctx();
+        with_secret
+            .config
+            .options
+            .secrets
+            .push(crate::runtime::options::Secret {
+                name: "TOKEN".into(),
+                hosts: vec!["example.com".into()],
+                placeholder: "<BOXLITE_SECRET:TOKEN>".into(),
+                value: "secret".into(),
+                headers: None,
+            });
+        assert!(!app_snapshot_preflight_eligible_core(&with_secret));
+
+        let mut with_volume = base_ctx();
+        with_volume
+            .config
+            .options
+            .volumes
+            .push(crate::runtime::options::VolumeSpec {
+                host_path: "/tmp".into(),
+                guest_path: "/data".into(),
+                read_only: false,
+                ..Default::default()
+            });
+        assert!(app_snapshot_preflight_eligible_core(&with_volume));
+
+        let mut with_mount = base_ctx();
+        with_mount
+            .config
+            .options
+            .mounts
+            .push(crate::runtime::options::MountSpec::bind_mount(
+                "/tmp", "/work",
+            ));
+        assert!(!app_snapshot_preflight_eligible_core(&with_mount));
+
+        // Managed volume declaration stays rejected.
+        let mut with_declared = base_ctx();
+        let mut declared_cfg = with_declared.config.clone();
+        declared_cfg
+            .options
+            .volumes
+            .push(crate::runtime::options::VolumeSpec {
+                managed_volume: Some("vol-1".into()),
+                host_path: String::new(),
+                guest_path: "/data".into(),
+                read_only: false,
+                sub_path: None,
+                cloud_volume: false,
+            });
+        let declared_state = crate::runtime::types::BoxState::new();
+        runtime
+            .box_manager
+            .add_box(&declared_cfg, &declared_state)
+            .unwrap();
+        let declared = runtime
+            .box_manager
+            .store()
+            .mounts(declared_cfg.id.as_str())
+            .unwrap();
+        assert!(!declared.declarations.is_empty());
+        with_declared.declared = Some(declared);
+        assert!(!app_snapshot_preflight_eligible_core(&with_declared));
+
+        // Creation-time plain host directory volume declaration (written to
+        // `declarations` by `db/boxes/mounts.rs`) IS eligible.
+        let plain_host_dir = home.path().join("plain-host-vol");
+        std::fs::create_dir_all(&plain_host_dir).unwrap();
+        let mut with_plain_declared = base_ctx();
+        let plain_vol = crate::runtime::options::VolumeSpec {
+            host_path: plain_host_dir.to_string_lossy().into_owned(),
+            guest_path: "/workspace".into(),
+            read_only: false,
+            ..Default::default()
+        };
+        with_plain_declared.config.options.volumes.push(plain_vol);
+        let plain_state = crate::runtime::types::BoxState::new();
+        runtime
+            .box_manager
+            .add_box(&with_plain_declared.config, &plain_state)
+            .unwrap();
+        let plain_declared = runtime
+            .box_manager
+            .store()
+            .mounts(with_plain_declared.config.id.as_str())
+            .unwrap();
+        assert!(plain_declared.declarations.contains_key("/workspace"));
+        assert!(plain_declared.has_only_plain_creation_volumes());
+        with_plain_declared.declared = Some(plain_declared);
+        assert!(app_snapshot_preflight_eligible_core(&with_plain_declared));
+
+        // Runtime-added mount change on top of plain volume is rejected.
+        let mut with_runtime_change = base_ctx();
+        let mut runtime_declared = runtime
+            .box_manager
+            .store()
+            .mounts(with_plain_declared.config.id.as_str())
+            .unwrap();
+        runtime_declared.declare(crate::MountOptions {
+            source: plain_host_dir.clone(),
+            target: std::path::PathBuf::from("/extra"),
+            read_only: true,
+            managed_volume: None,
+            sub_path: None,
+        });
+        assert!(!runtime_declared.has_only_plain_creation_volumes());
+        with_runtime_change.declared = Some(runtime_declared);
+        assert!(!app_snapshot_preflight_eligible_core(&with_runtime_change));
+
+        // `sub_path` volume is rejected.
+        let mut with_sub_path = base_ctx();
+        with_sub_path
+            .config
+            .options
+            .volumes
+            .push(crate::runtime::options::VolumeSpec {
+                host_path: plain_host_dir.to_string_lossy().into_owned(),
+                guest_path: "/sub".into(),
+                read_only: false,
+                sub_path: Some("child".into()),
+                ..Default::default()
+            });
+        assert!(!app_snapshot_preflight_eligible_core(&with_sub_path));
+
+        // Cloud compatibility marker volume is rejected via both `VolumeSpec`
+        // and `Mounts::has_only_plain_creation_volumes()`.
+        let mut with_cloud = base_ctx();
+        with_cloud
+            .config
+            .options
+            .volumes
+            .push(crate::runtime::options::VolumeSpec {
+                host_path: plain_host_dir.to_string_lossy().into_owned(),
+                guest_path: "/cloud".into(),
+                read_only: false,
+                managed_volume: Some(String::new()),
+                cloud_volume: true,
+                ..Default::default()
+            });
+        let cloud_state = crate::runtime::types::BoxState::new();
+        runtime
+            .box_manager
+            .add_box(&with_cloud.config, &cloud_state)
+            .unwrap();
+        let cloud_declared = runtime
+            .box_manager
+            .store()
+            .mounts(with_cloud.config.id.as_str())
+            .unwrap();
+        assert!(!cloud_declared.has_only_plain_creation_volumes());
+        with_cloud.declared = Some(cloud_declared);
+        assert!(!app_snapshot_preflight_eligible_core(&with_cloud));
+    }
+
+    #[tokio::test]
     async fn a_new_disk_from_a_digest_is_answered_from_the_cache() {
         let (_dir, images, host) = images_behind_a_404().await;
         let pinned = format!("{host}/acme/app@{FIRST}");
@@ -721,7 +1307,28 @@ mod tests {
             std::fs::create_dir_all(disk_path.parent().unwrap()).unwrap();
             std::fs::write(&disk_path, b"existing disk").unwrap();
 
-            let (image_config, _disk, build) = run_container_rootfs(
+            let mut test_ctx = crate::litebox::init::types::InitPipelineContext::new(
+                crate::litebox::config::BoxConfig {
+                    id: crate::runtime::id::BoxIDMint::mint(),
+                    name: None,
+                    created_at: chrono::Utc::now(),
+                    container: crate::litebox::config::ContainerRuntimeConfig {
+                        id: crate::runtime::types::ContainerID::new(),
+                    },
+                    options: crate::runtime::options::BoxOptions::default(),
+                    engine_kind: crate::vmm::VmmKind::Libkrun,
+                    box_home: layout.root().to_path_buf(),
+                },
+                runtime.clone(),
+                true,
+                false,
+                None,
+            );
+            test_ctx.guard.disarm();
+            let test_ctx = std::sync::Arc::new(tokio::sync::Mutex::new(test_ctx));
+
+            let (image_config, _disk, base_disk, build) = run_container_rootfs(
+                &test_ctx,
                 &RootfsSpec::Image(format!("{host}/{repository}:v1")),
                 &[],
                 &runtime,
@@ -733,12 +1340,14 @@ mod tests {
                 None,
                 None,
                 Some(&recorded(&digest)),
+                false,
             )
             .await
             .unwrap_or_else(|err| panic!("{repository} did not recover: {err}"));
 
             assert_eq!(image_config.final_cmd(), ["saved-build"]);
             assert_eq!(std::fs::read(&disk_path).unwrap(), b"existing disk");
+            assert!(base_disk.is_none());
             assert!(build.is_none());
         }
     }
@@ -864,6 +1473,73 @@ mod tests {
             &RootfsSpec::RootfsPath("/tmp/bundle".into()),
             false
         ));
+    }
+
+    #[tokio::test]
+    async fn deferred_rootfs_output_does_not_record_resolved_image_on_guard() {
+        use super::apply_container_rootfs_outputs;
+        use crate::litebox::config::{BoxConfig, ContainerRuntimeConfig};
+        use crate::litebox::init::types::{ContainerBaseDisk, InitPipelineContext};
+        use crate::litebox::state::BoxState;
+        use crate::runtime::id::BoxIDMint;
+        use crate::runtime::options::BoxOptions;
+        use crate::runtime::types::ContainerID;
+        use chrono::Utc;
+
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: home.path().join("runtime"),
+            image_registries: vec![],
+            ..Default::default()
+        })
+        .unwrap();
+
+        let box_id = BoxIDMint::mint();
+        let config = BoxConfig {
+            id: box_id.clone(),
+            name: None,
+            created_at: Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: ContainerID::new(),
+            },
+            options: BoxOptions {
+                rootfs: RootfsSpec::Image("alpine:latest".into()),
+                ..Default::default()
+            },
+            engine_kind: crate::vmm::VmmKind::Native,
+            box_home: home.path().join("box"),
+        };
+        let mut initial = BoxState::new();
+        initial.resolved_image = Some(recorded(FIRST));
+        runtime.box_manager.add_box(&config, &initial).unwrap();
+
+        let mut ctx = InitPipelineContext::new(config, runtime.clone(), false, false, None);
+        apply_container_rootfs_outputs(
+            &mut ctx,
+            ContainerImageConfig::default(),
+            None,
+            Some(ContainerBaseDisk {
+                base_disk_path: home.path().join("base.ext4"),
+                disk_virtual_size: 4096,
+                image_manifest_digest: NEWER.to_string(),
+                resolved_image: Some(recorded(NEWER)),
+                template_image_config: ContainerImageConfig::default(),
+            }),
+            Some(recorded(NEWER)),
+            false,
+            false,
+        );
+        assert_eq!(ctx.resolved_image, Some(recorded(NEWER)));
+
+        ctx.guard
+            .set_last_error(&boxlite_shared::errors::BoxliteError::Engine(
+                "parallel init failed".into(),
+            ));
+        let _ = ctx.guard.cleanup().await;
+
+        let persisted = runtime.box_manager.update_box(&box_id).unwrap();
+        assert_eq!(persisted.resolved_image, Some(recorded(FIRST)));
+        assert_ne!(persisted.rootfs_initialized, Some(true));
     }
 }
 

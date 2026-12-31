@@ -293,6 +293,7 @@ mod tests {
             image: "alpine:latest".into(),
             cpus: 1.0,
             memory_mib: 512,
+            disk_size_gb: None,
             privileged: None,
             network: None,
             labels: HashMap::new(),

@@ -285,18 +285,9 @@ impl LocalVolumeStore {
         config: &mut BoxConfig,
         state: &BoxState,
         mode: VolumeReferenceMode,
+        origin: Option<crate::db::BoxOrigin<'_>>,
     ) -> BoxliteResult<()> {
-        self.add_box_impl(config, state, mode, None, || {})
-    }
-
-    pub(crate) fn add_clone_box_with_resolved_volumes(
-        &self,
-        config: &mut BoxConfig,
-        state: &BoxState,
-        mode: VolumeReferenceMode,
-        base_disk_id: &crate::BaseDiskID,
-    ) -> BoxliteResult<()> {
-        self.add_box_impl(config, state, mode, Some(base_disk_id), || {})
+        self.add_box_impl(config, state, mode, origin, || {})
     }
 
     fn add_box_impl(
@@ -304,7 +295,7 @@ impl LocalVolumeStore {
         config: &mut BoxConfig,
         state: &BoxState,
         mode: VolumeReferenceMode,
-        base_disk_id: Option<&crate::BaseDiskID>,
+        origin: Option<crate::db::BoxOrigin<'_>>,
         before_commit: impl FnOnce(),
     ) -> BoxliteResult<()> {
         let has_managed = config
@@ -318,7 +309,7 @@ impl LocalVolumeStore {
                 .iter()
                 .any(|mount| mount.mount_type == MountType::Volume);
         if !has_managed {
-            return self.persist_box(config, state, base_disk_id);
+            return self.box_manager.add_box_with_origin(config, state, origin);
         }
         // Persist canonical ids, never user selectors: the stored config must
         // stay resolvable regardless of later resolution rules. Selector
@@ -367,20 +358,8 @@ impl LocalVolumeStore {
                 mount.source = Some(volume.id);
             }
             before_commit();
-            self.persist_box(config, state, base_disk_id)
+            self.box_manager.add_box_with_origin(config, state, origin)
         })
-    }
-
-    fn persist_box(
-        &self,
-        config: &BoxConfig,
-        state: &BoxState,
-        base_disk_id: Option<&crate::BaseDiskID>,
-    ) -> BoxliteResult<()> {
-        match base_disk_id {
-            Some(id) => self.box_manager.add_clone_box(config, state, id),
-            None => self.box_manager.add_box(config, state),
-        }
     }
 
     /// Resolve every managed-volume reference (legacy and typed formats) to
@@ -784,16 +763,42 @@ fn open_payload_root(payload_root: &Path, volume_id: &str) -> BoxliteResult<std:
 /// Reject path traversal up front, then open every component inside
 /// `payload_root` via an O_NOFOLLOW openat walk and return the final directory.
 fn open_sub_path(payload_root: &Path, sub_path: &str) -> BoxliteResult<std::fs::File> {
+    open_sub_path_with_create(payload_root, sub_path, false)
+}
+
+/// Open every component of `sub_path` inside `root` via an `O_NOFOLLOW` `openat`
+/// walk, optionally creating missing intermediate directories with `mkdirat`
+/// when `create_missing` is true (used for read-write cloud volume binds).
+#[cfg_attr(
+    not(all(feature = "native", target_os = "linux", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+pub(crate) fn open_sub_path_with_create(
+    root: &Path,
+    sub_path: &str,
+    create_missing: bool,
+) -> BoxliteResult<std::fs::File> {
     validate_sub_path_syntax(sub_path)?;
 
     use nix::fcntl::{OFlag, open, openat};
-    use nix::sys::stat::Mode;
+    use nix::sys::stat::{Mode, mkdirat};
     let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
-    let mut directory = open(payload_root, flags, Mode::empty())
-        .map_err(|error| sub_path_io_error(payload_root, error))?;
+    let mut directory =
+        open(root, flags, Mode::empty()).map_err(|error| sub_path_io_error(root, error))?;
+    let dir_mode = Mode::from_bits_truncate(0o755);
     for component in sub_path.split('/') {
-        directory = openat(&directory, component, flags, Mode::empty())
-            .map_err(|error| sub_path_io_error(payload_root, error))?;
+        directory = match openat(&directory, component, flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(nix::errno::Errno::ENOENT) if create_missing => {
+                match mkdirat(&directory, component, dir_mode) {
+                    Ok(()) | Err(nix::errno::Errno::EEXIST) => {}
+                    Err(error) => return Err(sub_path_io_error(root, error)),
+                }
+                openat(&directory, component, flags, Mode::empty())
+                    .map_err(|error| sub_path_io_error(root, error))?
+            }
+            Err(error) => return Err(sub_path_io_error(root, error)),
+        };
     }
     Ok(std::fs::File::from(directory))
 }
@@ -1807,6 +1812,7 @@ mod tests {
                 &mut config,
                 &BoxState::new(),
                 VolumeReferenceMode::Selector,
+                None,
             )
             .expect("a cloud compat marker must not resolve against the local volume registry");
         let (saved, _) = runtime
@@ -1907,6 +1913,7 @@ mod tests {
                 &mut removed_config,
                 &BoxState::new(),
                 VolumeReferenceMode::Selector,
+                None,
             )
             .expect_err("a removed volume cannot acquire a new holder");
         assert!(matches!(error, BoxliteError::NotFound(_)), "{error:?}");

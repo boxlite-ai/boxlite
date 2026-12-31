@@ -217,16 +217,30 @@ async fn task_run_requires_guest_session() {
 async fn prepare_bootstrap_handles_native_disabled_network_and_nested_virt() {
     let home = tempfile::tempdir().unwrap();
     let ctx = test_init_ctx(home.path());
-    {
+    let _shim = {
         let mut guard = ctx.lock().await;
         guard.config.engine_kind = crate::vmm::VmmKind::Native;
         guard.config.options.network = crate::runtime::options::NetworkSpec::Disabled;
         guard.config.options.advanced.nested_virtualization = true;
+        let layout = guard
+            .runtime
+            .layout
+            .box_layout(guard.config.id.as_str(), false)
+            .unwrap();
+        layout.prepare().unwrap();
+        let (child, vm) = crate::vmm::controller::stand_in_shim(
+            &layout,
+            &guard.config.id,
+            crate::vmm::VmmKind::Native,
+        );
+        guard.guard.set_vm(vm);
+        guard.layout = Some(layout);
         guard.container_image_config = Some(crate::images::ContainerImageConfig::default());
         guard.volume_mgr = Some(crate::volumes::GuestVolumeManager::new());
         guard.rootfs_init = Some(crate::portal::interfaces::ContainerRootfsInitConfig::Merged);
         guard.container_mounts = Some(Vec::new());
-    }
+        crate::litebox::box_impl::ChildGuard(child)
+    };
 
     let bootstrap = prepare_bootstrap(&ctx).await.unwrap();
     assert!(bootstrap.guest.network.is_none());

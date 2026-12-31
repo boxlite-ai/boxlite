@@ -56,6 +56,7 @@ pub use runtime::{
     CheckpointOptions, CheckpointState, Domain, DomainHandle, DomainList, DomainTarget,
     ImageHandle, Principal,
 };
+pub use vmm::VmmKind;
 
 pub use boxlite_shared::BoxByteStream;
 pub use boxlite_shared::errors::{

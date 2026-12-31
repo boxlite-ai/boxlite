@@ -44,6 +44,7 @@ impl LocalSnapshotBackend {
                     )));
                 }
 
+                self.inner.ensure_disk_mutable()?;
                 let status = self.inner.state.read().status;
                 let info = match status {
                     BoxStatus::Running
@@ -175,6 +176,7 @@ impl LocalSnapshotBackend {
             .with_disk_admission(async {
                 self.inner
                     .with_operation(async {
+                        self.inner.ensure_disk_mutable()?;
                         // Lifecycle admission refreshes state before this check and
                         // prevents a start until disk replacement finishes.
                         {

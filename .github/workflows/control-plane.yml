@@ -234,6 +234,16 @@ jobs:
           sudo apt-get install -y bc bison flex libelf-dev gcc-x86-64-linux-gnu binutils-x86-64-linux-gnu gperf
           make cp-native-runtime
           git diff --exit-code -- Cargo.lock
+      - name: Verify two journaled Boxes restore private guest memory
+        if: matrix.kind == 'runtime' && steps.prior.outputs.reused != 'runtime'
+        timeout-minutes: 20
+        run: |
+          test -c /dev/kvm
+          mode=$(stat -c '%a' /dev/kvm)
+          trap 'sudo chmod "$mode" /dev/kvm' EXIT
+          sudo chmod a+rw /dev/kvm
+          BOXLITE_VMM_USE_THP=0 make cp-snapshot-kvm
+          BOXLITE_VMM_USE_THP=1 make cp-snapshot-kvm
       - *scanner
       - name: Stage only the checked Linux executables and public inventory
         env:

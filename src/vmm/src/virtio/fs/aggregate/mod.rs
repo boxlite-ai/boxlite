@@ -145,7 +145,8 @@ struct State {
 /// backend I/O.
 struct Registry {
     exports: BTreeMap<u64, Arc<Export>>,
-    /// Cleared by `destroy`; mutations refuse the dead session.
+    /// One-way teardown latch cleared by `close`; mutations fail with `ENODEV`
+    /// once false.
     alive: bool,
 }
 
@@ -382,6 +383,41 @@ impl AggregateFs {
         !self.registry.lock().unwrap().exports.is_empty()
     }
 
+    /// Permanently closes this aggregate for device teardown. Clears `alive`
+    /// before releasing any freeze so cached references reject later mutations
+    /// with `ENODEV`.
+    pub(crate) fn close(&self) {
+        self.clear_session(true);
+    }
+
+    /// Clears session handles, nodes, and backend session state. When
+    /// `close_registry` is true, permanently closes the export registry to
+    /// mutations before clearing any freeze.
+    fn clear_session(&self, close_registry: bool) {
+        let exports = {
+            let mut registry = self.registry.lock().unwrap();
+            if close_registry {
+                registry.alive = false;
+            }
+            // A freeze belongs to the session being cleared; no later resume follows.
+            // Clear it only after updating `alive` so concurrent mount calls cannot
+            // slip into a closed device.
+            self.unfreeze();
+            registry.exports.values().cloned().collect::<Vec<_>>()
+        };
+        let (handles, nodes) = {
+            let mut state = self.state.lock().unwrap();
+            state.local_ids.clear();
+            state.identities.clear();
+            (mem::take(&mut state.handles), mem::take(&mut state.nodes))
+        };
+        drop(handles);
+        drop(nodes);
+        for export in &exports {
+            export.backend.destroy();
+        }
+    }
+
     fn install_roots(&self) {
         let registry = self.registry.lock().unwrap();
         let mut state = self.state.lock().unwrap();
@@ -575,7 +611,7 @@ impl AggregateFs {
         Ok(id)
     }
 
-    fn close(&self, inode: u64, handle: u64, directory: bool) -> io::Result<()> {
+    fn close_handle(&self, inode: u64, handle: u64, directory: bool) -> io::Result<()> {
         let (removed, node) = {
             let mut state = self.state.lock().unwrap();
             let data = state
@@ -795,31 +831,12 @@ impl FileSystem for AggregateFs {
         for export in &exports {
             options &= export.backend.init(capable)?;
         }
-        self.registry.lock().unwrap().alive = true;
         self.install_roots();
         Ok(options & BACKEND_OPTIONS)
     }
 
     fn destroy(&self) {
-        let exports = {
-            let mut registry = self.registry.lock().unwrap();
-            registry.alive = false;
-            // A freeze exists for the session that is ending; no later resume follows.
-            // Clear it only after `alive` is false so concurrent mount calls cannot slip in.
-            self.unfreeze();
-            registry.exports.values().cloned().collect::<Vec<_>>()
-        };
-        let (handles, nodes) = {
-            let mut state = self.state.lock().unwrap();
-            state.local_ids.clear();
-            state.identities.clear();
-            (mem::take(&mut state.handles), mem::take(&mut state.nodes))
-        };
-        drop(handles);
-        drop(nodes);
-        for export in &exports {
-            export.backend.destroy();
-        }
+        self.clear_session(false);
     }
 
     fn lookup(&self, ctx: Context, parent: u64, name: &CStr) -> io::Result<Entry> {
@@ -947,10 +964,10 @@ impl FileSystem for AggregateFs {
         _flock_release: bool,
         _lock_owner: Option<u64>,
     ) -> io::Result<()> {
-        self.close(inode, handle, false)
+        self.close_handle(inode, handle, false)
     }
     fn releasedir(&self, _ctx: Context, inode: u64, _flags: u32, handle: u64) -> io::Result<()> {
-        self.close(inode, handle, true)
+        self.close_handle(inode, handle, true)
     }
 
     fn create(

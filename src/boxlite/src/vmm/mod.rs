@@ -20,14 +20,6 @@ pub mod controller;
 pub mod engine;
 pub mod exit_info;
 pub mod factory;
-#[cfg_attr(
-    not(any(
-        test,
-        feature = "krun",
-        all(feature = "native", target_os = "linux", target_arch = "x86_64")
-    )),
-    expect(dead_code, reason = "only the engines rewrite the guest arguments")
-)]
 pub(crate) mod guest_args;
 pub(crate) mod guest_artifacts;
 pub mod guest_binary;
@@ -42,6 +34,11 @@ pub mod krun;
 pub(crate) mod lifecycle;
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 pub mod native;
+#[cfg_attr(
+    not(any(test, all(target_os = "linux", target_arch = "x86_64"))),
+    allow(dead_code)
+)]
+pub(crate) mod native_cmdline;
 pub mod registry;
 #[cfg(unix)]
 pub(crate) mod vmm_socket;
@@ -49,7 +46,7 @@ pub(crate) mod vmm_socket;
 use crate::experimental::custom_kernel::{KernelFormat, KernelOptions};
 use crate::jailer::SecurityOptions;
 use crate::rootfs::guest::GuestRootfs;
-pub use engine::{Vmm, VmmConfig, VmmInstance};
+pub use engine::{BuiltinBootAssets, Vmm, VmmConfig, VmmInstance};
 pub use exit_info::ExitInfo;
 pub use factory::VmmFactory;
 pub use registry::create_engine;
@@ -111,14 +108,6 @@ pub enum VmmKind {
 
 impl VmmKind {
     /// Stable lowercase identifier for checkpoint metadata and diagnostics.
-    #[cfg_attr(
-        not(any(
-            test,
-            feature = "krun",
-            all(feature = "native", target_os = "linux", target_arch = "x86_64")
-        )),
-        allow(dead_code, reason = "only the engine lifecycle reads it")
-    )]
     pub(crate) fn as_checkpoint_engine_id(self) -> &'static str {
         match self {
             VmmKind::Libkrun => "libkrun",
@@ -129,11 +118,17 @@ impl VmmKind {
 
     /// Host checkpoint platform identifier when this engine supports full
     /// memory checkpoints on the current host, or `None` otherwise.
-    ///
-    /// Fail-closed until libkrun checkpoint wiring is enabled in a later PR.
     pub(crate) fn memory_checkpoint_platform(self) -> Option<&'static str> {
-        match self {
-            VmmKind::Libkrun | VmmKind::Firecracker | VmmKind::Native => None,
+        if self == Self::Native
+            && cfg!(all(
+                feature = "native",
+                target_os = "linux",
+                target_arch = "x86_64"
+            ))
+        {
+            Some("linux-x86_64-kvm")
+        } else {
+            None
         }
     }
 
@@ -144,9 +139,16 @@ impl VmmKind {
         action: &str,
         nested_virtualization: bool,
     ) -> BoxliteResult<&'static str> {
-        if self != VmmKind::Libkrun {
+        let caps = EngineCapabilities::for_engine(self);
+        let supported = match action {
+            "export" => caps.checkpoint_export,
+            "restore" => caps.checkpoint_restore,
+            _ => false,
+        };
+        if !supported {
             return Err(BoxliteError::Unsupported(format!(
-                "full memory checkpoint {action} requires the libkrun engine"
+                "full memory checkpoint {action} is not supported by the {} engine",
+                self.as_checkpoint_engine_id()
             )));
         }
         let platform = self.memory_checkpoint_platform().ok_or_else(|| {
@@ -154,7 +156,7 @@ impl VmmKind {
                 "full memory checkpoint {action} is not enabled on this platform"
             ))
         })?;
-        if nested_virtualization {
+        if nested_virtualization && !caps.nested_virtualization {
             return Err(BoxliteError::Unsupported(format!(
                 "full memory checkpoint {action} does not support nested virtualization"
             )));
@@ -295,6 +297,8 @@ pub struct InstanceSpec {
     #[serde(default)]
     pub nested_virtualization: bool,
     pub cpus: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cpus: Option<u8>,
     pub memory_mib: Option<u32>,
     /// Additional memory capacity reserved at boot, in MiB.
     #[serde(default)]
@@ -316,8 +320,9 @@ pub struct InstanceSpec {
     pub transport: boxlite_shared::BoxTransport,
     /// Host-side transport for ready notification (host listens, guest connects when ready)
     pub ready_transport: boxlite_shared::BoxTransport,
-    /// Resolved guest rootfs path and assembly strategy
-    pub guest_rootfs: GuestRootfs,
+    /// Resolved guest rootfs path and assembly strategy (`None` when the engine boots from its built-in initramfs)
+    #[serde(default)]
+    pub guest_rootfs: Option<GuestRootfs>,
     /// Network provisioning spec passed to the shim subprocess. The shim stands
     /// up the network backend (gvproxy) from this spec, ensuring networking
     /// survives detach operations.
@@ -339,9 +344,13 @@ pub struct InstanceSpec {
     /// Whether the box should continue running when the parent process exits.
     /// When false, the shim detects parent death via watchdog pipe POLLHUP.
     pub detach: bool,
-    /// Optional path to a saved checkpoint file to restore from instead of cold booting.
+    /// Optional dual-file checkpoint paths to restore from instead of cold booting.
     #[serde(default)]
-    pub checkpoint_restore: Option<PathBuf>,
+    pub checkpoint_restore: Option<CheckpointFiles>,
+    /// When restoring from a checkpoint, signal `ready_transport` right after
+    /// the guest gate opens so `GuestConnectTask` wakes immediately.
+    #[serde(default)]
+    pub signal_ready_on_restore: bool,
 }
 
 /// Entrypoint configuration that the guest should run.
@@ -353,10 +362,10 @@ pub struct Entrypoint {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    pub(super) fn instance_spec() -> InstanceSpec {
+    pub(crate) fn instance_spec() -> InstanceSpec {
         let box_id = crate::BoxIDMint::mint().to_string();
         let home_dir = std::env::temp_dir().join(&box_id);
         InstanceSpec {
@@ -366,6 +375,7 @@ mod tests {
             nested_virtualization: false,
             cpus: None,
             memory_mib: None,
+            max_cpus: None,
             hotplug_mib: 0,
             kernel: None,
             fs_shares: Default::default(),
@@ -378,13 +388,13 @@ mod tests {
             },
             transport: boxlite_shared::BoxTransport::unix(home_dir.join("guest.sock")),
             ready_transport: boxlite_shared::BoxTransport::unix(home_dir.join("ready.sock")),
-            guest_rootfs: GuestRootfs {
+            guest_rootfs: Some(GuestRootfs {
                 path: home_dir.join("rootfs"),
                 strategy: crate::rootfs::guest::Strategy::Direct,
                 kernel: None,
                 initrd: None,
                 env: Vec::new(),
-            },
+            }),
             network_backend_spec: None,
             network_backend_endpoint: None,
             disable_network: true,
@@ -393,6 +403,7 @@ mod tests {
             home_dir,
             detach: true,
             checkpoint_restore: None,
+            signal_ready_on_restore: false,
         }
     }
 

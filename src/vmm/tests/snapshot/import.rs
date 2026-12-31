@@ -7,16 +7,21 @@ use std::{
     io::{self, Read},
 };
 
-use boxlite_hypervisor::{X86IrqchipState, X86VcpuState, X86VmState};
+use boxlite_hypervisor::{
+    NESTED_STATE_FLAG_GUEST_MODE, NESTED_STATE_FORMAT_SVM, NESTED_STATE_FORMAT_VMX,
+    NESTED_STATE_HEADER_BYTES, NESTED_STATE_VMCS_BYTES, X86IrqchipState, X86NestedState,
+    X86VcpuState, X86VmState, kvm_cpuid_entry2,
+};
 use vm_memory::{Bytes, GuestAddress};
 
 use super::{image, state};
 use crate::{
     Error, Vm, VmStatus,
-    memory::{GuestRam, MMIO_HOLE_START, X86_LAYOUT},
+    lifecycle::Nesting,
+    memory::{GuestRam, MMIO_HOLE_START, RestoreBackingMode, X86_LAYOUT},
     mock_vm::{Call, MockVm},
     snapshot::{
-        restore::{check_gpa_limit, from_readers},
+        restore::{check_gpa_limit, from_paths_with_mode, from_readers},
         state::{MachineState, VcpuRecord},
     },
 };
@@ -46,6 +51,7 @@ fn machine(count: u8) -> MachineState {
                     mp_state: Default::default(),
                     lapic: Default::default(),
                     tsc_khz: 1000,
+                    nested_state: None,
                 };
                 let mut record = VcpuRecord { id, state };
                 record.state.regs.rax = u64::from(id) + 10;
@@ -62,14 +68,20 @@ fn machine(count: u8) -> MachineState {
             clock: Default::default(),
         },
         devices: vec![],
+        hotplug: None,
+        granted: count,
     }
 }
 
 fn snapshot(count: u32, payload: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    framed_snapshot(count, image::VERSION_V2, payload)
+}
+
+fn framed_snapshot(count: u32, version: u32, payload: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let ram = GuestRam::new(&[(GuestAddress(0), PAGE)]).unwrap();
     let mut state = Vec::new();
     let mut memory = Vec::new();
-    image::write_to(&mut state, &mut memory, count, payload, &ram).unwrap();
+    image::write_to(&mut state, &mut memory, count, version, payload, &ram, None).unwrap();
     (state, memory)
 }
 
@@ -182,7 +194,7 @@ fn malformed_headers_and_machine_records_fail_before_host_preparation() {
     for (offset, value) in [
         (0, 0),   // magic
         (8, 1),   // legacy v1 version rejected
-        (8, 3),   // unknown future version
+        (8, 6),   // unknown future version
         (12, 0),  // zero vCPUs
         (12, 65), // too many vCPUs
         (12, 1),  // count disagrees with Postcard
@@ -232,6 +244,49 @@ fn malformed_headers_and_machine_records_fail_before_host_preparation() {
             io::ErrorKind::InvalidData
         );
     }
+}
+
+#[test]
+fn v4_keeps_each_cpu_record_and_a_strictly_partial_grant() {
+    for (count, granted) in [(2, 1), (64, 1), (64, 63)] {
+        let mut source = machine(count);
+        source.granted = granted;
+        let payload = source.encode().unwrap();
+        let (state, _) = framed_snapshot(count.into(), source.version(), &payload);
+        let mut reader = state.as_slice();
+        let header = image::Header::read(&mut reader).unwrap();
+        assert_eq!(header.version, image::VERSION_V4);
+        let restored = header.read_machine(&mut reader).unwrap();
+        assert_eq!(restored.granted, granted);
+        assert_eq!(restored.vcpus.len(), usize::from(count));
+        for record in restored.vcpus {
+            assert_eq!(record.state.regs.rax, u64::from(record.id) + 10);
+        }
+    }
+}
+
+#[test]
+fn v4_rejects_invalid_grants_and_records_before_host_preparation() {
+    let mut source = machine(4);
+    source.granted = 2;
+    let payload = source.encode().unwrap();
+    let reject = |bytes: &[u8]| {
+        let (state, _) = framed_snapshot(4, image::VERSION_V4, bytes);
+        let error = reject_before_host_prepare(state.as_slice());
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        error.to_string()
+    };
+    for invalid in [0, 4, 5, u8::MAX] {
+        let mut corrupt = payload.clone();
+        *corrupt.last_mut().unwrap() = invalid;
+        assert!(reject(&corrupt).contains("vCPU grant"));
+    }
+    reject(&payload[..payload.len() - 1]);
+    let mut trailing = payload;
+    trailing.push(0);
+    assert!(reject(&trailing).contains("trailing bytes"));
+    source.vcpus[3].id = 2;
+    assert!(reject(&source.encode().unwrap()).contains("contiguous and ordered"));
 }
 
 #[test]
@@ -358,15 +413,16 @@ fn machine_import_rejects_invalid_device_snapshots() {
     // bound decodes; the reader no longer rejects what the device accepts.
     let mut large = machine(1);
     large.devices = vec![dev("virtio-fs", 64 * 1024 + 1)];
-    let bytes = postcard::to_allocvec(&large).unwrap();
-    let decoded = state::MachineState::decode(&bytes, 1).unwrap();
+    let bytes = large.encode().unwrap();
+    let decoded = state::MachineState::decode(&bytes, 1, image::VERSION_V2).unwrap();
     assert_eq!(decoded.devices[0].state.payload.len(), 64 * 1024 + 1);
 
     // A record above the shared bound is refused before any device restores.
     let mut oversized = machine(1);
     oversized.devices = vec![dev("virtio-fs", state::MAX_DEVICE_PAYLOAD_BYTES + 1)];
-    let bytes = postcard::to_allocvec(&oversized).unwrap();
-    let error = state::MachineState::decode(&bytes, 1).unwrap_err();
+    let bytes = postcard::to_allocvec(&(&oversized.vcpus, &oversized.platform, &oversized.devices))
+        .unwrap();
+    let error = state::MachineState::decode(&bytes, 1, image::VERSION_V2).unwrap_err();
     assert!(
         matches!(&error, Error::Snapshot(io_err) if io_err.kind() == io::ErrorKind::InvalidData),
         "{error}"
@@ -529,5 +585,655 @@ fn nested_virtualization_rejects_saved_extensions() {
         let err = reject_before_host_prepare(&state[..]);
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
         assert!(err.to_string().contains("cold boot"));
+    }
+}
+
+#[test]
+fn file_import_rejects_non_regular_memory_file_before_host_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("state");
+    let (state, _) = snapshot(1, &machine(1).encode().unwrap());
+    fs::write(&state_path, &state).unwrap();
+
+    for non_regular in [dir.path(), std::path::Path::new("/dev/null")] {
+        assert!(matches!(
+            Vm::from_state_device_less(&state_path, non_regular),
+            Err(Error::Snapshot(error)) if error.kind() == io::ErrorKind::InvalidInput
+        ));
+    }
+}
+
+#[test]
+fn file_import_maps_memory_with_private_file_backing() {
+    use vm_memory::GuestMemoryBackend as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("state");
+    let memory_path = dir.path().join("memory");
+    let (state, mut memory) = snapshot(1, &machine(1).encode().unwrap());
+    memory[0] = 0x5a;
+    memory[PAGE - 1] = 0xa5;
+    fs::write(&state_path, &state).unwrap();
+    fs::write(&memory_path, &memory).unwrap();
+
+    let vm = from_paths_with_mode(
+        &state_path,
+        &memory_path,
+        RestoreBackingMode::FilePrivate,
+        |_| Ok(|| Ok(MockVm::new())),
+    )
+    .unwrap();
+    let regions: Vec<_> = vm.ram().boot_memory().iter().collect();
+    assert_eq!(regions.len(), 1);
+    let region = regions[0];
+    assert!(region.file_offset().is_some());
+    assert_ne!(region.flags() & libc::MAP_PRIVATE, 0);
+    assert_eq!(region.flags() & libc::MAP_ANONYMOUS, 0);
+    assert_eq!(region.flags() & libc::MAP_SHARED, 0);
+    assert_eq!(
+        vm.ram()
+            .boot_memory()
+            .read_obj::<u8>(GuestAddress(0))
+            .unwrap(),
+        0x5a
+    );
+    assert_eq!(
+        vm.ram()
+            .boot_memory()
+            .read_obj::<u8>(GuestAddress((PAGE - 1) as u64))
+            .unwrap(),
+        0xa5
+    );
+}
+
+#[test]
+fn file_import_supports_anon_thp_backing() {
+    use vm_memory::GuestMemoryBackend as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("state");
+    let memory_path = dir.path().join("memory");
+    let (state, mut memory) = snapshot(1, &machine(1).encode().unwrap());
+    memory[0] = 0x5a;
+    memory[PAGE - 1] = 0xa5;
+    fs::write(&state_path, &state).unwrap();
+    fs::write(&memory_path, &memory).unwrap();
+
+    let vm = from_paths_with_mode(
+        &state_path,
+        &memory_path,
+        RestoreBackingMode::AnonThp,
+        |_| Ok(|| Ok(MockVm::new())),
+    )
+    .unwrap();
+    let regions: Vec<_> = vm.ram().boot_memory().iter().collect();
+    assert_eq!(regions.len(), 1);
+    let region = regions[0];
+    assert!(region.file_offset().is_none());
+    assert_ne!(region.flags() & libc::MAP_PRIVATE, 0);
+    assert_ne!(region.flags() & libc::MAP_ANONYMOUS, 0);
+    assert_eq!(region.flags() & libc::MAP_SHARED, 0);
+    assert_eq!(
+        vm.ram()
+            .boot_memory()
+            .read_obj::<u8>(GuestAddress(0))
+            .unwrap(),
+        0x5a
+    );
+    assert_eq!(
+        vm.ram()
+            .boot_memory()
+            .read_obj::<u8>(GuestAddress((PAGE - 1) as u64))
+            .unwrap(),
+        0xa5
+    );
+}
+
+#[test]
+fn hotplug_cross_validation_and_v3_header_rules_fail_before_prepare() {
+    use crate::{
+        bus::{DeviceSnapshot, NamedDeviceSnapshot},
+        hotplug::HotplugSnapshot,
+    };
+
+    let valid_hp = HotplugSnapshot {
+        base: 1 << 32,
+        requested: 0,
+        slot_bitmaps: vec![0b1],
+    };
+    let dummy_mem_dev = NamedDeviceSnapshot {
+        name: "virtio-mem".into(),
+        state: DeviceSnapshot {
+            format: 1,
+            version: 1,
+            payload: vec![],
+        },
+    };
+
+    // v3 without hotplug is rejected directly by v3 metadata validation.
+    let v3_bytes = |m: &MachineState| {
+        postcard::to_allocvec(&(&m.vcpus, &m.platform, &m.devices, &m.hotplug)).unwrap()
+    };
+    let (s_v3, _) = framed_snapshot(1, image::VERSION_V3, &v3_bytes(&machine(1)));
+    let err = reject_before_host_prepare(s_v3.as_slice());
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        err.to_string()
+            .contains("v3 snapshot missing hotplug state")
+    );
+
+    // v2 with virtio-mem device (missing hotplug metadata) is rejected.
+    let mut m_v2_mem = machine(1);
+    m_v2_mem.devices.push(dummy_mem_dev.clone());
+    let (s_v2_mem, _) = snapshot(1, &m_v2_mem.encode().unwrap());
+    let err = reject_before_host_prepare(s_v2_mem.as_slice());
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        err.to_string()
+            .contains("hotplug snapshot does not match virtio-mem device presence")
+    );
+
+    // v3 with hotplug but without virtio-mem device is rejected by Header::read_machine.
+    let mut m_orphan_hp = machine(1);
+    m_orphan_hp.hotplug = Some(valid_hp.clone());
+    let (s_orphan, _) = framed_snapshot(1, m_orphan_hp.version(), &m_orphan_hp.encode().unwrap());
+    let orphan_header = image::Header::read(&mut s_orphan.as_slice()).unwrap();
+    let err = orphan_header
+        .read_machine(&mut &s_orphan[image::HEADER_LEN..])
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::Snapshot(e)
+            if e.kind() == io::ErrorKind::InvalidData
+                && e.to_string()
+                    .contains("hotplug snapshot does not match virtio-mem device presence")
+    ));
+
+    // v2 with trailing hotplug bytes in memory is rejected before host_vm creation.
+    let (s_v2, m_v2) = snapshot(1, &machine(1).encode().unwrap());
+    let mut m_trailing = m_v2.clone();
+    m_trailing.extend_from_slice(&[0u8; 64]);
+    let err = from_readers::<MockVm, _>(&mut s_v2.as_slice(), &mut m_trailing.as_slice(), |_| {
+        Ok(|| Ok(MockVm::new()))
+    })
+    .unwrap_err();
+    assert!(matches!(err, Error::Snapshot(e) if e.kind() == io::ErrorKind::InvalidData));
+
+    // Full grants retain the V2 and V3 bytes, including the V3 option tag.
+    let mut m = machine(2);
+    let v2 = m.encode().unwrap();
+    assert_eq!(m.version(), image::VERSION_V2);
+    assert_eq!(
+        v2,
+        postcard::to_allocvec(&(&m.vcpus, &m.platform, &m.devices)).unwrap()
+    );
+    assert_eq!(
+        MachineState::decode(&v2, 2, m.version()).unwrap().granted,
+        2
+    );
+    m.devices.push(dummy_mem_dev);
+    m.hotplug = Some(valid_hp);
+    let v3 = m.encode().unwrap();
+    assert_eq!(m.version(), image::VERSION_V3);
+    assert_eq!(v3, v3_bytes(&m));
+    assert_eq!(
+        MachineState::decode(&v3, 2, m.version()).unwrap().granted,
+        2
+    );
+    let err = MachineState::decode(&v3, 2, 5).unwrap_err();
+    assert!(matches!(err, Error::Snapshot(e) if e.kind() == io::ErrorKind::InvalidData));
+
+    m.granted = 1;
+    let v4 = m.encode().unwrap();
+    assert_eq!(m.version(), image::VERSION_V4);
+    let restored = MachineState::decode(&v4, 2, m.version()).unwrap();
+    assert_eq!(restored.granted, 1);
+    assert_eq!(restored.hotplug.unwrap().slot_bitmaps, [1]);
+    m.hotplug = None;
+    let (invalid, _) = framed_snapshot(2, m.version(), &m.encode().unwrap());
+    assert!(
+        reject_before_host_prepare(invalid.as_slice())
+            .to_string()
+            .contains("virtio-mem device presence")
+    );
+}
+
+#[test]
+fn from_file_with_len_maps_boot_prefix_private_and_enforces_exact_length() {
+    use vm_memory::{GuestMemoryBackend as _, GuestMemoryRegion as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let tail_len = 2 * MIB;
+    let total_len = (PAGE + tail_len) as u64;
+    let path = dir.path().join("memory_v3");
+    let mut content = vec![0u8; total_len as usize];
+    content[0] = 0x3c;
+    content[PAGE - 1] = 0xc3;
+    content[PAGE] = 0x77;
+    fs::write(&path, &content).unwrap();
+
+    // Expected length smaller than boot RAM is rejected even when the file matches expected_len.
+    let short_path = dir.path().join("memory_short");
+    fs::write(&short_path, &content[..PAGE - 1]).unwrap();
+    let file = fs::File::open(&short_path).unwrap();
+    assert!(matches!(
+        GuestRam::from_file_with_len(&[(GuestAddress(0), PAGE)], file, (PAGE - 1) as u64),
+        Err(Error::AllocateMemory { source, .. })
+            if source.kind() == io::ErrorKind::InvalidData
+                && source.to_string().contains("is smaller than RAM size")
+    ));
+
+    // Mismatched expected length (shorter or longer than the file) is rejected.
+    for expected in [total_len - 1, total_len + 1] {
+        let file = fs::File::open(&path).unwrap();
+        assert!(matches!(
+            GuestRam::from_file_with_len(&[(GuestAddress(0), PAGE)], file, expected),
+            Err(Error::AllocateMemory { source, .. })
+                if source.kind() == io::ErrorKind::InvalidData
+                    && source.to_string().contains("does not match expected size")
+        ));
+    }
+
+    // Exact expected length maps only the boot prefix [0..PAGE) with MAP_PRIVATE.
+    let file = fs::File::open(&path).unwrap();
+    let ram = GuestRam::from_file_with_len_in_mode(
+        &[(GuestAddress(0), PAGE)],
+        file,
+        total_len,
+        RestoreBackingMode::FilePrivate,
+    )
+    .unwrap();
+    let regions: Vec<_> = ram.boot_memory().iter().collect();
+    assert_eq!(regions.len(), 1);
+    let region = regions[0];
+    assert_eq!(region.len(), PAGE as u64);
+    assert!(region.file_offset().is_some());
+    assert_ne!(region.flags() & libc::MAP_PRIVATE, 0);
+    assert_eq!(region.flags() & libc::MAP_ANONYMOUS, 0);
+    assert_eq!(region.flags() & libc::MAP_SHARED, 0);
+    assert_eq!(
+        ram.boot_memory().read_obj::<u8>(GuestAddress(0)).unwrap(),
+        0x3c
+    );
+    assert_eq!(
+        ram.boot_memory()
+            .read_obj::<u8>(GuestAddress((PAGE - 1) as u64))
+            .unwrap(),
+        0xc3
+    );
+
+    // AnonThp mode copies only the boot prefix [0..PAGE) into private anonymous RAM.
+    let file = fs::File::open(&path).unwrap();
+    let anon_ram = GuestRam::from_file_with_len_in_mode(
+        &[(GuestAddress(0), PAGE)],
+        file,
+        total_len,
+        RestoreBackingMode::AnonThp,
+    )
+    .unwrap();
+    let anon_regions: Vec<_> = anon_ram.boot_memory().iter().collect();
+    assert_eq!(anon_regions.len(), 1);
+    let anon_region = anon_regions[0];
+    assert_eq!(anon_region.len(), PAGE as u64);
+    assert!(anon_region.file_offset().is_none());
+    assert_ne!(anon_region.flags() & libc::MAP_PRIVATE, 0);
+    assert_ne!(anon_region.flags() & libc::MAP_ANONYMOUS, 0);
+    assert_eq!(anon_region.flags() & libc::MAP_SHARED, 0);
+    assert_eq!(
+        anon_ram
+            .boot_memory()
+            .read_obj::<u8>(GuestAddress(0))
+            .unwrap(),
+        0x3c
+    );
+    assert_eq!(
+        anon_ram
+            .boot_memory()
+            .read_obj::<u8>(GuestAddress((PAGE - 1) as u64))
+            .unwrap(),
+        0xc3
+    );
+}
+
+fn make_nested_state(format: u16, len: usize, guest_mode: bool) -> X86NestedState {
+    let mut bytes = vec![0u8; len];
+    let flags = if guest_mode {
+        NESTED_STATE_FLAG_GUEST_MODE
+    } else {
+        0
+    };
+    bytes[0..2].copy_from_slice(&flags.to_le_bytes());
+    bytes[2..4].copy_from_slice(&format.to_le_bytes());
+    bytes[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+    if format == NESTED_STATE_FORMAT_VMX {
+        // Non-INVALID_GPA vmxon_pa represents an active L1 VMXON region.
+        bytes[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+    }
+    X86NestedState::from_bytes(bytes).unwrap()
+}
+
+fn nested_cpuid(function: u32, ecx: u32) -> Vec<kvm_cpuid_entry2> {
+    vec![kvm_cpuid_entry2 {
+        function,
+        ecx,
+        ..Default::default()
+    }]
+}
+
+fn nested_machine(
+    count: u8,
+    granted: u8,
+    format: u16,
+    len: usize,
+    guest_mode: bool,
+) -> MachineState {
+    let (function, ecx) = if format == NESTED_STATE_FORMAT_SVM {
+        (0x8000_0001, 1 << 2)
+    } else {
+        (1, 1 << 5)
+    };
+    let mut m = machine(count);
+    m.granted = granted;
+    for cpu in &mut m.vcpus {
+        cpu.state.cpuid = nested_cpuid(function, ecx);
+        cpu.state.nested_state = Some(make_nested_state(format, len, guest_mode));
+    }
+    m
+}
+
+#[test]
+fn v5_round_trips_vmx_and_svm_with_full_partial_grant_and_hotplug() {
+    use crate::{
+        bus::{DeviceSnapshot, NamedDeviceSnapshot},
+        hotplug::HotplugSnapshot,
+    };
+
+    let guest_len = NESTED_STATE_HEADER_BYTES + NESTED_STATE_VMCS_BYTES;
+    let cases = [
+        (
+            1,
+            1,
+            NESTED_STATE_FORMAT_VMX,
+            NESTED_STATE_HEADER_BYTES,
+            false,
+            false,
+        ),
+        (2, 2, NESTED_STATE_FORMAT_VMX, guest_len, true, false),
+        (
+            4,
+            2,
+            NESTED_STATE_FORMAT_VMX,
+            NESTED_STATE_HEADER_BYTES,
+            false,
+            false,
+        ),
+        (
+            2,
+            1,
+            NESTED_STATE_FORMAT_SVM,
+            NESTED_STATE_HEADER_BYTES,
+            false,
+            true,
+        ),
+    ];
+
+    for (count, granted, format, len, guest_mode, with_hotplug) in cases {
+        let mut source = nested_machine(count, granted, format, len, guest_mode);
+        if with_hotplug {
+            source.devices.push(NamedDeviceSnapshot {
+                name: "virtio-mem".into(),
+                state: DeviceSnapshot {
+                    format: 1,
+                    version: 1,
+                    payload: vec![],
+                },
+            });
+            source.hotplug = Some(HotplugSnapshot {
+                base: 1 << 32,
+                requested: 0,
+                slot_bitmaps: vec![0b1],
+            });
+        }
+        assert_eq!(source.version(), image::VERSION_V5);
+        let expected_nesting = if format == NESTED_STATE_FORMAT_SVM {
+            Nesting::Svm
+        } else {
+            Nesting::Vmx
+        };
+        assert_eq!(source.nesting(), expected_nesting);
+        let payload = source.encode().unwrap();
+        let (state, _) = framed_snapshot(u32::from(count), image::VERSION_V5, &payload);
+        let mut reader = state.as_slice();
+        let header = image::Header::read(&mut reader).unwrap();
+        assert_eq!(header.version, image::VERSION_V5);
+        let restored = header.read_machine(&mut reader).unwrap();
+        assert_eq!(restored.granted, granted);
+        assert_eq!(restored.nesting(), expected_nesting);
+        assert_eq!(restored.hotplug.is_some(), with_hotplug);
+        assert_eq!(restored.vcpus.len(), usize::from(count));
+        for (idx, record) in restored.vcpus.iter().enumerate() {
+            assert_eq!(record.state.regs.rax, idx as u64 + 10);
+            let nested = record.state.nested_state.as_ref().unwrap();
+            assert_eq!(nested.format(), format);
+            assert_eq!(nested.as_bytes().len(), len);
+        }
+    }
+}
+
+#[test]
+fn v2_v3_v4_keep_12_field_prefix_and_reject_nested_cpuid() {
+    use crate::{
+        bus::{DeviceSnapshot, NamedDeviceSnapshot},
+        hotplug::HotplugSnapshot,
+    };
+
+    let mut m = machine(2);
+    let v2 = m.encode().unwrap();
+    assert_eq!(m.version(), image::VERSION_V2);
+    // 12-field core prefix must match `VcpuRecord` serialization directly.
+    let v2_direct = postcard::to_allocvec(&(&m.vcpus, &m.platform, &m.devices)).unwrap();
+    assert_eq!(v2, v2_direct);
+    let decoded_v2 = MachineState::decode(&v2, 2, image::VERSION_V2).unwrap();
+    assert_eq!(decoded_v2.nesting(), Nesting::Disabled);
+    assert!(
+        decoded_v2
+            .vcpus
+            .iter()
+            .all(|r| r.state.nested_state.is_none())
+    );
+
+    m.devices.push(NamedDeviceSnapshot {
+        name: "virtio-mem".into(),
+        state: DeviceSnapshot {
+            format: 1,
+            version: 1,
+            payload: vec![],
+        },
+    });
+    m.hotplug = Some(HotplugSnapshot {
+        base: 1 << 32,
+        requested: 0,
+        slot_bitmaps: vec![0b1],
+    });
+    let v3 = m.encode().unwrap();
+    assert_eq!(m.version(), image::VERSION_V3);
+    assert_eq!(
+        v3,
+        postcard::to_allocvec(&(&m.vcpus, &m.platform, &m.devices, &m.hotplug)).unwrap()
+    );
+    assert_eq!(
+        MachineState::decode(&v3, 2, image::VERSION_V3)
+            .unwrap()
+            .nesting(),
+        Nesting::Disabled
+    );
+
+    m.granted = 1;
+    let v4 = m.encode().unwrap();
+    assert_eq!(m.version(), image::VERSION_V4);
+    assert_eq!(
+        v4,
+        postcard::to_allocvec(&(&m.vcpus, &m.platform, &m.devices, &m.hotplug, m.granted)).unwrap()
+    );
+    assert_eq!(
+        MachineState::decode(&v4, 2, image::VERSION_V4)
+            .unwrap()
+            .nesting(),
+        Nesting::Disabled
+    );
+
+    // V3 (full grant + hotplug) and V4 (partial grant + hotplug) without
+    // nested_state reject CPUID advertising VMX or SVM.
+    for (version, granted) in [(image::VERSION_V3, 2u8), (image::VERSION_V4, 1u8)] {
+        for (function, ecx) in [(1, 1 << 5), (0x8000_0001, 1 << 2)] {
+            let mut src = machine(2);
+            src.devices = m.devices.clone();
+            src.hotplug = m.hotplug.clone();
+            src.granted = granted;
+            src.vcpus[1].state.cpuid = nested_cpuid(function, ecx);
+            assert_eq!(src.version(), version);
+            let encoded = src.encode().unwrap();
+            let (framed, _) = framed_snapshot(2, version, &encoded);
+            let err = reject_before_host_prepare(framed.as_slice());
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+            assert_eq!(
+                err.to_string(),
+                "snapshot lacks nested CPU state; cold boot from disk instead"
+            );
+        }
+    }
+}
+
+#[test]
+fn v5_encode_rejects_mixed_nested_state_presence() {
+    let mut mixed = nested_machine(
+        2,
+        2,
+        NESTED_STATE_FORMAT_VMX,
+        NESTED_STATE_HEADER_BYTES,
+        false,
+    );
+    mixed.vcpus[1].state.nested_state = None;
+    let err = mixed.encode().unwrap_err();
+    assert!(matches!(
+        err,
+        Error::Snapshot(e)
+            if e.kind() == io::ErrorKind::InvalidData
+                && e.to_string().contains("mixed nested_state")
+    ));
+}
+
+#[test]
+fn v5_decode_rejects_malformed_nested_state_matrix() {
+    let reject = |payload: &[u8]| {
+        let (state, _) = framed_snapshot(2, image::VERSION_V5, payload);
+        let err = reject_before_host_prepare(state.as_slice());
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        err.to_string()
+    };
+
+    let base_vmx = nested_machine(
+        2,
+        2,
+        NESTED_STATE_FORMAT_VMX,
+        NESTED_STATE_HEADER_BYTES,
+        false,
+    );
+    let base = (&base_vmx.vcpus, &base_vmx.platform, &base_vmx.devices);
+    let vmx_state = make_nested_state(NESTED_STATE_FORMAT_VMX, NESTED_STATE_HEADER_BYTES, false);
+    let svm_state = make_nested_state(NESTED_STATE_FORMAT_SVM, NESTED_STATE_HEADER_BYTES, false);
+
+    // Missing nested_states tail after granted.
+    let missing_nested = postcard::to_allocvec(&(base, &base_vmx.hotplug, 2u8)).unwrap();
+    reject(&missing_nested);
+
+    // Wrong nested_states count (1 != 2) and excessive length prefix (usize::MAX).
+    let short_nested =
+        postcard::to_allocvec(&(base, &base_vmx.hotplug, 2u8, vec![&vmx_state])).unwrap();
+    assert!(reject(&short_nested).contains("nested state count"));
+
+    let mut huge_len = postcard::to_allocvec(&(base, &base_vmx.hotplug, 2u8)).unwrap();
+    huge_len.extend_from_slice(&postcard::to_allocvec(&usize::MAX).unwrap());
+    assert!(reject(&huge_len).contains("nested state count"));
+
+    // Trailing bytes after nested_states.
+    let mut trailing = base_vmx.encode().unwrap();
+    trailing.push(0);
+    assert!(reject(&trailing).contains("trailing bytes"));
+
+    // Invalid grant (0 and > count).
+    for bad_grant in [0u8, 3u8] {
+        let bad = postcard::to_allocvec(&(
+            base,
+            &base_vmx.hotplug,
+            bad_grant,
+            vec![&vmx_state, &vmx_state],
+        ))
+        .unwrap();
+        assert!(reject(&bad).contains("vCPU grant"));
+    }
+
+    // Non-nested CPUID carrying nested_state.
+    let mut non_nested = machine(2);
+    for cpu in &mut non_nested.vcpus {
+        cpu.state.nested_state = Some(vmx_state.clone());
+    }
+    assert!(reject(&non_nested.encode().unwrap()).contains("without VMX/SVM CPUID"));
+
+    // CPUID advertising both VMX and SVM.
+    let mut both = base_vmx.clone_without_panic();
+    both.vcpus[0].state.cpuid.push(kvm_cpuid_entry2 {
+        function: 0x8000_0001,
+        ecx: 1 << 2,
+        ..Default::default()
+    });
+    assert!(reject(&both.encode().unwrap()).contains("both VMX and SVM"));
+
+    // Format mismatch: VMX CPUID with SVM nested_state, and SVM CPUID with VMX nested_state.
+    let mut vmx_with_svm = nested_machine(
+        2,
+        2,
+        NESTED_STATE_FORMAT_VMX,
+        NESTED_STATE_HEADER_BYTES,
+        false,
+    );
+    for cpu in &mut vmx_with_svm.vcpus {
+        cpu.state.nested_state = Some(svm_state.clone());
+    }
+    assert!(reject(&vmx_with_svm.encode().unwrap()).contains("does not match VMX CPUID"));
+
+    let mut svm_with_vmx = nested_machine(
+        2,
+        2,
+        NESTED_STATE_FORMAT_SVM,
+        NESTED_STATE_HEADER_BYTES,
+        false,
+    );
+    for cpu in &mut svm_with_vmx.vcpus {
+        cpu.state.nested_state = Some(vmx_state.clone());
+    }
+    assert!(reject(&svm_with_vmx.encode().unwrap()).contains("does not match SVM CPUID"));
+
+    // Cross-vCPU nesting mismatch (vCPU 0 VMX, vCPU 1 SVM).
+    let mut mismatch = nested_machine(
+        2,
+        2,
+        NESTED_STATE_FORMAT_VMX,
+        NESTED_STATE_HEADER_BYTES,
+        false,
+    );
+    mismatch.vcpus[1].state.cpuid = nested_cpuid(0x8000_0001, 1 << 2);
+    mismatch.vcpus[1].state.nested_state = Some(svm_state);
+    assert!(reject(&mismatch.encode().unwrap()).contains("modes do not match"));
+}
+
+trait CloneMachine {
+    fn clone_without_panic(&self) -> MachineState;
+}
+
+impl CloneMachine for MachineState {
+    fn clone_without_panic(&self) -> MachineState {
+        let bytes = self.encode().unwrap();
+        MachineState::decode(&bytes, self.vcpus.len() as u32, self.version()).unwrap()
     }
 }

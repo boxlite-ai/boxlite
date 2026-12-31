@@ -22,6 +22,7 @@ use kvm_bindings::{
     KVM_MP_STATE_UNINITIALIZED, kvm_mp_state, kvm_regs, kvm_segment,
 };
 
+use super::super::vm::tests::snapshot_cpuid;
 use super::*;
 use crate::{KvmVm, MemoryRegion, VcpuExit, VcpuHandle, X86DetachedVcpu};
 
@@ -278,4 +279,54 @@ fn rebinding_preserves_startup_events_queued_while_parked() {
         );
         ap = parked;
     }
+}
+
+#[test]
+#[ignore = "requires Linux x86_64 with access to /dev/kvm"]
+fn parked_snapshot_restores_queued_init_sipi_before_first_entry() {
+    let mut machine = Machine::new();
+    let mut ap = machine.vm.create_vcpu(1).unwrap();
+    ap.set_cpu_features(&snapshot_cpuid(&machine.vm), &[])
+        .unwrap();
+    let mut parked = ap.detach().unwrap();
+    machine.send(2);
+    // Binding here would fail because the caller already owns the kick signal.
+    let reservation = WorkerSignal::reserve(1, parked.signal).unwrap();
+    assert!(matches!(
+        parked.save_state(),
+        Err(Error::ConfigureVcpu { id: 1, ref source, .. })
+            if source.to_string() == "save VM state before saving vCPU state"
+    ));
+    let platform = machine.vm.save_state().unwrap();
+    let saved = parked.save_state().unwrap();
+    assert_eq!(saved.mp_state.mp_state, KVM_MP_STATE_RUNNABLE);
+    assert_eq!(saved.sregs.cs.selector, 0x200);
+    assert_eq!(saved.sregs.cs.base, 0x2000);
+    assert_eq!(saved.regs.rip, 0);
+    assert!(matches!(
+        parked.save_state(),
+        Err(Error::ConfigureVcpu { id: 1, ref source, .. })
+            if source.to_string() == "save VM state before recapturing vCPU state"
+    ));
+    drop(reservation);
+    drop(parked);
+    drop(machine);
+
+    let ram = Ram::new();
+    ram.write(0x2000, &ap_stub(0xbb));
+    let destination = KvmVm::new().unwrap();
+    let region = MemoryRegion {
+        guest_addr: 0,
+        host_addr: ram.0,
+        size: RAM,
+    };
+    // SAFETY: ram outlives the destination and its vCPU.
+    unsafe { destination.map_memory(&region) }.unwrap();
+    destination.restore_before_vcpus(&platform).unwrap();
+    let mut ap = destination.create_vcpu(1).unwrap();
+    ap.restore_state(&saved).unwrap();
+    let parked = ap.detach().unwrap();
+    destination.restore_after_vcpus(&platform).unwrap();
+    assert_eq!(parked.fd.get_regs().unwrap().rip, 0);
+    assert_eq!(run_ap(parked).0, Some(0xbb));
 }

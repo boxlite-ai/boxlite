@@ -148,6 +148,13 @@ impl proto::Container for MockService {
     ) -> Result<Response<proto::ContainerDetachResponse>, Status> {
         Err(Status::unimplemented("not used by these tests"))
     }
+
+    async fn post_restore(
+        &self,
+        _: Request<proto::ContainerPostRestoreRequest>,
+    ) -> Result<Response<proto::ContainerPostRestoreResponse>, Status> {
+        Err(Status::unimplemented("not used by these tests"))
+    }
 }
 
 struct Fixture {

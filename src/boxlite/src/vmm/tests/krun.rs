@@ -29,7 +29,7 @@ fn shim_validates_before_preparing_libkrun() {
         matches!(failure(spec), BoxliteError::Unsupported(reason) if reason == "memory hotplug reserve")
     );
     let mut spec = invalid();
-    spec.checkpoint_restore = Some("checkpoint".into());
+    spec.checkpoint_restore = Some(crate::vmm::CheckpointFiles::in_dir("checkpoint"));
     assert!(
         matches!(failure(spec), BoxliteError::Unsupported(reason) if reason == "checkpoint restore")
     );

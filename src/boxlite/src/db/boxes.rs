@@ -38,6 +38,14 @@ const SQL_FIND_IDS_BY_PREFIX_BOUNDED: &str = "SELECT c.id FROM box_config c JOIN
 const SQL_FIND_IDS_BY_PREFIX_UNBOUNDED: &str = "SELECT c.id FROM box_config c JOIN box_state s ON c.id = s.id WHERE c.id >= ?1 ORDER BY c.created_at DESC, c.rowid DESC";
 const SQL_EXISTS_BY_ID: &str =
     "SELECT 1 FROM box_config c JOIN box_state s ON c.id = s.id WHERE c.id = ?1 LIMIT 1";
+
+/// Host-only provenance supplied when persisting a new native Box.
+#[derive(Clone, Copy)]
+pub(crate) enum BoxOrigin<'a> {
+    Clone(&'a BaseDiskID),
+    Restore(&'a str),
+}
+
 /// Box storage wrapping Database.
 ///
 /// Manages BoxConfig (immutable) and BoxState (mutable) tables.
@@ -141,20 +149,30 @@ impl BoxStore {
 
     /// Load box state by ID.
     pub fn load_state(&self, box_id: &str) -> BoxliteResult<Option<BoxState>> {
+        let json = db_err!(self.read_state_json(&self.db.conn(), box_id))?;
+        Self::parse_state(json)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn try_load_state(&self, box_id: &str) -> BoxliteResult<BoxState> {
+        let json = self
+            .db
+            .try_operation(|conn| self.read_state_json(conn, box_id))?;
+        Self::parse_state(json)?.ok_or_else(|| BoxliteError::NotFound(box_id.to_owned()))
+    }
+
+    fn read_state_json(&self, conn: &Connection, box_id: &str) -> rusqlite::Result<Option<String>> {
         #[cfg(any(test, feature = "test-support"))]
         self.state_reads.fetch_add(1, Ordering::Relaxed);
-        let conn = self.db.conn();
+        conn.query_row(
+            "SELECT json FROM box_state WHERE id = ?1",
+            [box_id],
+            |row| row.get(0),
+        )
+        .optional()
+    }
 
-        let json: Option<String> = db_err!(
-            conn.query_row(
-                "SELECT json FROM box_state WHERE id = ?1",
-                params![box_id],
-                |row| row.get(0),
-            )
-            .optional()
-        )?;
-        drop(conn);
-
+    fn parse_state(json: Option<String>) -> BoxliteResult<Option<BoxState>> {
         match json {
             Some(j) => {
                 #[cfg(test)]
@@ -221,6 +239,59 @@ impl BoxStore {
             .map_err(|e| BoxliteError::Database(format!("Failed to serialize state: {}", e)))
     }
 
+    /// Atomically consume a pending memory checkpoint restore latch for `box_id`
+    /// and bind it to `shim_pid` before the shim reads its launch config.
+    ///
+    /// Temporarily raises SQLite `PRAGMA synchronous=FULL` (restored to `NORMAL`
+    /// on drop) and runs inside an `IMMEDIATE` transaction so power loss cannot
+    /// roll back consumption and concurrent starts cannot consume twice.
+    pub fn consume_memory_restore(&self, box_id: &str, shim_pid: u32) -> BoxliteResult<BoxState> {
+        struct SyncFullGuard<'a>(parking_lot::MutexGuard<'a, rusqlite::Connection>);
+        impl Drop for SyncFullGuard<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.execute_batch("PRAGMA synchronous=NORMAL;");
+            }
+        }
+
+        let mut guard = SyncFullGuard(self.db.conn());
+        db_err!(guard.0.execute_batch("PRAGMA synchronous=FULL;"))?;
+
+        let tx = db_err!(
+            guard
+                .0
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        )?;
+        let json: Option<String> = db_err!(
+            tx.query_row(
+                "SELECT json FROM box_state WHERE id = ?1",
+                params![box_id],
+                |row| row.get(0),
+            )
+            .optional()
+        )?;
+        let Some(json) = json else {
+            return Err(BoxliteError::NotFound(box_id.to_string()));
+        };
+        let mut state: BoxState = serde_json::from_str(&json)
+            .map_err(|e| BoxliteError::Database(format!("Failed to deserialize state: {e}")))?;
+
+        if !state.pending_memory_restore || state.status.is_active() || state.pid.is_some() {
+            return Err(BoxliteError::InvalidState(
+                "memory restore already consumed".into(),
+            ));
+        }
+
+        state.pending_memory_restore = false;
+        state.pending_memory_restore_guest_rootfs = None;
+        state.set_pid(Some(shim_pid));
+        state.started_at = None;
+        state.rootfs_initialized = Some(true);
+
+        Self::write_state(&tx, box_id, &state, &Self::state_json(&state)?, None)?;
+        db_err!(tx.commit())?;
+        Ok(state)
+    }
+
     /// Write the lifecycle state, keeping what the row holds besides it: the
     /// runtime overrides, and the directory mounts unless `mounts` replaces
     /// them. A handle that read an older state cannot replace them with its
@@ -239,6 +310,9 @@ impl BoxStore {
                       ELSE json_set(?3, '$.outbound_control', json -> '$.outbound_control') END, \
                  '$.outbound_policy', json_extract(json, '$.outbound_policy'), \
                  '$.disk_size_gb', json_extract(json, '$.disk_size_gb'), \
+                 '$.memory_mib', json_extract(json, '$.memory_mib'), \
+                 '$.memory_resize', json_extract(json, '$.memory_resize'), \
+                 '$.cpu_allocation', json_extract(json, '$.cpu_allocation'), \
                  '$.mounts', coalesce(json(?5), json(coalesce(json_extract(json, '$.mounts'), '{}')))) \
              WHERE id = ?4",
             params![state.status.as_str(), state.pid, json, box_id, mounts],
@@ -249,6 +323,255 @@ impl BoxStore {
             return Err(BoxliteError::NotFound(box_id.to_string()));
         }
 
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn memory_resize_startup_connection(&self) -> rusqlite::Result<Connection> {
+        let conn = self.db.open_separate(
+            OpenFlags::SQLITE_OPEN_READ_WRITE,
+            Duration::from_millis(500),
+        )?;
+        conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
+        Ok(conn)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn parse_memory_resize(
+        body: Option<String>,
+    ) -> BoxliteResult<Option<crate::litebox::state::MemoryResizeState>> {
+        body.map(|json| {
+            serde_json::from_str(&json).map_err(|error| BoxliteError::Database(error.to_string()))
+        })
+        .transpose()
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn memory_resize(
+        &self,
+        box_id: &str,
+    ) -> BoxliteResult<Option<crate::litebox::state::MemoryResizeState>> {
+        let body: Option<String> = self.db.try_operation(|conn| {
+            conn.query_row(
+                "SELECT json_extract(json, '$.memory_resize') FROM box_state WHERE id = ?1",
+                [box_id],
+                |row| row.get(0),
+            )
+        })?;
+        Self::parse_memory_resize(body)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn memory_resize_for_startup(
+        &self,
+        box_id: &str,
+    ) -> BoxliteResult<Option<crate::litebox::state::MemoryResizeState>> {
+        let conn = db_err!(self.memory_resize_startup_connection())?;
+        let body: Option<String> = db_err!(conn.query_row(
+            "SELECT json_extract(json, '$.memory_resize') FROM box_state WHERE id = ?1",
+            [box_id],
+            |row| row.get(0),
+        ))?;
+        Self::parse_memory_resize(body)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn update_cpu_resize(
+        &self,
+        box_id: &str,
+        pid: u32,
+        allocation: crate::runtime::cpu_count::CpuCount,
+    ) -> BoxliteResult<()> {
+        let changed = self.db.try_operation(|conn| {
+            conn.execute(
+                "UPDATE box_state SET json=json_set(json,'$.cpu_allocation',?1)
+                 WHERE id=?2 AND pid=?3 AND status='running'",
+                params![allocation.cores(), box_id, pid],
+            )
+        })?;
+        if changed == 0 {
+            return Err(BoxliteError::InvalidState("CPU resize run changed".into()));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn update_cpu_resize_offline(
+        &self,
+        box_id: &str,
+        allocation: crate::runtime::cpu_count::CpuCount,
+    ) -> BoxliteResult<()> {
+        let changed = self.db.try_operation(|conn| {
+            conn.execute(
+                "UPDATE box_state SET json=json_set(json,'$.cpu_allocation',?1)
+                 WHERE id=?2 AND status IN ('configured', 'stopped')",
+                params![allocation.cores(), box_id],
+            )
+        })?;
+        if changed == 0 {
+            return Err(BoxliteError::InvalidState(
+                "CPU offline resize requires a configured or stopped box".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn update_memory_resize_offline(
+        &self,
+        box_id: &str,
+        memory_mib: u32,
+    ) -> BoxliteResult<()> {
+        let changed = self.db.try_operation(|conn| {
+            conn.execute(
+                "UPDATE box_state SET json=json_set(json_remove(json,'$.memory_resize'),'$.memory_mib',?1)
+                 WHERE id=?2 AND status IN ('configured', 'stopped')",
+                params![memory_mib, box_id],
+            )
+        })?;
+        if changed == 0 {
+            return Err(BoxliteError::InvalidState(
+                "memory offline resize requires a configured or stopped box".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn update_memory_resize(
+        &self,
+        box_id: &str,
+        state: crate::litebox::state::MemoryResizeState,
+    ) -> BoxliteResult<()> {
+        let body = serde_json::to_string(&state)
+            .map_err(|error| BoxliteError::Database(error.to_string()))?;
+        let changed = self.db.try_operation(|conn| {
+            conn.execute(
+                "UPDATE box_state SET json = json_set(json, '$.memory_resize', json(?1)) WHERE id = ?2",
+                params![body, box_id],
+            )
+        })?;
+        if changed == 0 {
+            return Err(BoxliteError::NotFound(box_id.into()));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn update_memory_resize_for_startup(
+        &self,
+        box_id: &str,
+        state: crate::litebox::state::MemoryResizeState,
+    ) -> BoxliteResult<()> {
+        let body = serde_json::to_string(&state)
+            .map_err(|error| BoxliteError::Database(error.to_string()))?;
+        let conn = db_err!(self.memory_resize_startup_connection())?;
+        let changed = db_err!(conn.execute(
+            "UPDATE box_state SET json = json_set(json, '$.memory_resize', json(?1)) WHERE id = ?2",
+            params![body, box_id],
+        ))?;
+        if changed == 0 {
+            return Err(BoxliteError::NotFound(box_id.into()));
+        }
+        Ok(())
+    }
+
+    /// Mark a box's container rootfs disk as initialized without touching
+    /// lifecycle columns (`status`, `pid`) or unrelated state fields.
+    ///
+    /// When `resolved_image` is `Some`, persists it in the same atomic SQL
+    /// update so a crash after disk publish cannot leave an initialized disk
+    /// without its matching image digest.
+    pub fn mark_rootfs_initialized(
+        &self,
+        box_id: &str,
+        resolved_image: Option<&crate::images::ResolvedImage>,
+    ) -> BoxliteResult<()> {
+        let changed = match resolved_image {
+            Some(img) => {
+                let image_json = serde_json::to_string(img).map_err(|e| {
+                    BoxliteError::Database(format!("Failed to serialize resolved_image: {e}"))
+                })?;
+                db_err!(self.db.conn().execute(
+                    "UPDATE box_state SET json = json_set(json, '$.rootfs_initialized', json('true'), '$.resolved_image', json(?1)) WHERE id = ?2",
+                    params![image_json, box_id],
+                ))?
+            }
+            None => db_err!(self.db.conn().execute(
+                "UPDATE box_state SET json = json_set(json, '$.rootfs_initialized', json('true')) WHERE id = ?1",
+                params![box_id],
+            ))?,
+        };
+        if changed == 0 {
+            return Err(BoxliteError::NotFound(box_id.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Atomically persist or clear the active container ID override in box state
+    /// without modifying lifecycle columns (`status`, `pid`) or unrelated fields.
+    pub fn set_container_id(
+        &self,
+        box_id: &str,
+        container_id: Option<&crate::runtime::types::ContainerID>,
+    ) -> BoxliteResult<()> {
+        let changed = match container_id {
+            Some(cid) => db_err!(self.db.conn().execute(
+                "UPDATE box_state SET json = json_set(json, '$.container_id', ?1) WHERE id = ?2",
+                params![cid.as_str(), box_id],
+            ))?,
+            None => db_err!(self.db.conn().execute(
+                "UPDATE box_state SET json = json_set(json, '$.container_id', json('null')) WHERE id = ?1",
+                params![box_id],
+            ))?,
+        };
+        if changed == 0 {
+            return Err(BoxliteError::NotFound(box_id.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Atomically record app-snapshot restore launch metadata (`container_id`,
+    /// `rootfs_initialized = true`, and `resolved_image` when present) before
+    /// launching the detached restore shim.
+    pub fn record_app_restore_launch(
+        &self,
+        box_id: &str,
+        container_id: &crate::runtime::types::ContainerID,
+        resolved_image: Option<&crate::images::ResolvedImage>,
+    ) -> BoxliteResult<()> {
+        let changed = match resolved_image {
+            Some(img) => {
+                let image_json = serde_json::to_string(img).map_err(|e| {
+                    BoxliteError::Database(format!("Failed to serialize resolved_image: {e}"))
+                })?;
+                db_err!(self.db.conn().execute(
+                    "UPDATE box_state SET json = json_set(json, '$.container_id', ?1, '$.rootfs_initialized', json('true'), '$.resolved_image', json(?2), '$.pending_app_restore', json('true')) WHERE id = ?3",
+                    params![container_id.as_str(), image_json, box_id],
+                ))?
+            }
+            None => db_err!(self.db.conn().execute(
+                "UPDATE box_state SET json = json_set(json, '$.container_id', ?1, '$.rootfs_initialized', json('true'), '$.pending_app_restore', json('true')) WHERE id = ?2",
+                params![container_id.as_str(), box_id],
+            ))?,
+        };
+        if changed == 0 {
+            return Err(BoxliteError::NotFound(box_id.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Atomically reset app-snapshot restore launch metadata (`container_id`,
+    /// `rootfs_initialized`, and `resolved_image`) after confirmed stop and
+    /// disk removal ahead of cold-boot fallback.
+    pub fn clear_app_restore_launch(&self, box_id: &str) -> BoxliteResult<()> {
+        let changed = db_err!(self.db.conn().execute(
+            "UPDATE box_state SET json = json_set(json, '$.container_id', json('null'), '$.rootfs_initialized', json('false'), '$.resolved_image', json('null'), '$.pending_app_restore', json('false')) WHERE id = ?1",
+            params![box_id],
+        ))?;
+        if changed == 0 {
+            return Err(BoxliteError::NotFound(box_id.to_string()));
+        }
         Ok(())
     }
 
@@ -276,24 +599,31 @@ impl BoxStore {
     /// Uses a transaction to ensure both inserts succeed or neither does.
     /// Follows Podman pattern of explicit transactions for multi-statement operations.
     pub fn save(&self, config: &BoxConfig, state: &BoxState) -> BoxliteResult<()> {
-        self.save_impl(config, state, None)
+        self.save_with_origin(config, state, None)
     }
 
-    pub(crate) fn save_clone(
+    #[cfg(any(test, feature = "runner-internal"))]
+    pub(crate) fn matches_restore(&self, id: &BoxID, key: &str) -> BoxliteResult<bool> {
+        if key.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.db.conn();
+        Ok(db_err!(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM box_config WHERE id = ?1 AND json_extract(json, '$.restore_key') = ?2)",
+            params![id, key],
+            |row| row.get(0),
+        ))?)
+    }
+
+    pub(crate) fn save_with_origin(
         &self,
         config: &BoxConfig,
         state: &BoxState,
-        base_disk_id: &BaseDiskID,
+        origin: Option<BoxOrigin<'_>>,
     ) -> BoxliteResult<()> {
-        self.save_impl(config, state, Some(base_disk_id))
-    }
-
-    fn save_impl(
-        &self,
-        config: &BoxConfig,
-        state: &BoxState,
-        base_disk_id: Option<&BaseDiskID>,
-    ) -> BoxliteResult<()> {
+        if matches!(origin, Some(BoxOrigin::Restore(""))) {
+            return Err(BoxliteError::InvalidArgument("empty restore key".into()));
+        }
         #[cfg(test)]
         tests::before_json("encode config");
         let config_json = serde_json::to_string(config)
@@ -303,14 +633,18 @@ impl BoxStore {
         let mut conn = self.db.conn();
         let tx = db_err!(conn.transaction())?;
 
-        // Insert config (name has UNIQUE constraint, will fail on duplicate)
+        // Keep provenance outside BoxOptions and archive serialization.
+        let restore_key = match origin {
+            Some(BoxOrigin::Restore(key)) => Some(key),
+            _ => None,
+        };
         db_err!(tx.execute(
-            "INSERT INTO box_config (id, name, created_at, json) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO box_config (id, name, created_at, json) VALUES (?1, ?2, ?3, CASE WHEN ?5 IS NULL THEN ?4 ELSE json_set(?4, '$.restore_key', ?5) END)",
             params![
                 config.id,
                 config.name.as_deref(),
                 config.created_at.timestamp(),
-                config_json
+                config_json, restore_key
             ],
         ))?;
 
@@ -321,7 +655,7 @@ impl BoxStore {
         ))?;
 
         // A clone and its backing-disk dependency become visible together.
-        if let Some(base_disk_id) = base_disk_id {
+        if let Some(BoxOrigin::Clone(base_disk_id)) = origin {
             db_err!(tx.execute(
                 "INSERT INTO base_disk_ref (base_disk_id, box_id) VALUES (?1, ?2)",
                 params![base_disk_id, config.id],
@@ -1075,6 +1409,48 @@ mod tests {
     }
 
     #[test]
+    fn restore_key_must_not_be_empty() {
+        let (store, _dir) = create_test_db();
+        let config = create_test_config(TEST_ID_1);
+        let result = store.save_with_origin(
+            &config,
+            &BoxState::new(),
+            Some(super::BoxOrigin::Restore("")),
+        );
+        assert!(!store.matches_restore(&config.id, "").unwrap());
+        assert!(matches!(result, Err(BoxliteError::InvalidArgument(_))));
+        assert!(store.load_config(TEST_ID_1).unwrap().is_none());
+    }
+
+    #[test]
+    fn restore_key_commits_with_native_state() {
+        let (store, _dir) = create_test_db();
+        let config = create_test_config(TEST_ID_1);
+        let state = BoxState::new();
+        let origin = Some(super::BoxOrigin::Restore("target/1/op"));
+        store
+            .db
+            .conn()
+            .execute_batch(
+                "CREATE TEMP TRIGGER interrupt BEFORE INSERT ON box_state
+             BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+            )
+            .unwrap();
+        assert!(store.save_with_origin(&config, &state, origin).is_err());
+        assert!(store.load_config(TEST_ID_1).unwrap().is_none());
+        assert!(!store.matches_restore(&config.id, "target/1/op").unwrap());
+        store
+            .db
+            .conn()
+            .execute_batch("DROP TRIGGER interrupt")
+            .unwrap();
+        store.save_with_origin(&config, &state, origin).unwrap();
+        assert!(store.matches_restore(&config.id, "target/1/op").unwrap());
+        assert!(!store.matches_restore(&config.id, "other/1/op").unwrap());
+        assert!(!store.matches_restore(&config.id, "target/2/op").unwrap());
+    }
+
+    #[test]
     fn test_save_and_load_config() {
         let (store, _dir) = create_test_db();
         let config = create_test_config(TEST_ID_1);
@@ -1654,5 +2030,292 @@ mod tests {
             "legacy-box",
             "01HJK",
         );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn memory_resize_round_trips_preserves_across_state_updates_and_rejects_missing_or_corrupt() {
+        let (store, _dir) = create_test_db();
+        let config = create_test_config(TEST_ID_1);
+        let mut state = BoxState::new();
+        store.save(&config, &state).unwrap();
+
+        assert!(store.memory_resize(TEST_ID_1).unwrap().is_none());
+
+        let resize_state = crate::litebox::state::MemoryResizeState {
+            shim: crate::util::PidRecord {
+                pid: 4242,
+                start_time: Some(99),
+            },
+            baseline_bytes: 500 << 20,
+            completed_mib: 768,
+            pending_mib: Some(1024),
+        };
+        let assert_matches = |loaded: crate::litebox::state::MemoryResizeState| {
+            assert_eq!(loaded.shim, resize_state.shim);
+            assert_eq!(loaded.baseline_bytes, resize_state.baseline_bytes);
+            assert_eq!(loaded.completed_mib, resize_state.completed_mib);
+            assert_eq!(loaded.pending_mib, resize_state.pending_mib);
+        };
+        store.update_memory_resize(TEST_ID_1, resize_state).unwrap();
+        assert_matches(store.memory_resize(TEST_ID_1).unwrap().unwrap());
+
+        state.set_status(BoxStatus::Running);
+        store.update_state(TEST_ID_1, &state).unwrap();
+        assert_matches(store.memory_resize(TEST_ID_1).unwrap().unwrap());
+
+        assert!(matches!(
+            store.update_memory_resize("missing-box", resize_state),
+            Err(BoxliteError::NotFound(_))
+        ));
+
+        store
+            .db
+            .conn()
+            .execute(
+                "UPDATE box_state SET json = json_set(json, '$.memory_resize', json('{\"bad\":1}')) WHERE id = ?1",
+                [TEST_ID_1],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.memory_resize(TEST_ID_1),
+            Err(BoxliteError::Database(_))
+        ));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn memory_resize_startup_uses_separate_connection_while_shared_conn_is_held() {
+        let (store, _dir) = create_test_db();
+        let config = create_test_config(TEST_ID_1);
+        let state = BoxState::new();
+        store.save(&config, &state).unwrap();
+
+        let resize_state = crate::litebox::state::MemoryResizeState {
+            shim: crate::util::PidRecord {
+                pid: 5151,
+                start_time: Some(77),
+            },
+            baseline_bytes: 500 << 20,
+            completed_mib: 1024,
+            pending_mib: None,
+        };
+
+        // Hold the shared in-process connection mutex (simulating a concurrent list_info()).
+        let _held = store.db.conn();
+
+        // Online resize paths still fail fast when the shared connection is busy.
+        assert!(matches!(
+            store.memory_resize(TEST_ID_1),
+            Err(BoxliteError::Database(ref msg)) if msg.contains("busy")
+        ));
+        assert!(matches!(
+            store.update_memory_resize(TEST_ID_1, resize_state),
+            Err(BoxliteError::Database(ref msg)) if msg.contains("busy")
+        ));
+
+        // Startup paths bypass the shared mutex via a separate connection and succeed.
+        assert!(
+            store
+                .memory_resize_for_startup(TEST_ID_1)
+                .unwrap()
+                .is_none()
+        );
+        store
+            .update_memory_resize_for_startup(TEST_ID_1, resize_state)
+            .unwrap();
+        let loaded = store.memory_resize_for_startup(TEST_ID_1).unwrap().unwrap();
+        assert_eq!(loaded.shim, resize_state.shim);
+        assert_eq!(loaded.baseline_bytes, resize_state.baseline_bytes);
+        assert_eq!(loaded.completed_mib, resize_state.completed_mib);
+        assert_eq!(loaded.pending_mib, resize_state.pending_mib);
+
+        assert!(matches!(
+            store.update_memory_resize_for_startup("missing-box", resize_state),
+            Err(BoxliteError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn test_consume_memory_restore_latch_and_pragma_restore() {
+        let (store, _dir) = create_test_db();
+        let sync_mode = || -> i64 {
+            store
+                .db
+                .conn()
+                .query_row("PRAGMA synchronous;", [], |row| row.get(0))
+                .unwrap()
+        };
+
+        // Missing box returns NotFound and restores synchronous=NORMAL (1).
+        assert!(matches!(
+            store.consume_memory_restore("missing", 42),
+            Err(BoxliteError::NotFound(_))
+        ));
+        assert_eq!(sync_mode(), 1);
+
+        // First consume succeeds and keeps Configured status unchanged.
+        let config = create_test_config(TEST_ID_1);
+        let mut state = BoxState::new();
+        state.status = BoxStatus::Configured;
+        state.pending_memory_restore = true;
+        state.started_at = Some(chrono::Utc::now());
+        store.save(&config, &state).unwrap();
+
+        let consumed = store
+            .consume_memory_restore(config.id.as_str(), 777)
+            .unwrap();
+        assert_eq!(sync_mode(), 1);
+        assert_eq!(consumed.status, BoxStatus::Configured);
+        assert!(!consumed.pending_memory_restore);
+        assert_eq!(consumed.pid, Some(777));
+        assert_eq!(consumed.started_at, None);
+        assert_eq!(consumed.rootfs_initialized, Some(true));
+
+        let persisted = store.load_state(config.id.as_str()).unwrap().unwrap();
+        assert_eq!(persisted.status, BoxStatus::Configured);
+        assert!(!persisted.pending_memory_restore);
+        assert_eq!(persisted.pid, Some(777));
+        assert_eq!(persisted.started_at, None);
+        assert_eq!(persisted.rootfs_initialized, Some(true));
+
+        // Second consume is rejected.
+        let err = store
+            .consume_memory_restore(config.id.as_str(), 888)
+            .unwrap_err();
+        assert!(matches!(err, BoxliteError::InvalidState(_)), "{err:?}");
+        assert!(err.to_string().contains("memory restore already consumed"));
+        assert_eq!(sync_mode(), 1);
+
+        // Non-pending box is rejected.
+        let config2 = create_test_config(TEST_ID_2);
+        let state2 = BoxState::new();
+        store.save(&config2, &state2).unwrap();
+        let err = store
+            .consume_memory_restore(config2.id.as_str(), 999)
+            .unwrap_err();
+        assert!(matches!(err, BoxliteError::InvalidState(_)), "{err:?}");
+        assert_eq!(sync_mode(), 1);
+
+        // Active status or pre-existing PID is rejected even if pending is true.
+        for (status, pid) in [
+            (BoxStatus::Running, None),
+            (BoxStatus::Paused, None),
+            (BoxStatus::Configured, Some(123)),
+            (BoxStatus::Failed, Some(456)),
+        ] {
+            let mut bad = BoxState::new();
+            bad.status = status;
+            bad.pending_memory_restore = true;
+            bad.pid = pid;
+            store.update_state(config2.id.as_str(), &bad).unwrap();
+            let err = store
+                .consume_memory_restore(config2.id.as_str(), 1000)
+                .unwrap_err();
+            assert!(
+                matches!(err, BoxliteError::InvalidState(_)),
+                "status={status:?} pid={pid:?} err={err:?}"
+            );
+            assert_eq!(sync_mode(), 1);
+        }
+
+        // Failed + pending=true + pid=None is allowed and keeps Failed status.
+        let mut retry = BoxState::new();
+        retry.status = BoxStatus::Failed;
+        retry.pending_memory_restore = true;
+        store.update_state(config2.id.as_str(), &retry).unwrap();
+        let retried = store
+            .consume_memory_restore(config2.id.as_str(), 1001)
+            .unwrap();
+        assert_eq!(retried.status, BoxStatus::Failed);
+        assert!(!retried.pending_memory_restore);
+        assert_eq!(retried.pid, Some(1001));
+        assert_eq!(retried.rootfs_initialized, Some(true));
+        assert_eq!(sync_mode(), 1);
+    }
+
+    #[test]
+    fn test_mark_rootfs_initialized_preserves_concurrent_lifecycle_columns() {
+        let (store, _dir) = create_test_db();
+        let config = create_test_config(TEST_ID_1);
+        let mut state = BoxState::new();
+        assert_eq!(state.rootfs_initialized, Some(false));
+        assert_eq!(state.resolved_image, None);
+        store.save(&config, &state).unwrap();
+
+        // Missing box returns NotFound.
+        assert!(matches!(
+            store.mark_rootfs_initialized("missing", None),
+            Err(BoxliteError::NotFound(_))
+        ));
+
+        // Simulate CleanupGuard concurrently writing Failed + pid=None + error_reason.
+        state.mark_failed("concurrent init failure");
+        state.set_pid(None);
+        store.update_state(config.id.as_str(), &state).unwrap();
+
+        let img = crate::images::ResolvedImage {
+            manifest_digest:
+                "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    .to_string(),
+            total_layer_size: 4096,
+        };
+        store
+            .mark_rootfs_initialized(config.id.as_str(), Some(&img))
+            .unwrap();
+
+        let loaded = store.load_state(config.id.as_str()).unwrap().unwrap();
+        assert_eq!(loaded.status, BoxStatus::Failed);
+        assert_eq!(loaded.pid, None);
+        assert_eq!(
+            loaded.error_reason.as_deref(),
+            Some("concurrent init failure")
+        );
+        assert_eq!(loaded.rootfs_initialized, Some(true));
+        assert_eq!(loaded.resolved_image, Some(img.clone()));
+
+        // Calling with None preserves existing resolved_image and lifecycle columns.
+        store
+            .mark_rootfs_initialized(config.id.as_str(), None)
+            .unwrap();
+        let loaded_again = store.load_state(config.id.as_str()).unwrap().unwrap();
+        assert_eq!(loaded_again.status, BoxStatus::Failed);
+        assert_eq!(loaded_again.pid, None);
+        assert_eq!(loaded_again.rootfs_initialized, Some(true));
+        assert_eq!(loaded_again.resolved_image, Some(img));
+
+        // Verify SQLite status/pid columns directly remained untouched.
+        let (col_status, col_pid): (String, Option<u32>) = store
+            .db
+            .conn()
+            .query_row(
+                "SELECT status, pid FROM box_state WHERE id = ?1",
+                params![config.id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(col_status, BoxStatus::Failed.as_str());
+        assert_eq!(col_pid, None);
+
+        // Also ensure a non-null pid column is not cleared.
+        let config2 = create_test_config(TEST_ID_2);
+        let mut running = BoxState::new();
+        running.set_status(BoxStatus::Running);
+        running.set_pid(Some(4242));
+        store.save(&config2, &running).unwrap();
+        store
+            .mark_rootfs_initialized(config2.id.as_str(), None)
+            .unwrap();
+        let (col_status2, col_pid2): (String, Option<u32>) = store
+            .db
+            .conn()
+            .query_row(
+                "SELECT status, pid FROM box_state WHERE id = ?1",
+                params![config2.id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(col_status2, BoxStatus::Running.as_str());
+        assert_eq!(col_pid2, Some(4242));
     }
 }
