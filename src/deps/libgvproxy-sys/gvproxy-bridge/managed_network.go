@@ -53,12 +53,12 @@ func (p *outboundPolicyController) installManagedNetwork(ctx context.Context, wo
 				}
 				return snapshot.dialer.dialTarget(ctx, "udp", target)
 			}
-			return newManagedUDP(ctx, p.stack, nat, &natLock, connect, maxProxyDatagram)
+			return newManagedUDP(ctx, p.stack, nat, &natLock, connect, maxProxyDatagram, p.connCtrl)
 		}
 		direct := func(ctx context.Context, target egressTarget) (net.Conn, error) {
 			return snapshot.dialer.dialTarget(ctx, "udp", target)
 		}
-		return newManagedUDP(ctx, p.stack, nat, &natLock, direct, 0)
+		return newManagedUDP(ctx, p.stack, nat, &natLock, direct, 0, p.connCtrl)
 	}
 	p.managedContext = ctx
 	snapshot := *p.active.Load()

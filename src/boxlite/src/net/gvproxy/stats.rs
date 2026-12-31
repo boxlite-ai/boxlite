@@ -78,6 +78,22 @@ pub struct ShaperStats {
 
     #[serde(rename = "RxDeliveredBytes")]
     pub rx_delivered_bytes: u64,
+
+    /// Phase 2 observability-only active TCP connection count (`None` on Phase 1 shims).
+    #[serde(rename = "ActiveTcpConnections", default)]
+    pub active_tcp_connections: Option<u64>,
+
+    /// Phase 2 observability-only active UDP flow count (`None` on Phase 1 shims).
+    #[serde(rename = "ActiveUdpFlows", default)]
+    pub active_udp_flows: Option<u64>,
+
+    /// Phase 2 connections/flows rejected by the active cap (`None` on Phase 1 shims).
+    #[serde(rename = "ConnRejectedActive", default)]
+    pub conn_rejected_active: Option<u64>,
+
+    /// Phase 2 connections/flows rejected by the CPS bucket (`None` on Phase 1 shims).
+    #[serde(rename = "ConnRejectedCps", default)]
+    pub conn_rejected_cps: Option<u64>,
 }
 
 /// TCP layer statistics.
@@ -175,7 +191,11 @@ mod tests {
                 "RxThrottledNs": 12500000,
                 "RxDroppedFrames": 2,
                 "RxDroppedBytes": 3000,
-                "RxDeliveredBytes": 99000
+                "RxDeliveredBytes": 99000,
+                "ActiveTcpConnections": 5,
+                "ActiveUdpFlows": 3,
+                "ConnRejectedActive": 11,
+                "ConnRejectedCps": 13
             }
         }"#;
 
@@ -190,12 +210,16 @@ mod tests {
                 rx_dropped_frames: 2,
                 rx_dropped_bytes: 3_000,
                 rx_delivered_bytes: 99_000,
+                active_tcp_connections: Some(5),
+                active_udp_flows: Some(3),
+                conn_rejected_active: Some(11),
+                conn_rejected_cps: Some(13),
             })
         );
     }
 
     #[test]
-    fn test_deserialize_network_stats_with_zero_shaper() {
+    fn test_deserialize_network_stats_with_phase1_shaper_leaves_phase2_none() {
         let json = r#"{
             "BytesSent": 0,
             "BytesReceived": 0,

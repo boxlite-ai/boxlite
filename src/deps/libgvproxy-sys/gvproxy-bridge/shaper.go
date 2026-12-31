@@ -68,11 +68,15 @@ type TokenBucketConfig struct {
 	OneTimeBurst int64 `json:"one_time_burst,omitempty"`
 }
 
-// RateLimitConfig carries one bucket per direction. A nil or zero-Size
-// direction is unlimited, matching Firecracker, Kata and Cloud Hypervisor.
+// RateLimitConfig carries per-direction bandwidth token buckets plus Box-level
+// connection admission limits. A nil or zero-valued field means unlimited,
+// matching Firecracker, Kata and Cloud Hypervisor.
 type RateLimitConfig struct {
-	RX *TokenBucketConfig `json:"rx,omitempty"`
-	TX *TokenBucketConfig `json:"tx,omitempty"`
+	RX                   *TokenBucketConfig `json:"rx,omitempty"`
+	TX                   *TokenBucketConfig `json:"tx,omitempty"`
+	MaxActiveConnections int64              `json:"max_active_connections,omitempty"`
+	MaxNewCPS            int64              `json:"max_new_cps,omitempty"`
+	CPSBurst             int64              `json:"cps_burst,omitempty"`
 }
 
 func (t *TokenBucketConfig) unlimited() bool { return t == nil || t.Size == 0 }
@@ -128,9 +132,36 @@ func (c *RateLimitConfig) Validate() error {
 	if err := c.RX.validate("rx"); err != nil {
 		return err
 	}
-	return c.TX.validate("tx")
+	if err := c.TX.validate("tx"); err != nil {
+		return err
+	}
+	if c.MaxActiveConnections < 0 {
+		return fmt.Errorf("rate_limit.max_active_connections must not be negative (got %d)", c.MaxActiveConnections)
+	}
+	if c.MaxActiveConnections > maxOneTimeBurstBytes {
+		return fmt.Errorf("rate_limit.max_active_connections must be at most %d (got %d)", maxOneTimeBurstBytes, c.MaxActiveConnections)
+	}
+	if c.MaxNewCPS < 0 {
+		return fmt.Errorf("rate_limit.max_new_cps must not be negative (got %d)", c.MaxNewCPS)
+	}
+	if c.MaxNewCPS > maxOneTimeBurstBytes {
+		return fmt.Errorf("rate_limit.max_new_cps must be at most %d (got %d)", maxOneTimeBurstBytes, c.MaxNewCPS)
+	}
+	if c.CPSBurst < 0 {
+		return fmt.Errorf("rate_limit.cps_burst must not be negative (got %d)", c.CPSBurst)
+	}
+	if c.CPSBurst > maxOneTimeBurstBytes {
+		return fmt.Errorf("rate_limit.cps_burst must be at most %d (got %d)", maxOneTimeBurstBytes, c.CPSBurst)
+	}
+	if c.CPSBurst > 0 && c.MaxNewCPS == 0 {
+		return fmt.Errorf("rate_limit.cps_burst requires a positive max_new_cps (got %d)", c.CPSBurst)
+	}
+	return nil
 }
 
+// unlimited reports whether guest-link bandwidth shaping is disabled.
+// Connection-level limits (MaxActiveConnections / MaxNewCPS) are enforced in
+// the transport forwarders and do not require wrapping the guest link conn.
 func (c *RateLimitConfig) unlimited() bool {
 	return c == nil || (c.RX.unlimited() && c.TX.unlimited())
 }
@@ -182,25 +213,56 @@ func mulDiv(a, b, d int64) (int64, bool) {
 // maxFrameBytes (65,549) so a maximum-size frame cannot starve; discrete
 // limiters such as CPS buckets pass 1.
 func newTokenBucket(cfg *TokenBucketConfig, minCapacity int64, now func() time.Time) *tokenBucket {
+	return newTokenBucketWithCapacity(cfg.Size, cfg.refillNs(), cfg.Size, cfg.OneTimeBurst, minCapacity, now)
+}
+
+// newTokenBucketWithCapacity constructs a token bucket whose refillable
+// capacity is set independently from its per-period refill rate (for example,
+// a CPS bucket refilling 100 tokens/sec with a 64-token burst ceiling).
+func newTokenBucketWithCapacity(
+	ratePerRefill int64,
+	refillNs int64,
+	capacity int64,
+	oneTimeBurst int64,
+	minCapacity int64,
+	now func() time.Time,
+) *tokenBucket {
 	if now == nil {
 		now = time.Now
 	}
 	if minCapacity < 1 {
 		minCapacity = 1
 	}
-	capacity := cfg.Size
 	if capacity < minCapacity {
 		capacity = minCapacity
 	}
 	return &tokenBucket{
-		bytesPerRefill: cfg.Size,
-		refillNs:       cfg.refillNs(),
+		bytesPerRefill: ratePerRefill,
+		refillNs:       refillNs,
 		capacity:       capacity,
 		tokens:         capacity,
-		oneTimeBurst:   cfg.OneTimeBurst,
+		oneTimeBurst:   oneTimeBurst,
 		lastRefill:     now(),
 		now:            now,
 	}
+}
+
+// tryTake attempts a non-blocking, non-overdraftable deduction of n tokens.
+// After refilling from the clock, if fewer than n tokens are available it
+// returns false without subtracting into debt.
+func (b *tokenBucket) tryTake(n int64) bool {
+	if n <= 0 {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	b.refillLocked()
+	if b.tokens < n {
+		return false
+	}
+	b.tokens -= n
+	return true
 }
 
 // reserve refills from the clock, charges n bytes (letting the balance go
@@ -380,36 +442,48 @@ func (f *framer) decodeLen() int {
 // (not actual wall-clock sleep duration, which may end earlier on deadline or
 // connection close).
 type shaperStats struct {
-	txThrottledEvents atomic.Int64
-	txThrottledNs     atomic.Int64
-	rxThrottledEvents atomic.Int64
-	rxThrottledNs     atomic.Int64
-	rxDroppedFrames   atomic.Int64
-	rxDroppedBytes    atomic.Int64
-	rxDeliveredBytes  atomic.Int64
+	txThrottledEvents    atomic.Int64
+	txThrottledNs        atomic.Int64
+	rxThrottledEvents    atomic.Int64
+	rxThrottledNs        atomic.Int64
+	rxDroppedFrames      atomic.Int64
+	rxDroppedBytes       atomic.Int64
+	rxDeliveredBytes     atomic.Int64
+	activeTcpConnections atomic.Int64
+	activeUdpFlows       atomic.Int64
+	connRejectedActive   atomic.Int64
+	connRejectedCps      atomic.Int64
 }
 
 // shaperSnapshot is the JSON-serialized form emitted under the "Shaper" key of
 // GET /stats and gvproxy_get_stats.
 type shaperSnapshot struct {
-	TxThrottledEvents int64 `json:"TxThrottledEvents"`
-	TxThrottledNs     int64 `json:"TxThrottledNs"`
-	RxThrottledEvents int64 `json:"RxThrottledEvents"`
-	RxThrottledNs     int64 `json:"RxThrottledNs"`
-	RxDroppedFrames   int64 `json:"RxDroppedFrames"`
-	RxDroppedBytes    int64 `json:"RxDroppedBytes"`
-	RxDeliveredBytes  int64 `json:"RxDeliveredBytes"`
+	TxThrottledEvents    int64 `json:"TxThrottledEvents"`
+	TxThrottledNs        int64 `json:"TxThrottledNs"`
+	RxThrottledEvents    int64 `json:"RxThrottledEvents"`
+	RxThrottledNs        int64 `json:"RxThrottledNs"`
+	RxDroppedFrames      int64 `json:"RxDroppedFrames"`
+	RxDroppedBytes       int64 `json:"RxDroppedBytes"`
+	RxDeliveredBytes     int64 `json:"RxDeliveredBytes"`
+	ActiveTcpConnections int64 `json:"ActiveTcpConnections"`
+	ActiveUdpFlows       int64 `json:"ActiveUdpFlows"`
+	ConnRejectedActive   int64 `json:"ConnRejectedActive"`
+	ConnRejectedCps      int64 `json:"ConnRejectedCps"`
 }
 
 func (s *shaperStats) snapshot() shaperSnapshot {
 	return shaperSnapshot{
-		TxThrottledEvents: s.txThrottledEvents.Load(),
-		TxThrottledNs:     s.txThrottledNs.Load(),
-		RxThrottledEvents: s.rxThrottledEvents.Load(),
-		RxThrottledNs:     s.rxThrottledNs.Load(),
-		RxDroppedFrames:   s.rxDroppedFrames.Load(),
-		RxDroppedBytes:    s.rxDroppedBytes.Load(),
-		RxDeliveredBytes:  s.rxDeliveredBytes.Load(),
+		TxThrottledEvents:    s.txThrottledEvents.Load(),
+		TxThrottledNs:        s.txThrottledNs.Load(),
+		RxThrottledEvents:    s.rxThrottledEvents.Load(),
+		RxThrottledNs:        s.rxThrottledNs.Load(),
+		RxDroppedFrames:      s.rxDroppedFrames.Load(),
+		RxDroppedBytes:       s.rxDroppedBytes.Load(),
+		RxDeliveredBytes:     s.rxDeliveredBytes.Load(),
+		ActiveTcpConnections: s.activeTcpConnections.Load(),
+		ActiveUdpFlows:       s.activeUdpFlows.Load(),
+		ConnRejectedActive:   s.connRejectedActive.Load(),
+		ConnRejectedCps:      s.connRejectedCps.Load(),
 	}
 }
 

@@ -187,7 +187,7 @@ func acquireDialSlot(dialSem chan struct{}, dstIP any, dstPort uint16, hostname 
 
 func TCPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 	natLock *sync.Mutex, ec2MetadataAccess bool, snapshot snapshotSource,
-	ca *BoxCA, secretMatcher *SecretHostMatcher) *tcp.Forwarder {
+	ca *BoxCA, secretMatcher *SecretHostMatcher, connCtrl *connController) *tcp.Forwarder {
 
 	dialSem := make(chan struct{}, maxInFlightUpstreamDials)
 
@@ -228,20 +228,28 @@ func TCPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 			r.Complete(true)
 			return
 		}
-		switch decideTCPRoute(destIP, destPort, filter, secretMatcher) {
-		case tcpRouteStandardForward:
-			standardForward(r, dialer.byAddress(target), dialer.setup, dialSem)
-			return
-		case tcpRouteInspect:
-			inspectAndForward(r, target, filter, dialer, ca, secretMatcher, dialSem)
-			return
-		default:
+		route := decideTCPRoute(destIP, destPort, filter, secretMatcher)
+		if route == tcpRouteBlock {
 			// No matching rule: block
 			logrus.WithFields(logrus.Fields{
 				"dst_ip":   destIP,
 				"dst_port": destPort,
 			}).Info("allowNet TCP: blocked (no matching rule)")
 			r.Complete(true) // RST
+			return
+		}
+		releaseConn, ok := connCtrl.admit(connProtoTCP)
+		if !ok {
+			r.Complete(true) // RST
+			return
+		}
+		defer releaseConn()
+
+		switch route {
+		case tcpRouteStandardForward:
+			standardForward(r, dialer.byAddress(target), dialer.setup, dialSem)
+		case tcpRouteInspect:
+			inspectAndForward(r, target, filter, dialer, ca, secretMatcher, dialSem)
 		}
 	})
 }

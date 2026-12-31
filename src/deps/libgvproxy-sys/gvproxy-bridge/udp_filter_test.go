@@ -46,10 +46,12 @@ const (
 // guestTap is the test's end of the virtual link: write frames to inject
 // guest traffic, read frames the gateway sends back.
 type guestTap struct {
-	conn     net.Conn
-	frames   chan []byte
-	services http.Handler
-	policy   *outboundPolicyController
+	conn        net.Conn
+	frames      chan []byte
+	services    http.Handler
+	policy      *outboundPolicyController
+	shaperStats *shaperStats
+	connCtrl    *connController
 }
 
 // startNetwork builds the same virtual network gvproxy_create builds
@@ -85,6 +87,7 @@ type networkSeams struct {
 	resolve       resolveFunc
 	dial          dialFunc
 	connect       connectFunc
+	now           func() time.Time
 }
 
 func refuseResolve(_ context.Context, host string) ([]net.IP, error) {
@@ -123,26 +126,29 @@ func startNetworkWithSeams(t *testing.T, cfg GvproxyConfig, seams networkSeams) 
 	// still sees 198.51.100.9.
 	tapConfig.NAT[unlistedIP] = "127.0.0.1"
 
-	vn, transport, err := openNetwork(t.Context(), cfg, tapConfig, egressTransport{resolve: seams.resolve, dial: seams.dial, connect: seams.connect})
+	stats := new(shaperStats)
+	connCtrl := newConnController(cfg.RateLimit, stats, seams.now)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	vn, transport, err := openNetwork(ctx, cfg, tapConfig, egressTransport{resolve: seams.resolve, dial: seams.dial, connect: seams.connect})
 	if err != nil {
 		t.Fatalf("virtualnetwork.New: %v", err)
 	}
 	transport.link.guard.localProbe = func(context.Context) error { return nil }
-	policy, err := newOutboundPolicyController(vn, tapConfig, cfg.GuestIP, seams.ca, seams.secretMatcher, outboundPolicy{Mode: "enabled", AllowNet: cfg.AllowNet, DenyNet: cfg.DenyNet}, transport)
+	policy, err := newOutboundPolicyController(ctx, vn, tapConfig, cfg.GuestIP, seams.ca, seams.secretMatcher, outboundPolicy{Mode: "enabled", AllowNet: cfg.AllowNet, DenyNet: cfg.DenyNet}, transport, connCtrl)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	guestSide, stackSide := net.Pipe()
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
 	if seams.beforeAttach != nil {
 		seams.beforeAttach(ctx, policy)
 	}
 	accepted := make(chan struct{})
 	link := stackSide
 	if seams.wrapGuestLink == nil {
-		link = wrapConn(stackSide, 4, cfg.RateLimit)
+		link = wrapConnWithStats(stackSide, 4, cfg.RateLimit, stats)
 	} else {
 		link = seams.wrapGuestLink(stackSide)
 	}
@@ -166,7 +172,14 @@ func startNetworkWithSeams(t *testing.T, cfg GvproxyConfig, seams networkSeams) 
 		policy.stack.Wait()
 	})
 
-	tap := &guestTap{conn: guestSide, frames: make(chan []byte, 64), policy: policy, services: vn.ServicesMux()}
+	tap := &guestTap{
+		conn:        guestSide,
+		frames:      make(chan []byte, 64),
+		policy:      policy,
+		services:    controlMux(vn.ServicesMux(), vn.DialContextTCP, stats),
+		shaperStats: stats,
+		connCtrl:    connCtrl,
+	}
 	// Drain the gateway→guest direction: the switch writes ARP requests and
 	// replies synchronously over net.Pipe and would block without a reader.
 	go tap.readLoop()

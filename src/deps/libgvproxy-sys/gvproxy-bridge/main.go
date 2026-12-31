@@ -545,7 +545,8 @@ func startGvproxyOnTransport(config GvproxyConfig, managed *managedNetworkStartu
 			mode = "disabled"
 		}
 		initial := outboundPolicy{Mode: mode, AllowNet: config.AllowNet, DenyNet: config.DenyNet, UDP: config.OutboundUDP}
-		policy, err = newOutboundPolicyController(vn, tapConfig, config.GuestIP, instance.ca, instance.secretMatcher, initial, egress)
+		connCtrl := newConnController(config.RateLimit, &instance.shaperStats, nil)
+		policy, err = newOutboundPolicyController(ctx, vn, tapConfig, config.GuestIP, instance.ca, instance.secretMatcher, initial, egress, connCtrl)
 		if err != nil {
 			initErr <- fmt.Errorf("initialize outbound policy: %w", err)
 			return

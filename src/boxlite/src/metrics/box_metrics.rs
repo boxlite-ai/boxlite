@@ -424,6 +424,10 @@ pub struct NetworkThrottleMetrics {
     pub network_rx_dropped_frames: Option<u64>,
     pub network_rx_dropped_bytes: Option<u64>,
     pub network_rx_delivered_bytes: Option<u64>,
+    pub network_active_tcp_connections: Option<u64>,
+    pub network_active_udp_flows: Option<u64>,
+    pub network_conn_rejected_active: Option<u64>,
+    pub network_conn_rejected_cps: Option<u64>,
 }
 
 impl NetworkThrottleMetrics {
@@ -439,6 +443,10 @@ impl NetworkThrottleMetrics {
             network_rx_dropped_frames: Some(throttle.rx_dropped_frames),
             network_rx_dropped_bytes: Some(throttle.rx_dropped_bytes),
             network_rx_delivered_bytes: Some(throttle.rx_delivered_bytes),
+            network_active_tcp_connections: throttle.active_tcp_connections,
+            network_active_udp_flows: throttle.active_udp_flows,
+            network_conn_rejected_active: throttle.conn_rejected_active,
+            network_conn_rejected_cps: throttle.conn_rejected_cps,
         }
     }
 }

@@ -22,7 +22,7 @@ type managedUDP struct {
 	forwarder  *udp.Forwarder
 }
 
-func newManagedUDP(ctx context.Context, s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mutex, connect connectFunc, payloadLimit int) *managedUDP {
+func newManagedUDP(ctx context.Context, s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mutex, connect connectFunc, payloadLimit int, connCtrl *connController) *managedUDP {
 	ctx, cancel := context.WithCancel(ctx)
 	relay := &managedUDP{
 		ctx: ctx, cancel: cancel, generation: newUDPLinkGeneration(),
@@ -31,9 +31,15 @@ func newManagedUDP(ctx context.Context, s *stack.Stack, nat map[tcpip.Address]tc
 		if !relay.generation.admit() {
 			return
 		}
+		releaseConn, ok := connCtrl.admit(connProtoUDP)
+		if !ok {
+			relay.generation.finish(false)
+			return
+		}
 		var queue waiter.Queue
 		endpoint, err := request.CreateEndpoint(&queue)
 		if err != nil {
+			releaseConn()
 			relay.generation.finish(false)
 			return
 		}
@@ -50,11 +56,12 @@ func newManagedUDP(ctx context.Context, s *stack.Stack, nat map[tcpip.Address]tc
 		guest := gonet.NewUDPConn(&queue, endpoint)
 		if !originalOK || !translatedOK || id.LocalPort == 0 {
 			_ = guest.Close()
+			releaseConn()
 			relay.generation.finish(false)
 			return
 		}
 		target := egressTarget{PolicyIP: original.Unmap(), ConnectionIP: translated.Unmap(), Port: id.LocalPort, Protocol: "udp"}
-		go relay.runFlow(guest, target, connect, payloadLimit)
+		go relay.runFlow(guest, target, connect, payloadLimit, releaseConn)
 	})
 	return relay
 }
@@ -78,8 +85,9 @@ func (r *managedUDP) seal() {
 
 // The ordinary forwarder owns the socket and idle timeout. Route changes
 // cancel its guest endpoint and wait for the last physical guest write.
-func (r *managedUDP) runFlow(guest net.Conn, target egressTarget, connect connectFunc, payloadLimit int) {
+func (r *managedUDP) runFlow(guest net.Conn, target egressTarget, connect connectFunc, payloadLimit int, releaseConn func()) {
 	defer r.generation.finish(false)
+	defer releaseConn()
 	forward := nativeUDPForwarder{ctx: r.ctx}
 	if payloadLimit > 0 {
 		guest = limitedDatagrams{Conn: guest, limit: payloadLimit}

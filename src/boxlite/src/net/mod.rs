@@ -269,6 +269,10 @@ pub struct NetworkThrottleStats {
     pub rx_dropped_frames: u64,
     pub rx_dropped_bytes: u64,
     pub rx_delivered_bytes: u64,
+    pub active_tcp_connections: Option<u64>,
+    pub active_udp_flows: Option<u64>,
+    pub conn_rejected_active: Option<u64>,
+    pub conn_rejected_cps: Option<u64>,
 }
 
 /// Backend-neutral network statistics — bytes moved plus TCP health counters.
