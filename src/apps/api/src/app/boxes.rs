@@ -145,6 +145,8 @@ pub struct Settings {
     pub required_capabilities: Vec<String>,
     pub operation_timeout: Duration,
     pub execution_reserve: Duration,
+    /// Positive delay between capacity confirmation checks.
+    pub capacity_poll_interval: Duration,
     pub rpc: cp_rpc::Config,
     pub links: RunnerLinks,
 }
@@ -160,6 +162,7 @@ impl Default for Settings {
             required_capabilities: Vec::new(),
             operation_timeout: Duration::from_secs(25),
             execution_reserve: Duration::from_secs(5),
+            capacity_poll_interval: Duration::from_millis(25),
             rpc: cp_rpc::Config::default(),
             links: RunnerLinks::Loopback,
         }
@@ -231,6 +234,10 @@ impl Boxes {
             || cfg.required_capabilities.iter().any(String::is_empty)
             || cfg.operation_timeout.as_secs() > 86400
             || cfg.execution_reserve.as_millis() == 0
+            || cfg.capacity_poll_interval.is_zero()
+            || tokio::time::Instant::now()
+                .checked_add(cfg.capacity_poll_interval)
+                .is_none()
             || !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&cfg.rpc.connections)
             || !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&cfg.rpc.pending_items)
         {

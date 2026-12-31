@@ -1218,7 +1218,7 @@ impl ImageStore {
         if let Some(config) = inner.cached_verified_config(manifest_digest, config_digest) {
             return Ok(config);
         }
-        Self::read_verified_config(inner, config_digest).map(Arc::new)
+        Self::read_verified_config(&inner.storage, config_digest).map(Arc::new)
     }
 
     /// Read and digest-verify the image config blob on disk before parsing.
@@ -1227,12 +1227,12 @@ impl ImageStore {
     /// check, or can't be parsed so downstream DiffID verification never
     /// mistakes a corrupt/untrusted config for one that declares no DiffIDs.
     fn read_verified_config(
-        inner: &ImageStoreInner,
+        storage: &ImageStorage,
         config_digest: &str,
     ) -> BoxliteResult<ImageConfiguration> {
         use sha2::{Digest, Sha256};
 
-        let config_path = inner.storage.config_path(config_digest);
+        let config_path = storage.config_path(config_digest);
         let config_bytes = std::fs::read(&config_path).map_err(|e| {
             BoxliteError::Storage(format!(
                 "failed to read image config {} for diff_ids: {}",
@@ -1278,7 +1278,7 @@ impl ImageStore {
         inner: &ImageStoreInner,
         config_digest: &str,
     ) -> BoxliteResult<Vec<String>> {
-        Self::read_verified_config(inner, config_digest)
+        Self::read_verified_config(&inner.storage, config_digest)
             .map(|config| Self::config_diff_ids(&config))
     }
 
@@ -1306,30 +1306,34 @@ impl ImageStore {
             .await?;
         let auth = registry_auth_for(reference.registry(), &self.image_registries);
 
-        // Step 0: Fetch the token first. Left to the manifest request, the
-        // client drops a failed token exchange and asks without one, so a token
-        // service that is down or throttling reads as a 401 on the image. The
-        // token is cached, so the requests below reuse it.
-        client
-            .auth(reference, &auth, oci_client::RegistryOperation::Pull)
-            .instrument(boot_span!("registry.auth"))
-            .await
-            .map_err(|e| RegistryPullError::from_token_exchange(e, &auth))?;
-
-        // Step 1: Pull manifest (no lock needed)
-        let (manifest, manifest_digest_str) = client
+        // Reuse the client's repository-scoped token cache. A 401 may mean a
+        // revoked token or an exchange error the client swallowed. Authenticate
+        // explicitly in that case to recover the error classification, then
+        // retry the manifest once. Other registry answers retain their meaning.
+        let pulled = client
             .pull_manifest(reference, &auth)
             .instrument(boot_span!("registry.get_manifest"))
-            .await
-            .map_err(|e| RegistryPullError::from_registry("manifest", e))?;
+            .await;
+        let (manifest, manifest_digest_str) = match pulled {
+            Err(oci_client::errors::OciDistributionError::UnauthorizedError { .. }) => {
+                client
+                    .auth(reference, &auth, oci_client::RegistryOperation::Pull)
+                    .instrument(boot_span!("registry.auth"))
+                    .await
+                    .map_err(|e| RegistryPullError::from_token_exchange(e, &auth))?;
+                client
+                    .pull_manifest(reference, &auth)
+                    .instrument(boot_span!("registry.get_manifest"))
+                    .await
+                    .map_err(|e| RegistryPullError::from_registry("manifest", e))?
+            }
+            result => result.map_err(|e| RegistryPullError::from_registry("manifest", e))?,
+        };
 
-        // Step 2: Save manifest (quick write lock)
-        {
-            let inner = self.inner.read().await;
-            inner
-                .storage
-                .save_manifest(&manifest, &manifest_digest_str)?;
-        }
+        // Step 2: Publish the complete manifest without holding the index lock.
+        self.storage()
+            .await
+            .save_manifest(&manifest, &manifest_digest_str)?;
 
         // Step 3: Extract image manifest (may pull platform-specific manifest for multi-platform images)
         let mut image_manifest = self
@@ -1349,13 +1353,24 @@ impl ImageStore {
 
         // Step 5b: Verify and parse once, for both DiffID verification and startup.
         {
-            let inner = self.inner.read().await;
-            let config = self.verified_config(
-                &inner,
-                &image_manifest.manifest_digest,
-                &image_manifest.config_digest,
-                None,
-            )?;
+            let (storage, cached) = {
+                let inner = self.inner.read().await;
+                (
+                    Arc::clone(&inner.storage),
+                    inner.cached_verified_config(
+                        &image_manifest.manifest_digest,
+                        &image_manifest.config_digest,
+                    ),
+                )
+            };
+            let _verify = boot_span!("image.verify_config").entered();
+            let config = match cached {
+                Some(config) => config,
+                None => Arc::new(Self::read_verified_config(
+                    &storage,
+                    &image_manifest.config_digest,
+                )?),
+            };
             image_manifest.diff_ids = Self::config_diff_ids(&config);
             image_manifest.verified_config = Some(config);
         }
@@ -1649,13 +1664,9 @@ impl ImageStore {
             .await
             .map_err(|e| RegistryPullError::from_registry("platform manifest", e))?;
 
-        // Save platform manifest (quick lock)
-        {
-            let inner = self.inner.read().await;
-            inner
-                .storage
-                .save_manifest(&platform_image, &platform_digest)?;
-        }
+        self.storage()
+            .await
+            .save_manifest(&platform_image, &platform_digest)?;
 
         match platform_image {
             oci_client::manifest::OciManifest::Image(img) => {
@@ -2406,6 +2417,9 @@ fn build_platform_ref(reference: &Reference, platform_digest: &str) -> String {
 // ============================================================================
 // TESTS
 // ============================================================================
+
+#[cfg(test)]
+mod auth_tests;
 
 #[cfg(test)]
 pub(super) mod tests {

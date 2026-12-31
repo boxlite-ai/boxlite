@@ -142,6 +142,32 @@ async fn startup_validates_every_binding_and_never_prints_a_value_on_error() -> 
 }
 
 #[tokio::test]
+async fn capacity_poll_interval_defaults_and_validates_milliseconds() -> Test {
+    let ca = Issuer::new()?;
+    let dir = ca.api(120, 120)?;
+    let mut values = settings();
+    let read = |cfg: &BTreeMap<&str, String>| Config::read(dir.path(), |key| cfg.get(key).cloned());
+    assert_eq!(
+        read(&values)?.settings.capacity_poll_interval,
+        std::time::Duration::from_millis(25)
+    );
+    for ms in [1, 7, 25, 25_000, 25_001, 60_000, 86_400_000] {
+        values.insert("CP_CAPACITY_POLL_INTERVAL_MS", ms.to_string());
+        assert_eq!(
+            read(&values)?.settings.capacity_poll_interval,
+            std::time::Duration::from_millis(ms)
+        );
+    }
+    for value in ["0", "-1", "1.5", "", " 25", "25 ", "18446744073709551616"] {
+        values.insert("CP_CAPACITY_POLL_INTERVAL_MS", value.into());
+        let error = read(&values).err().expect("invalid poll interval accepted");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), "invalid CP_CAPACITY_POLL_INTERVAL_MS");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn https_or_rpc_expiry_withdraws_readiness_and_requires_new_files_on_restart() -> Test {
     use cp_contracts::redis::Key;

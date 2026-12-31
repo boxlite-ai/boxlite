@@ -125,11 +125,10 @@ impl ImageIndexStore {
 
     /// Add or update cached image.
     pub fn upsert(&self, reference: &str, image: &CachedImage) -> BoxliteResult<()> {
-        let conn = self.db.conn();
-
         let layers_json = serde_json::to_string(&image.layers)
             .map_err(|e| BoxliteError::Database(format!("Failed to serialize layers: {}", e)))?;
 
+        let conn = self.db.conn();
         db_err!(conn.execute(
             r#"
             INSERT INTO image_index (reference, manifest_digest, config_digest, layers, cached_at, complete)

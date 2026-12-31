@@ -317,11 +317,12 @@ impl Core {
                 .recorded(op, &host.process, seq, &result)
                 .await?;
         }
+        // TODO: Evaluate whether capacity confirmation can avoid polling.
         while !applied {
             if !wait || now() >= op.deadline {
                 return Err(UNKNOWN);
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(self.cfg.capacity_poll_interval).await;
             applied = self
                 .capacity
                 .recorded(op, &host.process, seq, &result)

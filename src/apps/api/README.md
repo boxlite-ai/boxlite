@@ -592,6 +592,19 @@ data sets through the API's database role and schema search path.
 | `CP_CPU_BPS`, `CP_MEMORY_BPS` | Positive commitment multipliers in basis points. 10000 means 1× |
 | `CP_REQUIRED_CAPABILITIES` | JSON list of required Runner capabilities, for example `["kvm"]` |
 
+`CP_CAPACITY_POLL_INTERVAL_MS` optionally sets the delay between capacity
+confirmation checks. It accepts positive whole milliseconds represented by a
+`u64`, provided adding the duration to the timer's current instant does not
+overflow. Omitting it uses exactly 25ms. Zero, empty, fractional and unrepresentable
+values fail startup. A shorter interval can issue more Redis checks while confirmation
+is pending; a longer one can delay the reply. The operation deadline and
+whether the caller may wait still control confirmation.
+
+Embedded callers set `Settings::capacity_poll_interval` to a positive duration
+that passes the same timer-overflow check. The interval can exceed
+`Settings::operation_timeout`; confirmation retains its existing deadline checks
+between waits.
+
 ### Authenticate callers and Runners
 
 The API hashes the bearer with SHA-256. The primary must confirm an

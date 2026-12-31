@@ -529,12 +529,55 @@ See [Container init creation via the zygote](../investigations/init-build-via-zy
 
 ## Image store
 
+Registry manifest pulls use the OCI client's repository-scoped token cache,
+including its expiry handling for JWT and opaque tokens. A first manifest 401
+triggers one explicit authentication followed by one manifest retry. The explicit
+exchange preserves token-service error classification. Other manifest errors,
+platform-manifest requests and blob downloads keep their existing handling.
+This adds no application token cache or refresh task.
+
+With a warm opaque token, the manifest path makes one HTTP request instead of
+the explicit-auth path's three (version probe, token exchange, manifest).
+A revoked warm token that can be replaced takes four requests: failed manifest,
+probe, exchange, retry. A cold token refusal takes five: probe, failed exchange,
+unauthenticated manifest, probe, failed explicit exchange. These counts exclude
+config and layer downloads. Refused credentials and a final manifest 401 remain
+errors even when an image is cached locally.
+
+Manifest serialization and publication run outside the image index lock. A cold
+write creates a same-directory temporary file, writes and closes it, then renames
+it to the digest path. Each cold manifest adds one rename; a failed write or rename
+cleans up the temporary file. Existing manifest hits keep the single existence
+check. No fsync, second existence check, or content reread is added. Concurrent
+writers of the same digest publish complete files without truncating a reader's
+file. Multi-platform pulls publish the index and platform manifest independently.
+
+Registry pulls check for a shared verified config under the image index lock
+and copy the shared `ImageStorage` handle. On a miss, reading, digest verification
+and parsing happen outside that lock, within `image.verify_config`. Publishing
+retains the layer-eviction check and shares config objects across aliases.
+Verified memory hits skip blob reads.
+
 ```text
 ImageManager
 ├── ImageStore         # OCI blob storage and retrieval
 ├── ImageStorage       # Layer extraction and caching
 └── Archive handlers   # TAR archive processing
 ```
+
+## Runtime metadata serialization
+
+`BoxStore` serializes caller-owned config and state before taking the shared
+SQLite connection lock. Config and state inserts still commit together, including
+a clone's backing-disk reference. Individual config and state loads copy the JSON
+row before releasing the connection and decoding it. Image-index upserts likewise
+serialize layer digests before taking the connection; single-row image reads
+decode their owned JSON after releasing it.
+
+State updates preserve runtime overrides and mounts from the current row in the
+same SQL statement. Mount updates that read and modify state inside a transaction
+also serialize inside that transaction to preserve their read-modify-write
+semantics.
 
 ## Network backend interface
 
