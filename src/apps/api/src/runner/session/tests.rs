@@ -121,3 +121,4 @@ async fn oversized_submission_does_not_break_the_session() {
 }
 
 mod completion;
+mod metrics;

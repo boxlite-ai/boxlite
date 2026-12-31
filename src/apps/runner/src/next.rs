@@ -4,6 +4,7 @@ mod capacity;
 mod delivery;
 mod exec;
 mod heartbeat;
+mod metrics;
 mod recovery;
 mod rpc;
 mod runtime;
@@ -122,6 +123,7 @@ impl Clone for Runner {
 }
 
 struct State {
+    metrics: Option<Arc<metrics::Metrics>>,
     cfg: Settings,
     db: store::Store,
     runtime: Arc<dyn InstanceRuntime>,

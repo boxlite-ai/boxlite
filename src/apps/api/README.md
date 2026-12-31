@@ -146,6 +146,33 @@ before starting the new API. Existing rows have a null decision and retain
 intent-based recovery. Drain older API writers before serving traffic with
 the new version: they do not serialize early claims with Create.
 
+### Create report matching
+
+The native API matches poll items by organization, operation and attempt.
+The identifiers stay out of metric labels.
+Result validation and capacity confirmation follow separately.
+
+```text
+Submit A+B → result B → repeated result B → receipt B → B ready
+             ↑                            ↑
+             first result match           first receipt match
+```
+
+`cp.report.match` counts each `report` (receipt or result) by `operation`
+(create, other or unknown) and `outcome`. A first match is `matched`, another
+while the waiter exists is `repeated`, and a late item without a waiter is
+`unmatched`.
+
+A duplicate receipt can carry a saved result. Its embedded key
+must match the pending attempt to supply a result timestamp.
+
+`create.submit.wait_duration` measures milliseconds from the first Submit
+invocation for a pending Create to each report's first match. The timer
+belongs to that session. Repeated reports do not move either endpoint.
+
+A journal lookup after a disconnect has no live timer. Do not add receipt
+and result waits together because both start at the same instant.
+
 ### Measure Create completion
 
 The native API exports two cumulative counters and four millisecond histograms

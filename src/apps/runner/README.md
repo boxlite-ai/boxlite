@@ -33,6 +33,30 @@ Collector outages and full queues can lose records. They never block dispatch.
 Shutdown requests a three-second flush. A successful shutdown does not
 guarantee that every record reached the storage backend.
 
+### Create delivery metrics
+
+The native Runner uses the service meter even for unsampled requests. For
+embedded use, pass the same telemetry handle to `Runner::register_with_telemetry`.
+Durations are in milliseconds.
+
+```text
+Submit → SQLite accept → runtime start → SQLite result → PollRunner
+           accepted        boot             saved          handed
+```
+
+| Instrument | What contributes one observation |
+| --- | --- |
+| `create.submit.batch_size` | Number of Create items in an incoming Submit containing at least one Create. Select the Runner service when comparing against API sends. |
+| `create.admission.result` | One admission decision by `outcome` of `accepted`, `duplicate` or `rejected`. Malformed submissions and wrong-process responses stop before admission. |
+| `create.admission.duration` | Arrival at Submit through the first SQLite acceptance commit, including queue and admission waits. |
+| `create.boot.started` and `create.boot.duration` | Each actual Create runtime start and its elapsed time by `outcome` of `ok` or `error`. A cancelled start can lack a duration. |
+| `create.result.saved` | First commit of an attempt's result, by `outcome` of `succeeded` or `failed`. Recovery can finish an interrupted attempt. Reading a saved result contributes nothing. |
+| `create.report.handed` | Each `receipt` or `result` handed to a successful poll response, grouped by `report`. A duplicate receipt carrying a saved result contributes one of each. |
+
+Two successful polls can hand off the same saved result twice before confirmation.
+Compare handoffs with [API matches](../api/README.md#create-report-matching)
+to distinguish retries from additional starts.
+
 ### Reading a Create trace
 
 The API checks user permissions. `runner.op_permission` measures the Runner's

@@ -221,10 +221,21 @@ impl Store {
         complete: bool,
         work: impl FnOnce(&mut Tx<'_>) -> Result<T> + Send + 'static,
     ) -> io::Result<T> {
+        self.run_observed(complete, work, |_| {}).await
+    }
+
+    // The writer owns the post-commit observation even when the waiter is cancelled.
+    pub async fn run_observed<T: Send + 'static>(
+        &self,
+        complete: bool,
+        work: impl FnOnce(&mut Tx<'_>) -> Result<T> + Send + 'static,
+        committed: impl FnOnce(&T) + Send + 'static,
+    ) -> io::Result<T> {
         let (tx, rx) = oneshot::channel();
         let task: Task = Box::new(move |db| {
             let value = work(db)?;
             Ok(Box::new(move || {
+                committed(&value);
                 let _ = tx.send(value);
             }))
         });

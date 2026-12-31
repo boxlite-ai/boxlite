@@ -159,7 +159,7 @@ async fn run(telemetry: Option<cp_common::telemetry::Telemetry>) -> io::Result<(
     )?;
     let mut control =
         native::NativeControl::new(transport, &settings.environment, native::IDENTITY.into())?;
-    control.telemetry = telemetry;
+    control.telemetry = telemetry.clone();
     let api = Arc::new(control);
     let heartbeat = Arc::new(RedisHeartbeat::connect(&required("RUNNER_REDIS_URL")?).await?);
     let sampler = Arc::new(LinuxSampler::new(
@@ -175,7 +175,7 @@ async fn run(telemetry: Option<cp_common::telemetry::Telemetry>) -> io::Result<(
     let runtime = async move { Ok(Arc::new(local.await?) as Arc<dyn InstanceRuntime>) };
     let mut term = signal(SignalKind::terminate())?;
     let runner = tokio::select! {
-        result=Runner::register(settings,runtime,api,heartbeat,sampler)=>result?,
+        result=Runner::register_with_telemetry(settings,runtime,api,heartbeat,sampler,telemetry.as_ref())=>result?,
         _=term.recv()=>return Ok(()),
         _=&mut expires=>return Err(expired()),
     };

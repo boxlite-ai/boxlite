@@ -1,12 +1,19 @@
 //! One inbox and one poll loop per connected Runner process.
 use crate::{ApiError, ResultOf, UNKNOWN, store::runner::Host};
+use cp_common::telemetry::{Latency, Telemetry};
+use cp_contracts::dispatch::OperationKind;
 use cp_contracts::dispatch::{
     AdmissionOutcome, CapacityEvent, CapacityPosition, ControlState, OperationProgress,
     OperationSubmission, PollRunnerRequest, PollRunnerResponse, RunnerRequest, SubmitOutcome,
     SubmitRequest, runner_request::Msg as Request, runner_response::Msg as Reply,
 };
 use cp_rpc::DispatchClient;
+use opentelemetry::{
+    KeyValue,
+    metrics::{Counter, Histogram},
+};
 use prost::Message;
+use std::time::Instant;
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{mpsc, oneshot};
 
@@ -21,11 +28,76 @@ pub(crate) struct Delivery {
     pub progress: OperationProgress,
     pub(crate) first_result_at: Option<std::time::Instant>,
     pub events: Arc<[CapacityEvent]>,
+    create: bool,
+    sent_at: Option<Instant>,
+    first_receipt_at: Option<Instant>,
+}
+
+#[derive(Clone)]
+pub(super) struct Reports {
+    matches: Counter<u64>,
+    wait: Histogram<f64>,
+}
+
+impl Reports {
+    pub fn new(telemetry: &Telemetry) -> Self {
+        let meter = telemetry.meter();
+        Self {
+            matches: meter.u64_counter("cp.report.match").build(),
+            wait: Latency::Rpc.histogram(meter, "create.submit.wait_duration"),
+        }
+    }
+
+    fn record(
+        &self,
+        operation: &'static str,
+        report: &'static str,
+        outcome: &'static str,
+        wait: Option<std::time::Duration>,
+    ) {
+        let kind = KeyValue::new("report", report);
+        self.matches.add(
+            1,
+            &[
+                kind.clone(),
+                KeyValue::new("operation", operation),
+                KeyValue::new("outcome", outcome),
+            ],
+        );
+        if let Some(duration) = wait {
+            self.wait.record(duration.as_secs_f64() * 1000., &[kind]);
+        }
+    }
 }
 
 struct Pending {
     state: Delivery,
     reply: Answer,
+}
+
+impl Delivery {
+    fn matched(&mut self, metrics: Option<&Reports>, result: bool) {
+        let (report, first) = if result {
+            ("result", &mut self.first_result_at)
+        } else {
+            ("receipt", &mut self.first_receipt_at)
+        };
+        let at = Instant::now();
+        let repeated = first.is_some();
+        first.get_or_insert(at);
+        if let Some(metrics) = metrics {
+            let wait = self
+                .sent_at
+                .filter(|_| !repeated)
+                .map(|start| at.duration_since(start));
+            metrics.record(
+                if self.create { "create" } else { "other" },
+                report,
+                if repeated { "repeated" } else { "matched" },
+                wait,
+            );
+        }
+    }
 }
 
 pub(super) struct Submission {
@@ -39,6 +111,7 @@ pub(super) struct RunnerSession {
     host: Host,
     client: Arc<DispatchClient<RunnerRequest>>,
     pending: HashMap<Key, Pending>,
+    metrics: Option<Reports>,
 }
 
 impl RunnerSession {
@@ -47,7 +120,13 @@ impl RunnerSession {
             host,
             client,
             pending: HashMap::new(),
+            metrics: None,
         }
+    }
+
+    pub fn with_metrics(mut self, metrics: Option<Reports>) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     pub async fn run(mut self, mut rx: mpsc::Receiver<Submission>, cfg: cp_rpc::Config) {
@@ -118,13 +197,24 @@ impl RunnerSession {
             self.pending.insert(
                 key,
                 Pending {
-                    state: Delivery::default(),
+                    state: Delivery {
+                        create: item.kind() == OperationKind::Create,
+                        ..Default::default()
+                    },
                     reply: job.reply,
                 },
             );
             items.push(item);
         }
         self.send(items, keys).await
+    }
+
+    fn mark_sent(&mut self, keys: &[Key], at: Instant) {
+        for key in keys {
+            if let Some(p) = self.pending.get_mut(key).filter(|p| p.state.create) {
+                p.state.sent_at.get_or_insert(at);
+            }
+        }
     }
 
     async fn send(&mut self, items: Vec<OperationSubmission>, keys: Vec<Key>) -> ResultOf<()> {
@@ -137,6 +227,8 @@ impl RunnerSession {
             position: Some(self.host.position),
             control: Some(self.host.control),
         });
+        let sent_at = std::time::Instant::now();
+        self.mark_sent(&keys, sent_at);
         let Some(Reply::Submit(response)) = self
             .client
             .call(RunnerRequest { msg: Some(request) })
@@ -192,16 +284,23 @@ impl RunnerSession {
                 receipt.attempt_no,
             );
             if let Some(p) = self.pending.get_mut(&key) {
+                p.state.matched(self.metrics.as_ref(), false);
                 if receipt.outcome() == AdmissionOutcome::Duplicate {
                     let Some(original) = receipt.original else {
                         continue;
                     };
-                    if let Ok(Some(result)) = original.decode_result()
-                        && (result.org_id, result.operation_id, result.attempt_no) == key
-                    {
-                        p.state
-                            .first_result_at
-                            .get_or_insert_with(std::time::Instant::now);
+                    // A retry may carry an earlier attempt's journal bytes.
+                    if original.result.is_some() {
+                        if original
+                            .decode_result()
+                            .ok()
+                            .flatten()
+                            .is_some_and(|r| (r.org_id, r.operation_id, r.attempt_no) == key)
+                        {
+                            p.state.matched(self.metrics.as_ref(), true);
+                        } else if let Some(metrics) = &self.metrics {
+                            metrics.record("unknown", "result", "unmatched", None);
+                        }
                     }
                     p.state.progress = *original;
                 } else {
@@ -209,6 +308,15 @@ impl RunnerSession {
                 }
                 if !prefix.is_empty() {
                     p.state.events = prefix.clone();
+                }
+            } else if let Some(metrics) = &self.metrics {
+                metrics.record("unknown", "receipt", "unmatched", None);
+                if receipt
+                    .original
+                    .as_ref()
+                    .is_some_and(|p| p.result.is_some())
+                {
+                    metrics.record("unknown", "result", "unmatched", None);
                 }
             }
         }
@@ -219,13 +327,13 @@ impl RunnerSession {
                 result.attempt_no,
             );
             if let Some(p) = self.pending.get_mut(&key) {
-                p.state
-                    .first_result_at
-                    .get_or_insert_with(std::time::Instant::now);
+                p.state.matched(self.metrics.as_ref(), true);
                 p.state.progress.result = Some(result.encode_to_vec());
                 if !prefix.is_empty() {
                     p.state.events = prefix.clone();
                 }
+            } else if let Some(metrics) = &self.metrics {
+                metrics.record("unknown", "result", "unmatched", None);
             }
         }
         let ready = self.pending.extract_if(|_, p| {

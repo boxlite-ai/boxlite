@@ -812,11 +812,19 @@ impl State {
                     .ok()?,
             );
         }
+        let boot = self
+            .metrics
+            .as_ref()
+            .filter(|_| create)
+            .map(|m| (m, m.start_boot()));
         let started = self
             .timed(bx.start(w.epoch))
             .instrument(tracing::info_span!(target: "cp.operation", "runner.boot_box"))
             .await;
         drop(permit);
+        if let Some((m, start)) = boot {
+            m.finish_boot(start, started.is_ok());
+        }
         if started.is_ok() {
             let digest = match self.timed(bx.info()).await {
                 Ok(Observation::Running(d)) => d,

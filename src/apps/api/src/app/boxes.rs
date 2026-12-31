@@ -212,7 +212,7 @@ impl Boxes {
         access: Arc<dyn Access>,
         commerce: Commerce,
     ) -> ResultOf<Self> {
-        Self::with_access(cfg, pod_uid, db, valkey, |_| access, commerce)
+        Self::with_access(cfg, pod_uid, db, valkey, |_| access, commerce, None)
     }
 
     // The native verifier and invalidate_api_key must share one local cache.
@@ -223,6 +223,7 @@ impl Boxes {
         valkey: Arc<Valkey>,
         verifier: impl FnOnce(Cache) -> Arc<dyn Access>,
         commerce: Commerce,
+        telemetry: Option<&cp_common::telemetry::Telemetry>,
     ) -> ResultOf<Self> {
         if pod_uid.is_nil()
             || cfg.minimum_score > 100
@@ -278,7 +279,7 @@ impl Boxes {
         let core = Arc::new(Core {
             curated_image_refs: super::curated::from_env(),
             scheduler: Scheduler::new(runners.clone(), ops.clone(), &tasks, stop.clone()),
-            client: RunnerClient::new(&cfg, &tasks, stop.clone()),
+            client: RunnerClient::new(&cfg, &tasks, stop.clone(), telemetry),
             exec: exec::Connections::new(&cfg, &tasks, stop.clone()),
             cfg,
             pod: pod_uid.to_string(),
