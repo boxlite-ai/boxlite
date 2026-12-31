@@ -97,6 +97,11 @@ writer can retry the recorded decision before evaluating fleet capacity.
 The controller leaves the plan unchanged for that cycle. It waits for
 the matching heartbeat to enter the ledger before counting the Runner.
 
+Before refreshing cloud quotas, the writer checks VM creation records
+and handles pending deliveries, expired drains and cancellations. A
+quota outage cannot strand those plans. The writer ends that cycle
+without starting a drain, expanding the pool or issuing a deletion.
+
 Completing a resume requires both Create and Start admission. A full
 launch queue closes both until a fresh heartbeat reports room.
 

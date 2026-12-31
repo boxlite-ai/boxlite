@@ -267,7 +267,11 @@ impl RunnerInfo {
             && !s.retired
             && self.route_until_ms > now
             && self.route_until_ms == s.heartbeat_valid_until_ms
-            && self.physical == s.physical
+            // The mount can grow while delivery is pending. Only a sample
+            // at the published revision may update registered capacity.
+            && self.physical.cpu_milli == s.physical.cpu_milli
+            && self.physical.memory_mib == s.physical.memory_mib
+            && self.physical.disk_bytes != 0
             && l.applied_snapshot_seq > 0
             && s.snapshot_seq > l.applied_snapshot_seq
             && s.sampled_through >= l.sampled_through

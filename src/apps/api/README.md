@@ -850,6 +850,11 @@ If the control RPC fails after publication, the same process may keep
 reporting the preceding revision. A fresh, consistent heartbeat at that
 revision permits an authorized retry of the saved decision.
 
+The same mount may report a different size while delivery is pending.
+The process, disk identity, CPU and memory must still match. The ledger
+accepts the new capacity only after the process reports the published
+revision.
+
 The API checks the plan owner, direction, registration, heartbeat and
 ledger again before delivery. A retry preserves the revision and ledger.
 Inspection stays read-only and returns 503 until the evidence matches.

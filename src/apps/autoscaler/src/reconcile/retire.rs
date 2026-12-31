@@ -94,31 +94,36 @@ fn intent(
     }
 }
 
-impl Controller {
-    pub(super) async fn redeliver(
-        rt: &Runtime,
-        g: &Grant,
-        obs: &Observation,
-        state: &Snapshot,
-        p: &Plan,
-        sample: &Sample,
-    ) -> Result<()> {
-        let (target, _) = control_target(rt, state, p)?;
-        original_vm(obs, &target)?;
-        obs.fresh()?;
-        g.check()?;
-        Api::new(rt.api.clone())
-            .redeliver(&target, sample, now())
-            .await
-    }
+pub(super) enum Step<'a> {
+    Redeliver(&'a Sample),
+    Cancel,
+    Policy(&'a Decision),
+}
 
+pub(super) fn recovery<'a>(p: &Plan, sample: Option<&'a Sample>, at: u64) -> Option<Step<'a>> {
+    if matches!(p.status.as_str(), "draining" | "cancelling" | "resuming")
+        && let Some(sample @ (info, snap, ledger)) = sample
+        && info.pending_control(snap, ledger, at)
+    {
+        return Some(Step::Redeliver(sample));
+    }
+    match p.status.as_str() {
+        "cancelling" | "resuming" => Some(Step::Cancel),
+        "planned" | "draining" if p.spec.expires_at_ms.is_some_and(|end| end <= at) => {
+            Some(Step::Cancel)
+        }
+        _ => None,
+    }
+}
+
+impl Controller {
     pub(super) async fn retire(
         &self,
         rt: &Runtime,
         g: &Grant,
         obs: &Observation,
         state: &Snapshot,
-        d: &Decision,
+        step: Step<'_>,
         p: &Plan,
     ) -> Result<()> {
         if p.status == "deleting" {
@@ -126,11 +131,22 @@ impl Controller {
         }
         let (t, origin) = control_target(rt, state, p)?;
         let delegated = matches!(origin, Origin::Release { .. });
-        let mut action = intent(state, d, p, &t, origin, &rt.settings.mode, self.version);
+        let (mut action, policy) = match step {
+            Step::Redeliver(sample) => {
+                original_vm(obs, &t)?;
+                return Api::new(rt.api.clone()).redeliver(&t, sample, now()).await;
+            }
+            Step::Cancel => (Intent::Cancel, None),
+            Step::Policy(d) => (
+                intent(state, d, p, &t, origin, &rt.settings.mode, self.version),
+                Some(d),
+            ),
+        };
         // A busy host can be fenced before it is empty only if the
         // remaining fleet can carry all current load. Retirement itself
         // still requires all ledger, session and API evidence.
-        if delegated
+        if let Some(d) = policy
+            && delegated
             && t.stage == Stage::Planned
             && action == Intent::Hold
             && d.can_finish
@@ -149,7 +165,8 @@ impl Controller {
         }
         // The dispatch barrier has been crossed. A lost stop receipt must be
         // inspected under its original key, even if the host now looks busy.
-        if t.stage == Stage::Planned
+        if let Some(d) = policy
+            && t.stage == Stage::Planned
             && p.status == "draining"
             && action == Intent::Hold
             && obs
@@ -201,7 +218,7 @@ impl Controller {
                 return Err("mock retirement cannot authorize a destructive plan".into());
             }
             obs.fresh()?;
-            if !d.can_finish
+            if !policy.is_some_and(|d| d.can_finish)
                 || !vm.labeled()
                 || !sample.0.drained_sample(&sample.1, &sample.2, now())
                 || state.plans.iter().any(|plan| {

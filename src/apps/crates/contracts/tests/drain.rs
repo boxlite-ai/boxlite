@@ -7,6 +7,43 @@ use serde_json::json;
 use uuid::Uuid;
 
 #[test]
+fn an_unconfirmed_control_can_retry_after_disk_growth_without_adopting_capacity() {
+    let now = 100;
+    let (mut info, mut sample, mut ledger) = native_host(now, State::Draining);
+    info.draining = false;
+    info.control_rev = 3;
+    sample.applied_control_rev = Some(2);
+    sample.heartbeat_seq += 1;
+    sample.snapshot_seq = sample.heartbeat_seq;
+    sample.physical.disk_bytes *= 2;
+    let original = info.physical;
+    let mut outstanding = Default::default();
+
+    assert!(info.pending_control(&sample, &ledger, now));
+    assert!(!info.sample_matches(&sample, &ledger, now));
+    assert!(!info.adopt(&sample, &mut ledger, now, &mut outstanding));
+    assert_eq!(info.physical, original);
+    for invalid in 0..3 {
+        let mut other = sample.clone();
+        match invalid {
+            0 => other.physical.cpu_milli += 1,
+            1 => other.physical.memory_mib += 1,
+            _ => other.physical.disk_bytes = 0,
+        }
+        assert!(!info.pending_control(&other, &ledger, now));
+    }
+
+    sample.heartbeat_seq += 1;
+    sample.snapshot_seq = sample.heartbeat_seq;
+    sample.applied_control_rev = Some(3);
+    sample.accepting_create = true;
+    sample.accepting_start = true;
+    assert!(info.adopt(&sample, &mut ledger, now, &mut outstanding));
+    assert_eq!(info.physical, sample.physical);
+    assert!(info.can_create(&sample, &ledger, now));
+}
+
+#[test]
 fn original_policy_is_separate_from_the_wire_target() {
     let plan = Uuid::new_v4().to_string();
     let request = Uuid::new_v4().to_string();

@@ -281,6 +281,8 @@ class Project:
         if GROUP in ("all", "autoscaler"):
             run("cp-test", "CRATE=cp-autoscaler",
                 "CP_TEST_ARGS=--lib certificate::tests::bootstrap -- --ignored", need_test=True)
+            run("cp-test", "CRATE=cp-autoscaler",
+                "CP_TEST_ARGS=--lib reconcile::retire::tests -- --ignored", need_test=True)
         for backend in sorted(groups & {"redis", "valkey"}):
             print(f"Envoy → {backend}", flush=True)
             with self.restart_proxy(backend) as sync:

@@ -314,9 +314,35 @@ impl Controller {
                 return Err("registration disagrees with VM".into());
             }
         }
-        // A handoff must not trust labels alone, even for out-of-date machine types.
-        // Pauses and cancellations must not depend on a successful quota
-        // sample. No expansion or retirement is authorized while paused.
+        let drains: Vec<_> = state
+            .plans
+            .iter()
+            .filter(|p| p.spec.action == "drain")
+            .collect();
+        // Delivery and cancellation are already decided. Verify the original
+        // inventory before acting, even when the quota service is unavailable.
+        if let Some(g) = leader {
+            let mut recovering = false;
+            for p in &drains {
+                let sample = p.spec.request_spec["vm_instance_id"]
+                    .as_str()
+                    .and_then(|id| idx.get(id).copied());
+                let Some(step) = retire::recovery(p, sample, obs.at) else {
+                    continue;
+                };
+                if !recovering {
+                    self.engine.interrupted();
+                    load_history(rt, obs, &mut self.frozen, false).await?;
+                    recovering = true;
+                }
+                g.check()?;
+                obs.fresh()?;
+                self.retire(rt, g, obs, &state, step, p).await?;
+            }
+            if recovering {
+                return Ok(());
+            }
+        }
         let mut budget = if state.control.pause_state != "active" {
             load_history(rt, obs, &mut self.frozen, false).await?;
             Budget {
@@ -327,25 +353,6 @@ impl Controller {
         } else {
             self.budget(rt, obs, &charged).await?
         };
-        let drains: Vec<_> = state
-            .plans
-            .iter()
-            .filter(|p| p.spec.action == "drain")
-            .collect();
-        // The fleet policy rejects an unadopted heartbeat. A current writer
-        // can still deliver the saved decision before the next observation.
-        if let Some(g) = leader {
-            for p in &drains {
-                if matches!(p.status.as_str(), "draining" | "cancelling" | "resuming")
-                    && let Some(id) = p.spec.request_spec["vm_instance_id"].as_str()
-                    && let Some(sample @ (info, snap, ledger)) = idx.get(id).copied()
-                    && info.pending_control(snap, ledger, obs.at)
-                {
-                    self.engine.interrupted();
-                    return Self::redeliver(rt, g, obs, &state, p, sample).await;
-                }
-            }
-        }
         let disk = if rt.cloud.mac_delivery() {
             None
         } else {
@@ -379,7 +386,8 @@ impl Controller {
         obs.fresh()?;
         if !drains.is_empty() {
             for plan in drains {
-                self.retire(rt, g, obs, &state, &d, plan).await?;
+                self.retire(rt, g, obs, &state, retire::Step::Policy(&d), plan)
+                    .await?;
             }
             return Ok(());
         }
