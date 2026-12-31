@@ -99,7 +99,7 @@ export async function checkTerminal(browser, fleetUrl, checkAccessibility) {
   try {
     await page
       .context()
-      .route('**/boxes/mock-box-running/exec', (route) =>
+      .route('**/boxes/*/exec', (route) =>
         route.fulfill({ status: 403, json: { code: 'insufficient_balance', message: reason } }),
       )
     await page.goto(fleetUrl)
@@ -107,18 +107,51 @@ export async function checkTerminal(browser, fleetUrl, checkAccessibility) {
     const panel = page.getByRole('complementary', { name: 'Box details' })
     await page.setViewportSize({ width: 320, height: 350 })
     await checkBoxSelection(page)
-    await page.setViewportSize({ width: 320, height: 740 })
+    await page.setViewportSize({ width: 375, height: 732 })
+    await page.getByRole('link', { name: 'worker-3', exact: true }).tap()
     await panel.getByRole('button', { name: 'Terminal', exact: true }).tap()
     await checkLayout('Inspector')
+    const row = await page.locator('.boxes-table tr.is-selected').boundingBox()
+    const list = await page.locator('.box-scroll:has(.boxes-table)').boundingBox()
+    const header = await page.locator('.boxes-table th').first().boundingBox()
+    if (!list || !row || row.y < header.y + header.height || row.y + row.height > list.y + list.height + 1)
+      failures.push('Opening the terminal clips the selected Box row')
     const screen = await terminal.locator('.xterm-screen').elementHandle()
     await page.setViewportSize({ width: 1280, height: 900 })
-    await checkLayout('Side panel')
+    await checkLayout('Desktop inspector')
     assert.ok(await screen.evaluate((node) => node.isConnected), 'Resizing must keep the original shell mounted')
     await page.setViewportSize({ width: 320, height: 740 })
+    await checkLayout('Narrow inspector')
     await terminal.getByRole('button', { name: 'Maximize terminal' }).tap()
     await checkLayout('Maximized')
     await page.setViewportSize({ width: 740, height: 320 })
     await checkLayout('Landscape')
+    await terminal.getByRole('button', { name: 'Restore terminal' }).tap()
+    await checkLayout('Restored after rotation')
+    const restored = await terminal.boundingBox()
+    if (restored.y + restored.height > page.viewportSize().height + 1)
+      failures.push('Restoring after rotation leaves the terminal below the viewport')
+    // A Playwright click would scroll the target into view even if a swipe cannot.
+    const client = await page.context().newCDPSession(page)
+    const swipe = (y, yDistance) =>
+      client.send('Input.synthesizeScrollGesture', {
+        x: 245,
+        y,
+        yDistance,
+        gestureSourceType: 'touch',
+        preventFling: true,
+      })
+    await swipe(95, 186)
+    const navigation = await panel.getByRole('button', { name: 'Close details' }).boundingBox()
+    const workspace = await page.locator('.box-workspace').boundingBox()
+    const selection = await page.locator('.boxes-table tr.is-selected').boundingBox()
+    if (!selection || selection.y < workspace.y || navigation.y < workspace.y || navigation.y + navigation.height > 320)
+      failures.push('Swiping down from the inspector must reveal the list and navigation')
+    await swipe(200, -232)
+    await client.detach()
+    const shell = await terminal.boundingBox()
+    if (shell.y + shell.height > page.viewportSize().height + 1)
+      failures.push('Swiping up must bring the terminal back into view')
     await page.goto(new URL('boxes/mock-box-running/terminal', fleetUrl).href)
     await page.setViewportSize({ width: 1280, height: 900 })
     await checkLayout('Box page')

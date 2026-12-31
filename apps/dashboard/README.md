@@ -18,8 +18,10 @@ It keeps the full table width and leaves pagination within reach. Browsing Boxes
 On phones, long Box names wrap and the ID shares a row with the actions when they fit.
 On short screens, scroll down to the action bar, then scroll inside it to reach controls below a long error message.
 
-Open **Terminal** to move those controls into a side panel with the shell.
-On phones the shell fills the workspace. **Close terminal** ends the session and restores the action bar for the same Box.
+Open **Terminal** to expand the inspector below the list. The shell uses the full width and just over half the screen height, whether you open it from the bar, a row or a card.
+On short screens, scroll up to browse the list or choose **Maximize terminal** for more room.
+
+**Restore terminal** returns to the bottom inspector. **Close terminal** ends the session and keeps the same Box selected.
 
 | Goal | Action |
 | --- | --- |
@@ -850,7 +852,7 @@ Choose variants and sizes instead of copying hover, padding, or border classes.
 Normal dashboard pages use the `page-container` class from `src/index.css`.
 Side padding grows from 16px on phones to 24px at 768px and 32px at 1160px.
 
-The Boxes toolbar and results fill the available workspace width. Opening the inspector on a wide screen narrows the results beside it.
+The Boxes toolbar, results and inspector share the available workspace width. Opening Terminal reduces the number of visible rows while keeping the same columns.
 
 The root reserves scrollbar space so short and long pages share both content edges.
 When stable gutters are supported, modal scroll locks do not add another body
@@ -1734,8 +1736,7 @@ The browser remembers your desktop choice across reloads when local storage is a
 The toggle stays in place while the sidebar, top bar and page move together over 190 ms.
 Select it again during the transition to reverse direction. With reduced motion enabled the layout changes immediately.
 
-When the Box terminal is open beside the list, available space determines which columns fit.
-The CPU, Memory and Image columns share the sidebar transition as they enter or leave the table.
+The Box list adjusts its columns to the available width as the sidebar moves. The terminal below the list follows the same width.
 
 Below 1024px, **Show sidebar** opens a left drawer over the page.
 Choosing a destination or widening the window to desktop size closes it.
