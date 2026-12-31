@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net/http"
 	"time"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
@@ -150,7 +151,7 @@ func (s *BoxSyncService) getRemoteBoxSnapshots(ctx context.Context, includeStopp
 
 	transitional, err := s.fetchRunnerBoxes(
 		ctx,
-		string(apiclient.BOXSTATE_CREATING)+","+string(apiclient.BOXSTATE_STARTING),
+		string(apiclient.BOXSTATE_CREATING)+","+string(apiclient.BOXSTATE_STARTING)+","+string(apiclient.BOXSTATE_ERROR),
 		false,
 	)
 	if err != nil {
@@ -204,7 +205,8 @@ func (s *BoxSyncService) fetchRunnerBoxes(
 }
 
 func (s *BoxSyncService) SyncBoxState(ctx context.Context, boxId string, localState enums.BoxState) error {
-	return s.syncBoxStateWithResources(ctx, boxId, localContainerState{state: localState}, false)
+	_, err := s.syncBoxStateWithResources(ctx, boxId, localContainerState{state: localState}, false)
+	return err
 }
 
 func (s *BoxSyncService) syncBoxStateWithResources(
@@ -212,7 +214,7 @@ func (s *BoxSyncService) syncBoxStateWithResources(
 	boxId string,
 	local localContainerState,
 	includeResources bool,
-) error {
+) (int, error) {
 	dto := apiclient.NewUpdateBoxStateDto(string(s.convertToApiState(local.state)))
 
 	// Carry what the image resolved to, on the one report that says the box is
@@ -235,9 +237,13 @@ func (s *BoxSyncService) syncBoxStateWithResources(
 		}
 	}
 
-	_, err := s.client.BoxAPI.UpdateBoxState(ctx, boxId).UpdateBoxStateDto(*dto).Execute()
+	resp, err := s.client.BoxAPI.UpdateBoxState(ctx, boxId).UpdateBoxStateDto(*dto).Execute()
+	statusCode := 0
+	if resp != nil {
+		statusCode = resp.StatusCode
+	}
 	if err != nil {
-		return fmt.Errorf("failed to get box %s: %w", boxId, err)
+		return statusCode, fmt.Errorf("failed to get box %s: %w", boxId, err)
 	}
 
 	// Only the push that actually carried it. A box that reaches STOPPED or
@@ -246,7 +252,7 @@ func (s *BoxSyncService) syncBoxStateWithResources(
 	if carriesReport {
 		s.boxlite.ClearPendingImageReport(boxId)
 	}
-	return nil
+	return statusCode, nil
 }
 
 func resourcesDrifted(local localContainerState, remote remoteBoxSnapshot) bool {
@@ -336,9 +342,13 @@ func (s *BoxSyncService) PerformSync(ctx context.Context) error {
 				s.log.InfoContext(ctx, "Pushing an owed image report for box", "boxId", boxId, "state", local.state)
 			}
 
-			err := s.syncBoxStateWithResources(ctx, boxId, local, specMismatch)
+			statusCode, err := s.syncBoxStateWithResources(ctx, boxId, local, specMismatch)
 			if err != nil {
-				s.log.ErrorContext(ctx, "Failed to sync state for box", "boxId", boxId, "error", err)
+				if remote.state == apiclient.BOXSTATE_ERROR && statusCode == http.StatusBadRequest {
+					s.log.WarnContext(ctx, "Control plane rejected error-state reconciliation; skipping until API supports it", "boxId", boxId, "localState", local.state, "error", err)
+				} else {
+					s.log.ErrorContext(ctx, "Failed to sync state for box", "boxId", boxId, "error", err)
+				}
 				if remote.state == apiclient.BOXSTATE_STOPPED {
 					stoppedFailed = true
 				}
@@ -376,12 +386,19 @@ func (s *BoxSyncService) PerformSync(ctx context.Context) error {
 // pending that blocks destroy. A real runtime exit still reports through —
 // Stopped, Stopping, Error carry news even against a remote STARTED.
 //
+// A box the control plane holds in ERROR is reconciled only when the runtime
+// proves a clean steady state: STARTED with a recorded StartedAt, or STOPPED.
+// Transitional, configured, failed, or unknown local states stay silent.
+//
 // Every other remote state keeps the long-standing behaviour: the local view
 // wins unconditionally.
 func (s *BoxSyncService) canReport(local localContainerState, remoteState apiclient.BoxState) bool {
 	switch remoteState {
 	case apiclient.BOXSTATE_CREATING, apiclient.BOXSTATE_STARTING:
 		return local.state == enums.BoxStateStarted && local.startedAt != nil
+	case apiclient.BOXSTATE_ERROR:
+		return (local.state == enums.BoxStateStarted && local.startedAt != nil) ||
+			local.state == enums.BoxStateStopped
 	case apiclient.BOXSTATE_STARTED:
 		return local.state != enums.BoxStateCreating
 	default:
