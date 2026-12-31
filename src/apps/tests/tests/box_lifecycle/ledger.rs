@@ -126,7 +126,12 @@ async fn lagging_sample_retires_only_covered_occupancy_and_never_moves_ack() -> 
     let b = response(create(2), 201).await?;
     let both = rig.runner.progress();
     assert_eq!(both.event_seq, 2);
+    // A 201 can precede the capacity report. Establish the two-event prefix
+    // before injecting a sample that covers only its first event.
+    rig.wait_until(|| rig.runner.progress().acked_seq == 2)
+        .await?;
     let before = rig.ledger().await?;
+    assert_eq!(before["applied_through"], "2");
     assert_eq!(before["held_cpu_milli"], "0");
     assert_eq!(before["held_estimate_cpu_milli"], "3000");
     assert_eq!(before["held_estimate_mem_mib"], "2048");

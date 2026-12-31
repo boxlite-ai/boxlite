@@ -89,17 +89,49 @@ impl Proof {
         self.args.iter().chain(&self.keys).map(String::len).sum()
     }
 
+    // Background recovery only. Coalesce proofs for the same Runner process,
+    // ledger and stream. A missing proof remains due on the durable index.
+    pub async fn checked(
+        self,
+        store: &CapacityStore,
+        journal: &Journal,
+        window: Duration,
+    ) -> ResultOf<bool> {
+        let item = Arc::new(Pending {
+            proof: self,
+            outcome: OnceLock::new(),
+            signal: Notify::new(),
+        });
+        let batch = journal.join(&item);
+        let since = Instant::now();
+        if !window.is_zero() {
+            tokio::time::sleep(window).await;
+        }
+        if item.outcome.get().is_none() {
+            batch.check(store, since, journal.through()).await?;
+        }
+        match item.outcome.get() {
+            None => Ok(false),
+            Some(done) => (*done).map(|()| true),
+        }
+    }
+
     pub async fn record(&self, store: &CapacityStore) -> ResultOf<bool> {
+        self.record_for(store, false).await
+    }
+
+    pub async fn record_for(&self, store: &CapacityStore, pin: bool) -> ResultOf<bool> {
+        let mut args = [""; 14];
+        args[..13].copy_from_slice(&self.args.each_ref().map(String::as_str));
+        if pin {
+            args[13] = "pin";
+        }
         #[cfg(test)]
         let checked_at = Instant::now();
         let code: i32 = store
             .runners
             .cache
-            .eval(
-                include_str!("../terminal.lua"),
-                &self.keys,
-                &self.args.each_ref().map(String::as_str),
-            )
+            .eval(include_str!("../terminal.lua"), &self.keys, &args)
             .await?;
         #[cfg(test)]
         let _ = super::RECORDED_CHECKS.try_with(|checks| checks.send((checked_at, code)));

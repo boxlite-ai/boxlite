@@ -626,7 +626,11 @@ reports the effective pools and Tokio worker count.
 | `CP_API_VALKEY_PIPELINES_PER_CONNECTION` | 32 | 1–32 in-flight pipelines per connection |
 | `TOKIO_WORKER_THREADS` | Available parallelism | cpctrl accepts 1–32 |
 
-The Tokio setting controls async workers. HTTP accept, blocking work and
+The Tokio setting sizes each of two worker groups. With a value of four,
+four workers run requests, scheduling and shared RPC transport. Four more
+run operation recovery, capacity settlement, result confirmation, exit
+observation and Commerce delivery. Both groups share the same PostgreSQL
+and Valkey pools, CPU budget and shutdown signal. HTTP accept, blocking work and
 exporters may use additional threads. A CPU request alone does not cap
 parallelism. Size PostgreSQL for peak replicas including rollout surge,
 terminating Pods and other clients. With four replicas and one surge Pod,
@@ -638,6 +642,19 @@ client acquisition events only. PostgreSQL transaction acquisition includes
 the BEGIN round trip and direct SQLx pool calls are outside this count.
 Valkey measures permit acquisition for dispatched pipelines. Do not treat
 these process counters as per-request spans or timeout counts.
+
+Successful foreground Creates can return 201 while the Runner's capacity
+event is still pending. The API first records the terminal proof, commits the
+owner and result to PostgreSQL, and persists the replayable response. The
+host's reservation continues to count until its occupancy is applied. The
+reconciler checks the individual proof against the committed result before
+confirming it to the Runner. A host-wide ACK alone cannot release the result.
+Stop, Delete and exit preserve pending proof until confirmation.
+
+All API replicas that read the same operation records must understand
+`RecordingCapacity` and `AwaitingCapacity`. Before reverting to an older
+build, stop admitting new Creates and drain both states with the current
+build. Keep it running for recovery if any evidence is missing.
 
 `CP_CAPACITY_POLL_INTERVAL_MS` optionally sets the delay between capacity
 confirmation checks. It accepts positive whole milliseconds represented by a
@@ -885,10 +902,17 @@ sequenceDiagram
         P-->>A: Committed
         A->>V: Convert this creation's grant from held to used
         A-->>S: 201 if still current and connected
+        A->>V: Check contiguous ACK and this operation's capacity proof
         A->>R: ConfirmResult asynchronously
     end
 ```
 
+- The [reconciler](src/worker/reconcile.rs) rotates across 16 buckets,
+  claiming up to 32 items per call with at most 64 jobs per replica. It
+  drains work continuously, sleeps 20 ms per poll after a full empty sweep
+  and backs off on store errors. A successful deferred check persists
+  Confirming and sends ConfirmResult in the same job. A peer can retry
+  the saved revision after the 1.5 s lease if the worker fails.
 - For Create, the [scheduler](src/scheduler.rs) ranks up to three candidates using
   samples from the last 60 seconds. Disk pressure affects ranking. Host
   CPU and memory must each exceed the request, while available commitments

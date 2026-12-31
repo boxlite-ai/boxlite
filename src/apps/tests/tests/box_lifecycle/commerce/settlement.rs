@@ -41,9 +41,14 @@ async fn interrupt(point: Interrupt) -> Test {
     let (resume, wait) = oneshot::channel();
     let mut gate = Some((at_write, wait));
     let task = tokio::spawn(queue::intercept_writes(listener, async move |op: Value| {
-        if op["phase"] == "Confirming"
+        // The first reply write settles the organization grant, even when
+        // the host ledger still needs to apply this Create's occupancy.
+        let phase = &op["phase"];
+        if (phase == "Confirming" || phase["AwaitingCapacity"].as_u64().is_some())
             && let Some((at_write, wait)) = gate.take()
         {
+            assert_eq!(op["status"], 201);
+            assert!(op["quota_hold_id"].is_null());
             at_write.send(()).unwrap();
             wait.await?;
             return Ok(point != Interrupt::AfterInsert);

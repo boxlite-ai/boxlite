@@ -156,7 +156,9 @@ async fn forward(
 type Link<D> = (client::Channel<D, <D as Dispatch>::Reply>, JoinHandle<()>);
 struct Socket<D: Dispatch> {
     link: Option<Link<D>>,
-    retry: Instant,
+    // A client can move between Tokio runtimes with distinct virtual clocks.
+    // Only an actual connection attempt starts the shared reconnect budget.
+    retry: Option<std::time::Instant>,
 }
 
 /// Multiplexed connection to one typed peer. Reconnect on the next call;
@@ -199,7 +201,7 @@ impl<D: Dispatch> DispatchClient<D> {
             poll: Semaphore::new(1),
             socket: Mutex::new(Socket {
                 link: None,
-                retry: Instant::now(),
+                retry: None,
             }),
             cfg,
         })
@@ -211,10 +213,13 @@ impl<D: Dispatch> DispatchClient<D> {
         {
             return Ok(c.clone());
         }
-        if s.retry > Instant::now() {
-            tokio::time::sleep_until(s.retry).await;
+        if let Some(remaining) = s
+            .retry
+            .and_then(|t| t.checked_duration_since(std::time::Instant::now()))
+        {
+            tokio::time::sleep(remaining).await;
         }
-        s.retry = Instant::now() + self.cfg.reconnect;
+        s.retry = Some(std::time::Instant::now() + self.cfg.reconnect);
         let tcp = TcpStream::connect(self.addr).await?;
         tcp.set_nodelay(true)?;
         let link = match &self.target {

@@ -12,10 +12,18 @@ if redis.call('hget',ledger,'ledger_epoch') ~= epoch or redis.call('hget',ledger
     or get('process') ~= admitted or redis.call('sismember',known,producer) ~= 1
     or get('state') ~= 'bound' or get('token') ~= token
     or (get('terminal') and get('terminal') ~= id)
+    or (get('confirmation_pin') and get('confirmation_pin') ~= id)
     or (get('expected_seq') and get('expected_seq') ~= seq)
     or (get('occupy_seq') and get('occupy_seq') ~= seq) then return -1 end
 if ARGV[14] == 'check' then
     if get('terminal') ~= id or get('expected_seq') ~= seq or get('residual') ~= residual then return -1 end
+elseif ARGV[14] == 'pin' and not get('occupy_seq') then
+    -- Publish proof and retention in the very same write. A replay after a
+    -- lost response must neither remove a live pin nor re-pin a completed run.
+    if get('kind') ~= 'Create' or seq == '0' or residual ~= '0'
+        or cpu ~= '0' or mem ~= '0' or disk ~= '0' then return -1 end
+    redis.call('hset',attempt,'terminal',id,'expected_seq',seq,'residual',residual,
+        'confirmation_pin',id)
 else
     redis.call('hset',attempt,'terminal',id,'expected_seq',seq,'residual',residual)
 end

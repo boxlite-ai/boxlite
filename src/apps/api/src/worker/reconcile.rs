@@ -12,35 +12,80 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 pub(crate) struct Reconciler(Arc<Core>);
 
+const MAX_JOBS: usize = 64;
+const IDLE: Duration = Duration::from_millis(20);
+
+/// Rotate across shards while there is work. Only a complete empty sweep
+/// returns to the idle rate. A store outage must never cause a busy loop.
+struct Polling {
+    empty: usize,
+    backoff: Duration,
+}
+
+impl Polling {
+    fn delay(&mut self, claimed: Option<usize>) -> Duration {
+        let Some(count) = claimed else {
+            self.backoff = (self.backoff * 2).clamp(IDLE, Duration::from_secs(1));
+            return self.backoff;
+        };
+        self.backoff = Duration::ZERO;
+        if count > 0 {
+            self.empty = 0;
+        } else {
+            self.empty = (self.empty + 1).min(BUCKETS.len());
+        }
+        if self.empty == BUCKETS.len() {
+            IDLE
+        } else {
+            Duration::ZERO
+        }
+    }
+}
+
 impl Reconciler {
+    #[cfg(test)]
+    pub(crate) async fn recover(core: Arc<Core>, op: &Operation) -> ResultOf<()> {
+        Self(core).check(&op.check_id()).await
+    }
+
     pub fn start(
         core: &Arc<Core>,
+        background: &tokio::runtime::Handle,
         tasks: &TaskTracker,
         stop: CancellationToken,
         exits: tokio::sync::mpsc::Receiver<String>,
     ) {
         let worker = Self(core.clone());
         let observer = core.clone();
-        tasks.spawn(async move {
-            tokio::select! {
-                _ = stop.cancelled() => {},
-                _ = worker.run() => {},
-                _ = observer.watch_exits(exits) => {},
-            }
-        });
+        tasks.spawn_on(
+            async move {
+                tokio::select! {
+                    _ = stop.cancelled() => {},
+                    _ = worker.run() => {},
+                    _ = observer.watch_exits(exits) => {},
+                }
+            },
+            background,
+        );
     }
 
     async fn run(self) {
         let mut jobs = JoinSet::new();
-        let mut timer = tokio::time::interval(Duration::from_millis(20));
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut polling = Polling {
+            empty: 0,
+            backoff: Duration::ZERO,
+        };
         for &bucket in BUCKETS.iter().cycle() {
-            timer.tick().await;
-            while jobs.try_join_next().is_some() {}
-            if jobs.len() >= 64 {
-                continue;
+            if jobs.len() == MAX_JOBS {
+                jobs.join_next().await;
             }
-            let Ok(ids) = self.0.ops.due(bucket, 64 - jobs.len()).await else {
+            while jobs.try_join_next().is_some() {}
+            let result = self.0.ops.due(bucket, MAX_JOBS - jobs.len()).await;
+            let delay = polling.delay(result.as_ref().ok().map(Vec::len));
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let Ok(ids) = result else {
                 continue;
             };
             for id in ids {
@@ -130,7 +175,10 @@ impl Reconciler {
             .await
             .map_err(|_| UNKNOWN)?;
         }
-        if !matches!(op.phase, Phase::Confirming | Phase::Quarantined) {
+        if !matches!(
+            op.phase,
+            Phase::Confirming | Phase::Quarantined | Phase::AwaitingCapacity(_)
+        ) {
             if op.action == Action::Create {
                 if let Some(saved) = core.lifecycle.creation(&op).await? {
                     if saved.matches(&op)? {
@@ -157,6 +205,13 @@ impl Reconciler {
         {
             return Err(UNKNOWN);
         }
+        if let Phase::AwaitingCapacity(seq) = op.phase {
+            core.settle_create(&mut op, &host, seq).await?;
+            if op.phase != Phase::Confirming {
+                // The journal prefix has not reached this operation yet.
+                return Ok(());
+            }
+        }
         if op.phase == Phase::Confirming {
             return core.confirm_results(&mut op, &host).await;
         }
@@ -169,6 +224,19 @@ impl Reconciler {
             .map_err(|_| UNKNOWN)?;
         }
         let status = core.client.query(&host, &op).await?;
+        // Once a successful result was witnessed it cannot be closed as absent.
+        if let Phase::RecordingCapacity(seq) = op.phase
+            && (status.state() != OperationProgressState::Finished
+                || status
+                    .progress
+                    .as_ref()
+                    .and_then(|p| p.receipt.as_ref())
+                    .map(|r| r.event_seq)
+                    != Some(seq)
+                || status.progress.as_ref().is_none_or(|p| p.result.is_none()))
+        {
+            return Err(UNKNOWN);
+        }
         match status.state() {
             OperationProgressState::Finished => {
                 let progress = status.progress.ok_or(UNKNOWN)?;
@@ -214,5 +282,35 @@ impl Reconciler {
         op.deadline = now() + core.cfg.operation_timeout.as_millis() as u64;
         core.execute(op, None, String::new()).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_across_empty_shards_and_back_off_on_failure() {
+        let mut polling = Polling {
+            empty: 0,
+            backoff: Duration::ZERO,
+        };
+        for _ in 0..100 {
+            assert_eq!(polling.delay(Some(32)), Duration::ZERO);
+            for _ in 1..BUCKETS.len() {
+                assert_eq!(polling.delay(Some(0)), Duration::ZERO);
+            }
+        }
+        assert_eq!(polling.delay(Some(0)), IDLE);
+        assert_eq!(polling.delay(Some(0)), IDLE);
+        assert_eq!(polling.delay(Some(1)), Duration::ZERO);
+        assert_eq!(polling.delay(None), IDLE);
+        assert_eq!(polling.delay(None), IDLE * 2);
+        for _ in 0..100 {
+            polling.delay(None);
+        }
+        assert_eq!(polling.delay(None), Duration::from_secs(1));
+        assert_eq!(polling.delay(Some(1)), Duration::ZERO);
+        assert_eq!(polling.delay(None), IDLE);
     }
 }

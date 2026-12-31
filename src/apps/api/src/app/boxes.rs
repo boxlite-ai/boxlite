@@ -15,7 +15,7 @@ use crate::{
         runner::RunnerStore,
         usage::UsageStore,
     },
-    worker::reconcile::Reconciler,
+    worker::{Background, reconcile::Reconciler},
 };
 use cp_contracts::dispatch::{
     ControlPlaneRequest, ControlPlaneResponse, ControlState, RegisterRunnerRequest,
@@ -147,6 +147,8 @@ pub struct Settings {
     pub execution_reserve: Duration,
     /// Positive delay between capacity confirmation checks.
     pub capacity_poll_interval: Duration,
+    /// Time to group pending checks for the same Runner journal.
+    pub capacity_coalesce_window: Duration,
     pub rpc: cp_rpc::Config,
     pub links: RunnerLinks,
 }
@@ -163,6 +165,7 @@ impl Default for Settings {
             operation_timeout: Duration::from_secs(25),
             execution_reserve: Duration::from_secs(5),
             capacity_poll_interval: Duration::from_millis(25),
+            capacity_coalesce_window: Duration::from_millis(1),
             rpc: cp_rpc::Config::default(),
             links: RunnerLinks::Loopback,
         }
@@ -173,6 +176,7 @@ impl Default for Settings {
 pub struct Boxes {
     core: Arc<Core>,
     _guard: Arc<DropGuard>,
+    _background: Arc<Background>,
     #[cfg(test)]
     pub(crate) test_calls: Arc<TestCalls>,
     #[cfg(test)]
@@ -220,12 +224,32 @@ impl Boxes {
 
     // The native verifier and invalidate_api_key must share one local cache.
     pub(crate) fn with_access(
+        cfg: Settings,
+        pod_uid: Uuid,
+        db: Database,
+        valkey: Arc<Valkey>,
+        verifier: impl FnOnce(Cache) -> Arc<dyn Access>,
+        commerce: Commerce,
+    ) -> ResultOf<Self> {
+        Self::with_workers(
+            cfg,
+            pod_uid,
+            db,
+            valkey,
+            verifier,
+            commerce,
+            Background::new().map_err(|_| UNAVAILABLE)?,
+        )
+    }
+
+    pub(crate) fn with_workers(
         mut cfg: Settings,
         pod_uid: Uuid,
         db: Database,
         valkey: Arc<Valkey>,
         verifier: impl FnOnce(Cache) -> Arc<dyn Access>,
         commerce: Commerce,
+        background: Background,
     ) -> ResultOf<Self> {
         if pod_uid.is_nil()
             || cfg.minimum_score > 100
@@ -271,6 +295,7 @@ impl Boxes {
         let negative = crate::worker::commerce::Worker::start(
             usage.clone(),
             commerce.client.clone(),
+            &background.handle,
             &tasks,
             stop.clone(),
         );
@@ -301,8 +326,15 @@ impl Boxes {
             runners,
             lifecycle,
         });
-        Reconciler::start(&core, &core.tasks, stop.clone(), pending_exits);
+        Reconciler::start(
+            &core,
+            &background.handle,
+            &core.tasks,
+            stop.clone(),
+            pending_exits,
+        );
         Ok(Self {
+            _background: Arc::new(background),
             #[cfg(test)]
             test_calls: core.ops.calls.clone(),
             #[cfg(test)]
@@ -505,7 +537,10 @@ impl Core {
                 .creating(&op.org, &op.box_id)
                 .await?
                 .ok_or(NOT_FOUND)?;
-            if !matches!(create.phase, Phase::Dispatched | Phase::Uncertain) {
+            if !matches!(
+                create.phase,
+                Phase::Dispatched | Phase::Uncertain | Phase::RecordingCapacity(_)
+            ) {
                 return Err(NOT_FOUND);
             }
             if op.action == Action::Delete && !req.force {

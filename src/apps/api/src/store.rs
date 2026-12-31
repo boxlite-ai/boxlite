@@ -13,10 +13,13 @@ pub(crate) mod runner;
 pub(crate) mod usage;
 
 use crate::{INVALID, ResultOf, UNAVAILABLE, UNKNOWN};
+
 use cp_contracts::redis::Key;
 use cp_valkey::{Effect, Valkey};
 use redis::{Cmd, FromRedisValue};
 use std::sync::Arc;
+
+const CHECK_LEASE_MS: u64 = 1500;
 
 fn projection(key: String, names: &[&str]) -> Cmd {
     redis::cmd("HMGET").arg(key).arg(names).clone()
@@ -90,7 +93,7 @@ impl Cache {
             &[key.into()],
             &[
                 &now.to_string(),
-                &(now + 1500).to_string(),
+                &(now + CHECK_LEASE_MS).to_string(),
                 &limit.min(32).to_string(),
             ],
         )

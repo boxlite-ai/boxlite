@@ -301,19 +301,40 @@ impl Core {
         events: Option<&Attached>,
         wait: bool,
     ) -> ResultOf<ExecutionResult> {
+        self.account_delivery(op, host, progress, events, wait, false)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    async fn account_delivery(
+        &self,
+        op: &Operation,
+        host: &Host,
+        progress: OperationProgress,
+        events: Option<&Attached>,
+        wait: bool,
+        allow_defer: bool,
+    ) -> ResultOf<(ExecutionResult, Option<u64>)> {
         let (seq, result) = op.verify(host, progress)?;
         let create =
             wait && op.action == Action::Create && result.outcome() == ExecutionOutcome::Succeeded;
         let journal = create.then(|| self.capacity.journals.session(host));
         let proof = Proof::new(&self.capacity, op, &host.process, seq, &result)?;
-        let mut applied =
-            CreateIo::start("api.capacity_terminal").finish(proof.record(&self.capacity).await)?;
+        let defer = create
+            && allow_defer
+            && op.phase == Phase::Dispatched
+            && seq > op.target()?.acked_before;
+        let mut applied = CreateIo::start("api.capacity_terminal")
+            .finish(proof.record_for(&self.capacity, defer).await)?;
         if let Some(events) = events.filter(|e| !e.is_empty()) {
             CreateIo::start("api.capacity_apply")
                 .finish(events.apply(&self.capacity, host, seq).await)?;
             if !create {
                 applied = proof.record(&self.capacity).await?;
             }
+        }
+        if defer && !applied {
+            return Ok((result, Some(seq)));
         }
         if !applied && let Some(journal) = journal {
             CreateIo::start("api.capacity_wait").finish(
@@ -325,7 +346,7 @@ impl Core {
                 ))
                 .await,
             )?;
-            return Ok(result);
+            return Ok((result, None));
         }
         while !applied {
             if !wait || now() >= op.deadline {
@@ -336,7 +357,7 @@ impl Core {
             tokio::time::sleep(self.cfg.capacity_poll_interval).await;
             applied = proof.record(&self.capacity).await?;
         }
-        Ok(result)
+        Ok((result, None))
     }
 
     pub(crate) async fn complete(
@@ -347,11 +368,15 @@ impl Core {
         events: Option<&Attached>,
         wait: bool,
     ) -> ResultOf<Value> {
-        let result = trace_stage(
+        let (result, pending) = trace_stage(
             "api.sync_capacity",
-            Box::pin(self.account(op, host, progress, events, wait)),
+            Box::pin(self.account_delivery(op, host, progress, events, wait, true)),
         )
         .await?;
+        if let Some(seq) = pending {
+            CreateIo::start("api.capacity_pending")
+                .finish(self.ops.save(op, Phase::RecordingCapacity(seq)).await)?;
+        }
         op.set_response(&result)?;
         let saved = if op.action == Action::Create {
             self.lifecycle.commit_creation(op, &result).await?
@@ -368,6 +393,48 @@ impl Core {
             false
         };
         self.deliver(op, &result, superseded).await
+    }
+
+    /// Run only on the persisted recovery path, never inside a detached HTTP task.
+    /// The runner may not discard a result until the operation's own host proof matches.
+    pub(crate) async fn settle_create(
+        &self,
+        op: &mut Operation,
+        host: &Host,
+        seq: u64,
+    ) -> ResultOf<()> {
+        let target = op.target()?;
+        if op.phase != Phase::AwaitingCapacity(seq)
+            || op.action != Action::Create
+            || op.recovery.is_some()
+            || host.id != target.runner
+            || host.position.stream_epoch != target.stream
+            || host.position.ledger_epoch != target.ledger
+            || seq <= target.acked_before
+        {
+            return Err(UNKNOWN);
+        }
+        if host.position.acked_seq < seq {
+            return self.ops.recheck_capacity(op).await;
+        }
+        let saved = self.lifecycle.creation(op).await?.ok_or(UNKNOWN)?;
+        if !saved.matches(op)?
+            || saved.result.outcome() != ExecutionOutcome::Succeeded
+            || saved.result.result_version != op.result_version
+            || saved.response() != &op.body
+            || op.status != if saved.superseded { 409 } else { 201 }
+        {
+            return Err(UNKNOWN);
+        }
+        let proof = Proof::new(&self.capacity, op, &host.process, seq, &saved.result)?;
+        let journal = self.capacity.journals.session(host);
+        if !proof
+            .checked(&self.capacity, &journal, self.cfg.capacity_coalesce_window)
+            .await?
+        {
+            return Err(UNKNOWN);
+        }
+        self.ops.save(op, Phase::Confirming).await
     }
 
     pub(crate) async fn deliver(
@@ -392,7 +459,15 @@ impl Core {
         if op.status == 204 {
             self.ops.release(op).await?;
         }
-        CreateIo::start("api.save_reply").finish(self.ops.save(op, Phase::Confirming).await)?;
+        let phase = if let Phase::RecordingCapacity(seq) = op.phase {
+            if op.action != Action::Create || result.outcome() != ExecutionOutcome::Succeeded {
+                return Err(UNKNOWN);
+            }
+            Phase::AwaitingCapacity(seq)
+        } else {
+            Phase::Confirming
+        };
+        CreateIo::start("api.save_reply").finish(self.ops.save(op, phase).await)?;
         op.replay(&op.org, &op.hash)
     }
 }

@@ -164,6 +164,67 @@ enum AckDelivery {
 }
 
 #[tokio::test]
+async fn confirmed_result_replays_only_capacity_debt_until_matching_ack() {
+    let dir = TempDir::new().unwrap();
+    let peer = Arc::new(Peer::default());
+    peer.drop_replies.store(true, SeqCst);
+    let host = Host::start(&dir, &peer).await;
+    let api = host.connect();
+    let op = create("waiting-capacity");
+    let result = run(&host.runner, op.clone()).await;
+    let events = host.runner.0.attach(true, 0).await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind(), CapacityEventKind::Occupy);
+    assert!(peer.store_result(&result));
+    api.confirm_result(&result).await;
+    assert!(api.unconfirmed().await.is_empty());
+    assert_eq!(host.runner.progress().acked_seq, 0);
+    host.shutdown().await;
+
+    // Restart with no pending results and no additional submissions.
+    // The independent reporter must still send the original occupancy.
+    peer.reports.lock().unwrap().clear();
+    let host = Host::start(&dir, &peer).await;
+    let successor = host.connect();
+    assert_ne!(successor.process(), api.process());
+    assert!(successor.unconfirmed().await.is_empty());
+    wait_for(|| !peer.reports.lock().unwrap().is_empty()).await;
+    let replay = peer.reports.lock().unwrap()[0].clone();
+    assert_eq!(replay.runner_process_id, successor.process());
+    assert_eq!(replay.events, events);
+    let progress = successor.progress(&op).await;
+    assert_eq!(progress.state(), OperationProgressState::Finished);
+    let progress = progress.progress.unwrap();
+    assert_eq!(progress.receipt.unwrap().event_seq, events[0].event_seq);
+    assert!(progress.result.is_none());
+    successor
+        .poll(Some(CapacityPosition {
+            stream_epoch: events[0].stream_epoch + 1,
+            ledger_epoch: REGISTERED_LEDGER,
+            acked_seq: 1,
+        }))
+        .await;
+    assert_eq!(host.runner.0.attach(true, 0).await.unwrap(), events);
+    successor.ack(1).await;
+    assert_eq!(host.runner.progress().acked_seq, 1);
+    assert!(host.runner.0.attach(true, 0).await.unwrap().is_empty());
+    host.shutdown().await;
+
+    let host = Host::start(&dir, &peer).await;
+    let restored = host.connect();
+    assert_eq!(restored.registration.acked_seq, 1);
+    assert_eq!(
+        restored.submit_one(&op).await.outcome(),
+        AdmissionOutcome::Duplicate
+    );
+    assert!(restored.unconfirmed().await.is_empty());
+    assert!(host.runner.0.attach(true, 0).await.unwrap().is_empty());
+    assert_eq!(Some(host.runner.progress().allocated), op.reserved);
+    assert_eq!(peer.starts.load(SeqCst), 1);
+    host.shutdown().await;
+}
+
+#[tokio::test]
 async fn promotion_cannot_reopen_a_confirmed_create_after_runner_restart() {
     let dir = TempDir::new().unwrap();
     let peer = Arc::new(Peer::default());

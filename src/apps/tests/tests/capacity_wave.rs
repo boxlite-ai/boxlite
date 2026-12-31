@@ -144,10 +144,28 @@ async fn run(apis: &[Runtime], hosts: &[Runtime]) -> Test {
         .no_proxy()
         .timeout(Duration::from_secs(45))
         .build()?;
-    for count in [10, 100] {
-        let created = wave(&client, &pods, &pool, count).await?;
+    for (batch, waves) in [(10, 1), (100, 1), (100, 4)] {
+        let count = batch * waves;
+        let mut created = Vec::with_capacity(count);
+        for _ in 0..waves {
+            // Start the next wave immediately, before the previous journal drains.
+            created.extend(wave(&client, &pods, &pool, batch).await?);
+        }
+        let last_response = Instant::now();
         settle(&runners).await?;
-        if count == 100 {
+        println!(
+            "settled {count} creates in {:?} after last reply",
+            last_response.elapsed()
+        );
+        for h in &pool.hosts {
+            let ledger: Fields = redis
+                .hgetall(Key::Ledger(&h.runner.runner_id).name(&env)?)
+                .await?;
+            for key in ["holds", "held_cpu_milli", "held_mem_mib", "held_disk_bytes"] {
+                assert_eq!(ledger[key], "0", "{key}");
+            }
+        }
+        if count >= 100 {
             summary("client", created.iter().map(|r| r.ms).collect());
             report(&metrics, &created).await?;
         }
@@ -316,6 +334,7 @@ async fn report(metrics: &Mutex<Vec<u8>>, created: &[Created]) -> Test {
                 "api.commit_result",
                 "api.sync_capacity",
                 "api.capacity_terminal",
+                "api.capacity_pending",
                 "api.capacity_apply",
                 "api.capacity_wait",
                 "api.capacity_batch",

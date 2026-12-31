@@ -102,10 +102,27 @@ struct Fixture {
     boxes: Boxes,
     operation: Operation,
     valkey: Arc<Valkey>,
+    commerce: crate::recorder::Server,
 }
 
 impl Fixture {
+    fn commerce_client(server: &crate::recorder::Server) -> Test<Commerce> {
+        Ok(Commerce::new(
+            &server.url,
+            &server.url,
+            Arc::new(|| Ok("loopback".into())),
+            Default::default(),
+        )?)
+    }
+
     async fn new(interval: Duration, address: std::net::SocketAddr) -> Test<Self> {
+        Self::with_runner(interval, address, "runner").await
+    }
+    async fn with_runner(
+        interval: Duration,
+        address: std::net::SocketAddr,
+        runner: &str,
+    ) -> Test<Self> {
         // Use the same explicit, loopback-only service contract as the store tests.
         let database_url = std::env::var("CP_DATABASE_URL")?;
         let valkey_url = std::env::var("CP_VALKEY_URL")?;
@@ -116,38 +133,46 @@ impl Fixture {
         }
         let db = Database::connect(&database_url, &Default::default()).await?;
         let valkey = Arc::new(Valkey::connect(&valkey_url, &Default::default()).await?);
-        let commerce = Commerce::new(
-            "http://127.0.0.1/",
-            "http://127.0.0.1/",
-            Arc::new(|| panic!("unexpected Commerce request")),
-            Default::default(),
-        )?;
+        // The background usage worker can acquire a claim even before the
+        // first Create. Only its internal calls are expected in these tests.
+        let commerce = crate::recorder::Server::start(|request| {
+            use crate::recorder::reply;
+            match request.uri().path() {
+                "/internal/billing-states" => reply(200, "[]"),
+                "/internal/usage-events" | "/internal/allocation-snapshot" => reply(200, "{}"),
+                path => panic!("unexpected Commerce request to {path}"),
+            }
+        })
+        .await;
         let cfg = Settings {
             environment: Uuid::new_v4().simple().to_string(),
             capacity_poll_interval: interval,
+            // These tests freeze time while waiting for the local clients.
+            capacity_coalesce_window: Duration::ZERO,
             ..Default::default()
         };
-        let boxes = Boxes::new(
+        let boxes = Boxes::with_workers(
             cfg,
             Uuid::new_v4(),
             db,
             valkey.clone(),
-            Arc::new(UnusedAccess),
-            commerce,
+            |_| Arc::new(UnusedAccess),
+            Self::commerce_client(&commerce)?,
+            crate::worker::Background::with_test_clock(),
         )?;
         let env = &boxes.test_core().cfg.environment;
-        let reg = Key::Registration("runner").name(env)?;
-        let ledger = Key::Ledger("runner").name(env)?;
+        let reg = Key::Registration(runner).name(env)?;
+        let ledger = Key::Ledger(runner).name(env)?;
         valkey.eval(
-            "redis.call('hset',KEYS[1],'runner_id','runner','region_id','local',
+            "redis.call('hset',KEYS[1],'runner_id',ARGV[3],'region_id','local',
              'runner_process_id','process','stream_epoch','1','rpc_addr',ARGV[1],
              'control_rev','1','draining','0','retiring','0','route_until_ms',ARGV[2])
-             redis.call('hset',KEYS[2],'runner_id','runner','region_id','local',
+             redis.call('hset',KEYS[2],'runner_id',ARGV[3],'region_id','local',
              'runner_process_id','process','ledger_epoch','1','stream_epoch','1','applied_through','0')
              redis.call('sadd',KEYS[3],'process')
              return 1",
             &[&reg, &ledger, &format!("{reg}:processes")],
-            &[&address.to_string(), &(now() + 60_000).to_string()],
+            &[&address.to_string(), &(now() + 60_000).to_string(),runner],
         ).await?;
         let operation = Operation {
             org: Uuid::new_v4().to_string(),
@@ -171,7 +196,7 @@ impl Fixture {
             required_caps: vec![],
             creation: String::new(),
             owner: 1,
-            runner: "runner".into(),
+            runner: runner.into(),
             box_op_seq: 2,
             instance: "instance".into(),
             epoch: 1,
@@ -188,6 +213,7 @@ impl Fixture {
             boxes,
             operation,
             valkey,
+            commerce,
         })
     }
 

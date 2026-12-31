@@ -58,14 +58,17 @@ To repeat against a running profile, use `make cp-local-up CP_GROUP=capacity`,
 * Two Valkey 9.1 primaries each own 8,192 slots and have one replica.
   Two Envoy processes route the traffic. This setup exercises sharding.
   Two voting primaries cannot demonstrate automatic failover after a primary loss.
-* Three API runtimes each use four workers, 8–16 PostgreSQL connections
-  and four Valkey connections with 32 pipelines each. Two Runner runtimes
+* Three API replicas each use four request and four background workers
+  sharing 8–16 PostgreSQL connections and four Valkey connections with
+  32 pipelines each. Two Runner runtimes
   each use 32 workers and a separate SQLite journal.
 
 Ten synthetic organizations each create one warm-up Box. After cleanup,
-a barrier releases ten requests per organization. The test checks HTTP 201,
-PostgreSQL lifecycle rows, journal acknowledgements and both ledgers after
-deletion. The output shows client and sampled API stage durations in milliseconds.
+a barrier releases ten requests per organization. After checking and deleting
+that batch, the test runs four more waves of 100 creates without waiting for
+the journal between waves. It checks HTTP 201, PostgreSQL lifecycle rows,
+journal acknowledgements, released holds and both ledgers after deletion.
+The output separates client latency from time to drain the remaining work.
 Guest starts use a repeatable 180–300 ms delay. The test exercises real RPC
 and storage on one host. Absolute timings exclude KVM, image pulls, managed
 storage and inter-node networking. Use the same host and profile for comparisons.

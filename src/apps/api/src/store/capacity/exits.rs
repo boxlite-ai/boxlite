@@ -79,15 +79,17 @@ impl CapacityStore {
         }
         let _: i32 = db
             .eval(
-                "local ledger, exits, launch = unpack(KEYS)
+                release_script!(
+                    "local ledger, exits, launch = unpack(KEYS)
                  local function get(field) return redis.call('hget',launch,field) end
                  if redis.call('zrem',exits,ARGV[1])==1 and get('released_launch')==launch
                     and get('org')==ARGV[2] and get('box')==ARGV[3]
                     and get('owner')==ARGV[4] and get('run')==ARGV[5] then
-                    redis.call('expire',launch,86400)
+                    release_launch(launch)
                  end
                  if redis.call('zcard',exits)==0 then redis.call('hdel',ledger,'pending_exits') end
-                 return 1",
+                 return 1"
+                ),
                 &[
                     ledger.clone(),
                     format!("{ledger}:exits"),

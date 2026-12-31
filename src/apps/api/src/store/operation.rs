@@ -29,6 +29,10 @@ pub(crate) enum Phase {
     Uncertain,
     Cancelling,
     Quarantined,
+    // Persist the receipt before PG. Unknown variants fail closed on old Pods.
+    RecordingCapacity(u64),
+    // The public Create reply is durable. Keep the host hold and Runner journal.
+    AwaitingCapacity(u64),
     Confirming,
     VerifyingState,
     Cleaning,
@@ -118,10 +122,10 @@ impl Operation {
             Phase::Waiting => "queued",
             Phase::Binding => "bound",
             Phase::Dispatched => "authorized",
-            Phase::Uncertain => "uncertain",
+            Phase::Uncertain | Phase::RecordingCapacity(_) => "uncertain",
             Phase::Cancelling => "cancelling",
             Phase::Quarantined => "quarantined",
-            Phase::Confirming => "confirming",
+            Phase::Confirming | Phase::AwaitingCapacity(_) => "confirming",
             Phase::Done => "done",
             Phase::Following
             | Phase::Cleaning
@@ -218,6 +222,7 @@ impl Operation {
         match self.phase {
             Phase::Quarantined
             | Phase::Confirming
+            | Phase::AwaitingCapacity(_)
             | Phase::VerifyingState
             | Phase::Cleaning
             | Phase::VerifyingRemoval
@@ -484,8 +489,13 @@ impl OperationStore {
         let at = now();
         let due = match phase {
             Phase::Waiting => op.waiting_until(),
-            Phase::Binding | Phase::Dispatched => op.deadline,
+            Phase::Binding | Phase::Dispatched | Phase::RecordingCapacity(_) => op.deadline,
             Phase::Uncertain => at + 200,
+            // The worker continues straight to ConfirmResult. Reserve this
+            // new revision atomically, with the usual crash recovery bound.
+            Phase::Confirming if matches!(op.phase, Phase::AwaitingCapacity(_)) => {
+                at + super::CHECK_LEASE_MS
+            }
             _ => at,
         };
         let code: String = self
@@ -525,7 +535,10 @@ impl OperationStore {
                     &at.to_string(),
                     &op.deadline.to_string(),
                     if keyed { "replay" } else { "unique" },
-                    if matches!(phase, Phase::Dispatched | Phase::Binding) {
+                    if matches!(
+                        phase,
+                        Phase::Dispatched | Phase::Binding | Phase::RecordingCapacity(_)
+                    ) {
                         "live"
                     } else {
                         "any"
@@ -593,6 +606,24 @@ impl OperationStore {
             }
             _ => Err(UNKNOWN),
         }
+    }
+
+    // A valid but stationary ACK is not a failed worker. Shorten the
+    // claim only for this exact revision and only during the request budget.
+    // XX prevents a late worker from resurrecting a superseded due item.
+    pub async fn recheck_capacity(&self, op: &Operation) -> ResultOf<()> {
+        let at = now().saturating_add(25);
+        if at < op.deadline && matches!(op.phase, Phase::AwaitingCapacity(_)) {
+            let _: i32 = self
+                .cache
+                .eval(
+                    "return redis.call('zadd', KEYS[1], 'XX', 'LT', ARGV[1], ARGV[2])",
+                    &[checks(&self.cache, bucket(&op.id)?)?],
+                    &[&at.to_string(), &op.check_id()],
+                )
+                .await?;
+        }
+        Ok(())
     }
 
     pub async fn due(&self, bucket: &str, limit: usize) -> ResultOf<Vec<String>> {

@@ -63,11 +63,13 @@ impl Settlement {
                 Self::Reserve
             }
             Phase::Waiting if !held => Self::Check,
-            Phase::Waiting | Phase::Done | Phase::Confirming if held => {
+            Phase::Waiting | Phase::Done | Phase::Confirming | Phase::AwaitingCapacity(_)
+                if held =>
+            {
                 next.quota_hold_id = None;
                 // An early Stop/Delete may supersede delivery of a successful
                 // Create. Its formal owner still counts until deletion.
-                if next.phase == Phase::Confirming
+                if matches!(next.phase, Phase::Confirming | Phase::AwaitingCapacity(_))
                     && next.recovery.is_none()
                     && matches!(next.status, 201 | 409)
                 {

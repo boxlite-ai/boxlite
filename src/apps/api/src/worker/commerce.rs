@@ -26,22 +26,26 @@ impl Worker {
     pub fn start(
         usage: UsageStore,
         client: Commerce,
+        background: &tokio::runtime::Handle,
         tasks: &TaskTracker,
         stop: CancellationToken,
     ) -> Balances {
         let worker = Self { usage, client };
         let (published, view) = watch::channel(None);
-        tasks.spawn(stop.run_until_cancelled_owned(async move {
-            tokio::join!(
-                repeat(Duration::from_secs(1), || async {
-                    Ok(worker.usage.rollover().await? == ROLLOVER_BATCH)
-                }),
-                repeat(Duration::from_millis(500), || worker.deliver()),
-                repeat(POLL, || worker.snapshot()),
-                repeat(POLL, || worker.collect()),
-                worker.follow_balances(published)
-            );
-        }));
+        tasks.spawn_on(
+            stop.run_until_cancelled_owned(async move {
+                tokio::join!(
+                    repeat(Duration::from_secs(1), || async {
+                        Ok(worker.usage.rollover().await? == ROLLOVER_BATCH)
+                    }),
+                    repeat(Duration::from_millis(500), || worker.deliver()),
+                    repeat(POLL, || worker.snapshot()),
+                    repeat(POLL, || worker.collect()),
+                    worker.follow_balances(published)
+                );
+            }),
+            background,
+        );
         view
     }
 

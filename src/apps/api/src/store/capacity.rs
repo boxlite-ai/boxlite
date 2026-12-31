@@ -16,6 +16,25 @@ use redis::FromRedisValue;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+// A release and its Create confirmation may arrive in either order. A
+// pending proof stays in the host slot until both events have been observed.
+macro_rules! release_script {
+    ($body:literal) => {
+        concat!(
+            "local function release_launch(launch)
+                local pending=redis.call('hget',launch,'confirmation_pin')
+                if pending then
+                    redis.call('hset',launch,'expire_after_confirmation',pending)
+                elseif redis.call('ttl',launch)==-1 then
+                    redis.call('expire',launch,86400)
+                end
+             end
+             ",
+            $body
+        )
+    };
+}
+
 mod exits;
 mod progress;
 mod terminal;
@@ -47,11 +66,51 @@ impl CapacityStore {
         self.runners.cache.key(Key::Hold(&t.runner, id, op.attempt))
     }
 
+    // Called only after ConfirmResult. A pin may outlive a crash between
+    // recording the terminal proof and saving RecordingCapacity. Recovery
+    // then follows the synchronous path and must release the same pin.
+    async fn confirmed_create(&self, op: &Operation) -> ResultOf<()> {
+        let target = op.target()?;
+        let code: i32 = self
+            .runners
+            .cache
+            .eval(
+                "local key=KEYS[1]
+             local function get(field) return redis.call('hget',key,field) end
+             local pin=get('confirmation_pin')
+             local expiry=get('expire_after_confirmation')
+             if not pin then return expiry and 0 or 1 end
+             if get('terminal')~=pin or get('state')~='bound' or get('kind')~='Create'
+                or get('org')~=ARGV[1] or get('op')~=ARGV[2] or get('box')~=ARGV[3]
+                or get('hold')~=ARGV[4] or get('token')~=ARGV[5] or get('process')~=ARGV[6]
+                or not get('occupy_seq') or get('occupy_seq')~=get('expected_seq')
+                or (expiry and expiry~=pin) then return 0 end
+             if expiry then redis.call('expire',key,86400) end
+             redis.call('hdel',key,'confirmation_pin','expire_after_confirmation')
+             return 1",
+                &[self.binding(op)?],
+                &[
+                    &op.org,
+                    &op.id,
+                    &op.box_id,
+                    &target.hold,
+                    &target.token,
+                    &target.process,
+                ],
+            )
+            .await?;
+        (code == 1).then_some(()).ok_or(UNKNOWN)
+    }
+
     /// A running instance may report an independent exit against its launch.
     /// Keep that binding until the corresponding release has been confirmed.
     pub async fn retire(&self, op: &Operation) -> ResultOf<()> {
         if matches!(op.action, Action::Create | Action::Start) && op.status < 500 {
-            return Ok(());
+            return if op.action == Action::Create {
+                self.confirmed_create(op).await
+            } else {
+                Ok(())
+            };
         }
         let db = &self.runners.cache;
         let current = self.binding(op)?;
@@ -68,13 +127,15 @@ impl CapacityStore {
         }
         let _: i32 = db
             .eval(
-                "if ARGV[1]=='cleaned' or redis.call('hget',KEYS[1],'residual')=='0' then
+                release_script!(
+                    "if ARGV[1]=='cleaned' or redis.call('hget',KEYS[1],'residual')=='0' then
                 redis.call('expire',KEYS[1],86400)
                 if KEYS[2] and redis.call('hget',KEYS[1],'released_launch')==KEYS[2] then
-                    redis.call('expire',KEYS[2],86400)
+                    release_launch(KEYS[2])
                 end
              end
-             return 1",
+             return 1"
+                ),
                 &keys,
                 &[
                     if op.cleaning() || (op.action == Action::Stop && op.status == 502) {
