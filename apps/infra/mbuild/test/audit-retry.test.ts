@@ -7,6 +7,7 @@ import test, { type TestContext } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { load } from 'js-yaml'
 import { actionSteps } from 'mdeploy/workflow-source'
+import { manifest } from './ghcr-fixture.ts'
 
 const sha = 'a'.repeat(40)
 const cli = fileURLToPath(new URL('../bin/mbuild.ts', import.meta.url))
@@ -47,10 +48,14 @@ const fixture = (t: TestContext, manager: 'npm' | 'yarn') => {
     'if [[ "$*" == *"repositories describe"* ]]; then echo True; elif [[ "$*" == *"--format=json"* ]]; then echo "[]"; fi',
   )
   script('docker', 'if [ "$1" = login ]; then cat >/dev/null; exit 0; fi; echo docker >> "$AUDIT_TEST_CALLS"; exit 99')
+  // The fake GHCR registry mirrors a real one around a push: the manifest is
+  // absent until docker has run, then retained for the registrar's read-back.
   script(
     'curl',
     `if [[ "$*" == *'/token?'* ]]; then
 printf '%s\\n200\\napplication/json' '{"token":"test-token"}'
+elif grep -qx 'docker' "$AUDIT_TEST_CALLS" 2>/dev/null; then
+printf '%s\\n200\\napplication/vnd.docker.distribution.manifest.v2+json' '${manifest}'
 else
 printf '%s\\n404\\napplication/json' '{"errors":[{"code":"MANIFEST_UNKNOWN"}]}'
 fi`,
