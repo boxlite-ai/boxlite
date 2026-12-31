@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -210,7 +211,11 @@ func TestRateLimitConfigValidateRejectsBadInput(t *testing.T) {
 		"size overflow":        {RX: &TokenBucketConfig{Size: 1 << 62, RefillTimeMs: 100}},
 		// refillNs() multiplies by 1e6 before any guard in refillLocked runs,
 		// so an unbounded period wraps there instead.
-		"refill overflow": {TX: &TokenBucketConfig{Size: 1000, RefillTimeMs: 1 << 40}},
+		"refill overflow":         {TX: &TokenBucketConfig{Size: 1000, RefillTimeMs: 1 << 40}},
+		"tx_packets zero refill":  {TXPackets: &TokenBucketConfig{Size: 15_000, RefillTimeMs: 0}},
+		"rx_packets negative":     {RXPackets: &TokenBucketConfig{Size: -1, RefillTimeMs: 1000}},
+		"tx_packets size too big": {TXPackets: &TokenBucketConfig{Size: (1<<62)/1000 + 1, RefillTimeMs: 1000}},
+		"rx_packets burst no sz":  {RXPackets: &TokenBucketConfig{Size: 0, RefillTimeMs: 1000, OneTimeBurst: 10}},
 	} {
 		if err := cfg.Validate(); err == nil {
 			t.Errorf("%s: Validate() = nil, want an error", name)
@@ -220,9 +225,11 @@ func TestRateLimitConfigValidateRejectsBadInput(t *testing.T) {
 	for name, cfg := range map[string]*RateLimitConfig{
 		"nil config":     nil,
 		"both nil":       {},
-		"zero size":      {TX: &TokenBucketConfig{Size: 0}},
+		"zero size":      {TX: &TokenBucketConfig{Size: 0}, TXPackets: &TokenBucketConfig{Size: 0}},
 		"one direction":  {TX: bucketCfg(1000, 100)},
 		"max safe burst": {TX: &TokenBucketConfig{Size: 1000, RefillTimeMs: 100, OneTimeBurst: maxOneTimeBurstBytes}},
+		"pps only":       {TXPackets: bucketCfg(15_000, 1000), RXPackets: bucketCfg(25_000, 1000)},
+		"max pps size":   {TXPackets: bucketCfg((1<<62)/1000, 1000), RXPackets: bucketCfg((1<<62)/1000, 1000)},
 	} {
 		if err := cfg.Validate(); err != nil {
 			t.Errorf("%s: Validate() = %v, want nil", name, err)
@@ -803,7 +810,7 @@ func TestQueueBoundsFloorFitsAMaximumFrame(t *testing.T) {
 	// maximum-size frame or such a frame could never be enqueued — and at this
 	// rate it is roughly a second of standing queue, which is the cost of that
 	// guarantee rather than something the floor avoids.
-	queueBytes, queueFrames := queueBounds(bucketCfg(125_000, 1000))
+	queueBytes, queueFrames := queueBounds(bucketCfg(125_000, 1000), nil)
 	if queueBytes < maxFrameBytes {
 		t.Fatalf("queueBytes = %d, must hold at least one %d-byte frame", queueBytes, maxFrameBytes)
 	}
@@ -814,13 +821,31 @@ func TestQueueBoundsFloorFitsAMaximumFrame(t *testing.T) {
 		t.Fatalf("queueFrames = %d, want at least 16", queueFrames)
 	}
 	// A fast link gets one refill period of buffering, capped at 4MiB.
-	queueBytes, _ = queueBounds(bucketCfg(12_500_000, 1000)) // 100 Mbit/s
+	queueBytes, _ = queueBounds(bucketCfg(12_500_000, 1000), nil) // 100 Mbit/s
 	if want := int64(1_250_000); queueBytes != want {
 		t.Fatalf("queueBytes = %d, want %d (100ms of buffering)", queueBytes, want)
 	}
-	queueBytes, _ = queueBounds(bucketCfg(1_250_000_000, 1000)) // 10 Gbit/s
+	queueBytes, _ = queueBounds(bucketCfg(1_250_000_000, 1000), nil) // 10 Gbit/s
 	if want := int64(4 << 20); queueBytes != want {
 		t.Fatalf("queueBytes = %d, want it capped at %d", queueBytes, want)
+	}
+	// PPS-only sizing: 100ms of packets clamped to [16, 4096], bytes floored at 2*maxFrameBytes and capped at 4MiB.
+	queueBytes, queueFrames = queueBounds(nil, bucketCfg(5, 1000))
+	if queueFrames != 16 || queueBytes != 2*maxFrameBytes {
+		t.Fatalf("low PPS-only bounds = (%d, %d), want (%d, 16)", queueBytes, queueFrames, 2*maxFrameBytes)
+	}
+	queueBytes, queueFrames = queueBounds(nil, bucketCfg(25_000, 1000))
+	if queueFrames != 2500 || queueBytes != 2500*1514 {
+		t.Fatalf("25k PPS-only bounds = (%d, %d), want (%d, 2500)", queueBytes, queueFrames, 2500*1514)
+	}
+	queueBytes, queueFrames = queueBounds(nil, bucketCfg((1<<62)/1000, 1000))
+	if queueFrames != 4096 || queueBytes != 4<<20 {
+		t.Fatalf("huge PPS-only bounds = (%d, %d), want (%d, 4096)", queueBytes, queueFrames, 4<<20)
+	}
+	// Combined byte + PPS caps queueFrames to the tighter bound without shrinking byte headroom.
+	queueBytes, queueFrames = queueBounds(bucketCfg(25_000_000, 1000), bucketCfg(200, 1000))
+	if queueBytes != 2_500_000 || queueFrames != 20 {
+		t.Fatalf("combined bounds = (%d, %d), want (2500000, 20)", queueBytes, queueFrames)
 	}
 }
 
@@ -990,5 +1015,469 @@ func TestRxMaximumFramesRespectSustainedRate(t *testing.T) {
 	// 4 frames minus the initial bucket: 196647 bytes / 125000 B/s = 1.573s.
 	if elapsed := time.Since(start); elapsed < 1400*time.Millisecond {
 		t.Fatalf("elapsed = %v, want at least 1.4s at 1000 kbps after the initial burst", elapsed)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// tier 4: Phase 2 small-packet PPS dual-bucket shaping
+// ---------------------------------------------------------------------------
+
+// TestPpsDualBucketsDoNotThrottleLargeFramesAtDefaultRates verifies §7.1(a):
+// 1,500B large-frame throughput at TX 100 Mbps + 15,000 PPS and RX 200 Mbps +
+// 25,000 PPS is paced purely by the byte buckets, never by the PPS buckets.
+func TestPpsDualBucketsDoNotThrottleLargeFramesAtDefaultRates(t *testing.T) {
+	const frameSize = 1500
+	cases := []struct {
+		name     string
+		kbps     int64
+		pps      int64
+		simSteps int // sustained frames after draining initial byte bucket
+	}{
+		{name: "TX_100Mbps_15kPPS", kbps: 100_000, pps: 15_000, simSteps: 10_000},
+		{name: "RX_200Mbps_25kPPS", kbps: 200_000, pps: 25_000, simSteps: 20_000},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := newFakeClock()
+			byteBucket := newTokenBucket(bucketCfg(tc.kbps*125/10, 100), maxFrameBytes, clk.now)
+			ppsBucket := newTokenBucket(bucketCfg(tc.pps, 1000), 1, clk.now)
+
+			// Drain initial byte capacity using 1,500B frames.
+			initialFrames := int(byteBucket.capacity/frameSize) + 1
+			for i := 0; i < initialFrames; i++ {
+				byteBucket.reserve(frameSize)
+				if dPps := ppsBucket.reserve(1); dPps != 0 {
+					t.Fatalf("initial burst frame %d unexpectedly throttled by PPS: %v", i, dPps)
+				}
+			}
+			// Repay any initial overshoot on the byte axis.
+			if d := byteBucket.waitNonNegative(); d > 0 {
+				clk.advance(d)
+			}
+
+			var totalSim time.Duration
+			var byteThrottles int
+			for i := 0; i < tc.simSteps; i++ {
+				dByte := byteBucket.reserve(frameSize)
+				dPps := ppsBucket.reserve(1)
+				if dPps != 0 {
+					t.Fatalf("frame %d: 1,500B stream throttled by PPS (%v) when byteWait=%v", i, dPps, dByte)
+				}
+				if dByte > 0 {
+					byteThrottles++
+					clk.advance(dByte)
+					totalSim += dByte
+				}
+			}
+			if byteThrottles == 0 {
+				t.Fatal("expected byte bucket to pace the 1,500B stream")
+			}
+			// Verify achieved byte rate matches configured kbps (within 1% rounding).
+			bytesDelivered := float64(tc.simSteps * frameSize)
+			wantBytesPerSec := float64(tc.kbps * 125)
+			gotBytesPerSec := bytesDelivered / totalSim.Seconds()
+			if gotBytesPerSec < wantBytesPerSec*0.99 || gotBytesPerSec > wantBytesPerSec*1.01 {
+				t.Fatalf("large-frame throughput = %.0f B/s, want ~%.0f B/s", gotBytesPerSec, wantBytesPerSec)
+			}
+		})
+	}
+}
+
+// TestPpsDualBucketsCapSmallPacketFloodBelowByteLimit verifies §7.1(b):
+// 64B small-packet floods are strictly capped at configured TX/RX PPS
+// (15,000 / 25,000 PPS) even though byte rate (7.68 / 12.8 Mbps) stays far
+// below the 100 / 200 Mbps byte caps.
+func TestPpsDualBucketsCapSmallPacketFloodBelowByteLimit(t *testing.T) {
+	const frameSize = 64
+	cases := []struct {
+		name string
+		kbps int64
+		pps  int64
+	}{
+		{name: "TX_64B_flood_15kPPS", kbps: 100_000, pps: 15_000},
+		{name: "RX_64B_flood_25kPPS", kbps: 200_000, pps: 25_000},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := newFakeClock()
+			byteBucket := newTokenBucket(bucketCfg(tc.kbps*125/10, 100), maxFrameBytes, clk.now)
+			ppsBucket := newTokenBucket(bucketCfg(tc.pps, 1000), 1, clk.now)
+
+			// Drain initial PPS capacity.
+			for i := int64(0); i < tc.pps; i++ {
+				if dByte := byteBucket.reserve(frameSize); dByte != 0 {
+					t.Fatalf("initial burst frame %d unexpectedly hit byte cap: %v", i, dByte)
+				}
+				if dPps := ppsBucket.reserve(1); dPps != 0 {
+					t.Fatalf("initial PPS capacity frame %d unexpectedly waited: %v", i, dPps)
+				}
+			}
+
+			// Now flood 1 second worth of 64B packets; every packet must be paced by PPS, never bytes.
+			var totalSim time.Duration
+			for i := int64(0); i < tc.pps; i++ {
+				dByte := byteBucket.reserve(frameSize)
+				dPps := ppsBucket.reserve(1)
+				if dByte != 0 {
+					t.Fatalf("64B flood frame %d hit byte cap (%v) below %d kbps", i, dByte, tc.kbps)
+				}
+				if dPps <= 0 {
+					t.Fatalf("64B flood frame %d was not throttled by PPS bucket", i)
+				}
+				clk.advance(dPps)
+				totalSim += dPps
+			}
+
+			// Exact sustained packet rate: tc.pps packets in ~1.000s (within 1% sub-ns truncation).
+			gotPps := float64(tc.pps) / totalSim.Seconds()
+			if gotPps < float64(tc.pps)*0.99 || gotPps > float64(tc.pps)*1.01 {
+				t.Fatalf("64B flood rate = %.1f PPS, want ~%d PPS (elapsed=%v)", gotPps, tc.pps, totalSim)
+			}
+		})
+	}
+}
+
+// TestPpsOnlyConfigActivatesShapingAndDropsWhenFull verifies §7.1(c):
+// setting ONLY tx_pps / rx_pps (with byte limits nil/0) activates shaping,
+// sets Paced() correctly, and enforces RX queue drop bounds.
+func TestPpsOnlyConfigActivatesShapingAndDropsWhenFull(t *testing.T) {
+	t.Run("tx_pps only activates TX shaping without RX pacer", func(t *testing.T) {
+		inner := newFakeConn(nil)
+		cfg := &RateLimitConfig{TXPackets: bucketCfg(50, 1000)}
+		if cfg.unlimited() {
+			t.Fatal("TXPackets-only config must not report unlimited()")
+		}
+		wrapped := wrapConn(inner, 4, cfg)
+		sc, ok := wrapped.(*shapedConn)
+		if !ok {
+			t.Fatal("wrapConn did not wrap TXPackets-only config")
+		}
+		defer sc.Close()
+		if sc.Paced() {
+			t.Fatal("TXPackets-only conn should not report Paced()")
+		}
+		if !sc.txShaped() || sc.rxShaped() {
+			t.Fatalf("txShaped=%v rxShaped=%v, want true/false", sc.txShaped(), sc.rxShaped())
+		}
+		if sc.txTokenBucket != nil || sc.txPacketBucket == nil {
+			t.Fatal("expected only txPacketBucket to be initialized")
+		}
+	})
+
+	t.Run("rx_pps only activates RX pacer and drops when queue full", func(t *testing.T) {
+		blocked := make(chan struct{})
+		inner := newFakeConn(func(p []byte) (int, error) {
+			<-blocked
+			return len(p), nil
+		})
+		defer close(blocked)
+
+		cfg := &RateLimitConfig{RXPackets: bucketCfg(20, 1000)}
+		if cfg.unlimited() {
+			t.Fatal("RXPackets-only config must not report unlimited()")
+		}
+		wrapped := wrapConn(inner, 4, cfg)
+		sc, ok := wrapped.(*shapedConn)
+		if !ok {
+			t.Fatal("wrapConn did not wrap RXPackets-only config")
+		}
+		defer sc.Close()
+		if !sc.Paced() {
+			t.Fatal("RXPackets-only conn must report Paced() == true")
+		}
+		if sc.rxTokenBucket != nil || sc.rxPacketBucket == nil {
+			t.Fatal("expected only rxPacketBucket to be initialized")
+		}
+		if sc.maxQueueBytes < 2*maxFrameBytes {
+			t.Fatalf("maxQueueBytes = %d, want >= %d", sc.maxQueueBytes, 2*maxFrameBytes)
+		}
+		if cap(sc.queue) < 16 {
+			t.Fatalf("queue cap = %d, want >= 16", cap(sc.queue))
+		}
+
+		frame := qemuFrame(bytes.Repeat([]byte{0x5A}, 64))
+		for i := 0; i < 100; i++ {
+			n, err := sc.Write(frame)
+			if err != nil || n != len(frame) {
+				t.Fatalf("Write %d = (%d, %v), want (%d, nil)", i, n, err, len(frame))
+			}
+		}
+		snap := sc.stats.snapshot()
+		if snap.RxDroppedFrames == 0 || snap.RxDroppedBytes == 0 {
+			t.Fatalf("expected queue drops in RXPackets-only mode, got %+v", snap)
+		}
+	})
+}
+
+// TestRxDualQueuesShareSinglePacketBucket verifies §7.1(d):
+// c.queue (standard path) and c.nativeQueue() (managed probe path) share ONE
+// rxPacketBucket budget rather than granting independent budgets per queue.
+func TestRxDualQueuesShareSinglePacketBucket(t *testing.T) {
+	delivered := make(chan struct{}, 8)
+	inner := newFakeConn(func(p []byte) (int, error) {
+		delivered <- struct{}{}
+		return len(p), nil
+	})
+	// 4 packets initial capacity, then 250ms per packet (4 PPS).
+	cfg := &RateLimitConfig{RXPackets: bucketCfg(4, 1000)}
+	sc := newShapedConn(inner, 4, cfg, nil)
+	defer sc.Close()
+
+	frame := qemuFrame(bytes.Repeat([]byte{0x33}, 64))
+	start := time.Now()
+
+	// Send 3 frames via c.queue and 3 frames via c.nativeQueue().
+	// If each queue had its own 4-packet bucket, all 6 would pass with 0 wait.
+	// With one shared 4-packet bucket, frames 5 and 6 must wait ~250ms each (~500ms total).
+	for i := 0; i < 3; i++ {
+		if _, err := sc.Write(frame); err != nil {
+			t.Fatalf("Write %d: %v", i, err)
+		}
+		if _, err := sc.WriteChecked(frame, nil, func(_ context.Context) bool { return true }); err != nil {
+			t.Fatalf("WriteChecked %d: %v", i, err)
+		}
+	}
+	for i := 0; i < 6; i++ {
+		select {
+		case <-delivered:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("only %d/6 frames delivered", i)
+		}
+	}
+	elapsed := time.Since(start)
+	if elapsed < 350*time.Millisecond {
+		t.Fatalf("elapsed = %v, want >= 350ms; dual queues did not share rxPacketBucket", elapsed)
+	}
+	snap := sc.stats.snapshot()
+	if snap.RxThrottledEvents < 2 || snap.RxThrottledNs < int64(400*time.Millisecond) {
+		t.Fatalf("expected >=2 throttle events across shared bucket, got %+v", snap)
+	}
+}
+
+// TestDualBucketCombinedWaitUsesMaxNotSum verifies §7.1(e):
+// when both byte and PPS buckets are in deficit, TX and RX wait max(byteWait,
+// ppsWait) — never the sum — and record a single throttle event with that wait.
+func TestDualBucketCombinedWaitUsesMaxNotSum(t *testing.T) {
+	t.Run("TX txWaitDuration returns max not sum", func(t *testing.T) {
+		clk := newFakeClock()
+		inner := newFakeConn(nil)
+		cfg := &RateLimitConfig{
+			TX:        bucketCfg(100_000, 1000), // 100 kB/s
+			TXPackets: bucketCfg(10, 1000),      // 10 PPS
+		}
+		sc := newShapedConn(inner, 4, cfg, clk.now)
+		defer sc.Close()
+
+		// Case 1: byteWait = 200ms, ppsWait = 500ms -> max = 500ms (not 700ms).
+		sc.txTokenBucket.reserve(sc.txTokenBucket.capacity + 20_000)
+		sc.txPacketBucket.reserve(sc.txPacketBucket.capacity + 5)
+		if got := sc.txWaitDuration(); got != 500*time.Millisecond {
+			t.Fatalf("txWaitDuration = %v, want 500ms (max of 200ms and 500ms)", got)
+		}
+
+		// Advance 500ms: both buckets refilled concurrently, so both deficits are cleared.
+		clk.advance(500 * time.Millisecond)
+		if got := sc.txWaitDuration(); got != 0 {
+			t.Fatalf("after 500ms txWaitDuration = %v, want 0", got)
+		}
+
+		// Refill both buckets back to capacity before Case 2.
+		clk.advance(time.Second)
+
+		// Case 2: byteWait = 600ms, ppsWait = 100ms -> max = 600ms (not 700ms).
+		sc.txTokenBucket.reserve(sc.txTokenBucket.capacity + 60_000)
+		sc.txPacketBucket.reserve(sc.txPacketBucket.capacity + 1)
+		if got := sc.txWaitDuration(); got != 600*time.Millisecond {
+			t.Fatalf("txWaitDuration = %v, want 600ms (max of 600ms and 100ms)", got)
+		}
+	})
+
+	t.Run("RX pace records and sleeps max not sum", func(t *testing.T) {
+		clk := newFakeClock()
+		delivered := make(chan struct{}, 1)
+		inner := newFakeConn(func(p []byte) (int, error) {
+			delivered <- struct{}{}
+			return len(p), nil
+		})
+		cfg := &RateLimitConfig{
+			RX:        bucketCfg(100_000, 1000), // 100 kB/s -> 1500B deficit = 15ms
+			RXPackets: bucketCfg(20, 1000),      // 20 PPS -> 1 frame deficit = 50ms
+		}
+		sc := newShapedConn(inner, 4, cfg, clk.now)
+		defer sc.Close()
+
+		// Drain both buckets to exactly 0 tokens.
+		sc.rxTokenBucket.reserve(sc.rxTokenBucket.capacity)
+		sc.rxPacketBucket.reserve(sc.rxPacketBucket.capacity)
+
+		frame := qemuFrame(bytes.Repeat([]byte{0x77}, 1500))
+		if _, err := sc.Write(frame); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		select {
+		case <-delivered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("frame was not delivered")
+		}
+		snap := sc.stats.snapshot()
+		// byteWait = 15ms, ppsWait = 50ms -> single event with 50ms (NOT 65ms).
+		if snap.RxThrottledEvents != 1 {
+			t.Fatalf("RxThrottledEvents = %d, want 1", snap.RxThrottledEvents)
+		}
+		if got, want := time.Duration(snap.RxThrottledNs), 50*time.Millisecond; got != want {
+			t.Fatalf("RxThrottledNs = %v, want %v (max of 15ms and 50ms)", got, want)
+		}
+	})
+}
+
+// TestTxPpsCountsSplitAndCoalescedFramesAccurately verifies that Read reuses
+// framer.consume to charge split frames once upon completion and coalesced
+// multi-frame reads by exact frame count (single-batch read boundary).
+func TestTxPpsCountsSplitAndCoalescedFramesAccurately(t *testing.T) {
+	clk := newFakeClock()
+	chunks := make(chan []byte, 8)
+	inner := &chunkConn{chunks: chunks}
+
+	// 5 PPS: initial capacity = 5 tokens, each frame over capacity costs 200ms.
+	cfg := &RateLimitConfig{TXPackets: bucketCfg(5, 1000)}
+	sc := newShapedConn(inner, 4, cfg, clk.now)
+	defer sc.Close()
+
+	// 1. One 64B frame split across 3 reads: prefix(4) + body(30) + body(34).
+	single := qemuFrame(bytes.Repeat([]byte{0xAB}, 64))
+	chunks <- single[:4]
+	chunks <- single[4:34]
+	chunks <- single[34:]
+
+	buf := make([]byte, 4096)
+	for i := 0; i < 2; i++ {
+		if _, err := sc.Read(buf); err != nil {
+			t.Fatalf("split Read %d: %v", i, err)
+		}
+		if sc.txPacketBucket.tokens != 5 {
+			t.Fatalf("after incomplete split Read %d: tokens = %d, want 5", i, sc.txPacketBucket.tokens)
+		}
+	}
+	if _, err := sc.Read(buf); err != nil {
+		t.Fatalf("final split Read: %v", err)
+	}
+	if sc.txPacketBucket.tokens != 4 {
+		t.Fatalf("after completed split frame: tokens = %d, want 4", sc.txPacketBucket.tokens)
+	}
+
+	// 2. Five coalesced 64B frames delivered in a single Read call:
+	// charges all 5 frames -> tokens drops from 4 to -1 (200ms debt for next Read).
+	var batch []byte
+	for i := 0; i < 5; i++ {
+		batch = append(batch, qemuFrame(bytes.Repeat([]byte{byte(i)}, 64))...)
+	}
+	chunks <- batch
+	if _, err := sc.Read(buf); err != nil {
+		t.Fatalf("coalesced Read: %v", err)
+	}
+	if sc.txPacketBucket.tokens != -1 {
+		t.Fatalf("after 5 coalesced frames: tokens = %d, want -1", sc.txPacketBucket.tokens)
+	}
+	if got, want := sc.txWaitDuration(), 200*time.Millisecond; got != want {
+		t.Fatalf("debt wait after coalesced batch = %v, want %v", got, want)
+	}
+}
+
+type chunkConn struct {
+	net.Conn
+	chunks chan []byte
+}
+
+func (c *chunkConn) Read(p []byte) (int, error) {
+	b, ok := <-c.chunks
+	if !ok {
+		return 0, io.EOF
+	}
+	return copy(p, b), nil
+}
+
+func (c *chunkConn) Close() error { return nil }
+
+// TestTxPpsOnlyReadDeadlineAndCloseInterruptThrottle verifies that read
+// deadlines and Close interrupt PPS-only TX sleeps cleanly without mutating
+// the packet bucket deficit.
+func TestTxPpsOnlyReadDeadlineAndCloseInterruptThrottle(t *testing.T) {
+	t.Run("SetReadDeadline interrupts PPS-only TX throttle", func(t *testing.T) {
+		inner, peer := net.Pipe()
+		clk := newFakeClock()
+		cfg := &RateLimitConfig{TXPackets: bucketCfg(1, 1000)}
+		sc := newShapedConn(inner, 4, cfg, clk.now)
+		defer func() { _ = sc.Close(); _ = peer.Close() }()
+
+		// Put TX packet bucket 30 seconds in debt.
+		sc.txPacketBucket.reserve(sc.txPacketBucket.capacity + 30)
+		if err := sc.SetReadDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		var buf [1]byte
+		_, err := sc.Read(buf[:])
+		var netErr net.Error
+		if !errors.Is(err, os.ErrDeadlineExceeded) || !errors.As(err, &netErr) || !netErr.Timeout() {
+			t.Fatalf("Read error = %v, want deadline timeout", err)
+		}
+		if sc.txPacketBucket.tokens != -30 {
+			t.Fatalf("deadline mutated txPacketBucket tokens = %d, want -30", sc.txPacketBucket.tokens)
+		}
+		snap := sc.stats.snapshot()
+		if snap.TxThrottledEvents != 1 || snap.TxThrottledNs != int64(30*time.Second) {
+			t.Fatalf("unexpected TX throttle stats: %+v", snap)
+		}
+	})
+
+	t.Run("Close interrupts PPS-only TX throttle", func(t *testing.T) {
+		inner, peer := net.Pipe()
+		clk := newFakeClock()
+		cfg := &RateLimitConfig{TXPackets: bucketCfg(1, 1000)}
+		sc := newShapedConn(inner, 4, cfg, clk.now)
+		defer peer.Close()
+
+		sc.txPacketBucket.reserve(sc.txPacketBucket.capacity + 30)
+		errCh := make(chan error, 1)
+		go func() {
+			var buf [1]byte
+			_, err := sc.Read(buf[:])
+			errCh <- err
+		}()
+		time.Sleep(30 * time.Millisecond)
+		_ = sc.Close()
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("Read error = %v, want net.ErrClosed", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close did not interrupt PPS-only TX throttle")
+		}
+	})
+}
+
+func TestRateLimitConfigUnmarshalsPpsFieldsFromCoreJSON(t *testing.T) {
+	const payload = `{"rate_limit":{"rx":{"size":250000,"refill_time_ms":100},` +
+		`"tx":{"size":125000,"refill_time_ms":100},` +
+		`"rx_packets":{"size":25000,"refill_time_ms":1000},` +
+		`"tx_packets":{"size":15000,"refill_time_ms":1000}}}`
+
+	var cfg GvproxyConfig
+	if err := json.Unmarshal([]byte(payload), &cfg); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if cfg.RateLimit == nil {
+		t.Fatal("rate_limit did not bind")
+	}
+	if err := cfg.RateLimit.Validate(); err != nil {
+		t.Fatalf("Validate(): %v", err)
+	}
+	if cfg.RateLimit.RXPackets == nil || cfg.RateLimit.RXPackets.unitsPerSec() != 25_000 {
+		t.Fatalf("rx_packets = %+v, want 25000 PPS", cfg.RateLimit.RXPackets)
+	}
+	if cfg.RateLimit.TXPackets == nil || cfg.RateLimit.TXPackets.unitsPerSec() != 15_000 {
+		t.Fatalf("tx_packets = %+v, want 15000 PPS", cfg.RateLimit.TXPackets)
 	}
 }

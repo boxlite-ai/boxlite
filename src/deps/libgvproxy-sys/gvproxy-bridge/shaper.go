@@ -68,12 +68,14 @@ type TokenBucketConfig struct {
 	OneTimeBurst int64 `json:"one_time_burst,omitempty"`
 }
 
-// RateLimitConfig carries per-direction bandwidth token buckets plus Box-level
-// connection admission limits. A nil or zero-valued field means unlimited,
-// matching Firecracker, Kata and Cloud Hypervisor.
+// RateLimitConfig carries per-direction bandwidth and packet-rate (PPS) token
+// buckets plus Box-level connection admission limits. A nil or zero-valued
+// field means unlimited, matching Firecracker, Kata and Cloud Hypervisor.
 type RateLimitConfig struct {
 	RX                   *TokenBucketConfig `json:"rx,omitempty"`
 	TX                   *TokenBucketConfig `json:"tx,omitempty"`
+	RXPackets            *TokenBucketConfig `json:"rx_packets,omitempty"`
+	TXPackets            *TokenBucketConfig `json:"tx_packets,omitempty"`
 	MaxActiveConnections int64              `json:"max_active_connections,omitempty"`
 	MaxNewCPS            int64              `json:"max_new_cps,omitempty"`
 	CPSBurst             int64              `json:"cps_burst,omitempty"`
@@ -83,9 +85,11 @@ func (t *TokenBucketConfig) unlimited() bool { return t == nil || t.Size == 0 }
 
 func (t *TokenBucketConfig) refillNs() int64 { return t.RefillTimeMs * int64(time.Millisecond) }
 
-// bytesPerSec is only used for sizing the RX queue; the buckets themselves work
+// unitsPerSec is only used for sizing the RX queue; the buckets themselves work
 // straight off the (Size, RefillTimeMs) pair to avoid a rounding step.
-func (t *TokenBucketConfig) bytesPerSec() int64 { return t.Size * 1000 / t.RefillTimeMs }
+func (t *TokenBucketConfig) unitsPerSec() int64 { return t.Size * 1000 / t.RefillTimeMs }
+
+func (t *TokenBucketConfig) bytesPerSec() int64 { return t.unitsPerSec() }
 
 func (t *TokenBucketConfig) validate(dir string) error {
 	if t == nil {
@@ -135,6 +139,12 @@ func (c *RateLimitConfig) Validate() error {
 	if err := c.TX.validate("tx"); err != nil {
 		return err
 	}
+	if err := c.RXPackets.validate("rx_packets"); err != nil {
+		return err
+	}
+	if err := c.TXPackets.validate("tx_packets"); err != nil {
+		return err
+	}
 	if c.MaxActiveConnections < 0 {
 		return fmt.Errorf("rate_limit.max_active_connections must not be negative (got %d)", c.MaxActiveConnections)
 	}
@@ -159,11 +169,11 @@ func (c *RateLimitConfig) Validate() error {
 	return nil
 }
 
-// unlimited reports whether guest-link bandwidth shaping is disabled.
+// unlimited reports whether guest-link bandwidth and PPS shaping are disabled.
 // Connection-level limits (MaxActiveConnections / MaxNewCPS) are enforced in
 // the transport forwarders and do not require wrapping the guest link conn.
 func (c *RateLimitConfig) unlimited() bool {
-	return c == nil || (c.RX.unlimited() && c.TX.unlimited())
+	return c == nil || (c.RX.unlimited() && c.TX.unlimited() && c.RXPackets.unlimited() && c.TXPackets.unlimited())
 }
 
 // ---------------------------------------------------------------------------
@@ -500,9 +510,12 @@ type shapedConn struct {
 	writeMu sync.Mutex
 	net.Conn
 
-	// Nil in an unlimited direction; that side then passes through untouched.
-	txTokenBucket *tokenBucket // guest -> internet, charged in Read
-	rxTokenBucket *tokenBucket // internet -> guest, charged in pace
+	// Nil when that dimension is unlimited; a direction with neither byte nor
+	// packet bucket passes through untouched.
+	txTokenBucket  *tokenBucket // guest -> internet bytes, charged in Read
+	rxTokenBucket  *tokenBucket // internet -> guest bytes, charged in pace
+	txPacketBucket *tokenBucket // guest -> internet frames, charged in Read
+	rxPacketBucket *tokenBucket // internet -> guest frames, charged in pace
 
 	// Tracks frame boundaries on the read side so TX is charged for frame bytes
 	// only, not the length prefix. Its state is advanced by Read alone, and
@@ -565,14 +578,22 @@ func newShapedConnWithStats(conn net.Conn, prefixLen int, cfg *RateLimitConfig, 
 	if !cfg.TX.unlimited() {
 		c.txTokenBucket = newTokenBucket(cfg.TX, maxFrameBytes, now)
 	}
+	if !cfg.TXPackets.unlimited() {
+		c.txPacketBucket = newTokenBucket(cfg.TXPackets, 1, now)
+	}
 	if !cfg.RX.unlimited() {
 		c.rxTokenBucket = newTokenBucket(cfg.RX, maxFrameBytes, now)
-		queueBytes, queueFrames := queueBounds(cfg.RX)
+	}
+	if !cfg.RXPackets.unlimited() {
+		c.rxPacketBucket = newTokenBucket(cfg.RXPackets, 1, now)
+	}
+	if c.rxShaped() {
+		queueBytes, queueFrames := queueBounds(cfg.RX, cfg.RXPackets)
 		c.maxQueueBytes = queueBytes
 		c.queue = make(chan queuedFrame, queueFrames)
 		go c.pace(c.queue)
 		// Only a managed native route needs a second pacer. Both share one
-		// frame and byte budget, token bucket and physical writer.
+		// frame and byte budget, token buckets (byte + PPS) and physical writer.
 		c.nativeQueue = sync.OnceValue(func() chan queuedFrame {
 			q := make(chan queuedFrame, queueFrames)
 			go c.pace(q)
@@ -582,13 +603,22 @@ func newShapedConnWithStats(conn net.Conn, prefixLen int, cfg *RateLimitConfig, 
 	return c
 }
 
-// queueBounds sizes the RX queue from the configured rate: one hundred
-// milliseconds of buffering, the same time constant the bucket refill uses.
+func (c *shapedConn) txShaped() bool {
+	return c.txTokenBucket != nil || c.txPacketBucket != nil
+}
+
+func (c *shapedConn) rxShaped() bool {
+	return c.rxTokenBucket != nil || c.rxPacketBucket != nil
+}
+
+// queueBounds sizes the RX queue from the configured byte and/or packet rate:
+// one hundred milliseconds of buffering, the same time constant the byte bucket
+// refill uses.
 //
-// The floor is two maximum frames, and that is a capacity requirement, not a
-// latency target: a queue that cannot hold one maximum-size frame would drop it
-// unconditionally, so the floor is what makes a full-size frame deliverable at
-// any rate.
+// The byte floor is two maximum frames, and that is a capacity requirement, not
+// a latency target: a queue that cannot hold one maximum-size frame would drop
+// it unconditionally, so the floor is what makes a full-size frame deliverable
+// at any rate (including PPS-only configurations where rxBytes is nil).
 //
 // It does cost latency at low rates — 2*maxFrameBytes is ~1s of standing queue
 // at 1 Mbit/s and ~16s at 64 kbit/s, so a slow box trades round-trip time for
@@ -596,20 +626,52 @@ func newShapedConnWithStats(conn net.Conn, prefixLen int, cfg *RateLimitConfig, 
 // frames is ~4s at 1 Mbit/s) but no floor is not an option. Active queue
 // management (CoDel) is the principled fix for the latency half and is out of
 // scope here.
-func queueBounds(cfg *TokenBucketConfig) (queueBytes int64, queueFrames int) {
-	queueBytes = cfg.bytesPerSec() / 10
-	if min := int64(2 * maxFrameBytes); queueBytes < min {
-		queueBytes = min
+func queueBounds(rxBytes, rxPackets *TokenBucketConfig) (queueBytes int64, queueFrames int) {
+	const (
+		minQueueBytes  int64 = 2 * maxFrameBytes
+		maxQueueBytes  int64 = 4 << 20
+		minQueueFrames int64 = 16
+		maxQueueFrames int64 = 4096
+	)
+	clampFrames := func(frames int64) int {
+		if frames < minQueueFrames {
+			frames = minQueueFrames
+		}
+		if frames > maxQueueFrames {
+			frames = maxQueueFrames
+		}
+		return int(frames)
 	}
-	if max := int64(4 << 20); queueBytes > max {
-		queueBytes = max
+	clampBytes := func(bytes int64) int64 {
+		if bytes < minQueueBytes {
+			bytes = minQueueBytes
+		}
+		if bytes > maxQueueBytes {
+			bytes = maxQueueBytes
+		}
+		return bytes
 	}
-	queueFrames = int(queueBytes / 1514)
-	if queueFrames < 16 {
-		queueFrames = 16
-	}
-	if queueFrames > 4096 {
-		queueFrames = 4096
+
+	hasBytes := !rxBytes.unlimited()
+	hasPackets := !rxPackets.unlimited()
+	switch {
+	case hasBytes && hasPackets:
+		queueBytes = clampBytes(rxBytes.unitsPerSec() / 10)
+		byteFrames := clampFrames(queueBytes / 1514)
+		ppsFrames := clampFrames(rxPackets.unitsPerSec() / 10)
+		queueFrames = byteFrames
+		if ppsFrames < queueFrames {
+			queueFrames = ppsFrames
+		}
+	case hasBytes:
+		queueBytes = clampBytes(rxBytes.unitsPerSec() / 10)
+		queueFrames = clampFrames(queueBytes / 1514)
+	case hasPackets:
+		queueFrames = clampFrames(rxPackets.unitsPerSec() / 10)
+		queueBytes = clampBytes(int64(queueFrames) * 1514)
+	default:
+		queueBytes = minQueueBytes
+		queueFrames = int(minQueueFrames)
 	}
 	return queueBytes, queueFrames
 }
@@ -660,8 +722,24 @@ func (c *shapedConn) setReadDeadlineLocked(t time.Time) {
 	c.readDeadlineChanged = make(chan struct{})
 }
 
+// txWaitDuration returns max(byteWait, ppsWait) across the configured TX
+// buckets. Taking the maximum (never the sum) is exact because both buckets
+// refill concurrently against the same clock.
+func (c *shapedConn) txWaitDuration() time.Duration {
+	var d time.Duration
+	if c.txTokenBucket != nil {
+		d = c.txTokenBucket.waitNonNegative()
+	}
+	if c.txPacketBucket != nil {
+		if dp := c.txPacketBucket.waitNonNegative(); dp > d {
+			d = dp
+		}
+	}
+	return d
+}
+
 func (c *shapedConn) waitForTX() error {
-	d := c.txTokenBucket.waitNonNegative()
+	d := c.txWaitDuration()
 	if d <= 0 {
 		return nil
 	}
@@ -706,15 +784,17 @@ func (c *shapedConn) waitForTX() error {
 	}
 }
 
-// Read shapes TX, what the box sends.
+// Read shapes TX, what the box sends, against both the byte and PPS buckets.
 //
 // The charge happens after the read, not before, so there is no need to guess
-// how many bytes the read will return: the balance simply goes negative and the
-// next call sleeps off the overshoot. That overshoot is bounded by one Read,
-// the same bound the capacity floor already assumes, so TX cannot starve at any
-// bucket size. RX is charged up front, so it could starve on a frame larger than
-// the bucket — that is what the maxFrameBytes capacity floor in newTokenBucket
-// prevents, and it is the only guard against that deadlock class.
+// how many bytes or frames the read will return: the balances simply go
+// negative and the next call sleeps off max(byteWait, ppsWait). On the byte
+// axis that overshoot is bounded by one Read buffer; on the PPS axis it is
+// bounded by the frames coalesced into a single Read call (single-batch read
+// over-delivery boundary), whose full deficit is repaid before the next Read
+// begins. RX is charged up front, so it could starve on a frame larger than
+// the byte bucket — that is what the maxFrameBytes capacity floor in
+// newTokenBucket prevents, and it is the only guard against that deadlock class.
 //
 // Not reading is itself the backpressure: the AF_UNIX receive buffer fills, and
 // on Linux libkrun's unixstream backend then sees EAGAIN, defers the frame and
@@ -722,15 +802,20 @@ func (c *shapedConn) waitForTX() error {
 // macOS unixgram backend has no equivalent mechanism and its behaviour under a
 // full receive buffer is unverified — do not assume it backpressures.
 func (c *shapedConn) Read(p []byte) (int, error) {
-	if c.txTokenBucket != nil {
+	if c.txShaped() {
 		if err := c.waitForTX(); err != nil {
 			return 0, err
 		}
 	}
 	n, err := c.Conn.Read(p)
-	if n > 0 && c.txTokenBucket != nil {
-		frameBytes, _ := c.framer.consume(p[:n])
-		c.txTokenBucket.reserve(int64(frameBytes))
+	if n > 0 && c.txShaped() {
+		frameBytes, frames := c.framer.consume(p[:n])
+		if c.txTokenBucket != nil {
+			c.txTokenBucket.reserve(int64(frameBytes))
+		}
+		if c.txPacketBucket != nil && frames > 0 {
+			c.txPacketBucket.reserve(int64(frames))
+		}
 	}
 	return n, err
 }
@@ -810,7 +895,7 @@ func (c *shapedConn) Write(p []byte) (int, error) {
 	return c.WriteChecked(p, nil, nil)
 }
 
-func (c *shapedConn) Paced() bool { return c.rxTokenBucket != nil }
+func (c *shapedConn) Paced() bool { return c.rxShaped() }
 
 // WriteChecked preserves admission through pacing and zero-byte retries.
 func (c *shapedConn) WriteChecked(p []byte, admit func() bool, probe func(context.Context) bool) (int, error) {
@@ -825,7 +910,7 @@ func (c *shapedConn) WriteGuestFrame(p []byte, owner tcpip.PacketOwner) (int, er
 }
 func (c *shapedConn) WriteOwned(p []byte, owner tcpip.PacketOwner, admit func() bool, probe func(context.Context) bool) (int, error) {
 	generation, _ := owner.(*udpLinkGeneration)
-	if c.rxTokenBucket == nil {
+	if !c.rxShaped() {
 		n, err := c.deliverFrame(queuedFrame{data: p, generation: generation})
 		if errors.Is(err, errSealedUDPFrame) {
 			return len(p), nil
@@ -891,7 +976,18 @@ func (c *shapedConn) pace(queue <-chan queuedFrame) {
 			if charge > int64(c.framer.prefixLen) {
 				charge -= int64(c.framer.prefixLen)
 			}
-			if d := c.rxTokenBucket.reserve(charge); d > 0 {
+			// Charge both byte and PPS buckets up front and sleep max(dByte, dPps)
+			// once, never sequentially, because both buckets refill concurrently.
+			var d time.Duration
+			if c.rxTokenBucket != nil {
+				d = c.rxTokenBucket.reserve(charge)
+			}
+			if c.rxPacketBucket != nil {
+				if dp := c.rxPacketBucket.reserve(1); dp > d {
+					d = dp
+				}
+			}
+			if d > 0 {
 				c.stats.rxThrottledEvents.Add(1)
 				c.stats.rxThrottledNs.Add(int64(d))
 				if !c.sleep(d) {
