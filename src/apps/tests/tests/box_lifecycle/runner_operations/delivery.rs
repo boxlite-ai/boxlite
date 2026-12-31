@@ -8,11 +8,7 @@ enum Decision {
     CancelBeforeStop,
 }
 
-async fn prepare(
-    rig: &Rig,
-    paused: &std::sync::atomic::AtomicBool,
-    decision: Decision,
-) -> Test<(Executor, Target)> {
+async fn prepare(rig: &Rig, paused: &AtomicBool, decision: Decision) -> Test<(Executor, Target)> {
     let mut sample = native::observe(rig, |(i, s, l)| i.can_create(s, l, now())).await?;
     let mut target = Target::new(&Uuid::new_v4().to_string(), "host", &sample.0)?;
     let mut caller = executor(&target, &sample);
@@ -27,12 +23,10 @@ async fn prepare(
             .advance(&target, &sample, now(), Intent::Proceed)
             .await?;
         persist_stage(rig, &mut caller, &target, "draining").await?;
-        paused.store(false, Ordering::Release);
-        sample = native::observe(rig, |(i, s, l)| {
+        sample = next_heartbeat(rig, paused, |(i, s, l)| {
             i.drain_confirmed(s, now()) && i.sample_matches(s, l, now())
         })
         .await?;
-        paused.store(true, Ordering::Release);
     }
     if decision != Decision::Stop {
         expire_plan(rig, &target).await?;
@@ -82,15 +76,7 @@ async fn disconnect(rig: &mut Rig, caller: &Executor, target: &Target, action: &
 }
 
 async fn interrupted(decision: Decision) -> Test {
-    let (mut rig, paused) = ledger::paused_runner(
-        Resources {
-            cpu_milli: 4000,
-            mem_mib: 8192,
-            disk_bytes: 8 << 30,
-        },
-        format!("local-ops{}", Uuid::new_v4().simple()),
-    )
-    .await?;
+    let (mut rig, paused) = paused_runner().await?;
     let (mut caller, mut target) = prepare(&rig, &paused, decision).await?;
     let (action, intent) = if decision == Decision::Stop {
         ("drain/stop", Intent::Proceed)
@@ -108,13 +94,7 @@ async fn interrupted(decision: Decision) -> Test {
                 .push((name.into(), serde_json::to_vec(&target)?));
         }
     }
-    paused.store(false, Ordering::Release);
-    let behind = native::observe(&rig, |(i, s, l)| {
-        s.heartbeat_seq > l.applied_snapshot_seq && i.route_until_ms == s.heartbeat_valid_until_ms
-    })
-    .await?;
-    paused.store(true, Ordering::Release);
-    assert_eq!(behind.1.applied_control_rev, Some(rev - 1));
+    let behind = pending_delivery(&rig, &paused, &target, rev).await?;
     assert!(!behind.0.sample_matches(&behind.1, &behind.2, now()));
     assert!(!behind.0.can_create(&behind.1, &behind.2, now()));
     if decision == Decision::Resume {
@@ -178,8 +158,7 @@ async fn interrupted(decision: Decision) -> Test {
         rev.to_string()
     );
 
-    paused.store(false, Ordering::Release);
-    let applied = native::observe(&rig, |(i, s, l)| {
+    let applied = next_heartbeat(&rig, &paused, |(i, s, l)| {
         s.applied_control_rev == Some(rev) && i.sample_matches(s, l, now())
     })
     .await?;

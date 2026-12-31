@@ -14,9 +14,15 @@ use cp_api::{
     Boxes, Limits,
     service::{Ingress, Listeners},
 };
-use cp_autoscaler::drain::{Api, Intent, Stage, Target};
+use cp_autoscaler::{
+    Sample,
+    drain::{Api, Intent, Stage, Target},
+};
 use cp_contracts::{redis::Key, runner::drain::Origin};
-use std::{fs, sync::Arc};
+use std::{
+    fs,
+    sync::{Arc, atomic::AtomicBool},
+};
 use support::{Executor, LOCAL, recorder};
 
 struct Endpoint {
@@ -142,18 +148,72 @@ impl Endpoint {
     }
 }
 
+fn runner_capacity() -> Resources {
+    Resources {
+        cpu_milli: 4000,
+        mem_mib: 8192,
+        disk_bytes: 8 << 30,
+    }
+}
+
 async fn runner() -> Test<Rig> {
     Rig::in_pool(
-        Resources {
-            cpu_milli: 4000,
-            mem_mib: 8192,
-            disk_bytes: 8 << 30,
-        },
+        runner_capacity(),
         Duration::from_secs(5),
         format!("local-ops{}", Uuid::new_v4().simple()),
         Uuid::new_v4().to_string(),
     )
     .await
+}
+
+async fn paused_runner() -> Test<(Rig, Arc<AtomicBool>)> {
+    ledger::paused_runner(
+        runner_capacity(),
+        format!("local-ops{}", Uuid::new_v4().simple()),
+    )
+    .await
+}
+
+// Freeze only periodic reports. The API can still register the heartbeat
+// and adopt it while the test prepares the next request.
+async fn next_heartbeat(
+    rig: &Rig,
+    paused: &AtomicBool,
+    ready: impl Fn(&Sample) -> bool,
+) -> Test<Sample> {
+    paused.store(false, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let sample = native::observe(rig, &ready).await?;
+            paused.store(true, Ordering::Release);
+            // Consecutive heartbeats can share a deadline. An in-flight
+            // publication can also supersede the sample at the pause.
+            let id = &sample.0.runner_id;
+            let seq = sample.1.heartbeat_seq.to_string();
+            let reg = rig.fields(Key::Registration(id)).await?;
+            let snapshot = rig.fields(Key::Snapshot(id)).await?;
+            if reg.get("last_heartbeat") == Some(&seq)
+                && snapshot.get("heartbeat_seq") == Some(&seq)
+            {
+                return Test::Ok(sample);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await?
+}
+
+async fn pending_delivery(
+    rig: &Rig,
+    paused: &AtomicBool,
+    target: &Target,
+    revision: u64,
+) -> Test<Sample> {
+    let pending = next_heartbeat(rig, paused, |(i, s, l)| i.pending_control(s, l, now())).await?;
+    assert!(target.matches(&pending.0));
+    assert_eq!(pending.0.control_rev, revision);
+    assert_eq!(pending.1.applied_control_rev, Some(revision - 1));
+    Ok(pending)
 }
 
 fn now() -> u64 {

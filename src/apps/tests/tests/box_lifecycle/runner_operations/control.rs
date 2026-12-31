@@ -3,7 +3,7 @@ use super::*;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn scaler_stops_and_recovers_the_decision_from_a_read_only_peer() -> Test {
-    let rig = runner().await?;
+    let (rig, paused) = paused_runner().await?;
     let ready = native::observe(&rig, |(i, s, l)| {
         i.can_create(s, l, now()) && s.accepting_start
     })
@@ -27,7 +27,7 @@ async fn scaler_stops_and_recovers_the_decision_from_a_read_only_peer() -> Test 
                 Ok((r.get(0)?, r.get(1)?))
             })?;
     assert_eq!(local, (2, true));
-    let confirmed = native::observe(&rig, |(i, s, l)| {
+    let confirmed = next_heartbeat(&rig, &paused, |(i, s, l)| {
         i.drain_confirmed(s, now()) && i.sample_matches(s, l, now())
     })
     .await?;
@@ -56,12 +56,13 @@ async fn scaler_stops_and_recovers_the_decision_from_a_read_only_peer() -> Test 
 #[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn a_lost_resume_reply_recovers_once_and_preserves_the_stopped_box() -> Test {
     use redis::AsyncCommands;
-    let rig = runner().await?;
+    let (rig, paused) = paused_runner().await?;
+    paused.store(false, Ordering::Release);
     let created = response(rig.post("").json(&json!({"image":"alpine"})), 201).await?;
     let id = created["box_id"].as_str().unwrap();
     response(rig.post(&format!("/{id}/stop")), 200).await?;
     let prior = rig.record(id).await?;
-    let ready = native::observe(&rig, |(i, s, l)| {
+    let ready = next_heartbeat(&rig, &paused, |(i, s, l)| {
         s.sampled_through == 2 && i.can_create(s, l, now()) && s.accepting_start
     })
     .await?;
@@ -76,7 +77,7 @@ async fn a_lost_resume_reply_recovers_once_and_preserves_the_stopped_box() -> Te
     let stopped = writer
         .advance(&target, &ready, now(), Intent::Proceed)
         .await?;
-    let drained = native::observe(&rig, |(i, s, l)| {
+    let drained = next_heartbeat(&rig, &paused, |(i, s, l)| {
         i.drain_confirmed(s, now()) && i.sample_matches(s, l, now())
     })
     .await?;
@@ -165,7 +166,7 @@ async fn a_lost_resume_reply_recovers_once_and_preserves_the_stopped_box() -> Te
         .await?;
     drop(second);
     two.shutdown().await;
-    let active = native::observe(&rig, |(i, s, l)| {
+    let active = next_heartbeat(&rig, &paused, |(i, s, l)| {
         i.control_rev == 3 && i.can_create(s, l, now()) && s.accepting_start
     })
     .await?;
@@ -208,6 +209,7 @@ async fn a_lost_resume_reply_recovers_once_and_preserves_the_stopped_box() -> Te
     assert_eq!(rig.runner.progress().event_seq, 2);
     assert_eq!(rig.ledger().await?["holds"], "0");
     assert_eq!(rig.record(id).await?, prior);
+    paused.store(false, Ordering::Release);
     let started = response(rig.post(&format!("/{id}/start")), 200).await?;
     assert_eq!(started["status"], "running");
     let record = rig.record(id).await?;
@@ -247,7 +249,7 @@ async fn an_expired_drain_can_resume_but_cannot_retire() -> Test {
 }
 
 async fn cancel_stopped_runner(expired: bool) -> Test {
-    let rig = runner().await?;
+    let (rig, paused) = paused_runner().await?;
     let ready = native::observe(&rig, |(i, s, l)| {
         i.can_create(s, l, now()) && s.accepting_start
     })
@@ -263,7 +265,7 @@ async fn cancel_stopped_runner(expired: bool) -> Test {
     let stopped = writer
         .advance(&target, &ready, now(), Intent::Proceed)
         .await?;
-    let drained = native::observe(&rig, |(i, s, l)| {
+    let drained = next_heartbeat(&rig, &paused, |(i, s, l)| {
         i.drain_confirmed(s, now()) && i.sample_matches(s, l, now())
     })
     .await?;
@@ -330,7 +332,7 @@ async fn cancel_stopped_runner(expired: bool) -> Test {
             .await
             .is_err()
     );
-    let active = native::observe(&rig, |(i, s, l)| {
+    let active = next_heartbeat(&rig, &paused, |(i, s, l)| {
         i.control_rev == 3 && i.can_create(s, l, now()) && s.accepting_start
     })
     .await?;

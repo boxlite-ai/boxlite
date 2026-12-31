@@ -152,7 +152,7 @@ async fn box_credentials_never_authorize_private_runner_operations() -> Test {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn a_grant_cannot_change_the_route_or_the_target_shape() -> Test {
-    let rig = runner().await?;
+    let (rig, _) = paused_runner().await?;
     let ready = native::observe(&rig, |(i, s, l)| {
         i.can_create(s, l, now()) && s.accepting_start
     })

@@ -6,7 +6,7 @@ use cp_autoscaler::{
     leader_election::{Election, Grant},
     plan_store::{NewPlan, Store},
 };
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::AtomicUsize;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Receipt {
@@ -348,9 +348,15 @@ async fn pause_pool(rig: &Rig, store: &Store, grant: &Grant) -> Test {
     Ok(())
 }
 
-async fn finish_pause(rig: &Rig, store: &Store, grant: &Grant, resumed: &Target) -> Test {
+async fn finish_pause(
+    rig: &Rig,
+    store: &Store,
+    grant: &Grant,
+    resumed: &Target,
+    paused: &AtomicBool,
+) -> Test {
     assert!(!store.complete_pause(grant).await?);
-    let open = native::observe(rig, |(i, s, l)| {
+    let open = next_heartbeat(rig, paused, |(i, s, l)| {
         i.control_rev == resumed.control_rev && i.can_create(s, l, now()) && s.accepting_start
     })
     .await?;
@@ -383,12 +389,8 @@ async fn retry_stop(rig: &Rig, store: &Store, grant: &Grant, paused: &AtomicBool
     let state = store.snapshot().await?;
     let plan = &state.plans[0];
     let target: Target = serde_json::from_value(plan.summary["target"].clone())?;
-    let behind = native::observe(rig, |(i, s, l)| {
-        i.draining && i.control_rev == 2 && s.snapshot_seq > l.applied_snapshot_seq
-    })
-    .await?;
-    paused.store(true, Ordering::Release);
-    assert_eq!(behind.1.applied_control_rev, Some(1));
+    let behind = pending_delivery(rig, paused, &target, 2).await?;
+    assert!(behind.0.draining);
     let mut caller = executor(&target, &behind);
     caller.authority.writer_term = grant.id().into();
     caller.authority.plan_revision = plan.revision;
@@ -423,9 +425,8 @@ async fn retry_stop(rig: &Rig, store: &Store, grant: &Grant, paused: &AtomicBool
         behind.2.revision.to_string()
     );
     assert_eq!(store.snapshot().await?, state);
-    paused.store(false, Ordering::Release);
     if target.stage == Stage::Planned {
-        let ready = native::observe(rig, |(i, s, l)| {
+        let ready = next_heartbeat(rig, paused, |(i, s, l)| {
             i.drain_confirmed(s, now()) && i.sample_matches(s, l, now())
         })
         .await?;
@@ -445,15 +446,7 @@ async fn retry_stop(rig: &Rig, store: &Store, grant: &Grant, paused: &AtomicBool
 async fn rotate_at_drain(action: &'static str, timing: Handoff) -> Test {
     // Keep the last adopted snapshot stable while choosing the exact
     // handoff point. Only the real Runner can publish the next decision.
-    let (mut rig, paused) = ledger::paused_runner(
-        Resources {
-            cpu_milli: 4000,
-            mem_mib: 8192,
-            disk_bytes: 8 << 30,
-        },
-        format!("local-ops{}", Uuid::new_v4().simple()),
-    )
-    .await?;
+    let (mut rig, paused) = paused_runner().await?;
     let ready = native::observe(&rig, |(i, s, l)| {
         i.can_create(s, l, now()) && s.accepting_start
     })
@@ -480,12 +473,10 @@ async fn rotate_at_drain(action: &'static str, timing: Handoff) -> Test {
         let stopped = api
             .advance(&planned, &ready, now(), Intent::Proceed)
             .await?;
-        paused.store(false, Ordering::Release);
-        let drained = native::observe(&rig, |(i, s, l)| {
+        let drained = next_heartbeat(&rig, &paused, |(i, s, l)| {
             i.drain_confirmed(s, now()) && i.sample_matches(s, l, now())
         })
         .await?;
-        paused.store(true, Ordering::Release);
         persist_stage(&rig, &mut writer, &stopped, "draining").await?;
         let cancel = api
             .advance(&stopped, &drained, now(), Intent::Cancel)
@@ -620,7 +611,6 @@ async fn rotate_at_drain(action: &'static str, timing: Handoff) -> Test {
             pause_pool(&rig, &store, &grant).await?;
         }
         rig.server = Some(rig.runner.listen(addr).await?);
-        paused.store(false, Ordering::Release);
         retry_stop(&rig, &store, &grant, &paused).await?;
     }
     paused.store(false, Ordering::Release);
@@ -650,7 +640,7 @@ async fn rotate_at_drain(action: &'static str, timing: Handoff) -> Test {
         return rig.shutdown().await;
     }
 
-    let latest = native::observe(&rig, |(i, s, l)| {
+    let latest = next_heartbeat(&rig, &paused, |(i, s, l)| {
         i.control_rev == revision
             && i.sample_matches(s, l, now())
             && if stopped {
@@ -661,7 +651,6 @@ async fn rotate_at_drain(action: &'static str, timing: Handoff) -> Test {
     })
     .await
     .map_err(|e| format!("wait for Runner control {revision}: {e}"))?;
-    paused.store(true, Ordering::Release);
     assert_eq!(latest.1.applied_control_rev, Some(revision));
     assert!(latest.1.heartbeat_seq > sample.1.heartbeat_seq);
     let state = store.snapshot().await?;
@@ -707,7 +696,7 @@ async fn rotate_at_drain(action: &'static str, timing: Handoff) -> Test {
     assert_eq!(row["drain_plan_id"], current.plan_id);
     eprintln!("{action} {timing:?} persisted in {:?}", at.elapsed());
     if timing == Handoff::PauseWithLostStop {
-        finish_pause(&rig, &store, &grant, &next).await?;
+        finish_pause(&rig, &store, &grant, &next, &paused).await?;
     }
     drop(api);
     second.shutdown().await;
