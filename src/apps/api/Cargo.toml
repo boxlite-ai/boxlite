@@ -10,7 +10,7 @@ async-trait.workspace = true
 const_format.workspace = true
 cp-gce.workspace = true
 cp-contracts.workspace = true
-cp-common.workspace = true
+cp-common = { workspace = true, features = ["create-traces"] }
 cp-commerce.workspace = true
 cp-rpc.workspace = true
 cp-valkey.workspace = true

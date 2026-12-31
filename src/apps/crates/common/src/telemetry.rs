@@ -4,6 +4,8 @@ mod export;
 mod metrics;
 #[cfg(test)]
 mod recovery;
+#[cfg(feature = "create-traces")]
+mod traces;
 mod transport;
 use crate::error::{Error, Kind};
 pub use metrics::Latency;
@@ -19,6 +21,8 @@ use tokio::{
     sync::{mpsc, oneshot},
     task::JoinHandle,
 };
+#[cfg(feature = "create-traces")]
+pub use traces::RecordedSpan;
 pub use transport::{SdkShutdown, trace_transport};
 use uuid::Uuid;
 
@@ -161,6 +165,8 @@ pub struct Stats {
 
 #[derive(Debug, Clone)]
 pub struct Telemetry {
+    #[cfg(feature = "create-traces")]
+    route: String,
     meter: Meter,
     tx: mpsc::Sender<Point>,
     sample_per_mille: u16,
@@ -169,21 +175,31 @@ pub struct Telemetry {
 
 #[derive(Debug)]
 pub struct Exporter {
+    #[cfg(feature = "create-traces")]
+    traces: SdkShutdown,
     metrics: SdkShutdown,
     close: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
 
 impl Exporter {
-    /// After business work drains, give both exporters one shared deadline.
+    /// After business work drains, flush all signals under one deadline.
     pub async fn shutdown(mut self, timeout: Duration) -> Result<(), Error> {
         let deadline = tokio::time::Instant::now() + timeout.min(Duration::from_secs(3));
         let _ = self.close.send(());
         let metrics = self.metrics.shutdown();
-        let flush = async { tokio::join!(metrics, &mut self.task) };
+        let traces = async {
+            #[cfg(feature = "create-traces")]
+            if !matches!(self.traces.shutdown().await, Ok(true)) {
+                return Err(Error::new(Kind::Permanent, "trace export incomplete"));
+            }
+            Ok::<(), Error>(())
+        };
+        let flush = async { tokio::join!(metrics, traces, &mut self.task) };
         match tokio::time::timeout_at(deadline, flush).await {
-            Ok((result, joined)) => {
+            Ok((result, traced, joined)) => {
                 joined.map_err(|e| Error::new(Kind::Permanent, "join exporter").with_source(e))?;
+                traced?;
                 if !matches!(result, Ok(true)) {
                     return Err(Error::new(Kind::Permanent, "metrics export incomplete"));
                 }
@@ -264,15 +280,21 @@ impl Telemetry {
             interval,
             counters.clone(),
         )?;
+        #[cfg(feature = "create-traces")]
+        let (route, traces) = traces::start(service, url.clone(), http.clone(), counters.clone())?;
         let task = tokio::spawn(export::run(service, url, http, rx, stop, counters.clone()));
         Ok((
             Self {
+                #[cfg(feature = "create-traces")]
+                route,
                 meter,
                 tx,
                 counters,
                 sample_per_mille,
             },
             Exporter {
+                #[cfg(feature = "create-traces")]
+                traces,
                 metrics,
                 close,
                 task,
@@ -297,6 +319,7 @@ impl Telemetry {
             Some(self),
             Signal::Measurement(stage),
             Trace::incoming(traceparent, self.sample_per_mille),
+            None,
         )
     }
 }
@@ -305,6 +328,8 @@ impl Telemetry {
 #[must_use]
 pub struct Span {
     telemetry: Option<Telemetry>,
+    #[cfg(feature = "create-traces")]
+    recorded: Option<Box<RecordedSpan>>,
     point: Option<Point>,
     clock: Instant,
 }
@@ -314,7 +339,12 @@ impl Span {
     /// even for an in-process listener without an exporter.
     pub fn trace(telemetry: Option<&Telemetry>, name: &'static str, parent: Option<&str>) -> Self {
         let rate = telemetry.map_or(0, |t| t.sample_per_mille);
-        Self::new(telemetry, Signal::Span(name), Trace::incoming(parent, rate))
+        Self::new(
+            telemetry,
+            Signal::Span(name),
+            Trace::incoming(parent, rate),
+            None,
+        )
     }
 
     pub fn trace_id(&self) -> &str {
@@ -333,18 +363,41 @@ impl Span {
                     parent: Some(parent.id.clone()),
                     sampled: true,
                 },
+                Some(self),
             )
         })
     }
 
-    fn new(telemetry: Option<&Telemetry>, signal: Signal, trace: Trace) -> Self {
+    fn new(
+        telemetry: Option<&Telemetry>,
+        signal: Signal,
+        trace: Trace,
+        _parent: Option<&Self>,
+    ) -> Self {
         let start = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
+        #[cfg(feature = "create-traces")]
+        let recorded = match (&signal, telemetry) {
+            (Signal::Span(name), Some(t)) if trace.sampled => {
+                Some(Box::new(match _parent.and_then(|p| p.recorded.as_ref()) {
+                    Some(p) => p.child(t, name),
+                    None => RecordedSpan::new(t, name, &trace),
+                }))
+            }
+            _ => None,
+        };
+        let fresh_id = || Uuid::new_v4().simple().to_string()[..16].to_owned();
+        #[cfg(not(feature = "create-traces"))]
+        let id = fresh_id();
+        #[cfg(feature = "create-traces")]
+        let id = recorded
+            .as_ref()
+            .map_or_else(fresh_id, |s| s.context.span_id().to_string());
         let point = Point {
             trace,
-            id: Uuid::new_v4().simple().to_string()[..16].to_owned(),
+            id,
             signal,
             start,
             elapsed: Duration::ZERO,
@@ -353,6 +406,8 @@ impl Span {
         };
         Span {
             telemetry: telemetry.cloned(),
+            #[cfg(feature = "create-traces")]
+            recorded,
             point: Some(point),
             clock: Instant::now(),
         }
@@ -376,6 +431,20 @@ impl Span {
             && let Some(telemetry) = &self.telemetry
             && (point.trace.sampled || matches!(point.signal, Signal::Measurement(_)))
         {
+            #[cfg(feature = "create-traces")]
+            if let Some(span) = self.recorded.take() {
+                span.property("outcome", format!("{outcome:?}"));
+                span.property(
+                    "span.status_code",
+                    if matches!(outcome, Outcome::Ok) {
+                        "ok"
+                    } else {
+                        "error"
+                    }
+                    .into(),
+                );
+                return;
+            }
             point.elapsed = self.clock.elapsed();
             point.outcome = outcome;
             point.value = value.unwrap_or(point.elapsed.as_secs_f64() * 1000.0);

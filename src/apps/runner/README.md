@@ -17,20 +17,27 @@ digest RPC timings and outcomes, with 1% trace sampling. These calls start
 independent traces without an incoming `traceparent`. Guest workloads are
 outside this instrumentation. Do not forward the same journal to the Collector.
 
-For submitted operations, the native scheduler uses `tracing` and
-`tracing-opentelemetry` with the OpenTelemetry Rust SDK. Each item inherits
+Building the native Runner requires Rust 1.91 or newer. The scheduler sends
+`tracing` spans through the [shared fastrace recorder](../crates/common/README.md#create-traces).
+
+Each item inherits
 its own W3C `traceparent`, including the upstream sampling decision. The
 admission and execution spans share the dispatch parent. Wait, create and
-start spans belong to execution or to recovery after a restart. A duplicate
+start spans belong to execution or to recovery after a restart.
+
+A duplicate
 records admission and its journal lookup. Missing or invalid parents use local 1% root sampling.
+
 The [native Create API](../api/README.md#trace-a-create-request) supplies a
-dispatch parent per item and returns `x-trace-id`. The bridge exports `cp.operation` spans and their `boxlite.boot`
+dispatch parent per item and returns `x-trace-id`.
+
+The bridge exports `cp.operation` spans and their `boxlite.boot`
 descendants. Background pulls have no operation parent and produce no boot
-spans. Diagnostics
-inside an active span include its trace and span IDs.
+spans. Diagnostics inside an active span include its trace and span IDs.
 
 Collector outages and full queues can lose records. They never block dispatch.
-Shutdown requests a three-second flush. A successful shutdown does not
+
+After work drains, logs, traces and metrics share one three-second deadline. A successful shutdown does not
 guarantee that every record reached the storage backend.
 
 ### Reading a Create trace

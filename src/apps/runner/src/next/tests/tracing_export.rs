@@ -72,9 +72,16 @@ impl Capture {
         // layer filters it out. Check for an actual OpenTelemetry context.
         let check_background = || {
             use opentelemetry::trace::TraceContextExt;
-            use tracing_opentelemetry::OpenTelemetrySpanExt;
+
             let span = tracing::debug_span!(target: "boxlite.boot", "background");
-            assert!(!span.context().span().span_context().is_valid());
+            assert!(
+                !span
+                    .in_scope(|| opentelemetry::Context::current()
+                        .span()
+                        .span_context()
+                        .clone())
+                    .is_valid()
+            );
         };
         check_background();
         tracing::info_span!(target: "cp_runner", "unrelated").in_scope(check_background);
@@ -149,6 +156,7 @@ async fn native_batch_and_restart_keep_independent_trace_parents() {
     r.shutdown().await;
     let spans = capture.finish().await;
     assert!(!spans.iter().any(|s| s["traceId"] == format!("{:032x}", 6)));
+    assert!(spans.iter().all(|s| s["flags"].as_u64().unwrap() & 1 == 1));
     for n in 1..=5 {
         let group: Vec<_> = spans
             .iter()
@@ -211,7 +219,7 @@ async fn invalid_parent_and_unavailable_collector_do_not_block_execution() {
         return;
     }
     use opentelemetry::trace::TraceContextExt;
-    use tracing_opentelemetry::OpenTelemetrySpanExt;
+
     let server = recorder::Server::start(|_| recorder::reply(503, "")).await;
     let traces = trace::Traces::start(&server.url).unwrap();
     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(traces.layer()))
@@ -219,16 +227,34 @@ async fn invalid_parent_and_unavailable_collector_do_not_block_execution() {
     let mut item = traced("invalid", 5);
     item.traceparent = "invalid-header".into();
     let span = trace::operation(&item, "runner.op_permission");
-    assert!(span.context().span().span_context().is_valid());
+    assert!(
+        span.in_scope(|| opentelemetry::Context::current()
+            .span()
+            .span_context()
+            .clone())
+            .is_valid()
+    );
     drop(span);
     let mut unsampled = traced("not-sampled", 6);
     unsampled.traceparent.replace_range(53.., "00");
     let span = trace::operation(&unsampled, "runner.op_permission");
     assert_eq!(
-        span.context().span().span_context().trace_id().to_string(),
+        span.in_scope(|| opentelemetry::Context::current()
+            .span()
+            .span_context()
+            .clone())
+            .trace_id()
+            .to_string(),
         format!("{:032x}", 6)
     );
-    assert!(!span.context().span().span_context().is_sampled());
+    assert!(
+        !span
+            .in_scope(|| opentelemetry::Context::current()
+                .span()
+                .span_context()
+                .clone())
+            .is_sampled()
+    );
     drop(span);
     let dir = TempDir::new().unwrap();
     let peer = Arc::new(Peer::default());
@@ -251,4 +277,44 @@ async fn invalid_parent_and_unavailable_collector_do_not_block_execution() {
             .unwrap()
             .contains("invalid-header")
     );
+}
+
+#[tokio::test]
+async fn boot_children_follow_explicit_parents_when_items_finish_in_reverse() {
+    if run_isolated(
+        "tracing_export::boot_children_follow_explicit_parents_when_items_finish_in_reverse",
+    ) {
+        return;
+    }
+    let capture = Capture::start().await;
+    let a = trace::operation(&traced("private-a", 1), "runner.operation");
+    let b = trace::operation(&traced("private-b", 2), "runner.operation");
+    let child = |parent: &tracing::Span| tracing::info_span!(target: "cp.operation", parent: parent, "runner.boot_box");
+    let first = child(&a);
+    let second = a.in_scope(|| child(&b));
+    for (operation, boot) in [(b, second), (a, first)] {
+        boot.in_scope(|| {
+            let _guest = tracing::debug_span!(target:"boxlite.boot","guest.wait_ready").entered();
+        });
+        drop(boot);
+        drop(operation);
+    }
+    let spans = capture.finish().await;
+    assert_eq!(spans.len(), 6);
+    for n in 1..=2 {
+        let find = |name: &str| {
+            spans
+                .iter()
+                .find(|s| s["traceId"] == format!("{n:032x}") && s["name"] == name)
+                .unwrap()
+        };
+        assert_eq!(
+            find("runner.boot_box")["parentSpanId"],
+            find("runner.operation")["spanId"]
+        );
+        assert_eq!(
+            find("guest.wait_ready")["parentSpanId"],
+            find("runner.boot_box")["spanId"]
+        );
+    }
 }
