@@ -796,9 +796,11 @@ func (s *MemoryGrowthServer) auditResize(ctx context.Context, event resizeAuditE
 	case "shrink":
 		mismatch = (event.operationSucceeded || event.errorCode == "USAGE_TOO_HIGH") && usage > maxShrinkAuditUsage
 	}
+	// One metrics sample represents one audit observation, even when the
+	// resize batch merged several guest request IDs.
 	mismatches := 0
 	if mismatch {
-		mismatches = len(event.requestIDs)
+		mismatches = 1
 	}
 	if s.guard.recordAudit(event.boxID, mismatches) {
 		s.log.WarnContext(ctx, "Automatic memory resize Box blacklisted",

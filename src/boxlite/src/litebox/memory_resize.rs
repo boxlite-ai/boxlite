@@ -191,6 +191,7 @@ impl<'a> MemoryResize<'a> {
         let mut observed = self.observe().await?;
         if let Some(pending) = state.pending_mib
             && pending != target_mib
+            && target_mib < pending
             && !self
                 .complete(&mut state, pending, &observed, update_container_limit)
                 .await?

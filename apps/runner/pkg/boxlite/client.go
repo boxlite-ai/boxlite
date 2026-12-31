@@ -221,7 +221,15 @@ func (c *Client) GrowMemoryTo(ctx context.Context, boxID string, targetMiB, retr
 	target := retryHostMiB
 	if target == 0 {
 		if targetMiB <= before.guest.MemoryMiB {
-			return result, nil
+			// An equal-or-smaller Guest target can still have a pending native
+			// operation from an earlier request. Reconcile the current host target
+			// so a completion-save failure does not leave native work outstanding.
+			after, resizeErr := c.resizeMemory(ctx, boxID, before, before.hostMiB)
+			result.MemoryMiB = after.MemoryMiB
+			if resizeErr != nil {
+				result.RetryHostMiB = before.hostMiB
+			}
+			return result, resizeErr
 		}
 		target = growthAllocationMiB(before.hostMiB, before.guest.MemoryMiB, targetMiB)
 		if target <= before.hostMiB {
