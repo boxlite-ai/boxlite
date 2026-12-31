@@ -592,12 +592,12 @@ describe('Organization settings', () => {
     expect(document.querySelector('table')).toBeNull()
   })
 
-  it('shows Personal Workspace for an empty name without enabling Save', async () => {
+  it('shows Personal Project for an empty name without enabling Save', async () => {
     mocks.selection.selectedOrganization.name = ''
     await renderPage()
 
-    expect(screen.getByText('Personal Workspace')).toBeTruthy()
-    expect(screen.getByRole('textbox', { name: 'Organization name' })).toHaveProperty('value', 'Personal Workspace')
+    expect(screen.getByText('Personal Project')).toBeTruthy()
+    expect(screen.getByRole('textbox', { name: 'Organization name' })).toHaveProperty('value', 'Personal Project')
     expect(screen.getByRole('button', { name: 'Save' })).toHaveProperty('disabled', true)
   })
 

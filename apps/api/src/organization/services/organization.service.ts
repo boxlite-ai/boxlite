@@ -71,9 +71,14 @@ type BoxCreationPolicy = Pick<Organization, 'nestedVirtualizationEnabled' | 'nat
 type BoxDispatchPolicy = BoxCreationPolicy &
   Pick<Organization, 'id' | 'boxMetadata' | 'maxCpuPerBox' | 'maxMemoryPerBox' | 'maxDiskPerBox'>
 
+function defaultOrganizationName(email: string): string {
+  const [username] = email.split('@')
+  if (!username) return 'Personal Project'
+  return `${username.charAt(0).toUpperCase()}${username.slice(1)}'s Project`
+}
+
 @Injectable()
 export class OrganizationService implements OnModuleInit, TrackableJobExecutions, OnApplicationShutdown {
-  private static readonly DEFAULT_ORGANIZATION_NAME = 'Personal Workspace'
   private static readonly EMAIL_VERIFICATION_SUSPENSION_REASON = 'Please verify your email address'
 
   activeJobs = new Set<string>()
@@ -772,7 +777,7 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     return this.createWithEntityManager(
       payload.entityManager,
       {
-        name: OrganizationService.DEFAULT_ORGANIZATION_NAME,
+        name: defaultOrganizationName(payload.user.email),
         defaultRegionId: payload.defaultOrganizationDefaultRegionId,
       },
       payload.user.id,

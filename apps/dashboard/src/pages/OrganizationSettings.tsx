@@ -41,7 +41,7 @@ import OrganizationMembers from './OrganizationMembers'
 import { RoutePath } from '@/enums/RoutePath'
 import { usePageTitle } from '@/hooks/usePageTitle'
 
-const DEFAULT_ORGANIZATION_DISPLAY_NAME = 'Personal Workspace'
+const DEFAULT_ORGANIZATION_DISPLAY_NAME = 'Personal Project'
 const FIELD_ROW = 'grid min-w-0 items-center gap-3 p-4 sm:grid-cols-[2fr_3fr] sm:gap-6 sm:p-5'
 const SECTION_HEADING = 'mb-0 px-4 py-4 sm:px-5'
 
