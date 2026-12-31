@@ -102,6 +102,13 @@ and handles pending deliveries, expired drains and cancellations. A
 quota outage cannot strand those plans. The writer ends that cycle
 without starting a drain, expanding the pool or issuing a deletion.
 
+After a confirmed stop, `suspend-scale-in` moves an automatic drain
+without an expiry to `cancelling` even during a quota outage.
+The writer retries a pending control first.
+
+Suspension also applies to an authorized release drain.
+A manual drain keeps its own deadline.
+
 Completing a resume requires both Create and Start admission. A full
 launch queue closes both until a fresh heartbeat reports room.
 

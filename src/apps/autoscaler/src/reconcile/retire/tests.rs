@@ -64,6 +64,16 @@ fn reentry_checks_the_original_instance_and_policy_before_progress() -> Result<(
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn expired_stop_cancels_before_quota_refresh() -> Result<()> {
+    check_quota_outage(Origin::Manual).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn suspending_scale_in_cancels_an_automatic_stop_without_quota() -> Result<()> {
+    check_quota_outage(Origin::Automatic).await
+}
+
+async fn check_quota_outage(origin: Origin) -> Result<()> {
     use crate::{gcp::Cloud, leader_election::held_term, plan_store::Store, service::Settings};
     use cp_common::telemetry::{Service, Telemetry};
     use std::sync::Arc;
@@ -97,11 +107,14 @@ async fn expired_stop_cancels_before_quota_refresh() -> Result<()> {
     let original = Target::new(&id, "host", &info)?;
     let spec = NewPlan {
         plan_id: id.clone(),
-        request_id: id.clone(),
+        request_id: match origin {
+            Origin::Automatic => Uuid::new_v4().to_string(),
+            _ => id.clone(),
+        },
         action: "drain".into(),
         target_count: 1,
         config_version: 1,
-        request_spec: original.request_spec(Origin::Manual)?,
+        request_spec: original.request_spec(origin)?,
         expires_at_ms: None,
     };
     let planned = store.create(&grant, &snapshot, &spec).await?;
@@ -171,7 +184,7 @@ async fn expired_stop_cancels_before_quota_refresh() -> Result<()> {
         api: cp_http::Client::local(offline, Default::default())?,
         telemetry,
     };
-    // Before expiry the quota outage still blocks a new fleet decision.
+    // Quota is unavailable and neither cancellation condition applies yet.
     assert!(
         controller
             .step(&rt, Some(&grant), observe(vm.clone()))
@@ -180,12 +193,33 @@ async fn expired_stop_cancels_before_quota_refresh() -> Result<()> {
     );
     assert_eq!(rt.store.snapshot().await?.plans[0].status, "draining");
     sqlx::query(
-        "UPDATE scaling_plan SET expires_at=to_timestamp($1::bigint/1000.0) WHERE plan_id=$2",
+        "UPDATE pool_control SET scale_in_suspended=true, revision=revision+1
+         WHERE env=$1 AND pool_id=$2 AND pause_state='active'",
     )
-    .bind(i64::try_from(at)?)
-    .bind(&id)
+    .bind(&env)
+    .bind(&rt.store.pool_id)
     .execute(db.pool())
     .await?;
+    let suspended = rt.store.snapshot().await?;
+    assert!(suspended.control.scale_in_suspended);
+    assert!(suspended.plans[0].spec.expires_at_ms.is_none());
+    if origin == Origin::Manual {
+        // Suspension alone cannot cancel an operator's drain.
+        assert!(
+            controller
+                .step(&rt, Some(&grant), observe(vm.clone()))
+                .await
+                .is_err()
+        );
+        assert_eq!(rt.store.snapshot().await?.plans[0].status, "draining");
+        sqlx::query(
+            "UPDATE scaling_plan SET expires_at=to_timestamp($1::bigint/1000.0) WHERE plan_id=$2",
+        )
+        .bind(i64::try_from(at)?)
+        .bind(&id)
+        .execute(db.pool())
+        .await?;
+    }
 
     // Matching the instance ID alone cannot replace the creation history.
     let mut wrong = vm.clone();

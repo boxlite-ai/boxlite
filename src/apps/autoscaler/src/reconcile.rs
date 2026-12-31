@@ -327,7 +327,7 @@ impl Controller {
                 let sample = p.spec.request_spec["vm_instance_id"]
                     .as_str()
                     .and_then(|id| idx.get(id).copied());
-                let Some(step) = retire::recovery(p, sample, obs.at) else {
+                let Some(step) = retire::recovery(rt, &state, p, sample, obs.at)? else {
                     continue;
                 };
                 if !recovering {

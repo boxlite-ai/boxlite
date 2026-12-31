@@ -70,8 +70,7 @@ fn intent(
     let delegated = matches!(origin, Origin::Release { .. });
     let fenced = state.control.pause_state != "active"
         || mode != "auto" && !delegated
-        || plan.spec.config_version != version
-        || (automatic || delegated) && state.control.scale_in_suspended;
+        || plan.spec.config_version != version;
     if fenced || d.rebound || plan.spec.expires_at_ms.is_some_and(|t| t <= now()) {
         return Intent::Cancel;
     }
@@ -100,20 +99,33 @@ pub(super) enum Step<'a> {
     Policy(&'a Decision),
 }
 
-pub(super) fn recovery<'a>(p: &Plan, sample: Option<&'a Sample>, at: u64) -> Option<Step<'a>> {
+pub(super) fn recovery<'a>(
+    rt: &Runtime,
+    state: &Snapshot,
+    p: &Plan,
+    sample: Option<&'a Sample>,
+    at: u64,
+) -> Result<Option<Step<'a>>> {
     if matches!(p.status.as_str(), "draining" | "cancelling" | "resuming")
         && let Some(sample @ (info, snap, ledger)) = sample
         && info.pending_control(snap, ledger, at)
     {
-        return Some(Step::Redeliver(sample));
+        return Ok(Some(Step::Redeliver(sample)));
     }
-    match p.status.as_str() {
+    Ok(match p.status.as_str() {
         "cancelling" | "resuming" => Some(Step::Cancel),
         "planned" | "draining" if p.spec.expires_at_ms.is_some_and(|end| end <= at) => {
             Some(Step::Cancel)
         }
+        "planned" | "draining" if state.control.scale_in_suspended => {
+            let (_, origin) = control_target(rt, state, p)?;
+            match origin {
+                Origin::Manual => None,
+                Origin::Automatic | Origin::Release { .. } => Some(Step::Cancel),
+            }
+        }
         _ => None,
-    }
+    })
 }
 
 impl Controller {

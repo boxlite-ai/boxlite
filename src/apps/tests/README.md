@@ -68,10 +68,12 @@ the plan to advance.
 
 The [disk growth test](../crates/contracts/tests/drain.rs) checks that a
 larger mount permits delivery while the ledger keeps the old capacity.
+
 Run `make cp-local-check CP_GROUP=autoscaler` for the
-[quota outage test](../autoscaler/src/reconcile/retire/tests.rs). It
-checks the plan in PostgreSQL before and at expiry and rejects a VM
-that disagrees with its creation record.
+[quota outage tests](../autoscaler/src/reconcile/retire/tests.rs).
+Suspending scale-in cancels an automatic drain without an expiry and
+leaves a manual drain in place until expiry.
+The tests also reject a VM that disagrees with its creation record.
 
 A separate deleting plan tests missing disk and revocation evidence without
 a live registration. Cloud observations, executor grants and the guest
