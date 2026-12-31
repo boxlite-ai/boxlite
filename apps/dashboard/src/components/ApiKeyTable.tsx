@@ -90,7 +90,7 @@ export function ApiKeyTable({ data, isLoadingKey, onRevoke, onClearFilter, appHo
                     </span>
                     <span data-field="Permissions">
                       <ApiKeyPermissionsSummary
-                        permissions={key.permissions}
+                        permissions={[...key.permissions, ...(key.proxyPermissions ?? [])]}
                         appHostingPermissions={appHostingPermissions}
                       />
                     </span>

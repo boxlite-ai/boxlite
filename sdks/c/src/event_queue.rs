@@ -119,6 +119,11 @@ pub type CBoxExportCb = Option<extern "C" fn(*mut c_char, *mut crate::CBoxliteEr
 pub type CBoxSshUsageCb =
     Option<extern "C" fn(*mut c_char, *mut crate::CBoxliteError, *mut c_void)>;
 pub(crate) type CBoxSshUsageFn = extern "C" fn(*mut c_char, *mut crate::CBoxliteError, *mut c_void);
+/// Owns the throttle metrics JSON on success; release it with `boxlite_free_string`.
+pub type CBoxNetworkThrottleMetricsCb =
+    Option<extern "C" fn(*mut c_char, *mut crate::CBoxliteError, *mut c_void)>;
+pub(crate) type CBoxNetworkThrottleMetricsFn =
+    extern "C" fn(*mut c_char, *mut crate::CBoxliteError, *mut c_void);
 pub(crate) type CBoxExportFn = extern "C" fn(*mut c_char, *mut crate::CBoxliteError, *mut c_void);
 
 /// Runtime import completion.
@@ -462,6 +467,11 @@ pub enum RuntimeEvent {
     },
     SshUsage {
         cb: CBoxSshUsageFn,
+        user_data: usize,
+        result: Result<CString, BoxliteError>,
+    },
+    NetworkThrottleMetrics {
+        cb: CBoxNetworkThrottleMetricsFn,
         user_data: usize,
         result: Result<CString, BoxliteError>,
     },

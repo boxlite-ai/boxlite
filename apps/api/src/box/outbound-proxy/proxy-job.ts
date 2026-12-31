@@ -16,6 +16,7 @@ export type Reference = {
   udp: 'blocked' | 'proxy'
   runner: string
   attempt: string
+  verifyExit?: boolean
   intent: Allocation | ProxyAttempt
 }
 
@@ -26,6 +27,7 @@ export async function references(tx: EntityManager, box: Box): Promise<Reference
     `SELECT CASE WHEN "completedAt" IS NULL AND status='IN_PROGRESS' THEN 'pending'
                  WHEN "completedAt" IS NOT NULL AND status='COMPLETED' THEN 'committed' END AS kind,
        payload::jsonb->>'purpose' AS purpose, payload::jsonb->>'pin' AS id,
+       payload::jsonb->>'verifyExit'='true' AS "verifyExit",
        payload::jsonb->>'udp' AS udp, "runnerId" AS runner, id AS attempt,
        COALESCE("resultMetadata"::jsonb, payload::jsonb->'intent') AS intent
      FROM job WHERE "resourceId"=$1 AND "resourceType"='BOX' AND type='OUTBOUND_PROXY'

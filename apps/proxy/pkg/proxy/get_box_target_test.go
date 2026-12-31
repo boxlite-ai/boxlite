@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -480,6 +481,110 @@ func TestGetBoxInboundEnabledParsesMode(t *testing.T) {
 			}
 			if gotPath != "/preview/AbCdEf123456/inbound" {
 				t.Errorf("asked %q, want the inbound route", gotPath)
+			}
+		})
+	}
+}
+
+func TestUpdateLastActivityLogLevels(t *testing.T) {
+	tests := []struct {
+		name      string
+		status    int
+		body      string
+		wantLevel string
+		wantCode  string
+	}{
+		{
+			name:      "403 insufficient_balance logs at WARN",
+			status:    http.StatusForbidden,
+			body:      `{"statusCode":403,"code":"insufficient_balance","message":"Insufficient balance. Top up your organization to continue."}`,
+			wantLevel: "WARN",
+			wantCode:  "insufficient_balance",
+		},
+		{
+			name:      "403 ProxyGuard with permission_denied logs at ERROR",
+			status:    http.StatusForbidden,
+			body:      `{"statusCode":403,"code":"permission_denied","message":"Proxy credentials required"}`,
+			wantLevel: "ERROR",
+			wantCode:  "permission_denied",
+		},
+		{
+			name:      "403 ProxyGuard with empty code logs at ERROR",
+			status:    http.StatusForbidden,
+			body:      `{"statusCode":403,"message":"Proxy credentials required"}`,
+			wantLevel: "ERROR",
+			wantCode:  "",
+		},
+		{
+			name:      "403 ProxyGuard message overrides insufficient_balance code and logs at ERROR",
+			status:    http.StatusForbidden,
+			body:      `{"statusCode":403,"code":"insufficient_balance","message":"Proxy credentials required"}`,
+			wantLevel: "ERROR",
+			wantCode:  "insufficient_balance",
+		},
+		{
+			name:      "500 internal logs at ERROR",
+			status:    http.StatusInternalServerError,
+			body:      `{"statusCode":500,"code":"internal","message":"database error"}`,
+			wantLevel: "ERROR",
+			wantCode:  "internal",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+			t.Cleanup(func() { slog.SetDefault(prev) })
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/box/AbCdEf123456/last-activity" {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tt.status)
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer server.Close()
+
+			clientConfig := apiclient.NewConfiguration()
+			clientConfig.Servers[0].URL = server.URL
+			activityCache := &recordingCache[bool]{}
+			proxy := &Proxy{
+				apiclient:                  apiclient.NewAPIClient(clientConfig),
+				boxLastActivityUpdateCache: activityCache,
+			}
+
+			proxy.updateLastActivity(context.Background(), "AbCdEf123456", false, nil)
+
+			if len(activityCache.writes) != 0 {
+				t.Fatalf("failed last-activity update unexpectedly populated cache: %+v", activityCache.writes)
+			}
+
+			lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+			if len(lines) != 1 || lines[0] == "" {
+				t.Fatalf("expected 1 log line, got %d: %q", len(lines), buf.String())
+			}
+
+			var record map[string]any
+			if err := json.Unmarshal([]byte(lines[0]), &record); err != nil {
+				t.Fatalf("unmarshal log %q: %v", lines[0], err)
+			}
+			if record["level"] != tt.wantLevel {
+				t.Errorf("log level = %v, want %q; full log: %s", record["level"], tt.wantLevel, lines[0])
+			}
+			if record["stage"] != "last_activity" {
+				t.Errorf("log stage = %v, want %q; full log: %s", record["stage"], "last_activity", lines[0])
+			}
+			if record["status"] != float64(tt.status) {
+				t.Errorf("log status = %v, want %d; full log: %s", record["status"], tt.status, lines[0])
+			}
+			if record["code"] != tt.wantCode {
+				t.Errorf("log code = %v, want %q; full log: %s", record["code"], tt.wantCode, lines[0])
+			}
+			if record["box"] != "AbCdEf123456" {
+				t.Errorf("log box = %v, want %q; full log: %s", record["box"], "AbCdEf123456", lines[0])
 			}
 		})
 	}

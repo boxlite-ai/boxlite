@@ -193,9 +193,13 @@ export class RunnerAdapterV2 implements RunnerAdapter {
         if (job.status === JobStatus.FAILED) return box.state
         return BoxState.CREATING
       case JobType.START_BOX:
-        return job.status === JobStatus.COMPLETED ? BoxState.STARTED : BoxState.STARTING
+        if (job.status === JobStatus.COMPLETED) return BoxState.STARTED
+        if (job.status === JobStatus.FAILED) return box.state
+        return BoxState.STARTING
       case JobType.STOP_BOX:
-        return job.status === JobStatus.COMPLETED ? BoxState.STOPPED : BoxState.STOPPING
+        if (job.status === JobStatus.COMPLETED) return BoxState.STOPPED
+        if (job.status === JobStatus.FAILED) return box.state
+        return BoxState.STOPPING
       case JobType.DESTROY_BOX:
         return job.status === JobStatus.COMPLETED ? BoxState.DESTROYED : BoxState.DESTROYING
       default:
@@ -483,13 +487,12 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     return { kind: 'rejected', message, cause: cause ?? new Error(message) }
   }
 
-  @WithInstrumentation('box.runner_create_dispatch')
-  async createBox(
+  private async prepareCreate(
     box: Box,
     image: string,
-    metadata?: { [key: string]: string },
-    { nestedVirtualization, nativeVmm, bootLimits, fenceCommittedSnapshot = false }: RunnerCreateOptions = {},
-  ): Promise<StartBoxResponse | undefined> {
+    metadata: Record<string, string> | undefined,
+    { nestedVirtualization, nativeVmm, bootLimits }: RunnerCreateOptions,
+  ) {
     if (!image) {
       throw new Error(`Box ${box.id} has no image; cannot create on runner`)
     }
@@ -545,6 +548,40 @@ export class RunnerAdapterV2 implements RunnerAdapter {
       regionId: box.region,
     }
 
+    return { payload, enabled, secrets }
+  }
+
+  // The payload never enters Job or the fallback queue. Secret issuance
+  // shares the locked grant transaction with the proxy authorization.
+  async proxyCreatePayload(
+    manager: EntityManager,
+    box: Box,
+    image: string,
+    metadata: Record<string, string>,
+    options: RunnerCreateOptions,
+  ) {
+    const { payload, enabled, secrets } = await this.prepareCreate(box, image, metadata, options)
+    if (!enabled || !secrets.length) return payload
+    const secretCredential = await this.credentials.issue(
+      {
+        runnerId: this.runner.id,
+        boxId: box.id,
+        organizationId: box.organizationId,
+        secretIds: secrets.map((secret) => secret.secretId),
+      },
+      manager,
+    )
+    return { ...payload, secretCredential }
+  }
+
+  @WithInstrumentation('box.runner_create_dispatch')
+  async createBox(
+    box: Box,
+    image: string,
+    metadata?: { [key: string]: string },
+    { fenceCommittedSnapshot = false, ...options }: RunnerCreateOptions = {},
+  ): Promise<StartBoxResponse | undefined> {
+    const { payload, enabled, secrets } = await this.prepareCreate(box, image, metadata, options)
     const direct = this.supportsDirectCreate()
     if (enabled && secrets.length) {
       const job = await this.jobRepository.manager.transaction(async (manager) => {

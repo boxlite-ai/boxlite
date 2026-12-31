@@ -4,6 +4,7 @@ import { In } from 'typeorm'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { metrics } from '@opentelemetry/api'
 import { BoxRepository } from '../repositories/box.repository'
+import { BoxConflictError } from '../errors/box-conflict.error'
 import { Box } from '../entities/box.entity'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
@@ -126,6 +127,15 @@ export class BoxCreationCompensationService {
     }
     const updated = await this.boxRepository.updateWhere(box.id, {
       updateData,
+      onLocked: async (tx, current) => {
+        // A boot can reserve a Job between the scan and this lock.
+        if (current.creationAdmission !== BoxCreationAdmission.REJECTED) throw new BoxConflictError()
+        const pending = await tx.query(
+          `SELECT 1 FROM job WHERE "resourceType"='BOX' AND "resourceId"=$1 AND "completedAt" IS NULL LIMIT 1`,
+          [current.id],
+        )
+        if (pending.length) throw new BoxConflictError()
+      },
       // Pin the desired state the scan read: the soft delete flips it to
       // DESTROYED, so a second pass that read the row before the first commit
       // matches nothing here and exits as a BoxConflictError instead of

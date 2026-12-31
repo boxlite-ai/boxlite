@@ -43,9 +43,9 @@ bundled libkrun kernel supports only 16 vCPUs even with the same grant.
 
 Canceling renewal retains the higher limits until the paid period ends. Payment
 grace also retains them; suspended subscription entitlements or expiry restore
-the default creation limits. Effective limits are cached for 30 seconds across
-API instances; reads do not extend this lifetime. Subscription upgrades and
-withdrawals can therefore take about 30 seconds to reach the API. An open
+the default creation limits. API instances cache per-Box limits for up to three
+hours. Reads do not extend this lifetime. Subscription upgrades or withdrawals
+can therefore take up to three hours to affect new Boxes. An open
 dialog can add up to one 10-second polling interval plus network latency before
 showing the result; failures or a backgrounded page can delay it further.
 Reopening the dialog or reloading the browser does not bypass the server cache. Concurrent lookups for one organization share a

@@ -2384,12 +2384,219 @@ it('reports a switched key, quota and reconnect separately without replaying a t
   await open(AGENT)
   await sees('Switched to Build · Organization.')
   await sees('Quota reached. Continue here after')
+  expect(button('Switch and continue')).toBeUndefined()
   expect(page()).not.toContain('This agent can no longer use its account')
   status = 'expired'
   await act(() => client.refetchQueries({ queryKey: ['agent-session-key'] }))
   await sees('Key rejected.')
   expect(page()).not.toContain('Quota reached')
   expect(calls).toEqual([])
+})
+
+const quotaKey = {
+  label: 'My key',
+  scope: 'personal',
+  switched: false,
+  status: 'quota',
+  reset_at: '2026-12-30T08:00:00Z',
+  next: { label: 'Build', scope: 'organization', revision: 'offer-1' },
+}
+const switchedKey = { label: 'Build', scope: 'organization', switched: true, status: 'active' }
+const switchPath = '/agent-keys/boxes/b'
+
+it.each(['codex', 'opencode'])('switches a %s payer on quota and waits for a new message', async (provider) => {
+  const calls = serveAgent({ account: 'openai', status: 'failed', provider })
+  const reply = Promise.withResolvers<void>()
+  const switches: unknown[] = []
+  let switched = false
+  server.use(
+    http.get(url(switchPath), () => HttpResponse.json(switched ? switchedKey : quotaKey)),
+    http.post(url(switchPath + '/switch'), async ({ request }) => {
+      switches.push(await request.json())
+      await reply.promise
+      switched = true
+      return new HttpResponse(null, { status: 204 })
+    }),
+  )
+  await open(AGENT)
+  await sees('Quota reached')
+  expect(page()).toContain('Build · Organization')
+  expect(page()).toContain('whole Box')
+  expect(page()).toContain('after ')
+  await type('Message', 'Check the files first')
+  await click('Switch and continue')
+  await until(() => expect(switches).toEqual([{ revision: 'offer-1' }]))
+  expect(button('Send')).toHaveProperty('disabled', true)
+  await press('Enter')
+  await press('Enter', { altKey: true })
+  expect(field('Message')).toBe('Check the files first')
+  expect(calls).toEqual([])
+  reply.resolve()
+  await sees('Switched to Build · Organization.')
+  await until(() => expect(document.activeElement?.getAttribute('aria-label')).toBe('Message'))
+  expect(page()).toContain('Go')
+  expect(button('Switch and continue')).toBeUndefined()
+  expect(field('Message')).toBe('Check the files first')
+  expect(calls).toEqual([])
+  await click('Send')
+  await until(() => expect(calls).toEqual([['/agents/a/turns', { text: 'Check the files first' }]]))
+  expect(switches).toHaveLength(1)
+})
+
+it.each(['immediate', 'delayed'])(
+  'keeps Send available after %s quota switch confirmation and a failed poll',
+  async (confirmation) => {
+    const calls = serveAgent({ account: 'openai', status: 'failed' })
+    let switches = 0
+    let offline = confirmation === 'delayed'
+    server.use(
+      http.get(url(switchPath), () => {
+        if (!switches) return HttpResponse.json(quotaKey)
+        return offline ? HttpResponse.error() : HttpResponse.json(switchedKey)
+      }),
+      http.post(url(switchPath + '/switch'), () => {
+        switches++
+        return new HttpResponse(null, { status: 204 })
+      }),
+    )
+    const poll = () =>
+      act(async () => {
+        await client.refetchQueries({ queryKey: ['agent-session-key'] })
+        // Let the query notify the page before checking what stayed enabled.
+        await delay(0)
+      })
+    await open(AGENT)
+    await sees('Quota reached')
+    await type('Message', 'Check the files first')
+    await click('Switch and continue')
+    if (offline) {
+      await sees('Waiting for the Box to confirm')
+      expect(button('Send')).toHaveProperty('disabled', true)
+      await press('Enter')
+      expect(field('Message')).toBe('Check the files first')
+      offline = false
+      await poll()
+    }
+    await sees('Switched to Build · Organization.')
+    expect(button('Send')).toHaveProperty('disabled', false)
+    offline = true
+    await poll()
+    expect(button('Send')).toHaveProperty('disabled', false)
+    expect(page()).not.toContain('Waiting for the Box to confirm')
+    expect(field('Message')).toBe('Check the files first')
+    expect(calls).toEqual([])
+    await click('Send')
+    await until(() => expect(calls).toEqual([['/agents/a/turns', { text: 'Check the files first' }]]))
+    expect(switches).toBe(1)
+  },
+)
+
+it.each([409, 504])('refreshes the payer on a %s switch response without replaying', async (status) => {
+  const calls = serveAgent({ account: 'openai', status: 'failed' })
+  let switches = 0
+  server.use(
+    http.get(url(switchPath), () => HttpResponse.json(switches ? switchedKey : quotaKey)),
+    http.post(url(switchPath + '/switch'), () => {
+      switches++
+      return HttpResponse.json({}, { status })
+    }),
+  )
+  await open(AGENT)
+  await sees('Quota reached')
+  await type('Message', 'New turn')
+  await click('Switch and continue')
+  await sees('Switched to Build · Organization.')
+  await sees(status === 409 ? 'Payer choice changed' : 'Switch not confirmed')
+  expect(switches).toBe(1)
+  expect(button('Switch and continue')).toBeUndefined()
+  expect(field('Message')).toBe('New turn')
+  expect(calls).toEqual([])
+})
+
+it('requires confirmation to retry a quota switch after a lost reply with the same offer', async () => {
+  const calls = serveAgent({ account: 'openai', status: 'failed' })
+  const switches: unknown[] = []
+  let reads = 0
+  server.use(
+    http.get(url(switchPath), () => {
+      reads++
+      return HttpResponse.json(switches.length === 2 ? switchedKey : quotaKey)
+    }),
+    http.post(url(switchPath + '/switch'), async ({ request }) => {
+      switches.push(await request.json())
+      return switches.length === 1 ? HttpResponse.error() : new HttpResponse(null, { status: 204 })
+    }),
+  )
+  await open(AGENT)
+  await sees('Quota reached')
+  await type('Message', 'Review the changes')
+  const before = reads
+  await click('Switch and continue')
+  await sees('Switch not confirmed')
+  expect(reads).toBeGreaterThan(before)
+  expect(button('Switch and continue')).toBeUndefined()
+  expect(switches).toEqual([{ revision: 'offer-1' }])
+  expect(button('Send')).toHaveProperty('disabled', true)
+  expect(button('Confirm switch again')).toBeTruthy()
+  await click('Confirm switch again')
+  await sees('Switched to Build · Organization.')
+  expect(switches).toEqual([{ revision: 'offer-1' }, { revision: 'offer-1' }])
+  expect(button('Send')).toHaveProperty('disabled', false)
+  expect(field('Message')).toBe('Review the changes')
+  expect(calls).toEqual([])
+})
+
+it.each(['lost', 409, 504])('allows a follow-up after reset without repeating a %s quota switch', async (status) => {
+  const calls = serveAgent({ account: 'openai', status: 'failed' })
+  let switches = 0
+  server.use(
+    http.get(url(switchPath), () => HttpResponse.json({ ...quotaKey, reset_at: '2020-01-01T00:00:00Z' })),
+    http.post(url(switchPath + '/switch'), () => {
+      switches++
+      return status === 'lost' ? HttpResponse.error() : HttpResponse.json({}, { status: Number(status) })
+    }),
+  )
+  await open(AGENT)
+  await sees('Quota reached')
+  await type('Message', 'Continue after reset')
+  await click('Switch and continue')
+  await sees(status === 409 ? 'Payer choice changed' : 'Switch not confirmed')
+  expect(button('Send')).toHaveProperty('disabled', true)
+  expect(button('Back to message')).toBeTruthy()
+  await click('Back to message')
+  await until(() => expect(button('Send')).toHaveProperty('disabled', false))
+  expect(field('Message')).toBe('Continue after reset')
+  expect(page()).toContain('Using My key')
+  expect(calls).toEqual([])
+  await click('Send')
+  await until(() => expect(calls).toEqual([['/agents/a/turns', { text: 'Continue after reset' }]]))
+  expect(switches).toBe(1)
+})
+
+it('does not offer a quota switch on a failed turn when quota was not exhausted', async () => {
+  serveAgent({ account: 'openai', status: 'failed' })
+  server.use(http.get(url(switchPath), () => HttpResponse.json({ ...quotaKey, status: 'active' })))
+  await open(AGENT)
+  await sees('Using My key')
+  await sees('Go')
+  expect(button('Switch and continue')).toBeUndefined()
+})
+
+it('does not offer a quota switch with messages waiting after the failure', async () => {
+  serveAgent({ account: 'openai', status: 'failed', queue: [{ id: 'q', text: 'Review my draft' }] })
+  server.use(http.get(url(switchPath), () => HttpResponse.json(quotaKey)))
+  await open(AGENT)
+  await sees('Quota reached')
+  await sees('Review my draft')
+  expect(button('Switch and continue')).toBeUndefined()
+})
+
+it.each(['running', 'completed'])('does not offer a quota switch for a %s turn', async (status) => {
+  serveAgent({ account: 'openai', status })
+  server.use(http.get(url(switchPath), () => HttpResponse.json(quotaKey)))
+  await open(AGENT)
+  await sees('Quota reached')
+  expect(button('Switch and continue')).toBeUndefined()
 })
 
 it('keeps a terminal sign-in separate from a named key for the same agent', async () => {

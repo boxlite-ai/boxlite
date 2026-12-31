@@ -12,6 +12,8 @@ const (
 	RuntimeMountsCapability      = "runtime-mounts"
 )
 
+const OutboundProxyCapability = "outbound-proxy-v2"
+
 const DirectCreateCapability = "direct-create-v1"
 
 // CompiledCapabilities lists the features this binary can advertise independently

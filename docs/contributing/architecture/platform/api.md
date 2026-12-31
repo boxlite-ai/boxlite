@@ -387,6 +387,11 @@ set. An API key may delegate only scopes it holds. Owners and system administrat
 subject to the organization's App grants. A request exceeding either limit returns 403 before
 the key is created. Existing keys retain their stored grants.
 
+Request `read:proxies` or `write:proxies` explicitly in `proxyPermissions`. Both use the
+standard API key issuance flow. Each key has its own expiry, even when another key issued it.
+Revoking the issuing key leaves the other key valid until its own expiry or revocation.
+Proxy operations check the caller's current membership, permissions and key validity.
+
 Both DELETE routes require `write:members` when authenticated with an API key,
 including owner/admin keys and revocation of the calling key itself. A
 `read:members` key cannot revoke any key. User JWTs retain their existing access:
@@ -600,7 +605,7 @@ See [rotation ordering and recovery](../../../../apps/api/README.md#registry-cre
 </details>
 
 <details>
-<summary><b>Runners and jobs</b> · 11 routes</summary>
+<summary><b>Runners and jobs</b> · 12 routes</summary>
 
 Platform operators register and manage runners through the administrator API. Runners use the endpoints below to report health and process jobs.
 
@@ -609,6 +614,7 @@ Platform operators register and manage runners through the administrator API. Ru
 | `GET`    | `/runners/me`                      | Returns the authenticated runner's identity and configuration. |
 | `POST`   | `/runners/me/cpu-incidents`         | Internal runner-only CPU incident ingestion; excluded from customer OpenAPI and SDKs. |
 | `POST`   | `/runners/me/memory-incidents`      | Internal runner-only top-five memory snapshot ingestion; excluded from customer OpenAPI and SDKs. |
+| `POST`   | `/runners/proxy-work`               | Private HTTPS exchange for the assigned V2 Runner to obtain authorization and submit installation or cleanup receipts. |
 | `GET`    | `/runners/me/images/registry-credentials` | Internal registry-proxy lookup; excluded from customer OpenAPI and SDKs. |
 | `GET`    | `/runners/by-box/{boxId}`          | Resolves the runner assigned to a box.                         |
 | `GET`    | `/runners/{id}/full`               | Gets a runner with its full related data.                      |
@@ -617,6 +623,9 @@ Platform operators register and manage runners through the administrator API. Ru
 | `GET`    | `/jobs/poll`                       | Long-polls for work assigned to the runner.                    |
 | `GET`    | `/jobs/{jobId}`                    | Gets a job by ID.                                              |
 | `POST`   | `/jobs/{jobId}/status`             | Reports job progress, success, or failure. A completed CREATE_BOX may carry `reportedImage.digest` — the build the runner resolved — which pins that image for the reporting runner so later creations skip the registry manifest check. |
+
+The existing `GET /jobs/poll` can announce proxy work to a capable V2 Runner.
+The ticket contains identifiers only. The Runner uses its Bearer token on the private exchange, outside customer OpenAPI and SDKs.
 
 Workers send a comma-separated `capabilities` query on job lists, polls
 and individual reads. Jobs with extended outbound rules require
@@ -1086,6 +1095,17 @@ and allowed models under `/v1/{prefix}/agent-keys`.
 
 Both sets of routes require `write:boxes`.
 They are left out of the OpenAPI document and answer 404 unless `AGENTS_CONSOLE_ENABLED=true`.
+
+Only the signed-in launcher with `write:boxes` can inspect or change the payer for the whole Box.
+These Dashboard routes reject API keys.
+
+| Method | Path | Result |
+| --- | --- | --- |
+| `GET` | `/v1/{prefix}/agent-keys/boxes/{boxId}` | Reports the current payer and, after quota exhaustion, the eligible next key's label, scope and revision under `next`. |
+| `POST` | `/v1/{prefix}/agent-keys/boxes/{boxId}/switch` | Accepts only `revision` for a started Box. Returns 204 on confirmation or 409 for a stale choice. |
+
+[Confirming a payer](../../../../apps/api/README.md#switch-after-a-quota-report) starts no model request.
+The launcher sends a separate follow-up.
 
 The [agent model relay](../../../../apps/api/README.md#agent-model-relay) serves `POST /agent-model/v1/responses`,
 `/messages` and `/chat/completions`, and `GET /agent-model/v1/models`, to agents inside Boxes. It accepts only the key of a running

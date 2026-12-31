@@ -21,12 +21,14 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
+import { randomUUID } from 'crypto'
 import {
   Not,
   Repository,
   LessThan,
   MoreThan,
   In,
+  IsNull,
   JsonContains,
   FindOptionsWhere,
   ILike,
@@ -56,7 +58,15 @@ import { chargedNativeTombstone, pendingDeletionTarget } from '../constants/chec
 import { GetRunnerParams, RunnerService } from './runner.service'
 import { BoxExitCodeService } from './box-exit-code.service'
 import { BoxError } from '../../exceptions/box-error.exception'
-import { BoxReadinessError, type BoxFailure } from '../errors/box-readiness.error'
+import {
+  BoxReadinessError,
+  isControlPlaneTimeout,
+  isRunnerVmReadinessTimeout,
+  type BoxFailure,
+} from '../errors/box-readiness.error'
+import { LockCode, RedisLockProvider } from '../common/redis-lock.provider'
+import { RunnerState } from '../enums/runner-state.enum'
+import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
@@ -112,7 +122,12 @@ import { nanoid } from 'nanoid'
 import { startTimedOperation, WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { context as otelContext, trace as otelTrace } from '@opentelemetry/api'
 import { validateMountPaths, validateSubpaths } from '../utils/volume-mount-path-validation.util'
-import { BoxRepository } from '../repositories/box.repository'
+import { BoxRepository, ProxyCoordinationRequired } from '../repositories/box.repository'
+import type { ProxyCaller } from '../outbound-proxy/proxy-proof'
+import { ProxyWorkStore, inspectRoute } from '../outbound-proxy/proxy-work.store'
+import { readyForProxy } from '../utils/proxy-runner'
+type RouteChange = (OutboundPolicy & { udp?: 'proxy' | 'blocked' }) | { proxy: string | null }
+
 import { Job } from '../entities/job.entity'
 import { JobService } from './job.service'
 import { JobStatus, JobType, ResourceType } from '../dto/job.dto'
@@ -177,6 +192,11 @@ const DEFAULT_BOX_GPU = 0
 
 // Leave room inside the proxy's two-second delivery timeout.
 const PREVIEW_ACTIVITY_TIMEOUT_MS = 1500
+const ERROR_RETRY = { lockTtlSec: 30, maxAttempts: 2, windowSec: 900, cooldownSec: 15 } as const
+const INCREMENT_WITH_TTL_SCRIPT =
+  "local c=redis.call('incr',KEYS[1]);if c==1 or redis.call('ttl',KEYS[1])<0 then redis.call('expire',KEYS[1],ARGV[1]) end;return c"
+const errorStartRetryKey = (boxId: string) => `box:error-start-retry:${boxId}`
+const errorStartRetryCooldownKey = (boxId: string) => `box:error-start-retry-cooldown:${boxId}`
 
 export type SpeculativeAdmissionWork = {
   maxCreatedBoxes: Promise<number | undefined>
@@ -196,6 +216,9 @@ export type BoxCreationOptions = {
   /** Kicked off by the caller so admission resolves alongside the other create reads. */
   maxCreatedBoxesPromise?: Promise<number | undefined>
   speculativeAdmission?: SpeculativeAdmissionWork
+  proxy?: string
+  proxyCaller?: ProxyCaller
+  udp?: 'blocked' | 'proxy'
   /** Authenticated creator, supplied by the caller rather than the request DTO. */
   createdBy?: string
   /** Internal transactional admission/ownership; never accepted from a public DTO. */
@@ -309,7 +332,9 @@ export class BoxService {
     private readonly organizationBoxLimits: OrganizationBoxLimitsService,
     private readonly secretServerClient: SecretServerClient,
     private readonly filestoreInstanceResolver: FilestoreInstanceResolver,
+    private readonly redisLockProvider: RedisLockProvider,
     private readonly creationQuota?: BoxCreationQuotaService,
+    private readonly proxyBoots?: ProxyWorkStore,
   ) {}
 
   protected getLockKey(id: string): string {
@@ -535,6 +560,7 @@ export class BoxService {
           ? null
           : await appForEnvironment(this.boxRepository.manager, organization.id, options.appEnvironmentId)
       const needsFreshBox =
+        options.proxy !== undefined ||
         appId !== null ||
         !!options.onPersist ||
         requiresFreshBox(
@@ -728,22 +754,47 @@ export class BoxService {
       // Spend the cold-pull budget only after placement and refund only a
       // synchronous quota rejection with the ticket returned by that spend.
       let coldPullTicket: ColdPullTicket | undefined
-      const insertedBox = await this.persistOnAvailableRunner(box, { regions: [region.id], boxClass }, async () => {
-        checkBillingAdmission()
-        coldPullTicket = await this.imageAdmissionService.spendColdPullBudget(organization, resolvedImage)
-        const insert = () =>
-          initialize
-            ? this.boxRepository.insert(box, resolvedOptions.maxCreatedBoxes, options.onPersist, initialize)
-            : options.onPersist
-              ? this.boxRepository.insert(box, resolvedOptions.maxCreatedBoxes, options.onPersist)
-              : this.boxRepository.insert(box, resolvedOptions.maxCreatedBoxes)
-        return createBoxDto.name
-          ? insert()
-          : persistWithGeneratedBoxName(box.id, (name) => {
-              box.name = name
-              return insert()
-            })
-      }).catch(async (error: unknown) => {
+      const insertedBox = await this.persistOnAvailableRunner(
+        box,
+        { regions: [region.id], boxClass, ...(options.proxy !== undefined ? { accepts: readyForProxy } : {}) },
+        async (runner) => {
+          checkBillingAdmission()
+          let onPersist = options.onPersist
+          const proxy = options.proxy
+          if (proxy !== undefined) {
+            const boots = this.proxyBoots
+            if (!boots || speculative) throw new ServiceUnavailableException('Proxy admission unavailable')
+            if (!readyForProxy(runner)) throw new ServiceUnavailableException('Proxy runner unavailable')
+            onPersist = async (tx, inserted) => {
+              await boots.reserveBoot(
+                tx,
+                {
+                  boxId: inserted.id,
+                  organizationId: inserted.organizationId,
+                  runnerId: runner.id,
+                  caller: options.proxyCaller,
+                },
+                proxy,
+                options.udp,
+              )
+              await options.onPersist?.(tx, inserted)
+            }
+          }
+          coldPullTicket = await this.imageAdmissionService.spendColdPullBudget(organization, resolvedImage)
+          const insert = () =>
+            initialize
+              ? this.boxRepository.insert(box, resolvedOptions.maxCreatedBoxes, onPersist, initialize)
+              : onPersist
+                ? this.boxRepository.insert(box, resolvedOptions.maxCreatedBoxes, onPersist)
+                : this.boxRepository.insert(box, resolvedOptions.maxCreatedBoxes)
+          return createBoxDto.name
+            ? insert()
+            : persistWithGeneratedBoxName(box.id, (name) => {
+                box.name = name
+                return insert()
+              })
+        },
+      ).catch(async (error: unknown) => {
         if (error instanceof BoxCreationLimitExceededError && coldPullTicket) {
           await this.imageAdmissionService.refundColdPullBudget(organization, resolvedImage, coldPullTicket)
         }
@@ -751,6 +802,8 @@ export class BoxService {
       })
 
       if (insertedBox.runnerId) otelTrace.getActiveSpan()?.setAttribute('box.runner_id', insertedBox.runnerId)
+      if (options.proxy !== undefined && insertedBox.runnerId)
+        void this.jobService.notifyRunner(insertedBox.runnerId, insertedBox.id)
       recordBoxRequested('box.create', insertedBox, ctx)
 
       this.eventEmitter
@@ -1620,6 +1673,19 @@ export class BoxService {
       return box
     }
 
+    if (box.state === BoxState.ERROR) {
+      this.organizationService.assertOrganizationIsNotSuspended(organization)
+      if (options?.checkBillingAdmission) options.checkBillingAdmission()
+      else billingAdmission.assertAllowed(box.organizationId)
+
+      const { box: resultBox, started } = await this.startFromError(box)
+      if (!started) return resultBox
+
+      recordBoxRequested('box.start', resultBox, ctx)
+      this.eventEmitter.emit(BoxEvents.STARTED, new BoxStartedEvent(resultBox, new BoxStateRequest(resultBox, ctx)))
+      return resultBox
+    }
+
     this.assertBoxNotErrored(box)
 
     if (String(box.state) !== String(box.desiredState)) {
@@ -1673,10 +1739,16 @@ export class BoxService {
     activeReplacement = false,
   ): Promise<Box> {
     this.organizationService.assertOrganizationIsNotSuspended(organization)
-    const box = await this.findOneByIdOrName(boxIdOrName, organization.id, undefined, undefined, false)
+    let box = await this.findOneByIdOrName(boxIdOrName, organization.id, undefined, undefined, false)
 
     // Check the freshly read state inside the caller's lifecycle lock.
     admit?.(box, boxIdOrName)
+
+    if (box.state === BoxState.ERROR) {
+      if (!activeReplacement) billingAdmission.assertAllowed(box.organizationId)
+      const { box: fresh, checkpointState } = await this.boxRepository.findWithCheckpointState(box.id, organization.id)
+      box = fresh.state === BoxState.ERROR ? await this.prepareErrorStartRetry(fresh, checkpointState) : fresh
+    }
 
     if (box.state !== BoxState.STOPPED || box.desiredState !== BoxDesiredState.STOPPED || box.pending) {
       return box
@@ -2119,41 +2191,67 @@ export class BoxService {
     return updatedBox
   }
 
-  async setOutboundNetwork(boxIdOrName: string, policy: OutboundPolicy, organizationId: string): Promise<Box> {
+  async setOutboundNetwork(
+    boxIdOrName: string,
+    change: RouteChange,
+    organizationId: string,
+    caller?: ProxyCaller,
+  ): Promise<Box> {
+    const resolved = 'proxy' in change ? change : this.resolveOutboundPolicy(change)
+    if (!('proxy' in resolved)) assertOutboundFits(resolved)
+    const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
+    this.assertCommerciallyAdmitted(box)
+    if (!('proxy' in resolved) && !('udp' in change)) {
+      try {
+        return await this.boxRepository.replaceOutbound(box.id, organizationId, resolved, async (locked, next) => {
+          const runner = await this.runnerService.findOne(locked.runnerId)
+          if (!runner) throw new ConflictException('Box runner is unavailable')
+          if (
+            (requiresExtendedOutbound(locked) ||
+              next.deny_net !== undefined ||
+              next.allow_net.length > 10 ||
+              next.allow_net.some((rule) => rule.includes(':'))) &&
+            !supportsExtendedOutbound(runner)
+          ) {
+            throw new ConflictException('Extended outbound policy requires a capable v2 runner')
+          }
+          const fields = { outboundAllowNet: next.allow_net, outboundDenyNet: next.deny_net }
+          if (
+            next.mode !== 'disabled' &&
+            (needsIPv6(fields) || (locked.outboundEnabled !== false && needsIPv6(locked))) &&
+            !runner.capabilities?.includes(DUAL_STACK)
+          ) {
+            throw new ConflictException('Native IPv6 requires a dual-stack v2 runner')
+          }
+          await setRunnerOutbound(runner, locked.id, next)
+        })
+      } catch (error) {
+        if (!(error instanceof ProxyCoordinationRequired)) throw error
+      }
+    }
+    if (!this.proxyBoots || !box.runnerId) throw new ServiceUnavailableException('Proxy control unavailable')
+    const runner = await this.runnerService.findOneUncachedOrFail(box.runnerId)
+    const proof = await inspectRoute(runner, box.id)
+    const update = 'proxy' in resolved ? resolved : { rules: resolved, udp: 'udp' in change ? change.udp : undefined }
+    const ticket = await this.proxyBoots.reserveUpdate(
+      { boxId: box.id, organizationId, runnerId: runner.id, caller },
+      update,
+      proof,
+    )
+    void this.jobService.notifyRunner(ticket.runnerId, ticket.attempt)
+    return this.proxyBoots.waitForUpdate(ticket, runner, 'proxy' in resolved && resolved.proxy === null)
+  }
+
+  private resolveOutboundPolicy(policy: OutboundPolicy): OutboundPolicy {
     if (hasDisabledOutboundRules(policy.mode, policy.allow_net)) {
       throw new BadRequestError(DISABLED_OUTBOUND_RULES_ERROR)
     }
     const allowNet = this.resolveOutboundAllowNet(policy.allow_net) ?? []
-    const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
-    this.assertCommerciallyAdmitted(box)
-    const resolved = {
+    return {
       ...policy,
       allow_net: allowNet,
       ...(policy.deny_net !== undefined && { deny_net: this.resolveOutboundAllowNet(policy.deny_net) ?? [] }),
     }
-    assertOutboundFits(resolved)
-    return this.boxRepository.replaceOutbound(box.id, organizationId, resolved, async (locked, next) => {
-      const runner = await this.runnerService.findOne(locked.runnerId)
-      if (!runner) throw new ConflictException('Box runner is unavailable')
-      if (
-        (requiresExtendedOutbound(locked) ||
-          next.deny_net !== undefined ||
-          next.allow_net.length > 10 ||
-          next.allow_net.some((rule) => rule.includes(':'))) &&
-        !supportsExtendedOutbound(runner)
-      ) {
-        throw new ConflictException('Extended outbound policy requires a capable v2 runner')
-      }
-      const fields = { outboundAllowNet: next.allow_net, outboundDenyNet: next.deny_net }
-      if (
-        next.mode !== 'disabled' &&
-        (needsIPv6(fields) || (locked.outboundEnabled !== false && needsIPv6(locked))) &&
-        !runner.capabilities?.includes(DUAL_STACK)
-      ) {
-        throw new ConflictException('Native IPv6 requires a dual-stack v2 runner')
-      }
-      await setRunnerOutbound(runner, locked.id, next)
-    })
   }
 
   // used by internal services to update the state of a box to resolve domain and runner state mismatch
@@ -2166,6 +2264,7 @@ export class BoxService {
     reportedImage?: ReportedImage,
     snapshot?: Box,
     reportedResources?: { cpu?: number; memoryMib?: number; disk?: number },
+    callerRunnerId?: string,
   ): Promise<void> {
     if (snapshot && snapshot.id !== boxId) throw new NotFoundException(`Box with ID ${boxId} not found`)
     const box =
@@ -2224,6 +2323,13 @@ export class BoxService {
       return
     }
 
+    if (await this.proxyBoots?.blocksOrdinaryLifecycle(boxId)) {
+      if (box.state === BoxState.STARTED && [BoxState.STOPPED, BoxState.ERROR].includes(newState)) {
+        await this.proxyBoots.requestExitCheck(box)
+      }
+      return
+    }
+
     // A stale runner snapshot can say a box that is already up is still
     // creating: a configured-but-never-booted local record folds into
     // Creating. Believing it walks STARTED back to CREATING, leaves
@@ -2233,6 +2339,11 @@ export class BoxService {
     // retrying. Real runtime exits (STOPPED, ERROR) are unaffected below.
     if (box.state === BoxState.STARTED && newState === BoxState.CREATING) {
       this.logger.debug(`Ignoring stale creating report for started box ${boxId}`)
+      return
+    }
+
+    if (box.state === BoxState.ERROR) {
+      await this.reconcileErrorStateFromRunner(boxId, newState, callerRunnerId)
       return
     }
 
@@ -2319,6 +2430,151 @@ export class BoxService {
       updateData,
       whereCondition: { pending: false, state: oldState, desiredState: oldDesiredState, runnerId: box.runnerId },
     })
+  }
+
+  @OnEvent(BoxEvents.STATE_UPDATED)
+  private async clearTransientStartRetryBudget(event: BoxStateUpdatedEvent): Promise<void> {
+    if (event.newState !== BoxState.STARTED || event.oldState === BoxState.CREATING) return
+    try {
+      await this.redis.del(errorStartRetryKey(event.box.id), errorStartRetryCooldownKey(event.box.id))
+    } catch (error) {
+      this.logger.warn(`Failed to clear transient start retry keys for ${event.box.id}: ${error}`)
+    }
+  }
+
+  private canExitErrorState(box: Box, checkpointState: BoxCheckpointState | null): boolean {
+    return (
+      box.state === BoxState.ERROR &&
+      !box.pending &&
+      box.desiredState !== BoxDesiredState.DESTROYED &&
+      box.creationAdmission === BoxCreationAdmission.ADMITTED &&
+      Boolean(box.runnerId) &&
+      !checkpointState?.activeJobId
+    )
+  }
+
+  private async findLatestSettledBoxJob(boxId: string): Promise<Job | null> {
+    const incomplete = await this.jobRepository.findOne({
+      where: { resourceType: ResourceType.BOX, resourceId: boxId, completedAt: IsNull() },
+    })
+    if (incomplete) return null
+    const latest = await this.jobRepository.findOne({
+      where: { resourceType: ResourceType.BOX, resourceId: boxId },
+      order: { createdAt: 'DESC' },
+    })
+    return latest?.completedAt ? latest : null
+  }
+
+  private async withErrorStateLock<T>(
+    boxId: string,
+    fn: () => Promise<T>,
+    onUnavailable?: (reason: 'busy' | 'redis') => T,
+  ): Promise<T> {
+    const lockKey = this.getLockKey(boxId)
+    const lockCode = new LockCode(randomUUID())
+    let acquired = false
+    try {
+      acquired = await this.redisLockProvider.lock(lockKey, ERROR_RETRY.lockTtlSec, lockCode)
+    } catch (error) {
+      this.logger.warn(`Failed to acquire state-change lock for error box ${boxId}: ${error}`)
+      return (onUnavailable?.('redis') ?? undefined) as T
+    }
+    if (!acquired) return (onUnavailable?.('busy') ?? undefined) as T
+    try {
+      return await fn()
+    } finally {
+      await this.redisLockProvider
+        .releaseLease(lockKey, lockCode)
+        .catch((error) => this.logger.warn(`Failed to release state-change lock for box ${boxId}: ${error}`))
+    }
+  }
+
+  private async reconcileErrorStateFromRunner(boxId: string, newState: BoxState, runnerId?: string): Promise<void> {
+    if (!runnerId || (newState !== BoxState.STARTED && newState !== BoxState.STOPPED)) return
+    await this.withErrorStateLock(boxId, async () => {
+      const loaded = await this.boxRepository.findWithCheckpointState(boxId).catch((error) => {
+        if (error instanceof NotFoundException) return null
+        throw error
+      })
+      if (!loaded || !this.canExitErrorState(loaded.box, loaded.checkpointState) || loaded.box.runnerId !== runnerId) {
+        return
+      }
+      if (newState === BoxState.STARTED && requiresExtendedOutbound(loaded.box)) return
+      if (newState === BoxState.STOPPED && !isControlPlaneTimeout(loaded.box.errorReason)) return
+      const job = await this.findLatestSettledBoxJob(loaded.box.id)
+      if (!job || (job.type !== JobType.STOP_BOX && job.type !== JobType.START_BOX)) return
+      await this.boxRepository.reconcileFromError(loaded.box.id, loaded.box.desiredState, runnerId, newState)
+    })
+  }
+
+  private async startFromError(box: Box): Promise<{ box: Box; started: boolean }> {
+    return this.withErrorStateLock(
+      box.id,
+      async () => {
+        const { box: fresh, checkpointState } = await this.boxRepository.findWithCheckpointState(
+          box.id,
+          box.organizationId,
+        )
+        if (fresh.state === BoxState.STARTED && fresh.desiredState === BoxDesiredState.STARTED) {
+          return { box: fresh, started: false }
+        }
+        if (fresh.pending) throw new ConflictException('Box state change in progress')
+
+        let startable = fresh
+        if (fresh.state === BoxState.ERROR) {
+          startable = await this.prepareErrorStartRetry(fresh, checkpointState)
+        } else if (String(fresh.state) !== String(fresh.desiredState)) {
+          this.assertLifecycleStatesValid(fresh)
+          throw new ConflictException('State change in progress')
+        } else if (fresh.state !== BoxState.STOPPED) {
+          this.assertLifecycleStatesValid(fresh)
+          throw new ConflictException('Box is not in valid state')
+        }
+
+        const updatedBox = await this.boxRepository.updateWhere(startable.id, {
+          updateData: {
+            pending: true,
+            desiredState: BoxDesiredState.STARTED,
+            authToken: nanoid(32).toLocaleLowerCase(),
+          },
+          whereCondition: { pending: false, state: BoxState.STOPPED },
+        })
+        return { box: updatedBox, started: true }
+      },
+      (reason) => {
+        throw reason === 'busy'
+          ? new ConflictException('Box state change in progress')
+          : new BoxReadinessError(box, box.id)
+      },
+    )
+  }
+
+  /** Caller must already hold `box:<id>:state-change`. Transitions a retryable VM-readiness ERROR box to STOPPED or throws BoxReadinessError. */
+  private async prepareErrorStartRetry(box: Box, checkpointState: BoxCheckpointState | null): Promise<Box> {
+    const fail: () => never = () => {
+      throw new BoxReadinessError(box, box.id)
+    }
+    if (!this.canExitErrorState(box, checkpointState) || !isRunnerVmReadinessTimeout(box.errorReason)) fail()
+    const runner = await this.runnerService.findOne(box.runnerId)
+    if (!runner || runner.state !== RunnerState.READY || runner.draining) fail()
+    const latestJob = await this.findLatestSettledBoxJob(box.id)
+    if (!latestJob || latestJob.type !== JobType.START_BOX || latestJob.status !== JobStatus.FAILED) fail()
+
+    let attempts: number
+    try {
+      const ok = await this.redis.set(errorStartRetryCooldownKey(box.id), '1', 'EX', ERROR_RETRY.cooldownSec, 'NX')
+      if (!ok) fail()
+      const key = errorStartRetryKey(box.id)
+      attempts = Number(await this.redis.eval(INCREMENT_WITH_TTL_SCRIPT, 1, key, ERROR_RETRY.windowSec))
+    } catch (error) {
+      if (error instanceof BoxReadinessError) throw error
+      this.logger.warn(`Failed to check transient start retry budget for box ${box.id}: ${error}`)
+      fail()
+    }
+    if (!Number.isFinite(attempts) || attempts > ERROR_RETRY.maxAttempts) fail()
+
+    const r = await this.boxRepository.reconcileFromError(box.id, box.desiredState, box.runnerId, BoxState.STOPPED)
+    return r ?? fail()
   }
 
   @OnEvent(WarmPoolEvents.TOPUP_REQUESTED)

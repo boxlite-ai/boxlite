@@ -69,7 +69,7 @@ pub struct UserMount {
     pub owner_uid: u32,
     /// Owner GID of host directory (for auto-idmap)
     pub owner_gid: u32,
-    /// Saved while the box was stopped: its owner is never remapped.
+    /// Saved through the runtime mount API. Writable mounts require the same mapping on restart.
     pub added: bool,
 }
 

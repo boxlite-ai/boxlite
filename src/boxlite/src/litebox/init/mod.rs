@@ -239,9 +239,6 @@ fn reserve_boot(ctx: &InitPipelineContext) -> BoxliteResult<Option<crate::db::pr
             Err(reject())
         };
     };
-    if ctx.checkpoint_restore {
-        return Err(reject());
-    }
     let Launch::Bound {
         route,
         recovery_gate,
@@ -254,7 +251,9 @@ fn reserve_boot(ctx: &InitPipelineContext) -> BoxliteResult<Option<crate::db::pr
             Err(reject())
         };
     };
-    if boot.previous.as_ref() != existing.as_ref().map(|p| &p.operation().attempt) {
+    if ctx.checkpoint_restore
+        || boot.previous.as_ref() != existing.as_ref().map(|p| &p.operation().attempt)
+    {
         return Err(reject());
     }
     let op = crate::db::proxy::Operation {
@@ -297,6 +296,11 @@ impl ColdStart {
                 .and_then(|_| reserve_boot(&ctx))
             {
                 Ok(pin) => {
+                    // A full memory restore reuses guest networking. Only a
+                    // direct request with no durable proxy pin can reach it.
+                    if ctx.checkpoint_restore {
+                        ctx.proxy_boot = None;
+                    }
                     ctx.proxy_pin = pin;
                     Ok(Self {
                         ready: Some(ctx),
@@ -1185,3 +1189,7 @@ mod checkpoint_tests;
 #[cfg(test)]
 #[path = "tests/build_rollback.rs"]
 mod build_rollback_tests;
+
+#[cfg(test)]
+#[path = "tests/rate_limit_guard.rs"]
+mod rate_limit_guard_tests;

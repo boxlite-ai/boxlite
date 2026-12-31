@@ -6,9 +6,10 @@
 
 import { AuditLogTable } from '@/components/AuditLogTable'
 import { PageContent, PageHeader, PageLayout, PageTitle } from '@/components/PageLayout'
+import { ResourceEmptyState, ResourceErrorState } from '@/components/ResourceLayout'
 import { Button } from '@/components/ui/button'
 import { DateRangePicker, QuickRangesConfig } from '@/components/ui/date-range-picker'
-import { RefreshCw } from '@/components/ui/icon'
+import { RefreshCw, TextSearch } from '@/components/ui/icon'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { DEFAULT_PAGE_SIZE } from '@/constants/Pagination'
@@ -322,13 +323,19 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
   const canGoLast =
     isWithinOffsetWindow(lastPageIndex, pagination.pageSize) ||
     (lastPageIndex === pagination.pageIndex + 1 && Boolean(data.nextToken))
+  const filtered = Boolean(queryParams.action || dateRange.from || dateRange.to)
+  const emptyBox = target && !isLoading && !data.items.length && pagination.pageIndex === 0
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-4">
-      <div className="flex items-end gap-2 sm:items-center">
+    <div className={target ? 'flex min-h-0 flex-1 flex-col gap-3 pt-1' : 'flex min-h-0 flex-1 flex-col gap-4'}>
+      <div className="flex shrink-0 items-end gap-2 sm:items-center">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
           <DateRangePicker
-            className="h-auto min-h-10 w-[300px] max-w-full shrink-0 whitespace-normal"
+            className={
+              target
+                ? 'console-input-surface h-auto min-h-11 max-w-full whitespace-normal py-1.5 sm:min-h-9 sm:w-auto sm:min-w-48'
+                : 'h-auto min-h-10 w-[300px] max-w-full shrink-0 whitespace-normal'
+            }
             value={dateRange}
             onChange={handleDateRangeChange}
             quickRangesEnabled
@@ -353,7 +360,7 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
           )}
           {actions && (
             <Select value={action} onValueChange={handleActionChange}>
-              <SelectTrigger aria-label="Action" className="w-full sm:w-[160px]">
+              <SelectTrigger aria-label="Action" className={target ? 'h-11 sm:h-9 sm:w-40' : 'w-full sm:w-[160px]'}>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -393,23 +400,42 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
         )}
       </div>
 
-      <AuditLogTable
-        data={data.items}
-        loading={isLoading}
-        isRefetching={isRefetching}
-        pageCount={pageCount}
-        totalItems={data.total}
-        onPaginationChange={handlePaginationChange}
-        pagination={{
-          pageIndex: pagination.pageIndex,
-          pageSize: pagination.pageSize,
-        }}
-        showTarget={!target}
-        timestampLocale={target?.type === 'box' ? 'en-US' : undefined}
-        resetScrollKey={JSON.stringify(queryParams)}
-        filterScopeKey={filterScopeKey}
-        canGoLast={canGoLast}
-      />
+      {emptyBox ? (
+        <div className="rounded-surface border bg-card">
+          {error ? (
+            <ResourceErrorState
+              title="Could not load audit events"
+              onRetry={() => void refetch()}
+              retrying={isRefetching}
+            />
+          ) : (
+            <ResourceEmptyState
+              title={filtered ? 'No matching events' : 'No events for this Box'}
+              description={filtered ? 'Try another date range or action.' : undefined}
+              icon={<TextSearch />}
+              role="status"
+            />
+          )}
+        </div>
+      ) : (
+        <AuditLogTable
+          data={data.items}
+          loading={isLoading}
+          isRefetching={isRefetching}
+          pageCount={pageCount}
+          totalItems={data.total}
+          onPaginationChange={handlePaginationChange}
+          pagination={{
+            pageIndex: pagination.pageIndex,
+            pageSize: pagination.pageSize,
+          }}
+          showTarget={!target}
+          timestampLocale={target?.type === 'box' ? 'en-US' : undefined}
+          resetScrollKey={JSON.stringify(queryParams)}
+          filterScopeKey={filterScopeKey}
+          canGoLast={canGoLast}
+        />
+      )}
     </div>
   )
 }
@@ -417,7 +443,7 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
 const AuditLogs: React.FC = () => {
   usePageTitle('Audit')
   return (
-    <PageLayout className="h-[var(--app-content-height,calc(100svh_-_64px))]">
+    <PageLayout className="h-[var(--app-content-height,calc(100dvh_-_64px))]">
       <PageHeader>
         <PageTitle>Audit</PageTitle>
       </PageHeader>

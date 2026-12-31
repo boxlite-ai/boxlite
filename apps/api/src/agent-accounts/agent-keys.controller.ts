@@ -93,4 +93,18 @@ export class AgentKeysController {
     requireConsole()
     return this.keys.get(who, boxId)
   }
+
+  @Post('boxes/:boxId/switch')
+  @HttpCode(204)
+  @Audit({
+    action: AuditAction.UPDATE,
+    targetType: AuditTarget.BOX,
+    targetIdFromRequest: (req) => req.params.boxId,
+  })
+  switchPayer(@AuthContext() who: OrganizationAuthContext, @Param('boxId') boxId: string, @Body() body: unknown) {
+    requireConsole()
+    const parsed = z.strictObject({ revision: z.string().regex(/^[a-f0-9]{64}$/) }).safeParse(body)
+    if (!parsed.success) throw new BadRequestException('Confirm the next paying account shown for this Box.')
+    return this.keys.switchPayer(who, boxId, parsed.data.revision)
+  }
 }

@@ -551,8 +551,25 @@
 .box-selection :is(.box-id, .box-panel-actions) {
   margin: 0;
 }
-.box-selection .box-panel-actions button {
-  @apply max-[479px]:flex-1;
+@media (max-width: 479px) {
+  .box-selection .box-panel-body {
+    @apply flex flex-wrap gap-x-2 gap-y-1.5;
+  }
+  .box-selection .box-panel-summary {
+    @apply w-full gap-y-1;
+  }
+  .box-selection h2 {
+    @apply w-full break-all text-em tracking-tight max-[389px]:text-body;
+  }
+  .box-selection h2 a {
+    @apply inline-flex min-h-6 items-center;
+  }
+  .box-selection .box-panel-actions {
+    @apply flex-auto;
+  }
+  .box-selection .box-panel-actions button {
+    @apply flex-1 px-2;
+  }
 }
 .box-panel-bar {
   position: sticky;

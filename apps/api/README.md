@@ -467,7 +467,8 @@ sign-ins in single-member organizations. OpenCode Go keys work in teams only as 
 | `POST /agent-keys` | Send `label`, `scope` (`personal` or `organization`), `provider`, `key`, optional `fields`, `is_default` and `allowed_models` (provider IDs). Returns `id`. Include the ID to reconnect the same account |
 | `POST /agent-keys/{id}/test` | Refresh the provider's model list |
 | `DELETE /agent-keys/{id}` | End every Box grant containing this key. To change the endpoint or model policy, remove the key and create a new one |
-| `GET /agent-keys/boxes/{boxId}` | Read the current payer, switch status and reported request limits for a Box you started |
+| `GET /agent-keys/boxes/{boxId}` | Read the payer, status, reported limits and any eligible next payer for a Box you started |
+| `POST /agent-keys/boxes/{boxId}/switch` | Confirm the next payer for the whole Box with `{"revision":"…"}`. Only the winning confirmation returns 204 |
 
 Pass the named key's `credential_id` to [agent starts](#agent-starts). Switching is off unless you
 include `fallback_ids`, an ordered list of up to four additional API key IDs.
@@ -487,7 +488,7 @@ A complete JSON `402` or `429` refusal with `error.code` equal to
 For OpenAI, a `429` with [`credit_balance_exhausted`](https://developers.openai.com/api/docs/guides/error-codes/)
 also qualifies. With switching off, the original refusal reaches the agent and the payer shows `quota`.
 Simultaneous refusals on A each retry their own inference on B after rechecking access.
-Throttles, spending caps, network errors and streams never trigger a switch.
+Throttles, spending caps, network errors and streams never trigger an automatic switch.
 
 An OpenAI Responses stream can start with HTTP 200 and end in a failed turn.
 The relay checks complete, uncompressed events up to 64 KiB for the four quota codes above.
@@ -502,8 +503,40 @@ Late reply  A accepts earlier request → keep the newer refusal and its reset
 Revocation  remove B  → grant deleted → deny further requests
 ```
 
-After a partial reply, check the files and continue in the same conversation. If the last key runs out,
-wait for the reported reset when available, then send a follow-up. A rejected key needs reconnection.
+#### Switch after a quota report
+
+The signed-in launcher can wait for reset or choose **Switch and continue**.
+Switching changes the payer for the whole Box without making a model request.
+Check any partial edits before sending a new message in the same conversation.
+
+For a started Box with a recorded quota refusal and an eligible next key, the read includes
+`next.label`, `next.scope` and an opaque `next.revision`. Send only that revision to confirm.
+
+After a lost reply or a 409, read the current payer again. A later refusal, a changed connection
+or another switch invalidates the previous choice. A rejected key needs reconnection.
+
+Switching, reconnection and removal lock keys before updating grants.
+Launch, confirmation and default changes lock multiple keys in ID order, even when the launcher's payer order differs.
+The relay still follows the launcher's order.
+
+The conditional update checks the refusal version so two confirmations
+cannot skip a key. The relay checks access again before spending.
+
+```text
+Time   Tab 1                       Tab 2                       Box
+  1    Reads A → B                 Reads A → B                 A at quota
+  2    Confirms B                  Confirms B                  A at quota
+  3    Update wins, receives 204   Waits for the grant         B active
+  4                                Stale update, receives 409  B active
+  5    Sends a new message         Reads current payer B       Relay checks B
+```
+
+When B is the default and the launcher reconnects A as the new default, both operations need A and B.
+
+| First lock holder | While the other operation waits | After commit |
+| --- | --- | --- |
+| Reconnection | Replaces A and changes the default | Confirmation sees the new generation and returns 409 |
+| Confirmation | Advances the payer to B | Reconnecting A changes the default for future starts. B keeps paying for this Box |
 
 Before rollback, stop new starts, drain Boxes using named keys and verify `agent_key_grant` is empty.
 Keep `agent_key` and the encryption keys for re-upgrade.
@@ -4054,6 +4087,7 @@ Run Node 24 and use `make build:apps:api`. On GCP Cloud Run, background scheduli
 requires CPU allocation while idle and at least one minimum instance. mdeploy adds
 `cpuIdle: false` for custom domains and defaults to one minimum instance when hosted CI is configured.
 An explicit `deploy.api.minInstances` overrides that default, including zero.
+The shared stage is the exception: mdeploy pins its minimum in code, overriding its declaration.
 This incurs idle instance costs. The database lease handles restarts and overlapping replicas; minimum instances
 do not guarantee that a process never restarts. These settings and formal hosted-App CI
 still require dev deployment acceptance.

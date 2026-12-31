@@ -448,4 +448,20 @@ describe('RunnerAdapterV2 boxInfo', () => {
     const inFlight = makeAdapter(BoxState.CREATING, job(JobStatus.IN_PROGRESS), null)
     await expect(inFlight.adapter.boxInfo('box-1')).resolves.toMatchObject({ state: BoxState.CREATING })
   })
+
+  it.each([
+    [JobType.START_BOX, BoxState.ERROR, BoxState.ERROR],
+    [JobType.START_BOX, BoxState.STARTING, BoxState.STARTING],
+    [JobType.STOP_BOX, BoxState.ERROR, BoxState.ERROR],
+    [JobType.STOP_BOX, BoxState.STOPPING, BoxState.STOPPING],
+  ])(
+    'reports box.state (%s) for terminal FAILED %s instead of fabricating a transitional state',
+    async (type, boxState, expected) => {
+      const failed = job(JobStatus.FAILED)
+      failed.type = type
+      const { adapter } = makeAdapter(boxState, null, failed)
+
+      await expect(adapter.boxInfo('box-1')).resolves.toMatchObject({ state: expected })
+    },
+  )
 })

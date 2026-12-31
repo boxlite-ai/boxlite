@@ -98,6 +98,19 @@ impl BoxImpl {
     pub(super) async fn apply_outbound(&self, policy: OutboundNetworkConfig) -> BoxliteResult<()> {
         policy.validate_write()?;
         let (guard, current, control) = self.running_outbound().await?;
+        self.replace_outbound_locked(guard, current, control, policy)
+            .await
+            .map(drop)
+    }
+
+    // A retried unbind must keep the same boot locked through the final bridge read.
+    pub(super) async fn replace_outbound_locked(
+        &self,
+        guard: OwnedLockGuard,
+        current: BoxState,
+        control: Option<String>,
+        policy: OutboundNetworkConfig,
+    ) -> BoxliteResult<OwnedLockGuard> {
         let store = self.runtime.box_manager.store().clone();
         let id = self.id().to_string();
         let backend = self.outbound_backend(&current)?;
@@ -156,7 +169,7 @@ impl BoxImpl {
                 barrier.wait().await;
                 barrier.wait().await;
             }
-            let (result, policy, _ownership) = tokio::task::spawn_blocking(move || {
+            let (result, policy, (guard, _runtime)) = tokio::task::spawn_blocking(move || {
                 let result = store.persist_outbound(&id, &policy, &current, control.as_deref());
                 (result, policy, ownership)
             })
@@ -167,7 +180,7 @@ impl BoxImpl {
             match result {
                 Ok(()) => {
                     state.write().outbound_policy = Some(policy);
-                    Ok(())
+                    Ok(guard)
                 }
                 Err(SaveError::NotApplied(error)) => {
                     Err(

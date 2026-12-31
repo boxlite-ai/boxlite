@@ -220,7 +220,7 @@ function Views({
 /** Shows the program, and starts it when it does not run. The program runs on when nobody looks. */
 const OPEN_PROGRAM = 'exec sh /home/boxlite/.boxlite-agent/open'
 
-function KeyNotice({ info }: { info: SessionKey }) {
+function KeyNotice({ info, children }: { info: SessionKey; children?: ReactNode }) {
   const reset = info.reset_at ?? info.usage?.reset_at
   const time = reset && new Date(reset).toLocaleString()
   return (
@@ -239,6 +239,7 @@ function KeyNotice({ info }: { info: SessionKey }) {
         </>
       )}
       {info.status === 'revoked' && 'Key revoked. Start a new agent.'}
+      {children}
     </div>
   )
 }
@@ -334,6 +335,21 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
   const accounts = useAgentAccounts()
   const session = useSessionKey(agent)
   const models = useAgentModels(agent)
+  const inputRef = useRef<HTMLTextAreaElement>(null)
+  const [attempt, setAttempt] = useState<{ revision: string; pending: boolean; error?: unknown }>()
+  const switchKey = async (revision: string) => {
+    // Lock Send on the click, through the read that confirms who pays for the next message.
+    setAttempt({ revision, pending: true })
+    let error
+    try {
+      await api.switchKey(boxId, revision)
+    } catch (cause) {
+      error = cause
+    }
+    const current = await session.refetch()
+    setAttempt({ revision, pending: false, error })
+    if (!error && current.isSuccess) inputRef.current?.focus()
+  }
 
   const refreshAll = () =>
     Promise.all([
@@ -422,6 +438,7 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
   }
   const actions: ChatActions = {
     send: (text, files) => {
+      setAttempt(undefined)
       const work = (options?: SendOptions) =>
         deliver(text, active || parked ? 'queued' : 'message', async () => {
           if (!awake) await api.wake(boxId)
@@ -489,6 +506,29 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
     sending && sending.as !== 'message'
       ? [...saved, { id: 'sending', text: sending.text, steering: sending.as === 'steering' }]
       : saved
+  const offer = session.data?.status === 'quota' ? session.data.next : undefined
+  const error = attempt?.error
+  const uncertain = !!error && isUnanswered(error)
+  const stale = error instanceof BoxliteError && error.statusCode === 409
+  // A failed poll keeps the last successful read, including the offer until the switch is confirmed.
+  const awaitingPayer = !!attempt && (!error || uncertain || stale) && attempt.revision === offer?.revision
+  // Even a conflict can leave the same offer eligible again by the time we reread it.
+  const confirmAgain = awaitingPayer && !attempt?.pending && session.isSuccess
+  const canSwitch =
+    offer &&
+    (!awaitingPayer || attempt?.pending || confirmAgain) &&
+    !session.isError &&
+    agent.account &&
+    awake &&
+    failedTurn &&
+    now &&
+    !now.state.active_turn_id &&
+    !state.error &&
+    !history.error &&
+    !working &&
+    !act.isPending &&
+    !sending &&
+    !queue.length
   const next = sending?.as === 'message' ? sending.text : undefined
   const first = useMemo(() => (task ? [userMessage('task', task)] : []), [task])
   const known = useMemo(
@@ -539,6 +579,8 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
           }}
         >
           <AgentChat
+            inputRef={inputRef}
+            sendDisabled={attempt?.pending || awaitingPayer}
             messages={shown}
             queues={queues}
             queue={queue}
@@ -606,7 +648,52 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
                     </Button>
                   </section>
                 ) : session.data ? (
-                  <KeyNotice info={session.data} />
+                  <KeyNotice info={session.data}>
+                    {canSwitch && (
+                      <div className="mt-2 flex flex-wrap items-center gap-2">
+                        <p className="min-w-0 flex-1 basis-56">
+                          Switch the whole Box to {payer(offer)}. Send a new message to continue.
+                        </p>
+                        <Button
+                          size="sm"
+                          type="button"
+                          disabled={attempt?.pending}
+                          onClick={() => void switchKey(offer.revision)}
+                        >
+                          {attempt?.pending
+                            ? 'Switching…'
+                            : confirmAgain
+                              ? 'Confirm switch again'
+                              : 'Switch and continue'}
+                        </Button>
+                        {confirmAgain && (
+                          <Button
+                            size="sm"
+                            type="button"
+                            variant="outline"
+                            onClick={() => {
+                              setAttempt(undefined)
+                              inputRef.current?.focus()
+                            }}
+                          >
+                            Back to message
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                    {!!error && (
+                      <p role="alert" className="mt-2 text-destructive-foreground">
+                        {uncertain
+                          ? 'Switch not confirmed. It may still finish. Check the current payer before sending.'
+                          : stale
+                            ? 'Payer choice changed. Check the current payer before sending.'
+                            : problem(error)}
+                      </p>
+                    )}
+                    {awaitingPayer && !attempt?.pending && !confirmAgain && (
+                      <p className="mt-2">Waiting for the Box to confirm the current payer.</p>
+                    )}
+                  </KeyNotice>
                 ) : account?.message ? (
                   <p role="alert" className="mb-2 text-body text-destructive-foreground">
                     {account.message}

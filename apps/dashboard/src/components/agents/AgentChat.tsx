@@ -1,5 +1,5 @@
 // Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
-import { useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react'
+import { useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
 import {
   AssistantRuntimeProvider,
   ComposerPrimitive,
@@ -134,6 +134,7 @@ function QueuedMessages({
 }
 
 function Composer({
+  inputRef,
   working,
   waiting,
   reachable,
@@ -147,6 +148,7 @@ function Composer({
   actions,
   settings,
 }: {
+  inputRef?: RefObject<HTMLTextAreaElement | null>
   working: boolean
   waiting?: boolean
   reachable?: boolean
@@ -162,17 +164,18 @@ function Composer({
   settings?: ReactNode
 }) {
   const aui = useAui()
-  const empty = useAuiState((state) => state.composer.isEmpty) && !files.length
+  const blocked = useAuiState((state) => state.thread.isSendDisabled || (state.composer.isEmpty && !files.length))
   const [followUp, setFollowUp] = useFollowUp()
   const [refused, setRefused] = useState(false)
-  const field = useRef<HTMLTextAreaElement>(null)
+  const ownField = useRef<HTMLTextAreaElement>(null)
+  const field = inputRef ?? ownField
   const picker = useRef<HTMLInputElement>(null)
   const byEnter: FollowUp = queues ? followUp : 'steer'
   const steers = working && byEnter === 'steer'
 
   const submit = (how = byEnter) => {
     const steer = working && how === 'steer'
-    if (empty || (steer && !reachable)) return
+    if (blocked || (steer && !reachable)) return
     // A failed upload returns its files beside those attached meanwhile.
     if (files.length > MAX_FILES) return setRefused(true)
     if (files.length) attach()
@@ -306,7 +309,7 @@ function Composer({
               type="submit"
               size="sm"
               className={working && queues ? 'rounded-r-none' : undefined}
-              disabled={empty || (steers && !reachable)}
+              disabled={blocked || (steers && !reachable)}
               title={steers ? SEND_NOW : undefined}
             >
               {working ? FOLLOW_UPS[byEnter].label : 'Send'}
@@ -361,6 +364,8 @@ export function AgentChat({
   notice,
   settings,
   readOnly,
+  inputRef,
+  sendDisabled,
 }: {
   messages: ThreadMessageLike[]
   /** Whether a message can wait for the current turn to end. */
@@ -380,6 +385,8 @@ export function AgentChat({
   /** Choices for the next message, beside the text field. */
   settings?: ReactNode
   readOnly?: boolean
+  inputRef?: RefObject<HTMLTextAreaElement | null>
+  sendDisabled?: boolean
 }) {
   const [files, setFiles] = useState<File[]>([])
   /** What the message now being sent looked like before its files became paths. */
@@ -411,6 +418,7 @@ export function AgentChat({
     messages,
     convertMessage: asIs,
     isRunning: working,
+    isSendDisabled: sendDisabled,
     onNew: (message) => deliver(actions.send, message),
     onCancel: actions.stop,
     queue: {
@@ -462,6 +470,7 @@ export function AgentChat({
             {notice}
             {!readOnly && (
               <Composer
+                inputRef={inputRef}
                 {...{ queues, working, waiting, reachable, stopping, queue, files, setFiles, attach, putBack, actions }}
                 settings={settings}
               />

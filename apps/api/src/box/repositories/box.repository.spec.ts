@@ -9,6 +9,7 @@ import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import { Checkpoint } from '../entities/checkpoint.entity'
 import { CheckpointOperation } from '../entities/checkpoint-operation.entity'
 import { BoxState } from '../enums/box-state.enum'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxConflictError } from '../errors/box-conflict.error'
 import { BOX_CREATE_TIMEOUT_ERROR_REASON, BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
@@ -1049,5 +1050,97 @@ describe('BoxRepository.conditionalStartForProxy', () => {
     const { repo } = makeRepository(execute)
 
     await expect(repo.conditionalStartForProxy('box-1', 'org-1')).resolves.toBeNull()
+  })
+})
+
+describe('BoxRepository.reconcileFromError', () => {
+  it('atomically reconciles ERROR with monotonic updatedAt + box_last_activity CTE and runs cache -> events -> afterBoxWrite in strict order', async () => {
+    const { repo, entityManager, query, invalidate } = makeRepository(jest.fn())
+    const order: string[] = []
+    invalidate.mockImplementation(async () => {
+      await Promise.resolve()
+      order.push('invalidate')
+    })
+    ;(repo as any).emitUpdateEvents = jest.fn(() => {
+      order.push('emit')
+    })
+    ;(repo as any).afterBoxWrite = jest.fn(async () => {
+      order.push('afterBoxWrite')
+    })
+    const refreshedAt = new Date('2026-12-31T00:00:00Z')
+    query.mockResolvedValue([
+      {
+        id: 'box-err-1',
+        organizationId: 'org-1',
+        name: 'my-box',
+        runnerId: 'runner-1',
+        state: BoxState.STOPPED,
+        desiredState: BoxDesiredState.STOPPED,
+        pending: false,
+        errorReason: null,
+        failureCode: null,
+        recoverable: false,
+        runnerReported: false,
+        updatedAt: refreshedAt,
+      },
+    ])
+
+    const result = await repo.reconcileFromError('box-err-1', BoxDesiredState.STARTED, 'runner-1', BoxState.STOPPED)
+
+    expect(result).toMatchObject({
+      id: 'box-err-1',
+      state: BoxState.STOPPED,
+      desiredState: BoxDesiredState.STOPPED,
+      pending: false,
+      errorReason: null,
+      failureCode: null,
+      recoverable: false,
+      runnerReported: false,
+      updatedAt: refreshedAt,
+    })
+    const qb = (entityManager.createQueryBuilder as jest.Mock).mock.results[0].value
+    const set = qb.set.mock.calls[0][0] as Record<string, unknown>
+    expect(set).toMatchObject({
+      state: BoxState.STOPPED,
+      desiredState: BoxDesiredState.STOPPED,
+      pending: false,
+      errorReason: null,
+      failureCode: null,
+      recoverable: false,
+      runnerReported: false,
+    })
+    expect((set.updatedAt as () => string)()).toBe(BOX_MONOTONIC_UPDATED_AT_SQL)
+    expect(qb.where).toHaveBeenCalledWith({
+      id: 'box-err-1',
+      state: BoxState.ERROR,
+      desiredState: BoxDesiredState.STARTED,
+      pending: false,
+      runnerId: 'runner-1',
+      creationAdmission: BoxCreationAdmission.ADMITTED,
+    })
+    expect(query.mock.calls[0][0]).toContain('WITH updated_box AS')
+    expect(query.mock.calls[0][0]).toContain('INSERT INTO box_last_activity ("boxId", "lastActivityAt")')
+    expect(order).toEqual(['invalidate', 'emit', 'afterBoxWrite'])
+    expect((repo as any).emitUpdateEvents).toHaveBeenCalledWith(
+      result,
+      expect.objectContaining({ state: BoxState.ERROR, desiredState: BoxDesiredState.STARTED, pending: false }),
+    )
+  })
+
+  it('returns null without invalidating or emitting when no row matches or desiredState is DESTROYED', async () => {
+    const { repo, query, invalidate } = makeRepository(jest.fn())
+    query.mockResolvedValue([])
+
+    await expect(
+      repo.reconcileFromError('box-err-1', BoxDesiredState.DESTROYED, 'runner-1', BoxState.STOPPED),
+    ).resolves.toBeNull()
+    expect(query).not.toHaveBeenCalled()
+
+    await expect(
+      repo.reconcileFromError('box-err-1', BoxDesiredState.STOPPED, 'runner-1', BoxState.STOPPED),
+    ).resolves.toBeNull()
+    expect(query).toHaveBeenCalledTimes(1)
+    expect(invalidate).not.toHaveBeenCalled()
+    expect((repo as any).emitUpdateEvents).not.toHaveBeenCalled()
   })
 })
