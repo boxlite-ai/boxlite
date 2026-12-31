@@ -198,49 +198,47 @@ export const DateRangePicker = forwardRef<DateRangePickerRef, DateRangePickerPro
             </div>
           </Button>
         </PopoverTrigger>
-        <PopoverContent className="w-auto p-0" align={contentAlign}>
-          <div className="flex">
-            {/* Quick ranges panel */}
+        <PopoverContent
+          align={contentAlign}
+          aria-label="Date range"
+          collisionPadding={8}
+          className="max-h-[var(--radix-popover-content-available-height)] w-[19rem] max-w-[var(--radix-popover-content-available-width)] overflow-y-auto overscroll-contain p-0 sm:w-auto"
+        >
+          <div className="flex flex-col sm:flex-row">
             {quickRangesEnabled && (
-              <div className="w-64 p-4 border-r">
-                <div className="text-body font-medium mb-3 text-center">Quick ranges</div>
-                <div className="space-y-1 max-h-[400px] overflow-y-auto overflow-x-hidden [&::-webkit-scrollbar]:w-2 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:bg-muted-foreground/20 [&::-webkit-scrollbar-thumb]:rounded-full">
-                  <button
-                    className={cn(
-                      'w-full text-left px-3 py-2 text-body rounded-md transition-colors',
-                      selectedQuickRange === 'All time' ? 'bg-primary text-primary-foreground' : 'hover:bg-muted',
-                    )}
+              <div className="border-b p-2 sm:w-44 sm:border-b-0 sm:border-r">
+                <div className="px-2 py-1 text-body font-medium">Quick ranges</div>
+                <div className="grid max-h-28 grid-cols-2 gap-x-1 gap-y-0.5 overflow-y-auto sm:max-h-[25rem] sm:grid-cols-1 sm:gap-y-1">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    className="justify-start px-2 font-normal focus-visible:-outline-offset-2"
+                    aria-pressed={selectedQuickRange === 'All time'}
                     onClick={() => handleQuickRangeSelect({ from: undefined, to: undefined }, 'All time')}
                   >
                     All time
-                  </button>
+                  </Button>
                   {createTimeRangesFromConfig(quickRanges || {}).map((timeRange) => (
-                    <button
+                    <Button
                       key={timeRange.label}
-                      className={cn(
-                        'w-full text-left px-3 py-2 text-body rounded-md transition-colors',
-                        selectedQuickRange === timeRange.label
-                          ? 'bg-primary text-primary-foreground'
-                          : 'hover:bg-muted',
-                      )}
+                      type="button"
+                      variant="ghost"
+                      className="justify-start px-2 font-normal focus-visible:-outline-offset-2"
+                      aria-pressed={selectedQuickRange === timeRange.label}
                       onClick={() => handleQuickRangeSelect(timeRange.getRange(), timeRange.label)}
                     >
                       {timeRange.label}
-                    </button>
+                    </Button>
                   ))}
                 </div>
               </div>
             )}
 
-            {/* Custom range panel */}
-            <div className="w-auto p-4">
-              <h3 className="font-semibold text-body mb-3 text-center">Custom range</h3>
-              {/* <p className="text-meta text-muted-foreground mb-4">
-              Click and drag to select a date range, or click two dates
-            </p> */}
-
+            <div className="flex flex-col gap-3 p-3 sm:w-72">
+              <div className="text-body font-medium">Custom range</div>
               <div className="w-fit mx-auto">
                 <Calendar
+                  className="p-0"
                   mode="range"
                   selected={internalRange}
                   onSelect={handleCustomRangeChange}
@@ -249,40 +247,32 @@ export const DateRangePicker = forwardRef<DateRangePickerRef, DateRangePickerPro
                 />
               </div>
 
-              {/* Time selection */}
               {timeSelection && (
-                <div className="mt-3">
-                  <div className="space-y-3">
-                    <div className="flex items-center gap-3">
-                      <label className="w-8 text-body font-medium text-foreground text-left">From</label>
-                      <Input
-                        type="time"
-                        value={fromTime}
-                        onChange={(e) => handleTimeChange(e.target.value, true)}
-                        step="1"
-                        className="w-2/3"
-                      />
-                    </div>
-                    <div className="flex items-center gap-3">
-                      <label className="w-8 text-body font-medium text-foreground text-left">To</label>
-                      <Input
-                        type="time"
-                        value={toTime}
-                        onChange={(e) => handleTimeChange(e.target.value, false)}
-                        step="1"
-                        className="w-2/3"
-                      />
-                    </div>
-                  </div>
+                <div className="space-y-2">
+                  <label className="grid grid-cols-[2.5rem_1fr] items-center gap-2 text-body font-medium">
+                    From
+                    <Input
+                      type="time"
+                      value={fromTime}
+                      onChange={(e) => handleTimeChange(e.target.value, true)}
+                      step="1"
+                    />
+                  </label>
+                  <label className="grid grid-cols-[2.5rem_1fr] items-center gap-2 text-body font-medium">
+                    To
+                    <Input
+                      type="time"
+                      value={toTime}
+                      onChange={(e) => handleTimeChange(e.target.value, false)}
+                      step="1"
+                    />
+                  </label>
                 </div>
               )}
 
-              {/* Action buttons */}
-              <div className="flex justify-center mt-4">
+              <div className="grid sm:flex sm:justify-end">
                 <Button
-                  variant="default"
-                  size="sm"
-                  className="w-auto px-4"
+                  type="button"
                   onClick={() => {
                     const applyTimeToDate = (date: Date, timeStr: string) => {
                       const [hours, minutes, seconds] = timeStr.split(':').map((str) => parseInt(str, 10))

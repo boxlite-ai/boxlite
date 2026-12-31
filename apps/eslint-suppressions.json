@@ -1039,7 +1039,7 @@
   },
   "dashboard/src/components/Box/CreateBoxDialog.test.tsx": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 13
+      "count": 12
     }
   },
   "dashboard/src/components/BoxTable/index.test.tsx": {
