@@ -243,26 +243,16 @@ impl CapacityStore {
         let db = &self.runners.cache;
         let bind = BindRunner.child("api.capacity_bind");
         let result = db
-            .eval::<(i32, u64, Option<redis::Value>)>(
-                concat!(
-                    include_str!("../backend/core.lua"),
-                    "\n",
-                    include_str!("sample.lua"),
-                    "\n",
-                    include_str!("score.lua"),
-                    "\n",
-                    include_str!("route.lua"),
-                    "\n",
-                    include_str!("bind.lua")
-                ),
-                &[
+            .reserve::<(i32, u64, Option<redis::Value>)>(
+                (command == "bind" && op.action == Action::Create).then_some(r.as_str()),
+                [
                     db.key(Key::Registration(r))?,
                     db.key(Key::Snapshot(r))?,
                     db.key(Key::Ledger(r))?,
                     self.binding(op)?,
                     db.key(Key::Uncovered(r))?,
                 ],
-                &[
+                [
                     command,
                     &t.process,
                     &t.stream.to_string(),

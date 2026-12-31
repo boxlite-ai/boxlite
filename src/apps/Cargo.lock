@@ -1017,6 +1017,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha1",
  "sha2 0.10.9",
  "sqlx",
  "tempfile",
@@ -1111,6 +1112,7 @@ version = "0.17.3"
 dependencies = [
  "cp-contracts",
  "redis",
+ "sha1",
  "thiserror 2.0.18",
  "tokio",
  "tracing",

@@ -319,6 +319,7 @@ async fn check_wire(
     let mut decoder = Default::default();
     let mut packet = Vec::new();
     let mut expected = 0..0;
+    let mut cached = None;
     let forward = async {
         loop {
             let frame = match redis::parse_redis_value_async(&mut decoder, &mut requests).await {
@@ -328,11 +329,29 @@ async fn check_wire(
             };
             let args: Vec<Vec<u8>> = redis::from_redis_value(&frame)?;
             let op = std::str::from_utf8(&args[0])?;
-            let arg = if op == "EVAL" { 3 } else { 1 };
+            // Track one logical script command. A cold-shard fallback must
+            // have precisely the same script digest, keys and arguments.
+            let previous: Option<Vec<Vec<u8>>> = cached.take();
+            let arg = match op {
+                "EVALSHA" => {
+                    cached = Some(args.clone());
+                    3
+                }
+                "EVAL" => {
+                    use sha1::{Digest, Sha1};
+                    let probe = previous.ok_or("unexpected script resend")?;
+                    assert_eq!(probe[1], format!("{:x}", Sha1::digest(&args[1])).as_bytes());
+                    assert_eq!(probe[2..], args[2..]);
+                    3
+                }
+                _ => 1,
+            };
             let key = keys
                 .iter()
                 .position(|k| Some(k.as_bytes()) == args.get(arg).map(Vec::as_slice));
-            if let Some(index) = key {
+            if let Some(index) = key
+                && op != "EVAL"
+            {
                 let label = ["key", "box", "reg", "ledger", "heartbeat", "peer"][index];
                 log.lock().unwrap().push(format!("{op}:{label}"));
             }
@@ -430,13 +449,13 @@ async fn one_read_pipeline_and_lease_fallback_on_the_wire() -> Test {
     response(call(), 200).await?;
     assert_eq!(
         wire.take(),
-        [&["GET:key", "EVAL:key"][..], &FULL_LEASE].concat()
+        [&["GET:key", "EVALSHA:key"][..], &FULL_LEASE].concat()
     );
     assert_eq!(queries(db).await?, 1);
     // No organisation was known when the first query started, so it
     // could not have observed the version of this route.
     response(call(), 200).await?;
-    assert_eq!(wire.take(), [HIT.as_slice(), &["EVAL:box"]].concat());
+    assert_eq!(wire.take(), [HIT.as_slice(), &["EVALSHA:box"]].concat());
     assert_eq!(queries(db).await?, 2);
     for n in 1..=500 {
         assert_eq!(wire.batch(KEY, HIT.len()).await?, HIT, "hit {n}");
@@ -470,7 +489,7 @@ async fn one_read_pipeline_and_lease_fallback_on_the_wire() -> Test {
     eprintln!("renewal: {renewed:?}");
     assert_eq!(
         renewed,
-        [HIT.as_slice(), &FULL_LEASE, &["EVAL:reg"]].concat()
+        [HIT.as_slice(), &FULL_LEASE, &["EVALSHA:reg"]].concat()
     );
     assert_eq!(redis.hget::<_, _, u64>(&reg, "last_heartbeat").await?, seq);
     assert_eq!(queries(db).await?, 2);
@@ -494,9 +513,9 @@ async fn exec_refills_only_missing_records_then_hits_without_a_primary_read() ->
     let route = route(rig, &wire.id);
     let mut redis = rig.redis.clone();
     for (evict, fills) in [
-        (vec![&key], vec!["EVAL:key"]),
-        (vec![&route], vec!["EVAL:box"]),
-        (vec![&key, &route], vec!["EVAL:box", "EVAL:key"]),
+        (vec![&key], vec!["EVALSHA:key"]),
+        (vec![&route], vec!["EVALSHA:box"]),
+        (vec![&key, &route], vec!["EVALSHA:box", "EVALSHA:key"]),
     ] {
         for name in evict {
             assert_eq!(redis.del::<_, u64>(name).await?, 1);
@@ -848,7 +867,7 @@ async fn delay_fill(
     queue::intercept_commands(
         listener,
         async move |args| {
-            if args[0] == b"EVAL"
+            if args[0] == b"EVALSHA"
                 && args[3] == key.as_bytes()
                 && let Some((hit, ready)) = barrier.take()
             {

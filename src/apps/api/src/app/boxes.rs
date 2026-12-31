@@ -186,6 +186,7 @@ pub struct Boxes {
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct TestCalls {
+    pub automatic_recovery: tokio::sync::RwLock<()>,
     pub bind: std::sync::atomic::AtomicUsize,
     pub schedule: std::sync::atomic::AtomicUsize,
     pub hold: std::sync::atomic::AtomicUsize,

@@ -330,6 +330,10 @@ async fn report(metrics: &Mutex<Vec<u8>>, created: &[Created]) -> Test {
             for name in [
                 "api.create",
                 "api.schedule",
+                "api.select_candidates",
+                "api.quota",
+                "api.capacity_bind",
+                "api.save_dispatched",
                 "api.runner_rpc",
                 "api.commit_result",
                 "api.sync_capacity",

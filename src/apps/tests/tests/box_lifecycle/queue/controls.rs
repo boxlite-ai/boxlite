@@ -13,7 +13,7 @@ fn rejected<T>(result: Test<T>, reason: &str) -> Test {
 }
 
 fn command(args: &[Vec<u8>]) -> redis::Cmd {
-    let mut cmd = redis::cmd("EVAL");
+    let mut cmd = redis::cmd(std::str::from_utf8(&args[0]).unwrap());
     cmd.arg(&args[1..]);
     cmd
 }

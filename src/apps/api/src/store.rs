@@ -3,6 +3,7 @@
 pub(crate) mod accounts;
 pub(crate) mod capacity;
 pub(crate) mod catalog;
+mod create_batch;
 mod flights;
 mod inventory;
 pub(crate) mod lifecycle;
@@ -39,6 +40,7 @@ fn fields(value: redis::Value, names: &[&str]) -> Option<cp_contracts::redis::Fi
 #[derive(Clone)]
 pub(crate) struct Cache {
     db: Arc<Valkey>,
+    batches: Arc<create_batch::Batches>,
     credentials: Arc<std::sync::Mutex<accounts::LocalCredentials>>,
     invalidations: tokio_util::task::TaskTracker,
     pub env: String,
@@ -51,6 +53,7 @@ impl Cache {
         Key::Directory(&region).name(&env).map_err(|_| INVALID)?;
         Ok(Self {
             db,
+            batches: Default::default(),
             credentials: Default::default(),
             invalidations: tokio_util::task::TaskTracker::new(),
             env,

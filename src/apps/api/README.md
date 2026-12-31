@@ -928,6 +928,17 @@ sequenceDiagram
 - The [host slot](src/store/bind.lua) rechecks the snapshot and holds CPU
   and memory for Create. Start uses the original Runner without a hold or
   a Create queue position.
+- Concurrent Create calls can [share a script](src/store/create_batch.rs)
+  within one API replica. Admission and Dispatched writes use separate
+  queues per operation bucket. Reservations group by Runner. A lone request
+  goes straight to Valkey. A flush takes up to 32 ready rows with at most
+  32 KiB of keys and arguments, without a timer. Every row checks its own
+  preconditions against the preceding writes. If a script fails partway,
+  the affected row and remaining rows need reconciliation.
+- The [Valkey client](../crates/clients/valkey/src/command.rs) sends
+  `EVALSHA` first. Only a native `NOSCRIPT` miss triggers one `EVAL`
+  with the same keys and arguments. A lost reply leaves the write outcome
+  unknown. Scripts must never manufacture the server's cache-miss reply.
 - A fresh Create keeps the ledger prefix acknowledged at reservation so
   recovery can distinguish earlier admissions from the new hold. The API
   reuses the verified process and control revision only when the address

@@ -12,6 +12,7 @@ tracing.workspace = true
 thiserror.workspace = true
 cp-contracts.workspace = true
 redis.workspace = true
+sha1.workspace = true
 
 [dev-dependencies]
 url.workspace = true

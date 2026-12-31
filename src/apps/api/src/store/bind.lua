@@ -59,10 +59,24 @@ if kind == 'Create' or kind == 'Start' then
         or get(hb,'draining') ~= '0' or get(hb,'retiring') ~= '0' or get(hb,'retired') ~= '0'
         or get(hb,'accepting_'..string.lower(kind)) ~= '1'
     then return rejected end
-    if get(ledger,'runner_id') ~= runner or get(ledger,'region_id') ~= region
-        or route(reg,hb,process,stream,runner,region,epoch,tonumber(now)) == 0
-        or not adopt(reg,hb,ledger,uncovered,runner,process,epoch,stream,region,get(hb,'heartbeat_seq'),now,policy)
-    then return rejected end
+    if get(ledger,'runner_id') ~= runner or get(ledger,'region_id') ~= region then return rejected end
+
+    -- No heartbeat or registration can interleave within this script. Reuse
+    -- only a validated sample for the exact same host and process. Revision,
+    -- control, policy, available capacity and score are checked for every row.
+    if checked and checked.reg == reg and checked.hb == hb and checked.ledger == ledger
+        and checked.index == uncovered and checked.runner == runner and checked.region == region
+        and checked.process == process and checked.stream == stream and checked.epoch == epoch then
+        local clock = redis.call('time')
+        local at = math.max(tonumber(now),clock[1]*1000 + math.floor(clock[2]/1000))
+        if at >= checked.expiry or at < checked.sample then return rejected end
+    else
+        local expiry = route(reg,hb,process,stream,runner,region,epoch,tonumber(now))
+        if expiry == 0 or not adopt(reg,hb,ledger,uncovered,runner,process,epoch,stream,region,
+                                    get(hb,'heartbeat_seq'),now,policy) then return rejected end
+        checked = {reg=reg,hb=hb,ledger=ledger,index=uncovered,runner=runner,region=region,
+                   process=process,stream=stream,epoch=epoch,expiry=expiry,sample=uint(hb,'heartbeat_at_ms')}
+    end
 
     local function array(encoded)
         local ok, items = pcall(cjson.decode,encoded)

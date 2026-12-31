@@ -92,3 +92,73 @@ async fn lost_write_reply_reconnects_without_resubmitting_mutation() {
     );
     cache.close().await.unwrap();
 }
+
+const SCRIPT: &str = "return redis.call('incrby',KEYS[1],ARGV[1])";
+
+fn request(sha: bool) -> redis::Cmd {
+    use sha1::{Digest, Sha1};
+    let mut c = cmd(if sha { "EVALSHA" } else { "EVAL" });
+    let digest = format!("{:x}", Sha1::digest(SCRIPT));
+    c.arg(if sha { digest.as_str() } else { SCRIPT })
+        .arg(1)
+        .arg("{a}:count")
+        .arg("2");
+    c
+}
+
+async fn evaluate(cache: &Valkey) -> Result<Value, Error> {
+    cache.eval(SCRIPT, &["{a}:count"], &["2"]).await
+}
+
+#[tokio::test]
+async fn cold_hot_and_evicted_script_keep_the_same_key_and_arguments() {
+    let (cache, _listener, mut peer) = setup().await;
+    for (i, miss) in [true, false, true].into_iter().enumerate() {
+        let server = async {
+            read_command(&mut peer, request(true)).await;
+            if miss {
+                peer.write_all(b"-NOSCRIPT No matching script.\r\n")
+                    .await
+                    .unwrap();
+                read_command(&mut peer, request(false)).await;
+            }
+            peer.write_all(format!(":{}\r\n", 2 * i + 2).as_bytes())
+                .await
+                .unwrap();
+        };
+        let (res, _) = tokio::join!(evaluate(&cache), server);
+        assert_eq!(res.unwrap(), Value::Int(2 * i as i64 + 2));
+    }
+}
+
+#[tokio::test]
+async fn only_an_explicit_cache_miss_allows_a_single_fallback() {
+    let (cache, _listener, mut peer) = setup().await;
+    for err in [
+        "ERR script partially executed",
+        "NOSCRIPT unexpected",
+        "ERR NOSCRIPT No matching script.",
+        "NOSCRIPT No matching script. Please use EVAL.",
+    ] {
+        let server = async {
+            read_command(&mut peer, request(true)).await;
+            peer.write_all(format!("-{err}\r\n").as_bytes())
+                .await
+                .unwrap();
+            if err.ends_with("Please use EVAL.") {
+                read_command(&mut peer, request(false)).await;
+                peer.write_all(b"-NOSCRIPT No matching script.\r\n")
+                    .await
+                    .unwrap();
+            }
+        };
+        let (res, _) = tokio::join!(evaluate(&cache), server);
+        assert!(matches!(res, Err(Error::UnknownWrite(_))));
+    }
+    let server = async {
+        read_command(&mut peer, request(true)).await;
+        drop(peer);
+    };
+    let (res, _) = tokio::join!(evaluate(&cache), server);
+    assert!(matches!(res, Err(Error::UnknownWrite(_))));
+}

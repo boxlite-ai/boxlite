@@ -1,6 +1,29 @@
 use crate::{Error, Valkey, error::timed_out};
 use cp_contracts::redis::slot;
 use redis::{Arg, Cmd, Value};
+use sha1::{Digest, Sha1};
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock, RwLock},
+};
+
+// Bound retained source text even if a caller generates scripts dynamically.
+// Only the server knows which scripts are resident on the current primary.
+fn digest(script: &str) -> Arc<str> {
+    type Digests = HashMap<Box<str>, Arc<str>>;
+    static CACHE: LazyLock<RwLock<Digests>> = LazyLock::new(Default::default);
+    if let Some(hit) = CACHE.read().unwrap().get(script) {
+        return hit.clone();
+    }
+    let hash: Arc<str> = format!("{:x}", Sha1::digest(script.as_bytes())).into();
+    if script.len() <= 64 * 1024 {
+        let mut entries = CACHE.write().unwrap();
+        if entries.len() < 128 {
+            entries.insert(script.into(), hash.clone());
+        }
+    }
+    hash
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
@@ -23,22 +46,39 @@ impl Valkey {
         self.send(pipe, effect).await
     }
 
-    /// Use EVAL directly. The proxy can send EVALSHA and SCRIPT LOAD to different nodes.
+    /// Run trusted scripts. Reserve the native NOSCRIPT reply for the server.
     pub async fn eval(&self, script: &str, keys: &[&str], args: &[&str]) -> Result<Value, Error> {
         validate_keys(keys)?;
-        let mut pipe = redis::pipe();
-        pipe.cmd("EVAL")
-            .arg(script)
-            .arg(keys.len())
-            .arg(keys)
-            .arg(args);
+        let command = |name: &str, body: &str| {
+            let mut pipe = redis::pipe();
+            pipe.cmd(name).arg(body).arg(keys.len()).arg(keys).arg(args);
+            pipe
+        };
+        let hash = digest(script);
+        let reply = self.script_reply(command("EVALSHA", &hash)).await?;
+        // An explicit cache miss is the only proof that execution never began.
+        // EVAL routes by the same key, unlike a separate SCRIPT LOAD.
+        let reply = match reply {
+            Value::ServerError(ref e)
+                if e.code() == "NOSCRIPT"
+                    && matches!(
+                        e.details(),
+                        Some("No matching script." | "No matching script. Please use EVAL.")
+                    ) =>
+            {
+                self.script_reply(command("EVAL", script)).await?
+            }
+            other => other,
+        };
+        reply.extract_error().map_err(Error::UnknownWrite)
+    }
+
+    async fn script_reply(&self, pipe: redis::Pipeline) -> Result<Value, Error> {
         let mut values = self.send(pipe, Effect::Write).await?;
-        // A Lua runtime error can occur after a partial mutation.
-        values
-            .pop()
-            .ok_or_else(|| Error::UnknownWrite(timed_out()))?
-            .extract_error()
-            .map_err(Error::UnknownWrite)
+        if values.len() != 1 {
+            return Err(Error::UnknownWrite(timed_out()));
+        }
+        Ok(values.swap_remove(0))
     }
 }
 

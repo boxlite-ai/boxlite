@@ -537,7 +537,7 @@ async fn expiry_and_cancel_leave_unrelated_unkeyed_reservations_untouched() -> R
 // between Envoy and the caller, after both the operation and counter changed.
 async fn lose_reply(url: &str, item: &Item, queue: bool, keyed: bool) -> Result<()> {
     use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::{TcpListener, TcpStream},
     };
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -554,11 +554,24 @@ async fn lose_reply(url: &str, item: &Item, queue: bool, keyed: bool) -> Result<
             result = armed => result.unwrap(),
             result = tokio::io::copy_bidirectional(&mut client, &mut server) => panic!("early disconnect {result:?}"),
         }
-        let (mut rx, _) = client.split();
-        let (mut input, mut output) = server.split();
+        let (mut rx, mut tx) = client.split();
+        let (input, mut output) = server.split();
+        let mut input = BufReader::new(input);
         let mut reply = [0; 8];
         tokio::select! {
-            result = input.read_exact(&mut reply) => { result?; },
+            result = async {
+                // A cache miss precedes execution. Forward it once so the
+                // injection still drops precisely the committed write's reply.
+                if input.fill_buf().await?.first() == Some(&b'-') {
+                    let mut miss = Vec::new();
+                    input.read_until(b'\n', &mut miss).await?;
+                    assert!(matches!(miss.as_slice(),
+                        b"-NOSCRIPT No matching script.\r\n" |
+                        b"-NOSCRIPT No matching script. Please use EVAL.\r\n"));
+                    tx.write_all(&miss).await?;
+                }
+                input.read_exact(&mut reply).await
+            } => { result?; },
             result = tokio::io::copy(&mut rx, &mut output) => panic!("lost request {result:?}"),
         }
         assert_eq!(&reply, b"$2\r\nok\r\n");

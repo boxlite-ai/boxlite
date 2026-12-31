@@ -585,3 +585,114 @@ async fn registration_rejects_an_ambiguous_process_or_missing_physical_disk() {
     assert!(store.directory().await.unwrap().is_empty());
     store.cache.db.close().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires isolated Envoy"]
+async fn batched_holds_recheck_capacity_and_replay_once() -> Result<(), Box<dyn std::error::Error>>
+{
+    use cp_contracts::redis::{HashRecord, native::RunnerSnapshot};
+    use cp_valkey::Effect;
+    let store = isolated_store().await;
+    let (request, verified) = registration(&store);
+    let runner = request.runner_id.clone();
+    let process = request.runner_process_id.clone();
+    store.register(request, verified).await?;
+    let cache = &store.cache;
+    let at = crate::now();
+    let sample = RunnerSnapshot {
+        runner_id: runner.clone(),
+        runner_process_id: process.clone(),
+        region_id: "local".into(),
+        stream_epoch: 1,
+        ledger_epoch: 1,
+        applied_control_rev: Some(1),
+        heartbeat_seq: 1,
+        heartbeat_at_ms: at,
+        heartbeat_valid_until_ms: at + 60_000,
+        snapshot_seq: 1,
+        snapshot_at_ms: at,
+        snapshot_valid_until_ms: at + 60_000,
+        health: "ready".into(),
+        accepting_create: true,
+        physical: cp_contracts::types::Resources {
+            cpu_milli: 2000,
+            memory_mib: 2048,
+            disk_bytes: 4096,
+        },
+        ..Default::default()
+    };
+    let ledger = cache.key(Key::Ledger(&runner))?;
+    let set = redis::cmd("HSET")
+        .arg(cache.key(Key::Snapshot(&runner))?)
+        .arg(sample.fields()?)
+        .arg(&["capabilities", "[]", "draining", "0", "cpu_load_avg", "0"][..])
+        .clone();
+    let version = redis::cmd("HSET")
+        .arg(&ledger)
+        .arg("policy_version")
+        .arg(1)
+        .clone();
+    for value in cache.db.pipeline(vec![set, version], Effect::Write).await? {
+        value.extract_error()?;
+    }
+    let reserve = async |id: &str, cpu: &str| -> ResultOf<i32> {
+        let (accepted, _, _) = cache
+            .reserve::<(i32, u64, Option<redis::Value>)>(
+                Some(&runner),
+                [
+                    cache.key(Key::Registration(&runner))?,
+                    cache.key(Key::Snapshot(&runner))?,
+                    ledger.clone(),
+                    cache.key(Key::Hold(&runner, id, 1))?,
+                    cache.key(Key::Uncovered(&runner))?,
+                ],
+                [
+                    "bind",
+                    &process,
+                    "1",
+                    "1",
+                    "0",
+                    "1",
+                    &at.to_string(),
+                    "org",
+                    id,
+                    "Create",
+                    id,
+                    "token",
+                    cpu,
+                    "128",
+                    "0",
+                    id,
+                    "1",
+                    "1",
+                    "10000",
+                    "10000",
+                    "1",
+                    "[]",
+                    &runner,
+                    "local",
+                    "0",
+                    "1",
+                    "1",
+                ],
+            )
+            .await?;
+        Ok(accepted)
+    };
+    // The first request takes the idle path. The remaining requests enter the
+    // same host batch before this single-threaded runtime polls its flush.
+    let (large, first, replay, over, last) = tokio::join!(biased;
+        reserve("large","3000"),reserve("first","1500"),reserve("first","1500"),
+        reserve("over","600"),reserve("last","500"));
+    assert_eq!([large?, first?, replay?, over?, last?], [0, 1, 1, 0, 1]);
+    let held: (i32, i32) = cache
+        .eval(
+            "return redis.call('HMGET',KEYS[1],'held_cpu_milli','holds')",
+            &[ledger],
+            &[],
+        )
+        .await?;
+    assert_eq!(held, (2000, 2));
+    cache.db.close().await?;
+    Ok(())
+}

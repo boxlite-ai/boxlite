@@ -91,6 +91,10 @@ impl Reconciler {
             for id in ids {
                 let worker = Self(self.0.clone());
                 jobs.spawn(async move {
+                    // A fault test may own the next recovery step. Claims and
+                    // their real lease deadlines continue to run normally.
+                    #[cfg(test)]
+                    let _automatic = worker.0.ops.calls.automatic_recovery.read().await;
                     if let Err(e) = worker.check(&id).await
                         && e.status != 409
                     {

@@ -498,17 +498,19 @@ impl OperationStore {
             }
             _ => at,
         };
+        use super::create_batch::Group;
+        let group = match (op.action, &phase) {
+            (Action::Create, Phase::Binding | Phase::Waiting) if grant.is_some() => {
+                Some(Group::Admission(bucket))
+            }
+            (Action::Create, Phase::Dispatched) => Some(Group::Dispatch(bucket)),
+            _ => None,
+        };
         let code: String = self
             .cache
-            .eval(
-                concat!(
-                    include_str!("../backend/core.lua"),
-                    "\n",
-                    include_str!("quota/evidence.lua"),
-                    "\n",
-                    include_str!("operation.lua")
-                ),
-                &[
+            .transition(
+                group,
+                [
                     key,
                     checks(&self.cache, bucket)?,
                     mapping,
@@ -519,7 +521,7 @@ impl OperationStore {
                     format!("{quota}:pending"),
                     quota,
                 ],
-                &[
+                [
                     &op.rev.to_string(),
                     &op.pod,
                     &op.id,

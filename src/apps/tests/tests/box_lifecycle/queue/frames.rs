@@ -25,12 +25,19 @@ impl Write {
     ) -> Test<Option<Self>> {
         let relevant = args.get(14).is_some_and(|v| v == case.id.as_bytes())
             || args.get(3).is_some_and(|v| v == case.record.as_bytes());
-        let script = args.get(1).is_some_and(|v| v == SCRIPT.as_bytes());
+        use sha1::{Digest, Sha1};
+        let script = match args.first().map(Vec::as_slice) {
+            Some(b"EVAL") => args.get(1).is_some_and(|v| v == SCRIPT.as_bytes()),
+            Some(b"EVALSHA") => args
+                .get(1)
+                .is_some_and(|v| v == format!("{:x}", Sha1::digest(SCRIPT)).as_bytes()),
+            _ => false,
+        };
         if !relevant || (!script && args.len() != 28) {
             return Ok(None);
         }
         require(
-            args.len() == 28 && args[0] == b"EVAL" && script && args[2] == b"9",
+            args.len() == 28 && script && args[2] == b"9",
             "operation script or arity",
         )?;
         let argv = &args[12..];

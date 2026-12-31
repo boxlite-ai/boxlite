@@ -149,6 +149,9 @@ async fn restart_settles_visible_and_recording_creates_but_waits_for_uncertain_o
     core.lifecycle.commit_creation(&second, &executed).await?;
     f.restart().await?;
     let core = f.boxes.test_core();
+    // Pausing Tokio only freezes timers. Drive the two confirmations in
+    // order while the startup scan can still claim work and check leases.
+    let manual = core.ops.calls.automatic_recovery.write().await;
     pause();
     fixed_time(async {
         Reconciler::recover(core.clone(), &second).await?;
@@ -230,6 +233,7 @@ async fn restart_settles_visible_and_recording_creates_but_waits_for_uncertain_o
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
     })
     .await?;
+    drop(manual);
     let (mut new, result, e3) = fixed_time(f.create_hold(3)).await?;
     let id = new.id.clone();
     fixed_time(core.ops.save(&mut new, Phase::Dispatched)).await?;
@@ -407,6 +411,10 @@ async fn released_before_confirmation(action: Option<Action>, lost: bool) -> Tes
     let runner = Uuid::new_v4().to_string();
     let mut f = Fixture::with_runner(Duration::from_secs(10), server.addr(), &runner).await?;
     let core = f.boxes.test_core();
+    // The simulated outage spans the release and expiry checks. The old
+    // worker must not send ConfirmResult during that interval.
+    let controls = core.ops.calls.clone();
+    let outage = controls.automatic_recovery.write().await;
     let host = core.runners.host(&runner).await?;
     let (mut op, result, occupy) = f.create_hold(1).await?;
     core.ops.save(&mut op, Phase::Dispatched).await?;
@@ -433,7 +441,9 @@ async fn released_before_confirmation(action: Option<Action>, lost: bool) -> Tes
     .await?;
     tokio::time::resume();
     f.restart().await?;
+    drop(outage);
     let core = f.boxes.test_core();
+    let manual = core.ops.calls.automatic_recovery.write().await;
     pause();
     fixed_time(async {
         assert_eq!(
@@ -484,6 +494,7 @@ async fn released_before_confirmation(action: Option<Action>, lost: bool) -> Tes
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
     })
     .await?;
+    drop(manual);
     tokio::time::resume();
     f.boxes.shutdown().await;
     server.shutdown().await?;
@@ -525,6 +536,7 @@ async fn deferred_crash_before_recording_capacity_replays_without_leaking_a_pin(
     // through the same completion path as an expired Dispatched operation.
     f.restart().await?;
     let core = f.boxes.test_core();
+    let manual = core.ops.calls.automatic_recovery.write().await;
     let mut retry = core.ops.find(&op.id).await?.unwrap();
     assert_eq!(retry.phase, Phase::Dispatched);
     assert!(
@@ -560,6 +572,7 @@ async fn deferred_crash_before_recording_capacity_replays_without_leaking_a_pin(
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
     })
     .await?;
+    drop(manual);
     tokio::time::resume();
     f.boxes.shutdown().await;
     server.shutdown().await?;

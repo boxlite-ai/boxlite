@@ -1,5 +1,5 @@
 use cp_valkey::{Config, Effect, Error, Valkey};
-use redis::{Value, cmd};
+use redis::{FromRedisValue, Value, cmd};
 use url::Url;
 
 #[tokio::test]
@@ -49,6 +49,7 @@ async fn cluster_pipeline_preserves_partial_errors_and_same_slot_lua() {
         .await
         .unwrap();
     assert_eq!(result, Value::Int(8));
+    cold_shards_and_lua_errors_do_not_duplicate_increments(&cache).await;
     if let Some(dir) = std::env::var_os("CP_RESTART_DIR") {
         let dir = std::path::PathBuf::from(dir);
         std::fs::write(dir.join("sent"), b"").unwrap();
@@ -101,4 +102,46 @@ async fn cluster_pipeline_preserves_partial_errors_and_same_slot_lua() {
         cache.pipeline(vec![cmd("PING")], Effect::Read).await,
         Err(Error::Closed)
     ));
+}
+
+async fn cold_shards_and_lua_errors_do_not_duplicate_increments(cache: &Valkey) {
+    let tag = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let script = format!(
+        "-- {tag}\nlocal n=redis.call('INCR',KEYS[1])\nredis.call('EXPIRE',KEYS[1],60)\nif ARGV[1]=='fail' then error('after mutation') end\nreturn n"
+    );
+    // Select keys in opposite ends of both the two and three primary layouts.
+    let mut keys = [String::new(), String::new()];
+    for index in 0..1024 {
+        let key = format!("cold:{{{tag}-{index}}}");
+        match cp_contracts::redis::slot(&key) {
+            0..=4095 => keys[0] = key,
+            12288.. => keys[1] = key,
+            _ => {}
+        }
+        if keys.iter().all(|k| !k.is_empty()) {
+            break;
+        }
+    }
+    for key in &keys {
+        assert!(!key.is_empty());
+        let slot = [key.as_str()];
+        let (one, two) = tokio::join!(
+            cache.eval(&script, &slot, &["ok"]),
+            cache.eval(&script, &slot, &["ok"])
+        );
+        let mut counts = [one, two].map(|v| i64::from_redis_value(&v.unwrap()).unwrap());
+        counts.sort();
+        assert_eq!(counts, [1, 2]);
+        assert!(matches!(
+            cache.eval(&script, &[key], &["fail"]).await,
+            Err(Error::UnknownWrite(_))
+        ));
+        assert_eq!(
+            cache.eval(&script, &[key], &["ok"]).await.unwrap(),
+            Value::Int(4)
+        );
+    }
 }
