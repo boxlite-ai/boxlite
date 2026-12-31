@@ -7,6 +7,7 @@ import { isUUID } from 'class-validator'
 import { createHash } from 'node:crypto'
 import type { IncomingHttpHeaders } from 'node:http'
 import type { Request } from 'express'
+import { delegatedSource } from '../auth/mcp-delegation'
 import { routeShape } from '../mcp/mcp-routes'
 import { isAgentApiPath } from './agent-path'
 import { isFileUploadRoute } from './file-upload-http'
@@ -82,9 +83,15 @@ export function replayIdentity(req: Request): { operation: string; fingerprint: 
         ? 'startExecution'
         : `${method} ${shape}`
   const params = Object.fromEntries(Object.entries(req.params ?? {}).filter(([key]) => key !== 'prefix'))
-  const fingerprint = `v2:${createHash('sha256')
-    .update(stable([method, params, req.query, req.body]))
-    .digest('hex')}`
+  // Keep the reservation key shared so crossing the two authority boundaries
+  // yields a mismatch before the interceptor can return a historical success.
+  const input: unknown[] = [method, params, req.query, req.body]
+  if (
+    (operation === 'PUT /api/v1/boxes/*/network/inbound' || operation === 'DELETE /api/v1/boxes/*/network/tunnel') &&
+    delegatedSource(req) === 'mcp'
+  )
+    input.push('mcp')
+  const fingerprint = `v2:${createHash('sha256').update(stable(input)).digest('hex')}`
   return { operation, fingerprint }
 }
 

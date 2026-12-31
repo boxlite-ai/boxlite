@@ -54,18 +54,26 @@ QEMU's user-mode networking stack.
 The box network tunnel API is portable across local and REST runtimes, but its
 transport is backend-specific. On both runtimes `tunnel()` only prepares: it
 checks that the box can carry the tunnel and, on a REST runtime, mints its public
-URI, but opens no connection. `uri()` inspects that URI. `connect()`, or each
-client of `forward()`, opens the connection, so it fails while nothing in the box
+URI, but opens no connection. `uri()` inspects that URI.
+
+`connect()` and each client of `forward()` open a connection that fails if nothing in the box
 listens on the port. Both `connect()` and every forwarded client reuse the
 prepared URI; forwarding never declares or restores a revoked tunnel.
+
 For a remote box with inbound access enabled, preparing the tunnel registers
 that guest port as public by default. Setting `isPublic=false` creates a private
-cloud tunnel with its own persistent token. It does not wake a stopped box with auto-resume on;
-the `CONNECT` does. A box whose auto-resume is off, or whose state cannot
-resume, is refused at once.
-`revoke_tunnel(port)` withdraws that declaration, for one port: new requests
-and `CONNECT`s to its URI get `404` within 3 seconds, while connections already
-open run until they close. It is safe to repeat, needs neither inbound access
+cloud tunnel with its own persistent token.
+
+Preparing or looking up a tunnel does not wake a stopped box.
+An allowed HTTP, WebSocket or `CONNECT` request to the guest port can
+wake it when auto-resume is on.
+Preparation rejects a stopped box that cannot resume.
+
+`revoke_tunnel(port)` withdraws one declaration and evicts the proxy cache.
+A concurrent lookup can refill the cache with stale access for three seconds
+from that fill. Existing connections stay open.
+
+Revocation is safe to repeat, needs neither inbound access
 nor a running box, and preparing the port again reopens it at the same URI.
 On a local runtime nothing is published, so it does nothing.
 

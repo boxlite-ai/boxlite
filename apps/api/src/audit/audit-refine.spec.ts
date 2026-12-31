@@ -95,7 +95,7 @@ describe('audit refinement contracts', () => {
               inboundEnabled: true,
             }),
             updateLastActivityAt: jest.fn().mockResolvedValue(undefined),
-            getNetworkTunnelUrl: jest.fn().mockResolvedValue('https://tunnel.example.test'),
+            networkTunnelUrlFor: jest.fn().mockResolvedValue('https://tunnel.example.test'),
           },
         },
         {

@@ -57,12 +57,13 @@ export class TunnelService {
    * Withdraw a port's declaration. Repeating it, or naming a port never
    * declared, changes nothing. Connections already open are not closed.
    */
-  async revoke(boxId: string, port: number): Promise<void> {
+  async revoke(boxId: string, port: number, scope: 'public' | 'all' = 'all'): Promise<void> {
     this.assertPort(port)
     await this.tunnels.query(
       `UPDATE "tunnel" SET "revoked_at" = now(), "auth_generation" = "auth_generation" + 1
-       WHERE "box_id" = $1 AND "port" = $2 AND "revoked_at" IS NULL`,
-      [boxId, port],
+       WHERE "box_id" = $1 AND "port" = $2 AND "revoked_at" IS NULL
+         AND ($3 = 'all' OR "access_mode" = 'public')`,
+      [boxId, port, scope],
     )
     await this.evictAccess(boxId, port)
   }
@@ -127,17 +128,19 @@ export class TunnelService {
     return { organizationId: tunnel.organizationId, activityExtendsLifetime: tunnel.activityExtendsLifetime }
   }
 
-  private async activeTunnel(boxId: string, port: number): Promise<ActiveTunnel | null> {
-    const cacheKey = this.accessCacheKey(boxId, port)
-    const cached = await this.redis.get(cacheKey)
-    if (cached) {
-      const tunnel = JSON.parse(cached) as ActiveTunnel | null
-      if (!tunnel || (tunnel.admitted && tunnel.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION)) return tunnel
-    }
-    const tunnel = await this.tunnels
+  /** Management reads bypass the proxy cache, including stale fills racing withdrawal. */
+  async hasPublicDeclaration(boxId: string, organizationId: string, port: number): Promise<boolean> {
+    this.assertPort(port)
+    return this.activeDeclaration(boxId, port)
+      .andWhere('box.organizationId = :organizationId', { organizationId })
+      .andWhere("tunnel.access_mode = 'public'")
+      .getExists()
+  }
+
+  private activeDeclaration(boxId: string, port: number) {
+    return this.tunnels
       .createQueryBuilder('tunnel')
       .innerJoin('tunnel.box', 'box')
-      .addSelect(['box.organizationId', 'box.autoStop', 'box.autoDelete'])
       .where('tunnel.box_id = :boxId', { boxId })
       .andWhere('tunnel.port = :port', { port })
       .andWhere('tunnel.revoked_at IS NULL')
@@ -145,6 +148,17 @@ export class TunnelService {
       .andWhere('box.creationAdmission = :admitted', { admitted: BoxCreationAdmission.ADMITTED })
       .andWhere('box.organizationId <> :pool', { pool: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION })
       .andWhere('box.state NOT IN (:...excluded)', { excluded: ['destroyed', 'destroying', 'archived', 'archiving'] })
+  }
+
+  private async activeTunnel(boxId: string, port: number): Promise<ActiveTunnel | null> {
+    const cacheKey = this.accessCacheKey(boxId, port)
+    const cached = await this.redis.get(cacheKey)
+    if (cached) {
+      const tunnel = JSON.parse(cached) as ActiveTunnel | null
+      if (!tunnel || (tunnel.admitted && tunnel.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION)) return tunnel
+    }
+    const tunnel = await this.activeDeclaration(boxId, port)
+      .addSelect(['box.organizationId', 'box.autoStop', 'box.autoDelete'])
       .getOne()
     const active = tunnel
       ? {

@@ -41,6 +41,12 @@ export const AUTO_RESUMABLE_STATES: readonly BoxState[] = [
   BoxState.RESTORING,
 ]
 
+export function requireTunnelReadiness(box: Box): void {
+  if (box.state !== BoxState.STARTED && (!box.autoResume || !AUTO_RESUMABLE_STATES.includes(box.state))) {
+    throw new ConflictException(`Box ${box.id} is not running (state: ${box.state})`)
+  }
+}
+
 type ResumeBox = Pick<Box, 'id' | 'state' | 'desiredState' | 'errorReason' | 'failureCode'>
 
 export function boxResumeRefusal(box: ResumeBox): HttpException | undefined {

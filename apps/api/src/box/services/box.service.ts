@@ -1435,6 +1435,12 @@ export class BoxService {
     return copyEntity(box)
   }
 
+  /** Network actions must never fall back to a reused name or a cached owner. */
+  async findNetworkBoxById(id: string, organizationId: string): Promise<Box> {
+    if (!id || !organizationId) throw new NotFoundException('Box not found')
+    return this.findOneByIdOrName(id, organizationId, false, undefined, false, 'id')
+  }
+
   private async loadOneByIdOrName(
     boxIdOrName: string,
     organizationId: string | undefined,
@@ -1568,13 +1574,16 @@ export class BoxService {
   }
 
   async getNetworkTunnelUrl(boxIdOrName: string, organizationId: string, port: number): Promise<string> {
-    if (port < 1 || port > 65535) {
+    return this.networkTunnelUrlFor(await this.findOneByIdOrName(boxIdOrName, organizationId), port)
+  }
+
+  async networkTunnelUrlFor(box: Pick<Box, 'id' | 'region'>, port: number): Promise<string> {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
       throw new BadRequestError('Invalid port')
     }
 
     const proxyDomain = this.configService.getOrThrow('proxy.domain')
     const proxyProtocol = this.configService.getOrThrow('proxy.protocol')
-    const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
     const endpointId = encodeDirectPreviewBoxId(box.id)
 
     let url = `${proxyProtocol}://${port}-${endpointId}.${proxyDomain}`
@@ -1918,6 +1927,10 @@ export class BoxService {
 
   async updateInboundEnabled(boxIdOrName: string, inboundEnabled: boolean, organizationId?: string): Promise<Box> {
     const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
+    return this.setInboundEnabled(box, inboundEnabled)
+  }
+
+  async setInboundEnabled(box: Box, inboundEnabled: boolean): Promise<Box> {
     this.assertCommerciallyAdmitted(box)
 
     const updateData: Partial<Box> = {

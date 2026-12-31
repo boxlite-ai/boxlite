@@ -1041,9 +1041,12 @@ Each accepted client opens an authenticated CONNECT without preparing again.
 There is no `--token` option: external visitors use the URL query or HTTP header,
 while CLI traffic uses the configured organization credential.
 
-`--revoke` withdraws the port's public or private tunnel instead, without `--private`. New requests to it get
-`404` within 3 seconds; connections already open are not closed. It is safe to
-repeat, and running the command again without `--revoke` reopens the same URL:
+`--revoke` withdraws the port's public or private tunnel without `--private`.
+A concurrent proxy lookup can cache stale access for three seconds from the
+time it fills the cache. Existing connections stay open.
+
+You can repeat the withdrawal safely. Running the command again without
+`--revoke` reopens the same URL.
 
 ```bash
 boxlite network tunnel mybox 3000 --revoke

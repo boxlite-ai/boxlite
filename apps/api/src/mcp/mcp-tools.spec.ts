@@ -177,6 +177,7 @@ const API_KEY_ONLY = [
   'getBoxMountByTarget',
   'removeBoxMountByTarget',
   'attachBox',
+  'getTunnelUrl',
   'prepareTunnel',
   'revokeTunnel',
   'updateInboundNetwork',

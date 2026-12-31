@@ -34,6 +34,8 @@ import { SkipThrottle } from '@nestjs/throttler'
 import { ApiTags, ApiBearerAuth, ApiResponse, ApiExcludeController } from '@nestjs/swagger'
 import { Request } from 'express'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
+import { delegatedSource } from '../auth/mcp-delegation'
+import { requireTunnelReadiness } from '../box/services/box-auto-resume.service'
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
 import { RequiredOrganizationResourcePermissions } from '../organization/decorators/required-organization-resource-permissions.decorator'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
@@ -698,7 +700,16 @@ export class BoxliteBoxController {
     @AuthContext() authContext: OrganizationAuthContext,
     @Param('boxId') boxId: string,
     @Body() dto: InboundNetworkSpecDto,
+    @Req() request: Request,
   ): Promise<InboundNetworkSpecDto> {
+    if (delegatedSource(request) === 'mcp') {
+      if (dto.mode !== 'enabled') throw new BadRequestException('MCP can only enable inbound access')
+      const box = await this.boxService.findNetworkBoxById(boxId, authContext.organizationId)
+      request[AUDIT_TARGET_ID] = box.id
+      requireTunnelReadiness(box)
+      await this.boxService.setInboundEnabled(box, true)
+      return { mode: 'enabled' }
+    }
     const box = await this.boxService.updateInboundEnabled(boxId, dto.mode === 'enabled', authContext.organizationId)
     return { mode: box.inboundEnabled ? 'enabled' : 'disabled' }
   }
