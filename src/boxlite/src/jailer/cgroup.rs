@@ -213,6 +213,7 @@ fn try_kill_cgroup_with_timeout(
     )
 }
 
+#[cfg(test)]
 fn reap_cgroup_with(
     cgroup_dir: &Path,
     kill: impl FnOnce() -> io::Result<bool>,

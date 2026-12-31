@@ -208,7 +208,7 @@ pub(crate) async fn reap_box_and_verify_empty(
     ))
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 async fn reap_box_and_verify_empty_dispatch<F, Fut, R>(
     cgroup_v2_available: bool,
     box_id: &crate::runtime::id::BoxID,
