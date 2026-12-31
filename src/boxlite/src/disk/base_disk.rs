@@ -240,7 +240,8 @@ impl BaseDiskManager {
     }
 
     /// Find indexed backing files referenced by children outside a box directory.
-    /// The caller must hold disk admissions for the other boxes while using the result.
+    /// The caller must hold disk admissions for the external dependent boxes
+    /// while using the result.
     pub(crate) fn external_backing_paths(
         &self,
         _boxes_dir: &Path,
@@ -404,7 +405,8 @@ impl BaseDiskManager {
     ///
     /// Queries the `base_disk_ref` table for dependents. If none exist,
     /// checks on-disk dependencies before deleting. The caller holds disk admissions
-    /// for the registered boxes throughout collection, including the parent cascade.
+    /// for the affected dependent boxes throughout collection, including the parent
+    /// cascade.
     pub(crate) fn try_gc_base(&self, base_disk_id: &BaseDiskID, boxes_dir: &Path) -> bool {
         let record = match self.store.find_by_id(base_disk_id) {
             Ok(Some(r)) => r,

@@ -2481,24 +2481,59 @@ impl RuntimeImpl {
         Err(BoxliteError::NotFound(id.to_string()))
     }
 
-    /// Other boxes can fork or move a backing file between directories. Keep their
-    /// disk admissions stable from dependency queries through the final unlink.
-    /// Removal owns the victim's admission; a busy clone keeps its creator's admission
-    /// through registration, even if its client has dropped the request.
-    fn with_other_disk_admissions<T>(
+    /// Return the Box IDs whose indexed disk paths depend on `excluded_home`.
+    ///
+    /// Paths outside `boxes/` are intermediate base layers rather than Box
+    /// owners. The traversal still follows them so a clone disk above such a
+    /// layer is admitted, while unrelated Boxes never enter the lock set.
+    fn dependent_box_ids_for_cleanup(
         &self,
         removed: &BoxID,
+        excluded_home: &std::path::Path,
+    ) -> Option<std::collections::HashSet<BoxID>> {
+        let boxes_dir = self.layout.boxes_dir().canonicalize().ok()?;
+        let child_paths = self
+            .base_disk_mgr
+            .dependencies()
+            .external_child_paths(excluded_home)
+            .ok()?;
+        let mut ids = std::collections::HashSet::new();
+        for child in child_paths {
+            let Ok(relative) = child.strip_prefix(&boxes_dir) else {
+                continue;
+            };
+            let Some(component) = relative.components().next() else {
+                continue;
+            };
+            let Some(id) = component.as_os_str().to_str().and_then(BoxID::parse) else {
+                continue;
+            };
+            if &id != removed {
+                ids.insert(id);
+            }
+        }
+        Some(ids)
+    }
+
+    /// Keep only external dependent Box admissions stable from dependency
+    /// queries through the final unlink. A busy dependent defers cleanup
+    /// instead of blocking unrelated Boxes in the Runtime.
+    fn with_dependent_disk_admissions<T>(
+        &self,
+        removed: &BoxID,
+        excluded_home: &std::path::Path,
         operation: impl FnOnce() -> T,
     ) -> Option<T> {
-        let disk_admissions = || -> Option<Vec<_>> {
-            let admissions: Vec<_> = self
-                .box_manager
-                .all_boxes(true)
-                .ok()?
+        let disk_admissions = || -> Option<Vec<(BoxID, crate::lock::LockId)>> {
+            let mut admissions = self
+                .dependent_box_ids_for_cleanup(removed, excluded_home)?
                 .into_iter()
-                .filter(|(config, _)| &config.id != removed)
-                .map(|(config, state)| Some((config.id, state.lock_id?)))
-                .collect::<Option<_>>()?;
+                .map(|id| {
+                    let (_, state) = self.box_manager.box_by_id(&id).ok()??;
+                    Some((id, state.lock_id?))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            admissions.sort_by(|left, right| left.0.as_str().cmp(right.0.as_str()));
             Some(admissions)
         };
         let admissions = disk_admissions()?;
@@ -2527,7 +2562,7 @@ impl RuntimeImpl {
         affected: &[crate::BaseDiskID],
     ) {
         self.defer_box_storage_cleanup(removed.as_str(), home, affected);
-        let admitted = self.with_other_disk_admissions(removed, || {
+        let admitted = self.with_dependent_disk_admissions(removed, home, || {
             let _cleanup = self
                 .box_storage_cleanup_lock
                 .lock()
@@ -2679,7 +2714,7 @@ impl RuntimeImpl {
                         tracing::error!(box_id = %id, "Skipping pending cleanup with an invalid Box ID");
                         continue;
                     };
-                    match runtime.with_other_disk_admissions(&box_id, || {
+                    match runtime.with_dependent_disk_admissions(&box_id, &home, || {
                         runtime.cleanup_box_storage_exclusive(&id, &home, &affected)
                     }) {
                         Some(progress) => made_progress |= progress,

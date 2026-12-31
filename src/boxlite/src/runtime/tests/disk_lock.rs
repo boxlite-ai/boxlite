@@ -87,6 +87,43 @@ async fn disk_lock_create_provision_stop_shutdown_and_restart_pair_lifetimes() {
 }
 
 #[tokio::test]
+async fn cleanup_admits_only_boxes_with_external_backing_dependencies() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
+    let removed = create(&runtime).await;
+    let dependent = create(&runtime).await;
+    let unrelated = create(&runtime).await;
+
+    let removed_home = runtime.layout.boxes_dir().join(removed.id().as_str());
+    let backing = removed_home.join("snapshots/s1/disk.qcow2");
+    let dependent_child = runtime
+        .layout
+        .boxes_dir()
+        .join(dependent.id().as_str())
+        .join("disks/disk.qcow2");
+    std::fs::create_dir_all(backing.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(dependent_child.parent().unwrap()).unwrap();
+    std::fs::write(&backing, b"backing").unwrap();
+    std::fs::write(&dependent_child, b"dependent").unwrap();
+
+    let dependencies = runtime.base_disk_mgr.dependencies();
+    let intent = dependencies.begin(&dependent_child, &backing).unwrap();
+    dependencies.commit(intent).unwrap();
+
+    // An unrelated Box may be doing disk work. Its admission must not prevent
+    // cleanup of a different Box's backing chain.
+    let unrelated_state = runtime.box_manager.update_box(unrelated.id()).unwrap();
+    let unrelated_locker = runtime
+        .disk_lock_manager
+        .retrieve(unrelated_state.lock_id.unwrap())
+        .unwrap();
+    let _unrelated_guard = crate::lock::LockGuard::new_async(unrelated_locker.as_ref()).await;
+
+    let result = runtime.with_dependent_disk_admissions(removed.id(), &removed_home, || true);
+    assert_eq!(result, Some(true));
+}
+
+#[tokio::test]
 async fn shutdown_waits_for_pending_box_storage_cleanup_worker() {
     let home = TempDir::new_in("/tmp").unwrap();
     let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();

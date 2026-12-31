@@ -282,6 +282,59 @@ impl BackingDependencyStore {
         Ok(paths)
     }
 
+    /// Return child disks outside `excluded_home` whose backing chain reaches
+    /// into that directory.
+    ///
+    /// Callers use this narrower result to admit only the boxes that can race
+    /// cleanup of `excluded_home`. The query includes both intent and
+    /// committed edges because an in-flight publish still owns the backing
+    /// chain until its intent is resolved.
+    pub(crate) fn external_child_paths(
+        &self,
+        excluded_home: &Path,
+    ) -> BoxliteResult<HashSet<PathBuf>> {
+        let excluded_home = PathBuf::from(stored_path(excluded_home)?);
+        let conn = self.db.conn();
+        ensure_initialized(&conn)?;
+        let mut statement =
+            db_err!(conn.prepare("SELECT child_path, backing_path FROM backing_dependency"))?;
+        let rows = db_err!(statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }))?;
+
+        // Reverse the edge direction so one traversal from the excluded home
+        // finds only its external descendants. This avoids scanning every Box
+        // lock when the dependency graph is sparse.
+        let mut children_by_backing = HashMap::<PathBuf, Vec<PathBuf>>::new();
+        for row in rows {
+            let (child, backing) = db_err!(row)?;
+            children_by_backing
+                .entry(PathBuf::from(backing))
+                .or_default()
+                .push(PathBuf::from(child));
+        }
+
+        let mut pending = children_by_backing
+            .keys()
+            .filter(|path| path_is_same_or_under(path, &excluded_home))
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut visited = HashSet::new();
+        let mut external_children = HashSet::new();
+        while let Some(backing) = pending.pop() {
+            if !visited.insert(backing.clone()) {
+                continue;
+            }
+            for child in children_by_backing.get(&backing).into_iter().flatten() {
+                if !path_is_same_or_under(child, &excluded_home) {
+                    external_children.insert(child.clone());
+                }
+                pending.push(child.clone());
+            }
+        }
+        Ok(external_children)
+    }
+
     /// Remove outgoing edges after the corresponding file or directory is gone.
     pub(crate) fn remove_child(&self, child: &Path) -> BoxliteResult<()> {
         let child = stored_path(child)?;
@@ -885,6 +938,11 @@ mod tests {
         let retained = dependencies.external_backing_paths(&source_home).unwrap();
         assert!(retained.contains(&s2.canonicalize().unwrap()));
         assert!(retained.contains(&s1.canonicalize().unwrap()));
+
+        let children = dependencies.external_child_paths(&source_home).unwrap();
+        assert!(children.contains(&base.canonicalize().unwrap()));
+        assert!(children.contains(&clone.canonicalize().unwrap()));
+        assert!(!children.iter().any(|path| path.starts_with(&source_home)));
     }
 
     #[test]
