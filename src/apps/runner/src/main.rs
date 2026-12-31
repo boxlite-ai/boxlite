@@ -72,11 +72,25 @@ fn init_logging(logs: Option<otlp::Logs>, traces: Option<&Traces>) {
 async fn main() -> io::Result<()> {
     let endpoint = std::env::var("CP_OTLP_URL").ok();
     let exporter = endpoint.as_deref().map(otlp::Export::start).transpose()?;
-    let traces = endpoint.as_deref().map(Traces::start).transpose()?;
+    let traces = match endpoint.as_deref().map(Traces::start).transpose() {
+        Ok(traces) => traces,
+        Err(error) => {
+            if let Some(exporter) = exporter {
+                exporter.shutdown().await;
+            }
+            return Err(error);
+        }
+    };
     init_logging(exporter.as_ref().map(|e| e.logs.clone()), traces.as_ref());
     let result = run(exporter.as_ref().map(|e| e.rpc.clone())).await;
     if let (Some(exporter), Some(traces)) = (exporter, traces) {
-        tokio::join!(exporter.shutdown(), traces.shutdown());
+        let flush = async { tokio::join!(exporter.shutdown(), traces.shutdown()) };
+        if tokio::time::timeout(Duration::from_secs(3), flush)
+            .await
+            .is_err()
+        {
+            eprintln!("Runner telemetry shutdown timed out");
+        }
     }
     result
 }

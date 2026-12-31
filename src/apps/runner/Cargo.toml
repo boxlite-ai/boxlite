@@ -28,8 +28,6 @@ tracing.workspace = true
 opentelemetry = { version = "0.32", default-features = false, features = ["trace"] }
 opentelemetry_sdk = { version = "0.32", default-features = false, features = ["trace"] }
 opentelemetry-otlp = { version = "0.32", default-features = false, features = ["trace", "http-json"] }
-opentelemetry-http = { version = "0.32", default-features = false }
-async-trait.workspace = true
 tracing-opentelemetry = { version = "0.33", default-features = false }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 uuid.workspace = true

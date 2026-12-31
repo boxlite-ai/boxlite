@@ -16,6 +16,7 @@ use crate::{
     commerce::{Commerce, PerBoxLimits},
     store::accounts::Accounts,
 };
+use cp_common::telemetry::{Service, Telemetry};
 use cp_contracts::{
     dispatch::RegisterRunnerRequest,
     redis::native::{RunnerInfo, RunnerSnapshot},
@@ -76,6 +77,18 @@ pub async fn run() -> io::Result<()> {
     let cfg = Config::read(Path::new("/etc/boxlite/tls"), |name| {
         std::env::var(name).ok()
     })?;
+    let (telemetry, exporter) =
+        Telemetry::init(Service::Api, &cfg.ingress.otlp, 1000, 1024).map_err(io::Error::other)?;
+    let result = serve(cfg, telemetry.clone()).await;
+    let flushed = exporter.shutdown(std::time::Duration::from_secs(3)).await;
+    let stats = telemetry.stats();
+    if flushed.is_err() || stats.failed_exports != 0 || stats.dropped != 0 {
+        tracing::warn!(?stats, "API telemetry incomplete");
+    }
+    result
+}
+
+async fn serve(cfg: Config, telemetry: Telemetry) -> io::Result<()> {
     let clients = Clients::connect(&cfg).await?;
     let (boxes, ingress) = match cfg.boxes(&clients) {
         Ok(ready) => ready,
@@ -88,7 +101,7 @@ pub async fn run() -> io::Result<()> {
         boxes.shutdown().await;
         clients.shutdown().await
     };
-    match Listeners::bind(&boxes, ingress).await {
+    match Listeners::bind_with_telemetry(&boxes, ingress, Some(telemetry)).await {
         Ok(listeners) => listeners.run(finish).await,
         Err(error) => {
             finish.await?;

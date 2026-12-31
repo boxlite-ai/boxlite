@@ -2,6 +2,7 @@
 //! paths so operations and Runner reports always share a scheduler.
 use super::{Ingress, probes::Probes};
 use crate::{Boxes, HttpServer};
+use cp_common::telemetry::Telemetry;
 use std::{io, net::SocketAddr, time::SystemTime};
 
 pub struct Listeners {
@@ -15,6 +16,14 @@ pub struct Listeners {
 
 impl Listeners {
     pub async fn bind(boxes: &Boxes, config: Ingress) -> io::Result<Self> {
+        Self::bind_with_telemetry(boxes, config, None).await
+    }
+
+    pub(super) async fn bind_with_telemetry(
+        boxes: &Boxes,
+        config: Ingress,
+        telemetry: Option<Telemetry>,
+    ) -> io::Result<Self> {
         #[cfg(unix)]
         let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let rpc = boxes.listen(config.reports).await?;
@@ -25,6 +34,7 @@ impl Listeners {
             boxes.clone(),
             &config.otlp,
             config.acceptor,
+            telemetry,
         )
         .await?;
         let probes = Probes::bind(config.probes, boxes.clone(), connections).await?;

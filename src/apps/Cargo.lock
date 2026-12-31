@@ -877,10 +877,15 @@ dependencies = [
 name = "cp-common"
 version = "0.17.3"
 dependencies = [
+ "async-trait",
  "bytes",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "opentelemetry",
+ "opentelemetry-http",
+ "opentelemetry-otlp",
+ "opentelemetry_sdk",
  "reqwest",
  "serde",
  "serde_json",
@@ -1008,7 +1013,6 @@ dependencies = [
 name = "cp-runner"
 version = "0.17.3"
 dependencies = [
- "async-trait",
  "base64 0.22.1",
  "boxlite",
  "bytes",
@@ -1025,7 +1029,6 @@ dependencies = [
  "hyper-util",
  "libc",
  "opentelemetry",
- "opentelemetry-http",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "prost 0.13.5",

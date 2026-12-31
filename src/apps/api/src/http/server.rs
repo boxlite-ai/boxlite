@@ -22,7 +22,13 @@ pub struct HttpServer {
     stop: CancellationToken,
     pub audit_stats: Arc<crate::audit::AuditStats>,
     task: oneshot::Receiver<io::Result<()>>,
-    traces: Option<Exporter>,
+    exporter: Option<Exporter>,
+}
+
+enum Signals<'a> {
+    Shared(Telemetry),
+    Standalone(&'a str),
+    Disabled,
 }
 
 impl HttpServer {
@@ -42,9 +48,14 @@ impl HttpServer {
         backend: B,
         endpoint: &str,
     ) -> io::Result<Self> {
-        Self::bind_inner(addr, limits, backend, None, Some(endpoint), || {
-            crate::audit::Audit::otlp(endpoint)
-        })
+        Self::bind_inner(
+            addr,
+            limits,
+            backend,
+            None,
+            Signals::Standalone(endpoint),
+            || crate::audit::Audit::otlp(endpoint),
+        )
         .await
     }
 
@@ -55,7 +66,7 @@ impl HttpServer {
         backend: B,
         output: impl io::Write + Send + 'static,
     ) -> io::Result<Self> {
-        Self::bind_inner(addr, limits, backend, None, None, || {
+        Self::bind_inner(addr, limits, backend, None, Signals::Disabled, || {
             crate::audit::Audit::start(output)
         })
         .await
@@ -67,8 +78,10 @@ impl HttpServer {
         backend: B,
         endpoint: &str,
         tls: TlsAcceptor,
+        telemetry: Option<Telemetry>,
     ) -> io::Result<Self> {
-        Self::bind_inner(addr, limits, backend, Some(tls), Some(endpoint), || {
+        let signals = telemetry.map_or(Signals::Standalone(endpoint), Signals::Shared);
+        Self::bind_inner(addr, limits, backend, Some(tls), signals, || {
             crate::audit::Audit::otlp(endpoint)
         })
         .await
@@ -79,7 +92,7 @@ impl HttpServer {
         limits: Limits,
         backend: B,
         tls: Option<TlsAcceptor>,
-        endpoint: Option<&str>,
+        signals: Signals<'_>,
         start: impl FnOnce() -> io::Result<(crate::audit::Audit, oneshot::Receiver<()>)>,
     ) -> io::Result<Self> {
         if limits.connections == 0
@@ -103,11 +116,15 @@ impl HttpServer {
         let backlog = limits.connections.min(i32::MAX as usize) as u32;
         let stop = CancellationToken::new();
         let (audit, drained) = start()?;
-        let (telemetry, traces) = endpoint
-            .map(|url| Telemetry::init(Service::Api, url, 1000, 1024))
-            .transpose()
-            .map_err(io::Error::other)?
-            .unzip();
+        let (telemetry, exporter) = match signals {
+            Signals::Shared(shared) => (Some(shared), None),
+            Signals::Standalone(url) => {
+                let (owned, worker) =
+                    Telemetry::init(Service::Api, url, 1000, 1024).map_err(io::Error::other)?;
+                (Some(owned), Some(worker))
+            }
+            Signals::Disabled => (None, None),
+        };
         let audit_stats = audit.stats.clone();
         let state = State {
             audit,
@@ -146,7 +163,7 @@ impl HttpServer {
             stop,
             task,
             audit_stats,
-            traces,
+            exporter,
         };
         if let Err(error) = ready.await {
             server.shutdown().await?;
@@ -164,13 +181,13 @@ impl HttpServer {
     pub async fn shutdown(mut self) -> io::Result<()> {
         self.stop.cancel();
         let result = (&mut self.task).await.map_err(io::Error::other)?;
-        if let Some(traces) = self.traces.take()
-            && traces
+        if let Some(exporter) = self.exporter.take()
+            && exporter
                 .shutdown(std::time::Duration::from_secs(3))
                 .await
                 .is_err()
         {
-            tracing::warn!("API trace export incomplete");
+            tracing::warn!("API telemetry incomplete");
         }
         result
     }

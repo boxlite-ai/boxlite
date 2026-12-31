@@ -44,24 +44,70 @@ Run `make cp-local-check CP_GROUP=telemetry` to insert the isolated
 and a temporary callback port reachable by Docker. A missing or unreachable
 sink fails verification. The replayable fixture uses synthetic data only.
 
-Call `Telemetry::init(service, endpoint, sample_per_mille, capacity)` in a Tokio
-runtime. Clones share an exporter queue. Begin a span with `start(stage,
+Call `Telemetry::init(service, endpoint, sample_per_mille, capacity)` once in
+the service's Tokio runtime. Set the local Collector's OTLP/HTTP base URL
+in `OTEL_EXPORTER_OTLP_ENDPOINT` for the API and the optional `CP_OTLP_URL`
+for the Runner. The exporter appends the signal path.
+
+### Periodic metrics
+
+Build instruments once from `telemetry.meter()`. Keep the handles across
+requests and client reconnects. For example, call
+`meter.u64_counter("example.calls").build()` at startup and
+`calls.add(1, &[])` at each start.
+
+Use `Latency::Rpc.histogram(meter, name)`
+for RPC latency and record elapsed floating-point milliseconds. HTTP and
+database operations have their own bucket boundaries.
+
+The SDK aggregates in memory independently of trace sampling and timestamps
+each snapshot at collection. Set `OTEL_METRIC_EXPORT_INTERVAL` to a positive
+integer in milliseconds (default 5000). Use 1000 for load tests.
+
+Group by `service.instance.id` and start time before calculating changes
+in cumulative counters or histogram buckets. Readings of 6 then 10 mean
+4 more calls. A missing baseline leaves the change unknown.
+
+Drain business work before calling `exporter.shutdown(remaining).await` once.
+Final SDK collection and queue draining share at most three seconds of the
+remaining time. A timeout means delivery is unconfirmed.
+
+```text
+Time  →  Stop admission    Business drained       Shared deadline
+Service  ├── finish work ──┤                     │
+SDK                        ├── collect → POST ───┤
+Queue                      ├── drain → POST ─────┤
+Owner                      └── wait for both ────┴→ return or time out
+```
+
+Each SDK provider starts on its own shutdown worker before serving requests.
+Dropping its owner also requests final collection. Inspect
+`stats().failed_exports` for transport errors and rejected metric batches.
+
+### Queued signals
+
+Clones share an exporter queue. Begin a span with `start(stage,
 traceparent)`, inject `span.traceparent()` into each outgoing item, then call
 `finish(outcome)` or `gauge(value)`. Valid W3C version 00 parents retain their
-sampling flag. Dropped spans report cancellation. The worker batches up to
+sampling flag.
+
+Dropped spans report cancellation. The worker batches up to
 128 samples per signal. It sends the signals concurrently, with one request
 in flight per signal and a two-second HTTP deadline per attempt.
+
 Observe `stats().dropped` and `stats().failed_exports`. Later batches can
-recover independently. Call `exporter.shutdown(timeout).await` after draining.
+recover independently.
 
 For [Create](../../api/README.md#trace-a-create-request), `Span::trace`
 exports only sampled spans, without per-stage logs or
 gauges. The `trace_file` example writes selected fields from the API and
 Runner OTLP/HTTP JSON batches to a private local JSON Lines file.
 
-The only metric label is `outcome`. Each resource has a bounded `service.name`.
-All measurements are gauges. Operation IDs, command text, tokens and arbitrary
-tenant input are excluded. The API sends unsampled request audits to the same
+The stage gauges below use only the `outcome` label. Keep their names
+distinct from SDK instruments. Operation IDs, command text, tokens and arbitrary
+tenant input are excluded.
+
+The API sends unsampled request audits to the same
 internal OTLP logs pipeline under the `cp.audit` scope. Commerce receives usage
 separately.
 
