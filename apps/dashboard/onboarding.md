@@ -37,9 +37,12 @@ asks for one in two steps. Step 1 notes Stripe's temporary $0.50 verification ho
 - **No trial:** the dialog makes no trial claim, and **Add payment method** runs the
   shared `useConnectCard` setup.
 
-**Start free trial** sends the plan confirmation's upgrade request and redirects to
-Stripe. Stripe's card-setup page shows no price, so the terms line is the disclosure
-before the card is taken. Billing finishes the subscription when Stripe returns there.
+**Start free trial** sends the same upgrade request as plan confirmation. When billing
+returns a checkout URL, Console goes straight to Stripe without showing the trial
+offer again. If you stop checkout, reload Console to try again.
+
+Stripe's card-setup page shows no price, so the terms line is the disclosure before
+the card is taken. Billing finishes the subscription when Stripe returns there.
 
 With a card already on file, the plan applies at once. Closing hides the prompt until the
 next page load; every refresh asks again until the wallet reports a card.
