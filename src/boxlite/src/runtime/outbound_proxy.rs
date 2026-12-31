@@ -202,6 +202,13 @@ pub(crate) trait OutboundProxyBackend: Send + Sync {
 #[derive(Clone)]
 pub struct OutboundProxyHandle(pub(crate) Arc<dyn OutboundProxyBackend>);
 
+impl fmt::Debug for OutboundProxyHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OutboundProxyHandle")
+            .finish_non_exhaustive()
+    }
+}
+
 impl OutboundProxyHandle {
     pub async fn list(&self) -> BoxliteResult<Vec<OutboundProxy>> {
         self.0.list().await

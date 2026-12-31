@@ -98,6 +98,11 @@ unsafe fn credential(
     if username.is_null() && password.is_null() {
         return Ok(None);
     }
+    if username.is_null() || password.is_null() {
+        return Err(BoxliteError::InvalidArgument(
+            "proxy username and password must be supplied together".into(),
+        ));
+    }
     let username = unsafe { c_str_to_string(username) }?;
     let password = unsafe { c_str_to_string(password) }?;
     ProxyCredential::new(username, password).map(Some)
@@ -391,6 +396,56 @@ mod tests {
         });
         let bytes = result.registration_id.map(|byte| byte.to_ne_bytes()[0]);
         assert_eq!(bytes.as_slice(), id.to_bytes_with_nul());
+    }
+
+    #[test]
+    fn c_managed_outbound_requires_paired_credentials() {
+        let mut runtime = CBoxliteRuntime {
+            runtime: boxlite::BoxliteRuntime::rest(boxlite::BoxliteRestOptions::new(
+                "https://127.0.0.1:1",
+            ))
+            .unwrap(),
+            tokio_rt: create_tokio_runtime().unwrap(),
+            liveness: Arc::new(RuntimeLiveness::new()),
+            queue: Arc::new(EventQueue::new()),
+        };
+        let mut outcome = CProxyMutation {
+            state: CProxyMutationState::ProxyAccepted,
+            http_status: 200,
+            registration_id: [1; 37],
+        };
+        let name = c"office".as_ptr();
+        let url = c"https://proxy.example".as_ptr();
+        let id = c"4071a5f8-fa8d-436e-a628-2f69c0ef491a".as_ptr();
+        let user = c"test".as_ptr();
+        let pass = c"fixture".as_ptr();
+        unsafe {
+            assert!(credential(ptr::null(), ptr::null()).unwrap().is_none());
+            assert!(credential(user, pass).unwrap().is_some());
+            for (u, p) in [(ptr::null(), pass), (user, ptr::null())] {
+                let create = boxlite_outbound_proxy_create(
+                    &mut runtime,
+                    name,
+                    url,
+                    u,
+                    p,
+                    &mut outcome,
+                    ptr::null_mut(),
+                );
+                let update = boxlite_outbound_proxy_update(
+                    &mut runtime,
+                    name,
+                    id,
+                    url,
+                    u,
+                    p,
+                    0,
+                    &mut outcome,
+                    ptr::null_mut(),
+                );
+                assert_eq!([create, update], [BoxliteErrorCode::InvalidArgument; 2]);
+            }
+        }
     }
 
     #[test]

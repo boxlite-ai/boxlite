@@ -230,8 +230,12 @@ impl ApiClient {
         let applied: serde_json::Value = public_json(response).await?;
         // Omission on PUT protects existing denials. The server echoes
         // the strict marker when it accepts a port or IPv6 rule.
+        let trimmed = |rules: &[String]| {
+            serde_json::Value::Array(rules.iter().map(|rule| rule.trim().into()).collect())
+        };
+        policy["allow_net"] = trimmed(&config.allow_net);
         if let Some(denies) = config.installed_denies() {
-            policy["deny_net"] = serde_json::json!(denies);
+            policy["deny_net"] = trimmed(denies);
         }
         if applied != policy {
             return Err(BoxliteError::Network(
@@ -315,6 +319,10 @@ impl ApiClient {
         proxy: Option<&str>,
         udp: Option<crate::OutboundUdpMode>,
     ) -> Result<crate::BoxInfo, ManagedCreateError> {
+        let requested = request
+            .cpus
+            .map(crate::runtime::cpu_count::CpuCount::new)
+            .transpose()?;
         let request = self
             .managed_request(Method::POST, "/boxes")
             .await?
@@ -356,6 +364,18 @@ impl ApiClient {
                     }),
                 _ => false,
             };
+            if matches && let Err(source) = Self::confirm_create_cpu(requested, &evidence) {
+                return Err(ManagedCreateError {
+                    admission: if box_id.is_some() {
+                        ManagedCreateAdmission::Admitted
+                    } else {
+                        ManagedCreateAdmission::Unknown
+                    },
+                    http_status: Some(status.as_u16()),
+                    box_id,
+                    source,
+                });
+            }
             if matches
                 && let Ok(response) = serde_json::from_value::<BoxResponse>(evidence)
                 && let Ok(info) = response.to_box_info()

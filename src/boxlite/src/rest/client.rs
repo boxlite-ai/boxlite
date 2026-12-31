@@ -651,6 +651,16 @@ impl ApiClient {
     pub async fn create_box(&self, request: &CreateBoxRequest) -> BoxliteResult<BoxResponse> {
         let requested = request.cpus.map(CpuCount::new).transpose()?;
         let value: serde_json::Value = self.post("/boxes", request).await?;
+        Self::confirm_create_cpu(requested, &value)?;
+        serde_json::from_value(value).map_err(|error| {
+            BoxliteError::Internal(format!("invalid box creation response: {error}"))
+        })
+    }
+
+    pub(super) fn confirm_create_cpu(
+        requested: Option<CpuCount>,
+        value: &serde_json::Value,
+    ) -> BoxliteResult<()> {
         if let Some(requested) = requested.filter(|cpu| cpu.is_fractional()) {
             let actual = value
                 .get("cpus")
@@ -667,9 +677,7 @@ impl ApiClient {
                 )));
             }
         }
-        serde_json::from_value(value).map_err(|error| {
-            BoxliteError::Internal(format!("invalid box creation response: {error}"))
-        })
+        Ok(())
     }
 
     pub async fn post_no_content<B: Serialize>(&self, path: &str, body: &B) -> BoxliteResult<()> {

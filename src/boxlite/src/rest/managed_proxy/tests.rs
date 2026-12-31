@@ -160,9 +160,11 @@ async fn verify_registry_writes(prefix: Option<&str>, collection: &'static str) 
     )))
     .unwrap();
     let registry = OutboundProxyHandle(Arc::new(plain_client));
-    let credential = ProxyCredential::new("username-marker", "password-marker").unwrap();
+    assert_eq!(format!("{registry:?}"), "OutboundProxyHandle { .. }");
+    let password = uuid::Uuid::new_v4().to_string();
+    let credential = ProxyCredential::new("username-marker", &password).unwrap();
     let placeholder = format!("{credential:?}");
-    assert!(!placeholder.contains("username-marker") && !placeholder.contains("password-marker"));
+    assert!(!placeholder.contains("username-marker") && !placeholder.contains(&password));
     assert!(
         registry
             .create("outbound", "https://proxy.example", Some(&credential))
@@ -177,6 +179,8 @@ async fn verify_registry_writes(prefix: Option<&str>, collection: &'static str) 
 
     let (registry, listener, acceptor) = registry_peer(prefix).await;
     let redirect_to = rejected.local_addr().unwrap();
+    let malformed_reply = format!("malformed {password}");
+    let reflected = serde_json::json!({"credential":credential}).to_string();
     let worker = tokio::spawn(async move {
         let mut writes = Vec::new();
         for (verb, status, headers, body) in [
@@ -186,7 +190,7 @@ async fn verify_registry_writes(prefix: Option<&str>, collection: &'static str) 
                 String::new(),
                 r#"{"registration_id":"4071a5f8-fa8d-436e-a628-2f69c0ef491a","name":"outbound","url":"https://proxy.example","credential_configured":true}"#,
             ),
-            ("PATCH", 200, String::new(), "malformed password-marker"),
+            ("PATCH", 200, String::new(), malformed_reply.as_str()),
             ("PATCH", 409, String::new(), "rejected username-marker"),
             (
                 "PATCH",
@@ -195,12 +199,7 @@ async fn verify_registry_writes(prefix: Option<&str>, collection: &'static str) 
                 "",
             ),
             ("PATCH", 0, String::new(), ""),
-            (
-                "POST",
-                201,
-                String::new(),
-                r#"{"credential":{"username":"username-marker","password":"password-marker"}}"#,
-            ),
+            ("POST", 201, String::new(), reflected.as_str()),
             ("DELETE", 204, String::new(), ""),
         ] {
             for (prefix, status, headers, body) in [
@@ -297,7 +296,7 @@ async fn verify_registry_writes(prefix: Option<&str>, collection: &'static str) 
             ProxyMutationState::Unknown
         ]
     );
-    assert!(!format!("{results:?}").contains("password-marker"));
+    assert!(!format!("{results:?}").contains(&password));
     assert_eq!(
         serde_json::to_value(&results[0]).unwrap()["registration_id"],
         "4071a5f8-fa8d-436e-a628-2f69c0ef491a"
@@ -307,7 +306,7 @@ async fn verify_registry_writes(prefix: Option<&str>, collection: &'static str) 
         .await
         .unwrap();
     assert_eq!(malformed.state, ProxyMutationState::Unknown);
-    assert!(!format!("{malformed:?}").contains("password-marker"));
+    assert!(!format!("{malformed:?}").contains(&password));
     assert_eq!(
         registry.remove("outbound", ID).await.unwrap().state,
         ProxyMutationState::Accepted
@@ -322,7 +321,7 @@ async fn verify_registry_writes(prefix: Option<&str>, collection: &'static str) 
         writes[5],
         serde_json::json!({"name":"public","url":"https://proxy.example"})
     );
-    let login = serde_json::json!({"username":"username-marker", "password":"password-marker"});
+    let login = serde_json::json!({"username":"username-marker", "password":password});
     assert!(
         writes[0]
             == serde_json::json!({
@@ -568,6 +567,46 @@ async fn managed_proxy_create_preserves_admission_and_optional_box_id() {
 }
 
 #[tokio::test]
+async fn managed_proxy_create_confirms_fractional_cpu_without_repeating_post() {
+    use crate::{BoxOptions, BoxliteRuntime, ManagedCreateAdmission};
+    macro_rules! created {
+        ($cpu:literal) => {
+            concat!(r#"{"network":{"outbound":{"mode":"enabled","proxy":"office"},"inbound":{"mode":"disabled"}},"box_id":"created-box","status":"running","created_at":"","updated_at":"","image":"alpine","#,
+                $cpu, r#""memory_mib":512}"#)
+        };
+    }
+    for (body, confirmed) in [
+        (created!(r#""cpus":0.125,"#), true),
+        (created!(r#""cpus":1,"#), false),
+        (created!(""), false),
+    ] {
+        let (url, peer) = scripted_peer(vec![(200, "", MANAGED_CAPABILITY), (201, "", body)]).await;
+        let runtime = BoxliteRuntime::rest(authenticated(&url)).unwrap();
+        let options = BoxOptions {
+            cpus: Some(0.125),
+            ..Default::default()
+        };
+        let result = runtime
+            .create_with_managed_outbound_proxy(options, None, Some("office"))
+            .await;
+        let requests = peer.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].0.starts_with("POST "));
+        let sent: serde_json::Value = serde_json::from_str(&requests[1].1).unwrap();
+        assert_eq!(sent["cpus"], 0.125);
+        if confirmed {
+            assert_eq!(result.unwrap().id().as_str(), "created-box");
+        } else {
+            let failure = result.err().expect("unconfirmed CPU allocation");
+            assert_eq!(failure.admission, ManagedCreateAdmission::Admitted);
+            assert_eq!(failure.http_status, Some(201));
+            assert_eq!(failure.box_id.unwrap().as_str(), "created-box");
+            assert!(matches!(failure.source, BoxliteError::Unsupported(_)));
+        }
+    }
+}
+
+#[tokio::test]
 async fn managed_proxy_create_returns_box_on_valid_acknowledgement() {
     use crate::{BoxOptions, BoxliteRuntime};
     let box_body = r#"{"network":{"outbound":{"mode":"enabled","proxy":"build-egress"},"inbound":{"mode":"disabled"}},"box_id":"created-box","status":"running","created_at":"","updated_at":"","image":"alpine","cpus":1,"memory_mib":512}"#;
@@ -712,6 +751,46 @@ async fn managed_proxy_udp_put_keeps_binding_out_of_rule_replacement() {
             body,
             serde_json::json!({"mode": "enabled", "allow_net": [], "udp":wire})
         );
+    }
+}
+
+#[tokio::test]
+async fn managed_proxy_put_compares_trimmed_rules_without_losing_denials() {
+    let config = crate::OutboundNetworkConfig {
+        allow_net: vec!["  example.org:443 ".into()],
+        deny_net: Some(vec![" example.org:80 ".into()]),
+        ..Default::default()
+    };
+    for (reply, accepted) in [
+        (
+            r#"{"mode":"enabled","allow_net":["example.org:443"],"deny_net":["example.org:80"],"udp":"proxy"}"#,
+            true,
+        ),
+        (
+            r#"{"mode":"enabled","allow_net":["example.org:444"],"deny_net":["example.org:80"],"udp":"proxy"}"#,
+            false,
+        ),
+        (
+            r#"{"mode":"enabled","allow_net":["example.org:443"],"deny_net":["example.org:81"],"udp":"proxy"}"#,
+            false,
+        ),
+        (
+            r#"{"mode":"enabled","allow_net":["example.org:443"],"udp":"proxy"}"#,
+            false,
+        ),
+        (
+            r#"{"mode":"enabled","allow_net":["example.org:443"],"deny_net":["example.org:80"],"udp":"blocked"}"#,
+            false,
+        ),
+    ] {
+        let (url, peer) =
+            scripted_peer(vec![(200, "", MANAGED_CAPABILITY), (200, "", reply)]).await;
+        let result = network_at(url)
+            .update_outbound_with_udp(config.clone(), crate::OutboundUdpMode::Proxy)
+            .await;
+        let requests = peer.await.unwrap();
+        assert_json_write(&requests[1].0, "PUT /v1/boxes/policy-box/network/outbound");
+        assert_eq!(result.is_ok(), accepted, "{reply}: {result:?}");
     }
 }
 

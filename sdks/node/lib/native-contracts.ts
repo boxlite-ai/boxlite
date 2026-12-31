@@ -751,7 +751,7 @@ export interface OutboundProxyHandle {
   create(
     name: string,
     url: string,
-    credential?: ProxyCredentialInput,
+    credential?: ProxyCredentialInput | null,
   ): Promise<ProxyMutation>;
   update(
     name: string,

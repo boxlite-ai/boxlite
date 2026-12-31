@@ -1444,7 +1444,14 @@ async fn managed_bridge_live_abort_inspects_the_predecessor_and_stops_only_the_i
 }
 
 #[cfg(feature = "gvproxy")]
+#[tokio::test]
+async fn managed_bridge_keeps_unmarked_port_text_across_binding_changes() {
+    managed_roundtrip(UpdateCase::Unmarked).await;
+}
+
+#[cfg(feature = "gvproxy")]
 enum UpdateCase {
+    Unmarked,
     ClearDenials,
     Rejected,
     Abort,
@@ -1454,10 +1461,29 @@ enum UpdateCase {
 async fn managed_roundtrip(case: UpdateCase) {
     use crate::net::gvproxy::managed::ManagedLaunch;
     use serde_json::{Value, json};
+    let legacy = matches!(case, UpdateCase::Unmarked);
+    let rule = if legacy {
+        "example.org:443"
+    } else {
+        "example.com"
+    };
     let fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
     let original = &fixture.box_impl;
     {
         let mut state = original.state.write();
+        if legacy {
+            original
+                .runtime
+                .box_manager
+                .save_outbound(
+                    original.id(),
+                    &OutboundNetworkConfig {
+                        allow_net: vec![rule.into()],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
         state.set_pid(Some(fixture._shim.0.id()));
         original
             .runtime
@@ -1469,7 +1495,12 @@ async fn managed_roundtrip(case: UpdateCase) {
     let backend = GvproxyBackend::from_config(&NetworkBackendConfig {
         outbound_disabled: false,
         socket_path: original.layout.net_backend_socket_path(),
-        allow_net: vec![].into(),
+        allow_net: if legacy {
+            vec![rule.to_owned()]
+        } else {
+            vec![]
+        }
+        .into(),
         secrets: vec![],
         ca_dir: original.layout.ca_dir(),
         rate_limit: Default::default(),
@@ -1487,12 +1518,20 @@ async fn managed_roundtrip(case: UpdateCase) {
     attach_test_vm(&bx, original, &backend);
     let inspect = r#"{"operation":"inspect"}"#;
     let initial: Value = serde_json::from_str(&bx.runner_proxy(inspect).await.unwrap()).unwrap();
+    if legacy {
+        assert_eq!(initial["policy"]["allow_net"], json!([rule]));
+        assert!(initial["policy"].get("deny_net").is_none());
+        assert_eq!(
+            bx.state.read().outbound_policy.as_ref().unwrap().allow_net,
+            vec![rule]
+        );
+    }
     let gate = json!({"epoch":initial["recovery_gate"]["epoch"],"generation":initial["recovery_gate"]["generation"]});
     let binding = json!({"epoch":gate["epoch"],"registration_id":"proxy"});
     let owner = json!({"runner":"runner","organization":"org","gate":gate,"attempt":"bind","binding":binding,"udp":"proxy"});
     let bind = json!({
         "operation":"apply","owner":owner,"previous":initial["attempt"],"expected":initial["policy"],
-        "policy":{"mode":"enabled","allow_net":["example.com"],"udp":"proxy"},
+        "policy":{"mode":"enabled","allow_net":[rule],"udp":"proxy"},
         "route":{"binding":binding,"scheme":"https","host":"proxy.example.org","port":443,
         "credential":{"username":"proxy-user","password":"canary-secret"},
         "doh_url":"https://dns.google/dns-query","doh_address":"8.8.8.8:443"}
@@ -1555,7 +1594,7 @@ async fn managed_roundtrip(case: UpdateCase) {
             .outbound_policy
             .unwrap()
             .allow_net,
-        vec!["example.com"]
+        vec![rule]
     );
     assert!(
         !serde_json::to_string(&store.proxy_pin(id).unwrap())
@@ -1584,7 +1623,23 @@ async fn managed_roundtrip(case: UpdateCase) {
     unbound["udp"] = Value::Null;
     unbound["attempt"] = "clear".into();
     let mut clear = json!({"operation":"apply","owner":unbound,"previous":"bind",
-        "expected":closed["policy"],"policy":{"mode":"enabled","allow_net":["example.com"]},"route":null});
+        "expected":closed["policy"],"policy":{"mode":"enabled","allow_net":[rule]},"route":null});
+    if legacy {
+        let mut replace = bind.clone();
+        replace["previous"] = "bind".into();
+        replace["expected"] = closed["policy"].clone();
+        replace["owner"]["attempt"] = "rebind".into();
+        replace["owner"]["binding"]["registration_id"] = "another".into();
+        replace["route"]["binding"] = replace["owner"]["binding"].clone();
+        let rebound: Value =
+            serde_json::from_str(&recovered.runner_proxy(&replace.to_string()).await.unwrap())
+                .unwrap();
+        assert_eq!(rebound["policy"], closed["policy"]);
+        let grant = json!({"operation":"gate", "action":"release_udp", "owner":replace["owner"],
+            "relay":{"epoch":gate["epoch"],"generation":rebound["proxy_udp"]["generation"]}});
+        recovered.runner_proxy(&grant.to_string()).await.unwrap();
+        clear["previous"] = "rebind".into();
+    }
     if matches!(case, UpdateCase::ClearDenials) {
         clear["policy"]["deny_net"] = json!([]);
     }
@@ -1619,13 +1674,43 @@ async fn managed_roundtrip(case: UpdateCase) {
     );
     assert!(recovered.runner_proxy(&release.to_string()).await.is_err());
     assert!(backend.set_outbound(&disabled()).await.is_err());
-    let settle = json!({"operation":"gate","owner":unbound,"action":"settle_unbind"});
+    let mut settle = json!({"operation":"gate","owner":unbound,"action":"settle_unbind"});
+    if legacy {
+        settle["policy"] = clear["policy"].clone();
+    }
     let settled = recovered.runner_proxy(&settle.to_string()).await.unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&settled).unwrap()["recovery_gate"]["unbind_pending"],
         false
     );
     assert_eq!(store.proxy_pin(id).unwrap(), None);
+    if legacy {
+        assert_eq!(
+            recovered.runner_proxy(&settle.to_string()).await.unwrap(),
+            settled
+        );
+        drop(_instance);
+        let saved = store
+            .load_state(id)
+            .unwrap()
+            .unwrap()
+            .outbound_policy
+            .unwrap();
+        let mut spec = backend.spec();
+        spec.allow_net = crate::net::StartupRules::saved(saved.allow_net, saved.deny_net);
+        let (_restarted, _) = GvproxyInstance::from_launch(
+            &spec,
+            Some(&ManagedLaunch {
+                recovery_gate: None,
+                route: None,
+                udp: None,
+            }),
+        )
+        .unwrap();
+        let after = backend.proxy_receipt().await.unwrap();
+        assert_eq!(after.policy.allow_net, vec![rule]);
+        assert_eq!(after.policy.deny_net, None);
+    }
 }
 
 #[cfg(feature = "gvproxy")]

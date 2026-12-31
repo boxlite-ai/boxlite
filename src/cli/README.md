@@ -396,7 +396,6 @@ When replacing a login, also supply the intended endpoint URL.
 boxlite outbound-proxy update corp --registration-id "$REGISTRATION_ID" \
   --endpoint "$ENDPOINT" --credential-stdin < replacement.json
 boxlite outbound-proxy update corp --registration-id "$REGISTRATION_ID" --clear-credential
-boxlite outbound-proxy delete corp --registration-id "$REGISTRATION_ID"
 ```
 
 Listing and inspecting endpoints require `read:proxies`. Creating, updating
@@ -410,14 +409,13 @@ a proxy-capable V2 Runner and a network initialized for live binding. Restart a
 Box created on an older Runner before its first binding.
 
 ```bash
-boxlite create --outbound-proxy corp --outbound-udp proxy alpine
-boxlite outbound-proxy bind mybox corp
+boxlite create --name mybox --outbound-proxy corp --outbound-udp proxy alpine
 boxlite outbound-proxy status mybox
-boxlite outbound-proxy unbind mybox
 ```
 
-Binding changes send only the proxy name or an explicit null. They keep the current
-rules. Rule updates keep the binding.
+For an existing unbound Box, use `boxlite outbound-proxy bind mybox corp`.
+Binding changes send only the proxy name or an explicit null and preserve the current rules.
+Rule updates keep the binding, even if the update fails.
 
 Status reads the saved name and UDP preference from Box details.
 First binding blocks external UDP by default. Use `--outbound-udp proxy` on
@@ -434,9 +432,18 @@ boxlite network outbound mybox enabled --allow-net example.org --udp proxy
 
 Use `--udp blocked` to block external datagrams or omit the flag to keep the current setting.
 
-If creation times out with a Box ID, inspect that Box before creating another.
+If creation times out or the server cannot confirm fractional CPUs, inspect
+the returned Box ID before creating another Box.
 Check the saved binding after an uncertain update. A missing acknowledgement
 does not establish that the request failed.
+
+Unbind before deleting the registration. Delete it only when no other Box
+or checkpoint needs it.
+
+```bash
+boxlite outbound-proxy unbind mybox
+boxlite outbound-proxy delete corp --registration-id "$REGISTRATION_ID"
+```
 
 ### Runtime directory mounts
 

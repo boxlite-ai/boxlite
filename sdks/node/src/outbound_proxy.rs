@@ -38,7 +38,16 @@ pub struct JsProxyUpdate {
     pub registration_id: String,
 }
 
+impl std::fmt::Debug for JsProxyUpdate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsProxyUpdate")
+            .field("clear_credential", &self.clear_credential)
+            .finish_non_exhaustive()
+    }
+}
+
 #[napi]
+#[derive(Debug)]
 pub struct JsOutboundProxyHandle {
     pub(crate) handle: OutboundProxyHandle,
 }

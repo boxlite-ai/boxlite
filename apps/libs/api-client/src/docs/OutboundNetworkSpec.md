@@ -5,6 +5,8 @@
 
 Name | Type | Description | Notes
 ------------ | ------------- | ------------- | -------------
+**proxy** | **string** | Name of the bound organization proxy | [optional] [default to undefined]
+**udp** | **string** |  | [optional] [default to undefined]
 **mode** | [**NetworkMode**](NetworkMode.md) | Whether the guest may reach out | [default to undefined]
 **allow_net** | **Array&lt;string&gt;** | Allowed destinations. An empty list still honors exclusions. | [default to undefined]
 **deny_net** | **Array&lt;string&gt;** | Denied destinations take precedence over allowed ones. | [optional] [default to undefined]
@@ -15,6 +17,8 @@ Name | Type | Description | Notes
 import { OutboundNetworkSpec } from './api';
 
 const instance: OutboundNetworkSpec = {
+    proxy,
+    udp,
     mode,
     allow_net,
     deny_net,

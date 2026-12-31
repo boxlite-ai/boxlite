@@ -426,7 +426,7 @@ impl BoxImpl {
                 route,
             } => {
                 if previous != live.attempt
-                    || expected.for_storage() != live.policy
+                    || expected != live.policy
                     || owner.gate != live.recovery_gate.id
                     || owner.binding.as_ref() != route.binding(&live)
                     || owner.udp != policy.udp
@@ -452,7 +452,7 @@ impl BoxImpl {
                     pin.as_ref(),
                     owner,
                     Some(previous),
-                    policy.ordinary().for_storage(),
+                    policy.installed_after(&live.policy).ordinary(),
                 )?;
                 let updated = match backend
                     .install_route(&live, &pending.operation().attempt, &policy, &route)
@@ -477,12 +477,15 @@ impl BoxImpl {
                 relay: None,
                 policy: Some(policy),
             } if pin.is_none() && owner.matches(&live) && policy.udp.is_none() => {
-                let policy = policy.for_storage();
                 store.verify_direct_release(id, &owner, &policy.ordinary())?;
                 if live.policy == policy {
                     return reply(&live);
                 }
                 let mut rules = policy.ordinary();
+                // A rules PUT cannot restore an unmarked historical port rule.
+                if rules.deny_net.is_none() && rules.needs_extended_storage() {
+                    return Err(conflict());
+                }
                 // The committed policy is complete, including an empty deny list.
                 rules.deny_net.get_or_insert_default();
                 rules.validate_write()?;
@@ -507,9 +510,8 @@ impl BoxImpl {
                 let installed = pin.as_ref().ok_or_else(conflict)?;
                 if installed.operation() != &owner
                     || !owner.matches(&live)
-                    || policy.is_some_and(|p| {
-                        action != GateAction::SettleUnbind || p.for_storage() != live.policy
-                    })
+                    || policy
+                        .is_some_and(|p| action != GateAction::SettleUnbind || p != live.policy)
                 {
                     return Err(conflict());
                 }

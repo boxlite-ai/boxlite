@@ -450,9 +450,25 @@ pub struct JsManagedCreateFailure {
     pub message: String,
 }
 
+impl std::fmt::Debug for JsManagedCreateFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsManagedCreateFailure")
+            .field("http_status", &self.http_status)
+            .finish_non_exhaustive()
+    }
+}
+
 #[napi]
 pub struct JsManagedCreateResult {
     result: std::result::Result<Arc<boxlite::LiteBox>, boxlite::ManagedCreateError>,
+}
+
+impl std::fmt::Debug for JsManagedCreateResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsManagedCreateResult")
+            .field("created", &self.result.is_ok())
+            .finish_non_exhaustive()
+    }
 }
 
 #[napi]
@@ -491,6 +507,44 @@ impl JsGetOrCreateResult {
     pub fn get_box(&self) -> JsBox {
         JsBox {
             handle: Arc::clone(&self.inner_handle),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outbound_proxy::{JsProxyCredentialInput, JsProxyUpdate};
+
+    #[test]
+    fn managed_proxy_debug_omits_credentials_and_error_details() {
+        let update = JsProxyUpdate {
+            url: Some("https://private.example".into()),
+            credential: Some(JsProxyCredentialInput {
+                username: "private-user".into(),
+                password: "private-login".into(),
+            }),
+            clear_credential: None,
+            registration_id: "private-id".into(),
+        };
+        let runtime =
+            BoxliteRuntime::rest(boxlite::BoxliteRestOptions::new("https://private.example"))
+                .unwrap();
+        let handle = JsOutboundProxyHandle {
+            handle: runtime.outbound_proxies().unwrap(),
+        };
+        let result = JsManagedCreateResult {
+            result: Err(boxlite::BoxliteError::Network("private-error".into()).into()),
+        };
+        let failure = result.error().unwrap();
+        assert!(failure.message.contains("private-error"));
+        for output in [
+            format!("{update:?}"),
+            format!("{handle:?}"),
+            format!("{result:?}"),
+            format!("{failure:?}"),
+        ] {
+            assert!(!output.contains("private"));
         }
     }
 }

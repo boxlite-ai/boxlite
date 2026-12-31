@@ -194,7 +194,7 @@ impl BoxStore {
             return Err(conflict());
         };
         if !operation.matches(receipt)
-            || policy.clone().for_storage() != receipt.policy.ordinary()
+            || *policy != receipt.policy.ordinary()
             || receipt
                 .proxy_udp
                 .as_ref()

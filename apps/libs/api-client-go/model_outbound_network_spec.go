@@ -21,6 +21,9 @@ var _ MappedNullable = &OutboundNetworkSpec{}
 
 // OutboundNetworkSpec struct for OutboundNetworkSpec
 type OutboundNetworkSpec struct {
+	// Name of the bound organization proxy
+	Proxy *string `json:"proxy,omitempty"`
+	Udp *string `json:"udp,omitempty"`
 	// Whether the guest may reach out
 	Mode NetworkMode `json:"mode"`
 	// Allowed destinations. An empty list still honors exclusions.
@@ -49,6 +52,70 @@ func NewOutboundNetworkSpec(mode NetworkMode, allowNet []string) *OutboundNetwor
 func NewOutboundNetworkSpecWithDefaults() *OutboundNetworkSpec {
 	this := OutboundNetworkSpec{}
 	return &this
+}
+
+// GetProxy returns the Proxy field value if set, zero value otherwise.
+func (o *OutboundNetworkSpec) GetProxy() string {
+	if o == nil || IsNil(o.Proxy) {
+		var ret string
+		return ret
+	}
+	return *o.Proxy
+}
+
+// GetProxyOk returns a tuple with the Proxy field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *OutboundNetworkSpec) GetProxyOk() (*string, bool) {
+	if o == nil || IsNil(o.Proxy) {
+		return nil, false
+	}
+	return o.Proxy, true
+}
+
+// HasProxy returns a boolean if a field has been set.
+func (o *OutboundNetworkSpec) HasProxy() bool {
+	if o != nil && !IsNil(o.Proxy) {
+		return true
+	}
+
+	return false
+}
+
+// SetProxy gets a reference to the given string and assigns it to the Proxy field.
+func (o *OutboundNetworkSpec) SetProxy(v string) {
+	o.Proxy = &v
+}
+
+// GetUdp returns the Udp field value if set, zero value otherwise.
+func (o *OutboundNetworkSpec) GetUdp() string {
+	if o == nil || IsNil(o.Udp) {
+		var ret string
+		return ret
+	}
+	return *o.Udp
+}
+
+// GetUdpOk returns a tuple with the Udp field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *OutboundNetworkSpec) GetUdpOk() (*string, bool) {
+	if o == nil || IsNil(o.Udp) {
+		return nil, false
+	}
+	return o.Udp, true
+}
+
+// HasUdp returns a boolean if a field has been set.
+func (o *OutboundNetworkSpec) HasUdp() bool {
+	if o != nil && !IsNil(o.Udp) {
+		return true
+	}
+
+	return false
+}
+
+// SetUdp gets a reference to the given string and assigns it to the Udp field.
+func (o *OutboundNetworkSpec) SetUdp(v string) {
+	o.Udp = &v
 }
 
 // GetMode returns the Mode field value
@@ -141,6 +208,12 @@ func (o OutboundNetworkSpec) MarshalJSON() ([]byte, error) {
 
 func (o OutboundNetworkSpec) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
+	if !IsNil(o.Proxy) {
+		toSerialize["proxy"] = o.Proxy
+	}
+	if !IsNil(o.Udp) {
+		toSerialize["udp"] = o.Udp
+	}
 	toSerialize["mode"] = o.Mode
 	toSerialize["allow_net"] = o.AllowNet
 	if !IsNil(o.DenyNet) {
@@ -190,6 +263,8 @@ func (o *OutboundNetworkSpec) UnmarshalJSON(data []byte) (err error) {
 	additionalProperties := make(map[string]interface{})
 
 	if err = json.Unmarshal(data, &additionalProperties); err == nil {
+		delete(additionalProperties, "proxy")
+		delete(additionalProperties, "udp")
 		delete(additionalProperties, "mode")
 		delete(additionalProperties, "allow_net")
 		delete(additionalProperties, "deny_net")
