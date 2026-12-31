@@ -64,10 +64,13 @@ impl RunnerSession {
                     batch.push(job);
                 }
             }
-            if !batch.is_empty() && self.submit(&mut batch, &cfg).await.is_err() {
+            // Capture the fetch before submit drains the batch, including rejected jobs.
+            let fetched = !batch.is_empty();
+            if fetched && self.submit(&mut batch, &cfg).await.is_err() {
                 break;
             }
-            if !self.pending.is_empty() && self.poll().await.is_err() {
+            let wait_ms = if fetched { 0 } else { 25 };
+            if !self.pending.is_empty() && self.poll(wait_ms).await.is_err() {
                 break;
             }
         }
@@ -161,10 +164,10 @@ impl RunnerSession {
         Ok(())
     }
 
-    async fn poll(&mut self) -> ResultOf<()> {
+    async fn poll(&mut self, wait_ms: u32) -> ResultOf<()> {
         let req = Request::PollRunner(PollRunnerRequest {
             runner_process_id: self.host.process.clone(),
-            wait_ms: 25,
+            wait_ms,
             position: Some(self.host.position),
             ledger_epoch: self.host.position.ledger_epoch,
             control: Some(self.host.control),

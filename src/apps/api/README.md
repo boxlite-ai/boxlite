@@ -893,8 +893,18 @@ sequenceDiagram
 
 #### From Runner acceptance to settlement
 
-- [RunnerSession](src/runner/session.rs) bounds batches by item count and
-  encoded size. A malformed item leaves queued neighbours intact. The API
+- [RunnerSession](src/runner/session.rs) fetches at most 32 submissions per
+  round and splits Submit frames by encoded size. With pending work, it sends
+  one PollRunner per round: `wait_ms=0` if this round fetched any
+  submissions, otherwise `wait_ms=25`. Fetch means taking submissions from
+  the API queue, including locally rejected items; Poll receipts and results
+  do not select the wait. For example, 33 queued items take rounds of 32 and
+  1, each followed by a zero-wait Poll while work remains pending.
+  Empty rounds with pending work allow up to 25ms of Runner waiting; without
+  pending work, the session waits for its input queue. Busy rounds can run
+  more frequently, with the same RPC count per round. An empty zero-wait
+  reply can require another Poll for the same operation.
+  A malformed item leaves queued neighbours intact. The API
   matches receipts and results by organisation, operation and attempt.
 - The [ledger](src/store/events.lua) applies only contiguous events.
   A Create OCCUPY waits for its result. A RELEASE must match the allocation's

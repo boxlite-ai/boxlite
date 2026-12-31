@@ -2,6 +2,8 @@ use super::*;
 use cp_contracts::dispatch::{AdmissionReceipt, RunnerResponse, SubmitResponse};
 use cp_rpc::{Config, Server};
 
+mod polling;
+
 async fn submit_batch(ids: &[&str], frame_bytes: usize) -> Vec<bool> {
     let cfg = Config {
         frame_bytes,
