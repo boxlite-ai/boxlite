@@ -112,9 +112,12 @@ impl BoxStore {
             )
             .optional()
         )?;
+        drop(conn);
 
         match json {
             Some(j) => {
+                #[cfg(test)]
+                tests::before_json("decode config");
                 let config: BoxConfig = serde_json::from_str(&j).map_err(|e| {
                     BoxliteError::Database(format!("Failed to deserialize config: {}", e))
                 })?;
@@ -150,9 +153,12 @@ impl BoxStore {
             )
             .optional()
         )?;
+        drop(conn);
 
         match json {
             Some(j) => {
+                #[cfg(test)]
+                tests::before_json("decode state");
                 let state: BoxState = serde_json::from_str(&j).map_err(|e| {
                     BoxliteError::Database(format!("Failed to deserialize state: {}", e))
                 })?;
@@ -167,7 +173,8 @@ impl BoxStore {
     /// Updates queryable columns and JSON while preserving runtime overrides from the row.
     /// Returns error if box doesn't exist (Podman pattern: verify RowsAffected).
     pub fn update_state(&self, box_id: &str, state: &BoxState) -> BoxliteResult<()> {
-        Self::write_state(&self.db.conn(), box_id, state, None)
+        let json = Self::state_json(state)?;
+        Self::write_state(&self.db.conn(), box_id, state, &json, None)
     }
 
     /// Caller holds lifecycle admission and has refreshed the prior epoch.
@@ -204,7 +211,14 @@ impl BoxStore {
         ))?;
         db_err!(conn.busy_timeout(std::time::Duration::ZERO))?;
         db_err!(conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;"))?;
-        Self::write_state(&conn, box_id, state, None)
+        Self::write_state(&conn, box_id, state, &Self::state_json(state)?, None)
+    }
+
+    fn state_json(state: &BoxState) -> BoxliteResult<String> {
+        #[cfg(test)]
+        tests::before_json("encode state");
+        serde_json::to_string(state)
+            .map_err(|e| BoxliteError::Database(format!("Failed to serialize state: {}", e)))
     }
 
     /// Write the lifecycle state, keeping what the row holds besides it: the
@@ -215,11 +229,9 @@ impl BoxStore {
         conn: &rusqlite::Connection,
         box_id: &str,
         state: &BoxState,
+        json: &str,
         mounts: Option<&str>,
     ) -> BoxliteResult<()> {
-        let json = serde_json::to_string(state)
-            .map_err(|e| BoxliteError::Database(format!("Failed to serialize state: {}", e)))?;
-
         let rows_affected = db_err!(conn.execute(
             "UPDATE box_state SET status = ?1, pid = ?2, \
              json = json_set( \
@@ -282,16 +294,14 @@ impl BoxStore {
         state: &BoxState,
         base_disk_id: Option<&BaseDiskID>,
     ) -> BoxliteResult<()> {
-        let mut conn = self.db.conn();
-        let tx = db_err!(conn.transaction())?;
-
-        // Serialize config
+        #[cfg(test)]
+        tests::before_json("encode config");
         let config_json = serde_json::to_string(config)
             .map_err(|e| BoxliteError::Database(format!("Failed to serialize config: {}", e)))?;
+        let state_json = Self::state_json(state)?;
 
-        // Serialize state
-        let state_json = serde_json::to_string(state)
-            .map_err(|e| BoxliteError::Database(format!("Failed to serialize state: {}", e)))?;
+        let mut conn = self.db.conn();
+        let tx = db_err!(conn.transaction())?;
 
         // Insert config (name has UNIQUE constraint, will fail on duplicate)
         db_err!(tx.execute(
@@ -894,6 +904,77 @@ mod tests {
         let db_path = dir.path().join("test.db");
         let db = Database::open(&db_path).unwrap();
         (BoxStore::new(db), dir)
+    }
+
+    type JsonHook = Box<dyn FnMut(&'static str)>;
+    thread_local! {
+        static BEFORE_JSON: std::cell::RefCell<Option<JsonHook>> = const {
+            std::cell::RefCell::new(None)
+        };
+    }
+
+    pub(super) fn before_json(step: &'static str) {
+        BEFORE_JSON.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                hook(step);
+            }
+        });
+    }
+
+    fn watch_json(db: Database) -> std::sync::mpsc::Receiver<(&'static str, bool)> {
+        let (send, receive) = std::sync::mpsc::channel();
+        BEFORE_JSON.with_borrow_mut(|hook| {
+            *hook = Some(Box::new(move |step| {
+                let db = db.clone();
+                // The caller is paused at the actual codec boundary. A second
+                // thread must be able to use the same SQLite connection now.
+                let available = std::thread::spawn(move || {
+                    db.conn.try_lock().is_some_and(|conn| {
+                        conn.query_row("SELECT 1", [], |row| row.get::<_, i32>(0))
+                            .unwrap()
+                            == 1
+                    })
+                })
+                .join()
+                .unwrap();
+                send.send((step, available)).unwrap();
+            }));
+        });
+        receive
+    }
+
+    #[test]
+    fn save_json_encoding_releases_connection_lock() {
+        let (store, _dir) = create_test_db();
+        let config = create_test_config(TEST_ID_1);
+        let state = BoxState::new();
+        let observed = watch_json(store.db.clone());
+        store.save(&config, &state).unwrap();
+        store.update_state(config.id.as_str(), &state).unwrap();
+        BEFORE_JSON.with_borrow_mut(|hook| *hook = None);
+        assert_eq!(
+            observed.into_iter().collect::<Vec<_>>(),
+            [
+                ("encode config", true),
+                ("encode state", true),
+                ("encode state", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn load_json_decoding_releases_connection_lock() {
+        let (store, _dir) = create_test_db();
+        let config = create_test_config(TEST_ID_1);
+        store.save(&config, &BoxState::new()).unwrap();
+        let observed = watch_json(store.db.clone());
+        let (loaded, _) = store.load(config.id.as_str()).unwrap().unwrap();
+        BEFORE_JSON.with_borrow_mut(|hook| *hook = None);
+        assert_eq!(loaded.id, config.id);
+        assert_eq!(
+            observed.into_iter().collect::<Vec<_>>(),
+            [("decode config", true), ("decode state", true)]
+        );
     }
 
     fn create_test_config(id: &str) -> BoxConfig {

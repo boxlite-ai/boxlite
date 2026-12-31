@@ -1,7 +1,14 @@
 use super::{Authority, Clients, gce::Pool};
 use crate::{Boxes, Limits, Overcommit, RunnerLinks, Settings, store::accounts::Accounts};
 use cp_rpc::tls::{self, MutualTls};
-use std::{io, net::SocketAddr, num::NonZeroU16, path::Path, sync::Arc, time::SystemTime};
+use std::{
+    io,
+    net::SocketAddr,
+    num::NonZeroU16,
+    path::Path,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
 
@@ -91,6 +98,17 @@ impl Config {
             cpu_bps: bps("CP_CPU_BPS")?,
             memory_bps: bps("CP_MEMORY_BPS")?,
         };
+        let defaults = Settings::default();
+        let capacity_poll_interval = match env("CP_CAPACITY_POLL_INTERVAL_MS") {
+            None => defaults.capacity_poll_interval,
+            Some(value) => value
+                .parse::<u64>()
+                .ok()
+                .filter(|ms| *ms > 0)
+                .map(Duration::from_millis)
+                .filter(|duration| tokio::time::Instant::now().checked_add(*duration).is_some())
+                .ok_or_else(|| invalid("CP_CAPACITY_POLL_INTERVAL_MS"))?,
+        };
         let caps: Vec<String> = serde_json::from_str(&required("CP_REQUIRED_CAPABILITIES")?)
             .map_err(|_| invalid("CP_REQUIRED_CAPABILITIES"))?;
         if caps.iter().any(|cap| cap.is_empty() || cap.trim() != cap) {
@@ -116,7 +134,8 @@ impl Config {
             required_capabilities: caps,
             overcommit,
             ledger_epoch,
-            ..Default::default()
+            capacity_poll_interval,
+            ..defaults
         };
         // An admitted request may need its entire HTTP budget, including
         // the time to persist and return a Runner result.

@@ -19,6 +19,12 @@ use sha2::{Digest, Sha256};
 mod exits;
 pub(crate) use exits::{Run, RunBalance};
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static RECORDED_CHECKS:
+        tokio::sync::mpsc::UnboundedSender<(tokio::time::Instant, i32)>;
+}
+
 #[derive(Clone)]
 pub(crate) struct CapacityStore {
     pub runners: RunnerStore,
@@ -250,6 +256,8 @@ impl CapacityStore {
         let prior_release = matches!(op.action, Action::Stop | Action::Delete)
             && result.outcome() == ExecutionOutcome::Succeeded
             && released.cpu_milli == 0;
+        #[cfg(test)]
+        let checked_at = tokio::time::Instant::now();
         let code: i32 = db
             .eval(
                 include_str!("terminal.lua"),
@@ -277,6 +285,8 @@ impl CapacityStore {
                 ],
             )
             .await?;
+        #[cfg(test)]
+        let _ = RECORDED_CHECKS.try_with(|checks| checks.send((checked_at, code)));
         match code {
             0 => Ok(false),
             1 => Ok(true),

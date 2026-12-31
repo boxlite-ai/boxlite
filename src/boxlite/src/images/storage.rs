@@ -52,8 +52,8 @@ impl ImageStorage {
 
     /// Save manifest to disk using digest as filename.
     ///
-    /// **Mutability**: Atomic - writes file only if it doesn't exist, safe for
-    /// concurrent access (idempotent check-then-write).
+    /// Existing files are reused. Cold writers publish complete temporary files
+    /// by rename, so concurrent readers see a complete manifest or no file.
     pub fn save_manifest(&self, manifest: &OciManifest, digest: &str) -> BoxliteResult<()> {
         let _save = boot_span!("image.save_manifest").entered();
         let manifest_path = self.manifest_path(digest);
@@ -66,7 +66,23 @@ impl ImageStorage {
         let manifest_json = serde_json::to_string_pretty(manifest)
             .map_err(|e| BoxliteError::Storage(format!("Failed to serialize manifest: {}", e)))?;
 
-        std::fs::write(&manifest_path, manifest_json).map_err(|e| {
+        let write = || -> std::io::Result<()> {
+            use std::io::Write;
+            use std::os::unix::fs::PermissionsExt;
+            let mut file = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o666))
+                .tempfile_in(self.layout.manifests_dir())?;
+            #[cfg(test)]
+            tests::before_manifest_write(&mut file);
+            file.write_all(manifest_json.as_bytes())?;
+            // Close before publishing. TempPath removes an uncommitted file on
+            // any error, including a failed rename; persist adds no fsync.
+            file.into_temp_path()
+                .persist(&manifest_path)
+                .map_err(|error| error.error)?;
+            Ok(())
+        };
+        write().map_err(|e| {
             BoxliteError::Storage(format!(
                 "Failed to write manifest to {}: {}",
                 manifest_path.display(),
@@ -732,8 +748,22 @@ impl Drop for StagedDownload {
 // ============================================================================
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    type ManifestWriteHook = Box<dyn FnOnce(&mut tempfile::NamedTempFile)>;
+    thread_local! {
+        pub(crate) static BEFORE_MANIFEST_WRITE: std::cell::RefCell<Option<ManifestWriteHook>> =
+            std::cell::RefCell::new(None);
+    }
+
+    pub(super) fn before_manifest_write(file: &mut tempfile::NamedTempFile) {
+        BEFORE_MANIFEST_WRITE.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook(file);
+            }
+        });
+    }
 
     fn tar_with_whiteout_marker() -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());
@@ -776,6 +806,194 @@ mod tests {
         assert!(images_dir.join("manifests").exists());
         assert!(images_dir.join("layers").exists());
         assert_eq!(store.images_dir(), images_dir);
+    }
+
+    #[test]
+    fn concurrent_manifest_publication_never_exposes_partial_json() {
+        use std::sync::{
+            Arc, Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = ImageStorage::new(dir.path().to_path_buf()).unwrap();
+        let manifest = OciManifest::Image(oci_client::manifest::OciImageManifest {
+            schema_version: 2,
+            annotations: Some(std::collections::BTreeMap::from([(
+                "large".into(),
+                "x".repeat(4 * 1024 * 1024),
+            )])),
+            ..Default::default()
+        });
+        let digest = "sha256:concurrent";
+        let barrier = Arc::new(Barrier::new(9));
+        let completed = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let barrier = Arc::clone(&barrier);
+                let storage = &storage;
+                let manifest = &manifest;
+                let completed = &completed;
+                scope.spawn(move || {
+                    barrier.wait();
+                    let result = storage.save_manifest(manifest, digest);
+                    completed.fetch_add(1, Ordering::Release);
+                    result.unwrap();
+                });
+            }
+            barrier.wait();
+            while completed.load(Ordering::Acquire) != 8 {
+                if storage.has_manifest(digest) {
+                    storage
+                        .load_manifest(digest)
+                        .expect("published JSON must be complete");
+                }
+                std::thread::yield_now();
+            }
+        });
+        assert_eq!(
+            serde_json::to_value(storage.load_manifest(digest).unwrap()).unwrap(),
+            serde_json::to_value(&manifest).unwrap(),
+        );
+        assert_eq!(
+            std::fs::read_dir(storage.layout.manifests_dir())
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn manifest_is_not_readable_until_writer_finishes() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = ImageStorage::new(dir.path().to_path_buf()).unwrap();
+        let ready = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        std::thread::scope(|scope| {
+            let writer_ready = Arc::clone(&ready);
+            let writer_resume = Arc::clone(&resume);
+            let storage = &storage;
+            scope.spawn(move || {
+                BEFORE_MANIFEST_WRITE.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move |_| {
+                        writer_ready.wait();
+                        writer_resume.wait();
+                    }));
+                });
+                storage
+                    .save_manifest(&OciManifest::Image(Default::default()), "sha256:paused")
+                    .unwrap();
+            });
+            ready.wait();
+            let read = storage.load_manifest("sha256:paused");
+            resume.wait();
+            let error = read.unwrap_err().to_string();
+            assert!(
+                error.contains("Manifest not found"),
+                "reader saw unpublished file: {error}"
+            );
+        });
+        storage.load_manifest("sha256:paused").unwrap();
+        assert_eq!(
+            std::fs::read_dir(storage.layout.manifests_dir())
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn failed_manifest_rename_cleans_temporary_file_and_preserves_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = ImageStorage::new(dir.path().to_path_buf()).unwrap();
+        let path = storage.manifest_path("sha256:blocked");
+        let blocked = path.clone();
+        BEFORE_MANIFEST_WRITE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |_| {
+                // Simulate a destination change after the existence check.
+                std::fs::create_dir(&blocked).unwrap();
+                std::fs::write(blocked.join("keep"), b"keep").unwrap();
+            }));
+        });
+        let error = storage
+            .save_manifest(&OciManifest::Image(Default::default()), "sha256:blocked")
+            .unwrap_err();
+        assert!(error.to_string().contains("Failed to write manifest"));
+        assert_eq!(std::fs::read(path.join("keep")).unwrap(), b"keep");
+        assert_eq!(
+            std::fs::read_dir(storage.layout.manifests_dir())
+                .unwrap()
+                .count(),
+            1,
+            "failed rename must remove the temporary file"
+        );
+    }
+
+    #[test]
+    fn failed_manifest_write_cleans_temporary_file_without_publishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = ImageStorage::new(dir.path().to_path_buf()).unwrap();
+        BEFORE_MANIFEST_WRITE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|file| {
+                // Make the production write_all fail on the actual file.
+                *file.as_file_mut() = std::fs::File::open(file.path()).unwrap();
+            }));
+        });
+        let error = storage
+            .save_manifest(
+                &OciManifest::Image(Default::default()),
+                "sha256:write-failed",
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("Failed to write manifest"));
+        assert!(!storage.has_manifest("sha256:write-failed"));
+        assert_eq!(
+            std::fs::read_dir(storage.layout.manifests_dir())
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn failed_manifest_creation_leaves_no_published_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = ImageStorage::new(dir.path().to_path_buf()).unwrap();
+        std::fs::remove_dir(storage.layout.manifests_dir()).unwrap();
+        assert!(
+            storage
+                .save_manifest(&OciManifest::Image(Default::default()), "sha256:missing")
+                .is_err()
+        );
+        assert!(!storage.has_manifest("sha256:missing"));
+    }
+
+    #[test]
+    fn manifest_hit_leaves_file_and_directory_untouched() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = ImageStorage::new(dir.path().to_path_buf()).unwrap();
+        let manifest = OciManifest::Image(Default::default());
+        let digest = "sha256:existing";
+        storage.save_manifest(&manifest, digest).unwrap();
+        let path = storage.manifest_path(digest);
+        let before = std::fs::metadata(&path).unwrap();
+        let directory = std::fs::metadata(storage.layout.manifests_dir()).unwrap();
+        storage.save_manifest(&manifest, digest).unwrap();
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(before.ino(), after.ino());
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+        assert_eq!(
+            directory.modified().unwrap(),
+            std::fs::metadata(storage.layout.manifests_dir())
+                .unwrap()
+                .modified()
+                .unwrap()
+        );
+        storage.load_manifest(digest).unwrap();
     }
 
     #[test]
