@@ -631,6 +631,93 @@ async fn full_checkpoint_import_persists_and_validates_restore_key() {
     assert_eq!(saved_state.rootfs_initialized, Some(true));
 }
 
+#[tokio::test]
+async fn trusted_network_policy_replaces_archived_bandwidth_before_validation() {
+    let (runtime, dir) = new_test_runtime();
+    let (disk, state, memory, guest_rootfs) = build_fixture_files(dir.path());
+    let mut manifest = manifest_for_files(&disk, &state, &memory, &guest_rootfs);
+    // On its own this archive is contradictory: a cap on a box without a NIC.
+    manifest.box_options.network = crate::runtime::options::NetworkSpec::Disabled;
+    manifest.box_options.advanced.network_rate_limit.tx_kbps = Some(7_000);
+    let archive_path = dir.path().join("stale-cap.boxlite");
+    build_full_archive(
+        &archive_path,
+        &manifest,
+        &disk,
+        &state,
+        &memory,
+        Some(&guest_rootfs),
+        1,
+    )
+    .unwrap();
+
+    // An ordinary import has no authority to fix it and rejects it.
+    let err = import_box_with_platform(
+        &runtime,
+        BoxArchive::new(&archive_path),
+        None,
+        TEST_PLATFORM,
+    )
+    .await
+    .err()
+    .expect("an archived cap without a network must fail a plain import");
+    assert!(matches!(err, BoxliteError::InvalidArgument(_)), "{err:?}");
+
+    // A trusted all-zero policy (the platform's answer for a box without
+    // network) clears the stale cap before validation and persists nothing.
+    let bx = import_box_inner(
+        &runtime,
+        BoxArchive::new(&archive_path),
+        None,
+        Some(crate::runtime::advanced_options::NetworkPolicy::default()),
+        Some(TEST_PLATFORM),
+    )
+    .await
+    .expect("the trusted policy overrides the archived cap");
+    let (stored, _) = runtime.box_manager.box_by_id(bx.id()).unwrap().unwrap();
+    assert_eq!(stored.network_policy, None);
+    assert!(stored.options.advanced.network_rate_limit.is_unlimited());
+
+    // A networked box gets the policy's bandwidth instead of the archived one.
+    manifest.box_options.network = crate::runtime::options::NetworkSpec::Enabled {
+        allow_net: Default::default(),
+    };
+    let archive_path = dir.path().join("org-policy.boxlite");
+    build_full_archive(
+        &archive_path,
+        &manifest,
+        &disk,
+        &state,
+        &memory,
+        Some(&guest_rootfs),
+        1,
+    )
+    .unwrap();
+    let policy = crate::runtime::advanced_options::NetworkPolicy {
+        tx_kbps: 100_000,
+        rx_kbps: 200_000,
+        tx_burst_bytes: 5_242_880,
+        max_active_connections: 1_024,
+        ..Default::default()
+    };
+    let bx = import_box_inner(
+        &runtime,
+        BoxArchive::new(&archive_path),
+        None,
+        Some(policy),
+        Some(TEST_PLATFORM),
+    )
+    .await
+    .expect("the trusted policy replaces the archived bandwidth");
+    let (stored, _) = runtime.box_manager.box_by_id(bx.id()).unwrap().unwrap();
+    assert_eq!(stored.network_policy, Some(policy));
+    assert_eq!(stored.effective_network_policy(), policy);
+    assert_eq!(
+        stored.options.advanced.network_rate_limit,
+        policy.bandwidth()
+    );
+}
+
 #[test]
 fn checkpoint_cpu_fingerprint_is_validated_before_archive_extraction() {
     const INTEL_FP: &str = "v1:x86_64:GenuineIntel:f6m106s6:3ab310024e7909bf";

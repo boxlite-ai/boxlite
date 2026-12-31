@@ -4,6 +4,7 @@
 import { Check, Column, CreateDateColumn, Entity, Index, PrimaryColumn, UpdateDateColumn } from 'typeorm'
 import { Box } from './box.entity'
 import { BoxState } from '../enums/box-state.enum'
+import type { NetworkRateLimitRequest } from '../services/per-box-limits'
 
 export type CheckpointKind = 'disk' | 'full'
 export type CheckpointState = 'creating' | 'ready' | 'failed' | 'deleting'
@@ -38,7 +39,11 @@ export type CheckpointEnvironment = Pick<
   | 'autoStop'
   | 'autoDelete'
   | 'autoResume'
-> & { outboundProxy?: CheckpointProxy }
+> & {
+  outboundProxy?: CheckpointProxy
+  /** The caller's explicit bandwidth only. Platform values are re-derived from today's policy on restore. */
+  networkRateLimitRequested?: NetworkRateLimitRequest | null
+}
 
 /** Mirrors runner/pkg/checkpoint.Artifact; immutable once an export is accepted. */
 export interface CheckpointArchive {

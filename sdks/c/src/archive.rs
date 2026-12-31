@@ -8,6 +8,7 @@ use std::os::raw::{c_char, c_void};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use boxlite::runtime::advanced_options::NetworkPolicy;
 use boxlite::{BoxArchive, BoxliteError, ExportOptions};
 use tokio::runtime::Runtime as TokioRuntime;
 
@@ -199,13 +200,15 @@ pub(crate) unsafe fn runner_key(
 
 /// # Safety
 /// Same contract as boxlite_runtime_import. The trusted Runner must also
-/// provide a readable, NUL-terminated operation key during submission.
+/// provide a readable, NUL-terminated operation key and the network policy
+/// resolved for this restore.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn boxlite_internal_runner_restore(
     runtime: *mut CBoxliteRuntime,
     path: *const c_char,
     name: *const c_char,
     key: *const c_char,
+    policy: *const crate::advanced_options::CNetworkPolicy,
     cb: CRuntimeImportCb,
     data: *mut c_void,
     error: *mut CBoxliteError,
@@ -214,7 +217,11 @@ pub unsafe extern "C" fn boxlite_internal_runner_restore(
         Ok(key) => key,
         Err(code) => return code,
     };
-    unsafe { import_box(runtime, path, name, Some(origin), cb, data, error) }
+    let policy = match unsafe { crate::advanced_options::parse_network_policy(policy, error) } {
+        Ok(policy) => policy,
+        Err(code) => return code,
+    };
+    unsafe { import_box(runtime, path, name, Some((origin, policy)), cb, data, error) }
 }
 
 /// # Safety
@@ -237,7 +244,7 @@ unsafe fn import_box(
     runtime: *mut RuntimeHandle,
     archive_path: *const c_char,
     name_or_null: *const c_char,
-    restore_key: Option<String>,
+    runner: Option<(String, NetworkPolicy)>,
     cb: CRuntimeImportCb,
     user_data: *mut c_void,
     out_error: *mut FFIError,
@@ -280,11 +287,24 @@ unsafe fn import_box(
             let _runtime_drop_guard = TokioRuntimeDropGuard::new(task_tokio_rt);
             // Local runtimes intentionally trust caller-managed archives. A
             // REST server applies its own untrusted-upload policy server-side.
-            let archive = match restore_key {
-                Some(key) => BoxArchive::for_runner_restore(archive_path, key),
-                None => BoxArchive::new(archive_path),
-            };
-            let result = runtime.import_box(archive, name).await.map(|handle| {
+            let result = match runner {
+                // The platform policy is the only source of host-protection limits.
+                Some((key, policy)) => {
+                    runtime
+                        .import_for_runner(
+                            BoxArchive::for_runner_restore(archive_path, key),
+                            name,
+                            policy,
+                        )
+                        .await
+                }
+                None => {
+                    runtime
+                        .import_box(BoxArchive::new(archive_path), name)
+                        .await
+                }
+            }
+            .map(|handle| {
                 let box_id = handle.id().clone();
                 OwnedFfiPtr::new(Box::new(BoxHandle {
                     handle: Arc::new(handle),
@@ -708,10 +728,27 @@ mod tests {
             boxlite::BoxOptions::default().into(),
             Some("public".into()),
             "return/public/1/restore".into(),
+            NetworkPolicy::default(),
         ));
         assert!(
             matches!(result, Err(BoxliteError::Unsupported(message)) if message.contains("local runtime"))
         );
+    }
+
+    #[test]
+    fn runner_get_or_create_rejects_missing_policy_before_dispatch() {
+        let mut error = FFIError::default();
+        let code = unsafe {
+            crate::box_handle::boxlite_internal_runner_get_or_create(
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+                &mut error,
+            )
+        };
+        assert_invalid_argument(code, &mut error, "network policy");
     }
 
     #[test]
@@ -722,6 +759,7 @@ mod tests {
                 ptr::null_mut(),
                 ptr::null_mut(),
                 c"".as_ptr(),
+                ptr::null(),
                 None,
                 ptr::null_mut(),
                 &mut error,
@@ -740,6 +778,7 @@ mod tests {
                 c"archive.boxlite".as_ptr(),
                 c"candidate".as_ptr(),
                 c"".as_ptr(),
+                ptr::null(),
                 Some(noop_import_cb),
                 ptr::null_mut(),
                 &mut error,

@@ -21,6 +21,7 @@ import {
 import { JobService } from '../services/job.service'
 import { JobAccessGuard } from '../guards/job-access.guard'
 import { claimableOutbound, hasExtendedOutbound } from '../utils/extended-outbound'
+import { claimableNetworkRateLimit } from '../utils/network-rate-limit.util'
 import { migrationJobs, MIGRATION_CAPABILITY } from '../utils/runner-migration'
 
 function declaredRunnerCapabilities(value: string): string[] {
@@ -207,6 +208,7 @@ export class JobController {
       !job ||
       (declared && migrationJobs.has(job.type) && !declared.includes(MIGRATION_CAPABILITY)) ||
       !claimableOutbound(job, declared ?? []) ||
+      !claimableNetworkRateLimit(job, declared ?? []) ||
       (hasExtendedOutbound(job) && !(await this.jobService.ownsStartup(job)))
     ) {
       throw new NotFoundException(`Job ${jobId} not found`)

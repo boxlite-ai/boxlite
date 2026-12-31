@@ -235,6 +235,7 @@ fn make_box_impl(
             id: ContainerID::new(),
         },
         options,
+        network_policy: None,
         engine_kind: crate::vmm::VmmKind::Libkrun,
         box_home: temp.path().join("box"),
     };

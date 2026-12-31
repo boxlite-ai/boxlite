@@ -21,6 +21,7 @@ import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxClass } from '../enums/box-class.enum'
 import { BoxSecret, BoxVolume } from '../dto/box.dto'
+import type { BoxNetworkRateLimit } from '../services/per-box-limits'
 import { nanoid } from 'nanoid'
 import { BoxLastActivity } from './box-last-activity.entity'
 import { BOX_ID_LENGTH, BOX_ID_REGEX, generateBoxId } from '../utils/box-id.util'
@@ -207,6 +208,11 @@ export class Box {
 
   @Column({ type: 'boolean', default: false })
   outboundProxyUdp = false
+
+  // The bandwidth the caller explicitly asked for and the policy the Runner
+  // enforces. Null when outbound is disabled: a Box without a NIC is not shaped.
+  @Column({ type: 'jsonb', nullable: true })
+  networkRateLimit?: BoxNetworkRateLimit | null
 
   @Column('jsonb', { nullable: true })
   labels: { [key: string]: string }

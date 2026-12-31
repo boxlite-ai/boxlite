@@ -1008,12 +1008,35 @@ impl RuntimeImpl {
         archive: BoxArchive,
         name: Option<String>,
     ) -> BoxliteResult<LiteBox> {
+        self.import_box_inner(archive, name, None).await
+    }
+
+    /// Import under a trusted platform network policy. The policy replaces
+    /// whatever bandwidth the archive carried before anything is validated, so
+    /// an archived value can neither keep a stale cap nor fail the import.
+    #[cfg(feature = "runner-internal")]
+    pub(crate) async fn import_for_runner(
+        self: &Arc<Self>,
+        archive: BoxArchive,
+        name: Option<String>,
+        network_policy: crate::runtime::advanced_options::NetworkPolicy,
+    ) -> BoxliteResult<LiteBox> {
+        self.import_box_inner(archive, name, Some(network_policy))
+            .await
+    }
+
+    async fn import_box_inner(
+        self: &Arc<Self>,
+        archive: BoxArchive,
+        name: Option<String>,
+        network_policy: Option<crate::runtime::advanced_options::NetworkPolicy>,
+    ) -> BoxliteResult<LiteBox> {
         if self.shutdown_token.is_cancelled() {
             return Err(BoxliteError::Stopped(
                 "Cannot import box: runtime has been shut down".into(),
             ));
         }
-        super::import::import_box(self, archive, name).await
+        super::import::import_box(self, archive, name, network_policy).await
     }
 
     /// Create an unnamed local box and return its internal `BoxImpl` handle.
@@ -1029,7 +1052,7 @@ impl RuntimeImpl {
         options: BoxOptions,
     ) -> BoxliteResult<SharedBoxImpl> {
         let (box_impl, _created) = self
-            .create_box_impl_inner(options, None, false, None, |_| std::future::ready(()))
+            .create_box_impl_inner(options, None, None, false, None, |_| std::future::ready(()))
             .await?;
         Ok(box_impl)
     }
@@ -1052,7 +1075,14 @@ impl RuntimeImpl {
         Fut: std::future::Future<Output = ()>,
     {
         let (box_impl, created) = self
-            .create_box_impl_inner(options, name, reuse_existing, restore_key, post_persist)
+            .create_box_impl_inner(
+                options,
+                None,
+                name,
+                reuse_existing,
+                restore_key,
+                post_persist,
+            )
             .await?;
         Ok((litebox_from_impl(box_impl)?, created))
     }
@@ -1060,6 +1090,7 @@ impl RuntimeImpl {
     async fn create_box_impl_inner<F, Fut>(
         self: &Arc<Self>,
         options: BoxOptions,
+        network_policy: Option<crate::runtime::advanced_options::NetworkPolicy>,
         name: Option<String>,
         reuse_existing: bool,
         restore_key: Option<String>,
@@ -1113,7 +1144,8 @@ impl RuntimeImpl {
             options.validate_secrets()?;
 
             // Initialize box variables with defaults
-            let (mut config, mut state) = self.init_box_variables(&options, name.clone());
+            let (mut config, mut state) =
+                self.init_box_variables(&options, network_policy, name.clone());
 
             let mut persist_epoch = self.sync_state.read().unwrap().removal_epoch;
 
@@ -1276,6 +1308,19 @@ impl RuntimeImpl {
             .advanced
             .effective_capabilities()
             .check_compatibility(&actual.options.advanced.effective_capabilities(), box_name)?;
+
+        // Bandwidth is the only shaping a user requests, so it is the only
+        // shaping reuse compares. A platform policy already wrote its effective
+        // bandwidth here at creation.
+        if requested.advanced.network_rate_limit.normalized()
+            != actual.options.advanced.network_rate_limit.normalized()
+        {
+            return Err(BoxliteError::Unsupported(format!(
+                "box '{box_name}' has network_rate_limit={:?} and cannot satisfy a request for network_rate_limit={:?}; use a different name or recreate the box",
+                actual.options.advanced.network_rate_limit.normalized(),
+                requested.advanced.network_rate_limit.normalized()
+            )));
+        }
 
         Ok(())
     }
@@ -2632,6 +2677,7 @@ impl RuntimeImpl {
     fn init_box_variables(
         &self,
         options: &BoxOptions,
+        network_policy: Option<crate::runtime::advanced_options::NetworkPolicy>,
         name: Option<String>,
     ) -> (BoxConfig, BoxState) {
         use crate::litebox::config::ContainerRuntimeConfig;
@@ -2663,6 +2709,7 @@ impl RuntimeImpl {
             created_at: now,
             container,
             options: stored,
+            network_policy,
             engine_kind: options.advanced.vmm.unwrap_or_default(),
             box_home,
         };
@@ -2691,7 +2738,7 @@ impl RuntimeImpl {
         staging_dir: std::path::PathBuf,
         name: Option<String>,
         options: BoxOptions,
-        restore_key: Option<String>,
+        network_policy: Option<crate::runtime::advanced_options::NetworkPolicy>,
         resolved_image: Option<crate::images::ResolvedImage>,
         clone_dependency: Option<CloneDependency>,
     ) -> BoxliteResult<LiteBox> {
@@ -2699,7 +2746,8 @@ impl RuntimeImpl {
             staging_dir,
             name,
             options,
-            restore_key,
+            network_policy,
+            None,
             resolved_image,
             clone_dependency,
             None,
@@ -2715,6 +2763,7 @@ impl RuntimeImpl {
         staging_dir: std::path::PathBuf,
         name: Option<String>,
         options: BoxOptions,
+        network_policy: Option<crate::runtime::advanced_options::NetworkPolicy>,
         restore_key: Option<String>,
         resolved_image: Option<crate::images::ResolvedImage>,
         clone_dependency: Option<CloneDependency>,
@@ -2748,6 +2797,7 @@ impl RuntimeImpl {
             created_at: now,
             container: ContainerRuntimeConfig { id: container_id },
             options,
+            network_policy,
             engine_kind,
             box_home,
         };
@@ -3834,15 +3884,63 @@ impl super::backend::RuntimeBackend for LocalRuntime {
         options: crate::CreateBoxOptions,
         name: Option<String>,
         key: String,
+        network_policy: crate::runtime::advanced_options::NetworkPolicy,
     ) -> BoxliteResult<LiteBox> {
         self.0.ensure_app_snapshots_prepared().await;
-        let options =
-            sanitize_local_options(&self.0.experimental_features, options.try_into()?).await?;
-        let (bx, _) = self
+        let mut options: BoxOptions = options.try_into()?;
+        network_policy.apply_to(&mut options)?;
+        let options = sanitize_local_options(&self.0.experimental_features, options).await?;
+        let (box_impl, _) = self
             .0
-            .create_inner(options, name, false, Some(key), |_| std::future::ready(()))
+            .create_box_impl_inner(
+                options,
+                network_policy.persisted(),
+                name,
+                false,
+                Some(key),
+                |_| std::future::ready(()),
+            )
             .await?;
-        Ok(bx)
+        Ok(litebox_from_impl(box_impl)?)
+    }
+
+    #[cfg(feature = "runner-internal")]
+    async fn import_for_runner(
+        &self,
+        archive: BoxArchive,
+        name: Option<String>,
+        network_policy: crate::runtime::advanced_options::NetworkPolicy,
+    ) -> BoxliteResult<LiteBox> {
+        self.0
+            .import_for_runner(archive, name, network_policy)
+            .await
+    }
+
+    #[cfg(feature = "runner-internal")]
+    async fn get_or_create_for_runner(
+        &self,
+        options: crate::CreateBoxOptions,
+        name: Option<String>,
+        network_policy: crate::runtime::advanced_options::NetworkPolicy,
+    ) -> BoxliteResult<(LiteBox, bool)> {
+        self.0.ensure_app_snapshots_prepared().await;
+        let mut options: BoxOptions = options.try_into()?;
+        network_policy.apply_to(&mut options)?;
+        let options = sanitize_local_options(&self.0.experimental_features, options).await?;
+        // Adoption below ignores the policy: a stored box keeps what it was
+        // created with, and only a box created here persists the policy.
+        let (box_impl, created) = self
+            .0
+            .create_box_impl_inner(
+                options,
+                network_policy.persisted(),
+                name,
+                true,
+                None,
+                |_| std::future::ready(()),
+            )
+            .await?;
+        Ok((litebox_from_impl(box_impl)?, created))
     }
 
     async fn get_or_create(
@@ -4208,6 +4306,7 @@ mod tests {
                 id: ContainerID::parse(&"a".repeat(ContainerID::FULL_LENGTH)).unwrap(),
             },
             options: BoxOptions::default(),
+            network_policy: None,
             engine_kind: Default::default(),
         };
         runtime
@@ -4607,6 +4706,7 @@ mod tests {
         let volume = local.create_volume(WORKSPACE).await.unwrap();
         let box_id = BoxIDMint::mint();
         let config = BoxConfig {
+            network_policy: None,
             id: box_id.clone(),
             name: None,
             created_at: Utc::now(),
@@ -4775,6 +4875,7 @@ mod tests {
     /// Create a minimal BoxConfig for testing.
     fn test_box_config(detach: bool) -> BoxConfig {
         BoxConfig {
+            network_policy: None,
             id: BoxIDMint::mint(),
             name: None,
             created_at: Utc::now(),
@@ -4838,6 +4939,7 @@ mod tests {
         let id = BoxIDMint::mint();
         let box_home = runtime.layout.boxes_dir().join(id.as_str());
         BoxConfig {
+            network_policy: None,
             id,
             name: None,
             created_at: Utc::now(),
@@ -6565,3 +6667,7 @@ mod force_remove_exec_wait_tests;
 #[cfg(test)]
 #[path = "tests/recovery_checkpoint.rs"]
 mod recovery_checkpoint_tests;
+
+#[cfg(test)]
+#[path = "tests/network_policy.rs"]
+mod network_policy_tests;

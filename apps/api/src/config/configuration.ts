@@ -11,6 +11,16 @@ import { checkpointConfig } from './checkpoint-config'
 import { customDomainConfig } from './custom-domain-config'
 import { secretServerConfig } from './secret-server-config'
 import { cloudAppConfig } from './cloud-app-config'
+import {
+  DEFAULT_MAX_NET_ACTIVE_CONNECTIONS_PER_BOX,
+  DEFAULT_MAX_NET_BURST_BYTES_PER_BOX,
+  DEFAULT_MAX_NET_CPS_BURST_PER_BOX,
+  DEFAULT_MAX_NET_NEW_CPS_PER_BOX,
+  DEFAULT_MAX_NET_RX_KBPS_PER_BOX,
+  DEFAULT_MAX_NET_RX_PPS_PER_BOX,
+  DEFAULT_MAX_NET_TX_KBPS_PER_BOX,
+  DEFAULT_MAX_NET_TX_PPS_PER_BOX,
+} from '../box/services/per-box-limits'
 
 /**
  * A whole number at least 1, or a hard failure.
@@ -285,6 +295,48 @@ export function usageExportConfig(env: NodeJS.ProcessEnv = process.env) {
     throw new Error('USAGE_EXPORT_URL must not carry credentials')
   }
   return { ...settings, url }
+}
+
+/**
+ * The network policy of one Box when Commerce is not connected, and the value
+ * behind every field a Commerce plan leaves out. Bandwidth, PPS, connection
+ * and CPS ceilings accept 0 for "unlimited"; the two burst allowances are
+ * always configured, because one is granted wherever a direction is shaped.
+ * Phase 2 protection stays off until a deployment turns it on.
+ *
+ * Exported so its rules can be tested directly rather than through an import
+ * whose side effect is reading the process environment.
+ */
+export function boxLimitsConfig(env: NodeJS.ProcessEnv = process.env) {
+  return {
+    maxNetTxKbpsPerBox:
+      optionalCount(env.BOX_DEFAULT_MAX_NET_TX_KBPS, 'BOX_DEFAULT_MAX_NET_TX_KBPS', 0) ??
+      DEFAULT_MAX_NET_TX_KBPS_PER_BOX,
+    maxNetRxKbpsPerBox:
+      optionalCount(env.BOX_DEFAULT_MAX_NET_RX_KBPS, 'BOX_DEFAULT_MAX_NET_RX_KBPS', 0) ??
+      DEFAULT_MAX_NET_RX_KBPS_PER_BOX,
+    maxNetBurstBytesPerBox: requiredCount(
+      env.BOX_DEFAULT_MAX_NET_BURST_BYTES,
+      DEFAULT_MAX_NET_BURST_BYTES_PER_BOX,
+      'BOX_DEFAULT_MAX_NET_BURST_BYTES',
+    ),
+    maxNetTxPpsPerBox:
+      optionalCount(env.BOX_DEFAULT_MAX_NET_TX_PPS, 'BOX_DEFAULT_MAX_NET_TX_PPS', 0) ?? DEFAULT_MAX_NET_TX_PPS_PER_BOX,
+    maxNetRxPpsPerBox:
+      optionalCount(env.BOX_DEFAULT_MAX_NET_RX_PPS, 'BOX_DEFAULT_MAX_NET_RX_PPS', 0) ?? DEFAULT_MAX_NET_RX_PPS_PER_BOX,
+    maxNetActiveConnectionsPerBox:
+      optionalCount(env.BOX_DEFAULT_MAX_NET_ACTIVE_CONNECTIONS, 'BOX_DEFAULT_MAX_NET_ACTIVE_CONNECTIONS', 0) ??
+      DEFAULT_MAX_NET_ACTIVE_CONNECTIONS_PER_BOX,
+    maxNetNewCpsPerBox:
+      optionalCount(env.BOX_DEFAULT_MAX_NET_NEW_CPS, 'BOX_DEFAULT_MAX_NET_NEW_CPS', 0) ??
+      DEFAULT_MAX_NET_NEW_CPS_PER_BOX,
+    maxNetCpsBurstPerBox: requiredCount(
+      env.BOX_DEFAULT_MAX_NET_CPS_BURST,
+      DEFAULT_MAX_NET_CPS_BURST_PER_BOX,
+      'BOX_DEFAULT_MAX_NET_CPS_BURST',
+    ),
+    networkPhase2Enabled: env.BOX_NETWORK_PHASE2_ENABLED === 'true',
+  }
 }
 
 /**
@@ -880,6 +932,7 @@ const configuration = {
     accessToken: process.env.HUBSPOT_ACCESS_TOKEN,
   },
   billingApiUrl: billingApiUrlConfig(),
+  boxLimits: boxLimitsConfig(),
   analyticsApiUrl: process.env.ANALYTICS_API_URL,
   usageExport: usageExportConfig(),
   secretServer: secretServerConfig(),

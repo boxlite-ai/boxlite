@@ -18,6 +18,7 @@ fn startup_fixture() -> (tempfile::TempDir, BoxBuilder) {
     .unwrap();
     let id = BoxIDMint::mint();
     let config = BoxConfig {
+        network_policy: None,
         id: id.clone(),
         name: None,
         created_at: chrono::Utc::now(),
@@ -139,6 +140,7 @@ fn build_outbound_control_error_awaits_failed_persistence_before_returning_even_
         .unwrap();
         let id = BoxIDMint::mint();
         let config = BoxConfig {
+            network_policy: None,
             id: id.clone(),
             name: None,
             created_at: chrono::Utc::now(),
@@ -366,6 +368,7 @@ async fn non_cancelled_build_does_not_block_shutdown() {
     .unwrap();
     let id = BoxIDMint::mint();
     let config = BoxConfig {
+        network_policy: None,
         id: id.clone(),
         name: None,
         created_at: chrono::Utc::now(),

@@ -10,7 +10,7 @@ use boxlite::experimental::custom_kernel::KernelOptions;
 use std::os::raw::{c_char, c_int};
 
 use boxlite::runtime::advanced_options::{
-    AdvancedBoxOptions, ContainerCapabilities, SecurityOptions,
+    AdvancedBoxOptions, ContainerCapabilities, NetworkPolicy, SecurityOptions,
 };
 
 use crate::error::{BoxliteErrorCode, FFIError, null_pointer_error, write_error};
@@ -287,4 +287,53 @@ fn parse_capability_array(
         }
     }
     Ok(values)
+}
+
+/// Platform network policy for Runner-internal create and restore.
+///
+/// Excluded from the public header: only the Runner bridge declares it. Every
+/// field is `0` = unset; see `boxlite::runtime::advanced_options::NetworkPolicy`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CNetworkPolicy {
+    pub tx_kbps: u64,
+    pub rx_kbps: u64,
+    pub tx_burst_bytes: u64,
+    pub rx_burst_bytes: u64,
+    pub tx_pps: u64,
+    pub rx_pps: u64,
+    pub max_active_connections: u64,
+    pub max_new_cps: u64,
+    pub cps_burst: u64,
+}
+
+/// Read and validate the policy a trusted Runner must hand every managed task.
+/// A missing pointer or an invalid value fails before anything is dispatched.
+pub(crate) unsafe fn parse_network_policy(
+    policy: *const CNetworkPolicy,
+    out_error: *mut FFIError,
+) -> Result<NetworkPolicy, BoxliteErrorCode> {
+    let Some(policy) = (unsafe { policy.as_ref() }) else {
+        unsafe { write_error(out_error, null_pointer_error("network policy")) };
+        return Err(BoxliteErrorCode::InvalidArgument);
+    };
+    let policy = NetworkPolicy {
+        tx_kbps: policy.tx_kbps,
+        rx_kbps: policy.rx_kbps,
+        tx_burst_bytes: policy.tx_burst_bytes,
+        rx_burst_bytes: policy.rx_burst_bytes,
+        tx_pps: policy.tx_pps,
+        rx_pps: policy.rx_pps,
+        max_active_connections: policy.max_active_connections,
+        max_new_cps: policy.max_new_cps,
+        cps_burst: policy.cps_burst,
+    };
+    match policy.validate() {
+        Ok(()) => Ok(policy),
+        Err(error) => {
+            let code = crate::error::error_to_code(&error);
+            unsafe { write_error(out_error, error) };
+            Err(code)
+        }
+    }
 }

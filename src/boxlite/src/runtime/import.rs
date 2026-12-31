@@ -13,7 +13,7 @@ use crate::litebox::archive::{
     FullCheckpointManifest, GUEST_ROOTFS_FILENAME, MEMORY_FILENAME, MemoryCheckpointMetadata,
     STATE_FILENAME, extract_with_manifest_precheck, move_file, sha256_file, sparse_sha256_file,
 };
-use crate::runtime::advanced_options::SecurityOptions;
+use crate::runtime::advanced_options::{NetworkPolicy, SecurityOptions};
 use crate::runtime::layout::BoxFilesystemLayout;
 use crate::runtime::options::{
     ArchiveImportPolicy, BoxArchive, BoxOptions, NetworkMode, OutboundNetworkConfig, RootfsSpec,
@@ -38,8 +38,9 @@ pub(crate) async fn import_box(
     runtime: &Arc<RuntimeImpl>,
     archive: BoxArchive,
     name: Option<String>,
+    network_policy: Option<NetworkPolicy>,
 ) -> BoxliteResult<LiteBox> {
-    import_box_inner(runtime, archive, name, None).await
+    import_box_inner(runtime, archive, name, network_policy, None).await
 }
 
 #[cfg(test)]
@@ -49,13 +50,14 @@ pub(crate) async fn import_box_with_platform(
     name: Option<String>,
     platform: &str,
 ) -> BoxliteResult<LiteBox> {
-    import_box_inner(runtime, archive, name, Some(platform)).await
+    import_box_inner(runtime, archive, name, None, Some(platform)).await
 }
 
 async fn import_box_inner(
     runtime: &Arc<RuntimeImpl>,
     archive: BoxArchive,
     name: Option<String>,
+    network_policy: Option<NetworkPolicy>,
     platform_override: Option<&str>,
 ) -> BoxliteResult<LiteBox> {
     let t0 = std::time::Instant::now();
@@ -73,7 +75,7 @@ async fn import_box_inner(
 
     // Phase 1: Extract and validate archive (blocking I/O).
     let layout = runtime.layout.clone();
-    let (manifest, temp_dir) = tokio::task::spawn_blocking(move || {
+    let (mut manifest, temp_dir) = tokio::task::spawn_blocking(move || {
         extract_and_validate_with_policy(
             &archive_path,
             &layout,
@@ -84,6 +86,13 @@ async fn import_box_inner(
     })
     .await
     .map_err(|e| BoxliteError::Internal(format!("Import extraction task panicked: {}", e)))??;
+
+    // A trusted policy overrides the archived bandwidth before anything
+    // validates it: the archive never decides the effective cap.
+    if let Some(policy) = network_policy {
+        override_network_policy(&mut manifest, policy)?;
+    }
+    let network_policy = network_policy.and_then(NetworkPolicy::persisted);
 
     let options = options_from_manifest(&manifest, import_policy)?;
 
@@ -136,28 +145,24 @@ async fn import_box_inner(
     .await
     .map_err(|e| BoxliteError::Internal(format!("Import install task panicked: {}", e)))??;
 
-    let litebox = if let Some((container_id, outbound_policy, has_guest_rootfs)) = memory_checkpoint
-    {
-        runtime
-            .provision_box_with_restore(
-                staging_dir,
-                name,
-                options,
-                restore_key,
-                None,
-                None,
-                Some(container_id),
-                outbound_policy,
-                Some(has_guest_rootfs),
-            )
-            .await?
-    } else {
-        runtime
-            // An archive carries the box's options but not what its image resolved
-            // to, so an imported box has no record until one is rebuilt.
-            .provision_box(staging_dir, name, options, restore_key, None, None)
-            .await?
-    };
+    let (container_id, outbound_policy, guest_rootfs) = memory_checkpoint
+        .map(|(id, outbound, rootfs)| (Some(id), outbound, Some(rootfs)))
+        .unwrap_or_default();
+    // Archives carry neither a resolved image nor a dependency on the source disk.
+    let litebox = runtime
+        .provision_box_with_restore(
+            staging_dir,
+            name,
+            options,
+            network_policy,
+            restore_key,
+            None,
+            None,
+            container_id,
+            outbound_policy,
+            guest_rootfs,
+        )
+        .await?;
     drop(staging_temp);
 
     tracing::info!(
@@ -168,6 +173,23 @@ async fn import_box_inner(
     );
 
     Ok(litebox)
+}
+
+/// Replace the bandwidth an archive carried with the trusted policy's, and
+/// validate the remaining platform knobs. A disk archive without
+/// `box_options` starts from defaults, as it would have anyway.
+fn override_network_policy(
+    manifest: &mut ImportedManifest,
+    policy: NetworkPolicy,
+) -> BoxliteResult<()> {
+    let options = match manifest {
+        ImportedManifest::Disk(disk) => disk.box_options.get_or_insert_with(|| BoxOptions {
+            rootfs: RootfsSpec::Image(disk.image.clone()),
+            ..Default::default()
+        }),
+        ImportedManifest::Full(full) => &mut full.box_options,
+    };
+    policy.apply_to(options)
 }
 
 fn parse_import_manifest(
@@ -1278,7 +1300,7 @@ mod required_import_safety_tests {
                 } else {
                     BoxArchive::new(&path)
                 };
-                let result = import_box(&runtime, archive, None).await;
+                let result = import_box(&runtime, archive, None, None).await;
                 if extra.contains("X-Key") {
                     let imported = result.expect("valid headers must remain importable");
                     let (config, _) = runtime
@@ -1364,7 +1386,7 @@ mod required_import_safety_tests {
         )
         .unwrap();
 
-        let error = import_box(&runtime, BoxArchive::new(&path), None)
+        let error = import_box(&runtime, BoxArchive::new(&path), None, None)
             .await
             .err()
             .expect("an archive must not acquire a missing canonical volume");

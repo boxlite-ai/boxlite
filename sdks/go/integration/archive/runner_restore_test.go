@@ -22,31 +22,42 @@ func TestCheckpointNativeRunnerOwnership(t *testing.T) {
 	image := "example.invalid/app@sha256:" + strings.Repeat("a", 64)
 	source := checkpointSourceFixture(t, image)
 	const key = "target/1/operation"
+	unlimited := boxlite.RunnerNetworkPolicy{}
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err := rt.RunnerCreate(cancelled, image, key, boxlite.WithName("replacement")); !errors.Is(err, context.Canceled) {
+	if _, err := rt.RunnerCreate(cancelled, image, key, unlimited, boxlite.WithName("replacement")); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled replacement returned %v", err)
 	}
-	if _, err := rt.RunnerCreate(ctx, "", key); err == nil {
+	if _, err := rt.RunnerCreate(ctx, "", key, unlimited); err == nil {
 		t.Fatal("replacement accepted a missing image")
 	}
+	isInvalid := func(err error) bool {
+		var sdkError *boxlite.Error
+		return errors.As(err, &sdkError) && sdkError.Code == boxlite.ErrInvalidArgument
+	}
+	if _, err := rt.RunnerCreate(ctx, image, key, boxlite.RunnerNetworkPolicy{TxBurstBytes: 1}); !isInvalid(err) {
+		t.Errorf("burst without bandwidth returned %v, want invalid argument", err)
+	}
+	if _, err := rt.RunnerRestore(ctx, source.Path, "invalid", key, boxlite.RunnerNetworkPolicy{CpsBurst: 1}); !isInvalid(err) {
+		t.Errorf("CPS burst without rate returned %v, want invalid argument", err)
+	}
 	for _, invalid := range []string{"", key + "\x00suffix"} {
-		if _, err := rt.RunnerCreate(ctx, image, invalid); err == nil {
+		if _, err := rt.RunnerCreate(ctx, image, invalid, unlimited); err == nil {
 			t.Errorf("create accepted invalid key %q", invalid)
 		}
-		if _, err := rt.RunnerRestore(ctx, source.Path, "invalid", invalid); err == nil {
+		if _, err := rt.RunnerRestore(ctx, source.Path, "invalid", invalid, unlimited); err == nil {
 			t.Errorf("restore accepted invalid key %q", invalid)
 		}
 	}
-	created, err := rt.RunnerCreate(ctx, image, "return/"+key, boxlite.WithName("replacement"))
+	created, err := rt.RunnerCreate(ctx, image, "return/"+key, unlimited, boxlite.WithName("replacement"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer created.Close()
-	if _, err := rt.RunnerCreate(ctx, image, key, boxlite.WithName("replacement")); err == nil {
+	if _, err := rt.RunnerCreate(ctx, image, key, unlimited, boxlite.WithName("replacement")); err == nil {
 		t.Fatal("replacement adopted a Box with the same name")
 	}
-	restored, err := rt.RunnerRestore(ctx, source.Path, "candidate", key)
+	restored, err := rt.RunnerRestore(ctx, source.Path, "candidate", key, unlimited)
 	if err != nil {
 		t.Fatal(err)
 	}

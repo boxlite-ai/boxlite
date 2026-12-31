@@ -331,6 +331,7 @@ async fn legacy_detached_boot_overlapping_shutdown_runs_default_command_once_and
     .expect("create runtime");
     let id = BoxIDMint::mint();
     let config = BoxConfig {
+        network_policy: None,
         id: id.clone(),
         name: None,
         created_at: Utc::now(),
@@ -622,6 +623,7 @@ async fn failed_box_retry_reuses_rootfs_and_pinned_provenance_only_when_disk_exi
     // Case 1: Failed box WITH an existing rootfs disk reuses disk and pinned provenance.
     let with_disk_id = BoxIDMint::mint();
     let with_disk_config = BoxConfig {
+        network_policy: None,
         id: with_disk_id.clone(),
         name: None,
         created_at: Utc::now(),
@@ -692,6 +694,7 @@ async fn failed_box_retry_reuses_rootfs_and_pinned_provenance_only_when_disk_exi
     // Case 2: Failed box WITHOUT a rootfs disk takes the fresh-build path.
     let no_disk_id = BoxIDMint::mint();
     let no_disk_config = BoxConfig {
+        network_policy: None,
         id: no_disk_id.clone(),
         name: None,
         created_at: Utc::now(),
@@ -819,6 +822,7 @@ async fn initial_start_failure_after_disk_creation_preserves_resolved_image_and_
 
     let id = BoxIDMint::mint();
     let config = BoxConfig {
+        network_policy: None,
         id: id.clone(),
         name: None,
         created_at: Utc::now(),

@@ -411,9 +411,47 @@ impl BoxliteRuntime {
         options: CreateBoxOptions,
         name: Option<String>,
         key: String,
+        network_policy: crate::runtime::advanced_options::NetworkPolicy,
     ) -> BoxliteResult<LiteBox> {
         options.sanitize_create()?;
-        self.backend.create_for_runner(options, name, key).await
+        self.backend
+            .create_for_runner(options, name, key, network_policy)
+            .await
+    }
+
+    /// Get a box by name or create it under a trusted platform network policy.
+    /// Adoption never rewrites the stored box; a new box persists the policy.
+    #[cfg(feature = "runner-internal")]
+    #[doc(hidden)]
+    pub async fn get_or_create_for_runner(
+        &self,
+        options: CreateBoxOptions,
+        name: Option<String>,
+        network_policy: crate::runtime::advanced_options::NetworkPolicy,
+    ) -> BoxliteResult<(LiteBox, bool)> {
+        options.sanitize_create()?;
+        self.backend
+            .get_or_create_for_runner(options, name, network_policy)
+            .await
+    }
+
+    /// Import an archive under a trusted platform network policy. The policy
+    /// is the only source of host-protection limits and replaces the archived
+    /// bandwidth before validation; a local import carries none.
+    #[cfg(feature = "runner-internal")]
+    #[doc(hidden)]
+    pub async fn import_for_runner(
+        &self,
+        archive: BoxArchive,
+        name: Option<String>,
+        network_policy: crate::runtime::advanced_options::NetworkPolicy,
+    ) -> BoxliteResult<LiteBox> {
+        let bx = self
+            .backend
+            .import_for_runner(archive, name, network_policy)
+            .await?;
+        self.usage.count(&["box.import"]);
+        Ok(bx.with_usage(&self.usage))
     }
 
     /// Get an existing box by name, or create a new one if it doesn't exist.

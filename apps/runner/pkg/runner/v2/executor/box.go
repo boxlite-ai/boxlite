@@ -52,6 +52,13 @@ func (e *Executor) createBox(ctx context.Context, job *apiclient.Job) (any, erro
 		createBoxDto.OutboundAllowNet = policy.AllowNet
 		createBoxDto.OutboundDenyNet = policy.DenyNet
 	}
+	if err := payload.NetworkRateLimit.ValidateForJob(payload.RequiresNetworkRateLimit); err != nil {
+		prepareSpan.RecordError(err)
+		prepareSpan.SetStatus(codes.Error, "invalid network limits")
+		prepareSpan.End()
+		return nil, err
+	}
+	createBoxDto.NetworkRateLimit = payload.NetworkRateLimit
 	if payload.SecretCredential != nil {
 		if err := e.resolveCreateSecrets(prepareCtx, &createBoxDto, payload.SecretCredential.Token); err != nil {
 			prepareSpan.RecordError(err)

@@ -152,6 +152,7 @@ async fn run_container_rootfs_offloads_cow_disk_creation() {
                 id: crate::runtime::types::ContainerID::new(),
             },
             options: crate::runtime::options::BoxOptions::default(),
+            network_policy: None,
             engine_kind: crate::vmm::VmmKind::Libkrun,
             box_home: layout.root().to_path_buf(),
         },
@@ -275,6 +276,7 @@ fn cancelled_container_rootfs_retains_op_lock_and_persists_resolved_image_after_
         std::fs::create_dir_all(layout.root()).unwrap();
 
         let config = crate::litebox::config::BoxConfig {
+            network_policy: None,
             id: id.clone(),
             name: None,
             created_at: chrono::Utc::now(),
@@ -531,6 +533,7 @@ async fn local_rootfs_failed_start_after_disk_publish_persists_initialized_and_r
     let layout = runtime.layout.box_layout(id.as_str(), false).unwrap();
     std::fs::create_dir_all(layout.root()).unwrap();
     let config = BoxConfig {
+        network_policy: None,
         id: id.clone(),
         name: None,
         created_at: chrono::Utc::now(),

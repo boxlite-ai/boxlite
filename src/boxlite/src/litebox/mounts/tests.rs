@@ -88,6 +88,7 @@ impl Fixture {
                 id: ContainerID::new(),
             },
             options,
+            network_policy: None,
             engine_kind: VmmKind::Native,
             box_home: runtime.layout.boxes_dir().join(id.as_str()),
         };

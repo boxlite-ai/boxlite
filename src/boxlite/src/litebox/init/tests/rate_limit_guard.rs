@@ -84,6 +84,7 @@ async fn build_spec_with(
             id: ContainerID::new(),
         },
         options,
+        network_policy: None,
         engine_kind: VmmKind::Native,
         box_home: layout.root().to_path_buf(),
     };
@@ -152,5 +153,5 @@ async fn pre_spawn_rate_limit_guard_requires_gvproxy_backend() {
         .network_backend_spec
         .expect("gvproxy backend spec must stay attached while outbound is paused");
     assert!(net_spec.outbound_disabled);
-    assert_eq!(net_spec.rate_limit.tx_kbps, Some(10_000));
+    assert_eq!(net_spec.rate_limit.tx_kbps, 10_000);
 }

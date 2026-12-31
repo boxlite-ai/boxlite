@@ -63,6 +63,29 @@ describe('RunnerService.findAvailableRunners capability filtering', () => {
     ])
   })
 
+  it('keeps only runners declaring network-rate-limit before the score limit, and explains a refusal', async () => {
+    const shaped = { ...capable, id: 'shaped', capabilities: ['network-rate-limit', 'filestore'] }
+    const plain = { ...capable, id: 'plain', capabilities: ['filestore'] }
+    const service = serviceWithRunners([plain, shaped])
+    await expect(
+      service.findAvailableRunners({ availabilityScoreThreshold: 1, requiresNetworkRateLimit: true }),
+    ).resolves.toEqual([shaped])
+
+    const onlyPlain = serviceWithRunners([plain])
+    await expect(
+      onlyPlain.findAvailableRunners({ availabilityScoreThreshold: 1, requiresNetworkRateLimit: true }),
+    ).resolves.toEqual([])
+    await expect(
+      onlyPlain.getRandomAvailableRunner({ availabilityScoreThreshold: 1, requiresNetworkRateLimit: true }),
+    ).rejects.toMatchObject({ status: 400 })
+    await expect(
+      serviceWithRunners([]).getRandomAvailableRunner({
+        availabilityScoreThreshold: 1,
+        requiresNetworkRateLimit: true,
+      }),
+    ).rejects.toMatchObject({ status: 503 })
+  })
+
   it('filters native IPv6 before the score limit and distinguishes cached IPv4 candidates', async () => {
     const v4 = Array.from({ length: 11 }, (_, i) => ({
       ...capable,

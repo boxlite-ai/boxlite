@@ -689,8 +689,9 @@ fn validate_capability_names(
 /// convention Firecracker, Kata and Cloud Hypervisor use. Each direction must
 /// fit within the bridge's token bucket limit; larger values are rejected.
 ///
-/// Local runtime only: a remote server owns its own network policy, so the REST
-/// wire types carry no field for this and `sanitize_remote` rejects it.
+/// These two fields are the whole public surface: a local runtime reads `0` as
+/// unlimited, while a cloud server inherits the organization's limit. Every
+/// other shaping knob is platform-only and travels as a [`NetworkPolicy`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NetworkRateLimit {
@@ -729,6 +730,152 @@ impl NetworkRateLimit {
     /// special-case zero.
     pub fn is_unlimited(&self) -> bool {
         matches!(self.tx_kbps, None | Some(0)) && matches!(self.rx_kbps, None | Some(0))
+    }
+
+    /// Positive bandwidth only, so semantically equal limits compare equal and
+    /// a response never echoes an explicit `0`.
+    pub fn normalized(&self) -> Self {
+        Self {
+            tx_kbps: self.tx_kbps.filter(|&kbps| kbps > 0),
+            rx_kbps: self.rx_kbps.filter(|&kbps| kbps > 0),
+        }
+    }
+}
+
+// ============================================================================
+// Platform Network Policy
+// ============================================================================
+
+/// The complete shaping a trusted platform (the cloud Runner) hands a box:
+/// the effective bandwidth plus the host-protection knobs a user cannot set.
+///
+/// Not part of [`NetworkRateLimit`] or any public request type. It reaches the
+/// runtime only through Runner-internal entry points, is persisted on
+/// [`BoxConfig`](crate::litebox::config::BoxConfig) so restarts and delayed
+/// starts rebuild the same shaper, and never crosses into exports, public
+/// responses or environment variables. Every field is `0` = unset.
+///
+/// Directions follow [`NetworkRateLimit`]. `*_burst_bytes` is a one-time
+/// credit issued when the shaper is built (never refilled) and needs a positive
+/// `*_kbps` in the same direction. `cps_burst` is the refillable capacity of
+/// the `max_new_cps` bucket and needs a positive `max_new_cps`.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkPolicy {
+    pub tx_kbps: u64,
+    pub rx_kbps: u64,
+    pub tx_burst_bytes: u64,
+    pub rx_burst_bytes: u64,
+    pub tx_pps: u64,
+    pub rx_pps: u64,
+    pub max_active_connections: u64,
+    pub max_new_cps: u64,
+    pub cps_burst: u64,
+}
+
+impl NetworkPolicy {
+    /// Largest integer every client layer represents exactly (`2^53 - 1`).
+    pub const MAX_SAFE_INTEGER: u64 = (1_u64 << 53) - 1;
+
+    // The bridge caps a packet bucket at (1<<62)/1000. With a 1000ms refill,
+    // size = pps; this is the largest pps that fits.
+    pub const MAX_PPS: u64 = (1_u64 << 62) / 1000;
+
+    /// Largest one-time burst allowance in bytes.
+    pub const MAX_BURST_BYTES: u64 = Self::MAX_SAFE_INTEGER;
+
+    /// True when nothing is shaped at all.
+    pub fn is_unlimited(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// What a trusted entry point persists: `None` for a box the platform
+    /// shapes no further than its own bandwidth, so rows stay byte-identical
+    /// to those written before the policy existed.
+    pub(crate) fn persisted(self) -> Option<Self> {
+        (!self.is_unlimited()).then_some(self)
+    }
+
+    /// The user-visible bandwidth of this policy.
+    pub fn bandwidth(&self) -> NetworkRateLimit {
+        NetworkRateLimit {
+            tx_kbps: (self.tx_kbps > 0).then_some(self.tx_kbps),
+            rx_kbps: (self.rx_kbps > 0).then_some(self.rx_kbps),
+        }
+    }
+
+    pub fn validate(&self) -> boxlite_shared::errors::BoxliteResult<()> {
+        use boxlite_shared::errors::BoxliteError::InvalidArgument;
+        let limits = [
+            ("tx_kbps", self.tx_kbps, NetworkRateLimit::MAX_KBPS),
+            ("rx_kbps", self.rx_kbps, NetworkRateLimit::MAX_KBPS),
+            ("tx_pps", self.tx_pps, Self::MAX_PPS),
+            ("rx_pps", self.rx_pps, Self::MAX_PPS),
+            ("tx_burst_bytes", self.tx_burst_bytes, Self::MAX_BURST_BYTES),
+            ("rx_burst_bytes", self.rx_burst_bytes, Self::MAX_BURST_BYTES),
+            (
+                "max_active_connections",
+                self.max_active_connections,
+                Self::MAX_SAFE_INTEGER,
+            ),
+            ("max_new_cps", self.max_new_cps, Self::MAX_SAFE_INTEGER),
+            ("cps_burst", self.cps_burst, Self::MAX_SAFE_INTEGER),
+        ];
+        for (field, value, max) in limits {
+            if value > max {
+                return Err(InvalidArgument(format!(
+                    "network policy {field} exceeds its supported range"
+                )));
+            }
+        }
+        for (direction, kbps, burst) in [
+            ("tx", self.tx_kbps, self.tx_burst_bytes),
+            ("rx", self.rx_kbps, self.rx_burst_bytes),
+        ] {
+            if burst > 0 && kbps == 0 {
+                return Err(InvalidArgument(format!(
+                    "network policy {direction}_burst_bytes requires a positive {direction}_kbps"
+                )));
+            }
+        }
+        if self.cps_burst > 0 && self.max_new_cps == 0 {
+            return Err(InvalidArgument(
+                "network policy cps_burst requires a positive max_new_cps".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Make `options` carry this policy: the bandwidth becomes the box's own
+    /// [`NetworkRateLimit`] so every existing check and projection (a disabled
+    /// network rejecting a cap, reuse comparison, public responses) sees the
+    /// effective values. A box without a network interface takes no policy at
+    /// all, since there is nothing to shape.
+    pub(crate) fn apply_to(
+        self,
+        options: &mut super::options::BoxOptions,
+    ) -> boxlite_shared::errors::BoxliteResult<()> {
+        self.validate()?;
+        if !self.is_unlimited() && matches!(options.network, super::options::NetworkSpec::Disabled)
+        {
+            return Err(boxlite_shared::errors::BoxliteError::InvalidArgument(
+                "network policy requires an enabled network interface".into(),
+            ));
+        }
+        options.advanced.network_rate_limit = self.bandwidth();
+        Ok(())
+    }
+}
+
+impl From<NetworkRateLimit> for NetworkPolicy {
+    /// A policy carrying only user-set bandwidth (no platform protection).
+    fn from(bandwidth: NetworkRateLimit) -> Self {
+        Self {
+            tx_kbps: bandwidth.tx_kbps.unwrap_or(0),
+            rx_kbps: bandwidth.rx_kbps.unwrap_or(0),
+            ..Self::default()
+        }
     }
 }
 
@@ -797,19 +944,15 @@ pub struct AdvancedBoxOptions {
     #[serde(default)]
     pub health_check: Option<HealthCheckOptions>,
 
-    /// Per-direction rate limit for the box's network interface.
-    ///
-    /// Grouped with the other local-only knobs (`security`, `isolate_mounts`,
-    /// `privileged`) rather than placed on `BoxOptions` next to `network`: the
-    /// object-shaped `NetworkConfig` types are the REST wire form and deny
-    /// unknown fields, while this never crosses the wire — `sanitize_remote`
-    /// rejects it and `CreateBoxRequest` has no field for it. It is also
-    /// bidirectional, so it belongs to neither the outbound nor the inbound
-    /// half.
+    /// Per-direction bandwidth the user asked for. Kept under `advanced`
+    /// because it is bidirectional: it belongs to neither the outbound nor the
+    /// inbound half of `network`.
     ///
     /// Omitted from the serialized form when unlimited, so an ordinary box's
     /// exported manifest keeps the shape older importers already handle (the
-    /// same premise `capabilities` documents above).
+    /// same premise `capabilities` documents above). When a platform issued a
+    /// [`NetworkPolicy`], this holds that policy's effective bandwidth so
+    /// exports, reuse checks and public responses agree with what runs.
     #[serde(default, skip_serializing_if = "NetworkRateLimit::is_unlimited")]
     pub network_rate_limit: NetworkRateLimit,
 

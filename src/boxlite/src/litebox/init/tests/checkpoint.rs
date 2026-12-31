@@ -79,6 +79,7 @@ fn setup_restore_box(
             id: ContainerID::new(),
         },
         options: BoxOptions::default(),
+        network_policy: None,
         engine_kind,
         box_home,
     };
@@ -513,6 +514,7 @@ fn configured_box_reuses_disk_only_when_rootfs_initialized_is_explicitly_true() 
             id: ContainerID::new(),
         },
         options: BoxOptions::default(),
+        network_policy: None,
         engine_kind: crate::vmm::VmmKind::Libkrun,
         box_home: layout.root().to_path_buf(),
     };
@@ -553,6 +555,7 @@ fn failed_box_prepare_context_rejects_unverified_live_pid_without_shim_pid_file(
             id: ContainerID::new(),
         },
         options: BoxOptions::default(),
+        network_policy: None,
         engine_kind: crate::vmm::VmmKind::Native,
         box_home: layout.root().to_path_buf(),
     };

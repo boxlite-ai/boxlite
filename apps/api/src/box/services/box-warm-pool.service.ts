@@ -36,9 +36,13 @@ import { LogExecution } from '../../common/decorators/log-execution.decorator'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 
 import { EXTENDED_OUTBOUND, DUAL_STACK, needsIPv6 } from '../utils/extended-outbound'
+import { NETWORK_RATE_LIMIT_CAPABILITY } from '../utils/network-rate-limit.util'
+import type { EffectiveNetworkRateLimit } from './per-box-limits'
 
 export type FetchWarmPoolBoxParams = {
   outbound?: { outboundAllowNet?: string[] | null; outboundDenyNet?: string[] | null }
+  /** The policy the claiming request resolved. A pool Box shaped differently is not offered. */
+  networkRateLimit?: EffectiveNetworkRateLimit
   image: string
   target: string
   class: BoxClass
@@ -133,8 +137,21 @@ export class BoxWarmPoolService {
         queryBuilder.andWhere(`box.${column} = :${column}`, { [column]: value })
       }
 
+      // Match the whole policy before sampling. A partially spent burst stays with the warm Box.
+      const caps: string[] = []
+      if (params.networkRateLimit) {
+        queryBuilder.andWhere(`box."networkRateLimit" -> 'effective' = :policy::jsonb`, {
+          policy: JSON.stringify(params.networkRateLimit),
+        })
+        caps.push(NETWORK_RATE_LIMIT_CAPABILITY)
+      } else {
+        queryBuilder.andWhere('box."networkRateLimit" IS NULL')
+      }
       if (params.outbound) {
-        const caps = needsIPv6(params.outbound) ? [EXTENDED_OUTBOUND, DUAL_STACK] : [EXTENDED_OUTBOUND]
+        caps.push(EXTENDED_OUTBOUND)
+        if (needsIPv6(params.outbound)) caps.push(DUAL_STACK)
+      }
+      if (caps.length) {
         const capable = this.runnerRepository
           .createQueryBuilder('source')
           .select('source.id')

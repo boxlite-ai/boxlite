@@ -108,20 +108,47 @@ pub struct GvproxyConfig {
     pub rate_limit: Option<GvproxyRateLimit>,
 }
 
-/// Token buckets handed to the Go bridge, one per direction. Field names match
-/// `RateLimitConfig` in gvproxy-bridge/shaper.go; the two must stay in sync.
+/// Token buckets and connection limits handed to the Go bridge. Field names
+/// match `RateLimitConfig` in gvproxy-bridge/shaper.go; the two must stay in sync.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GvproxyRateLimit {
-    /// Internet to guest.
+    /// Internet to guest byte bucket.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rx: Option<GvproxyTokenBucket>,
-    /// Guest to internet.
+    /// Guest to internet byte bucket.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tx: Option<GvproxyTokenBucket>,
+    /// Internet to guest packet-rate (PPS) bucket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rx_packets: Option<GvproxyTokenBucket>,
+    /// Guest to internet packet-rate (PPS) bucket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_packets: Option<GvproxyTokenBucket>,
+    /// Unified Box-level max active TCP connections + UDP flows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_active_connections: Option<u64>,
+    /// Unified Box-level max sustained new outbound connections/flows per second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_new_cps: Option<u64>,
+    /// Refillable CPS token-bucket burst capacity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cps_burst: Option<u64>,
 }
 
-/// Firecracker's bucket shape: a capacity in bytes and the time to refill it.
-/// Sustained rate is `size * 1000 / refill_time_ms` bytes per second.
+impl GvproxyRateLimit {
+    fn is_empty(&self) -> bool {
+        self.rx.is_none()
+            && self.tx.is_none()
+            && self.rx_packets.is_none()
+            && self.tx_packets.is_none()
+            && self.max_active_connections.is_none()
+            && self.max_new_cps.is_none()
+            && self.cps_burst.is_none()
+    }
+}
+
+/// Firecracker's bucket shape: a capacity in bytes (or packets) and the time to
+/// refill it. Sustained rate is `size * 1000 / refill_time_ms` units per second.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GvproxyTokenBucket {
     pub size: u64,
@@ -130,35 +157,58 @@ pub struct GvproxyTokenBucket {
     pub one_time_burst: Option<u64>,
 }
 
-/// Refill period for a derived bucket. Fixed at 100ms: short enough to keep the
-/// burst small, long enough that the shaper is not waking on every frame.
+/// Refill period for a derived byte bucket. Fixed at 100ms: short enough to
+/// keep the burst small, long enough that the shaper is not waking on every frame.
 const RATE_LIMIT_REFILL_MS: u64 = 100;
 
-impl From<crate::runtime::advanced_options::NetworkRateLimit> for GvproxyRateLimit {
-    fn from(limit: crate::runtime::advanced_options::NetworkRateLimit) -> Self {
+/// Refill period for a derived PPS bucket. Fixed at 1000ms so every positive
+/// integer packet rate (`1`, `5`, `15_000`, `15_001`, `25_000`, ...) is
+/// represented exactly without rounding loss.
+const PPS_RATE_LIMIT_REFILL_MS: u64 = 1_000;
+
+impl From<crate::runtime::advanced_options::NetworkPolicy> for GvproxyRateLimit {
+    fn from(policy: crate::runtime::advanced_options::NetworkPolicy) -> Self {
+        let set = |value: u64| (value > 0).then_some(value);
         Self {
-            rx: bucket_from_kbps(limit.rx_kbps),
-            tx: bucket_from_kbps(limit.tx_kbps),
+            rx: bucket_from_kbps(policy.rx_kbps, policy.rx_burst_bytes),
+            tx: bucket_from_kbps(policy.tx_kbps, policy.tx_burst_bytes),
+            rx_packets: bucket_from_pps(policy.rx_pps),
+            tx_packets: bucket_from_pps(policy.tx_pps),
+            max_active_connections: set(policy.max_active_connections),
+            max_new_cps: set(policy.max_new_cps),
+            cps_burst: set(policy.cps_burst),
         }
     }
 }
 
-/// Kilobits per second to a token bucket. `None` and `0` both mean unlimited,
-/// so this is the one place the user-facing unit is converted.
+/// Packets per second to a token bucket. `0` means unset.
+fn bucket_from_pps(pps: u64) -> Option<GvproxyTokenBucket> {
+    (pps > 0).then_some(GvproxyTokenBucket {
+        size: pps,
+        refill_time_ms: PPS_RATE_LIMIT_REFILL_MS,
+        one_time_burst: None,
+    })
+}
+
+/// Kilobits per second (plus an optional one-time initial burst in bytes) to a
+/// token bucket. `0` means unset, so this is the one place the user-facing unit
+/// is converted.
 ///
 /// `size` is not floored here even though the bridge floors bucket *capacity* at
 /// one maximum frame. The bridge derives the sustained rate from this exact
 /// (size, refill_time_ms) pair and keeps the capacity floor in a separate field,
 /// so raising `size` to that floor would not enlarge the burst — it would raise
 /// the rate itself, silently lifting every cap below ~5.2 Mbit/s.
-fn bucket_from_kbps(kbps: Option<u64>) -> Option<GvproxyTokenBucket> {
-    let kbps = kbps.filter(|k| *k > 0)?;
-    // kbit/s -> byte/s is * 1000 / 8, i.e. * 125.
-    let bytes_per_sec = kbps.saturating_mul(125);
-    Some(GvproxyTokenBucket {
-        size: bytes_per_sec / (1000 / RATE_LIMIT_REFILL_MS),
-        refill_time_ms: RATE_LIMIT_REFILL_MS,
-        one_time_burst: None,
+fn bucket_from_kbps(kbps: u64, burst_bytes: u64) -> Option<GvproxyTokenBucket> {
+    (kbps > 0).then(|| {
+        // kbit/s -> byte/s is * 1000 / 8, i.e. * 125. The policy is validated
+        // against `NetworkRateLimit::MAX_KBPS` before reaching this point.
+        let bytes_per_sec = kbps.saturating_mul(125);
+        GvproxyTokenBucket {
+            size: bytes_per_sec / (1000 / RATE_LIMIT_REFILL_MS),
+            refill_time_ms: RATE_LIMIT_REFILL_MS,
+            one_time_burst: (burst_bytes > 0).then_some(burst_bytes),
+        }
     })
 }
 
@@ -363,17 +413,21 @@ impl GvproxyConfig {
         self
     }
 
-    /// Set the per-direction rate limit. An unlimited value is left off the
+    /// Set the per-box rate limit. An unlimited value is left off the
     /// wire entirely rather than serialized as an empty object.
     pub fn with_rate_limit(
-        mut self,
+        self,
         limit: crate::runtime::advanced_options::NetworkRateLimit,
     ) -> Self {
-        self.rate_limit = if limit.is_unlimited() {
-            None
-        } else {
-            Some(limit.into())
-        };
+        self.with_network_policy(limit.into())
+    }
+
+    pub(crate) fn with_network_policy(
+        mut self,
+        limit: crate::runtime::advanced_options::NetworkPolicy,
+    ) -> Self {
+        let wire = GvproxyRateLimit::from(limit);
+        self.rate_limit = if wire.is_empty() { None } else { Some(wire) };
         self
     }
 
@@ -677,18 +731,20 @@ mod tests {
 
     #[test]
     fn kbps_converts_to_a_bucket_at_the_configured_rate() {
-        use crate::runtime::advanced_options::NetworkRateLimit;
+        use crate::runtime::advanced_options::NetworkPolicy;
 
         // 10 Mbit/s = 1_250_000 B/s; one 100ms refill period is 125_000 bytes.
-        let limit: GvproxyRateLimit = NetworkRateLimit {
-            tx_kbps: Some(10_000),
-            rx_kbps: None,
+        let limit: GvproxyRateLimit = NetworkPolicy {
+            tx_kbps: 10_000,
+            tx_burst_bytes: 65_536,
+            ..Default::default()
         }
         .into();
 
         let tx = limit.tx.expect("tx bucket");
         assert_eq!(tx.refill_time_ms, 100);
         assert_eq!(tx.size, 125_000);
+        assert_eq!(tx.one_time_burst, Some(65_536));
         // size * 1000 / refill_time_ms is the rate the bridge derives.
         assert_eq!(tx.size * 1000 / tx.refill_time_ms, 1_250_000);
         assert!(limit.rx.is_none(), "an unset direction stays unlimited");
@@ -696,27 +752,58 @@ mod tests {
 
     #[test]
     fn maximum_rate_limit_maps_to_bridge_bucket_limit() {
-        use crate::runtime::advanced_options::{AdvancedBoxOptions, NetworkRateLimit};
-        use crate::runtime::options::BoxOptions;
+        use crate::runtime::advanced_options::{NetworkPolicy, NetworkRateLimit};
 
         // Independent wire bound enforced by TokenBucketConfig.validate in shaper.go.
         const BRIDGE_MAX_BUCKET_BYTES: u64 = (1_u64 << 62) / 1000;
 
-        let mut advanced = AdvancedBoxOptions::default();
-        advanced.network_rate_limit = NetworkRateLimit {
-            tx_kbps: Some(NetworkRateLimit::MAX_KBPS),
-            rx_kbps: Some(NetworkRateLimit::MAX_KBPS),
+        let policy = NetworkPolicy {
+            tx_kbps: NetworkRateLimit::MAX_KBPS,
+            rx_kbps: NetworkRateLimit::MAX_KBPS,
+            tx_burst_bytes: NetworkPolicy::MAX_BURST_BYTES,
+            rx_burst_bytes: NetworkPolicy::MAX_BURST_BYTES,
+            tx_pps: NetworkPolicy::MAX_PPS,
+            rx_pps: NetworkPolicy::MAX_PPS,
+            max_active_connections: NetworkPolicy::MAX_SAFE_INTEGER,
+            max_new_cps: NetworkPolicy::MAX_SAFE_INTEGER,
+            cps_burst: NetworkPolicy::MAX_SAFE_INTEGER,
         };
-        let opts = BoxOptions {
-            advanced,
-            ..Default::default()
-        };
-        opts.sanitize_common().unwrap();
-        let limit: GvproxyRateLimit = opts.advanced.network_rate_limit.into();
+        policy.validate().unwrap();
+        let limit: GvproxyRateLimit = policy.into();
 
         for bucket in [limit.tx.unwrap(), limit.rx.unwrap()] {
             assert_eq!(bucket.size, BRIDGE_MAX_BUCKET_BYTES);
             assert_eq!(bucket.refill_time_ms, RATE_LIMIT_REFILL_MS);
+            assert_eq!(bucket.one_time_burst, Some(NetworkPolicy::MAX_BURST_BYTES));
+        }
+        for bucket in [limit.tx_packets.unwrap(), limit.rx_packets.unwrap()] {
+            assert_eq!(bucket.size, BRIDGE_MAX_BUCKET_BYTES);
+            assert_eq!(bucket.refill_time_ms, PPS_RATE_LIMIT_REFILL_MS);
+            assert_eq!(bucket.one_time_burst, None);
+        }
+    }
+
+    #[test]
+    fn pps_converts_exactly_for_default_and_small_values() {
+        use crate::runtime::advanced_options::NetworkPolicy;
+
+        for pps in [1_u64, 5, 9, 15_000, 15_001, 25_000] {
+            let limit: GvproxyRateLimit = NetworkPolicy {
+                tx_pps: pps,
+                rx_pps: pps,
+                ..Default::default()
+            }
+            .into();
+            let tx = limit.tx_packets.expect("tx_packets bucket");
+            let rx = limit.rx_packets.expect("rx_packets bucket");
+            assert_eq!(tx.size, pps);
+            assert_eq!(tx.refill_time_ms, 1_000);
+            assert_eq!(tx.size * 1000 / tx.refill_time_ms, pps);
+            assert_eq!(rx.size, pps);
+            assert_eq!(rx.refill_time_ms, 1_000);
+            assert_eq!(rx.size * 1000 / rx.refill_time_ms, pps);
+            assert!(limit.tx.is_none());
+            assert!(limit.rx.is_none());
         }
     }
 
@@ -726,11 +813,11 @@ mod tests {
     /// the burst and lift every cap under ~5.2 Mbit/s to that floor.
     #[test]
     fn slow_rates_keep_their_configured_rate() {
-        use crate::runtime::advanced_options::NetworkRateLimit;
+        use crate::runtime::advanced_options::NetworkPolicy;
 
-        let limit: GvproxyRateLimit = NetworkRateLimit {
-            tx_kbps: Some(64), // 8000 B/s; a 100ms window is only 800 bytes
-            rx_kbps: None,
+        let limit: GvproxyRateLimit = NetworkPolicy {
+            tx_kbps: 64, // 8000 B/s; a 100ms window is only 800 bytes
+            ..Default::default()
         }
         .into();
 
@@ -767,11 +854,18 @@ mod tests {
     /// on either side silently disables shaping, so pin the shape.
     #[test]
     fn rate_limit_serializes_with_the_keys_the_bridge_reads() {
-        use crate::runtime::advanced_options::NetworkRateLimit;
+        use crate::runtime::advanced_options::NetworkPolicy;
 
-        let config = GvproxyConfig::new(test_socket_path()).with_rate_limit(NetworkRateLimit {
-            tx_kbps: Some(10_000),
-            rx_kbps: Some(20_000),
+        let config = GvproxyConfig::new(test_socket_path()).with_network_policy(NetworkPolicy {
+            tx_kbps: 10_000,
+            tx_burst_bytes: 0,
+            rx_kbps: 20_000,
+            rx_burst_bytes: 131_072,
+            tx_pps: 15_000,
+            rx_pps: 25_000,
+            max_active_connections: 1024,
+            max_new_cps: 100,
+            cps_burst: 64,
         });
         let json: serde_json::Value = serde_json::to_value(&config).unwrap();
 
@@ -779,9 +873,17 @@ mod tests {
         assert_eq!(limit["tx"]["size"], 125_000);
         assert_eq!(limit["tx"]["refill_time_ms"], 100);
         assert_eq!(limit["rx"]["size"], 250_000);
+        assert_eq!(limit["rx"]["one_time_burst"], 131_072);
+        assert_eq!(limit["tx_packets"]["size"], 15_000);
+        assert_eq!(limit["tx_packets"]["refill_time_ms"], 1_000);
+        assert_eq!(limit["rx_packets"]["size"], 25_000);
+        assert_eq!(limit["rx_packets"]["refill_time_ms"], 1_000);
+        assert_eq!(limit["max_active_connections"], 1024);
+        assert_eq!(limit["max_new_cps"], 100);
+        assert_eq!(limit["cps_burst"], 64);
         assert!(
             limit["tx"].get("one_time_burst").is_none(),
-            "an unset burst must be omitted, not sent as null"
+            "an unset or zero burst must be omitted, not sent as null or 0"
         );
     }
 

@@ -742,6 +742,7 @@ mod tests {
                     id: crate::runtime::types::ContainerID::new(),
                 },
                 options,
+                network_policy: None,
                 engine_kind: crate::vmm::VmmKind::Libkrun,
                 box_home: layout.root().to_path_buf(),
             };
@@ -954,6 +955,7 @@ mod tests {
                     id: crate::runtime::types::ContainerID::new(),
                 },
                 options,
+                network_policy: None,
                 engine_kind: crate::vmm::VmmKind::Libkrun,
                 box_home: layout.root().to_path_buf(),
             };

@@ -20,6 +20,7 @@ fn test_init_ctx(home: &std::path::Path) -> InitCtx {
             id: crate::runtime::types::ContainerID::new(),
         },
         options: BoxOptions::default(),
+        network_policy: None,
         engine_kind: crate::vmm::VmmKind::Libkrun,
         box_home: runtime.layout.boxes_dir().join(id.as_str()),
     };

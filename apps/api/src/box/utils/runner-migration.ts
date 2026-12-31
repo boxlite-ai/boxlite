@@ -12,6 +12,11 @@ import { JobType } from '../enums/job-type.enum'
 import { RunnerState } from '../enums/runner-state.enum'
 import { memoryGiBOf } from './memory-allocation'
 import { outboundJobFields, requiresExtendedOutbound, supportsExtendedOutbound } from './extended-outbound'
+import {
+  hasEffectiveNetworkRateLimit,
+  networkRateLimitJobFields,
+  supportsNetworkRateLimit,
+} from './network-rate-limit.util'
 
 export const DRAIN_AFTER_SECONDS = 72 * 60 * 60
 export const MIGRATION_CAPABILITY = 'checkpoint-migration'
@@ -181,6 +186,7 @@ export function migrationTargets(box: Box) {
     excludedRunnerIds: [box.runnerId],
     requiresPrivileged: box.privileged,
     requiredCapability: MIGRATION_CAPABILITY,
+    ...(hasEffectiveNetworkRateLimit(box) && { requiresNetworkRateLimit: true }),
     accepts: (runner: Runner) => canReceive(box, runner),
   }
 }
@@ -190,6 +196,7 @@ export function canReceive(box: Box, runner: Runner | null): boolean {
     !!runner &&
     supportsMigration(runner) &&
     (!requiresExtendedOutbound(box) || supportsExtendedOutbound(runner, box)) &&
+    (!hasEffectiveNetworkRateLimit(box) || supportsNetworkRateLimit(runner)) &&
     !runner.unschedulable &&
     !runner.draining &&
     runner.id !== box.runnerId &&
@@ -223,6 +230,8 @@ export async function lockMigration(manager: EntityManager, boxId: string, onLoc
 export function restoreRequest(m: BoxMigration, box: Box, rollback = false) {
   return {
     ...(!rollback && outboundJobFields(box)),
+    // A migration moves the Box; the policy it runs under moves with it.
+    ...networkRateLimitJobFields(box.networkRateLimit?.effective),
     operationId: m.operationId,
     targetSequence: m.targetSequence,
     targetBoxId: box.id,

@@ -262,9 +262,10 @@ describeIfDatabase.each([2, 0.5])('BoxWarmPoolService.fetchWarmPoolBox (Postgres
     expect(unlock).not.toHaveBeenCalled()
   })
 
-  function fetchFor(gpu: number) {
+  function fetchFor(gpu: number, networkRateLimit?: { txKbps: number; txBurstBytes: number; txPps?: number }) {
     return service.fetchWarmPoolBox({
       ...spec,
+      networkRateLimit,
       target: REGION,
       gpu,
       organizationId: 'org-1',
@@ -272,6 +273,19 @@ describeIfDatabase.each([2, 0.5])('BoxWarmPoolService.fetchWarmPoolBox (Postgres
     })
   }
 
+  it('requires matching warm bandwidth, burst, phase and a capable Runner', async () => {
+    await insertPool(0)
+    const id = await insertWarmBox(0)
+    const effective = { txKbps: 20_000, txBurstBytes: 5_242_880 }
+    await boxes.update(id, { networkRateLimit: { requested: {}, effective } })
+    expect(await fetchFor(0, effective)).toBeNull()
+    await runners.update(runnerId, { apiVersion: '2', capabilities: ['network-rate-limit'] })
+    expect(await fetchFor(0)).toBeNull()
+    expect(await fetchFor(0, { ...effective, txKbps: 10_000 })).toBeNull()
+    expect(await fetchFor(0, { ...effective, txBurstBytes: 1 })).toBeNull()
+    expect(await fetchFor(0, { ...effective, txPps: 15_000 })).toBeNull()
+    expect((await fetchFor(0, effective))?.id).toBe(id)
+  })
   it('excludes draining stock from claims, and restores eligibility on cancellation', async () => {
     await insertPool(0)
     const id = await insertWarmBox(0)

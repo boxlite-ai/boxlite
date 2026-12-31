@@ -620,6 +620,9 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	if err != nil {
 		return "", "", err
 	}
+	if err := boxDto.NetworkRateLimit.Validate(); err != nil {
+		return "", "", errdefs.ErrInvalidArgument.WithMessage(err.Error())
+	}
 	if err := validateRecreatableSecrets(boxDto.Secrets); err != nil {
 		return "", "", err
 	}
@@ -950,8 +953,9 @@ func (c *Client) getOrCreateBox(ctx context.Context, boxDto dto.CreateBoxDTO, re
 	if replacementKey == "" {
 		return c.runtime.GetOrCreate(ctx, boxDto.Image, opts...)
 	}
-	// A keyed checkpoint replacement always allocates a new Box.
-	bx, err := c.runtime.RunnerCreate(ctx, boxDto.Image, replacementKey, opts...)
+	// A keyed checkpoint replacement always allocates a new Box and applies the
+	// trusted task's policy to it.
+	bx, err := c.runtime.RunnerCreate(ctx, boxDto.Image, replacementKey, runnerNetworkPolicy(boxDto.NetworkRateLimit), opts...)
 	return bx, err == nil, err
 }
 

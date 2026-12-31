@@ -12,11 +12,26 @@ const redisUrl = process.env.BOXLITE_TEST_REDIS_URL
 const describeWithRedis = redisUrl ? describe : describe.skip
 
 describeWithRedis('OrganizationBoxLimitsService (integration, real Redis)', () => {
-  const baseline = { maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }
-  const subscribed = { maxCpuPerBox: 16, maxMemoryPerBox: 32, maxDiskPerBox: 100 }
-  const organization = { id: randomUUID(), ...baseline }
-  const key = `commerce:box-resource-limits:v1:${organization.id}`
-  const config = { billingApiUrl: 'https://commerce.test/api/billing', 'usageExport.token': 'test-token' }
+  const defaultNet = {
+    maxNetTxKbpsPerBox: 100_000,
+    maxNetRxKbpsPerBox: 200_000,
+    maxNetBurstBytesPerBox: 5_242_880,
+    maxNetTxPpsPerBox: 15_000,
+    maxNetRxPpsPerBox: 25_000,
+    maxNetActiveConnectionsPerBox: 1_024,
+    maxNetNewCpsPerBox: 100,
+    maxNetCpsBurstPerBox: 64,
+    networkPhase2Enabled: false,
+  }
+  const baseline = { maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10, ...defaultNet }
+  const subscribed = { maxCpuPerBox: 16, maxMemoryPerBox: 32, maxDiskPerBox: 100, ...defaultNet }
+  const organization = { id: randomUUID(), maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }
+  const key = `commerce:box-resource-limits:v2:${organization.id}`
+  const config = {
+    billingApiUrl: 'https://commerce.test/api/billing',
+    'usageExport.token': 'test-token',
+    boxLimits: defaultNet,
+  }
   let firstRedis: Redis
   let secondRedis: Redis
 

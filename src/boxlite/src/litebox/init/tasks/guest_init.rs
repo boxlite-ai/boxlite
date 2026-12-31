@@ -1324,6 +1324,7 @@ mod tests {
         let _shim = crate::litebox::box_impl::ChildGuard(child);
         std::fs::remove_file(layout.pid_file_path()).unwrap();
         let config = crate::litebox::config::BoxConfig {
+            network_policy: None,
             id,
             name: None,
             created_at: chrono::Utc::now(),

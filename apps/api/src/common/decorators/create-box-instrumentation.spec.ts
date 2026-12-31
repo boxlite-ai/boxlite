@@ -335,12 +335,26 @@ describe('create box instrumentation contracts', () => {
     expect(await histogramCount('commerce_box_limit_resolve_duration')).toBe(1)
   })
 
+  const defaultNet = {
+    maxNetTxKbpsPerBox: 100_000,
+    maxNetRxKbpsPerBox: 200_000,
+    maxNetBurstBytesPerBox: 5_242_880,
+    maxNetTxPpsPerBox: 15_000,
+    maxNetRxPpsPerBox: 25_000,
+    maxNetActiveConnectionsPerBox: 1_024,
+    maxNetNewCpsPerBox: 100,
+    maxNetCpsBurstPerBox: 64,
+    networkPhase2Enabled: false,
+  }
+
   it('times only the resource-limit loader when another request joins its singleflight', async () => {
     let completeRead!: (value: string | null) => void
     const limits = new OrganizationBoxLimitsService(
       {
         get: (key: string) =>
-          ({ billingApiUrl: 'https://commerce.test/api/billing', 'usageExport.token': 'token' })[key],
+          ({ billingApiUrl: 'https://commerce.test/api/billing', 'usageExport.token': 'token', boxLimits: defaultNet })[
+            key
+          ],
       } as any,
       {
         get: jest.fn(() => new Promise<string | null>((resolve) => (completeRead = resolve))),
@@ -355,7 +369,10 @@ describe('create box instrumentation contracts', () => {
     const joined = limits.resolve(organization)
     await new Promise((resolve) => setImmediate(resolve))
     completeRead(null)
-    await expect(Promise.all([first, joined])).resolves.toEqual([grant, grant])
+    await expect(Promise.all([first, joined])).resolves.toEqual([
+      { ...grant, ...defaultNet },
+      { ...grant, ...defaultNet },
+    ])
     expect(await histogramCount('commerce_box_resource_limits_resolve_duration')).toBe(1)
   })
 
@@ -363,7 +380,9 @@ describe('create box instrumentation contracts', () => {
     const limits = new OrganizationBoxLimitsService(
       {
         get: (key: string) =>
-          ({ billingApiUrl: 'https://commerce.test/api/billing', 'usageExport.token': 'token' })[key],
+          ({ billingApiUrl: 'https://commerce.test/api/billing', 'usageExport.token': 'token', boxLimits: defaultNet })[
+            key
+          ],
       } as any,
       { get: jest.fn().mockResolvedValue(null), set: jest.fn().mockResolvedValue('OK') } as any,
     )
@@ -371,7 +390,13 @@ describe('create box instrumentation contracts', () => {
 
     await expect(
       limits.resolve({ id: 'org-error', maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }),
-    ).resolves.toEqual({ maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 })
+    ).resolves.toEqual({
+      maxCpuPerBox: 4,
+      maxMemoryPerBox: 8,
+      maxDiskPerBox: 10,
+      ...defaultNet,
+      networkUnverified: true,
+    })
     const points = await histogramPoints('commerce_box_resource_limits_resolve_duration')
     expect(points).toHaveLength(1)
     expect(points[0].attributes.status).toBe('error')

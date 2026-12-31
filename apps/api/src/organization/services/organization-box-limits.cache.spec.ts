@@ -10,13 +10,27 @@ jest.mock('axios')
 jest.mock('../../common/utils/cache-metrics.util', () => ({ recordApiModuleCacheAccess: jest.fn() }))
 const get = jest.mocked(axios.get)
 const recordCache = jest.mocked(recordApiModuleCacheAccess)
-const baseline = { maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }
-const subscribed = { maxCpuPerBox: 16, maxMemoryPerBox: 32, maxDiskPerBox: 100 }
-const organization = { id: 'org/1', ...baseline }
+const defaultNet = {
+  maxNetTxKbpsPerBox: 100_000,
+  maxNetRxKbpsPerBox: 200_000,
+  maxNetBurstBytesPerBox: 5_242_880,
+  maxNetTxPpsPerBox: 15_000,
+  maxNetRxPpsPerBox: 25_000,
+  maxNetActiveConnectionsPerBox: 1_024,
+  maxNetNewCpsPerBox: 100,
+  maxNetCpsBurstPerBox: 64,
+  networkPhase2Enabled: false,
+}
+const baselineWithNet = { maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10, ...defaultNet }
+const subscribedWithNet = { maxCpuPerBox: 16, maxMemoryPerBox: 32, maxDiskPerBox: 100, ...defaultNet }
+const unverified = { ...baselineWithNet, networkUnverified: true }
+const organization = { id: 'org/1', maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }
+const resources = { maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }
+const subscribedPlan = { maxCpuPerBox: 16, maxMemoryPerBox: 32, maxDiskPerBox: 100 }
 
 describe('OrganizationBoxLimitsService cache', () => {
   let service: OrganizationBoxLimitsService
-  let config: Record<string, string>
+  let config: Record<string, unknown>
   let redis: { get: jest.Mock; set: jest.Mock }
 
   const createService = () =>
@@ -25,10 +39,14 @@ describe('OrganizationBoxLimitsService cache', () => {
   beforeEach(() => {
     jest.resetAllMocks()
     jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
-    config = { billingApiUrl: 'https://commerce.test/api/billing/', 'usageExport.token': 'service-token' }
+    config = {
+      billingApiUrl: 'https://commerce.test/api/billing/',
+      'usageExport.token': 'service-token',
+      boxLimits: defaultNet,
+    }
     redis = { get: jest.fn().mockResolvedValue(null), set: jest.fn().mockResolvedValue('OK') }
     service = createService()
-    get.mockResolvedValue({ data: { plan: { perBoxLimits: subscribed } } })
+    get.mockResolvedValue({ data: { plan: { perBoxLimits: subscribedPlan } } })
   })
 
   afterEach(() => {
@@ -51,14 +69,14 @@ describe('OrganizationBoxLimitsService cache', () => {
     jest.useFakeTimers()
     shareCache()
     const startedAt = Date.now()
-    expect(await service.resolve(organization)).toEqual(subscribed)
+    expect(await service.resolve(organization)).toEqual(subscribedWithNet)
     jest.setSystemTime(startedAt + 25_000)
-    expect(await createService().resolve(organization)).toEqual(subscribed)
+    expect(await createService().resolve(organization)).toEqual(subscribedWithNet)
     expect(get).toHaveBeenCalledTimes(1)
     expect(redis.set).toHaveBeenCalledTimes(1)
     expect(redis.set).toHaveBeenCalledWith(
-      'commerce:box-resource-limits:v1:org%2F1',
-      JSON.stringify({ limits: subscribed, expiresAt: startedAt + 30_000 }),
+      'commerce:box-resource-limits:v2:org%2F1',
+      JSON.stringify({ limits: subscribedWithNet, expiresAt: startedAt + 30_000 }),
       'EX',
       30,
     )
@@ -68,12 +86,12 @@ describe('OrganizationBoxLimitsService cache', () => {
   it.each([
     ['no plan', {}],
     ['old producer', { plan: { planId: 'starter', status: 'active' } }],
-    ['explicit baseline', { plan: { perBoxLimits: baseline } }],
+    ['explicit baseline', { plan: { perBoxLimits: resources } }],
   ])('caches a successful %s response as baseline limits', async (_name, data) => {
     shareCache()
     get.mockResolvedValue({ data })
-    expect(await service.resolve(organization)).toEqual(baseline)
-    expect(await createService().resolve(organization)).toEqual(baseline)
+    expect(await service.resolve(organization)).toEqual(baselineWithNet)
+    expect(await createService().resolve(organization)).toEqual(baselineWithNet)
     expect(get).toHaveBeenCalledTimes(1)
     expect(redis.set).toHaveBeenCalledTimes(1)
   })
@@ -89,8 +107,8 @@ describe('OrganizationBoxLimitsService cache', () => {
     })
     const pending = Promise.all(Array.from({ length: 100 }, () => service.resolve(organization)))
     await started
-    release({ data: { plan: { perBoxLimits: subscribed } } })
-    expect(await pending).toEqual(Array.from({ length: 100 }, () => subscribed))
+    release({ data: { plan: { perBoxLimits: subscribedPlan } } })
+    expect(await pending).toEqual(Array.from({ length: 100 }, () => subscribedWithNet))
     expect(get).toHaveBeenCalledTimes(1)
     expect(redis.get).toHaveBeenCalledTimes(1)
     expect(redis.set).toHaveBeenCalledTimes(1)
@@ -99,11 +117,11 @@ describe('OrganizationBoxLimitsService cache', () => {
   it('keeps different organizations isolated', async () => {
     shareCache()
     const other = { ...organization, id: 'org-2' }
-    get.mockResolvedValueOnce({ data: { plan: { perBoxLimits: subscribed } } }).mockResolvedValueOnce({ data: {} })
-    expect(await service.resolve(organization)).toEqual(subscribed)
-    expect(await service.resolve(other)).toEqual(baseline)
-    expect(await service.resolve(organization)).toEqual(subscribed)
-    expect(await service.resolve(other)).toEqual(baseline)
+    get.mockResolvedValueOnce({ data: { plan: { perBoxLimits: subscribedPlan } } }).mockResolvedValueOnce({ data: {} })
+    expect(await service.resolve(organization)).toEqual(subscribedWithNet)
+    expect(await service.resolve(other)).toEqual(baselineWithNet)
+    expect(await service.resolve(organization)).toEqual(subscribedWithNet)
+    expect(await service.resolve(other)).toEqual(baselineWithNet)
     expect(get).toHaveBeenCalledTimes(2)
   })
 
@@ -111,33 +129,33 @@ describe('OrganizationBoxLimitsService cache', () => {
     shareCache()
     const [first, second] = await Promise.all([service.resolve(organization), service.resolve(organization)])
     first.maxCpuPerBox = 1
-    expect(second).toEqual(subscribed)
-    expect(await service.resolve(organization)).toEqual(subscribed)
+    expect(second).toEqual(subscribedWithNet)
+    expect(await service.resolve(organization)).toEqual(subscribedWithNet)
     expect(get).toHaveBeenCalledTimes(1)
   })
 
   it('refreshes grants in either direction at expiry without reusing a completed promise', async () => {
     jest.useFakeTimers()
     shareCache()
-    expect(await service.resolve(organization)).toEqual(subscribed)
-    get.mockResolvedValue({ data: { plan: { perBoxLimits: baseline } } })
+    expect(await service.resolve(organization)).toEqual(subscribedWithNet)
+    get.mockResolvedValue({ data: { plan: { perBoxLimits: resources } } })
     await jest.advanceTimersByTimeAsync(30_000)
-    expect(await service.resolve(organization)).toEqual(baseline)
-    get.mockResolvedValue({ data: { plan: { perBoxLimits: subscribed } } })
+    expect(await service.resolve(organization)).toEqual(baselineWithNet)
+    get.mockResolvedValue({ data: { plan: { perBoxLimits: subscribedPlan } } })
     await jest.advanceTimersByTimeAsync(30_000)
-    expect(await service.resolve(organization)).toEqual(subscribed)
+    expect(await service.resolve(organization)).toEqual(subscribedWithNet)
     expect(get).toHaveBeenCalledTimes(3)
     expect(redis.set).toHaveBeenCalledTimes(3)
   })
 
-  it.each([null, { plan: null }, { plan: { perBoxLimits: { ...subscribed, maxCpuPerBox: -1 } } }])(
+  it.each([null, { plan: null }, { plan: { perBoxLimits: { ...subscribedWithNet, maxCpuPerBox: -1 } } }])(
     'does not cache malformed Commerce response %j',
     async (data) => {
       shareCache()
       get.mockResolvedValueOnce({ data })
-      expect(await service.resolve(organization)).toEqual(baseline)
+      expect(await service.resolve(organization)).toEqual(unverified)
       expect(redis.set).not.toHaveBeenCalled()
-      expect(await service.resolve(organization)).toEqual(subscribed)
+      expect(await service.resolve(organization)).toEqual(subscribedWithNet)
       expect(get).toHaveBeenCalledTimes(2)
     },
   )
@@ -146,19 +164,19 @@ describe('OrganizationBoxLimitsService cache', () => {
     shareCache()
     get.mockRejectedValueOnce(new Error('secret response body'))
     expect(await Promise.all([service.resolve(organization), service.resolve(organization)])).toEqual([
-      baseline,
-      baseline,
+      unverified,
+      unverified,
     ])
     expect(get).toHaveBeenCalledTimes(1)
     expect(redis.set).not.toHaveBeenCalled()
-    expect(await service.resolve(organization)).toEqual(subscribed)
+    expect(await service.resolve(organization)).toEqual(subscribedWithNet)
     expect(get).toHaveBeenCalledTimes(2)
     expect(Logger.prototype.warn).toHaveBeenCalledWith(expect.not.stringContaining('secret'))
   })
 
   it.each(['get', 'set'] as const)('keeps a verified grant when Redis %s fails', async (operation) => {
     redis[operation].mockRejectedValue(new Error('secret cache error'))
-    expect(await service.resolve(organization)).toEqual(subscribed)
+    expect(await service.resolve(organization)).toEqual(subscribedWithNet)
     expect(redis[operation]).toHaveBeenCalled()
     expect(Logger.prototype.warn).toHaveBeenCalledWith(expect.not.stringContaining('secret'))
   })
@@ -168,7 +186,7 @@ describe('OrganizationBoxLimitsService cache', () => {
     redis[operation].mockReturnValue(new Promise(() => undefined))
     const pending = service.resolve(organization)
     await jest.advanceTimersByTimeAsync(1_000)
-    expect(await pending).toEqual(subscribed)
+    expect(await pending).toEqual(subscribedWithNet)
     expect(redis[operation]).toHaveBeenCalled()
     expect(jest.getTimerCount()).toBe(0)
   })
@@ -188,32 +206,32 @@ describe('OrganizationBoxLimitsService cache', () => {
     )
     const pending = service.resolve(organization)
     await jest.advanceTimersByTimeAsync(1_000)
-    expect(await pending).toEqual(subscribed)
+    expect(await pending).toEqual(subscribedWithNet)
     expect(redis.set).toHaveBeenCalledTimes(1)
     await jest.advanceTimersByTimeAsync(30_000)
     finishWrite()
-    get.mockResolvedValue({ data: {} })
-    expect(await service.resolve(organization)).toEqual(baseline)
+    get.mockRejectedValue(new Error('Commerce down'))
+    expect(await service.resolve(organization)).toEqual(unverified)
     expect(get).toHaveBeenCalledTimes(2)
     expect(jest.getTimerCount()).toBe(0)
   })
 
   it.each([
     'not-json',
-    JSON.stringify({ limits: subscribed }),
-    JSON.stringify({ limits: { ...subscribed, maxDiskPerBox: 0 }, expiresAt: Number.MAX_SAFE_INTEGER }),
+    JSON.stringify({ limits: subscribedWithNet }),
+    JSON.stringify({ limits: { ...subscribedWithNet, maxDiskPerBox: 0 }, expiresAt: Number.MAX_SAFE_INTEGER }),
   ])('repairs a malformed cached entry %s', async (cached) => {
     redis.get.mockResolvedValue(cached)
-    expect(await service.resolve(organization)).toEqual(subscribed)
+    expect(await service.resolve(organization)).toEqual(subscribedWithNet)
     expect(get).toHaveBeenCalledTimes(1)
     expect(redis.set).toHaveBeenCalledTimes(1)
   })
 
   it('records a hit only after returning a validated unexpired entry', async () => {
     jest.useFakeTimers()
-    redis.get.mockResolvedValue(JSON.stringify({ limits: subscribed, expiresAt: Date.now() + 1_000 }))
+    redis.get.mockResolvedValue(JSON.stringify({ limits: subscribedWithNet, expiresAt: Date.now() + 1_000 }))
 
-    expect(await service.resolve(organization)).toEqual(subscribed)
+    expect(await service.resolve(organization)).toEqual(subscribedWithNet)
 
     expect(recordCache).toHaveBeenCalledTimes(1)
     expect(recordCache).toHaveBeenCalledWith('commerce_box_resource_limits', 'hit')
@@ -223,41 +241,41 @@ describe('OrganizationBoxLimitsService cache', () => {
   it('promotes a shared hit into a local window that dies with the record', async () => {
     jest.useFakeTimers()
     const startedAt = Date.now()
-    redis.get.mockResolvedValue(JSON.stringify({ limits: subscribed, expiresAt: startedAt + 29_000 }))
+    redis.get.mockResolvedValue(JSON.stringify({ limits: subscribedWithNet, expiresAt: startedAt + 29_000 }))
 
-    expect(await service.resolve(organization)).toEqual(subscribed)
+    expect(await service.resolve(organization)).toEqual(subscribedWithNet)
     expect(get).not.toHaveBeenCalled()
 
     // Inside the record's remaining window the local promotion answers, and
     // the shared record is not read again.
     jest.setSystemTime(startedAt + 28_999)
-    expect(await service.resolve(organization)).toEqual(subscribed)
+    expect(await service.resolve(organization)).toEqual(subscribedWithNet)
     expect(redis.get).toHaveBeenCalledTimes(1)
 
     // The promotion inherited the record's remaining window instead of
     // opening a fresh 30-second one: when the record expires at +29s the
     // local entry dies with it, and the next resolve reads the expired
     // record (a miss) and asks Commerce again.
-    get.mockResolvedValue({ data: { plan: { perBoxLimits: subscribed } } })
+    get.mockResolvedValue({ data: { plan: { perBoxLimits: subscribedPlan } } })
     jest.setSystemTime(startedAt + 29_000)
-    expect(await service.resolve(organization)).toEqual(subscribed)
+    expect(await service.resolve(organization)).toEqual(subscribedWithNet)
     expect(redis.get).toHaveBeenCalledTimes(2)
     expect(get).toHaveBeenCalledTimes(1)
 
     // The Commerce answer opened a window of its own and serves the reads
     // inside it without another Commerce call.
     jest.setSystemTime(startedAt + 30_000)
-    expect(await service.resolve(organization)).toEqual(subscribed)
+    expect(await service.resolve(organization)).toEqual(subscribedWithNet)
     expect(get).toHaveBeenCalledTimes(1)
   })
 
   it.each([
     ['missing', null],
-    ['expired', JSON.stringify({ limits: subscribed, expiresAt: 0 })],
+    ['expired', JSON.stringify({ limits: subscribedWithNet, expiresAt: 0 })],
     ['malformed', 'not-json'],
     [
       'invalid limits',
-      JSON.stringify({ limits: { ...subscribed, maxDiskPerBox: 0 }, expiresAt: Number.MAX_SAFE_INTEGER }),
+      JSON.stringify({ limits: { ...subscribedWithNet, maxDiskPerBox: 0 }, expiresAt: Number.MAX_SAFE_INTEGER }),
     ],
   ])('records a miss for a %s cached entry', async (_name, cached) => {
     redis.get.mockResolvedValue(cached)
@@ -277,15 +295,16 @@ describe('OrganizationBoxLimitsService cache', () => {
     expect(recordCache).toHaveBeenCalledWith('commerce_box_resource_limits', 'miss')
   })
 
-  it('bypasses a warm cache for administrator overrides or invalid configuration', async () => {
+  it('pairs an administrator quota with the shared network policy, and marks it unverified under invalid configuration', async () => {
     shareCache()
     await service.resolve(organization)
     redis.get.mockClear()
     get.mockClear()
     const custom = { ...organization, maxDiskPerBox: 20 }
-    expect(await service.resolve(custom)).toEqual({ ...baseline, maxDiskPerBox: 20 })
+    expect(await service.resolve(custom)).toEqual({ ...baselineWithNet, maxDiskPerBox: 20 })
+    expect(get).not.toHaveBeenCalled()
     config['usageExport.token'] = ''
-    expect(await service.resolve(organization)).toEqual(baseline)
+    expect(await service.resolve(organization)).toEqual(unverified)
     expect(redis.get).not.toHaveBeenCalled()
     expect(get).not.toHaveBeenCalled()
   })

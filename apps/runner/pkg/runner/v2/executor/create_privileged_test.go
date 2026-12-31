@@ -51,6 +51,40 @@ func TestCreateBoxShutdownSuppressesTerminalStatus(t *testing.T) {
 	}
 }
 
+// Only the trusted job payload carries the policy; Runner HTTP DTOs never do.
+func TestCreateBoxHandsTrustedNetworkRateLimitToBackend(t *testing.T) {
+	backend := &createRecordingBackend{}
+	executor := &Executor{backend: backend}
+	payload := `{"id":"create-box","image":"alpine:3.21","networkRateLimit":{"txKbps":20000,"rxKbps":200000,"txBurstBytes":5242880,"rxBurstBytes":5242880,"txPps":15000,"rxPps":25000,"maxActiveConnections":1024,"maxNewCps":100,"cpsBurst":64}}`
+	if _, err := executor.createBox(context.Background(), &apiclient.Job{Payload: &payload}); err != nil {
+		t.Fatal(err)
+	}
+	want := &dto.NetworkRateLimitDTO{TxKbps: 20000, RxKbps: 200000, TxBurstBytes: 5242880, RxBurstBytes: 5242880, TxPps: 15000, RxPps: 25000, MaxActiveConnections: 1024, MaxNewCps: 100, CpsBurst: 64}
+	if backend.created == nil || backend.created.NetworkRateLimit == nil || *backend.created.NetworkRateLimit != *want {
+		t.Fatalf("backend received %+v, want %+v", backend.created, want)
+	}
+
+	backend = &createRecordingBackend{}
+	executor.backend = backend
+	invalid := `{"id":"create-box","image":"alpine:3.21","networkRateLimit":{"cpsBurst":64}}`
+	if _, err := executor.createBox(context.Background(), &apiclient.Job{Payload: &invalid}); err == nil || backend.created != nil {
+		t.Fatalf("CPS burst without rate reached the backend: %v", err)
+	}
+
+	missing := `{"id":"create-box","image":"alpine:3.21","requiresNetworkRateLimit":true}`
+	if _, err := executor.createBox(context.Background(), &apiclient.Job{Payload: &missing}); err == nil || backend.created != nil {
+		t.Fatalf("missing required policy reached the backend: %v", err)
+	}
+
+	plain := `{"id":"create-box","image":"alpine:3.21"}`
+	if _, err := executor.createBox(context.Background(), &apiclient.Job{Payload: &plain}); err != nil {
+		t.Fatal(err)
+	}
+	if backend.created.NetworkRateLimit != nil {
+		t.Fatalf("task without policy received %+v", backend.created.NetworkRateLimit)
+	}
+}
+
 func TestCreateBoxPreservesGuestPrivilege(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

@@ -362,6 +362,7 @@ async fn staged_resources(
     .unwrap();
     let id = BoxIDMint::mint();
     let mut config = BoxConfig {
+        network_policy: None,
         id: id.clone(),
         name: None,
         created_at: Utc::now(),

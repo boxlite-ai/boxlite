@@ -1266,7 +1266,7 @@ func TestMigrationAgentBinding(t *testing.T) {
 			record.RequiresAgents = true
 			req := checkpoint.RestoreRequest{OperationID: op, Target: id, Sequence: 1, Mode: "create", Archive: record, PlatformEnv: map[string]string{"BOXLITE_BOX_ID": id}}
 			if scenario == "interrupted" {
-				bx, err := c.runtime.RunnerRestore(ctx, fixture.Path, "checkpoint-"+op, req.RestoreKey())
+				bx, err := c.runtime.RunnerRestore(ctx, fixture.Path, "checkpoint-"+op, req.RestoreKey(), runnerNetworkPolicy(req.NetworkRateLimit))
 				if err != nil {
 					t.Fatal(err)
 				}

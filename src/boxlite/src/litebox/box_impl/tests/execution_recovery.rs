@@ -224,6 +224,7 @@ async fn list_executions_rejects_paused_and_leaves_idle_boxes_unstarted() {
     for status in [BoxStatus::Configured, BoxStatus::Stopped, BoxStatus::Paused] {
         let id = BoxIDMint::mint();
         let config = BoxConfig {
+            network_policy: None,
             id: id.clone(),
             name: None,
             created_at: Utc::now(),
