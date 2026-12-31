@@ -84,6 +84,13 @@ Delegated replacements carry their release and candidate request UUIDs
 instead of the empty-host policy. Only the delegated executor can submit
 the deletion for those plans.
 
+When upgrading from a writer that omits `empty_only`, let that writer
+settle outstanding manual and automatic drains before handoff. For each
+pool, run `cp-scaler status --env ENV --region REGION` and check that
+`verified` is true and `unresolved` is false. The new writer cannot
+cancel or resume those drains without the original policy. Never add
+the flag to a stored request.
+
 On takeover, the next writer reads the current plan from PostgreSQL.
 A request accepted before takeover can finish before its result reaches
 the plan. A new request from the old writer is rejected.
