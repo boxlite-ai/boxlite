@@ -174,6 +174,9 @@ jobs:
           # the Make recipes it runs, the OpenAPI reference server whose tests it
           # runs, and src/**/*.rs: a core unit test scans every Rust source
           # under src/ (no_config_json_in_tracing_sigil_workspace_wide).
+          # benchmark/blbench is its own workspace by design (it never joins
+          # the root build), so its sources select rust too and the job runs
+          # its units separately.
           filters: |
             rust:
               - 'src/boxlite/**/!(*.md)'
@@ -200,6 +203,7 @@ jobs:
               - 'src/deps/e2fsprogs-sys/**/!(*.md)'
               - 'src/deps/libkrun-sys/**/!(*.md)'
               - 'src/**/*.rs'
+              - 'benchmark/**/!(*.md)'
               - '.gitmodules'
               - 'Makefile'
               - 'make/vars.mk'
@@ -640,6 +644,9 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           toolchain: ${{ needs.changes.outputs.rust-toolchain }}
+          cache-workspaces: |
+            . -> target
+            benchmark/blbench -> benchmark/blbench/target
 
       - uses: ./.github/actions/setup-python
         # PyO3 unit tests embed an interpreter instead of building a wheel.
@@ -676,6 +683,13 @@ jobs:
         env:
           BOXLITE_DEPS_STUB: "1"
         run: make coverage:lcov NEXTEST_PROFILE=ci
+
+      - name: Test the standalone benchmark crate
+        # benchmark/blbench never joins the root build, so the coverage above
+        # never compiles it; the Lint workflow's Rust jobs check its
+        # formatting and clippy instead.
+        working-directory: benchmark/blbench
+        run: cargo test
 
       # The real-kernel boot tests need the pinned vmlinux; rebuild it only
       # when its pins or build script change.

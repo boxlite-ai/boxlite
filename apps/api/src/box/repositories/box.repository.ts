@@ -1631,6 +1631,64 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     return box
   }
 
+  /** Reconciles an admitted ERROR box to STARTED or STOPPED, refreshing updatedAt/activity, cache, events, and org activity in order. */
+  async reconcileFromError(
+    boxId: string,
+    expectedDesiredState: BoxDesiredState,
+    runnerId: string,
+    targetState: BoxState.STARTED | BoxState.STOPPED,
+  ): Promise<Box | null> {
+    if (expectedDesiredState === BoxDesiredState.DESTROYED) return null
+    const targetDesiredState = targetState === BoxState.STARTED ? BoxDesiredState.STARTED : BoxDesiredState.STOPPED
+    const [updateStatement, parameters] = this.manager
+      .createQueryBuilder()
+      .update(Box)
+      .set({
+        state: targetState,
+        desiredState: targetDesiredState,
+        pending: false,
+        errorReason: null,
+        failureCode: null,
+        recoverable: false,
+        runnerReported: false,
+        updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL,
+      } as never)
+      .where({
+        id: boxId,
+        state: BoxState.ERROR,
+        desiredState: expectedDesiredState,
+        pending: false,
+        runnerId,
+        creationAdmission: BoxCreationAdmission.ADMITTED,
+      })
+      .returning('*')
+      .getQueryAndParameters()
+    const rows: Array<Partial<Box>> = await this.manager.query(
+      `WITH updated_box AS (${updateStatement}), activity AS (
+         INSERT INTO box_last_activity ("boxId", "lastActivityAt")
+         SELECT id, "updatedAt" FROM updated_box
+         ON CONFLICT ("boxId") DO UPDATE SET "lastActivityAt" = EXCLUDED."lastActivityAt"
+         RETURNING "boxId"
+       )
+       SELECT updated_box.* FROM updated_box`,
+      parameters,
+    )
+    if (rows.length === 0) return null
+
+    const returned = this.mapRenamedReturningColumns(rows[0] as Record<string, unknown>)
+    const box = this.manager.create(Box, returned)
+    const previousBox = this.manager.create(Box, {
+      ...returned,
+      state: BoxState.ERROR,
+      desiredState: expectedDesiredState,
+      pending: false,
+    })
+    await this.invalidateLookupCacheOnUpdate(box, previousBox)
+    this.emitUpdateEvents(box, previousBox)
+    await this.afterBoxWrite(box, previousBox)
+    return box
+  }
+
   /** Copy a RETURNING row with the box table's renamed columns (see
    * RETURNING_COLUMN_RENAMES) mapped back to their property names, so entity
    * hydration cannot silently drop them. */

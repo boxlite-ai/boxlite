@@ -2,7 +2,9 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -68,7 +70,7 @@ func newControlTestNetwork(t *testing.T) *virtualnetwork.VirtualNetwork {
 // The control socket must not ack a guest that has not accepted.
 func TestControlTunnelDoesNotAckBeforeTheGuestAccepts(t *testing.T) {
 	vn := newControlTestNetwork(t)
-	server := httptest.NewServer(controlMux(vn.ServicesMux(), vn.DialContextTCP))
+	server := httptest.NewServer(controlMux(vn.ServicesMux(), vn.DialContextTCP, nil))
 	defer server.Close()
 
 	// No VM is attached, so the guest never answers the dial.
@@ -85,7 +87,7 @@ func TestControlTunnelReportsARefusedGuestPort(t *testing.T) {
 	vn := newControlTestNetwork(t)
 	server := httptest.NewServer(controlMux(vn.ServicesMux(), func(context.Context, string) (net.Conn, error) {
 		return nil, syscall.ECONNREFUSED
-	}))
+	}, nil))
 	defer server.Close()
 
 	conn, reply := tunnelHandshake(t, server, 2*time.Second)
@@ -108,7 +110,7 @@ func TestControlTunnelRelaysAnAcceptedGuestConnection(t *testing.T) {
 			_, _ = io.Copy(peer, peer)
 		}()
 		return guest, nil
-	}))
+	}, nil))
 	defer server.Close()
 
 	conn, reply := tunnelHandshake(t, server, 2*time.Second)
@@ -138,7 +140,7 @@ func TestControlTunnelRejectsAMethodOtherThanPost(t *testing.T) {
 	server := httptest.NewServer(controlMux(vn.ServicesMux(), func(context.Context, string) (net.Conn, error) {
 		dialed.Store(true)
 		return nil, syscall.ECONNREFUSED
-	}))
+	}, nil))
 	defer server.Close()
 
 	response, err := http.Get(server.URL + "/tunnel?ip=192.168.127.2&port=18080")
@@ -243,5 +245,248 @@ func TestControlTunnelClosesTheGuestWhenTheAckCannotBeSent(t *testing.T) {
 				t.Fatal("the dialed guest connection was left open")
 			}
 		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// unified /stats contract tests
+// ---------------------------------------------------------------------------
+
+// Numbers above 2^53 (9007199254740993) lose their least-significant bit if
+// decoded through map[string]any (float64). Merging via map[string]json.RawMessage
+// must preserve exact 64-bit integer tokens in both upstream and Shaper fields.
+func TestStatsPreservesLargeUint64PrecisionAndUnknownFields(t *testing.T) {
+	const largeVal = "9007199254740993"
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Upstream-Header", "preserved")
+		_, _ = io.WriteString(w, `{"BytesSent":9007199254740993,"BytesReceived":42,"UnknownFutureField":{"exact":9007199254740993}}`)
+	})
+
+	var stats shaperStats
+	stats.rxDeliveredBytes.Store(9007199254740993)
+	stats.txThrottledEvents.Store(7)
+	stats.txThrottledNs.Store(123_456_789)
+
+	server := httptest.NewServer(controlMux(upstream, nil, &stats))
+	defer server.Close()
+
+	resp, err := http.Get(server.URL + "/stats")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", resp.StatusCode, body)
+	}
+	if got := resp.Header.Get("X-Upstream-Header"); got != "preserved" {
+		t.Fatalf("X-Upstream-Header = %q, want preserved", got)
+	}
+
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(body, &top); err != nil {
+		t.Fatalf("unmarshal response: %v (body=%s)", err, body)
+	}
+	if got := strings.TrimSpace(string(top["BytesSent"])); got != largeVal {
+		t.Fatalf("BytesSent = %s, want exact %s (float64 corruption detected)", got, largeVal)
+	}
+	if got := strings.TrimSpace(string(top["UnknownFutureField"])); got != `{"exact":9007199254740993}` {
+		t.Fatalf("UnknownFutureField = %s, want preserved verbatim", got)
+	}
+
+	var shaperMap map[string]json.RawMessage
+	if err := json.Unmarshal(top["Shaper"], &shaperMap); err != nil {
+		t.Fatalf("unmarshal Shaper: %v", err)
+	}
+	if got := strings.TrimSpace(string(shaperMap["RxDeliveredBytes"])); got != largeVal {
+		t.Fatalf("Shaper.RxDeliveredBytes = %s, want exact %s", got, largeVal)
+	}
+	if got := strings.TrimSpace(string(shaperMap["TxThrottledEvents"])); got != "7" {
+		t.Fatalf("Shaper.TxThrottledEvents = %s, want 7", got)
+	}
+	if got := strings.TrimSpace(string(shaperMap["TxThrottledNs"])); got != "123456789" {
+		t.Fatalf("Shaper.TxThrottledNs = %s, want 123456789", got)
+	}
+}
+
+func TestStatsPreservesUpstreamStatusAndHandlesMalformedBody(t *testing.T) {
+	t.Run("non-200 status passes through unchanged", func(t *testing.T) {
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("X-Error-Origin", "upstream")
+			http.Error(w, "upstream unavailable", http.StatusServiceUnavailable)
+		})
+		server := httptest.NewServer(controlMux(upstream, nil, nil))
+		defer server.Close()
+
+		resp, err := http.Get(server.URL + "/stats")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503", resp.StatusCode)
+		}
+		if got := resp.Header.Get("X-Error-Origin"); got != "upstream" {
+			t.Fatalf("X-Error-Origin = %q, want upstream", got)
+		}
+		if !strings.Contains(string(body), "upstream unavailable") {
+			t.Fatalf("body = %q, want upstream unavailable", body)
+		}
+	})
+
+	t.Run("malformed upstream JSON returns 500", func(t *testing.T) {
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "not json")
+		})
+		rec := httptest.NewRecorder()
+		statsHandler(upstream, nil)(rec, httptest.NewRequest(http.MethodGet, "/stats", nil))
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500", rec.Code)
+		}
+	})
+
+	t.Run("null upstream JSON returns 500", func(t *testing.T) {
+		upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "null")
+		})
+		rec := httptest.NewRecorder()
+		statsHandler(upstream, nil)(rec, httptest.NewRequest(http.MethodGet, "/stats", nil))
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500", rec.Code)
+		}
+	})
+}
+
+func TestStatsHTTPAndInProcessPathsAreConsistent(t *testing.T) {
+	vn := newControlTestNetwork(t)
+
+	var stats shaperStats
+	stats.txThrottledEvents.Store(3)
+	stats.txThrottledNs.Store(45_000_000)
+	stats.rxThrottledEvents.Store(2)
+	stats.rxThrottledNs.Store(12_000_000)
+	stats.rxDroppedFrames.Store(1)
+	stats.rxDroppedBytes.Store(1500)
+	stats.rxDeliveredBytes.Store(98765)
+
+	server := httptest.NewServer(controlMux(vn.ServicesMux(), vn.DialContextTCP, &stats))
+	defer server.Close()
+
+	resp, err := http.Get(server.URL + "/stats")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	httpBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /stats status = %d, want 200", resp.StatusCode)
+	}
+
+	inProcessBody := collectNetworkStats(vn, &stats)
+	if inProcessBody == "" {
+		t.Fatal("collectNetworkStats returned empty string")
+	}
+
+	if !bytes.Equal(bytes.TrimSpace(httpBody), bytes.TrimSpace([]byte(inProcessBody))) {
+		t.Fatalf("HTTP /stats and in-process collectNetworkStats diverged:\nHTTP: %s\nFFI:  %s", httpBody, inProcessBody)
+	}
+
+	var parsed struct {
+		BytesSent     uint64         `json:"BytesSent"`
+		BytesReceived uint64         `json:"BytesReceived"`
+		Shaper        shaperSnapshot `json:"Shaper"`
+	}
+	if err := json.Unmarshal(httpBody, &parsed); err != nil {
+		t.Fatalf("unmarshal unified stats: %v", err)
+	}
+	want := shaperSnapshot{
+		TxThrottledEvents: 3,
+		TxThrottledNs:     45_000_000,
+		RxThrottledEvents: 2,
+		RxThrottledNs:     12_000_000,
+		RxDroppedFrames:   1,
+		RxDroppedBytes:    1500,
+		RxDeliveredBytes:  98765,
+	}
+	if parsed.Shaper != want {
+		t.Fatalf("Shaper = %+v, want %+v", parsed.Shaper, want)
+	}
+
+	// Unlimited / nil shaper must still emit zeroed Shaper key so consumers
+	// distinguish 0 (supported, unthrottled) from absent (legacy shim).
+	zeroJSON := collectNetworkStats(vn, nil)
+	var zeroTop map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(zeroJSON), &zeroTop); err != nil {
+		t.Fatalf("unmarshal zero stats: %v", err)
+	}
+	rawShaper, ok := zeroTop["Shaper"]
+	if !ok {
+		t.Fatalf("Shaper key omitted when shaper is nil; got: %s", zeroJSON)
+	}
+	var zeroShaper shaperSnapshot
+	if err := json.Unmarshal(rawShaper, &zeroShaper); err != nil {
+		t.Fatalf("unmarshal zero Shaper: %v", err)
+	}
+	if zeroShaper != (shaperSnapshot{}) {
+		t.Fatalf("zero Shaper = %+v, want all zeros", zeroShaper)
+	}
+}
+
+func TestShapedConnCountersAppearInUnifiedStats(t *testing.T) {
+	vn := newControlTestNetwork(t)
+	var sharedStats shaperStats
+
+	delivered := make(chan struct{}, 2)
+	inner := newFakeConn(func(p []byte) (int, error) {
+		delivered <- struct{}{}
+		return len(p), nil
+	})
+	shaped := newShapedConnWithStats(inner, 4, &RateLimitConfig{RX: bucketCfg(100_000, 100)}, nil, &sharedStats)
+	defer shaped.Close()
+
+	frame := qemuFrame(bytes.Repeat([]byte{0x55}, 1500))
+	if _, err := shaped.Write(frame); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-delivered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("frame was not delivered")
+	}
+
+	// Wait briefly for the pacer goroutine to increment rxDeliveredBytes after Write returns.
+	deadline := time.Now().Add(time.Second)
+	for sharedStats.rxDeliveredBytes.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+
+	server := httptest.NewServer(controlMux(vn.ServicesMux(), vn.DialContextTCP, &sharedStats))
+	defer server.Close()
+
+	resp, err := http.Get(server.URL + "/stats")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var parsed struct {
+		Shaper shaperSnapshot `json:"Shaper"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Shaper.RxDeliveredBytes != 1500 {
+		t.Fatalf("Shaper.RxDeliveredBytes = %d, want 1500", parsed.Shaper.RxDeliveredBytes)
 	}
 }
