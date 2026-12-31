@@ -27,13 +27,24 @@ func importBind(host, guest string) string {
 // hostedArchive is a source-host export whose Agent paths exist only there.
 func hostedArchive(t *testing.T, kind, volumes string) *checkpoint.DownloadedArchive {
 	t.Helper()
+	return hostedArchiveWithMounts(t, kind, volumes, "")
+}
+
+// hostedArchiveWithMounts also writes the typed `mounts` of a version 7 export
+// inside box_options. An empty mounts string omits the key.
+func hostedArchiveWithMounts(t *testing.T, kind, volumes, mounts string) *checkpoint.DownloadedArchive {
+	t.Helper()
 	fields := `,"version":3`
 	var size *int64
 	if kind == checkpoint.KindFull {
 		fields, size = fullCheckpointFields, new(int64)
 		*size = 4096
 	}
-	manifest := `{"image":"alpine:old"` + fields + `,"box_options":{"env":[["APP_MODE","captured"]],"rootfs":{"Image":"alpine:old"},"volumes":` + volumes + `}}`
+	options := `{"env":[["APP_MODE","captured"]],"rootfs":{"Image":"alpine:old"},"volumes":` + volumes
+	if mounts != "" {
+		options += `,"mounts":` + mounts
+	}
+	manifest := `{"image":"alpine:old"` + fields + `,"box_options":` + options + `}}`
 	var archive bytes.Buffer
 	writer := tar.NewWriter(&archive)
 	if err := writer.WriteHeader(&tar.Header{Name: "manifest.json", Mode: 0600, Size: int64(len(manifest))}); err != nil {
@@ -193,5 +204,68 @@ func TestCheckpointImportRejectsMissingLocalMountsBeforeNativeRestore(t *testing
 				t.Fatalf("prepared an import copy for an unavailable mount: %v %v", files, err)
 			}
 		})
+	}
+}
+
+// Typed mounts share the preflight: a missing bind source stops before the
+// import copy exists, and a retry after the source appears succeeds.
+func TestCheckpointImportValidatesTypedBindsBeforeNativeRestore(t *testing.T) {
+	env := map[string]string{"BOXLITE_BOX_ID": "target"}
+	present := t.TempDir()
+	for name, tc := range map[string]struct {
+		volumes, mounts string
+		reject          bool
+	}{
+		"missing typed bind":            {"[]", `[{"type":"bind","source":"/old-host/share","target":"/share"}]`, true},
+		"missing writable typed bind":   {"[]", `[{"type":"bind","source":"/old-host/share","target":"/share","read_only":false}]`, true},
+		"present typed bind":            {"[]", `[{"type":"bind","source":"` + present + `","target":"/share"}]`, false},
+		"typed bind without source":     {"[]", `[{"type":"bind","target":"/share"}]`, true},
+		"managed typed volume":          {"[]", `[{"type":"volume","source":"vol","target":"/data"}]`, false},
+		"present legacy, missing typed": {`[{"host_path":"` + present + `","guest_path":"/data"}]`, `[{"type":"bind","source":"/old-host/share","target":"/share"}]`, true},
+		"missing legacy, present typed": {`[{"host_path":"/old-host/share","guest_path":"/data"}]`, `[{"type":"bind","source":"` + present + `","target":"/share"}]`, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			archive := hostedArchiveWithMounts(t, checkpoint.KindDisk, tc.volumes, tc.mounts)
+			output, err := (&Client{}).checkpointImportArchive(archive, env)
+			if !tc.reject {
+				if err != nil {
+					t.Fatalf("rejected an available mount: %v", err)
+				}
+				return
+			}
+			if err == nil || (!strings.Contains(err.Error(), "/share") && !strings.Contains(err.Error(), "/data")) ||
+				strings.Contains(err.Error(), "old-host") || output != "" {
+				t.Fatalf("missing mount reached native restore or leaked its host path: %q %v", output, err)
+			}
+			files, err := filepath.Glob(filepath.Join(filepath.Dir(archive.Path), "import-*.tar"))
+			if err != nil || len(files) != 0 {
+				t.Fatalf("prepared an import copy for an unavailable mount: %v %v", files, err)
+			}
+		})
+	}
+}
+
+func TestCheckpointImportRetryAfterTypedBindAppears(t *testing.T) {
+	env := map[string]string{"BOXLITE_BOX_ID": "target"}
+	root := t.TempDir()
+	source := filepath.Join(root, "share")
+	mounts := `[{"type":"bind","source":"` + source + `","target":"/share","read_only":false}]`
+	archive := hostedArchiveWithMounts(t, checkpoint.KindDisk, "[]", mounts)
+	if output, err := (&Client{}).checkpointImportArchive(archive, env); err == nil || output != "" {
+		t.Fatalf("accepted an absent bind: %q %v", output, err)
+	}
+	if err := os.Mkdir(source, 0700); err != nil {
+		t.Fatal(err)
+	}
+	output, err := (&Client{}).checkpointImportArchive(archive, env)
+	if err != nil {
+		t.Fatalf("retry after the source appeared failed: %v", err)
+	}
+	defer os.Remove(output)
+	if _, err := os.Stat(output); err != nil {
+		t.Fatalf("retry produced no import copy: %v", err)
+	}
+	if matches, err := filepath.Glob(filepath.Join(filepath.Dir(archive.Path), "import-*.tar")); err != nil || len(matches) != 1 || matches[0] != output {
+		t.Fatalf("retry produced unexpected import copies %v: %v", matches, err)
 	}
 }
