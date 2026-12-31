@@ -3,7 +3,7 @@ from hashlib import sha256
 from pathlib import Path
 import re
 
-from .server import PORT
+from .server import MAX_ORGANIZATIONS, PORT
 
 ROOT = Path(__file__).resolve().parent
 BASE = f"http://127.0.0.1:{PORT}"
@@ -35,6 +35,7 @@ def attach(pod, container, image):
     pod["containers"].append({
         "name": NAME, "image": image, "command": ["python3", "-IBu", "/mock/server.py"],
         "env": [dict(name="CP_ENV", value="ultra"),
+                dict(name="CP_MOCK_ORGANIZATION_COUNT", value=str(MAX_ORGANIZATIONS)),
                 dict(name="CP_COMMERCE_TOKEN", valueFrom=dict(secretKeyRef=token)),
                 dict(name="CP_COMMERCE_ORGANIZATION_ID", valueFrom=dict(secretKeyRef=dict(
                     name="ultra-api", key="CP_COMMERCE_ORGANIZATION_ID")))],

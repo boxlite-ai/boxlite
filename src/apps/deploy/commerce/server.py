@@ -1,4 +1,4 @@
-"""Single-organisation Commerce test double. Only the API's network namespace can reach it."""
+"""Allowlisted ultra Commerce test double, reachable only within the API Pod."""
 from collections import OrderedDict
 from datetime import datetime, timezone
 import hashlib
@@ -8,7 +8,7 @@ import json
 import os
 import re
 from threading import Lock
-from uuid import UUID
+from uuid import UUID, uuid5
 
 PORT = 17880
 USAGE = "/internal/usage-events"
@@ -16,6 +16,20 @@ SNAPSHOT = "/internal/allocation-snapshot"
 MAX_BYTES = {USAGE: 1024 * 1024, SNAPSHOT: 64 * 1024 * 1024}
 PLAN = "ultra-test"
 MAX_ROWS = 100_000
+MAX_ORGANIZATIONS = 100
+
+
+def organization_ids(primary, count=1):
+    """Keep the existing organization first. Slots survive restarts and token rotation."""
+    if type(count) is not int or not 1 <= count <= MAX_ORGANIZATIONS:
+        raise ValueError("invalid test organization count")
+    if not isinstance(primary, str):
+        raise ValueError("invalid test organization")
+    namespace = UUID(primary)
+    if not namespace.int or str(namespace) != primary:
+        raise ValueError("invalid test organization")
+    extra = (uuid5(namespace, f"ultra/mock-commerce/v1/{slot}") for slot in range(2, count + 1))
+    return (primary, *map(str, extra))
 
 
 def timestamp(value):
@@ -24,8 +38,9 @@ def timestamp(value):
     return datetime.fromisoformat(value[:-1])
 
 
-def validate(row, org):
-    if not isinstance(row, dict) or row.get("organizationId") != org or row.get("region") != "us-east5":
+def validate(row, allowed):
+    if (not isinstance(row, dict) or not isinstance(row.get("organizationId"), str)
+            or row["organizationId"] not in allowed or row.get("region") != "us-east5"):
         raise ValueError("unexpected owner")
     if not isinstance(row.get("boxId"), str) or not 0 < len(row["boxId"].strip()) <= 200:
         raise ValueError("invalid Box")
@@ -39,9 +54,12 @@ class Commerce:
     def __init__(self, env, record=print):
         self.org = env["CP_COMMERCE_ORGANIZATION_ID"]
         token = env["CP_COMMERCE_TOKEN"]
-        if (env["CP_ENV"] != "ultra" or str(UUID(self.org)) != self.org or not UUID(self.org).int
+        if (env["CP_ENV"] != "ultra"
                 or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", token)):
             raise ValueError("invalid ultra Commerce identity")
+        self.orgs = organization_ids(self.org, int(env.get("CP_MOCK_ORGANIZATION_COUNT", "1")))
+        self.allowed = frozenset(self.orgs)
+        self.plan_paths = frozenset(f"/organization/{org}/plan" for org in self.orgs)
         self.auth = ("Bearer " + token).encode("ascii")
 
         def limit(key, default):
@@ -68,11 +86,12 @@ class Commerce:
     def read(self, path):
         if path == "/plan":
             return self.catalog
-        if path == f"/organization/{self.org}/plan":
+        if path in self.plan_paths:
             return self.plan
         if path == "/internal/billing-states":
-            return [{"organizationId": self.org, "billingState": "POSITIVE",
-                     "evaluatedAt": datetime.now(timezone.utc).isoformat()}]
+            at = datetime.now(timezone.utc).isoformat()
+            return [{"organizationId": org, "billingState": "POSITIVE", "evaluatedAt": at}
+                    for org in self.orgs]
         return None
 
     def usage(self, body):
@@ -81,7 +100,7 @@ class Commerce:
             raise ValueError("invalid batch")
         new = {}
         for row in events:
-            if (validate(row, self.org) > timestamp(row["endAt"]) or type(row["schemaVersion"]) is not int
+            if (validate(row, self.allowed) > timestamp(row["endAt"]) or type(row["schemaVersion"]) is not int
                     or row["schemaVersion"] != 1 or not re.fullmatch("[a-f0-9]{64}", row["eventKey"])):
                 raise ValueError("invalid interval")
             # The API computes eventKey before rounding memory. Identify a replay
@@ -104,7 +123,7 @@ class Commerce:
         if not isinstance(rows, list) or len(rows) > MAX_ROWS:
             raise ValueError("invalid snapshot")
         for row in rows:
-            if validate(row, self.org) > at:
+            if validate(row, self.allowed) > at:
                 raise ValueError("future allocation")
         if self.last_snapshot is not None and at <= self.last_snapshot:
             raise ValueError("stale snapshot")

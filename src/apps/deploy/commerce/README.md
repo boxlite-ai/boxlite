@@ -13,7 +13,7 @@ Supply two fields in the existing `ultra-api` Kubernetes Secret.
 
 | Field | Value |
 | --- | --- |
-| `CP_COMMERCE_ORGANIZATION_ID` | Lowercase hyphenated UUID from the isolated test organization |
+| `CP_COMMERCE_ORGANIZATION_ID` | Lowercase hyphenated UUID of the original test organization (slot 1) |
 | `CP_COMMERCE_TOKEN` | Independent random URL-safe bearer, 32–128 characters without padding |
 
 Keep both fields out of release manifests, Git and logs. Use a different
@@ -23,7 +23,30 @@ normal authenticated [Commerce client](../../crates/clients/commerce/README.md).
 The sidecar has no access to the API's database credential or private TLS
 volume.
 
-The static plan permits 100,000 Boxes for one organization, with limits of
+## Persistent ultra test organizations
+
+The ultra API renderer sets `CP_MOCK_ORGANIZATION_COUNT=100` on the mock
+sidecar only. A standalone server defaults to one organization. The valid
+range is 1 through 100. The same allowlist applies to plan reads, balance
+refreshes, usage events and allocation snapshots. An unknown organization
+invalidates the whole write batch.
+
+Use `commerce.server.organization_ids(primary, 100)` from the deployment
+package when provisioning test accounts. The original organization stays
+at slot 1. Slots 2 through 100 use UUIDv5 with the original UUID as namespace
+and `ultra/mock-commerce/v1/<slot>` as the name (decimal, no leading zeros).
+Keep this mapping and the primary UUID stable across releases. Rotating the
+bearer token leaves the organization IDs unchanged.
+
+Provision one ordinary member per additional organization in the isolated
+ultra account schema. Check for existing identities before inserting and
+stop on conflicting ownership. The mock grants no API credentials. Issue
+short-lived Box keys separately for each test and revoke them afterwards.
+The organizations can stay in place between runs without restarting API Pods.
+Before reducing the allowlist or reverting to a single-organization tool,
+drain outstanding usage for the affected organizations.
+
+The static plan permits 100,000 Boxes per organization, with limits of
 8 vCPU, 32 GiB of memory and 100 GiB of disk per Box. Match the test
 organization's database limits to those values. A non-default administrator
 limit takes precedence over the plan. Changes to the test plan or credentials

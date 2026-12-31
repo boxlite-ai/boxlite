@@ -21,15 +21,18 @@ def identity():
 class CommerceProtocol(TestCase):
     def setUp(self):
         self.env = identity()
+        self.start_server(self.env)
+
+    def start_server(self, env):
         self.logs = []
-        self.service = server.Commerce(self.env, self.logs.append)
+        self.service = server.Commerce(env, self.logs.append)
         listener = self.enterContext(server.Server(self.service, 0))
         self.address = listener.server_address
         thread = Thread(target=listener.serve_forever, args=(.02,), daemon=True)
         thread.start()
         self.addCleanup(thread.join)
         self.addCleanup(listener.shutdown)
-        self.header = {"Authorization": "Bearer " + self.env["CP_COMMERCE_TOKEN"]}
+        self.header = {"Authorization": "Bearer " + env["CP_COMMERCE_TOKEN"]}
         self.row = dict(organizationId=self.service.org, boxId="test00000001", region="us-east5",
                         startAt="2026-08-01T00:00:00.000Z", cpu="2", gpu="0", mem="4", disk="10")
         self.end = "2026-08-01T01:00:00.000Z"
@@ -82,6 +85,47 @@ class CommerceProtocol(TestCase):
         for field in (self.service.org, self.row["boxId"], self.env["CP_COMMERCE_TOKEN"]):
             self.assertNotIn(field, "".join(self.logs))
 
+    def test_stable_organization_slots(self):
+        primary = self.service.org
+        ids = server.organization_ids(primary, 100)
+        self.assertEqual(len(set(ids)), 100)
+        self.assertEqual(ids[0], primary)
+        self.assertEqual(server.organization_ids(primary, 10), ids[:10])
+        self.assertTrue(set(ids).isdisjoint(server.organization_ids(str(uuid4()), 100)))
+        rotated = dict(self.env, CP_MOCK_ORGANIZATION_COUNT="100", CP_COMMERCE_TOKEN=secrets.token_urlsafe(32))
+        self.assertEqual(server.Commerce(rotated).orgs, ids)
+        for count in ("0", "-1", "101", "", "1.5"):
+            with self.assertRaises(ValueError):
+                server.Commerce(dict(self.env, CP_MOCK_ORGANIZATION_COUNT=count))
+        self.send(f"/organization/{ids[1]}/plan", want=404)
+
+    def test_multi_organization_protocol(self):
+        self.start_server(dict(self.env, CP_MOCK_ORGANIZATION_COUNT="100"))
+        orgs = self.service.orgs
+        states = self.send("/internal/billing-states")
+        self.assertEqual([r["organizationId"] for r in states], list(orgs))
+        self.assertTrue(all(r["billingState"] == "POSITIVE" for r in states))
+        for org in orgs:
+            self.assertEqual(self.send(f"/organization/{org}/plan"), self.service.plan)
+        self.send(f"/organization/{orgs[-1]}/plan", headers={}, want=401)
+        other = str(uuid4())
+        self.send(f"/organization/{other}/plan", want=404)
+        rows = [dict(self.row, organizationId=org, boxId=f"box{i:09}") for i, org in enumerate(orgs)]
+        events = [dict(r, endAt=self.end, schemaVersion=1, eventKey=secrets.token_hex(32)) for r in rows]
+        for invalid in (other, None, [orgs[0]]):
+            self.send(server.USAGE, dict(events=[*events, dict(events[0], organizationId=invalid)]), want=400)
+            self.send(server.SNAPSHOT, dict(asOf=self.end, allocations=[*rows, dict(rows[0], organizationId=invalid)]),
+                      want=400)
+        self.assertFalse(self.service.seen)
+        self.assertIsNone(self.service.last_snapshot)
+        self.send(server.USAGE, dict(events=events), want=204)
+        self.send(server.USAGE, dict(events=events), want=204)
+        self.assertEqual([json.loads(line)["accepted"] for line in self.logs], [100, 0])
+        self.send(server.USAGE, dict(events=[dict(events[0], organizationId=orgs[1])]), want=400)
+        self.send(server.SNAPSHOT, dict(asOf=self.end, allocations=rows), want=204)
+        self.assertEqual(json.loads(self.logs[-1])["open"], 100)
+        self.assertFalse(any(org in "".join(self.logs) for org in orgs))
+
     def test_complete_snapshot_empty_clear_and_stale_rejection(self):
         snapshot = {"asOf": self.end, "allocations": [self.row]}
         self.send(server.SNAPSHOT, dict(snapshot, allocations=[dict(self.row, organizationId=str(uuid4()))]), want=400)
@@ -128,6 +172,8 @@ class CommerceDeployment(TestCase):
         self.assertEqual(secrets_used, {key: dict(name="ultra-api", key=key)
                                        for key in ("CP_COMMERCE_TOKEN", "CP_COMMERCE_ORGANIZATION_ID")})
         values = {e["name"]: e for e in api["env"]}
+        self.assertNotIn("CP_MOCK_ORGANIZATION_COUNT", values)
+        self.assertIn({"name": "CP_MOCK_ORGANIZATION_COUNT", "value": "100"}, mock["env"])
         self.assertEqual(values["CP_COMMERCE_TOKEN"]["valueFrom"]["secretKeyRef"], secrets_used["CP_COMMERCE_TOKEN"])
         for key in ("CP_COMMERCE_PUBLIC_URL", "CP_COMMERCE_INTERNAL_URL"):
             self.assertEqual(values[key], dict(name=key, value=workload.BASE))
