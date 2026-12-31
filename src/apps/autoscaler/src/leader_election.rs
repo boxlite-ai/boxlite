@@ -278,6 +278,13 @@ impl Election {
 }
 
 #[cfg(test)]
+pub(crate) fn held_term(env: &str) -> Result<(impl Drop, Grant)> {
+    let mut state = State::default();
+    let grant = state.confirm(env, Instant::now())?;
+    Ok((state, grant))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

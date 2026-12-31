@@ -2,6 +2,75 @@ use super::*;
 use cp_contracts::samples::{State, native_host as host};
 use std::sync::Mutex;
 
+#[path = "../../../crates/clients/http/tests/support/mod.rs"]
+mod recorder;
+
+// Read the actual client's result, including its checks on the returned target.
+async fn removed(
+    target: &Target,
+    revision: u64,
+    operation: Option<&str>,
+    disk: bool,
+    credentials: bool,
+) -> Result<Removal> {
+    let reply = serde_json::json!({
+        "target": target, "action":"removed", "control_rev":revision, "fence_owner":target.plan_id,
+        "reservations_closed":true, "prior_dispatches_checked":true, "other_stops_cleared":true,
+        "migration_settled":true, "runner_accepting":false, "inventory":null,
+        "operation_id":operation, "disks_reconciled":disk, "credentials_revoked":credentials
+    });
+    let mut server =
+        recorder::Server::start(move |_| recorder::reply(200, reply.to_string())).await;
+    let client = cp_http::Client::local(&server.url, Default::default())?;
+    let result = Api::new(client)
+        .confirm_removed(target, "operation-1")
+        .await;
+    let (_, request) = server.next().await;
+    assert_eq!(request.uri().path(), "/internal/runner/drain/removed");
+    assert_eq!(serde_json::from_slice::<Target>(request.body())?, *target);
+    result
+}
+
+#[tokio::test]
+async fn removed_requires_the_original_retirement_revision() -> Result<()> {
+    let t = Target::new("plan", "vm", &host(0, State::Ready).0)?.transition(Stage::Deleting, 3);
+    removed(&t, 3, Some("operation-1"), true, true).await?;
+    assert!(
+        removed(&t, 2, Some("operation-1"), true, true)
+            .await
+            .is_err(),
+        "accepted the old stop revision"
+    );
+    assert!(
+        removed(&t, 4, Some("operation-1"), true, true)
+            .await
+            .is_err(),
+        "accepted a different decision"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn removed_keeps_disk_and_credential_results_distinct() -> Result<()> {
+    let t = Target::new("plan", "vm", &host(0, State::Ready).0)?.transition(Stage::Deleting, 3);
+    let only_disk = removed(&t, 3, Some("operation-1"), true, false).await?;
+    let only_credentials = removed(&t, 3, Some("operation-1"), false, true).await?;
+    assert_ne!(only_disk, only_credentials);
+    Ok(())
+}
+
+#[tokio::test]
+async fn removed_needs_the_operation_found_by_compute() -> Result<()> {
+    let t = Target::new("plan", "vm", &host(0, State::Ready).0)?.transition(Stage::Deleting, 3);
+    for id in [None, Some(" "), Some("operation-2")] {
+        assert!(
+            removed(&t, 3, id, true, true).await.is_err(),
+            "accepted {id:?}"
+        );
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Mock {
     calls: Mutex<Vec<String>>,
@@ -14,7 +83,8 @@ impl Control for Mock {
         if self.fault == "timeout" {
             return Err("connection lost".into());
         }
-        let resumed = action == "resume" || target.stage == Stage::Resuming;
+        let resumed =
+            action == "resume" || target.stage == Stage::Resuming || self.fault == "lost_reply";
         Ok(Report {
             target: target.clone(),
             action: action.into(),
@@ -33,6 +103,7 @@ impl Control for Mock {
             other_stops_cleared: self.fault != "fault",
             migration_settled: self.fault != "migration",
             runner_accepting: resumed && self.fault != "probe",
+            operation_id: None,
             disks_reconciled: false,
             credentials_revoked: false,
             inventory: Some(Inventory {
@@ -174,6 +245,31 @@ async fn uncertain_evidence_never_authorizes_deletion_or_blind_retry() {
         deleting.settled(true, true, true).unwrap().stage,
         Stage::Deleted
     );
+}
+
+#[tokio::test]
+async fn a_successor_reads_the_applied_resume_without_sending_it_again() {
+    let mut ready = host(0, State::Ready);
+    let cancel = Target::new("plan", "vm", &ready.0)
+        .unwrap()
+        .transition(Stage::Cancelling, 2);
+    ready.0.control_rev = 3;
+    ready.1.applied_control_rev = Some(3);
+    for (create, start) in [(true, true), (true, false), (false, true), (false, false)] {
+        ready.1.accepting_create = create;
+        ready.1.accepting_start = start;
+        let api = Mock {
+            fault: "lost_reply",
+            ..Mock::default()
+        };
+        let next = advance(&api, &cancel, &ready, 1, Intent::Cancel).await;
+        if create && start {
+            assert_eq!(next.unwrap(), cancel.transition(Stage::Resuming, 3));
+        } else {
+            assert!(next.is_err());
+        }
+        assert_eq!(*api.calls.lock().unwrap(), ["inspect"]);
+    }
 }
 
 #[tokio::test]

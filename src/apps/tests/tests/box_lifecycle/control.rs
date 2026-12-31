@@ -93,6 +93,15 @@ async fn idle_runner_persists_versioned_plan_control_and_rejects_other_owners() 
     let retry = rig.api.set_draining(&change);
     assert_eq!(tokio::try_join!(first, retry)?, (2, 2));
     assert_eq!(read()?, (2, true));
+    let now = || chrono::Utc::now().timestamp_millis() as u64;
+    let stopped = native::observe(&rig, |(host, beat, ledger)| {
+        host.control_rev == 2
+            && host.drain_confirmed(beat, now())
+            && host.sample_matches(beat, ledger, now())
+    })
+    .await?;
+    assert_eq!(stopped.1.runner_process_id, change.runner_process_id);
+    assert!(!stopped.1.accepting_create && !stopped.1.accepting_start);
     assert_eq!(rig.runner.progress().event_seq, 0);
     response(rig.post("").json(&json!({"image":"alpine"})), 503).await?;
     assert_eq!(rig.runner.progress().event_seq, 0);
@@ -114,6 +123,15 @@ async fn idle_runner_persists_versioned_plan_control_and_rejects_other_owners() 
     assert_eq!(rig.api.set_draining(&resume).await?, 3);
     assert_eq!(rig.api.set_draining(&change).await.unwrap_err().status, 409);
     assert_eq!(read()?, (3, false));
+    let (host, beat, ledger) = native::observe(&rig, |(host, beat, ledger)| {
+        host.control_rev == 3 && host.can_create(beat, ledger, now()) && beat.accepting_start
+    })
+    .await?;
+    assert_eq!(beat.runner_process_id, stopped.1.runner_process_id);
+    assert_eq!(beat.applied_control_rev, Some(3));
+    assert!(beat.heartbeat_seq > stopped.1.heartbeat_seq);
+    assert!(!host.can_create(&stopped.1, &ledger, now()));
+    assert_eq!(rig.runner.progress().event_seq, 0);
     assert_eq!(
         rig.fields(Key::Registration(&change.runner_id)).await?["control_rev"],
         "3"

@@ -22,6 +22,13 @@ impl Server {
     pub async fn start(
         respond: impl Fn(&Request<Bytes>) -> Response<Full<Bytes>> + Send + Sync + 'static,
     ) -> Self {
+        Self::try_respond(move |request| Ok(respond(request))).await
+    }
+
+    /// Returning an error closes the connection after recording the request.
+    pub async fn try_respond(
+        respond: impl Fn(&Request<Bytes>) -> io::Result<Response<Full<Bytes>>> + Send + Sync + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (tx, rx) = mpsc::channel(32);
@@ -46,7 +53,7 @@ impl Server {
                             if wait {
                                 tokio::time::sleep(Duration::from_secs(30)).await;
                             }
-                            Ok::<_, io::Error>(reply)
+                            reply
                         }
                     });
                     let _ = http1::Builder::new()

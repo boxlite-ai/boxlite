@@ -215,6 +215,14 @@ mod tests {
 
     #[test]
     fn candidate_limits_and_drain_require_the_separate_release_authority() -> Result<()> {
+        use cp_contracts::{
+            runner::drain::{Origin, Target},
+            samples::{State, native_host},
+        };
+        let mut host = native_host(1, State::Ready).0;
+        host.runner_id = "old".into();
+        host.vm_instance_id = "1".into();
+        let mut old = Target::new(&Uuid::new_v4().to_string(), "old", &host)?;
         let mut state = Snapshot {
             control: serde_json::from_value(json!({
                 "revision":10, "pause_state":"active", "scale_in_suspended":false,
@@ -233,10 +241,7 @@ mod tests {
             deficit: 0,
             verified: true,
             runners: BTreeMap::from([
-                (
-                    "old".into(),
-                    json!({"runner_id":"old","vm_instance_id":"1","stage":"planned"}),
-                ),
+                ("old".into(), json!(old)),
                 (
                     "other".into(),
                     json!({"runner_id":"other","vm_instance_id":"2","stage":"planned"}),
@@ -305,6 +310,17 @@ mod tests {
             json!(command.candidate_request_id)
         );
         assert_eq!(drain.action, "drain");
+        old.plan_id.clone_from(&command.request_id);
+        let origin = Origin::Release {
+            release_id: Uuid::parse_str(command.release_id.as_deref().unwrap())?,
+            candidate_request_id: Uuid::parse_str(
+                command.candidate_request_id.as_deref().unwrap(),
+            )?,
+        };
+        assert_eq!(
+            Target::original(&drain.plan_id, &drain.request_id, drain.request_spec),
+            Some((old, origin))
+        );
         state.control.scale_in_suspended = true;
         assert!(commands::decide("release-drain", &command, &state, Some(&inv), 0).is_err());
         Ok(())

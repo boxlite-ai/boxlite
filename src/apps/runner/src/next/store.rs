@@ -38,6 +38,10 @@ pub struct Stats {
 }
 
 impl Stats {
+    pub(super) fn has_launch_slot(&self, cfg: &Settings) -> bool {
+        self.launching < cfg.admission
+    }
+
     pub fn full(&self, cfg: &Settings) -> bool {
         let over = |n, bytes, oldest, limit: BacklogLimit| {
             n >= limit.items

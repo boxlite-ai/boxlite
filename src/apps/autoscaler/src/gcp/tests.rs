@@ -476,7 +476,7 @@ async fn resize_only_attached_data_disk_after_authorization() {
 }
 
 #[tokio::test]
-async fn deletion_reconciles_by_original_identity_and_retained_disk() {
+async fn deletion_waits_for_the_original_instance_and_its_operation() {
     let mut c = cloud();
     let mut item = vm(1);
     item["labels"]["boxlite-host"] = json!("1");
@@ -485,6 +485,7 @@ async fn deletion_reconciles_by_original_identity_and_retained_disk() {
     let host = c.inventory().await.unwrap().remove(0);
     let writes = Arc::new(AtomicUsize::new(0));
     let n = writes.clone();
+    let original = item.clone();
     c.transport.mock = Some(Arc::new(move |method, path, query, _| {
         if method == Method::DELETE {
             assert!(path.ends_with("/instances/next-p1-0001"));
@@ -492,24 +493,128 @@ async fn deletion_reconciles_by_original_identity_and_retained_disk() {
             n.fetch_add(1, Ordering::SeqCst);
             return Err("lost receipt".into());
         }
-        let value = if path.ends_with("/instances") {
-            json!({"kind":"compute#instanceList","items":[{"id":"2","name":"next-p1-0001"}]})
-        } else if path.ends_with("/disks") {
-            if query[0].1.contains("data") {
-                json!({"kind":"compute#diskList","items":[{"name":"data"}]})
+        Ok(serde_json::to_vec(&original)?)
+    }));
+    assert!(c.delete(&host, REQUEST).await.is_err());
+    let operation = json!({
+        "kind":"compute#operation","name":"operation-1","operationType":"delete","status":"DONE",
+        "targetId":"1","clientOperationId":REQUEST,"targetLink":item["selfLink"],
+        "zone":"https://www.googleapis.com/compute/v1/projects/example-next/zones/us-east5-a"
+    });
+    let mut accepted = Vec::new();
+    for case in [
+        "namesake",
+        "original",
+        "missing",
+        "wrong_id",
+        "wrong_request",
+        "wrong_action",
+        "wrong_zone",
+        "other_project",
+        "running",
+        "failed",
+        "duplicate",
+        "partial",
+        "later_page",
+        "renamed",
+        "duplicate_page",
+        "http_error",
+        "other_op_id",
+    ] {
+        let mut op = operation.clone();
+        match case {
+            "http_error" => op["httpErrorStatusCode"] = json!(500),
+            "other_op_id" => op["name"] = json!("operation-2"),
+            "wrong_id" => op["targetId"] = json!("2"),
+            "wrong_request" => op["clientOperationId"] = json!(uuid::Uuid::new_v4().to_string()),
+            "wrong_action" => op["operationType"] = json!("insert"),
+            "wrong_zone" => op["zone"] = json!("projects/example-next/zones/us-east5-b"),
+            "other_project" => {
+                op["targetLink"] = json!("projects/other/zones/us-east5-a/instances/next-p1-0001")
+            }
+            "running" => op["status"] = json!("RUNNING"),
+            "failed" => op["error"] = json!({"errors":[{"code":"FAILED"}]}),
+            _ => {}
+        }
+        c.transport.mock = Some(Arc::new(move |method, path, query, _| {
+            assert_eq!(method, Method::GET);
+            let second = query.contains(&("pageToken", "again"));
+            let value = if path.ends_with("/operations") {
+                let mut page = json!({"kind":"compute#operations","items":[op]});
+                match case {
+                    "missing" => page["items"] = json!([]),
+                    "duplicate" if !second => page["nextPageToken"] = json!("again"),
+                    "partial" => page["unreachables"] = json!(["us-east5-a"]),
+                    _ => {}
+                }
+                page
+            } else if path.ends_with("/instances") {
+                let mut page = json!({"kind":"compute#instanceList"});
+                match case {
+                    "renamed" => page["items"] = json!([{"id":"1","name":"changed"}]),
+                    "duplicate_page" => page["nextPageToken"] = json!("again"),
+                    "namesake" => page["items"] = json!([{"id":"2","name":"next-p1-0001"}]),
+                    "later_page" if !second => page["nextPageToken"] = json!("again"),
+                    "original" | "later_page" => {
+                        page["items"] = json!([{"id":"1","name":"next-p1-0001"}])
+                    }
+                    _ => {}
+                }
+                page
             } else {
-                json!({"kind":"compute#diskList"})
+                assert!(path.ends_with("/disks"));
+                if query[0].1.contains("data") {
+                    json!({"kind":"compute#diskList","items":[{"name":"data"}]})
+                } else {
+                    json!({"kind":"compute#diskList"})
+                }
+            };
+            Ok(serde_json::to_vec(&value)?)
+        }));
+        for _ in 0..2 {
+            if matches!(
+                c.deleted(&host, REQUEST, Some("operation-1")).await,
+                Ok(Some(_))
+            ) {
+                accepted.push(case);
+            }
+        }
+    }
+    let expected = operation.clone();
+    c.transport.mock = Some(Arc::new(move |method, path, query, _| {
+        assert_eq!(method, Method::GET);
+        let value = if path.ends_with("/operations") {
+            assert_eq!(
+                query[0],
+                (
+                    "filter",
+                    format!("clientOperationId = \"{REQUEST}\"").as_str()
+                )
+            );
+            if query.len() == 1 {
+                json!({"kind":"compute#operations","nextPageToken":"last"})
+            } else {
+                assert_eq!(query[1], ("pageToken", "last"));
+                json!({"kind":"compute#operations","items":[expected]})
             }
         } else {
-            item.clone()
+            assert!(path.ends_with("/instances"));
+            assert!(query.is_empty());
+            json!({"kind":"compute#instanceList","items":[{"id":"2","name":"unrelated"}]})
         };
         Ok(serde_json::to_vec(&value)?)
     }));
-    assert!(c.delete(&host, REQUEST).await.is_err());
-    for _ in 0..2 {
-        assert!(c.deleted(&host).await.unwrap())
+    for saved in [None, Some("operation-1")] {
+        assert_eq!(
+            c.deleted(&host, REQUEST, saved).await.unwrap().as_deref(),
+            Some("operation-1")
+        );
     }
     assert_eq!(writes.load(Ordering::SeqCst), 1);
+    assert!(
+        accepted.is_empty(),
+        "unproven deletions accepted: {accepted:?}"
+    );
 }
 
 #[tokio::test]

@@ -29,11 +29,24 @@ use uuid::Uuid;
 pub type Test<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub const LOCAL: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
 
+#[derive(Clone)]
 pub struct Inventory {
     pub org: String,
     pub other: String,
     pub runner: RegisterRunnerRequest,
     pub verified: VerifiedRunner,
+    pub executor: Option<Executor>,
+}
+
+#[derive(Clone)]
+pub struct Executor {
+    pub token: String,
+    pub requests: Vec<(String, Vec<u8>)>,
+    pub authority: cp_api::RunnerAuthority,
+    pub before_drain: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub cut_reply: Option<(&'static str, Arc<std::sync::atomic::AtomicBool>)>,
+    pub removal: Option<cp_api::RemovalChecks>,
+    pub removal_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 // TODO(api-runner-kvm): authenticate callers and verify Runner identity with real credentials.
@@ -92,12 +105,67 @@ impl Access for Inventory {
             .then(|| self.verified.clone())
             .ok_or(ApiError::new(403, "runner_forbidden"))
     }
+    async fn runner_authority(
+        &self,
+        bearer: &str,
+        operation: &str,
+        body: &[u8],
+    ) -> Result<cp_api::RunnerAuthority, ApiError> {
+        if let Some(executor) = &self.executor
+            && executor.token == bearer
+            && executor
+                .requests
+                .iter()
+                .any(|(action, bytes)| action == operation && bytes == body)
+        {
+            return Ok(executor.authority.clone());
+        }
+        Err(ApiError::new(403, "plan_forbidden"))
+    }
+
+    async fn removal_checks(
+        &self,
+        authority: &cp_api::RunnerAuthority,
+        deletion: &cp_api::Deletion,
+    ) -> Result<cp_api::RemovalChecks, ApiError> {
+        let caller = self
+            .executor
+            .as_ref()
+            .filter(|e| {
+                e.authority.plan_id == authority.plan_id
+                    && authority.plan_id == deletion.target.plan_id
+            })
+            .ok_or(ApiError::new(403, "plan_forbidden"))?;
+        caller
+            .removal_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        caller
+            .removal
+            .clone()
+            .ok_or(ApiError::new(503, "runner_evidence_unavailable"))
+    }
+
     fn authorize_drain(&self, change: &cp_api::DrainChange) -> Result<(), ApiError> {
         if change.runner_id != self.runner.runner_id || change.plan_id == "unauthorized" {
-            Err(ApiError::new(403, "plan_forbidden"))
-        } else {
-            Ok(())
+            return Err(ApiError::new(403, "plan_forbidden"));
         }
+        if let Some(executor) = &self.executor {
+            if let Some(hook) = &executor.before_drain {
+                hook();
+            }
+            // Rejects before the control check must reach the client.
+            if let Some((action, armed)) = &executor.cut_reply
+                && *action
+                    == if change.draining {
+                        "drain/stop"
+                    } else {
+                        "drain/resume"
+                    }
+            {
+                armed.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        Ok(())
     }
     fn verify_retirement(
         &self,
@@ -670,6 +738,7 @@ pub(super) fn inventory(
 ) -> Arc<Inventory> {
     let id = verified.runner_id(environment);
     Arc::new(Inventory {
+        executor: None,
         org,
         other: Uuid::new_v4().to_string(),
         runner: RegisterRunnerRequest {

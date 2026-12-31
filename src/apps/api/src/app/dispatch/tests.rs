@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Access, Boxes, Identity, Settings, VerifiedRunner,
-    app::boxes::{DrainChange, RetirementChecks},
+    app::boxes::{Deletion, DrainChange, RemovalChecks, RetirementChecks, RunnerAuthority},
     commerce::{Commerce, PerBoxLimits},
     store::capacity::RECORDED_CHECKS,
 };
@@ -49,6 +49,12 @@ impl Access for UnusedAccess {
         unreachable!()
     }
     fn authorize_drain(&self, _: &DrainChange) -> ResultOf<()> {
+        unreachable!()
+    }
+    async fn runner_authority(&self, _: &str, _: &str, _: &[u8]) -> ResultOf<RunnerAuthority> {
+        unreachable!()
+    }
+    async fn removal_checks(&self, _: &RunnerAuthority, _: &Deletion) -> ResultOf<RemovalChecks> {
         unreachable!()
     }
     fn verify_retirement(

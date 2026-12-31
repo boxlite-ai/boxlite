@@ -13,8 +13,8 @@ local revision = redis.call('hget',ledger,'revision')
 if not revision or not string.match(revision,'^[1-9]%d*$')
     or tonumber(revision) >= 9007199254740991 then return 0 end
 if KEYS[3] then
-    -- Retirement is rare. Verify the exact three records checked against
-    -- the primary, plan owner and local inventories before either decision.
+    -- Reject changes to the exact registration, ledger and heartbeat that
+    -- the caller checked. A second writer must read the first decision.
     for n,key in ipairs(KEYS) do
         local fields = cjson.decode(ARGV[7+n])
         local actual = redis.call('hgetall',key)
@@ -26,23 +26,30 @@ if KEYS[3] then
     end
     local clock = redis.call('time')
     local now = clock[1]*1000 + math.floor(clock[2]/1000)
-    if owner ~= plan or drain ~= '1' or get('draining') ~= '1'
-        or tonumber(get('route_until_ms')) <= now
+    if tonumber(get('route_until_ms')) <= now
         or tonumber(redis.call('hget',KEYS[3],'snapshot_valid_until_ms')) <= now then return 0 end
-    if get('retiring') == '1' and tonumber(rev) == tonumber(expected)+1 then return rev end
-    if rev ~= expected or get('retiring') ~= '0' then return 0 end
-    local version = redis.call('hincrby',reg,'control_rev',1)
-    redis.call('hset',reg,'retiring',1)
-    redis.call('hincrby',ledger,'revision',1)
-    return version
+    if ARGV[11] then
+        if now >= tonumber(ARGV[11]) then return 0 end
+    else
+        if owner ~= plan or drain ~= '1' or get('draining') ~= '1' then return 0 end
+        if get('retiring') == '1' and tonumber(rev) == tonumber(expected)+1 then return rev end
+        if rev ~= expected or get('retiring') ~= '0' then return 0 end
+        local version = redis.call('hincrby',reg,'control_rev',1)
+        redis.call('hset',reg,'retiring',1)
+        redis.call('hincrby',ledger,'revision',1)
+        return version
+    end
 end
 if get('retiring') ~= '0' then return 0 end
 -- A retry delivers the original decision, including after an RPC timeout.
 if owner == plan and get('draining') == drain and tonumber(rev) == tonumber(expected)+1 then
     return rev
 end
+-- A verified cancellation can occupy the next revision before a late
+-- stop. A direct library call cannot advance an already open Runner.
+local seal = drain == '0' and KEYS[3] and ARGV[11] and get('draining') == '0' and owner ~= plan
 if rev ~= expected or (drain == '1' and get('draining') ~= '0')
-    or (drain == '0' and (get('draining') ~= '1' or owner ~= plan)) then return 0 end
+    or (drain == '0' and not seal and (get('draining') ~= '1' or owner ~= plan)) then return 0 end
 local version = redis.call('hincrby',reg,'control_rev',1)
 redis.call('hset',reg,'draining',drain,'drain_plan_id',plan)
 redis.call('hincrby',ledger,'revision',1)

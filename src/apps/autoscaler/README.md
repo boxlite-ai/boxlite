@@ -71,6 +71,104 @@ Only a fresh snapshot with `retiring=1`, `retired=1` and
 ledger and API inventory can advance that plan to deletion. A report for
 42 or a report owned by another plan leaves the VM protected.
 
+## Recover a drain plan
+
+Both manual and automatic plans record `empty_only: true` in the original
+`request_spec`. A manual plan shares its request UUID. An automatic plan
+has two distinct version 4 UUIDs and sets `automatic: true`.
+
+A missing policy or inconsistent origin blocks execution. Keep the policy separate
+from the [HTTP target](../crates/contracts/src/runner/drain.rs).
+
+Delegated replacements carry their release and candidate request UUIDs
+instead of the empty-host policy. Only the delegated executor can submit
+the deletion for those plans.
+
+When upgrading from a writer that omits `empty_only`, the new writer
+cannot cancel or resume drains that lack the original policy. Never
+add the flag to a stored request.
+
+1. Prevent new manual and automatic drains until the old writer exits.
+   `suspend-scale-in` still permits manual drains.
+2. Let the old writer settle existing plans. For each pool, run
+   `cp-scaler status --env ENV --region REGION` and require
+   `verified=true`, `unresolved=false` and `inflight=0`.
+3. Defer handoff if either source of new drains remains active or
+   any check is missing or fails.
+
+[Status](src/admin.rs) reads plans before [inventory](src/reconcile/verify.rs).
+A drain created between reads can yield `unresolved=false` and `inflight=1`.
+Even a clean result cannot prevent a later write.
+
+On takeover, the next writer reads the current plan from PostgreSQL.
+A request accepted before takeover can finish before its result reaches
+the plan. A new request from the old writer is rejected.
+
+After a lost reply, match the plan owner and original instance to the
+current registration and the same process's heartbeat. If the Runner
+already applied the decision, record its revision without resending it.
+
+If the same process still reports the previous revision, the current
+writer can retry the recorded decision before evaluating fleet capacity.
+The controller leaves the plan unchanged for that cycle. It waits for
+the matching heartbeat to enter the ledger before counting the Runner.
+
+Before refreshing cloud quotas, the writer checks VM creation records
+and handles pending deliveries, expired drains and cancellations. A
+quota outage cannot strand those plans. The writer ends that cycle
+without starting a drain, expanding the pool or issuing a deletion.
+
+After a confirmed stop, `suspend-scale-in` moves an automatic drain
+without an expiry to `cancelling` even during a quota outage.
+The writer retries a pending control first.
+
+Suspension also applies to an authorized release drain.
+A manual drain keeps its own deadline.
+
+Completing a resume requires both Create and Start admission. A full
+launch queue closes both until a fresh heartbeat reports room.
+
+When a drain expires in `draining`, persist `cancelling` before resuming.
+Starting from revision 1, the first decision in the Runner's cache slot
+determines the next step.
+
+| First decision | Next step |
+| --- | --- |
+| Cancellation publishes revision 2 with `draining=false` | A delayed stop expecting revision 1 fails. Confirm revision 2. |
+| Stop publishes revision 2 with `draining=true` | Confirm the stopped process, then resume at revision 3. |
+
+If the stop was published but never reached the Runner, retry revision 2
+even if cancellation or a pool pause has begun. Wait for the original
+process to confirm revision 2 before requesting revision 3. The writer
+can inspect the applied decision in both `cancelling` and `resuming`
+after the drain deadline.
+
+For a pending deletion, [reconcile](src/reconcile/retire.rs) uses the
+project, zone and original decimal VM ID. Together with the environment,
+these fields determine the [stable Runner UUID](../crates/clients/gce/src/lib.rs).
+Both services recalculate it.
+
+The deletion UUID identifies the request and the operation name identifies
+the receipt. Recovery only reads cloud state.
+
+Compute and the API must agree on the operation even if the previous
+writer lost the receipt. A missing or different ID leaves the plan in
+`deleting` without issuing another delete.
+
+The saved data attachment must match the original registration. The trusted
+inventory checks the numeric identities and disposition of both disks.
+
+| Observation | Decision |
+| --- | --- |
+| No unique successful delete operation for the request, an inconsistent receipt or a partial page | Keep the plan open. |
+| The original ID still exists, or a different ID occupies the same name | Stop before requesting revocation evidence. |
+| The original ID has disappeared and the matching operation succeeded | Ask the [Runner API](../api/README.md#private-runner-requests) for disk and credential outcomes. |
+| A disk changed identity, a retained disk lacks handoff or revocation remains unverified | Keep the two outcomes separate. Only complete evidence allows settlement. |
+
+For example, if VM `101` is replaced by VM `102` named `runner-a`,
+the original operation must still identify `101`. Reconciliation never
+deletes `102` or sends a second delete for `101`.
+
 ## Fixed-time example
 
 Run `make cp-autoscaler` without endpoint variables for the fixed-time example.

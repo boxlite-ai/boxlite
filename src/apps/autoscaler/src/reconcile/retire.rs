@@ -1,20 +1,76 @@
 use super::*;
+use cp_contracts::runner::drain::Origin;
+
+#[cfg(test)]
+mod tests;
+
+fn verified_target(env: &str, p: &Plan) -> Result<(Target, Origin)> {
+    let spec = &p.spec;
+    let (original, origin) =
+        Target::original(&spec.plan_id, &spec.request_id, spec.request_spec.clone())
+            .ok_or("unverified original drain request")?;
+    if original.runner_id
+        != cp_gce::runner_id(
+            env,
+            &original.project_id,
+            &original.zone,
+            &original.vm_instance_id,
+        )
+    {
+        return Err("drain plan belongs to a different Runner".into());
+    }
+    if p.status == "planned" {
+        return Ok((original, origin));
+    }
+    let current: Target = serde_json::from_value(p.summary["target"].clone())?;
+    if !original.allows_projection(&current)
+        || !matches!(
+            (p.status.as_str(), current.stage),
+            ("draining", Stage::Planned | Stage::Draining)
+                | ("cancelling", Stage::Cancelling)
+                | ("resuming", Stage::Resuming)
+                | ("deleting", Stage::Deleting)
+        )
+    {
+        return Err("drain target changed".into());
+    }
+    Ok((current, origin))
+}
+
+fn control_target(rt: &Runtime, state: &Snapshot, p: &Plan) -> Result<(Target, Origin)> {
+    let (target, origin) = verified_target(&rt.store.env, p)?;
+    if matches!(origin, Origin::Release { .. }) && delegated_drain(rt, state) != Some(p) {
+        return Err("delegated drain lost its authorized executor".into());
+    }
+    Ok((target, origin))
+}
+
+fn original_vm<'a>(obs: &'a Observation, t: &Target) -> Result<&'a Vm> {
+    obs.machines
+        .iter()
+        .find(|v| {
+            v.id == t.vm_instance_id
+                && v.name == t.name
+                && v.zone == t.zone
+                && v.project == t.project_id
+        })
+        .ok_or_else(|| "drain target is no longer in inventory".into())
+}
 
 fn intent(
     state: &Snapshot,
     d: &Decision,
     plan: &Plan,
     target: &Target,
-    delegated: bool,
+    origin: Origin,
     mode: &str,
     version: u64,
 ) -> Intent {
-    let automatic = plan.spec.request_spec["automatic"] == true;
+    let automatic = origin == Origin::Automatic;
+    let delegated = matches!(origin, Origin::Release { .. });
     let fenced = state.control.pause_state != "active"
         || mode != "auto" && !delegated
-        || delegated && state.control.scale_in_suspended
-        || plan.spec.config_version != version
-        || automatic && state.control.scale_in_suspended;
+        || plan.spec.config_version != version;
     if fenced || d.rebound || plan.spec.expires_at_ms.is_some_and(|t| t <= now()) {
         return Intent::Cancel;
     }
@@ -37,6 +93,41 @@ fn intent(
     }
 }
 
+pub(super) enum Step<'a> {
+    Redeliver(&'a Sample),
+    Cancel,
+    Policy(&'a Decision),
+}
+
+pub(super) fn recovery<'a>(
+    rt: &Runtime,
+    state: &Snapshot,
+    p: &Plan,
+    sample: Option<&'a Sample>,
+    at: u64,
+) -> Result<Option<Step<'a>>> {
+    if matches!(p.status.as_str(), "draining" | "cancelling" | "resuming")
+        && let Some(sample @ (info, snap, ledger)) = sample
+        && info.pending_control(snap, ledger, at)
+    {
+        return Ok(Some(Step::Redeliver(sample)));
+    }
+    Ok(match p.status.as_str() {
+        "cancelling" | "resuming" => Some(Step::Cancel),
+        "planned" | "draining" if p.spec.expires_at_ms.is_some_and(|end| end <= at) => {
+            Some(Step::Cancel)
+        }
+        "planned" | "draining" if state.control.scale_in_suspended => {
+            let (_, origin) = control_target(rt, state, p)?;
+            match origin {
+                Origin::Manual => None,
+                Origin::Automatic | Origin::Release { .. } => Some(Step::Cancel),
+            }
+        }
+        _ => None,
+    })
+}
+
 impl Controller {
     pub(super) async fn retire(
         &self,
@@ -44,30 +135,30 @@ impl Controller {
         g: &Grant,
         obs: &Observation,
         state: &Snapshot,
-        d: &Decision,
+        step: Step<'_>,
         p: &Plan,
     ) -> Result<()> {
         if p.status == "deleting" {
             return Ok(());
         }
-        let spec = if p.status == "planned" {
-            &p.spec.request_spec
-        } else {
-            &p.summary["target"]
+        let (t, origin) = control_target(rt, state, p)?;
+        let delegated = matches!(origin, Origin::Release { .. });
+        let (mut action, policy) = match step {
+            Step::Redeliver(sample) => {
+                original_vm(obs, &t)?;
+                return Api::new(rt.api.clone()).redeliver(&t, sample, now()).await;
+            }
+            Step::Cancel => (Intent::Cancel, None),
+            Step::Policy(d) => (
+                intent(state, d, p, &t, origin, &rt.settings.mode, self.version),
+                Some(d),
+            ),
         };
-        let t: Target = serde_json::from_value(spec.clone())?;
-        if t.plan_id != p.spec.plan_id {
-            return Err("wrong drain owner".into());
-        }
-        let delegated = delegated_drain(rt, state) == Some(p);
-        if p.spec.request_spec["candidate_request_id"].is_string() && !delegated {
-            return Err("delegated drain lost its authorized executor".into());
-        }
-        let mut action = intent(state, d, p, &t, delegated, &rt.settings.mode, self.version);
         // A busy host can be fenced before it is empty only if the
         // remaining fleet can carry all current load. Retirement itself
         // still requires all ledger, session and API evidence.
-        if delegated
+        if let Some(d) = policy
+            && delegated
             && t.stage == Stage::Planned
             && action == Intent::Hold
             && d.can_finish
@@ -86,7 +177,8 @@ impl Controller {
         }
         // The dispatch barrier has been crossed. A lost stop receipt must be
         // inspected under its original key, even if the host now looks busy.
-        if t.stage == Stage::Planned
+        if let Some(d) = policy
+            && t.stage == Stage::Planned
             && p.status == "draining"
             && action == Intent::Hold
             && obs
@@ -110,16 +202,7 @@ impl Controller {
         if action == Intent::Hold {
             return Ok(());
         }
-        let vm = obs
-            .machines
-            .iter()
-            .find(|v| {
-                v.id == t.vm_instance_id
-                    && v.name == t.name
-                    && v.zone == t.zone
-                    && v.project == t.project_id
-            })
-            .ok_or("drain target is no longer in inventory")?;
+        let vm = original_vm(obs, &t)?;
         let sample = obs
             .index()
             .get(vm.id.as_str())
@@ -147,7 +230,7 @@ impl Controller {
                 return Err("mock retirement cannot authorize a destructive plan".into());
             }
             obs.fresh()?;
-            if !d.can_finish
+            if !policy.is_some_and(|d| d.can_finish)
                 || !vm.labeled()
                 || !sample.0.drained_sample(&sample.1, &sample.2, now())
                 || state.plans.iter().any(|plan| {
@@ -182,22 +265,42 @@ impl Controller {
 
     pub(super) async fn check_delete(rt: &Runtime, g: &Grant, p: &Plan) -> Result<()> {
         let vm: Vm = serde_json::from_value(p.summary["vm"].clone())?;
-        let t: Target = serde_json::from_value(p.summary["target"].clone())?;
-        if vm.id != t.vm_instance_id
+        let (t, _) = verified_target(&rt.store.env, p)?;
+        if vm.project != t.project_id
+            || vm.id != t.vm_instance_id
             || vm.zone != t.zone
             || vm.name != t.name
             || t.plan_id != p.spec.plan_id
         {
             return Err("deleted target identity conflict".into());
         }
-        if !rt.cloud.deleted(&vm).await? {
-            return Ok(());
-        }
+        let saved = p
+            .summary
+            .get("operation_id")
+            .map(|op| op.as_str().ok_or("bad deletion operation ID"))
+            .transpose()?;
         g.check()?;
-        let retired = Api::new(rt.api.clone()).confirm_removed(&t).await?;
-        let done = t.settled(true, retired, retired)?;
+        let operation = rt
+            .cloud
+            .deleted(&vm, &t.delete_request_id, saved)
+            .await?
+            .ok_or("original instance removal still unconfirmed")?;
+        g.check()?;
+        let retired = Api::new(rt.api.clone())
+            .confirm_removed(&t, &operation)
+            .await?;
+        let done = t.settled(true, retired.disks_reconciled, retired.credentials_revoked)?;
         rt.store
-            .advance(g, p, "deleted", json!({"target":done,"vm":vm}))
+            .advance(
+                g,
+                p,
+                "deleted",
+                json!({
+                    "target":done, "vm":vm, "operation_id":operation,
+                    "disks_reconciled":retired.disks_reconciled,
+                    "credentials_revoked":retired.credentials_revoked,
+                }),
+            )
             .await?;
         Ok(())
     }

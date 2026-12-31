@@ -12,8 +12,9 @@ mod store;
 mod worker;
 
 pub use app::boxes::{
-    Access, BoxCredential, Boxes, DrainChange, Overcommit, RetirementChecks, RetirementReceipt,
-    RunnerLinks, Settings, VerifiedRunner,
+    Access, BoxCredential, Boxes, Deletion, DiskCheck, DiskState, DrainChange, Overcommit,
+    RemovalChecks, RetirementChecks, RetirementReceipt, RunnerAuthority, RunnerLinks, Settings,
+    VerifiedRunner,
 };
 pub use http::HttpServer;
 use serde_json::Value;

@@ -110,6 +110,7 @@ impl HttpServer {
             .unzip();
         let audit_stats = audit.stats.clone();
         let state = State {
+            https: tls.is_some(),
             audit,
             telemetry,
             backend,

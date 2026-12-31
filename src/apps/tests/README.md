@@ -46,6 +46,59 @@ the replacement listener starts.
   prepared statement counters distinguish key lookups from Box-only reads.
   The latency test includes loopback HTTP and an in-memory runtime.
 
+#### Private Runner operations
+
+Run `make cp-local-check CP_GROUP=all` for the
+[Runner operations tests](tests/box_lifecycle/runner_operations.rs) with
+Redis and Valkey. The Autoscaler client uses a loopback HTTPS listener,
+a test CA and the service name on its certificate.
+
+The test verifier binds each grant to the allowed request bytes and
+action. The service's default authority remains closed.
+
+A relay drops the encrypted reply after request authorization. A different
+API checks the plan and the same Runner process reports the applied revision.
+After recovery, separate requests start a retained Box and create a new one.
+
+The [delivery tests](tests/box_lifecycle/runner_operations/delivery.rs)
+disconnect the control listener while the same Runner keeps its SQLite
+state. After reconnection they check that inspection sends nothing, a
+retry preserves both revisions and only the matching heartbeat permits
+the plan to advance.
+
+The [disk growth test](../crates/contracts/tests/drain.rs) checks that a
+larger mount permits delivery while the ledger keeps the old capacity.
+
+Run `make cp-local-check CP_GROUP=autoscaler` for the
+[quota outage tests](../autoscaler/src/reconcile/retire/tests.rs).
+Suspending scale-in cancels an automatic drain without an expiry and
+leaves a manual drain in place until expiry.
+The tests also reject a VM that disagrees with its creation record.
+
+A separate deleting plan tests missing disk and revocation evidence without
+a live registration. Cloud observations, executor grants and the guest
+runtime are synthetic.
+
+The [handoff tests](tests/box_lifecycle/runner_operations/handoff.rs)
+use the Autoscaler plan store and two simulated lease terms. A new stop
+or resume from the old writer must fail.
+
+For an accepted request with a lost reply, the next writer has only
+inspection rights on the Runner API.
+It records the applied revision in PostgreSQL. Two cases race an accepted
+stop against cancellation, letting each publish first.
+
+The tests disconnect the Runner during handoff, expiry and a pool pause.
+A pausing pool rejects a new stop but can deliver a saved one. The pause
+completes only after the Runner confirms recovery and the drain closes.
+
+A loopback Compute service accepts one deletion. The writer saves its receipt, exits
+before saving it or loses the connection.
+
+The successor checks the original request UUID and numeric VM ID in all
+three cases. A replacement with the same name blocks confirmation.
+Conflicting operation IDs or missing revocation keep the plan open.
+
 #### Exec cache hits and misses
 
 The wire tests wait for Create confirmation and the capacity report. They

@@ -18,6 +18,7 @@ const PAGE: usize = 256;
 const LIMIT: usize = 1_000_000;
 const ACCOUNT: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
 
+#[cfg_attr(test, derive(Default))]
 pub struct Pods(reqwest::Client);
 impl Pods {
     pub fn in_cluster() -> Result<Self> {

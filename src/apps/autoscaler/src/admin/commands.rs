@@ -1,5 +1,6 @@
 use super::{Command, Inventory, Result, Snapshot};
 use crate::plan_store::{Control, NewPlan};
+use cp_contracts::runner::drain::{Origin, Stage, Target};
 use serde_json::{Value, json};
 
 pub(super) struct Change {
@@ -152,13 +153,16 @@ pub(super) fn decide(
                 {
                     return Err("unsafe drain".into());
                 }
-                spec.request_spec = i.runners.get(runner).ok_or("unknown runner")?.clone();
-                if spec.request_spec["runner_id"] != *runner
-                    || spec.request_spec["stage"] != "planned"
+                let mut target: Target =
+                    serde_json::from_value(i.runners.get(runner).ok_or("unknown runner")?.clone())?;
+                if target.runner_id != *runner
+                    || target.stage != Stage::Planned
+                    || target.operation_id.is_some()
                 {
                     return Err("ambiguous drain identity".into());
                 }
-                spec.request_spec["plan_id"] = json!(spec.plan_id);
+                target.plan_id.clone_from(&spec.plan_id);
+                spec.request_spec = target.request_spec(Origin::Manual)?;
                 result["status"] = json!("in_progress");
             } else {
                 let requested = cmd.count.ok_or("count required")?;
@@ -267,6 +271,51 @@ pub(super) fn decide(
 mod tests {
     use super::*;
     use crate::admin::Role;
+
+    #[test]
+    fn manual_drain_records_its_own_empty_host_requirement() -> Result<()> {
+        use cp_contracts::samples::{State, native_host};
+        let host = native_host(0, State::Ready).0;
+        let runner = host.runner_id.clone();
+        let target = crate::drain::Target::new("create-plan", "vm", &host)?;
+        let state = Snapshot {
+            control: serde_json::from_value(json!({
+                "revision": 1, "pause_state":"active", "stable_candidate_tag":"v1",
+                "scale_in_suspended":false
+            }))?,
+            plans: vec![],
+        };
+        let mut inventory = Inventory {
+            mode: "auto".into(),
+            config_version: 1,
+            min_instances: 1,
+            max_instances: 2,
+            instances: 2,
+            ready: 2,
+            inflight: 0,
+            deficit: 0,
+            verified: true,
+            runners: [(runner.clone(), json!(target))].into(),
+        };
+        let cmd = Command {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            runner: Some(runner.clone()),
+            ..Default::default()
+        };
+        let plan = decide("drain", &cmd, &state, Some(&inventory), 0)?
+            .plan
+            .unwrap();
+        assert_eq!(plan.plan_id, cmd.request_id);
+        assert_eq!(plan.request_spec["empty_only"], true);
+        assert!(plan.request_spec.get("automatic").is_none());
+        for field in ["empty_only", "automatic"] {
+            let mut changed = json!(target);
+            changed[field] = json!(true);
+            inventory.runners.insert(runner.clone(), changed);
+            assert!(decide("drain", &cmd, &state, Some(&inventory), 0).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn ownership_expiry_and_rollback_guard_the_switch() -> Result<()> {

@@ -57,7 +57,7 @@ impl Tx<'_> {
         if state.retiring || (launch && (!ready || state.draining || self.stats.full(cfg))) {
             return reject(Reject::NotAdmitting);
         }
-        if launch && self.stats.launching >= cfg.admission {
+        if launch && !self.stats.has_launch_slot(cfg) {
             return reject(Reject::AdmissionFull);
         }
         if i.required_caps

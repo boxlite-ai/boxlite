@@ -94,6 +94,17 @@ impl Client {
             .timeout(config.request)
             .pool_idle_timeout(config.idle)
             .pool_max_idle_per_host(config.max_in_flight);
+        #[cfg(feature = "test-loopback")]
+        if let Some(addr) = config.loopback {
+            if !addr.ip().is_loopback() || roots.is_none() || url.port() != Some(addr.port()) {
+                return Err(invalid("expected isolated private HTTPS listener"));
+            }
+            builder = builder.resolve(
+                url.domain()
+                    .ok_or_else(|| invalid("missing service name"))?,
+                addr,
+            );
+        }
         if let Some(roots) = roots {
             builder = builder.tls_built_in_root_certs(false);
             for ca in roots {

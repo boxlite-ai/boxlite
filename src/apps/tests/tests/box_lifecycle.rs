@@ -26,6 +26,8 @@ mod queue;
 mod recovery;
 #[path = "box_lifecycle/refresh.rs"]
 mod refresh;
+#[path = "box_lifecycle/runner_operations.rs"]
+mod runner_operations;
 mod support;
 use cp_contracts::dispatch::Resources;
 use serde_json::{Value, json};

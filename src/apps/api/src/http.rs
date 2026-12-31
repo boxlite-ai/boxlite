@@ -28,7 +28,48 @@ fn segment(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
 }
 
-async fn body(request: Request<Incoming>, limit: usize, optional: bool) -> Result<Value, ApiError> {
+pub(crate) fn runner_operation(path: &str) -> Option<&'static str> {
+    // Resolve the exact private path before the Box router accepts aliases.
+    const ACTIONS: [&str; 11] = [
+        "drain/stop",
+        "drain/inspect",
+        "drain/resume",
+        "drain/retire",
+        "drain/removed",
+        "release/inventory",
+        "release/capacity",
+        "release/stop",
+        "release/probe",
+        "release/resume",
+        "release/verify-image",
+    ];
+    let operation = path.strip_prefix("/internal/runner/")?;
+    ACTIONS.into_iter().find(|name| *name == operation)
+}
+
+pub(crate) async fn runner_body(
+    request: Request<Incoming>,
+    limit: usize,
+) -> Result<Bytes, ApiError> {
+    if request.method() != "POST"
+        || request.uri().query().is_some()
+        || request
+            .headers()
+            .get_all(CONTENT_TYPE)
+            .iter()
+            .nth(1)
+            .is_some()
+    {
+        return Err(BAD_REQUEST);
+    }
+    json_bytes(request, limit, false).await
+}
+
+async fn json_bytes(
+    request: Request<Incoming>,
+    limit: usize,
+    optional: bool,
+) -> Result<Bytes, ApiError> {
     let json = request
         .headers()
         .get(CONTENT_TYPE)
@@ -47,11 +88,16 @@ async fn body(request: Request<Incoming>, limit: usize, optional: bool) -> Resul
         .map_err(|_| ApiError::new(413, "request_too_large"))?
         .to_bytes();
     if optional && bytes.is_empty() {
-        return Ok(json!({}));
+        return Ok(Bytes::from_static(b"{}"));
     }
     if !json {
         return Err(ApiError::new(415, "expected_json"));
     }
+    Ok(bytes)
+}
+
+async fn body(request: Request<Incoming>, limit: usize, optional: bool) -> Result<Value, ApiError> {
+    let bytes = json_bytes(request, limit, optional).await?;
     let body: Value = serde_json::from_slice(&bytes).map_err(|_| BAD_REQUEST)?;
     if !body.is_object() {
         return Err(BAD_REQUEST);

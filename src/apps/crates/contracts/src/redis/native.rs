@@ -168,8 +168,9 @@ impl RunnerInfo {
         Ok(())
     }
 
-    fn current(&self, s: &RunnerSnapshot, now: u64) -> bool {
-        self.runner_id == s.runner_id
+    fn current_at(&self, s: &RunnerSnapshot, now: u64, revision: u64) -> bool {
+        s.applied_control_rev == Some(revision)
+            && self.runner_id == s.runner_id
             && self.region_id == s.region_id
             && !self.runner_process_id.is_empty()
             && self.runner_process_id == s.runner_process_id
@@ -181,11 +182,10 @@ impl RunnerInfo {
             && s.heartbeat_valid_until_ms <= s.heartbeat_at_ms.saturating_add(SAMPLE_TTL_MS)
             && now <= s.heartbeat_valid_until_ms
             && s.heartbeat_at_ms < s.heartbeat_valid_until_ms
-            && s.applied_control_rev == Some(self.control_rev)
     }
 
-    fn aligned(&self, s: &RunnerSnapshot, l: &RunnerLedger, now: u64) -> bool {
-        self.current(s, now)
+    fn aligned_at(&self, s: &RunnerSnapshot, l: &RunnerLedger, now: u64, revision: u64) -> bool {
+        self.current_at(s, now, revision)
             && s.health == "ready"
             && self.runner_id == l.runner_id
             && self.region_id == l.region_id
@@ -218,7 +218,7 @@ impl RunnerInfo {
         outstanding: &mut std::collections::BTreeMap<u64, Resources>,
     ) -> bool {
         if self.route_until_ms <= now
-            || !self.aligned(s, l, now)
+            || !self.aligned_at(s, l, now, self.control_rev)
             || s.snapshot_seq <= l.applied_snapshot_seq
             || s.sampled_through < l.sampled_through
             || l.revision >= crate::types::MAX_LUA
@@ -253,10 +253,30 @@ impl RunnerInfo {
     }
 
     pub fn sample_matches(&self, s: &RunnerSnapshot, l: &RunnerLedger, now: u64) -> bool {
-        self.aligned(s, l, now)
+        self.aligned_at(s, l, now, self.control_rev)
             && self.physical == s.physical
             && s.snapshot_seq == l.applied_snapshot_seq
             && s.sampled_through == l.sampled_through
+    }
+    /// A new heartbeat at the direct predecessor cannot be adopted. It can
+    /// identify a delivery gap, never capacity or a completed transition.
+    pub fn pending_control(&self, s: &RunnerSnapshot, l: &RunnerLedger, now: u64) -> bool {
+        self.control_rev > 1
+            && self.aligned_at(s, l, now, self.control_rev - 1)
+            && !s.retiring
+            && !s.retired
+            && self.route_until_ms > now
+            && self.route_until_ms == s.heartbeat_valid_until_ms
+            // The mount can grow while delivery is pending. Only a sample
+            // at the published revision may update registered capacity.
+            && self.physical.cpu_milli == s.physical.cpu_milli
+            && self.physical.memory_mib == s.physical.memory_mib
+            && self.physical.disk_bytes != 0
+            && l.applied_snapshot_seq > 0
+            && s.snapshot_seq > l.applied_snapshot_seq
+            && s.sampled_through >= l.sampled_through
+            && s.event_seq == l.applied_through
+            && s.acked_seq == l.applied_through
     }
     pub fn can_create(&self, s: &RunnerSnapshot, l: &RunnerLedger, now: u64) -> bool {
         !self.draining
@@ -267,7 +287,10 @@ impl RunnerInfo {
             && self.sample_matches(s, l, now)
     }
     pub fn drain_confirmed(&self, s: &RunnerSnapshot, now: u64) -> bool {
-        self.draining && !s.accepting_create && !s.accepting_start && self.current(s, now)
+        self.draining
+            && !s.accepting_create
+            && !s.accepting_start
+            && self.current_at(s, now, self.control_rev)
     }
     pub fn drained_sample(&self, s: &RunnerSnapshot, l: &RunnerLedger, now: u64) -> bool {
         self.drain_confirmed(s, now)

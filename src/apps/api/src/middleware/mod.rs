@@ -38,6 +38,7 @@ fn error(err: ApiError) -> Output {
 
 #[derive(Clone)]
 pub(crate) struct State<B> {
+    pub https: bool,
     pub backend: B,
     pub audit: Audit,
     pub telemetry: Option<Telemetry>,
@@ -297,6 +298,26 @@ async fn dispatch<B: Backend>(
         .and_then(|v| v.strip_prefix("Bearer "))
         .filter(|v| !v.is_empty() && !v.contains(char::is_whitespace) && headers.next().is_none())
         .ok_or(ApiError::new(401, "unauthorized"))?;
+    if state.https
+        && let Some(boxes) = state.backend.native()
+        && let Some(operation) = crate::http::runner_operation(request.uri().path())
+    {
+        audit.action = operation;
+        let bearer = token.to_owned();
+        let body = crate::http::runner_body(request, state.limits.bytes).await?;
+        let report = boxes
+            .runner_operation(&bearer, operation, &body)
+            .await
+            .inspect_err(|error| {
+                if matches!(error.status, 409 | 503) {
+                    tracing::warn!(
+                        code = error.code,
+                        "Runner operation awaits verified evidence"
+                    );
+                }
+            })?;
+        return Ok(json_response(200, report));
+    }
     let who = CreateIo::start("api.authenticate")
         .finish(state.backend.authenticate(token.to_owned()).await)?;
     if who.org_id.is_empty() || who.caller_id.is_empty() {

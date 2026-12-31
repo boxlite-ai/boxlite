@@ -314,9 +314,35 @@ impl Controller {
                 return Err("registration disagrees with VM".into());
             }
         }
-        // A handoff must not trust labels alone, even for out-of-date machine types.
-        // Pauses and cancellations must not depend on a successful quota
-        // sample. No expansion or retirement is authorized while paused.
+        let drains: Vec<_> = state
+            .plans
+            .iter()
+            .filter(|p| p.spec.action == "drain")
+            .collect();
+        // Delivery and cancellation are already decided. Verify the original
+        // inventory before acting, even when the quota service is unavailable.
+        if let Some(g) = leader {
+            let mut recovering = false;
+            for p in &drains {
+                let sample = p.spec.request_spec["vm_instance_id"]
+                    .as_str()
+                    .and_then(|id| idx.get(id).copied());
+                let Some(step) = retire::recovery(rt, &state, p, sample, obs.at)? else {
+                    continue;
+                };
+                if !recovering {
+                    self.engine.interrupted();
+                    load_history(rt, obs, &mut self.frozen, false).await?;
+                    recovering = true;
+                }
+                g.check()?;
+                obs.fresh()?;
+                self.retire(rt, g, obs, &state, step, p).await?;
+            }
+            if recovering {
+                return Ok(());
+            }
+        }
         let mut budget = if state.control.pause_state != "active" {
             load_history(rt, obs, &mut self.frozen, false).await?;
             Budget {
@@ -358,14 +384,10 @@ impl Controller {
         let Some(g) = leader else { return Ok(()) };
         g.check()?;
         obs.fresh()?;
-        let drains: Vec<_> = state
-            .plans
-            .iter()
-            .filter(|p| p.spec.action == "drain")
-            .collect();
         if !drains.is_empty() {
             for plan in drains {
-                self.retire(rt, g, obs, &state, &d, plan).await?;
+                self.retire(rt, g, obs, &state, retire::Step::Policy(&d), plan)
+                    .await?;
             }
             return Ok(());
         }
@@ -414,8 +436,7 @@ impl Controller {
         {
             let plan_id = Uuid::new_v4().to_string();
             let target = Target::new(&plan_id, &vms[id.as_str()].name, &idx[id.as_str()].0)?;
-            let mut spec = serde_json::to_value(target)?;
-            spec["automatic"] = json!(true);
+            let spec = target.request_spec(cp_contracts::runner::drain::Origin::Automatic)?;
             rt.store
                 .create(
                     g,

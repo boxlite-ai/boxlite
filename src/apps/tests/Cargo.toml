@@ -36,7 +36,7 @@ boxlite-shared = { path = "../../shared" }
 cp-api.workspace = true
 cp-common.workspace = true
 cp-database.workspace = true
-cp-http.workspace = true
+cp-http = { workspace = true, features = ["test-loopback"] }
 cp-rpc.workspace = true
 cp-runner.workspace = true
 chrono.workspace = true

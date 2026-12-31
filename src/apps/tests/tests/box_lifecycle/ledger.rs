@@ -4,20 +4,56 @@ use cp_runner::next::{HeartbeatSink, RedisHeartbeat, Stats};
 use futures::future::BoxFuture;
 use std::{
     io,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    },
 };
 
 // Stop only periodic snapshots. Native RPC, SQLite and capacity events keep
 // running while the test supplies a physical sample at a chosen journal cut.
-struct Heartbeats(RedisHeartbeat, Arc<AtomicBool>);
+#[derive(Default)]
+pub(super) struct PeriodicReports {
+    paused: AtomicBool,
+    sending: AtomicUsize,
+}
+
+impl PeriodicReports {
+    pub(super) fn resume(&self) {
+        self.paused.store(false, SeqCst);
+    }
+
+    pub(super) async fn pause(&self) {
+        self.paused.store(true, SeqCst);
+        while self.sending.load(SeqCst) != 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+}
+
+// The Runner can drop the send future on timeout.
+struct Sending<'a>(&'a AtomicUsize);
+
+impl Drop for Sending<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, SeqCst);
+    }
+}
+
+struct Heartbeats(RedisHeartbeat, Arc<PeriodicReports>);
 
 impl HeartbeatSink for Heartbeats {
     fn send(&self, commands: Vec<redis::Cmd>) -> BoxFuture<'_, io::Result<()>> {
-        if self.1.load(Ordering::Acquire) {
-            Box::pin(async { Ok(()) })
-        } else {
-            self.0.send(commands)
+        // Count first so either pause sees this send or the send sees the pause.
+        self.1.sending.fetch_add(1, SeqCst);
+        let sending = Sending(&self.1.sending);
+        if self.1.paused.load(SeqCst) {
+            return Box::pin(async { Ok(()) });
         }
+        Box::pin(async move {
+            let _sending = sending;
+            self.0.send(commands).await
+        })
     }
 }
 
@@ -31,17 +67,25 @@ pub(super) async fn controlled() -> Test<Rig> {
 }
 
 pub(super) async fn controlled_with_capacity(physical: Resources) -> Test<Rig> {
-    let paused = Arc::new(AtomicBool::new(false));
+    let (rig, _) = paused_runner(physical, Uuid::new_v4().simple().to_string()).await?;
+    Ok(rig)
+}
+
+pub(super) async fn paused_runner(
+    physical: Resources,
+    env: String,
+) -> Test<(Rig, Arc<PeriodicReports>)> {
+    let reports = Arc::new(PeriodicReports::default());
     let rig = Rig::with_sink(
         physical,
         Duration::from_secs(5),
-        Uuid::new_v4().simple().to_string(),
+        env,
         Uuid::new_v4().to_string(),
-        |heartbeat| Arc::new(Heartbeats(heartbeat, paused.clone())),
+        |heartbeat| Arc::new(Heartbeats(heartbeat, reports.clone())),
     )
     .await?;
-    paused.store(true, Ordering::Release);
-    Ok(rig)
+    tokio::time::timeout(Duration::from_secs(5), reports.pause()).await?;
+    Ok((rig, reports))
 }
 
 pub(super) async fn publish(rig: &Rig, seq: u64, cut: Stats) -> Test {

@@ -313,6 +313,10 @@ async fn start_can_run_while_another_api_holds_the_last_create_slot() -> Test {
     let second = create.await??;
     assert_eq!(second.status(), 201);
     assert_ne!(second.json::<Value>().await?["box_id"], id);
+    // Create can return 201 before its capacity event replaces the hold.
+    let create_seq = rig.runner.progress().event_seq;
+    rig.wait_until(|| rig.runner.progress().acked_seq == create_seq)
+        .await?;
     let ledger = rig.ledger().await?;
     assert_eq!(ledger["holds"], "0");
     assert_eq!(ledger["allocated_cpu_milli"], "2000");
