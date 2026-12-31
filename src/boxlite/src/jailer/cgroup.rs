@@ -197,14 +197,33 @@ fn try_kill_cgroup_file(kill_file: &Path) -> io::Result<bool> {
 /// the jailer's [`super::try_reap_box`] facade. Layers above the jailer (box,
 /// runtime) reap by box semantics and never name cgroups.
 pub(super) fn try_kill_cgroup(box_id: &BoxID) -> io::Result<bool> {
+    try_kill_cgroup_with_timeout(box_id, CGROUP_REAP_MAX_WAIT)
+}
+
+fn try_kill_cgroup_with_timeout(
+    box_id: &BoxID,
+    reap_timeout: std::time::Duration,
+) -> io::Result<bool> {
     let cgroup_dir = cgroup_path(box_id.as_str());
     let kill_file = cgroup_dir.join("cgroup.kill");
-    reap_cgroup_with(&cgroup_dir, || try_kill_cgroup_file(&kill_file))
+    reap_cgroup_with_timeout(
+        &cgroup_dir,
+        || try_kill_cgroup_file(&kill_file),
+        reap_timeout,
+    )
 }
 
 fn reap_cgroup_with(
     cgroup_dir: &Path,
     kill: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<bool> {
+    reap_cgroup_with_timeout(cgroup_dir, kill, CGROUP_REAP_MAX_WAIT)
+}
+
+fn reap_cgroup_with_timeout(
+    cgroup_dir: &Path,
+    kill: impl FnOnce() -> io::Result<bool>,
+    reap_timeout: std::time::Duration,
 ) -> io::Result<bool> {
     let killed = kill()?;
 
@@ -215,12 +234,12 @@ fn reap_cgroup_with(
     // tasks; an inability to remove the directory is best-effort cleanup and
     // must not turn a successful process reap into a failed box stop.
     let remove_wait = if killed {
-        CGROUP_REAP_MAX_WAIT
+        reap_timeout
     } else {
-        CGROUP_REMOVE_MAX_WAIT
+        CGROUP_REMOVE_MAX_WAIT.min(reap_timeout)
     };
     match remove_dir_retrying_busy_with(
-        &cgroup_dir,
+        cgroup_dir,
         remove_wait,
         |path| fs::remove_dir(path),
         std::thread::sleep,
@@ -242,6 +261,27 @@ fn reap_cgroup_with(
 /// absent, `cgroup.kill` is unsupported, or writing failed.
 pub(super) fn kill_cgroup(box_id: &BoxID) -> bool {
     try_kill_cgroup(box_id).unwrap_or(false)
+}
+
+/// Asynchronously reap a box cgroup without blocking a Tokio worker.
+///
+/// The cgroup v2 file operations and bounded `EBUSY` retry are synchronous
+/// because they are also used by synchronous teardown paths. Keep that
+/// lifecycle-owned cleanup intact, but run it on Tokio's blocking pool for
+/// async stop callers.
+pub(super) async fn kill_cgroup_async(box_id: &BoxID, timeout: std::time::Duration) -> bool {
+    let box_id = box_id.clone();
+    match tokio::task::spawn_blocking(move || {
+        try_kill_cgroup_with_timeout(&box_id, timeout).unwrap_or(false)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            tracing::warn!(%error, "Async cgroup reap worker failed");
+            false
+        }
+    }
 }
 
 /// Verify a per-box cgroup directory has no live processes in `cgroup.procs`.
@@ -1180,6 +1220,12 @@ mod tests {
         let err =
             try_kill_cgroup_file(&dir_path).expect_err("writing to a directory (EISDIR) must fail");
         assert_eq!(err.raw_os_error(), Some(libc::EISDIR));
+    }
+
+    #[tokio::test]
+    async fn kill_cgroup_async_absent_is_noop() {
+        let box_id = BoxID::parse("nonexistentasyncbox000000000000").expect("valid id");
+        assert!(!kill_cgroup_async(&box_id, CGROUP_REAP_MAX_WAIT).await);
     }
 
     #[test]

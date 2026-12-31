@@ -1326,7 +1326,10 @@ impl BoxImpl {
             && run.is_some_and(|run| self.runtime.watchers.exit_observed(self.id(), run));
         let mut stopped_by_handler = false;
         if exit_observed {
-            crate::jailer::reap_box(self.id());
+            let reap_timeout = deadline
+                .map(|d| d.saturating_duration_since(tokio::time::Instant::now()))
+                .unwrap_or(Duration::from_secs(5));
+            crate::jailer::reap_box_async(self.id(), reap_timeout).await;
         } else if should_attach {
             // Recovered boxes lazy-attach here via vmm_attach (identity-gated).
             // Live boxes hit the cached LiveState. A shim that cannot be
@@ -1416,7 +1419,10 @@ impl BoxImpl {
         {
             // Reap any surviving detached sandbox process tree by box ID
             // without signalling a potentially reused bare PID.
-            crate::jailer::reap_box(self.id());
+            let reap_timeout = deadline
+                .map(|d| d.saturating_duration_since(tokio::time::Instant::now()))
+                .unwrap_or(Duration::from_secs(5));
+            crate::jailer::reap_box_async(self.id(), reap_timeout).await;
         }
         // Always drain and verify the cgroup process tree before settling
         // a paused or uncommitted app-restore jailed Linux box, including
