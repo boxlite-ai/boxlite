@@ -2763,6 +2763,15 @@ Expand a command or file change to read the full command or path. To scroll a la
 Where a personal sign-in is available inside the Box, the task is optional. Choose **Open** and sign in
 in the terminal. After a stop, the Box keeps your files but you need to sign in there again.
 
+### Use ChatGPT in the Codex CLI
+
+When your organization has one member and the operator enables the CLI, choose **Codex** → **ChatGPT in Codex CLI** → **Open**.
+Choose **Sign in with Device Code** in the terminal and finish on the OpenAI page.
+If the option is unavailable, check [device code permissions](https://learn.chatgpt.com/docs/auth#login-on-headless-devices).
+
+Closing the tab leaves the terminal running. Reopen the agent to return to it.
+Stopping the Box clears the CLI sign-in and conversation history and keeps your workspace files.
+
 ### Choose who pays
 
 Open **Agent accounts** from **Agents** or the profile menu. You can also choose **Manage agent accounts** in the task's account picker.
@@ -2880,8 +2889,8 @@ When a status read fails, the agent stays in its last known group until a read w
 - A reply appears while the agent writes it. The saved copy replaces it once the reply is complete.
 - A message that cannot be sent returns to the message field.
 - **Terminal** and **Preview** stay open while you switch views.
-- Codex has no queue and never asks for approval, so its commands run without one, with [every right of the Box user](../../docs/reference/agents.md#what-a-codex-agent-can-do-in-its-box).
-- Codex does not save a reply you stop. It stays on the page until the next turn or a reload.
+- Managed Codex chat has no queue and never asks for approval, so its commands run without one, with [every right of the Box user](../../docs/reference/agents.md#what-a-codex-agent-can-do-in-its-box).
+- Managed Codex chat does not save a reply you stop. It stays on the page until the next turn or a reload.
 
 Queued messages:
 

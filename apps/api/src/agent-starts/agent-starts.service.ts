@@ -124,6 +124,7 @@ export class AgentStartsService {
         throw error instanceof ConflictException ? new StartFailed(error.message) : error
       })
       await job.save({ phase: 'install' })
+      if (agent === 'codex') await checkProgram(job.exec, agent)
       const files = await prepareNative({ agent, task, cwd: workspace(repository) }, installer(job, name))
       await this.workspaceFiles(job, files, repository)
       return TERMINAL_ID
@@ -243,8 +244,7 @@ export class AgentStartsService {
     const { boxId, call, exec, save } = job
     await save({ phase: 'install' })
     const { agent: program, account, repository, task } = input
-    if (managed(program))
-      await exec('This Box did not get the agent program. Try again later.', 'test -x "$1"', [PROGRAMS[program]])
+    if (managed(program)) await checkProgram(exec, program)
     const named = input.credential_id && { ...input, credential_id: input.credential_id }
     const { api, fields } = named ? await this.keys.prepare(who, named) : await this.accounts.credential(who, account)
     const key = named ? await this.keys.issue(who, boxId, named) : await this.models.issueKey(who, boxId, account)
@@ -334,6 +334,10 @@ export class AgentStartsService {
 /** The provider's own name for the model. OpenCode puts the provider first. */
 const modelId = ({ agent, account, model }: StartInput) =>
   agent === 'opencode' ? model.slice(openCodeProvider(account).length + 1) : model
+
+function checkProgram(exec: Job['exec'], agent: AgentKind) {
+  return exec('This Box did not get the agent program. Try again later.', 'test -x "$1"', [PROGRAMS[agent]])
+}
 
 function installer({ exec }: Job, name: string) {
   return (script: string, args: string[]) => {

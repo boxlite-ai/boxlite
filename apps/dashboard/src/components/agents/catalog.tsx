@@ -148,6 +148,7 @@ const KEYS: Record<string, Provider> = {
 }
 const PROVIDERS: Record<string, Provider> = {
   chatgpt: { name: 'ChatGPT subscription', short: 'ChatGPT', Mark: CodexMark, use: 'OpenCode and Codex' },
+  'codex-cli': { name: 'ChatGPT in Codex CLI', short: 'ChatGPT in terminal', Mark: CodexMark, use: 'Codex CLI' },
   openai: {
     name: 'OpenAI API key',
     short: 'OpenAI key',
@@ -183,7 +184,7 @@ export const HARNESSES: Record<string, Harness> = {
   codex: {
     name: 'Codex',
     Mark: CodexMark,
-    accounts: ['chatgpt', 'openai'],
+    accounts: ['chatgpt', 'openai', 'codex-cli'],
     queues: false,
   },
   claude: {

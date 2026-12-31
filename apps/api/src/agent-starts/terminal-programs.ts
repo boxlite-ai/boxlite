@@ -10,8 +10,7 @@ const muse = (cpu: string) =>
 const antigravity = (cpu: string) =>
   `https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/linux-${cpu}/cli_linux_${cpu === 'arm' ? 'arm64' : 'x64'}.tar.gz`
 
-/** Each personal plan signs in through its provider's own program in the Box. */
-export const TERMINAL_PROGRAMS = {
+const DOWNLOADS = {
   claude: {
     account: 'claude',
     name: 'Claude Code',
@@ -50,8 +49,14 @@ export const TERMINAL_PROGRAMS = {
   },
 } as const
 
+/** Each personal plan signs in through its provider's own program in the Box. */
+export const TERMINAL_PROGRAMS = {
+  ...DOWNLOADS,
+  codex: { account: 'codex-cli', name: 'Codex CLI' },
+} as const
+
 const PROGRAMS = {
-  ...TERMINAL_PROGRAMS,
+  ...DOWNLOADS,
   pi: {
     builds: {
       x86_64: [pi('x64'), '993e539ef8b49a0b90e6ea2bf343521af1f340917e4bbeef66c30b71711a0966'],
