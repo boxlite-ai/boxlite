@@ -54,11 +54,16 @@ func (f *nativeUDPForwarder) serve(guest net.Conn, target egressTarget, dial con
 		dialCtx, cancel := context.WithTimeout(ctx, upstreamDialTimeout)
 		defer cancel()
 		conn, err := dial(dialCtx, target)
-		if err != nil {
-			return nil, err
+		if err == nil {
+			err = dialCtx.Err()
+			if err != nil {
+				conn.Close()
+			}
 		}
-		if err := dialCtx.Err(); err != nil {
-			conn.Close()
+		if err != nil {
+			// UDPProxy retries on its next read while holding the flow slot.
+			// Close only the endpoint here. The dial callback holds connTrackLock.
+			guest.Close()
 			return nil, err
 		}
 		bindCloudPeer(conn, guest)
