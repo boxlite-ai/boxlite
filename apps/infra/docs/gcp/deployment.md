@@ -148,6 +148,8 @@ to leave container limits unspecified. CPU and memory must fit the
 
 Set `deploy.api.minInstances` in the mstage declaration to override the service-level minimum (for example, `5`).
 An explicit `0` allows scale-to-zero even with hosted CI. When omitted, hosted CI sets a minimum of one; otherwise the minimum is omitted.
+The shared stage is the exception: its minimum is pinned in code (`pinnedApiMinInstancesFor` in `apps/infra/mdeploy/stack/providers/gcp/api.ts`),
+and while that pin is in place its declaration's `minInstances` has no effect.
 
 Set `deploy.api.maxInstances` to a positive integer (for example, `15`) to cap both the service and its new revision.
 The maximum must be at least the configured minimum. Omitting it leaves the maximum unspecified.
