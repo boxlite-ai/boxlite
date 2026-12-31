@@ -123,7 +123,7 @@ export function BoxInspector({
         </button>
       </div>
       <div className="box-panel-body">
-        <div className="flex flex-wrap items-center gap-x-3.5 gap-y-2">
+        <div className="box-panel-summary flex flex-wrap items-center gap-x-3.5 gap-y-2">
           <h2 tabIndex={-1} className="flex min-w-0 items-center gap-2 font-mono text-section font-semibold">
             <BoxResourceIcon box={box} className="size-6 shrink-0" />
             <a {...detailsLink} title="Open full Box details" className="min-w-0 hover:underline">
