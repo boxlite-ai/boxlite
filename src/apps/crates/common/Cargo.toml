@@ -6,7 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+create-traces = ["dep:fastrace", "dep:fastrace-opentelemetry", "opentelemetry-otlp/trace", "opentelemetry_sdk/trace", "opentelemetry/trace"]
+
 [dependencies]
+fastrace = { version = "0.7.20", features = ["enable"], optional = true }
+fastrace-opentelemetry = { version = "0.18.1", optional = true }
 async-trait.workspace = true
 opentelemetry = { version = "0.32", default-features = false, features = ["metrics"] }
 opentelemetry_sdk = { version = "0.32", default-features = false, features = ["metrics"] }

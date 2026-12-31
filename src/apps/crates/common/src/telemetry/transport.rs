@@ -108,12 +108,14 @@ impl HttpClient for Transport {
         if let Some(counters) = &self.counters {
             if let Ok(response) = &result
                 && let Ok(body) = serde_json::from_slice::<serde_json::Value>(response.body())
-                && let Some(rejected) = body.pointer("/partialSuccess/rejectedDataPoints")
+                && let Some(rejected) = body
+                    .pointer("/partialSuccess/rejectedDataPoints")
+                    .or_else(|| body.pointer("/partialSuccess/rejectedSpans"))
                 && rejected != "0"
                 && rejected != 0
             {
                 counters.failed_exports.fetch_add(1, Ordering::Relaxed);
-                return Err("OTLP metric points rejected".into());
+                return Err("OTLP records rejected".into());
             }
             if result.is_err() {
                 counters.failed_exports.fetch_add(1, Ordering::Relaxed);

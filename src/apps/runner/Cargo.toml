@@ -2,7 +2,7 @@
 name = "cp-runner"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.91"
 license.workspace = true
 
 [dependencies]
@@ -13,7 +13,7 @@ libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 cp-contracts.workspace = true
-cp-common.workspace = true
+cp-common = { workspace = true, features = ["create-traces"] }
 cp-rpc.workspace = true
 cp-valkey.workspace = true
 redis.workspace = true
@@ -26,9 +26,6 @@ tokio-tungstenite.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 opentelemetry = { version = "0.32", default-features = false, features = ["trace"] }
-opentelemetry_sdk = { version = "0.32", default-features = false, features = ["trace"] }
-opentelemetry-otlp = { version = "0.32", default-features = false, features = ["trace", "http-json"] }
-tracing-opentelemetry = { version = "0.33", default-features = false }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 uuid.workspace = true
 

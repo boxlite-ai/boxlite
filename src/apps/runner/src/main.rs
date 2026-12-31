@@ -7,7 +7,7 @@ use cp_runner::next::{
     BacklogLimit, HostInfo, InstanceRuntime, LinuxSampler, LocalRuntime, RedisHeartbeat, Runner,
     Settings,
     protocol::{RegisterRunnerRequest, Resources},
-    trace::Traces,
+    trace,
 };
 use serde::Deserialize;
 use std::{io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
@@ -53,7 +53,7 @@ fn required(name: &str) -> io::Result<String> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("missing {name}")))
 }
 
-fn init_logging(logs: Option<otlp::Logs>, traces: Option<&Traces>) {
+fn init_logging(logs: Option<otlp::Logs>, traces: Option<&cp_common::telemetry::Telemetry>) {
     use tracing_subscriber::{filter::Targets, prelude::*};
     let runner = Targets::new().with_target("cp_runner", tracing::Level::INFO);
     tracing_subscriber::registry()
@@ -64,7 +64,7 @@ fn init_logging(logs: Option<otlp::Logs>, traces: Option<&Traces>) {
                 .with_filter(runner.clone()),
         )
         .with(logs.map(|layer| layer.with_filter(runner)))
-        .with(traces.map(Traces::layer))
+        .with(traces.map(trace::layer))
         .init();
 }
 
@@ -72,25 +72,14 @@ fn init_logging(logs: Option<otlp::Logs>, traces: Option<&Traces>) {
 async fn main() -> io::Result<()> {
     let endpoint = std::env::var("CP_OTLP_URL").ok();
     let exporter = endpoint.as_deref().map(otlp::Export::start).transpose()?;
-    let traces = match endpoint.as_deref().map(Traces::start).transpose() {
-        Ok(traces) => traces,
-        Err(error) => {
-            if let Some(exporter) = exporter {
-                exporter.shutdown().await;
-            }
-            return Err(error);
-        }
-    };
-    init_logging(exporter.as_ref().map(|e| e.logs.clone()), traces.as_ref());
-    let result = run(exporter.as_ref().map(|e| e.rpc.clone())).await;
-    if let (Some(exporter), Some(traces)) = (exporter, traces) {
-        let flush = async { tokio::join!(exporter.shutdown(), traces.shutdown()) };
-        if tokio::time::timeout(Duration::from_secs(3), flush)
-            .await
-            .is_err()
-        {
-            eprintln!("Runner telemetry shutdown timed out");
-        }
+    let telemetry = exporter.as_ref().map(|e| e.rpc.clone());
+    init_logging(
+        exporter.as_ref().map(|e| e.logs.clone()),
+        telemetry.as_ref(),
+    );
+    let result = run(telemetry).await;
+    if let Some(exporter) = exporter {
+        exporter.shutdown().await;
     }
     result
 }

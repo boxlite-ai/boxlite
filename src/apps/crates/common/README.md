@@ -49,6 +49,42 @@ the service's Tokio runtime. Set the local Collector's OTLP/HTTP base URL
 in `OTEL_EXPORTER_OTLP_ENDPOINT` for the API and the optional `CP_OTLP_URL`
 for the Runner. The exporter appends the signal path.
 
+### Create traces
+
+The API and Runner enable the `create-traces` feature. Standalone builds of
+`cp-common` keep the workspace minimum of Rust 1.88.
+
+Feature unification
+requires Rust 1.91 for the recorder. The API itself requires Rust 1.94.
+
+Each process installs one fastrace reporter. Each telemetry instance owns
+a bounded queue of 1,024 records and sends up to 128 spans per OTLP request.
+
+The reporter removes the local routing key before export and discards records
+for closed instances. The key never travels in a request or journal entry.
+
+```text
+API     api.create → api.runner_rpc ─┬→ runner.op_permission
+                                     └→ runner.operation → runner.boot_box
+```
+
+A retry gets its own admission span. After a
+restart, `runner.recovery` uses the parent saved with the accepted submission.
+
+Compare parent IDs even when a batch completes out of order. An unsampled
+parent still supplies log and audit IDs.
+
+Call `exporter.shutdown(remaining)` after draining work. The shutdown worker
+flushes the process reporter before closing its own queue. It shares the
+deadline with metrics and queued signals.
+
+A full queue can drop spans.
+The fastrace budget applies to one local root, so it does not bound memory
+across simultaneous requests.
+
+Check `stats()` for local handoff and transport
+failures. Loss inside the collector can precede the handoff.
+
 ### Periodic metrics
 
 Build instruments once from `telemetry.meter()`. Keep the handles across

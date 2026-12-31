@@ -150,9 +150,15 @@ the new version: they do not serialize early claims with Create.
 
 Native Create returns `x-trace-id` even on rejection. Find the same ID in
 the [request audit](AUDIT.md). For sampled requests, filter `cp-api` and
-`cp-runner` spans by `TraceId` in `otel.otel_traces`. A single valid W3C
+`cp-runner` spans by `TraceId` in `otel.otel_traces`.
+
+A single valid W3C
 version 00 `traceparent` supplies the trace ID and sampling bit. A missing,
 malformed or repeated header starts a fresh trace with 100% sampling.
+
+The [shared recorder](../crates/common/README.md#create-traces) carries the
+sampling decision across dispatch. The Runner's 1% fallback applies only
+when it has no valid parent.
 
 `api.create` covers HTTP admission through response preparation. Compare
 its four direct children on a successful dispatch:

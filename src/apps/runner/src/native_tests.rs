@@ -223,7 +223,6 @@ async fn registration_exports_rpc_telemetry_without_identity_and_survives_collec
 async fn diagnostic_inside_native_span_has_correlated_ids() {
     use cp_runner::next::trace::Traces;
     use opentelemetry::trace::TraceContextExt;
-    use tracing_opentelemetry::OpenTelemetrySpanExt;
     use tracing_subscriber::{filter::Targets, prelude::*};
     let mut server = recorder::Server::start(|_| recorder::reply(200, "{}")).await;
     let traces = Traces::start(&server.url).unwrap();
@@ -234,7 +233,12 @@ async fn diagnostic_inside_native_span_has_correlated_ids() {
         .with(traces.layer());
     let ids = tracing::subscriber::with_default(subscriber, || {
         let span = tracing::info_span!(target:"cp.operation","runner.boot_box");
-        let ids = span.context().span().span_context().clone();
+        let ids = span.in_scope(|| {
+            opentelemetry::Context::current()
+                .span()
+                .span_context()
+                .clone()
+        });
         span.in_scope(|| tracing::warn!(error = "private-detail", "runner maintenance failed"));
         ids
     });
