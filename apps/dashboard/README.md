@@ -2766,7 +2766,9 @@ Switching keeps the conversation, files and draft. It never sends a message or r
 Review the work already done, check the current payer and send a new message when ready.
 
 If the choice changed or the switch went unconfirmed, the Dashboard checks the current payer again.
-If the same fallback remains, choose **Confirm switch again** or **Back to message** to return to your draft without retrying.
+If the same fallback remains, **Confirm switch again** retries the switch.
+**Back to message** returns to your draft without retrying.
+
 A delayed switch can still finish, so check who pays before sending after reset.
 
 If the provider rejects a key, replace it or ask the organization owner to replace it, then continue.

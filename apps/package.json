@@ -250,7 +250,7 @@
     "uuid": "^14.0.1",
     "vaul": "^1.1.2",
     "vite-plugin-svgr": "^4.3.0",
-    "ws": "^8.23.0",
+    "ws": "^8.23.4",
     "xdg-basedir": "^5.1.0",
     "xml2js": "^0.6.2",
     "yaml": "^2.8.0",
@@ -364,7 +364,7 @@
     "webpack-cli": "^5.1.4"
   },
   "resolutions": {
-    "ws": "^8.23.0"
+    "ws": "^8.23.4"
   },
   "packageManager": "yarn@4.13.0",
   "nx": {
