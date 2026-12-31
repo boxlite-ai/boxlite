@@ -49,7 +49,7 @@ const DOWNLOADS = {
   },
 } as const
 
-/** Each personal plan signs in through its provider's own program in the Box. */
+/** Each entry enables a private terminal. Codex also accepts a connected ChatGPT plan. */
 export const TERMINAL_PROGRAMS = {
   ...DOWNLOADS,
   codex: { account: 'codex-cli', name: 'Codex CLI' },

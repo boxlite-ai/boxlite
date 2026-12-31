@@ -743,8 +743,9 @@ Both are null for agents made another way.
 
 ### `agent_terminal`
 
-Marks a Box whose agent holds one person's [own sign-in](../../../../apps/api/README.md#agents-with-their-own-sign-in).
+Marks a [private terminal](../../../../apps/api/README.md#agents-with-their-own-sign-in) before the program runs or receives a relay key.
 Such a Box runs only while its organization has one member.
+For a terminal linked to ChatGPT, the Dashboard reads account and revocation details through `console_agent` and lists the terminal once.
 
 | Column | Type | Notes |
 | ------ | ---- | ----- |
