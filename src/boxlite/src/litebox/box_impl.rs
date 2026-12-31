@@ -94,11 +94,6 @@ pub(crate) struct LiveState {
     /// Host access to this box's shim generation: stop, metrics and device control.
     pub(super) vm: VmHandle,
     pub(super) guest_session: GuestSession,
-    #[allow(
-        dead_code,
-        reason = "read by restore commit and full checkpoint capture"
-    )]
-    pub(super) checkpoint_disks: std::sync::OnceLock<Arc<super::checkpoint::RunningDisks>>,
 
     /// Host-side network control backend (gvproxy ServicesMux client), owned
     /// beside `guest_session`. `None` when the box was created network-disabled.
@@ -161,7 +156,6 @@ impl LiveState {
         Self {
             vm,
             guest_session,
-            checkpoint_disks: std::sync::OnceLock::new(),
             network: network.map(Arc::from),
             published_ports,
             metrics,
@@ -2273,11 +2267,12 @@ impl BoxImpl {
                 )));
             }
 
-            let record = built.vm().checked_record()?;
+            let record = if restoring_checkpoint {
+                built.vm().verify_strict_record()?
+            } else {
+                built.vm().checked_record()?
+            };
             let pid = record.pid;
-            if restoring_checkpoint {
-                built.confirm_restore(&self.layout, pid)?;
-            }
 
             // Invariant: `state` stays scoped inside this closure so the write
             // lock is always released before `built` (and CleanupGuard::drop)
@@ -2313,6 +2308,11 @@ impl BoxImpl {
                     "cannot commit cold start while memory restore is pending".into(),
                 ));
             }
+            let preserved_guest_rootfs = if state.pid == Some(pid) {
+                state.active_guest_rootfs
+            } else {
+                None
+            };
             let mut next_state = state.clone();
             next_state.set_pid(Some(pid));
             next_state.set_status(BoxStatus::Running);
@@ -2322,11 +2322,14 @@ impl BoxImpl {
                 next_state.pending_memory_restore_guest_rootfs = None;
             }
             next_state.pending_app_restore = false;
-            // A box entering Running publishes its PID, status, and `started_at`
-            // timestamp atomically. An adopted Running box is the same lifecycle,
-            // so its existing Some/None value must be preserved.
+            // A box entering Running publishes its PID, status, `started_at`
+            // timestamp, and active `vdb` topology atomically. An adopted
+            // Running box keeps its existing values only when PID matches.
             if !adopting_running {
                 next_state.mark_started();
+                next_state.active_guest_rootfs = Some(built.has_guest_rootfs);
+            } else {
+                next_state.active_guest_rootfs = preserved_guest_rootfs;
             }
 
             // This is a fresh run of the box's main command, so the exit code
@@ -2716,12 +2719,14 @@ impl BoxImpl {
             .as_ref()
             .is_some_and(|policy| policy.mode == NetworkMode::Disabled);
 
-        let live = self.live.get().ok_or_else(|| {
-            BoxliteError::Unsupported("checkpoint needs the original VM launch".into())
+        let expect_guest_rootfs = self.state.read().active_guest_rootfs.ok_or_else(|| {
+            BoxliteError::InvalidState(format!(
+                "box {} is missing active guest rootfs topology",
+                self.id()
+            ))
         })?;
-        let disks = live.checkpoint_disks.get().cloned().ok_or_else(|| {
-            BoxliteError::Unsupported("checkpoint disk generation unavailable".into())
-        })?;
+        let live = self.existing_live_state_locked().await?;
+        let managed_dirs = super::checkpoint::ManagedDiskDirs::from_runtime(&self.runtime)?;
         self.ensure_container_started(live).await?;
         ensure_no_active_mounts(live.vm.list_mounts().await)?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -2754,7 +2759,15 @@ impl BoxImpl {
                 .tempdir_in(runtime.layout.temp_dir())?;
             let resume_failed = AtomicBool::new(false);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                disks.capture(&layout, pid, staging_dir.path(), &cancel, &resume_failed)
+                super::checkpoint::capture_full_checkpoint(
+                    &layout,
+                    &managed_dirs,
+                    pid,
+                    expect_guest_rootfs,
+                    staging_dir.path(),
+                    &cancel,
+                    &resume_failed,
+                )
             }));
 
             let vm_left_paused = resume_failed.load(Ordering::Acquire);
@@ -3816,23 +3829,22 @@ mod tests {
             crate::disk::Qcow2Helper::create_disk(&box_impl.layout.disk_path(), true)
                 .expect("create container disk")
                 .leak();
-            let guest = box_impl
-                .layout
-                .checkpoint_dir()
-                .join(crate::litebox::archive::GUEST_ROOTFS_FILENAME);
-            std::fs::write(&guest, b"guest").expect("create guest rootfs");
-            let disks = crate::litebox::checkpoint::LaunchDisks::open(
-                &box_impl.layout,
-                &box_impl.runtime.layout.bases_dir(),
-                &guest,
+            let ckpt_dir = box_impl.layout.checkpoint_dir();
+            std::fs::write(
+                ckpt_dir.join(crate::litebox::archive::STATE_FILENAME),
+                b"state",
             )
-            .expect("open restore disks");
-            let running = disks
-                .bind(&box_impl.layout, shim.id())
-                .expect("bind restore disks");
+            .expect("create state");
+            std::fs::write(
+                ckpt_dir.join(crate::litebox::archive::MEMORY_FILENAME),
+                b"memory",
+            )
+            .expect("create memory");
+            let guest = ckpt_dir.join(crate::litebox::archive::GUEST_ROOTFS_FILENAME);
+            std::fs::write(&guest, b"guest").expect("create guest rootfs");
+            ctx.has_guest_rootfs = true;
             ctx.guard.set_layout(box_impl.layout.clone());
             ctx.guard.mark_checkpoint_restore_spawned();
-            ctx.guard.checkpoint_disks = Some(running);
         }
         ctx.guard.set_box_state(Arc::clone(&box_impl.state));
         ctx.guard.set_vm(vm);

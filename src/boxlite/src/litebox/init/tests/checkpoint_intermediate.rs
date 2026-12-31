@@ -1,7 +1,6 @@
 use crate::disk::Qcow2Helper;
 use crate::litebox::archive::{GUEST_ROOTFS_FILENAME, MEMORY_FILENAME, STATE_FILENAME};
 use crate::litebox::box_impl::BoxImpl;
-use crate::litebox::checkpoint::LaunchDisks;
 use crate::litebox::init::tasks::deliver_restore_permit;
 use crate::litebox::init::types::CleanupGuard;
 use crate::runtime::options::{BoxOptions, BoxliteOptions, ExportOptions, RootfsSpec};
@@ -68,11 +67,9 @@ fn deliver(bx: &BoxImpl) -> (std::process::Child, crate::vmm::VmHandle) {
     let (child, vm) =
         crate::vmm::controller::stand_in_shim(&bx.layout, bx.id(), bx.config.engine_kind);
     let pid = child.id();
-    let guest = bx.layout.checkpoint_dir().join(GUEST_ROOTFS_FILENAME);
-    let disks = LaunchDisks::open(&bx.layout, &bx.runtime.layout.bases_dir(), &guest).unwrap();
     let mut guard = CleanupGuard::new(bx.runtime.clone(), bx.id().clone());
     guard.set_layout(bx.layout.clone());
-    deliver_restore_permit(&bx.runtime, bx.id(), &bx.layout, disks, pid, &mut guard).unwrap();
+    deliver_restore_permit(&bx.runtime, bx.id(), &bx.layout, pid, &mut guard).unwrap();
     guard.disarm();
     (child, vm)
 }

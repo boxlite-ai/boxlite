@@ -674,7 +674,10 @@ Other engines and remote backends return `Unsupported`; this API is not exposed 
 
 `ExportOptions::default()` exports disks only. Set `include_memory: true` or
 use `ExportOptions::full()` to request a full checkpoint. Local full export
-requires a running Native Linux x86_64 box and the original VM launch handle.
+requires a running Native Linux x86_64 box (including reattached detached
+boxes via automatic live-state attach). Running boxes must carry the persisted
+`active_guest_rootfs` topology record; boxes created by older runtimes without
+that record fail closed on full export.
 
 For example, shrink a four-CPU box to two CPUs and export it. The restored
 box starts with two workers and can grow back to four. Linux retains the

@@ -476,7 +476,6 @@ pub struct CleanupGuard {
     unstopped_pid: Option<u32>,
     #[cfg(test)]
     cgroup_empty_verifier: Option<CgroupEmptyVerifier>,
-    pub(crate) checkpoint_disks: Option<crate::litebox::checkpoint::RunningDisks>,
     /// Captured cause for the eventual `Failed` state. Populated by the init
     /// pipeline caller via `set_last_error()` before the error propagates.
     /// `None` if Drop fires without an explicit cause — falls back to a
@@ -1059,7 +1058,6 @@ impl CleanupGuard {
             unstopped_pid: None,
             #[cfg(test)]
             cgroup_empty_verifier: None,
-            checkpoint_disks: None,
             last_error: None,
         }
     }
@@ -1418,6 +1416,8 @@ pub struct InitPipelineContext {
     /// Populated by `ContainerRootfsTask` when per-box COW disk creation is
     /// deferred to `VmmSpawnTask` for app-level snapshot lookup.
     pub container_base_disk: Option<ContainerBaseDisk>,
+    /// Whether this VM launch mounted a `vdb` guest-rootfs disk.
+    pub has_guest_rootfs: bool,
     pub guest_disk: Option<Disk>,
     pub volume_mgr: Option<GuestVolumeManager>,
     pub rootfs_init: Option<ContainerRootfsInitConfig>,
@@ -1484,6 +1484,7 @@ impl InitPipelineContext {
             built_from,
             container_disk: None,
             container_base_disk: None,
+            has_guest_rootfs: false,
             guest_disk: None,
             volume_mgr: None,
             rootfs_init: None,

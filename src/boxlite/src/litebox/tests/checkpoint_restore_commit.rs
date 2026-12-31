@@ -1,7 +1,6 @@
 use super::*;
 use crate::disk::{Disk, DiskFormat, Qcow2Helper};
 use crate::litebox::archive::{GUEST_ROOTFS_FILENAME, MEMORY_FILENAME, STATE_FILENAME};
-use crate::litebox::checkpoint::LaunchDisks;
 use crate::litebox::init::{BuiltBox, InitPipelineContext, deliver_restore_permit};
 use crate::metrics::BoxMetricsStorage;
 use crate::portal::GuestSession;
@@ -146,7 +145,6 @@ fn build_delivered_restore_box(bx: &SharedBoxImpl, deliver_db: bool) -> (ChildGu
         crate::vmm::controller::stand_in_shim(&bx.layout, bx.id(), bx.config.engine_kind);
     let pid = child.id();
     let guest = bx.layout.checkpoint_dir().join(GUEST_ROOTFS_FILENAME);
-    let disks = LaunchDisks::open(&bx.layout, &bx.runtime.layout.bases_dir(), &guest).unwrap();
 
     let mut ctx =
         InitPipelineContext::new(bx.config.clone(), Arc::clone(&bx.runtime), true, true, None);
@@ -155,14 +153,11 @@ fn build_delivered_restore_box(bx: &SharedBoxImpl, deliver_db: bool) -> (ChildGu
     ctx.guest_session = Some(GuestSession::new(bx.config.transport()));
     ctx.container_disk = Some(Disk::new(bx.layout.disk_path(), DiskFormat::Qcow2, true));
     ctx.guest_disk = Some(Disk::new(guest, DiskFormat::Ext4, true));
-
+    ctx.has_guest_rootfs = true;
     if deliver_db {
-        deliver_restore_permit(&bx.runtime, bx.id(), &bx.layout, disks, pid, &mut ctx.guard)
-            .unwrap();
+        deliver_restore_permit(&bx.runtime, bx.id(), &bx.layout, pid, &mut ctx.guard).unwrap();
     } else {
-        let running = disks.bind(&bx.layout, pid).unwrap();
         ctx.guard.mark_checkpoint_restore_spawned();
-        ctx.guard.checkpoint_disks = Some(running);
     }
 
     let built = BuiltBox::from_context(
@@ -214,6 +209,7 @@ async fn commit_restore_clears_state_and_memory_keeps_guest_rootfs_until_stop() 
     let saved = runtime.box_manager.update_box(bx.id()).unwrap();
     assert_eq!(saved.status, BoxStatus::Running);
     assert_eq!(saved.pid, Some(pid));
+    assert_eq!(saved.active_guest_rootfs, Some(true));
     assert!(saved.started_at.is_some());
     assert!(!saved.pending_memory_restore);
 
@@ -768,7 +764,7 @@ async fn paused_stop_and_remove_refuse_live_db_pid_when_shim_pid_is_dead() {
 }
 
 #[tokio::test]
-async fn confirm_restore_rejects_replaced_guest_disk_path_after_bind() {
+async fn commit_built_box_rejects_dead_shim_with_stale_pid_file_on_restore() {
     let home = tempfile::tempdir().unwrap();
     let runtime = test_runtime(home.path());
     let options = BoxOptions {
@@ -779,25 +775,19 @@ async fn confirm_restore_rejects_replaced_guest_disk_path_after_bind() {
     let (bx, _) = create_restore_box(&runtime, options).await;
     let (mut child, built) = build_delivered_restore_box(&bx, true);
     let pid = child.pid();
-    let guest = bx.layout.checkpoint_dir().join(GUEST_ROOTFS_FILENAME);
-    let original_bytes = fs::read(&guest).unwrap();
 
-    // Replace the guest-rootfs path with a new inode of the same length;
-    // the already-pinned descriptor retains its original size and mtime.
-    fs::remove_file(&guest).unwrap();
-    fs::write(&guest, vec![b'x'; original_bytes.len()]).unwrap();
-
-    let result = built.confirm_restore(&bx.layout, pid);
-    drop(built);
-    wait_until_dead(pid);
+    // Kill and reap the shim while leaving shim.pid intact.
+    assert!(bx.layout.pid_file_path().exists());
     child.kill_and_wait();
+    wait_until_dead(pid);
+    assert!(bx.layout.pid_file_path().exists());
 
+    let result = bx.commit_built_box(built, false, true).await;
     assert!(
-        matches!(
-            result,
-            Err(BoxliteError::InvalidState(ref message))
-                if message.contains("unverified VM checkpoint generation")
-        ),
-        "expected InvalidState for replaced guest disk path, got: {result:?}"
+        result.is_err(),
+        "commit_built_box must reject dead restore shim even when shim.pid remains"
     );
+    let persisted = runtime.box_manager.update_box(bx.id()).unwrap();
+    assert_ne!(persisted.status, BoxStatus::Running);
+    assert_ne!(bx.state.read().status, BoxStatus::Running);
 }

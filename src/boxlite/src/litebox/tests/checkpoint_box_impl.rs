@@ -36,6 +36,7 @@ struct Backend {
     disk: PathBuf,
     tmp_dir: PathBuf,
     resumed: Arc<AtomicBool>,
+    pause_count: Arc<AtomicUsize>,
     save_error: Option<ControlError>,
     on_resume: fn(&Path),
     state: BackendState,
@@ -47,6 +48,7 @@ impl Backend {
         match (self.state, command) {
             (BackendState::Terminated, _) => Err(rejected()),
             (BackendState::Running, VmCommand::Pause) => {
+                self.pause_count.fetch_add(1, Ordering::SeqCst);
                 self.state = BackendState::Paused;
                 Ok(VmReply::Paused)
             }
@@ -89,16 +91,17 @@ struct InstalledVm {
     entered: tokio::sync::mpsc::UnboundedReceiver<PathBuf>,
     release: mpsc::Sender<()>,
     resumed: Arc<AtomicBool>,
+    pause_count: Arc<AtomicUsize>,
 }
 
 fn prepare_checkpoint_disks(bx: &BoxImpl) -> PathBuf {
     use crate::disk::{BackingFormat, Qcow2Helper};
-    use crate::litebox::checkpoint::LaunchDisks;
     use crate::util::{PidFileWriter, ShimPidRecord};
 
     let pid = std::process::id();
     let mut state = bx.state.read().clone();
     state.set_pid(Some(pid));
+    state.active_guest_rootfs = Some(true);
     bx.runtime.box_manager.save_box(bx.id(), &state).unwrap();
     *bx.state.write() = state;
     bx.layout.prepare().unwrap();
@@ -108,26 +111,17 @@ fn prepare_checkpoint_disks(bx: &BoxImpl) -> PathBuf {
         .write_shim(&ShimPidRecord::current())
         .unwrap();
     let bases = bx.runtime.layout.bases_dir();
+    fs::create_dir_all(&bases).unwrap();
     let base = bases.join("test.raw");
-    let root = bases.join("guest.ext4");
     fs::write(&base, vec![17u8; 262144]).unwrap();
+    let ckpt_dir = bx.layout.checkpoint_dir();
+    fs::create_dir_all(&ckpt_dir).unwrap();
+    let root = ckpt_dir.join(GUEST_ROOTFS_FILENAME);
     fs::write(&root, b"guest disk").unwrap();
     let top = bx.layout.disk_path();
     Qcow2Helper::create_cow_child_disk(&base, BackingFormat::Raw, &top, 262144)
         .unwrap()
         .leak();
-    let disks = LaunchDisks::open(&bx.layout, &bases, &root).unwrap();
-    assert!(
-        bx.live
-            .get()
-            .unwrap()
-            .checkpoint_disks
-            .set(Arc::new(disks.bind(&bx.layout, pid).unwrap()))
-            .is_ok()
-    );
-    fs::remove_file(&base).unwrap();
-    fs::remove_file(&root).unwrap();
-    fs::write(&root, b"wrong generation").unwrap();
     top
 }
 
@@ -141,15 +135,26 @@ fn install_vm_with(
     on_resume: fn(&Path),
 ) -> InstalledVm {
     let top = prepare_checkpoint_disks(bx);
+    install_vm_server(bx, top, save_error, on_resume)
+}
+
+fn install_vm_server(
+    bx: &BoxImpl,
+    top: PathBuf,
+    save_error: Option<ControlError>,
+    on_resume: fn(&Path),
+) -> InstalledVm {
     let (entered, receiver) = tokio::sync::mpsc::unbounded_channel();
     let (sender, release) = mpsc::channel();
     let resumed = Arc::new(AtomicBool::new(false));
+    let pause_count = Arc::new(AtomicUsize::new(0));
     let mut backend = Backend {
         entered,
         release,
         disk: top,
         tmp_dir: bx.layout.tmp_dir(),
         resumed: Arc::clone(&resumed),
+        pause_count: Arc::clone(&pause_count),
         save_error,
         on_resume,
         state: BackendState::Running,
@@ -166,33 +171,8 @@ fn install_vm_with(
         entered: receiver,
         release: sender,
         resumed,
+        pause_count,
     }
-}
-
-#[tokio::test]
-async fn checkpoint_bind_rejects_replaced_guest_before_launch_confirmation() {
-    use crate::disk::{BackingFormat, Qcow2Helper};
-    use crate::litebox::checkpoint::LaunchDisks;
-    use crate::util::{PidFileWriter, ShimPidRecord};
-    let fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
-    let bx = &fixture.box_impl;
-    bx.layout.prepare().unwrap();
-    PidFileWriter::at(&bx.layout.pid_file_path())
-        .unwrap()
-        .write_shim(&ShimPidRecord::current())
-        .unwrap();
-    let bases = bx.runtime.layout.bases_dir();
-    let guest = bases.join("guest.ext4");
-    let base = bases.join("base.raw");
-    fs::write(&guest, b"guest disk").unwrap();
-    fs::write(&base, vec![17u8; 262144]).unwrap();
-    Qcow2Helper::create_cow_child_disk(&base, BackingFormat::Raw, &bx.layout.disk_path(), 262144)
-        .unwrap()
-        .leak();
-    let disks = LaunchDisks::open(&bx.layout, &bases, &guest).unwrap();
-    fs::remove_file(&guest).unwrap();
-    fs::write(&guest, b"other disk").unwrap();
-    assert!(disks.bind(&bx.layout, std::process::id()).is_err());
 }
 
 #[tokio::test]
@@ -223,43 +203,580 @@ async fn checkpoint_resume_cannot_substitute_a_different_save_slot_generation() 
 }
 
 #[tokio::test]
-async fn checkpoint_pins_image_overlay_and_guest_from_distinct_stores() {
+async fn checkpoint_capture_accepts_image_overlay_and_guest_from_distinct_stores() {
     use crate::disk::{BackingFormat, Qcow2Helper};
-    use crate::litebox::checkpoint::LaunchDisks;
-    let fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
+    use crate::util::{PidFileWriter, ShimPidRecord};
+    let gate = Arc::new(StartGate::default());
+    gate.release.add_permits(1);
+    let fixture = running_box_for_start_test(gate).await;
     let bx = &fixture.box_impl;
+    let pid = std::process::id();
+    let mut state = bx.state.read().clone();
+    state.set_pid(Some(pid));
+    state.active_guest_rootfs = Some(true);
+    bx.runtime.box_manager.save_box(bx.id(), &state).unwrap();
+    *bx.state.write() = state;
     bx.layout.prepare().unwrap();
-    let bases = bx.runtime.layout.bases_dir();
-    let guest = bases.join("guest.ext4");
+    bx.layout.sockets().ensure().unwrap();
+    PidFileWriter::at(&bx.layout.pid_file_path())
+        .unwrap()
+        .write_shim(&ShimPidRecord::current())
+        .unwrap();
     let images = bx.runtime.layout.image_layout().disk_images_dir();
+    fs::create_dir_all(&images).unwrap();
     let base = images.join("sha256-abc123def456-r0.ext4");
-    fs::write(&guest, b"guest disk").unwrap();
     fs::write(&base, vec![17u8; 262144]).unwrap();
-    Qcow2Helper::create_cow_child_disk(&base, BackingFormat::Raw, &bx.layout.disk_path(), 262144)
+    let ckpt_dir = bx.layout.checkpoint_dir();
+    fs::create_dir_all(&ckpt_dir).unwrap();
+    fs::write(ckpt_dir.join(GUEST_ROOTFS_FILENAME), b"guest disk").unwrap();
+    let top = bx.layout.disk_path();
+    Qcow2Helper::create_cow_child_disk(&base, BackingFormat::Raw, &top, 262144)
         .unwrap()
         .leak();
-    LaunchDisks::open(&bx.layout, &bases, &guest).expect("managed image-backed launch");
+    let vm = install_vm_server(bx, top, None, |_| {});
+    vm.release.send(()).unwrap();
+    let captured = bx
+        .capture_full_checkpoint_with_platform("linux-x86_64-kvm")
+        .await
+        .expect("managed image-backed export must succeed");
+    assert_eq!(
+        fs::read(captured.guest_rootfs_path.as_ref().unwrap()).unwrap(),
+        b"guest disk"
+    );
+    assert!(
+        crate::disk::read_backing_file_path(&captured.disk_path)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn checkpoint_resume_cannot_substitute_backing_files() {
+    let gate = Arc::new(StartGate::default());
+    gate.release.add_permits(1);
+    let fixture = running_box_for_start_test(gate).await;
+    let bx = &fixture.box_impl;
+    let bases = bx.runtime.layout.bases_dir();
+    let top = prepare_checkpoint_disks(bx);
+    // Use a static holder so the `fn(&Path)` hook can locate `bases_dir`.
+    static BASES_PATH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+    *BASES_PATH.lock().unwrap() = Some(bases);
+    let vm = install_vm_server(bx, top, None, |_| {
+        let bases = BASES_PATH.lock().unwrap().take().unwrap();
+        let moved = bases.with_extension("moved");
+        fs::rename(&bases, &moved).unwrap();
+        fs::create_dir_all(&bases).unwrap();
+        fs::write(bases.join("test.raw"), vec![99u8; 262144]).unwrap();
+    });
+    vm.release.send(()).unwrap();
+    let captured = bx
+        .capture_full_checkpoint_with_platform("linux-x86_64-kvm")
+        .await
+        .expect("export must flatten using backing fds validated while paused");
+    assert!(
+        crate::disk::read_backing_file_path(&captured.disk_path)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        fs::read(&captured.disk_path)
+            .unwrap()
+            .windows(4096)
+            .any(|w| w == [17u8; 4096]),
+        "flattened disk must contain data from the pre-resume backing fd"
+    );
+    assert!(
+        !fs::read(&captured.disk_path)
+            .unwrap()
+            .windows(4096)
+            .any(|w| w == [99u8; 4096]),
+        "flattened disk must not read the post-resume replacement backing"
+    );
+}
+
+#[tokio::test]
+async fn checkpoint_capture_rejects_missing_or_mismatched_guest_rootfs_topology() {
+    // Part A: active_guest_rootfs = None fails closed before Pause.
+    let gate = Arc::new(StartGate::default());
+    gate.release.add_permits(1);
+    let fixture = running_box_for_start_test(gate).await;
+    let bx = &fixture.box_impl;
+    let mut vm = install_vm(bx);
+    {
+        let mut state = bx.state.read().clone();
+        state.active_guest_rootfs = None;
+        bx.runtime.box_manager.save_box(bx.id(), &state).unwrap();
+        *bx.state.write() = state;
+    }
+    let err = bx
+        .capture_full_checkpoint_with_platform("linux-x86_64-kvm")
+        .await
+        .err()
+        .expect("missing active_guest_rootfs must fail closed");
+    assert!(err.to_string().contains("topology"), "{err}");
+    assert_eq!(vm.pause_count.load(Ordering::SeqCst), 0);
+    assert!(vm.entered.try_recv().is_err());
+
+    // Part B: active_guest_rootfs = Some(true) with missing guest-rootfs.ext4 fails before Pause.
+    {
+        let mut state = bx.state.read().clone();
+        state.active_guest_rootfs = Some(true);
+        bx.runtime.box_manager.save_box(bx.id(), &state).unwrap();
+        *bx.state.write() = state;
+    }
+    fs::remove_file(bx.layout.checkpoint_dir().join(GUEST_ROOTFS_FILENAME)).unwrap();
+    let err = bx
+        .capture_full_checkpoint_with_platform("linux-x86_64-kvm")
+        .await
+        .err()
+        .expect("active_guest_rootfs=true with missing file must fail");
+    assert!(err.to_string().contains("guest rootfs"), "{err}");
+    assert_eq!(vm.pause_count.load(Ordering::SeqCst), 0);
+    assert!(vm.entered.try_recv().is_err());
+
+    // Part C: active_guest_rootfs = Some(false) with leftover guest-rootfs.ext4 fails before Pause.
+    {
+        let mut state = bx.state.read().clone();
+        state.active_guest_rootfs = Some(false);
+        bx.runtime.box_manager.save_box(bx.id(), &state).unwrap();
+        *bx.state.write() = state;
+    }
+    fs::write(
+        bx.layout.checkpoint_dir().join(GUEST_ROOTFS_FILENAME),
+        b"stale-guest",
+    )
+    .unwrap();
+    let err = bx
+        .capture_full_checkpoint_with_platform("linux-x86_64-kvm")
+        .await
+        .err()
+        .expect("active_guest_rootfs=false with leftover file must fail");
+    assert!(
+        err.to_string()
+            .contains("unexpected checkpoint guest rootfs"),
+        "{err}"
+    );
+    assert_eq!(vm.pause_count.load(Ordering::SeqCst), 0);
+    assert!(vm.entered.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn checkpoint_capture_accepts_app_snapshot_backing_with_default_and_custom_dir() {
+    use crate::disk::{BackingFormat, Qcow2Helper};
+    use crate::litebox::init::tasks::snapshot_template::{
+        TEMPLATE_ROOT_QCOW2_FILE, TEMPLATE_ROOTS_DIR,
+    };
+    use crate::runtime::app_snapshot::{AppSnapshotConfig, AppSnapshotProfile};
+    use crate::util::{PidFileWriter, ShimPidRecord};
+
+    // Part A: default <home>/app-snapshots is always allowed even when app snapshots are disabled.
+    let gate = Arc::new(StartGate::default());
+    gate.release.add_permits(1);
+    let fixture = running_box_for_start_test(gate).await;
+    let bx = &fixture.box_impl;
+    let pid = std::process::id();
+    let mut state = bx.state.read().clone();
+    state.set_pid(Some(pid));
+    state.active_guest_rootfs = Some(false);
+    bx.runtime.box_manager.save_box(bx.id(), &state).unwrap();
+    *bx.state.write() = state;
+    bx.layout.prepare().unwrap();
+    bx.layout.sockets().ensure().unwrap();
+    PidFileWriter::at(&bx.layout.pid_file_path())
+        .unwrap()
+        .write_shim(&ShimPidRecord::current())
+        .unwrap();
+    let bases = bx.runtime.layout.bases_dir();
+    fs::create_dir_all(&bases).unwrap();
+    let base = bases.join("base.ext4");
+    fs::write(&base, vec![23u8; 262144]).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let gen_dir = bx
+        .runtime
+        .layout
+        .app_snapshots_dir()
+        .join(TEMPLATE_ROOTS_DIR)
+        .join("app-v1-default-gen");
+    fs::create_dir_all(&gen_dir).unwrap();
+    fs::set_permissions(
+        bx.runtime.layout.app_snapshots_dir(),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    fs::set_permissions(
+        bx.runtime
+            .layout
+            .app_snapshots_dir()
+            .join(TEMPLATE_ROOTS_DIR),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    fs::set_permissions(&gen_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let root_qcow2 = gen_dir.join(TEMPLATE_ROOT_QCOW2_FILE);
+    Qcow2Helper::create_cow_child_disk(&base, BackingFormat::Raw, &root_qcow2, 262144)
+        .unwrap()
+        .leak();
+    fs::set_permissions(&root_qcow2, fs::Permissions::from_mode(0o400)).unwrap();
+    let top = bx.layout.disk_path();
+    Qcow2Helper::create_cow_child_disk(&root_qcow2, BackingFormat::Qcow2, &top, 262144)
+        .unwrap()
+        .leak();
+    let vm = install_vm_server(bx, top, None, |_| {});
+    vm.release.send(()).unwrap();
+    let captured = bx
+        .capture_full_checkpoint_with_platform("linux-x86_64-kvm")
+        .await
+        .expect("default app-snapshots backing must export without app_snapshots enabled");
+    assert!(captured.guest_rootfs_path.is_none());
+    assert!(
+        crate::disk::read_backing_file_path(&captured.disk_path)
+            .unwrap()
+            .is_none()
+    );
+
+    // Part B: execute full export through a runtime configured with a custom AppSnapshotConfig.dir.
+    let custom_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let custom_canonical = custom_dir.path().canonicalize().unwrap();
+    let runtime_home = tempfile::tempdir_in("/tmp").unwrap();
+    let custom_cfg = AppSnapshotConfig {
+        enabled: true,
+        dir: Some(custom_canonical.clone()),
+        kernel: None,
+        security_enabled: false,
+        profiles: vec![AppSnapshotProfile {
+            image: "alpine:latest".into(),
+            cpus: 1.0,
+            memory_mib: 512,
+            disk_size_gb: None,
+            max_cpus: None,
+            boot_memory_limit_mib: None,
+            network_enabled: false,
+            nested_virtualization: false,
+            warmup_cmd: None,
+            warmup_timeout_secs: None,
+        }],
+    };
+    let custom_runtime = RuntimeImpl::new_for_test_with_app_snapshots(
+        BoxliteOptions {
+            home_dir: runtime_home.path().to_path_buf(),
+            image_registries: vec![],
+            ..Default::default()
+        },
+        Some(custom_cfg),
+    )
+    .unwrap();
+    let mut custom_config = bx.config.clone();
+    let custom_id = crate::BoxIDMint::mint();
+    custom_config.id = custom_id.clone();
+    custom_config.box_home = custom_runtime.layout.boxes_dir().join(custom_id.as_str());
+    custom_config.options.network = crate::runtime::options::NetworkSpec::Disabled;
+    let mut custom_state = crate::litebox::state::BoxState::new();
+    custom_state.status = BoxStatus::Running;
+    custom_state.set_pid(Some(pid));
+    custom_state.active_guest_rootfs = Some(false);
+    custom_state.mark_started();
+    let lock_id = custom_runtime.lock_manager.allocate().unwrap();
+    custom_runtime
+        .disk_lock_manager
+        .allocate_and_retrieve(lock_id)
+        .unwrap();
+    custom_state.set_lock_id(lock_id);
+    custom_runtime
+        .box_manager
+        .add_box(&custom_config, &custom_state)
+        .unwrap();
+    let custom_bx = BoxImpl::new(
+        custom_config,
+        custom_state,
+        custom_runtime.clone(),
+        custom_runtime.shutdown_token.child_token(),
+    );
+    custom_bx.layout.prepare().unwrap();
+    custom_bx.layout.sockets().ensure().unwrap();
+    PidFileWriter::at(&custom_bx.layout.pid_file_path())
+        .unwrap()
+        .write_shim(&ShimPidRecord::current())
+        .unwrap();
+    let custom_bases = custom_runtime.layout.bases_dir();
+    fs::create_dir_all(&custom_bases).unwrap();
+    let custom_base = custom_bases.join("base.ext4");
+    fs::write(&custom_base, vec![29u8; 262144]).unwrap();
+    let custom_gen = custom_canonical
+        .join(TEMPLATE_ROOTS_DIR)
+        .join("app-v1-custom-gen");
+    fs::create_dir_all(&custom_gen).unwrap();
+    fs::set_permissions(&custom_canonical, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(
+        custom_canonical.join(TEMPLATE_ROOTS_DIR),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    fs::set_permissions(&custom_gen, fs::Permissions::from_mode(0o700)).unwrap();
+    let custom_root_qcow2 = custom_gen.join(TEMPLATE_ROOT_QCOW2_FILE);
+    Qcow2Helper::create_cow_child_disk(
+        &custom_base,
+        BackingFormat::Raw,
+        &custom_root_qcow2,
+        262144,
+    )
+    .unwrap()
+    .leak();
+    fs::set_permissions(&custom_root_qcow2, fs::Permissions::from_mode(0o400)).unwrap();
+    let custom_top = custom_bx.layout.disk_path();
+    Qcow2Helper::create_cow_child_disk(
+        &custom_root_qcow2,
+        BackingFormat::Qcow2,
+        &custom_top,
+        262144,
+    )
+    .unwrap()
+    .leak();
+    let _server = spawn_attach_stub_guest(&custom_bx.layout.sockets().box_sock()).await;
+    let custom_vm = install_vm_server(&custom_bx, custom_top, None, |_| {});
+    custom_vm.release.send(()).unwrap();
+    let custom_captured = tokio::time::timeout(
+        Duration::from_secs(10),
+        custom_bx.capture_full_checkpoint_with_platform("linux-x86_64-kvm"),
+    )
+    .await
+    .expect("custom app-snapshots export timed out")
+    .expect("custom app-snapshots backing must export");
+    assert!(custom_captured.guest_rootfs_path.is_none());
+    assert!(
+        crate::disk::read_backing_file_path(&custom_captured.disk_path)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        fs::read(&custom_captured.disk_path)
+            .unwrap()
+            .windows(4096)
+            .any(|w| w == [29u8; 4096])
+    );
+}
+
+struct AttachStubGuest;
+
+#[tonic::async_trait]
+impl boxlite_shared::Guest for AttachStubGuest {
+    async fn init(
+        &self,
+        _: tonic::Request<boxlite_shared::GuestInitRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::GuestInitResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not used"))
+    }
+
+    async fn bootstrap(
+        &self,
+        _: tonic::Request<boxlite_shared::GuestBootstrapRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::GuestBootstrapResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not used"))
+    }
+
+    async fn ping(
+        &self,
+        _: tonic::Request<boxlite_shared::PingRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::PingResponse>, tonic::Status> {
+        Ok(tonic::Response::new(boxlite_shared::PingResponse {
+            version: "0.14.0".to_string(),
+            safe_managed_volume_sub_path: true,
+            records_boot_mounts: true,
+            ipv6: None,
+        }))
+    }
+
+    async fn sync_clock(
+        &self,
+        _: tonic::Request<boxlite_shared::SyncClockRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::SyncClockResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not used"))
+    }
+
+    async fn shutdown(
+        &self,
+        _: tonic::Request<boxlite_shared::ShutdownRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::ShutdownResponse>, tonic::Status> {
+        Ok(tonic::Response::new(boxlite_shared::ShutdownResponse {}))
+    }
+
+    async fn quiesce(
+        &self,
+        _: tonic::Request<boxlite_shared::QuiesceRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::QuiesceResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not used"))
+    }
+
+    async fn thaw(
+        &self,
+        _: tonic::Request<boxlite_shared::ThawRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::ThawResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not used"))
+    }
+
+    async fn cpu_resources(
+        &self,
+        _: tonic::Request<boxlite_shared::CpuResourcesRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::CpuResourcesResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not used"))
+    }
+
+    async fn set_online_cpus(
+        &self,
+        _: tonic::Request<boxlite_shared::SetOnlineCpusRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::SetOnlineCpusResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not used"))
+    }
+
+    async fn memory_observation(
+        &self,
+        _: tonic::Request<boxlite_shared::MemoryObservationRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::MemoryObservationResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not used"))
+    }
+
+    async fn set_container_memory_limit(
+        &self,
+        _: tonic::Request<boxlite_shared::SetContainerMemoryLimitRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::SetContainerMemoryLimitResponse>, tonic::Status>
+    {
+        Err(tonic::Status::unimplemented("not used"))
+    }
+
+    async fn resize_filesystem(
+        &self,
+        _: tonic::Request<boxlite_shared::ResizeFilesystemRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::ResizeFilesystemResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not used"))
+    }
+
+    async fn get_metrics(
+        &self,
+        _: tonic::Request<boxlite_shared::GetMetricsRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::GetMetricsResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not used"))
+    }
+}
+
+#[tonic::async_trait]
+impl boxlite_shared::Container for AttachStubGuest {
+    async fn init(
+        &self,
+        _: tonic::Request<boxlite_shared::ContainerInitRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::ContainerInitResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not used"))
+    }
+
+    async fn start(
+        &self,
+        request: tonic::Request<boxlite_shared::ContainerStartRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::ContainerStartResponse>, tonic::Status> {
+        let container_id = request.into_inner().container_id;
+        Ok(tonic::Response::new(
+            boxlite_shared::ContainerStartResponse {
+                result: Some(boxlite_shared::container_start_response::Result::Success(
+                    boxlite_shared::ContainerStartSuccess { container_id },
+                )),
+            },
+        ))
+    }
+
+    async fn mount(
+        &self,
+        _: tonic::Request<boxlite_shared::ContainerMountRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::ContainerMountResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not used"))
+    }
+
+    async fn detach(
+        &self,
+        _: tonic::Request<boxlite_shared::ContainerDetachRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::ContainerDetachResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not used"))
+    }
+
+    async fn post_restore(
+        &self,
+        _: tonic::Request<boxlite_shared::ContainerPostRestoreRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::ContainerPostRestoreResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not used"))
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn spawn_attach_stub_guest(sock_path: &Path) -> AbortOnDrop {
+    let _ = fs::remove_file(sock_path);
+    let listener = tokio::net::UnixListener::bind(sock_path).expect("bind attach stub guest");
+    let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
+    let handle = tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(boxlite_shared::GuestServer::new(AttachStubGuest))
+            .add_service(boxlite_shared::ContainerServer::new(AttachStubGuest))
+            .serve_with_incoming(incoming)
+            .await;
+    });
+    AbortOnDrop(handle)
+}
+
+#[tokio::test]
+async fn checkpoint_capture_uses_existing_live_state_locked_when_live_empty() {
+    let gate = Arc::new(StartGate::default());
+    gate.release.add_permits(1);
+    let fixture = running_box_for_start_test(gate).await;
+    let bx = &fixture.box_impl;
+    let top = prepare_checkpoint_disks(bx);
+    let _guest_server = spawn_attach_stub_guest(&bx.layout.sockets().box_sock()).await;
+    let vm = install_vm_server(bx, top, None, |_| {});
+    vm.release.send(()).unwrap();
+
+    // Construct a fresh detached handle whose `live` OnceCell is empty.
+    let mut detached_config = bx.config.clone();
+    detached_config.options.network = crate::runtime::options::NetworkSpec::Disabled;
+    let detached = BoxImpl::new(
+        detached_config,
+        bx.state.read().clone(),
+        bx.runtime.clone(),
+        bx.runtime.shutdown_token.child_token(),
+    );
+    assert!(!detached.live.initialized());
+
+    let captured = tokio::time::timeout(
+        Duration::from_secs(10),
+        detached.capture_full_checkpoint_with_platform("linux-x86_64-kvm"),
+    )
+    .await
+    .expect("reattached capture must not deadlock on op_lock/disk_lock")
+    .expect("reattached detached handle must attach and capture successfully");
+    assert!(detached.live.initialized());
+    assert!(
+        crate::disk::read_backing_file_path(&captured.disk_path)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
 async fn checkpoint_rejects_redirected_box_disk_directory() {
-    use crate::disk::{BackingFormat, Qcow2Helper};
-    use crate::litebox::checkpoint::LaunchDisks;
-    let fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
+    let gate = Arc::new(StartGate::default());
+    gate.release.add_permits(1);
+    let fixture = running_box_for_start_test(gate).await;
     let bx = &fixture.box_impl;
-    bx.layout.prepare().unwrap();
-    let bases = bx.runtime.layout.bases_dir();
-    let guest = bases.join("guest.ext4");
-    let base = bases.join("base.raw");
-    fs::write(&guest, b"guest disk").unwrap();
-    fs::write(&base, vec![17u8; 262144]).unwrap();
-    Qcow2Helper::create_cow_child_disk(&base, BackingFormat::Raw, &bx.layout.disk_path(), 262144)
-        .unwrap()
-        .leak();
+    let mut vm = install_vm(bx);
     let other = bx.runtime.layout.boxes_dir().join("other");
     fs::rename(bx.layout.disks_dir(), &other).unwrap();
     std::os::unix::fs::symlink(other, bx.layout.disks_dir()).unwrap();
-    assert!(LaunchDisks::open(&bx.layout, &bases, &guest).is_err());
+    assert!(
+        bx.capture_full_checkpoint_with_platform("linux-x86_64-kvm")
+            .await
+            .is_err()
+    );
+    assert_eq!(vm.pause_count.load(Ordering::SeqCst), 0);
+    assert!(vm.entered.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -404,16 +921,42 @@ async fn checkpoint_rejects_cancelled_shutdown_token_before_capture() {
         "unexpected error: {error:?}"
     );
     assert!(vm.entered.try_recv().is_err());
+    assert_eq!(vm.pause_count.load(Ordering::SeqCst), 0);
     assert!(!vm.resumed.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
 async fn checkpoint_rejects_replaced_vda_before_pause() {
+    use crate::disk::{BackingFormat, Qcow2Helper};
     let gate = Arc::new(StartGate::default());
     gate.release.add_permits(1);
     let fixture = running_box_for_start_test(gate).await;
     let bx = &fixture.box_impl;
     let mut vm = install_vm(bx);
+
+    // Replace vda with a valid QCOW2 backed by an unmanaged file outside managed roots.
+    let outside = bx.runtime.layout.temp_dir().join("outside-base.ext4");
+    fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    fs::write(&outside, vec![42u8; 262144]).unwrap();
+    fs::remove_file(bx.layout.disk_path()).unwrap();
+    Qcow2Helper::create_cow_child_disk(
+        &outside,
+        BackingFormat::Raw,
+        &bx.layout.disk_path(),
+        262144,
+    )
+    .unwrap()
+    .leak();
+    let err = bx
+        .capture_full_checkpoint_with_platform("linux-x86_64-kvm")
+        .await
+        .err()
+        .expect("valid QCOW2 backed by unmanaged file must fail before Pause");
+    assert!(err.to_string().contains("unmanaged"), "{err}");
+    assert_eq!(vm.pause_count.load(Ordering::SeqCst), 0);
+    assert!(vm.entered.try_recv().is_err());
+
+    // Corrupt non-QCOW2 replacement must also fail before Pause.
     fs::remove_file(bx.layout.disk_path()).unwrap();
     fs::write(bx.layout.disk_path(), b"replacement").unwrap();
     assert!(
@@ -421,6 +964,7 @@ async fn checkpoint_rejects_replaced_vda_before_pause() {
             .await
             .is_err()
     );
+    assert_eq!(vm.pause_count.load(Ordering::SeqCst), 0);
     assert!(vm.entered.try_recv().is_err());
 }
 
@@ -548,6 +1092,7 @@ async fn checkpoint_propagates_shim_shutdown_error() {
         disk: top,
         tmp_dir: bx.layout.tmp_dir(),
         resumed: Arc::clone(&resumed),
+        pause_count: Arc::new(AtomicUsize::new(0)),
         save_error: Some(ControlError::ShimShutdown(
             "shim terminated during save".into(),
         )),
