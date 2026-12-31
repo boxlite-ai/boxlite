@@ -9,6 +9,7 @@ const CHANGED: ApiError = ApiError::new(409, "runner_control_changed");
 
 pub(crate) struct DrainPlan {
     pub initial_revision: u64,
+    pub retry_only: bool,
     pub operation_id: Option<String>,
     pub attachments: Option<String>,
 }
@@ -23,15 +24,16 @@ impl LifecycleStore {
     ) -> ResultOf<DrainPlan> {
         let row=sqlx::query(
             "SELECT p.request_id, p.request_spec::text AS original, (p.summary->'target')::text AS current_target,
-                    p.operation_id, (p.summary#>'{vm,disks}')::text AS attachments
+                    p.operation_id, (p.summary#>'{vm,disks}')::text AS attachments,
+                    p.status='draining' AND (c.pause_state='pausing' OR
+                        (p.expires_at IS NOT NULL AND p.expires_at <= statement_timestamp())) AS retry_only
              FROM scaling_plan p JOIN pool_control c USING (env, region_id, pool_id)
              WHERE p.env=$1 AND p.region_id=$2 AND p.pool_id=$1||'-'||$2||'-next'
                AND p.plan_id=$3 AND p.action='drain' AND p.status=$4
                AND p.revision=$5 AND c.revision=$6 AND c.writer_term=$7
                AND p.config_version=$8 AND p.target_count=1
                AND (p.status IN ('cancelling','resuming','deleting')
-                 OR (p.status='draining' AND c.pause_state='active'
-                   AND (p.expires_at IS NULL OR p.expires_at > statement_timestamp())))
+                 OR (p.status='draining' AND c.pause_state IN ('active','pausing')))
                AND CASE WHEN p.status='deleting' THEN
                  p.summary#>'{vm,id}' = p.request_spec->'vm_instance_id'
                  AND p.summary#>'{vm,project}' = p.request_spec->'project_id'
@@ -76,6 +78,7 @@ impl LifecycleStore {
         }
         Ok(DrainPlan {
             initial_revision: initial.control_rev,
+            retry_only: row.try_get("retry_only").map_err(|_| UNAVAILABLE)?,
             operation_id: row.try_get("operation_id").map_err(|_| UNAVAILABLE)?,
             attachments: row.try_get("attachments").map_err(|_| UNAVAILABLE)?,
         })

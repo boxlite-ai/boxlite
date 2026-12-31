@@ -829,17 +829,30 @@ The primary supplies the original policy, current plan, writer term and
 revisions. Inspecting a decision never refreshes a route or sends a
 control message.
 
-When a temporary drain expires, the API rejects new stops and retirements.
+When a drain expires or a pool starts pausing, the API rejects new stops
+and retirements.
 A current executor can still finish cancellation or check an existing
 deletion. Plan expiry never extends the executor's grant.
+
+If delivery failed, the current executor can retry a published stop
+during cancellation, after expiry or while the pool is pausing.
+The original process must confirm the stop before the API can resume it.
 
 | Action | Required observation | Result |
 | --- | --- | --- |
 | `stop` | The primary has entered draining with the original target. The Runner accepts work. | Publish the stop before delivery. A later heartbeat confirms application. |
 | `inspect` | The plan owns the observed revision and the process matches. | Return the decision and current acceptance state. |
-| `resume` | The same plan is cancelling with a confirmed stop, no pending deletion, no other stop and settled migration. | Publish once. A fresh heartbeat must confirm both Create and Start before cancellation completes. |
+| `resume` | Cancellation has begun, migration has settled and no deletion or other stop is pending. | Supersede the original stop or prevent a late stop. A fresh heartbeat must confirm Create and Start. |
 | `retire` | A stopped Box retains a disk, other work remains or continuous protection is missing. | Reject retirement. This handler cannot authorize deletion. |
-| `removed` | The original operation and instance disappearance are verified. | Check the original disks and revocation independently without contacting the absent Runner. |
+| `removed` | The original operation and instance disappearance are verified. | Return the verified operation ID and separate disk and revocation results without contacting the absent Runner. |
+
+If the control RPC fails after publication, the same process may keep
+reporting the preceding revision. A fresh, consistent heartbeat at that
+revision permits an authorized retry of the saved decision.
+
+The API checks the plan owner, direction, registration, heartbeat and
+ledger again before delivery. A retry preserves the revision and ledger.
+Inspection stays read-only and returns 503 until the evidence matches.
 
 ```mermaid
 sequenceDiagram
@@ -870,7 +883,8 @@ sequenceDiagram
 | 409 | The plan or Runner process changed. |
 | 503 | Required evidence is unavailable. |
 
-Keep an uncertain plan open and inspect its original decision.
+Keep an uncertain plan open. On `removed`, compare the response's top-level
+`operation_id` with the operation found by Compute for the deletion UUID.
 
 #### Direct library controls
 

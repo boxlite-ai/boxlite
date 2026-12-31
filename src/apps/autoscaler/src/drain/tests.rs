@@ -6,17 +6,25 @@ use std::sync::Mutex;
 mod recorder;
 
 // Read the actual client's result, including its checks on the returned target.
-async fn removed(target: &Target, revision: u64, disk: bool, credentials: bool) -> Result<Removal> {
+async fn removed(
+    target: &Target,
+    revision: u64,
+    operation: Option<&str>,
+    disk: bool,
+    credentials: bool,
+) -> Result<Removal> {
     let reply = serde_json::json!({
         "target": target, "action":"removed", "control_rev":revision, "fence_owner":target.plan_id,
         "reservations_closed":true, "prior_dispatches_checked":true, "other_stops_cleared":true,
         "migration_settled":true, "runner_accepting":false, "inventory":null,
-        "disks_reconciled":disk, "credentials_revoked":credentials
+        "operation_id":operation, "disks_reconciled":disk, "credentials_revoked":credentials
     });
     let mut server =
         recorder::Server::start(move |_| recorder::reply(200, reply.to_string())).await;
     let client = cp_http::Client::local(&server.url, Default::default())?;
-    let result = Api::new(client).confirm_removed(target).await;
+    let result = Api::new(client)
+        .confirm_removed(target, "operation-1")
+        .await;
     let (_, request) = server.next().await;
     assert_eq!(request.uri().path(), "/internal/runner/drain/removed");
     assert_eq!(serde_json::from_slice::<Target>(request.body())?, *target);
@@ -26,13 +34,17 @@ async fn removed(target: &Target, revision: u64, disk: bool, credentials: bool) 
 #[tokio::test]
 async fn removed_requires_the_original_retirement_revision() -> Result<()> {
     let t = Target::new("plan", "vm", &host(0, State::Ready).0)?.transition(Stage::Deleting, 3);
-    removed(&t, 3, true, true).await?;
+    removed(&t, 3, Some("operation-1"), true, true).await?;
     assert!(
-        removed(&t, 2, true, true).await.is_err(),
+        removed(&t, 2, Some("operation-1"), true, true)
+            .await
+            .is_err(),
         "accepted the old stop revision"
     );
     assert!(
-        removed(&t, 4, true, true).await.is_err(),
+        removed(&t, 4, Some("operation-1"), true, true)
+            .await
+            .is_err(),
         "accepted a different decision"
     );
     Ok(())
@@ -41,9 +53,21 @@ async fn removed_requires_the_original_retirement_revision() -> Result<()> {
 #[tokio::test]
 async fn removed_keeps_disk_and_credential_results_distinct() -> Result<()> {
     let t = Target::new("plan", "vm", &host(0, State::Ready).0)?.transition(Stage::Deleting, 3);
-    let only_disk = removed(&t, 3, true, false).await?;
-    let only_credentials = removed(&t, 3, false, true).await?;
+    let only_disk = removed(&t, 3, Some("operation-1"), true, false).await?;
+    let only_credentials = removed(&t, 3, Some("operation-1"), false, true).await?;
     assert_ne!(only_disk, only_credentials);
+    Ok(())
+}
+
+#[tokio::test]
+async fn removed_needs_the_operation_found_by_compute() -> Result<()> {
+    let t = Target::new("plan", "vm", &host(0, State::Ready).0)?.transition(Stage::Deleting, 3);
+    for id in [None, Some(" "), Some("operation-2")] {
+        assert!(
+            removed(&t, 3, id, true, true).await.is_err(),
+            "accepted {id:?}"
+        );
+    }
     Ok(())
 }
 
@@ -79,6 +103,7 @@ impl Control for Mock {
             other_stops_cleared: self.fault != "fault",
             migration_settled: self.fault != "migration",
             runner_accepting: resumed && self.fault != "probe",
+            operation_id: None,
             disks_reconciled: false,
             credentials_revoked: false,
             inventory: Some(Inventory {

@@ -2,6 +2,8 @@
 mod authorization;
 #[path = "runner_operations/control.rs"]
 mod control;
+#[path = "runner_operations/delivery.rs"]
+mod delivery;
 #[path = "runner_operations/removal.rs"]
 mod removal;
 #[path = "runner_operations/retirement.rs"]

@@ -327,6 +327,25 @@ impl Controller {
         } else {
             self.budget(rt, obs, &charged).await?
         };
+        let drains: Vec<_> = state
+            .plans
+            .iter()
+            .filter(|p| p.spec.action == "drain")
+            .collect();
+        // The fleet policy rejects an unadopted heartbeat. A current writer
+        // can still deliver the saved decision before the next observation.
+        if let Some(g) = leader {
+            for p in &drains {
+                if matches!(p.status.as_str(), "draining" | "cancelling" | "resuming")
+                    && let Some(id) = p.spec.request_spec["vm_instance_id"].as_str()
+                    && let Some(sample @ (info, snap, ledger)) = idx.get(id).copied()
+                    && info.pending_control(snap, ledger, obs.at)
+                {
+                    self.engine.interrupted();
+                    return Self::redeliver(rt, g, obs, &state, p, sample).await;
+                }
+            }
+        }
         let disk = if rt.cloud.mac_delivery() {
             None
         } else {
@@ -358,11 +377,6 @@ impl Controller {
         let Some(g) = leader else { return Ok(()) };
         g.check()?;
         obs.fresh()?;
-        let drains: Vec<_> = state
-            .plans
-            .iter()
-            .filter(|p| p.spec.action == "drain")
-            .collect();
         if !drains.is_empty() {
             for plan in drains {
                 self.retire(rt, g, obs, &state, &d, plan).await?;

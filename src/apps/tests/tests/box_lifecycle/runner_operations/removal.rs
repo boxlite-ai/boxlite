@@ -177,7 +177,7 @@ async fn removed_preserves_each_missing_outcome_without_touching_the_host() -> T
         let (boxes, api) = peer(&rig, grant).await?;
         let report = api
             .scaler(caller.token.clone())?
-            .confirm_removed(&target)
+            .confirm_removed(&target, "operation-1")
             .await?;
         assert_eq!(
             (report.disks_reconciled, report.credentials_revoked),

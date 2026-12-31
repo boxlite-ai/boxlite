@@ -219,7 +219,8 @@ impl Target {
             (Stage::Planned, 0)
                 | (Stage::Draining, 1)
                 | (Stage::Cancelling, 0 | 1)
-                | (Stage::Resuming | Stage::Deleting, 2)
+                | (Stage::Resuming, 1 | 2)
+                | (Stage::Deleting, 2)
         ) && self.transition(current.stage, current.control_rev) == *current
     }
 }

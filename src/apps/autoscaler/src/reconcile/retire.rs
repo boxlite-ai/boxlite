@@ -37,6 +37,26 @@ fn verified_target(env: &str, p: &Plan) -> Result<(Target, Origin)> {
     Ok((current, origin))
 }
 
+fn control_target(rt: &Runtime, state: &Snapshot, p: &Plan) -> Result<(Target, Origin)> {
+    let (target, origin) = verified_target(&rt.store.env, p)?;
+    if matches!(origin, Origin::Release { .. }) && delegated_drain(rt, state) != Some(p) {
+        return Err("delegated drain lost its authorized executor".into());
+    }
+    Ok((target, origin))
+}
+
+fn original_vm<'a>(obs: &'a Observation, t: &Target) -> Result<&'a Vm> {
+    obs.machines
+        .iter()
+        .find(|v| {
+            v.id == t.vm_instance_id
+                && v.name == t.name
+                && v.zone == t.zone
+                && v.project == t.project_id
+        })
+        .ok_or_else(|| "drain target is no longer in inventory".into())
+}
+
 fn intent(
     state: &Snapshot,
     d: &Decision,
@@ -75,6 +95,23 @@ fn intent(
 }
 
 impl Controller {
+    pub(super) async fn redeliver(
+        rt: &Runtime,
+        g: &Grant,
+        obs: &Observation,
+        state: &Snapshot,
+        p: &Plan,
+        sample: &Sample,
+    ) -> Result<()> {
+        let (target, _) = control_target(rt, state, p)?;
+        original_vm(obs, &target)?;
+        obs.fresh()?;
+        g.check()?;
+        Api::new(rt.api.clone())
+            .redeliver(&target, sample, now())
+            .await
+    }
+
     pub(super) async fn retire(
         &self,
         rt: &Runtime,
@@ -87,11 +124,8 @@ impl Controller {
         if p.status == "deleting" {
             return Ok(());
         }
-        let (t, origin) = verified_target(&rt.store.env, p)?;
+        let (t, origin) = control_target(rt, state, p)?;
         let delegated = matches!(origin, Origin::Release { .. });
-        if delegated && delegated_drain(rt, state) != Some(p) {
-            return Err("delegated drain lost its authorized executor".into());
-        }
         let mut action = intent(state, d, p, &t, origin, &rt.settings.mode, self.version);
         // A busy host can be fenced before it is empty only if the
         // remaining fleet can carry all current load. Retirement itself
@@ -139,16 +173,7 @@ impl Controller {
         if action == Intent::Hold {
             return Ok(());
         }
-        let vm = obs
-            .machines
-            .iter()
-            .find(|v| {
-                v.id == t.vm_instance_id
-                    && v.name == t.name
-                    && v.zone == t.zone
-                    && v.project == t.project_id
-            })
-            .ok_or("drain target is no longer in inventory")?;
+        let vm = original_vm(obs, &t)?;
         let sample = obs
             .index()
             .get(vm.id.as_str())
@@ -232,7 +257,9 @@ impl Controller {
             .await?
             .ok_or("original instance removal still unconfirmed")?;
         g.check()?;
-        let retired = Api::new(rt.api.clone()).confirm_removed(&t).await?;
+        let retired = Api::new(rt.api.clone())
+            .confirm_removed(&t, &operation)
+            .await?;
         let done = t.settled(true, retired.disks_reconciled, retired.credentials_revoked)?;
         rt.store
             .advance(

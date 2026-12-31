@@ -116,6 +116,7 @@ impl Boxes {
             tracing::warn!("Runner removal still needs disk or revocation evidence");
         }
         let mut report = authority.report("removed", target, target.control_rev, false);
+        report["operation_id"] = Value::String(deletion.operation_id.clone());
         report["disks_reconciled"] = Value::Bool(disks);
         report["credentials_revoked"] = Value::Bool(checks.credentials_revoked);
         Ok(report)

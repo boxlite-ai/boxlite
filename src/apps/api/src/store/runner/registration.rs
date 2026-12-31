@@ -211,7 +211,10 @@ impl RunnerStore {
         if version == 0 {
             return Err(ApiError::new(409, "runner_control_changed"));
         }
-        if !matches!(check, Some(ControlCheck::Retire(row)) if row.host.control.retiring) {
+        let unchanged = matches!(check,
+            Some(ControlCheck::Retire(row) | ControlCheck::Request { row, .. })
+                if row.host.control.control_version == version);
+        if !unchanged {
             self.notify(id).await;
         }
         Ok(version)

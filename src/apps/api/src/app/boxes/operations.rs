@@ -40,7 +40,7 @@ fn plan_status(action: &str, target: &Target) -> ResultOf<&'static str> {
         ("stop" | "inspect", Stage::Planned) | ("retire" | "inspect", Stage::Draining) => {
             Ok("draining")
         }
-        ("inspect" | "resume", Stage::Cancelling) => Ok("cancelling"),
+        ("inspect" | "resume" | "stop", Stage::Cancelling) => Ok("cancelling"),
         ("inspect" | "resume", Stage::Resuming) => Ok("resuming"),
         ("removed", Stage::Deleting) => Ok("deleting"),
         _ => Err(INVALID),
@@ -92,6 +92,11 @@ impl Boxes {
         if core.stop.is_cancelled() || now() >= authority.valid_until_ms {
             return Err(FORBIDDEN);
         }
+        // Expiry and a pending pool pause prevent new stops and retirements.
+        // A published stop must reach the process before it can resume.
+        if plan.retry_only && action != "stop" {
+            return Err(CHANGED);
+        }
         if action == "removed" {
             return self
                 .removed(
@@ -119,52 +124,98 @@ impl Boxes {
         if core.stop.is_cancelled() || at >= authority.valid_until_ms {
             return Err(FORBIDDEN);
         }
-        if !info.sample_matches(&sample, &ledger, at) || info.route_until_ms <= at {
+        if info.route_until_ms <= at {
             return Err(MISSING);
         }
         let owned = row.registration.get("drain_plan_id") == Some(&target.plan_id);
         let can_change = authority.other_stops_cleared && authority.migration_settled;
-        let accepting = !row.host.control.retiring
-            && info.can_create(&sample, &ledger, at)
-            && sample.accepting_start
-            && row.sample.get("draining").map(String::as_str) == Some("0");
-        let stopped = owned
-            && info.control_rev == initial + 1
-            && info.drain_confirmed(&sample, at)
-            && !row.host.control.retiring
-            && !sample.retiring
-            && !sample.retired
-            && row.sample.get("draining").map(String::as_str) == Some("1");
-        let resumed = owned
-            && info.control_rev == initial + 2
-            && accepting
-            && can_change
-            && matches!(target.stage, Stage::Cancelling | Stage::Resuming);
-        let change = DrainChange {
+        let heartbeat = row.sample.get("draining").map(String::as_str);
+        // Cancellation can win the first revision. If a stop won instead,
+        // reopening requires the second revision.
+        let resume_revision = match target.stage {
+            Stage::Cancelling => {
+                info.control_rev == initial + 2
+                    || (target.control_rev == initial && info.control_rev == initial + 1)
+            }
+            Stage::Resuming => info.control_rev == target.control_rev,
+            _ => false,
+        };
+        let mut change = DrainChange {
             runner_id: target.runner_id.clone(),
             runner_process_id: target.runner_process_id.clone(),
             plan_id: target.plan_id.clone(),
             control_rev: info.control_rev,
             draining: action != "resume",
         };
+        let verified = Some((&row, authority.valid_until_ms));
+        if !info.sample_matches(&sample, &ledger, at) {
+            // Never deliver from inspect. Recheck the exact three hashes
+            // and grant in the slot before retrying the original version.
+            let original = match action {
+                "stop" => {
+                    info.draining
+                        && target.control_rev == initial
+                        && info.control_rev == initial + 1
+                }
+                "resume" => !info.draining && resume_revision,
+                _ => false,
+            };
+            let prior = if info.control_rev == initial + 2 {
+                heartbeat == Some("1")
+                    && row
+                        .sample
+                        .get("draining_reason")
+                        .is_some_and(|v| v == "api_control")
+                    && !sample.accepting_create
+                    && !sample.accepting_start
+            } else {
+                heartbeat == Some("0")
+            };
+            if !original
+                || !prior
+                || !owned
+                || !can_change
+                || row.host.control.retiring
+                || row.registration.get("last_heartbeat") != row.sample.get("heartbeat_seq")
+                || !info.pending_control(&sample, &ledger, at)
+            {
+                return Err(MISSING);
+            }
+            change.control_rev = info.control_rev - 1;
+            let revision = self.apply_drain(&change, verified).await?;
+            return Ok(authority.report(action, &target, revision, false));
+        }
+        if action == "stop" && (plan.retry_only || target.stage == Stage::Cancelling) {
+            return Err(CHANGED);
+        }
+        let accepting = !row.host.control.retiring
+            && info.can_create(&sample, &ledger, at)
+            && sample.accepting_start
+            && heartbeat == Some("0");
+        let stopped = owned
+            && info.control_rev == initial + 1
+            && info.drain_confirmed(&sample, at)
+            && !row.host.control.retiring
+            && !sample.retiring
+            && !sample.retired
+            && heartbeat == Some("1");
+        let resumed = owned && resume_revision && accepting && can_change;
+        let unissued =
+            target.control_rev == initial && info.control_rev == initial && !owned && accepting;
         let (revision, open) = match action {
-            "stop" if info.control_rev == initial && accepting && can_change => (
-                self.apply_drain(&change, Some((&row, authority.valid_until_ms)))
-                    .await?,
-                false,
-            ),
+            "stop" if info.control_rev == initial && accepting && can_change => {
+                (self.apply_drain(&change, verified).await?, false)
+            }
             "stop" | "inspect" if stopped && target.stage != Stage::Resuming => {
                 (info.control_rev, false)
             }
             "inspect" | "resume" if resumed => (info.control_rev, true),
-            "resume" if stopped && target.stage == Stage::Cancelling && can_change => {
+            "resume"
+                if (stopped || unissued) && target.stage == Stage::Cancelling && can_change =>
+            {
                 // The decision can be recovered by revision. Only the next matching
                 // heartbeat can report that the same process is accepting work.
-                (
-                    self.apply_drain(&change, Some((&row, authority.valid_until_ms)))
-                        .await?,
-                    false,
-                )
+                (self.apply_drain(&change, verified).await?, false)
             }
             "retire" if stopped => {
                 let checks = core.access.verify_retirement(&change, &info, &sample)?;

@@ -81,6 +81,7 @@ struct Report {
     migration_settled: bool,
     runner_accepting: bool,
     inventory: Option<Inventory>,
+    operation_id: Option<String>,
     disks_reconciled: bool,
     credentials_revoked: bool,
 }
@@ -129,16 +130,55 @@ impl Api {
         now_ms: u64,
         intent: Intent,
     ) -> Result<Target> {
+        if intent != Intent::Hold
+            && sample.1.applied_control_rev != Some(sample.0.control_rev)
+            && matches!(
+                target.stage,
+                Stage::Planned | Stage::Cancelling | Stage::Resuming
+            )
+        {
+            self.redeliver(target, sample, now_ms).await?;
+            return Ok(target.clone());
+        }
         advance(self, target, sample, now_ms, intent).await
     }
 
-    pub async fn confirm_removed(&self, target: &Target) -> Result<Removal> {
+    /// Only a subsequent adopted heartbeat may advance the plan.
+    pub(crate) async fn redeliver(
+        &self,
+        target: &Target,
+        sample: &Sample,
+        now_ms: u64,
+    ) -> Result<()> {
+        let (info, snap, ledger) = sample;
+        if !target.matches(info) || !info.pending_control(snap, ledger, now_ms) {
+            return Err("unverified Runner heartbeat".into());
+        }
+        let delta = info.control_rev.checked_sub(target.control_rev);
+        let action = match (target.stage, info.draining, delta) {
+            (Stage::Planned | Stage::Cancelling, true, Some(1)) => "stop",
+            (Stage::Cancelling, false, Some(1 | 2)) | (Stage::Resuming, false, Some(0)) => "resume",
+            _ => return Err("unexpected pending control".into()),
+        };
+        let r = report(self, action, target).await?;
+        if r.control_rev != info.control_rev || !r.other_stops_cleared || !r.migration_settled {
+            return Err("changed control during delivery".into());
+        }
+        Ok(())
+    }
+
+    /// Match the independently verified operation even when the original
+    /// writer did not save a receipt before handing off the plan.
+    pub async fn confirm_removed(&self, target: &Target, operation: &str) -> Result<Removal> {
         if target.stage != Stage::Deleting {
             return Err("no deletion to confirm".into());
         }
         let r = report(self, "removed", target).await?;
         if r.control_rev != target.control_rev {
             return Err("stale retirement revision".into());
+        }
+        if operation.trim().is_empty() || r.operation_id.as_deref() != Some(operation) {
+            return Err("unconfirmed deletion operation".into());
         }
         Ok(Removal {
             disks_reconciled: r.disks_reconciled,
@@ -218,6 +258,21 @@ async fn advance(
             }
         }
         Stage::Cancelling => {
+            // Only a new non-draining revision can exclude a delayed stop.
+            // There is no owned decision for inspect to return yet.
+            if !info.draining && info.control_rev == revision {
+                if !info.can_create(snap, ledger, now_ms) || !snap.accepting_start {
+                    return Err("waiting for the original Runner".into());
+                }
+                let sealed = report(api, "resume", target).await?;
+                if revision.checked_add(1) != Some(sealed.control_rev)
+                    || !sealed.other_stops_cleared
+                    || !sealed.migration_settled
+                {
+                    return Err("unconfirmed cancellation before stop".into());
+                }
+                return Ok(target.transition(Stage::Resuming, sealed.control_rev));
+            }
             let r = report(api, "inspect", target).await?;
             if !r.other_stops_cleared
                 || !r.migration_settled

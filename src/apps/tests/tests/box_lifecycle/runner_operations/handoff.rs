@@ -226,7 +226,7 @@ async fn check_handoff(interruption: Receipt) -> Test {
         .push(("drain/removed".into(), serde_json::to_vec(&current)?));
     next.authority.deletion = Some(Deletion {
         target: current.clone(),
-        operation_id,
+        operation_id: operation_id.clone(),
         original_gone: true,
         protection_continuous: true,
     });
@@ -245,10 +245,36 @@ async fn check_handoff(interruption: Receipt) -> Test {
     assert_eq!(next.removal_reads.load(Ordering::Relaxed), 0);
     drop(endpoint);
     old.shutdown().await;
+    if saved.is_none() {
+        // An independent verifier can find a different operation even when
+        // both disk outcomes and the revocation receipt are complete.
+        let mut conflicting = next.clone();
+        conflicting.removal = Some(observed_disks(true));
+        conflicting.removal_reads = Default::default();
+        conflicting
+            .authority
+            .deletion
+            .as_mut()
+            .unwrap()
+            .operation_id = format!("operation-{}", Uuid::new_v4());
+        let (other, endpoint) = peer(&rig, conflicting).await?;
+        let verified = endpoint
+            .scaler(next.token.clone())?
+            .confirm_removed(&current, &operation_id)
+            .await;
+        assert!(
+            verified.is_err(),
+            "accepted conflicting deletion operations: {verified:?}"
+        );
+        assert_eq!(store.snapshot().await?, recovered);
+        assert_eq!(fixture.calls.load(Ordering::Acquire), 1);
+        drop(endpoint);
+        other.shutdown().await;
+    }
     let (boxes, api) = peer(&rig, next.clone()).await?;
     let client = api.scaler(next.token)?;
     for _ in 0..2 {
-        let evidence = client.confirm_removed(&current).await?;
+        let evidence = client.confirm_removed(&current, &operation_id).await?;
         assert!(evidence.disks_reconciled && !evidence.credentials_revoked);
         assert!(
             current
@@ -289,6 +315,129 @@ enum Handoff {
     BeforeAcceptance,
     ReplyLost,
     CancelBeforeStopLands,
+    ResumeBeforeStopLands,
+    CancelWithLostStop,
+    ExpireWithLostStop,
+    PauseWithLostStop,
+}
+
+async fn pause_pool(rig: &Rig, store: &Store, grant: &Grant) -> Test {
+    let request = Uuid::new_v4().to_string();
+    sqlx::query(
+        "UPDATE pool_control SET pause_state='pausing',release_id=$2,pause_request_id=$3,
+         paused_at=now(),renew_until=now()+interval '15 minutes',revision=revision+1
+         WHERE env=$1 AND pool_id=$4 AND pause_state='active'",
+    )
+    .bind(&rig.cfg.environment)
+    .bind(Uuid::new_v4().to_string())
+    .bind(&request)
+    .bind(&store.pool_id)
+    .execute(rig.db.pool())
+    .await?;
+    sqlx::query(
+        "INSERT INTO scaler_operation(env,pool_id,request_id,actor,command,result)
+         VALUES($1,$2,$3,'test','{}','{}')",
+    )
+    .bind(&rig.cfg.environment)
+    .bind(&store.pool_id)
+    .bind(&request)
+    .execute(rig.db.pool())
+    .await?;
+    assert_eq!(store.snapshot().await?.control.pause_state, "pausing");
+    assert!(!store.complete_pause(grant).await?);
+    Ok(())
+}
+
+async fn finish_pause(rig: &Rig, store: &Store, grant: &Grant, resumed: &Target) -> Test {
+    assert!(!store.complete_pause(grant).await?);
+    let open = native::observe(rig, |(i, s, l)| {
+        i.control_rev == resumed.control_rev && i.can_create(s, l, now()) && s.accepting_start
+    })
+    .await?;
+    let state = store.snapshot().await?;
+    let plan = &state.plans[0];
+    let mut reader = executor(resumed, &open);
+    reader.authority.writer_term = grant.id().into();
+    reader.authority.plan_revision = plan.revision;
+    reader.authority.pool_revision = state.control.revision;
+    reader
+        .requests
+        .push(("drain/inspect".into(), serde_json::to_vec(resumed)?));
+    let (boxes, endpoint) = peer(rig, reader.clone()).await?;
+    let done = endpoint
+        .scaler(reader.token)?
+        .advance(resumed, &open, now(), Intent::Cancel)
+        .await?;
+    assert_eq!(done.stage, Stage::Cancelled);
+    store
+        .advance_checked(grant, plan, "cancelled", json!({"target":done}), &state)
+        .await?;
+    assert!(store.complete_pause(grant).await?);
+    assert_eq!(store.snapshot().await?.control.pause_state, "paused");
+    drop(endpoint);
+    boxes.shutdown().await;
+    Ok(())
+}
+
+async fn retry_stop(rig: &Rig, store: &Store, grant: &Grant, paused: &AtomicBool) -> Test {
+    let state = store.snapshot().await?;
+    let plan = &state.plans[0];
+    let target: Target = serde_json::from_value(plan.summary["target"].clone())?;
+    let behind = native::observe(rig, |(i, s, l)| {
+        i.draining && i.control_rev == 2 && s.snapshot_seq > l.applied_snapshot_seq
+    })
+    .await?;
+    paused.store(true, Ordering::Release);
+    assert_eq!(behind.1.applied_control_rev, Some(1));
+    let mut caller = executor(&target, &behind);
+    caller.authority.writer_term = grant.id().into();
+    caller.authority.plan_revision = plan.revision;
+    caller.authority.pool_revision = state.control.revision;
+    caller
+        .requests
+        .push(("drain/stop".into(), serde_json::to_vec(&target)?));
+    let mut expired = caller.clone();
+    expired.authority.valid_until_ms = now();
+    let (blocked, denied) = peer(rig, expired).await?;
+    let stale = denied.scaler(caller.token.clone())?;
+    assert!(
+        stale
+            .advance(&target, &behind, now(), Intent::Cancel)
+            .await
+            .is_err()
+    );
+    assert_eq!(rig.runner.progress().control.control_version, 1);
+    drop(denied);
+    blocked.shutdown().await;
+    let (boxes, endpoint) = peer(rig, caller.clone()).await?;
+    let api = endpoint.scaler(caller.token)?;
+    let result = api.advance(&target, &behind, now(), Intent::Cancel).await;
+    assert_eq!(
+        result.as_ref().ok(),
+        Some(&target),
+        "pending stop retry: {result:?}"
+    );
+    assert_eq!(rig.runner.progress().control.control_version, 2);
+    assert_eq!(
+        rig.ledger().await?["revision"],
+        behind.2.revision.to_string()
+    );
+    assert_eq!(store.snapshot().await?, state);
+    paused.store(false, Ordering::Release);
+    if target.stage == Stage::Planned {
+        let ready = native::observe(rig, |(i, s, l)| {
+            i.drain_confirmed(s, now()) && i.sample_matches(s, l, now())
+        })
+        .await?;
+        let cancel = api.advance(&target, &ready, now(), Intent::Cancel).await?;
+        assert_eq!(cancel, target.transition(Stage::Cancelling, 1));
+        store
+            .advance_checked(grant, plan, "cancelling", json!({"target":cancel}), &state)
+            .await?;
+    }
+    drop(endpoint);
+    boxes.shutdown().await;
+    Ok(())
 }
 
 // Use the same primary and two real writer terms. The old endpoint pauses
@@ -296,7 +445,7 @@ enum Handoff {
 async fn rotate_at_drain(action: &'static str, timing: Handoff) -> Test {
     // Keep the last adopted snapshot stable while choosing the exact
     // handoff point. Only the real Runner can publish the next decision.
-    let (rig, paused) = ledger::paused_runner(
+    let (mut rig, paused) = ledger::paused_runner(
         Resources {
             cpu_milli: 4000,
             mem_mib: 8192,
@@ -316,7 +465,12 @@ async fn rotate_at_drain(action: &'static str, timing: Handoff) -> Test {
     let planned = Target::new(&Uuid::new_v4().to_string(), "host", &ready.0)?;
     let mut writer = executor(&planned, &ready);
     writer.authority.writer_term = old.id().into();
-    plan_from(&rig, &planned, &writer.authority, Origin::Automatic).await?;
+    let origin = if timing == Handoff::ExpireWithLostStop {
+        Origin::Manual
+    } else {
+        Origin::Automatic
+    };
+    plan_from(&rig, &planned, &writer.authority, origin).await?;
     writer
         .requests
         .push(("drain/stop".into(), serde_json::to_vec(&planned)?));
@@ -349,6 +503,17 @@ async fn rotate_at_drain(action: &'static str, timing: Handoff) -> Test {
         (planned, ready, Intent::Proceed)
     };
 
+    let disconnected = if matches!(
+        timing,
+        Handoff::CancelWithLostStop | Handoff::ExpireWithLostStop | Handoff::PauseWithLostStop
+    ) {
+        let server = rig.server.take().unwrap();
+        let addr = server.addr();
+        server.shutdown().await?;
+        Some(addr)
+    } else {
+        None
+    };
     let accepted = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     if timing != Handoff::BeforeAcceptance {
@@ -383,11 +548,52 @@ async fn rotate_at_drain(action: &'static str, timing: Handoff) -> Test {
         };
         assert_eq!(plan.revision, writer.authority.plan_revision + 1);
         assert_eq!(plan.summary["target"], json!(target));
-        if timing == Handoff::CancelBeforeStopLands {
+        if matches!(
+            timing,
+            Handoff::CancelBeforeStopLands
+                | Handoff::ResumeBeforeStopLands
+                | Handoff::CancelWithLostStop
+        ) {
             let cancel = target.transition(Stage::Cancelling, target.control_rev);
-            store
+            let pending = store
                 .advance_checked(&grant, plan, "cancelling", json!({"target":cancel}), &state)
                 .await?;
+            if timing == Handoff::ResumeBeforeStopLands {
+                let mut reader = executor(&cancel, &sample);
+                reader.authority.writer_term = grant.id().into();
+                reader.authority.plan_revision = pending.revision;
+                reader.authority.pool_revision = state.control.revision;
+                for name in ["drain/stop", "drain/inspect", "drain/resume"] {
+                    reader
+                        .requests
+                        .push((name.into(), serde_json::to_vec(&cancel)?));
+                }
+                let (boxes, endpoint) = peer(&rig, reader.clone()).await?;
+                // A current grant cannot turn an unissued stop into a retry.
+                let rejected = endpoint
+                    .post("drain/stop")
+                    .bearer_auth(&reader.token)
+                    .json(&cancel)
+                    .send()
+                    .await?;
+                assert!(rejected.status().is_client_error());
+                assert_eq!(
+                    rig.fields(Key::Registration(&target.runner_id)).await?["control_rev"],
+                    "1"
+                );
+                let outcome = endpoint
+                    .scaler(reader.token)?
+                    .advance(&cancel, &sample, now(), Intent::Cancel)
+                    .await;
+                release.notify_one();
+                assert_eq!(
+                    outcome.as_ref().ok(),
+                    Some(&target.transition(Stage::Resuming, 2)),
+                    "could not cancel an unsent stop: {outcome:?}"
+                );
+                drop(endpoint);
+                boxes.shutdown().await;
+            }
         }
         release.notify_one();
         Test::Ok((election, grant, at))
@@ -401,6 +607,22 @@ async fn rotate_at_drain(action: &'static str, timing: Handoff) -> Test {
         Test::Ok(())
     };
     let ((_election, grant, at), ()) = tokio::try_join!(takeover, send)?;
+    if let Some(addr) = disconnected {
+        assert_eq!(rig.runner.progress().control.control_version, 1);
+        assert_eq!(
+            rig.fields(Key::Registration(&target.runner_id)).await?["control_rev"],
+            "2"
+        );
+        if timing == Handoff::ExpireWithLostStop {
+            expire_plan(&rig, &target).await?;
+        }
+        if timing == Handoff::PauseWithLostStop {
+            pause_pool(&rig, &store, &grant).await?;
+        }
+        rig.server = Some(rig.runner.listen(addr).await?);
+        paused.store(false, Ordering::Release);
+        retry_stop(&rig, &store, &grant, &paused).await?;
+    }
     paused.store(false, Ordering::Release);
     // A fresh request by the old term must fail even after a lost response.
     response(
@@ -412,7 +634,7 @@ async fn rotate_at_drain(action: &'static str, timing: Handoff) -> Test {
     )
     .await?;
     let revision = target.control_rev + u64::from(timing != Handoff::BeforeAcceptance);
-    let stopped = revision == 2;
+    let stopped = revision == 2 && timing != Handoff::ResumeBeforeStopLands;
     let local: (u64, bool) =
         rig.sqlite()?
             .query_row("SELECT control_version,draining FROM host_meta", [], |r| {
@@ -456,7 +678,7 @@ async fn rotate_at_drain(action: &'static str, timing: Handoff) -> Test {
     reader
         .requests
         .push(("drain/inspect".into(), serde_json::to_vec(&current)?));
-    if timing == Handoff::CancelBeforeStopLands {
+    if timing == Handoff::CancelBeforeStopLands || disconnected.is_some() {
         reader
             .requests
             .push(("drain/resume".into(), serde_json::to_vec(&current)?));
@@ -467,7 +689,9 @@ async fn rotate_at_drain(action: &'static str, timing: Handoff) -> Test {
         .advance(&current, &latest, now(), intent)
         .await?;
     paused.store(false, Ordering::Release);
-    let (status, stage, applied) = if current.stage == Stage::Cancelling {
+    let (status, stage, applied) = if timing == Handoff::ResumeBeforeStopLands {
+        ("resuming", Stage::Resuming, 2)
+    } else if current.stage == Stage::Cancelling {
         ("resuming", Stage::Resuming, 3)
     } else {
         ("draining", Stage::Draining, 2)
@@ -482,6 +706,9 @@ async fn rotate_at_drain(action: &'static str, timing: Handoff) -> Test {
     assert_eq!(row["control_rev"], applied.to_string());
     assert_eq!(row["drain_plan_id"], current.plan_id);
     eprintln!("{action} {timing:?} persisted in {:?}", at.elapsed());
+    if timing == Handoff::PauseWithLostStop {
+        finish_pause(&rig, &store, &grant, &next).await?;
+    }
     drop(api);
     second.shutdown().await;
     rig.shutdown().await
@@ -515,4 +742,64 @@ async fn term_rotation_during_resume() -> Test {
 #[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn term_rotation_while_cancelling() -> Test {
     rotate_at_drain("drain/stop", Handoff::CancelBeforeStopLands).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn cancellation_fences_a_stop_accepted_by_the_previous_writer() -> Test {
+    rotate_at_drain("drain/stop", Handoff::ResumeBeforeStopLands).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn pending_stop_after_cancellation_begins() -> Test {
+    rotate_at_drain("drain/stop", Handoff::CancelWithLostStop).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn pending_stop_after_plan_expiry() -> Test {
+    rotate_at_drain("drain/stop", Handoff::ExpireWithLostStop).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn pending_stop_after_pool_pause() -> Test {
+    rotate_at_drain("drain/stop", Handoff::PauseWithLostStop).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn a_pausing_pool_cannot_publish_a_new_stop() -> Test {
+    let rig = runner().await?;
+    let ready = native::observe(&rig, |(i, s, l)| i.can_create(s, l, now())).await?;
+    let target = Target::new(&Uuid::new_v4().to_string(), "host", &ready.0)?;
+    let env = &rig.cfg.environment;
+    let store = Store::new(rig.db.clone(), env, &rig.cfg.region, &target.project_id)?;
+    let (_election, grant) = term(env).await?;
+    let mut caller = executor(&target, &ready);
+    caller.authority.writer_term = grant.id().into();
+    plan(&rig, &target, &caller.authority).await?;
+    pause_pool(&rig, &store, &grant).await?;
+    caller.authority.pool_revision = store.snapshot().await?.control.revision;
+    caller
+        .requests
+        .push(("drain/stop".into(), serde_json::to_vec(&target)?));
+    let (boxes, endpoint) = peer(&rig, caller.clone()).await?;
+    response(
+        endpoint
+            .post("drain/stop")
+            .bearer_auth(&caller.token)
+            .json(&target),
+        409,
+    )
+    .await?;
+    assert_eq!(
+        rig.fields(Key::Registration(&target.runner_id)).await?["control_rev"],
+        "1"
+    );
+    assert_eq!(rig.runner.progress().control.control_version, 1);
+    drop(endpoint);
+    boxes.shutdown().await;
+    rig.shutdown().await
 }

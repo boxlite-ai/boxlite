@@ -60,6 +60,12 @@ A relay drops the encrypted reply after request authorization. A different
 API checks the plan and the same Runner process reports the applied revision.
 After recovery, separate requests start a retained Box and create a new one.
 
+The [delivery tests](tests/box_lifecycle/runner_operations/delivery.rs)
+disconnect the control listener while the same Runner keeps its SQLite
+state. After reconnection they check that inspection sends nothing, a
+retry preserves both revisions and only the matching heartbeat permits
+the plan to advance.
+
 A separate deleting plan tests missing disk and revocation evidence without
 a live registration. Cloud observations, executor grants and the guest
 runtime are synthetic.
@@ -70,15 +76,19 @@ or resume from the old writer must fail.
 
 For an accepted request with a lost reply, the next writer has only
 inspection rights on the Runner API.
-It records the applied revision in PostgreSQL. A separate case cancels
-the plan while an accepted stop is still in flight.
+It records the applied revision in PostgreSQL. Two cases race an accepted
+stop against cancellation, letting each publish first.
+
+The tests disconnect the Runner during handoff, expiry and a pool pause.
+A pausing pool rejects a new stop but can deliver a saved one. The pause
+completes only after the Runner confirms recovery and the drain closes.
 
 A loopback Compute service accepts one deletion. The writer saves its receipt, exits
 before saving it or loses the connection.
 
 The successor checks the original request UUID and numeric VM ID in all
-three cases. A replacement with the same name blocks confirmation. Missing
-revocation keeps the plan open.
+three cases. A replacement with the same name blocks confirmation.
+Conflicting operation IDs or missing revocation keep the plan open.
 
 #### Exec cache hits and misses
 

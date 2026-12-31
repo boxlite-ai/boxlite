@@ -92,20 +92,40 @@ After a lost reply, match the plan owner and original instance to the
 current registration and the same process's heartbeat. If the Runner
 already applied the decision, record its revision without resending it.
 
+If the same process still reports the previous revision, the current
+writer can retry the recorded decision before evaluating fleet capacity.
+The controller leaves the plan unchanged for that cycle. It waits for
+the matching heartbeat to enter the ledger before counting the Runner.
+
 Completing a resume requires both Create and Start admission. A full
 launch queue closes both until a fresh heartbeat reports room.
 
-If a manual drain expires after the Runner stops, the controller records
-`cancelling` before requesting a resume. It can inspect the applied decision
-in both `cancelling` and `resuming` after the drain deadline.
+When a drain expires in `draining`, persist `cancelling` before resuming.
+Starting from revision 1, the first decision in the Runner's cache slot
+determines the next step.
+
+| First decision | Next step |
+| --- | --- |
+| Cancellation publishes revision 2 with `draining=false` | A delayed stop expecting revision 1 fails. Confirm revision 2. |
+| Stop publishes revision 2 with `draining=true` | Confirm the stopped process, then resume at revision 3. |
+
+If the stop was published but never reached the Runner, retry revision 2
+even if cancellation or a pool pause has begun. Wait for the original
+process to confirm revision 2 before requesting revision 3. The writer
+can inspect the applied decision in both `cancelling` and `resuming`
+after the drain deadline.
 
 For a pending deletion, [reconcile](src/reconcile/retire.rs) uses the
 project, zone and original decimal VM ID. Together with the environment,
 these fields determine the [stable Runner UUID](../crates/clients/gce/src/lib.rs).
 Both services recalculate it.
 
-The deletion UUID identifies the request.
-The operation name identifies the receipt. Recovery only reads cloud state.
+The deletion UUID identifies the request and the operation name identifies
+the receipt. Recovery only reads cloud state.
+
+Compute and the API must agree on the operation even if the previous
+writer lost the receipt. A missing or different ID leaves the plan in
+`deleting` without issuing another delete.
 
 The saved data attachment must match the original registration. The trusted
 inventory checks the numeric identities and disposition of both disks.

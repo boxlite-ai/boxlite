@@ -101,6 +101,7 @@ fn only_phase_and_revision_can_advance_from_the_original_request() {
         (Stage::Draining, 1),
         (Stage::Cancelling, 0),
         (Stage::Cancelling, 1),
+        (Stage::Resuming, 1),
         (Stage::Resuming, 2),
         (Stage::Deleting, 2),
     ] {
@@ -114,7 +115,8 @@ fn only_phase_and_revision_can_advance_from_the_original_request() {
     for (stage, delta) in [
         (Stage::Planned, 1),
         (Stage::Draining, 2),
-        (Stage::Resuming, 1),
+        (Stage::Resuming, 0),
+        (Stage::Resuming, 3),
         (Stage::Deleting, 1),
         (Stage::Cancelled, 2),
         (Stage::Deleted, 2),
