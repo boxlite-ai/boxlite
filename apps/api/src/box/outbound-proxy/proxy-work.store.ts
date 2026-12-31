@@ -64,12 +64,9 @@ function rulesOf({ mode, allow_net, deny_net }: ProxyPolicy): OutboundPolicy {
 async function requireCaller(tx: EntityManager, organizationId: string, caller?: ProxyCaller) {
   if (!caller || caller.keyHash === undefined) throw denied()
   const { userId, keyHash } = caller
-  await checkProxyAuthority(
-    tx,
-    { organizationId, userId, apiKey: keyHash === null ? undefined : { keyHash } },
-    [Permission.WRITE_BOXES],
-    'use',
-  )
+  await checkProxyAuthority(tx, { organizationId, userId, apiKey: keyHash === null ? undefined : { keyHash } }, [
+    Permission.WRITE_BOXES,
+  ])
   return { userId, keyHash }
 }
 

@@ -13,7 +13,6 @@ import axios from 'axios'
 import { DataSource, Repository } from 'typeorm'
 import { ApiKey } from '../../api-key/api-key.entity'
 import { ApiKeyService } from '../../api-key/api-key.service'
-import { Context } from '../../common/context/context'
 import { AuthenticatedRateLimitGuard } from '../../common/guards/authenticated-rate-limit.guard'
 import { apiKeyRevokedCacheKey } from '../../common/utils/api-key'
 import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
@@ -30,7 +29,6 @@ import { OrganizationRoleService } from '../services/organization-role.service'
 import { OrganizationService } from '../services/organization.service'
 import { OrganizationUserService } from '../services/organization-user.service'
 import { OrganizationRoleController } from './organization-role.controller'
-import { checkProxyAuthority } from '../proxy-authority'
 import { FakeRedis } from '../../../test/fake-redis'
 
 const describeWithDatabase = process.env.DB_HOST ? describe : describe.skip
@@ -160,37 +158,21 @@ describeWithDatabase('Organization role authorization (HTTP and Postgres)', () =
     ])
   })
 
-  it('keeps ordinary admin session grants outside membership without granting proxy rights', async () => {
-    const service = app.get(ApiKeyService)
-    const issue = (permissions: Permission[], delegated = false) =>
-      service.createApiKey(
-        orgB.id,
-        'owner-a',
-        randomUUID(),
-        permissions,
-        Context.admin({ userId: 'owner-a', authMethod: delegated ? 'api_key' : 'jwt' }),
-        undefined,
-        randomUUID(),
-        delegated ? { keyHash: 'a'.repeat(64) } : undefined,
-      )
-    await expect(issue([Permission.WRITE_BOXES, Permission.WRITE_PROXIES])).rejects.toMatchObject({ status: 403 })
-    await expect(issue([Permission.WRITE_BOXES], true)).rejects.toMatchObject({ status: 403 })
-    await expect(issue([Permission.WRITE_BOXES])).resolves.toMatchObject({
-      apiKey: { organizationId: orgB.id, permissions: [Permission.WRITE_BOXES] },
-    })
+  it('checks current organization membership before using proxy permissions', async () => {
+    const actor = { organizationId: orgB.id, userId: 'owner-a' }
+    await expect(userService.assertProxyAccess(actor, [Permission.WRITE_BOXES])).rejects.toMatchObject({ status: 403 })
   })
 
-  it('serializes key issuance behind a concurrent removal of the assigned permission', async () => {
+  it('checks proxy access after a concurrent role edit commits', async () => {
     await memberships.save({ organizationId: orgA.id, userId: 'member-a', assignedRoles: [roleA] })
     const edit = db.createQueryRunner()
     await edit.connect()
     await edit.startTransaction()
-    let issue: Promise<unknown> | undefined
+    let access: Promise<unknown> | undefined
     try {
       await edit.query('SELECT id FROM organization WHERE id=$1 FOR NO KEY UPDATE', [orgA.id])
-      const actor = { organizationId: orgA.id, userId: 'member-a' }
-      issue = db
-        .transaction((tx) => checkProxyAuthority(tx, actor, [Permission.WRITE_BOXES], 'issue'))
+      access = userService
+        .assertProxyAccess({ organizationId: orgA.id, userId: 'member-a' }, [Permission.WRITE_BOXES])
         .catch((err) => err)
       const until = Date.now() + 2500
       for (;;) {
@@ -198,16 +180,16 @@ describeWithDatabase('Organization role authorization (HTTP and Postgres)', () =
           'SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)) LIMIT 1',
         )
         if (waiting) break
-        if (Date.now() >= until) throw new Error('issuer did not wait for role edit')
+        if (Date.now() >= until) throw new Error('access check did not wait for role edit')
         await new Promise((resolve) => setTimeout(resolve, 10))
       }
       await edit.query("UPDATE organization_role SET permissions='{}' WHERE id=$1", [roleA.id])
       await edit.commitTransaction()
-      await expect(issue).resolves.toMatchObject({ status: 403 })
+      await expect(access).resolves.toMatchObject({ status: 403 })
     } finally {
       if (edit.isTransactionActive) await edit.rollbackTransaction()
       await edit.release()
-      await issue
+      await access
     }
   })
 
@@ -498,26 +480,32 @@ describeWithDatabase('Organization role authorization (HTTP and Postgres)', () =
       ops = await roleService.create(orgA.id, { ...initial, name: 'Ops' })
     })
 
-    it('limits delegated proxy grants to the lifetime of the locked issuer', async () => {
+    it('rejects missing scopes, expiry and revocation when using a proxy key', async () => {
       const keyHash = 'c'.repeat(64)
       const expiresAt = new Date(Date.now() + 60000)
       const permissions = [Permission.WRITE_PROXIES]
       await db.getRepository(ApiKey).save({
         organizationId: orgA.id,
         userId: 'owner-a',
-        name: 'issuer',
+        name: 'proxy',
         permissions,
         keyHash,
         expiresAt,
         createdAt: new Date(),
       })
       const actor = { organizationId: orgA.id, userId: 'owner-a', apiKey: { keyHash } }
-      const issue = (end?: Date) => db.transaction((tx) => checkProxyAuthority(tx, actor, permissions, 'issue', end))
-      await expect(issue()).rejects.toMatchObject({ status: 403 })
-      await expect(issue(new Date(expiresAt.getTime() + 1))).rejects.toMatchObject({ status: 403 })
-      await expect(issue(expiresAt)).resolves.toBeUndefined()
-      await db.getRepository(ApiKey).delete({ keyHash })
-      await expect(issue(expiresAt)).rejects.toMatchObject({ status: 403 })
+      const use = () => userService.assertProxyAccess(actor, permissions)
+      await expect(use()).resolves.toBeUndefined()
+      await expect(userService.assertProxyAccess(actor, [Permission.READ_PROXIES])).rejects.toMatchObject({
+        status: 403,
+      })
+      const repository = db.getRepository(ApiKey)
+      await repository.update({ keyHash }, { expiresAt: new Date(0) })
+      await expect(use()).rejects.toMatchObject({ status: 403 })
+      await repository.update({ keyHash }, { expiresAt })
+      await expect(use()).resolves.toBeUndefined()
+      await repository.delete({ keyHash })
+      await expect(use()).rejects.toMatchObject({ status: 403 })
     })
 
     it('revokes mixed keys on proxy loss and keeps independent Box keys', async () => {

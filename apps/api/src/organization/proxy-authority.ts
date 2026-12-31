@@ -16,14 +16,10 @@ export interface ProxyActor {
 
 const denied = () => new ForbiddenException('Current organization permissions required')
 
-// Issuance holds these rows through insertion. A role change that commits
-// afterward limits the child on its next use, without revoking unrelated scopes.
 export async function checkProxyAuthority(
   tx: EntityManager,
   actor: ProxyActor,
   requested: Permission[],
-  operation: 'issue' | 'use',
-  childExpiresAt?: Date,
 ): Promise<void> {
   const { organizationId, userId, apiKey } = actor
   if (!organizationId || !userId || (apiKey && !/^[a-f0-9]{64}$/.test(apiKey.keyHash))) throw denied()
@@ -55,19 +51,16 @@ export async function checkProxyAuthority(
     if (!organizationAllowsPermission(permission, org.app_hosting_permissions)) throw denied()
     if (permission === Permission.WRITE_WEBHOOKS && (!owner || apiKey)) throw denied()
     if (grants.has(permission)) continue
-    if (!owner || (operation === 'use' && !apiKey && isProxyPermission(permission))) throw denied()
+    if (!owner || (!apiKey && isProxyPermission(permission))) throw denied()
   }
   if (!apiKey) return
   const key = [...ids, apiKey.keyHash]
-  const [parent] = await tx.query(
-    `SELECT permissions::text[], "expiresAt" FROM api_key WHERE "organizationId"=$1 AND "userId"=$2 AND "keyHash"=$3 FOR SHARE`,
+  const [storedKey] = await tx.query(
+    `SELECT permissions::text[] FROM api_key WHERE "organizationId"=$1 AND "userId"=$2 AND "keyHash"=$3 FOR SHARE`,
     key,
   )
-  if (!parent || requested.some((permission) => !parent.permissions?.includes(permission))) throw denied()
-  if (operation === 'issue' && parent.expiresAt && (!childExpiresAt || childExpiresAt > parent.expiresAt)) {
-    throw denied()
-  }
-  // The parent lock may have waited beyond expiry. Use the wall clock after that wait.
+  if (!storedKey || requested.some((permission) => !storedKey.permissions?.includes(permission))) throw denied()
+  // Check expiry after acquiring the lock, since the key can expire during the wait.
   const [valid] = await tx.query(
     `SELECT 1 FROM api_key WHERE "organizationId"=$1 AND "userId"=$2 AND "keyHash"=$3
      AND ("expiresAt" IS NULL OR "expiresAt" > clock_timestamp())`,

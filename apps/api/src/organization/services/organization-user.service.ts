@@ -54,7 +54,7 @@ export class OrganizationUserService {
   }
 
   async assertProxyAccess(actor: ProxyActor, permissions: OrganizationResourcePermission[]): Promise<void> {
-    await this.dataSource.transaction((tx) => checkProxyAuthority(tx, actor, permissions, 'use'))
+    await this.dataSource.transaction((tx) => checkProxyAuthority(tx, actor, permissions))
   }
 
   async findAll(organizationId: string): Promise<OrganizationUserDto[]> {

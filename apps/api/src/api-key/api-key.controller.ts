@@ -102,8 +102,6 @@ export class ApiKeyController {
       permissions,
       ctx,
       createApiKeyDto.expiresAt,
-      undefined,
-      authContext.apiKey && { keyHash: authContext.apiKey.keyHash },
     )
 
     return ApiKeyResponseDto.fromApiKey(apiKey, value)

@@ -81,12 +81,7 @@ describe('API key authorization', () => {
       userId: 'owner-1',
       organizationId: 'org-1',
       role: SystemRole.USER,
-      apiKey: {
-        organizationId: 'org-1',
-        name: 'calling-key',
-        keyHash: 'a'.repeat(64),
-        permissions: [Permission.WRITE_BOXES],
-      },
+      apiKey: { organizationId: 'org-1', name: 'calling-key', permissions: [Permission.WRITE_BOXES] },
     }
   })
 
@@ -150,13 +145,11 @@ describe('API key authorization', () => {
       defaults,
       Context.user({ userId: 'owner-1', authMethod: 'jwt' }),
       undefined,
-      undefined,
-      undefined,
     )
   })
 
   it('excludes webhook management from implicit grants by a full-permission key', async () => {
-    principal.apiKey = { organizationId: 'org-1', keyHash: 'b'.repeat(64), permissions: Object.values(Permission) }
+    principal.apiKey = { organizationId: 'org-1', permissions: Object.values(Permission) }
 
     expect((await create()).status).toBe(201)
     expect(createApiKey).toHaveBeenCalledWith(
@@ -166,8 +159,6 @@ describe('API key authorization', () => {
       defaults,
       Context.user({ userId: 'owner-1', authMethod: 'api_key' }),
       undefined,
-      undefined,
-      { keyHash: 'b'.repeat(64) },
     )
   })
 
@@ -204,8 +195,6 @@ describe('API key authorization', () => {
       [Permission.READ_APPS],
       Context.user({ userId: 'owner-1', authMethod: 'jwt' }),
       undefined,
-      undefined,
-      undefined,
     )
     await client.createApiKey({ name: 'default-client-key' })
     expect(createApiKey).toHaveBeenLastCalledWith(
@@ -214,8 +203,6 @@ describe('API key authorization', () => {
       'default-client-key',
       defaults,
       Context.user({ userId: 'owner-1', authMethod: 'jwt' }),
-      undefined,
-      undefined,
       undefined,
     )
   })
@@ -264,8 +251,6 @@ describe('API key authorization', () => {
         permissions,
         Context.user({ userId: 'owner-1', authMethod: 'api_key' }),
         undefined,
-        undefined,
-        { keyHash: 'a'.repeat(64) },
       )
     },
   )
@@ -302,7 +287,14 @@ describe('API key authorization', () => {
     const response = await create(permissions, proxyPermissions)
     expect(response.status).toBe(201)
     expect(await response.json()).toMatchObject({ permissions, proxyPermissions })
-    expect(createApiKey.mock.calls[0][3]).toEqual([...permissions, ...proxyPermissions])
+    expect(createApiKey).toHaveBeenCalledWith(
+      'org-1',
+      'owner-1',
+      'delegated-key',
+      [...permissions, ...proxyPermissions],
+      Context.user({ userId: 'owner-1', authMethod: 'api_key' }),
+      undefined,
+    )
     expect(await (await create(permissions)).json()).not.toHaveProperty('proxyPermissions')
   })
 

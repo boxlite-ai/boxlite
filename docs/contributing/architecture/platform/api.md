@@ -387,6 +387,11 @@ set. An API key may delegate only scopes it holds. Owners and system administrat
 subject to the organization's App grants. A request exceeding either limit returns 403 before
 the key is created. Existing keys retain their stored grants.
 
+Request `read:proxies` or `write:proxies` explicitly in `proxyPermissions`. Both use the
+standard API key issuance flow. Each key has its own expiry, even when another key issued it.
+Revoking the issuing key leaves the other key valid until its own expiry or revocation.
+Proxy operations check the caller's current membership, permissions and key validity.
+
 Both DELETE routes require `write:members` when authenticated with an API key,
 including owner/admin keys and revocation of the calling key itself. A
 `read:members` key cannot revoke any key. User JWTs retain their existing access:

@@ -4,10 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { ConflictException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common'
-import { ActorKind } from '../common/context/actor-kind.enum'
-import { checkProxyAuthority, ProxyActor } from '../organization/proxy-authority'
-import { isProxyPermission } from '../organization/dto/proxy-permissions.dto'
+import { ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
 import { EntityManager, Repository, ArrayOverlap, FindOptionsWhere } from 'typeorm'
 import { ApiKey } from './api-key.entity'
@@ -70,25 +67,10 @@ export class ApiKeyService {
     ctx: Context,
     expiresAt?: Date,
     apiKeyValue?: string,
-    parent?: ProxyActor['apiKey'],
   ): Promise<{ apiKey: ApiKey; value: string }> {
     return recordOutcomes(
       { name: 'api_key.create', organizationId, correlationId: randomUUID(), ctx },
-      () => {
-        const adminSession =
-          ctx.actorKind === ActorKind.ADMIN && ctx.actor?.authMethod === 'jwt' && ctx.actor.userId === userId && !parent
-        const delegated =
-          permissions.some(isProxyPermission) ||
-          (!adminSession && permissions.includes(OrganizationResourcePermission.WRITE_BOXES))
-        if (!delegated || ctx.actorKind === ActorKind.PLATFORM)
-          return this.persistApiKey(organizationId, userId, name, permissions, expiresAt, apiKeyValue)
-        if (ctx.actor?.userId !== userId || (ctx.actor.authMethod === 'api_key') !== Boolean(parent))
-          throw new ForbiddenException('Verified issuer required')
-        return this.apiKeyRepository.manager.transaction(async (tx) => {
-          const issuer = { organizationId, userId, apiKey: parent }
-          return this.persistApiKey(organizationId, userId, name, permissions, expiresAt, apiKeyValue, { tx, issuer })
-        })
-      },
+      () => this.persistApiKey(organizationId, userId, name, permissions, expiresAt, apiKeyValue),
       mutationFailureType,
     )
   }
@@ -100,10 +82,8 @@ export class ApiKeyService {
     permissions: OrganizationResourcePermission[],
     expiresAt?: Date,
     apiKeyValue?: string,
-    authorization?: { tx: EntityManager; issuer: ProxyActor },
   ): Promise<{ apiKey: ApiKey; value: string }> {
-    const keys = authorization?.tx.getRepository(ApiKey) ?? this.apiKeyRepository
-    const existingKey = await keys.findOne({ where: { organizationId, userId, name } })
+    const existingKey = await this.apiKeyRepository.findOne({ where: { organizationId, userId, name } })
     if (existingKey) {
       throw new ConflictException('API key with this name already exists')
     }
@@ -117,7 +97,7 @@ export class ApiKeyService {
         this.configService.get('production') ? 'live' : 'test',
       )
 
-    const fields = {
+    const apiKey = await this.apiKeyRepository.save({
       organizationId,
       userId,
       name,
@@ -127,12 +107,8 @@ export class ApiKeyService {
       permissions,
       createdAt: new Date(),
       expiresAt,
-    }
+    })
 
-    if (!authorization) return { apiKey: await keys.save(fields), value }
-    const apiKey = keys.create(fields)
-    await checkProxyAuthority(authorization.tx, authorization.issuer, permissions, 'issue', expiresAt)
-    await keys.insert(apiKey)
     return { apiKey, value }
   }
 
