@@ -1470,7 +1470,7 @@ Queries never replace membership DTOs or their per-user default flags.
 Creation remains available while limits load. Until the first result, selected
 resources reach server validation unchanged. Later refreshes keep confirmed
 values; failures show a quiet inline notice. Normal background refreshes show
-no toast or loading lock. The API's 30-second grant cache still applies, followed
+no toast or loading lock. The API's three-hour grant cache still applies, followed
 by up to one polling interval and request latency before an open dialog updates.
 See [Cloud sandbox sizes](../../docs/guides/resource-limits.md#cloud-sandbox-sizes).
 
