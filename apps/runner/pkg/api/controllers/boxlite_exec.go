@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"reflect"
 	"strings"
 	"syscall"
 	"time"
@@ -24,13 +25,15 @@ var execManager = boxlite.NewExecManager()
 // drive a refusal through a handler without a live instance.
 var lookupRunner = func() (*runner.Runner, error) { return runner.GetInstance(nil) }
 
-var getExecutionBox = func(ctx *gin.Context, boxID string) (*sdkboxlite.Box, error) {
+var defaultGetExecutionBox = func(ctx *gin.Context, boxID string) (*sdkboxlite.Box, error) {
 	r, err := lookupRunner()
 	if err != nil {
 		return nil, runnerLookupError{err}
 	}
 	return r.Boxlite.GetBox(ctx.Request.Context(), boxID)
 }
+
+var getExecutionBox = defaultGetExecutionBox
 
 var runSyncCmd = func(ctx context.Context, cmd *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error) {
 	return cmd.Exec(ctx)
@@ -48,6 +51,22 @@ func lookupExecutionBox(ctx *gin.Context, boxID string) (*sdkboxlite.Box, error)
 		return nil, fmt.Errorf("%w: %w", errAssignedBoxMissing, err)
 	}
 	return bx, err
+}
+
+func lookupExecutionBoxForBoot(ctx *gin.Context, boxID string) (*sdkboxlite.Box, func(), error) {
+	if reflect.ValueOf(getExecutionBox).Pointer() != reflect.ValueOf(defaultGetExecutionBox).Pointer() {
+		bx, err := lookupExecutionBox(ctx, boxID)
+		return bx, func() {}, err
+	}
+	r, err := lookupRunner()
+	if err != nil {
+		return nil, nil, runnerLookupError{err}
+	}
+	bx, reclaimLogs, err := r.Boxlite.PrepareBoxForBoot(ctx.Request.Context(), boxID)
+	if errors.Is(err, common.ErrBoxMissing) || sdkboxlite.IsNotFound(err) {
+		return nil, nil, fmt.Errorf("%w: %w", errAssignedBoxMissing, err)
+	}
+	return bx, reclaimLogs, err
 }
 
 func resolveManagedExecution(ctx *gin.Context, boxID, execID string, attach bool) (*boxlite.ManagedExec, error) {
@@ -161,7 +180,7 @@ func BoxliteExec(ctx *gin.Context) {
 	}
 
 	boxID := ctx.Param("boxId")
-	bx, err := lookupExecutionBox(ctx, boxID)
+	bx, reclaimLogs, err := lookupExecutionBoxForBoot(ctx, boxID)
 	if err != nil {
 		class := classifyExecError(err)
 		logExecStartRefused(ctx.Request.Context(), boxID, execLookupStage(err), class.status, class.code)
@@ -170,6 +189,7 @@ func BoxliteExec(ctx *gin.Context) {
 	}
 	execId, err := startAsyncExec(ctx.Request.Context(), bx, boxID, startOptionsFrom(req))
 	if err != nil {
+		reclaimLogs()
 		err = fmt.Errorf("exec failed: %w", err)
 		class := classifyExecError(err)
 		logExecStartRefused(ctx.Request.Context(), boxID, "start", class.status, class.code)
@@ -252,7 +272,7 @@ func boxliteExecSync(ctx *gin.Context, req ExecRequest) {
 		return
 	}
 
-	bx, err := lookupExecutionBox(ctx, ctx.Param("boxId"))
+	bx, reclaimLogs, err := lookupExecutionBoxForBoot(ctx, ctx.Param("boxId"))
 	if err != nil {
 		respondExecError(ctx, err)
 		return
@@ -261,6 +281,7 @@ func boxliteExecSync(ctx *gin.Context, req ExecRequest) {
 	cmd := buildSyncCmd(bx, req, timeout, maxOutputBytes)
 	res, err := runSyncCmd(ctx.Request.Context(), cmd)
 	if err != nil {
+		reclaimLogs()
 		respondSyncExecError(ctx, err)
 		return
 	}
