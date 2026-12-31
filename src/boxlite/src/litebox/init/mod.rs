@@ -1185,3 +1185,7 @@ mod checkpoint_tests;
 #[cfg(test)]
 #[path = "tests/build_rollback.rs"]
 mod build_rollback_tests;
+
+#[cfg(test)]
+#[path = "tests/rate_limit_guard.rs"]
+mod rate_limit_guard_tests;

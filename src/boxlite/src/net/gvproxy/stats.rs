@@ -40,6 +40,44 @@ pub struct NetworkStats {
     /// TCP-specific statistics
     #[serde(rename = "TCP")]
     pub tcp: TcpStats,
+
+    /// Optional token-bucket shaper statistics emitted by gvproxy-bridge.
+    ///
+    /// Absent (`None`) on older `boxlite-shim` binaries that predate shaper
+    /// telemetry; always present (zeroed when unlimited) on current bridges.
+    #[serde(rename = "Shaper", default)]
+    pub shaper: Option<ShaperStats>,
+}
+
+/// Token-bucket network shaper statistics from gvproxy-bridge.
+///
+/// Directions are named from the box's perspective (`Tx*` = guest → host,
+/// `Rx*` = host → guest), opposite of gvproxy's host-centric `BytesSent` /
+/// `BytesReceived`. `TxThrottledNs` and `RxThrottledNs` accumulate estimated
+/// deficit wait time in nanoseconds computed at each throttle event (not actual
+/// wall-clock sleep duration).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShaperStats {
+    #[serde(rename = "TxThrottledEvents")]
+    pub tx_throttled_events: u64,
+
+    #[serde(rename = "TxThrottledNs")]
+    pub tx_throttled_ns: u64,
+
+    #[serde(rename = "RxThrottledEvents")]
+    pub rx_throttled_events: u64,
+
+    #[serde(rename = "RxThrottledNs")]
+    pub rx_throttled_ns: u64,
+
+    #[serde(rename = "RxDroppedFrames")]
+    pub rx_dropped_frames: u64,
+
+    #[serde(rename = "RxDroppedBytes")]
+    pub rx_dropped_bytes: u64,
+
+    #[serde(rename = "RxDeliveredBytes")]
+    pub rx_delivered_bytes: u64,
 }
 
 /// TCP layer statistics.
@@ -115,6 +153,72 @@ mod tests {
         let stats = NetworkStats::from_json_str(json).unwrap();
         assert_eq!(stats.bytes_sent, 1024);
         assert_eq!(stats.tcp.forward_max_inflight_drop, 100);
+        assert_eq!(stats.shaper, None);
+    }
+
+    #[test]
+    fn test_deserialize_network_stats_with_shaper() {
+        let json = r#"{
+            "BytesSent": 1024,
+            "BytesReceived": 2048,
+            "TCP": {
+                "ForwardMaxInFlightDrop": 0,
+                "CurrentEstablished": 1,
+                "FailedConnectionAttempts": 0,
+                "Retransmits": 0,
+                "Timeouts": 0
+            },
+            "Shaper": {
+                "TxThrottledEvents": 4,
+                "TxThrottledNs": 25000000,
+                "RxThrottledEvents": 7,
+                "RxThrottledNs": 12500000,
+                "RxDroppedFrames": 2,
+                "RxDroppedBytes": 3000,
+                "RxDeliveredBytes": 99000
+            }
+        }"#;
+
+        let stats = NetworkStats::from_json_str(json).unwrap();
+        assert_eq!(
+            stats.shaper,
+            Some(ShaperStats {
+                tx_throttled_events: 4,
+                tx_throttled_ns: 25_000_000,
+                rx_throttled_events: 7,
+                rx_throttled_ns: 12_500_000,
+                rx_dropped_frames: 2,
+                rx_dropped_bytes: 3_000,
+                rx_delivered_bytes: 99_000,
+            })
+        );
+    }
+
+    #[test]
+    fn test_deserialize_network_stats_with_zero_shaper() {
+        let json = r#"{
+            "BytesSent": 0,
+            "BytesReceived": 0,
+            "TCP": {
+                "ForwardMaxInFlightDrop": 0,
+                "CurrentEstablished": 0,
+                "FailedConnectionAttempts": 0,
+                "Retransmits": 0,
+                "Timeouts": 0
+            },
+            "Shaper": {
+                "TxThrottledEvents": 0,
+                "TxThrottledNs": 0,
+                "RxThrottledEvents": 0,
+                "RxThrottledNs": 0,
+                "RxDroppedFrames": 0,
+                "RxDroppedBytes": 0,
+                "RxDeliveredBytes": 0
+            }
+        }"#;
+
+        let stats = NetworkStats::from_json_str(json).unwrap();
+        assert_eq!(stats.shaper, Some(ShaperStats::default()));
     }
 
     #[test]
@@ -137,6 +241,7 @@ mod tests {
                 retransmits: 0,
                 timeouts: 0,
             },
+            shaper: None,
         };
 
         let stats2 = stats1.clone();

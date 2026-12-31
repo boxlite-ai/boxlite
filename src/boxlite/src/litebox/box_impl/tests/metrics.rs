@@ -324,6 +324,7 @@ async fn metrics_combines_guest_and_network_sources() {
             tcp_retransmits: 0,
             tcp_timeouts: 0,
             tcp_forward_max_inflight_drop: 0,
+            throttle: None,
         }),
     };
     let live = LiveState::new(
@@ -372,6 +373,7 @@ async fn metrics_degrades_legacy_guest_to_none_while_keeping_network_stats() {
             tcp_retransmits: 0,
             tcp_timeouts: 0,
             tcp_forward_max_inflight_drop: 0,
+            throttle: None,
         }),
     };
     let live = LiveState::new(
@@ -477,4 +479,94 @@ async fn metrics_sends_container_id_override_to_guest() {
     );
 
     server.abort();
+}
+
+#[tokio::test]
+async fn runner_network_throttle_metrics_distinguishes_zero_from_unavailable() {
+    let guest = MockMetricsGuest::new(vec![]);
+    let tmp = TempDir::new_in("/tmp").unwrap();
+    let (session, server) = spawn_guest(tmp.path(), guest).await;
+
+    // 1. Supported shaper with all-zero counters => Some(0), NOT None.
+    let zero_net = MockNetwork {
+        stats: Ok(NetworkBackendStats {
+            bytes_sent: 0,
+            bytes_received: 0,
+            tcp_established: 0,
+            tcp_failed_connections: 0,
+            tcp_retransmits: 0,
+            tcp_timeouts: 0,
+            tcp_forward_max_inflight_drop: 0,
+            throttle: Some(crate::net::NetworkThrottleStats::default()),
+        }),
+    };
+    let live_zero = LiveState::new(
+        dummy_vm_handle(tmp.path()),
+        session,
+        Some(Box::new(zero_net)),
+        None,
+        BoxMetricsStorage::new(),
+        Disk::new(PathBuf::from("/tmp/dummy.qcow2"), DiskFormat::Qcow2, true),
+        None,
+        #[cfg(target_os = "linux")]
+        None,
+    );
+    let bx_zero = make_box_impl(
+        &tmp,
+        BoxStatus::Running,
+        BoxOptions::default(),
+        Some(live_zero),
+    );
+    let zero = bx_zero
+        .runner_network_throttle_metrics()
+        .await
+        .expect("zero throttle metrics");
+    assert_eq!(zero.network_tx_throttled_events, Some(0));
+    assert_eq!(zero.network_tx_throttled_ms, Some(0));
+    assert_eq!(zero.network_rx_throttled_events, Some(0));
+    assert_eq!(zero.network_rx_throttled_ms, Some(0));
+    assert_eq!(zero.network_rx_dropped_frames, Some(0));
+    assert_eq!(zero.network_rx_dropped_bytes, Some(0));
+    assert_eq!(zero.network_rx_delivered_bytes, Some(0));
+
+    // 2. Old shim (throttle: None) => all fields None.
+    let tmp2 = TempDir::new_in("/tmp").unwrap();
+    let (session2, server2) = spawn_guest(tmp2.path(), MockMetricsGuest::new(vec![])).await;
+    let legacy_net = MockNetwork {
+        stats: Ok(NetworkBackendStats {
+            bytes_sent: 100,
+            bytes_received: 200,
+            tcp_established: 1,
+            tcp_failed_connections: 0,
+            tcp_retransmits: 0,
+            tcp_timeouts: 0,
+            tcp_forward_max_inflight_drop: 0,
+            throttle: None,
+        }),
+    };
+    let live_legacy = LiveState::new(
+        dummy_vm_handle(tmp2.path()),
+        session2,
+        Some(Box::new(legacy_net)),
+        None,
+        BoxMetricsStorage::new(),
+        Disk::new(PathBuf::from("/tmp/dummy.qcow2"), DiskFormat::Qcow2, true),
+        None,
+        #[cfg(target_os = "linux")]
+        None,
+    );
+    let bx_legacy = make_box_impl(
+        &tmp2,
+        BoxStatus::Running,
+        BoxOptions::default(),
+        Some(live_legacy),
+    );
+    let legacy = bx_legacy
+        .runner_network_throttle_metrics()
+        .await
+        .expect("legacy throttle metrics");
+    assert_eq!(legacy, crate::metrics::NetworkThrottleMetrics::default());
+
+    server.abort();
+    server2.abort();
 }
