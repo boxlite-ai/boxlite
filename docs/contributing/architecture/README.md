@@ -140,6 +140,27 @@ releases the mutex, then creates the file. A slow create leaves other IDs
 available. An error or panic during file creation releases the reservation.
 The home directory fallback holds the mutex through file creation.
 
+Both managers allocate the lowest ID absent from their local allocation set.
+They cache a scan lower bound: every smaller ID is allocated, while the bound
+itself may already be occupied. Automatic allocation resumes there and remembers
+the selected ID. Freeing an ID or rolling back a failed reservation lowers the
+bound; clearing allocations resets it to zero. Explicit-ID reservations leave
+the bound in place, so recovery and sparse IDs cannot hide a lower free ID.
+For example, after allocating `0, 1, 2`, freeing `0` makes the next allocation
+return `0`, then `3`.
+
+Starting empty, keeping N consecutive automatic allocations visits N−1 occupied
+IDs instead of N(N−1)/2. HashSet search work is expected O(N) overall; freeing
+low IDs can still require rescanning an occupied suffix. The bound adds one
+scalar per manager, without another collection, lock, or filesystem operation.
+Existing allocation lock scopes and file-creation ordering remain intact.
+
+The cache describes this manager's local set, not a live filesystem index.
+Opening a manager imports existing numeric filenames; a later foreign file
+still causes exclusive creation to fail rather than silently selecting another
+ID. Lifecycle allocation supplies the same ID to the disk namespace, and runtime
+cleanup releases the lifecycle ID only after disk-lock cleanup succeeds.
+
 Run `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=lock::` for the lock contract
 checks. Blocking tests acknowledge a failed acquisition before checking that the
 waiter cannot acquire until release. Cancellation checks probe read and write
