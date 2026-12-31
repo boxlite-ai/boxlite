@@ -44,7 +44,7 @@ import { ProxyGuard } from '../guards/proxy.guard'
 import { OrganizationService } from '../../organization/services/organization.service'
 import { requestTiming } from '../../common/utils/request-timing.util'
 import { WaitTimeoutDiagnosis } from '../services/box-state-waiter.service'
-import { BoxReadinessError } from '../errors/box-readiness.error'
+import { BoxReadinessError, isRunnerVmReadinessTimeout } from '../errors/box-readiness.error'
 import { boxResumeRefusal, BoxAutoResumeService, ResumeLockTimeoutError } from '../services/box-auto-resume.service'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
@@ -208,12 +208,21 @@ export class PreviewController {
         boxId,
       })
     }
-    const refusal = boxResumeRefusal(box)
-    if (refusal) throw new BadRequestException(refusal.getResponse())
+    if (box.state === BoxState.DESTROYED) {
+      const destroyedRefusal = boxResumeRefusal(box)
+      if (destroyedRefusal) throw new BadRequestException(destroyedRefusal.getResponse())
+    }
+
+    const retryableError =
+      box.state === BoxState.ERROR &&
+      box.desiredState !== BoxDesiredState.DESTROYED &&
+      isRunnerVmReadinessTimeout(box.errorReason)
+    const refusal = retryableError ? undefined : boxResumeRefusal(box)
 
     const replacement =
       (request as { headers?: Record<string, string> })?.headers?.['x-boxlite-active-replacement'] === '1'
     if (replacement) {
+      if (refusal) throw new BadRequestException(refusal.getResponse())
       await this.autoResume.ensureReady(box, organization, undefined, timing, true, 'ensure_ready')
       return
     }
@@ -221,6 +230,7 @@ export class PreviewController {
       if (box.state === BoxState.STARTED && box.desiredState === BoxDesiredState.STARTED) return
       billingAdmission.assertAllowed(box.organizationId)
     }
+    if (refusal) throw new BadRequestException(refusal.getResponse())
 
     // Activity first, so the AutoStop sweeper cannot reap the box being woken.
     await this.boxService

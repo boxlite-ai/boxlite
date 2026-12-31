@@ -179,7 +179,7 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
             // under the lock on that branch alone — the common admitted
             // snapshot bills straight from the event.
             let box = event.box
-            if (!isBoxCommerciallyAdmitted(box)) {
+            if (!isBoxCommerciallyAdmitted(box) || event.oldState === BoxState.ERROR) {
               const live = await this.boxRepository.findOne({ where: { id: event.box.id } })
               signal.throwIfAborted()
               // The live row answers for a Box that moved on while this event
@@ -212,6 +212,21 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
             break
           // Safeguards if STOPPING state is skipped
           case BoxState.STOPPED: {
+            if (event.oldState === BoxState.ERROR) {
+              const live = await this.boxRepository.findOne({ where: { id: event.box.id } })
+              signal.throwIfAborted()
+              if (
+                !live ||
+                !isBoxCommerciallyAdmitted(live) ||
+                live.state !== BoxState.STOPPED ||
+                live.desiredState === BoxDesiredState.DESTROYED
+              ) {
+                return
+              }
+              await this.openUsagePeriodUnlessOpen(live, BoxState.STOPPED)
+              signal.throwIfAborted()
+              break
+            }
             const cpuUsagePeriod = await this.boxUsagePeriodRepository.findOne({
               where: {
                 boxId: event.box.id,
@@ -306,8 +321,8 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
   // Billing opens with a single insert and the one-open-period index is the
   // arbiter: a period the STARTED handler already opened makes this one a
   // no-op, so no read precedes the insert.
-  private async openUsagePeriodUnlessOpen(box: Box): Promise<void> {
-    const expected = expectedOpenPeriod({ ...box, state: BoxState.STARTED })
+  private async openUsagePeriodUnlessOpen(box: Box, state: BoxState = BoxState.STARTED): Promise<void> {
+    const expected = expectedOpenPeriod({ ...box, state })
     if (expected === null) {
       return
     }

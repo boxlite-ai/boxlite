@@ -61,6 +61,7 @@ describe('BoxService.recover volume mount options', () => {
       noop,
       noop,
       noop as any,
+      noop as any,
     )
 
     const box = boxRepository.findOneByIdOrName()
@@ -126,6 +127,7 @@ describe('BoxService.recover volume mount options', () => {
       noop,
       noop,
       noop as any,
+      noop as any,
     )
 
     const box = boxRepository.findOneByIdOrName()
@@ -190,6 +192,7 @@ describe('BoxService.recover volume mount options', () => {
       noop,
       noop,
       noop as any,
+      noop as any,
     )
     jest.spyOn(service, 'findOneByIdOrName').mockResolvedValue(boxRepository.findOneByIdOrName())
 
@@ -245,6 +248,7 @@ describe('BoxService.recover volume mount options', () => {
       noop,
       noop,
       noop as any,
+      noop as any,
     )
     jest.spyOn(service, 'findOneByIdOrName').mockResolvedValue(boxRepository.findOneByIdOrName())
 
@@ -265,7 +269,7 @@ describe('BoxService.recover for a Box with a personal sign-in', () => {
       if (sql.includes('FROM agent_terminal')) return [{}]
       return sql.includes('FROM organization_user') ? Array(members).fill({}) : []
     })
-    const parts = Array(24).fill({})
+    const parts = Array(25).fill({})
     parts[0] = { updateWhere: jest.fn().mockResolvedValue(box), manager: { query } }
     parts[2] = { findOneOrFail: jest.fn().mockResolvedValue({ id: 'runner-1', apiVersion: '0' }) }
     parts[8] = { assertOrganizationIsNotSuspended: jest.fn() }

@@ -54,7 +54,20 @@ attach returns the recorded Box failure. A missing execution still returns `404`
 The recorded code takes priority over `recoverable`. A host disk failure returns
 `503 engine_unavailable` even when `recoverable` is true. For failures without
 a recorded code, an explained image pull failure is `image_pull_failed`, a
-failure marked recoverable is `resource_exhausted`, and anything else is `internal`.
+startup or stale-job timeout is `engine_unavailable`, a failure marked
+recoverable is `resource_exhausted`, and anything else is `internal`.
+
+When a `START_BOX` or `STOP_BOX` job timed out before the Runner's report
+arrived, the control plane reconciles the Box back to `started` or `stopped`
+once the assigned Runner reports the live VM state (leaving create, delete,
+checkpoint, and extended-outbound failures in `error`). When a Runner reports a
+transient VM startup readiness timeout, `start` and auto-resume (`exec`,
+`attach`, and preview) automatically retry starting the existing disk up to
+twice within 15 minutes with a 15-second cooldown, unless the organization is
+suspended or blocked on balance (`403`) or the Runner is draining or not ready
+(`503 engine_unavailable`). On preview wake requests, a destroyed Box returns
+`404 not_found` ahead of balance checks, and a blocked organization receives
+`403 insufficient_balance` before any error-state retry or readiness refusal.
 
 The API's answer, and the attach entry's refusal before the upgrade, also carry the
 Box's `recoverable` flag and its `boxId`. Preview forwards these fields, `progress`
