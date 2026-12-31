@@ -6,7 +6,7 @@ import { useApi } from '@/hooks/useApi'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { useConfig } from '@/hooks/useConfig'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
-import { useConsoleAnalytics } from '@/hooks/useConsoleAnalytics'
+import { ConsoleUsageEnabled, useConsoleAnalytics } from '@/hooks/useConsoleAnalytics'
 import { useConsoleRecording } from '@/hooks/useConsoleRecording'
 import { useConsoleIdentity } from '@/hooks/useConsoleIdentity'
 import { useTagManager } from '@/hooks/useTagManager'
@@ -96,7 +96,7 @@ function AccountPreference({
   // Only the API knows the creator's choice, so usage always follows its latest answer.
   const usage = query.isError ? false : query.data?.usage
   const usageFrom = usage === undefined ? undefined : usage ? usageFromStart : null
-  useConsoleAnalytics(organizationId, posthogEnabled ? usageFrom : null)
+  useConsoleAnalytics(organizationId, posthogEnabled ? usageFrom : null, sub)
   // Only fresh organization decisions can authorize replay, error reports or signup attribution.
   const ready = posthogEnabled && usage === true && query.isFetchedAfterMount
   const reports = ready && query.data?.reportsEnabled === true
@@ -168,7 +168,7 @@ function AccountPreference({
         refresh: () => void query.refetch(),
       }}
     >
-      {children}
+      <ConsoleUsageEnabled.Provider value={ready}>{children}</ConsoleUsageEnabled.Provider>
     </Preferences.Provider>
   )
 }

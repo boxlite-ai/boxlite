@@ -300,6 +300,8 @@ describe('Console analytics HTTP boundary', () => {
       { ...quickstart, action: 'quickstart_deploy_mode_selected', control: 'button', selection: 'sdk_cli' },
       { ...quickstart, action: 'quickstart_sdk_tab_selected', control: 'tab', selection: 'typescript' },
       { ...quickstart, action: 'quickstart_template_selected', control: 'button', selection: 'pgvector' },
+      { ...quickstart, action: 'quickstart_use_cases_entered', selection: 'control' },
+      { ...quickstart, action: 'quickstart_use_cases_entered', selection: 'link' },
       { ...welcome, action: 'use_case_selected', selection: 'browser-agent' },
     ]
     const legacy = { ...quickstart, event: 'console_control_click', action: 'create_box', control: 'button' }
@@ -317,6 +319,8 @@ describe('Console analytics HTTP boundary', () => {
         'start_quickstart_click',
       ].map((action) => ({ ...welcome, action, control: 'button' })),
       { ...quickstart, action: 'quickstart_template_create_click', control: 'button' },
+      { ...quickstart, action: 'quickstart_use_cases_visible' },
+      { ...quickstart, action: 'quickstart_use_cases_clicked', control: 'a' },
       ...selections,
     ]) {
       expect((await request(path, 'POST', bearer, input)).status).toBe(204)
@@ -332,7 +336,7 @@ describe('Console analytics HTTP boundary', () => {
         { users: ['member'], organizations: [org] },
       )
     }
-    expect(capture).toHaveBeenCalledTimes(14)
+    expect(capture).toHaveBeenCalledTimes(18)
     capture.mockClear()
     for (const input of [
       ...[legacy, selections[0]].flatMap((value) => [
@@ -343,6 +347,10 @@ describe('Console analytics HTTP boundary', () => {
       ]),
       ...selections.map((value) => ({ ...value, selection: undefined })),
       { ...selections[0], selection: 'unlisted' },
+      { ...quickstart, action: 'quickstart_use_cases_entered', selection: 'unknown' },
+      { ...quickstart, action: 'quickstart_use_cases_visible', selection: 'link' },
+      { ...quickstart, action: 'quickstart_use_cases_clicked', control: 'button' },
+      { ...welcome, action: 'quickstart_use_cases_clicked', control: 'a' },
       { ...welcome, action: 'use_case_selected', selection: 'console' },
       { ...starter, action: 'start_sub_click' },
       { ...selections[0], selection: null },

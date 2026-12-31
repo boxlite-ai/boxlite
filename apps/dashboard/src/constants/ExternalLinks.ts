@@ -9,6 +9,7 @@
  */
 export const BOXLITE_DOCS_URL = 'https://docs.boxlite.ai'
 // Feature guides must match the Cloud task, not merely resolve to the docs home.
+export const BOXLITE_USE_CASES_URL = 'https://docs.boxlite.ai/use-cases'
 export const BOXLITE_CUSTOM_IMAGE_DOCS_URL = 'https://docs.boxlite.ai/cloud/use-your-image'
 export const BOXLITE_VOLUMES_DOCS_URL = 'https://docs.boxlite.ai/cloud/volumes'
 export const BOXLITE_SUBSCRIPTION_DOCS_URL = 'https://docs.boxlite.ai/cloud/plans#the-plans'

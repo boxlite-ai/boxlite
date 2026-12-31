@@ -16,6 +16,12 @@
       ]
     },
     "build": {
+      "inputs": [
+        "production",
+        "^production",
+        { "dependentTasksOutputFiles": "**/*", "transitive": true },
+        { "env": "VITE_QUICKSTART_USE_CASES" }
+      ],
       "configurations": {
         "production": {
           "mode": "production"
