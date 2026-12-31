@@ -421,6 +421,51 @@ async fn force_remove_removes_jailed_box_cgroup_directory() {
     );
 }
 
+#[tokio::test]
+#[ignore = "requires Linux x86_64 with /dev/kvm, cgroup v2, user namespaces, VMM_KERNEL and a boxlite-shim built with native"]
+async fn natural_exit_removes_auto_deleted_jailed_box_cgroup_directory() {
+    let home = PerTestBoxHome::isolated();
+    let runtime = native_runtime(&home);
+    let mut options = native_kernel_opts();
+    options.advanced.security.jailer_enabled = true;
+    options.auto_delete = Some(1);
+    options.detach = false;
+    options.entrypoint = Some(vec!["/bin/sh".to_string()]);
+    options.cmd = Some(vec!["-c".to_string(), "sleep 1".to_string()]);
+
+    let bx = runtime
+        .create(options, Some("natural-exit-cgroup-cleanup".to_string()))
+        .await
+        .expect("create jailed box");
+    let box_id = bx.id().to_string();
+    bx.start().await.expect("start jailed box");
+
+    let cgroup_dir = box_cgroup_procs_path(&box_id)
+        .parent()
+        .expect("cgroup.procs must have a box directory")
+        .to_path_buf();
+    assert!(
+        cgroup_dir.is_dir(),
+        "jailed box must have a cgroup directory while running: {}",
+        cgroup_dir.display()
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while cgroup_dir.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "natural exit left the per-box cgroup directory: {}",
+            cgroup_dir.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert!(
+        runtime.list_info().await.expect("list boxes").is_empty(),
+        "auto-delete must remove the naturally exited box"
+    );
+}
+
 fn native_kernel_opts() -> boxlite::runtime::options::BoxOptions {
     let kernel = std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL or run make vmm:boot");
     let mut options = common::alpine_opts();
