@@ -1827,7 +1827,8 @@ async fn running_limits_reject_only_excess_work() {
     let p = Arc::new(Peer::default());
     let mut c = cfg(&dir);
     c.admission = 1;
-    c.waiters = 1;
+    c.starts = 1;
+    c.processing = 2;
     let r = open(c, &p).await;
     run(&r, create("b")).await;
     p.block.store(true, Ordering::SeqCst);
@@ -1848,6 +1849,8 @@ async fn running_limits_reject_only_excess_work() {
         vec![
             target("a", Kind::Stop, 2, 1),
             target("a", Kind::Destroy, 3, 1),
+            target("a", Kind::Stop, 4, 1),
+            target("a", Kind::Destroy, 5, 1),
         ],
     )
     .await;
@@ -1864,6 +1867,37 @@ async fn running_limits_reject_only_excess_work() {
     assert_eq!(p.starts.load(Ordering::SeqCst), 2);
     balanced(&r);
     r.shutdown().await;
+}
+
+#[tokio::test]
+async fn invalid_concurrency_is_rejected_before_opening_runtime_or_journal() {
+    for (admission, starts, processing) in [
+        (0, 1, 1),
+        (1, 0, 1),
+        (1, 1, 0),
+        (Semaphore::MAX_PERMITS + 1, 1, 1),
+        (1, Semaphore::MAX_PERMITS, 1),
+        (1, 1, Semaphore::MAX_PERMITS),
+        (1, usize::MAX, 1),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let p = Arc::new(Peer::default());
+        let mut c = cfg(&dir);
+        c.admission = admission;
+        c.starts = starts;
+        c.processing = processing;
+        let result = Runner::register(
+            c.clone(),
+            async { panic!("invalid settings must not open the runtime") },
+            p.clone(),
+            p.clone(),
+            p,
+        )
+        .await;
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        assert!(!c.journal.exists());
+        assert!(!dir.path().join("runner.disk").exists());
+    }
 }
 
 #[tokio::test]

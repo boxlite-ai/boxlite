@@ -50,6 +50,10 @@ ARTIFACTS = {"shim": "/opt/boxlite/runtime/boxlite-shim", "guest": "/opt/boxlite
 MAX_PROGRAM = 256 << 20
 MAX_PACKAGE = MAX_PROGRAM + (1 << 20)
 BLOCK = 1 << 20
+RUNNER_TUNING = {"admission", "starts", "processing", "wait_max_seconds",
+                 "runtime_timeout_seconds", "drain_wait_seconds"}
+# Native Runner targets 64-bit hosts; Tokio reserves three semaphore state bits.
+MAX_PERMITS = ((1 << 64) - 1) >> 3
 
 
 def require(ok, reason):
@@ -62,13 +66,18 @@ def fields(data, names):
 
 
 def validate_profile(profile):
-    optional = set()
+    optional = RUNNER_TUNING.intersection(profile) if isinstance(profile, dict) else set()
     if isinstance(profile, dict) and "trust_pub_sha256" in profile:
         optional.add("trust_pub_sha256")
         pin = profile["trust_pub_sha256"]
         require(isinstance(pin, str) and re.fullmatch("[0-9a-f]{64}", pin), "invalid trust signing key pin")
     fields(profile, {"audience", "api_port", "listen_port", "capabilities", "queue",
                      "reserved_cpu_milli", "reserved_mem_mib", "results", "events"} | optional)
+    for name in RUNNER_TUNING.intersection(profile):
+        minimum, limit = (0, (1 << 32) - 1) if name.endswith("_seconds") else (1, MAX_PERMITS)
+        require(type(profile[name]) is int and minimum <= profile[name] <= limit, "invalid " + name)
+    require(profile.get("starts", 2048) + profile.get("processing", 2048) <= MAX_PERMITS,
+            "invalid starts + processing")
     require(profile["audience"] == AUDIENCE, "invalid identity audience template")
     for name in ("api_port", "listen_port", "queue", "reserved_cpu_milli", "reserved_mem_mib"):
         limit = 65535 if name.endswith("_port") else (1 << 31) - 1
@@ -352,6 +361,7 @@ def machine(read, profile):
                   data_dir=str(DATA), cgroup_parent=str(CGROUP), host=host, api=dispatch,
                   listen=f"{ip}:{profile['listen_port']}")
     config.update({k: profile[k] for k in ("capabilities", "results", "events", "queue")})
+    config.update({k: profile[k] for k in RUNNER_TUNING.intersection(profile)})
     return config, dict(BOXLITE_RUNTIME_DIR=f"{ROOT / 'runtime'}:{HOST_TOOLS}", VMM_KERNEL=ARTIFACTS["kernel"],
                         RUNNER_REDIS_URL=envoy, CP_OTLP_URL=otlp)
 

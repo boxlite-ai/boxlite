@@ -629,7 +629,7 @@ struct Held {
 
 // Gate the RPC after it crosses the socket, before Runner admission. This
 // distinguishes independent submissions from contenders for the Runner's
-// non-blocking per-Box claim and its eight active-user slots.
+// non-blocking per-Box claim.
 async fn gate(
     rig: &mut Rig,
     exec: bool,

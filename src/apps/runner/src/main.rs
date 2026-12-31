@@ -47,6 +47,41 @@ struct Config {
     queue: usize,
     results: Budget,
     events: Budget,
+    #[serde(flatten)]
+    tuning: Tuning,
+}
+
+#[derive(Deserialize)]
+struct Tuning {
+    admission: Option<usize>,
+    starts: Option<usize>,
+    processing: Option<usize>,
+    wait_max_seconds: Option<u32>,
+    runtime_timeout_seconds: Option<u32>,
+    drain_wait_seconds: Option<u32>,
+}
+
+impl Tuning {
+    fn apply(self, settings: &mut Settings) {
+        if let Some(value) = self.admission {
+            settings.admission = value;
+        }
+        if let Some(value) = self.starts {
+            settings.starts = value;
+        }
+        if let Some(value) = self.processing {
+            settings.processing = value;
+        }
+        if let Some(value) = self.wait_max_seconds {
+            settings.wait_max = Duration::from_secs(value.into());
+        }
+        if let Some(value) = self.runtime_timeout_seconds {
+            settings.runtime_timeout = Duration::from_secs(value.into());
+        }
+        if let Some(value) = self.drain_wait_seconds {
+            settings.drain_wait = Duration::from_secs(value.into());
+        }
+    }
 }
 fn required(name: &str) -> io::Result<String> {
     std::env::var(name)
@@ -137,6 +172,7 @@ async fn run(telemetry: Option<cp_common::telemetry::Telemetry>) -> io::Result<(
         c.queue,
     );
     settings.host = c.host;
+    c.tuning.apply(&mut settings);
     let transport = cp_rpc::DispatchClient::authenticated(
         c.api,
         settings.rpc.clone(),

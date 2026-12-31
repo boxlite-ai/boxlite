@@ -38,6 +38,34 @@ def profile():
 
 
 class NativeBoot(TestCase):
+    def test_optional_runner_tuning_is_validated_and_forwarded(self):
+        self.enterContext(patch.object(boot, "reachable", return_value="10.0.0.9:50052"))
+        base = profile()
+        boot.validate_profile(base)
+        config, _ = boot.machine(self.attrs.__getitem__, base)
+        self.assertTrue(boot.RUNNER_TUNING.isdisjoint(config))
+        overrides = dict(admission=9000, starts=3000, processing=1500,
+                         wait_max_seconds=17, runtime_timeout_seconds=23, drain_wait_seconds=31)
+        for values in (overrides, {"starts": 7}, {"drain_wait_seconds": 0},
+                       {"wait_max_seconds": (1 << 32) - 1},
+                       {"admission": boot.MAX_PERMITS},
+                       {"starts": boot.MAX_PERMITS - 2048}):
+            with self.subTest(values=values):
+                candidate = base | values
+                boot.validate_profile(candidate)
+                config, _ = boot.machine(self.attrs.__getitem__, candidate)
+                self.assertEqual({k: config[k] for k in boot.RUNNER_TUNING.intersection(config)}, values)
+        for name in boot.RUNNER_TUNING:
+            invalid = [-1, True, "2048", 1.5, None]
+            invalid += [1 << 32] if name.endswith("_seconds") else [0, boot.MAX_PERMITS + 1]
+            for value in invalid:
+                with self.subTest(name=name, value=value), self.assertRaises(ValueError):
+                    boot.validate_profile(base | {name: value})
+        for values in ({"starts": boot.MAX_PERMITS}, {"processing": boot.MAX_PERMITS},
+                       {"starts": boot.MAX_PERMITS - 1, "processing": 2}, {"waiters": 4096}):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                boot.validate_profile(base | values)
+
     def setUp(self):
         self.work = Path(self.enterContext(TemporaryDirectory()))
         self.data = self.work / "data"

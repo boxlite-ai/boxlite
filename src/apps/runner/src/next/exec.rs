@@ -123,10 +123,6 @@ impl State {
         send_by: Instant,
         until: Instant,
     ) -> Result<boxlite::litebox::RunExecution<Option<boxlite::SyncExecResult>>, &'static str> {
-        let _slot = self
-            .executions
-            .try_acquire()
-            .map_err(|_| "resource_exhausted")?;
         let _memory = self
             .output
             .try_acquire_many(command.max_output_bytes * 8 + (256 << 10))
