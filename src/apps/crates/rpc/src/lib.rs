@@ -13,6 +13,7 @@ use std::{io, time::Duration};
 
 #[derive(Debug, Clone)]
 pub struct Config {
+    pub metrics: cp_common::telemetry::client::ClientMetrics,
     pub connections: usize,
     pub in_flight: usize,
     pub pending_items: usize,
@@ -26,6 +27,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            metrics: Default::default(),
             connections: 2500,
             in_flight: 64,
             pending_items: 4096,

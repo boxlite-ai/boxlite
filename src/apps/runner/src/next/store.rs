@@ -157,6 +157,7 @@ impl Store {
         let last = progress.clone();
         let health = Arc::new(Notify::new());
         let health_change = health.clone();
+        let metrics = cfg.rpc.metrics.clone();
         let writer = move || {
             let (mut conn, mut stats) = match open(path, &host, fresh) {
                 Ok(pair) => pair,
@@ -180,7 +181,15 @@ impl Store {
                 // of closes and admissions already in the queue.
                 jobs.sort_by_key(|j| !j.complete);
                 let mut next = stats;
-                match commit(&mut conn, &mut next, &mut jobs) {
+                use cp_common::telemetry::client::{CallResult, DatabaseCall};
+                let call = metrics.database(DatabaseCall::Journal(jobs.len()));
+                let result = commit(&mut conn, &mut next, &mut jobs);
+                call.finish(if result.is_ok() {
+                    CallResult::Ok
+                } else {
+                    CallResult::Error
+                });
+                match result {
                     Ok(replies) => {
                         if fault.swap(false, Ordering::AcqRel) {
                             health_change.notify_one();

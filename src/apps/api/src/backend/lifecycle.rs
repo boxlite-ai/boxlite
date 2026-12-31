@@ -144,6 +144,7 @@ pub async fn stopped(db: &Database, route: &RouteRef) -> Result<(), ApiError> {
 
 #[cfg(test)]
 mod tests {
+    mod metrics;
     use super::*;
     use uuid::Uuid;
 

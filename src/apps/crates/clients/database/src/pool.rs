@@ -1,4 +1,5 @@
 use crate::{Config, Error};
+use cp_common::telemetry::client::ClientMetrics;
 use sqlx::{
     ConnectOptions, PgPool,
     postgres::{PgConnectOptions, PgPoolOptions},
@@ -8,6 +9,7 @@ use tokio::time::timeout;
 
 #[derive(Clone)]
 pub struct Database {
+    pub(super) metrics: ClientMetrics,
     pool: PgPool,
     pub(super) config: Config,
 }
@@ -21,6 +23,11 @@ impl fmt::Debug for Database {
 }
 
 impl Database {
+    pub fn with_metrics(mut self, metrics: ClientMetrics) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
     pub async fn connect(url: &str, config: &Config) -> Result<Self, Error> {
         config.validate()?;
         let options = url
@@ -39,6 +46,7 @@ impl Database {
             .await
             .map_err(Error::Unavailable)?;
         Ok(Self {
+            metrics: ClientMetrics::default(),
             pool,
             config: *config,
         })

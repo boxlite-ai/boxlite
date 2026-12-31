@@ -288,8 +288,22 @@ async fn commit(db: &Database, rows: &[&Creation]) -> Vec<Outcome> {
     }
 }
 
+fn statement_failure(error: &sqlx::Error) -> cp_common::telemetry::client::CallResult {
+    use cp_common::telemetry::client::CallResult;
+    if error
+        .as_database_error()
+        .is_some_and(|e| e.code().as_deref() == Some("57014"))
+    {
+        CallResult::Timeout
+    } else {
+        CallResult::Error
+    }
+}
+
 async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failure> {
     let mut tx = db.begin().await.map_err(|_| Failure::Unavailable)?;
+    use cp_common::telemetry::client::CallResult;
+    let transaction = db.transaction_timer(rows.len());
     // Every writer locks the same org/box before checking early Stop/Delete intents.
     // Sort first so overlapping batches acquire these locks in the same order.
     let mut locks: Vec<_> = rows
@@ -298,13 +312,16 @@ async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failur
         .collect();
     locks.sort_unstable();
     locks.dedup();
-    sqlx::query(
+    let locked = sqlx::query(
         "SELECT pg_advisory_xact_lock(hashtextextended(k,0)) FROM unnest($1::text[]) AS keys(k)",
     )
     .bind(locks)
     .execute(&mut *tx)
-    .await
-    .map_err(|_| Failure::Unavailable)?;
+    .await;
+    if let Err(e) = locked {
+        transaction.finish(statement_failure(&e));
+        return Err(Failure::Unavailable);
+    }
     let mut insert=QueryBuilder::<Postgres>::new("INSERT INTO box_lifecycle
         (box_id,org_id,operation_id,request_hash,attempt_no,creation_result_id,creation_result_hash,
          creation_response,region_id,runner_id,owner_version,box_op_seq,run_epoch,instance_id,state,
@@ -361,7 +378,9 @@ async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failur
     let inserted = match insert.build().fetch_all(&mut *tx).await {
         Ok(rows) => rows,
         Err(error) => {
-            tx.rollback().await.map_err(|_| Failure::Unavailable)?;
+            let rollback = tx.rollback().await;
+            transaction.finish(statement_failure(&error));
+            rollback.map_err(|_| Failure::Unavailable)?;
             return Err(
                 if error
                     .as_database_error()
@@ -377,6 +396,11 @@ async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failur
     };
     let committed = db.commit(tx).await;
     let committed_at = std::time::Instant::now();
+    transaction.finish(match &committed {
+        Ok(()) => CallResult::Ok,
+        Err(cp_database::Error::UnknownWrite(_)) => CallResult::Unknown,
+        Err(_) => CallResult::Error,
+    });
     let mut confirmed: HashMap<Key, (String, bool)> = match committed {
         Ok(()) => inserted
             .into_iter()

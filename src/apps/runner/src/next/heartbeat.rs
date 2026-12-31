@@ -38,6 +38,10 @@ const SNAPSHOT_COMMANDS: usize = 3;
 pub struct RedisHeartbeat(Valkey);
 
 impl RedisHeartbeat {
+    pub fn with_metrics(self, metrics: cp_common::telemetry::client::ClientMetrics) -> Self {
+        Self(self.0.with_metrics(metrics))
+    }
+
     pub async fn connect(url: &str) -> io::Result<Self> {
         let config = Config {
             max_commands: IDLE_CHANGES + SNAPSHOT_COMMANDS,

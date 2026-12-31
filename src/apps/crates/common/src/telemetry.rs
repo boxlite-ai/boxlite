@@ -1,5 +1,6 @@
 //! W3C trace context and OTLP/HTTP JSON export. The queue accepts typed
 //! measurements and fixed span names. Audit payloads never enter this path.
+pub mod client;
 mod export;
 mod metrics;
 #[cfg(test)]
