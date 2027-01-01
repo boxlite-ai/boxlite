@@ -69,6 +69,9 @@ vi.mock('@xterm/xterm', () => ({
     blur() {
       this.textarea.blur()
     }
+    input(data: string) {
+      mocks.input?.(data)
+    }
     write(data: unknown) {
       mocks.write(data)
     }
@@ -681,6 +684,51 @@ describe('BoxTerminal', () => {
     expect(mocks.api.killTerminalExec).not.toHaveBeenCalled()
     expect(mocks.clear).not.toHaveBeenCalled()
     expect(mocks.dispose).not.toHaveBeenCalled()
+  })
+
+  it('releases an early touch focus so the first connected tap can open the keyboard', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({ matches: query === '(pointer: coarse)' }))
+    render()
+    await settle()
+    const field = within(container).getByRole('textbox')
+    field.focus()
+    expect(document.activeElement).toBe(field)
+    open()
+    expect(document.activeElement).not.toBe(field)
+    const focused = vi.fn()
+    field.addEventListener('focus', focused)
+    field.focus()
+    expect(focused).toHaveBeenCalledOnce()
+  })
+
+  it('sends each editing-only Backspace and Return once, leaving handled keys and composition to xterm', async () => {
+    render()
+    await settle()
+    const field = within(container).getByRole('textbox')
+    const edit = (type: string, inputType: string, init: InputEventInit = {}) =>
+      field.dispatchEvent(new InputEvent(type, { inputType, ...init }))
+    expect(edit('beforeinput', 'insertLineBreak', { cancelable: true })).toBe(true)
+    const socket = open()
+    flushFrames()
+    socket.send.mockClear()
+
+    expect(edit('beforeinput', 'deleteContentBackward', { cancelable: true })).toBe(false)
+    edit('beforeinput', 'insertLineBreak')
+    edit('input', 'insertLineBreak')
+    edit('input', 'insertParagraph')
+    edit('input', 'deleteContentBackward')
+    edit('input', 'deleteContentBackward', { isComposing: true })
+    edit('input', 'insertText', { data: 'a' })
+    const enter = new KeyboardEvent('keydown', { key: 'Enter', cancelable: true })
+    enter.preventDefault()
+    field.dispatchEvent(enter)
+    edit('input', 'insertLineBreak')
+    field.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter' }))
+    field.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 229 }))
+    edit('input', 'deleteContentBackward')
+    field.dispatchEvent(new FocusEvent('blur'))
+    edit('input', 'deleteContentBackward')
+    expect(socket.send.mock.calls.map(([bytes]) => [...bytes])).toEqual([[127], [13], [13], [127], [127]])
   })
 
   it('keeps the typing session expanded through pinch zoom until the keyboard is dismissed', async () => {

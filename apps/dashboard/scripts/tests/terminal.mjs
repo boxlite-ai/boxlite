@@ -39,10 +39,27 @@ async function checkPhoneInput(page, terminal, input) {
   assert.ok(await field.evaluate((el) => el !== document.activeElement), 'Dismiss the keyboard on tap')
   await terminal.getByRole('button', { name: 'Show keyboard' }).tap()
   assert.ok(await field.evaluate((el) => el === document.activeElement && !el.readOnly))
-  await page.keyboard.insertText('echo café')
+  // Clear moves the prompt to the first row. Withhold the shell echo while the browser reveals the input.
+  await terminal.getByRole('button', { name: 'Clear terminal' }).tap()
+  await page.keyboard.insertText('echo caféx')
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  const cursor = await terminal.locator('.xterm-cursor').boundingBox()
+  assert.ok(
+    cursor.y >= frame.y && cursor.y + cursor.height <= frame.y + frame.height,
+    'Clear hid the prompt before echo',
+  )
+  await page.keyboard.press('Backspace')
   await page.keyboard.press('Enter')
   await terminal.getByText('café', { exact: true }).waitFor()
-  assert.equal(input.join(''), 'echo café\r', 'Send the text and Enter exactly once')
+  assert.equal(input.join(''), 'echo caféx\x7f\r', 'Send the text, Backspace and Enter exactly once')
+  // Browser editing commands can mutate the textarea without issuing a keydown.
+  await page.keyboard.insertText('x')
+  await field.evaluate(() => {
+    document.execCommand('delete')
+    document.execCommand('insertLineBreak')
+  })
+  await terminal.getByText('café', { exact: true }).nth(1).waitFor()
+  assert.equal(input.join(''), 'echo caféx\x7f\rx\x7f\r', 'Forward editing-only Backspace and Return once')
   await terminal.getByRole('button', { name: 'Restore terminal' }).tap()
   assert.ok(await original.evaluate((el) => el.isConnected && el !== document.activeElement))
 
@@ -185,7 +202,7 @@ export async function checkTerminal(browser, fleetUrl, checkAccessibility) {
         }
         if (sent) return
         sent = true
-        socket.send(Buffer.from('\x01\x1b[30;42m RUN \x1b[0m\r\n\x1b[2mWaiting…\x1b[0m\r\n'))
+        socket.send(Buffer.from('\x01' + '\r\n'.repeat(64) + '\x1b[30;42m RUN \x1b[0m\r\n\x1b[2mWaiting…\x1b[0m\r\n'))
       })
     })
     await page.setViewportSize({ width: 320, height: 740 })

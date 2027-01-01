@@ -35,6 +35,43 @@ function hasCoarsePointer() {
   return window.matchMedia?.('(pointer: coarse)').matches
 }
 
+// Some on-screen keyboards send edits without key events. Keep them on xterm's normal input path.
+function bindTerminalEdits(terminal: Terminal) {
+  const field = terminal.textarea
+  if (!field) return
+  const controller = new AbortController()
+  const { signal } = controller
+  let handledByXterm = false
+  const reset = () => {
+    handledByXterm = false
+  }
+  field.addEventListener(
+    'keydown',
+    (event) => {
+      // xterm cancels handled keys and compares the textarea asynchronously for IME key code 229.
+      handledByXterm = event.defaultPrevented || event.keyCode === 229
+    },
+    { capture: true, signal },
+  )
+  field.addEventListener('keyup', reset, { signal })
+  field.addEventListener('blur', reset, { signal })
+
+  const edit = (event: Event) => {
+    if (!(event instanceof InputEvent) || event.isComposing || event.defaultPrevented) return
+    if (terminal.options.disableStdin || handledByXterm) return
+    if (event.type === 'beforeinput' && !event.cancelable) return
+    const { inputType } = event
+    if (inputType !== 'deleteContentBackward' && inputType !== 'insertLineBreak' && inputType !== 'insertParagraph')
+      return
+    // Canceling beforeinput suppresses the matching input. Otherwise input is the fallback.
+    event.preventDefault()
+    terminal.input(inputType === 'deleteContentBackward' ? '\x7f' : '\r')
+  }
+  field.addEventListener('beforeinput', edit, { signal })
+  field.addEventListener('input', edit, { signal })
+  return () => controller.abort()
+}
+
 // xterm resolves colors when assigned, so a change to the root theme class needs a fresh palette.
 function followTerminalTheme(terminal: Terminal) {
   const root = document.documentElement
@@ -193,6 +230,7 @@ export function BoxTerminal({
     const fit = new FitAddon()
     terminal.loadAddon(fit)
     terminal.open(container)
+    const unbindEdits = bindTerminalEdits(terminal)
     // iOS can shrink and pan the visual viewport without resizing the layout viewport.
     const viewport = window.visualViewport
     setKeyboardOpen(false)
@@ -289,11 +327,14 @@ export function BoxTerminal({
           if (stopped) return
           opened = true
           clearTimeout(connectionTimer)
+          // A tap during setup can leave the read-only field focused. The next tap needs a new focus event.
+          const touch = hasCoarsePointer()
+          if (touch && document.activeElement === terminal.textarea) terminal.blur()
           terminal.options.disableStdin = false
           setStatus('open')
           scheduleFit()
           // A phone keyboard needs a user gesture. Leave the input ready for the first tap.
-          if (!hasCoarsePointer()) terminal.focus()
+          if (!touch) terminal.focus()
         }
         socket.onmessage = (event) => {
           if (stopped) return
@@ -337,6 +378,7 @@ export function BoxTerminal({
       releaseShell()
       if (resizeFrame !== undefined) cancelAnimationFrame(resizeFrame)
       resizeObserver.disconnect()
+      unbindEdits?.()
       viewport?.removeEventListener('resize', syncKeyboard)
       terminal.textarea?.removeEventListener('focus', syncKeyboard)
       terminal.textarea?.removeEventListener('blur', syncKeyboard)
@@ -393,7 +435,7 @@ export function BoxTerminal({
       }}
       data-maximized={expanded || undefined}
       className={cn(
-        'flex min-h-0 min-w-0 flex-col overflow-hidden bg-background tracking-normal',
+        'flex min-h-0 min-w-0 flex-col overflow-clip bg-background tracking-normal',
         className,
         expanded && 'fixed inset-0 z-[55]',
       )}

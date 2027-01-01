@@ -2352,7 +2352,11 @@ On touchscreens, the buttons have 44px targets. At narrow widths the display con
 
 The eraser clears the display and scrollback while keeping the current line and shell. The down arrow returns to the latest output.
 
-On a phone, tap the keyboard icon after the terminal connects. Type directly into the running shell or program. Tap the icon again to dismiss the keyboard.
+On a phone, tap the prompt or the keyboard icon after the terminal connects.
+If you tapped while connecting, tap again once connected. Tap the keyboard icon to dismiss the keyboard.
+
+Backspace and Return work when the keyboard sends a text edit without a key press.
+After **Clear terminal**, the prompt stays visible while you wait for the shell to echo your next character.
 
 At normal zoom, the terminal fits above the keyboard and returns to its previous size when the keyboard closes.
 Pinching to zoom while typing keeps the terminal expanded. The browser controls zoom, and the terminal fits above the keyboard again at normal zoom.
