@@ -121,8 +121,10 @@ for (const home of ['aws', 'gcp'] as const) {
       ...fixture(home),
       AGENT_ACCOUNT_ENCRYPTION_KEYS,
       OPENAI_SIGN_IN_CLIENT_ID: 'approved-client',
+      OPENAI_DEVICE_SIGN_IN: 'true',
     })
     assert.equal(withSignIn.environment.OPENAI_SIGN_IN_CLIENT_ID, 'approved-client')
+    assert.equal(withSignIn.environment.OPENAI_DEVICE_SIGN_IN, 'true')
     assert.equal(
       withSignIn.environment.OPENAI_SIGN_IN_REDIRECT_URI,
       'https://api.example.com/api/agent-accounts/chatgpt/callback',

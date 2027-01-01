@@ -25,7 +25,7 @@ import { usePageTitle } from '@/hooks/usePageTitle'
 function describe(account: AgentAccount, use: string, used?: number) {
   if (account.status === 'unavailable') return account.message ?? 'Not available yet'
   if (account.provider === 'chatgpt' && account.status === 'none')
-    return 'Sign in once for all your OpenCode and Codex Boxes in this organization.'
+    return 'Sign in once for every Box in this organization where you choose ChatGPT.'
   if (account.status === 'none') return 'For ' + use
   if (account.status === 'in_box') return `You sign in inside each ${use} agent`
   const agents = used ? `Used by ${used} agent${used > 1 ? 's' : ''}` : used === 0 && 'No agents yet'
@@ -33,7 +33,7 @@ function describe(account: AgentAccount, use: string, used?: number) {
   const until = account.status === 'connected' && account.expires_at && 'Sign in again by ' + day(account.expires_at)
   const details = account.id && (account.allowed_models?.join(', ') || 'All models')
   const scope =
-    account.provider === 'chatgpt' && account.status === 'connected' && 'For all your OpenCode and Codex Boxes here'
+    account.provider === 'chatgpt' && account.status === 'connected' && 'For every Box here where you choose ChatGPT'
   return [scope, since, until, account.is_default && 'Default', details, usageText(account.usage), agents]
     .filter(Boolean)
     .join(' · ')

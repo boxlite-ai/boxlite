@@ -1878,7 +1878,7 @@ it('tests and removes an account, and says which are not available', async () =>
   await sees('Every agent using this connection loses access to ChatGPT.')
   await click('Remove')
   await until(() => expect(button('Connect ChatGPT subscription')).toBeTruthy())
-  await sees('Sign in once for all your OpenCode and Codex Boxes in this organization.')
+  await sees('Sign in once for every Box in this organization where you choose ChatGPT.')
 })
 
 it('says so when the provider did not confirm the end of a removed sign-in', async () => {
@@ -1942,6 +1942,65 @@ it('connects an API key, and keeps it out of everything but that one request', a
   ])
   expect(kept).not.toContain('sk-secret')
 })
+
+it('says why a one-time code did not work, and then shows a new one', async () => {
+  let codes = 0
+  let account: object = { status: 'none', sign_in_error: 'This is about an earlier code.' }
+  server.use(
+    http.get(url('/agent-accounts'), () =>
+      HttpResponse.json({ items: [{ provider: 'chatgpt', models: {}, ...account }] }),
+    ),
+    http.post(url('/agent-accounts/chatgpt/connect'), () => {
+      if (++codes === 2) return HttpResponse.json({}, { status: 409 })
+      account = { status: 'none' }
+      return HttpResponse.json({ url: 'https://provider.test/device', code: `CODE-${codes}` })
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Connect ChatGPT subscription')
+  await sees('CODE-1')
+  await sees('Never enter a code that someone sent you.')
+  expect(page()).not.toContain('an earlier code')
+  account = { status: 'none', sign_in_error: 'This code ran out. Get a new one.' }
+  await until(() => expect(page()).toContain('This code ran out.'), 3000)
+  expect(page()).not.toContain('CODE-1')
+  await click('Try again')
+  await sees('Request failed with status code 409')
+  expect(page()).not.toContain('This code ran out.')
+  await click('Try again')
+  await sees('CODE-3')
+  account = { status: 'connected' }
+  await until(() => expect(page()).toContain('Connected.'), 3000)
+}, 15_000)
+
+it('does not hide a new one-time code behind a late answer about the last one', async () => {
+  let codes = 0
+  let asked = 0
+  let held: Promise<void> | undefined
+  let release = () => {}
+  server.use(
+    http.get(url('/agent-accounts'), async () => {
+      asked++
+      const sign_in_error = codes === 1 ? 'This code ran out. Get a new one.' : undefined
+      await held
+      return HttpResponse.json({ items: [{ provider: 'chatgpt', models: {}, status: 'none', sign_in_error }] })
+    }),
+    http.post(url('/agent-accounts/chatgpt/connect'), () =>
+      HttpResponse.json({ url: 'https://provider.test/device', code: `CODE-${++codes}` }),
+    ),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Connect ChatGPT subscription')
+  await until(() => expect(page()).toContain('This code ran out.'))
+  held = new Promise((done) => (release = done))
+  const before = asked
+  await until(() => expect(asked).toBeGreaterThan(before))
+  await click('Try again')
+  await sees('CODE-2')
+  release()
+  await act(() => new Promise((next) => setTimeout(next, 300)))
+  expect(page()).toContain('CODE-2')
+}, 15_000)
 
 it.each([
   ['registration', '&client_id=app', { client_id: 'app' }],
