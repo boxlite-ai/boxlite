@@ -17,6 +17,9 @@ import (
 	"time"
 
 	"github.com/containerd/errdefs"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sys/unix"
 )
 
@@ -31,7 +34,7 @@ type TargetLease struct {
 	target string
 }
 
-func (o Operations) Lock(ctx context.Context, target string) (*TargetLease, error) {
+func (o Operations) Lock(ctx context.Context, target string) (_ *TargetLease, err error) {
 	if o.Root == "" {
 		return nil, fmt.Errorf("checkpoint operation requires a work directory")
 	}
@@ -58,18 +61,28 @@ func (o Operations) Lock(ctx context.Context, target string) (*TargetLease, erro
 		file.Close()
 		return nil, fmt.Errorf("checkpoint target lock must be a regular file")
 	}
+	var wait trace.Span
 	for {
 		if err := ctx.Err(); err != nil {
 			file.Close()
 			return nil, err
 		}
-		err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		err = unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB)
 		if err == nil {
 			return &TargetLease{file: file, path: filepath.Join(o.Root, key+".json"), target: target}, nil
 		}
 		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EAGAIN) {
 			file.Close()
 			return nil, err
+		}
+		if wait == nil {
+			_, wait = otel.Tracer("runner").Start(ctx, "box.checkpoint_lock")
+			defer func() {
+				if err != nil {
+					wait.SetStatus(codes.Error, "checkpoint lock wait failed")
+				}
+				wait.End()
+			}()
 		}
 		select {
 		case <-ctx.Done():

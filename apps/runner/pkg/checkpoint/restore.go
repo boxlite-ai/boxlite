@@ -12,6 +12,8 @@ import (
 
 	"github.com/boxlite-ai/runner/pkg/storage"
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
 )
 
 // RestoreRequest is immutable across job attempts. The control plane gives a
@@ -224,7 +226,12 @@ func (r Restorer) restore(ctx context.Context, lease *TargetLease, request Resto
 			return RestoreResult{}, err
 		}
 		download.RestoreKey = request.RestoreKey()
-		nativeID, importErr := r.Backend.Import(ctx, download, request.PlatformEnv, candidateName)
+		importCtx, span := otel.Tracer("runner").Start(ctx, "box.checkpoint_import")
+		nativeID, importErr := r.Backend.Import(importCtx, download, request.PlatformEnv, candidateName)
+		if importErr != nil {
+			span.SetStatus(codes.Error, "checkpoint import failed")
+		}
+		span.End()
 		if importErr != nil {
 			return RestoreResult{}, fmt.Errorf("checkpoint import failed; original box retained: %w", importErr)
 		}

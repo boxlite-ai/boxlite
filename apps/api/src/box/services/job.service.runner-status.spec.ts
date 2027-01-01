@@ -7,7 +7,9 @@ import { ConflictException, NotFoundException, ServiceUnavailableException } fro
 import { In } from 'typeorm'
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks'
 import { context, propagation, ROOT_CONTEXT, trace } from '@opentelemetry/api'
-import { BasicTracerProvider } from '@opentelemetry/sdk-trace-base'
+import { BasicTracerProvider, ReadableSpan } from '@opentelemetry/sdk-trace-base'
+import { DatabaseTelemetry } from '../../common/utils/database-telemetry'
+import { describePgQuery } from '../../common/utils/pg-operation'
 import { W3CTraceContextPropagator } from '@opentelemetry/core'
 import { JobStatus, JobType, ResourceType } from '../dto/job.dto'
 import { Job } from '../entities/job.entity'
@@ -71,7 +73,21 @@ function makeService(returnedRows: Array<Partial<Job> & { previousStatus?: JobSt
 }
 
 describe('JobService.updateRunnerJobStatus', () => {
-  const tracerProvider = new BasicTracerProvider()
+  // InMemorySpanExporter schedules a timer per export, hiding the flush timer count.
+  const spans: ReadableSpan[] = []
+  const tracerProvider = new BasicTracerProvider({
+    spanProcessors: [
+      {
+        onStart: () => undefined,
+        onEnd: (span) => spans.push(span),
+        forceFlush: async () => undefined,
+        shutdown: async () => undefined,
+      },
+    ],
+  })
+  beforeEach(() => {
+    spans.length = 0
+  })
 
   beforeAll(() => {
     context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable())
@@ -269,6 +285,82 @@ describe('JobService.updateRunnerJobStatus', () => {
     expect(jobRepository.query).toHaveBeenCalledTimes(1)
     const [, params] = jobRepository.query.mock.calls[0]
     expect(JSON.parse(params[0]).map((update: { jobId: string }) => update.jobId)).toEqual([first.id, second.id])
+  })
+
+  it('restores each extended startup trace after one shared, linked transaction', async () => {
+    const tracer = tracerProvider.getTracer('startup')
+    const jobs = [jobId, missingJobId].map((id, i) => {
+      const job = makeJob(JobStatus.IN_PROGRESS)
+      job.id = id
+      job.resourceId = `box-${i}`
+      job.payload = '{"outbound":{"mode":"enabled"}}'
+      const parent = tracer.startSpan(`saved-${i}`)
+      job.traceContext = {}
+      propagation.inject(trace.setSpan(ROOT_CONTEXT, parent), job.traceContext)
+      parent.end()
+      return job
+    })
+    const { service, jobRepository, jobStateHandlerService } = makeService([], null)
+    new DatabaseTelemetry({
+      options: { type: 'postgres' },
+      driver: {},
+      manager: jobRepository.manager,
+    } as never).onModuleInit()
+    jobRepository.findBy.mockResolvedValue(jobs)
+    Object.assign(jobStateHandlerService, {
+      settleStartup: async (job: Job) => tracer.startSpan(`settle-${job.resourceId}`).end(),
+    })
+    await Promise.all(jobs.map((job) => updateRunnerJobStatus(service, job.id, job.runnerId, JobStatus.COMPLETED)))
+    const byName = (name: string) => {
+      const span = spans.find((span) => span.name === name)
+      if (!span) throw new Error(`Missing span: ${name}`)
+      return span
+    }
+    for (const [i, job] of jobs.entries()) {
+      expect(byName(`settle-${job.resourceId}`).parentSpanContext?.spanId).toBe(
+        byName(`saved-${i}`).spanContext().spanId,
+      )
+    }
+    const reports = spans.filter((span) => span.name === 'box.job_status_update')
+    expect(reports).toHaveLength(2)
+    const batch = byName('box.job_status_batch_pg_txn')
+    expect([batch.parentSpanContext?.spanId, ...batch.links.map((link) => link.context.spanId)].sort()).toEqual(
+      reports.map((span) => span.spanContext().spanId).sort(),
+    )
+    for (const report of reports) {
+      expect(report.attributes).toMatchObject({
+        batch_size: 2,
+        queue_wait_ms: expect.any(Number),
+        batch_write_ms: expect.any(Number),
+      })
+    }
+  })
+
+  it('parents consecutive claim-only batches to their own reports even when the timer belongs to the first', async () => {
+    const job = makeJob(JobStatus.IN_PROGRESS)
+    const { service, jobRepository } = makeService([], null)
+    const tracer = tracerProvider.getTracer('test')
+    jobRepository.query.mockImplementation(async () => {
+      const statement = tracer.startSpan('pg.query:UPDATE')
+      describePgQuery(statement)
+      statement.end()
+      return [[job], 1]
+    })
+    await Promise.all(
+      ['a', 'a', 'b'].map((metadata) =>
+        updateRunnerJobStatus(service, job.id, job.runnerId, JobStatus.IN_PROGRESS, undefined, metadata),
+      ),
+    )
+    const reports = spans.filter((span) => span.name === 'box.job_status_update')
+    const statements = spans.filter((span) => span.name === 'box.job_status_batch_pg_query')
+    expect(reports).toHaveLength(3)
+    expect(statements).toHaveLength(2)
+    expect(statements[0].parentSpanContext?.spanId).toBe(reports[0].spanContext().spanId)
+    expect(statements[0].links.map((link) => link.context.spanId)).toEqual([reports[1].spanContext().spanId])
+    expect(reports[1].links.map((link) => link.context.spanId)).toEqual([statements[0].spanContext().spanId])
+    expect(statements[1].parentSpanContext?.spanId).toBe(reports[2].spanContext().spanId)
+    expect(statements[1].links).toHaveLength(0)
+    expect(reports.every((span) => span.attributes.batch_size === 1)).toBe(true)
   })
 
   it('restores each job trace context when a batch completes different boxes', async () => {

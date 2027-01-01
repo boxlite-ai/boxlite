@@ -177,6 +177,8 @@ describe('DatabaseTelemetry', () => {
     ['region:30s:region-1', 'region_30s'],
     ['region:60s:region-1', 'region_60s'],
     ['runner:lookup:runner-1', 'runner_lookup'],
+    ['box:lookup:by-id:box-1', 'box_lookup'],
+    ['box:lookup:by-name:private', 'box_lookup'],
     ['runner:proxy-target:runner-1', 'runner_proxy_target'],
     ['other-cache-key', 'other'],
   ])('classifies cache %s without exposing its identifier', async (identifier, cacheName) => {
@@ -188,10 +190,16 @@ describe('DatabaseTelemetry', () => {
       queryResultCache: cache,
     } as any).onModuleInit()
 
-    await cache.getFromCache({ identifier } as any)
+    const parent = trace.getTracer('test').startSpan('lookup')
+    await context.with(trace.setSpan(context.active(), parent), () => cache.getFromCache({ identifier }))
+    parent.end()
 
     const operation = spanExporter.getFinishedSpans().find((span) => span.name === 'typeorm.query_cache_read')
     expect(operation?.attributes).toMatchObject({ 'cache.name': cacheName, 'cache.result': 'hit' })
+    const lookup = spanExporter.getFinishedSpans().find((span) => span.name === 'lookup')
+    expect(lookup?.attributes['cache.result']).toBe(
+      ['runner_lookup', 'box_lookup'].includes(cacheName) ? 'hit' : undefined,
+    )
     expect(Object.values(operation?.attributes ?? {})).not.toContain(identifier)
   })
 

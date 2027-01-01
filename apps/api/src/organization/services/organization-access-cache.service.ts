@@ -173,6 +173,7 @@ export class OrganizationAccessCache {
     loader: () => Promise<Organization | null>,
   ): Promise<Organization | null> {
     return this.read(
+      'organization.lookup_sf_wait',
       `organization:${canonicalOrganizationId(organizationId)}`,
       ORGANIZATION_CACHE_TTL_SECONDS,
       loader,
@@ -194,6 +195,7 @@ export class OrganizationAccessCache {
     loader: () => Promise<OrganizationUser | null>,
   ): Promise<OrganizationUser | null> {
     return this.read(
+      'organization.member_lookup_sf_wait',
       organizationMembershipCacheKey(organizationId, userId),
       MEMBERSHIP_CACHE_TTL_SECONDS,
       loader,
@@ -206,6 +208,7 @@ export class OrganizationAccessCache {
   }
 
   private async read<T>(
+    waitName: 'organization.lookup_sf_wait' | 'organization.member_lookup_sf_wait',
     cacheKey: string,
     ttlSeconds: number,
     loader: () => Promise<T | null>,
@@ -245,6 +248,7 @@ export class OrganizationAccessCache {
         const cacheable = await this.writeEntry(cacheKey, generation, raw, ttlSeconds)
         return { raw, cacheable }
       },
+      waitName,
     )
     if (result.raw !== null && result.cacheable) localCache?.set(cacheKey, result.raw)
     return result.raw === null ? null : parse(result.raw)

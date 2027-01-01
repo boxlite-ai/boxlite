@@ -7,8 +7,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
@@ -235,15 +237,100 @@ func (b *createSuccessBackend) Create(ctx context.Context, _ dto.CreateBoxDTO) (
 	return "box-1", "boxlite", nil
 }
 
-func TestCreateBoxJobTracesWaitPreparationAndCompletionReport(t *testing.T) {
+func recordJobSpans(t *testing.T) *tracetest.SpanRecorder {
+	t.Helper()
 	recorder := tracetest.NewSpanRecorder()
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
 	previous := otel.GetTracerProvider()
 	otel.SetTracerProvider(provider)
-	defer func() {
+	t.Cleanup(func() {
 		otel.SetTracerProvider(previous)
 		_ = provider.Shutdown(context.Background())
+	})
+	return recorder
+}
+
+func TestJobBoxLockWait(t *testing.T) {
+	recorder := recordJobSpans(t)
+	h := newHarness(t, nil)
+	h.executor.backend = &createSuccessBackend{fakeBackend: h.backend}
+	job := directCreateJob()
+	lock := &boxOperation{users: 1}
+	lock.mutex.Lock()
+	h.executor.boxOperations = map[string]*boxOperation{job.ResourceId: lock}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.executor.Execute(t.Context(), job)
 	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		spans := recorder.Started()
+		if len(spans) > 0 && spans[len(spans)-1].Name() == "job.box_lock_wait" {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	lock.mutex.Unlock()
+	<-done
+	var waits int
+	var parent, owner trace.SpanID
+	for _, span := range recorder.Ended() {
+		switch span.Name() {
+		case "job":
+			owner = span.SpanContext().SpanID()
+		case "job.box_lock_wait":
+			waits++
+			parent = span.Parent().SpanID()
+		}
+	}
+	if waits != 1 || !owner.IsValid() || owner != parent {
+		t.Fatalf("lock waits: %d, parent %v, job %v", waits, parent, owner)
+	}
+}
+
+func TestJobStatusTraceRetry(t *testing.T) {
+	for _, cancelEarly := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			recorder := recordJobSpans(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			e, _, _ := newJobStatusExecutor(t, ctx, func(req *http.Request, attempt int) (*http.Response, error) {
+				if attempt == 1 {
+					if cancelEarly {
+						time.AfterFunc(250*time.Millisecond, cancel)
+					}
+					return jobStatusResponse(req, 429, "2")
+				}
+				return jobStatusResponse(req, 200, "")
+			})
+			err := e.updateJobStatus(ctx, jobStatusJob(), &jobResult{status: apiclient.JOBSTATUS_COMPLETED})
+			if (err != nil) != cancelEarly {
+				t.Fatalf("report error: %v", err)
+			}
+			spans := recorder.Ended()
+			if len(spans) != 1 || spans[0].Name() != "job.status_report" {
+				t.Fatal("missing job.status_report")
+			}
+			attrs := map[string]int64{}
+			for _, a := range spans[0].Attributes() {
+				if a.Key == "retry_count" || a.Key == "backoff_ms" {
+					attrs[string(a.Key)] = a.Value.AsInt64()
+				}
+			}
+			count, ms := int64(1), int64(2000)
+			if cancelEarly {
+				count, ms = 0, 250
+			}
+			if len(attrs) != 2 || attrs["retry_count"] != count || attrs["backoff_ms"] != ms {
+				t.Fatalf("retry attributes: %v", attrs)
+			}
+		})
+	}
+}
+
+func TestCreateBoxJobTracesWaitPreparationAndCompletionReport(t *testing.T) {
+	recorder := recordJobSpans(t)
 
 	h := newHarness(t, nil)
 	backend := &createSuccessBackend{fakeBackend: h.backend}
@@ -258,10 +345,13 @@ func TestCreateBoxJobTracesWaitPreparationAndCompletionReport(t *testing.T) {
 	for _, span := range recorder.Ended() {
 		ended[span.Name()] = span
 	}
-	for _, name := range []string{"job", "job.wait", "job.prepare", "execute_CREATE_BOX", "update_job_status"} {
+	for _, name := range []string{"job", "job.wait", "job.prepare", "execute_CREATE_BOX", "job.status_report"} {
 		if ended[name] == nil {
-			t.Errorf("missing %s span; ended spans = %v", name, recorder.Ended())
+			t.Errorf("missing %s span", name)
 		}
+	}
+	if ended["job.box_lock_wait"] != nil {
+		t.Error("uncontended acquisition recorded a wait")
 	}
 	if ended["execute_CREATE_BOX"] != nil && backend.createParent.SpanID() != ended["execute_CREATE_BOX"].SpanContext().SpanID() {
 		t.Errorf("backend.Create parent = %v, want execute_CREATE_BOX %v", backend.createParent, ended["execute_CREATE_BOX"].SpanContext())
@@ -286,7 +376,7 @@ func TestCreateBoxJobTracesWaitPreparationAndCompletionReport(t *testing.T) {
 	if ended["job"] != nil && ended["job.wait"] != nil && ended["job"].StartTime().After(ended["job.wait"].StartTime()) {
 		t.Errorf("job parent starts after job.wait: job=%v wait=%v", ended["job"].StartTime(), ended["job.wait"].StartTime())
 	}
-	if ended["update_job_status"] != nil && ended["job"] != nil && ended["update_job_status"].Parent().SpanID() != ended["job"].SpanContext().SpanID() {
+	if ended["job.status_report"] != nil && ended["job"] != nil && ended["job.status_report"].Parent().SpanID() != ended["job"].SpanContext().SpanID() {
 		t.Error("completion report is not a child of the job span")
 	}
 }

@@ -13,6 +13,8 @@ import (
 	"github.com/boxlite-ai/runner/pkg/storage"
 	"github.com/boxlite-ai/runner/pkg/validutil"
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
 )
 
 // DownloadedArchive owns one import attempt's source file. Keep it until native
@@ -74,21 +76,41 @@ func (a Artifacts) Download(ctx context.Context, record Artifact, importJobID st
 		}
 	}()
 	path := filepath.Join(directory, "archive.boxlite")
-	if err := store.Download(ctx, record.ArcPath, path); err != nil {
-		return nil, err
+	tracer := otel.Tracer("runner")
+	downloadCtx, download := tracer.Start(ctx, "box.checkpoint_download")
+	err = store.Download(downloadCtx, record.ArcPath, path)
+	if err != nil {
+		download.SetStatus(codes.Error, "checkpoint download failed")
 	}
-	size, digest, err := checksum(path)
+	download.End()
 	if err != nil {
 		return nil, err
 	}
-	if size != record.SizeBytes {
-		return nil, fmt.Errorf("downloaded checkpoint length does not match its recorded size")
+	_, verify := tracer.Start(ctx, "box.checkpoint_checksum")
+	err = verifyDownload(path, record)
+	if err != nil {
+		verify.SetStatus(codes.Error, "checkpoint verification failed")
 	}
-	if digest != record.SHA256 {
-		return nil, fmt.Errorf("downloaded checkpoint SHA-256 does not match its record")
+	verify.End()
+	if err != nil {
+		return nil, err
 	}
 	if err := os.Chmod(path, 0400); err != nil {
 		return nil, err
 	}
 	return &DownloadedArchive{Path: path, Artifact: record, directory: directory}, nil
+}
+
+func verifyDownload(path string, record Artifact) error {
+	size, digest, err := checksum(path)
+	if err != nil {
+		return err
+	}
+	if size != record.SizeBytes {
+		return fmt.Errorf("downloaded checkpoint length does not match its recorded size")
+	}
+	if digest != record.SHA256 {
+		return fmt.Errorf("downloaded checkpoint SHA-256 does not match its record")
+	}
+	return nil
 }

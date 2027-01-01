@@ -24,6 +24,7 @@ import (
 	sdk "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type policyBackend struct {
@@ -79,10 +80,41 @@ func (b *policyBackend) Start(ctx context.Context, _ string, _ dto.StartBoxOptio
 	return "daemon", nil
 }
 
+func TestExtendedStartupShutdownDuringAssignment(t *testing.T) {
+	recorder := recordJobSpans(t)
+	job := directCreateJob()
+	job.SetUpdatedAt(time.Now().Format(time.RFC3339Nano))
+	job.SetPayload(`{"id":"box-1","outbound":{"mode":"enabled","allow_net":[],"deny_net":["example.org:443"]}}`)
+	shutdown, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cfg := api.NewConfiguration()
+	cfg.Servers = api.ServerConfigurations{{URL: "http://runner-report.test"}}
+	var assignment trace.SpanContext
+	cfg.HTTPClient = &http.Client{Transport: jobStatusRoundTripper(func(r *http.Request) (*http.Response, error) {
+		assignment = trace.SpanContextFromContext(r.Context())
+		cancel()
+		if r.Method != http.MethodGet || !errors.Is(r.Context().Err(), context.Canceled) {
+			t.Fatal("shutdown did not stop the assignment read")
+		}
+		return nil, context.Canceled
+	})}
+	e := &Executor{client: api.NewAPIClient(cfg), log: slog.New(slog.DiscardHandler), reportCtx: shutdown}
+	e.execute(t.Context(), job, nil)
+	if !assignment.IsValid() {
+		t.Fatal("missing assignment context")
+	}
+	for _, span := range recorder.Ended() {
+		if span.Name() == "job.status_report" {
+			t.Fatal("reported an unclaimed job")
+		}
+	}
+}
+
 func TestExtendedStartupClock(t *testing.T) {
 	for _, scenario := range []string{"direct", "poll", "undated_ack", "invalid_ack"} {
 		t.Run(scenario, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
+				recorder := recordJobSpans(t)
 				job := directCreateJob()
 				job.ResourceId = "box-1"
 				job.SetUpdatedAt(time.Now().Add(-8 * time.Minute).Format(time.RFC3339Nano))
@@ -99,7 +131,11 @@ func TestExtendedStartupClock(t *testing.T) {
 				}
 				cfg := api.NewConfiguration()
 				cfg.Servers = api.ServerConfigurations{{URL: "http://runner-report.test"}}
+				var assignment trace.SpanContext
 				cfg.HTTPClient = &http.Client{Transport: jobStatusRoundTripper(func(r *http.Request) (*http.Response, error) {
+					if r.Method == http.MethodGet && len(statuses) == 0 {
+						assignment = trace.SpanContextFromContext(r.Context())
+					}
 					reply := wire
 					if r.Method != http.MethodGet {
 						var update api.UpdateJobStatus
@@ -133,6 +169,18 @@ func TestExtendedStartupClock(t *testing.T) {
 					entry, _, _ = e.jobcache.register(job.Id)
 				}
 				e.execute(t.Context(), job, entry)
+				var reports int
+				for _, span := range recorder.Ended() {
+					if span.Name() == "job" && span.SpanContext().SpanID() != assignment.SpanID() {
+						t.Error("startup assignment lost the Job parent")
+					}
+					if span.Name() == "job.status_report" && span.Parent().SpanID() == assignment.SpanID() {
+						reports++
+					}
+				}
+				if reports != 2 {
+					t.Errorf("got %d status reports under the Job, want claim and terminal", reports)
+				}
 				want := []api.JobStatus{api.JOBSTATUS_IN_PROGRESS, api.JOBSTATUS_COMPLETED}
 				if fallback {
 					want[1] = api.JOBSTATUS_FAILED

@@ -40,7 +40,14 @@ import { Cron, CronExpression } from '@nestjs/schedule'
 import { JobStateHandlerService } from './job-state-handler.service'
 import { requiresVolumeMountOptions, VOLUME_MOUNT_OPTIONS_CAPABILITY } from '../utils/runner-volume-mount-options'
 import { isBoxOperationJobType, requiredBoxOperationCapability } from '../utils/runner-box-operations'
-import { propagation, context as otelContext, ROOT_CONTEXT } from '@opentelemetry/api'
+import {
+  propagation,
+  context as otelContext,
+  ROOT_CONTEXT,
+  trace,
+  type Context as OtelContext,
+} from '@opentelemetry/api'
+import { withPgOperation } from '../../common/utils/pg-operation'
 import { PaginatedList } from '../../common/interfaces/paginated-list.interface'
 import { DEFAULT_STALE_TIMEOUT_MINUTES, STALE_JOB_ERROR_REASON } from '../constants/box.constants'
 import { runnerJobQueueKey } from '../constants/runner-job-queue'
@@ -86,6 +93,8 @@ type RunnerStatusUpdate = {
 }
 
 type PendingRunnerStatusUpdate = RunnerStatusUpdate & {
+  ctx: OtelContext
+  queuedAt: number
   resolve: (job: Job) => void
   reject: (error: unknown) => void
 }
@@ -706,18 +715,15 @@ export class JobService implements OnModuleDestroy {
       reportedImageDigest: reportedImageDigest && isSha256Digest(reportedImageDigest) ? reportedImageDigest : undefined,
     }
 
-    if (!this.batchFlushEnabled) {
-      // Kill switch: bypass the shared queue and single-flight gate entirely
-      // so concurrent updates keep their own statements and failure isolation.
-      return new Promise<Job>((resolve, reject) => {
-        const waiter: PendingRunnerStatusUpdate = { ...update, resolve, reject }
-        this.flushRunnerStatusUpdateBatch([update], [waiter]).catch(reject)
-      })
-    }
-
     return new Promise<Job>((resolve, reject) => {
+      const waiter = { ...update, resolve, reject, ctx: otelContext.active(), queuedAt: performance.now() }
+      if (!this.batchFlushEnabled) {
+        this.flushRunnerStatusUpdateBatch([update], [waiter]).catch(reject)
+        return
+      }
+
       const waiters = this.pendingRunnerStatusUpdates.get(jobId) ?? []
-      waiters.push({ ...update, resolve, reject })
+      waiters.push(waiter)
       this.pendingRunnerStatusUpdates.set(jobId, waiters)
 
       // Statement size is one row per job, so the distinct-job count is the
@@ -813,6 +819,7 @@ export class JobService implements OnModuleDestroy {
     rows: RunnerStatusUpdate[],
     waiters: PendingRunnerStatusUpdate[],
   ): Promise<void> {
+    const started = performance.now()
     const now = new Date()
     const input = rows.map(({ jobId, runnerId, status, errorMessage, resultMetadata, reportedImageDigest }) => ({
       jobId,
@@ -920,8 +927,11 @@ export class JobService implements OnModuleDestroy {
     }
     try {
       // The job type is known only after RETURNING. Claim-only batches need no Box writes.
-      if (rows.some((row) => isTerminal(row.status))) await this.jobRepository.manager.transaction(persist)
-      else await persist(this.jobRepository.manager)
+      const terminal = rows.some((row) => isTerminal(row.status))
+      const name = terminal ? 'box.job_status_batch_pg_txn' : 'box.job_status_batch_pg_query'
+      await withPgOperation({ name, participants: waiters }, () =>
+        terminal ? this.jobRepository.manager.transaction(persist) : persist(this.jobRepository.manager),
+      )
     } catch (error) {
       // A batch whose statement failed is invisible otherwise: the runner
       // callback still answered success, so without this line the lost updates
@@ -931,6 +941,15 @@ export class JobService implements OnModuleDestroy {
       )
       for (const waiter of waiters) waiter.reject(error)
       return
+    } finally {
+      const elapsed = performance.now() - started
+      for (const waiter of waiters) {
+        trace.getSpan(waiter.ctx)?.setAttributes({
+          queue_wait_ms: started - waiter.queuedAt,
+          batch_write_ms: elapsed,
+          batch_size: rows.length,
+        })
+      }
     }
 
     for (const notify of afterCommit) notify()
@@ -980,7 +999,9 @@ export class JobService implements OnModuleDestroy {
     const missingIds = [...new Set(unmatched.map((waiter) => waiter.jobId))]
     let storedById: Map<string, Job>
     try {
-      const stored = missingIds.length > 0 ? await this.jobRepository.findBy({ id: In(missingIds) }) : []
+      const stored = await withPgOperation({ participants: unmatched }, () =>
+        this.jobRepository.findBy({ id: In(missingIds) }),
+      )
       storedById = new Map(stored.map((job) => [job.id, job]))
     } catch (error) {
       for (const waiter of unmatched) waiter.reject(error)
@@ -1016,7 +1037,8 @@ export class JobService implements OnModuleDestroy {
       )
     }
     for (const [job, group] of startups) {
-      void this.finishStartupReports(job, group)
+      const jobContext = propagation.extract(group[0].ctx, job.traceContext ?? {})
+      void otelContext.with(jobContext, () => this.finishStartupReports(job, group))
     }
   }
 

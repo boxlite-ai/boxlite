@@ -41,6 +41,7 @@ import { canReplayOutbound, OutboundPolicy } from '../runner-adapter/network-pol
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION, BOX_CREATE_TIMEOUT_ERROR_REASON } from '../constants/box.constants'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { withPgOperation } from '../../common/utils/pg-operation'
 import type { BoxCreationQuotaService } from '../services/box-creation-quota.service'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { requireMayRun } from '../utils/terminal-agent'
@@ -340,10 +341,11 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         ? `AND state NOT IN ('error', 'destroying', 'destroyed', 'archiving', 'archived')
            AND "desiredState" <> 'destroyed'`
         : ''
-    const box = await this.manager.transaction(async (manager) => {
-      await manager.query("SELECT set_config('lock_timeout', $1, true)", [`${CREATION_ADMISSION_LOCK_TIMEOUT_MS}ms`])
-      const [rows] = (await manager.query(
-        `WITH eligible AS (
+    const box = await withPgOperation({ name: 'box.admission_finalize_pg_txn' }, () =>
+      this.manager.transaction(async (manager) => {
+        await manager.query("SELECT set_config('lock_timeout', $1, true)", [`${CREATION_ADMISSION_LOCK_TIMEOUT_MS}ms`])
+        const [rows] = (await manager.query(
+          `WITH eligible AS (
            SELECT "updatedAt" FROM box
            WHERE box.id = $1 AND "creationAdmission" = $2 ${admittedGuard}
            FOR NO KEY UPDATE
@@ -358,12 +360,13 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
          FROM stamp
          WHERE box.id = $1 AND box."updatedAt" < stamp.stamp
          RETURNING box.*`,
-        [id, from, to, reason ?? null],
-      )) as [Record<string, unknown>[], number]
-      if (rows.length !== 1) throw new BoxConflictError()
-      const row = this.mapRenamedReturningColumns(rows[0] as Record<string, unknown>)
-      return manager.create(Box, row)
-    })
+          [id, from, to, reason ?? null],
+        )) as [Record<string, unknown>[], number]
+        if (rows.length !== 1) throw new BoxConflictError()
+        const row = this.mapRenamedReturningColumns(rows[0] as Record<string, unknown>)
+        return manager.create(Box, row)
+      }),
+    )
     // Invalidate after COMMIT and await it — bounded by a local deadline: a
     // connected-but-silent Redis never rejects the pipeline, and the create
     // handler waits for this to return before answering. A delete issued inside

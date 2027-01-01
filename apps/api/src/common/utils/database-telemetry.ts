@@ -5,11 +5,12 @@
 
 import { Injectable, OnModuleInit } from '@nestjs/common'
 import { InjectDataSource } from '@nestjs/typeorm'
-import { context, metrics } from '@opentelemetry/api'
+import { context, metrics, trace } from '@opentelemetry/api'
 import { DataSource, EntityManager } from 'typeorm'
 import { QueryResultCache } from 'typeorm/cache/QueryResultCache'
 import { QueryResultCacheOptions } from 'typeorm/cache/QueryResultCacheOptions'
 import { startTimedOperation } from '../decorators/otel.decorator'
+import { describePgTransaction } from './pg-operation'
 
 type PostgresPool = {
   totalCount: number
@@ -23,6 +24,7 @@ function queryCacheName(options: QueryResultCacheOptions): string {
   if (key?.startsWith('region:30s:')) return 'region_30s'
   if (key?.startsWith('region:60s:')) return 'region_60s'
   if (key?.startsWith('runner:lookup:')) return 'runner_lookup'
+  if (key?.startsWith('box:lookup:by-id:') || key?.startsWith('box:lookup:by-name:')) return 'box_lookup'
   if (key?.startsWith('runner:proxy-target:')) return 'runner_proxy_target'
   return 'other'
 }
@@ -43,13 +45,16 @@ export class DatabaseTelemetry implements OnModuleInit {
     const transaction = manager.transaction.bind(manager) as (...args: any[]) => Promise<unknown>
     manager.transaction = ((...args: any[]) => {
       const operation = startTimedOperation('db.transaction', { 'db.system': 'postgresql' })
-      return context.with(operation.ctx, async () => {
+      const namedContext = describePgTransaction(operation.ctx)
+      return context.with(namedContext ?? operation.ctx, async () => {
         try {
           const result = await transaction(...args)
           operation.finish('success', undefined, { 'db.transaction.outcome': 'commit' })
           return result
         } catch (error) {
-          operation.finish('error', error, { 'db.transaction.outcome': 'rollback' })
+          operation.finish('error', namedContext ? undefined : error, {
+            'db.transaction.outcome': 'rollback',
+          })
           throw error
         }
       })
@@ -110,13 +115,16 @@ export class DatabaseTelemetry implements OnModuleInit {
 
     const read = cache.getFromCache.bind(cache)
     cache.getFromCache = async (...args: Parameters<QueryResultCache['getFromCache']>) => {
+      const name = queryCacheName(args[0])
       const operation = startTimedOperation('typeorm.query_cache_read', {
         'cache.system': 'typeorm',
-        'cache.name': queryCacheName(args[0]),
+        'cache.name': name,
       })
       try {
         const cached = await context.with(operation.ctx, () => read(...args))
         const result = cached === undefined ? 'miss' : cache.isExpired(cached) ? 'stale' : 'hit'
+        if (name === 'box_lookup' || name === 'runner_lookup')
+          trace.getActiveSpan()?.setAttribute('cache.result', result)
         operation.finish('success', undefined, { 'cache.result': result })
         return cached
       } catch (error) {

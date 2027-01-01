@@ -63,7 +63,7 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
     10_000,
     60_000,
   )
-  private readonly validationSingleflight = new Singleflight()
+  private readonly validationSingleflight = new Singleflight('auth.api_key_validate_sf_wait')
 
   constructor(
     @InjectRedis() private readonly redis: Redis,
@@ -99,8 +99,10 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
    */
   @WithInstrumentation('auth.api_key_validate')
   async validateRunner(token: string): Promise<AuthContextType | null> {
-    return this.validationSingleflight.run(`runner:${generateApiKeyHash(token)}`, () =>
-      this.validateRunnerUncached(token),
+    return this.validationSingleflight.run(
+      `runner:${generateApiKeyHash(token)}`,
+      () => this.validateRunnerUncached(token),
+      'auth.runner_api_key_validate_sf_wait',
     )
   }
 

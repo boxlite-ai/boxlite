@@ -16,6 +16,8 @@ import (
 	"github.com/boxlite-ai/runner/pkg/common"
 	"github.com/boxlite-ai/runner/pkg/runner"
 	"github.com/gin-gonic/gin"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
 )
 
 var execManager = boxlite.NewExecManager()
@@ -24,12 +26,12 @@ var execManager = boxlite.NewExecManager()
 // drive a refusal through a handler without a live instance.
 var lookupRunner = func() (*runner.Runner, error) { return runner.GetInstance(nil) }
 
-var getExecutionBox = func(ctx *gin.Context, boxID string) (*sdkboxlite.Box, error) {
+var getExecutionBox = func(ctx context.Context, boxID string) (*sdkboxlite.Box, error) {
 	r, err := lookupRunner()
 	if err != nil {
 		return nil, runnerLookupError{err}
 	}
-	return r.Boxlite.GetBox(ctx.Request.Context(), boxID)
+	return r.Boxlite.GetBox(ctx, boxID)
 }
 
 var runSyncCmd = func(ctx context.Context, cmd *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error) {
@@ -42,7 +44,7 @@ var startAsyncExec = func(ctx context.Context, bx *sdkboxlite.Box, boxID string,
 
 var errAssignedBoxMissing = errors.New("assigned box missing from runner")
 
-func lookupExecutionBox(ctx *gin.Context, boxID string) (*sdkboxlite.Box, error) {
+func lookupExecutionBox(ctx context.Context, boxID string) (*sdkboxlite.Box, error) {
 	bx, err := getExecutionBox(ctx, boxID)
 	if errors.Is(err, common.ErrBoxMissing) || sdkboxlite.IsNotFound(err) {
 		return nil, fmt.Errorf("%w: %w", errAssignedBoxMissing, err)
@@ -72,7 +74,7 @@ func resolveManagedExecution(ctx *gin.Context, boxID, execID string, attach bool
 			return cached, nil
 		}
 	}
-	bx, err := lookupExecutionBox(ctx, boxID)
+	bx, err := lookupExecutionBox(ctx.Request.Context(), boxID)
 	if err != nil {
 		if !attach && cached != nil {
 			return cached, nil
@@ -86,7 +88,7 @@ func resolveManagedExecution(ctx *gin.Context, boxID, execID string, attach bool
 }
 
 func BoxliteListExecutions(ctx *gin.Context) {
-	bx, err := lookupExecutionBox(ctx, ctx.Param("boxId"))
+	bx, err := lookupExecutionBox(ctx.Request.Context(), ctx.Param("boxId"))
 	if err != nil {
 		respondExecError(ctx, err)
 		return
@@ -161,7 +163,7 @@ func BoxliteExec(ctx *gin.Context) {
 	}
 
 	boxID := ctx.Param("boxId")
-	bx, err := lookupExecutionBox(ctx, boxID)
+	bx, err := lookupExecutionBox(ctx.Request.Context(), boxID)
 	if err != nil {
 		class := classifyExecError(err)
 		logExecStartRefused(ctx.Request.Context(), boxID, execLookupStage(err), class.status, class.code)
@@ -252,19 +254,40 @@ func boxliteExecSync(ctx *gin.Context, req ExecRequest) {
 		return
 	}
 
-	bx, err := lookupExecutionBox(ctx, ctx.Param("boxId"))
+	tracer := otel.Tracer("runner")
+	parent := ctx.Request.Context()
+	lookupCtx, lookup := tracer.Start(parent, "box.exec.sync.lookup")
+	bx, err := lookupExecutionBox(lookupCtx, ctx.Param("boxId"))
+	if err != nil {
+		lookup.SetStatus(codes.Error, "box lookup failed")
+	}
+	lookup.End()
 	if err != nil {
 		respondExecError(ctx, err)
 		return
 	}
 
 	cmd := buildSyncCmd(bx, req, timeout, maxOutputBytes)
-	res, err := runSyncCmd(ctx.Request.Context(), cmd)
+	runCtx, run := tracer.Start(parent, "box.exec.sync.run")
+	res, err := runSyncCmd(runCtx, cmd)
 	if err != nil {
+		// SDK errors can contain environment values or command output.
+		switch {
+		case isSyncCommandTimeout(err), errors.Is(err, context.DeadlineExceeded):
+			run.SetStatus(codes.Error, "timeout")
+		case errors.Is(err, context.Canceled):
+			run.SetStatus(codes.Error, "cancelled")
+		default:
+			run.SetStatus(codes.Error, "execution failed")
+		}
+		run.End()
 		respondSyncExecError(ctx, err)
 		return
 	}
+	run.End()
 
+	_, response := tracer.Start(parent, "box.exec.sync.response")
+	defer response.End()
 	resp := SyncExecResponse{
 		ExitCode:        res.ExitCode,
 		Stdout:          res.Stdout,
@@ -276,7 +299,11 @@ func boxliteExecSync(ctx *gin.Context, req ExecRequest) {
 		msg := res.ErrorMessage
 		resp.ErrorMessage = &msg
 	}
+	previousErrors := len(ctx.Errors)
 	ctx.JSON(http.StatusOK, resp)
+	if len(ctx.Errors) > previousErrors {
+		response.SetStatus(codes.Error, "response write failed")
+	}
 }
 
 // startOptionsFrom translates the wire request into the exec start options.

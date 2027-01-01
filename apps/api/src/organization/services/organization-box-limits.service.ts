@@ -26,7 +26,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export class OrganizationBoxLimitsService {
   private readonly logger = new Logger(OrganizationBoxLimitsService.name)
   // Redis shares completed grants; concurrent misses are coalesced within this process.
-  private readonly inFlightResolutions = new Singleflight()
+  private readonly inFlightResolutions = new Singleflight('commerce.box_resource_limits_resolve_sf_wait')
   // Local and shared grants expire after three hours. Concurrent cold reads
   // for one org share the Commerce loader; failures do not become cached grants.
   private readonly localLimits = new TtlLruCache<string, PerBoxLimits>(10_000, 10_800_000)

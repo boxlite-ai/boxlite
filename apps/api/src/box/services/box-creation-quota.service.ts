@@ -14,6 +14,7 @@ import { TypedConfigService } from '../../config/typed-config.service'
 import { BoxEvents } from '../constants/box-events.constants'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
 import { isBoxCommerciallyAdmitted } from '../utils/box-admission.util'
+import { startFlightWait, trackFlight } from '../../common/utils/singleflight.util'
 import { Box } from '../entities/box.entity'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
@@ -660,7 +661,7 @@ export class BoxCreationQuotaService {
       if (this.reconciliations.get(organizationId) === running) this.reconciliations.delete(organizationId)
     })
     this.reconciliations.set(organizationId, running)
-    return running
+    return trackFlight(running)
   }
 
   /** The repair attempt declined because another replica holds the 60s lease,
@@ -698,19 +699,24 @@ export class BoxCreationQuotaService {
    */
   private async initializeBounded(organizationId: string): Promise<boolean> {
     const abort = new AbortController()
+    const current = this.reconciliations.get(organizationId)
     const repair = this.reconcileShared(organizationId, abort.signal)
+    const wait = current && startFlightWait('box.quota_repair_sf_wait', repair)
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
-      return (await Promise.race([
+      const repaired = await Promise.race([
         repair,
         new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () => reject(new BoxCreationAdmissionUnavailableError('Box creation quota is not responding', 5)),
-            QUOTA_EVAL_TIMEOUT_MS,
-          )
+          timer = setTimeout(() => {
+            wait?.finish('timeout')
+            reject(new BoxCreationAdmissionUnavailableError('Box creation quota is not responding', 5))
+          }, QUOTA_EVAL_TIMEOUT_MS)
         }),
-      ])) as boolean
+      ])
+      wait?.finish('success')
+      return repaired
     } catch (error) {
+      wait?.finish('error')
       if (!(error instanceof BoxCreationAdmissionUnavailableError)) throw error
       abort.abort(error)
       if (this.reconciliations.get(organizationId) === repair) this.reconciliations.delete(organizationId)

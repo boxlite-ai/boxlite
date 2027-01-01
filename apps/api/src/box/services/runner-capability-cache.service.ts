@@ -6,6 +6,7 @@
 import { Injectable } from '@nestjs/common'
 import { Runner } from '../entities/runner.entity'
 import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
+import { trackFlight, waitForFlight } from '../../common/utils/singleflight.util'
 
 // `invalidateRunnerCache` retires entries on the replica that learns about a
 // change; other replicas serve their cached report until the TTL expires,
@@ -49,7 +50,9 @@ export class RunnerCapabilityCacheService {
     let pending = this.inFlight.get(runnerId)
     if (!pending) {
       pending = Promise.resolve().then(loader)
-      this.inFlight.set(runnerId, pending)
+      this.inFlight.set(runnerId, trackFlight(pending))
+    } else {
+      pending = waitForFlight('box.runner_capability_sf_wait', pending)
     }
     try {
       const report = await pending

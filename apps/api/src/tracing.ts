@@ -20,6 +20,7 @@ import { PgInstrumentation } from '@opentelemetry/instrumentation-pg'
 import { KafkaJsInstrumentation } from '@opentelemetry/instrumentation-kafkajs'
 import { getServiceType } from './common/utils/app-mode'
 import { SpanSuppressingSampler } from './common/utils/span-suppression.util'
+import { describePgQuery } from './common/utils/pg-operation'
 import { diag, DiagConsoleLogger, DiagLogLevel } from '@opentelemetry/api'
 import { hostname } from 'os'
 import { OTLPMetricExporter } from '@opentelemetry/exporter-metrics-otlp-http'
@@ -75,7 +76,7 @@ const otelSdk = new NodeSDK({
         span.setAttributes({ 'db.operation.category': redisOperationCategory(cmdName, cmdArgs) })
       },
     }),
-    new PgInstrumentation({ requireParentSpan: true }),
+    new PgInstrumentation({ requireParentSpan: true, requestHook: describePgQuery }),
     new KafkaJsInstrumentation(),
     new RuntimeNodeInstrumentation(),
   ],

@@ -49,8 +49,8 @@ export class CommerceBoxLimitService {
   private readonly logger = new Logger(CommerceBoxLimitService.name)
   // Coalesces concurrent misses only within this Node process. Redis shares
   // completed resolutions, but does not provide cross-instance singleflight.
-  private readonly inFlightResolutions = new Singleflight()
-  private readonly inFlightCatalogs = new Singleflight()
+  private readonly inFlightResolutions = new Singleflight('commerce.box_limit_resolve_sf_wait')
+  private readonly inFlightCatalogs = new Singleflight('commerce.plan_catalog_sf_wait')
   // Box-count admission is soft quota. Local and shared entries each have a
   // 30s bound; concurrent cold creates share the same Commerce loader.
   private readonly localLimits = new TtlLruCache<string, { maxCreatedBoxes: number }>(10_000, 30_000)

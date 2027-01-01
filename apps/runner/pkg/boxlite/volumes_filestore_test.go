@@ -844,6 +844,7 @@ func TestFilestoreVolumePlansSubpathWithoutCreatingIt(t *testing.T) {
 }
 
 func TestCreateReclaimsNewMountWhenPreparationFailsBeforeFirstRecord(t *testing.T) {
+	recorder := spanRecorder(t)
 	var homeDir string
 	t.Cleanup(func() {
 		if homeDir != "" {
@@ -881,6 +882,12 @@ func TestCreateReclaimsNewMountWhenPreparationFailsBeforeFirstRecord(t *testing.
 	if got := fake.mounts.Load(); got != 1 {
 		t.Fatalf("mount command ran %d times, want one ready mount before preparation", got)
 	}
+	mount := findRecordedSpan(recorder, "box.volume_mount")
+	prepare := findRecordedSpan(recorder, "box.create_prepare")
+	if mount == nil || prepare == nil || mount.Parent().SpanID() != prepare.SpanContext().SpanID() {
+		t.Fatal("missing volume mount under create preparation")
+	}
+	requireSpanExcludes(t, mount, "10.0.0.7")
 	if got, want := commandLog(t, umountLogPath), []string{root}; !reflect.DeepEqual(got, want) {
 		t.Errorf("umount log = %v, want %v; preparation failed before the first record and stranded the new mount", got, want)
 	}

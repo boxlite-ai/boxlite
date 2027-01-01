@@ -29,7 +29,7 @@ func (e *Executor) ProxyWork(ctx context.Context, t bl.ProxyTicket, post func(an
 		return errGrant
 	}
 	client := native.BoxliteClient()
-	unlock := e.lockBox(t.Box)
+	unlock := e.lockBox(ctx, t.Box)
 	defer unlock()
 	for range 4 {
 		var grant struct {

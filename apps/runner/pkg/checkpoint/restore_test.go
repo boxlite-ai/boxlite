@@ -15,6 +15,10 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 type recoveryCandidate struct {
@@ -293,6 +297,87 @@ func TestCheckpointRestoreImportFailureAllowsOriginalLifecycleAndRetry(t *testin
 		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("completed attempt leaked temporary archive %s: %v", path, err)
 		}
+	}
+}
+
+func TestCheckpointLockTrace(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	defer provider.Shutdown(t.Context())
+	defer otel.SetTracerProvider(otel.GetTracerProvider())
+	otel.SetTracerProvider(provider)
+	ctx, parent := provider.Tracer("test").Start(t.Context(), "prepare")
+	defer parent.End()
+	operations := Operations{Root: filepath.Join(t.TempDir(), "operations")}
+	lease, err := operations.Lock(ctx, "box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Close()
+	if len(recorder.Ended()) != 0 {
+		t.Fatal("uncontended lock emitted a wait")
+	}
+	// Let two nonblocking attempts fail before cancelling on the next check.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	waiter := &admissionContext{Context: cancelCtx, cancel: cancel}
+	waiter.checks.Store(4)
+	if _, err := operations.Lock(waiter, "box"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("waiting for target lease: %v", err)
+	}
+	spans := recorder.Ended()
+	if len(spans) != 1 || spans[0].Name() != "box.checkpoint_lock" ||
+		spans[0].Parent().SpanID() != parent.SpanContext().SpanID() || spans[0].Status().Code != codes.Error {
+		t.Fatal("expected one failed lock wait under prepare")
+	}
+	// Release the first lease just before the third attempt.
+	retry, stop := context.WithTimeout(ctx, 2*time.Second)
+	defer stop()
+	release := &admissionContext{Context: retry, cancel: func() {
+		if err := lease.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	release.checks.Store(4)
+	acquired, err := operations.Lock(release, "box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer acquired.Close()
+	spans = recorder.Ended()
+	if len(spans) != 2 || spans[1].Name() != "box.checkpoint_lock" ||
+		spans[1].Parent().SpanID() != parent.SpanContext().SpanID() || spans[1].Status().Code == codes.Error {
+		t.Fatal("expected one successful wait across all attempts")
+	}
+}
+
+func TestCheckpointRestoreTrace(t *testing.T) {
+	for _, damage := range []string{"", "corrupt"} {
+		t.Run("archive-"+damage, func(t *testing.T) {
+			recorder := tracetest.NewSpanRecorder()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			defer provider.Shutdown(t.Context())
+			defer otel.SetTracerProvider(otel.GetTracerProvider())
+			otel.SetTracerProvider(provider)
+			r, request, _, store := recoveryHarness(t)
+			store.damage = damage
+			ctx, parent := provider.Tracer("test").Start(t.Context(), "restore")
+			defer parent.End()
+			_, err := r.Restore(ctx, request, uuid.NewString())
+			want := []string{"box.checkpoint_download", "box.checkpoint_checksum"}
+			if damage == "" {
+				want = append(want, "box.checkpoint_import")
+			}
+			if (err != nil) != (damage != "") || len(recorder.Ended()) != len(want) {
+				t.Fatalf("error=%v, got %d stages, want %v", err, len(recorder.Ended()), want)
+			}
+			for i, s := range recorder.Ended() {
+				if s.Name() != want[i] || s.Parent().SpanID() != parent.SpanContext().SpanID() ||
+					(s.Status().Code == codes.Error) != (damage != "" && i == 1) {
+					t.Fatalf("stage %d: %s %v", i, s.Name(), s.Status())
+				}
+			}
+		})
 	}
 }
 

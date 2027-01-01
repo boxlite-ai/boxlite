@@ -13,7 +13,6 @@ import (
 
 	sdkboxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/boxlite"
-	"github.com/gin-gonic/gin"
 )
 
 const (
@@ -39,7 +38,7 @@ func TestAsyncExecStartErrors(t *testing.T) {
 	} {
 		t.Run(tc.code, func(t *testing.T) {
 			withSyncExecTestStubs(t,
-				func(*gin.Context, string) (*sdkboxlite.Box, error) { return &sdkboxlite.Box{}, nil }, nil,
+				func(context.Context, string) (*sdkboxlite.Box, error) { return &sdkboxlite.Box{}, nil }, nil,
 				func(context.Context, *sdkboxlite.Box, string, boxlite.StartOptions) (string, error) {
 					return "", tc.err
 				},
@@ -55,7 +54,7 @@ func TestAsyncExecStartErrors(t *testing.T) {
 
 func TestSyncExecUpstreamDeadline(t *testing.T) {
 	withSyncExecTestStubs(t,
-		func(*gin.Context, string) (*sdkboxlite.Box, error) { return &sdkboxlite.Box{}, nil },
+		func(context.Context, string) (*sdkboxlite.Box, error) { return &sdkboxlite.Box{}, nil },
 		func(context.Context, *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error) {
 			return nil, fmt.Errorf("guest request: %w", context.DeadlineExceeded)
 		}, nil,
@@ -65,7 +64,7 @@ func TestSyncExecUpstreamDeadline(t *testing.T) {
 
 func TestMissingAssignedBox(t *testing.T) {
 	withFreshExecManager(t)
-	withSyncExecTestStubs(t, func(*gin.Context, string) (*sdkboxlite.Box, error) {
+	withSyncExecTestStubs(t, func(context.Context, string) (*sdkboxlite.Box, error) {
 		return nil, &sdkboxlite.Error{Code: sdkboxlite.ErrNotFound, Message: "box not found"}
 	}, nil, nil)
 	check := func(w *httptest.ResponseRecorder) {

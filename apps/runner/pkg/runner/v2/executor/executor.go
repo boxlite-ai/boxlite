@@ -57,7 +57,7 @@ type boxOperation struct {
 	users int
 }
 
-func (e *Executor) lockBox(id string) func() {
+func (e *Executor) lockBox(ctx context.Context, id string) func() {
 	e.operationMu.Lock()
 	if e.boxOperations == nil {
 		e.boxOperations = make(map[string]*boxOperation)
@@ -69,7 +69,11 @@ func (e *Executor) lockBox(id string) func() {
 	}
 	operation.users++
 	e.operationMu.Unlock()
-	operation.mutex.Lock()
+	if !operation.mutex.TryLock() {
+		_, wait := otel.Tracer("runner").Start(ctx, "job.box_lock_wait")
+		operation.mutex.Lock()
+		wait.End()
+	}
 	return func() {
 		operation.mutex.Unlock()
 		e.operationMu.Lock()
@@ -317,7 +321,7 @@ func (e *Executor) execute(ctx context.Context, job *apiclient.Job, directEntry 
 // executeJob dispatches to the appropriate handler based on job type
 func (e *Executor) executeJob(ctx context.Context, job *apiclient.Job) (any, error) {
 	if job.ResourceType == "BOX" {
-		unlock := e.lockBox(job.ResourceId)
+		unlock := e.lockBox(ctx, job.ResourceId)
 		defer unlock()
 	}
 	return e.dispatchJob(ctx, job, time.Time{})
@@ -411,7 +415,7 @@ func (e *Executor) updateJobStatus(ctx context.Context, job *apiclient.Job, resu
 	status, resultMetadata, errorMessage := result.status, result.resultMetadata, result.errorMessage
 	// Create a span for the API call - otelhttp will create a child span for the HTTP request
 	tracer := otel.Tracer("runner")
-	ctx, span := tracer.Start(ctx, "update_job_status",
+	ctx, span := tracer.Start(ctx, "job.status_report",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(
 			attribute.String("job.id", job.GetId()),
@@ -443,15 +447,15 @@ func (e *Executor) updateJobStatus(ctx context.Context, job *apiclient.Job, resu
 	if resultMetadata != nil {
 		resultMetadataJSON, err := json.Marshal(resultMetadata)
 		if err != nil {
+			span.SetStatus(codes.Error, "invalid job result")
 			return fmt.Errorf("failed to marshal result metadata: %w", err)
 		}
 		updateStatus.SetResultMetadata(string(resultMetadataJSON))
 	}
 
-	err := e.reportJobStatus(ctx, job, updateStatus, result)
+	err := e.reportJobStatus(ctx, job, updateStatus, result, span)
 
 	if err != nil {
-		span.RecordError(err)
 		span.SetAttributes(attribute.Bool("error", true))
 		span.SetStatus(codes.Error, "update job status failed")
 	} else if job.Type == apiclient.JOBTYPE_EXPORT_BOX && status == apiclient.JOBSTATUS_COMPLETED {

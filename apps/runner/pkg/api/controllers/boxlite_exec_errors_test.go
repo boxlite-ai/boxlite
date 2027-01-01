@@ -17,7 +17,7 @@ import (
 func TestBoxliteExecClosedBox(t *testing.T) {
 	withFreshExecManager(t)
 	// A box with no native handle exercises the SDK's closed-box checks.
-	withSyncExecTestStubs(t, func(_ *gin.Context, _ string) (*sdk.Box, error) {
+	withSyncExecTestStubs(t, func(_ context.Context, _ string) (*sdk.Box, error) {
 		return &sdk.Box{}, nil
 	}, nil, nil)
 
@@ -45,7 +45,7 @@ func TestBoxliteExecCachedFailureAfterBoxRemoval(t *testing.T) {
 	exec.Err = errors.New("wait failed")
 	exec.ExitCode = -1
 	close(exec.Done)
-	withSyncExecTestStubs(t, func(_ *gin.Context, _ string) (*sdk.Box, error) {
+	withSyncExecTestStubs(t, func(_ context.Context, _ string) (*sdk.Box, error) {
 		return nil, &sdk.Error{Code: sdk.ErrNotFound, Message: "box removed"}
 	}, nil, nil)
 

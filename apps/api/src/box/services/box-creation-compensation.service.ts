@@ -3,6 +3,7 @@ import { EventEmitter2 } from '@nestjs/event-emitter'
 import { In } from 'typeorm'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { metrics } from '@opentelemetry/api'
+import { trackFlight, waitForFlight } from '../../common/utils/singleflight.util'
 import { BoxRepository } from '../repositories/box.repository'
 import { BoxConflictError } from '../errors/box-conflict.error'
 import { Box } from '../entities/box.entity'
@@ -67,10 +68,14 @@ export class BoxCreationCompensationService {
       this.drain()
     }).finally(() => this.tasks.delete(boxId))
     this.tasks.set(boxId, task)
-    return task
+    return trackFlight(task)
   }
 
-  onCreateSettled(boxId: string): Promise<void> {
+  onCreateSettled(boxId: string, delivery: 'async' | 'awaited' = 'async'): Promise<void> {
+    if (delivery === 'awaited') {
+      const existing = this.tasks.get(boxId)
+      if (existing) return waitForFlight('box.creation_compensation_sf_wait', existing)
+    }
     return this.request(boxId)
   }
 

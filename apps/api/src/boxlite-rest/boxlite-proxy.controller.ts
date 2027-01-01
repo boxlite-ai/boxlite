@@ -1444,7 +1444,7 @@ export class BoxliteProxyController {
     const timer = setInterval(() => {
       if (billingAdmission.isBlocked(organizationId)) return
       void this.boxService
-        .updateLastActivityAt(boxId, new Date())
+        .updateLastActivityAt(boxId, new Date(), false, 'heartbeat')
         .catch((err) => this.logger.warn(`updateLastActivityAt heartbeat failed for ${boxId}: ${err}`))
     }, intervalMs)
     timer.unref?.()

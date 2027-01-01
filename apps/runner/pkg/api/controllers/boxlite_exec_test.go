@@ -53,7 +53,7 @@ func withFreshExecManager(t *testing.T) *boxlite.ExecManager {
 	// A completed execution refreshes from the runtime before falling back
 	// to the cache. Unit tests must not use another test's runtime singleton.
 	lookup := getExecutionBox
-	getExecutionBox = func(*gin.Context, string) (*sdkboxlite.Box, error) {
+	getExecutionBox = func(context.Context, string) (*sdkboxlite.Box, error) {
 		return nil, &sdkboxlite.Error{Code: sdkboxlite.ErrNotFound, Message: "box removed"}
 	}
 	fresh := boxlite.NewExecManager()
@@ -107,7 +107,7 @@ func TestResolveManagedExecutionAttachReusesLiveExecutionWithoutBoxLookup(t *tes
 	execution := seedManagedExec(mgr, "exec-live", &signalCapturingExec{})
 	lookups := 0
 	previous := getExecutionBox
-	getExecutionBox = func(_ *gin.Context, _ string) (*sdkboxlite.Box, error) {
+	getExecutionBox = func(_ context.Context, _ string) (*sdkboxlite.Box, error) {
 		lookups++
 		return nil, errors.New("live attach must not resolve the box")
 	}
@@ -365,7 +365,7 @@ func TestBoxliteExecStartRefusalLogMatchesResponse(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			withSyncExecTestStubs(t,
-				func(_ *gin.Context, _ string) (*sdkboxlite.Box, error) { return &sdkboxlite.Box{}, nil },
+				func(_ context.Context, _ string) (*sdkboxlite.Box, error) { return &sdkboxlite.Box{}, nil },
 				nil,
 				func(context.Context, *sdkboxlite.Box, string, boxlite.StartOptions) (string, error) {
 					return "", tc.err
@@ -429,7 +429,7 @@ type testErrorEnvelope struct {
 
 func withSyncExecTestStubs(
 	t *testing.T,
-	getBox func(ctx *gin.Context, boxID string) (*sdkboxlite.Box, error),
+	getBox func(ctx context.Context, boxID string) (*sdkboxlite.Box, error),
 	runCmd func(ctx context.Context, cmd *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error),
 	startAsync func(ctx context.Context, box *sdkboxlite.Box, boxID string, opts boxlite.StartOptions) (string, error),
 ) {
@@ -486,7 +486,7 @@ func TestBoxliteExecAsyncDefaultAndFalse(t *testing.T) {
 	var syncCalled atomic.Bool
 	var asyncCalls atomic.Int32
 	withSyncExecTestStubs(t,
-		func(*gin.Context, string) (*sdkboxlite.Box, error) { return &sdkboxlite.Box{}, nil },
+		func(context.Context, string) (*sdkboxlite.Box, error) { return &sdkboxlite.Box{}, nil },
 		func(_ context.Context, _ *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error) {
 			syncCalled.Store(true)
 			return nil, errors.New("unexpected sync call")
@@ -527,7 +527,7 @@ func TestBoxliteExecAsyncDefaultAndFalse(t *testing.T) {
 func TestBoxliteExecSyncSuccessZeroExit(t *testing.T) {
 	var asyncCalled atomic.Bool
 	withSyncExecTestStubs(t,
-		func(_ *gin.Context, _ string) (*sdkboxlite.Box, error) {
+		func(_ context.Context, _ string) (*sdkboxlite.Box, error) {
 			return &sdkboxlite.Box{}, nil
 		},
 		func(_ context.Context, cmd *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error) {
@@ -598,7 +598,7 @@ func TestBoxliteExecSyncNonZeroAndSignalExit(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			withSyncExecTestStubs(t,
-				func(_ *gin.Context, _ string) (*sdkboxlite.Box, error) {
+				func(_ context.Context, _ string) (*sdkboxlite.Box, error) {
 					return &sdkboxlite.Box{}, nil
 				},
 				func(_ context.Context, _ *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error) {
@@ -630,7 +630,7 @@ func TestBoxliteExecSyncNonZeroAndSignalExit(t *testing.T) {
 func TestBoxliteExecSyncValidationErrors(t *testing.T) {
 	var sdkCalled atomic.Bool
 	withSyncExecTestStubs(t,
-		func(_ *gin.Context, _ string) (*sdkboxlite.Box, error) {
+		func(_ context.Context, _ string) (*sdkboxlite.Box, error) {
 			sdkCalled.Store(true)
 			return &sdkboxlite.Box{}, nil
 		},
@@ -696,7 +696,7 @@ func TestBoxliteExecSyncBoundaryAndFieldPropagation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var captured *sdkboxlite.Cmd
 			withSyncExecTestStubs(t,
-				func(_ *gin.Context, _ string) (*sdkboxlite.Box, error) {
+				func(_ context.Context, _ string) (*sdkboxlite.Box, error) {
 					return &sdkboxlite.Box{}, nil
 				},
 				func(_ context.Context, cmd *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error) {
@@ -747,7 +747,7 @@ func TestBoxliteExecSyncTruncationFlags(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			withSyncExecTestStubs(t,
-				func(_ *gin.Context, _ string) (*sdkboxlite.Box, error) {
+				func(_ context.Context, _ string) (*sdkboxlite.Box, error) {
 					return &sdkboxlite.Box{}, nil
 				},
 				func(_ context.Context, _ *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error) {
@@ -805,7 +805,7 @@ func TestBoxliteExecSyncGetBoxErrors(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			withSyncExecTestStubs(t,
-				func(_ *gin.Context, _ string) (*sdkboxlite.Box, error) {
+				func(_ context.Context, _ string) (*sdkboxlite.Box, error) {
 					return nil, tc.err
 				},
 				nil,
@@ -831,7 +831,7 @@ func TestBoxliteExecSyncTimeoutReturns408(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			withSyncExecTestStubs(t,
-				func(_ *gin.Context, _ string) (*sdkboxlite.Box, error) {
+				func(_ context.Context, _ string) (*sdkboxlite.Box, error) {
 					return &sdkboxlite.Box{}, nil
 				},
 				func(_ context.Context, _ *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error) {
@@ -848,7 +848,7 @@ func TestBoxliteExecSyncTimeoutReturns408(t *testing.T) {
 
 func TestBoxliteExecSyncNonTimeoutInternalReturns500(t *testing.T) {
 	withSyncExecTestStubs(t,
-		func(_ *gin.Context, _ string) (*sdkboxlite.Box, error) {
+		func(_ context.Context, _ string) (*sdkboxlite.Box, error) {
 			return &sdkboxlite.Box{}, nil
 		},
 		func(_ context.Context, _ *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error) {
@@ -864,7 +864,7 @@ func TestBoxliteExecSyncNonTimeoutInternalReturns500(t *testing.T) {
 func TestBoxliteExecSyncClientDisconnect(t *testing.T) {
 	reqCtx, cancel := context.WithCancel(context.Background())
 	withSyncExecTestStubs(t,
-		func(_ *gin.Context, _ string) (*sdkboxlite.Box, error) {
+		func(_ context.Context, _ string) (*sdkboxlite.Box, error) {
 			return &sdkboxlite.Box{}, nil
 		},
 		func(ctx context.Context, _ *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error) {
@@ -924,7 +924,7 @@ func TestBoxliteExecSyncSDKErrorMapping(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			withSyncExecTestStubs(t,
-				func(_ *gin.Context, _ string) (*sdkboxlite.Box, error) {
+				func(_ context.Context, _ string) (*sdkboxlite.Box, error) {
 					return &sdkboxlite.Box{}, nil
 				},
 				func(_ context.Context, _ *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error) {
