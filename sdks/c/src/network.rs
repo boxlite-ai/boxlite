@@ -45,8 +45,9 @@ async fn connection_fd(
 
 /// Opaque handle for network operations on a box.
 pub struct BoxNetworkHandle {
-    handle: CoreNetworkHandle,
-    tokio_rt: Arc<TokioRuntime>,
+    pub(crate) liveness: Arc<crate::runtime::RuntimeLiveness>,
+    pub(crate) handle: CoreNetworkHandle,
+    pub(crate) tokio_rt: Arc<TokioRuntime>,
     queue: Arc<EventQueue>,
 }
 
@@ -127,10 +128,30 @@ pub unsafe extern "C" fn boxlite_network_update_inbound(
     policy_result(result, out_error)
 }
 
+// Keep the wire object strict. A binding must never be mistaken for a rules update.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OutboundUpdate {
+    mode: boxlite::NetworkMode,
+    #[serde(default)]
+    allow_net: Vec<String>,
+    #[serde(default, deserialize_with = "present")]
+    deny_net: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    udp: Option<boxlite::OutboundUdpMode>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
+    de: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(de).map(Some)
+}
+
 /// Replace outbound policy from {"mode":"enabled","allow_net":["example.com"]}.
 /// An empty allowlist removes only the allowlist restriction. Include active
 /// denials in deny_net or pass deny_net: [] to clear them explicitly.
 /// Blocks until applied or rejected.
+/// On a proxy-bound Cloud Box, include "udp":"proxy" or "udp":"blocked" to change UDP routing.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn boxlite_network_update_outbound(
     network: *mut CBoxNetworkHandle,
@@ -139,10 +160,20 @@ pub unsafe extern "C" fn boxlite_network_update_outbound(
 ) -> BoxliteErrorCode {
     let result = (|| {
         let network = unsafe { network.as_ref() }.ok_or_else(|| null_pointer_error("network"))?;
-        let policy: OutboundNetworkConfig = unsafe { parse_policy(policy_json) }?;
-        network
-            .tokio_rt
-            .block_on(network.handle.update_outbound(policy))
+        let update: OutboundUpdate = unsafe { parse_policy(policy_json) }?;
+        let policy = OutboundNetworkConfig {
+            mode: update.mode,
+            allow_net: update.allow_net,
+            deny_net: update.deny_net,
+        };
+        match update.udp {
+            Some(mode) => network
+                .tokio_rt
+                .block_on(network.handle.update_outbound_with_udp(policy, mode)),
+            None => network
+                .tokio_rt
+                .block_on(network.handle.update_outbound(policy)),
+        }
     })();
     policy_result(result, out_error)
 }
@@ -226,6 +257,7 @@ pub unsafe extern "C" fn boxlite_box_network(
         *out_network = ptr::null_mut();
         let handle_ref = &*handle;
         *out_network = Box::into_raw(Box::new(BoxNetworkHandle {
+            liveness: Arc::clone(&handle_ref.liveness),
             handle: handle_ref.handle.network(),
             tokio_rt: handle_ref.tokio_rt.clone(),
             queue: handle_ref.queue.clone(),
@@ -761,6 +793,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn managed_outbound_rejects_invalid_udp_and_mixed_binding() {
+        let (url, _tunnels) = tunnel_cloud();
+        let (_runtime, mut network) = network_at(&url);
+        for invalid in [
+            c"{\"mode\":\"enabled\",\"deny_net\":null}",
+            c"{\"mode\":\"enabled\",\"udp\":null}",
+            c"{\"mode\":\"enabled\",\"udp\":\"direct\"}",
+            c"{\"mode\":\"enabled\",\"proxy\":\"office\"}",
+            c"{\"mode\":\"enabled\",\"udp\":\"proxy\",\"udp\":\"blocked\"}",
+        ] {
+            let code = unsafe {
+                boxlite_network_update_outbound(&mut network, invalid.as_ptr(), ptr::null_mut())
+            };
+            assert_eq!(code, BoxliteErrorCode::InvalidArgument, "{invalid:?}");
+        }
+    }
+
+    #[test]
     fn socket_address_rejects_irrelevant_fields() {
         let path = CString::new("/tmp/app.sock").unwrap();
         let tcp = BoxliteSocketAddress {
@@ -935,6 +985,7 @@ mod tests {
                 .unwrap();
         let litebox = tokio_rt.block_on(runtime.get("box1")).unwrap().unwrap();
         let network = BoxNetworkHandle {
+            liveness: Arc::new(crate::runtime::RuntimeLiveness::new()),
             handle: litebox.network(),
             tokio_rt,
             queue: Arc::new(EventQueue::new()),

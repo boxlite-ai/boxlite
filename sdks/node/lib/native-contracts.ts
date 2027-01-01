@@ -722,12 +722,72 @@ export interface MountHandle {
   get(target: string): Promise<MountInfo | null>;
 }
 
+export interface OutboundProxyRegistration {
+  registration_id: string;
+  name: string;
+  url: string;
+  credential_configured: boolean;
+}
+
+export interface ProxyCredentialInput {
+  username: string;
+  password: string;
+}
+
+export interface ProxyMutation {
+  registration_id?: string;
+  state: "accepted" | "rejected" | "unknown";
+  http_status: number | null;
+}
+
+export interface ManagedProxyStatus {
+  proxy: string | null;
+  udp?: "proxy" | "blocked";
+}
+
+export interface OutboundProxyHandle {
+  list(): Promise<OutboundProxyRegistration[]>;
+  get(name: string): Promise<OutboundProxyRegistration>;
+  create(
+    name: string,
+    url: string,
+    credential?: ProxyCredentialInput | null,
+  ): Promise<ProxyMutation>;
+  update(
+    name: string,
+    options: {
+      url?: string;
+      credential?: ProxyCredentialInput;
+      clearCredential?: boolean;
+      registrationId: string;
+    },
+  ): Promise<ProxyMutation>;
+  remove(name: string, registrationId: string): Promise<ProxyMutation>;
+}
+
+export interface ManagedCreateFailure {
+  admission: "rejected" | "admitted" | "unknown";
+  httpStatus?: number;
+  boxId?: string;
+  message: string;
+}
+
+export interface ManagedCreateResult {
+  readonly box?: JsBox | null;
+  readonly error?: ManagedCreateFailure | null;
+}
+
 export interface JsNetworkHandle {
+  setManagedProxy(name: string | null): Promise<ProxyMutation>;
+  managedProxyStatus(): Promise<ManagedProxyStatus>;
   updateInbound(spec: {
     mode: "enabled" | "disabled";
     allowNet?: string[];
   }): Promise<void>;
-  updateOutbound(spec: JsOutboundNetworkSpec): Promise<void>;
+  updateOutbound(
+    spec: JsOutboundNetworkSpec,
+    udp?: "proxy" | "blocked",
+  ): Promise<void>;
   /** Prepare a one-shot tunnel to a TCP service inside the box.
    * Invalid argument types throw synchronously at the native boundary. */
   tunnel(
@@ -894,6 +954,13 @@ export interface JsGetOrCreateResult {
 export interface JsBoxlite {
   importBox(archivePath: string, name?: string | null): Promise<JsBox>;
   create(options: JsBoxOptions, name?: string | null): Promise<JsBox>;
+  createWithOutboundProxy(
+    options: JsBoxOptions,
+    proxy: string | null,
+    name?: string | null,
+    udp?: "proxy" | "blocked",
+  ): Promise<ManagedCreateResult>;
+  outboundProxies(): OutboundProxyHandle;
   /** Reuse keeps saved settings. Explicit denyNet, ports, IPv6 or more than
    * ten allow rules require a matching reported outbound policy.
    * Cloud can return cached details for up to 10 seconds. */

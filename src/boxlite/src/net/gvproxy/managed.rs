@@ -120,9 +120,17 @@ pub(crate) struct RoutePolicy {
 
 #[cfg(any(feature = "runner-internal", all(test, feature = "gvproxy")))]
 impl RoutePolicy {
-    pub(crate) fn for_storage(mut self) -> Self {
-        self.deny_net = self.ordinary().for_storage().deny_net;
-        self
+    /// Mirror the bridge's binding-only transition. Adding an empty deny
+    /// marker would reinterpret historical host text as a port rule.
+    pub(crate) fn installed_after(&self, previous: &Self) -> Self {
+        let mut installed = self.clone();
+        if self.deny_net.is_some()
+            || previous.deny_net.is_some()
+            || self.allow_net != previous.allow_net
+        {
+            installed.deny_net = self.ordinary().for_storage().deny_net;
+        }
+        installed
     }
 
     pub fn ordinary(&self) -> OutboundNetworkConfig {
@@ -312,7 +320,7 @@ impl GvproxyBackend {
             return Err(Unconfirmed(mismatch()));
         }
         let receipt = RouteReceipt::decode(&response).map_err(Unconfirmed)?;
-        if receipt.policy != replacement.for_storage()
+        if receipt.policy != replacement.installed_after(&before.policy)
             || receipt.attempt != attempt
             || receipt.binding.as_ref() != binding
             || receipt.recovery_gate.id != gate.id

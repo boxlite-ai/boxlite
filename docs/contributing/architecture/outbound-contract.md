@@ -322,7 +322,10 @@ Send an explicit empty list to clear denials. Persist that marker for port or IP
 Configuration contains user policy only.
 Application status, platform constraints, and proxy authentication material belong outside the public policy object.
 
-The future public proxy reference belongs at `network.outbound.proxy`; a Box selects at most one registration.
+Set `network.outbound.proxy` to one organization proxy name when creating a Cloud Box.
+To change only the binding, send `{"proxy":"corp"}` or `{"proxy":null}` to the Box outbound PUT.
+Omit the rules to preserve concurrent policy changes.
+
 Proxy credentials use a separate host-only channel and do not enter Guest configuration, ordinary Box options, or exports.
 
 ## Ordinary replacement
@@ -562,9 +565,16 @@ The bridge checks registration ID and boot identity independently of password ch
 
 ### Concurrent credential edits
 
+On proxy creation, an omitted or null `credential` registers an endpoint without a login.
+SDKs omit the field for either input. On PATCH, an explicit null clears the login.
+
 Each replacement supplies a registration ID, endpoint and login.
-Clearing a login, changing only the URL and deleting the proxy also require the original registration ID.
 An authenticated endpoint change requires an explicit replacement or clear.
+
+Use the original `registration_id` in every PATCH body and DELETE query, including credential clears and URL-only edits.
+Keep that ID when retrying an uncertain write.
+
+Changes with a stale ID return 409. A PATCH with only the ID returns 204 without looking up the registration.
 
 ```mermaid
 sequenceDiagram

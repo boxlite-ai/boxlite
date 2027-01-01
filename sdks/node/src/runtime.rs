@@ -12,6 +12,7 @@ use crate::images::JsImageHandle;
 use crate::info::JsBoxInfo;
 use crate::metrics::JsRuntimeMetrics;
 use crate::options::{JsBoxOptions, JsBoxliteRestOptions, JsOptions, js_options_into_core};
+use crate::outbound_proxy::JsOutboundProxyHandle;
 use crate::secrets::{JsSecretHandle, secret_error};
 use crate::util::map_err;
 use crate::volumes::JsVolumeHandle;
@@ -28,6 +29,40 @@ pub struct JsBoxlite {
 
 #[napi]
 impl JsBoxlite {
+    #[napi]
+    pub fn outbound_proxies<'env>(&self, env: &'env Env) -> Result<Object<'env>> {
+        let handle = self.runtime.outbound_proxies().map_err(map_err)?;
+        JsOutboundProxyHandle { handle }.into_object(env)
+    }
+
+    #[napi]
+    pub fn create_with_outbound_proxy<'env>(
+        &self,
+        env: &'env Env,
+        options: JsBoxOptions,
+        proxy: Option<String>,
+        name: Option<String>,
+        udp: Option<String>,
+    ) -> Result<PromiseRaw<'env, Object<'env>>> {
+        let runtime = Arc::clone(&self.runtime);
+        env.spawn_future_with_callback(
+            async move {
+                let udp = udp
+                    .as_deref()
+                    .map(str::parse)
+                    .transpose()
+                    .map_err(map_err)?;
+                let options = boxlite::CreateBoxOptions::try_from(options).map_err(map_err)?;
+                let result = runtime
+                    .create_with_proxy_preference(options, name, proxy.as_deref(), udp)
+                    .await;
+                Ok(JsManagedCreateResult {
+                    result: result.map(Arc::new),
+                })
+            },
+            |env, result| result.into_object(env),
+        )
+    }
     /// Create a new runtime with custom options.
     ///
     /// # Arguments
@@ -411,6 +446,69 @@ pub struct JsGetOrCreateResult {
     inner_created: bool,
 }
 
+#[napi(object)]
+pub struct JsManagedCreateFailure {
+    pub admission: String,
+    pub http_status: Option<u32>,
+    pub box_id: Option<String>,
+    pub message: String,
+}
+
+impl std::fmt::Debug for JsManagedCreateFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsManagedCreateFailure")
+            .field("http_status", &self.http_status)
+            .finish_non_exhaustive()
+    }
+}
+
+struct JsManagedCreateResult {
+    result: std::result::Result<Arc<boxlite::LiteBox>, boxlite::ManagedCreateError>,
+}
+
+impl std::fmt::Debug for JsManagedCreateResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsManagedCreateResult")
+            .field("created", &self.result.is_ok())
+            .finish_non_exhaustive()
+    }
+}
+
+impl JsManagedCreateResult {
+    fn into_object(self, env: &Env) -> Result<Object<'_>> {
+        let mut object = Object::new(env)?;
+        let result = std::rc::Rc::new(self);
+        let created = result.clone();
+        object.define_properties(&[
+            napi::Property::new()
+                .with_utf8_name("box")?
+                .with_getter_closure(move |_, _| Ok(created.get_box())),
+            napi::Property::new()
+                .with_utf8_name("error")?
+                .with_getter_closure(move |_, _| Ok(result.error())),
+        ])?;
+        Ok(object)
+    }
+
+    fn get_box(&self) -> Option<JsBox> {
+        self.result.as_ref().ok().map(|handle| JsBox {
+            handle: Arc::clone(handle),
+        })
+    }
+
+    fn error(&self) -> Option<JsManagedCreateFailure> {
+        self.result
+            .as_ref()
+            .err()
+            .map(|error| JsManagedCreateFailure {
+                admission: error.admission.as_str().into(),
+                http_status: error.http_status.map(u32::from),
+                box_id: error.box_id.as_ref().map(|id| id.as_str().to_owned()),
+                message: error.source.to_string(),
+            })
+    }
+}
+
 #[napi]
 impl JsGetOrCreateResult {
     /// Whether the box was newly created (true) or already existed (false).
@@ -424,6 +522,44 @@ impl JsGetOrCreateResult {
     pub fn get_box(&self) -> JsBox {
         JsBox {
             handle: Arc::clone(&self.inner_handle),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outbound_proxy::{JsProxyCredentialInput, JsProxyUpdate};
+
+    #[test]
+    fn managed_proxy_debug_omits_credentials_and_error_details() {
+        let update = JsProxyUpdate {
+            url: Some("https://private.example".into()),
+            credential: Some(JsProxyCredentialInput {
+                username: "private-user".into(),
+                password: "private-login".into(),
+            }),
+            clear_credential: None,
+            registration_id: "private-id".into(),
+        };
+        let runtime =
+            BoxliteRuntime::rest(boxlite::BoxliteRestOptions::new("https://private.example"))
+                .unwrap();
+        let handle = JsOutboundProxyHandle {
+            handle: runtime.outbound_proxies().unwrap(),
+        };
+        let result = JsManagedCreateResult {
+            result: Err(boxlite::BoxliteError::Network("private-error".into()).into()),
+        };
+        let failure = result.error().unwrap();
+        assert!(failure.message.contains("private-error"));
+        for output in [
+            format!("{update:?}"),
+            format!("{handle:?}"),
+            format!("{result:?}"),
+            format!("{failure:?}"),
+        ] {
+            assert!(!output.contains("private"));
         }
     }
 }

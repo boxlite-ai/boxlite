@@ -11,6 +11,7 @@ use crate::images::PyImageHandle;
 use crate::info::PyBoxInfo;
 use crate::metrics::PyRuntimeMetrics;
 use crate::options::{PyBoxOptions, PyBoxliteRestOptions, PyOptions};
+use crate::outbound_proxy::{PyOutboundProxyHandle, map_managed_create_error};
 use crate::secrets::PySecretHandle;
 use crate::util::map_err;
 use crate::volumes::PyVolumeHandle;
@@ -22,6 +23,35 @@ pub(crate) struct PyBoxlite {
 
 #[pymethods]
 impl PyBoxlite {
+    fn outbound_proxies(&self) -> PyResult<PyOutboundProxyHandle> {
+        self.runtime
+            .outbound_proxies()
+            .map(PyOutboundProxyHandle)
+            .map_err(map_err)
+    }
+
+    #[pyo3(signature = (options, proxy, name=None, *, udp=None))]
+    fn create_with_outbound_proxy<'py>(
+        &self,
+        py: Python<'py>,
+        options: PyBoxOptions,
+        proxy: Option<String>,
+        name: Option<String>,
+        udp: Option<&str>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let udp = udp.map(str::parse).transpose().map_err(map_err)?;
+        let runtime = Arc::clone(&self.runtime);
+        let options = boxlite::CreateBoxOptions::try_from(options).map_err(map_err)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let handle = runtime
+                .create_with_proxy_preference(options, name, proxy.as_deref(), udp)
+                .await
+                .map_err(map_managed_create_error)?;
+            Ok(PyBox {
+                handle: Arc::new(handle),
+            })
+        })
+    }
     #[new]
     #[pyo3(signature = (options, *, experimental_features = ""))]
     fn new(options: PyOptions, experimental_features: &str) -> PyResult<Self> {

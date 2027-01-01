@@ -6,6 +6,7 @@
 
 import { Controller, Get, Optional } from '@nestjs/common'
 import { ApiTags, ApiExcludeController } from '@nestjs/swagger'
+import { ProxyCredentialCipher } from '../box/outbound-proxy/proxy-credential-cipher'
 import { TypedConfigService } from '../config/typed-config.service'
 import { isVolumeStorageConfigured } from '../box/stores/volume-bucket.store'
 import { REPLAY_LIFETIME, RequestReplayPolicy } from './request-replay-policy'
@@ -18,6 +19,7 @@ export class BoxliteConfigController {
   constructor(
     @Optional() private readonly config?: TypedConfigService,
     @Optional() private readonly replayPolicy?: RequestReplayPolicy,
+    @Optional() private readonly proxyCipher?: ProxyCredentialCipher,
   ) {}
 
   @Get('config')
@@ -43,6 +45,7 @@ export class BoxliteConfigController {
         exec_user_enabled: true,
         sync_exec_enabled: true,
         file_upload_chunks_enabled: this.config?.get('fileUploadChunksEnabled') === true,
+        outbound_proxy_registry_enabled: !!this.proxyCipher?.keyIds.length,
         idempotency_key_lifetime: REPLAY_LIFETIME,
         idempotency_operations: this.replayPolicy?.operations() ?? [],
         // Mount options are supported on every deployment. The fields stay in

@@ -4658,6 +4658,14 @@ components:
       type: string
     OutboundNetworkSpec:
       properties:
+        proxy:
+          description: Name of the bound organization proxy
+          type: string
+        udp:
+          enum:
+          - blocked
+          - proxy
+          type: string
         mode:
           allOf:
           - $ref: "#/components/schemas/NetworkMode"

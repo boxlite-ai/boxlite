@@ -18,6 +18,7 @@ pub mod list;
 pub mod logs;
 pub mod mount;
 pub mod network;
+pub mod outbound_proxy;
 pub mod pull;
 pub mod resize;
 pub mod restart;

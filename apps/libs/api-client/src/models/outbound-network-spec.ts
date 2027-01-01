@@ -19,6 +19,11 @@ import type { NetworkMode } from './network-mode';
 
 export interface OutboundNetworkSpec {
     /**
+     * Name of the bound organization proxy
+     */
+    'proxy'?: string;
+    'udp'?: OutboundNetworkSpecUdpEnum;
+    /**
      * Whether the guest may reach out
      */
     'mode': NetworkMode;
@@ -32,5 +37,12 @@ export interface OutboundNetworkSpec {
     'deny_net'?: Array<string>;
 }
 
+export const OutboundNetworkSpecUdpEnum = {
+    BLOCKED: 'blocked',
+    PROXY: 'proxy',
+    UNKNOWN_DEFAULT_OPEN_API: '11184809',
+} as const;
+
+export type OutboundNetworkSpecUdpEnum = typeof OutboundNetworkSpecUdpEnum[keyof typeof OutboundNetworkSpecUdpEnum];
 
 
