@@ -590,12 +590,23 @@ branch after this workflow is deployed. The handler job `Update author review st
 only reports whether event processing succeeded; it is not the acknowledgment.
 
 Post `/recheck-author-review` as a PR comment to initialize existing PRs or retry a failed
-handler. Any new non-bot PR comment rechecks live state without acknowledging the diff.
-Comment events run the default-branch workflow; rechecks cannot select a modified branch
-workflow. Bot instruction edits and deletions are reconciled too.
-The bot comment includes the exact command the author must post. No fork branch writes,
-extra GitHub App, or personal token are needed. The workflow runs only the immutable
-upstream revision in `AGENT_TOOLING_REV`; update that pin through a reviewed PR.
+handler.
+
+- Any new non-bot PR comment rechecks live state without acknowledging the diff.
+- Comment events run the default-branch workflow; rechecks cannot select a modified branch
+  workflow.
+- Bot instruction edits and deletions are reconciled too.
+
+Only the human PR author can acknowledge:
+
+- While a reply is needed, the bot comment shows the exact command the author must post.
+- After acknowledgment, the comment shows only the result.
+- Setting `PR_REVIEW_ALLOWED_ORG` would also accept organization members, for example on
+  Dependabot PRs; this workflow leaves it unset.
+
+No fork branch writes, extra GitHub App, or personal token are needed. The workflow runs
+only the immutable upstream revision in `AGENT_TOOLING_REV`; update that pin through a
+reviewed PR.
 
 Draft conversion requires `contents: write` as well as `pull-requests: write`;
 `statuses: write` publishes the acknowledgment. The contents permission authorizes

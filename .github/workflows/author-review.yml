@@ -25,7 +25,7 @@ concurrency:
 
 env:
   # Reviewed agent-tooling implementation; never float privileged workflow code.
-  AGENT_TOOLING_REV: dbd3c454bb7764f4453807b72162ea57d2ddb4e9
+  AGENT_TOOLING_REV: bde926b2b0809419b5e2c6420524cba886a50f33
 
 jobs:
   acknowledgment:
