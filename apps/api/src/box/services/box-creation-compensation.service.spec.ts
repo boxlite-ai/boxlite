@@ -49,6 +49,26 @@ function makeService(initial = box(BoxState.STARTED, false)) {
 }
 
 describe('BoxCreationCompensationService', () => {
+  it.each(['admitted', 'reserved', 'retired'])(
+    'checks the locked cleanup owner after a stale scan (%s)',
+    async (state) => {
+      const scanned = box(BoxState.CREATING, true)
+      const { service, boxRepository, eventEmitter } = makeService(scanned)
+      const current = { ...scanned }
+      if (state === 'admitted') current.creationAdmission = BoxCreationAdmission.ADMITTED
+      const manager = { query: jest.fn().mockResolvedValue(state === 'reserved' ? [{ pending: true }] : []) }
+      const destroy = jest.fn()
+      boxRepository.updateWhere.mockImplementation(async (_id, { onLocked, updateData }) => {
+        await onLocked?.(manager, current)
+        destroy()
+        return { ...current, ...updateData }
+      })
+      await service.request(scanned.id)
+      expect(destroy).toHaveBeenCalledTimes(state === 'retired' ? 1 : 0)
+      expect(eventEmitter.emit).toHaveBeenCalledTimes(state === 'retired' ? 1 : 0)
+    },
+  )
+
   it('waits for CREATE to settle before destroying a rejected Box', async () => {
     const { service, boxRepository, eventEmitter, jobs } = makeService(box(BoxState.CREATING, true))
     jobs.exists.mockResolvedValue(true)

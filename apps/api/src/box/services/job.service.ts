@@ -10,6 +10,7 @@ import {
   Logger,
   NotFoundException,
   OnModuleDestroy,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common'
 import { JobConflictError } from '../errors/job-conflict.error'
@@ -25,6 +26,8 @@ import {
 } from '../utils/extended-outbound'
 import { Box } from '../entities/box.entity'
 import { Job } from '../entities/job.entity'
+import { PROXY_JOB } from '../outbound-proxy/proxy-job'
+import { ProxyWorkStore } from '../outbound-proxy/proxy-work.store'
 import { JobDto, JobStatus, JobType, ResourceType } from '../dto/job.dto'
 import { migrationJobs, MIGRATION_CAPABILITY } from '../utils/runner-migration'
 import { ResourceTypeForJobType } from '../dto/job-type-map.dto'
@@ -50,6 +53,11 @@ const BOX_OPERATION_JOB_TYPES = Object.values(JobType).filter(isBoxOperationJobT
 
 function isTerminal(status: JobStatus): boolean {
   return status === JobStatus.COMPLETED || status === JobStatus.FAILED
+}
+
+// Internal work is intentionally absent from the public JobType enum.
+function isProxyJob({ type }: { type: string }) {
+  return type === PROXY_JOB
 }
 
 function canExpire(job: Job, threshold: Date): boolean {
@@ -117,6 +125,7 @@ export class JobService implements OnModuleDestroy {
     private readonly boxRepository: Repository<Box>,
     @InjectRedis() private readonly redis: Redis,
     private readonly jobStateHandlerService: JobStateHandlerService,
+    @Optional() private readonly proxyWork?: ProxyWorkStore,
   ) {}
 
   /**
@@ -331,6 +340,7 @@ export class JobService implements OnModuleDestroy {
            version=j.version+1
        WHERE j.id=$1
          AND j."runnerId"=$2
+         AND j.type <> 'OUTBOUND_PROXY'
          AND j.status='IN_PROGRESS'
        RETURNING j.id`,
       [jobId, runnerId, new Date()],
@@ -354,6 +364,7 @@ export class JobService implements OnModuleDestroy {
            version=j.version+1
        WHERE j.id=$1
          AND j."runnerId"=$2
+         AND j.type <> 'OUTBOUND_PROXY'
          AND j.status='IN_PROGRESS'
          AND j."directDispatching"=true`,
       [jobId, runnerId, new Date()],
@@ -361,7 +372,8 @@ export class JobService implements OnModuleDestroy {
   }
 
   async findOne(jobId: string): Promise<Job | null> {
-    return this.jobRepository.findOneBy({ id: jobId })
+    const job = await this.jobRepository.findOneBy({ id: jobId })
+    return job && isProxyJob(job) ? null : job
   }
 
   async ownsStartup(job: Job): Promise<boolean> {
@@ -404,6 +416,10 @@ export class JobService implements OnModuleDestroy {
 
       return claimedJobs
     }
+
+    // Redis BRPOP with zero would wait forever. A ready proxy ticket only
+    // needs the immediate ordinary claim above.
+    if (timeoutSeconds === 0) return []
 
     // STEP 2: No existing jobs - wait for notification via Redis BRPOP
     // Create a new dedicated Redis client for this BRPOP to support concurrent polling from multiple runners
@@ -515,7 +531,7 @@ export class JobService implements OnModuleDestroy {
         where: { id: jobId },
         lock: { mode: 'pessimistic_write' },
       })
-      if (!job) {
+      if (!job || isProxyJob(job)) {
         throw new NotFoundException(`Job with ID ${jobId} not found`)
       }
 
@@ -558,6 +574,14 @@ export class JobService implements OnModuleDestroy {
       return saved
     })
     this.logger.debug(`Updated job ${jobId} status to ${status}`)
+    // Every replica's stale sweep lists the same rows and races to expire
+    // them under the row lock. Only the write that moved the row warns, so one
+    // timeout raises one alert however many replicas swept it.
+    if (expiredBefore && previousStatus !== undefined) {
+      this.logger.warn(
+        `Marked job ${updatedJob.id} (type: ${updatedJob.type}, resource: ${updatedJob.resourceType} ${updatedJob.resourceId}) as failed due to timeout`,
+      )
+    }
     if (isBoxOperationJobType(updatedJob.type)) {
       afterCommit?.()
       return updatedJob
@@ -606,7 +630,7 @@ export class JobService implements OnModuleDestroy {
         where: { id: jobId },
         lock: { mode: 'pessimistic_write' },
       })
-      if (!job) {
+      if (!job || isProxyJob(job)) {
         throw new NotFoundException(`Job with ID ${jobId} not found`)
       }
 
@@ -823,7 +847,7 @@ export class JobService implements OnModuleDestroy {
                   j.type IN ('CREATE_BOX','START_BOX') AND ${extendedOutboundSql('j.payload')} AS startup
            FROM job AS j
            JOIN input AS v ON j.id=v."jobId" AND j."runnerId"=v."runnerId"
-           WHERE CASE WHEN j.type IN ('CREATE_BOX','START_BOX') AND ${extendedOutboundSql('j.payload')}
+           WHERE j.type <> 'OUTBOUND_PROXY' AND CASE WHEN j.type IN ('CREATE_BOX','START_BOX') AND ${extendedOutboundSql('j.payload')}
              THEN v.status='IN_PROGRESS' AND j.status='IN_PROGRESS'
                AND j."directDispatching"
                AND EXISTS (SELECT 1 FROM box AS b WHERE b.id=j."resourceId" AND b."runnerId"::text=j."runnerId"
@@ -967,7 +991,7 @@ export class JobService implements OnModuleDestroy {
     const startups = new Map<Job, PendingRunnerStatusUpdate[]>()
     for (const waiter of unmatched) {
       const job = storedById.get(waiter.jobId)
-      if (!job || job.runnerId !== waiter.runnerId) {
+      if (!job || isProxyJob(job) || job.runnerId !== waiter.runnerId) {
         waiter.reject(new NotFoundException(`Job with ID ${waiter.jobId} not found`))
         continue
       }
@@ -1106,7 +1130,7 @@ export class JobService implements OnModuleDestroy {
       ...(status && { status }),
       ...(afterId && { id: MoreThan(afterId) }),
       ...(recoveryListing && { directDispatching: false }),
-      ...(excludedTypes.length > 0 && { type: Not(In(excludedTypes)) }),
+      type: Not(In([...excludedTypes, PROXY_JOB as JobType])),
       ...(!extended && {
         payload: Raw(() => `NOT ${extendedOutboundSql('"payload"')}`),
       }),
@@ -1144,6 +1168,7 @@ export class JobService implements OnModuleDestroy {
       where: {
         resourceType,
         resourceId,
+        type: Not(PROXY_JOB as JobType),
       },
       order: {
         createdAt: 'DESC',
@@ -1260,6 +1285,11 @@ export class JobService implements OnModuleDestroy {
   @Cron(CronExpression.EVERY_MINUTE)
   async handleStaleJobs(): Promise<void> {
     try {
+      await this.proxyWork?.expireReservations()
+    } catch {
+      this.logger.error('Could not reconcile expired proxy reservations')
+    }
+    try {
       const threshold = new Date(Date.now() - DEFAULT_STALE_TIMEOUT_MINUTES * 60 * 1000)
       const staleJobs = await this.jobRepository.find({
         where: {
@@ -1291,18 +1321,10 @@ export class JobService implements OnModuleDestroy {
         return
       }
 
-      this.logger.warn(
-        `Found ${staleJobs.length} stale jobs for timeout ${DEFAULT_STALE_TIMEOUT_MINUTES}m, marking as failed`,
-      )
-
       for (const job of staleJobs) {
         try {
           if (extendedStart(job)) await this.expireStartup(job, threshold)
           else await this.updateJobStatus(job.id, JobStatus.FAILED, STALE_JOB_ERROR_REASON, undefined, threshold)
-
-          this.logger.warn(
-            `Marked job ${job.id} (type: ${job.type}, resource: ${job.resourceType} ${job.resourceId}) as failed due to timeout`,
-          )
         } catch (error) {
           this.logger.error(`Error marking job ${job.id} as failed: ${error.message}`, error.stack)
         }

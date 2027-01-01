@@ -2,7 +2,7 @@ import { type ComponentProps } from 'react'
 import { cn } from '@/lib/utils'
 import { DialogContent, DialogHeader, DialogFooter } from './dialog'
 
-/** Bounds the dialog to the viewport while allowing its body to shrink and scroll. */
+/** Keep the header and actions in view unless DialogContent needs to scroll the whole form. */
 export function FormDialogContent({ className, ...props }: ComponentProps<typeof DialogContent>) {
   return (
     <DialogContent
@@ -15,7 +15,6 @@ export function FormDialogContent({ className, ...props }: ComponentProps<typeof
   )
 }
 
-/** Keeps the form title visible above the scrolling fields. */
 export function FormDialogHeader({ className, ...props }: ComponentProps<typeof DialogHeader>) {
   return (
     <DialogHeader
@@ -30,7 +29,6 @@ export function FormDialogBody({ className, ...props }: ComponentProps<'div'>) {
   return <div className={cn('form-dialog-body scroll-edge', className)} {...props} />
 }
 
-/** Keeps form actions visible below the scrolling content. */
 export function FormDialogFooter({ className, ...props }: ComponentProps<typeof DialogFooter>) {
   return (
     <DialogFooter

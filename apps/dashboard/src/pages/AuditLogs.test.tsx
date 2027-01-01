@@ -205,6 +205,28 @@ describe('AuditLogsView', () => {
     expect(document.querySelector('[aria-label="Resource ID"]')).toBeNull()
   })
 
+  it('describes an empty Box history in the scope of the current Box', async () => {
+    await render({ type: 'box', id: 'box-1' })
+    await act(async () => vi.waitFor(() => expect(host.textContent).toContain('No events for this Box')))
+    expect(host.textContent).not.toContain('users in the organization')
+  })
+
+  it('describes an empty filtered result without fetching unfiltered Box history again', async () => {
+    await render({ type: 'box', id: 'box-1' })
+    await choose('Action', 'Deleted')
+    await act(async () => vi.waitFor(() => expect(host.textContent).toContain('No matching events')))
+    expect(state.getOrganizationAuditLogs).toHaveBeenCalledTimes(2)
+  })
+
+  it('offers recovery when Box audit fails instead of reporting an empty history', async () => {
+    state.getOrganizationAuditLogs.mockRejectedValueOnce(new Error('offline'))
+    await render({ type: 'box', id: 'box-1' })
+    await act(async () => vi.waitFor(() => expect(host.textContent).toContain('Could not load audit events')))
+    const retry = Array.from(host.querySelectorAll('button')).find((node) => node.textContent === 'Retry')
+    await act(async () => requireElement(retry, 'Retry button').click())
+    await act(async () => vi.waitFor(() => expect(host.textContent).toContain('No events for this Box')))
+  })
+
   it('refetches the current page when the refresh signal changes', async () => {
     await render({ type: 'box', id: 'box-1' }, 0)
     await render({ type: 'box', id: 'box-1' }, 0)

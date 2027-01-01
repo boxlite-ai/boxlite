@@ -60,7 +60,7 @@ function box(tone: PageTone): string {
 }
 
 const POLL = `(function(){var t0=Date.now(),el=document.getElementById('secs');setInterval(function(){if(el)el.textContent=Math.round((Date.now()-t0)/1000)+'s'},500);
-(function check(){setTimeout(function(){fetch(location.href,{headers:{accept:'application/json'},cache:'no-store',credentials:'include'}).then(function(r){if(!r.headers.get('x-boxlite-starting'))location.reload();else check()}).catch(check)},2000)})()})();`
+(function check(){setTimeout(function(){fetch(location.href,{method:'HEAD',headers:{accept:'application/json'},cache:'no-store',credentials:'include'}).then(function(r){if(!r.headers.get('x-boxlite-starting'))location.reload();else check()}).catch(check)},2000)})()})();`
 
 export function brandPageHtml(p: BrandPage): string {
   const poll = !!p.refreshSeconds

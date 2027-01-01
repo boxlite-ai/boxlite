@@ -96,6 +96,7 @@ the resolved values at instance startup; it does not fetch Secret Manager itself
 The GCP API retains `cpuIdle: false` for custom-domain background work.
 Set `deploy.api.minInstances` in the mstage declaration to configure the Cloud Run service minimum, including zero.
 When omitted, hosted CI sets a minimum of one; otherwise the service minimum is omitted.
+The shared stage pins its minimum in code instead, overriding its declaration while the pin is in place.
 Continuous CPU applies only while an instance exists and incurs idle instance costs.
 Multiple replicas use the PostgreSQL lease to select one CI scheduler.
 

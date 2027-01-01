@@ -253,6 +253,9 @@ impl Files for GuestServer {
             .await?
             .ok_or_else(|| Status::invalid_argument("empty upload stream"))?;
 
+        if first.aborted {
+            return Err(Status::cancelled("upload aborted"));
+        }
         let dest_path = first.dest_path.clone();
         if dest_path.is_empty() {
             return Err(Status::invalid_argument(
@@ -291,6 +294,10 @@ impl Files for GuestServer {
             }
             loop {
                 match stream.message().await {
+                    Ok(Some(chunk)) if chunk.aborted => {
+                        yield Err(std::io::Error::other("upload aborted"));
+                        break;
+                    }
                     Ok(Some(chunk)) => {
                         if !chunk.data.is_empty() {
                             yield Ok(chunk.data);
@@ -370,7 +377,7 @@ impl Files for GuestServer {
             },
         )
         .await
-        .map_err(|e| Status::internal(e.to_string()))?;
+        .map_err(BoxliteError::into_validation_status)?;
 
         let (tx, rx) = mpsc::channel::<Result<DownloadChunk, Status>>(4);
         tokio::spawn(async move {

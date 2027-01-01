@@ -784,6 +784,12 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	}
 	var bx *boxlite.Box
 	var created bool
+	if launch, _ := parentCtx.Value(v2LaunchKey{}).(*v2Launch); launch != nil {
+		if _, existing := c.nativeBoxInfo(ctx, boxDto.Id); existing == nil || !boxlite.IsNotFound(existing) {
+			return "", "", errors.New("proxy creation requires a fresh Box")
+		}
+		replacementKey = allocationKey(launch.owner)
+	}
 	if boxDto.RequireExisting || id != boxDto.Id {
 		bx, err = c.getResolvedBox(ctx, boxDto.Id, id)
 	}
@@ -810,6 +816,10 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		ctx, getOrCreateSpan := otel.Tracer("runner").Start(ctx, "box.get_or_create")
 		getOrCreateSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
 		bx, created, err = c.getOrCreateBox(ctx, boxDto, replacementKey, opts)
+		if launch, _ := parentCtx.Value(v2LaunchKey{}).(*v2Launch); launch != nil && err == nil && !created {
+			bx.Close()
+			return "", "", errors.New("refuse to adopt another allocation")
+		}
 		if err == nil && created {
 			if recordErr := operation.PublishReplacement(bx.ID()); recordErr != nil {
 				err = fmt.Errorf("record created Box %s: %w", bx.ID(), recordErr)
@@ -872,7 +882,7 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		boxDto.Image,
 	)
 
-	// bx.Start must stay the last step of Create that can fail.
+	// startNative must stay the last step of Create that can fail.
 	//
 	// A successful Start publishes StartedAt when BoxLite moves the box to Running,
 	// and BoxSync reads it as evidence this job body succeeded — it is what
@@ -881,6 +891,11 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	// an error, and the two would disagree with no way to tell which is right.
 	// TestCreateHasNoFallibleStepAfterStart enforces this.
 	skipStart := boxDto.SkipStart != nil && *boxDto.SkipStart
+	if launch, ok := parentCtx.Value(v2LaunchKey{}).(*v2Launch); ok && launch != nil {
+		if err := launch.claim(operation, bx.ID()); err != nil {
+			return bx.ID(), "", err
+		}
+	}
 	c.setRuntimeLogsPolicy(boxDto.Id, boxDto.RuntimeLogsEnabled)
 	if !skipStart {
 		// Arm opt-in runtime logs before boot; failures degrade cleanly and never fail Create.
@@ -895,8 +910,7 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 			startSpan.End()
 			return bx.ID(), "", err
 		}
-		cpus, memoryMiB := bootReservation(boxDto.BootLimits)
-		if err := bx.StartWithLimits(startSpanCtx, cpus, memoryMiB); err != nil {
+		if err := startNative(startSpanCtx, bx, boxDto.BootLimits); err != nil {
 			if armedLogs {
 				c.disarmRuntimeLogsBeforeBoot(context.WithoutCancel(ctx), boxDto.Id, bx)
 			}
@@ -1063,8 +1077,7 @@ func (c *Client) Start(ctx context.Context, boxId string, opts dto.StartBoxOptio
 		}
 		return "", err
 	}
-	cpus, memoryMiB := bootReservation(opts.BootLimits)
-	if err := bx.StartWithLimits(ctx, cpus, memoryMiB); err != nil {
+	if err := startNative(ctx, bx, opts.BootLimits); err != nil {
 		if armedLogs {
 			c.disarmRuntimeLogsBeforeBoot(context.WithoutCancel(ctx), boxId, bx)
 		}

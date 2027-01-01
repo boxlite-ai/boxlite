@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { ProxyWorkStore } from '../../outbound-proxy/proxy-work.store'
 import { Injectable } from '@nestjs/common'
 import { Box } from '../../entities/box.entity'
 import { BoxState } from '../../enums/box-state.enum'
@@ -31,6 +32,7 @@ export class BoxDestroyAction extends BoxAction {
     protected runnerAdapterFactory: RunnerAdapterFactory,
     protected boxRepository: BoxRepository,
     protected redisLockProvider: RedisLockProvider,
+    private readonly proxyWork?: ProxyWorkStore,
   ) {
     super(runnerService, runnerAdapterFactory, boxRepository, redisLockProvider)
   }
@@ -40,6 +42,8 @@ export class BoxDestroyAction extends BoxAction {
     if (box.state === BoxState.DESTROYED) {
       return { syncState: DONT_SYNC_AGAIN }
     }
+
+    if (await this.proxyWork?.blocksOrdinaryLifecycle(box.id, box.runnerId)) return { syncState: DONT_SYNC_AGAIN }
 
     if (box.state === BoxState.ARCHIVED) {
       await this.updateBoxState(box, BoxState.DESTROYED, context)

@@ -190,6 +190,7 @@ describeIfServices('Commerce billing-state acceptance (real Postgres, Redis and 
     boxService = Object.create(BoxService.prototype) as BoxService
     Object.assign(boxService, {
       boxRepository: repository,
+      logger: new Logger(BoxService.name),
       eventEmitter: events,
       regionService: { findOne: jest.fn().mockResolvedValue({ id: region }) },
       organizationService: Object.create(OrganizationService.prototype),

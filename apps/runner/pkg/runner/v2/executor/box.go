@@ -8,12 +8,13 @@ package executor
 import (
 	"context"
 	"fmt"
-	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"time"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
+	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/boxlite-ai/runner/pkg/backend"
+	bl "github.com/boxlite-ai/runner/pkg/boxlite"
 	"github.com/boxlite-ai/runner/pkg/common"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -41,16 +42,10 @@ func (e *Executor) createBox(ctx context.Context, job *apiclient.Job) (any, erro
 		prepareSpan.End()
 		return nil, err
 	}
-	createBoxDto := payload.CreateBoxDTO
-	if policy := payload.Outbound; policy != nil {
-		if createBoxDto.Id != job.ResourceId || createBoxDto.OutboundEnabled != nil || createBoxDto.OutboundAllowNet != nil || !policy.Complete() || policy.Validate() != nil {
-			prepareSpan.End()
-			return nil, fmt.Errorf("invalid extended create policy")
-		}
-		enabled := policy.Mode == "enabled"
-		createBoxDto.OutboundEnabled = &enabled
-		createBoxDto.OutboundAllowNet = policy.AllowNet
-		createBoxDto.OutboundDenyNet = policy.DenyNet
+	createBoxDto, err := createWithOutbound(payload, job.ResourceId)
+	if err != nil {
+		prepareSpan.End()
+		return nil, err
 	}
 	if payload.SecretCredential != nil {
 		if err := e.resolveCreateSecrets(prepareCtx, &createBoxDto, payload.SecretCredential.Token); err != nil {
@@ -63,7 +58,7 @@ func (e *Executor) createBox(ctx context.Context, job *apiclient.Job) (any, erro
 	prepareSpan.End()
 
 	createBoxDto.BootLimits = payload.BootLimits
-	_, daemonVersion, err := e.backend.Create(ctx, createBoxDto)
+	_, daemonVersion, err := e.backend.Create(bl.DirectV2(ctx), createBoxDto)
 	if err != nil {
 		common.ContainerOperationCount.WithLabelValues("create", string(common.PrometheusOperationStatusFailure)).Inc()
 		if payload.SecretCredential != nil {
@@ -90,7 +85,7 @@ func (e *Executor) startBox(ctx context.Context, job *apiclient.Job) (any, error
 		disabled := false
 		payload.RuntimeLogsEnabled = &disabled
 	}
-	daemonVersion, err := e.backend.Start(ctx, job.ResourceId, payload)
+	daemonVersion, err := e.backend.Start(bl.DirectV2(ctx), job.ResourceId, payload)
 	if err != nil {
 		return nil, common.FormatRecoverableError(err)
 	}
@@ -219,4 +214,18 @@ func (e *Executor) unmountVolume(ctx context.Context, job *apiclient.Job) (any, 
 		return nil, err
 	}
 	return nil, nil
+}
+
+func createWithOutbound(payload createBoxJobPayload, id string) (dto.CreateBoxDTO, error) {
+	createBoxDto := payload.CreateBoxDTO
+	if policy := payload.Outbound; policy != nil {
+		if createBoxDto.Id != id || createBoxDto.OutboundEnabled != nil || createBoxDto.OutboundAllowNet != nil || !policy.Complete() || policy.Validate() != nil {
+			return createBoxDto, fmt.Errorf("invalid extended create policy")
+		}
+		enabled := policy.Mode == "enabled"
+		createBoxDto.OutboundEnabled = &enabled
+		createBoxDto.OutboundAllowNet = policy.AllowNet
+		createBoxDto.OutboundDenyNet = policy.DenyNet
+	}
+	return createBoxDto, nil
 }

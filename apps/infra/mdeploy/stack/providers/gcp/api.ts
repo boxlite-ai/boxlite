@@ -73,6 +73,26 @@ const CLOUD_SQL_VOLUME = 'cloudsql'
 const CLOUDRUN_MAX_CONCURRENCY = 80
 
 /**
+ * The API minimum one stage pins in code, overriding its declaration.
+ *
+ * A stage declaration travels outside this repository: `mstage config put`
+ * carries the stage's `deploy` block to the GitHub environment of the same
+ * name, and a deploy reads it back from there (`mstage/src/config/variable.ts`).
+ * The stage's declaration sizes `deploy.api.minInstances` to zero, so the
+ * control plane scales away between uses and every return — a CI round, a
+ * benchmark, a person — waits behind a cold start. The stage keeps five warm
+ * instances instead, and the one copy review can see is this file, so the
+ * number is stated here rather than in a variable only operators can read.
+ *
+ * GCP stages alone reach this provider, and only the stage name matches, so
+ * the pin admits no other environment. While it is in place the declaration's
+ * `deploy.api.minInstances` is inert for this stage: editing the GitHub
+ * variable no longer moves the minimum, and raising or retiring the pin is a
+ * code change on purpose.
+ */
+export const pinnedApiMinInstancesFor = (stage: string): number | null => (stage === 'stage' ? 5 : null)
+
+/**
  * The two rules that let `api.<domain>` be called with and without `/api`.
  *
  * The container mounts its routes under `/api` — `apps/api` sets that prefix
@@ -393,7 +413,9 @@ export const gcpApiProvider =
     const hosts = publicHostsFor({ domain, dashboardDomain })
     const apiHost = hosts.api
     const maxInstanceCount = request.maxInstances
-    const minInstanceCount = request.minInstances ?? (request.environment.CI_GITHUB_APP_CLIENT_ID ? 1 : undefined)
+    const pinnedMinInstances = pinnedApiMinInstancesFor($app.stage)
+    const minInstanceCount =
+      pinnedMinInstances ?? (request.minInstances ?? (request.environment.CI_GITHUB_APP_CLIENT_ID ? 1 : undefined))
     const certificateMap = instanceFor({ app: $app.name, stage: $app.stage, artifact: 'proxy' })
     const { number: projectNumber } = gcp.organizations.getProjectOutput({ projectId: project })
     const role = new gcp.projects.IAMCustomRole('CustomDomainRuntimeRole', {

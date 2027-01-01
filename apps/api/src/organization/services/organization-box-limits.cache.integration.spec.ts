@@ -29,6 +29,7 @@ describeWithRedis('OrganizationBoxLimitsService (integration, real Redis)', () =
   })
 
   afterAll(async () => {
+    jest.restoreAllMocks()
     try {
       if (firstRedis?.status === 'ready') await firstRedis.del(key)
     } finally {
@@ -37,7 +38,7 @@ describeWithRedis('OrganizationBoxLimitsService (integration, real Redis)', () =
     }
   })
 
-  it('shares the grant between instances for 30 seconds, then reads the revoked grant', async () => {
+  it('shares the grant between instances for three hours, then reads the revoked grant', async () => {
     const makeService = (redis: Redis) =>
       new OrganizationBoxLimitsService({ get: (name: string) => config[name] } as never, redis)
     const first = makeService(firstRedis)
@@ -45,13 +46,13 @@ describeWithRedis('OrganizationBoxLimitsService (integration, real Redis)', () =
     get.mockResolvedValue({ data: { plan: { perBoxLimits: subscribed } } })
     expect(await first.resolve(organization)).toEqual(subscribed)
     const ttl = await firstRedis.pttl(key)
-    expect(ttl).toBeGreaterThan(0)
-    expect(ttl).toBeLessThanOrEqual(30_000)
+    expect(ttl).toBeGreaterThan(10_795_000)
+    expect(ttl).toBeLessThanOrEqual(10_800_000)
     get.mockResolvedValue({ data: {} })
     expect(await second.resolve(organization)).toEqual(subscribed)
     expect(get).toHaveBeenCalledTimes(1)
-    await new Promise((resolve) => setTimeout(resolve, ttl + 100))
+    jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 10_800_000)
     expect(await second.resolve(organization)).toEqual(baseline)
     expect(get).toHaveBeenCalledTimes(2)
-  }, 45_000)
+  })
 })

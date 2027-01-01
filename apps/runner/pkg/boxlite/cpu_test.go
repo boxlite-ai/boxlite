@@ -2,6 +2,7 @@ package boxlite
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"testing"
@@ -55,6 +56,22 @@ func TestBootReservationSaturatesAtSDKWidth(t *testing.T) {
 		cpus, mib := bootReservation(dto.BootLimits{CPUs: tc.cpus, MemoryMiB: tc.mib})
 		if cpus != tc.wantCPU || mib != tc.wantMiB {
 			t.Errorf("(%d,%d): got (%d,%d) want (%d,%d)", tc.cpus, tc.mib, cpus, mib, tc.wantCPU, tc.wantMiB)
+		}
+		command, err := WithBootLimits(json.RawMessage(`{"operation":"boot","gate":{"generation":"attempt"}}`),
+			dto.BootLimits{CPUs: tc.cpus, MemoryMiB: tc.mib})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var request struct {
+			Gate   struct{ Generation string }
+			Limits *struct {
+				CPUs      uint8
+				MemoryMiB uint32 `json:"memory_mib"`
+			}
+		}
+		if json.Unmarshal(command, &request) != nil || request.Gate.Generation != "attempt" ||
+			request.Limits == nil || request.Limits.CPUs != tc.wantCPU || request.Limits.MemoryMiB != tc.wantMiB {
+			t.Fatalf("invalid managed boot reservation: %s", command)
 		}
 	}
 }

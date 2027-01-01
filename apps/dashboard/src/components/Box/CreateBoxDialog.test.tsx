@@ -5,6 +5,7 @@
  */
 
 import { act, type ReactNode } from 'react'
+import { screen } from '@testing-library/dom'
 import { focusManager, keepPreviousData, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { queryKeys } from '@/hooks/queries/queryKeys'
 import { SelectedOrganizationProvider } from '@/providers/SelectedOrganizationProvider'
@@ -155,9 +156,6 @@ describe('CreateBoxDialog per-org resource cap', () => {
     const host = document.createElement('div')
     document.body.appendChild(host)
     await rerenderOpen(host)
-    // Reveal the CPU/Memory/Disk steppers: Size defaults to the "Shoebox" chip,
-    // and "Custom" is what exposes the raw fields. Scoped to the Size group —
-    // Lifecycle has its own identically-labelled "Custom" chip.
     const sizeGroup = document.querySelector('[aria-label="Size"]')
     const custom = sizeGroup
       ? [...sizeGroup.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
@@ -188,17 +186,42 @@ describe('CreateBoxDialog per-org resource cap', () => {
     await flush()
   }
 
-  function cpuInput() {
-    return document.querySelectorAll<HTMLInputElement>('input[aria-label="value"]')[0]
+  function resourceInputs() {
+    return screen.getAllByRole<HTMLInputElement>('textbox', { name: /^(CPU|Memory|Disk) / })
   }
+
+  function cpuInput() {
+    return screen.getByRole<HTMLInputElement>('textbox', { name: /^CPU / })
+  }
+
+  it('explains an invalid Box name at the field until corrected', async () => {
+    await rerenderOpen()
+    const name = nameInput()!
+    await act(async () => typeInto(name, '-worker'))
+    expect(button('Create Box').disabled).toBe(true)
+    const hint = document.getElementById(name.getAttribute('aria-describedby')!)
+    expect(hint?.textContent).toContain('Start with a letter or digit')
+    expect(screen.getByRole('textbox', { name: 'Name' })).toBe(name)
+    await act(async () => typeInto(name, 'worker-1'))
+    expect(document.body.textContent).not.toContain('Start with a letter or digit')
+    expect(button('Create Box').disabled).toBe(false)
+  })
+
+  it('identifies each custom resource and its adjustment buttons', async () => {
+    await renderOpen()
+    for (const resource of ['CPU', 'Memory', 'Disk']) {
+      expect(screen.getByRole('textbox', { name: new RegExp('^' + resource) })).toBeTruthy()
+      expect(screen.getByRole('button', { name: 'Increase ' + resource })).toBeTruthy()
+      expect(screen.getByRole('button', { name: 'Decrease ' + resource })).toBeTruthy()
+    }
+  })
 
   it('exposes sub-core sizes with complete estimates before opening Custom', async () => {
     await rerenderOpen()
-    const card = document.querySelector<HTMLButtonElement>('button[aria-label="Matchbox"]')
-    expect(card).not.toBeNull()
-    expect(card?.textContent).toContain('0.125')
-    expect(card?.textContent).toContain('$0.0117')
-    await act(async () => card!.click())
+    const card = screen.getByRole('button', { name: /^Matchbox .*0\.125 vCPU.*\$0\.0117/ })
+    expect(card.textContent).toContain('0.125')
+    expect(card.textContent).toContain('$0.0117')
+    await act(async () => card.click())
     await act(async () =>
       document.querySelector<HTMLButtonElement>('button[aria-label="Larger or custom box"]')!.click(),
     )
@@ -208,7 +231,7 @@ describe('CreateBoxDialog per-org resource cap', () => {
   it('steps fractional CPU through recommended sizes without rounding typed values', async () => {
     await renderOpen()
     await act(async () => typeInto(cpuInput(), '0.125'))
-    await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="increase"]')!.click())
+    await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="Increase CPU"]')!.click())
     expect(cpuInput().value).toBe('0.25')
     await act(async () => typeInto(cpuInput(), '0.126'))
     expect(cpuInput().value).toBe('0.126')
@@ -226,15 +249,15 @@ describe('CreateBoxDialog per-org resource cap', () => {
     state.org = makeOrg({ maxCpuPerBox: 1.75 })
     await renderOpen()
     await act(async () => typeInto(cpuInput(), '1.126'))
-    await act(async () => button('increase').click())
+    await act(async () => button('Increase CPU').click())
     expect(cpuInput().value).toBe('1.75')
-    expect(button('increase').disabled).toBe(true)
-    await act(async () => button('decrease').click())
+    expect(button('Increase CPU').disabled).toBe(true)
+    await act(async () => button('Decrease CPU').click())
     expect(cpuInput().value).toBe('1')
     await act(async () => typeInto(cpuInput(), '0.126'))
-    await act(async () => button('decrease').click())
+    await act(async () => button('Decrease CPU').click())
     expect(cpuInput().value).toBe('0.125')
-    expect(button('decrease').disabled).toBe(true)
+    expect(button('Decrease CPU').disabled).toBe(true)
   })
 
   it('clears the saved Custom draft when the dialog is reopened', async () => {
@@ -270,7 +293,7 @@ describe('CreateBoxDialog per-org resource cap', () => {
 
   it('accepts exact whole-MiB memory and rejects fractional MiB without a CPU error', async () => {
     await renderOpen()
-    const memory = document.querySelectorAll<HTMLInputElement>('input[aria-label="value"]')[1]
+    const memory = resourceInputs()[1]
     await act(async () => typeInto(memory, '0.2509765625'))
     expect(memory.getAttribute('aria-invalid')).toBe('false')
     expect(button('Create Box').disabled).toBe(false)
@@ -289,9 +312,7 @@ describe('CreateBoxDialog per-org resource cap', () => {
     state.config = {}
     await renderOpen()
     expect(document.body.textContent).toContain('No usage charges')
-    const resourceFields = [...document.querySelectorAll('input[aria-label="value"]')].map(
-      (input) => input.parentElement?.parentElement,
-    )
+    const resourceFields = [...resourceInputs()].map((input) => input.parentElement?.parentElement)
     expect(resourceFields).toHaveLength(3)
     for (const field of resourceFields) expect(field?.textContent).toContain('$0.00 / hr')
     expect([...document.querySelectorAll('button')].some((item) => item.textContent === 'Price breakdown')).toBe(false)
@@ -336,11 +357,11 @@ describe('CreateBoxDialog per-org resource cap', () => {
   it('exposes named image and lifecycle controls and focuses custom resources', async () => {
     await rerenderOpen()
     expect(button('Browse images').textContent).toContain('Browse images')
-    expect(document.querySelector('button[aria-label="Stop when idle"]')).toBeTruthy()
+    expect(button('Stop when idle')).toBeTruthy()
     expect(document.querySelector('button[aria-label="Wake on access"]')).toBeTruthy()
     await act(async () => button('Larger or custom box').click())
     expect(document.activeElement).toBe(cpuInput())
-    expect(document.querySelector('input[aria-label="value"]')).toBeTruthy()
+    expect(cpuInput()).toBeTruthy()
   })
 
   it.each([
@@ -351,7 +372,7 @@ describe('CreateBoxDialog per-org resource cap', () => {
     await rerenderOpen()
     await act(async () => button(String(label)).click())
     await act(async () => button('Larger or custom box').click())
-    const inputs = document.querySelectorAll<HTMLInputElement>('input[aria-label="value"]')
+    const inputs = resourceInputs()
     expect(Number(inputs[1].value)).toBe(memory)
     await act(async () => inputs[1].dispatchEvent(new FocusEvent('focusout', { bubbles: true })))
     await submit()
@@ -386,7 +407,7 @@ describe('CreateBoxDialog per-org resource cap', () => {
     // Org caps Disk at 3 GiB — tighter than the built-in DEFAULTS.disk = 10.
     state.org = makeOrg({ maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 3 })
     await renderOpen()
-    const inputs = document.querySelectorAll<HTMLInputElement>('input[aria-label="value"]')
+    const inputs = resourceInputs()
     // Disk (the third stepper) must open at 3, NOT the DEFAULTS.disk of 10.
     expect(inputs[2].value).toBe('3')
     // CPU / Memory defaults (1 each) are already under the caps — untouched.
@@ -436,14 +457,14 @@ describe('CreateBoxDialog per-org resource cap', () => {
     await rerenderOpen()
 
     expect(nameInput()?.value).toBe('kept-name')
-    expect(document.querySelectorAll<HTMLInputElement>('input[aria-label="value"]').length).toBe(3)
+    expect(resourceInputs().length).toBe(3)
     expect(cpuInput().value).toBe('2')
     expect(document.body.textContent).toMatch(/CPU\s*2\s*vCPU/)
   })
 
   it('caps each of the three resource fields independently against its own max', async () => {
     await renderOpen()
-    const inputs = document.querySelectorAll<HTMLInputElement>('input[aria-label="value"]')
+    const inputs = resourceInputs()
     expect(inputs.length).toBe(3)
 
     for (const input of Array.from(inputs)) {
@@ -463,18 +484,9 @@ describe('CreateBoxDialog per-org resource cap', () => {
     expect(note).toMatch(/Disk\s*10\s*GiB/)
   })
 
-  // Size presets replaced the old collapsed "Advanced Options" toggle — this
-  // pins that picking a named tier actually drives the three underlying values.
   it("applies a Size preset's cpu/memory/disk", async () => {
     await rerenderOpen()
-    const sizeGroup = document.querySelector('[aria-label="Size"]')
-    if (!sizeGroup) throw new Error('expected the Size group to be rendered')
-    const medium = [...sizeGroup.querySelectorAll<HTMLButtonElement>('button')].find(
-      (b) => b.getAttribute('aria-label') === 'Crate',
-    )
-    expect(medium).toBeTruthy()
-
-    await act(async () => medium?.dispatchEvent(new MouseEvent('click', { bubbles: true })))
+    await act(async () => button('Crate').click())
     await flush()
 
     expect(document.body.textContent).toMatch(/2 vCPU.*4 GiB.*10 GiB/)
@@ -486,13 +498,7 @@ describe('CreateBoxDialog per-org resource cap', () => {
   it('clamps a Size preset that exceeds the org cap and explains why immediately', async () => {
     state.org = makeOrg({ maxCpuPerBox: 2, maxMemoryPerBox: 8, maxDiskPerBox: 10 })
     await rerenderOpen()
-    const sizeGroup = document.querySelector('[aria-label="Size"]')
-    if (!sizeGroup) throw new Error('expected the Size group to be rendered')
-    const large = [...sizeGroup.querySelectorAll<HTMLButtonElement>('button')].find(
-      (b) => b.getAttribute('aria-label') === 'Cargo',
-    )
-
-    await act(async () => large?.dispatchEvent(new MouseEvent('click', { bubbles: true })))
+    await act(async () => button('Cargo').click())
     await flush()
 
     // Cargo asks for 4 vCPU; the org caps at 2 — clamped, not silently dropped.
@@ -509,7 +515,7 @@ describe('CreateBoxDialog per-org resource cap', () => {
     await flush()
     expect(document.body.textContent).toContain('support@boxlite.ai')
 
-    const decrease = document.querySelector<HTMLButtonElement>('button[aria-label="decrease"]')
+    const decrease = document.querySelector<HTMLButtonElement>('button[aria-label="Decrease CPU"]')
     await act(async () => decrease?.dispatchEvent(new MouseEvent('click', { bubbles: true })))
     await flush()
 
@@ -524,10 +530,9 @@ describe('CreateBoxDialog per-org resource cap', () => {
   // satisfies it. Selecting an item, in contrast, *is* a plain click
   // (@radix-ui/react-menu's Item).
   async function openDropdown(ariaLabel: string) {
-    const trigger = document.querySelector<HTMLButtonElement>(`button[aria-label="${ariaLabel}"]`)
-    expect(trigger).toBeTruthy()
+    const trigger = button(ariaLabel)
     await act(async () =>
-      trigger?.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 })),
+      trigger.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 })),
     )
     await flush()
   }
@@ -550,7 +555,7 @@ describe('CreateBoxDialog per-org resource cap', () => {
 
   it.each(['0.125', '0.126', '0.5', '1.001', '1.5'])('submits fractional CPU %s without rounding', async (value) => {
     await renderOpen()
-    const input = document.querySelector<HTMLInputElement>('input[aria-label="value"]')!
+    const input = cpuInput()
     await act(async () => typeInto(input, value))
     await act(async () => input.dispatchEvent(new FocusEvent('focusout', { bubbles: true })))
     await submit()
@@ -563,7 +568,7 @@ describe('CreateBoxDialog per-org resource cap', () => {
     'blocks invalid CPU text %s instead of submitting the saved CPU',
     async (value) => {
       await renderOpen()
-      const input = document.querySelector<HTMLInputElement>('input[aria-label="value"]')!
+      const input = cpuInput()
       await act(async () => typeInto(input, value))
       await act(async () => input.dispatchEvent(new FocusEvent('focusout', { bubbles: true })))
       expect(button('Create Box').disabled).toBe(true)
@@ -601,7 +606,7 @@ describe('CreateBoxDialog per-org resource cap', () => {
 
     it('submits the exact Custom maximum in MiB without a cap warning', async () => {
       await renderOpen()
-      const inputs = document.querySelectorAll<HTMLInputElement>('input[aria-label="value"]')
+      const inputs = resourceInputs()
       for (const [index, value] of ['16', '32', '100'].entries()) {
         await act(async () => typeInto(inputs[index], value))
         await act(async () => inputs[index].dispatchEvent(new FocusEvent('focusout', { bubbles: true })))
@@ -625,7 +630,7 @@ describe('CreateBoxDialog per-org resource cap', () => {
       'clamps resource %s to the returned organization limit and explains the cap',
       async (index, value, max, hint) => {
         await renderOpen()
-        const input = document.querySelectorAll<HTMLInputElement>('input[aria-label="value"]')[index]
+        const input = resourceInputs()[index]
         await act(async () => typeInto(input, value))
         await flush()
 
@@ -646,11 +651,9 @@ describe('CreateBoxDialog per-org resource cap', () => {
   })
 
   function button(label: string) {
-    const found = [...document.querySelectorAll<HTMLButtonElement>('button')].find(
-      (b) => b.getAttribute('aria-label') === label || b.textContent === label,
-    )
-    if (!found) throw new Error(`Missing button: ${label}`)
-    return found
+    return screen.getByRole('button', {
+      name: (name) => name === label || name.startsWith(`${label} `),
+    }) as HTMLButtonElement
   }
 
   function deferRefresh() {
@@ -681,7 +684,7 @@ describe('CreateBoxDialog per-org resource cap', () => {
   it('submits Custom inputs without applying stored defaults before limits arrive', async () => {
     deferRefresh()
     await renderOpen()
-    const inputs = document.querySelectorAll<HTMLInputElement>('input[aria-label="value"]')
+    const inputs = resourceInputs()
     expect([...inputs].every((input) => !input.matches(':disabled'))).toBe(true)
     for (const [index, value] of ['16', '32', '100'].entries()) {
       await act(async () => typeInto(inputs[index], value))
@@ -1000,7 +1003,7 @@ describe('CreateBoxDialog per-org resource cap', () => {
 
   it('defaults Stop when idle to Never with no auto-delete and wake enabled', async () => {
     await renderOpen()
-    expect(document.querySelector('button[aria-label="Stop when idle"]')?.textContent).toBe('Never')
+    expect(screen.getByRole('button', { name: 'Stop when idle Never' }).textContent).toBe('Never')
     await submit()
 
     expect(mutationMocks.createBox).toHaveBeenCalledWith(
@@ -1162,7 +1165,7 @@ describe('CreateBoxDialog per-org resource cap', () => {
     await act(async () => addMount?.dispatchEvent(new MouseEvent('click', { bubbles: true })))
     await flush()
 
-    await openDropdown('Volume')
+    await openDropdown('Select a volume')
     await selectMenuItem('subtitle-models')
 
     const name = nameInput()
@@ -1218,9 +1221,7 @@ describe('CreateBoxDialog per-org resource cap', () => {
     await act(async () => stopInput.dispatchEvent(new FocusEvent('focusout', { bubbles: true })))
     await flush()
 
-    const trigger = document.querySelector<HTMLButtonElement>('button[aria-label="Stop when idle"]')
-    expect(trigger).toBeTruthy()
-    expect(trigger?.textContent).toBe('45m')
+    expect(button('Stop when idle 45m').textContent).toBe('45m')
   })
 })
 
@@ -1282,6 +1283,7 @@ describe('CreateBoxDialog hourly price', () => {
     await flush()
     const breakdown = document.querySelector('[role="dialog"][aria-label="Price breakdown"]')!
     expect(breakdown).not.toBeNull()
+    expect(breakdown.getAttribute('tabindex')).toBe('0')
     expect(breakdown.closest('.form-dialog-body')).toBeNull()
     expect(document.querySelector('.form-dialog-body')?.contains(document.querySelector('.form-dialog-footer'))).toBe(
       false,

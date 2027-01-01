@@ -4,7 +4,13 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common'
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import Redis from 'ioredis'
 import { EventEmitter2 } from '@nestjs/event-emitter'
@@ -12,6 +18,7 @@ import { InjectRepository } from '@nestjs/typeorm'
 import { EntityManager, In, Not, Repository } from 'typeorm'
 import { OrganizationEvents } from '../constants/organization-events.constant'
 import { CreateOrganizationRoleDto } from '../dto/create-organization-role.dto'
+import { splitResourcePermissions } from '../dto/proxy-permissions.dto'
 import { UpdateOrganizationRoleDto } from '../dto/update-organization-role.dto'
 import { Organization } from '../entities/organization.entity'
 import { OrganizationRole } from '../entities/organization-role.entity'
@@ -68,7 +75,10 @@ export class OrganizationRoleService {
     role.organizationId = organizationId
     role.name = createOrganizationRoleDto.name
     role.description = createOrganizationRoleDto.description
-    role.permissions = createOrganizationRoleDto.permissions
+    role.permissions = rolePermissions(
+      createOrganizationRoleDto.permissions,
+      createOrganizationRoleDto.proxyPermissions,
+    )
     return this.organizationRoleRepository.save(role)
   }
 
@@ -120,7 +130,11 @@ export class OrganizationRoleService {
         throw new ForbiddenException('Global roles cannot be updated')
       }
 
-      const { name, description, permissions } = updateOrganizationRoleDto
+      const { name, description, proxyPermissions } = updateOrganizationRoleDto
+      const permissions = rolePermissions(
+        updateOrganizationRoleDto.permissions,
+        proxyPermissions ?? splitResourcePermissions(role.permissions).proxyPermissions,
+      )
       const removed = role.permissions.filter((permission) => !permissions.includes(permission))
       // `save()` reconciles a loaded `users` array against organization_role_assignment,
       // undoing every assignment change made since the read above; only scalar columns
@@ -250,4 +264,15 @@ export class OrganizationRoleService {
       if (attempt >= 2) throw new ConflictException('The role is being assigned; retry the delete')
     }
   }
+}
+
+function rolePermissions(
+  permissions: OrganizationResourcePermission[],
+  proxyPermissions: OrganizationResourcePermission[] = [],
+): OrganizationResourcePermission[] {
+  if (permissions.length === 0 && proxyPermissions.length === 0) {
+    throw new BadRequestException(['permissions should not be empty'])
+  }
+
+  return [...permissions, ...proxyPermissions]
 }

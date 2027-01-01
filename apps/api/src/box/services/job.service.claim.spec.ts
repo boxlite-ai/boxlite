@@ -294,7 +294,7 @@ describe('JobService.findJobsForRunner', () => {
     const runnerId = 'runner-1'
     await service.findJobsForRunner(runnerId)
     expect(repository.findAndCount).toHaveBeenLastCalledWith({
-      where: { runnerId, payload: expect.objectContaining({ type: 'raw' }) },
+      where: { runnerId, type: Not(In(['OUTBOUND_PROXY'])), payload: expect.objectContaining({ type: 'raw' }) },
       order: { createdAt: 'DESC' },
       skip: 0,
       take: 100,
@@ -307,7 +307,7 @@ describe('JobService.findJobsForRunner', () => {
         runnerId,
         status,
         directDispatching: false,
-        type: Not(In([JobType.RESIZE_BOX, JobType.MOUNT_VOLUME, JobType.UNMOUNT_VOLUME])),
+        type: Not(In([JobType.RESIZE_BOX, JobType.MOUNT_VOLUME, JobType.UNMOUNT_VOLUME, 'OUTBOUND_PROXY'])),
         payload: expect.objectContaining({ type: 'raw' }),
       },
       order: { createdAt: 'DESC' },
@@ -328,7 +328,7 @@ describe('JobService.findJobsForRunner', () => {
         runnerId,
         status,
         id: MoreThan(cursor),
-        type: Not(In([JobType.MOUNT_VOLUME, JobType.UNMOUNT_VOLUME])),
+        type: Not(In([JobType.MOUNT_VOLUME, JobType.UNMOUNT_VOLUME, 'OUTBOUND_PROXY'])),
         directDispatching: false,
         payload: expect.objectContaining({ type: 'raw' }),
       },
@@ -345,7 +345,12 @@ describe('JobService.findJobsForRunner', () => {
     await service.findJobsForRunner('runner-1', JobStatus.PENDING)
 
     expect(repository.findAndCount).toHaveBeenLastCalledWith({
-      where: { runnerId: 'runner-1', status: JobStatus.PENDING, payload: expect.objectContaining({ type: 'raw' }) },
+      where: {
+        runnerId: 'runner-1',
+        status: JobStatus.PENDING,
+        type: Not(In(['OUTBOUND_PROXY'])),
+        payload: expect.objectContaining({ type: 'raw' }),
+      },
       order: { createdAt: 'DESC' },
       skip: 0,
       take: 100,

@@ -13,7 +13,10 @@ package gateway
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -244,6 +247,10 @@ func (g *Server) proxyError(w http.ResponseWriter, r *http.Request, err error) {
 	// "Starting…" page instead of an error (contracts.md section 3).
 	if errors.Is(err, syscall.ECONNREFUSED) {
 		w.Header().Set("Retry-After", "3")
+		// An app can return the same 503. Only the gateway knows the forward secret.
+		mac := hmac.New(sha256.New, []byte(g.secrets.Load().forward))
+		mac.Write([]byte("port_closed"))
+		w.Header().Set("X-BoxLite-Port-Closed", hex.EncodeToString(mac.Sum(nil)))
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "service_unavailable", "message": "the service is not accepting connections yet"})
 		return
 	}
