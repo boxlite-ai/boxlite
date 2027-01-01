@@ -2404,6 +2404,12 @@ It uses `cloud_metrics_schema='1'` and the same occurrence UUID/time in PostHog 
 | Custom image | Successful create/start job with stored `imageIsOrgOwned=true`                                                          | Admission alone, failed jobs, curated images, unknown historical provenance |
 | Checkpoint   | Archive upload committed as ready (`archive_ready`), or an owned import receipt committed as completed (`box_restored`) | Create clicks, queued exports, failed or cancelled imports and replay       |
 
+PostHog gets one tunnel event per organization and UTC hour: the first one that passes the consent check. Other features still send every event.
+
+OTLP logs keep every tunnel event. Use PostHog for which organizations used tunnels and when. Use the logs for request counts and the split between `established_connection` and `successful_request`.
+
+Redis key `analytics:tunnel-use:<organization id>:<UTC hour>` marks the hour for 8 days, because an event may be up to 7 days late. A refused delivery deletes the key, so the next tunnel event tries again. If Redis cannot claim the key, nothing goes to PostHog.
+
 Feature attributes are `feature.name`, `feature.evidence` and `feature.source`.
 `correlation.id` identifies the CI Job for CI events and the Box for other features. Login, key, command, URL, repository and workflow names are omitted.
 Source evidence does not identify customer versus internal/probe traffic; use an authoritative organization cohort.

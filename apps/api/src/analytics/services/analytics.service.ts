@@ -23,6 +23,15 @@ import { subscribeBusinessEvents } from '../../common/utils/business-event.util'
 import { logSignupAttributionSkip, signupAttributionEvent } from '../signup-attribution-log'
 import { posthogUpstream } from '../posthog-upstream'
 
+// The Proxy reports every forwarded request and may be up to 7 days late, so a claim outlives that.
+const tunnelHourSeconds = 8 * 24 * 60 * 60
+
+/** The organization and UTC hour that share one PostHog tunnel event; undefined for any other event. */
+function tunnelHourKey(properties: Record<string, unknown> | undefined, occurredAt: Date): string | undefined {
+  if (properties?.['event.name'] !== 'cloud.feature.use' || properties['feature.name'] !== 'tunnel') return
+  return `analytics:tunnel-use:${properties['organization.id']}:${occurredAt.toISOString().slice(0, 13)}`
+}
+
 const groupIdentifyEvent = (group: Parameters<PostHog['groupIdentify']>[0]) => ({
   event: '$groupidentify',
   distinctId: group.distinctId || `$${group.groupType}_${group.groupKey}`,
@@ -113,6 +122,8 @@ export class AnalyticsService implements OnApplicationShutdown {
         subjects,
         consentSince ?? occurredAt,
         async () => {
+          const tunnelHour = tunnelHourKey(event.properties, occurredAt)
+          if (tunnelHour) return this.consent.deliverOnce(tunnelHour, tunnelHourSeconds, deliver)
           await (identified ? this.accountFacts.attach(distinctId, deliver) : deliver())
           // A member request proves the organization is committed. It also picks up renames.
           if (event.event === 'org.active') await this.identifyOrganizations(client, subjects.organizations)
