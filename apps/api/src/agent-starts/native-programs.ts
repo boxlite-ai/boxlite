@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0
 
 import type { Format } from '../agent-accounts/key-providers'
+import { PROGRAMS } from './agent-settings'
 import { INSTALL_PROGRAM, INSTALL_TMUX, programArgs, TERMINAL_AGENTS, type TerminalAgent } from './terminal-programs'
 
 export const NATIVE_AGENTS = ['claude', 'pi', 'muse'] as const
@@ -76,6 +77,7 @@ done`,
   muse: `mkdir -p "$dir/sessions" "$XDG_DATA_HOME/muse"
 ln -sfn "$dir/sessions" "$XDG_DATA_HOME/muse/sessions"`,
   gemini: '',
+  codex: '',
 }
 
 // Claude must start interactively so an edit can wait for approval in tmux.
@@ -97,6 +99,27 @@ const SAVED = {
 
 // tmux runs a fixed argv. Task text is data, never shell syntax or terminal keystrokes.
 function run({ agent, key }: Launch) {
+  // Cancelling Codex onboarding exits successfully. Keep the prompt until a session exists,
+  // in the same temporary home so a fresh boot cannot replay it after history disappears.
+  if (agent === 'codex')
+    return `export CODEX_HOME="$HOME/.codex"
+mkdir -p "$CODEX_HOME"
+dir=$CODEX_HOME
+if [ -f "$1/task" ]; then
+  mv "$1/task" "$dir/started"
+fi
+set -- "$2" --no-daemon
+for session in "$dir"/sessions/*/*/*/*.jsonl "$dir"/archived_sessions/*.jsonl; do
+  if [ -f "$session" ]; then
+    rm -f "$dir/started"
+    exec "$@" resume --last
+  fi
+done
+if [ -f "$dir/started" ]; then
+  ${firstTurn(agent)}
+fi
+exec "$@"
+`
   const lines = ['dir=$1', 'set -- "$2"']
   if (agent === 'claude') {
     lines.push('export DISABLE_AUTOUPDATER=1')
@@ -135,17 +158,24 @@ function run({ agent, key }: Launch) {
   return lines.join('\n')
 }
 
-export async function prepareNative(
-  input: Launch,
-  install: (script: string, args: string[]) => Promise<void>,
-): Promise<Record<string, string>> {
+type Install = (script: string, args: string[]) => Promise<void>
+
+async function prepareProgram(agent: Launch['agent'], install: Install) {
+  if (agent === 'codex') {
+    await install(INSTALL_TMUX, [])
+    return PROGRAMS.codex
+  }
+  const args = programArgs(agent)
+  await Promise.all([install(INSTALL_TMUX, []), install(INSTALL_PROGRAM, args)])
+  return agent === 'pi' ? `${args[0]}/pi` : args[0]
+}
+
+export async function prepareNative(input: Launch, install: Install): Promise<Record<string, string>> {
   const { agent, cwd, task, key } = input
   if (!/^\/workspace(?:\/(?!\.{1,2}$)[\w.-]{1,100})?$/.test(cwd) || task?.includes('\0'))
     throw new Error('Invalid workspace or task.')
   const files = settings(input)
-  const args = programArgs(agent)
-  await Promise.all([install(INSTALL_TMUX, []), install(INSTALL_PROGRAM, args)])
-  const program = agent === 'pi' ? `${args[0]}/pi` : args[0]
+  const program = await prepareProgram(agent, install)
   const home = key || agent === 'pi' ? '' : `${PERSONAL_HOME}\n${HISTORY[agent]}`
   return {
     ...files,

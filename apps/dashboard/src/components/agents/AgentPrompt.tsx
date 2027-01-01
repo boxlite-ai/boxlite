@@ -97,8 +97,9 @@ function choicesFor(agent: string, accounts: AgentAccount[]) {
   })
   const offered = known.filter((account) => account.status !== 'unavailable' || account.message)
   const rank = (account: AgentAccount) => {
+    if (account.status === 'in_box') return 2
     if (account.status !== 'connected') return account.status === 'unavailable' ? 0 : 1
-    return 2 + Number(account.scope !== 'organization') + 2 * Number(!!account.is_default)
+    return 3 + Number(account.scope !== 'organization') + 2 * Number(!!account.is_default)
   }
   return (offered.length ? offered : known).sort((a, b) => rank(b) - rank(a))
 }
@@ -259,7 +260,9 @@ export function AgentPrompt() {
       >
         {inBox && (
           <p className="p-1.5 text-meta text-muted-foreground">
-            {name} opens in its own terminal. Sign in there. Stopping the Box clears your sign-in and keeps your files.
+            {agent === 'codex'
+              ? 'In the terminal, choose “Sign in with Device Code”. Stopping the Box clears your sign-in and chat history but keeps your files.'
+              : `${name} opens in its own terminal. Sign in there. Stopping the Box clears your sign-in and keeps your files.`}
             {agent === 'gemini' && ' Choose a personal or Google Cloud account in Antigravity.'}
           </p>
         )}

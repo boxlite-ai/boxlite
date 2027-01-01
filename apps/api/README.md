@@ -375,7 +375,7 @@ No response or log contains a credential. For example, Ana's list shows `"status
 | `AGENT_ACCOUNT_ENCRYPTION_KEYS` | Comma-separated keys, each the base64 of 32 random bytes. The first encrypts, and all of them decrypt. Without one no account is available |
 | `OPENAI_SIGN_IN_REDIRECT_URI` | This API's `/api/agent-accounts/chatgpt/callback`. Without it only API keys are available |
 | `OPENAI_SIGN_IN_CLIENT_ID` | The client ID OpenAI approved. Needed unless the redirect address is `http://127.0.0.1` with a port, such as `:3000` |
-| `AGENT_ACCOUNT_TYPES` | Comma-separated types to offer besides `chatgpt` and `openai`, such as `openrouter,grok`. The rest show "Not available yet" |
+| `AGENT_ACCOUNT_TYPES` | Comma-separated types to offer besides `chatgpt` and `openai`, such as `openrouter,grok`. Disabled types show "Not available yet" except `codex-cli`, which stays hidden |
 | `AGENT_ACCOUNT_PAIRS` | Extra [agent and provider combinations](#agent-rollout), disabled by default |
 | `OPENAI_API_URL` | Where OpenAI keys are used, by default `https://api.openai.com/v1`. A ChatGPT token always goes to OpenAI |
 
@@ -695,7 +695,7 @@ Open it to approve edits and check the result of the task.
 ### Agents with their own sign-in
 
 `POST /v1/{org}/agent-starts/terminal` takes `{"agent":"claude","repository":"octocat/Hello-World","task":"Explain the build"}`.
-The repository and task are optional. You can also sign in through `gemini` or `muse`.
+The repository and task are optional. You can also sign in through `gemini`, `muse` or `codex`.
 
 ```text
 Ana opens Claude Code -> Box + tmux + Claude Code -> Ana signs in inside the terminal
@@ -711,9 +711,9 @@ BoxLite never sees the sign-in. These rules keep it with the one person it belon
 - **Joining:** accepting an invitation first stops every running marked Box and answers `409` until they have stopped. The invitation stays open. A Box that is being recovered meanwhile is stopped again.
 - **Waking:** `auto_resume` is off, so only the person wakes the Box.
 - **Idle stop:** the Box stops 8 hours after its last terminal closes. An open terminal counts as activity.
-- Before reverting personal Box protection, remove `claude`, `google` and `muse-plan` from `AGENT_ACCOUNT_TYPES` on every replica. Have owners save their work and delete each Box listed by `SELECT box_id FROM agent_terminal`. The migration refuses rollback until they are deleted.
+- Before reverting personal Box protection, remove `claude`, `google`, `muse-plan` and `codex-cli` from `AGENT_ACCOUNT_TYPES` on every replica. Have owners save their work and delete each Box listed by `SELECT box_id FROM agent_terminal`. The migration refuses rollback until they are deleted.
 
-The [terminal installer](src/agent-starts/terminal-programs.ts) pins each program's version, address and checksum. The Box refuses a mismatch.
+The [terminal installer](src/agent-starts/terminal-programs.ts) pins the version, address and checksum of each program it downloads. The Box refuses a mismatch.
 To update Claude Code, verify the extracted executable against the checksums in the release manifest.
 
 Before adding `claude` to `AGENT_ACCOUNT_TYPES`:
@@ -723,6 +723,22 @@ Before adding `claude` to `AGENT_ACCOUNT_TYPES`:
 
 Before enabling Google or Muse sign-in, verify where the pinned version stores credentials.
 Stop and wake the Box. Check that files survive and that the program asks for a fresh sign-in.
+
+#### Codex CLI
+
+The optional `codex-cli` account lets a sole member open the [Runner's pinned program](../infra/mdeploy/runner-codex/codex.json).
+The terminal request uses `{"agent":"codex"}`. Managed chat has separate account settings.
+
+The CLI handles sign-in in the terminal without a model relay key.
+The CLI home holds the login, session history and pending first prompt in memory.
+
+- If setup closes before the CLI saves a conversation, reopening the terminal retries the prompt.
+- After a session is saved, reopening resumes it.
+- Stopping the Box clears the CLI home and preserves workspace files.
+
+Before adding `codex-cli` to `AGENT_ACCOUNT_TYPES`, confirm provider requirements for your deployment.
+[OpenAI restricts hosted app-server authentication](https://learn.chatgpt.com/docs/app-server#auth-endpoints).
+Verify the mounted CLI in a private Box, including sign-in, reconnect and a fresh login after stop and wake.
 
 ## Box lookup cache and exec admission snapshots
 

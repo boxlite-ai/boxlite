@@ -372,10 +372,12 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
   })
 
   it.each([
+    ['codex', 'codex-cli'],
     ['gemini', 'google'],
     ['muse', 'muse-plan'],
   ] as const)('prepares %s for an in-Box sign-in with the requested repository', async (agent, type) => {
     await expect(service.open(ana, agent)).rejects.toMatchObject({ status: 503 })
+    expect(calls).toHaveLength(0)
     types = [type]
     const { id } = await service.open(ana, agent, task)
     expect(await ended(id)).toMatchObject({ task: task.task, agent_id: 'terminal', phase: 'done' })
@@ -384,6 +386,38 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
     expect(issueKey).not.toHaveBeenCalled()
     await db.query('INSERT INTO organization_user VALUES ($1,$2)', [org, 'ben'])
     await expect(service.open(ana, agent, task)).rejects.toMatchObject({ status: 409 })
+    expect(made).toBe(1)
+  })
+
+  it('opens the mounted Codex CLI in a personal terminal without a relay key or managed chat', async () => {
+    types = ['codex-cli']
+    const { id } = await service.open(ana, 'codex')
+    expect(await ended(id)).toMatchObject({ phase: 'done', agent: 'codex', agent_id: 'terminal' })
+    expect(calls[0].body).toMatchObject({ auto_stop: 8 * 60 * 60, auto_resume: false })
+    expect(calls[1].body.args).toEqual(expect.arrayContaining(['test -x "$1"', '/opt/boxlite/agents/codex/bin/codex']))
+    expect(scriptOf(calls[2])).toContain('tmux')
+    expect(calls.some(({ path }) => path.includes('/agents'))).toBe(false)
+    expect(issueKey).not.toHaveBeenCalled()
+    expect(named.issue).not.toHaveBeenCalled()
+    expect((await new AgentIndex(db).list(org, 'ana')).items).toMatchObject([
+      { box_id: 'box-1', agent_id: 'terminal', provider: 'codex', account: null },
+    ])
+  })
+
+  it('cleans up a personal Box if the Runner did not mount Codex', async () => {
+    types = ['codex-cli']
+    on = async (call) =>
+      scriptOf(call).includes('/opt/boxlite/agents/codex/bin/codex')
+        ? { status: 200, json: { exit_code: 1 } }
+        : undefined
+    const { id } = await service.open(ana, 'codex')
+    expect(await ended(id)).toMatchObject({
+      phase: 'install',
+      error: 'This Box did not get the agent program. Try again later.',
+    })
+    expect(calls).toHaveLength(2)
+    await service.cleanUp()
+    expect(await boxes()).toBe(0)
   })
 
   it('does not start Codex on an account it cannot use', async () => {
@@ -629,8 +663,8 @@ describe('which program a person can open', () => {
   const check = (agent: unknown) =>
     new ValidationPipe({ transform: true }).transform({ agent }, { type: 'body', metatype: OpenTerminalInput })
   it('takes only personal terminal programs', async () => {
-    for (const agent of ['claude', 'gemini', 'muse']) await expect(check(agent)).resolves.toEqual({ agent })
-    for (const agent of ['codex', 'pi', 'grok-build', 'constructor', undefined])
+    for (const agent of ['claude', 'codex', 'gemini', 'muse']) await expect(check(agent)).resolves.toEqual({ agent })
+    for (const agent of ['codex-cli', 'pi', 'grok-build', 'constructor', undefined])
       await expect(check(agent)).rejects.toMatchObject({ status: 400 })
   })
 })
@@ -657,6 +691,7 @@ describe('what a start accepts', () => {
     { fallback_ids: Array.from({ length: 5 }, () => randomUUID()) },
     { agent: 'constructor' },
     { account: 'copilot' },
+    { account: 'codex-cli' },
     { model: 1 },
     { repository: 'a' },
     { repository: 'a/..' },

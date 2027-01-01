@@ -129,8 +129,9 @@ export class AgentAccountsService {
         }
       }),
     )
+    const types = this.config.get('agentAccounts.types')
     const plans = IN_THE_BOX.map((provider): AgentAccount => {
-      const offered = this.config.get('agentAccounts.types')?.includes(provider)
+      const offered = types?.includes(provider)
       if (shared && offered)
         return {
           provider,
@@ -141,6 +142,8 @@ export class AgentAccountsService {
         }
       return { provider, status: offered ? 'in_box' : 'unavailable', models: {} }
     })
+    // ChatGPT already has a separate account entry. Only show the CLI when it can open.
+    if (!shared && types?.includes('codex-cli')) plans.push({ provider: 'codex-cli', status: 'in_box', models: {} })
     return [
       ...accounts,
       ...plans,
