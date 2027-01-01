@@ -31,6 +31,7 @@ On phones the shell fills the workspace. **Close terminal** ends the session and
 | Clear the selection | Close details, press Escape outside the terminal or select the same row again |
 | Open the full page | Choose **Open full page** or follow the selected Box name for [startup settings](#box-startup-settings), lifecycle, activity, SSH, network settings, [attached secrets](#attached-secrets) and mounted volumes |
 | Work in a running Box | Choose **Terminal** in the action bar or use the shortcut in the list |
+| Use Mac Codex in dev | Select a running Box and choose [**Codex on Mac**](#codex-on-mac-in-dev) beside Terminal |
 | Resume work | Choose **Start** or **Recover** when available |
 | Stop, checkpoint or delete a Box | Open its actions menu |
 | Get setup help | Choose **Quickstart** beside the Boxes heading or in the profile menu |
@@ -2723,6 +2724,28 @@ Provider icons come from @lobehub/icons-static-svg 1.107.0 under the
 [MIT license](public/providers/LICENSE.txt) and Simple Icons 16.41.0 under
 [CC0](src/assets/templates/SIMPLE-ICONS-LICENSE.txt). Slack and Twilio use
 Simple Icons 11.15.0 under the same CC0 license.
+
+## Codex on Mac in dev
+
+On the [dev dashboard](https://dev.boxlite.ai/dashboard/agents), **Codex on Mac** opens an editable
+[local Codex draft](https://learn.chatgpt.com/docs/reference/commands?surface=app).
+The action requires the Agents preview and permission to write Boxes.
+
+1. Sign in to Codex on your Mac with ChatGPT. Connect the BoxLite CLI once with
+   `boxlite --context dev auth login --url https://api.dev.boxlite.ai` if needed.
+2. Choose **Codex on Mac** in **Agents** for all running Boxes, across pages and filters.
+   For one running Box, choose it in **Boxes** and use the same action beside **Terminal**.
+3. Choose **Open in Codex**. If the browser cannot launch the app, choose **Copy draft** and paste it into a local Codex chat.
+4. Replace the first line with your task or send the example to run `uname -sm` inside each target.
+   Results and follow-up requests stay in the Mac chat. Keep your Mac online while Codex works.
+
+The draft asks Codex to verify the dev server and organization with `boxlite --context dev auth whoami`.
+If they differ, select the matching organization before continuing. The BoxLite API enforces access on each operation.
+
+The draft asks Codex to skip inactive Boxes, but [exec](../../src/cli/README.md#boxlite-exec) can wake a Box that stops after the check.
+
+ChatGPT credentials stay with Codex. The dashboard passes instructions and identifiers to the app.
+This action creates no hosted agent and changes no Box permissions.
 
 ## Agents preview
 

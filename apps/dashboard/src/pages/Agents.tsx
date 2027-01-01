@@ -1,6 +1,7 @@
 // Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
 import { generatePath, Link } from 'react-router-dom'
 import { AgentPrompt } from '@/components/agents/AgentPrompt'
+import { MacCodex } from '@/components/agents/MacCodex'
 import { ago, harness, problem, STATUS, STATUS_ORDER } from '@/components/agents/catalog'
 import { badgeVariants } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -93,6 +94,7 @@ export default function Agents() {
     <main className="agent-page">
       <header className="resource-page-header">
         <h1 className="resource-title">Agents</h1>
+        <MacCodex target="running" />
         <Button asChild variant="outline" size="sm">
           <Link to={RoutePath.AGENT_ACCOUNTS}>
             <KeyRound aria-hidden />

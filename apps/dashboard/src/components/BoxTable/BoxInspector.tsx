@@ -20,6 +20,7 @@ import {
   X,
 } from '@/components/ui/icon'
 import { BoxStatusIndicator } from '@/components/boxes/box-presentation'
+import { MacCodex } from '@/components/agents/MacCodex'
 import { BoxResourceIcon } from '@/components/ResourceStateIcon'
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
@@ -166,6 +167,7 @@ export function BoxInspector({
               {terminalOpen ? 'Close terminal' : 'Terminal'}
             </button>
           )}
+          {write && isStoppable(box) && !operationBusy && <MacCodex target={{ boxId: box.id, locked: isPageLocked }} />}
           {write && isStoppable(box) && (
             <button type="button" disabled={busy} onClick={() => handleStop(box.id)}>
               <Square />
