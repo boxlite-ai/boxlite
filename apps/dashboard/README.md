@@ -2373,6 +2373,10 @@ On touchscreens, the buttons have 44px targets. At narrow widths the display con
 
 The eraser clears the display and scrollback while keeping the current line and shell. The down arrow returns to the latest output.
 
+On a phone, drag down to read earlier output or up to return to the prompt.
+Scrolling and pinch zoom work with the keyboard open or closed.
+Programs that use a separate screen or handle mouse input keep control of their own scrolling.
+
 On a phone, tap the prompt or the keyboard icon after the terminal connects.
 If you tapped while connecting, tap again once connected. Tap the keyboard icon to dismiss the keyboard.
 
