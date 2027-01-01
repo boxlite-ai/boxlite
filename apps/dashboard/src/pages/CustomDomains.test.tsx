@@ -5,6 +5,8 @@ import { createRoot, type Root } from 'react-dom/client'
 import { QueryClient, QueryClientProvider, QueryObserver, focusManager } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MemoryRouter } from 'react-router-dom'
+import axios from 'axios'
+import { ApiClient } from '@/api/apiClient'
 import CustomDomains from './CustomDomains'
 import { queryKeys } from '@/hooks/queries/queryKeys'
 import type { CustomDomain, CustomDomainList, HeldDomain } from '@/api/domain-types'
@@ -1066,6 +1068,64 @@ describe('Custom domains setup', () => {
     expect(button('Retry').disabled).toBe(true)
     await act(async () => button('Retry').click())
     expect(api.advanceCustomDomain).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['createCustomDomain', 'Add custom domain', 'Get DNS configuration'],
+    ['prepareCustomDomain', 'Manage app.example.com', 'Get DNS configuration'],
+    ['verifyCustomDomain', 'Manage app.example.com', 'Configured, verify'],
+    ['advanceCustomDomain', 'Manage app.example.com', 'Retry'],
+    ['deleteCustomDomain', 'Delete app.example.com', 'Confirm deletion'],
+  ] as const)('checks status without replaying an unconfirmed %s', async (method, open, submit) => {
+    const draft = { ...domain, confirmed: false, ready: false }
+    const data = { ...draft, phase: 'invalid', errorCode: 'provider_unavailable', dnsRecords: [] }
+    const adapter = axios.defaults.adapter
+    axios.defaults.adapter = async (config) => ({ config, status: 200, statusText: 'OK', headers: {}, data })
+    try {
+      const service = new ApiClient({ apiUrl: '/api' } as never, 'token')
+      api[method].mockImplementation(service[method].bind(service))
+    } finally {
+      axios.defaults.adapter = adapter
+    }
+    if (method === 'createCustomDomain') response.domains = []
+    if (method === 'prepareCustomDomain') response.domains = [{ ...draft, dnsRecords: [] }]
+    if (method === 'verifyCustomDomain') response.domains = [draft]
+    if (method === 'advanceCustomDomain') {
+      response.domains = [
+        { ...domain, ready: false, phase: 'provisioning', errorCode: 'certificate_provisioning_failed' },
+      ]
+    }
+    await render()
+    await click(open)
+    if (method === 'createCustomDomain') input('Custom hostname', domain.hostname)
+    await click(submit)
+    expect(api[method]).toHaveBeenCalledTimes(1)
+    expect(button(submit)?.disabled ?? true).toBe(true)
+    expect(button('Check status')).toBeDefined()
+    api.listCustomDomains.mockClear().mockRejectedValueOnce(new Error('Offline'))
+    await click('Check status')
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('Could not check')
+    await act(async () => document.querySelector('form')?.requestSubmit())
+    response.domains = method === 'deleteCustomDomain' ? [] : [domain]
+    await click('Check status')
+    expect(api.listCustomDomains).toHaveBeenCalledTimes(2)
+    expect(api[method]).toHaveBeenCalledTimes(1)
+    expect(button('Check status')).toBeUndefined()
+    if (method === 'deleteCustomDomain') expect(button('Manage app.example.com')).toBeUndefined()
+    else expect(document.querySelector('[role="dialog"]')?.textContent).toContain('HTTPS is ready')
+  })
+
+  it('removes a confirmed deletion when refresh fails and retries only the domain read', async () => {
+    await render()
+    api.listCustomDomains.mockRejectedValueOnce(new Error('offline'))
+    await click('Delete app.example.com')
+    await click('Confirm deletion')
+    expect(button('Delete app.example.com')).toBeUndefined()
+    response = { ...response, domains: [], used: 0, remaining: 10 }
+    await click('Retry')
+    expect(api.listCustomDomains).toHaveBeenCalledTimes(3)
+    expect(api.deleteCustomDomain).toHaveBeenCalledTimes(1)
+    expect(document.body.textContent).toContain('0 / 10 custom domains')
   })
 
   it('confirms deletion of the selected row next to Copy without opening setup', async () => {

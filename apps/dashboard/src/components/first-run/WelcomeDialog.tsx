@@ -82,10 +82,11 @@ export function WelcomeDialog() {
     (submitting || !(userId && organizationId && readPaymentWarning({ userId, organizationId })))
 
   const close = () => {
+    startCheckout()
     // Closing lasts until the next page load; the card prompt returns while no card is bound.
     setClosed(true)
     if (!firstVisit) return
-    if (!useCase || useCaseSaved.current) {
+    if (!useCase || useCaseSaved.current || saveUseCase.isError) {
       complete()
       return
     }
@@ -99,37 +100,37 @@ export function WelcomeDialog() {
         },
       })
   }
-  /** Saves a chosen use case, then closes; a failed save keeps the dialog open with its error. */
-  const finish = async (next?: () => void) => {
-    if (firstVisit && useCase) {
+  const withSavedAnswer = async (proceed: (isCurrent: () => boolean) => void) => {
+    const isCurrent = startCheckout()
+    if (firstVisit && useCase && !useCaseSaved.current) {
       try {
         await saveUseCase.mutateAsync(useCase)
-        useCaseSaved.current = true
       } catch {
         return
       }
+      if (!isCurrent()) {
+        // The answer belongs to the original owner, even when checkout was dismissed.
+        complete()
+        return
+      }
+      useCaseSaved.current = true
     }
-    close()
-    next?.()
+    proceed(isCurrent)
   }
+
+  const finish = (next?: () => void) =>
+    withSavedAnswer(() => {
+      close()
+      next?.()
+    })
 
   /**
    * Same request as the plan confirmation: Commerce answers with Stripe's card setup, and Billing
    * finishes the subscription when Stripe returns there. The terms line above the button is the
    * disclosure Stripe's card-setup page does not show.
    */
-  const startTrial = async (planId: string) => {
+  const startTrial = async (planId: string, isCurrent: () => boolean) => {
     if (!organizationId || !userId || !isOwner) return
-    const isCurrent = startCheckout()
-    if (firstVisit && useCase && !useCaseSaved.current) {
-      try {
-        await saveUseCase.mutateAsync(useCase)
-        if (!isCurrent()) return
-        useCaseSaved.current = true
-      } catch {
-        return
-      }
-    }
     setSubmission('submitting')
     // Billing resumes any earlier plan choice still stored; this trial supersedes it.
     clearPendingPlanUpgrade()
@@ -170,7 +171,7 @@ export function WelcomeDialog() {
     : trial
       ? {
           label: 'Start free trial',
-          run: () => void startTrial(trial.plan.id),
+          run: () => void withSavedAnswer((isCurrent) => void startTrial(trial.plan.id, isCurrent)),
         }
       : { label: 'Add payment method', run: () => void finish(() => void connectCard()) }
   const sameDuration = trials.every((option) => option.duration === trials[0]?.duration)
@@ -306,14 +307,18 @@ export function WelcomeDialog() {
               )}
             </ol>
           )}
-          {saveUseCase.isError && (
-            <p role="alert" className="border-t border-border px-6 py-3 text-meta text-destructive">
-              Could not save your answer. Try again, or close to skip.
-            </p>
-          )}
         </div>
         <DialogFooter className="shrink-0 flex-col items-stretch gap-3 border-t border-border bg-card/60 px-6 py-4 sm:items-center sm:justify-between">
           <div className="space-y-2">
+            {saveUseCase.isError && (
+              <p role="alert" className="text-meta text-foreground">
+                Could not save your answer. Try again or{' '}
+                <button type="button" className="min-h-6 underline" onClick={close}>
+                  skip
+                </button>
+                .
+              </p>
+            )}
             {firstVisit && (
               <p className="text-meta leading-relaxed text-muted-foreground">
                 By continuing, you agree to the{' '}

@@ -370,3 +370,49 @@ it('checks that the wallet still needs a card before starting a Welcome purchase
   expect(state.upgrade).not.toHaveBeenCalled()
   expect(state.remember).not.toHaveBeenCalled()
 })
+
+it('billing recovery abandons a trial dismissed during the wallet check', async () => {
+  billingWithoutCard()
+  state.offers = [{ name: 'Starter', eligible: true, durationSeconds: 259_200 }]
+  let finish!: () => void
+  state.refetch.mockReturnValue(new Promise((resolve) => (finish = () => resolve({ data: state.wallet }))))
+  await mount()
+  await click('Start free trial')
+  await clickOutside()
+  expect(dialog()).toBeNull()
+  await act(async () => finish())
+  expect(state.upgrade).not.toHaveBeenCalled()
+})
+
+it('billing recovery dismisses a failed Welcome save without repeating it', async () => {
+  state.save.mockRejectedValue(new Error('Unavailable'))
+  await mount()
+  await click('Coding agent')
+  await click('Get started')
+  await clickOutside()
+  expect(state.save).toHaveBeenCalledOnce()
+  expect(dialog()).toBeNull()
+})
+
+it.each(['Add payment method', 'Start free trial'])(
+  'records a dismissed Welcome save without continuing to %s',
+  async (action) => {
+    billingWithoutCard()
+    if (action === 'Start free trial') {
+      state.offers = [{ name: 'Starter', eligible: true, durationSeconds: 259_200 }]
+    }
+    let finish!: () => void
+    state.save.mockReturnValue(new Promise<void>((resolve) => (finish = resolve)))
+    await mount()
+    await click('Coding agent')
+    await click(action)
+    await clickOutside()
+    expect(dialog()).toBeNull()
+    expect(localStorage.getItem('boxlite:welcome:user:org')).toBeNull()
+    await act(async () => finish())
+    expect(state.save).toHaveBeenCalledOnce()
+    expect(state.connectCard).not.toHaveBeenCalled()
+    expect(state.upgrade).not.toHaveBeenCalled()
+    expect(localStorage.getItem('boxlite:welcome:user:org')).not.toBeNull()
+  },
+)

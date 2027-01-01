@@ -1,17 +1,28 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { Button } from '@/components/ui/button'
 import { DEFAULT_PAGE_SIZE } from '@/constants/Pagination'
-import { useOwnerInvoicesQuery, useOwnerPlanQuery, useOwnerWalletQuery } from '@/hooks/queries/billingQueries'
-import { clearPaymentWarning, type PaymentWarning } from '@/lib/plan-payment'
+import {
+  useBillingWritePending,
+  useOwnerInvoicesQuery,
+  useOwnerPlanQuery,
+  useOwnerWalletQuery,
+} from '@/hooks/queries/billingQueries'
+import { clearPaymentWarning, readPaymentWarning, type PaymentWarning } from '@/lib/plan-payment'
 import { useEffect, useState } from 'react'
 
 function HistoryAcknowledgement({ onReview }: { onReview: () => void }) {
   const invoices = useOwnerInvoicesQuery(1, DEFAULT_PAGE_SIZE)
+  const { refetch } = invoices
+  useEffect(() => {
+    void refetch()
+  }, [refetch])
   return (
     <Button
       size="sm"
       variant="outline"
-      disabled={!invoices.isSuccess || invoices.isPlaceholderData || invoices.isFetching}
+      disabled={
+        !invoices.isFetchedAfterMount || !invoices.isSuccess || invoices.isPlaceholderData || invoices.isFetching
+      }
       onClick={onReview}
     >
       I reviewed billing history
@@ -35,7 +46,9 @@ export function PaymentReview({
   const { refetch: refreshPlan } = plan
   const { refetch: refreshWallet } = wallet
   const { userId, organizationId, planId, attempt } = warning
+  const pending = useBillingWritePending('plan', organizationId)
   useEffect(() => {
+    if (pending) return
     let active = true
     void Promise.all([refreshPlan(), refreshWallet()]).then(([current, balance]) => {
       if (!active || !current.isSuccess || !balance.isSuccess || current.isPlaceholderData || balance.isPlaceholderData)
@@ -52,20 +65,23 @@ export function PaymentReview({
     return () => {
       active = false
     }
-  }, [refreshPlan, refreshWallet, userId, organizationId, planId, attempt])
-  if (cleared) return null
+  }, [refreshPlan, refreshWallet, userId, organizationId, planId, attempt, pending])
+  const current = readPaymentWarning(warning)
+  if (cleared || current?.attempt !== attempt) return null
   return (
     <div role="alert" className="mt-4 flex flex-wrap items-center gap-3 border border-border p-4 text-body">
       <div className="flex-1 min-w-0">
-        <h2 className="font-semibold">Payment unconfirmed</h2>
-        {warning.status === 409
-          ? 'Check the existing invoice in Billing history before changing plans.'
-          : 'Check the payment status in Billing history before changing plans.'}
+        <h2 className="font-semibold">{pending ? 'Payment in progress' : 'Payment unconfirmed'}</h2>
+        {pending
+          ? 'Wait for the payment request to finish before reviewing the result.'
+          : current.status === 409
+            ? 'Check the existing invoice in Billing history before changing plans.'
+            : 'Check the payment status in Billing history before changing plans.'}
       </div>
-      {showHistory && wallet.isSuccess && !wallet.isPlaceholderData ? (
+      {showHistory && !pending && wallet.isSuccess && !wallet.isPlaceholderData ? (
         <HistoryAcknowledgement onReview={() => setCleared(clearPaymentWarning(warning))} />
       ) : (
-        <Button size="sm" variant="outline" onClick={onHistory}>
+        <Button size="sm" variant="outline" disabled={showHistory} onClick={onHistory}>
           Review billing history
         </Button>
       )}

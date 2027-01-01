@@ -42,7 +42,15 @@ import {
 import axios, { AxiosError, AxiosInstance, type AxiosRequestConfig } from 'axios'
 import { BoxliteError, isInsufficientBalance } from './errors'
 import { couponClaimReceipt, CouponClaimUnconfirmedError, type CouponClaimReceipt } from './coupon-claim'
-import type { DomainList, HeldDomain, CustomDomain, CustomDomainList } from './domain-types'
+import {
+  customDomainList,
+  readCustomDomainUpdate,
+  UnconfirmedDomainUpdate,
+  type DomainList,
+  type HeldDomain,
+  type CustomDomain,
+  type CustomDomainList,
+} from './domain-types'
 import { boxSecretBindings, type SecretPage, type SecretSpec } from './secret-types'
 import type { Checkpoint, CheckpointPage } from './checkpoint-types'
 import { readTunnelDescriptor, tunnelOperationError, TunnelRequestError, type TunnelDescriptor } from './tunnel'
@@ -633,50 +641,46 @@ export class ApiClient {
   }
 
   public async listCustomDomains(org: string): Promise<CustomDomainList> {
-    return (await this.http.get(`/organizations/${encodeURIComponent(org)}/custom-domains`, this.v1Config())).data
+    const response = await this.http.get(`/organizations/${encodeURIComponent(org)}/custom-domains`, this.v1Config())
+    return customDomainList.parse(response.data)
   }
 
   public async createCustomDomain(org: string, hostname: string): Promise<CustomDomain> {
-    return (
-      await this.http.post(`/organizations/${encodeURIComponent(org)}/custom-domains`, { hostname }, this.v1Config())
-    ).data
+    const response = await this.http.post(
+      `/organizations/${encodeURIComponent(org)}/custom-domains`,
+      { hostname },
+      this.v1Config(),
+    )
+    return readCustomDomainUpdate(response.data)
   }
 
   public async verifyCustomDomain(org: string, id: string): Promise<CustomDomain> {
-    return (
-      await this.http.post(
-        `/organizations/${encodeURIComponent(org)}/custom-domains/${encodeURIComponent(id)}/verify`,
-        {},
-        this.v1Config(),
-      )
-    ).data
+    return this.updateCustomDomain(org, id, 'verify')
   }
 
   public async prepareCustomDomain(org: string, id: string): Promise<CustomDomain> {
-    return (
-      await this.http.post(
-        `/organizations/${encodeURIComponent(org)}/custom-domains/${encodeURIComponent(id)}/prepare`,
-        {},
-        this.v1Config(),
-      )
-    ).data
+    return this.updateCustomDomain(org, id, 'prepare')
   }
 
   public async advanceCustomDomain(org: string, id: string): Promise<CustomDomain> {
-    return (
-      await this.http.post(
-        `/organizations/${encodeURIComponent(org)}/custom-domains/${encodeURIComponent(id)}/advance`,
-        {},
-        this.v1Config(),
-      )
-    ).data
+    return this.updateCustomDomain(org, id, 'advance')
+  }
+
+  private async updateCustomDomain(org: string, id: string, action: 'verify' | 'prepare' | 'advance') {
+    const response = await this.http.post(
+      `/organizations/${encodeURIComponent(org)}/custom-domains/${encodeURIComponent(id)}/${action}`,
+      {},
+      this.v1Config(),
+    )
+    return readCustomDomainUpdate(response.data)
   }
 
   public async deleteCustomDomain(org: string, id: string): Promise<void> {
-    await this.http.delete(
+    const response = await this.http.delete(
       `/organizations/${encodeURIComponent(org)}/custom-domains/${encodeURIComponent(id)}`,
       this.v1Config(),
     )
+    if (response.status !== 204) throw new UnconfirmedDomainUpdate('Custom domain deletion was not confirmed.')
   }
 
   public async bindDomain(org: string, hostname: string, box: string, port: number): Promise<HeldDomain> {

@@ -11,7 +11,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { cn } from '@/lib/utils'
 import { format, subDays, subHours, subMinutes } from 'date-fns'
 import { CalendarIcon } from '@/components/ui/icon'
-import { forwardRef, useEffect, useImperativeHandle, useState } from 'react'
+import { forwardRef, useEffect, useId, useImperativeHandle, useState } from 'react'
 import { DateRange } from 'react-day-picker'
 
 // Simple configuration object
@@ -76,6 +76,11 @@ export interface DateRangePickerRef {
   getCurrentRange: () => DateRange
 }
 
+function withTime(date: Date, time: string) {
+  const [hours, minutes, seconds = 0] = time.split(':').map(Number)
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate(), hours, minutes, seconds)
+}
+
 export const DateRangePicker = forwardRef<DateRangePickerRef, DateRangePickerProps>(
   (
     {
@@ -99,6 +104,11 @@ export const DateRangePicker = forwardRef<DateRangePickerRef, DateRangePickerPro
 
     // Internal state to track the current selection for preview
     const [internalRange, setInternalRange] = useState<DateRange>(value || { from: undefined, to: undefined })
+    const errorId = useId()
+    const startDay = internalRange.from ?? new Date()
+    const from = withTime(startDay, fromTime)
+    const to = withTime(internalRange.to ?? startDay, toTime)
+    const reversed = from > to
 
     // Expose methods to parent component
     useImperativeHandle(
@@ -221,26 +231,30 @@ export const DateRangePicker = forwardRef<DateRangePickerRef, DateRangePickerPro
                   </label>
                   <label className="grid grid-cols-[2.5rem_1fr] items-center gap-2 text-body font-medium">
                     To
-                    <Input type="time" value={toTime} onChange={(e) => setToTime(e.target.value)} step="1" />
+                    <Input
+                      type="time"
+                      value={toTime}
+                      onChange={(e) => setToTime(e.target.value)}
+                      step="1"
+                      aria-invalid={reversed}
+                      aria-describedby={reversed ? errorId : undefined}
+                    />
                   </label>
+                  {reversed && (
+                    <p id={errorId} role="alert" className="text-meta text-foreground">
+                      End time cannot be before start time.
+                    </p>
+                  )}
                 </div>
               )}
 
               <div className="grid sm:flex sm:justify-end">
                 <Button
                   type="button"
-                  disabled={timeSelection && (!fromTime || !toTime)}
+                  disabled={timeSelection && (!fromTime || !toTime || reversed)}
                   onClick={() => {
-                    const applyTimeToDate = (date: Date, timeStr: string) => {
-                      const [hours, minutes, seconds] = timeStr.split(':').map((str) => parseInt(str, 10))
-                      return new Date(date.getFullYear(), date.getMonth(), date.getDate(), hours, minutes, seconds || 0)
-                    }
-                    const finalRange: DateRange = {
-                      from: applyTimeToDate(internalRange.from || new Date(), fromTime),
-                      to: applyTimeToDate(internalRange.to ?? internalRange.from ?? new Date(), toTime),
-                    }
                     setSelectedQuickRange(null)
-                    onChange?.(finalRange)
+                    onChange?.({ from, to })
                     setIsOpen(false)
                   }}
                 >

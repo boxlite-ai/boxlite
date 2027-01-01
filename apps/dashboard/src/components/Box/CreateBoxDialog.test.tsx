@@ -24,6 +24,9 @@ const state = vi.hoisted(() => ({
   // to work before an organization has pulled anything, which is the state
   // every new organization is in.
   catalogImages: [] as { name: string; curated: boolean; aliases: string[] }[],
+  lookupFailed: false,
+  retryImages: vi.fn(),
+  retryVolumes: vi.fn(),
 }))
 
 const LIVE_PRICES = {
@@ -39,6 +42,7 @@ const LIVE_PRICES = {
 
 const mutationMocks = vi.hoisted(() => ({
   createBox: vi.fn(),
+  navigate: vi.fn(),
   refreshOrganizations: vi.fn().mockResolvedValue(undefined),
 }))
 
@@ -58,10 +62,14 @@ vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({ selectedOrganization: state.org }),
 }))
 vi.mock('@/hooks/queries/useVolumesQuery', () => ({
-  useVolumesQuery: () => ({ data: [{ id: 'vol-1', name: 'subtitle-models', state: 'ready' }] }),
+  useVolumesQuery: () =>
+    state.lookupFailed
+      ? { error: new Error('offline'), refetch: state.retryVolumes }
+      : { data: [{ id: 'vol-1', name: 'subtitle-models', state: 'ready' }] },
 }))
 vi.mock('@/hooks/queries/useImagesQuery', () => ({
-  useImagesQuery: () => ({ data: state.catalogImages }),
+  useImagesQuery: () =>
+    state.lookupFailed ? { error: new Error('offline'), refetch: state.retryImages } : { data: state.catalogImages },
 }))
 vi.mock('@/hooks/useConfig', () => ({ useConfig: () => state.config }))
 vi.mock('@/hooks/queries/usePlansQuery', () => ({ usePlansQuery: () => ({}) }))
@@ -75,7 +83,7 @@ vi.mock('@/hooks/mutations/useCreateBoxMutation', () => ({
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 vi.mock('react-router-dom', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react-router-dom')>()
-  return { ...actual, useNavigate: () => vi.fn() }
+  return { ...actual, useNavigate: () => mutationMocks.navigate }
 })
 
 function makeOrg(over: Record<string, unknown>) {
@@ -140,6 +148,8 @@ describe('CreateBoxDialog per-org resource cap', () => {
     state.config = { billingApiUrl: 'http://billing.test' }
     state.pricesQuery = { data: LIVE_PRICES, isLoading: false }
     state.catalogImages = []
+    state.lookupFailed = false
+    mutationMocks.navigate.mockReset()
     mutationMocks.refreshOrganizations.mockReset().mockResolvedValue(undefined)
     organizationsApi.getOrganization.mockReset().mockImplementation(async () => ({ data: state.org }))
     mutationMocks.createBox.mockReset().mockResolvedValue({ id: 'created-box' })
@@ -575,6 +585,46 @@ describe('CreateBoxDialog per-org resource cap', () => {
       expect(mutationMocks.createBox).not.toHaveBeenCalled()
     },
   )
+
+  it.each(['1.5', '-9', '1 5', '0', ''])('rejects invalid disk text %j until corrected', async (value) => {
+    await renderOpen()
+    const disk = resourceInputs()[2]
+    await act(async () => typeInto(disk, value))
+    await act(async () => disk.dispatchEvent(new FocusEvent('focusout', { bubbles: true })))
+    expect(button('Create Box').disabled).toBe(true)
+    expect(disk.value).toBe(value)
+    expect(disk.getAttribute('aria-invalid')).toBe('true')
+    await act(async () => typeInto(disk, '9'))
+    await submit()
+    expect(toBoxApiCreateRequest(mutationMocks.createBox.mock.calls[0][0]).disk_size_gb).toBe(9)
+  })
+
+  it('keeps a reopened Box draft when the first creation finishes', async () => {
+    const request = Promise.withResolvers<{ id: string }>()
+    mutationMocks.createBox.mockReturnValueOnce(request.promise)
+    await rerenderOpen()
+    await submit()
+    const current = root
+    if (!current) throw new Error('Dialog not mounted')
+    await act(async () => current.render(withQueries(<CreateBoxDialog open={false} />)))
+    await rerenderOpen()
+    const name = nameInput()
+    if (!name) throw new Error('Missing Box name')
+    await act(async () => typeInto(name, 'new-draft'))
+    await act(async () => request.resolve({ id: 'first' }))
+    expect(mutationMocks.navigate).not.toHaveBeenCalled()
+    expect(nameInput()?.value).toBe('new-draft')
+  })
+
+  it.each(['images', 'volumes'])('offers retry instead of empty %s after a failed lookup', async (resource) => {
+    state.lookupFailed = true
+    await rerenderOpen()
+    if (resource === 'volumes') await act(async () => button('+ Mount a volume').click())
+    await openDropdown(resource === 'images' ? 'Browse images' : 'Select a volume')
+    expect(document.body.textContent).not.toContain(`No ${resource} yet`)
+    await selectMenuItem(`Retry ${resource}`)
+    expect(resource === 'images' ? state.retryImages : state.retryVolumes).toHaveBeenCalledOnce()
+  })
 
   describe('subscribed Cloud resource limits', () => {
     beforeEach(() => {

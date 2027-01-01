@@ -1070,6 +1070,42 @@ describe('WalletSection top-up checkout', () => {
     },
   )
 
+  it('billing recovery preserves auto-reload edits through a late wallet read', async () => {
+    mocks.wallet.creditCardConnected = true
+    const { visit } = await renderCouponLink()
+    await act(async () => getByRole(document.body, 'button', { name: /^Auto-reload/ }).click())
+    const input = getByLabelText<HTMLInputElement>(document.body, 'Reload to')
+    await act(async () => typeInto(input, '459'))
+    mocks.wallet = { ...mocks.wallet, automaticTopUp: { thresholdAmount: 20, targetAmount: 300 } }
+    await visit()
+    expect(input.value).toBe('459')
+  })
+
+  it('billing recovery clears a rejected coupon message on correction', async () => {
+    mocks.redeemCoupon.mockRejectedValue(new Error('Invalid code'))
+    const { host } = await renderCouponLink()
+    await act(async () => getByRole(host, 'button', { name: 'Have a coupon code?' }).click())
+    const field = getByRole<HTMLInputElement>(host, 'textbox', { name: 'Coupon code' })
+    await act(async () => typeInto(field, 'OLD'))
+    await act(async () => getByRole(host, 'button', { name: 'Redeem' }).click())
+    expect(host.textContent).toContain('Invalid code')
+    await act(async () => typeInto(field, 'NEW'))
+    expect(host.textContent).not.toContain('Invalid code')
+  })
+
+  it('billing recovery preserves a newer coupon draft on late redemption', async () => {
+    let finish!: () => void
+    mocks.redeemCoupon.mockReturnValue(new Promise((resolve) => (finish = () => resolve('Redeemed'))))
+    const { host } = await renderCouponLink()
+    await act(async () => getByRole(host, 'button', { name: 'Have a coupon code?' }).click())
+    const field = getByRole<HTMLInputElement>(host, 'textbox', { name: 'Coupon code' })
+    await act(async () => typeInto(field, 'OLD'))
+    await act(async () => getByRole(host, 'button', { name: 'Redeem' }).click())
+    await act(async () => typeInto(field, 'NEW'))
+    await act(async () => finish())
+    expect(getByRole<HTMLInputElement>(host, 'textbox', { name: 'Coupon code' }).value).toBe('NEW')
+  })
+
   it('redeems independently entered Wallet coupon codes through Commerce', async () => {
     mocks.redeemCoupon.mockResolvedValue('Coupon redeemed')
     const { button, input, host } = await renderCouponLink()

@@ -133,7 +133,12 @@ export default function CiConnectCallback() {
               )}
               <CiOrganizationRecovery />
               {result?.installation_url && (
-                <a className="underline" href={result.installation_url} rel="noreferrer" target="_blank">
+                <a
+                  className="inline-flex min-h-8 items-center underline"
+                  href={result.installation_url}
+                  rel="noreferrer"
+                  target="_blank"
+                >
                   Install GitHub App
                 </a>
               )}

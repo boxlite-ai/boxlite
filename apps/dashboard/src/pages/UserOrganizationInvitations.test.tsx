@@ -207,6 +207,20 @@ describe('review regressions: UserOrganizationInvitations', () => {
     },
   )
 
+  it('retries a failed switch without accepting the same invitation twice', async () => {
+    organizationsApi.listOrganizationMembers.mockImplementation(async (id: string) => ({
+      data: id === 'org-1' ? [member] : [],
+    }))
+    await renderInvitations('/dashboard/user/invitations?id=inv-1')
+    const retry = [...document.querySelectorAll('button')].find((button) => button.textContent === 'Retry switch')
+    expect(retry).toBeDefined()
+    organizationsApi.listOrganizationMembers.mockResolvedValue({ data: [member] })
+    if (!retry) throw new Error('Missing retry action')
+    await act(async () => retry.click())
+    await vi.waitFor(() => expect(document.querySelector('output')?.textContent).toBe('org-2'))
+    expect(organizationsApi.acceptOrganizationInvitation).toHaveBeenCalledOnce()
+  })
+
   it('switches the console to the organization the user just joined', async () => {
     await renderInvitations('/dashboard/user/invitations?id=inv-1')
 

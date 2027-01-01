@@ -21,6 +21,7 @@ export function useOrganizationPaymentMethodsQuery({
 
   return useQuery<PaymentMethod[]>({
     queryKey: queryKeys.billing.paymentMethods(organizationId),
+    placeholderData: undefined,
     queryFn: () => billingApi.listAllPaymentMethods(organizationId),
     enabled: Boolean(enabled && config.billingApiUrl && organizationId),
     refetchOnWindowFocus: true,

@@ -5,7 +5,7 @@
 
 import { OrganizationPlan, OrganizationWallet, Plan } from '@/billing-api'
 import { formatAmount, formatWholeDollars } from '@/lib/utils'
-import { isLegacyStarter } from './planBenefits'
+import { isLegacyStarter, PLAN_PRESENTATION, planTierIndex } from './planBenefits'
 import { format } from 'date-fns'
 
 /**
@@ -127,7 +127,11 @@ export function planChangeSummary({
   plan: OrganizationPlan | null
   wallet?: OrganizationWallet
 }): PlanChangeSummary {
-  const target = catalog.find((entry) => entry.id === planId && entry.selfServe && !isLegacyStarter(entry)) ?? null
+  const entry = catalog.find(
+    (candidate) => candidate.id === planId && candidate.selfServe && !isLegacyStarter(candidate),
+  )
+  const target =
+    entry && planTierIndex(entry.name) === 0 ? { ...entry, name: PLAN_PRESENTATION[0].name } : (entry ?? null)
   // The catalog row for the live plan. Missing means a negotiated deal that
   // never appears in the public catalog (Plan.ts), not a loading gap.
   const current = plan ? catalog.find((entry) => entry.id === plan.planId) : undefined

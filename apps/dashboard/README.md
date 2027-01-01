@@ -7,6 +7,17 @@ From `apps/`, `npm run start:dev` starts the local console at
 `http://localhost:3000` and proxies `/api` to the dev control plane. An unset or
 empty `VITE_BASE_API_URL` uses the current origin's `/api` prefix.
 
+## Loading and retrying the dashboard
+
+Use **Reload page** for script failures or **Try again** for missing or invalid sign-in settings.
+Blocked storage limits theme changes to the current page.
+
+Dialogs return focus to the opener when available.
+Press Alt+T to expand notifications, then Tab to reach earlier actions.
+
+Leaving Quickstart or closing New Box stops the redirect while creation continues.
+Check Boxes before creating another Box.
+
 ## Finding and opening Boxes
 
 Boxes opens in List view with the first Box selected at widths of 665px or more.
@@ -286,8 +297,9 @@ A check mark identifies the selected size, and **Adjusted** indicates an organiz
 and focuses CPU. It retains three-decimal CPU input. Its +/- controls move between 0.125, 0.25,
 0.5, 1, 2, 4, 8 and 16 vCPU, respecting a lower organization ceiling.
 
-Invalid names and custom CPU or memory values show guidance beside the affected
-field until corrected.
+Correct invalid fields inline. Disk requires whole GiB above zero. For example, `1.5` stays editable and blocks creation.
+
+Retry failed image or volume lookups in the picker. An empty list means no matches.
 
 The footer shows the total beside **Create Box** and keeps missing rates distinct from free usage.
 **Price breakdown** shows the estimated costs of CPU, memory and disk for the current
@@ -952,7 +964,11 @@ Another owner adding a card can satisfy the organization-wide card check.
 | Wallet shows no card | Check again after one second and once more a second later. | Stop if still missing. |
 | Card is present | Verify the source plan and expiry again. Consume the selection and save a payment warning before sending. | Submit once if all checks pass. |
 | Bank requests authentication or the response is lost | Show **Payment unconfirmed** and refresh the plan and wallet on return. | Block new purchases across plans. |
-| Outcome remains unclear | Review **Wallet → Billing history** before acknowledging the attempt. | Acknowledgment sends no payment. |
+| Request still running | **Payment in progress** appears when the owner returns to Billing in the same tab. | Wait for the request to finish. |
+| Outcome remains unclear | Open **Wallet → Billing history** and wait for fresh invoices before acknowledging the attempt. | Acknowledgment sends no payment. |
+
+A scheduled plan change or cancellation can alter the terms shown during confirmation.
+If those terms change before submission or during card setup, review the current plan again.
 
 The warning survives reloads for this account and organization through session
 storage. Closing the tab ends the handoff. This protection cannot coordinate
@@ -1077,6 +1093,8 @@ $0.50 minimum charge.
 **Auto-reload** accepts nonnegative values up to $1,000,000. Set the target at
 least $10 above the threshold, or set both amounts to zero to turn it off.
 
+A wallet refresh preserves unsaved auto-reload amounts. Saving applies the submitted values and retains any edits made while the save was pending.
+
 Invoices and credit activity use separate, paginated tabs.
 Tab into either history and use the arrow keys to scroll through its rows and columns.
 On narrow screens the history scrolls within the page, keeping the payment controls in view.
@@ -1103,8 +1121,11 @@ card, that card is the default, so it cannot be removed either.
 Both actions go through `useSetDefaultPaymentMethodMutation` and
 `useRemovePaymentMethodMutation`. Success refreshes the payment methods, wallet
 and plan queries, and the list itself shows the result, so there is no success
-toast. Failure shows an error toast and leaves the list as it was. Both
-endpoints are idempotent, so the menu does not lock while a request runs.
+toast. Failure shows an error toast and leaves the list as it was.
+
+Each endpoint accepts repeated identical requests. Changing the default and removing a card are different operations.
+The menus wait for the current change and its refresh so an old row cannot remove the new default.
+
 The mock preview keeps its saved cards in memory, so both actions work there
 until the page reloads.
 
@@ -1453,10 +1474,11 @@ the organization list, switches to the joined organization, and opens its Member
 Existing emailed URLs remain valid. Opening `/dashboard/user/invitations` without
 an invitation ID redirects to the current organization's Members tab without accepting anything.
 
-The new selection is saved only after membership validation succeeds. If switching
-fails, acceptance still succeeds. The page explains that joining succeeded and
-asks the user to switch through the organization switcher. The console keeps the previous
-organization both on screen and for the next reload.
+The previous organization stays selected until membership validation succeeds.
+**Retry switch** checks membership without repeating acceptance.
+
+Email verification offers the same recovery. Opening Billing after successful verification replaces the spent link in browser history.
+Leaving either page prevents a late response from switching organizations or redirecting your next task.
 
 ## Organization selection persists for the session
 
@@ -1502,6 +1524,13 @@ by up to one polling interval and request latency before an open dialog updates.
 See [Cloud sandbox sizes](../../docs/guides/resource-limits.md#cloud-sandbox-sizes).
 
 ## Domains
+
+If the custom domain list is unavailable or malformed, retry the read in Custom Domains.
+A confirmed deletion removes that hostname even if the next refresh fails.
+
+If the service returns an invalid response to a change, use **Check status**
+to read the domain list before trying another change. If that read fails,
+check again to refresh the list without repeating the change.
 
 **Domains** is a primary navigation page alongside Images and Volumes. It lists
 the selected organization's full hostnames and Box/port, App, or unbound targets.
@@ -1788,8 +1817,10 @@ Use **Boxes** to return to the list. When the sidebar is closed, the BoxLite log
 The header and loading screen pair the 32px Scout symbol with the [official SVG wordmark](../../assets/logo/README.md#choosing-a-size).
 The organization has its own row below the wordmark, outside the home link.
 
-With one organization, hover over its name or focus it with Tab to see the full name and ID.
-With multiple organizations, open the switcher for full names and IDs. The check marks the current organization.
+With one organization, tap its name, hover over it or focus it with Tab to see the full name and ID.
+With multiple organizations, open the switcher for full names and IDs.
+
+The check marks the current organization.
 **Default** identifies the account default, which can differ from the current selection.
 Use the arrow keys to move between choices and Escape to return to the switcher.
 
@@ -2180,6 +2211,17 @@ Applet menus and confirmations wrap long names and public URLs. On short screens
 and the actions, keeping **Cancel** in reach. To enable **Delete environment**, type the exact name shown in the heading.
 
 The SQL console wraps long identifiers in errors and preserves line breaks in the query editor.
+**Query in SQL console** uses the current search text and runs once.
+Moving between database sections preserves edits without rerunning the statement.
+
+**Run**, its keyboard shortcut and **Explain** wait for the current query to finish.
+Within this dashboard tab, each App environment allows one restore at a time.
+Confirming an expired backup refreshes the list without sending a restore request.
+
+Environment creation requires a known branch source. Retry failed environment or stored secret lookups in place.
+
+Switching environments clears the old database view.
+Closing an environment or variable dialog protects newer drafts from late saves.
 
 In local previews, the Applet view uses the requested `env` for the confirmation name.
 The preview shares sample data across environments.
@@ -2245,6 +2287,9 @@ If capabilities or inventory fail to load, use **Retry** to repeat the failed re
 Capability-disabled feedback remains distinct from a request failure, and retains Retry capabilities if refreshing that cached result fails. Creating-state motion respects reduced motion; failed-status details remain available to keyboard users.
 
 ### CI runner capacity and recovery
+
+If a refresh fails, confirmed permissions, capacity and deletions persist.
+Open connection dialogs close. Retry the read before editing or deleting.
 
 Runners show their status and resource allocation in pages of 25 rows. Server-side search stays editable after a failed request. Initial failures show a retry state; refresh failures retain cached rows, including a successful empty inventory.
 
@@ -2425,7 +2470,7 @@ the completed link in browser history.
 | Link | Console sequence | Recovery |
 | --- | --- | --- |
 | Verify email | Verify once → select organization → open Billing and announce **Email verified** | Open Billing manually if verification or selection fails |
-| Join organization | Accept once → refresh memberships → select organization → open Members | Check the invited address if acceptance fails. If only selection fails, use the organization switcher |
+| Join organization | Accept once → refresh memberships → select organization → open Members | Check the invited address if acceptance fails. If only selection fails, choose **Retry switch** |
 
 GitHub CI authorization callbacks save the authenticated
 user’s organization session before returning to GitHub connections, including attempts started
@@ -2894,6 +2939,10 @@ Change them together with the other `@radix-ui` packages.
 
 Agents are grouped as **Needs input**, **Working**, **Idle** and **Failed**. An agent whose Box is asleep is idle.
 When a status read fails, the agent stays in its last known group until a read works again.
+
+Use **Retry status** to check again. Until the status loads, you can keep
+typing, but you cannot send a message or use **Send now**, **Edit** or
+**Remove** on queued messages.
 
 | While the agent | Control | Effect |
 | --- | --- | --- |

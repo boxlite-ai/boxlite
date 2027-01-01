@@ -11,6 +11,7 @@ import { XIcon } from '@/components/ui/icon'
 import * as React from 'react'
 
 import { cn } from '@/lib/utils'
+import { useDialogFocus } from '@/hooks/useDialogFocus'
 import { dialogClose, dialogOverlay, dialogSurface } from './surface-styles'
 
 function Dialog({ ...props }: React.ComponentProps<typeof DialogPrimitive.Root>) {
@@ -43,6 +44,7 @@ function DialogContent({
   showCloseButton?: boolean
   overlay?: React.ReactNode
 }) {
+  const focus = useDialogFocus(props)
   return (
     <DialogPortal data-slot="dialog-portal">
       {overlay !== null ? overlay || <DialogOverlay /> : null}
@@ -56,6 +58,7 @@ function DialogContent({
           className,
         )}
         {...props}
+        {...focus}
       >
         {children}
         {showCloseButton && (

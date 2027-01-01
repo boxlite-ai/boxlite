@@ -18,7 +18,7 @@ import {
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Plus } from '@/components/ui/icon'
-import React, { useState } from 'react'
+import React, { useRef, useState } from 'react'
 
 interface CreateOrganizationInvitationDialogProps {
   onCreateInvitation: (email: string) => Promise<boolean>
@@ -33,15 +33,28 @@ export const CreateOrganizationInvitationDialog: React.FC<CreateOrganizationInvi
   const [open, setOpen] = useState(false)
   const [email, setEmail] = useState('')
   const [loading, setLoading] = useState(false)
+  const submitting = useRef(false)
+  const draft = useRef(0)
+
+  const changeEmail = (value: string) => {
+    draft.current++
+    setEmail(value)
+  }
 
   const handleCreateInvitation = async () => {
+    if (submitting.current || !email.trim()) return
+    const submitted = draft.current
+    submitting.current = true
     setLoading(true)
-    const success = await onCreateInvitation(email)
-    if (success) {
-      setOpen(false)
-      setEmail('')
+    try {
+      if ((await onCreateInvitation(email.trim())) && submitted === draft.current) {
+        setOpen(false)
+        changeEmail('')
+      }
+    } finally {
+      submitting.current = false
+      setLoading(false)
     }
-    setLoading(false)
   }
 
   return (
@@ -50,7 +63,7 @@ export const CreateOrganizationInvitationDialog: React.FC<CreateOrganizationInvi
       onOpenChange={(isOpen) => {
         setOpen(isOpen)
         if (!isOpen) {
-          setEmail('')
+          changeEmail('')
         }
       }}
     >
@@ -81,7 +94,7 @@ export const CreateOrganizationInvitationDialog: React.FC<CreateOrganizationInvi
               id="email"
               value={email}
               type="email"
-              onChange={(e) => setEmail(e.target.value)}
+              onChange={(e) => changeEmail(e.target.value)}
               placeholder="mail@example.com"
             />
           </div>
@@ -93,15 +106,9 @@ export const CreateOrganizationInvitationDialog: React.FC<CreateOrganizationInvi
               Cancel
             </Button>
           </DialogClose>
-          {loading ? (
-            <Button type="button" variant="default" disabled>
-              Inviting...
-            </Button>
-          ) : (
-            <Button type="submit" form="invitation-form" variant="default" disabled={!email.trim()}>
-              Invite
-            </Button>
-          )}
+          <Button type="submit" form="invitation-form" variant="default" disabled={loading || !email.trim()}>
+            {loading ? 'Inviting...' : 'Invite'}
+          </Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

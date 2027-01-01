@@ -6,7 +6,7 @@
 
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { getByRole, getByText } from '@testing-library/dom'
+import { fireEvent, getByRole, getByText } from '@testing-library/dom'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import OrganizationMembers from './OrganizationMembers'
 
@@ -199,6 +199,36 @@ describe('OrganizationMembers', () => {
       expect.objectContaining({ email: 'expired@example.com' }),
     )
     expect(mocks.cancelOrganizationInvitation).toHaveBeenCalledWith('org-1', 'expired-1')
+  })
+
+  it.each(['duplicate', 'edit', 'reopen'])('protects a pending invitation from a later %s', async (action) => {
+    const pending = Promise.withResolvers<{ data: object }>()
+    mocks.createOrganizationInvitation.mockReturnValueOnce(pending.promise)
+    await renderPage()
+    const open = () => act(async () => getByRole(document.body, 'button', { name: 'Invite member' }).click())
+    const enterEmail = async (address: string) => {
+      const field = getByRole(document.body, 'textbox', { name: 'Email' })
+      await act(async () => {
+        fireEvent.change(field, { target: { value: address } })
+      })
+    }
+    await open()
+    await enterEmail('first@example.com')
+    const form = document.querySelector<HTMLFormElement>('#invitation-form')
+    if (!form) throw new Error('Missing invitation form')
+    await act(async () => {
+      form.requestSubmit()
+      if (action === 'duplicate') form.requestSubmit()
+    })
+    if (action === 'reopen') {
+      await act(async () => getByRole(document.body, 'button', { name: 'Close' }).click())
+      await open()
+    }
+    if (action !== 'duplicate') await enterEmail('second@example.com')
+    await act(async () => pending.resolve({ data: {} }))
+    expect(mocks.createOrganizationInvitation).toHaveBeenCalledTimes(1)
+    if (action !== 'duplicate')
+      expect(document.querySelector<HTMLInputElement>('#email')?.value).toBe('second@example.com')
   })
 
   it('invites by email alone, as an owner with no role assignments', async () => {

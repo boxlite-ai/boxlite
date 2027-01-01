@@ -41,6 +41,7 @@ import { queryKeys } from '@/hooks/queries/queryKeys'
 import { useVolumeStorageCapabilities } from '@/hooks/queries/useVolumeStorageCapabilities'
 import { useVolumesQuery } from '@/hooks/queries/useVolumesQuery'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
+import { useLatestRequest } from '@/hooks/useLatestRequest'
 import { useVolumeWsSync } from '@/hooks/useVolumeWsSync'
 import { copyToClipboard } from '@/lib/copy-text'
 import { handleApiError } from '@/lib/error-handling'
@@ -120,6 +121,7 @@ const Volumes: React.FC = () => {
 
   const [filter, setFilter] = useState('')
   const [createOpen, setCreateOpen] = useState(false)
+  const beginCreation = useLatestRequest()
   const [newName, setNewName] = useState('')
   const [newStorageBackend, setNewStorageBackend] = useState<CreateVolumeStorageBackendEnum>(
     CreateVolumeStorageBackendEnum.STANDARD,
@@ -172,13 +174,16 @@ const Volumes: React.FC = () => {
       return
     }
     if (createVolume.isPending || storageCapabilitiesLoading || storageCapabilitiesError || storageUnavailable) return
+    const isCurrent = beginCreation()
     try {
       await createVolume.mutateAsync({
         volume: { name, storageBackend: selectedStorageBackend },
         organizationId: selectedOrganization?.id,
       })
-      setCreateOpen(false)
-      setNewName('')
+      if (isCurrent()) {
+        setCreateOpen(false)
+        setNewName('')
+      }
       toast.success(
         selectedStorageBackend === CreateVolumeStorageBackendEnum.PERFORMANCE
           ? `Created volume ${name}`
@@ -194,6 +199,9 @@ const Volumes: React.FC = () => {
   // blocking box. Guessing locally would only ever be a second, less accurate
   // opinion about the same question.
   const handleDelete = async (volume: VolumeDto) => {
+    if (!deleteConfirmed || busy[volume.id]) return
+    setPendingDelete(null)
+    setDeleteConfirmText('')
     setBusy((prev) => ({ ...prev, [volume.id]: true }))
     updateVolumeStateInCache(volume.id, VolumeState.PENDING_DELETE)
     try {
@@ -201,14 +209,12 @@ const Volumes: React.FC = () => {
       if (selectedOrganization?.id) {
         await queryClient.invalidateQueries({ queryKey })
       }
-      setPendingDelete(null)
       // Not "deleted": removal is a soft delete a reconciler finishes later, so
       // the row stays on screen until it does.
       toast.success(`Deleting volume ${volume.name}`)
     } catch (error) {
       handleApiError(error, 'Failed to delete volume')
       updateVolumeStateInCache(volume.id, volume.state)
-      setPendingDelete(null)
     } finally {
       setBusy((prev) => ({ ...prev, [volume.id]: false }))
     }
@@ -234,6 +240,7 @@ const Volumes: React.FC = () => {
             type="button"
             data-console-action="new_volume"
             onClick={() => {
+              beginCreation()
               setNewName('')
               setNewStorageBackend(CreateVolumeStorageBackendEnum.STANDARD)
               setCreateOpen(true)

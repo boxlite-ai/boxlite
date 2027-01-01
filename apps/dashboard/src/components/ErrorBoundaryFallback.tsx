@@ -104,9 +104,11 @@ function CrashReport({ error, resetErrorBoundary }: FallbackProps) {
             <Button variant="outline" onClick={() => window.location.reload()}>
               Reload Page
             </Button>
-            <Button variant="outline" onClick={resetErrorBoundary}>
-              Try Again
-            </Button>
+            {!isFailedLoad(error) && (
+              <Button variant="outline" onClick={resetErrorBoundary}>
+                Try Again
+              </Button>
+            )}
           </div>
         </div>
       </DialogContent>

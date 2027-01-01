@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { screen } from '@testing-library/dom'
 import { OrganizationRolePermissionsEnum } from '@boxlite-ai/api-client'
 import { BoxliteError } from '@/api/errors'
 import { act } from 'react'
@@ -51,6 +52,9 @@ const state = vi.hoisted(() => ({
   createdVolume: undefined as Record<string, unknown> | undefined,
   createError: undefined as Error | undefined,
   createPending: false,
+  pendingCreate: undefined as Promise<void> | undefined,
+  deleteVolume: vi.fn(),
+  secondVolume: false,
 }))
 
 vi.mock('@/hooks/useSelectedOrganization', () => ({
@@ -74,6 +78,7 @@ vi.mock('@/hooks/queries/useVolumesQuery', () => ({
                 storageBackend: state.storageBackend,
                 instance: state.instance,
               },
+              ...(state.secondVolume ? [{ ...READY_VOLUME, id: 'second', name: 'second' }] : []),
             ],
     isLoading: state.loading,
     error: state.error,
@@ -85,6 +90,7 @@ vi.mock('@/hooks/mutations/useCreateVolumeMutation', () => ({
   useCreateVolumeMutation: () => ({
     mutateAsync: vi.fn(async (variables: { volume: Record<string, unknown> }) => {
       if (state.createError) throw state.createError
+      await state.pendingCreate
       state.createdVolume = variables.volume
     }),
     isPending: state.createPending,
@@ -100,7 +106,7 @@ vi.mock('@/hooks/queries/useVolumeStorageCapabilities', () => ({
   }),
 }))
 vi.mock('@/hooks/mutations/useDeleteVolumeMutation', () => ({
-  useDeleteVolumeMutation: () => ({ mutateAsync: vi.fn() }),
+  useDeleteVolumeMutation: () => ({ mutateAsync: state.deleteVolume }),
 }))
 vi.mock('@/hooks/useVolumeWsSync', () => ({ useVolumeWsSync: () => undefined }))
 vi.mock('@tanstack/react-query', () => ({
@@ -178,6 +184,8 @@ describe('Volumes row action "New Box"', () => {
     state.createdVolume = undefined
     state.createError = undefined
     state.createPending = false
+    state.pendingCreate = undefined
+    state.secondVolume = false
     state.permissions = [OrganizationRolePermissionsEnum.WRITE_VOLUMES, OrganizationRolePermissionsEnum.WRITE_BOXES]
   })
 
@@ -228,6 +236,55 @@ describe('Volumes row action "New Box"', () => {
     const input = document.querySelector('[aria-label="Volume name"]')
     const hint = document.getElementById(input?.getAttribute('aria-describedby') ?? '')
     expect(hint?.textContent ?? '').toMatch(/at least 2.*start with a letter or digit/i)
+  })
+
+  it('keeps a reopened Volume draft when the first creation finishes', async () => {
+    const request = Promise.withResolvers<void>()
+    state.pendingCreate = request.promise
+    renderPage()
+    await act(async () => screen.getByRole('button', { name: 'New Volume' }).click())
+    inputText('Volume name', 'first')
+    await act(async () => screen.getByRole('button', { name: 'Create' }).click())
+    await act(async () => screen.getByRole('button', { name: 'Cancel' }).click())
+    await act(async () => screen.getByRole('button', { name: 'New Volume' }).click())
+    inputText('Volume name', 'second')
+    await act(async () => request.resolve())
+    expect(state.createdVolume?.name).toBe('first')
+    expect(document.querySelector<HTMLInputElement>('[aria-label="Volume name"]')?.value).toBe('second')
+  })
+
+  it.each(['success', 'failure'])('preserves the next volume confirmation after %s', async (outcome) => {
+    const request = Promise.withResolvers<void>()
+    state.deleteVolume.mockReturnValueOnce(request.promise)
+    state.permissions.push(OrganizationRolePermissionsEnum.DELETE_VOLUMES)
+    state.secondVolume = true
+    renderPage()
+    await act(async () => screen.getByRole('button', { name: 'Delete subtitle-models' }).click())
+    inputText('Confirm volume name', READY_VOLUME.name)
+    await act(async () => screen.getByRole('button', { name: 'Delete' }).click())
+    await act(async () => screen.getByRole('button', { name: 'Delete second' }).click())
+    inputText('Confirm volume name', 'second')
+    await act(async () => {
+      if (outcome === 'success') request.resolve()
+      else request.reject(new BoxliteError('Unavailable'))
+    })
+    expect(document.querySelector<HTMLInputElement>('[aria-label="Confirm volume name"]')?.value).toBe('second')
+  })
+
+  it('submits volume deletion only once with repeated Enter', async () => {
+    const request = Promise.withResolvers<void>()
+    state.deleteVolume.mockReturnValueOnce(request.promise)
+    state.permissions.push(OrganizationRolePermissionsEnum.DELETE_VOLUMES)
+    renderPage()
+    await act(async () => screen.getByRole('button', { name: 'Delete subtitle-models' }).click())
+    inputText('Confirm volume name', READY_VOLUME.name)
+    const input = screen.getByLabelText('Confirm volume name')
+    const enter = () =>
+      act(async () => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
+    await enter()
+    await enter()
+    await act(async () => request.resolve())
+    expect(state.deleteVolume).toHaveBeenCalledOnce()
   })
 
   it('records the Volume create action once when Enter submits the name', async () => {

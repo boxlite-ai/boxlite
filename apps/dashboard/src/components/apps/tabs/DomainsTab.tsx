@@ -12,7 +12,7 @@ import { useOpenApp } from '@/lib/apps/open'
 import type { AppDetail, AppDomain } from '@/lib/apps/types'
 import { handleApiError } from '@/lib/error-handling'
 import { cn } from '@/lib/utils'
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { RoutePath } from '@/enums/RoutePath'
 import { toast } from 'sonner'
@@ -62,14 +62,23 @@ export function DomainsTab({ app }: { app: AppDetail }) {
 function AddDomainDialog({ app, onClose }: { app: AppDetail; onClose: () => void }) {
   const { add } = useDomains()
   const [host, setHost] = useState('')
-  const submit = async () => {
-    try {
-      const domain = await add.mutateAsync({ appId: app.id, host: host.trim() })
-      toast.success(`${domain.host} now serves ${app.environment}`)
-      onClose()
-    } catch (error) {
-      handleApiError(error, 'Could not bind the domain')
-    }
+  const submitting = useRef(false)
+  const submit = () => {
+    if (submitting.current || !host.trim()) return
+    submitting.current = true
+    add.mutate(
+      { appId: app.id, host: host.trim() },
+      {
+        onSuccess: (domain) => {
+          toast.success(`${domain.host} now serves ${app.environment}`)
+          onClose()
+        },
+        onError: (error) => handleApiError(error, 'Could not bind the domain'),
+        onSettled: () => {
+          submitting.current = false
+        },
+      },
+    )
   }
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -89,20 +98,16 @@ function AddDomainDialog({ app, onClose }: { app: AppDetail; onClose: () => void
           <Input
             value={host}
             autoFocus
+            readOnly={add.isPending}
             onChange={(event) => setHost(event.target.value)}
-            onKeyDown={(event) => event.key === 'Enter' && host.trim() && void submit()}
+            onKeyDown={(event) => event.key === 'Enter' && submit()}
             placeholder="my-app.apps.example"
             className="font-mono"
           />
         </label>
         <DialogFooter className="gap-2">
           <FlatButton onClick={onClose}>Cancel</FlatButton>
-          <FlatButton
-            requiresWrite
-            variant="primary"
-            disabled={!host.trim() || add.isPending}
-            onClick={() => void submit()}
-          >
+          <FlatButton requiresWrite variant="primary" disabled={!host.trim() || add.isPending} onClick={submit}>
             Bind domain
           </FlatButton>
         </DialogFooter>

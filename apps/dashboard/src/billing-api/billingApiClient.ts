@@ -46,6 +46,14 @@ function settlementDefaults(invoice: LegacyInvoice): Invoice {
   }
 }
 
+// Commerce sends an empty body for an applied change or a URL for a checkout.
+// An unexpected document cannot establish whether the payment went through.
+function planChangeUrl(data: unknown): string | undefined {
+  if (data == null || data === '') return undefined
+  if (typeof data === 'object' && 'url' in data && typeof data.url === 'string' && data.url.trim()) return data.url
+  throw new BoxliteError('Invalid plan change response')
+}
+
 export class BillingApiClient {
   private axiosInstance: AxiosInstance
 
@@ -162,7 +170,7 @@ export class BillingApiClient {
   /** Either direction can require card verification or issuer authentication. */
   public async upgradePlan(organizationId: string, planId: string): Promise<string | undefined> {
     const response = await this.axiosInstance.post(`/organization/${organizationId}/plan/upgrade`, { planId })
-    return response.data?.url
+    return planChangeUrl(response.data)
   }
 
   public async downgradePlan(
@@ -175,7 +183,7 @@ export class BillingApiClient {
       { planId },
       timeout ? { timeout } : undefined,
     )
-    return response.data?.url
+    return planChangeUrl(response.data)
   }
 
   public async withdrawPendingPlan(organizationId: string): Promise<void> {

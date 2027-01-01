@@ -41,6 +41,10 @@ export function CreateSecretDialog({ onClose, onCreate, initialTemplate, restore
   const [headerRows, setHeaderRows] = useState([0])
   const addHeader = () => setHeaderRows([...headerRows, Math.max(...headerRows) + 1])
   const [validation, setValidation] = useState('')
+  function clearErrors() {
+    setValidation('')
+    setSubmitted(false)
+  }
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (busy) return
@@ -109,6 +113,7 @@ export function CreateSecretDialog({ onClose, onCreate, initialTemplate, restore
               id="create-secret"
               className="grid grid-cols-1 gap-5 text-body [&_input]:font-mono"
               onSubmit={submit}
+              onChange={clearErrors}
               autoComplete="off"
             >
               {preset?.instructions && (
@@ -214,7 +219,12 @@ export function CreateSecretDialog({ onClose, onCreate, initialTemplate, restore
                           <Input name="template" defaultValue={row === 0 ? bearerHeader.template : ''} required />
                         </label>
                         {headerRows.length > 1 && (
-                          <AsciiButton onClick={() => setHeaderRows(headerRows.filter((id) => id !== row))}>
+                          <AsciiButton
+                            onClick={() => {
+                              clearErrors()
+                              setHeaderRows(headerRows.filter((id) => id !== row))
+                            }}
+                          >
                             Remove
                           </AsciiButton>
                         )}
@@ -251,8 +261,7 @@ export function CreateSecretDialog({ onClose, onCreate, initialTemplate, restore
               disabled={busy}
               onClick={() => {
                 setChoice(undefined)
-                setValidation('')
-                setSubmitted(false)
+                clearErrors()
                 setHeaderRows([0])
                 setSearch('')
               }}

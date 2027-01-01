@@ -7,7 +7,7 @@ import { AppDownload } from '@/lib/apps/download'
 
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
 import { Spinner } from '@/components/ui/spinner'
-import { useAppSql, useRestoreDatabase } from '@/hooks/mutations/useAppMutations'
+import { useAppSql, useDatabaseActivity, useRestoreDatabase } from '@/hooks/mutations/useAppMutations'
 import { useAppDatabase, useTableRows } from '@/hooks/queries/useAppsQuery'
 import { formatBytes, relTime, STATUS } from '@/lib/apps/format'
 import type { AppDatabaseDetail, AppDetail, AppTable, QueryResult } from '@/lib/apps/types'
@@ -255,15 +255,30 @@ const SNIPPETS: { label: string; sql: string }[] = [
   },
 ]
 
-function Sql({ app, db, initial }: { app: AppDetail; db: AppDatabaseDetail; initial?: string | null }) {
+type SqlDraft = { query: string; runOnOpen: boolean }
+
+function Sql({
+  app,
+  db,
+  draft,
+  onEdit,
+}: {
+  app: AppDetail
+  db: AppDatabaseDetail
+  draft: SqlDraft
+  onEdit: (next: SqlDraft) => void
+}) {
+  const activity = useDatabaseActivity(app.id, 'sql')
   const sql = useAppSql()
   const { canWrite } = useAppsScope()
   const [confirm, confirmElement] = useConfirm()
-  const [query, setQuery] = useState(initial ?? SNIPPETS[0].sql)
+  const { query } = draft
+  const setQuery = (text: string) => onEdit({ query: text, runOnOpen: false })
   const [history, setHistory] = useState<string[]>(() => loadHistory(app.id, app.environment))
-  const [error, setError] = useState<string | null>(null)
+  const [failure, setError] = useState<string | null>(null)
   // The text that produced the results below; once the editor differs, they are marked as earlier.
   const [ran, setRan] = useState<string | null>(null)
+  const error = ran === query ? failure : null
   const ref = useRef<HTMLTextAreaElement>(null)
   const kinds = statementKinds(query)
   const writes = kinds.filter(isWriteKind)
@@ -279,6 +294,7 @@ function Sql({ app, db, initial }: { app: AppDetail; db: AppDatabaseDetail; init
   }
 
   const execute = async (opts: { explain?: boolean; write?: boolean }) => {
+    if (activity.inFlight()) return
     setError(null)
     try {
       await sql.mutateAsync({ appId: app.id, query, ...opts })
@@ -293,7 +309,7 @@ function Sql({ app, db, initial }: { app: AppDetail; db: AppDatabaseDetail; init
   }
 
   const run = async () => {
-    if (!query.trim() || (isWrite && !canWrite)) return
+    if (activity.inFlight() || !query.trim() || (isWrite && !canWrite)) return
     // The control plane refuses schema changes on main; say so, with the migration to write, before sending.
     if (ddl.length > 0 && app.environment === 'main') {
       setRan(query)
@@ -323,8 +339,11 @@ function Sql({ app, db, initial }: { app: AppDetail; db: AppDatabaseDetail; init
 
   useEffect(() => {
     ref.current?.focus()
-    // Arriving from a table's panel: show its rows straight away.
-    if (initial) void run()
+    // Consume a table handoff once. A return from another tab only restores the draft.
+    if (draft.runOnOpen) {
+      setQuery(query)
+      void run()
+    }
   }, [])
 
   const data = sql.data
@@ -335,7 +354,7 @@ function Sql({ app, db, initial }: { app: AppDetail; db: AppDatabaseDetail; init
         <>
           <ToolButton
             title="Show the plan without running the query"
-            disabled={sql.isPending || !query.trim()}
+            disabled={activity.pending || !query.trim()}
             onClick={() => void execute({ explain: true })}
           >
             Explain
@@ -345,10 +364,10 @@ function Sql({ app, db, initial }: { app: AppDetail; db: AppDatabaseDetail; init
             danger={isWrite}
             requiresWrite={isWrite}
             onClick={() => void run()}
-            disabled={sql.isPending || !query.trim()}
+            disabled={activity.pending || !query.trim()}
             title="⌘⏎"
           >
-            {sql.isPending ? 'Running…' : isWrite ? `Run ${writes[0]} ⌘⏎` : 'Run query ⌘⏎'}
+            {activity.pending ? 'Running…' : isWrite ? `Run ${writes[0]} ⌘⏎` : 'Run query ⌘⏎'}
           </ToolButton>
         </>
       }
@@ -432,7 +451,7 @@ function Sql({ app, db, initial }: { app: AppDetail; db: AppDatabaseDetail; init
             </span>
           </>
         ) : (
-          <span>{sql.isPending ? 'Running…' : 'Read-only unless you run a write. Run a query to see results.'}</span>
+          <span>{activity.pending ? 'Running…' : 'Read-only unless you run a write. Run a query to see results.'}</span>
         )}
       </div>
       {error && (
@@ -537,7 +556,8 @@ function Migrations({ db, onOpenDeployment }: { db: AppDatabaseDetail; onOpenDep
   )
 }
 
-function Backups({ app, db }: { app: AppDetail; db: AppDatabaseDetail }) {
+function Backups({ app, db, refresh }: { app: AppDetail; db: AppDatabaseDetail; refresh: () => void }) {
+  const activity = useDatabaseActivity(app.id, 'restore')
   const GRID = 'grid-cols-[minmax(0,1fr)_minmax(0,1fr)_120px_220px] gap-x-3'
   const { run, pending } = useAppAction(app.id)
   const restoreDb = useRestoreDatabase()
@@ -548,6 +568,7 @@ function Backups({ app, db }: { app: AppDetail; db: AppDatabaseDetail }) {
   // Restoring rewinds the database through its history, which only reaches this far back.
   const restorable = (ts: string) => Date.now() - Date.parse(ts) < windowHours * 3_600_000
   const restore = async (id: string, at: string) => {
+    if (activity.inFlight()) return
     const when = new Date(at).toLocaleString('en-US')
     const ok = await confirm({
       title: `Restore ${app.environment}'s database to ${when}?`,
@@ -561,7 +582,12 @@ function Backups({ app, db }: { app: AppDetail; db: AppDatabaseDetail }) {
       danger: true,
       typeToConfirm: app.environment,
     })
-    if (!ok) return
+    if (!ok || activity.inFlight()) return
+    if (!restorable(at)) {
+      toast.error('The backup is outside the restore window.')
+      refresh()
+      return
+    }
     setRestoring(id)
     try {
       const out = await restoreDb.mutateAsync({ appId: app.id, snapshot: id })
@@ -612,6 +638,7 @@ function Backups({ app, db }: { app: AppDetail; db: AppDatabaseDetail }) {
                 {restorable(backup.ts) ? (
                   <ToolButton
                     requiresWrite
+                    disabled={activity.pending}
                     loading={restoring === backup.id}
                     onClick={() => void restore(backup.id, backup.ts)}
                   >
@@ -661,7 +688,8 @@ function TableSheet({
   }, [filter])
   const { data, isFetching, error } = useTableRows(app.id, table.name, needle, PAGE, page * PAGE)
   const ident = `"${table.name.replace(/"/g, '""')}"`
-  const where = needle ? ` where ${ident}::text ilike '%${needle.replace(/'/g, "''")}%'` : ''
+  const currentFilter = filter.trim()
+  const where = currentFilter ? ` where ${ident}::text ilike '%${currentFilter.replace(/'/g, "''")}%'` : ''
   const total = data?.total ?? 0
   const from = total === 0 ? 0 : page * PAGE + 1
   const to = Math.min(total, (page + 1) * PAGE)
@@ -777,10 +805,10 @@ export function DatabaseTab({
   onSection: (next: Section) => void
   onOpenDeployment: (n: number) => void
 }) {
-  const { data: db, isLoading, error } = useAppDatabase(app.id, !!app.database)
+  const { data: db, isLoading, error, refetch } = useAppDatabase(app.id, !!app.database)
   const current: Section = SECTION_IDS.includes(section as Section) ? (section as Section) : 'tables'
   // A query handed over from another screen (a table's panel) opens in the console.
-  const [draft, setDraft] = useState<string | null>(null)
+  const [draft, setDraft] = useState<SqlDraft>({ query: SNIPPETS[0].sql, runOnOpen: false })
   if (!app.database || db?.status === 'none') {
     return (
       <Workbench<Section> items={[]} value="tables" onChange={onSection}>
@@ -820,16 +848,16 @@ export function DatabaseTab({
           app={app}
           db={db}
           onQuery={(query) => {
-            setDraft(query)
+            setDraft({ query, runOnOpen: true })
             onSection('sql')
           }}
         />
       ) : current === 'sql' ? (
-        <Sql key={draft ?? 'blank'} app={app} db={db} initial={draft} />
+        <Sql app={app} db={db} draft={draft} onEdit={setDraft} />
       ) : current === 'migrations' ? (
         <Migrations db={db} onOpenDeployment={onOpenDeployment} />
       ) : current === 'backups' ? (
-        <Backups app={app} db={db} />
+        <Backups app={app} db={db} refresh={refetch} />
       ) : (
         <Connection app={app} db={db} />
       )}

@@ -19,6 +19,7 @@ export const useDowngradePlanMutation = () => {
   const queryClient = useQueryClient()
 
   return useMutation({
+    mutationKey: queryKeys.billing.write('plan'),
     mutationFn: ({ organizationId, planId }: DowngradePlanParams) => billingApi.downgradePlan(organizationId, planId),
     onSuccess: async (_data, { organizationId }) => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.organization.detail(organizationId) })

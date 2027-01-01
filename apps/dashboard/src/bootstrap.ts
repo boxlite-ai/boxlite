@@ -4,4 +4,4 @@ import './components/BoxTable/boxes.css'
 import { captureCiCallback } from './lib/ci-connect'
 
 captureCiCallback()
-void import('./entry')
+void import('./entry').then(({ ready }) => ready).catch(() => window.dispatchEvent(new Event('boxlite:startup-error')))

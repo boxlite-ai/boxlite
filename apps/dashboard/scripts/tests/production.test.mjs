@@ -55,3 +55,40 @@ test('the production error page returns to the Console and starts sign-in', asyn
   assert.equal(searchParams.get('client_id'), clientId)
   assert.equal(searchParams.get('redirect_uri'), origin)
 })
+
+test('recovers when a startup script fails before the dashboard mounts', async (t) => {
+  const server = await preview({
+    configFile: false,
+    build: { outDir: bundle },
+    preview: { host: '127.0.0.1', port: 0 },
+  })
+  t.after(() => server.close())
+  const browser = await chromium.launch()
+  t.after(() => browser.close())
+  const { origin } = new URL(server.resolvedUrls.local[0])
+  for (const chunk of ['bootstrap', 'entry', 'main']) {
+    await t.test(chunk, async () => {
+      const page = await browser.newPage({ serviceWorkers: 'block' })
+      try {
+        let blocked = false
+        await page.route('**/*', (route) => {
+          const url = new URL(route.request().url())
+          if (url.origin !== origin) return route.abort()
+          if (url.pathname.endsWith('/config')) return route.fulfill({ json: null })
+          if (url.pathname.startsWith('/assets/' + chunk + '-') && url.pathname.endsWith('.js')) {
+            blocked = true
+            return route.abort()
+          }
+          return route.continue()
+        })
+        await page.goto(origin)
+        const reload = page.getByRole('button', { name: 'Reload page' })
+        await reload.waitFor({ timeout: 3000 })
+        assert.ok(blocked)
+        await Promise.all([page.waitForEvent('domcontentloaded'), reload.click()])
+      } finally {
+        await page.close()
+      }
+    })
+  }
+})

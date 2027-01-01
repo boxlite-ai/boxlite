@@ -214,8 +214,9 @@ export const STATUS: Record<AgentStatus, { name: string; dot: string }> = {
   working: { name: 'Working', dot: 'bg-info animate-pulse motion-reduce:animate-none' },
   idle: { name: 'Idle', dot: 'bg-muted-foreground' },
   failed: { name: 'Failed', dot: 'bg-destructive' },
+  unavailable: { name: 'Status unavailable', dot: 'bg-muted-foreground' },
 }
-export const STATUS_ORDER: AgentStatus[] = ['needs_input', 'working', 'idle', 'failed']
+export const STATUS_ORDER: AgentStatus[] = ['needs_input', 'working', 'idle', 'failed', 'unavailable']
 
 export const PHASES = {
   box: 'Creating a Box',

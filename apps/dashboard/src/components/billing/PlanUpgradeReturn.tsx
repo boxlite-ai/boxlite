@@ -55,6 +55,8 @@ export function PlanUpgradeReturn({ selection, onFinish }: { selection: PendingP
             !plan ||
             plan.status !== 'active' ||
             plan.planId !== source.planId ||
+            plan.pendingPlanId !== source.pendingPlanId ||
+            plan.cancelAtPeriodEnd !== source.cancelAtPeriodEnd ||
             plan.cycleTo.getTime() !== source.cycleEnd
           )
             return

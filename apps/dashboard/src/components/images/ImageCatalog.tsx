@@ -39,7 +39,7 @@ import { BOX_TEMPLATES } from '@/lib/quickstart/box-templates'
 import { cn } from '@/lib/utils'
 import { BoxliteError } from '@/api/errors'
 import { Box, Image, OrganizationRolePermissionsEnum } from '@boxlite-ai/api-client'
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useMemo, useState } from 'react'
 import { generatePath, Link, useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
 
@@ -73,7 +73,7 @@ export function ImageCatalog() {
 
   const { data: inventory, error: imagesError, isFetching, refetch } = useImagesQuery()
   const images = inventory ?? []
-  const { data: usage, error: usageError } = useImageUsageQuery()
+  const { data: usage, error: usageError, isFetching: loadingUsage, refetch: retryUsage } = useImageUsageQuery()
   const references = useBoxesByImageQuery()
   const { byImage, byId, truncated } = references
   const boxCountHint = truncated ? `Counted over the first ${byId.size} boxes` : undefined
@@ -85,10 +85,6 @@ export function ImageCatalog() {
   const [filter, setFilter] = useState('')
   const [pendingRemove, setPendingRemove] = useState<(Image & { templateId?: string }) | null>(null)
   const [newBoxImage, setNewBoxImage] = useState<string | null>(null)
-
-  useEffect(() => {
-    if (usageError && !imagesError) handleApiError(usageError, 'Failed to fetch image usage')
-  }, [usageError, imagesError])
 
   const catalog = useMemo(
     () =>
@@ -180,6 +176,15 @@ export function ImageCatalog() {
       </div>
 
       <div className="resource-content scroll-edge mt-[14px]">
+        {usageError && (
+          <ResourceErrorNotice
+            title={
+              usage ? 'Could not refresh image usage. Showing previously loaded data.' : 'Could not load image usage.'
+            }
+            retrying={loadingUsage}
+            onRetry={() => void retryUsage()}
+          />
+        )}
         {references.isError && images.length > 0 && (
           <ResourceErrorNotice
             title={

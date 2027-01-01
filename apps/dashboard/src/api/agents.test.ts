@@ -28,6 +28,11 @@ it.each([
   expect(agentStatus('stopped', now).status).toBe('idle')
 })
 
+it('marks a missing status read unavailable only for a running Box', () => {
+  expect(agentStatus('started').status).toBe('unavailable')
+  expect(agentStatus('stopped').status).toBe('idle')
+})
+
 it('says what an agent needs', () => {
   const need = (type: string) =>
     agentStatus('started', { state: at('busy', { requests: [{ id: 'r', kind: { type } }] }) }).need

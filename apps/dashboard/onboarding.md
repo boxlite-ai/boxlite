@@ -31,8 +31,13 @@ use cases as optional single-choice tiles.
 Manage [analytics preferences](README.md#product-analytics-preferences) from **Profile → Privacy**.
 
 Closing records completion under `boxlite:welcome:<user>:<organization>` in local
-storage, so the welcome does not return in that browser. With a use case picked, completion
-waits for the save; if it fails, the welcome returns on the next load.
+storage, so the welcome does not return in that browser.
+Closing with a use case selected starts a save. If that request fails after dismissal, the welcome returns on the next load.
+
+If a save fails while the dialog is open, retry or choose **skip**.
+Escape also skips after a visible failure without repeating the save.
+
+Dismissing the dialog during a save cancels the checkout step. A successful save still marks Welcome complete.
 
 **No card on file.** With billing configured and no card in the wallet, every page load
 asks for one in two steps. Step 1 notes Stripe's temporary $0.50 verification hold.

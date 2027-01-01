@@ -12,7 +12,12 @@ import { Spinner } from '@/components/ui/spinner'
 import { RoutePath } from '@/enums/RoutePath'
 import { useDowngradePlanMutation } from '@/hooks/mutations/useDowngradePlanMutation'
 import { useUpgradePlanMutation } from '@/hooks/mutations/useUpgradePlanMutation'
-import { useOwnerPlanQuery, useOwnerTrialEligibilityQuery, useOwnerWalletQuery } from '@/hooks/queries/billingQueries'
+import {
+  useBillingWritePending,
+  useOwnerPlanQuery,
+  useOwnerTrialEligibilityQuery,
+  useOwnerWalletQuery,
+} from '@/hooks/queries/billingQueries'
 import { usePlansQuery } from '@/hooks/queries/usePlansQuery'
 import { useConfig } from '@/hooks/useConfig'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
@@ -52,6 +57,7 @@ function BillingPlanChange() {
   const eligibility = useOwnerTrialEligibilityQuery()
   const upgradePlan = useUpgradePlanMutation()
   const downgradePlan = useDowngradePlanMutation()
+  const planWritePending = useBillingWritePending('plan', selectedOrganization?.id ?? '')
   const [submission, setSubmission] = useState<'idle' | 'confirming' | 'redirecting'>('idle')
   useEffect(() => {
     // Back from Stripe abandons this checkout, including when the browser
@@ -184,11 +190,12 @@ function BillingPlanChange() {
     )
   }
 
-  const pending = submission !== 'idle' || upgradePlan.isPending || downgradePlan.isPending
+  const pending = submission !== 'idle' || planWritePending
   const deferred = summary.action === 'downgrade' && !summary.trialSwitch
   const rollDay = planQuery.data ? format(planQuery.data.cycleTo, 'MMM d, yyyy') : 'the next billing cycle'
 
   const handleConfirm = async () => {
+    if (pending) return
     const isCurrent = startCheckout()
     setSubmission('confirming')
     try {
@@ -201,6 +208,8 @@ function BillingPlanChange() {
       if (
         plan?.planId !== fresh.data?.planId ||
         plan?.status !== fresh.data?.status ||
+        plan?.pendingPlanId !== fresh.data?.pendingPlanId ||
+        plan?.cancelAtPeriodEnd !== fresh.data?.cancelAtPeriodEnd ||
         plan?.cycleTo.getTime() !== fresh.data?.cycleTo.getTime() ||
         plan?.trial?.conversionState !== fresh.data?.trial?.conversionState ||
         plan?.trial?.endsAt.getTime() !== fresh.data?.trial?.endsAt.getTime() ||
@@ -214,6 +223,8 @@ function BillingPlanChange() {
         plan && plan.status !== 'canceled'
           ? {
               planId: plan.planId,
+              pendingPlanId: plan.pendingPlanId,
+              cancelAtPeriodEnd: plan.cancelAtPeriodEnd,
               cycleEnd: plan.cycleTo.getTime(),
               trialEnd: summary.trialSwitch ? plan.trial?.endsAt.getTime() : undefined,
               action: summary.action,

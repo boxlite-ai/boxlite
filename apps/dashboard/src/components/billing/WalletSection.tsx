@@ -31,6 +31,7 @@ import {
 } from '@/hooks/queries/billingQueries'
 import { useOrganizations } from '@/hooks/useOrganizations'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
+import { useLatestRequest } from '@/hooks/useLatestRequest'
 import { cn, formatAmount } from '@/lib/utils'
 import { ArrowUpRight, ChevronDown } from '@/components/ui/icon'
 import { OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
@@ -292,7 +293,8 @@ export function WalletSection({
   } = useSelectedOrganization()
   const { organizations } = useOrganizations()
   const { user } = useAuth()
-  const [automaticTopUp, setAutomaticTopUp] = useState<AutomaticTopUp>(DEFAULT_AUTO_RELOAD)
+  const [reloadDraft, setReloadDraft] = useState<AutomaticTopUp>()
+  const editCoupon = useLatestRequest()
   const [couponCode, setCouponCode] = useState('')
   const [redeemCouponError, setRedeemCouponError] = useState<string | null>(null)
   const [redeemCouponSuccess, setRedeemCouponSuccess] = useState<string | null>(null)
@@ -319,13 +321,7 @@ export function WalletSection({
   const setDefaultPaymentMethodMutation = useSetDefaultPaymentMethodMutation()
   const removePaymentMethodMutation = useRemovePaymentMethodMutation()
 
-  useEffect(() => {
-    if (!wallet) {
-      return
-    }
-    setAutomaticTopUp(wallet.automaticTopUp ?? DEFAULT_AUTO_RELOAD)
-  }, [wallet])
-
+  const automaticTopUp = reloadDraft ?? wallet?.automaticTopUp ?? DEFAULT_AUTO_RELOAD
   const reloadError = autoReloadError(automaticTopUp)
   const saveAutomaticTopUpDisabled =
     Boolean(reloadError) ||
@@ -343,6 +339,7 @@ export function WalletSection({
         organizationId: selectedOrganization.id,
         automaticTopUp,
       })
+      setReloadDraft((draft) => (draft === automaticTopUp ? undefined : draft))
       toast.success('Automatic top up set successfully')
     } catch (error) {
       toast.error('Failed to set automatic top up', {
@@ -388,10 +385,11 @@ export function WalletSection({
   )
 
   const handleRedeemCoupon = useCallback(async () => {
-    if (!selectedOrganization || !couponCode) {
+    if (!selectedOrganization || !couponCode.trim() || redeemCouponMutation.isPending) {
       return
     }
 
+    const isCurrent = editCoupon()
     setRedeemCouponError(null)
     setRedeemCouponSuccess(null)
 
@@ -400,18 +398,15 @@ export function WalletSection({
         organizationId: selectedOrganization.id,
         couponCode,
       })
-      setRedeemCouponSuccess(message)
-      setTimeout(() => {
-        setRedeemCouponSuccess(null)
-      }, 3000)
       toast.success(message)
+      if (!isCurrent()) return
+      setRedeemCouponSuccess(message)
       setCouponCode('')
     } catch (error) {
-      setRedeemCouponError(String(error))
-      toast.error(`Coupon ${couponCode} was not redeemed`, { description: String(error) })
-      console.error('Failed to redeem coupon:', error)
+      if (isCurrent()) setRedeemCouponError(String(error))
+      toast.error('Coupon was not redeemed', { description: String(error) })
     }
-  }, [selectedOrganization, couponCode, redeemCouponMutation])
+  }, [selectedOrganization, couponCode, redeemCouponMutation, editCoupon])
 
   const amount = selectedPreset ?? oneTimeTopUpAmount
   const topUp = topUpGate(amount)
@@ -499,6 +494,12 @@ export function WalletSection({
                 <span className="font-sans text-meta text-muted-foreground">available</span>
                 {billingPortalUrlQuery.isLoading ? (
                   <ResourceLoadingState title="Loading billing portal…" />
+                ) : billingPortalUrlQuery.isError ? (
+                  <ResourceErrorNotice
+                    title="Billing information unavailable"
+                    retrying={billingPortalUrlQuery.isFetching}
+                    onRetry={() => void billingPortalUrlQuery.refetch()}
+                  />
                 ) : billingPortalUrl ? (
                   <a
                     href={`${billingPortalUrl}/customer-edit-information`}
@@ -634,10 +635,11 @@ export function WalletSection({
                             aria-invalid={!!reloadError}
                             aria-describedby={reloadError ? 'reload-error' : undefined}
                             value={automaticTopUp.thresholdAmount}
-                            onValueChange={({ floatValue }) =>
-                              setAutomaticTopUp((prev) => ({ ...prev, thresholdAmount: floatValue ?? 0 }))
-                            }
-                            className="w-[72px] bg-transparent pl-1 text-right tabular-nums text-foreground outline-none"
+                            onValueChange={({ floatValue }, { source }) => {
+                              if (source === 'event')
+                                setReloadDraft({ ...automaticTopUp, thresholdAmount: floatValue ?? 0 })
+                            }}
+                            className="w-[13ch] bg-transparent pl-1 text-right tabular-nums text-foreground outline-none"
                           />
                         </span>
                         <label htmlFor="targetAmount" className="font-sans text-meta">
@@ -655,10 +657,11 @@ export function WalletSection({
                             aria-invalid={!!reloadError}
                             aria-describedby={reloadError ? 'reload-error' : undefined}
                             value={automaticTopUp.targetAmount}
-                            onValueChange={({ floatValue }) =>
-                              setAutomaticTopUp((prev) => ({ ...prev, targetAmount: floatValue ?? 0 }))
-                            }
-                            className="w-[72px] bg-transparent pl-1 text-right tabular-nums text-foreground outline-none"
+                            onValueChange={({ floatValue }, { source }) => {
+                              if (source === 'event')
+                                setReloadDraft({ ...automaticTopUp, targetAmount: floatValue ?? 0 })
+                            }}
+                            className="w-[13ch] bg-transparent pl-1 text-right tabular-nums text-foreground outline-none"
                           />
                         </span>
                       </div>
@@ -731,13 +734,18 @@ export function WalletSection({
                           id="walletCoupon"
                           placeholder="Enter coupon code"
                           value={couponCode}
-                          onChange={(e) => setCouponCode(e.target.value)}
+                          onChange={(e) => {
+                            editCoupon()
+                            setCouponCode(e.target.value)
+                            setRedeemCouponError(null)
+                            setRedeemCouponSuccess(null)
+                          }}
                           className="h-9 w-full font-mono text-body sm:w-[200px]"
                         />
                         <AsciiButton
                           data-console-action="redeem_coupon"
                           onClick={handleRedeemCoupon}
-                          disabled={redeemCouponMutation.isPending}
+                          disabled={!couponCode.trim() || redeemCouponMutation.isPending}
                           className="inline-flex shrink-0 items-center gap-2"
                         >
                           {redeemCouponMutation.isPending && <Spinner />} Redeem
@@ -754,6 +762,8 @@ export function WalletSection({
             paymentMethods={paymentMethodsQuery.data ?? []}
             isLoading={paymentMethodsQuery.isLoading}
             isError={paymentMethodsQuery.isError}
+            isUpdating={paymentMethodsQuery.isChanging || paymentMethodsQuery.isFetching}
+            onRetry={() => void paymentMethodsQuery.refetch()}
             isAddLoading={isCheckoutUrlLoading}
             onAdd={connectCard}
             onSetDefault={handleSetDefaultPaymentMethod}

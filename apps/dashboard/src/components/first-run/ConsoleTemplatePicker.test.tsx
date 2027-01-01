@@ -87,6 +87,17 @@ it('includes the visible description in each template button name', async () => 
   }
 })
 
+it('leaves the next page alone when a template deployment finishes', async () => {
+  const pending = Promise.withResolvers<{ id: string }>()
+  state.create.mockReturnValueOnce(pending.promise)
+  await mount()
+  await click('Create Box')
+  expect(state.create).toHaveBeenCalledOnce()
+  await act(async () => root.render(null))
+  await act(async () => pending.resolve({ id: 'box-1' }))
+  expect(state.navigate).not.toHaveBeenCalled()
+})
+
 it('creates the chosen public image with its startup settings and navigates to the Box', async () => {
   state.create.mockResolvedValue({ id: 'box-1' })
   await mount()

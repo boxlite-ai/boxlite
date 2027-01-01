@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { fireEvent, screen } from '@testing-library/dom'
 import { act } from 'react'
 import { createRoot, Root } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -94,7 +95,7 @@ describe('CI page', () => {
     cache.clear()
     document.body.innerHTML = ''
   })
-  async function render(path = '/dashboard/ci') {
+  async function mount(path = '/dashboard/ci') {
     if (!root) {
       const node = document.createElement('div')
       document.body.append(node)
@@ -113,8 +114,22 @@ describe('CI page', () => {
         </QueryClientProvider>,
       ),
     )
+  }
+  async function render(path = '/dashboard/ci') {
+    await mount(path)
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 20))
+    })
+  }
+  async function openInventory(path: string, action: string) {
+    await mount(path)
+    await act(async () => {
+      await screen.findByRole('button', { name: action })
+    })
+  }
+  async function expectRefreshFailure(message: string) {
+    await act(async () => {
+      await vi.waitFor(() => expect(screen.getByRole('alert').textContent).toContain(message))
     })
   }
   it.each(['/dashboard/ci', '/dashboard/ci/connects'])('opens setup directly from the header on %s', async (path) => {
@@ -250,6 +265,71 @@ describe('CI page', () => {
     await act(async () => retry!.click())
     expect(mocks.api[method].mock.calls.length).toBeGreaterThan(calls)
   })
+  it.each(['update', 'delete'])('retains a confirmed connection %s when refresh fails', async (operation) => {
+    await openInventory('/dashboard/ci/connects', 'Update connection to alice')
+    mocks.api.getCiSettings.mockRejectedValueOnce(new Error('offline'))
+    const click = async (label: string) => act(async () => screen.getByRole('button', { name: label }).click())
+    if (operation === 'delete') {
+      await click('Delete connection to alice')
+      await click('Delete connection')
+    } else {
+      await click('Update connection to alice')
+      await act(async () => screen.getByRole('checkbox').click())
+      await click('Update connection')
+    }
+    await expectRefreshFailure('Could not refresh connections')
+    if (operation === 'delete') expect(document.querySelector('[aria-label="Delete connection to alice"]')).toBeNull()
+    else expect(document.querySelector('tbody')?.textContent).toContain('Allowed')
+  })
+
+  it.each(['Update', 'Delete'])('blocks stale %s actions until a successful read', async (action) => {
+    await openInventory('/dashboard/ci/connects', 'Update connection to alice')
+    const update = screen.getByRole<HTMLButtonElement>('button', { name: 'Update connection to alice' })
+    const remove = screen.getByRole<HTMLButtonElement>('button', { name: 'Delete connection to alice' })
+    await act(async () => (action === 'Update' ? update : remove).click())
+    const confirm = screen.getByRole('button', { name: action + ' connection' })
+    mocks.api.getCiSettings.mockRejectedValueOnce(new Error('offline'))
+    await act(async () => {
+      await cache.invalidateQueries({ queryKey: ['ci-settings'] })
+      await vi.waitFor(() => expect(document.body.textContent).toContain('Could not refresh connections'))
+    })
+    expect(confirm.isConnected).toBe(false)
+    await expectRefreshFailure('Could not refresh connections')
+    expect(update.disabled).toBe(true)
+    expect(remove.disabled).toBe(true)
+    await act(async () => {
+      await cache.invalidateQueries({ queryKey: ['ci-settings'] })
+      await vi.waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
+    })
+    expect(update.disabled).toBe(false)
+    expect(remove.disabled).toBe(false)
+    expect(mocks.api.updateCiConnection).not.toHaveBeenCalled()
+    expect(mocks.api.deleteCiConnection).not.toHaveBeenCalled()
+  })
+
+  it('retains a confirmed pause when the runner refresh fails', async () => {
+    await openInventory('/dashboard/ci', 'Edit limit')
+    mocks.api.setCiCapacity.mockResolvedValue({
+      ...capacity,
+      connections: [],
+      max_concurrent_jobs: 0,
+      effective_limit: 0,
+    })
+    mocks.api.getCiRunners.mockRejectedValueOnce(new Error('offline'))
+    await act(async () => screen.getByRole('button', { name: 'Edit limit' }).click())
+    const input = document.querySelector<HTMLInputElement>('#ci-maximum')
+    if (!input?.form) throw new Error('Missing capacity form')
+    const form = input.form
+    await act(async () => {
+      fireEvent.change(input, { target: { value: '0' } })
+    })
+    await act(async () => form.requestSubmit())
+    await expectRefreshFailure('Unable to refresh runners')
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(mocks.api.setCiCapacity).toHaveBeenCalledExactlyOnceWith('account-a', 0)
+    expect(document.body.textContent).toContain('CI slots 2 / 0 · Paused')
+  })
+
   it('retains connections when only the refresh fails', async () => {
     await render('/dashboard/ci/connects')
     mocks.api.getCiSettings.mockRejectedValue(new Error('Unavailable'))

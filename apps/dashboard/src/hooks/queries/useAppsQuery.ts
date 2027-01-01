@@ -50,6 +50,8 @@ export function useAppQuery(appId: string) {
   const env = useAppEnv()
   return useQuery<AppDetail>({
     queryKey: queryKeys.apps.detail(organizationId, appId, env),
+    // Mutations target the URL environment, so never render another environment's controls here.
+    placeholderData: undefined,
     queryFn: async () =>
       (await appsClient.get<AppDetail>(`/apps/${encodeURIComponent(appId)}/view`, { params: { env } })).data,
     enabled: !!appId && !!organizationId && canRead,

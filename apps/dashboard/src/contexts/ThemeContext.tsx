@@ -36,8 +36,12 @@ export function ThemeProvider({
   ...props
 }: ThemeProviderProps) {
   const [theme, setTheme] = useState<Theme>(() => {
-    const storedTheme = localStorage.getItem(storageKey)
-    return storedTheme === 'dark' || storedTheme === 'light' || storedTheme === 'system' ? storedTheme : defaultTheme
+    try {
+      const saved = localStorage.getItem(storageKey)
+      return saved === 'dark' || saved === 'light' || saved === 'system' ? saved : defaultTheme
+    } catch {
+      return defaultTheme
+    }
   })
   const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() => getSystemTheme())
 
@@ -65,8 +69,12 @@ export function ThemeProvider({
     theme,
     resolvedTheme,
     setTheme: (theme: Theme) => {
-      localStorage.setItem(storageKey, theme)
       setTheme(theme)
+      try {
+        localStorage.setItem(storageKey, theme)
+      } catch {
+        // A blocked preference store still allows changing the current page.
+      }
     },
   }
 

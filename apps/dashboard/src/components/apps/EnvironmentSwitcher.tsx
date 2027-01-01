@@ -17,6 +17,7 @@ import { Input } from '@/components/ui/input'
 import { RadioGroup, RadioGroupCard } from '@/components/ui/radio-group'
 import { useAppMutation } from '@/hooks/mutations/useAppMutations'
 import { useAppEnvironments } from '@/hooks/queries/useAppsQuery'
+import { useLatestRequest } from '@/hooks/useLatestRequest'
 import { useAppsScope } from '@/lib/apps/client'
 import { appStatusOf, nameProblem } from '@/lib/apps/format'
 import type { EnvironmentSummary } from '@/lib/apps/types'
@@ -46,7 +47,7 @@ export function EnvironmentSwitcher({
   /** Deletes the current environment (asks first); main is deleted only with the App. */
   onDelete: () => void
 }) {
-  const { data: envs = [] } = useAppEnvironments(appId)
+  const { data: envs = [], isError, isLoading, refetch } = useAppEnvironments(appId)
   const { canWrite } = useAppsScope()
   const [creating, setCreating] = useState(false)
   return (
@@ -70,6 +71,17 @@ export function EnvironmentSwitcher({
           className="w-[23rem] max-w-[calc(100vw-2rem)] font-sans text-body"
         >
           <div className="px-2 py-1.5 text-meta text-muted-foreground">Environments</div>
+          {isError && (
+            <DropdownMenuItem
+              onSelect={(event) => {
+                event.preventDefault()
+                void refetch()
+              }}
+            >
+              Couldn’t load environments. Retry
+            </DropdownMenuItem>
+          )}
+          {isLoading && <DropdownMenuItem disabled>Loading environments…</DropdownMenuItem>}
           {envs.map((env) => {
             const status = appStatusOf(env.status)
             return (
@@ -97,7 +109,11 @@ export function EnvironmentSwitcher({
             )
           })}
           <DropdownMenuSeparator />
-          <DropdownMenuItem disabled={!canWrite} className="cursor-pointer gap-3" onClick={() => setCreating(true)}>
+          <DropdownMenuItem
+            disabled={!canWrite || !envs.length || isError}
+            className="cursor-pointer gap-3"
+            onClick={() => setCreating(true)}
+          >
             <span className="w-4">
               <Plus className="size-4" />
             </span>
@@ -153,19 +169,21 @@ function NewEnvironmentDialog({
   onCreated: (name: string) => void
 }) {
   const mutation = useAppMutation()
+  const beginCreation = useLatestRequest()
   const [name, setName] = useState('')
   const [from, setFrom] = useState<string>(current)
   const [withData, setWithData] = useState(false)
   const taken = envs.some((e) => e.name === name)
   const error = !name ? null : taken ? `${name} already exists.` : nameProblem(name)
-  const blocked = !name || !!error || mutation.isPending
+  const blocked = !name || !!error || mutation.isPending || !envs.some((env) => env.name === from)
 
   const create = async () => {
     if (blocked) return
+    const isCurrent = beginCreation()
     try {
       await mutation.mutateAsync({ kind: 'createEnvironment', appId, name, from, withData })
       toast.success(`${name} created`)
-      onCreated(name)
+      if (isCurrent()) onCreated(name)
     } catch (err) {
       handleApiError(err, 'Failed to create the environment')
     }

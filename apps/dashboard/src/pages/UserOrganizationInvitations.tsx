@@ -9,10 +9,11 @@ import { LoadingStatus } from '@/components/LoadingStatus'
 import { PageContent, PageHeader, PageLayout, PageTitle } from '@/components/PageLayout'
 import { RoutePath } from '@/enums/RoutePath'
 import { useApi } from '@/hooks/useApi'
-import { useOrganizations } from '@/hooks/useOrganizations'
+import { useLatestRequest } from '@/hooks/useLatestRequest'
+import { Button } from '@/components/ui/button'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { handleApiError } from '@/lib/error-handling'
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { Navigate, useNavigate, useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
 
@@ -21,48 +22,54 @@ const MEMBER_PAGE = `${RoutePath.SETTINGS}?tab=member`
 const UserOrganizationInvitations: React.FC = () => {
   usePageTitle('Organization invitation')
   const { organizationsApi } = useApi()
-  const { refreshOrganizations } = useOrganizations()
+  const startRequest = useLatestRequest()
   const { onSelectOrganization } = useSelectedOrganization()
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
   const invitationId = searchParams.get('id')
-  const attemptedLinks = useRef(new Set<string>())
+  const attempted = useRef<string | null>(null)
+  const [joinedId, setJoinedId] = useState<string>()
   const [status, setStatus] = useState<'joining' | 'failed' | 'switch-failed'>('joining')
 
-  useEffect(() => {
-    if (!invitationId || attemptedLinks.current.has(invitationId)) return
-    // Effects can replay; accepting a link must issue only one mutation per visit.
-    attemptedLinks.current.add(invitationId)
-    setStatus('joining')
-
-    const joinOrganization = async () => {
-      let invitation
+  const openOrganization = useCallback(
+    async (id: string, active: () => boolean) => {
+      setStatus('joining')
       try {
-        const response = await organizationsApi.acceptOrganizationInvitation(invitationId)
-        invitation = response.data
-      } catch (error) {
-        handleApiError(error, 'Failed to accept invitation')
-        setStatus('failed')
-        return
-      }
-
-      toast.success(`You joined ${invitation.organizationName}`)
-      // Membership already exists. A failed switch must not be reported as a failed accept.
-      try {
-        await refreshOrganizations()
-        if (!(await onSelectOrganization(invitation.organizationId))) {
-          setStatus('switch-failed')
+        // Selection refreshes membership and the organization list together.
+        const selected = await onSelectOrganization(id, active)
+        if (!active()) return
+        if (selected) {
+          navigate(MEMBER_PAGE, { replace: true })
           return
         }
-        navigate(MEMBER_PAGE, { replace: true })
       } catch (error) {
+        if (!active()) return
         handleApiError(error, 'Failed to switch to the joined organization')
-        setStatus('switch-failed')
       }
-    }
+      setStatus('switch-failed')
+    },
+    [navigate, onSelectOrganization],
+  )
 
-    void joinOrganization()
-  }, [invitationId, organizationsApi, refreshOrganizations, onSelectOrganization, navigate])
+  useEffect(() => {
+    if (!invitationId || attempted.current === invitationId) return
+    attempted.current = invitationId
+    const active = startRequest()
+    setStatus('joining')
+    void organizationsApi.acceptOrganizationInvitation(invitationId).then(
+      ({ data }) => {
+        if (!active()) return
+        toast.success(`You joined ${data.organizationName}`)
+        setJoinedId(data.organizationId)
+        return openOrganization(data.organizationId, active)
+      },
+      (error) => {
+        if (!active()) return
+        handleApiError(error, 'Failed to accept invitation')
+        setStatus('failed')
+      },
+    )
+  }, [invitationId, organizationsApi, openOrganization, startRequest])
 
   if (!invitationId) return <Navigate to={MEMBER_PAGE} replace />
 
@@ -82,9 +89,11 @@ const UserOrganizationInvitations: React.FC = () => {
         )}
         {status === 'switch-failed' && (
           <p role="alert" className="text-body text-destructive">
-            You joined the organization, but we could not open it. Use the organization switcher in the header to enter
-            it.
+            You joined the organization, but we could not open it.
           </p>
+        )}
+        {status === 'switch-failed' && joinedId && (
+          <Button onClick={() => void openOrganization(joinedId, startRequest())}>Retry switch</Button>
         )}
       </PageContent>
     </PageLayout>

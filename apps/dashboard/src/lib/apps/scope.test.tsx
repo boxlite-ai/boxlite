@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 
+import { fireEvent, within, screen } from '@testing-library/dom'
 import { AgentHandoffPanel } from '@/components/apps/AgentHandoffPanel'
 import { OrganizationScope } from '@/components/apps/OrganizationScope'
 import { DatabaseTab } from '@/components/apps/tabs/DatabaseTab'
@@ -10,11 +11,11 @@ import { ApiClient } from '@/api/apiClient'
 import { useCreateApp } from '@/hooks/mutations/useAppMutations'
 import { useAppQuery, useAppsQuery } from '@/hooks/queries/useAppsQuery'
 import { queryKeys } from '@/hooks/queries/queryKeys'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { keepPreviousData, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import axios, { AxiosError, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { act, useState, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { MemoryRouter, useLocation } from 'react-router-dom'
+import { MemoryRouter, useLocation, useSearchParams } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const state = vi.hoisted(() => ({
@@ -127,6 +128,30 @@ describe('cloud App organization isolation', () => {
     expect(cache.getQueryData(queryKeys.apps.list('org-a'))).toEqual([{ id: 'a', name: 'app-a' }])
     expect(requests.map((request) => request.url)).toEqual(['/v1/org-a/apps', '/v1/org-b/apps'])
     expect(requests.every((request) => request.headers.Authorization === 'Bearer platform-token')).toBe(true)
+  })
+
+  it('withholds the previous app while a new environment loads', async () => {
+    cache.setDefaultOptions({ queries: { retry: false, placeholderData: keepPreviousData } })
+    const staging = Promise.withResolvers<void>()
+    respond = async (request) => {
+      const env = request.params.env
+      if (env === 'staging') await staging.promise
+      return response(request, { id: 'app-1', environment: env, status: 'draft', releases: [] })
+    }
+    function Detail() {
+      const [, switchEnvironment] = useSearchParams()
+      const { data } = useAppQuery('app-1')
+      return <button onClick={() => switchEnvironment({ env: 'staging' })}>{data?.environment ?? 'loading'}</button>
+    }
+    render(<Detail />)
+    await settled()
+    const change = within(host).getByRole('button', { name: 'main' })
+    await act(async () => change.click())
+    expect(requests.at(-1)?.params).toEqual({ env: 'staging' })
+    expect(host.textContent).toBe('loading')
+    staging.resolve()
+    await settled()
+    expect(host.textContent).toBe('staging')
   })
 
   it('uses the explicit view endpoint and keeps the selected environment', async () => {
@@ -249,6 +274,37 @@ describe('cloud App organization isolation', () => {
       await expect(create.mutateAsync({ name: 'demo' })).rejects.toThrow('permission')
     })
     expect(requests).toHaveLength(0)
+  })
+
+  it('does not repeat a pending domain binding on Enter', async () => {
+    const pending = Promise.withResolvers<void>()
+    respond = async (request) => {
+      await pending.promise
+      return response(request, { host: 'held.example.test' })
+    }
+    render(
+      <DomainsTab
+        app={
+          {
+            id: 'app-one',
+            environment: 'main',
+            visibility: 'private',
+            domains: { supported: true, target: null, list: [] },
+          } as AppDetail
+        }
+      />,
+    )
+    await act(async () => within(host).getByRole('button', { name: 'Bind domain' }).click())
+    const input = within(screen.getByRole('dialog')).getByRole('textbox')
+    act(() => {
+      fireEvent.change(input, { target: { value: 'held.example.test' } })
+    })
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    })
+    await act(async () => pending.resolve())
+    expect(requests).toHaveLength(1)
   })
 
   it('binds an existing platform domain in the App environment without a BYOD verification flow', async () => {

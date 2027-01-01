@@ -272,14 +272,14 @@ function SecretDialog({
   onSave: (input: SecretInput) => void
   onClose: () => void
 }) {
-  const { data: stored = [], isLoading } = useAppSecrets(appId)
+  const { data: stored = [], isLoading, isError, refetch } = useAppSecrets(appId)
   const [mode, setMode] = useState<'new' | 'stored'>('new')
   const [name, setName] = useState('')
   const [value, setValue] = useState('')
   const [from, setFrom] = useState('')
   const chosen = from || stored[0]?.name || ''
   const nameOk = NAME_RE.test(name) && !PLATFORM_RE.test(name)
-  const blocked = !nameOk || (mode === 'new' ? !value : !chosen)
+  const blocked = !nameOk || (mode === 'new' ? !value : !stored.some((secret) => secret.name === chosen))
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent className={cn(DIALOG_FRAME, 'max-w-[540px] font-sans text-body')}>
@@ -306,6 +306,7 @@ function SecretDialog({
             <button
               key={m}
               type="button"
+              aria-pressed={mode === m}
               onClick={() => setMode(m)}
               className={cn(
                 '-ml-px border border-border px-3 py-1.5 text-meta transition-colors first:ml-0',
@@ -336,14 +337,28 @@ function SecretDialog({
             </span>
           </label>
         ) : (
-          <label className="flex flex-col gap-1.5">
-            <span className="text-body text-muted-foreground">Secret</span>
-            {stored.length === 0 ? (
+          <div className="flex flex-col gap-1.5">
+            <span className="text-body text-muted-foreground" id="stored-secret-label">
+              Secret
+            </span>
+            {isError && !stored.length ? (
+              <span role="alert" className="text-body">
+                Couldn’t load stored secrets.{' '}
+                <button type="button" className="min-h-8 underline" onClick={() => void refetch()}>
+                  Retry
+                </button>
+              </span>
+            ) : stored.length === 0 ? (
               <span className="text-body text-muted-foreground">
                 {isLoading ? 'Loading…' : 'Nothing stored yet. Add it as a new value instead.'}
               </span>
             ) : (
-              <select value={chosen} onChange={(e) => setFrom(e.target.value)} className={cn(TEXT_INPUT, 'h-10')}>
+              <select
+                aria-labelledby="stored-secret-label"
+                value={chosen}
+                onChange={(e) => setFrom(e.target.value)}
+                className={cn(TEXT_INPUT, 'h-10')}
+              >
                 {stored.map((secret) => (
                   <option key={secret.name} value={secret.name}>
                     {secret.name.startsWith('app/') ? `${secret.name} · this app` : `${secret.name} · organization`}
@@ -351,7 +366,7 @@ function SecretDialog({
                 ))}
               </select>
             )}
-          </label>
+          </div>
         )}
         <span className="text-meta text-muted-foreground">
           The app reads it from its environment as {name || 'the name above'}.
@@ -397,7 +412,9 @@ export function VariablesTab({ app }: { app: AppDetail }) {
     next.delete('add')
     setParams(next, { replace: true })
   }, [params, setParams, app.variables])
-  const [dialog, setDialog] = useState<'import' | 'secret' | null>(null)
+  // Each opening owns its draft, even when the same dialog reopens during a save.
+  const [dialog, setDialog] = useState<{ kind: 'import' | 'secret' } | null>(null)
+  const closeDialog = () => setDialog((current) => (current === dialog ? null : current))
   const variables = app.variables
   const configured = variables !== null
 
@@ -459,10 +476,10 @@ export function VariablesTab({ app }: { app: AppDetail }) {
         configured ? (
           <>
             <CopyFrom app={app} />
-            <ToolButton requiresWrite onClick={() => setDialog('import')}>
+            <ToolButton requiresWrite onClick={() => setDialog({ kind: 'import' })}>
               Import .env
             </ToolButton>
-            <ToolButton requiresWrite onClick={() => setDialog('secret')}>
+            <ToolButton requiresWrite onClick={() => setDialog({ kind: 'secret' })}>
               Add a secret
             </ToolButton>
             <ToolButton requiresWrite primary onClick={() => setAdding(true)} disabled={adding}>
@@ -609,13 +626,13 @@ export function VariablesTab({ app }: { app: AppDetail }) {
         </GridRow>
       ))}
 
-      {dialog === 'import' && (
+      {dialog?.kind === 'import' && (
         <ImportDialog
           environment={app.environment}
           existing={variables ?? {}}
           secrets={app.secrets.map((secret) => secret.name)}
           busy={pending === 'importVariables'}
-          onClose={() => setDialog(null)}
+          onClose={closeDialog}
           onImport={async (values) => {
             const n = Object.keys(values).length
             if (
@@ -624,15 +641,15 @@ export function VariablesTab({ app }: { app: AppDetail }) {
                 (next) => `Imported ${n} ${n === 1 ? 'variable' : 'variables'}${deployingNote(next)}`,
               )
             )
-              setDialog(null)
+              closeDialog()
           }}
         />
       )}
-      {dialog === 'secret' && (
+      {dialog?.kind === 'secret' && (
         <SecretDialog
           appId={app.id}
           busy={pending === 'referenceSecret' || pending === 'addSecret'}
-          onClose={() => setDialog(null)}
+          onClose={closeDialog}
           onSave={async (input) => {
             if (
               await run(input, (next) =>
@@ -641,7 +658,7 @@ export function VariablesTab({ app }: { app: AppDetail }) {
                   : `${input.name} references ${input.from}${deployingNote(next)}`,
               )
             )
-              setDialog(null)
+              closeDialog()
           }}
         />
       )}

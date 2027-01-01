@@ -6,6 +6,7 @@ import { useId, useState } from 'react'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { OrganizationRolePermissionsEnum } from '@boxlite-ai/api-client'
 import { useCreateBoxMutation } from '@/hooks/mutations/useCreateBoxMutation'
+import { useLatestRequest } from '@/hooks/useLatestRequest'
 import { useNavigate, generatePath, useSearchParams } from 'react-router-dom'
 import { RoutePath } from '@/enums/RoutePath'
 import { BOXLITE_CUSTOM_IMAGE_DOCS_URL } from '@/constants/ExternalLinks'
@@ -35,6 +36,7 @@ export function ConsoleTemplatePicker() {
   )
   const activeId = selection ?? 'python'
   const createBox = useCreateBoxMutation()
+  const beginDeployment = useLatestRequest()
   const navigate = useNavigate()
   const [credential] = useState<string>(() => crypto.randomUUID())
   const [search, setSearch] = useState('')
@@ -61,6 +63,7 @@ export function ConsoleTemplatePicker() {
   }
   const deploy = async () => {
     if (!canCreate || !nameValid || busy) return
+    const isCurrent = beginDeployment()
     try {
       const box = await createBox.mutateAsync({
         name,
@@ -70,7 +73,7 @@ export function ConsoleTemplatePicker() {
         envVars,
         resources: { cpu: selected?.cpu ?? 1, memory: selected?.memoryGiB ?? 1, disk: selected?.diskGiB ?? 10 },
       })
-      navigate(generatePath(RoutePath.BOX_DETAILS, { boxId: getBoxRouteId(box) }))
+      if (isCurrent()) navigate(generatePath(RoutePath.BOX_DETAILS, { boxId: getBoxRouteId(box) }))
     } catch {
       /* Keep the selection available for retry. */
     }

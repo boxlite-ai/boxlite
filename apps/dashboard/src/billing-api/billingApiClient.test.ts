@@ -149,6 +149,16 @@ describe('plan trial eligibility', () => {
 })
 
 describe('upgradePlan', () => {
+  it.each(['upgradePlan', 'downgradePlan'] as const)('plan write recovery rejects HTML from %s', async (action) => {
+    const api = serve('<html>Service unavailable</html>')
+    await expect(api[action]('org-1', 'pro')).rejects.toThrow('Invalid plan change response')
+  })
+
+  it.each(['upgradePlan', 'downgradePlan'] as const)('accepts empty Axios responses from %s', async (action) => {
+    const api = serve('')
+    await expect(api[action]('org-1', 'pro')).resolves.toBeUndefined()
+  })
+
   it('returns the checkout URL when a first subscribe needs one', async () => {
     const api = serve({ url: 'https://checkout.stripe.com/pay/cs_test_123' })
     const url = await api.upgradePlan('org-1', 'pro')

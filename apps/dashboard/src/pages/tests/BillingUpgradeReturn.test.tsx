@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { getByRole } from '@testing-library/dom'
 import { StrictMode, act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
@@ -9,6 +10,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { BoxliteError } from '@/api/errors'
 import { ConsoleTrackerFixture } from '@/components/tests/ConsoleTrackerFixture'
 import { RoutePath } from '@/enums/RoutePath'
+import { queryKeys } from '@/hooks/queries/queryKeys'
+import { DEFAULT_PAGE_SIZE } from '@/constants/Pagination'
 import Billing from '../Billing'
 import BillingPlanChange from '../BillingPlanChange'
 
@@ -127,11 +130,13 @@ afterEach(async () => {
 })
 
 // A document navigation drops the React tree and its queries but keeps the tab's session storage.
-async function visit(path: string) {
-  await unmount()
+async function visit(path: string, retainedClient?: QueryClient) {
+  if (retainedClient) await act(async () => root?.unmount())
+  else await unmount()
   location = new URL(path, 'https://console.example.test')
   root = createRoot(host)
-  client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
+  client =
+    retainedClient ?? new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
   await act(async () =>
     root!.render(
       <StrictMode>
@@ -482,6 +487,88 @@ it('persists uncertainty when the resumed write loses its response', async () =>
   await returnToBilling()
   expect(host.textContent).toContain('Payment unconfirmed')
   expect(api.upgradePlan).toHaveBeenCalledTimes(2)
+})
+
+it('plan write recovery keeps a pending deferred downgrade locked across route remounts', async () => {
+  const path = `${RoutePath.BILLING_PLAN}/pro`
+  api.listPlans.mockResolvedValue([team, pro])
+  api.getOrganizationPlan.mockResolvedValue({ ...trialPlan(), trial: undefined })
+  api.downgradePlan.mockReturnValue(new Promise(() => {}))
+  await visit(path)
+  await eventually(() => expect(button('Confirm downgrade')?.disabled).toBe(false))
+  await act(async () => clickButton('Confirm downgrade'))
+  await eventually(() => expect(api.downgradePlan).toHaveBeenCalledOnce())
+  await visit(path, client)
+  await eventually(() => expect(button('Confirm downgrade')).toBeDefined())
+  await act(async () => clickButton('Confirm downgrade'))
+  expect(api.downgradePlan).toHaveBeenCalledOnce()
+  expect(button('Confirm downgrade')?.disabled).toBe(true)
+})
+
+it('billing recovery waits for the outstanding purchase before accepting history review', async () => {
+  connectCard()
+  let reject!: (error: Error) => void
+  api.upgradePlan.mockReset().mockReturnValue(new Promise((_, fail) => (reject = fail)))
+  await visit(`${RoutePath.BILLING_PLAN}/pro`)
+  await eventually(() => expect(button('Subscribe')?.disabled).toBe(false))
+  await act(async () => clickButton('Subscribe'))
+  await eventually(() => expect(api.upgradePlan).toHaveBeenCalledOnce())
+  await act(async () => getByRole(host, 'button', { name: 'Back to Billing' }).click())
+  await eventually(() => expect(host.textContent).toContain('Payment'))
+  await act(async () => clickButton('Review billing history'))
+  await eventually(() => expect(host.textContent).toContain('Add funds'))
+  expect(button('I reviewed billing history')?.disabled).not.toBe(false)
+  await act(async () => reject(new BoxliteError('Connection interrupted')))
+  await eventually(() => expect(button('I reviewed billing history')?.disabled).toBe(false))
+})
+
+it('billing recovery requires fresh history after a failed purchase even with cached invoices', async () => {
+  connectCard()
+  api.upgradePlan.mockReset().mockRejectedValue(new BoxliteError('Connection interrupted'))
+  await visit(`${RoutePath.BILLING_PLAN}/pro`)
+  await eventually(() => expect(button('Subscribe')?.disabled).toBe(false))
+  await act(async () => clickButton('Subscribe'))
+  await eventually(() => expect(host.textContent).toContain('Payment unconfirmed'))
+  client.setQueryDefaults(queryKeys.billing.invoices('org-1'), { staleTime: Infinity })
+  client.setQueryData(queryKeys.billing.invoices('org-1', 'all', 1, DEFAULT_PAGE_SIZE), { items: [] })
+  api.listInvoices.mockRejectedValue(new Error('History unavailable'))
+  await act(async () => clickButton('Review billing history'))
+  await eventually(() => expect(host.textContent).toContain('Add funds'))
+  expect(button('I reviewed billing history')?.disabled).toBe(true)
+  expect(api.listInvoices).toHaveBeenCalled()
+})
+
+it.each([{ pendingPlanId: 'pro' }, { cancelAtPeriodEnd: true }])(
+  'billing recovery renews consent when the scheduled action changes to %o',
+  async (change) => {
+    const plan = { ...trialPlan(), trial: undefined }
+    api.getOrganizationPlan.mockResolvedValue(plan)
+    api.listPlans.mockResolvedValue([pro, team])
+    await visit(`${RoutePath.BILLING_PLAN}/pro`)
+    await eventually(() => expect(button('Confirm downgrade')?.disabled).toBe(false))
+    api.getOrganizationPlan.mockResolvedValue({ ...plan, ...change })
+    await act(async () => clickButton('Confirm downgrade'))
+    expect(api.downgradePlan).not.toHaveBeenCalled()
+    expect(toast.info).toHaveBeenCalled()
+  },
+)
+
+it('billing recovery rejects conflicting renewal terms on return from card setup', async () => {
+  await changeTrial(setupUrl)
+  connectCard()
+  const plan = await api.getOrganizationPlan()
+  api.getOrganizationPlan.mockResolvedValue({ ...plan, cancelAtPeriodEnd: true })
+  await returnToBilling()
+  expect(api.downgradePlan).toHaveBeenCalledOnce()
+})
+
+it('billing recovery uses the public name for the zero-price downgrade', async () => {
+  api.getOrganizationPlan.mockResolvedValue({ ...trialPlan(), trial: undefined })
+  api.listPlans.mockResolvedValue([team, { ...pro, id: 'payg', name: 'NoSubscription', priceMonthlyCents: 0 }])
+  await visit(`${RoutePath.BILLING_PLAN}/payg`)
+  await eventually(() => expect(button('Confirm downgrade')).toBeDefined())
+  expect(host.textContent).toContain('Pay as you go')
+  expect(host.textContent).not.toContain('NoSubscription')
 })
 
 it.each([
