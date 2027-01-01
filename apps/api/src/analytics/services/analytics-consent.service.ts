@@ -261,6 +261,20 @@ export class AnalyticsConsentService {
     }
   }
 
+  /**
+   * Sends at most one accepted delivery per `key` and window across API instances. `deliver` reports
+   * whether PostHog accepted it; a refusal lets a later event try again. Nothing is sent without Redis.
+   */
+  async deliverOnce(key: string, windowSeconds: number, deliver: () => Promise<boolean>): Promise<void> {
+    if ((await this.redis.set(key, '1', 'EX', windowSeconds, 'NX')) !== 'OK') return
+    let accepted = false
+    try {
+      accepted = await deliver()
+    } finally {
+      if (!accepted) await this.redis.del(key).catch(() => {})
+    }
+  }
+
   private async readDatabase(kind: Subject, id: string, key?: string): Promise<string | null> {
     const sql =
       kind === 'creator'
