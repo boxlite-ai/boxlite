@@ -196,8 +196,8 @@ Each Box has one session slot. Runner keeps that slot until accepted work
 drains, even if the connection closes. Each session has its own resize
 goroutine while work is pending. An `accepted` response acknowledges
 queueing. The final `result` reports the outcome and the memory visible to
-the Guest on success. Messages must fit within 16 KiB and request IDs must
-increase within the session. Each session accepts at most 1,024 unfinished
+the Guest on success. Request IDs must increase within the session. Each
+session accepts at most 1,024 unfinished
 requests, including requests merged into a batch. A full queue returns
 `QUEUE_FULL` and keeps the session available for later requests.
 
@@ -265,9 +265,9 @@ counts above 60% of the resulting capacity. A shrink rejected with
 `USAGE_TOO_HIGH` counts above 60% of current capacity. Exactly 60% passes
 both shrink audits. The 40% limit for starting a shrink still applies.
 
-Three consecutive unexpected requests disable automatic resizing for that
-Box ID permanently. A merged batch counts each request against the same
-sample.
+Three consecutive unexpected audit observations disable automatic resizing
+for that Box ID permanently. A merged batch contributes at most one mismatch
+to the same metrics sample.
 Runner returns `BLACKLISTED` on reconnect, on new requests and before
 executing queued operations or retries. An operation already in progress
 can finish. Manual resizes remain available.

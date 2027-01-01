@@ -4,7 +4,6 @@
 package services
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,7 +24,6 @@ import (
 const (
 	MemoryGrowthVsockPort  = 2697
 	maxMemorySpecMiB       = blclient.MaxMemorySpecMiB
-	maxGuestMessageBytes   = 16 * 1024
 	maxResizeQueueRequests = 1024
 	maxResizeBusyRetries   = 7
 	resizeHelloTimeout     = 5 * time.Second
@@ -226,17 +224,19 @@ func recoverableAcceptError(err error) bool {
 
 func (s *MemoryGrowthServer) serveGuest(ctx context.Context, conn net.Conn, boxID string) {
 	defer conn.Close()
-	scanner := bufio.NewScanner(conn)
-	scanner.Buffer(make([]byte, 1024), maxGuestMessageBytes)
-	if err := conn.SetReadDeadline(time.Now().Add(resizeHelloTimeout)); err != nil || !scanner.Scan() {
+	decoder := json.NewDecoder(conn)
+	if err := conn.SetReadDeadline(time.Now().Add(resizeHelloTimeout)); err != nil {
+		return
+	}
+	var hello guestMessage
+	if err := decoder.Decode(&hello); err != nil {
 		return
 	}
 	// An idle Box can legitimately go hours without another frame.
 	if err := conn.SetReadDeadline(time.Time{}); err != nil {
 		return
 	}
-	var hello guestMessage
-	if err := json.Unmarshal(scanner.Bytes(), &hello); err != nil || hello.Type != "hello" {
+	if hello.Type != "hello" {
 		_ = writeGuestResponse(conn, nil, guestResponse{Type: "hello_ack", ErrorCode: "INVALID_HELLO", Error: "first message must be hello"})
 		return
 	}
@@ -269,9 +269,16 @@ func (s *MemoryGrowthServer) serveGuest(ctx context.Context, conn net.Conn, boxI
 		return
 	}
 
-	for scanner.Scan() {
+	for {
 		var request guestMessage
-		if err := json.Unmarshal(scanner.Bytes(), &request); err != nil || (request.Type != "expand" && request.Type != "shrink") || request.RequestID == 0 {
+		if err := decoder.Decode(&request); err != nil {
+			if errors.Is(err, io.EOF) || ctx.Err() != nil {
+				break
+			}
+			s.log.WarnContext(ctx, "Guest memory growth session ended", "boxId", boxID, "error", err)
+			break
+		}
+		if (request.Type != "expand" && request.Type != "shrink") || request.RequestID == 0 {
 			_ = writeGuestResponse(conn, session, guestResponse{Type: "result", ErrorCode: "INVALID_REQUEST", Error: "expected a valid expand or shrink request"})
 			return
 		}
@@ -308,9 +315,6 @@ func (s *MemoryGrowthServer) serveGuest(ctx context.Context, conn net.Conn, boxI
 			}
 			return
 		}
-	}
-	if err := scanner.Err(); err != nil && ctx.Err() == nil && !errors.Is(err, io.EOF) {
-		s.log.WarnContext(ctx, "Guest memory growth session ended", "boxId", boxID, "error", err)
 	}
 }
 

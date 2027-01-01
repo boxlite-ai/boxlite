@@ -23,7 +23,7 @@ const STOP_PERCENT: u128 = 50;
 const MAX_TOTAL_MEMORY_MIB: u64 = 32 * 1024;
 const GROWTH_ALIGNMENT_MIB: u64 = 128;
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(20);
-const LOW_EVENT_RECHECK_PERCENT: u128 = 40;
+const LOW_EVENT_RECHECK_PERCENT: u128 = 35;
 const SHRINK_STOP_PERCENT: u128 = 40;
 const LOW_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const SHRINK_SAMPLE_INTERVAL: Duration = Duration::from_millis(5);
@@ -900,12 +900,12 @@ mod tests {
         demand.begin_recheck(Low, &mut requests);
         assert!(matches!(demand.timer, ResizeTimer::Recheck(Low)));
         assert_eq!(demand.growth_target, None);
-        assert_eq!(demand.rearm(usage(39), &requests), Some(Low));
+        assert_eq!(demand.rearm(usage(34), &requests), Some(Low));
         assert!(
             matches!(&demand.timer, ResizeTimer::MonitoringLow(t, _) if t.period() == LOW_SAMPLE_INTERVAL)
         );
 
-        for (event, percent) in [(High, 50), (Low, 40), (High, 20), (Low, 75)] {
+        for (event, percent) in [(High, 50), (Low, 35), (High, 20), (Low, 75)] {
             demand.begin_recheck(event, &mut requests);
             assert_eq!(demand.rearm(usage(percent), &requests), None);
             assert!(matches!(demand.timer, ResizeTimer::Idle));
