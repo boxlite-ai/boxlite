@@ -93,7 +93,8 @@ const newUserPreview = billingPreview === 'new-user' || billingPreview === 'new-
 const starterPreview =
   !billingPreview || billingPreview === 'subscription-cards' || billingPreview === 'trial-eligible' || newUserPreview
 const mockOrganizations =
-  import.meta.env.VITE_MOCK_MULTIPLE_ORGANIZATIONS === 'true'
+  import.meta.env.VITE_MOCK_MULTIPLE_ORGANIZATIONS === 'true' ||
+  new URLSearchParams(window.location.search).get('organizations') === 'multiple'
     ? [
         { ...MOCK_ORGANIZATION, name: "Jordan's Project" },
         { ...MOCK_ORGANIZATION, id: 'demo-acme', name: 'Acme AI', isDefaultForAuthenticatedUser: false },

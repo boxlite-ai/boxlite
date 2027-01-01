@@ -169,6 +169,55 @@ async function checkAccountEntry(browser) {
   }
 }
 
+async function checkOrganizationPreview(browser) {
+  const page = await browser.newPage({ viewport: { width: 320, height: 568 }, reducedMotion: 'reduce' })
+  try {
+    for (const width of [320, 375, 1024]) {
+      await page.setViewportSize({ width, height: 568 })
+      await page.goto(new URL('/dashboard/boxes?organizations=multiple', fleetUrl).href)
+      await page.getByRole('heading', { name: 'Choose an organization' }).waitFor()
+      await page.evaluate(() => document.fonts.ready)
+      const layout = await page.evaluate(() => {
+        const marker = document.querySelector('[aria-label="Preview environment"]')
+        const email = [...document.querySelectorAll('header span')].find(
+          (node) => node.textContent === 'jordan@example.test',
+        )
+        if (!marker || !email) return null
+        const markerRect = marker.getBoundingClientRect()
+        const emailRect = email.getBoundingClientRect()
+        const overlap =
+          markerRect.left < emailRect.right &&
+          markerRect.right > emailRect.left &&
+          markerRect.top < emailRect.bottom &&
+          markerRect.bottom > emailRect.top
+        return {
+          overlap,
+          marker: { left: markerRect.left, top: markerRect.top, right: markerRect.right, bottom: markerRect.bottom },
+          email: {
+            left: emailRect.left,
+            top: emailRect.top,
+            right: emailRect.right,
+            bottom: emailRect.bottom,
+            clipped: email.scrollWidth > email.clientWidth,
+          },
+        }
+      })
+      assert.ok(layout, `${width}px organization chooser is missing the email or Preview marker`)
+      assert.ok(!layout.overlap, `${width}px Preview marker overlaps the account email: ${JSON.stringify(layout)}`)
+      assert.ok(
+        layout.marker.left >= 0 && layout.marker.right <= width && layout.marker.top >= 0,
+        `${width}px Preview marker is outside the viewport: ${JSON.stringify(layout.marker)}`,
+      )
+      assert.ok(
+        layout.email.left >= 0 && layout.email.right <= width && !layout.email.clipped,
+        `${width}px account email is clipped: ${JSON.stringify(layout.email)}`,
+      )
+    }
+  } finally {
+    await page.close()
+  }
+}
+
 async function checkSidebar(browser) {
   const page = await browser.newPage({ viewport: { width: 1024, height: 360 }, reducedMotion: 'reduce' })
   page.setDefaultTimeout(10000)
@@ -495,6 +544,7 @@ try {
   try {
     await checkCallbackBootstrap(browser)
     await checkAccountEntry(browser)
+    await checkOrganizationPreview(browser)
     await checkTerminal(browser, fleetUrl, checkAccessibility)
     await checkSidebar(browser)
     await checkBoxOpening(browser, fleetUrl)

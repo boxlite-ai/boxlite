@@ -633,6 +633,9 @@ body {
   .workspace-preview-label {
     @apply pointer-events-none fixed right-[60px] top-6 z-50 text-label leading-4 text-muted-foreground md:right-[100px];
   }
+  body:has(.account-entry) .workspace-preview-label {
+    @apply left-auto right-[60px] top-0 md:right-[100px];
+  }
   @media (min-width: 1024px) {
     .workspace {
       --nav-width: clamp(188px, 18.8vw, 218px);

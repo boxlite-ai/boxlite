@@ -227,6 +227,10 @@ At 320px and 1280px, it checks that member details fit and that you can reach Re
 At the same width, it checks sign-in failures, account-switch failures and the static sign-in error page.
 The error page must ignore query text, load without scripts and expose a keyboard-accessible return link.
 
+At 320px, 375px and 1024px, the organization chooser keeps the Preview marker above the signed-in email
+without moving the setup header. Append `organizations=multiple` to a mock URL to open the same chooser
+without rebuilding with `VITE_MOCK_MULTIPLE_ORGANIZATIONS=true`.
+
 Run `make test:apps:dashboard:auth0` to check the [production layout](../infra/auth0/branding/README.md#production-page-layout)
 with tall, narrow and right-to-left prompts, the styled Forms and a login flow with intercepted browser traffic.
 The [branding workflow](../infra/docs/identity-and-mail.md#independent-branding-updates) checks the deployed identity provider.

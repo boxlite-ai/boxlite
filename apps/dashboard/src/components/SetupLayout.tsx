@@ -40,7 +40,7 @@ export function AccountEntryLayout({
   const width = size === 'compact' ? 'max-w-[408px]' : 'max-w-[560px]'
   return (
     <div
-      className={`min-h-dvh bg-background font-sans text-foreground ${recovery ? 'grid place-items-center p-4' : ''}`}
+      className={`account-entry min-h-dvh bg-background font-sans text-foreground ${recovery ? 'grid place-items-center p-4' : ''}`}
     >
       {!recovery && <SetupHeader showCaption={showSetupCaption} identity={identity} />}
       <main
