@@ -164,11 +164,9 @@ export class OpenAiClient {
   /** Whether OpenAI confirmed that the session has ended. */
   async revoke({ clientId, kind }: Client, refreshToken: string): Promise<boolean> {
     try {
-      const { ok } = await this.post(OAUTH[kind ?? 'browser'] + '/revoke', {
-        token: refreshToken,
-        token_type_hint: 'refresh_token',
-        client_id: clientId,
-      })
+      const session = { token: refreshToken, token_type_hint: 'refresh_token', client_id: clientId }
+      // For Codex's client, OpenAI answers 200 to a form even if the token means nothing to it. It checks JSON.
+      const { ok } = await this.post(OAUTH[kind ?? 'browser'] + '/revoke', session, !!kind)
       return ok
     } catch {
       return false
@@ -205,32 +203,28 @@ export class OpenAiClient {
       : ids
   }
 
-  private post(path: string, form: Record<string, string>): Promise<Response> {
+  private post(path: string, fields: Record<string, string>, json = false): Promise<Response> {
     return fetch(this.auth + path, {
       method: 'POST',
-      body: new URLSearchParams(form),
+      ...(json && { headers: { 'content-type': 'application/json' } }),
+      body: json ? JSON.stringify(fields) : new URLSearchParams(fields),
       redirect: 'error',
       signal: AbortSignal.timeout(10_000),
     })
   }
 
   private device(step: 'usercode' | 'token', body: Record<string, string>): Promise<Response> {
-    return fetch(`${this.auth}/api/accounts/deviceauth/${step}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-      redirect: 'error',
-      signal: AbortSignal.timeout(10_000),
-    })
+    return this.post(`/api/accounts/deviceauth/${step}`, body, true)
   }
 
   private async token({ clientId, kind }: Client, grant: Record<string, string>): Promise<Tokens> {
-    const form = { ...grant, client_id: clientId, ...(!kind && { resource: OPENAI_API }) }
+    const fields = { ...grant, client_id: clientId, ...(!kind && { resource: OPENAI_API }) }
     const unreachable = () => new ServiceUnavailableException('Could not reach OpenAI. Try again.')
     let response: Response
     let body: Record<string, unknown> | null
     try {
-      response = await this.post(OAUTH[kind ?? 'browser'] + '/token', form)
+      // Codex sends a code as a form and a renewal as JSON.
+      response = await this.post(OAUTH[kind ?? 'browser'] + '/token', fields, !!kind && !!grant.refresh_token)
       body = await response.json().catch(() => null)
     } catch (error) {
       if (NOT_SENT.includes((error as { cause?: { code?: string } }).cause?.code ?? '')) throw unreachable()

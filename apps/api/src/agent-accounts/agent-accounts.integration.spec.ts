@@ -54,10 +54,11 @@ class FakeOpenAi {
     this.server = createServer(async (req, res) => {
       const chunks: Buffer[] = []
       for await (const chunk of req) chunks.push(chunk as Buffer)
-      const form = new URLSearchParams(Buffer.concat(chunks).toString())
+      const body = Buffer.concat(chunks).toString()
+      const json = req.headers['content-type'] === 'application/json'
+      const form = new URLSearchParams(json ? JSON.parse(body) : body)
       const path = String(req.url)
       const bearer = req.headers.authorization?.replace('Bearer ', '')
-      const body = Buffer.concat(chunks).toString()
       this.requests.push({ path, form, bearer, body })
       const answer = (status: number, body: unknown) =>
         res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body))
@@ -84,6 +85,8 @@ class FakeOpenAi {
         })
         return answer(200, { authorization_code: code, code_verifier: verifier })
       }
+      // OpenAI answers 200 to a form here too, but does not look at the token.
+      if (path === '/oauth/revoke' && json) this.live.delete(form.get('token') ?? '')
       if (path.endsWith('/revoke')) return answer(this.onRevoke, {})
       if (path === '/codex/models?client_version=0.177.4') {
         if (this.refusal) return answer(this.refusal, {})
@@ -394,7 +397,9 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
       expect((await chatgpt())?.sign_in_error).toContain('different ChatGPT account')
       const revoked = openai.requests.filter(({ path }) => path === '/oauth/revoke')
       expect(revoked).toHaveLength(1)
-      expect(openai.live).toContain(revoked[0].form.get('token'))
+      // Only the session of the first sign-in is left.
+      expect(openai.live.size).toBe(1)
+      expect(openai.live).not.toContain(revoked[0].form.get('token'))
       expect(await chatgpt()).toMatchObject({ status: 'connected' })
     })
 
@@ -452,6 +457,7 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
       })
       expect(await service.remove(ana, 'chatgpt')).toBe(true)
       expect(openai.requests.at(-1)?.path).toBe('/oauth/revoke')
+      expect(openai.live.size).toBe(0)
     })
 
     it('cannot be read by an API from before one-time codes', async () => {
