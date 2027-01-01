@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0
 
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { PROGRAMS } from './agent-settings'
@@ -16,6 +16,7 @@ const relay = {
   model: 'example-model',
 }
 const base = '.boxlite-agent'
+const linked = { ...relay, agent: 'codex', provider: 'chatgpt', format: 'responses' } as const
 
 describe('a native agent in a terminal', () => {
   let home: string
@@ -66,12 +67,15 @@ fi
     expect(spawnSync('sh', ['-n', join(folder, 'open')]).status).toBe(0)
   }
 
-  const run = (bootHome = home) => {
-    const { status, stderr, stdout } = spawnSync('/bin/sh', ['-eu', join(folder, 'run'), folder, program], {
+  const launch = (bootHome: string) =>
+    spawnSync('/bin/sh', ['-eu', join(folder, 'run'), folder, program], {
       cwd: home,
       encoding: 'utf8',
       env: { HOME: bootHome, PATH: process.env.PATH },
     })
+
+  const run = (bootHome = home) => {
+    const { status, stderr, stdout } = launch(bootHome)
     expect({ status, stderr }).toEqual({ status: 0, stderr: '' })
     return stdout.split('\0').slice(0, -1)
   }
@@ -232,9 +236,58 @@ fi
     expect(run()).toEqual(['--no-daemon', 'resume', '--last'])
   })
 
+  it('restores the linked Codex model after sleep without replaying a task or persisting CLI history', async () => {
+    const install = jest.fn()
+    const files = await prepareNative({ ...linked, task: 'Explain it' }, install)
+    expect(install.mock.calls).toEqual([[INSTALL_TMUX, []]])
+    const { [`${base}/model-key`]: key, ...rest } = files
+    expect(key).toBe(relay.key)
+    expect(JSON.stringify(rest)).not.toContain(relay.key)
+    expect(files[`${base}/open`]).toContain('export HOME=/dev/shm/agent')
+    save(files)
+    const boot = join(home, 'boot')
+    expect(run(boot)).toEqual(['--no-daemon', '--', 'Explain it'])
+    const config = readFileSync(join(boot, '.codex/config.toml'), 'utf8')
+    expect(config).toContain(`model = "${relay.model}"`)
+    expect(config).toContain(`base_url = "${relay.url}"`)
+    expect(config).toContain('wire_api = "responses"')
+    expect(config).toContain(
+      '[model_providers.boxlite.auth]\ncommand = "cat"\nargs = ["/home/boxlite/.boxlite-agent/model-key"]',
+    )
+    expect(run(boot)).toEqual(['--no-daemon', 'resume', '--last'])
+    const wake = join(home, 'wake')
+    expect(run(wake)).toEqual(['--no-daemon'])
+    expect(readFileSync(join(wake, '.codex/config.toml'), 'utf8')).toBe(config)
+    expect(existsSync(join(home, '.codex'))).toBe(false)
+  })
+
+  it.each([
+    ['model-key', undefined],
+    ['codex.toml', undefined],
+    ['codex.toml', 'model = "example-model"'],
+  ] as const)(
+    'stops before launching Codex or consuming the task if %s is missing or incomplete',
+    async (name, value) => {
+      save(await prepareNative({ ...linked, task: 'Explain it' }, jest.fn()))
+      const path = join(folder, name)
+      if (value === undefined) rmSync(path)
+      else writeFileSync(path, value)
+      const { status, stdout } = launch(join(home, 'boot'))
+      expect(status).not.toBe(0)
+      expect(stdout).toBe('')
+      expect(readFileSync(join(folder, 'task'), 'utf8')).toBe('Explain it')
+    },
+  )
+
   it.each([
     { agent: 'pi', cwd: '/workspace' },
     { agent: 'codex', ...relay, format: 'responses' },
+    { agent: 'codex', cwd: '/workspace', provider: 'chatgpt' },
+    { ...linked, provider: 'openai' },
+    { ...linked, format: 'chat' },
+    { ...linked, key: '' },
+    { ...linked, model: 'gpt\ninvalid' },
+    { ...linked, url: 'https://example.com' },
     { agent: 'pi', ...relay, format: 'chat', model: '--help' },
     { agent: 'claude', ...relay, format: 'chat' },
     { agent: 'gemini', ...relay, format: 'messages' },

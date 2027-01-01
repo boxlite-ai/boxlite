@@ -121,7 +121,7 @@ export type AgentStart = {
   agent_id?: string
 }
 /** What the provider's sign-in page sends back through the browser. */
-export type SignInAnswer = { code: string; state: string; client_id: string }
+export type SignInAnswer = { code: string; state: string; client_id?: string }
 export type StartInput = {
   task: string
   agent: string
@@ -131,6 +131,10 @@ export type StartInput = {
   credential_id?: string
   fallback_ids?: string[]
 }
+export type TerminalInput = { task?: string; repository?: string } & (
+  | { agent: string; account?: never; model?: never }
+  | { agent: 'codex'; account: 'chatgpt'; model: string }
+)
 
 export type AgentStatus = 'needs_input' | 'working' | 'idle' | 'failed' | 'unavailable'
 /** What an agent does now, and the newest turn when that is needed to tell. */
@@ -264,9 +268,8 @@ export function agentsApi(http: AxiosInstance, org: string) {
     /** The server answers a repeated `key` with the start it already made. */
     start: (input: StartInput, key: string) =>
       post<{ id: string }>(base + '/agent-starts', input, { 'Idempotency-Key': key }),
-    /** Opens an agent that has its own screen and sign-in. */
-    open: (agent: string, key: string, task?: string, repository?: string) =>
-      post<{ id: string }>(base + '/agent-starts/terminal', { agent, task, repository }, { 'Idempotency-Key': key }),
+    open: (input: TerminalInput, key: string) =>
+      post<{ id: string }>(base + '/agent-starts/terminal', input, { 'Idempotency-Key': key }),
     starting: (id: string, signal?: AbortSignal) => get<AgentStart>(`${base}/agent-starts/${segment(id)}`, signal),
 
     wake: (boxId: string) => post(box(boxId) + '/start'),

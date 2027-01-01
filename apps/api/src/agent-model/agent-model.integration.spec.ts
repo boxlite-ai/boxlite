@@ -1121,6 +1121,38 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
       })
       afterEach(() => jest.restoreAllMocks())
 
+      it('keeps both Box keys through one ChatGPT reconnect and revokes both on disconnect', async () => {
+        const other = `box-${randomUUID()}`
+        await db.query(`INSERT INTO box VALUES ($1, $2, 'started')`, [other, org])
+        const otherKey = await service.issueKey(ana, other, 'chatgpt')
+        expect(otherKey).not.toBe(key)
+        const askBoth = async () => {
+          received = []
+          const first = await ask()
+          const second = await ask({ headers: { authorization: `Bearer ${otherKey}` } }, bases[1])
+          return [first.status, second.status]
+        }
+        expect(await askBoth()).toEqual([200, 200])
+        expect(received.map((r) => r.headers.authorization)).toEqual(['Bearer old', 'Bearer old'])
+
+        const exchange = jest.spyOn(OpenAiClient.prototype, 'exchange').mockResolvedValue({
+          subject: 's',
+          idToken: 'i2',
+          access: 'reconnected',
+          refresh: 'r3',
+          expiresIn: 3600,
+        })
+        const { state } = Object.fromEntries(new URL(await accounts.startSignIn(ana)).searchParams)
+        await accounts.completeSignIn(ana, { code: 'approved', state })
+        expect(exchange).toHaveBeenCalledWith(expect.objectContaining({ clientId: 'c' }), 'approved')
+        expect(await askBoth()).toEqual([200, 200])
+        expect(received.map((r) => r.headers.authorization)).toEqual(['Bearer reconnected', 'Bearer reconnected'])
+
+        await accounts.remove(ana, 'chatgpt')
+        expect(await askBoth()).toEqual([401, 401])
+        expect(received).toEqual([])
+      })
+
       it.each([
         ['renews a token that ran out, and sends the request again', 'Bearer old', 200, 'connected'],
         ['expires the plan when the new token is refused too', 'Bearer', 401, 'expired'],

@@ -148,7 +148,12 @@ const KEYS: Record<string, Provider> = {
 }
 const PROVIDERS: Record<string, Provider> = {
   chatgpt: { name: 'ChatGPT subscription', short: 'ChatGPT', Mark: CodexMark, use: 'Codex' },
-  'codex-cli': { name: 'ChatGPT in Codex CLI', short: 'ChatGPT in terminal', Mark: CodexMark, use: 'Codex CLI' },
+  'codex-cli': {
+    name: 'ChatGPT in Codex CLI (separate sign-in)',
+    short: 'ChatGPT in terminal',
+    Mark: CodexMark,
+    use: 'Codex CLI',
+  },
   openai: {
     name: 'OpenAI API key',
     short: 'OpenAI key',

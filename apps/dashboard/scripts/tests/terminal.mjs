@@ -35,9 +35,44 @@ async function checkPhoneInput(page, terminal, input) {
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
   const frame = await terminal.boundingBox()
   assert.ok(frame.y >= 20 && frame.y + frame.height <= 360, 'Phone keyboard covers the prompt or controls')
+  const grid = terminal.locator('.xterm-screen')
+  const bounds = await grid.boundingBox()
+  const firstLine = async () => Number.parseInt(await grid.locator('.xterm-rows > div').first().innerText(), 10)
+  const latest = await firstLine()
+  await swipe(page, grid, bounds.y + bounds.height - 8)
+  const earlier = await firstLine()
+  assert.ok(latest - earlier >= 2, 'Swiping down on the text must reveal multiple earlier rows')
+  await swipe(page, grid, bounds.y + bounds.height / 4)
+  const newer = await firstLine()
+  assert.ok(newer > earlier && newer < latest, 'A shorter upward swipe must move partway back')
+  assert.deepEqual(await grid.boundingBox(), bounds, 'Keep the terminal in place while scrolling')
+  assert.ok(await field.evaluate((el) => el === document.activeElement), 'Dragging must keep the keyboard open')
+  await terminal.getByRole('button', { name: 'Scroll to bottom' }).tap()
+  await terminal.getByText('Waiting…', { exact: true }).waitFor()
+  assert.equal(await firstLine(), latest)
+  // Pinch zoom temporarily fits more rows. Restore normal zoom before dismissing the keyboard.
+  for (const scale of [1.6, 1]) {
+    await page.evaluate((scale) => {
+      if (scale === 1) delete visualViewport.scale
+      else Object.defineProperty(visualViewport, 'scale', { configurable: true, value: scale })
+      visualViewport.dispatchEvent(new Event('resize'))
+    }, scale)
+    await page.waitForFunction(
+      (zoomed) => document.querySelector('.xterm-screen').clientHeight > 340 === zoomed,
+      scale !== 1,
+    )
+  }
   await terminal.getByRole('button', { name: 'Hide keyboard' }).tap()
   assert.ok(await field.evaluate((el) => el !== document.activeElement), 'Dismiss the keyboard on tap')
+  await page.waitForFunction(() => document.querySelector('.xterm-screen').clientHeight > 340)
+  const restored = await grid.boundingBox()
+  const start = await firstLine()
+  const rowHeight = restored.height / (await grid.locator('.xterm-rows > div').count())
+  await swipe(page, grid, restored.y + restored.height / 2 + 3.5 * rowHeight)
+  assert.equal(start - (await firstLine()), 3, 'The first drag after zoom must start from the visible rows')
+  assert.ok(await field.evaluate((el) => el !== document.activeElement), 'Scrolling must keep the keyboard closed')
   await terminal.getByRole('button', { name: 'Show keyboard' }).tap()
+  await terminal.getByRole('button', { name: 'Scroll to bottom' }).tap()
   assert.ok(await field.evaluate((el) => el === document.activeElement && !el.readOnly))
   // Clear moves the prompt to the first row. Withhold the shell echo while the browser reveals the input.
   await terminal.getByRole('button', { name: 'Clear terminal' }).tap()
@@ -80,13 +115,9 @@ async function checkPhoneInput(page, terminal, input) {
   }
 }
 
-// A click would scroll the target into view even when the inspector traps touch gestures.
-async function checkLandscapeSwipe(page, panel, terminal) {
-  const workspace = await page.locator('.box-workspace').boundingBox()
-  const selected = page.locator('.boxes-table tr.is-selected')
+async function swipe(page, from, endY) {
   const client = await page.context().newCDPSession(page)
-  const height = page.viewportSize().height
-  async function swipe(from, endY) {
+  try {
     const bounds = await from.boundingBox()
     const x = bounds.x + bounds.width / 2
     const startY = bounds.y + bounds.height / 2
@@ -99,22 +130,27 @@ async function checkLandscapeSwipe(page, panel, terminal) {
     // Stop at the edge without flinging past the inspector.
     await client.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] })
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
-  }
-  try {
-    await swipe(panel.locator('.box-id'), height - 1)
-    const selection = await selected.boundingBox()
-    const navigation = await panel.getByRole('button', { name: 'Close details' }).boundingBox()
-    assert.ok(selection.y >= workspace.y, 'Swiping down from the inspector must reveal the selected Box')
-    assert.ok(
-      navigation.y >= workspace.y && navigation.y + navigation.height <= height,
-      'Swiping down must reveal the inspector navigation',
-    )
-    await swipe(panel.locator('.box-panel-summary'), 0)
-    const shell = await terminal.boundingBox()
-    assert.ok(shell.y + shell.height <= height + 1, 'Swiping up must bring the terminal back into view')
   } finally {
     await client.detach()
   }
+}
+
+// A click would scroll the target into view even when the inspector traps touch gestures.
+async function checkLandscapeSwipe(page, panel, terminal) {
+  const workspace = await page.locator('.box-workspace').boundingBox()
+  const selected = page.locator('.boxes-table tr.is-selected')
+  const height = page.viewportSize().height
+  await swipe(page, panel.locator('.box-id'), height - 1)
+  const selection = await selected.boundingBox()
+  const navigation = await panel.getByRole('button', { name: 'Close details' }).boundingBox()
+  assert.ok(selection.y >= workspace.y, 'Swiping down from the inspector must reveal the selected Box')
+  assert.ok(
+    navigation.y >= workspace.y && navigation.y + navigation.height <= height,
+    'Swiping down must reveal the inspector navigation',
+  )
+  await swipe(page, panel.locator('.box-panel-summary'), 0)
+  const shell = await terminal.boundingBox()
+  assert.ok(shell.y + shell.height <= height + 1, 'Swiping up must bring the terminal back into view')
 }
 
 export async function checkTerminal(browser, fleetUrl, checkAccessibility) {
@@ -202,7 +238,8 @@ export async function checkTerminal(browser, fleetUrl, checkAccessibility) {
         }
         if (sent) return
         sent = true
-        socket.send(Buffer.from('\x01' + '\r\n'.repeat(64) + '\x1b[30;42m RUN \x1b[0m\r\n\x1b[2mWaiting…\x1b[0m\r\n'))
+        const history = Array.from({ length: 64 }, (_, i) => `${i + 1}  Processing terminal output\r\n`).join('')
+        socket.send(Buffer.from('\x01' + history + '\x1b[30;42m RUN \x1b[0m\r\n\x1b[2mWaiting…\x1b[0m\r\n'))
       })
     })
     await page.setViewportSize({ width: 320, height: 740 })

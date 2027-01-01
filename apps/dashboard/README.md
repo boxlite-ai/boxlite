@@ -16,7 +16,8 @@ Blocked storage limits theme changes to the current page.
 Dialogs return focus to the opener when available.
 Press Alt+T to expand notifications, then Tab to reach earlier actions.
 
-Repeated failures to load members share one notification per organization. A successful refresh clears it.
+Repeated failures to load members share one notification per organization. A successful lookup clears it.
+If the next lookup fails while the old notification is closing, the new error stays visible.
 
 | While a request is pending | What happens next |
 | --- | --- |
@@ -25,6 +26,7 @@ Repeated failures to load members share one notification per organization. A suc
 | Save again after connecting a registry | The host and prefix stay editable. **Save changes** updates the login just created. A different host or prefix uses **Connect**. |
 | Start typing a new secret while New Box runs | The secret draft stays open when the Box is created. The submitted Box only uses secrets selected at submission. |
 | Change filters or leave and return to a rate-limited list | Audit, Apps and CI Runners each honor their own server wait for the current organization. |
+| Press **Refresh** on a Box while Audit is rate limited | Repeated clicks queue one refresh for that audit view. It runs after the wait when the view is open. |
 
 Switching environments clears the Variables editor. Switching organizations clears the registry form.
 Reopening Variables shows which deployments are still saving, even if another save finished first.
@@ -2373,6 +2375,10 @@ On touchscreens, the buttons have 44px targets. At narrow widths the display con
 
 The eraser clears the display and scrollback while keeping the current line and shell. The down arrow returns to the latest output.
 
+On a phone, drag down to read earlier output or up to return to the prompt.
+Scrolling and pinch zoom work with the keyboard open or closed.
+Programs that use a separate screen or handle mouse input keep control of their own scrolling.
+
 On a phone, tap the prompt or the keyboard icon after the terminal connects.
 If you tapped while connecting, tap again once connected. Tap the keyboard icon to dismiss the keyboard.
 
@@ -2910,7 +2916,7 @@ in the terminal. After a stop, the Box keeps your files but you need to sign in 
 
 ### Connect a ChatGPT plan with a code
 
-When your organization has one member and [the operator allows it](../api/README.md#chatgpt-with-a-one-time-code), connect your plan once and use it in Codex chats in every Box:
+When your organization has one member and [the operator allows it](../api/README.md#chatgpt-with-a-one-time-code), connect your plan once and use it for Codex in every Box. A plan connected this way does not work in OpenCode.
 
 1. In **Agent accounts**, choose **Connect** next to **ChatGPT subscription** and copy the code.
 2. Choose **Open ChatGPT**, enter the code and approve. The dialog then shows **Connected.**
@@ -2920,14 +2926,23 @@ When your organization has one member and [the operator allows it](../api/README
 - A code works for 15 minutes. If it runs out, choose **Try again**.
 - **Remove** stops every agent that uses the plan at its next request.
 
-### Use ChatGPT in the Codex CLI
+### Use ChatGPT across agent Boxes
 
-When your organization has one member and the operator enables the CLI, choose **Codex** → **ChatGPT in Codex CLI** → **Open**.
+In a single-member organization with ChatGPT enabled, open **Agent accounts** and connect **ChatGPT subscription** once.
+Choose **ChatGPT** for each new Codex or OpenCode agent that should use your plan.
+Removing the connection cuts off model access for all linked agents and keeps their Boxes and files.
+
+When the CLI is enabled, choose **Codex** and **ChatGPT**, check **Open in terminal**, then choose **Open**.
+The task is optional.
+
+Closing the tab leaves the terminal running.
+Stopping the Box clears the CLI conversation history and keeps your files and the link to your plan.
+
+For an independent login, choose **ChatGPT in Codex CLI (separate sign-in)** and **Open**.
 Choose **Sign in with Device Code** in the terminal and finish on the OpenAI page.
-If the option is unavailable, check [device code permissions](https://learn.chatgpt.com/docs/auth#login-on-headless-devices).
+This login lasts until the Box stops.
 
-Closing the tab leaves the terminal running. Reopen the agent to return to it.
-Stopping the Box clears the CLI sign-in and conversation history and keeps your workspace files.
+Check [device code permissions](https://learn.chatgpt.com/docs/auth#login-on-headless-devices) if the option is unavailable.
 
 ### Choose who pays
 
@@ -2992,7 +3007,7 @@ The page reads the hosted agent routes above and these. [Agent accounts](../api/
 | `POST /agent-keys`, `POST /agent-keys/{id}/test`, `DELETE /agent-keys/{id}` | Add, replace, test and remove a named key |
 | `GET /agent-keys/boxes/{boxId}` | Active named key, recovery status and any next fallback for the person who started the agent |
 | `POST /agent-keys/boxes/{boxId}/switch` | Switch to the fallback shown for this `revision`. A stale choice returns 409 |
-| `POST /agent-starts/terminal` | Start a program that asks for a personal sign-in inside the Box |
+| `POST /agent-starts/terminal` | Open a private terminal. Send `account` and `model` together to use the connected ChatGPT plan with Codex. Omit both for in-terminal sign-in |
 | `POST /agent-starts`, `GET /agent-starts/{id}` | Start an agent, then follow its phase until `done` or `error` |
 
 The Dashboard never receives an account's token. The person signs in on the provider's own page, or enters a key

@@ -363,7 +363,7 @@ The routes exist while `AGENTS_CONSOLE_ENABLED=true`.
 | --- | --- |
 | `GET /agent-accounts` | Available accounts and models by agent. Dashboard sessions also get named keys, `shared` and `can_manage` |
 | `POST /agent-accounts/chatgpt/connect` | `{url}`, where the person signs in. With [one-time codes](#chatgpt-with-a-one-time-code), `{url, code}` |
-| `POST /agent-accounts/chatgpt/complete` | Takes `code`, `state` and `client_id` from the caller's own browser |
+| `POST /agent-accounts/chatgpt/complete` | Takes `code` and `state`. First registration requires the issued `client_id`. For a known client, send it if returned. A mismatch fails |
 | `POST /agent-accounts/{provider}/connect`                                   | Takes `{key}`, and `fields` where [the provider needs them](#keys-for-other-providers). Tries the key, then saves it. For every provider but `chatgpt` |
 | `POST /agent-accounts/{provider}/test`, `DELETE /agent-accounts/{provider}` | Test, and remove. `{revoked: false}` means OpenAI did not confirm the end of the session |
 
@@ -381,6 +381,7 @@ No response or log contains a credential. For example, Ana's list shows `"status
 | `OPENAI_API_URL` | Where OpenAI keys are used, by default `https://api.openai.com/v1`. A ChatGPT token always goes to OpenAI |
 
 - **ChatGPT plan:** it works only while the person is the organization's only member. Members share Boxes, and [OpenAI's terms](https://openai.com/policies/sign-in-with-chatgpt-terms/), section 3.1, forbid answering one person's requests with another's plan.
+- [OpenAI requires approval for commercial plan usage](https://developers.openai.com/siwc/quickstart). Under the public terms, persistent sign-in storage must be local and under the user's control. Enable this connection only where the account store and runtime meet the applicable terms.
 - **When someone joins:** the next use of the plan gets `409`, and the list shows `unavailable` with a `message`. The account stays, can be removed, and works again once the others have left. API keys are not affected.
 
 ### ChatGPT with a one-time code
@@ -731,7 +732,7 @@ Ana closes the page   -> Claude Code keeps working -> Ana comes back to the same
 the Box stops         -> Claude Code and its sign-in are gone, the files stay
 ```
 
-BoxLite never sees the sign-in. These rules keep it with the one person it belongs to:
+With in-terminal sign-in, the provider's program handles authentication. The following rules protect personal terminals, including [terminals linked to a dashboard account](#codex-cli).
 
 - **Memory only:** the program's settings folder is in `/dev/shm`, so no disk, disk checkpoint or Runner move holds the sign-in. Full checkpoints answer `400`, because they hold memory.
 - **Conversations:** Claude Code's conversations stay on the Box's disk, without the sign-in, because `/dev/shm` is too small for them. Whoever opens a disk checkpoint of the Box can read them.
@@ -755,18 +756,28 @@ Stop and wake the Box. Check that files survive and that the program asks for a 
 #### Codex CLI
 
 The optional `codex-cli` account lets a sole member open the [Runner's pinned program](../infra/mdeploy/runner-codex/codex.json).
-The terminal request uses `{"agent":"codex"}`. Managed chat has separate account settings.
+Choose how the terminal gets model access when calling `POST /v1/{org}/agent-starts/terminal`.
 
-The CLI handles sign-in in the terminal without a model relay key.
-The CLI home holds the login, session history and pending first prompt in memory.
+| Request | Behavior |
+| --- | --- |
+| `{"agent":"codex","account":"chatgpt","model":"gpt-6"}` | Use a model offered by the connected ChatGPT account. Each Box gets its own relay key |
+| `{"agent":"codex"}` | Sign in inside this Box. The CLI receives no relay key |
+
+The linked launch checks the plan and model before creating a Box and marks the Box private before issuing its key.
+The account belongs to this user and organization.
+
+Removing it invalidates every linked Box key, including those for managed chat.
+Signing in again to renew an existing connection preserves those keys.
+
+The CLI home holds session history, any in-terminal login and the pending first prompt in memory.
 
 - If setup closes before the CLI saves a conversation, reopening the terminal retries the prompt.
 - After a session is saved, reopening resumes it.
-- Stopping the Box clears the CLI home and preserves workspace files.
+- Stopping the Box clears the CLI home and preserves workspace files. A linked terminal restores its relay settings on wake. A standalone terminal needs a fresh login.
 
 Before adding `codex-cli` to `AGENT_ACCOUNT_TYPES`, confirm provider requirements for your deployment.
 [OpenAI restricts hosted app-server authentication](https://learn.chatgpt.com/docs/app-server#auth-endpoints).
-Verify the mounted CLI in a private Box, including sign-in, reconnect and a fresh login after stop and wake.
+Verify that only a standalone terminal asks for another login after stop and wake.
 
 ## Box lookup cache and exec admission snapshots
 

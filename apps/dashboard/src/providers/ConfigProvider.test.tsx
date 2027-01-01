@@ -6,7 +6,8 @@
 
 import React, { act, Suspense } from 'react'
 import { createRoot } from 'react-dom/client'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { screen } from '@testing-library/dom'
 import { expect, it, vi } from 'vitest'
 import { ConfigProvider } from './ConfigProvider'
 
@@ -83,3 +84,65 @@ it.each([null, {}, { oidc: { issuer: ' ', clientId: 'test' } }])(
     }
   },
 )
+
+it('keeps focus through a paused configuration retry and another failure before recovery', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  vi.useFakeTimers()
+  const pending = Promise.withResolvers<Response>()
+  const fetchConfig = vi
+    .fn()
+    .mockResolvedValueOnce(new Response(null, { status: 503 }))
+    .mockReturnValueOnce(pending.promise)
+    .mockResolvedValueOnce(Response.json({ oidc: { issuer: 'https://auth.example.test', clientId: 'console' } }))
+  vi.stubGlobal('fetch', fetchConfig)
+  const client = new QueryClient()
+  const host = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(host)
+  const flush = async () => {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+    })
+  }
+  try {
+    await act(async () =>
+      root.render(
+        <QueryClientProvider client={client}>
+          <ConfigProvider>Console</ConfigProvider>
+        </QueryClientProvider>,
+      ),
+    )
+    await flush()
+    const retry = screen.getByRole('button', { name: /try again/i })
+    retry.focus()
+    onlineManager.setOnline(false)
+    await act(async () => retry.click())
+    await flush()
+    expect(document.activeElement).toBe(retry)
+    expect(screen.getByRole('status').textContent).toMatch(/waiting for a network connection/i)
+    expect(fetchConfig).toHaveBeenCalledTimes(1)
+
+    await act(async () => onlineManager.setOnline(true))
+    await flush()
+    expect(screen.getByRole('status').textContent).toMatch(/loading sign-in settings/i)
+    expect(retry.getAttribute('aria-disabled')).toBe('true')
+    expect(document.activeElement).toBe(retry)
+    await act(async () => retry.click())
+    expect(fetchConfig).toHaveBeenCalledTimes(2)
+
+    pending.resolve(new Response(null, { status: 503 }))
+    await flush()
+    expect(screen.getByRole('alert').textContent).toMatch(/unavailable/i)
+    expect(document.activeElement).toBe(retry)
+    await act(async () => retry.click())
+    await flush()
+    expect(fetchConfig).toHaveBeenCalledTimes(3)
+    expect(host.textContent).toContain('Console')
+  } finally {
+    act(() => root.unmount())
+    client.clear()
+    host.remove()
+    onlineManager.setOnline(true)
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  }
+})

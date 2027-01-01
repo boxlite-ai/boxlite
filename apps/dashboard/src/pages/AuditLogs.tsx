@@ -218,6 +218,7 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
     isPlaceholderData,
     error,
     waiting,
+    refresh,
     refetch,
   } = useAuditLogsQuery(queryParams)
   const failed = !!error || waiting
@@ -226,8 +227,8 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
   useEffect(() => {
     if (refreshedSignal.current === refreshSignal) return
     refreshedSignal.current = refreshSignal
-    if (!waiting) void refetch()
-  }, [refreshSignal, refetch, waiting])
+    void refresh()
+  }, [refreshSignal, refresh])
 
   const handlePaginationChange = useCallback(
     ({ pageIndex, pageSize }: { pageIndex: number; pageSize: number }) => {

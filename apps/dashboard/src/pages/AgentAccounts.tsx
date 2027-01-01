@@ -24,13 +24,17 @@ import { usePageTitle } from '@/hooks/usePageTitle'
 
 function describe(account: AgentAccount, use: string, used?: number) {
   if (account.status === 'unavailable') return account.message ?? 'Not available yet'
+  if (account.provider === 'chatgpt' && account.status === 'none')
+    return 'Sign in once for every Box in this organization where you choose ChatGPT.'
   if (account.status === 'none') return 'For ' + use
   if (account.status === 'in_box') return `You sign in inside each ${use} agent`
   const agents = used ? `Used by ${used} agent${used > 1 ? 's' : ''}` : used === 0 && 'No agents yet'
   const since = account.status === 'connected' && account.connected_at && 'Connected ' + day(account.connected_at)
   const until = account.status === 'connected' && account.expires_at && 'Sign in again by ' + day(account.expires_at)
   const details = account.id && (account.allowed_models?.join(', ') || 'All models')
-  return [since, until, account.is_default && 'Default', details, usageText(account.usage), agents]
+  const scope =
+    account.provider === 'chatgpt' && account.status === 'connected' && 'For every Box here where you choose ChatGPT'
+  return [scope, since, until, account.is_default && 'Default', details, usageText(account.usage), agents]
     .filter(Boolean)
     .join(' · ')
 }
@@ -162,9 +166,11 @@ function AccountRow({
           <AlertDialogHeader>
             <AlertDialogTitle className="[overflow-wrap:anywhere]">Remove {name}?</AlertDialogTitle>
             <AlertDialogDescription>
-              {account.id
-                ? 'Agents using this key, even as a fallback, lose access. Their Boxes and files stay.'
-                : 'Agents that use it stop for good. Their Boxes and files stay.'}
+              {account.provider === 'chatgpt'
+                ? 'Every agent using this connection loses access to ChatGPT. Your Boxes and files stay.'
+                : account.id
+                  ? 'Agents using this key, even as a fallback, lose access. Their Boxes and files stay.'
+                  : 'Agents that use it stop for good. Their Boxes and files stay.'}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -225,9 +231,10 @@ function FinishSignIn({ answer, clear }: { answer: SignInAnswer | { error: strin
 
 function answerIn(query: URLSearchParams): SignInAnswer | { error: string } | undefined {
   const [code, state, client_id] = ['code', 'state', 'client_id'].map((name) => query.get(name))
-  if (code && state && client_id) return { code, state, client_id }
   const error = query.get('error')
-  return error ? { error } : undefined
+  if (error) return { error }
+  // On reauthorization the API already knows which client started the sign-in.
+  if (code && state) return { code, state, client_id: client_id ?? undefined }
 }
 
 export default function AgentAccounts() {

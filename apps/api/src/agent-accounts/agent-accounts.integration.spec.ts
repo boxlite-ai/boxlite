@@ -578,6 +578,14 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
     expect(await chatgpt()).toMatchObject({ status: 'none' })
   })
 
+  it('refuses a different client ID on reconnect before exchanging the code', async () => {
+    await signIn()
+    const answer = openai.approve(await service.startSignIn(ana))
+    await expect(service.completeSignIn(ana, { ...answer, clientId: 'oaiapp_other' })).rejects.toMatchObject(refused)
+    expect(openai.sent('/token', 'code')).not.toContain(answer.code)
+    expect(await chatgpt()).toMatchObject({ status: 'connected' })
+  })
+
   it.each<[string, (code: string) => unknown]>([
     ['does not allow plan use', () => (openai.scope = 'openid')],
     ['has an ID token for another application', () => (openai.audience = 'oaiapp_other')],
