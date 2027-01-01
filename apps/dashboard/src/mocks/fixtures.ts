@@ -97,6 +97,9 @@ export function buildMockConfig(billingApiUrl: string): BoxliteConfiguration {
 
 const mockQuery = new URLSearchParams(globalThis.location?.search)
 
+export const mockMultipleOrganizations =
+  import.meta.env.VITE_MOCK_MULTIPLE_ORGANIZATIONS === 'true' || mockQuery.get('organizations') === 'multiple'
+
 export const MOCK_ORGANIZATION: Organization = {
   id: MOCK_ORGANIZATION_ID,
   appHostingPermissions: mockQuery.get('appHosting') === 'restricted' ? [] : ['read:apps', 'write:apps', 'delete:apps'],

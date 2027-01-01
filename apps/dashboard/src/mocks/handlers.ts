@@ -52,6 +52,7 @@ import {
   MOCK_IMAGE_LIMIT,
   MOCK_ORGANIZATION,
   MOCK_ORGANIZATION_MEMBER,
+  mockMultipleOrganizations,
   MOCK_USER,
   MOCK_PAGINATED_BOXES,
   MOCK_REGISTRY_CREDENTIALS,
@@ -92,21 +93,19 @@ const billingPreview = (() => {
 const newUserPreview = billingPreview === 'new-user' || billingPreview === 'new-user-unfunded'
 const starterPreview =
   !billingPreview || billingPreview === 'subscription-cards' || billingPreview === 'trial-eligible' || newUserPreview
-const mockOrganizations =
-  import.meta.env.VITE_MOCK_MULTIPLE_ORGANIZATIONS === 'true' ||
-  new URLSearchParams(window.location.search).get('organizations') === 'multiple'
-    ? [
-        { ...MOCK_ORGANIZATION, name: "Jordan's Project" },
-        { ...MOCK_ORGANIZATION, id: 'demo-acme', name: 'Acme AI', isDefaultForAuthenticatedUser: false },
-        {
-          ...MOCK_ORGANIZATION,
-          id: 'demo-research',
-          name: 'Research Collective',
-          isDefaultForAuthenticatedUser: false,
-          appHostingPermissions: [],
-        },
-      ]
-    : [MOCK_ORGANIZATION]
+const mockOrganizations = mockMultipleOrganizations
+  ? [
+      { ...MOCK_ORGANIZATION, name: "Jordan's Project" },
+      { ...MOCK_ORGANIZATION, id: 'demo-acme', name: 'Acme AI', isDefaultForAuthenticatedUser: false },
+      {
+        ...MOCK_ORGANIZATION,
+        id: 'demo-research',
+        name: 'Research Collective',
+        isDefaultForAuthenticatedUser: false,
+        appHostingPermissions: [],
+      },
+    ]
+  : [MOCK_ORGANIZATION]
 
 // Saved cards answer set-default and remove like the billing API: removing the
 // default card promotes the next saved card.
