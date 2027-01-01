@@ -18,8 +18,10 @@ It keeps the full table width and leaves pagination within reach. Browsing Boxes
 On phones, long Box names wrap and the ID shares a row with the actions when they fit.
 On short screens, scroll down to the action bar, then scroll inside it to reach controls below a long error message.
 
-Open **Terminal** to move those controls into a side panel with the shell.
-On phones the shell fills the workspace. **Close terminal** ends the session and restores the action bar for the same Box.
+Open **Terminal** to expand the inspector below the list. The shell uses the full width and just over half the screen height, whether you open it from the bar, a row or a card.
+On short screens, scroll up to browse the list or choose **Maximize terminal** for more room.
+
+**Restore terminal** returns to the bottom inspector. **Close terminal** ends the session and keeps the same Box selected.
 
 | Goal | Action |
 | --- | --- |
@@ -850,7 +852,7 @@ Choose variants and sizes instead of copying hover, padding, or border classes.
 Normal dashboard pages use the `page-container` class from `src/index.css`.
 Side padding grows from 16px on phones to 24px at 768px and 32px at 1160px.
 
-The Boxes toolbar and results fill the available workspace width. Opening the inspector on a wide screen narrows the results beside it.
+The Boxes toolbar, results and inspector share the available workspace width. Opening Terminal reduces the number of visible rows while keeping the same columns.
 
 The root reserves scrollbar space so short and long pages share both content edges.
 When stable gutters are supported, modal scroll locks do not add another body
@@ -1734,8 +1736,7 @@ The browser remembers your desktop choice across reloads when local storage is a
 The toggle stays in place while the sidebar, top bar and page move together over 190 ms.
 Select it again during the transition to reverse direction. With reduced motion enabled the layout changes immediately.
 
-When the Box terminal is open beside the list, available space determines which columns fit.
-The CPU, Memory and Image columns share the sidebar transition as they enter or leave the table.
+The Box list adjusts its columns to the available width as the sidebar moves. The terminal below the list follows the same width.
 
 Below 1024px, **Show sidebar** opens a left drawer over the page.
 Choosing a destination or widening the window to desktop size closes it.
@@ -1825,7 +1826,7 @@ below it.
 | `--brand-foreground` | White on deep teal in light mode and dark ink on cyan in dark mode |
 | `--destructive-solid` | Fill for buttons with white text, 4.67:1 in both themes. `--destructive` stays for text and tints |
 | Code blocks | `readableCodeTheme` in `src/lib/readable-code-theme.ts` moves each Prism token colour to the closest value that passes |
-| Terminal | Its surface stays black in both themes; the separate header uses dashboard theme tokens for status and controls |
+| Terminal | All terminals use Console colors for the prompt, cursor, selection and dim text. Programs can supply their own colors. |
 
 A row that is busy is not dimmed: opacity pulled its text under 4.5:1. The status cell shows the
 spinner.
@@ -2240,18 +2241,32 @@ Desktop rows retain aligned columns. Expanded repository details span both layou
 ### Terminal viewport controls
 
 The Box page, Boxes inspector and Agent terminal share the same controls.
+
+In an Agent conversation, the terminal fills the space below the task header. Connection status and a compact group of display controls sit below the output.
+Switching between Chat and Terminal keeps the shell open while the Box stays awake.
+
+Every terminal updates its colors in place when you change the Console theme.
+It asks xterm to adjust low-contrast text toward a 4.5:1 ratio, so some program colors may look different.
+
 On touchscreens, the buttons have 44px targets. At narrow widths the display controls wrap together and connection errors stay readable beside **Reconnect**.
+
 The eraser clears the display and scrollback while keeping the current line and shell. The down arrow returns to the latest output.
 
-On phones, choose **Maximize terminal** to fit the shell above the on-screen keyboard.
-At normal zoom, the maximized terminal follows the browser’s visible viewport as the keyboard opens or closes.
-Pinch zoom stays under browser control.
+On a phone, tap the keyboard icon after the terminal connects. Type directly into the running shell or program. Tap the icon again to dismiss the keyboard.
+
+At normal zoom, the terminal fits above the keyboard and returns to its previous size when the keyboard closes.
+Pinching to zoom while typing keeps the terminal expanded. The browser controls zoom, and the terminal fits above the keyboard again at normal zoom.
+
+Tap **Restore terminal** to dismiss the keyboard and return to the page. If you already hid the keyboard while maximized, it stays closed.
 
 Keep the display gutters outside the element measured by xterm. Padding that element can push the last row beyond the frame.
 
 Terminal text size uses the shared themed selector. Changing size refits the existing xterm instance without reconnecting or replacing its buffer. The terminal loads the configured monospace font before applying it; a failed font request keeps a usable fallback and the active shell.
 
-Maximize expands the current terminal in place; Restore returns to its prior layout. Both actions return keyboard focus to the existing terminal so typing continues without an extra click. Covered application controls become inert, and page scrolling is restored when leaving maximized mode or unmounting. Press Ctrl+Shift+F6 inside the terminal to focus the Maximize/Restore button, then Enter to activate it. This shortcut is displayed while maximized; ordinary Escape, Tab and F6 remain available to terminal applications. These viewport controls do not change shell authentication, permission checks, reconnection, or runner lifecycle.
+**Maximize terminal** expands the current terminal in place. Covered controls become inert, and page scrolling returns when you restore or leave the terminal.
+
+With a hardware keyboard, press Ctrl+Shift+F6 inside the terminal to focus Maximize or Restore, then Enter to activate it.
+Focus returns to the terminal. Escape, Tab and F6 remain available to terminal applications.
 
 ### Stable Box detail views
 
@@ -2758,7 +2773,11 @@ On a phone, the task settings wrap above **Start**. Each agent shows its reposit
 
 Inside a conversation, the view controls and Box link share a row. Long drafts, queued messages and attachments scroll within the reply area so you can keep reading the conversation.
 
-Expand a command or file change to read the full command or path. To scroll a large results table, press Tab to focus it, then use the arrow keys.
+In Chat, expand a command to read its full text and scroll through the output. Failed commands with details open automatically.
+Commands without details wrap in place.
+
+Expand a file change to read the full path.
+To scroll a large results table, press Tab to focus it, then use the arrow keys.
 
 Where a personal sign-in is available inside the Box, the task is optional. Choose **Open** and sign in
 in the terminal. After a stop, the Box keeps your files but you need to sign in there again.
