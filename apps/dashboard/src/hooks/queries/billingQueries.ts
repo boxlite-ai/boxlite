@@ -79,7 +79,10 @@ export function useOwnerBillingPortalUrlQuery() {
 
 // Mutation observers unmount on navigation. The shared cache retains the write
 // until its response and any awaited account refreshes finish.
-export function useBillingWritePending(operation: 'plan' | 'cards', organizationId: string) {
+export function useBillingWritePending(
+  operation: Parameters<typeof queryKeys.billing.write>[0],
+  organizationId: string,
+) {
   const count = useIsMutating({
     mutationKey: queryKeys.billing.write(operation),
     predicate: ({ state: { variables } }) =>

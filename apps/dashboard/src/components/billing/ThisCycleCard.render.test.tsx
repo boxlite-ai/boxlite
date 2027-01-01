@@ -27,11 +27,11 @@ vi.mock('@/hooks/queries/billingQueries', () => ({
 }))
 
 vi.mock('@/hooks/queries/usePlansQuery', () => ({
-  usePlansQuery: () => ({ data: undefined }),
+  usePlansQuery: () => ({ data: [{ id: 'pro', concurrencyLimit: 20 }] }),
 }))
 
 vi.mock('@/hooks/queries/useRunningBoxCountQuery', () => ({
-  useRunningBoxCountQuery: () => ({ data: undefined }),
+  useRunningBoxCountQuery: () => ({ data: 5 }),
 }))
 
 vi.mock('@/hooks/useSelectedOrganization', () => ({
@@ -70,6 +70,8 @@ describe('ThisCycleCard credit summary', () => {
     expect(label?.parentElement?.textContent).toContain('$187.50')
     expect(label?.parentElement?.textContent).not.toContain('$62.50')
     expect(document.body.textContent).toContain('Unused credit expires at the end of each cycle.')
+    expect(document.body.textContent).toContain('Concurrent boxes5')
+    expect(document.body.textContent).not.toContain('5 / 20')
     expect(document.body.textContent).not.toMatch(/quota/i)
   })
 

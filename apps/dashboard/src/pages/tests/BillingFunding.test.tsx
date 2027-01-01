@@ -12,11 +12,15 @@ import { ThisCycleCard } from '@/components/billing/ThisCycleCard'
 import { UsageSection } from '@/components/billing/UsageSection'
 import { UsageCostCard } from '@/components/billing/UsageCostCard'
 import { WalletSection } from '@/components/billing/WalletSection'
+import { WelcomeDialog } from '@/components/first-run/WelcomeDialog'
 import { DateRangePicker } from '@/components/ui/date-range-picker'
 import { queryKeys } from '@/hooks/queries/queryKeys'
 import Billing from '../Billing'
 
 const api = vi.hoisted(() => ({
+  redeemCoupon: vi.fn(),
+  getPlanTrialEligibility: vi.fn(),
+  getOrganization: vi.fn(),
   getOrganizationPlan: vi.fn(),
   getOrganizationWallet: vi.fn(),
   getOrganizationBillingPortalUrl: vi.fn(),
@@ -33,14 +37,14 @@ const viewer = vi.hoisted(() => ({ id: 'alpha', role: 'owner', status: 'ready' }
 vi.mock('@/hooks/useApi', () => {
   const pending = () => new Promise(() => {})
   const usageApi = { getOrganizationBoxUsage: api.getOrganizationBoxUsage, getOrganizationUsageConcurrency: pending }
-  return { useApi: () => ({ billingApi: api, usageApi }) }
+  return { useApi: () => ({ billingApi: api, organizationsApi: api, usageApi }) }
 })
 vi.mock('@/hooks/use-mobile', () => ({ useIsMobile: () => true }))
 vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({ billingApiUrl: '/billing' }) }))
 vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({
     selectedOrganization: { id: viewer.id },
-    authenticatedUserOrganizationMember: { role: viewer.role },
+    authenticatedUserOrganizationMember: { role: viewer.role, userId: 'user' },
     organizationMembersStatus: viewer.status,
   }),
 }))
@@ -153,6 +157,26 @@ describe('Billing funding', () => {
     expect(document.querySelector('colgroup col:nth-child(2)')?.className).toBe('')
   })
 
+  it('keeps effective Box limits scoped to the organization through refresh failure and switching', async () => {
+    viewer.role = 'member'
+    api.listPlans.mockResolvedValue([{ id: 'free', name: 'Free', selfServe: true, priceMonthlyCents: 0 }])
+    api.getOrganization.mockResolvedValueOnce({ data: { maxCpuPerBox: 32, maxMemoryPerBox: 64, maxDiskPerBox: 120 } })
+    api.getOrganization.mockRejectedValue(new Error('offline'))
+    await render(<PlansSection />)
+    await waitForText('32 vCPU · 64 GiB memory · 120 GiB disk')
+    expect(document.body.textContent).toContain('1C · 2G · 10G')
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: queryKeys.organization.detail('alpha') })
+    })
+    await waitForText('Last known')
+    expect(document.body.textContent).toContain('32 vCPU')
+    viewer.id = 'beta'
+    await render(<PlansSection />)
+    await waitForText('Organization limits unavailable')
+    expect(document.body.textContent).not.toContain('32 vCPU')
+    expect(api.getOrganizationPlan).not.toHaveBeenCalled()
+  })
+
   it('shows Credit cost between Subscription and Usage & Cost while the plan loads', async () => {
     api.getOrganizationPlan.mockReturnValue(new Promise(() => {}))
     await render(<UsageSection isOwner />)
@@ -191,6 +215,46 @@ describe('Billing funding', () => {
     })
     await waitForText('$0.00')
     expect(document.body.textContent).toContain('Credit used')
+  })
+
+  it('keeps a pending redemption exclusive across Wallet and Welcome for the same organization', async () => {
+    const pending = Promise.withResolvers<string>()
+    api.redeemCoupon.mockReturnValue(pending.promise)
+    api.getPlanTrialEligibility.mockResolvedValue([])
+    api.getOrganizationWallet.mockResolvedValue({
+      creditCardConnected: false,
+      ongoingBalanceCents: 0,
+      balanceCents: 0,
+      creditDetails: [],
+    })
+    const openCoupon = async () => {
+      await render(<WalletSection />)
+      await waitForText('Have a coupon code?')
+      act(() => control(button('Have a coupon code?')).click())
+      act(() => {
+        fireEvent.change(getByLabelText(document.body, 'Coupon code'), { target: { value: 'TEAM20' } })
+      })
+      return getByRole<HTMLButtonElement>(document.body, 'button', { name: 'Redeem' })
+    }
+    const submit = await openCoupon()
+    await act(async () => submit.click())
+    expect(api.redeemCoupon).toHaveBeenCalledExactlyOnceWith('alpha', 'TEAM20')
+
+    await render(<WelcomeDialog />)
+    await waitForText('Add payment method')
+    expect.soft(button('Add payment method')?.disabled).toBe(true)
+    expect.soft(button('Redeem code')?.disabled).toBe(true)
+    const retry = await openCoupon()
+    await act(async () => retry.click())
+    expect(api.redeemCoupon).toHaveBeenCalledTimes(1)
+
+    await render(null)
+    viewer.id = 'beta'
+    expect((await openCoupon()).disabled).toBe(false)
+    await act(async () => pending.resolve('Redeemed'))
+    viewer.id = 'alpha'
+    await render(null)
+    expect((await openCoupon()).disabled).toBe(false)
   })
 
   it('names the funding fields and announces changes in selected amount', async () => {

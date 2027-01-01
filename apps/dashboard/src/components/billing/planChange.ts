@@ -4,8 +4,8 @@
  */
 
 import { OrganizationPlan, OrganizationWallet, Plan } from '@/billing-api'
-import { formatAmount, formatWholeDollars } from '@/lib/utils'
-import { isLegacyStarter, PLAN_PRESENTATION, planTierIndex } from './planBenefits'
+import { formatAmount, formatPlanAmount } from '@/lib/utils'
+import { isLegacyStarter, PLAN_PRESENTATION, planTierIndex, TOTAL_BOXES_LABEL, totalBoxes } from './planBenefits'
 import { format } from 'date-fns'
 
 /**
@@ -46,7 +46,7 @@ export interface PlanChangeSummary {
   trialSwitch: boolean
   title: string
   confirmLabel: string
-  /** Price, included quota and concurrency, already formatted for display. */
+  /** Price, included quota and total Box allowance, already formatted for display. */
   comparisons: PlanComparison[]
   /** When the change lands and what it costs. */
   effect: string
@@ -91,22 +91,15 @@ function price(plan: Plan | undefined, fallback: string): string {
   if (!plan) {
     return fallback
   }
-  return plan.priceMonthlyCents != null ? `${formatWholeDollars(plan.priceMonthlyCents)}/mo` : 'Custom'
+  return plan.priceMonthlyCents != null ? `${formatPlanAmount(plan.priceMonthlyCents)}/mo` : 'Custom'
 }
 
-/** `null` quota/concurrency means unlimited, not zero. */
+/** A null quota means unlimited. */
 function quota(plan: Plan | undefined, fallback: string): string {
   if (!plan) {
     return fallback
   }
-  return plan.includedQuotaCents != null ? formatWholeDollars(plan.includedQuotaCents) : 'Unlimited'
-}
-
-function concurrency(plan: Plan | undefined, fallback: string): string {
-  if (!plan) {
-    return fallback
-  }
-  return plan.concurrencyLimit != null ? `${plan.concurrencyLimit} boxes` : 'Unlimited'
+  return plan.includedQuotaCents != null ? formatPlanAmount(plan.includedQuotaCents) : 'Unlimited'
 }
 
 /** A plan id is not user-facing copy — resolve it, and only fall back when the catalog cannot. */
@@ -167,9 +160,9 @@ export function planChangeSummary({
         to: quota(target ?? undefined, '—'),
       },
       {
-        label: 'Concurrency',
-        from: concurrency(current, plan ? 'Custom' : noPlanLabel),
-        to: concurrency(target ?? undefined, '—'),
+        label: TOTAL_BOXES_LABEL,
+        from: current ? (totalBoxes(current) ?? '—') : plan ? 'Custom' : noPlanLabel,
+        to: target ? (totalBoxes(target) ?? '—') : '—',
       },
     ],
     effect:
@@ -181,7 +174,7 @@ export function planChangeSummary({
         ? `You keep ${formatAmount(plan.quotaRemainingCents)} of unused quota until ${rollDay}.`
         : null,
     walletNote: wallet
-      ? `Usage beyond the included quota draws on the wallet, which holds ${formatAmount(wallet.balanceCents)}.`
+      ? `Usage beyond the included quota draws on your wallet. You have ${formatAmount(wallet.ongoingBalanceCents)} available.`
       : null,
     caveats: trialSwitch ? [] : caveatsFor({ planId, direction, plan, current, catalog, rollDay }),
     blocked: blockFor({ planId, target, plan, ended, rollDay }),
@@ -352,7 +345,7 @@ export function scheduledChange({
     return null
   }
   const on = format(plan.cycleTo, 'MMM d, yyyy')
-  const keeps = `${plan.planName}'s quota and concurrency stay yours until then.`
+  const keeps = `${plan.planName}'s quota and Box limit stay yours until then.`
   const keepLabel = `Keep ${plan.planName}`
   const keptLabel = `Staying on ${plan.planName}`
 

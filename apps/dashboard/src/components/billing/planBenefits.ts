@@ -1,16 +1,28 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 
-// Notion 11·16 subscription design, with the user's PAYG and Max Boxes clarifications.
-// Higher tiers include lower-tier capabilities (product clarification, 2026-11-17).
-// null means unspecified, not unsupported. Inherited quantities are minimums unless explicitly documented.
 import type { Plan } from '@/billing-api'
 
 export function isLegacyStarter(plan: Plan): boolean {
   return plan.name.toLowerCase().replace(/\s/g, '') === 'starter(legacy)'
 }
 
-type BenefitRow = { label: string; legacy?: string; values: readonly [string | null, string | null, string | null] }
+type BenefitRow =
+  | { label: string; legacy?: string; values: readonly [string | null, string | null, string | null] }
+  | { label: string; value: (plan: Plan) => string | null }
 type BenefitGroup = { title: string; rows: BenefitRow[] }
+
+export const TOTAL_BOXES_LABEL = 'Total Boxes (including stopped)'
+
+// Creation counts held Boxes, even though Commerce calls this field concurrencyLimit.
+export function totalBoxes({ concurrencyLimit: limit }: Plan): string | null {
+  if (limit === null) return 'Unlimited'
+  return Number.isSafeInteger(limit) && limit >= 0 ? limit.toLocaleString('en-US') : null
+}
+
+export function benefitValue(row: BenefitRow, plan: Plan) {
+  if ('value' in row) return row.value(plan)
+  return isLegacyStarter(plan) && row.legacy ? row.legacy : row.values[planTierIndex(plan.name)]
+}
 
 export const PLAN_PRESENTATION = [
   { name: 'Pay as you go', priceCents: 0 },
@@ -46,16 +58,16 @@ export const PLAN_BENEFITS: BenefitGroup[] = [
   {
     title: 'Resource limits',
     rows: [
-      { label: 'Max Boxes', legacy: '40', values: ['20', '80', '1,000'] },
+      { label: TOTAL_BOXES_LABEL, value: totalBoxes },
       {
-        label: 'Max Box size',
+        label: 'Published Box size',
         values: PLAN_BOX_LIMITS.map(({ cpu, memory, disk }) => `${cpu}C · ${memory}G · ${disk}G`) as [
           string,
           string,
           string,
         ],
       },
-      { label: 'Max concurrency', legacy: '4', values: ['2', '80', '1,000'] },
+      { label: 'Published running count', legacy: '4', values: ['2', '80', '1,000'] },
     ],
   },
   {
@@ -73,7 +85,7 @@ export const PLAN_BENEFITS: BenefitGroup[] = [
     rows: [
       { label: 'Public access', values: ['URL for every Box', 'URL for every Box', 'URL for every Box'] },
       { label: 'CI projects', values: [null, 'Unlimited', 'Unlimited'] },
-      { label: 'CI runner concurrency', values: [null, 'Shares Box concurrency', 'Shares Box concurrency'] },
+      { label: 'CI runners', values: [null, 'Share the total Box limit', 'Share the total Box limit'] },
       { label: 'Managed domains', values: ['0', '1', '5'] },
       { label: 'Bring your own domains', values: ['0', '0', '10'] },
       { label: 'Disk read/write bandwidth', values: [null, null, 'Higher bandwidth'] },

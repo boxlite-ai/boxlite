@@ -28,6 +28,7 @@ export const useRedeemCouponMutation = () => {
   const queryClient = useQueryClient()
 
   return useMutation<string, unknown, RedeemCouponVariables>({
+    mutationKey: queryKeys.billing.write('coupon'),
     mutationFn: ({ organizationId, couponCode }) => billingApi.redeemCoupon(organizationId, couponCode),
     onSuccess: (_data, { organizationId }) => invalidateCouponQueries(queryClient, organizationId),
   })
