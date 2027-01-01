@@ -1,6 +1,7 @@
 /** Box status as the app proxy sees it (cached 5 s), putting a Box to sleep, and waking a stopped Box once per Box across every API replica. */
 import { randomUUID } from 'node:crypto'
 import type { Redis } from 'ioredis'
+import { withRedisTimeout } from '../../../box/common/redis-lock.provider'
 import { isBalanceError } from '../billing'
 import { UpstreamError } from '../errors'
 import { now } from '../db'
@@ -95,14 +96,14 @@ export class BoxWaker {
   noteWake(boxId: string): void {
     this.boxStatusCache.delete(boxId)
     this.wakes.set(boxId, { at: Date.now(), done: Promise.resolve('started') })
-    void this.shared?.set(boxId, { at: Date.now(), state: 'started' }, RECENTLY_WOKEN_MS).catch(this.unavailable)
+    void this.bounded(this.shared?.set(boxId, { at: Date.now(), state: 'started' }, RECENTLY_WOKEN_MS))
   }
 
   /** True while a Box an API replica woke is probably still booting its supervisor. */
   async recentlyWoken(boxId: string): Promise<boolean> {
     const local = this.wakes.get(boxId)
     if (local && Date.now() - local.at < RECENTLY_WOKEN_MS) return (await local.done) === 'started'
-    const record = await this.shared?.get(boxId).catch(this.unavailable)
+    const record = await this.bounded(this.shared?.get(boxId))
     return record?.state === 'started' && Date.now() - record.at < RECENTLY_WOKEN_MS
   }
 
@@ -126,19 +127,22 @@ export class BoxWaker {
     }
   }
 
-  private unavailable(error: Error): null {
-    console.warn(`[wake] shared state unavailable: ${error.message}`)
-    return null
+  private bounded<T>(operation?: Promise<T>) {
+    if (!operation) return
+    return withRedisTimeout(operation, 500, 'wake state timed out').catch((err) => {
+      console.warn(`[wake] shared state unavailable: ${err.message}`)
+      return null
+    })
   }
 
   private async startOrJoin(boxId: string): Promise<WakeRecord> {
     const claim: WakeRecord = { at: Date.now(), state: 'starting', owner: randomUUID() }
-    let live = await this.shared?.claim(boxId, claim, WAKE_RETRY_MS).catch(this.unavailable)
+    let live = await this.bounded(this.shared?.claim(boxId, claim, WAKE_RETRY_MS))
     if (live) {
       const until = Date.now() + JOIN_WAIT_MS
       while (live?.state === 'starting' && Date.now() < until) {
         await new Promise((resolve) => setTimeout(resolve, JOIN_POLL_MS))
-        live = await this.shared?.get(boxId).catch(this.unavailable)
+        live = await this.bounded(this.shared?.get(boxId))
       }
       return live ?? claim
     }
@@ -151,7 +155,7 @@ export class BoxWaker {
     }
     const ttl = state === 'started' ? RECENTLY_WOKEN_MS : WAKE_RETRY_MS
     const record = { at: Date.now(), state }
-    await this.shared?.set(boxId, record, ttl, claim.owner).catch(this.unavailable)
+    await this.bounded(this.shared?.set(boxId, record, ttl, claim.owner))
     return record
   }
 

@@ -141,7 +141,7 @@ export async function handleUpgrade(
     }
   })
   up.on('error', async () => {
-    if (await ctx.resources.recentlyWoken(boxId)) return relay(startingPage(app, env, incoming))
+    if (await ctx.resources.recentlyWoken(boxId).catch(() => false)) return relay(startingPage(app, env, incoming))
     reject(502, 'Bad Gateway')
   })
   up.end()

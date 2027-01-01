@@ -241,12 +241,12 @@ export async function forward(ctx: Ctx, app: AppRow, env: EnvRow, req: ForwardRe
       return badGatewayPage(ctx, app, env, (err as Error).message, req.headers)
     }
     clearTimeout(timer)
-    const signal = startupSignal(
-      res.status,
-      res.headers.get('x-boxlite-error-code'),
-      res.headers.get('x-boxlite-port-closed'),
-      env.forward_secret,
-    )
+    const marker = res.headers.get('x-boxlite-error-code')
+    if (res.status === 403 && marker === 'insufficient_balance') {
+      await res.body?.cancel()
+      return insufficientBalanceResponse()
+    }
+    const signal = startupSignal(res.status, marker, res.headers.get('x-boxlite-port-closed'), env.forward_secret)
     if (signal === 'none' || (signal === 'unreachable' && !(await stillBooting())))
       return new Response(req.method === 'HEAD' ? null : res.body, {
         status: res.status,

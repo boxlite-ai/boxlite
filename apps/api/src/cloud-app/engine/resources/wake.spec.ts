@@ -185,6 +185,18 @@ describe('Box sleep, wake and observation', () => {
     expect(await local.recentlyWoken('box')).toBe(true)
   })
 
+  test('a silent Redis connection cannot block local wake, completion or readiness', async () => {
+    jest.useFakeTimers()
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const h = runtime()
+    const silent = () => new Promise<never>(() => undefined)
+    const local = new Resources(h.ctx, { claim: silent, get: silent, set: silent })
+    const result = Promise.all([local.wake('box'), local.wake('box'), local.recentlyWoken('other')])
+    await jest.advanceTimersByTimeAsync(1_000)
+    expect(await result).toEqual(['started', 'started', false])
+    expect(h.startBox).toHaveBeenCalledTimes(1)
+    expect(await local.recentlyWoken('box')).toBe(true)
+  })
   test('reports a balance refusal to every waiting request without recording a wake failure', async () => {
     const h = runtime()
     h.startBox.mockRejectedValueOnce(balanceError())
