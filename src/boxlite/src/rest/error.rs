@@ -2,8 +2,9 @@
 //!
 //! Symmetric inverse of [`boxlite_shared::errors::BoxliteError::http`].
 //!
-//! `error.code` (stable snake_case) names the variant whenever this client
-//! knows it. When the body names no code it knows, the HTTP status decides
+//! REST authentication challenges (401 and 407) are classified by status.
+//! For other responses, a recognized `error.code` names the variant.
+//! When the body names no code the client knows, the HTTP status decides
 //! instead — for the statuses the server answers codelessly, which is what
 //! stops a refusal the caller caused from arriving as a server fault. What
 //! the status table has no arm for stays `Internal`, and so does a 5xx whose
@@ -17,6 +18,22 @@ use reqwest::StatusCode;
 
 use super::types::{ErrorModel, ErrorResponse, FlatErrorResponse};
 
+pub(super) const PROXY_AUTH_REQUIRED: &str = "proxy authentication required (HTTP 407)";
+
+/// A proxy can echo credentials or return an API-shaped body. The status
+/// identifies which credentials to check even if that body is unreadable.
+pub(super) fn authentication_error(status: StatusCode) -> Option<BoxliteError> {
+    match status {
+        StatusCode::PROXY_AUTHENTICATION_REQUIRED => {
+            Some(BoxliteError::Network(PROXY_AUTH_REQUIRED.into()))
+        }
+        StatusCode::UNAUTHORIZED => {
+            Some(BoxliteError::Config("auth: unauthorized (HTTP 401)".into()))
+        }
+        _ => None,
+    }
+}
+
 /// Decode a failed response's body into the `BoxliteError` the server named.
 ///
 /// The one place that knows the two envelope shapes and the bare-status
@@ -26,6 +43,9 @@ use super::types::{ErrorModel, ErrorResponse, FlatErrorResponse};
 /// the caller caused, which is the whole reason the guest's own status codes
 /// are preserved on the other backend.
 pub(crate) fn map_http_body(status: StatusCode, text: &str) -> BoxliteError {
+    if let Some(error) = authentication_error(status) {
+        return error;
+    }
     if let Some(body) = decode_envelope(text) {
         return map_enveloped(status, &body);
     }

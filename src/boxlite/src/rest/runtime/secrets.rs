@@ -6,7 +6,7 @@ use serde::Deserialize;
 
 use super::RestRuntime;
 use crate::rest::client::{ApiClient, read_bounded_body};
-use crate::rest::error::map_plain_reply;
+use crate::rest::error::{PROXY_AUTH_REQUIRED, map_plain_reply};
 use crate::runtime::secrets::{SecretBackend, is_secret_id};
 use crate::{BoxliteError, BoxliteResult, Secret, SecretIdentity, SecretMetadata};
 
@@ -56,6 +56,7 @@ async fn send(
             });
     }
     Err(match (status, expected) {
+        (StatusCode::PROXY_AUTHENTICATION_REQUIRED, _) => BoxliteError::Network(PROXY_AUTH_REQUIRED.into()),
         (StatusCode::CONFLICT, StatusCode::CREATED) => {
             BoxliteError::AlreadyExists(
                 "secret name already exists after normalization (HTTP 409). Names such as api-key and API_KEY are equivalent".into(),
