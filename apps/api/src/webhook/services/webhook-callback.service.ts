@@ -52,6 +52,11 @@ const conflict = () =>
   new ConflictException({ code: 'webhook_conflict', message: 'Existing webhook subscriptions need review.' })
 const unavailable = () => new ServiceUnavailableException('Webhook service temporarily unavailable.')
 
+// A freshly accepted message can stay invisible to attempt lookups for a few
+// seconds. Its Svix 404 counts as pending only this long after the send.
+const testVisibilityGraceMs = 15_000
+const testRetentionSeconds = 300
+
 @Injectable()
 export class WebhookCallbackService {
   private readonly logger = new Logger(WebhookCallbackService.name)
@@ -349,13 +354,24 @@ export class WebhookCallbackService {
       }
       const testId = randomUUID()
       signal.throwIfAborted()
+      const sentAt = Date.now()
       const message = await this.webhooks
         .getCallbackClient()
         .endpoint.sendExample(id, endpoint.id, { eventType: 'svix.ping' }, { idempotencyKey: testId })
-        .catch(() => {
+        .catch((error: unknown) => {
+          this.logger.warn(
+            `Svix test send failed for webhook test ${testId} (${error instanceof ApiException ? `HTTP ${error.code}` : error instanceof Error ? error.name : 'unknown'}) after ${Date.now() - sentAt}ms`,
+          )
           throw unavailable()
         })
-      await this.redis.set(this.testKey(row, testId), message.id, 'EX', 300)
+      // Older replicas still read the message ID directly during rolling deploys.
+      const key = this.testKey(row, testId)
+      const saved = await this.redis
+        .multi()
+        .set(key, message.id, 'EX', testRetentionSeconds)
+        .set(`${key}:sentAt`, sentAt, 'EX', testRetentionSeconds)
+        .exec()
+      if (!saved || saved.some(([error]) => error)) throw unavailable()
       return { testId, status: 'pending' }
     })
   }
@@ -368,14 +384,31 @@ export class WebhookCallbackService {
     const client = this.webhooks.getCallbackClient()
     const row = await this.rows.findOneBy({ organizationId: id })
     if (!row?.svixEndpointId || row.syncStatus !== 'active') throw new NotFoundException()
-    const messageId = await this.redis.get(this.testKey(row, testId))
+    const key = this.testKey(row, testId)
+    const [messageId, timestamp] = await this.redis.mget(key, `${key}:sentAt`)
     if (!messageId) throw new NotFoundException()
+    const sentAt = Number(timestamp)
+    const startedAt = Date.now()
     const { data } = await client.messageAttempt
       .listByMsg(id, messageId, { endpointId: row.svixEndpointId, withContent: false, expandedStatuses: true })
       .catch((error: unknown) => {
         const reason =
           error instanceof ApiException ? `HTTP ${error.code}` : error instanceof Error ? error.name : 'unknown'
-        this.logger.warn(`Svix message lookup failed for webhook test ${testId} (${reason})`)
+        const elapsed = Date.now() - startedAt
+        if (error instanceof ApiException && error.code === 404) {
+          if (timestamp && sentAt + testVisibilityGraceMs > startedAt) {
+            this.logger.log(
+              `Svix message lookup for webhook test ${testId} returned ${reason} after ${elapsed}ms, still pending`,
+            )
+            return { data: [] }
+          }
+          this.logger.warn(
+            `Svix message lookup for webhook test ${testId} returned ${reason} after ${elapsed}ms` +
+              (timestamp ? `, sent ${startedAt - sentAt}ms ago` : ''),
+          )
+          throw new NotFoundException('Svix has no record of this webhook test.')
+        }
+        this.logger.warn(`Svix message lookup failed for webhook test ${testId} (${reason}) after ${elapsed}ms`)
         throw unavailable()
       })
     const attempt = data.find((a) => a.endpointId === row.svixEndpointId && a.msgId === messageId)

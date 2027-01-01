@@ -8,6 +8,7 @@ import type { NeonClient } from './neon'
 import type { Orchestrator } from './orchestrator'
 import type { Origins } from './origins'
 import type { Resources } from './resources'
+import type { WakeStateStore } from './resources/wake'
 import type { Scheduler } from './scheduler'
 import type { SupervisorClient, TunnelHeaders } from './supervisor'
 
@@ -46,6 +47,8 @@ export interface Deps {
   /** Serializes irreversible cleanup across API and worker instances without holding a SQL connection. */
   withPurgeLock<T>(appId: string, operation: (signal: AbortSignal) => Promise<T>): Promise<T>
   tunnelHeaders?: TunnelHeaders
+  /** Wake records shared by every API replica; without one, wakes are deduplicated per process only. */
+  wakeState?: WakeStateStore
   organizationMember?: (organizationId: string, provider: string, providerUserId: string) => Promise<boolean>
   boxlite: BoxliteClient
   neon: NeonClient

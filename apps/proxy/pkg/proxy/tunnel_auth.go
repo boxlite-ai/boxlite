@@ -318,6 +318,7 @@ func tunnelToken(request *http.Request) (*string, *common_errors.CustomError) {
 
 func sanitizeTunnelRequests(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		request = capturePublicHost(request)
 		request.Header.Del(ownerOrganizationHeader)
 		request.Header.Del(activityLifetimeHeader)
 		request.Header.Del(activeReplacementHeader)
