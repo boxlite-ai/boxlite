@@ -268,6 +268,9 @@ func TestPreviewRequestToRunningBoxWithoutAServiceFailsAtOnce(t *testing.T) {
 	response := previewGet(t, newWakeTestProxy(t, runner, api))
 
 	assertErrorResponse(t, response, http.StatusBadGateway, "upstream_unavailable")
+	if response.Header.Get("X-BoxLite-Error-Code") != "guest_unreachable" {
+		t.Fatal("guest dial failure was indistinguishable from an application 502")
+	}
 	if dials := runner.dials.Load(); dials != 1 {
 		t.Fatalf("runner dials = %d, want 1 (no retries for a running box)", dials)
 	}
@@ -441,6 +444,9 @@ func TestPreviewRequestPastWakeBudgetAsksClientToRetry(t *testing.T) {
 	response := previewGet(t, newWakeTestProxy(t, runner, api))
 
 	assertErrorResponse(t, response, http.StatusServiceUnavailable, "box_starting")
+	if got := response.Header.Get("X-BoxLite-Error-Code"); got != "box_starting" {
+		t.Fatalf("missing tunnel readiness marker: %q", got)
+	}
 	if got := response.Header.Get("Retry-After"); got != boxStartingRetryAfter {
 		t.Fatalf("Retry-After = %q, want %q", got, boxStartingRetryAfter)
 	}
