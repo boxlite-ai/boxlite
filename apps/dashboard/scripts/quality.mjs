@@ -176,11 +176,11 @@ async function checkSidebar(browser) {
     await page.goto(fleetUrl)
     await page.locator('.boxes-table tbody tr').first().waitFor()
     const navigation = page.getByRole('navigation', { name: 'Primary' })
-    const checkManagement = async () => {
-      const management = navigation.getByRole('group', { name: 'Management' })
-      const billing = management.getByRole('link', { name: /^Billing,/ })
+    const checkAccountLinks = async () => {
+      const billing = navigation.getByRole('group', { name: 'Organization' }).getByRole('link', { name: /^Billing,/ })
       await billing.getByText('$187.50 left', { exact: true }).waitFor()
-      assert.ok(await management.getByRole('link', { name: 'API Keys' }).isVisible())
+      const developers = navigation.getByRole('group', { name: 'Developers' })
+      assert.ok(await developers.getByRole('link', { name: 'API Keys' }).isVisible())
       for (const path of ['keys', 'billing']) {
         assert.equal(await page.locator(`a[href="/dashboard/${path}"]`).count(), 1, `Duplicate ${path} link`)
       }
@@ -195,7 +195,7 @@ async function checkSidebar(browser) {
       assert.ok(home && organization && home.y + home.height <= organization.y, 'Home overlaps the organization row')
     }
     assert.ok(await navigation.isVisible(), 'Short desktop windows must keep the sidebar')
-    await checkManagement()
+    await checkAccountLinks()
     const failures = []
     const current = navigation.locator('a[aria-current="page"]')
     const selection = await current.evaluate((el) => getComputedStyle(el).backgroundColor)
@@ -221,7 +221,7 @@ async function checkSidebar(browser) {
       await page.setViewportSize({ width, height: 360 })
       await checkIdentity()
       await show.click()
-      await checkManagement()
+      await checkAccountLinks()
       await page.keyboard.press('Tab')
       const first = navigation.getByRole('link').first()
       await first.focus()

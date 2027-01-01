@@ -149,16 +149,15 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
   const resources: Destination[] = [
     { label: 'Checkpoints', path: RoutePath.CHECKPOINTS, icon: 'checkpoint' },
     { label: 'Images', path: RoutePath.IMAGES, icon: 'images' },
-    { label: 'Private registries', path: RoutePath.IMAGE_REGISTRIES, icon: 'registry' },
     { label: 'Volumes', path: RoutePath.VOLUMES, icon: 'volume' },
     { label: 'Domains', path: RoutePath.DOMAINS, icon: 'domain' },
     { label: 'Secrets', path: RoutePath.SECRETS, icon: 'secret' },
   ]
-  const management: Destination[] = [{ label: 'API Keys', path: RoutePath.KEYS, icon: 'key' }]
-  if (webhookOrganization) management.push({ label: 'Webhooks', path: RoutePath.WEBHOOKS, icon: 'webhook' })
-  management.push({ label: 'Billing', path: RoutePath.BILLING, icon: 'billing' })
-  if (selectedOrganization) management.push({ label: 'Organization', path: RoutePath.SETTINGS, icon: 'organization' })
-  if (canReadAuditLogs) management.push({ label: 'Audit', path: RoutePath.AUDIT, icon: 'audit' })
+  const developers: Destination[] = [{ label: 'API Keys', path: RoutePath.KEYS, icon: 'key' }]
+  if (webhookOrganization) developers.push({ label: 'Webhooks', path: RoutePath.WEBHOOKS, icon: 'webhook' })
+  const organization: Destination[] = [{ label: 'Billing', path: RoutePath.BILLING, icon: 'billing' }]
+  if (selectedOrganization) organization.push({ label: 'Settings', path: RoutePath.SETTINGS, icon: 'organization' })
+  if (canReadAuditLogs) organization.push({ label: 'Audit', path: RoutePath.AUDIT, icon: 'audit' })
   const groups: { label: string; items: Destination[] }[] = [
     { label: 'Resources', items: resources },
     {
@@ -168,14 +167,13 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
         { label: 'Applet', path: RoutePath.APPS, icon: 'app' },
       ],
     },
-    { label: 'Management', items: management },
+    { label: 'Developers', items: developers },
+    { label: 'Organization', items: organization },
   ]
-  const matches = (item: Destination) =>
-    isActive(item.path) && !(item.path === RoutePath.IMAGES && isActive(RoutePath.IMAGE_REGISTRIES))
   const boxes: Destination = { label: 'Boxes', path: RoutePath.BOXES, icon: 'box' }
 
   function link(item: Destination) {
-    const active = matches(item)
+    const active = isActive(item.path)
     if (item.path === RoutePath.BILLING) return <SidebarBalance key={item.path} active={active} />
     return (
       <Link

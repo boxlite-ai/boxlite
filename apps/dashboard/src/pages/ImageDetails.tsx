@@ -19,7 +19,7 @@ import {
   DialogTitle,
   DialogTrigger,
 } from '@/components/ui/dialog'
-import { ArrowLeft } from '@/components/ui/icon'
+import { BackLink } from '@/components/BackLink'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -36,7 +36,7 @@ import { imageStartRef, shortDigest, TAG_PATTERN } from '@/lib/image-ref'
 import { cn } from '@/lib/utils'
 import { ImageDetail, ImageVersion, OrganizationRolePermissionsEnum } from '@boxlite-ai/api-client'
 import React, { useMemo, useState } from 'react'
-import { generatePath, Link, useNavigate, useParams } from 'react-router-dom'
+import { generatePath, Link, useParams } from 'react-router-dom'
 import { toast } from 'sonner'
 
 const TAG_GRID = 'grid grid-cols-[minmax(0,0.8fr)_minmax(0,1.6fr)_minmax(0,1fr)_80px] items-center gap-6'
@@ -89,7 +89,6 @@ function EmptyRow({ children }: { children: React.ReactNode }) {
  * API offers; there is no move, so repointing is an unpin and a pin.
  */
 const ImageDetails: React.FC = () => {
-  const navigate = useNavigate()
   const { idOrRef } = useParams<{ idOrRef: string }>()
   const { selectedOrganization, organizationMembers, authenticatedUserHasPermission } = useSelectedOrganization()
   const { data: image, isLoading, error, refetch, isFetching } = useImageQuery(idOrRef)
@@ -151,14 +150,9 @@ const ImageDetails: React.FC = () => {
 
   return (
     <div className="page-container flex flex-col pb-8 pt-4 md:pt-[23px]">
-      <button
-        type="button"
-        onClick={() => navigate(RoutePath.IMAGES)}
-        className="mb-3 inline-flex min-h-6 w-fit items-center gap-2 text-meta text-muted-foreground transition-colors hover:text-foreground"
-      >
-        <ArrowLeft className="size-4" />
+      <BackLink to={RoutePath.IMAGES} className="mb-3">
         Images
-      </button>
+      </BackLink>
 
       {isLoading && <ResourceLoadingState title="Loading image…" />}
       {error &&
