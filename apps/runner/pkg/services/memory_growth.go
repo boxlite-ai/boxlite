@@ -229,15 +229,12 @@ func (s *MemoryGrowthServer) serveGuest(ctx context.Context, conn net.Conn, boxI
 		return
 	}
 	var hello guestMessage
-	if err := decoder.Decode(&hello); err != nil {
+	if err := decoder.Decode(&hello); err != nil || hello.Type != "hello" {
+		_ = writeGuestResponse(conn, nil, guestResponse{Type: "hello_ack", ErrorCode: "INVALID_HELLO", Error: "first message must be hello"})
 		return
 	}
 	// An idle Box can legitimately go hours without another frame.
 	if err := conn.SetReadDeadline(time.Time{}); err != nil {
-		return
-	}
-	if hello.Type != "hello" {
-		_ = writeGuestResponse(conn, nil, guestResponse{Type: "hello_ack", ErrorCode: "INVALID_HELLO", Error: "first message must be hello"})
 		return
 	}
 	if s.guard.Blocked(boxID) {
@@ -276,7 +273,8 @@ func (s *MemoryGrowthServer) serveGuest(ctx context.Context, conn net.Conn, boxI
 				break
 			}
 			s.log.WarnContext(ctx, "Guest memory growth session ended", "boxId", boxID, "error", err)
-			break
+			_ = writeGuestResponse(conn, session, guestResponse{Type: "result", ErrorCode: "INVALID_REQUEST", Error: "expected a valid expand or shrink request"})
+			return
 		}
 		if (request.Type != "expand" && request.Type != "shrink") || request.RequestID == 0 {
 			_ = writeGuestResponse(conn, session, guestResponse{Type: "result", ErrorCode: "INVALID_REQUEST", Error: "expected a valid expand or shrink request"})
