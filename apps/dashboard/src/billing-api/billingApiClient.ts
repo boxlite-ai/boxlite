@@ -59,12 +59,19 @@ function readCheckoutUrl(value: unknown, message = 'Invalid payment redirect.'):
   return result.data
 }
 
-// Commerce sends an empty body for an applied change or a URL for a checkout.
-// An unexpected document cannot establish whether the payment went through.
+// Mark a zero-length body before Axios decodes a JSON string such as "".
+// Only an absent body confirms a plan change without a checkout link.
+const planResponse = {
+  transformResponse: [
+    (body: unknown) => (body === '' ? undefined : body),
+    ...[axios.defaults.transformResponse ?? []].flat(),
+  ],
+}
+
 function planChangeUrl(data: unknown): string | undefined {
-  if (data == null || data === '') return undefined
+  if (data === undefined) return undefined
   return readCheckoutUrl(
-    typeof data === 'object' && 'url' in data ? data.url : undefined,
+    data !== null && typeof data === 'object' && 'url' in data ? data.url : undefined,
     'Invalid plan change response',
   )
 }
@@ -184,7 +191,11 @@ export class BillingApiClient {
 
   /** Either direction can require card verification or issuer authentication. */
   public async upgradePlan(organizationId: string, planId: string): Promise<string | undefined> {
-    const response = await this.axiosInstance.post(`/organization/${organizationId}/plan/upgrade`, { planId })
+    const response = await this.axiosInstance.post(
+      `/organization/${organizationId}/plan/upgrade`,
+      { planId },
+      planResponse,
+    )
     return planChangeUrl(response.data)
   }
 
@@ -196,7 +207,7 @@ export class BillingApiClient {
     const response = await this.axiosInstance.post(
       `/organization/${organizationId}/plan/downgrade`,
       { planId },
-      timeout ? { timeout } : undefined,
+      { ...planResponse, timeout },
     )
     return planChangeUrl(response.data)
   }

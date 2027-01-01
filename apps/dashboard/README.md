@@ -958,9 +958,11 @@ Billing can resume a confirmed selection once after card setup.
 Another owner adding a card can satisfy the organization-wide card check.
 
 Plan changes, card setup and wallet top-ups accept only absolute HTTPS checkout
-links. A plan change can also succeed with an empty response when the change
-applies directly. If a payment link is invalid, check Billing history before
-trying again.
+links. A plan change can also succeed with an empty response body when the
+change applies directly.
+
+JSON `null` and `""` leave a purchase unconfirmed. If the response is unclear
+or the payment link is invalid, check Billing history before trying again.
 
 | When | Billing action | Purchase |
 | --- | --- | --- |
