@@ -469,10 +469,18 @@ describe('ConsoleNavigation primary navigation', () => {
     expect(document.querySelector('[role="dialog"]')).toBeNull()
   })
 
+  it('reveals the single organization ID on activation without switching', async () => {
+    renderRoute('/dashboard/boxes')
+    const label = required(document.querySelector<HTMLElement>('.workspace-organization [data-slot="tooltip-trigger"]'))
+    await act(async () => label.click())
+    expect(document.querySelector('[role="tooltip"]')?.textContent ?? '').toContain(organizationState.personal.id)
+    expect(document.querySelector('[aria-label^="Switch organization"]')).toBeNull()
+  })
+
   it('reveals the single organization name and ID on focus without offering a switch', async () => {
     renderRoute('/dashboard/boxes')
-    const label = required(document.querySelector<HTMLElement>('.workspace-organization span'))
-    expect(document.querySelector('.workspace-organization button')).toBeNull()
+    const label = required(document.querySelector<HTMLElement>('.workspace-organization [data-slot="tooltip-trigger"]'))
+    expect(document.querySelector('[aria-label^="Switch organization"]')).toBeNull()
     expect(label.textContent).toBe(organizationState.personal.name)
     expect(label.tabIndex).toBe(0)
     await act(async () => label.focus())

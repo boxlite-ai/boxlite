@@ -8,7 +8,7 @@ import CodeBlock from '@/components/CodeBlock'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet'
-import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { RoutePath } from '@/enums/RoutePath'
 import { IMAGE_SNIPPET_LANGUAGES, renderImageSnippet, type ImageSnippetLanguage } from '@/lib/image-snippets'
 import React, { useEffect, useState } from 'react'
@@ -49,11 +49,9 @@ export function UseImageSheet({ imageRef, onClose }: UseImageSheetProps) {
     globalThis.localStorage?.setItem(STORAGE_KEY, next)
   }
 
-  const active = IMAGE_SNIPPET_LANGUAGES.find((l) => l.id === language) ?? IMAGE_SNIPPET_LANGUAGES[0]
-
   return (
     <Sheet open={imageRef !== null} onOpenChange={(open) => !open && onClose()}>
-      <SheetContent className="flex w-full flex-col gap-5 sm:max-w-[560px]">
+      <SheetContent className="flex w-full flex-col gap-5 overflow-y-auto sm:max-w-[560px] [&>*]:shrink-0">
         <SheetHeader>
           <SheetTitle>Use an image</SheetTitle>
           <SheetDescription>
@@ -74,7 +72,7 @@ export function UseImageSheet({ imageRef, onClose }: UseImageSheetProps) {
         </div>
 
         <Tabs value={language} onValueChange={selectLanguage}>
-          <TabsList variant="underline" aria-label="Image code language">
+          <TabsList variant="underline" aria-label="Image code language" className="overflow-x-auto overflow-y-hidden">
             {IMAGE_SNIPPET_LANGUAGES.map((option) => (
               <TabsTrigger key={option.id} value={option.id}>
                 <QuickstartInterfaceIcon icon={option.id === 'cli' ? 'terminal' : option.id} />
@@ -82,9 +80,14 @@ export function UseImageSheet({ imageRef, onClose }: UseImageSheetProps) {
               </TabsTrigger>
             ))}
           </TabsList>
+          {IMAGE_SNIPPET_LANGUAGES.map((option) => (
+            <TabsContent key={option.id} value={option.id} tabIndex={-1}>
+              {language === option.id && (
+                <CodeBlock code={renderImageSnippet(language, ref)} language={option.codeLanguage} />
+              )}
+            </TabsContent>
+          ))}
         </Tabs>
-
-        <CodeBlock code={renderImageSnippet(language, ref)} language={active.codeLanguage} />
 
         <p className="font-sans text-meta text-muted-foreground">
           <code className="text-foreground">rt</code> is the runtime from the{' '}

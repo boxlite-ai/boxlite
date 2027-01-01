@@ -25,29 +25,31 @@ export function useBoxesByImageQuery() {
   const { boxApi } = useApi()
   const { selectedOrganization } = useSelectedOrganization()
 
-  const query = useQuery<Box[]>({
+  const query = useQuery({
     queryKey: ['boxes', selectedOrganization?.id, 'by-image'],
     queryFn: async () => {
       if (!selectedOrganization) {
         throw new Error('No organization selected')
       }
       const response = await boxApi.listBoxesPaginated(selectedOrganization.id, 1, BOXES_BY_IMAGE_PAGE)
-      return response.data.items
+      return response.data
     },
     enabled: !!selectedOrganization,
+    placeholderData: undefined,
   })
 
+  const page = query.data
   const byImage = useMemo(() => {
     const groups = new Map<string, Box[]>()
-    for (const box of query.data ?? []) {
+    for (const box of page?.items ?? []) {
       if (!box.image || box.desiredState === BoxDesiredState.DESTROYED) continue
       const name = catalogNameOf(box.image)
       groups.set(name, [...(groups.get(name) ?? []), box])
     }
     return groups
-  }, [query.data])
+  }, [page])
 
-  const byId = useMemo(() => new Map((query.data ?? []).map((box) => [box.id, box])), [query.data])
+  const byId = useMemo(() => new Map((page?.items ?? []).map((box) => [box.id, box])), [page])
 
-  return { ...query, byImage, byId, truncated: (query.data?.length ?? 0) >= BOXES_BY_IMAGE_PAGE }
+  return { ...query, byImage, byId, truncated: !!page && (page.totalPages > 1 || page.total > page.items.length) }
 }

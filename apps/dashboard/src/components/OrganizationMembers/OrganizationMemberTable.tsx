@@ -199,6 +199,7 @@ export function OrganizationMemberTable({
 
       {action?.kind === 'member' && (
         <RemoveOrganizationMemberDialog
+          email={action.email}
           open
           onOpenChange={(open) => {
             if (!open) setAction(null)
@@ -209,6 +210,7 @@ export function OrganizationMemberTable({
       )}
       {action?.kind === 'invitation' && (
         <CancelOrganizationInvitationDialog
+          email={action.email}
           open
           onOpenChange={(open) => {
             if (!open) setAction(null)

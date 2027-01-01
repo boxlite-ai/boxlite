@@ -996,6 +996,44 @@ it.each([
   expect(!!button('Edit message')).toBe(!left)
 })
 
+it('avoids idle actions when agent state is unavailable', async () => {
+  serveAgent({})
+  server.use(http.get(url('/boxes/b/agents/a/state'), () => new HttpResponse(null, { status: 503 })))
+  await open(AGENT)
+  await until(() => expect(client.getQueryState(['agent', 'org-1', 'a', 'state'])?.status).toBe('error'))
+  expect(page()).not.toContain('Idle')
+  expect(page()).toContain('Status unavailable')
+  await type('Message', 'Do more work')
+  expect(button('Send')).toHaveProperty('disabled', true)
+})
+
+it('locks queued messages until a failed agent status read recovers', async () => {
+  const asked = serveAgent({ queue: [{ id: 'm1', text: 'Then add docs' }] })
+  const retry = Promise.withResolvers<void>()
+  let reads = 0
+  server.use(
+    http.get(url('/boxes/b/agents/a/state'), async () => {
+      // The list succeeds, the detail read fails, then the retry waits.
+      if (++reads === 2) return new HttpResponse(null, { status: 503 })
+      if (reads > 2) await retry.promise
+    }),
+  )
+  await open(AGENT)
+  await sees('Then add docs')
+  const check = (disabled: boolean) => {
+    for (const name of ['Send now', 'Edit message', 'Remove message'])
+      expect(button(name), name).toHaveProperty('disabled', disabled)
+  }
+  await until(() => check(true))
+  await click('Retry status')
+  await until(() => expect(reads).toBe(3))
+  check(true)
+  retry.resolve()
+  await until(() => check(false))
+  await click('Send now')
+  await until(() => expect(asked).toEqual([['/agents/a/turns/m1/promote', undefined]]))
+})
+
 it('shows an agent that was stopped with messages waiting as idle, and starts it again', async () => {
   const queue = [{ id: 'm1', text: 'Then add docs' }]
   const asked = serveAgent({ status: 'cancelled', queue })
@@ -1815,6 +1853,20 @@ it.each(['Add named key', 'Connect OpenAI API key', 'Remove ChatGPT subscription
     await until(() => expect(document.activeElement === trigger).toBe(true), 800)
   },
 )
+
+it('shows the current account error when removal follows a failed test', async () => {
+  server.use(
+    http.post(url('/agent-accounts/chatgpt/test'), () => HttpResponse.json({}, { status: 400 })),
+    http.delete(url('/agent-accounts/chatgpt'), () => HttpResponse.json({}, { status: 409 })),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Test ChatGPT subscription')
+  await sees('status code 400')
+  await click('Remove ChatGPT subscription')
+  await click('Remove')
+  await sees('status code 409')
+  expect(page()).not.toContain('status code 400')
+})
 
 it('tests and removes an account, and says which are not available', async () => {
   await open(RoutePath.AGENT_ACCOUNTS)

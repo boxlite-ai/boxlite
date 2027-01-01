@@ -4,6 +4,7 @@ import { AppDownload } from '@/lib/apps/download'
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { buttonVariants } from '@/components/ui/button'
 import { ChevronRight } from '@/components/ui/icon'
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
 import { Spinner } from '@/components/ui/spinner'
@@ -13,10 +14,10 @@ import { errorBody, errorText } from '@/lib/apps/client'
 import { formatBytes, relTime } from '@/lib/apps/format'
 import type { AppDetail, AppStorage, VolumeEntry } from '@/lib/apps/types'
 import { handleApiError } from '@/lib/error-handling'
-import { type ReactNode, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { useConfirm } from './confirm'
-import { EmptyNote, HoverActions } from './spec'
+import { EmptyNote } from './spec'
 import { ToolButton } from './SubNav'
 
 // The files of one volume in a side panel, read through the environment's Box (the same route
@@ -30,16 +31,16 @@ const join = (dir: string, name: string) => `${dir === '/' ? '' : dir}/${name}`
 function Breadcrumb({ volume, path, onOpen }: { volume: string; path: string; onOpen: (path: string) => void }) {
   const parts = path.split('/').filter(Boolean)
   return (
-    <span className="flex min-w-0 flex-wrap items-center gap-1 font-mono text-body">
-      <button type="button" className="text-foreground hover:underline" onClick={() => onOpen('/')}>
+    <span className="flex min-w-0 flex-wrap items-center gap-1 font-mono text-body [overflow-wrap:anywhere]">
+      <button type="button" className="min-h-6 text-foreground hover:underline" onClick={() => onOpen('/')}>
         {volume}
       </button>
       {parts.map((part, i) => (
-        <span key={i} className="flex items-center gap-1">
+        <span key={i} className="flex min-w-0 items-center gap-1">
           <span className="text-border">/</span>
           <button
             type="button"
-            className="text-foreground hover:underline"
+            className="min-h-6 text-foreground hover:underline"
             onClick={() => onOpen(`/${parts.slice(0, i + 1).join('/')}`)}
           >
             {part}
@@ -137,20 +138,6 @@ export function VolumeFilesSheet({
       handleApiError(err, `Could not delete ${entry.name}`)
     }
   }
-  // Inside a folder row, which opens on click: the button must not open it too.
-  const deleteButton = (entry: VolumeEntry) => (
-    <span onClick={(e) => e.stopPropagation()}>
-      <ToolButton
-        requiresWrite
-        danger
-        loading={remove.isPending && remove.variables?.path === join(path, entry.name)}
-        onClick={() => void del(entry)}
-      >
-        Delete
-      </ToolButton>
-    </span>
-  )
-
   const fileUrl = (entry: VolumeEntry) =>
     `/apps/${encodeURIComponent(app.id)}/volumes/${encodeURIComponent(volume.name)}/files?env=${encodeURIComponent(app.environment)}&path=${encodeURIComponent(join(path, entry.name))}`
 
@@ -162,11 +149,10 @@ export function VolumeFilesSheet({
   return (
     <Sheet open onOpenChange={(open) => !open && onClose()}>
       <SheetContent
-        onOpenAutoFocus={(e) => e.preventDefault()}
-        className="w-[600px] max-w-[90vw] gap-4 p-6 font-sans sm:max-w-[600px]"
+        className="w-full max-w-[600px] overflow-y-auto font-sans"
         data-testid={`volume-files-${volume.name}`}
       >
-        <SheetHeader className="gap-1">
+        <SheetHeader className="gap-1 pr-7 [overflow-wrap:anywhere]">
           <SheetTitle className="font-display text-section font-semibold">{volume.name}</SheetTitle>
           <span className="text-body text-muted-foreground">
             {[volume.sizeBytes !== null ? formatBytes(volume.sizeBytes) : null, `mounted at ${volume.mountPath}`]
@@ -202,6 +188,16 @@ export function VolumeFilesSheet({
             />
           </span>
         </div>
+        {path !== '/' && (
+          <button
+            type="button"
+            aria-label="Parent folder"
+            onClick={() => setPath(path.split('/').slice(0, -1).join('/') || '/')}
+            className="flex min-h-11 w-full items-center border-b px-2 text-body hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          >
+            ../
+          </button>
+        )}
         {error ? (
           <EmptyNote title={unavailable(error).title}>{unavailable(error).detail}</EmptyNote>
         ) : isLoading || !data ? (
@@ -214,50 +210,51 @@ export function VolumeFilesSheet({
           </EmptyNote>
         ) : (
           <div>
-            {path !== '/' && (
-              <Row onClick={() => setPath(path.split('/').slice(0, -1).join('/') || '/')}>
-                <span className="min-w-0 flex-1 text-muted-foreground">../</span>
-              </Row>
-            )}
             {entries.map((entry) => {
               const folder = entry.type === 'dir'
               return (
-                <Row key={entry.name} onClick={folder ? () => setPath(join(path, entry.name)) : undefined}>
-                  <span
-                    className={
-                      folder
-                        ? 'min-w-0 flex-1 truncate text-foreground'
-                        : 'min-w-0 flex-1 truncate text-muted-foreground'
-                    }
-                  >
-                    {folder ? `${entry.name}/` : entry.name}
-                  </span>
+                <div
+                  key={entry.name}
+                  className="flex min-h-11 flex-wrap items-center gap-2 border-b border-border/60 py-1.5 text-body max-sm:[&>button]:min-h-10"
+                >
                   {folder ? (
-                    <>
-                      <HoverActions className="hidden group-hover:flex">{deleteButton(entry)}</HoverActions>
+                    <button
+                      type="button"
+                      aria-label={`Open ${entry.name}`}
+                      onClick={() => setPath(join(path, entry.name))}
+                      className="flex min-h-9 min-w-0 flex-1 items-center justify-between gap-1 px-2 text-left hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring [overflow-wrap:anywhere]"
+                    >
+                      {entry.name}/
                       <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
-                    </>
+                    </button>
                   ) : (
                     <>
-                      <span
-                        className="shrink-0 text-meta text-muted-foreground group-hover:hidden"
-                        title={entry.modified_at}
-                      >
-                        {formatBytes(entry.size)} · {relTime(entry.modified_at)}
+                      <span className="min-w-0 grow basis-24 px-2 [overflow-wrap:anywhere]">
+                        <span>{entry.name}</span>
+                        <span className="block text-meta text-muted-foreground" title={entry.modified_at}>
+                          {formatBytes(entry.size)} · {relTime(entry.modified_at)}
+                        </span>
                       </span>
-                      <HoverActions className="hidden group-hover:flex">
-                        <AppDownload
-                          path={fileUrl(entry)}
-                          filename={entry.name}
-                          className="inline-flex h-[28px] items-center border border-border px-[10px] font-sans text-meta text-muted-foreground transition-colors hover:border-brand hover:text-foreground"
-                        >
-                          Download
-                        </AppDownload>
-                        {deleteButton(entry)}
-                      </HoverActions>
+                      <AppDownload
+                        path={fileUrl(entry)}
+                        filename={entry.name}
+                        aria-label={`Download ${entry.name}`}
+                        className={buttonVariants({ variant: 'outline', size: 'sm', className: 'ml-auto' })}
+                      >
+                        Download
+                      </AppDownload>
                     </>
                   )}
-                </Row>
+                  <ToolButton
+                    requiresWrite
+                    danger
+                    label={`Delete ${entry.name}`}
+                    loading={remove.isPending && remove.variables?.path === join(path, entry.name)}
+                    onClick={() => void del(entry)}
+                  >
+                    Delete
+                  </ToolButton>
+                </div>
               )
             })}
           </div>
@@ -265,16 +262,5 @@ export function VolumeFilesSheet({
         {confirmElement}
       </SheetContent>
     </Sheet>
-  )
-}
-
-function Row({ onClick, children }: { onClick?: () => void; children: ReactNode }) {
-  return (
-    <div
-      onClick={onClick}
-      className={`group relative flex min-h-[44px] items-center gap-4 border-b border-border/60 px-2 text-body transition-colors hover:bg-card/50${onClick ? ' cursor-pointer' : ''}`}
-    >
-      {children}
-    </div>
   )
 }

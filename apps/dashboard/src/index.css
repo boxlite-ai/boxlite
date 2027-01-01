@@ -30,6 +30,16 @@ html {
   scrollbar-gutter: stable;
 }
 
+/* Sonner fades stacked controls with opacity, which leaves them in the Tab order. */
+[data-sonner-toast][data-expanded='false'][data-front='false'],
+[data-sonner-toast][data-visible='false'] {
+  visibility: hidden;
+}
+
+[data-sonner-toast][data-removed='true'] {
+  display: none;
+}
+
 @supports (scrollbar-gutter: stable) {
   /* Radix scroll locks must not compensate for the already reserved gutter. */
   html body[data-scroll-locked] {

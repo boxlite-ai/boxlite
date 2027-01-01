@@ -170,7 +170,7 @@ function ClaimRow({
       )}
       {error && (
         <div className="mt-1 flex items-center gap-3">
-          <p role="alert" className="text-meta text-destructive">
+          <p role="alert" className="text-meta text-destructive-foreground">
             {error}
           </p>
           {saved && (

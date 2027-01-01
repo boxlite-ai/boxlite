@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { getByRole, queryByRole } from '@testing-library/dom'
 import React, { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
@@ -58,11 +59,15 @@ async function mount(url = '/dashboard/quickstart') {
     ),
   )
 }
+function template(name: string) {
+  return queryByRole(host, 'button', {
+    name: (text) => text === 'Select ' + name || text.startsWith('Select ' + name + ' '),
+  })
+}
+
 async function click(label: string) {
-  const b = Array.from(host.querySelectorAll('button')).find(
-    (e) => e.getAttribute('aria-label') === label || e.textContent === label,
-  )!
-  await act(async () => b.click())
+  const button = getByRole(host, 'button', { name: (text) => text === label || text.startsWith(label + ' ') })
+  await act(async () => button.click())
 }
 async function input(label: string, value: string) {
   const e = host.querySelector(`input[aria-label="${label}"]`)!
@@ -71,6 +76,28 @@ async function input(label: string, value: string) {
     e.dispatchEvent(new Event('input', { bubbles: true }))
   })
 }
+it('includes the visible description in each template button name', async () => {
+  await mount()
+  const cards = host.querySelectorAll<HTMLButtonElement>('[data-console-action="quickstart_template_selected"]')
+  expect(cards.length).toBeGreaterThan(0)
+  for (const card of cards) {
+    const name = card.querySelector('[data-replay-label]')?.textContent
+    const description = card.querySelector('p')?.textContent
+    expect(getByRole(host, 'button', { name: `Select ${name} ${description}` })).toBe(card)
+  }
+})
+
+it('leaves the next page alone when a template deployment finishes', async () => {
+  const pending = Promise.withResolvers<{ id: string }>()
+  state.create.mockReturnValueOnce(pending.promise)
+  await mount()
+  await click('Create Box')
+  expect(state.create).toHaveBeenCalledOnce()
+  await act(async () => root.render(null))
+  await act(async () => pending.resolve({ id: 'box-1' }))
+  expect(state.navigate).not.toHaveBeenCalled()
+})
+
 it('creates the chosen public image with its startup settings and navigates to the Box', async () => {
   state.create.mockResolvedValue({ id: 'box-1' })
   await mount()
@@ -107,10 +134,30 @@ it('filters templates, shows empty searches, and blocks invalid names', async ()
   await input('Search templates', 'no such image')
   expect(host.textContent).toContain('No templates found')
   await input('Search templates', 'Python')
-  expect(host.querySelector('[aria-label="Select Python"]')).not.toBeNull()
-  expect(host.querySelector('[aria-label="Select Node.js"]')).toBeNull()
+  expect(template('Python')).not.toBeNull()
+  expect(template('Node.js')).toBeNull()
   await input('Box name', 'invalid name')
   expect(Array.from(host.querySelectorAll('button')).find((e) => e.textContent === 'Create Box')!.disabled).toBe(true)
+  const name = host.querySelector<HTMLInputElement>('[aria-label="Box name"]')
+  if (!name) throw new Error('Missing Box name')
+  expect(name.getAttribute('aria-invalid')).toBe('true')
+  expect(document.getElementById(name.getAttribute('aria-describedby') ?? '')?.textContent).toContain('lowercase')
+  await input('Box name', 'my-box')
+  expect(name.getAttribute('aria-invalid')).toBe('false')
+  expect(host.textContent).not.toContain('lowercase')
+})
+it('filters the same catalog with pressed category buttons and no missing tab panels', async () => {
+  await mount()
+  const group = host.querySelector('[aria-label="Template category"]')
+  if (!group) throw new Error('Missing category filters')
+  expect(group.querySelector('[role="tab"]')).toBeNull()
+  expect(group.querySelector('[aria-pressed="true"]')?.textContent).toBe('All')
+  await click('Browser')
+  expect(group.querySelector('[aria-pressed="true"]')?.textContent).toBe('Browser')
+  expect(template('Python')).toBeNull()
+  expect(template('Browserless Chromium')).not.toBeNull()
+  await click('All')
+  expect(template('Python')).not.toBeNull()
 })
 it('keeps the selection and exposes errors when creation fails', async () => {
   state.create.mockRejectedValue(new Error('offline'))
@@ -120,7 +167,7 @@ it('keeps the selection and exposes errors when creation fails', async () => {
   expect(state.create).toHaveBeenCalledTimes(1)
   expect(state.navigate).not.toHaveBeenCalled()
   expect(host.querySelector('[role="alert"]')?.textContent).toContain('Could not complete')
-  expect(host.querySelector('[aria-label="Select Python"]')).not.toBeNull()
+  expect(template('Python')).not.toBeNull()
 })
 it('creates browser templates without asking the user for a token', async () => {
   state.create.mockResolvedValue({ id: 'browser-1' })
@@ -141,8 +188,8 @@ it('initializes pgvector with a generated PostgreSQL password', async () => {
 it('retires Coder Universal from selection and search and falls back to Python for old links', async () => {
   state.create.mockResolvedValue({ id: 'python-1' })
   await mount('/?template=coder')
-  expect(host.querySelector('[aria-label="Select Coder Universal"]')).toBeNull()
-  expect(host.querySelector('[aria-label="Select Python"]')?.getAttribute('aria-pressed')).toBe('true')
+  expect(template('Coder Universal')).toBeNull()
+  expect(template('Python')?.getAttribute('aria-pressed')).toBe('true')
   await click('Create Box')
   expect(state.create).toHaveBeenCalledWith(expect.objectContaining({ image: 'docker.io/library/python:3.12-slim' }))
   await input('Search templates', 'coder')
@@ -185,7 +232,7 @@ it('preserves the console template and name across permission recovery', async (
   await act(async () => root.unmount())
   root = createRoot(host)
   await mount(destination.pathname + destination.search)
-  expect(host.querySelector('[aria-label="Select Node.js"]')?.getAttribute('aria-pressed')).toBe('true')
+  expect(template('Node.js')?.getAttribute('aria-pressed')).toBe('true')
   expect(host.querySelector<HTMLInputElement>('[aria-label="Box name"]')?.value).toBe('my-node')
 })
 it.each(['', 'invalid name'])('keeps invalid restored name %j blocked', async (name) => {

@@ -4,6 +4,28 @@ import { toast } from 'sonner'
 import { clearPendingPlanUpgrade } from '@/lib/pending-plan-upgrade'
 import { useFetchOwnerCheckoutUrlQuery, useIsOwnerCheckoutUrlFetching } from './queries/billingQueries'
 
+export function openCheckout(popup: Window | null, url: string) {
+  if (popup && !popup.closed) {
+    popup.location.href = url
+    return
+  }
+  toast.info('Continue on Stripe', {
+    description: 'The checkout tab could not be opened.',
+    action: createElement(
+      'a',
+      {
+        href: url,
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        className: 'font-medium underline underline-offset-4',
+      },
+      'Open Stripe',
+    ),
+    duration: Infinity,
+    closeButton: true,
+  })
+}
+
 export function useConnectCard() {
   const fetchCheckoutUrl = useFetchOwnerCheckoutUrlQuery()
   const isPending = useIsOwnerCheckoutUrlFetching()
@@ -13,24 +35,7 @@ export function useConnectCard() {
     const newWindow = window.open('', '_blank')
     try {
       const url = await fetchCheckoutUrl()
-      if (newWindow) newWindow.location.href = url
-      else {
-        toast.info('Continue on Stripe', {
-          description: 'Your browser blocked the new tab.',
-          action: createElement(
-            'a',
-            {
-              href: url,
-              target: '_blank',
-              rel: 'noopener noreferrer',
-              className: 'font-medium underline underline-offset-4',
-            },
-            'Open Stripe',
-          ),
-          duration: Infinity,
-          closeButton: true,
-        })
-      }
+      openCheckout(newWindow, url)
     } catch (error) {
       newWindow?.close()
       toast.error('Failed to fetch checkout url', {

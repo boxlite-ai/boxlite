@@ -91,6 +91,7 @@ function AppDetails() {
   const section = sectionParam === 'database' ? 'connection' : sectionParam
 
   const { data: app, isLoading, isError, error, refetch, isFetching } = useAppQuery(appId)
+  const environmentKey = app && JSON.stringify([organizationId, app.id, app.environment])
   usePageTitle(app?.name ?? 'Applet')
   useRefreshOnDeployDone(app)
   const mutation = useAppMutation()
@@ -316,6 +317,7 @@ function AppDetails() {
             onRefresh={() => refetch()}
             environment={
               <EnvironmentSwitcher
+                key={environmentKey}
                 appId={app.id}
                 appName={app.name}
                 current={env}
@@ -384,6 +386,7 @@ function AppDetails() {
             </TabsContent>
             <TabsContent value="database" className="min-w-0">
               <DatabaseTab
+                key={environmentKey}
                 app={app}
                 section={section}
                 onSection={(next) => goTo('database', next)}
@@ -397,7 +400,7 @@ function AppDetails() {
               <VolumesTab app={app} />
             </TabsContent>
             <TabsContent value="variables" className="min-w-0">
-              <VariablesTab app={app} />
+              <VariablesTab key={environmentKey} app={app} />
             </TabsContent>
           </Tabs>
           {confirmElement}

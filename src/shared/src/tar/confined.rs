@@ -13,11 +13,14 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub(super) struct Guest<'a> {
+    // Drop the temporary path while its /proc/self/fd parent is still open.
+    pending: Option<tempfile::TempPath>,
     base: File,
     resolve: ResolveFlag,
     dest: &'a Path,
     uid: Uid,
     gid: Gid,
+    overwrite: bool,
 }
 
 impl<'a> Guest<'a> {
@@ -35,6 +38,8 @@ impl<'a> Guest<'a> {
             dest,
             uid: Uid::from_raw(uid),
             gid: Gid::from_raw(gid),
+            overwrite: false,
+            pending: None,
         })
     }
 
@@ -163,6 +168,7 @@ impl Extraction for Guest<'_> {
             .directory(dir, opts.mkdir_parents)
             .map_err(copy_unpack_error)?;
         self.dest = leaf;
+        self.overwrite = opts.overwrite;
         self.resolve = ResolveFlag::RESOLVE_BENEATH;
         Ok(())
     }
@@ -172,7 +178,11 @@ impl Extraction for Guest<'_> {
         self.mkdir(&parent, leaf)
     }
 
-    fn unpack<R: Read>(&self, entry: &mut tar::Entry<'_, R>, landed: &Landed) -> io::Result<()> {
+    fn unpack<R: Read>(
+        &mut self,
+        entry: &mut tar::Entry<'_, R>,
+        landed: &Landed,
+    ) -> io::Result<()> {
         let name = self.path(&landed.name);
         if entry_is_directory(entry) {
             return self.unpack_dir(name, entry.header());
@@ -186,16 +196,40 @@ impl Extraction for Guest<'_> {
             return self.hard_link(source, &parent, leaf);
         }
 
-        // tar-rs preserves sparse extents and timestamps. Give it only a
-        // pinned parent and one leaf, which it creates exclusively or unlinks.
-        match entry.unpack(fd_path(&parent).join(leaf))? {
-            tar::Unpacked::File(file) => {
-                fchown(file.as_raw_fd(), Some(self.uid), Some(self.gid))?;
-                Ok(())
-            }
-            _ => self.hand_over(&parent, leaf),
+        // Keep the pinned parent throughout extraction. tar-rs must create the
+        // leaf itself to preserve sparse extents, symlinks and timestamps.
+        let dir = fd_path(&parent);
+        let staged = tempfile::NamedTempFile::new_in(&dir)?.into_temp_path();
+        std::fs::remove_file(&staged)?;
+        match entry.unpack(&staged)? {
+            tar::Unpacked::File(file) => fchown(file.as_raw_fd(), Some(self.uid), Some(self.gid))?,
+            _ => self.hand_over(&parent, Path::new(staged.file_name().unwrap()))?,
+        }
+        if landed.name.as_os_str().is_empty() {
+            // The pending path refers to /proc/self/fd/<parent>, so retain that fd.
+            self.base = parent;
+            self.pending = Some(staged);
+            Ok(())
+        } else {
+            publish(staged, dir.join(leaf), self.overwrite)
         }
     }
+
+    fn finish(mut self) -> io::Result<()> {
+        if let Some(staged) = self.pending.take() {
+            publish(staged, fd_path(&self.base).join(self.dest), self.overwrite)?;
+        }
+        Ok(())
+    }
+}
+
+fn publish(staged: tempfile::TempPath, dest: PathBuf, overwrite: bool) -> io::Result<()> {
+    if overwrite {
+        staged.persist(dest)
+    } else {
+        staged.persist_noclobber(dest)
+    }
+    .map_err(|err| err.error)
 }
 
 fn split(path: &Path) -> io::Result<(&Path, &Path)> {

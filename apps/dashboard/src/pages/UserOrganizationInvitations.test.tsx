@@ -43,7 +43,7 @@ const mocks = vi.hoisted(() => {
 vi.mock('@/hooks/useApi', () => ({ useApi: () => mocks.api }))
 vi.mock('react-oidc-context', () => ({ useAuth: () => mocks.auth }))
 vi.mock('posthog-js/react', () => ({ usePostHog: () => null }))
-vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
+vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn(), dismiss: vi.fn() } }))
 // The page chrome reads the banner context, which this test does not mount.
 vi.mock('@/components/PageLayout', () => ({
   PageLayout: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
@@ -147,6 +147,7 @@ describe('review regressions: UserOrganizationInvitations', () => {
     await renderInvitations('/dashboard/user/invitations?id=inv-1', true)
     expect(organizationsApi.acceptOrganizationInvitation).toHaveBeenCalledOnce()
     expect(document.querySelector('[role=status]')).not.toBeNull()
+    expect(document.title).toBe('Organization invitation · BoxLite')
     expect(document.querySelector('h1')).toBeNull()
   })
 
@@ -205,6 +206,38 @@ describe('review regressions: UserOrganizationInvitations', () => {
       expect(toast.success).not.toHaveBeenCalled()
     },
   )
+
+  it('retries a failed switch without accepting the same invitation twice', async () => {
+    organizationsApi.listOrganizationMembers.mockImplementation(async (id: string) => ({
+      data: id === 'org-1' ? [member] : [],
+    }))
+    await renderInvitations('/dashboard/user/invitations?id=inv-1')
+    const retry = [...document.querySelectorAll('button')].find((button) => button.textContent === 'Retry switch')
+    expect(retry).toBeDefined()
+    organizationsApi.listOrganizationMembers.mockResolvedValue({ data: [member] })
+    if (!retry) throw new Error('Missing retry action')
+    await act(async () => retry.click())
+    await vi.waitFor(() => expect(document.querySelector('output')?.textContent).toBe('org-2'))
+    expect(organizationsApi.acceptOrganizationInvitation).toHaveBeenCalledOnce()
+  })
+
+  it.each(['success', 'failure'])('ignores an invitation %s after leaving the join page', async (outcome) => {
+    const pending = Promise.withResolvers<{ data: typeof mocks.invitation }>()
+    organizationsApi.acceptOrganizationInvitation.mockReturnValueOnce(pending.promise)
+    await renderInvitations('/dashboard/user/invitations?id=inv-1')
+    expect(organizationsApi.acceptOrganizationInvitation).toHaveBeenCalledExactlyOnceWith('inv-1')
+    await act(async () => {
+      root?.unmount()
+      root = null
+    })
+    await act(async () => {
+      if (outcome === 'success') pending.resolve({ data: mocks.invitation })
+      else pending.reject(new Error('offline'))
+    })
+    expect(toast.success).not.toHaveBeenCalled()
+    expect(toast.error).not.toHaveBeenCalled()
+    expect(localStorage.getItem(LocalStorageKey.SelectedOrganizationId)).toBe('org-1')
+  })
 
   it('switches the console to the organization the user just joined', async () => {
     await renderInvitations('/dashboard/user/invitations?id=inv-1')

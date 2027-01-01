@@ -362,6 +362,11 @@ function PrimaryBtn({ children, onClick }: { children: React.ReactNode; onClick:
 }
 
 type CopyTarget = 'api-key' | 'install' | 'code' | 'creation' | 'execution' | 'preview'
+type CopyResult = { target: CopyTarget; copied: boolean }
+
+function copyFeedback(result: CopyResult | null, target: CopyTarget) {
+  return { copied: result?.target === target && result.copied, failed: result?.target === target && !result.copied }
+}
 
 /** Keeps short examples at their natural height and bounds scrolling for examples over 35 lines. */
 function QuickstartCode({ code, language }: { code: string; language: string }) {
@@ -392,14 +397,14 @@ function InlineCodeSteps({
   apiKey,
   restApiUrl,
   command,
-  copiedTarget,
+  copyResult,
   onCopy,
 }: {
   language: OnboardingInterface
   apiKey?: string
   restApiUrl: string
   command?: { executable: string; args: string[] }
-  copiedTarget: CopyTarget | null
+  copyResult: CopyResult | null
   onCopy: (value: string, target: CopyTarget) => Promise<void>
 }) {
   const parts = renderOnboardingCodeSteps(language, { apiKey, restApiUrl, command })
@@ -438,7 +443,7 @@ function InlineCodeSteps({
               <QuickstartCopyButton
                 quiet
                 consoleAction="quickstart_code_copied"
-                copied={copiedTarget === part.id}
+                {...copyFeedback(copyResult, part.id)}
                 onClick={() => void onCopy(part.code, part.id)}
               />
             </div>
@@ -485,7 +490,7 @@ function OnboardingGuideContent({
   const [createdKey, setCreatedKey] = useState<ApiKeyResponse | null>(null)
   const [keyName, setKeyName] = useState('')
   const [creating, setCreating] = useState(false)
-  const [copiedTarget, setCopiedTarget] = useState<CopyTarget | null>(null)
+  const [copyResult, setCopyResult] = useState<CopyResult | null>(null)
   const activeScenario = preview ? (preview.recipe.command ? 'untrusted-code' : 'publish') : scenario
 
   const codeExamples = getOnboardingCodeExamples()
@@ -517,14 +522,14 @@ function OnboardingGuideContent({
       setDone([false, false, false])
       setCreatedKey(null)
       setKeyName('')
-      setCopiedTarget(null)
+      setCopyResult(null)
     }
   }, [open, userId])
 
   useEffect(() => {
     // A different task needs its own completion, but the key and interface remain useful.
     setDone((previous) => [previous[0], previous[1], false])
-    setCopiedTarget(null)
+    setCopyResult(null)
   }, [preview?.recipe.id])
 
   const finished = done.every(Boolean)
@@ -563,10 +568,16 @@ function OnboardingGuideContent({
     }
   }
 
+  useEffect(() => {
+    if (!copyResult) return
+    const timer = setTimeout(() => setCopyResult(null), 1400)
+    return () => clearTimeout(timer)
+  }, [copyResult])
+
   const copyText = async (value: string, target: CopyTarget) => {
-    if (!(await copyToClipboard(value))) return
-    setCopiedTarget(target)
-    setTimeout(() => setCopiedTarget(null), 1400)
+    const copied = await copyToClipboard(value)
+    setCopyResult({ target, copied })
+    if (!copied) toast.error('Clipboard blocked. Select and copy the text manually.')
   }
 
   if (inline)
@@ -594,7 +605,7 @@ function OnboardingGuideContent({
                 <QuickstartCopyButton
                   quiet
                   consoleAction="quickstart_code_copied"
-                  copied={copiedTarget === 'api-key'}
+                  {...copyFeedback(copyResult, 'api-key')}
                   onClick={() => void copyText(createdKey.value ?? '', 'api-key')}
                 />
               </div>
@@ -602,6 +613,7 @@ function OnboardingGuideContent({
               <div className="mt-4 flex max-w-lg flex-wrap gap-2">
                 <input
                   aria-label="Quickstart API key name"
+                  disabled={creating}
                   value={keyName}
                   onChange={(event) => setKeyName(event.target.value)}
                   placeholder="Key name (optional)"
@@ -664,7 +676,7 @@ function OnboardingGuideContent({
                     <QuickstartCopyButton
                       quiet
                       consoleAction="quickstart_code_copied"
-                      copied={copiedTarget === 'install'}
+                      {...copyFeedback(copyResult, 'install')}
                       onClick={() => void copyText(activeExample.install, 'install')}
                     />
                   </div>
@@ -682,7 +694,7 @@ function OnboardingGuideContent({
             apiKey={createdKey?.value}
             restApiUrl={restApiUrl}
             command={preview?.recipe.command}
-            copiedTarget={copiedTarget}
+            copyResult={copyResult}
             onCopy={copyText}
           />
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-control quickstart-code-surface px-4 py-3">
@@ -696,7 +708,7 @@ function OnboardingGuideContent({
               quiet
               consoleAction="quickstart_code_copied"
               label="Copy full example"
-              copied={copiedTarget === 'code'}
+              {...copyFeedback(copyResult, 'code')}
               onClick={() =>
                 void copyText(
                   renderOnboardingCodeSteps(language, {
@@ -860,7 +872,7 @@ function OnboardingGuideContent({
                   )}
                   {createdKey ? (
                     <QuickstartCopyButton
-                      copied={copiedTarget === 'api-key'}
+                      {...copyFeedback(copyResult, 'api-key')}
                       onClick={() => void copyText(createdKey.value, 'api-key')}
                     />
                   ) : null}
@@ -914,7 +926,7 @@ function OnboardingGuideContent({
                     {activeExample.install}
                   </pre>
                   <QuickstartCopyButton
-                    copied={copiedTarget === 'install'}
+                    {...copyFeedback(copyResult, 'install')}
                     onClick={() => void copyText(activeExample.install, 'install')}
                   />
                 </div>
@@ -956,7 +968,7 @@ function OnboardingGuideContent({
                     codeAreaClassName="quickstart-code h-full overflow-auto whitespace-pre pr-24"
                   />
                   <QuickstartCopyButton
-                    copied={copiedTarget === 'code'}
+                    {...copyFeedback(copyResult, 'code')}
                     onClick={() => void copyText(renderedExample, 'code')}
                     className="absolute right-2 top-2.5"
                   />

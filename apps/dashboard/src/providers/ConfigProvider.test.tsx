@@ -47,3 +47,39 @@ it('uses the same-origin API prefix when the preview launcher clears the API URL
     vi.unstubAllEnvs()
   }
 })
+
+it.each([null, {}, { oidc: { issuer: ' ', clientId: 'test' } }])(
+  'recovers from invalid startup settings %j without a reload',
+  async (badConfig) => {
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true
+    const fetchConfig = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(badConfig))
+      .mockResolvedValueOnce(Response.json({ oidc: { issuer: 'https://auth.example.test', clientId: 'console' } }))
+    vi.stubGlobal('fetch', fetchConfig)
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    try {
+      await act(async () =>
+        root.render(
+          <QueryClientProvider client={client}>
+            <ConfigProvider>Console</ConfigProvider>
+          </QueryClientProvider>,
+        ),
+      )
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 0)))
+      const retry = host.querySelector('button')
+      expect(retry?.textContent).toMatch(/try again/i)
+      if (!retry) throw new Error('Missing retry action')
+      await act(async () => retry.click())
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 0)))
+      expect(fetchConfig).toHaveBeenCalledTimes(2)
+      expect(host.textContent).toContain('Console')
+    } finally {
+      act(() => root.unmount())
+      client.clear()
+      vi.unstubAllGlobals()
+    }
+  },
+)

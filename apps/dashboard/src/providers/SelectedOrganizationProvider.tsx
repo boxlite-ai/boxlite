@@ -73,15 +73,32 @@ export function SelectedOrganizationProvider(props: Props) {
     posthog.group('organization', selectedOrganizationId)
   }, [posthog, selectedOrganizationId])
 
+  const memberNotices = useRef(new Map<string, string>())
+  const membersRequest = useRef(0)
   const getOrganizationMembers = useCallback(
     async (selectedOrganizationId: string | null, isCurrent: () => boolean) => {
       if (!selectedOrganizationId) {
         return []
       }
       try {
-        return (await organizationsApi.listOrganizationMembers(selectedOrganizationId)).data
+        const { data } = await organizationsApi.listOrganizationMembers(selectedOrganizationId)
+        const id = memberNotices.current.get(selectedOrganizationId)
+        if (isCurrent() && id) {
+          memberNotices.current.delete(selectedOrganizationId)
+          toast.dismiss(id)
+          // Sonner queues insertion. Dismiss that same notice after any queued insert, too.
+          setTimeout(() => toast.dismiss(id))
+        }
+        return data
       } catch (error) {
-        if (isCurrent()) handleApiError(error, 'Failed to fetch organization members')
+        if (isCurrent()) {
+          // A new failure after recovery must survive the previous notice's exit animation.
+          const toastId =
+            memberNotices.current.get(selectedOrganizationId) ??
+            `organization-members:${selectedOrganizationId}:${membersRequest.current}`
+          memberNotices.current.set(selectedOrganizationId, toastId)
+          handleApiError(error, 'Failed to fetch organization members', { toastId })
+        }
         throw error
       }
     },
@@ -100,7 +117,6 @@ export function SelectedOrganizationProvider(props: Props) {
     organizationId: string | null
     status: 'loading' | 'ready' | 'error'
   }>({ organizationId: null, status: 'loading' })
-  const membersRequest = useRef(0)
   const currentOrganizationId = useRef(selectedOrganizationId)
   currentOrganizationId.current = selectedOrganizationId
   const organizationMembersStatus =
@@ -201,8 +217,9 @@ export function SelectedOrganizationProvider(props: Props) {
   // Background permission refreshes do not supersede a user's choice.
   const startSwitch = useLatestRequest()
   const handleSelectOrganization = useCallback(
-    async (organizationId: string): Promise<boolean> => {
-      const isCurrent = startSwitch()
+    async (organizationId: string, isActive?: () => boolean): Promise<boolean> => {
+      const latest = startSwitch()
+      const isCurrent = () => latest() && (isActive?.() ?? true)
       let organizationMembers: OrganizationUser[]
       try {
         const [members] = await Promise.all([getOrganizationMembers(organizationId, isCurrent), refreshOrganizations()])

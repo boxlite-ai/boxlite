@@ -1,4 +1,7 @@
-/** Box status as the app proxy sees it (cached 5 s), putting a Box to sleep, and waking a stopped Box once. */
+/** Box status as the app proxy sees it (cached 5 s), putting a Box to sleep, and waking a stopped Box once per Box across every API replica. */
+import { randomUUID } from 'node:crypto'
+import type { Redis } from 'ioredis'
+import { withRedisTimeout } from '../../../box/common/redis-lock.provider'
 import { isBalanceError } from '../billing'
 import { UpstreamError } from '../errors'
 import { now } from '../db'
@@ -7,17 +10,63 @@ import { recordLogs } from '../logsink'
 
 /** A wake is not repeated within this window (concurrent requests share it). */
 const WAKE_RETRY_MS = 30_000
+/** How long a started Box counts as recently woken (probably still booting its supervisor). */
+export const RECENTLY_WOKEN_MS = 180_000
+/** How long a request waits for a wake another replica is still performing. */
+const JOIN_WAIT_MS = 10_000
+const JOIN_POLL_MS = 250
 
 /** A wake the organization's balance refused; callers answer with the billing error. */
 export type WakeRefusal = 'insufficient_balance'
+/** `starting` is only a joiner's answer: another replica's wake is still pending, to be rechecked next request. */
+export type WakeOutcome = WakeRefusal | 'failed' | 'started' | 'starting'
+
+export type WakeRecord = { at: number; state: WakeOutcome; owner?: string }
+export interface WakeStateStore {
+  get(boxId: string): Promise<WakeRecord | null>
+  set(boxId: string, record: WakeRecord, ttlMs: number, owner?: string): Promise<void>
+  claim(boxId: string, record: WakeRecord, ttlMs: number): Promise<WakeRecord | null>
+}
+
+const wakeKey = (boxId: string) => `cloud-app:wake:${boxId}`
+
+// Claim or finish a wake atomically. A slow starter cannot overwrite its successor.
+const updateWake = `
+local old = redis.call('GET', KEYS[1])
+local prior = old and cjson.decode(old)
+if ARGV[3] == 'claim' then
+  if prior and prior.state ~= 'insufficient_balance' and prior.at > tonumber(ARGV[4]) then return old end
+elseif ARGV[3] ~= '' and (not prior or prior.owner ~= ARGV[3]) then return nil end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+return nil`
+
+export class RedisWakeState implements WakeStateStore {
+  constructor(private readonly redis: Pick<Redis, 'get' | 'eval'>) {}
+
+  async get(id: string): Promise<WakeRecord | null> {
+    const value = await this.redis.get(wakeKey(id))
+    return value ? JSON.parse(value) : null
+  }
+
+  async set(id: string, record: WakeRecord, ttl: number, owner = ''): Promise<void> {
+    await this.redis.eval(updateWake, 1, wakeKey(id), JSON.stringify(record), ttl, owner)
+  }
+
+  async claim(id: string, record: WakeRecord, ttl: number): Promise<WakeRecord | null> {
+    const old = await this.redis.eval(updateWake, 1, wakeKey(id), JSON.stringify(record), ttl, 'claim', record.at - ttl)
+    return typeof old === 'string' ? JSON.parse(old) : null
+  }
+}
 
 export class BoxWaker {
   private readonly boxStatusCache = new Map<string, { status: string; at: number }>()
-  private readonly wakes = new Map<string, { at: number; done: Promise<WakeRefusal | undefined> }>()
-  /** The last failed wake per Box, kept for the 30 s a wake is not retried. */
-  private readonly wakeFailures = new Map<string, { at: number; message: string }>()
+  /** In-flight and recent wakes of this process: `done` is the outcome every concurrent request shares. */
+  private readonly wakes = new Map<string, { at: number; done: Promise<WakeOutcome> }>()
 
-  constructor(private readonly ctx: Omit<Ctx, 'resources' | 'orchestrator' | 'scheduler'>) {}
+  constructor(
+    private readonly ctx: Omit<Ctx, 'resources' | 'orchestrator' | 'scheduler'>,
+    private readonly shared: WakeStateStore | null = null,
+  ) {}
 
   async boxStatus(boxId: string): Promise<string> {
     const hit = this.boxStatusCache.get(boxId)
@@ -46,54 +95,72 @@ export class BoxWaker {
   /** A Box this CP just started itself: forget its cached status and count it as recently woken. */
   noteWake(boxId: string): void {
     this.boxStatusCache.delete(boxId)
-    this.wakes.set(boxId, { at: Date.now(), done: Promise.resolve(undefined) })
+    this.wakes.set(boxId, { at: Date.now(), done: Promise.resolve('started') })
+    void this.bounded(this.shared?.set(boxId, { at: Date.now(), state: 'started' }, RECENTLY_WOKEN_MS))
   }
 
-  /** True while a Box we woke is probably still booting its supervisor. */
-  recentlyWoken(boxId: string): boolean {
-    const w = this.wakes.get(boxId)
-    return !!w && Date.now() - w.at < 180_000
+  /** True while a Box an API replica woke is probably still booting its supervisor. */
+  async recentlyWoken(boxId: string): Promise<boolean> {
+    const local = this.wakes.get(boxId)
+    if (local && Date.now() - local.at < RECENTLY_WOKEN_MS) return (await local.done) === 'started'
+    const record = await this.bounded(this.shared?.get(boxId))
+    return record?.state === 'started' && Date.now() - record.at < RECENTLY_WOKEN_MS
   }
 
-  /**
-   * Starts a stopped Box once, however many requests ask at the same time. A failure (quota,
-   * a refused key) is written to the env's `system` log and kept for 30 s, so visitors get an
-   * error page instead of "Starting…" forever; after that the next request tries again. A balance
-   * refusal is returned to every waiting request instead, and the next request may retry at once.
-   */
-  async wake(boxId: string): Promise<WakeRefusal | undefined> {
-    const w = this.wakes.get(boxId)
-    if (w && Date.now() - w.at < WAKE_RETRY_MS) return w.done
-    this.wakeFailures.delete(boxId)
-    const done = this.ctx.boxlite
-      .startBox(boxId)
-      .then(
-        () => undefined,
-        async (err): Promise<WakeRefusal | undefined> => {
-          if (isBalanceError(err)) {
-            this.wakes.delete(boxId)
-            return 'insufficient_balance'
-          }
-          await this.wakeFailed(boxId, err as Error)
-          return undefined
-        },
-      )
-      .finally(() => {
-        this.boxStatusCache.delete(boxId)
-      })
-    this.wakes.set(boxId, { at: Date.now(), done })
-    return done
+  /** Joiners share the owner's retry deadline. Pending wakes and billing refusals are rechecked. */
+  async wake(boxId: string): Promise<WakeOutcome> {
+    const local = this.wakes.get(boxId)
+    if (local && Date.now() - local.at < WAKE_RETRY_MS) return local.done
+    let completedAt: number | undefined
+    const done = this.startOrJoin(boxId).then(({ at, state }) => {
+      if (state === 'started' || state === 'failed') completedAt = at
+      return state
+    })
+    const entry = { at: Date.now(), done }
+    this.wakes.set(boxId, entry)
+    try {
+      return await done
+    } finally {
+      this.boxStatusCache.delete(boxId)
+      if (completedAt !== undefined) entry.at = completedAt
+      else if (this.wakes.get(boxId) === entry) this.wakes.delete(boxId)
+    }
   }
 
-  /** Why the last wake of this Box failed, while it is not retried yet; null otherwise. */
-  wakeFailure(boxId: string): string | null {
-    const f = this.wakeFailures.get(boxId)
-    return f && Date.now() - f.at < WAKE_RETRY_MS ? f.message : null
+  private bounded<T>(operation?: Promise<T>) {
+    if (!operation) return
+    return withRedisTimeout(operation, 500, 'wake state timed out').catch((err) => {
+      console.warn(`[wake] shared state unavailable: ${err.message}`)
+      return null
+    })
+  }
+
+  private async startOrJoin(boxId: string): Promise<WakeRecord> {
+    const claim: WakeRecord = { at: Date.now(), state: 'starting', owner: randomUUID() }
+    let live = await this.bounded(this.shared?.claim(boxId, claim, WAKE_RETRY_MS))
+    if (live) {
+      const until = Date.now() + JOIN_WAIT_MS
+      while (live?.state === 'starting' && Date.now() < until) {
+        await new Promise((resolve) => setTimeout(resolve, JOIN_POLL_MS))
+        live = await this.bounded(this.shared?.get(boxId))
+      }
+      return live ?? claim
+    }
+    let state: Exclude<WakeOutcome, 'starting'> = 'started'
+    try {
+      await this.ctx.boxlite.startBox(boxId)
+    } catch (err) {
+      state = isBalanceError(err) ? 'insufficient_balance' : 'failed'
+      if (state === 'failed') await this.wakeFailed(boxId, err as Error)
+    }
+    const ttl = state === 'started' ? RECENTLY_WOKEN_MS : WAKE_RETRY_MS
+    const record = { at: Date.now(), state }
+    await this.bounded(this.shared?.set(boxId, record, ttl, claim.owner))
+    return record
   }
 
   private async wakeFailed(boxId: string, err: Error): Promise<void> {
     console.error(`[wake] start ${boxId} failed: ${err.message}`)
-    this.wakeFailures.set(boxId, { at: Date.now(), message: err.message })
     const env = await this.ctx.store.get<{ id: string }>('SELECT id FROM envs WHERE active_box_id = ?', boxId)
     if (env) {
       await recordLogs(this.ctx, env.id, [

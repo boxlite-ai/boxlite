@@ -134,7 +134,7 @@ export type TerminalInput = { task?: string; repository?: string } & (
   | { agent: 'codex'; account: 'chatgpt'; model: string }
 )
 
-export type AgentStatus = 'needs_input' | 'working' | 'idle' | 'failed'
+export type AgentStatus = 'needs_input' | 'working' | 'idle' | 'failed' | 'unavailable'
 /** What an agent does now, and the newest turn when that is needed to tell. */
 export type AgentNow = { state: AgentState; latest?: AgentTurn }
 /** Whether `state` alone says what to show. An agent at rest also needs its newest turn. */
@@ -148,7 +148,8 @@ const TAKES_A_MESSAGE_MS = 1000
 
 export function agentStatus(boxState: string, now?: AgentNow): { status: AgentStatus; need?: string } {
   // A sleeping Box keeps its conversation, so the agent waits rather than fails.
-  if (boxState !== 'started' || !now) return { status: 'idle' }
+  if (boxState !== 'started') return { status: 'idle' }
+  if (!now) return { status: 'unavailable' }
   const { state, latest } = now
   const [request] = state.requests
   if (request)

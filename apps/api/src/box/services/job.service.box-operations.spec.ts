@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { Logger } from '@nestjs/common'
 import type Redis from 'ioredis'
 import { In, Repository } from 'typeorm'
 import { BoxEvents } from '../constants/box-events.constants'
@@ -190,5 +191,29 @@ describe('Box operation settlement', () => {
     await service.handleStaleJobs()
     expect(manager.save).not.toHaveBeenCalled()
     expect(manager.update).not.toHaveBeenCalled()
+  })
+
+  // Every replica's sweep lists the same stale rows and races to expire them
+  // under the row lock. Only the write that moved the row warns, so one
+  // timeout raises one alert however many replicas swept it.
+  it.each([
+    ['warns when its write expired the job', JobStatus.PENDING, true],
+    ['stays silent when the job was renewed or settled first', JobStatus.IN_PROGRESS, false],
+  ])('%s', async (_, lockedStatus, expired) => {
+    const { service, job, manager } = fixture(JobType.RESIZE_BOX, JobStatus.PENDING)
+    // A heartbeat, acknowledgement or another replica changed the row after
+    // this replica's stale read.
+    if (lockedStatus === JobStatus.IN_PROGRESS)
+      manager.findOne.mockResolvedValueOnce(Object.assign(new Job(job), { status: lockedStatus }))
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+    try {
+      await service.handleStaleJobs()
+      expect(warn.mock.calls.map(([message]) => String(message))).toEqual(
+        expired ? [expect.stringContaining('failed due to timeout')] : [],
+      )
+      expect(manager.save).toHaveBeenCalledTimes(expired ? 1 : 0)
+    } finally {
+      warn.mockRestore()
+    }
   })
 })

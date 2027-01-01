@@ -370,7 +370,9 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
   const requests = state.data?.requests
   const messages = useUnchanged(useMemo(() => toMessages(held, requests), [held, requests]))
   const saved = useMemo(() => toQueue(held, steered), [held, steered])
-  const { status } = now ? agentStatus(agent.box_state, now) : agent
+  // A retry without cached data returns to pending. Keep the older list status out until the retry succeeds.
+  const unavailable = state.isFetched && !state.isSuccess
+  const status = unavailable ? 'unavailable' : now ? agentStatus(agent.box_state, now).status : agent.status
   // An account that was removed or expired since this page opened can be why the turn failed.
   const failedTurn = status === 'failed' ? latest?.id : undefined
   useEffect(() => {
@@ -575,12 +577,12 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
         <Responding.Provider
           value={{
             respond: (request, response) => act.mutate(() => api.respond(boxId, agentId, request, response)),
-            busy: act.isPending,
+            busy: act.isPending || status === 'unavailable',
           }}
         >
           <AgentChat
             inputRef={inputRef}
-            sendDisabled={attempt?.pending || awaitingPayer}
+            sendDisabled={status === 'unavailable' || attempt?.pending || awaitingPayer}
             messages={shown}
             queues={queues}
             queue={queue}
@@ -625,6 +627,11 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
             }
             notice={
               <>
+                {status === 'unavailable' && (
+                  <Button size="sm" variant="outline" disabled={state.isFetching} onClick={() => void state.refetch()}>
+                    Retry status
+                  </Button>
+                )}
                 {failure && (
                   <div role="alert" className="mb-2 flex flex-wrap items-center gap-3 text-body">
                     <p className="min-w-0 flex-1 basis-56 text-destructive-foreground">{problem(failure)}</p>

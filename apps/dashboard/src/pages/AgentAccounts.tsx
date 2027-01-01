@@ -135,7 +135,10 @@ function AccountRow({
                   variant="outline"
                   aria-label={'Test ' + name}
                   disabled={test.isPending}
-                  onClick={() => test.mutate()}
+                  onClick={() => {
+                    remove.reset()
+                    test.mutate()
+                  }}
                 >
                   {test.isPending ? 'Testing…' : 'Test'}
                 </Button>
@@ -177,6 +180,7 @@ function AccountRow({
               onClick={() => {
                 // The row can disappear after the dialog closes.
                 forgetTrigger()
+                test.reset()
                 remove.mutate()
               }}
             >

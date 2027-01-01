@@ -78,6 +78,7 @@ describe('EmailVerify', () => {
   it('rejects a verification link without a token before issuing any requests', async () => {
     mocks.params.token = ''
     await act(async () => root.render(<EmailVerify />))
+    expect(document.title).toBe('Verify email · BoxLite')
     expect(container.textContent).toContain('Invalid verification link')
     expect(mocks.verifyOrganizationEmail).not.toHaveBeenCalled()
     expect(mocks.onSelectOrganization).not.toHaveBeenCalled()
@@ -111,7 +112,7 @@ describe('EmailVerify', () => {
 
     act(() => button.click())
 
-    expect(mocks.navigate).toHaveBeenCalledWith(RoutePath.BILLING)
+    expect(mocks.navigate).toHaveBeenCalledWith(RoutePath.BILLING, { replace: true })
     expect(mocks.onSelectOrganization).not.toHaveBeenCalled()
   })
 
@@ -141,4 +142,29 @@ describe('EmailVerify', () => {
     expect(mocks.navigate).not.toHaveBeenCalled()
     root = createRoot(container)
   })
+})
+
+it('leaves the current organization alone when verification finishes on another page', async () => {
+  let finish!: () => void
+  mocks.verifyOrganizationEmail.mockReset().mockReturnValue(
+    new Promise<void>((resolve) => {
+      finish = resolve
+    }),
+  )
+  await act(async () => root.render(<EmailVerify />))
+  await act(async () => root.render(null))
+  await act(async () => finish())
+  expect(mocks.onSelectOrganization).not.toHaveBeenCalled()
+})
+
+it('retries selection without replaying verification and replaces the spent link', async () => {
+  mocks.onSelectOrganization.mockResolvedValueOnce(false)
+  await act(async () => root.render(<EmailVerify />))
+  const retry = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Retry switch')
+  expect(retry).toBeDefined()
+  if (!retry) throw new Error('Missing retry action')
+  await act(async () => retry.click())
+  expect(mocks.onSelectOrganization).toHaveBeenCalledTimes(2)
+  expect(mocks.verifyOrganizationEmail).toHaveBeenCalledOnce()
+  expect(mocks.navigate).toHaveBeenCalledWith(RoutePath.BILLING, { replace: true })
 })

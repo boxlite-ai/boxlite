@@ -9,8 +9,31 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="preload" href="/auth0/manrope-8c2def02.woff2" as="font" type="font/woff2" crossorigin />
     <title>BoxLite</title>
+    <script>
+      // The module loader can fail before React mounts its error boundary.
+      function showStartupError() {
+        const fallback = document.getElementById('startup-error').content.cloneNode(true)
+        fallback.querySelector('button').addEventListener('click', () => window.location.reload())
+        document.getElementById('root').replaceChildren(fallback)
+      }
+      window.addEventListener(
+        'error',
+        function (event) {
+          if (event.target instanceof HTMLScriptElement && event.target.type === 'module') showStartupError()
+        },
+        true,
+      )
+      window.addEventListener('boxlite:startup-error', showStartupError)
+    </script>
   </head>
   <body>
+    <template id="startup-error">
+      <main style="padding: 2rem; font-family: system-ui, sans-serif">
+        <h1>Dashboard couldn’t load</h1>
+        <p role="alert">Check your connection and reload the page.</p>
+        <button type="button" style="padding: 0.5rem 1rem; border: 1px solid; margin-top: 1rem">Reload page</button>
+      </main>
+    </template>
     <div id="root"></div>
     <script>
       // Pre-paint theme to avoid a flash. Mirrors ThemeContext (key 'boxlite-theme',

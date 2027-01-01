@@ -9,7 +9,8 @@ import type { ServiceState } from './supervisor'
 import { BoxProvisioner, type Logger } from './resources/boxes'
 import { DatabaseProvisioner } from './resources/database'
 import { deleteVolumes } from './resources/volumes'
-import { BoxWaker, type WakeRefusal } from './resources/wake'
+import { BoxWaker, type WakeOutcome } from './resources/wake'
+import type { WakeStateStore } from './resources/wake'
 
 /** Platform resources of an env: its Neon branch, its Box, its URLs and runtime env. */
 export class Resources {
@@ -17,8 +18,11 @@ export class Resources {
   private readonly boxes: BoxProvisioner
   private readonly databases: DatabaseProvisioner
 
-  constructor(private readonly ctx: Omit<Ctx, 'resources' | 'orchestrator' | 'scheduler'>) {
-    this.waker = new BoxWaker(ctx)
+  constructor(
+    private readonly ctx: Omit<Ctx, 'resources' | 'orchestrator' | 'scheduler'>,
+    wakeState?: WakeStateStore,
+  ) {
+    this.waker = new BoxWaker(ctx, wakeState ?? null)
     this.boxes = new BoxProvisioner(ctx, this.waker)
     this.databases = new DatabaseProvisioner(ctx)
   }
@@ -118,16 +122,12 @@ export class Resources {
     return await this.waker.sleep(boxId)
   }
 
-  recentlyWoken(boxId: string): boolean {
-    return this.waker.recentlyWoken(boxId)
+  async recentlyWoken(boxId: string): Promise<boolean> {
+    return await this.waker.recentlyWoken(boxId)
   }
 
-  async wake(boxId: string): Promise<WakeRefusal | undefined> {
+  async wake(boxId: string): Promise<WakeOutcome> {
     return await this.waker.wake(boxId)
-  }
-
-  wakeFailure(boxId: string): string | null {
-    return this.waker.wakeFailure(boxId)
   }
 
   /**

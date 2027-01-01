@@ -19,6 +19,7 @@ export const useUpgradePlanMutation = () => {
   const queryClient = useQueryClient()
 
   return useMutation({
+    mutationKey: queryKeys.billing.write('plan'),
     mutationFn: ({ organizationId, planId }: UpgradePlanParams) => billingApi.upgradePlan(organizationId, planId),
     onSuccess: async (_data, { organizationId }) => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.organization.detail(organizationId) })

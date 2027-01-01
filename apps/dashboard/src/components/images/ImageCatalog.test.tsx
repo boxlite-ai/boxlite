@@ -32,6 +32,7 @@ const state = vi.hoisted(() => ({
   byImage: new Map<string, unknown[]>(),
   byId: new Map<string, unknown>(),
   truncated: false,
+  references: {} as { isPending?: boolean; isError?: boolean; data?: { items: unknown[] } },
   newBoxImage: undefined as string | undefined,
   newBoxOpen: false,
 }))
@@ -41,14 +42,22 @@ const mocks = vi.hoisted(() => ({
   navigate: vi.fn(),
   toastError: vi.fn(),
   toastSuccess: vi.fn(),
+  retryBoxes: vi.fn(),
+  retryUsage: vi.fn(),
 }))
 
 vi.mock('@/hooks/queries/useImagesQuery', () => ({
   useImagesQuery: () => ({ data: state.images, error: state.imagesError, isLoading: false }),
-  useImageUsageQuery: () => ({ data: state.usage, error: state.usageError }),
+  useImageUsageQuery: () => ({ data: state.usage, error: state.usageError, refetch: mocks.retryUsage }),
 }))
 vi.mock('@/hooks/queries/useBoxesByImageQuery', () => ({
-  useBoxesByImageQuery: () => ({ byImage: state.byImage, byId: state.byId, truncated: state.truncated }),
+  useBoxesByImageQuery: () => ({
+    byImage: state.byImage,
+    byId: state.byId,
+    truncated: state.truncated,
+    ...state.references,
+    refetch: mocks.retryBoxes,
+  }),
 }))
 vi.mock('@/hooks/mutations/useDeleteImageMutation', () => ({
   useDeleteImageMutation: () => ({ mutateAsync: mocks.deleteImage, isPending: state.deleteInFlight }),
@@ -112,6 +121,7 @@ beforeEach(() => {
   state.byImage = new Map()
   state.byId = new Map()
   state.truncated = false
+  state.references = {}
   state.newBoxImage = undefined
   state.newBoxOpen = false
   vi.resetAllMocks()
@@ -290,6 +300,48 @@ describe('the image list', () => {
     )
     expect(document.body.textContent).not.toContain('Images are unavailable')
   })
+
+  it('marks cached usage as stale and retries just the quota lookup', async () => {
+    state.usageError = new BoxliteError('refresh failed')
+    await renderCatalog()
+    expect(screen.getByRole('alert').textContent).toContain(
+      'Could not refresh image usage. Showing previously loaded data.',
+    )
+    expect(document.body.textContent).toContain('Custom images 1 / 20')
+    await act(async () => screen.getByRole('button', { name: 'Retry' }).click())
+    expect(mocks.retryUsage).toHaveBeenCalledOnce()
+    expect(mocks.retryBoxes).not.toHaveBeenCalled()
+  })
+
+  it('marks the count as pending while the first Box lookup runs', async () => {
+    state.references = { isPending: true }
+    await renderCatalog()
+    expect(document.querySelector('[data-field="Boxes"]')?.textContent).toBe('…')
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('keeps the last Box count visible with a stale data warning', async () => {
+    const box = { id: 'box-1', image: ORG_IMAGE.name }
+    state.byId.set(box.id, box)
+    state.byImage.set(box.image, [box])
+    state.references = { isError: true, data: { items: [box] } }
+    await renderCatalog()
+    expect(screen.getByRole('alert').textContent).toContain(
+      'Could not refresh Box counts. Showing previously loaded data.',
+    )
+    expect(document.querySelector('[data-field="Boxes"]')?.textContent).toBe('1')
+  })
+
+  it('retains the catalog and retries a failed Box count independently', async () => {
+    state.references = { isError: true }
+    await renderCatalog()
+    expect(document.body.textContent).toContain(ORG_IMAGE.name)
+    expect(screen.getByRole('alert').textContent).toContain('Could not load Box counts')
+    await act(async () => screen.getByRole('button', { name: 'Retry' }).click())
+    expect(mocks.retryBoxes).toHaveBeenCalledOnce()
+    expect(mocks.retryUsage).not.toHaveBeenCalled()
+  })
+
   it('retains the successful empty catalog when a later refresh fails', async () => {
     state.images = []
     state.imagesError = new BoxliteError('refresh failed')
@@ -356,19 +408,14 @@ describe('removing an image', () => {
     expect(confirmButton()).toBeUndefined()
   })
 
-  /**
-   * The API refuses while boxes still reference the image, and names them by
-   * id. Ids are not something a member can act on, so the refusal names the
-   * boxes as they know them.
-   */
-  it('names the boxes a refusal lists, rather than their ids', async () => {
+  it('names known Boxes and links an uncached Box by its id when removal is blocked', async () => {
     state.byId = new Map([
       ['box-1', { id: 'box-1', name: 'agile-otter' }],
       ['box-2', { id: 'box-2', name: 'quiet-heron' }],
     ])
     mocks.deleteImage.mockRejectedValue(
       new BoxliteError(
-        "Image 'quay.io/acme/app' cannot be removed while 2 box(es) can still boot from it: box-1, box-2",
+        "Image 'quay.io/acme/app' cannot be removed while 3 box(es) can still boot from it: box-1, box-2, box-3",
       ),
     )
     await renderCatalog()
@@ -390,7 +437,45 @@ describe('removing an image', () => {
     expect(host.textContent).toContain('agile-otter')
     expect(host.textContent).toContain('quiet-heron')
     expect(host.textContent).not.toContain('box-1')
+    expect(screen.getByRole('link', { name: 'box-3' }).getAttribute('href')).toBe('/dashboard/boxes/box-3')
     act(() => descriptionRoot.unmount())
+    expect(mocks.toastSuccess).not.toHaveBeenCalled()
+  })
+
+  it('identifies the blocking checkpoint without directing the user to destroy Boxes', async () => {
+    mocks.deleteImage.mockRejectedValue(
+      new BoxliteError("Image 'quay.io/acme/app' cannot be removed while checkpoint(s) can still boot from it: cp-1", {
+        statusCode: 409,
+      }),
+    )
+    await renderCatalog()
+    await act(async () => buttonWithTitle('Remove quay.io/acme/app')?.click())
+    await act(async () => confirmButton()?.click())
+    const [, options] = mocks.toastError.mock.calls[0]
+    const host = document.createElement('div')
+    const descriptionRoot = createRoot(host)
+    await act(async () =>
+      descriptionRoot.render(<MemoryRouter>{(options as { description: React.ReactNode }).description}</MemoryRouter>),
+    )
+    const message = host.textContent
+    act(() => descriptionRoot.unmount())
+    expect(message).toMatch(/checkpoint.*cp-1/i)
+    expect(message).not.toContain('Destroy')
+  })
+
+  it('keeps an unexpected removal error out of the toast and logs it for diagnosis', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const error = new Error('network unavailable')
+    mocks.deleteImage.mockRejectedValue(error)
+    await renderCatalog()
+    await act(async () => buttonWithTitle('Remove quay.io/acme/app')?.click())
+    await act(async () => confirmButton()?.click())
+
+    expect(mocks.toastError).toHaveBeenCalledWith(
+      'Failed to remove quay.io/acme/app',
+      expect.objectContaining({ description: 'Please try again or check the console for more details' }),
+    )
+    expect(log).toHaveBeenCalledWith('Failed to remove quay.io/acme/app', error)
     expect(mocks.toastSuccess).not.toHaveBeenCalled()
   })
 

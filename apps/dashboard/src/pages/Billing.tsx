@@ -13,6 +13,7 @@ import { BillingAlerts } from '@/components/billing/BillingAlerts'
 import { PlansSection } from '@/components/billing/PlansSection'
 import { PlanSection } from '@/components/billing/PlanSection'
 import { PlanUpgradeReturn } from '@/components/billing/PlanUpgradeReturn'
+import { PaymentReview } from '@/components/billing/PaymentReview'
 import { UsageSection } from '@/components/billing/UsageSection'
 import { WalletSection } from '@/components/billing/WalletSection'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
@@ -24,6 +25,7 @@ import { Building2, Clock, Cpu, Database, MemoryStick, type LucideIcon } from '@
 import { Link, useSearchParams } from 'react-router-dom'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { readPendingPlanUpgrade } from '@/lib/pending-plan-upgrade'
+import { readPaymentWarning } from '@/lib/plan-payment'
 import { useCallback, useState } from 'react'
 
 const TAB_PANE = 'py-6'
@@ -111,9 +113,6 @@ function Billing() {
   if (!config.billingApiUrl) {
     return <BillingComingSoon />
   }
-  if (pendingUpgrade) {
-    return <PlanUpgradeReturn selection={pendingUpgrade} onFinish={finishUpgradeReturn} />
-  }
   if (organizationMembersStatus === 'error') {
     const retry = () => void organization.refreshOrganizationMembers().catch(() => undefined)
     return <ResourceErrorState title="Couldn’t verify your organization role" onRetry={retry} />
@@ -121,6 +120,11 @@ function Billing() {
   if (!selectedOrganization || organizationMembersStatus !== 'ready') {
     return <ResourceLoadingState title="Loading billing…" />
   }
+  if (pendingUpgrade) {
+    return <PlanUpgradeReturn selection={pendingUpgrade} onFinish={finishUpgradeReturn} />
+  }
+  const userId = organization.authenticatedUserOrganizationMember?.userId
+  const warning = owner && userId && readPaymentWarning({ userId, organizationId: selectedOrganization.id })
 
   return (
     <SubscriptionCancellationProvider>
@@ -136,6 +140,14 @@ function Billing() {
                 </p>
               )}
             </header>
+            {warning && (
+              <PaymentReview
+                key={warning.attempt}
+                warning={warning}
+                showHistory={tab === 'wallet'}
+                onHistory={() => setTab('wallet')}
+              />
+            )}
             <div className="mt-4 w-full empty:hidden">
               {owner && <BalanceLowBanner onGoToWallet={() => setTab('wallet')} />}
             </div>

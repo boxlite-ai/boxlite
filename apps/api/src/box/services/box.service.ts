@@ -1782,20 +1782,37 @@ export class BoxService {
 
     this.assertCommerciallyAdmitted(box)
     await this.assertDeletionNotFailed(box)
-    this.assertBoxNotErrored(box)
+    if (box.state === BoxState.ERROR) {
+      // A stop never repairs a failed Box: STOPPED would restart disk billing
+      // for a Box nobody can use. A failed stop keeps its readiness answer
+      // because the Runner's outcome is still unconfirmed; anything else
+      // failed on the way to another state and is a plain conflict.
+      if (box.desiredState !== BoxDesiredState.STOPPED) {
+        throw noEffect(new ConflictException(`Box ${box.id} failed before it could be stopped`))
+      }
+      this.assertBoxNotErrored(box)
+    }
 
+    this.assertLifecycleStatesValid(box)
+    // A stop that already took effect is answered as the same request again:
+    // no second job, event or billing period.
+    if (box.state === BoxState.STOPPED && box.desiredState === BoxDesiredState.STOPPED) {
+      this.logger.log(`Stop of box ${box.id} from state ${box.state}: no job dispatched (already stopped)`)
+      return box
+    }
+
+    // Each refusal below is proven to precede every write and every event, so
+    // the same Idempotency-Key may be retried once the Box has moved on.
     if (String(box.state) !== String(box.desiredState)) {
-      this.assertLifecycleStatesValid(box)
-      throw new ConflictException('State change in progress')
+      throw noEffect(new ConflictException('State change in progress'))
     }
 
     if (box.state !== BoxState.STARTED) {
-      this.assertLifecycleStatesValid(box)
-      throw new ConflictException('Box is not started')
+      throw noEffect(new ConflictException('Box is not started'))
     }
 
     if (box.pending) {
-      throw new ConflictException('Box state change in progress')
+      throw noEffect(new ConflictException('Box state change in progress'))
     }
 
     const updateData: Partial<Box> = {
@@ -1815,6 +1832,7 @@ export class BoxService {
       BoxEvents.STOPPED,
       new BoxStoppedEvent(updatedBox, force, new BoxStateRequest(updatedBox, ctx)),
     )
+    this.logger.log(`Stop requested for box ${box.id} from state ${box.state}/${box.desiredState}`)
 
     return updatedBox
   }

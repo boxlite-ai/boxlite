@@ -9,6 +9,8 @@ import { takeWebsiteHubspotVisitor } from '@/lib/website-visitor'
 import { completeSignIn, finishLogout, isLogoutReturn, leaveSignIn, safeReturnTo } from '@/lib/auth-session'
 import { isSignInEntry, isSignInHistoryReturn } from '@/lib/sign-in-history'
 import { apiUrl, configQuery } from '@/hooks/queries/configQuery'
+import { AsciiButton } from '@/components/ascii'
+import { AccountEntryLayout } from '@/components/SetupLayout'
 import LoadingFallback from '@/components/LoadingFallback'
 import type { BoxliteConfiguration } from '@boxlite-ai/api-client'
 import { useQuery } from '@tanstack/react-query'
@@ -49,11 +51,45 @@ export function ConfigProvider(props: Props) {
 }
 
 function LoadConfig(props: Props) {
-  const { data: config } = useQuery({
+  const {
+    data: config,
+    errorUpdateCount,
+    fetchStatus,
+    refetch,
+  } = useQuery({
     ...configQuery,
     placeholderData: undefined,
-    throwOnError: (_, query) => query.state.data === undefined,
   })
+  // A retry resets the query to pending. Keep its focused button mounted until settings arrive.
+  if (!config && errorUpdateCount > 0) {
+    const retrying = fetchStatus !== 'idle'
+    return (
+      <AccountEntryLayout
+        size="compact"
+        title="Dashboard couldn’t load"
+        descriptionRole={retrying ? 'status' : 'alert'}
+        description={
+          fetchStatus === 'paused'
+            ? 'Waiting for a network connection.'
+            : retrying
+              ? 'Loading sign-in settings…'
+              : 'Sign-in settings are unavailable. Check your connection and try again.'
+        }
+      >
+        <AsciiButton
+          variant="primary"
+          aria-disabled={retrying}
+          aria-busy={retrying}
+          className="aria-disabled:cursor-wait"
+          onClick={() => {
+            if (!retrying) void refetch()
+          }}
+        >
+          Try again
+        </AsciiButton>
+      </AccountEntryLayout>
+    )
+  }
   return config ? <ConfiguredAuth config={config} {...props} /> : <LoadingFallback />
 }
 

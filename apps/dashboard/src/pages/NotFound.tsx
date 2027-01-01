@@ -16,7 +16,7 @@ const NotFound: React.FC = () => {
   const navigate = useNavigate()
 
   return (
-    <div className="min-h-dvh bg-background flex items-center justify-center p-4">
+    <main className="min-h-dvh bg-background flex items-center justify-center p-4">
       <div className="text-center space-y-6 max-w-lg">
         <h1 className="font-display text-page font-semibold text-foreground">404</h1>
         <p className="text-em text-muted-foreground">The page you’re looking for doesn’t exist or has been moved.</p>
@@ -25,7 +25,7 @@ const NotFound: React.FC = () => {
           Go to Dashboard
         </Button>
       </div>
-    </div>
+    </main>
   )
 }
 
