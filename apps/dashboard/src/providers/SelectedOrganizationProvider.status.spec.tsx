@@ -113,6 +113,36 @@ describe('key permission readiness', () => {
     })
     expect(document.body.textContent).toBe('one:ready')
   })
+  it('shows a new member failure when a switch retry overlaps the previous notice dismissal', async () => {
+    vi.useFakeTimers()
+    const real = await vi.importActual<typeof import('@/lib/error-handling')>('@/lib/error-handling')
+    vi.mocked(handleApiError).mockImplementation(real.handleApiError)
+    const first = new BoxliteError('First switch failed', { statusCode: 503 })
+    const next = new BoxliteError('Next switch failed', { statusCode: 503 })
+    mocks.organizations.push({ id: 'two', name: 'Two' })
+    mocks.api.listOrganizationMembers
+      .mockResolvedValueOnce({ data: [] })
+      .mockRejectedValueOnce(first)
+      .mockResolvedValueOnce({ data: [] })
+      .mockRejectedValueOnce(next)
+    await render(true)
+    await act(async () => {
+      await expect(context.onSelectOrganization('two')).rejects.toBe(first)
+      await vi.advanceTimersByTimeAsync(25)
+    })
+    expect(screen.getByText(/First switch failed/)).toBeTruthy()
+    // Members loaded, but the user is missing, so the same switch can be retried.
+    await act(async () => {
+      expect(await context.onSelectOrganization('two')).toBe(false)
+    })
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(40)
+      await expect(context.onSelectOrganization('two')).rejects.toBe(next)
+      await vi.advanceTimersByTimeAsync(250)
+    })
+    expect(screen.queryAllByText('Failed to fetch organization members')).toHaveLength(1)
+    expect(screen.getByText(/Next switch failed/)).toBeTruthy()
+  })
   it.each(['immediate recovery', 'new failure during dismissal'])(
     'shows one notice for consecutive member failures and clears it on recovery (%s)',
     async (timing) => {

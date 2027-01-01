@@ -372,7 +372,7 @@ it('resubmits a retained variable only over its own confirmed value', async () =
   if (!confirmed) throw new Error('Missing saved App detail')
   await view('variables', confirmed.variables)
   expect(screen.getByLabelText<HTMLInputElement>('Variable value').value).toBe('20')
-  expect(save().matches(':disabled')).toBe(false)
+  await waitFor(() => expect(save().matches(':disabled')).toBe(false))
   await view('variables', { PAGE_SIZE: '30' })
   expect(save().matches(':disabled')).toBe(true)
   await act(async () => save().click())
@@ -471,7 +471,7 @@ it('retains edits to an import after deploying the submitted values', async () =
     { params: { env: 'main' } },
   )
   expect(text().value).toBe('ONE=1\nTWO=2')
-  expect(button('Add 2 and deploy').matches(':disabled')).toBe(false)
+  await waitFor(() => expect(button('Add 2 and deploy').matches(':disabled')).toBe(false))
 })
 
 it.each(['name', 'value', 'mode', 'reference'])('retains a secret %s edit after a late save', async (edit) => {

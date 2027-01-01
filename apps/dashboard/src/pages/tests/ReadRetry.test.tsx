@@ -102,6 +102,26 @@ describe('Dashboard read retries', () => {
     expect(apps).toHaveBeenCalledTimes(2)
   })
 
+  it('stops an Apps retry sequence at a wrapped 429 and rejects forced reads until the deadline', async () => {
+    apps
+      .mockRejectedValueOnce({ response: { status: 503 } })
+      .mockRejectedValueOnce(new TypeError('Network unavailable'))
+      .mockRejectedValueOnce(limited(12))
+    await render(<Apps />)
+    await advance(3000)
+    expect(apps).toHaveBeenCalledTimes(3)
+    // An explicit read can bypass the disabled observer.
+    const query = cache.getQueryCache().find({ queryKey: queryKeys.apps.list(organization) })
+    expect(query?.state.fetchStatus).toBe('idle')
+    await act(async () => {
+      await expect(query?.fetch()).rejects.toMatchObject({ statusCode: 429 })
+    })
+    await advance(11_999)
+    expect(apps).toHaveBeenCalledTimes(3)
+    await advance(1)
+    expect(apps).toHaveBeenCalledTimes(4)
+  })
+
   it.each([
     { departure: 'just after', seconds: 12 },
     { departure: 'before', seconds: 720 },
@@ -145,18 +165,60 @@ describe('Dashboard read retries', () => {
     expect(audit.mock.lastCall?.[8]).toBe('changed')
   })
 
-  it('keeps the later deadline when overlapping Audit filters are rate limited out of order', async () => {
+  it.each([
+    { initial: 12, later: 2, remaining: 11 },
+    { initial: 2, later: 12, remaining: 12 },
+    { initial: 2, later: 2_147_484, remaining: 2_147_484 },
+  ])('honors overlapping Audit waits of $initial then $later seconds', async ({ initial, later, remaining }) => {
     const first = Promise.withResolvers<never>()
-    audit.mockReturnValueOnce(first.promise).mockRejectedValueOnce(limited(12))
+    audit.mockReturnValueOnce(first.promise).mockRejectedValueOnce(limited(initial))
     await render(<AuditLogsView target={{ type: 'box', id: 'one' }} />)
     await render(<AuditLogsView target={{ type: 'box', id: 'two' }} />)
     await advance(1000)
-    await act(async () => first.reject(limited(2)))
-    await advance(10_999)
+    await act(async () => first.reject(limited(later)))
+    await advance(remaining * 1000 - 1)
     expect(audit).toHaveBeenCalledTimes(2)
     await advance(1)
     expect(audit).toHaveBeenCalledTimes(3)
     expect(audit.mock.lastCall?.[8]).toBe('two')
+  })
+
+  const box = (id: string, signal = 0) => <AuditLogsView target={{ type: 'box', id }} refreshSignal={signal} />
+
+  it('refreshes the requested cached Box audit once after the wait, even across a tab change', async () => {
+    await render(box('one'))
+    await render(box('two'))
+    audit.mockRejectedValueOnce(limited(12))
+    await render(box('two', 1))
+    expect(audit).toHaveBeenCalledTimes(3)
+
+    await render(box('one', 1))
+    await render(box('one', 2))
+    await render(box('one', 3))
+    await render(null)
+    await advance(11_999)
+    await render(box('one', 3))
+    expect(audit).toHaveBeenCalledTimes(3)
+    await advance(1)
+    expect(audit).toHaveBeenCalledTimes(4)
+    expect(audit.mock.lastCall?.[8]).toBe('one')
+  })
+
+  it('keeps a queued Box audit refresh when an older read succeeds during the wait', async () => {
+    const other = Promise.withResolvers<never>()
+    const earlier = Promise.withResolvers<unknown>()
+    audit.mockReturnValueOnce(other.promise).mockReturnValueOnce(earlier.promise)
+    await render(box('two'))
+    await render(box('one'))
+    other.reject(limited(12))
+    await advance(0)
+    await render(box('one', 1))
+    earlier.resolve({ data: { items: [], total: 0, page: 1, totalPages: 0 } })
+    await advance(11_999)
+    expect(audit).toHaveBeenCalledTimes(2)
+    await advance(1)
+    expect(audit).toHaveBeenCalledTimes(3)
+    expect(audit.mock.lastCall?.[8]).toBe('one')
   })
 
   it('holds runner socket refreshes, invalidations and polling without blocking another organization', async () => {
