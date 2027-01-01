@@ -4087,6 +4087,7 @@ Run Node 24 and use `make build:apps:api`. On GCP Cloud Run, background scheduli
 requires CPU allocation while idle and at least one minimum instance. mdeploy adds
 `cpuIdle: false` for custom domains and defaults to one minimum instance when hosted CI is configured.
 An explicit `deploy.api.minInstances` overrides that default, including zero.
+The shared stage is the exception: mdeploy pins its minimum in code, overriding its declaration.
 This incurs idle instance costs. The database lease handles restarts and overlapping replicas; minimum instances
 do not guarantee that a process never restarts. These settings and formal hosted-App CI
 still require dev deployment acceptance.

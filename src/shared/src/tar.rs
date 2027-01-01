@@ -70,11 +70,12 @@ pub async fn pack(src: PathBuf, tar_path: PathBuf, opts: PackContext) -> Boxlite
 }
 
 /// Pack `src` into `writer` (generic over `std::io::Write`).
-fn pack_blocking<W: Write>(src: &Path, writer: W, opts: &PackContext) -> BoxliteResult<()> {
-    let mut builder = tar::Builder::new(writer);
+fn pack_blocking<W: Write>(src: &Path, mut writer: W, opts: &PackContext) -> BoxliteResult<()> {
+    let mut discard = io::sink();
+    let mut builder = tar::Builder::new(&mut writer as &mut dyn Write);
     builder.follow_symlinks(opts.follow_symlinks);
 
-    if src.is_dir() {
+    let append = if src.is_dir() {
         // The directory's own entry comes first — `append_dir_all` writes it
         // before any child. The contents form is rooted at `"."`, never `""`:
         // an empty name makes `append_dir_all` skip the root entry, and an
@@ -89,14 +90,19 @@ fn pack_blocking<W: Write>(src: &Path, writer: W, opts: &PackContext) -> Boxlite
         };
         builder
             .append_dir_all(root, src)
-            .map_err(|e| BoxliteError::Storage(format!("failed to archive dir: {}", e)))?;
+            .map_err(|e| BoxliteError::Storage(format!("failed to archive dir: {}", e)))
     } else {
         let name = src
             .file_name()
             .ok_or_else(|| BoxliteError::Config("source file has no name".into()))?;
         builder
             .append_path_with_name(src, name)
-            .map_err(|e| BoxliteError::Storage(format!("failed to archive file: {}", e)))?;
+            .map_err(|e| BoxliteError::Storage(format!("failed to archive file: {}", e)))
+    };
+    if let Err(error) = append {
+        // Builder::drop writes a successful end marker even after a failed append.
+        *builder.get_mut() = &mut discard;
+        return Err(error);
     }
 
     builder
@@ -107,7 +113,7 @@ fn pack_blocking<W: Write>(src: &Path, writer: W, opts: &PackContext) -> Boxlite
     // (PipeWriter coalesces the final sub-chunk-size bytes). Flush it here
     // so a dropped consumer surfaces as an error instead of silently
     // truncating the stream.
-    let mut inner = builder
+    let inner = builder
         .into_inner()
         .map_err(|e| BoxliteError::Storage(format!("failed to finish tar: {}", e)))?;
     inner
@@ -163,23 +169,27 @@ impl Write for PipeWriter {
     }
 }
 
-impl Drop for PipeWriter {
-    fn drop(&mut self) {
-        let _ = self.flush_pending();
-    }
-}
-
 /// Stream `src` into a tar byte stream.
 ///
 /// The archive's first entry carries its shape (see [`Landing`]). The pack
 /// runs on a `spawn_blocking` thread; a pack failure surfaces as a terminal
 /// `Err` item on the stream.
 pub async fn pack_stream(src: PathBuf, opts: PackContext) -> BoxliteResult<BoxByteStream> {
-    if !src.exists() {
-        return Err(BoxliteError::NotFound(format!(
-            "source path {} does not exist",
-            src.display()
-        )));
+    let metadata = if opts.follow_symlinks {
+        src.metadata()
+    } else {
+        src.symlink_metadata()
+    }
+    .map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => {
+            BoxliteError::NotFound(format!("source path {} does not exist", src.display()))
+        }
+        _ => BoxliteError::Storage(error.to_string()),
+    })?;
+    if !(metadata.is_file() || metadata.is_dir() || metadata.is_symlink()) {
+        return Err(BoxliteError::InvalidArgument(
+            "cannot copy a special file".into(),
+        ));
     }
     let (tx, rx) = mpsc::channel::<io::Result<Vec<u8>>>(COPY_CHUNKS_IN_FLIGHT);
     let writer = PipeWriter {
@@ -300,7 +310,14 @@ trait Extraction {
     fn metadata(&self, name: &Path, follow: bool) -> io::Result<std::fs::Metadata>;
     fn prepare(&mut self, landing: &Landing, opts: &UnpackContext) -> BoxliteResult<()>;
     fn create_dir(&self, name: &Path) -> io::Result<()>;
-    fn unpack<R: Read>(&self, entry: &mut tar::Entry<'_, R>, landed: &Landed) -> io::Result<()>;
+    fn unpack<R: Read>(&mut self, entry: &mut tar::Entry<'_, R>, landed: &Landed)
+        -> io::Result<()>;
+    fn finish(self) -> io::Result<()>
+    where
+        Self: Sized,
+    {
+        Ok(())
+    }
 }
 
 /// Extract a tar archive read from `reader` to `dest`, each entry where
@@ -309,7 +326,7 @@ fn extract_from_reader<R: Read>(
     reader: R,
     dest: &Path,
     opts: &UnpackContext,
-    mut target: impl Extraction,
+    target: &mut impl Extraction,
     refuse: &Refusal<'_>,
     mut report: Option<&mut UnpackReport>,
     cancelled: Option<&AtomicBool>,
@@ -324,10 +341,11 @@ fn extract_from_reader<R: Read>(
     let mut directory_origins = std::collections::HashMap::new();
     for entry in archive
         .entries()
-        .map_err(|e| BoxliteError::Storage(format!("failed to read tar entries: {e}")))?
+        .map_err(|_| BoxliteError::InvalidArgument("invalid tar archive".into()))?
     {
+        // tar-rs includes untrusted header bytes in parse diagnostics.
         let mut file =
-            entry.map_err(|e| BoxliteError::Storage(format!("failed to read tar entry: {e}")))?;
+            entry.map_err(|_| BoxliteError::InvalidArgument("invalid tar entry".into()))?;
         let undecided = !landing.decided();
         let placed = landing.place(&file, opts.overwrite)?;
         // Before `prepare`, so a refused first entry leaves `dest` untouched.
@@ -336,7 +354,7 @@ fn extract_from_reader<R: Read>(
         }
         if undecided && landing.decided() {
             if !opts.overwrite {
-                check_copy_destination(&target, dest, Path::new(""), true)?;
+                check_copy_destination(target, dest, Path::new(""), true)?;
             }
             target.prepare(&landing, opts)?;
         }
@@ -348,7 +366,7 @@ fn extract_from_reader<R: Read>(
             continue;
         }
         if let Some(report) = report.as_deref_mut() {
-            record_paths(report, &mut seen, &target, &landed.name);
+            record_paths(report, &mut seen, target, &landed.name);
         }
         if !opts.overwrite {
             let directory = entry_is_directory(&file);
@@ -360,7 +378,7 @@ fn extract_from_reader<R: Read>(
                         let created = match target.create_dir(&path) {
                             Ok(()) => true,
                             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                                check_copy_destination(&target, dest, &path, true)?;
+                                check_copy_destination(target, dest, &path, true)?;
                                 false
                             }
                             Err(error) => return Err(copy_unpack_error(error)),
@@ -368,7 +386,7 @@ fn extract_from_reader<R: Read>(
                         slot.insert(created);
                     }
                 } else {
-                    check_copy_destination(&target, dest, &path, false)?;
+                    check_copy_destination(target, dest, &path, false)?;
                 }
             }
             if directory && directory_origins.get(&landed.name) == Some(&false) {
@@ -405,24 +423,32 @@ fn extract_from_reader<R: Read>(
 type Refusal<'a> = dyn Fn(&Path) -> BoxliteResult<()> + Send + Sync + 'a;
 
 /// Unpack `reader` to `dest` the way `docker cp` lands a copy (see
-/// [`Landing`]), writing straight into `dest`: a failed copy keeps what it
-/// wrote.
+/// [`Landing`]). Publish a single guest file only after the producer finishes.
 fn land<R: Read>(
     reader: &mut R,
     dest: &Path,
     opts: &UnpackContext,
-    target: impl Extraction,
+    mut target: impl Extraction,
     refuse: &Refusal<'_>,
     report: Option<&mut UnpackReport>,
     cancelled: Option<&AtomicBool>,
 ) -> BoxliteResult<()> {
-    extract_from_reader(&mut *reader, dest, opts, target, refuse, report, cancelled)?;
+    extract_from_reader(
+        &mut *reader,
+        dest,
+        opts,
+        &mut target,
+        refuse,
+        report,
+        cancelled,
+    )?;
     // Extraction can finish before the byte stream ends: tar-rs stops at the
     // archive end marker. Drain the raw stream so a terminal producer error
     // cannot become success.
     io::copy(reader, &mut io::sink())
-        .map_err(|e| BoxliteError::Storage(format!("failed to drain tar stream: {}", e)))?;
-    Ok(())
+        .map_err(|_| BoxliteError::Storage("failed to drain tar stream".into()))?;
+    check_unpack_cancelled(cancelled)?;
+    target.finish().map_err(copy_unpack_error)
 }
 
 /// Where an archive entry lands, relative to the destination.
@@ -450,7 +476,7 @@ struct Landed {
 ///   copy fails when it is an existing non-directory. A trailing `/` that
 ///   names an existing non-directory fails the copy.
 ///
-/// Entries are written as they are read, so a failed copy keeps what it wrote.
+/// A directory copy keeps earlier completed entries on failure.
 struct Landing {
     dest: PathBuf,
     dest_exists: bool,
@@ -735,7 +761,11 @@ impl Extraction for Host<'_> {
         landing.prepare(opts)
     }
 
-    fn unpack<R: Read>(&self, entry: &mut tar::Entry<'_, R>, landed: &Landed) -> io::Result<()> {
+    fn unpack<R: Read>(
+        &mut self,
+        entry: &mut tar::Entry<'_, R>,
+        landed: &Landed,
+    ) -> io::Result<()> {
         unpack_at(entry, self.0, landed)
     }
 }
@@ -2019,7 +2049,7 @@ mod tests {
             reader,
             tmp.path(),
             &uc(false, true, true),
-            Host(tmp.path()),
+            &mut Host(tmp.path()),
             &|_| Ok(()),
             None,
             None,

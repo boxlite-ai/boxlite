@@ -3,7 +3,12 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { BadRequestException, ConflictException, NotImplementedException } from '@nestjs/common'
+import {
+  BadRequestException,
+  ConflictException,
+  GatewayTimeoutException,
+  NotImplementedException,
+} from '@nestjs/common'
 import { Organization } from '../../organization/entities/organization.entity'
 import { JobStatus, JobType } from '../dto/job.dto'
 import { BoxState } from '../enums/box-state.enum'
@@ -21,6 +26,7 @@ function fixture(state = BoxState.STARTED, capabilities = [BOX_RESIZE_CAPABILITY
   const box = {
     id,
     organizationId: org.id,
+    name: 'my-box',
     runnerId: 'runner-1',
     state,
     desiredState: state,
@@ -42,6 +48,14 @@ function fixture(state = BoxState.STARTED, capabilities = [BOX_RESIZE_CAPABILITY
   }
   const jobs: { type: JobType; payload: unknown }[] = []
   const result = { status: JobStatus.COMPLETED, getResultMetadata: jest.fn() }
+  const events: string[] = []
+  const invalidateAndWait = jest.fn(async () => {
+    events.push('invalidate')
+  })
+  const waitJobCompletion = jest.fn(() => {
+    events.push('terminal')
+    return result
+  })
   const service = new BoxRuntimeOperationsService(
     { transaction: (run: (m: typeof manager) => unknown) => run(manager) } as never,
     { findOneByIdOrName: () => box } as never,
@@ -51,14 +65,15 @@ function fixture(state = BoxState.STARTED, capabilities = [BOX_RESIZE_CAPABILITY
         return { id: 'job-1' }
       }),
       notifyRunner: jest.fn(),
-      waitJobCompletion: () => result,
+      waitJobCompletion,
     } as never,
     { validateVolumes: () => new Map([['my-vol', { id: volume.volumeId }]]) } as never,
     {} as never,
     { assertOrganizationIsNotSuspended: jest.fn() } as never,
     { resolve: () => ({ maxCpuPerBox: 8, maxMemoryPerBox: 16, maxDiskPerBox: 100 }) } as never,
+    { invalidateAndWait } as never,
   )
-  return { box, jobs, result, service }
+  return { box, jobs, result, events, invalidateAndWait, waitJobCompletion, service }
 }
 
 describe('BoxRuntimeOperationsService', () => {
@@ -109,6 +124,42 @@ describe('BoxRuntimeOperationsService', () => {
     box.volumes.push(volume)
     await expect(service.addMount(id, org, input)).rejects.toBeInstanceOf(ConflictException)
     expect(jobs).toEqual([{ type: JobType.MOUNT_VOLUME, payload: { ...volume, subpath: 'team/app' } }])
+  })
+
+  it('sweeps the stale lookup entry after the terminal poll, before the response', async () => {
+    const identity = { id, organizationId: org.id, name: 'my-box' }
+    const resize = fixture()
+    resize.result.getResultMetadata.mockReturnValue({ cpus: 4, memory_mib: 2048, disk_size_gb: 20 })
+    await resize.service.resizeBox(id, org, { cpus: 4 })
+    expect(resize.events).toEqual(['terminal', 'invalidate'])
+    expect(resize.invalidateAndWait).toHaveBeenCalledWith(identity)
+
+    const add = fixture()
+    await add.service.addMount(id, org, { ...mount, managed_volume: 'my-vol' })
+    expect(add.invalidateAndWait).toHaveBeenCalledWith(identity)
+    add.box.volumes.push(volume)
+    await add.service.removeMount(id, org, target)
+    expect(add.invalidateAndWait).toHaveBeenCalledTimes(2)
+  })
+
+  it('sweeps on a failed job too, without masking the mapped error or a failed sweep', async () => {
+    const { service, result, invalidateAndWait, events } = fixture()
+    Object.assign(result, { status: JobStatus.FAILED, errorMessage: 'boxlite: handle is invalidated (code=11)' })
+    invalidateAndWait.mockImplementation(async () => {
+      events.push('invalidate')
+      throw new Error('redis down')
+    })
+    await expect(service.resizeBox(id, org, { cpus: 3 })).rejects.toMatchObject({ status: 409 })
+    expect(events).toEqual(['terminal', 'invalidate'])
+  })
+
+  it('does not sweep before the job settles', async () => {
+    const { service, invalidateAndWait, waitJobCompletion } = fixture()
+    waitJobCompletion.mockImplementation(() => {
+      throw new Error('timed out')
+    })
+    await expect(service.resizeBox(id, org, { cpus: 3 })).rejects.toBeInstanceOf(GatewayTimeoutException)
+    expect(invalidateAndWait).not.toHaveBeenCalled()
   })
 
   it('lists, looks up and removes configured mounts', async () => {

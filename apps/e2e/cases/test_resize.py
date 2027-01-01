@@ -9,7 +9,13 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from conftest import DEFAULT_IMAGE, STAGE_IS_REMOTE, drain, e2e_box_name
+from conftest import (
+    DEFAULT_IMAGE,
+    STAGE_IS_REMOTE,
+    drain,
+    e2e_box_name,
+    wait_for_box_state,
+)
 from native_vmm import skip_unless_native_vmm
 
 import boxlite
@@ -55,13 +61,13 @@ async def test_online_and_offline_box_resize(rt):
 
         # Offline resize while stopped, then start and verify persistence.
         await box.stop()
+        await wait_for_box_state(rt, box.id, "stopped")
         offline = await box.resize(cpus=2, memory_mib=1536, disk_size_gb=14)
         assert offline.memory_mib == 1536
         assert offline.disk_size_gb == 14
 
         await box.start()
-        refreshed = await rt.get_info(box.id)
-        assert refreshed is not None
+        refreshed = await wait_for_box_state(rt, box.id, "running")
         assert refreshed.memory_mib == 1536
         assert refreshed.disk_size_gb == 14
     finally:

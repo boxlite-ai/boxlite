@@ -246,10 +246,10 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
           box &&
           'motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-right-2 duration-150',
         page === 'terminal' && box && isStoppable(box)
-          ? 'h-[var(--app-content-height,calc(100svh_-_60px))] min-h-[640px]'
+          ? 'h-[var(--app-content-height,calc(100dvh_-_60px))] min-h-[640px]'
           : page === 'audit'
-            ? 'h-[var(--app-content-height,calc(100svh_-_60px))]'
-            : 'min-h-[var(--app-content-height,calc(100svh_-_60px))]',
+            ? 'h-[var(--app-content-height,calc(100dvh_-_60px))]'
+            : 'min-h-[var(--app-content-height,calc(100dvh_-_60px))]',
       )}
     >
       <Link

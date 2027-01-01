@@ -90,6 +90,30 @@ fn setup_restore_box(
     (config, layout)
 }
 
+#[tokio::test]
+async fn managed_bridge_direct_checkpoint_keeps_the_memory_restore_path() {
+    let home = tempfile::tempdir().unwrap();
+    let runtime = crate::runtime::rt_impl::RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().join("runtime"),
+        ..Default::default()
+    })
+    .unwrap();
+    let (config, layout) = setup_restore_box(&runtime, crate::vmm::VmmKind::Native);
+    let mut ctx = InitPipelineContext::new(config, runtime, false, false, None);
+    ctx.layout = Some(layout);
+    ctx.checkpoint_restore = true;
+    ctx.proxy_boot = Some(Box::new(ProxyBoot {
+        launch: crate::vmm::shim_launch::Launch::Direct {},
+        organization: String::new(),
+        runner: String::new(),
+        previous: None,
+    }));
+    let mut prepared = ColdStart::prepare(ctx).await.unwrap().into_context();
+    prepared.guard.disarm();
+    assert!(prepared.checkpoint_restore);
+    assert!(prepared.proxy_boot.is_none() && prepared.proxy_pin.is_none());
+}
+
 #[test]
 fn checkpoint_restore_skips_cold_boot_and_guest_init() {
     let expected = vec![

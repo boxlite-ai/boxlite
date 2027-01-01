@@ -94,6 +94,13 @@ Other codes keep one meaning everywhere:
 - `invalid_state` (409) also covers a change still in progress, an unsupported
   state, a Box that has not cleared admission, or an active attach on the same
   session. `already_exists` (409) is a name or key that is taken.
+  Stopping a Box answers `409` when a change is still in progress, when the Box
+  is not started, or when it failed on the way to another state; a failed Box is
+  never moved to `stopped`, because that would restart its disk billing. A Box
+  whose own stop failed keeps the recorded cause above (`503` for a timed-out
+  stop) until the outcome is confirmed. Stopping an already stopped Box
+  succeeds without another job or billing period. These `409` refusals precede
+  every effect, so the same `Idempotency-Key` may be retried once the Box moved on.
 - `timeout` (408 for a Box readiness wait, 504 for an upstream or attach deadline),
   `upstream_unavailable` (502 or 503), `database_error` (503)
   and `engine_unavailable` (503) mean a dependency of the platform did not

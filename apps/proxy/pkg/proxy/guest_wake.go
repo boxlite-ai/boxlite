@@ -270,7 +270,7 @@ func (p *Proxy) requestEnsureReady(ctx context.Context, boxID string) error {
 func guestDialFailure(header http.Header, err error) *common_errors.CustomError {
 	var custom *common_errors.CustomError
 	if errors.As(err, &custom) {
-		if header != nil && custom.StatusCode == http.StatusConflict && custom.Code == "stopped" {
+		if header != nil && (custom == errBoxStarting || (custom.StatusCode == http.StatusConflict && custom.Code == "stopped")) {
 			header.Set("X-BoxLite-Error-Code", custom.Code)
 		}
 		if header != nil && (custom == errBoxStarting || wakeMayStillStart(custom)) {

@@ -13,7 +13,7 @@ import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 import { Singleflight } from '../../common/utils/singleflight.util'
 
 const DEFAULT_LIMITS: PerBoxLimits = { maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }
-const CACHE_TTL_SECONDS = 30
+const CACHE_TTL_SECONDS = 10_800
 const CACHE_TIMEOUT_MS = 1_000
 const CACHE_KEY_PREFIX = 'commerce:box-resource-limits:v1:'
 
@@ -27,10 +27,9 @@ export class OrganizationBoxLimitsService {
   private readonly logger = new Logger(OrganizationBoxLimitsService.name)
   // Redis shares completed grants; concurrent misses are coalesced within this process.
   private readonly inFlightResolutions = new Singleflight()
-  // Resource grants are more sensitive than soft box-count quota, so each
-  // local and shared cache window stays at 30s. Concurrent cold reads
+  // Local and shared grants expire after three hours. Concurrent cold reads
   // for one org share the Commerce loader; failures do not become cached grants.
-  private readonly localLimits = new TtlLruCache<string, PerBoxLimits>(10_000, 30_000)
+  private readonly localLimits = new TtlLruCache<string, PerBoxLimits>(10_000, 10_800_000)
 
   constructor(
     private readonly configService: TypedConfigService,

@@ -48,7 +48,7 @@ function SegBars() {
 /** Stands in until a billing service is deployed — nothing below it can load without one. */
 function BillingComingSoon() {
   return (
-    <div className="page-container flex min-h-[var(--app-content-height,calc(100svh_-_64px))] items-center justify-center py-14">
+    <div className="page-container flex min-h-[var(--app-content-height,calc(100dvh_-_64px))] items-center justify-center py-14">
       <div className="w-full max-w-[560px] text-center" style={{ animation: 'stat-in 0.5s ease both' }}>
         <h1 className="resource-title mb-3">Billing is on the way</h1>
         <p className="mx-auto mb-2 max-w-[440px] text-body leading-relaxed text-muted-foreground">

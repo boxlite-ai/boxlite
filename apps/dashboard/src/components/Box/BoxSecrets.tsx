@@ -3,7 +3,7 @@ import { useState } from 'react'
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
 import { OrganizationRolePermissionsEnum as Permission } from '@boxlite-ai/api-client'
 import type { SecretSpec } from '@/api/secret-types'
-import { AsciiButton, BRAND, PanelNote } from '@/components/ascii'
+import { AsciiButton, PanelNote } from '@/components/ascii'
 import { CreateSecretDialog, creationError } from '@/components/CreateSecretDialog'
 import { ResourceIdentity } from '@/components/ResourceLayout'
 import { SavedSecretIcon } from '@/components/SecretTemplates'
@@ -45,12 +45,10 @@ export function BoxSecrets({ selection }: { selection: ReturnType<typeof useBoxS
   const remove = (name: string) => update(items.filter((item) => item.name !== name))
   if (!org) return null
   return (
-    <div className="flex flex-col gap-[11px] border-t border-border pt-5">
-      <div className="flex items-center justify-between gap-3">
-        <div className="form-field-label">
-          <span style={{ color: BRAND }}>▸</span> Secrets
-        </div>
-        <AsciiButton size="sm" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+    <section className="space-y-2 border-t pt-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-em font-semibold">Secrets</h3>
+        <AsciiButton size="sm" className="max-sm:h-10" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
           {expanded ? 'Done' : '+ Add secret'}
         </AsciiButton>
       </div>
@@ -88,7 +86,7 @@ export function BoxSecrets({ selection }: { selection: ReturnType<typeof useBoxS
           }}
         />
       )}
-    </div>
+    </section>
   )
 }
 

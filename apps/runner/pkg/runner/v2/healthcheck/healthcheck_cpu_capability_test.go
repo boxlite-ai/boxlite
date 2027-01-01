@@ -112,8 +112,9 @@ func TestHealthcheckCPUMetadataAndMemoryCheckpointCapabilityWireContract(t *test
 
 			payload := <-payloads
 			gotCaps, present := payload["capabilities"].([]any)
-			if !present || !slices.Equal(gotCaps, toAny(tc.wantCaps)) {
-				t.Fatalf("capabilities = %v (present=%t), want %v", gotCaps, present, tc.wantCaps)
+			wantCaps := toAny(tc.wantCaps)
+			if !present || !slices.Equal(gotCaps, wantCaps) {
+				t.Fatalf("capabilities = %v (present=%t), want %v", gotCaps, present, wantCaps)
 			}
 
 			gotModel, modelPresent := payload["cpuModel"]

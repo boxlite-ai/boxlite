@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { ProxyWorkStore } from '../outbound-proxy/proxy-work.store'
 import { Injectable, Logger, Optional } from '@nestjs/common'
 import { EventEmitter2 } from '@nestjs/event-emitter'
 import { PlatformReason } from '../../common/context/platform-reason.enum'
@@ -57,6 +58,7 @@ export class JobStateHandlerService {
     @Optional() private readonly creationCompensation?: BoxCreationCompensationService,
     @Optional() private readonly curatedImagePins?: CuratedImagePinService,
     @Optional() private readonly eventEmitter?: EventEmitter2,
+    private readonly proxyWork?: ProxyWorkStore,
   ) {}
 
   private async startupFailure(
@@ -151,6 +153,15 @@ export class JobStateHandlerService {
       await this.boxMigrationJobReceiver.handleJobCompletion(job)
       return
     }
+
+    if (
+      [JobType.CREATE_BOX, JobType.START_BOX, JobType.STOP_BOX, JobType.DESTROY_BOX].includes(job.type) &&
+      (await this.proxyWork?.blocksOrdinaryLifecycle(
+        job.resourceId,
+        job.type === JobType.DESTROY_BOX ? job.runnerId : undefined,
+      ))
+    )
+      return
 
     switch (job.type) {
       case JobType.CREATE_BOX:
