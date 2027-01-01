@@ -1827,6 +1827,35 @@ it('says why a one-time code did not work, and then shows a new one', async () =
   await until(() => expect(page()).toContain('Connected.'), 3000)
 }, 15_000)
 
+it('does not hide a new one-time code behind a late answer about the last one', async () => {
+  let codes = 0
+  let asked = 0
+  let held: Promise<void> | undefined
+  let release = () => {}
+  server.use(
+    http.get(url('/agent-accounts'), async () => {
+      asked++
+      const sign_in_error = codes === 1 ? 'This code ran out. Get a new one.' : undefined
+      await held
+      return HttpResponse.json({ items: [{ provider: 'chatgpt', models: {}, status: 'none', sign_in_error }] })
+    }),
+    http.post(url('/agent-accounts/chatgpt/connect'), () =>
+      HttpResponse.json({ url: 'https://provider.test/device', code: `CODE-${++codes}` }),
+    ),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Connect ChatGPT subscription')
+  await until(() => expect(page()).toContain('This code ran out.'))
+  held = new Promise((done) => (release = done))
+  const before = asked
+  await until(() => expect(asked).toBeGreaterThan(before))
+  await click('Try again')
+  await sees('CODE-2')
+  release()
+  await act(() => new Promise((next) => setTimeout(next, 300)))
+  expect(page()).toContain('CODE-2')
+}, 15_000)
+
 it('finishes a ChatGPT sign-in once, in the organization it began in', async () => {
   const finished: unknown[] = []
   server.use(

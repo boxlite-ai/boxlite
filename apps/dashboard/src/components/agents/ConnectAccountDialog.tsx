@@ -37,11 +37,17 @@ export function useAccountDialogFocus() {
 function DeviceCode({ id, connected }: { id: string; connected: () => void }) {
   const { api, org } = useAgentsApi()
   const { short } = provider(id)
-  const [copied, setCopied] = useState(false)
+  const client = useQueryClient()
+  const [copied, setCopied] = useState<string>()
   // Each opening asks for its own code, so nothing is cached.
   const device = useQuery({
     queryKey: ['agent-account-code', org, id],
-    queryFn: () => api.connect(id),
+    queryFn: async () => {
+      const made = await api.connect(id)
+      // A list on its way would still be about an earlier code.
+      await client.cancelQueries({ queryKey: agentKeys.accounts(org) })
+      return made
+    },
     gcTime: 0,
     staleTime: Infinity,
     retry: false,
@@ -90,13 +96,13 @@ function DeviceCode({ id, connected }: { id: string; connected: () => void }) {
               <Button
                 size="icon-sm"
                 variant="quiet"
-                aria-label={copied ? 'Copied' : 'Copy code'}
+                aria-label={copied === code ? 'Copied' : 'Copy code'}
                 onClick={async () => {
                   await navigator.clipboard.writeText(code)
-                  setCopied(true)
+                  setCopied(code)
                 }}
               >
-                {copied ? <Check /> : <Copy />}
+                {copied === code ? <Check /> : <Copy />}
               </Button>
             </span>
           </li>

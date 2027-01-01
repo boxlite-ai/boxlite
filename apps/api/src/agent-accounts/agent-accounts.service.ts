@@ -551,7 +551,8 @@ export class AgentAccountsService {
         if (held.access && held.access !== refused && !isDue(row)) return held.access
         try {
           const tokens = await this.openai.refresh(held, held.refresh ?? '')
-          unsaved = { client: held, refresh: tokens.refresh }
+          // Without a new refresh token the saved row still holds this session.
+          if (tokens.refresh !== held.refresh) unsaved = { client: held, refresh: tokens.refresh }
           const next = {
             ...held,
             access: tokens.access,

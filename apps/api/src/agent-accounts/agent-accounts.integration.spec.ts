@@ -35,7 +35,7 @@ class FakeOpenAi {
   scope = 'openid chatgpt.tokens.use.direct'
   audience?: string
   withoutIdToken = false
-  onRefresh: 'answer' | 'hang up' | 403 | 503 = 'answer'
+  onRefresh: 'answer' | 'same session' | 'hang up' | 403 | 503 = 'answer'
   onRevoke = 200
   /** What `/models` answers to every credential, a renewed one too. */
   refusal?: 401 | 403
@@ -111,6 +111,11 @@ class FakeOpenAi {
       if (form.get('grant_type') === 'refresh_token') {
         await this.hold
         if (typeof this.onRefresh === 'number') return answer(this.onRefresh, {})
+        if (this.onRefresh === 'same session') {
+          const { refresh_token, ...rest } = await this.tokens(form.get('client_id') ?? '', '', 'ana@openai')
+          this.live.delete(refresh_token)
+          return answer(200, rest)
+        }
         if (!this.live.delete(form.get('refresh_token') ?? '')) return answer(400, { error: 'refresh_token_reused' })
         if (this.onRefresh === 'hang up') return res.destroy()
         return answer(200, await this.tokens(form.get('client_id') ?? '', '', 'ana@openai'))
@@ -423,6 +428,22 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
       openai.onRefresh = failure
       await expect(service.credential(ana, 'chatgpt')).rejects.toMatchObject({ status: 503 })
       expect(await db.query('SELECT status FROM agent_account')).toEqual([{ status: 'connected' }])
+    })
+
+    it('keeps the session when a renewal brings no new one, also if that cannot be saved', async () => {
+      await connect()
+      await expireSoon()
+      openai.onRefresh = 'same session'
+      jest.spyOn(SealingKeys.prototype, 'seal').mockImplementationOnce(() => {
+        throw new Error('no')
+      })
+      await expect(service.credential(ana, 'chatgpt')).rejects.toThrow()
+      expect(openai.sent('/revoke', 'token')).toEqual([])
+      await service.credential(ana, 'chatgpt')
+      await expireSoon()
+      await service.credential(ana, 'chatgpt')
+      expect(new Set(openai.sent('/token', 'refresh_token'))).toEqual(openai.live)
+      expect(await chatgpt()).toMatchObject({ status: 'connected' })
     })
 
     it('asks for a new sign-in once OpenAI says that the session ended', async () => {
