@@ -71,6 +71,8 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
   const issueKey = jest.fn()
   let types: string[]
   let pairs: string[]
+  /** There for a ChatGPT account from a one-time code. */
+  let chatgptAccount: string | undefined
   const named = { prepare: jest.fn(), issue: jest.fn() }
   const instance = (url: string | undefined = 'https://api.example.com/api/agent-model/v1') =>
     new AgentStartsService(
@@ -86,6 +88,7 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
           api: 'https://api.openai.com/v1',
           token: 'the-real-credential',
           fields: account === 'foundry' ? { resource: 'ana-ai', claude: 'gpt-6' } : undefined,
+          chatgptAccount,
         }),
       } as unknown as AgentAccountsService,
       { issueKey } as unknown as AgentModelService,
@@ -154,6 +157,7 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
     on = () => undefined
     types = ['claude']
     pairs = []
+    chatgptAccount = undefined
     named.prepare.mockReset().mockResolvedValue({ api: 'unused', token: 'provider-secret' })
     named.issue.mockReset().mockResolvedValue('bkn_box-key')
     await db.query('TRUNCATE box, agent_start, console_agent, agent_account, organization_user CASCADE')
@@ -163,6 +167,14 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
       if (!deleted) throw new NotFoundException()
     })
     service = instance()
+  })
+
+  it('starts only Codex on a ChatGPT account from a one-time code', async () => {
+    const openCode: StartInput = { ...task, agent: 'opencode', account: 'chatgpt', model: 'openai/gpt-6' }
+    expect((await ended((await service.start(ana, openCode)).id)).phase).toBe('done')
+    chatgptAccount = 'acct-ana'
+    await expect(service.start(ana, openCode)).rejects.toMatchObject({ status: 409 })
+    expect((await ended((await service.start(ana, { ...task, account: 'chatgpt' })).id)).phase).toBe('done')
   })
 
   it('makes a Box, sets up the agent and gives it the task', async () => {
