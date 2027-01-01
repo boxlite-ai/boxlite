@@ -2914,14 +2914,23 @@ To scroll a large results table, press Tab to focus it, then use the arrow keys.
 Where a personal sign-in is available inside the Box, the task is optional. Choose **Open** and sign in
 in the terminal. After a stop, the Box keeps your files but you need to sign in there again.
 
-### Use ChatGPT in the Codex CLI
+### Use ChatGPT across agent Boxes
 
-When your organization has one member and the operator enables the CLI, choose **Codex** → **ChatGPT in Codex CLI** → **Open**.
+In a single-member organization with ChatGPT enabled, open **Agent accounts** and connect **ChatGPT subscription** once.
+Choose **ChatGPT** for each new Codex or OpenCode agent that should use your plan.
+Removing the connection cuts off model access for all linked agents and keeps their Boxes and files.
+
+When the CLI is enabled, choose **Codex** and **ChatGPT**, check **Open in terminal**, then choose **Open**.
+The task is optional.
+
+Closing the tab leaves the terminal running.
+Stopping the Box clears the CLI conversation history and keeps your files and the link to your plan.
+
+For an independent login, choose **ChatGPT in Codex CLI (separate sign-in)** and **Open**.
 Choose **Sign in with Device Code** in the terminal and finish on the OpenAI page.
-If the option is unavailable, check [device code permissions](https://learn.chatgpt.com/docs/auth#login-on-headless-devices).
+This login lasts until the Box stops.
 
-Closing the tab leaves the terminal running. Reopen the agent to return to it.
-Stopping the Box clears the CLI sign-in and conversation history and keeps your workspace files.
+Check [device code permissions](https://learn.chatgpt.com/docs/auth#login-on-headless-devices) if the option is unavailable.
 
 ### Choose who pays
 
@@ -2986,7 +2995,7 @@ The page reads the hosted agent routes above and these. [Agent accounts](../api/
 | `POST /agent-keys`, `POST /agent-keys/{id}/test`, `DELETE /agent-keys/{id}` | Add, replace, test and remove a named key |
 | `GET /agent-keys/boxes/{boxId}` | Active named key, recovery status and any next fallback for the person who started the agent |
 | `POST /agent-keys/boxes/{boxId}/switch` | Switch to the fallback shown for this `revision`. A stale choice returns 409 |
-| `POST /agent-starts/terminal` | Start a program that asks for a personal sign-in inside the Box |
+| `POST /agent-starts/terminal` | Open a private terminal. Send `account` and `model` together to use the connected ChatGPT plan with Codex. Omit both for in-terminal sign-in |
 | `POST /agent-starts`, `GET /agent-starts/{id}` | Start an agent, then follow its phase until `done` or `error` |
 
 The Dashboard never receives an account's token. The person signs in on the provider's own page, or enters a key
