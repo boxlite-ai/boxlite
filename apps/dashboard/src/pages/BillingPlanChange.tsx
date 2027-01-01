@@ -3,9 +3,10 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { AsciiButton, Panel, PanelNote, SectionTitle } from '@/components/ascii'
-import { PlanChangeNote, PlanComparison, planChangeSummary } from '@/components/billing/planChange'
-import { ArrowLeft, RefreshCcw } from '@/components/ui/icon'
+import { Logo } from '@/assets/Logo'
+import { AsciiButton, Panel } from '@/components/ascii'
+import { type PlanChangeNote, type PlanChangeSummary, planChangeSummary } from '@/components/billing/planChange'
+import { ArrowLeft, Building2, Calendar, RefreshCcw, Wallet } from '@/components/ui/icon'
 import { Button } from '@/components/ui/button'
 import { ResourceErrorState, ResourceLoadingState } from '@/components/ResourceLayout'
 import { Spinner } from '@/components/ui/spinner'
@@ -26,7 +27,8 @@ import { handleApiError } from '@/lib/error-handling'
 import { clearPendingPlanUpgrade } from '@/lib/pending-plan-upgrade'
 import { readPaymentWarning, submitPlanPayment } from '@/lib/plan-payment'
 import { trialDuration } from '@/lib/trial-offer'
-import { formatAmount } from '@/lib/utils'
+import { formatUsageMultiple, subscriptionValue } from '@/lib/subscription-value'
+import { formatAmount, formatPlanAmount } from '@/lib/utils'
 import { OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
 import { format } from 'date-fns'
 import { useEffect, useLayoutEffect, useState } from 'react'
@@ -260,103 +262,199 @@ function BillingPlanChange() {
     }
   }
 
+  const target = summary.target
   return (
-    <PlanChangeShell title={summary.title}>
-      <div className="flex flex-col gap-6">
-        <section>
-          <SectionTitle title={summary.target?.name ?? planId} />
-          <Panel className="px-[22px] py-2">
-            {summary.comparisons.map((comparison) => (
-              <ComparisonRow
-                key={comparison.label}
-                comparison={comparison}
-                showCurrent={summary.direction !== 'subscribe'}
-              />
-            ))}
-          </Panel>
-          {summary.direction === 'subscribe' && summary.target?.priceMonthlyCents ? (
-            <SubscriptionTerms
-              plan={{ name: summary.target.name, priceMonthlyCents: summary.target.priceMonthlyCents }}
-              effect={summary.effect}
-              duration={trialDuration(eligibility.data?.find((offer) => offer.name === summary.target?.name))}
-            />
-          ) : (
-            <PanelNote>{summary.effect}</PanelNote>
+    <PlanChangeShell title={summary.title} organization={selectedOrganization.name}>
+      <Panel className="flex flex-wrap overflow-hidden text-body [overflow-wrap:anywhere]">
+        <PlanDetails summary={summary} current={planQuery.data?.planName} pending={pending} />
+        <section className="flex min-w-0 flex-[1_1_21rem] flex-col gap-4 bg-background/50 p-5 ring-1 ring-border sm:p-7">
+          <h2 className="text-section font-semibold">Billing details</h2>
+          <div className="flex gap-3 leading-relaxed">
+            <Calendar aria-hidden className="mt-0.5 size-4 shrink-0 text-primary" />
+            <div>
+              {summary.direction === 'subscribe' && target?.priceMonthlyCents ? (
+                <SubscriptionTerms
+                  price={target.priceMonthlyCents}
+                  effect={summary.effect}
+                  duration={trialDuration(eligibility.data?.find((offer) => offer.name === target.name))}
+                />
+              ) : (
+                <p>{summary.effect}</p>
+              )}
+              {!deferred && walletQuery.data?.creditCardConnected === false && (
+                <p className="mt-2">
+                  After you verify your card, we’ll continue your subscription to {target?.name ?? planId}{' '}
+                  automatically.
+                </p>
+              )}
+            </div>
+          </div>
+          {summary.walletNote && (
+            <p className="flex gap-3 leading-relaxed text-muted-foreground">
+              <Wallet aria-hidden className="mt-0.5 size-4 shrink-0 text-primary" />
+              {summary.walletNote}
+            </p>
           )}
-          {!deferred && walletQuery.data?.creditCardConnected === false && (
-            <PanelNote>
-              After you verify your card, we’ll continue your subscription to {summary.target?.name ?? planId}{' '}
-              automatically.
-            </PanelNote>
+          {summary.caveats.map((caveat) => (
+            <NoteLine key={caveat.text} note={caveat} />
+          ))}
+          {summary.quotaNote && <NoteLine note={{ tone: 'info', text: summary.quotaNote }} />}
+
+          {summary.blocked?.kind === 'already-queued' ? (
+            <Notice title="Already scheduled">{summary.blocked.text}</Notice>
+          ) : (
+            <div className="mt-auto grid gap-2 border-t pt-4">
+              {target?.priceMonthlyCents != null && target.priceMonthlyCents > 0 && (
+                <p className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  Monthly price{' '}
+                  <strong className="text-section tabular-nums">{formatPlanAmount(target.priceMonthlyCents)}</strong>
+                </p>
+              )}
+              <AsciiButton
+                variant="primary"
+                disabled={pending}
+                data-console-action="confirm_plan_change"
+                onClick={handleConfirm}
+                className="h-11 gap-2 whitespace-normal text-em"
+              >
+                {pending && <Spinner className="size-3.5" />}
+                {submission === 'redirecting' ? 'Redirecting to Stripe…' : summary.confirmLabel}
+              </AsciiButton>
+              {/* Cancelling mid-request would leave the user unsure whether the
+                change went through, so it waits with the confirm button. */}
+              <AsciiButton
+                variant="quiet"
+                className="h-10"
+                disabled={pending}
+                onClick={() => navigate(RoutePath.BILLING)}
+              >
+                Cancel
+              </AsciiButton>
+            </div>
           )}
         </section>
-
-        {(summary.quotaNote || summary.walletNote || summary.caveats.length > 0) && (
-          <section className="flex flex-col gap-2">
-            {summary.caveats.map((caveat) => (
-              <NoteLine key={caveat.text} note={caveat} />
-            ))}
-            {summary.quotaNote && <NoteLine note={{ tone: 'info', text: summary.quotaNote }} />}
-            {summary.walletNote && <NoteLine note={{ tone: 'info', text: summary.walletNote }} />}
-          </section>
-        )}
-
-        {summary.blocked?.kind === 'already-queued' ? (
-          <Notice title="Already scheduled">{summary.blocked.text}</Notice>
-        ) : (
-          <div className="flex items-center gap-3">
-            <AsciiButton
-              variant="primary"
-              disabled={pending}
-              data-console-action="confirm_plan_change"
-              onClick={handleConfirm}
-              className="inline-flex items-center gap-2"
-            >
-              {pending && <Spinner className="size-3.5" />}
-              {submission === 'redirecting' ? 'Redirecting to Stripe…' : summary.confirmLabel}
-            </AsciiButton>
-            {/* Cancelling mid-request would leave the user unsure whether the
-                change went through, so it waits with the confirm button. */}
-            <AsciiButton disabled={pending} onClick={() => navigate(RoutePath.BILLING)}>
-              Cancel
-            </AsciiButton>
-          </div>
-        )}
-      </div>
+      </Panel>
     </PlanChangeShell>
   )
 }
 
-/** States the trial and first charge when the owner is eligible; otherwise the plain effect. */
-function SubscriptionTerms({
-  plan,
-  effect,
-  duration,
+function PlanDetails({
+  summary,
+  current: currentName,
+  pending,
 }: {
-  plan: { name: string; priceMonthlyCents: number }
-  effect: React.ReactNode
-  duration?: string
+  summary: PlanChangeSummary
+  current?: string
+  pending: boolean
 }) {
-  if (!duration) return <PanelNote>{effect}</PanelNote>
-  const amount = formatAmount(plan.priceMonthlyCents)
+  const navigate = useNavigate()
+  const target = summary.target
+  const value = subscriptionValue(target ?? undefined)
+  const current = summary.direction !== 'subscribe' && currentName
   return (
-    <PanelNote>
-      If you qualify at activation, you pay $0 in subscription fees for {duration.toLowerCase()}. You’ll pay {amount}{' '}
-      when the trial ends, or {amount} at activation if a trial does not apply. The subscription renews monthly at{' '}
-      {amount}. Cancel in Billing before the trial ends to avoid the first subscription fee.
-    </PanelNote>
+    <section className="min-w-0 flex-[1.3_1_26rem]">
+      <div className="relative isolate flex min-h-40 items-center justify-between gap-2 overflow-hidden border-b bg-selection/60 p-5 sm:p-7">
+        <div className="halftone-brand absolute inset-0 -z-10 opacity-40 [mask-image:linear-gradient(to_left,black,transparent_70%)]" />
+        <div>
+          <h2 className="text-page font-semibold">{target?.name}</h2>
+          {target?.includedQuotaCents != null && target.includedQuotaCents > 0 && (
+            <p className="mt-2 text-em">
+              <strong className="text-primary">{formatPlanAmount(target.includedQuotaCents)}</strong> included usage per
+              month
+            </p>
+          )}
+          {value && (
+            <p className="mt-2 text-meta text-muted-foreground">
+              {formatUsageMultiple(value.usageMultiple)}× the pay-as-you-go usage per dollar when you use the full
+              allowance.
+            </p>
+          )}
+        </div>
+        <div className="relative grid w-1/3 max-w-36 shrink-0 place-items-center pb-5" aria-hidden="true">
+          <svg
+            className="absolute bottom-0 w-full text-primary"
+            viewBox="0 0 144 80"
+            stroke="currentColor"
+            fill="currentColor"
+          >
+            <path d="M2 40 72 2 142 40 72 78Z" fillOpacity=".08" strokeOpacity=".4" />
+            <path d="M20 40 72 12 124 40 72 68Z" fillOpacity=".14" strokeOpacity=".6" />
+          </svg>
+          <Logo decorative className="relative size-16 sm:size-24" />
+        </div>
+      </div>
+      <div className="px-4 py-3 sm:px-7 sm:py-5">
+        <table aria-label="Plan details" className="w-full table-fixed text-right tabular-nums">
+          <thead>
+            <tr className="[&>th]:py-3">
+              <th scope="col" className="w-[40%] text-left font-medium text-muted-foreground">
+                Plan
+              </th>
+              {current && (
+                <th scope="col" className="font-semibold">
+                  {current}
+                </th>
+              )}
+              <th scope="col" className="font-semibold text-primary">
+                {target?.name}
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {summary.comparisons.map(({ label, from, to }) => (
+              <tr key={label} className="border-t">
+                <th scope="row" className="py-3 text-left font-normal text-muted-foreground">
+                  {label}
+                </th>
+                {current && <td>{from}</td>}
+                <td className="font-semibold text-primary">{to}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        <Button
+          variant="link"
+          className="mt-1 px-0"
+          disabled={pending}
+          onClick={() => navigate(`${RoutePath.BILLING}?tab=plans`)}
+        >
+          Compare plans
+        </Button>
+      </div>
+    </section>
   )
 }
 
-function PlanChangeShell({ title = 'Change plan', children }: { title?: string; children: React.ReactNode }) {
+/** States the trial and first charge when the owner is eligible; otherwise the plain effect. */
+function SubscriptionTerms({ price, effect, duration }: { price: number; effect: React.ReactNode; duration?: string }) {
+  if (!duration) return <p>{effect}</p>
+  const amount = formatAmount(price)
+  return (
+    <p>
+      If you qualify at activation, you pay $0 in subscription fees for {duration.toLowerCase()}. You’ll pay {amount}{' '}
+      when the trial ends, or {amount} at activation if a trial does not apply. The subscription renews monthly at{' '}
+      {amount}. Cancel in Billing before the trial ends to avoid the first subscription fee.
+    </p>
+  )
+}
+
+function PlanChangeShell({
+  title = 'Change plan',
+  organization,
+  children,
+}: {
+  title?: string
+  organization?: string
+  children: React.ReactNode
+}) {
   usePageTitle(title)
   const navigate = useNavigate()
   const backLabel = 'Back to Billing'
 
   return (
     <div className="page-container">
-      <div className="flex flex-col gap-6 py-6">
-        <div className="flex items-center gap-3">
+      <div className="mx-auto flex max-w-[960px] flex-col gap-6 py-6 lg:py-12">
+        <div className="flex flex-wrap items-center gap-3">
           <Button
             variant="ghost"
             size="icon-sm"
@@ -368,24 +466,15 @@ function PlanChangeShell({ title = 'Change plan', children }: { title?: string; 
             <ArrowLeft className="size-4" />
           </Button>
           <h1 className="font-display text-page font-semibold leading-none tracking-tight">{title}</h1>
+          {organization && (
+            <p className="ml-auto flex items-center gap-2 text-body text-muted-foreground [overflow-wrap:anywhere]">
+              <Building2 aria-hidden className="size-4 shrink-0" />
+              {organization}
+            </p>
+          )}
         </div>
         {children}
       </div>
-    </div>
-  )
-}
-
-function ComparisonRow({ comparison, showCurrent }: { comparison: PlanComparison; showCurrent: boolean }) {
-  return (
-    <div className="flex items-baseline justify-between gap-3 border-b border-border/40 py-3 font-sans text-meta last:border-b-0">
-      <span className="uppercase tracking-[0.5px] text-muted-foreground">{comparison.label}</span>
-      <span className="flex items-baseline gap-2 font-mono tabular-nums">
-        {showCurrent && (
-          <span className="text-muted-foreground line-through decoration-muted-foreground/40">{comparison.from}</span>
-        )}
-        {showCurrent && <span className="text-muted-foreground">→</span>}
-        <span className="font-semibold text-foreground">{comparison.to}</span>
-      </span>
     </div>
   )
 }

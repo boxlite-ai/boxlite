@@ -87,6 +87,7 @@ vi.mock('react-oidc-context', () => ({
 vi.mock('@/hooks/useApi', () => ({ useApi: () => ({ claimCoupon: mocks.claimCoupon }) }))
 
 vi.mock('@/hooks/queries/billingQueries', () => ({
+  useBillingWritePending: () => false,
   useFetchOwnerCheckoutUrlQuery: () => mocks.fetchCheckoutUrl,
   useIsOwnerCheckoutUrlFetching: () => false,
   useOwnerBillingPortalUrlQuery: () => ({ data: undefined, isLoading: false }),
@@ -754,6 +755,14 @@ describe('WalletSection top-up checkout', () => {
     expect(discountRibbon).toBeNull()
   })
 
+  it('explains why available funds can differ from settled credit', async () => {
+    mocks.wallet.ongoingBalanceCents = 1_999
+    await renderTopUpRow()
+
+    expect(document.body.textContent).toContain('$19.99available')
+    expect(document.body.textContent).toContain('Available balance accounts for pending usage charges.')
+  })
+
   it('offers neither Top up nor a ribbon before the wallet answers', async () => {
     mocks.walletPending = true
 
@@ -761,6 +770,7 @@ describe('WalletSection top-up checkout', () => {
 
     expect(topUpButton).toBeUndefined()
     expect(discountRibbon).toBeNull()
+    expect(document.body.textContent).not.toContain('pending usage charges')
   })
 
   it('keeps the ribbon beside a Top up that is busy with a request', async () => {

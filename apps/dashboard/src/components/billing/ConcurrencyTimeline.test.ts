@@ -8,18 +8,15 @@ import { ConcurrencyTimeline, concurrencyAxisMaximum } from './ConcurrencyTimeli
 
 const mocks = vi.hoisted(() => ({
   concurrencyQuery: vi.fn(),
-  ownerPlanQuery: vi.fn(),
   plansQuery: vi.fn(),
-  planConcurrencyLimit: vi.fn(),
 }))
 
 vi.mock('@/hooks/queries/billingQueries', () => ({
   useOwnerConcurrencyQuery: mocks.concurrencyQuery,
-  useOwnerPlanQuery: mocks.ownerPlanQuery,
+  useOwnerPlanQuery: () => ({ data: { planId: 'pro' } }),
 }))
 
 vi.mock('@/hooks/queries/usePlansQuery', () => ({ usePlansQuery: mocks.plansQuery }))
-vi.mock('@/lib/plan-concurrency', () => ({ planConcurrencyLimit: mocks.planConcurrencyLimit }))
 
 vi.mock('@/components/ui/chart', () => ({
   ChartContainer: ({ children }: { children: ReactNode }) => createElement('div', {}, children),
@@ -63,9 +60,7 @@ describe('ConcurrencyTimeline', () => {
       isLoading: false,
       refetch,
     })
-    mocks.ownerPlanQuery.mockReset().mockReturnValue({ data: undefined })
     mocks.plansQuery.mockReset().mockReturnValue({ data: undefined })
-    mocks.planConcurrencyLimit.mockReset().mockReturnValue(null)
   })
 
   afterEach(() => {
@@ -137,28 +132,28 @@ describe('ConcurrencyTimeline', () => {
       isLoading: false,
       refetch,
     })
-    mocks.planConcurrencyLimit.mockReturnValue(1000)
+    mocks.plansQuery.mockReturnValue({ data: [{ id: 'pro', concurrencyLimit: 1000 }] })
 
     renderTimeline()
 
     const yAxis = document.querySelector<HTMLElement>('[data-testid="y-axis"]')
     expect(JSON.parse(yAxis?.dataset.domain ?? '[]')).toEqual([0, 2])
-    expect(document.body.textContent).toContain('limit = 1000')
+    expect(document.body.textContent).not.toContain('limit = 1000')
     expect(document.querySelector('[data-testid="limit-line"]')).toBeNull()
   })
 
-  it('renders the optional plan-limit label and an in-range reference line', () => {
+  it('does not use the total Box allowance as a running ceiling even when in range', () => {
     mocks.concurrencyQuery.mockReturnValue({
       data: { points: [{ observedAt: '2026-08-23T00:00:00.000Z', runningBoxes: 100 }] },
       isError: false,
       isLoading: false,
       refetch,
     })
-    mocks.planConcurrencyLimit.mockReturnValue(100)
+    mocks.plansQuery.mockReturnValue({ data: [{ id: 'pro', concurrencyLimit: 100 }] })
 
     renderTimeline()
 
-    expect(document.body.textContent).toContain('limit = 100')
-    expect(document.querySelector('[data-testid="limit-line"]')?.textContent).toBe('100')
+    expect(document.body.textContent).not.toContain('limit = 100')
+    expect(document.querySelector('[data-testid="limit-line"]')).toBeNull()
   })
 })

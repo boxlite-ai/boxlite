@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button'
 import { ResourceLoadingState } from '@/components/ResourceLayout'
 import { useOwnerPlanQuery, useOwnerTrialEligibilityQuery } from '@/hooks/queries/billingQueries'
 import { usePlansQuery } from '@/hooks/queries/usePlansQuery'
+import { useOrganizationBoxLimitsQuery } from '@/hooks/queries/useOrganizationBoxLimitsQuery'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { openHostedSignIn, prepareSignIn } from '@/lib/auth-session'
 import { OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
@@ -13,9 +14,26 @@ import { isAxiosError } from 'axios'
 import { useAuth } from 'react-oidc-context'
 import { useLocation } from 'react-router-dom'
 
+function organizationLimits({ data, isError, isLoading }: ReturnType<typeof useOrganizationBoxLimitsQuery>) {
+  if (isLoading) return 'Loading organization limits…'
+  if (!data) return 'Organization limits unavailable.'
+
+  function resource(limit: number, unit: string, name: string) {
+    if (!Number.isFinite(limit)) return `${name} unknown`
+    return limit > 0 ? `${limit} ${unit}` : `No ${name} cap`
+  }
+  const size = [
+    resource(data.maxCpuPerBox, 'vCPU', 'CPU'),
+    resource(data.maxMemoryPerBox, 'GiB memory', 'memory'),
+    resource(data.maxDiskPerBox, 'GiB disk', 'disk'),
+  ].join(' · ')
+  return `${isError ? 'Last known organization' : 'Organization'} limits per Box · ${size}`
+}
+
 export function PlansSection() {
   const { selectedOrganization, authenticatedUserOrganizationMember } = useSelectedOrganization()
   const catalog = usePlansQuery()
+  const limits = useOrganizationBoxLimitsQuery(selectedOrganization)
   const subscription = useOwnerPlanQuery()
   const eligibility = useOwnerTrialEligibilityQuery()
   const { signinRedirect } = useAuth()
@@ -36,6 +54,14 @@ export function PlansSection() {
   }
   return (
     <section className="plans-section">
+      {!loading && !error && (
+        <div className="mb-4 text-body">
+          <p role="status">{organizationLimits(limits)}</p>
+          <p className="text-muted-foreground">
+            Running and stopped Boxes share one total limit. There is no separate cap on running Boxes.
+          </p>
+        </div>
+      )}
       {!canManage && (
         <p className="mb-4 text-body text-muted-foreground">
           Ask your organization owner to check free trials or change plans.

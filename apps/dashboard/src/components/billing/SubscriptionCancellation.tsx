@@ -264,7 +264,7 @@ function CancellationController({ organizationId, children }: { organizationId: 
                   ? 'Trial conversion is already in progress. A payment may already be processing. Canceling stops renewal; a completed conversion payment is handled by billing.'
                   : trial
                     ? `Your trial will not convert to a paid subscription. Trial access continues until ${ends}.`
-                    : `Your ${plan.planName} quota and concurrency remain available until ${ends}. Your subscription will not renew.`}
+                    : `Your ${plan.planName} quota and Box limit remain available until ${ends}. Your subscription will not renew.`}
               </p>
               {plan.pendingPlanId && (
                 <p className="text-body text-muted-foreground">This replaces your scheduled plan change.</p>

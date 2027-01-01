@@ -9,13 +9,8 @@ import { useApi } from '../useApi'
 import { queryKeys } from './queryKeys'
 
 /**
- * How many boxes are running right now — the count a concurrency ceiling is
- * spent against.
- *
- * `started` alone, because that is the state the box table itself labels
- * "Running": a box that is `starting` has not taken its slot yet and one that
- * is `stopping` is giving it back, so counting either would report a ceiling
- * reached that the customer has not reached.
+ * Count only STARTED, the state the Boxes table labels "Running".
+ * Stopped Boxes still count toward the organization's total Box allowance.
  *
  * Read from the LIST endpoint's own `total` with `limit: 1`, so the answer
  * costs one row rather than a page of boxes nobody renders. It is a

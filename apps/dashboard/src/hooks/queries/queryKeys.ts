@@ -73,7 +73,7 @@ export const queryKeys = {
   },
   billing: {
     all: ['billing'] as const,
-    write: (operation: 'plan' | 'cards') => [...queryKeys.billing.all, 'write', operation] as const,
+    write: (operation: 'plan' | 'cards' | 'coupon') => [...queryKeys.billing.all, 'write', operation] as const,
     plans: () => [...queryKeys.billing.all, 'plans'] as const,
     usagePrices: () => [...queryKeys.billing.all, 'usage-prices'] as const,
     emails: (organizationId: string) => [...queryKeys.billing.all, organizationId, 'emails'] as const,

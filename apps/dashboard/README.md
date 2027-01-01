@@ -959,10 +959,10 @@ The first row, **Subscribed Plan**, shows the renewal, trial end or scheduled
 change below the plan name. **View plans** opens the public comparison.
 Owners can cancel or keep a subscription beside that button.
 
-The second row shows **Credit Balance** and a **View wallet** button for funding
-controls. The total uses `balanceCents` from `GET /organization/:id/wallet`.
-It includes active plan credit and reflects any debt. Unsettled usage affects
-the Wallet tab's available balance (`ongoingBalanceCents`) until settlement.
+The second row shows **Settled credit balance** using `balanceCents` from
+`GET /organization/:id/wallet`. It includes active plan credit and reflects any debt.
+Choose **View wallet** to manage funding and see available credit after pending usage
+charges (`ongoingBalanceCents`).
 
 The third row groups active `creditDetails` by source. **Plan Included Credits**,
 **Granted Credits** and **Purchased Credits** each show the remaining amount and
@@ -978,10 +978,30 @@ amount, **Usage** shows only the percentage and dates use `2026-12-31` format.
 Scroll the table horizontally to see both dates. Tablets and larger screens
 show **Credits received**, a segmented usage bar and dates like **Dec 31, 2026**.
 
+On **Plans**, check the organization's current CPU, memory and disk limits
+before choosing a Box size. The plan table shows published sizes for comparison.
+The running count and timeline in **Usage** measure activity.
+
+Stopped Boxes count toward the total Box allowance. For example, 12 running
+Boxes and eight stopped Boxes fill a 20-Box allowance. Deleting an unused
+Box frees a place.
+
 See [subscription plans](docs/subscription-cards/README.md) for source facts,
 frontend presentation, catalogue-price checks and the local mock preview.
 
 ### Plan changes and payment recovery
+
+On **Plans**, choose **Upgrade** to review the change for the named organization.
+The confirmation compares monthly prices, included usage and total Boxes.
+First-time subscribers see only the selected plan.
+
+Choose **Compare plans** to review other options without submitting a change.
+The monthly price keeps cents, so $10.99 appears as $10.99 on every step.
+Billing calculates the final charge and any adjustments.
+
+For example, use all $1,000 of included usage on a $100 monthly plan
+to get 10 times the pay-as-you-go usage per dollar. The available wallet
+balance already accounts for pending usage charges.
 
 Switching from a free trial to a different plan starts a paid month on payment.
 The invoice forfeits unused trial quota, even when the new plan costs less.
@@ -1536,8 +1556,10 @@ An owner whose organization has no Boxes lands on Quickstart, and the Boxes page
 there whenever the organization has none. On entry, owners see a dialog with a one-time
 welcome and an optional use case.
 
-On every page load until the organization has a card, the dialog asks for one and leads to
-an eligible plan trial. Plans, cards and promo codes stay in Billing.
+Owners can skip Welcome. Verified owners without a card or available funds
+can redeem a code there without starting a trial. A positive available
+balance keeps the card prompt from returning.
+
 [Onboarding](onboarding.md) describes the dedicated Quickstart page, public image templates,
 server-backed prompt drafts, completion state, and deployment requirements.
 
@@ -1723,9 +1745,16 @@ list-price costs client-side using Commerce's published `GET /usage-prices` rate
 If list prices are unavailable, the card still renders archived resource hours and
 Box totals.
 
-Usage appears once a period is archived: a running Box shows up after it stops
-or its period rolls over at 24 hours. List-price estimates can differ from
-the amount Commerce settled for the same period.
+Usage appears after a Box stops or its usage period rolls over at 24 hours.
+List-price estimates can differ from
+the amount Commerce settled for the same period. Commerce rounds cumulative
+charges for each resource to cents.
+
+For example, $0.0042 of CPU and $0.0024
+of memory add up to an estimate of $0.0066. Starting from zero, each rounds
+to zero cents, so a $20.00 wallet can still show $20.00. Further usage counts
+toward each resource's cumulative charge.
+
 In mock mode, `src/mocks/usage-handlers.ts` serves the endpoint.
 
 In the local mock preview, use `?preview=balance-subscription` for subscription-only,

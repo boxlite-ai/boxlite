@@ -17,8 +17,8 @@ Renaming an organization leaves the default membership unchanged.
 
 ## Welcome dialog
 
-Console opens one dialog for owners on entry, on any page; members never see it. It has
-no close button. Clicking outside the card or pressing Escape closes it.
+Console shows Welcome to owners on entry on any page. Choose **Skip**, click
+outside the card or press Escape to stay on the current page. Members skip Welcome.
 
 **First visit in a browser.** The dialog welcomes the owner and offers the seven current
 use cases as optional single-choice tiles.
@@ -39,8 +39,25 @@ Escape also skips after a visible failure without repeating the save.
 
 Dismissing the dialog during a save cancels the checkout step. A successful save still marks Welcome complete.
 
-**No card on file.** With billing configured and no card in the wallet, every page load
-asks for one in two steps. Step 1 notes Stripe's temporary $0.50 verification hold.
+**Using credit.** Welcome offers a card when the current wallet confirms
+no card on file and a nonpositive available balance.
+A positive balance lets an owner complete the first visit with **Get started**.
+Loading, failed or missing balances do not trigger the offer.
+
+Verified owners with billing enabled can choose **Redeem code** in Welcome, check the destination
+organization, enter a coupon and choose **Redeem**. As in Wallet, manual
+redemption leaves the plan unchanged. Coupon links follow their
+own claim and card verification flow.
+
+| Owner action | Result |
+| --- | --- |
+| Submit a code | Welcome pauses checkout. Both Welcome and Wallet prevent another manual redemption for this organization until the request and refresh finish. |
+| Receive an error | Correct the code or retry it. |
+| Redeem successfully | Welcome closes and the wallet refreshes. |
+| Submit, then dismiss or switch organizations | The request may finish for the original organization. A late reply cannot open checkout or show a success message in the new context. |
+
+**Adding a card.** The offer returns on each page load while the wallet
+meets those conditions. Step 1 notes Stripe's temporary $0.50 verification hold.
 
 - **Eligible trial:** the dialog names every paid plan with a trial, for example "Try
   Starter or Team free for 3 days". Trial lengths come from the eligibility API.

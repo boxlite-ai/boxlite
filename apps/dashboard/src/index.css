@@ -344,9 +344,7 @@ body {
     }
   }
 
-  /* A brand segment travelling through a neutral track. Rest is `--border`,
-     not a pale brand tint: an empty segment is empty — the same rule the
-     quota and concurrency bars follow. */
+  /* Empty track segments use the same border color as the quota bar. */
   @keyframes seg-wave {
     0%,
     100% {

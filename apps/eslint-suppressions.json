@@ -1137,7 +1137,7 @@
   },
   "dashboard/src/components/billing/BillingSurfaces.render.test.tsx": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 8
+      "count": 7
     }
   },
   "dashboard/src/components/billing/PlansSection.test.tsx": {
