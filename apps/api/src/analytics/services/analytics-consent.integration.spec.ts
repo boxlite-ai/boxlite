@@ -1,7 +1,7 @@
 /* Copyright 2026 BoxLite AI. SPDX-License-Identifier: AGPL-3.0 */
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { recordBusinessEvent } from '../../common/utils/business-event.util'
+import { recordBusinessEvent, recordOutcomes } from '../../common/utils/business-event.util'
 import { noAccountFacts } from '../../../test/no-account-facts'
 import { AnalyticsService } from './analytics.service'
 import { ConsoleAnalyticsController } from '../console-analytics.controller'
@@ -842,6 +842,62 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
       }
     },
   )
+  it.each(['account', 'organization'] as const)(
+    'sends a registration whose %s was looked up before its transaction committed',
+    async (lookedUp) => {
+      const userId = 'new-' + randomUUID()
+      const organizationId = randomUUID()
+      const received: { event: string; distinct_id: string; properties: Record<string, unknown> }[] = []
+      const server = createServer(async (req, res) => {
+        received.push(...(await readPostHogRequest(req)).batch)
+        res.writeHead(200).end('{"results":{}}')
+      })
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+      const config: Record<string, string> = {
+        'posthog.apiKey': 'phc_test',
+        'posthog.host': 'http://127.0.0.1:' + (server.address() as AddressInfo).port,
+      }
+      const analytics = new AnalyticsService(
+        { get: (key: string) => config[key] } as TypedConfigService,
+        consent,
+        noAccountFacts,
+      )
+      const insertUser = 'INSERT INTO "user" (id) VALUES ($1)'
+      // An account committed earlier leaves the organization as the only subject still missing.
+      if (lookedUp === 'organization') await db.query(insertUser, [userId])
+      try {
+        await recordOutcomes(
+          { name: 'user.registration', correlationId: userId },
+          () =>
+            db.transaction(async (manager) => {
+              if (lookedUp === 'account') await manager.query(insertUser, [userId])
+              await manager.query('INSERT INTO organization VALUES ($1, $2)', [organizationId, userId])
+              if (lookedUp === 'organization') {
+                analytics.groupIdentify({ groupType: 'organization', groupKey: organizationId })
+              }
+              // Finish the lookups while only this connection sees the new rows.
+              await Promise.all(analytics['pending'])
+            }),
+          () => 'registration_failed',
+          () => organizationId,
+        )
+        await Promise.all(analytics['pending'])
+        expect(received.filter(({ properties }) => properties['event.outcome'] === 'success')).toEqual([
+          expect.objectContaining({
+            event: 'user.registration',
+            distinct_id: userId,
+            properties: expect.objectContaining({ $groups: { organization: organizationId } }),
+          }),
+        ])
+      } finally {
+        await analytics.onApplicationShutdown()
+        await new Promise<void>((resolve) => server.close(() => resolve()))
+        await db.query('DELETE FROM organization WHERE id = $1', [organizationId])
+        await db.query('DELETE FROM "user" WHERE id = $1', [userId])
+      }
+    },
+  )
+
   it('sends CI webhook usage until the creator turns analytics off', async () => {
     const jobs: string[] = []
     const server = createServer(async (req, res) => {
