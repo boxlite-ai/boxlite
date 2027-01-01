@@ -2542,6 +2542,8 @@ For usage events, Redis caches organization creators and user preferences for 30
 Saving a choice invalidates that user's cache entry, and linking accounts invalidates the moved organizations' cached creators. An in-flight transfer may finish after withdrawal. A stale cache entry expires within 30 seconds.
 The Console reads membership and effective consent together when loading organization preferences. A saturated consent backlog or unavailable Redis, database or transport can lose optional analytics. Retention follows the PostHog project.
 
+An account or organization missing from PostgreSQL is never cached. A signup checks consent before its transaction commits. A cached "missing" answer would also drop the `user.registration` success event sent after the commit.
+
 An Activity consumer needs the PostHog **API origin** (for example `https://us.posthog.com`, distinct
 from an ingestion origin such as `https://us.i.posthog.com`), project ID and a backend-only personal
 API key scoped to that project with **Query Read** permission. The producer's project capture key
