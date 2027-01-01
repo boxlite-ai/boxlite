@@ -221,6 +221,15 @@ describe('Volumes row action "New Box"', () => {
     })
   }
 
+  it.each(['a', '.hidden'])('explains the volume name rules on %s', async (name) => {
+    renderPage()
+    await act(async () => rowAction('New Volume')?.click())
+    inputText('Volume name', name)
+    const input = document.querySelector('[aria-label="Volume name"]')
+    const hint = document.getElementById(input?.getAttribute('aria-describedby') ?? '')
+    expect(hint?.textContent ?? '').toMatch(/at least 2.*start with a letter or digit/i)
+  })
+
   it('records the Volume create action once when Enter submits the name', async () => {
     const user = userEvent.setup()
     renderPage()

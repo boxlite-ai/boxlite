@@ -17,9 +17,8 @@ import {
 } from '@/lib/apps/types'
 import { cn } from '@/lib/utils'
 import { useEffect, useRef } from 'react'
-import { toast } from 'sonner'
 import {
-  copyText,
+  copyWithNotice,
   Disclosure,
   EmptyNote,
   FlatButton,
@@ -119,12 +118,13 @@ function Failure({ detail, f }: { detail: Detail; f: NonNullable<Detail['failure
       <div className="mt-4 flex flex-wrap gap-1 pl-[15px]">
         <FlatButton
           variant="primary"
-          onClick={() => {
-            copyText(f.fixPrompt)
-            toast.success(`Copied fix instructions for ${detail.id}`, {
-              description: 'Paste them into your coding agent.',
-            })
-          }}
+          onClick={() =>
+            void copyWithNotice(
+              f.fixPrompt,
+              `Copied fix instructions for ${detail.id}`,
+              'Paste them into your coding agent.',
+            )
+          }
         >
           Copy fix instructions for your agent
         </FlatButton>

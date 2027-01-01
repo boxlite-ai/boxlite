@@ -4,7 +4,7 @@
  */
 
 import { TechnicalText, FormattedBytes } from '@/components/TechnicalText'
-import { ResourceLoadingState } from '@/components/ResourceLayout'
+import { ResourceErrorNotice, ResourceErrorState, ResourceLoadingState } from '@/components/ResourceLayout'
 import { AsciiButton, PanelNote } from '@/components/ascii'
 import { UseImageSheet } from '@/components/images/UseImageSheet'
 import { BoxStatusIndicator } from '@/components/boxes/box-presentation'
@@ -35,7 +35,7 @@ import { timeAgo } from '@/lib/format'
 import { imageStartRef, shortDigest, TAG_PATTERN } from '@/lib/image-ref'
 import { cn } from '@/lib/utils'
 import { ImageDetail, ImageVersion, OrganizationRolePermissionsEnum } from '@boxlite-ai/api-client'
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useMemo, useState } from 'react'
 import { generatePath, Link, useNavigate, useParams } from 'react-router-dom'
 import { toast } from 'sonner'
 
@@ -92,9 +92,9 @@ const ImageDetails: React.FC = () => {
   const navigate = useNavigate()
   const { idOrRef } = useParams<{ idOrRef: string }>()
   const { selectedOrganization, organizationMembers, authenticatedUserHasPermission } = useSelectedOrganization()
-  const { data: image, isLoading, error } = useImageQuery(idOrRef)
+  const { data: image, isLoading, error, refetch, isFetching } = useImageQuery(idOrRef)
   usePageTitle(image?.name ?? 'Image')
-  const { byImage, truncated } = useBoxesByImageQuery()
+  const references = useBoxesByImageQuery()
   const pinTag = usePinImageTagMutation()
   const unpinTag = useUnpinImageTagMutation()
 
@@ -102,10 +102,6 @@ const ImageDetails: React.FC = () => {
   const [codeRef, setCodeRef] = useState<string | null>(null)
   const [pinning, setPinning] = useState(false)
   const [pinForm, setPinForm] = useState({ alias: '', versionId: '' })
-
-  useEffect(() => {
-    if (error) handleApiError(error, 'Failed to fetch image')
-  }, [error])
 
   const versionsById = useMemo(
     () => new Map((image?.versions ?? []).map((version) => [version.id, version])),
@@ -115,7 +111,7 @@ const ImageDetails: React.FC = () => {
     () => new Map(organizationMembers.map((member) => [member.userId, member.name || member.email])),
     [organizationMembers],
   )
-  const boxes = image ? (byImage.get(image.name) ?? []) : []
+  const boxes = image ? (references.byImage.get(image.name) ?? []) : []
   const readyVersions = image?.versions ?? []
 
   const openPin = () => {
@@ -165,6 +161,16 @@ const ImageDetails: React.FC = () => {
       </button>
 
       {isLoading && <ResourceLoadingState title="Loading image…" />}
+      {error &&
+        (image ? (
+          <ResourceErrorNotice
+            title="Could not refresh image. Showing previously loaded data."
+            retrying={isFetching}
+            onRetry={() => void refetch()}
+          />
+        ) : (
+          <ResourceErrorState title="Could not load image" retrying={isFetching} onRetry={() => void refetch()} />
+        ))}
 
       {image && (
         <>
@@ -232,12 +238,27 @@ const ImageDetails: React.FC = () => {
                 <div className="mt-[26px]">
                   <DetailSection
                     title="Boxes referencing this image"
-                    count={boxes.length === 0 ? 'none' : `${boxes.length}${truncated ? '+' : ''}`}
+                    count={boxes.length ? `${boxes.length}${references.truncated ? '+' : ''}` : undefined}
                   />
                 </div>
-                {boxes.length === 0 ? (
-                  <EmptyRow>No box references it, so it can be removed.</EmptyRow>
-                ) : (
+                {references.isPending ? (
+                  <ResourceLoadingState title="Checking Box references…" />
+                ) : references.isError ? (
+                  <ResourceErrorNotice
+                    title={
+                      boxes.length
+                        ? 'Could not refresh Box references. Showing previously loaded data.'
+                        : 'Could not load Box references.'
+                    }
+                    retrying={references.isFetching}
+                    onRetry={() => void references.refetch()}
+                  />
+                ) : references.truncated ? (
+                  <EmptyRow>Only the first {references.byId.size} Boxes were checked.</EmptyRow>
+                ) : boxes.length === 0 ? (
+                  <EmptyRow>No Boxes reference this image. Checkpoints may still use it.</EmptyRow>
+                ) : null}
+                {boxes.length > 0 && (
                   <>
                     <HeaderRow grid={BOX_GRID}>
                       <span>Box</span>

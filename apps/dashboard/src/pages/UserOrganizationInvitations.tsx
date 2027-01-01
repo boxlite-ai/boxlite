@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { usePageTitle } from '@/hooks/usePageTitle'
 import { LoadingStatus } from '@/components/LoadingStatus'
 import { PageContent, PageHeader, PageLayout, PageTitle } from '@/components/PageLayout'
 import { RoutePath } from '@/enums/RoutePath'
@@ -18,6 +19,7 @@ import { toast } from 'sonner'
 const MEMBER_PAGE = `${RoutePath.SETTINGS}?tab=member`
 
 const UserOrganizationInvitations: React.FC = () => {
+  usePageTitle('Organization invitation')
   const { organizationsApi } = useApi()
   const { refreshOrganizations } = useOrganizations()
   const { onSelectOrganization } = useSelectedOrganization()

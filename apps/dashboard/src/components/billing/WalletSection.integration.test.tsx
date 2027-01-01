@@ -15,6 +15,7 @@ import { DEFAULT_PAGE_SIZE } from '@/constants/Pagination'
 import { queryKeys } from '@/hooks/queries/queryKeys'
 import { toast } from 'sonner'
 import { CouponClaimUnconfirmedError } from '@/api/coupon-claim'
+import { getByLabelText, getByRole } from '@testing-library/dom'
 import { WalletSection } from './WalletSection'
 
 const mocks = vi.hoisted(() => ({
@@ -670,6 +671,60 @@ describe('WalletSection top-up checkout', () => {
     const discountRibbon = document.querySelector<HTMLElement>('[role="img"][aria-label$=" off"]')
     return { topUpButton, discountRibbon }
   }
+
+  it.each([null, { closed: true, location: { href: '' }, close: vi.fn() }])(
+    'keeps a checkout link if the popup is unavailable (%j)',
+    async (popup) => {
+      vi.spyOn(window, 'open').mockReturnValue(popup as unknown as Window | null)
+      const { topUpButton } = await renderTopUpRow()
+      await act(async () => topUpButton?.click())
+      expect(toast.info).toHaveBeenCalledWith(
+        'Continue on Stripe',
+        expect.objectContaining({
+          action: expect.objectContaining({
+            props: expect.objectContaining({ href: 'https://checkout.stripe.com/pay/cs_top_up' }),
+          }),
+          duration: Infinity,
+        }),
+      )
+      expect(mocks.topUpWallet).toHaveBeenCalledOnce()
+    },
+  )
+
+  it('accounts for the minimum payment in the displayed discount', async () => {
+    mocks.wallet.usageChargeMultiplier = '0.0100'
+    await renderTopUpRow()
+    await act(async () => typeInto(getByLabelText(document.body, 'Custom amount'), '10'))
+    expect(document.querySelector('[role="img"][aria-label$=" off"]')?.textContent).toBe('95% OFF')
+  })
+
+  it.each([
+    ['20', '29.99', false],
+    ['-1', '100', false],
+    ['1', '1000000.01', false],
+    ['1.12', '11.12', true],
+    ['0', '0', true],
+  ] as const)('validates auto-reload from %s to %s in cents', async (from, to, enabled) => {
+    mocks.wallet.creditCardConnected = true
+    mocks.wallet.automaticTopUp = { thresholdAmount: 20, targetAmount: 100 }
+    mocks.setAutomaticTopUp.mockClear()
+    await renderTopUpRow()
+    await act(async () => getByRole(document.body, 'button', { name: /^Auto-reload/ }).click())
+    await act(async () => typeInto(getByLabelText(document.body, 'When balance falls below'), from))
+    await act(async () => typeInto(getByLabelText(document.body, 'Reload to'), to))
+    const save = getByRole<HTMLButtonElement>(document.body, 'button', { name: 'Save' })
+    expect(save.disabled).toBe(!enabled)
+    await act(async () => save.click())
+    if (enabled) {
+      expect(mocks.setAutomaticTopUp).toHaveBeenCalledWith({
+        organizationId: mocks.organizationId,
+        automaticTopUp: { thresholdAmount: Number(from), targetAmount: Number(to) },
+      })
+    } else {
+      expect(mocks.setAutomaticTopUp).not.toHaveBeenCalled()
+      expect(document.querySelector('#auto-reload-settings [role="alert"]')).not.toBeNull()
+    }
+  })
 
   it('lays the top-up discount over Top up as a ribbon the click passes through', async () => {
     mocks.wallet.usageChargeMultiplier = '0.7000'

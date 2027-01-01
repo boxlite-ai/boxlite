@@ -147,6 +147,7 @@ describe('review regressions: UserOrganizationInvitations', () => {
     await renderInvitations('/dashboard/user/invitations?id=inv-1', true)
     expect(organizationsApi.acceptOrganizationInvitation).toHaveBeenCalledOnce()
     expect(document.querySelector('[role=status]')).not.toBeNull()
+    expect(document.title).toBe('Organization invitation · BoxLite')
     expect(document.querySelector('h1')).toBeNull()
   })
 

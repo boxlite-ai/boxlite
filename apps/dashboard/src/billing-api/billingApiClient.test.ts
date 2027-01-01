@@ -431,6 +431,13 @@ describe('saved card actions', () => {
 })
 
 describe('subscription cancellation API', () => {
+  it('returns the authentication URL for a trial downgrade', async () => {
+    const url = 'https://hooks.stripe.com/3d_secure_2/hosted?intent=pi_test'
+    const api = serve({ url })
+    expect(await api.downgradePlan('org-1', 'go')).toBe(url)
+    expect(requestedUrl).toBe('http://billing.test/api/billing/organization/org-1/plan/downgrade')
+    expect(JSON.parse(requestedData as string)).toEqual({ planId: 'go' })
+  })
   it.each([undefined, 10_000])('preserves plan reads with timeout %s', async (timeout) => {
     const api = serve({})
     expect(await api.getOrganizationPlan('org-1', timeout)).toBeNull()

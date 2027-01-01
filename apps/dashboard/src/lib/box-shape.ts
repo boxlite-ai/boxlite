@@ -21,7 +21,7 @@ export function isInboundEnabled(box: Pick<Box, 'network'>): boolean {
 
 export function boxShape(box: Pick<Box, 'network' | 'autoDelete'>): BoxShape {
   if (isInboundEnabled(box)) return 'reachable'
-  // `autoDelete` is minutes-after-stop. The API's "disabled" value is 0
+  // `autoDelete` is seconds after stopping. The API's "disabled" value is 0
   // (AUTO_DELETE_DISABLED), which is also the column default and what the
   // Create dialog sends for "Never" — so only a positive value is a box that
   // is meant to go away on its own.

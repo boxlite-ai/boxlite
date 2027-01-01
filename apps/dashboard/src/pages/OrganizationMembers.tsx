@@ -6,6 +6,8 @@
 
 import { CreateOrganizationInvitationDialog } from '@/components/OrganizationMembers/CreateOrganizationInvitationDialog'
 import { OrganizationMemberTable } from '@/components/OrganizationMembers/OrganizationMemberTable'
+import { ResourceErrorNotice, ResourceErrorState } from '@/components/ResourceLayout'
+import { useLatestRequest } from '@/hooks/useLatestRequest'
 import { useApi } from '@/hooks/useApi'
 import { useOrganizations } from '@/hooks/useOrganizations'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
@@ -24,9 +26,19 @@ const OrganizationMembers: React.FC = () => {
   const { organizationsApi } = useApi()
 
   const { refreshOrganizations } = useOrganizations()
-  const { selectedOrganization, organizationMembers, refreshOrganizationMembers, authenticatedUserOrganizationMember } =
-    useSelectedOrganization()
-  const authenticatedUserIsOwner = authenticatedUserOrganizationMember?.role === OrganizationUserRoleEnum.OWNER
+  const {
+    selectedOrganization,
+    organizationMembers,
+    organizationMembersStatus,
+    refreshOrganizationMembers,
+    authenticatedUserOrganizationMember,
+  } = useSelectedOrganization()
+  const authenticatedUserIsOwner =
+    organizationMembersStatus === 'ready' &&
+    authenticatedUserOrganizationMember?.role === OrganizationUserRoleEnum.OWNER
+  const startInvitations = useLatestRequest()
+  const [failedRead, setFailedRead] = useState<'organizations' | 'members' | null>(null)
+  const [invitationsFailed, setInvitationsFailed] = useState(false)
 
   const [loadingMembers, setLoadingMembers] = useState(true)
   const [invitations, setInvitations] = useState<OrganizationInvitation[]>([])
@@ -37,7 +49,9 @@ const OrganizationMembers: React.FC = () => {
 
   const fetchInvitations = useCallback(
     async (showTableLoadingState = true) => {
+      const isCurrent = startInvitations()
       if (!selectedOrganization || !authenticatedUserIsOwner) {
+        setInvitationsFailed(false)
         setInvitations([])
         setLoadingInvitations(false)
         return
@@ -47,24 +61,43 @@ const OrganizationMembers: React.FC = () => {
       }
       try {
         const response = await organizationsApi.listOrganizationInvitations(selectedOrganization.id)
+        if (!isCurrent()) return
         setInvitations(response.data)
-      } catch (error) {
-        handleApiError(error, 'Failed to fetch invitations')
+        setInvitationsFailed(false)
+      } catch {
+        if (!isCurrent()) return
+        setInvitations([])
+        setInvitationsFailed(true)
       } finally {
-        setLoadingInvitations(false)
+        if (isCurrent()) setLoadingInvitations(false)
       }
     },
-    [organizationsApi, selectedOrganization, authenticatedUserIsOwner],
+    [organizationsApi, selectedOrganization, authenticatedUserIsOwner, startInvitations],
+  )
+
+  const refreshList = useCallback(
+    async (list: 'organizations' | 'members') => {
+      setLoadingMembers(true)
+      try {
+        if (list === 'organizations') await refreshOrganizations()
+        else await refreshOrganizationMembers()
+        setFailedRead(null)
+      } catch {
+        setFailedRead(list)
+      } finally {
+        setLoadingMembers(false)
+      }
+    },
+    [refreshOrganizations, refreshOrganizationMembers],
   )
 
   useEffect(() => {
-    // A failed load already shows a toast: getOrganizationMembers calls handleApiError and
-    // rethrows, so this catch only keeps the rethrow from becoming an unhandled rejection.
-    refreshOrganizationMembers()
-      .catch(() => undefined)
-      .finally(() => setLoadingMembers(false))
-    fetchInvitations()
-  }, [fetchInvitations, refreshOrganizationMembers])
+    void refreshList('members')
+  }, [refreshList])
+
+  useEffect(() => {
+    void fetchInvitations()
+  }, [fetchInvitations])
 
   const handleRemoveMember = async (userId: string): Promise<boolean> => {
     if (!selectedOrganization) {
@@ -74,11 +107,7 @@ const OrganizationMembers: React.FC = () => {
     try {
       await organizationsApi.deleteOrganizationMember(selectedOrganization.id, userId)
       toast.success('Member removed successfully')
-      if (userId === user?.profile.sub) {
-        await refreshOrganizations()
-      } else {
-        await refreshOrganizationMembers()
-      }
+      await refreshList(userId === user?.profile.sub ? 'organizations' : 'members')
       return true
     } catch (error) {
       handleApiError(error, 'Failed to remove member')
@@ -152,6 +181,16 @@ const OrganizationMembers: React.FC = () => {
     }
   }
 
+  if (failedRead || organizationMembersStatus === 'error') {
+    return (
+      <ResourceErrorState
+        title={failedRead === 'organizations' ? 'Could not refresh organizations' : 'Could not load members'}
+        onRetry={() => void refreshList(failedRead ?? 'members')}
+        retrying={loadingMembers}
+      />
+    )
+  }
+
   return (
     <div className="space-y-4">
       {authenticatedUserIsOwner && (
@@ -164,6 +203,13 @@ const OrganizationMembers: React.FC = () => {
         </div>
       )}
 
+      {authenticatedUserIsOwner && invitationsFailed && (
+        <ResourceErrorNotice
+          title="Could not load invitations"
+          onRetry={() => void fetchInvitations()}
+          retrying={loadingInvitations}
+        />
+      )}
       <OrganizationMemberTable
         data={organizationMembers}
         invitations={invitations}

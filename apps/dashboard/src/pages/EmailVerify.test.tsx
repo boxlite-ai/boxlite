@@ -78,6 +78,7 @@ describe('EmailVerify', () => {
   it('rejects a verification link without a token before issuing any requests', async () => {
     mocks.params.token = ''
     await act(async () => root.render(<EmailVerify />))
+    expect(document.title).toBe('Verify email · BoxLite')
     expect(container.textContent).toContain('Invalid verification link')
     expect(mocks.verifyOrganizationEmail).not.toHaveBeenCalled()
     expect(mocks.onSelectOrganization).not.toHaveBeenCalled()

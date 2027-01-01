@@ -936,17 +936,27 @@ show **Credits received**, a segmented usage bar and dates like **Dec 31, 2026**
 See [subscription plans](docs/subscription-cards/README.md) for source facts,
 frontend presentation, catalogue-price checks and the local mock preview.
 
-When an owner confirms an upgrade without a saved card, returning to Billing in
-the same tab continues the selected subscription automatically. The confirmation
-lasts 30 minutes and belongs to the signed-in owner and organization. Billing
-reads the wallet again on return. If the card is still missing, Billing checks
-twice more at one-second intervals, then ends the attempt. Once the card is
-visible, Billing checks the current plan before submitting. The bank may still ask
-the owner to authenticate the payment. **Add payment method** saves a card
-independently.
+### Plan changes and payment recovery
 
-Card status is organization-wide. A card added concurrently by another owner
-can satisfy the check. Closing the tab ends the handoff.
+Switching from a free trial to a different plan starts a paid month on payment.
+The invoice forfeits unused trial quota, even when the new plan costs less.
+A paid downgrade still takes effect at the cycle boundary.
+
+Billing can resume a confirmed selection once after card setup.
+Another owner adding a card can satisfy the organization-wide card check.
+
+| When | Billing action | Purchase |
+| --- | --- | --- |
+| Card setup opens | Save the selection in this tab for 30 minutes. | Wait for return. |
+| Owner returns | Verify the account, organization and owner role. Retry a failed role lookup on request. | Stop on mismatch or expiry. |
+| Wallet shows no card | Check again after one second and once more a second later. | Stop if still missing. |
+| Card is present | Verify the source plan and expiry again. Consume the selection and save a payment warning before sending. | Submit once if all checks pass. |
+| Bank requests authentication or the response is lost | Show **Payment unconfirmed** and refresh the plan and wallet on return. | Block new purchases across plans. |
+| Outcome remains unclear | Review **Wallet → Billing history** before acknowledging the attempt. | Acknowledgment sends no payment. |
+
+The warning survives reloads for this account and organization through session
+storage. Closing the tab ends the handoff. This protection cannot coordinate
+purchases from another tab or device.
 
 The [before](docs/subscription-cards/upgrade-return-before.png) and
 [after](docs/subscription-cards/upgrade-return-after.png) views show Billing
@@ -1025,14 +1035,28 @@ Run `make test:apps:dashboard FILTER='BoxLite artwork'` from the repository root
 Template creation and the ordinary create dialog share `useCreateBoxMutation`.
 The Box API creates the resource before waiting up to 30 seconds for it to
 start. A cold image pull can exceed that wait while continuing in the background.
-When HTTP 408 carries `boxId`, the dashboard reads that exact Box in the selected
-organization and opens its details. The details page polls transitioning Boxes
-every three seconds and displays their actual state, including startup errors.
 
-This path sends only one create request. It does not infer success from a name
-or an error message. A timeout without `boxId`, another error status, or a failed
-follow-up read remains an error. Deploy both API and dashboard changes for this
-handoff; older APIs do not include the structured identity.
+| Stage | Result | Dashboard action |
+| --- | --- | --- |
+| Create request | HTTP 201 with `box_id` or HTTP 408 with `boxId` | End submission and open that Box in the selected organization. |
+| Create request | Missing or invalid ID, or another error status | Leave the form open and report the error. |
+| Details read | Box is still transitioning | Poll the same Box every three seconds. |
+| Details read | Box is unavailable | **Retry** repeats only the read for that ID. |
+
+The dashboard never infers creation from a name or error message.
+
+### Reading resource state
+
+An image's reference list covers up to 200 Boxes. Even an empty result cannot
+rule out a checkpoint. Check the blocker reported by the removal request.
+
+A successful member removal or organization rename survives a failed list
+refresh. **Retry** reloads the list without submitting the change again.
+Audit and recently deleted Apps also distinguish unavailable data from empty results.
+
+In Audit, **All time** removes both date bounds. **Apply time range** replaces
+a preset with the actual local interval, even if only the time changed.
+Usage reports require bounded dates.
 
 ## Finding your way around
 
@@ -1045,20 +1069,23 @@ palette duplicating those controls.
 
 Owners can choose a preset or enter a custom amount under **Add funds**.
 Tabbing through the custom field keeps the preset selected until you edit the
-amount. **Auto-reload** separates the balance that triggers a reload from
-the target balance. On narrow screens, funding appears above saved cards.
+amount. Top-ups accept $10 through $1,000,000.
+
+The discount reflects the selected amount, including rounding and the
+$0.50 minimum charge.
+
+**Auto-reload** accepts nonnegative values up to $1,000,000. Set the target at
+least $10 above the threshold, or set both amounts to zero to turn it off.
 
 Invoices and credit activity use separate, paginated tabs.
 Tab into either history and use the arrow keys to scroll through its rows and columns.
 On narrow screens the history scrolls within the page, keeping the payment controls in view.
 
-## Card setup and promo redemption share one billing flow
+## Card setup and promo redemption
 
-Wallet and the Console welcome dialog use the same card setup operation: open
-a tab, request the organization's Checkout URL, and navigate to Stripe. Choosing
-Check card status refreshes the wallet and saved payment methods. Both entry
-points tell the user that adding a card places a temporary $0.50 verification
-hold, next to **Add payment method**.
+**Add payment method** and **Top up** open Stripe in a separate tab.
+When the browser blocks that tab or it closes before checkout loads,
+choose **Open Stripe** to use the same checkout link.
 
 ### Managing saved cards
 
@@ -2565,15 +2592,16 @@ Environment values stay hidden.
 Overview includes a read-only Lifecycle group within Configuration. Values come
 from the current Box response, with no creation defaults: zero intervals and
 `false` are Disabled, while missing fields are Not available. Durations preserve
-seconds using mixed day/hour/minute/second units. Auto-delete shows the idle
-threshold measured from last activity and explicitly requires the Box to be
-stopped; it is not a delay measured from the stop time. Auto-resume reports only
-the stored configuration, without promising which access channels wake a Box.
+seconds using mixed day/hour/minute/second units. Auto-delete measures the delay after a
+successful stop. With four hours of idle time and a one-hour deletion delay,
+the dashboard sends 14,400 seconds for stop and 3,600 seconds for deletion.
 
-A failed detail refresh retains the last known values with a retry message;
-initial failures continue to offer Retry. The default mock account's `web-api` demonstrates
-15-minute auto-stop and a 75-minute auto-delete threshold; `batch-worker` has all
-three options disabled, and other fixtures exercise missing fields. The fleet preview uses a one-hour auto-delete threshold for `web-api`.
+Auto-resume reports the stored configuration. A failed refresh keeps the
+last known values visible and offers **Retry**.
+
+The default mock account's `web-api` has a 15-minute idle stop and a 75-minute
+deletion delay. The fleet preview uses a one-hour deletion delay.
+`batch-worker` disables all three options.
 
 ### Box detail workspace sizing
 

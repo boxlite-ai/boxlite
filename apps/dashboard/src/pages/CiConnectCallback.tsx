@@ -1,4 +1,5 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { usePageTitle } from '@/hooks/usePageTitle'
 import { useCallback, useEffect, useState, type MouseEvent } from 'react'
 import { Link, Navigate } from 'react-router-dom'
 import { useApi } from '@/hooks/useApi'
@@ -14,6 +15,7 @@ import { RoutePath } from '@/enums/RoutePath'
 import { toast } from 'sonner'
 
 export default function CiConnectCallback() {
+  usePageTitle('Connect GitHub')
   const api = useApi()
   const { user } = useAuth()
   const userId = user?.profile.sub

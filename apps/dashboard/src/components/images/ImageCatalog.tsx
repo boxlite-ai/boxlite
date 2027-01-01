@@ -48,17 +48,17 @@ import { toast } from 'sonner'
 // column.
 const ROW_GRID = 'grid grid-cols-[minmax(0,2.6fr)_minmax(0,1.2fr)_72px_48px_100px_110px] items-center gap-4'
 
-function BoxLinks({ boxes }: { boxes: Box[] }) {
+function BoxLinks({ ids, byId }: { ids: string[]; byId: Map<string, Box> }) {
   return (
     <span className="font-mono">
-      {boxes.map((box, index) => (
-        <React.Fragment key={box.id}>
+      {ids.map((id, index) => (
+        <React.Fragment key={id}>
           {index > 0 && ', '}
           <Link
-            to={generatePath(RoutePath.BOX_DETAILS, { boxId: box.id })}
+            to={generatePath(RoutePath.BOX_DETAILS, { boxId: encodeURIComponent(id) })}
             className="text-foreground underline-offset-4 hover:underline"
           >
-            {box.name}
+            {byId.get(id)?.name || id}
           </Link>
         </React.Fragment>
       ))}
@@ -74,7 +74,8 @@ export function ImageCatalog() {
   const { data: inventory, error: imagesError, isFetching, refetch } = useImagesQuery()
   const images = inventory ?? []
   const { data: usage, error: usageError } = useImageUsageQuery()
-  const { byImage, byId, truncated } = useBoxesByImageQuery()
+  const references = useBoxesByImageQuery()
+  const { byImage, byId, truncated } = references
   const boxCountHint = truncated ? `Counted over the first ${byId.size} boxes` : undefined
   const deleteImage = useDeleteImageMutation()
 
@@ -118,19 +119,12 @@ export function ImageCatalog() {
       await deleteImage.mutateAsync({ idOrRef: key, organizationId: selectedOrganization?.id })
       toast.success(`Removed ${image.name}`, { description: 'Starting a box from it again adds it back.' })
     } catch (error) {
-      // A 409 lists the boxes that still reference the image, by id. Those
-      // are the useful part, as boxes the reader can open rather than ids.
-      const holders =
-        error instanceof BoxliteError && /cannot be removed/.test(error.message)
-          ? conflictBoxIds(error.message).map((id) => byId.get(id) ?? null)
-          : []
+      const holders = error instanceof BoxliteError ? conflictBoxIds(error.message) : []
       if (holders.length > 0) {
-        const known = holders.filter((box): box is Box => box !== null)
         toast.error(`${image.name} is still referenced`, {
           description: (
             <span>
-              Destroy {known.length > 0 ? <BoxLinks boxes={known} /> : `${holders.length} box(es)`} first. Stopped boxes
-              count too.
+              Referenced by <BoxLinks ids={holders} byId={byId} />. Stopped Boxes count too.
             </span>
           ),
         })
@@ -186,6 +180,17 @@ export function ImageCatalog() {
       </div>
 
       <div className="resource-content scroll-edge mt-[14px]">
+        {references.isError && images.length > 0 && (
+          <ResourceErrorNotice
+            title={
+              references.data
+                ? 'Could not refresh Box counts. Showing previously loaded data.'
+                : 'Could not load Box counts.'
+            }
+            retrying={references.isFetching}
+            onRetry={() => void references.refetch()}
+          />
+        )}
         {imagesError && inventory !== undefined && (
           <ResourceErrorNotice
             title="Could not refresh images. Showing previously loaded data."
@@ -241,7 +246,7 @@ export function ImageCatalog() {
                 title={boxCountHint}
                 className="font-mono text-meta tabular-nums text-muted-foreground"
               >
-                {boxes.length > 0 ? boxes.length : '—'}
+                {references.isPending ? '…' : boxes.length > 0 ? boxes.length : '—'}
               </span>
               <span data-field="Last started" className="font-mono text-meta text-muted-foreground">
                 {timeAgo(image.lastUsedAt)}
@@ -318,8 +323,8 @@ export function ImageCatalog() {
               <div className="space-y-2 font-sans text-meta">
                 <p>This frees one of your {usage?.limit ?? ''} image slots. Nothing is deleted from any box.</p>
                 <p>
-                  It is refused while any box, running or stopped, still references the image. Starting a box from it
-                  later pulls it again and adds it back.
+                  Removal is blocked while a running or stopped Box or a checkpoint references the image. Starting a Box
+                  from it later pulls it again and adds it back.
                 </p>
               </div>
             </AlertDialogDescription>

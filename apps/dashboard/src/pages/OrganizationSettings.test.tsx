@@ -39,7 +39,7 @@ const mocks = vi.hoisted(() => ({
     },
   },
   config: { billingApiUrl: '', webhooksEnabled: true as boolean | undefined },
-  organizations: { refreshOrganizations: async () => undefined },
+  organizations: { refreshOrganizations: vi.fn(async () => undefined) },
   selection: {
     selectedOrganization: { id: 'org-1', name: 'Acme' },
     organizationMembers: [{ userId: 'user-1', email: 'owner@example.com', role: 'owner', isDefaultForUser: true }],
@@ -599,6 +599,18 @@ describe('Organization settings', () => {
     expect(screen.getByText('Personal Project')).toBeTruthy()
     expect(screen.getByRole('textbox', { name: 'Organization name' })).toHaveProperty('value', 'Personal Project')
     expect(screen.getByRole('button', { name: 'Save' })).toHaveProperty('disabled', true)
+  })
+
+  it('retries only the read when a confirmed rename cannot refresh', async () => {
+    mocks.organizations.refreshOrganizations.mockRejectedValueOnce(new Error('unavailable'))
+    await renderPage()
+    const name = screen.getByRole('textbox', { name: 'Organization name' })
+    act(() => fireEvent.change(name, { target: { value: 'New organization' } }))
+    await act(async () => screen.getByRole('button', { name: 'Save' }).click())
+    expect(screen.getByRole('button', { name: 'Save' })).toHaveProperty('disabled', true)
+    await act(async () => screen.getByRole('button', { name: 'Retry' }).click())
+    expect(mocks.organizations.refreshOrganizations).toHaveBeenCalledTimes(2)
+    expect(mocks.api.axiosInstance.patch).toHaveBeenCalledOnce()
   })
 
   it('shows a pending rename and disables editing until the request finishes', async () => {

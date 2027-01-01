@@ -1,8 +1,8 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 
 import { TabIcon, type TabIconName } from '@/components/ui/TabIcon'
-import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { useState } from 'react'
+import { SEGMENTED_LIST, SEGMENTED_TRIGGER } from '@/components/ui/tabs'
+import { useId, useState } from 'react'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { OrganizationRolePermissionsEnum } from '@boxlite-ai/api-client'
 import { useCreateBoxMutation } from '@/hooks/mutations/useCreateBoxMutation'
@@ -40,6 +40,8 @@ export function ConsoleTemplatePicker() {
   const [search, setSearch] = useState('')
   const [category, setCategory] = useState('All')
   const [name, setName] = useState(() => params.get('boxName') ?? 'first-box')
+  const nameValid = /^[a-z0-9][a-z0-9-]{0,39}$/.test(name)
+  const nameHint = useId()
   const selected = boxTemplateFor(activeId)
   const envVars = selected?.requiredEnv ? { [selected.requiredEnv.key]: credential } : undefined
   const image = selected?.image ?? ''
@@ -58,7 +60,7 @@ export function ConsoleTemplatePicker() {
     location.assign(`${RoutePath.QUICKSTART}?${search.toString()}`)
   }
   const deploy = async () => {
-    if (!canCreate) return
+    if (!canCreate || !nameValid || busy) return
     try {
       const box = await createBox.mutateAsync({
         name,
@@ -92,18 +94,22 @@ export function ConsoleTemplatePicker() {
         <div
           role="group"
           aria-label="Template category"
-          className="my-4 flex flex-wrap items-center gap-x-4 gap-y-2 text-meta text-muted-foreground"
+          className={cn(SEGMENTED_LIST, 'my-4 flex h-auto max-w-full flex-wrap gap-1')}
         >
-          <Tabs value={category} onValueChange={setCategory} className="min-w-0 max-w-full">
-            <TabsList variant="segmented" aria-label="Environment category" className="h-auto flex-wrap gap-1">
-              {TEMPLATE_CATEGORIES.map((item) => (
-                <TabsTrigger key={item} value={item} data-replay-label={item} className="ml-0 h-9 px-3">
-                  <TabIcon name={CATEGORY_ICONS[item]} />
-                  {item}
-                </TabsTrigger>
-              ))}
-            </TabsList>
-          </Tabs>
+          {TEMPLATE_CATEGORIES.map((item) => (
+            <button
+              key={item}
+              type="button"
+              aria-pressed={category === item}
+              data-state={category === item ? 'active' : 'inactive'}
+              data-replay-label={item}
+              className={cn(SEGMENTED_TRIGGER, 'ml-0 h-9 px-3')}
+              onClick={() => setCategory(item)}
+            >
+              <TabIcon name={CATEGORY_ICONS[item]} />
+              {item}
+            </button>
+          ))}
         </div>
         <a
           href={BOXLITE_CUSTOM_IMAGE_DOCS_URL}
@@ -119,7 +125,6 @@ export function ConsoleTemplatePicker() {
               <button
                 key={item.id}
                 type="button"
-                aria-label={`Select ${item.name}`}
                 aria-pressed={activeId === item.id}
                 data-console-action="quickstart_template_selected"
                 data-console-selection={item.id}
@@ -137,11 +142,16 @@ export function ConsoleTemplatePicker() {
                 )}
               >
                 <div className="flex items-center gap-2.5">
+                  <span className="sr-only">Select </span>
                   <TemplateIcon id={item.id} />
                   <span className="font-display text-meta font-semibold" data-replay-label={item.name}>
                     {item.name}
                   </span>
-                  {activeId === item.id && <span className="ml-auto text-meta text-brand">✓</span>}
+                  {activeId === item.id && (
+                    <span aria-hidden="true" className="ml-auto text-meta text-brand">
+                      ✓
+                    </span>
+                  )}
                 </div>
                 <p className="mt-2 font-display text-meta leading-relaxed text-muted-foreground">{item.description}</p>
               </button>
@@ -169,12 +179,19 @@ export function ConsoleTemplatePicker() {
           Box name
           <input
             aria-label="Box name"
+            aria-invalid={!nameValid}
+            aria-describedby={nameValid ? undefined : nameHint}
             value={name}
             onChange={(event) => setName(event.target.value)}
             maxLength={40}
             className="w-full rounded-none border border-border/60 bg-transparent p-2.5 font-mono text-foreground outline-none focus:border-brand disabled:border-transparent disabled:bg-transparent disabled:p-0"
           />
         </label>
+        {!nameValid && (
+          <p id={nameHint} className="mt-2 text-meta text-destructive-foreground">
+            Use 1–40 lowercase letters, digits or hyphens. Start with a letter or digit.
+          </p>
+        )}
         <p className="mt-4 font-mono text-meta text-muted-foreground">
           {selected?.cpu ?? 1} vCPU · {selected?.memoryGiB ?? 1} GiB · {selected?.diskGiB ?? 10} GiB disk · Cloud
         </p>
@@ -191,7 +208,7 @@ export function ConsoleTemplatePicker() {
           <AsciiButton
             variant="primary"
             className="w-full justify-center py-2.5"
-            disabled={!canCreate || busy || !validTemplateImage(image) || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(name)}
+            disabled={!canCreate || busy || !validTemplateImage(image) || !nameValid}
             data-console-action="quickstart_template_create_click"
             data-replay-label="Create Box"
             onClick={() => void deploy()}

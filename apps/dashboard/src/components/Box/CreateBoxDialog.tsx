@@ -30,7 +30,6 @@ import { useImagesQuery } from '@/hooks/queries/useImagesQuery'
 import { useVolumesQuery } from '@/hooks/queries/useVolumesQuery'
 import { VolumeState } from '@boxlite-ai/api-client'
 import { cn } from '@/lib/utils'
-import type { Box } from '@boxlite-ai/api-client'
 import { Check, ChevronDown, X } from '@/components/ui/icon'
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { generatePath, useNavigate } from 'react-router-dom'
@@ -303,10 +302,7 @@ const STOP_OPTIONS = [
   { seconds: 14400, label: '4 hours' },
 ] as const
 
-// No "immediately" (0) option: with a stop threshold set, `validateLifecyclePolicy`
-// requires auto_delete strictly greater than auto_stop, so a 0 delay would
-// equal the stop threshold and be rejected — a delay has to be positive to
-// mean anything. `0` here means "never delete" instead (see `autoDelete` below).
+// The API uses zero to disable automatic deletion.
 const DELETE_DELAY_OPTIONS = [
   { seconds: 0, label: 'Never' },
   { seconds: 3600, label: '1 hour' },
@@ -556,7 +552,7 @@ export const CreateBoxDialog = ({
   open?: boolean
   onOpenChange?: (open: boolean) => void
   onCloseAutoFocus?: () => void
-  onCreated?: (box: Box) => void
+  onCreated?: () => void
   /**
    * Volume id to pre-mount at /data. The API takes a name too and resolves
    * either to the canonical id, but a name is only unique within one
@@ -737,13 +733,8 @@ export const CreateBoxDialog = ({
 
   const nameValid = !name || NAME_REGEX.test(name)
 
-  // The two values the API takes, derived from the policy the user edits. The
-  // delete is a delay *after* the stop, so it is always strictly later than the
-  // stop threshold and `validateLifecyclePolicy` can never fail on their
-  // relationship — it stays only as a backstop.
-  const autoStopIntervalSeconds = stopSeconds
-  const autoDelete = deleteDelaySeconds > 0 ? stopSeconds + deleteDelaySeconds : 0
-  const lifecycleError = validateLifecyclePolicy({ autoStopIntervalSeconds, autoDelete })
+  const lifecycle = { autoStopIntervalSeconds: stopSeconds, autoDelete: deleteDelaySeconds }
+  const lifecycleError = validateLifecyclePolicy(lifecycle)
   const mountError = validateMounts(mounts)
 
   // Unlike Lifecycle's direct selects, a Size preset can collide with an org ceiling
@@ -810,13 +801,12 @@ export const CreateBoxDialog = ({
         image: imageRef.trim() || undefined,
         network: { mode: 'enabled' },
         resources: { cpu, memory, disk },
-        autoStopIntervalSeconds,
-        autoDelete,
+        ...lifecycle,
         autoResume,
         volumes: mounts.length ? mounts : undefined,
         secretNames: secrets.items.map((item) => item.name),
       })
-      onCreated?.(box)
+      onCreated?.()
       toast.success('Box created')
       setOpen(false)
       const boxId = getBoxRouteId(box)
@@ -1147,8 +1137,6 @@ export const CreateBoxDialog = ({
                 box.
               </PanelNote>
 
-              {/* Expressed relative to the stop it follows, not as its own
-                  absolute threshold — see the `autoDelete` derivation above. */}
               <SelectField
                 label="Delete after stopping"
                 value={deleteDelaySeconds}

@@ -32,6 +32,7 @@ const state = vi.hoisted(() => ({
   byImage: new Map<string, unknown[]>(),
   byId: new Map<string, unknown>(),
   truncated: false,
+  referencesFailed: false,
   newBoxImage: undefined as string | undefined,
   newBoxOpen: false,
 }))
@@ -41,6 +42,7 @@ const mocks = vi.hoisted(() => ({
   navigate: vi.fn(),
   toastError: vi.fn(),
   toastSuccess: vi.fn(),
+  retryBoxes: vi.fn(),
 }))
 
 vi.mock('@/hooks/queries/useImagesQuery', () => ({
@@ -48,7 +50,13 @@ vi.mock('@/hooks/queries/useImagesQuery', () => ({
   useImageUsageQuery: () => ({ data: state.usage, error: state.usageError }),
 }))
 vi.mock('@/hooks/queries/useBoxesByImageQuery', () => ({
-  useBoxesByImageQuery: () => ({ byImage: state.byImage, byId: state.byId, truncated: state.truncated }),
+  useBoxesByImageQuery: () => ({
+    byImage: state.byImage,
+    byId: state.byId,
+    truncated: state.truncated,
+    isError: state.referencesFailed,
+    refetch: mocks.retryBoxes,
+  }),
 }))
 vi.mock('@/hooks/mutations/useDeleteImageMutation', () => ({
   useDeleteImageMutation: () => ({ mutateAsync: mocks.deleteImage, isPending: state.deleteInFlight }),
@@ -112,6 +120,7 @@ beforeEach(() => {
   state.byImage = new Map()
   state.byId = new Map()
   state.truncated = false
+  state.referencesFailed = false
   state.newBoxImage = undefined
   state.newBoxOpen = false
   vi.resetAllMocks()
@@ -290,6 +299,15 @@ describe('the image list', () => {
     )
     expect(document.body.textContent).not.toContain('Images are unavailable')
   })
+
+  it('retains the catalog and retries a failed Box count independently', async () => {
+    state.referencesFailed = true
+    await renderCatalog()
+    expect(document.body.textContent).toContain(ORG_IMAGE.name)
+    expect(screen.getByRole('alert').textContent).toContain('Could not load Box counts')
+    await act(async () => screen.getByRole('button', { name: 'Retry' }).click())
+    expect(mocks.retryBoxes).toHaveBeenCalledOnce()
+  })
   it('retains the successful empty catalog when a later refresh fails', async () => {
     state.images = []
     state.imagesError = new BoxliteError('refresh failed')
@@ -392,6 +410,27 @@ describe('removing an image', () => {
     expect(host.textContent).not.toContain('box-1')
     act(() => descriptionRoot.unmount())
     expect(mocks.toastSuccess).not.toHaveBeenCalled()
+  })
+
+  it('identifies the blocking checkpoint without directing the user to destroy Boxes', async () => {
+    mocks.deleteImage.mockRejectedValue(
+      new BoxliteError("Image 'quay.io/acme/app' cannot be removed while checkpoint(s) can still boot from it: cp-1", {
+        statusCode: 409,
+      }),
+    )
+    await renderCatalog()
+    await act(async () => buttonWithTitle('Remove quay.io/acme/app')?.click())
+    await act(async () => confirmButton()?.click())
+    const [, options] = mocks.toastError.mock.calls[0]
+    const host = document.createElement('div')
+    const descriptionRoot = createRoot(host)
+    await act(async () =>
+      descriptionRoot.render(<MemoryRouter>{(options as { description: React.ReactNode }).description}</MemoryRouter>),
+    )
+    const message = host.textContent
+    act(() => descriptionRoot.unmount())
+    expect(message).toMatch(/checkpoint.*cp-1/i)
+    expect(message).not.toContain('Destroy')
   })
 
   it('reports any other failure with the API’s reason', async () => {

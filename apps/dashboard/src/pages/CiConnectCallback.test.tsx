@@ -99,6 +99,7 @@ it('keeps an exit available while GitHub completion is pending', async () => {
         </MemoryRouter>,
       ),
     )
+    expect(document.title).toBe('Connect GitHub · BoxLite')
     expect(host.querySelector('a[href="/dashboard/ci/connects"]')?.textContent).toBe('Back to GitHub connections')
   } finally {
     await act(async () => finish({ status: 'cancelled' }))

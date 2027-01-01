@@ -29,7 +29,7 @@ import { useConfirm } from '../confirm'
 import { useAppAction } from '../useAppAction'
 import {
   CopyIconButton,
-  copyText,
+  copyWithNotice,
   downloadCsv,
   EmptyNote,
   GridHeader,
@@ -164,10 +164,7 @@ function Connection({ app, db }: { app: AppDetail; db: AppDatabaseDetail }) {
           </span>
           <span className="ml-auto">
             <ToolButton
-              onClick={() => {
-                copyText(localDevPrompt(app))
-                toast.success('Instructions copied. Paste them to your agent.')
-              }}
+              onClick={() => void copyWithNotice(localDevPrompt(app), 'Instructions copied. Paste them to your agent.')}
             >
               Copy instructions for your agent
             </ToolButton>
@@ -670,18 +667,15 @@ function TableSheet({
   const to = Math.min(total, (page + 1) * PAGE)
   return (
     <Sheet open onOpenChange={(open) => !open && onClose()}>
-      <SheetContent
-        onOpenAutoFocus={(e) => e.preventDefault()}
-        className="w-[760px] max-w-[90vw] gap-4 p-6 font-sans sm:max-w-[760px]"
-      >
+      <SheetContent className="w-full max-w-[760px] overflow-y-auto font-sans">
         <SheetHeader>
-          <SheetTitle className="font-display text-section font-semibold">
+          <SheetTitle className="pr-7 font-display text-section font-semibold [overflow-wrap:anywhere]">
             {table.schema}.{table.name}
           </SheetTitle>
         </SheetHeader>
         <div className="mt-2 flex flex-wrap items-center gap-2 text-body text-muted-foreground">
           <SearchField value={filter} onChange={setFilter} placeholder={`Search ${table.name}…`} />
-          <span className="ml-auto flex gap-1">
+          <span className="ml-auto flex flex-wrap gap-1">
             <ToolButton
               onClick={() => {
                 onClose()
@@ -699,7 +693,7 @@ function TableSheet({
             </AppDownload>
           </span>
         </div>
-        <div className="flex items-center gap-2 text-meta text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-2 text-meta text-muted-foreground">
           <span>
             {!data
               ? ''
@@ -725,7 +719,15 @@ function TableSheet({
             <Spinner className="size-4" /> Loading rows…
           </div>
         ) : (
-          <div className={cn('overflow-auto transition-opacity', isFetching && 'opacity-50')}>
+          <div
+            tabIndex={0}
+            role="region"
+            aria-label={`Rows of ${table.schema}.${table.name}`}
+            className={cn(
+              'overflow-x-auto transition-opacity focus-visible:ring-2 focus-visible:ring-ring',
+              isFetching && 'opacity-50',
+            )}
+          >
             <table className="w-full text-left text-body">
               <thead>
                 <tr className="border-b border-border text-meta text-muted-foreground">

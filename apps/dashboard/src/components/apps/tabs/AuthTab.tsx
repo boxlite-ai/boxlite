@@ -22,7 +22,16 @@ import { toast } from 'sonner'
 import { EmailSenderDialog } from '../EmailSenderDialog'
 import { OAuthClientDialog } from '../OAuthClientDialog'
 import { ProviderLogo } from '../ProviderLogo'
-import { copyText, DIALOG_FRAME, EmptyNote, GridHeader, GridRow, HoverActions, MoreButton, SearchField } from '../spec'
+import {
+  copyWithNotice,
+  DIALOG_FRAME,
+  EmptyNote,
+  GridHeader,
+  GridRow,
+  HoverActions,
+  MoreButton,
+  SearchField,
+} from '../spec'
 import { Screen, ToolButton, Workbench } from '../SubNav'
 import { Tag } from '../viz'
 
@@ -266,10 +275,7 @@ function MethodMenu({
           <DropdownMenuItem
             key={item.label}
             className="cursor-pointer"
-            onClick={() => {
-              copyText(item.text)
-              toast.success(item.done)
-            }}
+            onClick={() => void copyWithNotice(item.text, item.done)}
           >
             {item.label}
           </DropdownMenuItem>

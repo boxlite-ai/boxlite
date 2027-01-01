@@ -20,7 +20,7 @@ import { useRemovePaymentMethodMutation } from '@/hooks/mutations/useRemovePayme
 import { useSetDefaultPaymentMethodMutation } from '@/hooks/mutations/useSetDefaultPaymentMethodMutation'
 import { useSetAutomaticTopUpMutation } from '@/hooks/mutations/useSetAutomaticTopUpMutation'
 import { useTopUpWalletMutation } from '@/hooks/mutations/useTopUpWalletMutation'
-import { useConnectCard } from '@/hooks/useConnectCard'
+import { openCheckout, useConnectCard } from '@/hooks/useConnectCard'
 import {
   useOwnerBillingPortalUrlQuery,
   useOwnerInvoicesQuery,
@@ -34,7 +34,7 @@ import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { cn, formatAmount } from '@/lib/utils'
 import { ArrowUpRight, ChevronDown } from '@/components/ui/icon'
 import { OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { NumericFormat } from 'react-number-format'
 import { useAuth } from 'react-oidc-context'
 import { toast } from 'sonner'
@@ -44,6 +44,16 @@ import { WalletCouponClaim } from './WalletCouponClaim'
 
 /** Commerce rejects anything smaller, so the form says so before the round trip. */
 export const MIN_TOP_UP_DOLLARS = 10
+const MAX_TOP_UP_DOLLARS = 1_000_000
+
+function autoReloadError({ thresholdAmount, targetAmount }: AutomaticTopUp): string | null {
+  if (thresholdAmount === 0 && targetAmount === 0) return null
+  if (thresholdAmount < 0 || targetAmount < 0) return 'Amounts cannot be negative.'
+  if (thresholdAmount > MAX_TOP_UP_DOLLARS || targetAmount > MAX_TOP_UP_DOLLARS) return 'Maximum amount is $1,000,000.'
+  if (Math.round(targetAmount * 100) - Math.round(thresholdAmount * 100) < MIN_TOP_UP_DOLLARS * 100)
+    return 'Reload to at least $10 above the threshold.'
+  return null
+}
 
 /**
  * What an unconfigured auto-reload starts at, so switching it on is one click
@@ -65,6 +75,7 @@ export function topUpGate(amountDollars: number | undefined): { enabled: boolean
   if (amountDollars < MIN_TOP_UP_DOLLARS) {
     return { enabled: false, reason: `Minimum top-up is $${MIN_TOP_UP_DOLLARS}.` }
   }
+  if (amountDollars > MAX_TOP_UP_DOLLARS) return { enabled: false, reason: 'Maximum top-up is $1,000,000.' }
   return { enabled: true, reason: null }
 }
 
@@ -79,7 +90,10 @@ const LIST_PRICE_BASIS_POINTS = 10_000
  * 19%. `null` means nothing to show: no discount, one under 1%, or a value
  * outside (0, 1).
  */
-export function topUpDiscountPercent(wallet: Pick<OrganizationWallet, 'usageChargeMultiplier'>): string | null {
+export function topUpDiscountPercent(
+  wallet: Pick<OrganizationWallet, 'usageChargeMultiplier'>,
+  creditCents = LIST_PRICE_BASIS_POINTS,
+): string | null {
   const match = /^(\d+)(?:\.(\d{1,4}))?$/.exec(wallet.usageChargeMultiplier ?? '')
   if (!match) {
     return null
@@ -88,7 +102,9 @@ export function topUpDiscountPercent(wallet: Pick<OrganizationWallet, 'usageChar
   if (paysBasisPoints < 1 || paysBasisPoints >= LIST_PRICE_BASIS_POINTS) {
     return null
   }
-  const offPercent = Math.floor((LIST_PRICE_BASIS_POINTS - paysBasisPoints) / 100)
+  // Stripe charges at least 50 cents. Round the charge up before computing the effective discount.
+  const chargedCents = Math.max(50, Math.ceil((creditCents * paysBasisPoints) / LIST_PRICE_BASIS_POINTS))
+  const offPercent = Math.floor(((creditCents - chargedCents) * 100) / creditCents)
   return offPercent > 0 ? `${offPercent}%` : null
 }
 
@@ -276,7 +292,7 @@ export function WalletSection({
   } = useSelectedOrganization()
   const { organizations } = useOrganizations()
   const { user } = useAuth()
-  const [automaticTopUp, setAutomaticTopUp] = useState<AutomaticTopUp | undefined>(undefined)
+  const [automaticTopUp, setAutomaticTopUp] = useState<AutomaticTopUp>(DEFAULT_AUTO_RELOAD)
   const [couponCode, setCouponCode] = useState('')
   const [redeemCouponError, setRedeemCouponError] = useState<string | null>(null)
   const [redeemCouponSuccess, setRedeemCouponSuccess] = useState<string | null>(null)
@@ -310,8 +326,15 @@ export function WalletSection({
     setAutomaticTopUp(wallet.automaticTopUp ?? DEFAULT_AUTO_RELOAD)
   }, [wallet])
 
+  const reloadError = autoReloadError(automaticTopUp)
+  const saveAutomaticTopUpDisabled =
+    Boolean(reloadError) ||
+    setAutomaticTopUpMutation.isPending ||
+    (automaticTopUp.thresholdAmount === (wallet?.automaticTopUp?.thresholdAmount ?? 0) &&
+      automaticTopUp.targetAmount === (wallet?.automaticTopUp?.targetAmount ?? 0))
+
   const handleSetAutomaticTopUp = useCallback(async () => {
-    if (!selectedOrganization) {
+    if (!selectedOrganization || !wallet?.creditCardConnected || saveAutomaticTopUpDisabled) {
       return
     }
 
@@ -326,7 +349,13 @@ export function WalletSection({
         description: String(error),
       })
     }
-  }, [selectedOrganization, automaticTopUp, setAutomaticTopUpMutation])
+  }, [
+    selectedOrganization,
+    automaticTopUp,
+    setAutomaticTopUpMutation,
+    saveAutomaticTopUpDisabled,
+    wallet?.creditCardConnected,
+  ])
 
   const handleSetDefaultPaymentMethod = useCallback(
     async (paymentMethodId: string) => {
@@ -384,42 +413,10 @@ export function WalletSection({
     }
   }, [selectedOrganization, couponCode, redeemCouponMutation])
 
-  const saveAutomaticTopUpDisabled = useMemo(() => {
-    if (setAutomaticTopUpMutation.isPending) {
-      return true
-    }
-
-    if (automaticTopUp?.thresholdAmount !== wallet?.automaticTopUp?.thresholdAmount) {
-      if (!wallet?.automaticTopUp) {
-        if ((automaticTopUp?.thresholdAmount || 0) !== 0) {
-          return false
-        }
-      } else {
-        return false
-      }
-    }
-
-    if (automaticTopUp?.targetAmount !== wallet?.automaticTopUp?.targetAmount) {
-      if (!wallet?.automaticTopUp) {
-        if ((automaticTopUp?.targetAmount || 0) !== 0) {
-          return false
-        }
-      } else {
-        return false
-      }
-    }
-
-    return true
-  }, [setAutomaticTopUpMutation.isPending, wallet, automaticTopUp])
-
+  const amount = selectedPreset ?? oneTimeTopUpAmount
+  const topUp = topUpGate(amount)
   const handleTopUpWallet = useCallback(async () => {
-    if (!selectedOrganization) {
-      return
-    }
-    const amount = selectedPreset ?? oneTimeTopUpAmount
-    if (!amount) {
-      return
-    }
+    if (!selectedOrganization || !amount || !topUp.enabled || !wallet || topUpWalletMutation.isPending) return
 
     const newWindow = window.open('', '_blank')
     try {
@@ -427,20 +424,18 @@ export function WalletSection({
         organizationId: selectedOrganization.id,
         amountCents: Math.round(amount * 100),
       })
-      if (newWindow) {
-        newWindow.location.href = result.url
-      }
+      openCheckout(newWindow, result.url)
     } catch (error) {
       newWindow?.close()
       toast.error('Failed to initiate top-up', {
         description: String(error),
       })
     }
-  }, [selectedOrganization, selectedPreset, oneTimeTopUpAmount, topUpWalletMutation])
+  }, [selectedOrganization, amount, topUp.enabled, wallet, topUpWalletMutation])
 
   const cardConnected = Boolean(wallet?.creditCardConnected)
-  const topUp = topUpGate(selectedPreset ?? oneTimeTopUpAmount)
-  const topUpDiscount = wallet ? topUpDiscountPercent(wallet) : null
+  const topUpDiscount =
+    wallet && amount && topUp.enabled ? topUpDiscountPercent(wallet, Math.round(amount * 100)) : null
   // Read the indicator off the saved wallet, not the form: the form is
   // pre-filled with defaults, which would otherwise read as already on.
   const autoReloadActive =
@@ -636,20 +631,12 @@ export function WalletSection({
                             inputMode="decimal"
                             thousandSeparator
                             decimalScale={2}
-                            value={automaticTopUp?.thresholdAmount ?? ''}
-                            onValueChange={({ floatValue }) => {
-                              const value = floatValue ?? 0
-
-                              let targetAmount = automaticTopUp?.targetAmount ?? 0
-                              if (value > targetAmount - 10) {
-                                targetAmount = value + 10
-                              }
-
-                              setAutomaticTopUp({
-                                thresholdAmount: value,
-                                targetAmount,
-                              })
-                            }}
+                            aria-invalid={!!reloadError}
+                            aria-describedby={reloadError ? 'reload-error' : undefined}
+                            value={automaticTopUp.thresholdAmount}
+                            onValueChange={({ floatValue }) =>
+                              setAutomaticTopUp((prev) => ({ ...prev, thresholdAmount: floatValue ?? 0 }))
+                            }
                             className="w-[72px] bg-transparent pl-1 text-right tabular-nums text-foreground outline-none"
                           />
                         </span>
@@ -665,25 +652,12 @@ export function WalletSection({
                             inputMode="decimal"
                             thousandSeparator
                             decimalScale={2}
-                            value={automaticTopUp?.targetAmount ?? ''}
-                            onValueChange={({ floatValue }) => {
-                              const thresholdAmount = automaticTopUp?.thresholdAmount ?? 0
-                              setAutomaticTopUp({
-                                thresholdAmount,
-                                targetAmount: floatValue ?? 0,
-                              })
-                            }}
-                            onBlur={() => {
-                              const thresholdAmount = automaticTopUp?.thresholdAmount ?? 0
-                              const currentTarget = automaticTopUp?.targetAmount ?? 0
-
-                              if (currentTarget < thresholdAmount) {
-                                setAutomaticTopUp({
-                                  thresholdAmount,
-                                  targetAmount: thresholdAmount,
-                                })
-                              }
-                            }}
+                            aria-invalid={!!reloadError}
+                            aria-describedby={reloadError ? 'reload-error' : undefined}
+                            value={automaticTopUp.targetAmount}
+                            onValueChange={({ floatValue }) =>
+                              setAutomaticTopUp((prev) => ({ ...prev, targetAmount: floatValue ?? 0 }))
+                            }
                             className="w-[72px] bg-transparent pl-1 text-right tabular-nums text-foreground outline-none"
                           />
                         </span>
@@ -697,11 +671,18 @@ export function WalletSection({
                     >
                       {setAutomaticTopUpMutation.isPending && <Spinner />} Save
                     </AsciiButton>
+                    {reloadError && (
+                      <p id="reload-error" className="w-full text-meta text-warning-foreground" role="alert">
+                        {reloadError}
+                      </p>
+                    )}
                   </div>
                 )}
                 {autoReloadOpen &&
                   (cardConnected ? (
-                    <PanelNote>Target must be at least $10 above the threshold · set both to 0 to disable</PanelNote>
+                    <PanelNote>
+                      {!reloadError && 'Target must be at least $10 above the threshold · '}Set both to 0 to disable
+                    </PanelNote>
                   ) : (
                     <p className="mt-3 text-meta text-warning-foreground">
                       Add a payment method to enable auto-reload and low-balance warnings.

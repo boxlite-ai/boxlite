@@ -8,21 +8,15 @@ import { useAppEnvironments } from '@/hooks/queries/useAppsQuery'
 import { useAppsScope } from '@/lib/apps/client'
 import { appStatusOf, relTime, STATUS } from '@/lib/apps/format'
 import type { AppDetail, AppProblem, AppRelease, AppTab } from '@/lib/apps/types'
-import { toast } from 'sonner'
 import { AgentHandoffPanel } from '../AgentHandoffPanel'
 import { LiveCard } from '../OverviewHero'
-import { copyText, Disclosure, FlatButton, PromptBlock, StatusBadge } from '../spec'
+import { copyWithNotice, Disclosure, FlatButton, PromptBlock, StatusBadge } from '../spec'
 import { TrafficPanel } from '../TrafficPanel'
 
 // Overview answers three things, in this order: does anything need you, what
 // is live right now (OverviewHero.tsx), and how it is doing. Process ids and exit codes live inside each
 // service row. One primary action per state: open the app when healthy, copy
 // the fix when broken, hand the app to the agent when nothing is deployed.
-
-function copyWithNotice(text: string, notice: string) {
-  copyText(text)
-  toast.success(notice)
-}
 
 /** Something real is broken: say what once, with the classified cause, and put the repair first. */
 function FailurePanel({

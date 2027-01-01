@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { usePageTitle } from '@/hooks/usePageTitle'
 import { AsciiButton } from '@/components/ascii'
 import { LoadingStatus } from '@/components/LoadingStatus'
 import { RoutePath } from '@/enums/RoutePath'
@@ -14,6 +15,7 @@ import { useState, useEffect, useRef } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 
 export default function EmailVerify() {
+  usePageTitle('Verify email')
   const { organizationId, email, token } = useParams<{
     organizationId: string
     email: string

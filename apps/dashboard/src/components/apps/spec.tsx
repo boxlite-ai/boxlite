@@ -8,9 +8,12 @@ import { Button } from '@/components/ui/button'
 import { ResourceFilter, ResourceSectionHeading } from '@/components/ResourceLayout'
 import { Spinner } from '@/components/ui/spinner'
 import { BOXLITE_APPLET_AGENT_GUIDE_URL } from '@/constants/ExternalLinks'
+import { useCopyToClipboard } from '@/hooks/useCopyToClipboard'
+import { copyToClipboard } from '@/lib/copy-text'
 import { cn } from '@/lib/utils'
 import { useAppsScope } from '@/lib/apps/client'
 import { forwardRef, useState, type ComponentPropsWithoutRef, type ReactNode } from 'react'
+import { toast } from 'sonner'
 
 export { Panel } from '@/components/ascii'
 
@@ -99,13 +102,9 @@ export function SpecRow({ label, children, title }: { label: string; children: R
   )
 }
 
-export function copyText(text: string): boolean {
-  try {
-    void navigator.clipboard?.writeText(text)
-    return true
-  } catch {
-    return false
-  }
+export async function copyWithNotice(text: string, notice: string, description?: string) {
+  if (await copyToClipboard(text)) toast.success(notice, { description })
+  else toast.error('Could not copy to clipboard')
 }
 
 export function CopyIconButton({
@@ -117,7 +116,7 @@ export function CopyIconButton({
   title?: string
   className?: string
 }) {
-  const [copied, setCopied] = useState(false)
+  const [copied, copy] = useCopyToClipboard({ timeout: 1300 })
   return (
     <button
       type="button"
@@ -125,13 +124,11 @@ export function CopyIconButton({
       aria-label={title}
       onClick={(e) => {
         e.stopPropagation()
-        copyText(text)
-        setCopied(true)
-        setTimeout(() => setCopied(false), 1300)
+        void copy(text)
       }}
       className={cn('app-icon-action', className)}
     >
-      {copied ? <Check className="size-[13px] text-success" /> : <Copy className="size-[13px]" />}
+      {copied === text ? <Check className="size-[13px] text-success" /> : <Copy className="size-[13px]" />}
     </button>
   )
 }
@@ -148,7 +145,8 @@ export function PromptBlock({
   compact?: boolean
   forAgent?: boolean
 }) {
-  const [copied, setCopied] = useState(false)
+  const [copiedText, copy] = useCopyToClipboard({ timeout: 1500 })
+  const copied = copiedText === text
   return (
     <div className="min-w-0 rounded-surface border border-border bg-[hsl(var(--code-background))]">
       {label && (
@@ -166,16 +164,7 @@ export function PromptBlock({
           {text}
         </pre>
         <div className="flex shrink-0 flex-wrap items-center gap-2 sm:flex-col sm:items-end">
-          <Button
-            type="button"
-            onClick={() => {
-              copyText(text)
-              setCopied(true)
-              setTimeout(() => setCopied(false), 1500)
-            }}
-            variant="outline"
-            size="sm"
-          >
+          <Button type="button" onClick={() => void copy(text)} variant="outline" size="sm">
             {copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
             {copied ? 'Copied' : forAgent ? 'Copy prompt' : 'Copy'}
           </Button>

@@ -62,6 +62,8 @@ import { usePageTitle } from '@/hooks/usePageTitle'
 // its two-character minimum (`+`, not `*`): a one-character name is
 // indistinguishable from a Windows drive letter to any `-v` parser, so the
 // server rejects it and a `*` here would only turn that into a late 400.
+const NAME_HINT =
+  'Use at least 2 characters. Start with a letter or digit. Dots, underscores and dashes are also allowed.'
 const NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]+$/
 
 // The fixed action width keeps the independent header and row grids aligned on wider screens.
@@ -166,7 +168,7 @@ const Volumes: React.FC = () => {
       return
     }
     if (!nameValid) {
-      toast.error('Only letters, digits, dots, underscores and dashes are allowed in the name.')
+      toast.error(NAME_HINT)
       return
     }
     if (createVolume.isPending || storageCapabilitiesLoading || storageCapabilitiesError || storageUnavailable) return
@@ -410,8 +412,14 @@ const Volumes: React.FC = () => {
                 placeholder="subtitle-models"
                 aria-label="Volume name"
                 aria-invalid={!nameValid}
+                aria-describedby={!nameValid ? 'volume-name-error' : undefined}
                 className="form-field-input font-mono"
               />
+              {!nameValid && (
+                <p id="volume-name-error" className="mt-1 text-meta text-destructive">
+                  {NAME_HINT}
+                </p>
+              )}
               <div className="mt-4">
                 <div className="form-field-label">Volume storage</div>
                 <Select

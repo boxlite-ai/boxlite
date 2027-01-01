@@ -4,14 +4,14 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { getByRole } from '@testing-library/dom'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Box, BoxProgressPhase, BoxState } from '@boxlite-ai/api-client'
 import BoxDetails from './BoxDetails'
-import { copyToClipboard } from '@/lib/copy-text'
 import { toast } from 'sonner'
-vi.mock('@/lib/copy-text', () => ({ copyToClipboard: vi.fn() }))
+const writeText = vi.fn()
 
 const mocks = vi.hoisted(() => ({
   box: undefined as unknown,
@@ -193,6 +193,7 @@ describe('BoxDetails overview', () => {
   })
 
   beforeEach(() => {
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
     mocks.queryError = false
     mocks.metrics.mockReturnValue({})
     mocks.box = makeRunningBox()
@@ -206,6 +207,7 @@ describe('BoxDetails overview', () => {
       root?.unmount()
     })
     root = null
+    vi.unstubAllGlobals()
     document.body.innerHTML = ''
     vi.clearAllMocks()
   })
@@ -301,8 +303,7 @@ describe('BoxDetails overview', () => {
     await renderBoxDetails()
     const lifecycle = document.querySelector('[aria-label="Lifecycle"]')!
     expect(lifecycle?.textContent).toContain('After 15 min idle')
-    expect(lifecycle?.textContent).toContain('After 1 h 15 min idle')
-    expect(lifecycle?.textContent).toContain('Only applies while the Box is stopped.')
+    expect(lifecycle?.textContent).toContain('1 h 15 min after stopping')
     expect(lifecycle?.textContent).toContain('Enabled')
     expect(mocks.mutateAsync).not.toHaveBeenCalled()
   })
@@ -312,7 +313,7 @@ describe('BoxDetails overview', () => {
     [{}, ['Not available', 'Not available', 'Not available']],
     [
       { autoStop: 900, autoDelete: 90, autoResume: false },
-      ['After 15 min idle', 'After 1 min 30 sec idle', 'Disabled'],
+      ['After 15 min idle', '1 min 30 sec after stopping', 'Disabled'],
     ],
     [{ autoStop: -1, autoDelete: null, autoResume: 'false' }, ['Not available', 'Not available', 'Not available']],
   ])('renders lifecycle boundary values %j', async (policy, expected) => {
@@ -334,14 +335,40 @@ describe('BoxDetails overview', () => {
     expect(mocks.boxRefetch).toHaveBeenCalledTimes(1)
   })
 
+  it('identifies the Box in its delete confirmation', async () => {
+    await renderBoxDetails()
+    const trigger = getByRole(document.body, 'button', { name: 'Open box actions' })
+    await act(async () => trigger.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 })))
+    await act(async () => getByRole(document.body, 'menuitem', { name: 'Delete' }).click())
+    expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain('box-one')
+  })
+
+  it.each(['Copy name', 'Copy Box ID'])('keeps feedback for the last click on %s', async (label) => {
+    vi.useFakeTimers()
+    writeText.mockResolvedValue(undefined)
+    try {
+      await renderBoxDetails()
+      const button = getByRole(document.body, 'button', { name: label })
+      await act(async () => button.click())
+      await act(async () => vi.advanceTimersByTime(1000))
+      await act(async () => button.click())
+      await act(async () => vi.advanceTimersByTime(500))
+      expect(button.querySelector('.text-success')).not.toBeNull()
+      await act(async () => vi.advanceTimersByTime(800))
+      expect(button.querySelector('.text-success')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('copies the public Box ID and clears confirmation after the timeout', async () => {
     vi.useFakeTimers()
-    vi.mocked(copyToClipboard).mockResolvedValue(true)
+    writeText.mockResolvedValue(undefined)
     try {
       await renderBoxDetails()
       const button = document.querySelector<HTMLButtonElement>('[aria-label="Copy Box ID"]')!
       await act(async () => button.click())
-      expect(copyToClipboard).toHaveBeenCalledWith('box-1')
+      expect(writeText).toHaveBeenCalledWith('box-1')
       expect(button.querySelector('.text-success')).not.toBeNull()
       await act(async () => vi.advanceTimersByTime(1300))
       expect(button.querySelector('.text-success')).toBeNull()
@@ -351,11 +378,11 @@ describe('BoxDetails overview', () => {
   })
 
   it('reports a clipboard failure without showing copy success', async () => {
-    vi.mocked(copyToClipboard).mockResolvedValue(false)
+    writeText.mockRejectedValueOnce(new Error('denied'))
     await renderBoxDetails()
     const button = document.querySelector<HTMLButtonElement>('[aria-label="Copy Box ID"]')!
     await act(async () => button.click())
-    expect(toast.error).toHaveBeenCalledWith('Could not copy to clipboard')
+    expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('copy to clipboard'))
     expect(button.querySelector('.text-success')).toBeNull()
   })
 

@@ -63,6 +63,7 @@ export interface DateRangePickerProps {
   value?: DateRange
   onChange?: (range: DateRange) => void
   quickRangesEnabled?: boolean
+  allowAllTime?: boolean
   quickRanges?: QuickRangesConfig
   className?: string
   timeSelection?: boolean
@@ -81,6 +82,7 @@ export const DateRangePicker = forwardRef<DateRangePickerRef, DateRangePickerPro
       value,
       onChange,
       quickRangesEnabled = false,
+      allowAllTime = false,
       quickRanges = {},
       className,
       timeSelection = true,
@@ -119,10 +121,13 @@ export const DateRangePicker = forwardRef<DateRangePickerRef, DateRangePickerPro
       [selectedQuickRange, quickRanges, value],
     )
 
-    // Sync internal state when parent value changes
+    // Reopen on the applied range. Closing without Apply discards the draft.
     useEffect(() => {
-      setInternalRange(value || { from: undefined, to: undefined })
-    }, [value])
+      if (!isOpen) return
+      setInternalRange(value ?? { from: undefined })
+      setFromTime(value?.from ? format(value.from, 'HH:mm:ss') : '00:00:00')
+      setToTime(value?.to ? format(value.to, 'HH:mm:ss') : '23:59:59')
+    }, [isOpen, value])
 
     const handleQuickRangeSelect = (range: DateRange, label: string) => {
       setSelectedQuickRange(label)
@@ -131,53 +136,12 @@ export const DateRangePicker = forwardRef<DateRangePickerRef, DateRangePickerPro
       setIsOpen(false)
     }
 
-    const handleCustomRangeChange = (range: DateRange | undefined) => {
-      if (range) {
-        setSelectedQuickRange(null) // Clear quick range when using custom
-        setInternalRange(range) // Update internal state for preview
-        // Removed onChange call - only apply when button is clicked
-      }
-    }
-
-    const handleTimeChange = (time: string, isFrom: boolean) => {
-      if (isFrom) {
-        setFromTime(time)
-      } else {
-        setToTime(time)
-      }
-
-      // Removed immediate application - only apply when button is clicked
-      // Time changes are now stored in state but not sent to parent until Apply is clicked
-    }
-
-    const formatRange = (range: DateRange) => {
-      // If a quick range is selected, show its label
-      if (selectedQuickRange) return selectedQuickRange
-
-      // Check if this is "All time" (no date restriction)
-      if (!range.from && !range.to) return 'Select date range'
-
-      // Helper function to format a date with or without time
-      const formatDate = (date: Date) => {
-        if (timeSelection) {
-          return `${format(date, 'MMM dd, yyyy')}, ${fromTime}`
-        }
-        return format(date, 'MMM dd, yyyy')
-      }
-
-      // Show custom date range with or without time
-      if (range.from && range.to) {
-        if (timeSelection) {
-          // For custom ranges with time, show the actual time that will be applied
-          return `${format(range.from, 'MMM dd, yyyy')}, ${fromTime} - ${format(range.to, 'MMM dd, yyyy')}, ${toTime}`
-        }
-        return `${format(range.from, 'MMM dd, yyyy')} - ${format(range.to, 'MMM dd, yyyy')}`
-      } else if (range.from) {
-        return `${formatDate(range.from)} - ...`
-      }
-
-      return 'Select date range'
-    }
+    const formatDate = (date: Date) => format(date, timeSelection ? 'MMM dd, yyyy, HH:mm:ss' : 'MMM dd, yyyy')
+    const label =
+      selectedQuickRange ??
+      (value?.from
+        ? [formatDate(value.from), value.to && formatDate(value.to)].filter(Boolean).join(' – ')
+        : 'Select date range')
 
     return (
       <Popover open={isOpen} onOpenChange={setIsOpen}>
@@ -186,15 +150,15 @@ export const DateRangePicker = forwardRef<DateRangePickerRef, DateRangePickerPro
             variant="outline"
             className={cn(
               'flex w-full justify-between text-left font-normal hover:bg-background',
-              !internalRange?.from && 'text-muted-foreground',
+              !value?.from && !selectedQuickRange && 'text-muted-foreground',
               className,
               disabled && 'opacity-50 cursor-not-allowed',
             )}
             disabled={disabled}
           >
-            <div className="flex items-center gap-2">
-              <CalendarIcon className="h-4 w-4" />
-              {internalRange?.from ? formatRange(internalRange) : <span>Select date range</span>}
+            <div className="flex min-w-0 items-center gap-2 whitespace-normal">
+              <CalendarIcon aria-hidden="true" className="size-4 shrink-0" />
+              <span>{label}</span>
             </div>
           </Button>
         </PopoverTrigger>
@@ -209,15 +173,17 @@ export const DateRangePicker = forwardRef<DateRangePickerRef, DateRangePickerPro
               <div className="border-b p-2 sm:w-44 sm:border-b-0 sm:border-r">
                 <div className="px-2 py-1 text-body font-medium">Quick ranges</div>
                 <div className="grid max-h-28 grid-cols-2 gap-x-1 gap-y-0.5 overflow-y-auto sm:max-h-[25rem] sm:grid-cols-1 sm:gap-y-1">
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    className="justify-start px-2 font-normal focus-visible:-outline-offset-2"
-                    aria-pressed={selectedQuickRange === 'All time'}
-                    onClick={() => handleQuickRangeSelect({ from: undefined, to: undefined }, 'All time')}
-                  >
-                    All time
-                  </Button>
+                  {allowAllTime && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      className="justify-start px-2 font-normal focus-visible:-outline-offset-2"
+                      aria-pressed={selectedQuickRange === 'All time'}
+                      onClick={() => handleQuickRangeSelect({ from: undefined, to: undefined }, 'All time')}
+                    >
+                      All time
+                    </Button>
+                  )}
                   {createTimeRangesFromConfig(quickRanges || {}).map((timeRange) => (
                     <Button
                       key={timeRange.label}
@@ -241,7 +207,7 @@ export const DateRangePicker = forwardRef<DateRangePickerRef, DateRangePickerPro
                   className="p-0"
                   mode="range"
                   selected={internalRange}
-                  onSelect={handleCustomRangeChange}
+                  onSelect={(range) => setInternalRange(range ?? { from: undefined })}
                   numberOfMonths={1}
                   disabled={{ after: new Date() }}
                 />
@@ -251,21 +217,11 @@ export const DateRangePicker = forwardRef<DateRangePickerRef, DateRangePickerPro
                 <div className="space-y-2">
                   <label className="grid grid-cols-[2.5rem_1fr] items-center gap-2 text-body font-medium">
                     From
-                    <Input
-                      type="time"
-                      value={fromTime}
-                      onChange={(e) => handleTimeChange(e.target.value, true)}
-                      step="1"
-                    />
+                    <Input type="time" value={fromTime} onChange={(e) => setFromTime(e.target.value)} step="1" />
                   </label>
                   <label className="grid grid-cols-[2.5rem_1fr] items-center gap-2 text-body font-medium">
                     To
-                    <Input
-                      type="time"
-                      value={toTime}
-                      onChange={(e) => handleTimeChange(e.target.value, false)}
-                      step="1"
-                    />
+                    <Input type="time" value={toTime} onChange={(e) => setToTime(e.target.value)} step="1" />
                   </label>
                 </div>
               )}
@@ -273,6 +229,7 @@ export const DateRangePicker = forwardRef<DateRangePickerRef, DateRangePickerPro
               <div className="grid sm:flex sm:justify-end">
                 <Button
                   type="button"
+                  disabled={timeSelection && (!fromTime || !toTime)}
                   onClick={() => {
                     const applyTimeToDate = (date: Date, timeStr: string) => {
                       const [hours, minutes, seconds] = timeStr.split(':').map((str) => parseInt(str, 10))
@@ -280,8 +237,9 @@ export const DateRangePicker = forwardRef<DateRangePickerRef, DateRangePickerPro
                     }
                     const finalRange: DateRange = {
                       from: applyTimeToDate(internalRange.from || new Date(), fromTime),
-                      to: applyTimeToDate(internalRange.to || new Date(), toTime),
+                      to: applyTimeToDate(internalRange.to ?? internalRange.from ?? new Date(), toTime),
                     }
+                    setSelectedQuickRange(null)
                     onChange?.(finalRange)
                     setIsOpen(false)
                   }}

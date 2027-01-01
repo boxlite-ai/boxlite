@@ -39,9 +39,9 @@ asks for one in two steps. Step 1 notes Stripe's temporary $0.50 verification ho
 
 - **Eligible trial:** the dialog names every paid plan with a trial, for example "Try
   Starter or Team free for 3 days". Trial lengths come from the eligibility API.
-- **Plan choice:** step 2 lists each plan by name, cheapest first. One line states the
-  chosen plan's terms, such as "Free for 3 days, then $5.00/mo. Renews monthly until you
-  cancel in Billing."
+- **Plan choice:** step 2 lists each plan by name, cheapest first. Arrow keys change
+  the selected option. The chosen plan, trial length and monthly renewal price
+  stay beside **Start free trial**.
 - **No trial:** the dialog makes no trial claim, and **Add payment method** runs the
   shared `useConnectCard` setup.
 
@@ -52,16 +52,12 @@ offer again. If you stop checkout, reload Console to try again.
 Stripe's card-setup page shows no price, so the terms line is the disclosure before
 the card is taken. Billing finishes the subscription when Stripe returns there.
 
-With a card already on file, the plan applies at once. Closing hides the prompt until the
-next page load; every refresh asks again until the wallet reports a card.
+If a card appears while the dialog is open, review the plan in Billing.
+A payment challenge can require further action. See [payment recovery](README.md#plan-changes-and-payment-recovery)
+before making another purchase.
 
-Completion and closing only hide the dialog; they never change the entry page. The dialog
-sends no analytics events, because the shared onboarding contract accepts use-case events
-only from the retired Welcome page.
-
-Plans, card setup and promo codes stay in Billing. The plan confirmation states the trial
-and first charge whenever the owner is eligible, and always returns to Billing. A
-card-setup return resumes the confirmed upgrade from Billing.
+Dismissing the dialog keeps the current page open. The next visit checks
+the wallet again.
 
 ## Quickstart and prompt drafts
 

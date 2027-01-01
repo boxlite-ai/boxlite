@@ -13,6 +13,7 @@ import Billing from '../Billing'
 import BillingPlanChange from '../BillingPlanChange'
 
 const api = vi.hoisted(() => ({
+  downgradePlan: vi.fn(),
   getOrganizationCheckoutUrl: vi.fn(),
   getOrganizationOnboarding: vi.fn(),
   getOrganizationPlan: vi.fn(),
@@ -20,11 +21,20 @@ const api = vi.hoisted(() => ({
   getPlanTrialEligibility: vi.fn(),
   getUsagePrices: vi.fn(),
   listAllPaymentMethods: vi.fn(),
+  getOrganizationBillingPortalUrl: vi.fn(),
+  listInvoices: vi.fn(),
+  listWalletTransactions: vi.fn(),
   listPlans: vi.fn(),
   post: vi.fn(),
   upgradePlan: vi.fn(),
 }))
-const viewer = vi.hoisted(() => ({ organizationId: 'org-1', userId: 'user-1', role: 'owner' }))
+const viewer = vi.hoisted(() => ({
+  organizationId: 'org-1',
+  userId: 'user-1',
+  role: 'owner',
+  status: 'ready',
+  refresh: vi.fn(),
+}))
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn(), info: vi.fn() } }))
 vi.mock('@/hooks/useApi', () => ({
   useApi: () => ({
@@ -33,7 +43,12 @@ vi.mock('@/hooks/useApi', () => ({
     getOrganizationOnboarding: api.getOrganizationOnboarding,
   }),
 }))
-vi.mock('@/hooks/useOrganizations', () => ({ useOrganizations: () => ({ refreshOrganizations: vi.fn() }) }))
+vi.mock('@/hooks/useOrganizations', () => ({
+  useOrganizations: () => ({
+    organizations: [{ id: viewer.organizationId, name: 'Acme' }],
+    refreshOrganizations: vi.fn(),
+  }),
+}))
 vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({ billingApiUrl: 'https://billing.example.test' }) }))
 vi.mock('react-oidc-context', () => ({
   useAuth: () => ({ user: { profile: { sub: viewer.userId, email_verified: true } } }),
@@ -43,9 +58,10 @@ vi.mock('@/hooks/useSelectedOrganization', () => ({
     const member = { organizationId: viewer.organizationId, userId: viewer.userId, role: viewer.role }
     return {
       selectedOrganization: { id: viewer.organizationId, name: 'Acme' },
-      authenticatedUserOrganizationMember: member,
-      organizationMembers: [member],
-      organizationMembersStatus: 'ready',
+      authenticatedUserOrganizationMember: viewer.role && viewer.status === 'ready' ? member : null,
+      organizationMembers: viewer.role && viewer.status === 'ready' ? [member] : [],
+      organizationMembersStatus: viewer.status,
+      refreshOrganizationMembers: viewer.refresh,
     }
   },
 }))
@@ -66,7 +82,8 @@ let location: URL, host: HTMLDivElement, root: Root | undefined, client: QueryCl
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
   vi.resetAllMocks()
-  Object.assign(viewer, { organizationId: 'org-1', userId: 'user-1', role: 'owner' })
+  Object.assign(viewer, { organizationId: 'org-1', userId: 'user-1', role: 'owner', status: 'ready' })
+  viewer.refresh.mockResolvedValue([])
   sessionStorage.clear()
   localStorage.clear()
   api.getOrganizationCheckoutUrl.mockResolvedValue(setupUrl)
@@ -75,6 +92,9 @@ beforeEach(() => {
   api.getOrganizationWallet.mockResolvedValue(wallet)
   api.getPlanTrialEligibility.mockResolvedValue([{ name: pro.name, eligible: true, durationSeconds: 259_200 }])
   api.listAllPaymentMethods.mockResolvedValue([])
+  api.getOrganizationBillingPortalUrl.mockResolvedValue('')
+  api.listInvoices.mockResolvedValue({ items: [], totalItems: 0, totalPages: 0 })
+  api.listWalletTransactions.mockResolvedValue({ items: [], totalItems: 0, totalPages: 0 })
   api.listPlans.mockResolvedValue([pro])
   api.post.mockResolvedValue({})
   api.getUsagePrices.mockResolvedValue({ schemaVersion: 1, currency: 'USD', prices: [] })
@@ -299,4 +319,184 @@ it('states only the plan effect when no trial applies', async () => {
   await eventually(() => expect(host.textContent).toContain('Subscribe'))
   await eventually(() => expect(client.isFetching()).toBe(0))
   expect(host.textContent).not.toContain('subscription fees')
+})
+
+const team = { ...pro, id: 'team', name: 'Team', priceMonthlyCents: 49_900 }
+function clickButton(label: string) {
+  const target = button(label)
+  if (!target) throw new Error('Missing button ' + label)
+  target.click()
+}
+
+const button = (label: string) => [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === label)
+
+function trialPlan() {
+  const startedAt = new Date(Date.now() - 86_400_000)
+  const endsAt = new Date(Date.now() + 172_800_000)
+  return {
+    planId: team.id,
+    planName: team.name,
+    status: 'active',
+    cycleFrom: startedAt,
+    cycleTo: endsAt,
+    includedQuotaCents: 90_000,
+    quotaConsumedCents: 20_000,
+    quotaRemainingCents: 70_000,
+    trial: { startedAt, endsAt, conversionAmountCents: 49_900, currency: 'USD', conversionState: 'not_attempted' },
+  }
+}
+
+async function changeTrial(url: string) {
+  api.listPlans.mockResolvedValue([pro, team])
+  api.getOrganizationPlan.mockResolvedValue(trialPlan())
+  api.downgradePlan.mockResolvedValueOnce(url)
+  await visit(`${RoutePath.BILLING_PLAN}/pro`)
+  await eventually(() => expect(button('Confirm downgrade')?.disabled).toBe(false))
+  await act(async () => clickButton('Confirm downgrade'))
+  await eventually(() => expect(location.href).toBe(url))
+  expect(api.downgradePlan).toHaveBeenCalledExactlyOnceWith('org-1', 'pro')
+}
+
+it('shows only the target values on a first subscription', async () => {
+  await visit(`${RoutePath.BILLING_PLAN}/pro`)
+  await eventually(() => expect(button('Subscribe')?.disabled).toBe(false))
+  expect(host.textContent).not.toContain('No subscription')
+  expect(host.textContent).toContain('$149/mo')
+})
+
+it('waits for eligibility before making the first purchase available', async () => {
+  const response = Promise.withResolvers<unknown[]>()
+  api.getPlanTrialEligibility.mockReturnValue(response.promise)
+  await visit(`${RoutePath.BILLING_PLAN}/pro`)
+  await eventually(() => expect(api.getPlanTrialEligibility).toHaveBeenCalled())
+  expect(button('Subscribe')?.disabled).not.toBe(false)
+  await act(async () => response.resolve([]))
+  await eventually(() => expect(button('Subscribe')?.disabled).toBe(false))
+})
+
+it('offers role retry instead of leaving a plan change loading forever', async () => {
+  viewer.status = 'error'
+  await visit(`${RoutePath.BILLING_PLAN}/pro`)
+  await eventually(() => expect(button('Retry')).toBeDefined())
+  await act(async () => clickButton('Retry'))
+  expect(viewer.refresh).toHaveBeenCalledOnce()
+  expect(api.upgradePlan).not.toHaveBeenCalled()
+})
+
+it('treats a completed empty membership read as a resolved non-owner', async () => {
+  viewer.role = ''
+  await visit(`${RoutePath.BILLING_PLAN}/pro`)
+  await eventually(() => expect(host.textContent).toContain('Plan changes are owner-only'))
+})
+
+it('preserves a confirmed setup across a role lookup failure on return', async () => {
+  await confirmPlan()
+  connectCard()
+  viewer.status = 'error'
+  await visit(RoutePath.BILLING)
+  await eventually(() => expect(button('Retry')).toBeDefined())
+  expect(api.upgradePlan).toHaveBeenCalledTimes(1)
+  viewer.status = 'ready'
+  await returnToBilling()
+  expect(api.upgradePlan).toHaveBeenCalledTimes(2)
+})
+
+it('resumes a verified trial downgrade once and follows issuer authentication without replay', async () => {
+  await changeTrial(setupUrl)
+  connectCard()
+  api.downgradePlan.mockResolvedValueOnce(authenticationUrl)
+  await visit(RoutePath.BILLING)
+  await eventually(() => expect(location.href).toBe(authenticationUrl))
+  await returnToBilling()
+  expect(api.downgradePlan).toHaveBeenCalledTimes(2)
+  expect(api.upgradePlan).not.toHaveBeenCalled()
+  expect(host.textContent).toContain('Payment unconfirmed')
+})
+
+it('rejects a setup return when the source trial has converted', async () => {
+  await changeTrial(setupUrl)
+  connectCard()
+  api.getOrganizationPlan.mockResolvedValue({ ...trialPlan(), trial: undefined })
+  await returnToBilling()
+  expect(api.downgradePlan).toHaveBeenCalledOnce()
+  expect(api.upgradePlan).not.toHaveBeenCalled()
+})
+
+it('keeps an issuer challenge unconfirmed until the matching paid plan is active', async () => {
+  connectCard()
+  await changeTrial(authenticationUrl)
+  const matched = { ...trialPlan(), planId: pro.id, planName: pro.name }
+  api.getOrganizationPlan.mockResolvedValue(matched)
+  await returnToBilling()
+  expect(host.textContent).toContain('Payment unconfirmed')
+  api.getOrganizationPlan.mockResolvedValue({ ...matched, trial: undefined })
+  await returnToBilling()
+  await eventually(() => expect(host.textContent).not.toContain('Payment unconfirmed'))
+  api.getOrganizationPlan.mockResolvedValue(null)
+  await returnToBilling()
+  expect(host.textContent).not.toContain('Payment unconfirmed')
+  expect(api.downgradePlan).toHaveBeenCalledOnce()
+})
+
+it('blocks the purchase if this tab cannot persist a warning', async () => {
+  vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    throw new Error('Unavailable')
+  })
+  await visit(`${RoutePath.BILLING_PLAN}/pro`)
+  await eventually(() => expect(button('Subscribe')?.disabled).toBe(false))
+  await act(async () => clickButton('Subscribe'))
+  expect(api.upgradePlan).not.toHaveBeenCalled()
+  expect(toast.error).toHaveBeenCalled()
+})
+
+it('keeps a lost purchase visible across reload and other targets until explicit history review', async () => {
+  connectCard()
+  api.listPlans.mockResolvedValue([pro, team])
+  api.upgradePlan.mockReset().mockRejectedValue(new BoxliteError('Connection interrupted'))
+  await visit(`${RoutePath.BILLING_PLAN}/pro`)
+  await eventually(() => expect(button('Subscribe')?.disabled).toBe(false))
+  await act(async () => clickButton('Subscribe'))
+  await returnToBilling()
+  expect(host.textContent).toContain('Payment unconfirmed')
+  viewer.organizationId = 'org-2'
+  await returnToBilling()
+  expect(host.textContent).not.toContain('Payment unconfirmed')
+  viewer.organizationId = 'org-1'
+  await visit(`${RoutePath.BILLING_PLAN}/team`)
+  await eventually(() => expect(host.textContent).toContain('Payment unconfirmed'))
+  expect(button('Subscribe')?.disabled).not.toBe(false)
+  await visit(`${RoutePath.BILLING}?tab=wallet`)
+  await eventually(() => expect(button('I reviewed billing history')?.disabled).toBe(false))
+  await act(async () => clickButton('I reviewed billing history'))
+  await returnToBilling()
+  expect(host.textContent).not.toContain('Payment unconfirmed')
+  expect(api.upgradePlan).toHaveBeenCalledTimes(1)
+})
+
+it('persists uncertainty when the resumed write loses its response', async () => {
+  await confirmPlan()
+  connectCard()
+  api.upgradePlan.mockRejectedValueOnce(new BoxliteError('Connection interrupted'))
+  await returnToBilling()
+  expect(host.textContent).toContain('Payment unconfirmed')
+  await returnToBilling()
+  expect(host.textContent).toContain('Payment unconfirmed')
+  expect(api.upgradePlan).toHaveBeenCalledTimes(2)
+})
+
+it.each([
+  [409, 'existing invoice'],
+  [503, 'payment status'],
+] as const)('gives recovery guidance after a %s instead of repeating the purchase', async (status, guidance) => {
+  connectCard()
+  api.upgradePlan.mockReset().mockRejectedValue(
+    new BoxliteError('Unconfirmed', {
+      cause: { isAxiosError: true, response: { status } },
+    }),
+  )
+  await visit(`${RoutePath.BILLING_PLAN}/pro`)
+  await eventually(() => expect(button('Subscribe')?.disabled).toBe(false))
+  await act(async () => clickButton('Subscribe'))
+  await eventually(() => expect(host.textContent?.toLowerCase()).toContain(guidance))
+  expect(api.upgradePlan).toHaveBeenCalledOnce()
 })

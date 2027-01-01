@@ -1011,32 +1011,25 @@ describe('CreateBoxDialog per-org resource cap', () => {
     )
   })
 
-  // The delete is entered as a delay *after* the stop, so the absolute value the
-  // API receives is always strictly later than the stop threshold — the
-  // relationship `validateLifecyclePolicy` enforces cannot be violated from the
-  // UI, which is why the Create button no longer needs to block on it.
-  it('submits auto-delete as an absolute value strictly later than auto-stop', async () => {
+  it.each([
+    ['15 min', 900],
+    ['4 hours', 14400],
+  ] as const)('submits the chosen post-stop delay with a %s idle timer', async (idle, seconds) => {
     await renderOpen()
 
     await openDropdown('Stop when idle')
-    await selectMenuItem('15 min')
+    await selectMenuItem(idle)
     await openDropdown('Delete after stopping')
     await selectMenuItem('1 hour')
 
     await submit()
 
     const params = mutationMocks.createBox.mock.calls.at(-1)?.[0]
-    expect(params.autoStopIntervalSeconds).toBe(900)
-    // 15m stop + the 1h delay picked above.
-    expect(params.autoDelete).toBe(900 + 3600)
-    expect(params.autoDelete).toBeGreaterThan(params.autoStopIntervalSeconds)
+    expect(params.autoStopIntervalSeconds).toBe(seconds)
+    expect(params.autoDelete).toBe(3600)
   })
 
-  // Stop/Delete are already plain-English rows with real values ("15 min",
-  // "1 hour") — a third line re-deriving their sum, plus a raw `auto_delete=`
-  // payload line, restated what those two rows already say. Cut entirely
-  // rather than reworded; the submitted value is covered by the test above.
-  it('does not restate the stop+delay sum or the raw auto_delete payload', async () => {
+  it('keeps the policy controls free of derived deadlines and raw payloads', async () => {
     await renderOpen()
 
     await openDropdown('Delete after stopping')

@@ -14,6 +14,7 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { Check, ChevronDown, GitBranch, Plus, Trash2 } from '@/components/ui/icon'
 import { Input } from '@/components/ui/input'
+import { RadioGroup, RadioGroupCard } from '@/components/ui/radio-group'
 import { useAppMutation } from '@/hooks/mutations/useAppMutations'
 import { useAppEnvironments } from '@/hooks/queries/useAppsQuery'
 import { useAppsScope } from '@/lib/apps/client'
@@ -197,19 +198,22 @@ function NewEnvironmentDialog({
             {error ?? 'Its own URL, assigned when created · its own Box'}
           </span>
         </label>
-        <div className="flex flex-col gap-2" role="radiogroup">
+        <RadioGroup
+          aria-label="Branch source"
+          value={`${from}:${withData}`}
+          onValueChange={(choice) => {
+            const source = sources.find((option) => `${option.id}:${option.withData}` === choice)
+            if (!source) return
+            setFrom(source.id)
+            setWithData(source.withData)
+          }}
+        >
           {sources.map((source) => (
-            <button
+            <RadioGroupCard
               key={`${source.id}:${source.withData}`}
-              type="button"
-              role="radio"
-              aria-checked={from === source.id && withData === source.withData}
-              onClick={() => {
-                setFrom(source.id)
-                setWithData(source.withData)
-              }}
+              value={`${source.id}:${source.withData}`}
               className={cn(
-                'flex flex-col items-start gap-0.5 border px-3 py-2 text-left transition-colors',
+                'flex flex-col items-start gap-0.5 border px-3 py-2 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring [overflow-wrap:anywhere]',
                 from === source.id && withData === source.withData
                   ? 'border-foreground/50 bg-card'
                   : 'border-border hover:border-brand',
@@ -217,9 +221,9 @@ function NewEnvironmentDialog({
             >
               <span className="text-foreground">{source.label}</span>
               <span className="text-meta text-muted-foreground">{source.hint}</span>
-            </button>
+            </RadioGroupCard>
           ))}
-        </div>
+        </RadioGroup>
         <span className="text-meta text-muted-foreground">
           Files are never copied, and variables are your agent&apos;s to set. The new environment starts with nothing
           deployed; hand it to your agent from its Overview.

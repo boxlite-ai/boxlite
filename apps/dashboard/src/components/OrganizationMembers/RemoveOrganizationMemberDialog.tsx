@@ -17,6 +17,7 @@ import {
 import { Button } from '@/components/ui/button'
 
 interface RemoveOrganizationMemberDialogProps {
+  email: string
   open: boolean
   onOpenChange: (open: boolean) => void
   onRemoveMember: () => Promise<boolean>
@@ -24,6 +25,7 @@ interface RemoveOrganizationMemberDialogProps {
 }
 
 export const RemoveOrganizationMemberDialog: React.FC<RemoveOrganizationMemberDialogProps> = ({
+  email,
   open,
   onOpenChange,
   onRemoveMember,
@@ -42,8 +44,8 @@ export const RemoveOrganizationMemberDialog: React.FC<RemoveOrganizationMemberDi
         <DialogHeader>
           <DialogTitle>Remove Member</DialogTitle>
           <DialogDescription>
-            Are you sure you want to remove this member from the organization? Any API keys they have created will
-            become ineffective.
+            Remove <strong className="[overflow-wrap:anywhere]">{email}</strong> from this organization? Their API keys
+            will stop working.
           </DialogDescription>
         </DialogHeader>
         <DialogFooter>

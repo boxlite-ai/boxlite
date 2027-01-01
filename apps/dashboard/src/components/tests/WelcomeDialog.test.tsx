@@ -2,6 +2,8 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { screen, within } from '@testing-library/dom'
+import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { WelcomeDialog } from '../first-run/WelcomeDialog'
 
@@ -13,6 +15,7 @@ const state = vi.hoisted(() => ({
   navigate: vi.fn(),
   billingApiUrl: undefined as string | undefined,
   wallet: undefined as { creditCardConnected: boolean } | undefined,
+  refetch: vi.fn(),
   offers: [] as { name: string; eligible: boolean; durationSeconds: number }[],
   upgrade: vi.fn(),
   remember: vi.fn(),
@@ -31,12 +34,13 @@ vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({ billingApiUrl: state.b
 vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({
     selectedOrganization: { id: 'org', name: 'Default org' },
+    organizationMembersStatus: 'ready',
     authenticatedUserOrganizationMember: { userId: 'user', role: state.role },
   }),
 }))
 vi.mock('@/hooks/useConnectCard', () => ({ useConnectCard: () => ({ connectCard: state.connectCard }) }))
 vi.mock('@/hooks/queries/billingQueries', () => ({
-  useOwnerWalletQuery: () => ({ data: state.wallet }),
+  useOwnerWalletQuery: () => ({ data: state.wallet, refetch: state.refetch }),
   useOwnerTrialEligibilityQuery: () => ({ data: state.offers, isSuccess: true, isFetching: false }),
 }))
 vi.mock('@/hooks/mutations/useUpgradePlanMutation', () => ({
@@ -46,7 +50,7 @@ vi.mock('@/lib/pending-plan-upgrade', () => ({
   rememberPlanUpgrade: state.remember,
   clearPendingPlanUpgrade: state.forget,
 }))
-vi.mock('sonner', () => ({ toast: { success: state.toast, info: state.toast } }))
+vi.mock('sonner', () => ({ toast: { success: state.toast, info: state.toast, error: state.toast } }))
 vi.mock('@/hooks/queries/usePlansQuery', () => ({ usePlansQuery: () => ({ data: [team, starter] }) }))
 
 let root: Root
@@ -54,6 +58,8 @@ let host: HTMLDivElement
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
   localStorage.clear()
+  sessionStorage.clear()
+  state.refetch.mockReset().mockImplementation(async () => ({ data: state.wallet }))
   Object.assign(state, { role: 'owner', billingApiUrl: undefined, wallet: undefined, offers: [] })
   state.save.mockReset().mockResolvedValue(undefined)
   state.saved.mockReset().mockResolvedValue(null)
@@ -201,6 +207,50 @@ it('stays hidden for members who are not owners, even without a card', async () 
   expect(dialog()).toBeNull()
 })
 
+it('moves between optional use cases by arrow key and lets the owner clear the choice', async () => {
+  const user = userEvent.setup()
+  await mount()
+  const group = screen.getByRole('radiogroup', { name: 'Use case' })
+  const [first, second] = within(group).getAllByRole('radio')
+  await act(async () => {
+    first.focus()
+    await user.keyboard('{ArrowDown}')
+  })
+  expect(document.activeElement).toBe(second)
+  expect(second.getAttribute('aria-checked')).toBe('true')
+  await click('Clear answer')
+  expect(within(group).queryByRole('radio', { checked: true })).toBeNull()
+  await click('Get started')
+  expect(state.save).not.toHaveBeenCalled()
+})
+
+it('keeps the chosen plan and renewal terms attached to the trial action', async () => {
+  billingWithoutCard()
+  state.offers = [starter, team].map(({ name }) => ({ name, eligible: true, durationSeconds: 259_200 }))
+  await mount()
+  await click('Team')
+  const action = screen.getByRole('button', { name: 'Start free trial' })
+  const terms = document.getElementById(action.getAttribute('aria-describedby') ?? '')
+  expect(terms?.textContent).toContain('Team')
+  expect(terms?.textContent).toContain('$99.00/mo. Renews monthly')
+  expect(terms?.closest('[data-slot="dialog-footer"]')).toBe(action.closest('[data-slot="dialog-footer"]'))
+})
+
+it('chooses a trial plan with arrows and moves out of the group with Tab', async () => {
+  const user = userEvent.setup()
+  billingWithoutCard()
+  state.offers = [starter, team].map(({ name }) => ({ name, eligible: true, durationSeconds: 259_200 }))
+  await mount()
+  const group = screen.getByRole('radiogroup', { name: 'Trial plan' })
+  await act(async () => {
+    within(group).getByRole('radio', { checked: true }).focus()
+    await user.keyboard('{ArrowDown}')
+  })
+  expect(within(group).getByRole('radio', { checked: true }).textContent).toBe('Team')
+  await act(async () => user.tab())
+  expect(group.contains(document.activeElement)).toBe(false)
+})
+
 it('offers every eligible trial plan and goes straight to Stripe without a second prompt', async () => {
   billingWithoutCard()
   state.offers = [
@@ -293,4 +343,30 @@ it('keeps the catalog name for an unrecognized trial plan', async () => {
   } finally {
     starter.name = 'Starter'
   }
+})
+
+it('does not submit a trial if tab storage cannot protect the purchase', async () => {
+  billingWithoutCard()
+  state.offers = [{ name: 'Starter', eligible: true, durationSeconds: 259_200 }]
+  await mount()
+  const unavailable = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    throw new Error('Unavailable')
+  })
+  try {
+    await click('Start free trial')
+    expect(state.upgrade).not.toHaveBeenCalled()
+    expect(state.toast).toHaveBeenCalled()
+  } finally {
+    unavailable.mockRestore()
+  }
+})
+
+it('checks that the wallet still needs a card before starting a Welcome purchase', async () => {
+  billingWithoutCard()
+  state.offers = [{ name: 'Starter', eligible: true, durationSeconds: 259_200 }]
+  state.refetch.mockResolvedValue({ data: { creditCardConnected: true } })
+  await mount()
+  await click('Start free trial')
+  expect(state.upgrade).not.toHaveBeenCalled()
+  expect(state.remember).not.toHaveBeenCalled()
 })

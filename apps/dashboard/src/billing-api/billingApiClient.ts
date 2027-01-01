@@ -159,23 +159,23 @@ export class BillingApiClient {
     })
   }
 
-  /**
-   * A first subscribe has no Stripe Subscription to update in place, so the
-   * server sends back a Checkout URL to visit instead of applying the change
-   * here; an in-place change on an existing subscription applies immediately
-   * and returns nothing. Callers must check for a URL before assuming done.
-   */
+  /** Either direction can require card verification or issuer authentication. */
   public async upgradePlan(organizationId: string, planId: string): Promise<string | undefined> {
     const response = await this.axiosInstance.post(`/organization/${organizationId}/plan/upgrade`, { planId })
     return response.data?.url
   }
 
-  public async downgradePlan(organizationId: string, planId: string | null, timeout?: number): Promise<void> {
-    await this.axiosInstance.post(
+  public async downgradePlan(
+    organizationId: string,
+    planId: string | null,
+    timeout?: number,
+  ): Promise<string | undefined> {
+    const response = await this.axiosInstance.post(
       `/organization/${organizationId}/plan/downgrade`,
       { planId },
       timeout ? { timeout } : undefined,
     )
+    return response.data?.url
   }
 
   public async withdrawPendingPlan(organizationId: string): Promise<void> {
