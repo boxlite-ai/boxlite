@@ -126,7 +126,7 @@ async def test_agent_control_rejects_missing_agent(box, e2e_auth, suffix, body):
     assert json.loads(reply.body)["error"]["code"] == "not_found"
 
 
-async def test_box_lifecycle_conflicts(rt, image, e2e_auth):
+async def test_duplicate_create_conflicts_but_repeated_stop_succeeds(rt, image, e2e_auth):
     ctx = e2e_auth
     name = f"e2e-err-{os.urandom(4).hex()}"
     box = await rt.create(boxlite.BoxOptions(image=image, auto_remove=False), name=name)
@@ -135,8 +135,10 @@ async def test_box_lifecycle_conflicts(rt, image, e2e_auth):
         assert_error(await api(ctx, "POST", "boxes", duplicate), 409, "already_exists")
         await box.stop()
         await wait_for_box_state(rt, box.id, "stopped")
-        assert_error(
-            await api(ctx, "POST", f"boxes/{box.id}/stop", {}), 409, "invalid_state"
-        )
+        reply = await api(ctx, "POST", f"boxes/{box.id}/stop", {})
+        assert reply.status == 201, reply.body[:500]
+        stopped = json.loads(reply.body)
+        assert stopped["box_id"] == box.id
+        assert stopped["status"] == "stopped"
     finally:
         await rt.remove(box.id, force=True)
