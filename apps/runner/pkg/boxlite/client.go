@@ -217,7 +217,8 @@ func effectiveHostMemoryMiB(completedMiB int, resources boxlite.BoxResources) in
 	return completedMiB
 }
 
-// MemoryGrowthResult carries the live guest baseline for post-resize audit.
+// MemoryGrowthResult carries the live guest baseline for post-resize state
+// reconciliation.
 type MemoryGrowthResult struct {
 	BeforeMiB int
 	MemoryMiB int
