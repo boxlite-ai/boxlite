@@ -1,6 +1,14 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { http, HttpResponse, type HttpResponseResolver } from 'msw'
-import type { AgentItemPage, AgentState, NamedKey, SendOptions, SessionKey, StartInput } from '@/api/agents'
+import type {
+  AgentItemPage,
+  AgentState,
+  NamedKey,
+  SendOptions,
+  SessionKey,
+  StartInput,
+  TerminalInput,
+} from '@/api/agents'
 import { mockAccounts, mockAgentModels, mockAgents, mockMessage, mockModels, type MockAgent } from './agent-fixtures'
 import { MOCK_BOXES } from './fixtures'
 
@@ -168,13 +176,14 @@ export function createAgentHandlers() {
       accounts.splice(row, 1)
       return new HttpResponse(null, { status: 204 })
     }),
-    // The code is a sample, so the account connects as soon as the dialog asks for one.
+    // Mock sign-ins are approved as soon as the dialog opens.
     http.post(
       '*/v1/:organizationId/agent-accounts/:provider/connect',
       forAccount((account) => {
         account.status = 'connected'
         account.connected_at = new Date().toISOString()
         if (!account.models.opencode) account.models = mockModels(account.provider)
+        if (account.provider === 'chatgpt') return HttpResponse.json({ url: 'https://example.com/approve' })
         return HttpResponse.json({ url: 'https://example.com/device', code: 'MOCK-CODE' })
       }),
     ),
@@ -195,8 +204,8 @@ export function createAgentHandlers() {
       return addStart(input, ['codex', 'opencode'].includes(input.agent) ? `ses_mock${nextId++}` : TERMINAL)
     }),
     http.post('*/v1/:organizationId/agent-starts/terminal', async ({ request }) => {
-      const { agent, task, repository } = (await request.json()) as StartInput
-      return addStart({ task: task || agent, agent, repository, account: '', model: '' }, TERMINAL)
+      const { agent, task, repository, account = '', model = '' } = (await request.json()) as TerminalInput
+      return addStart({ task: task || agent, agent, repository, account, model }, TERMINAL)
     }),
     // Each read moves the start one phase on, so the progress shows without a timer.
     http.get('*/v1/:organizationId/agent-starts/:startId', ({ params }) => {

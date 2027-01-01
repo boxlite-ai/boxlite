@@ -397,7 +397,9 @@ export function ConnectAccountDialog({
           Connect your {name}
         </DialogTitle>
         <DialogDescription>
-          You do this once, for every agent you start.
+          {last.current === 'chatgpt'
+            ? 'Sign in once. Each Box where you choose ChatGPT uses your plan. You can disconnect them all in Agent accounts.'
+            : 'You do this once, for every agent you start.'}
           {key && ' Teammates cannot see the key, but their messages to your agents spend on it.'}
         </DialogDescription>
         {done ? (

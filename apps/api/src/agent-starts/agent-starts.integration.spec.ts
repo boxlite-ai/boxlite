@@ -2,16 +2,17 @@
 // SPDX-License-Identifier: AGPL-3.0
 
 import { NotFoundException, ValidationPipe } from '@nestjs/common'
+import type { Redis } from 'ioredis'
 import { randomUUID } from 'node:crypto'
 import { Readable } from 'node:stream'
 import { text } from 'node:stream/consumers'
 import { runInNewContext } from 'node:vm'
 import tar from 'tar-stream'
 import { DataSource } from 'typeorm'
-import type { AgentAccountsService } from '../agent-accounts/agent-accounts.service'
+import { AccountNotConnected, type AgentAccountsService } from '../agent-accounts/agent-accounts.service'
 import type { AgentKeysService } from '../agent-accounts/agent-keys.service'
 import { AddAgentKeys1798502400000 } from '../migrations/pre-deploy/1798502400000-add-agent-keys-migration'
-import type { AgentModelService } from '../agent-model/agent-model.service'
+import { AgentModelService } from '../agent-model/agent-model.service'
 import { AgentIndex } from '../boxlite-rest/agent-console'
 import type { BoxService } from '../box/services/box.service'
 import type { OrganizationAuthContext } from '../common/interfaces/auth-context.interface'
@@ -72,6 +73,9 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
   let types: string[]
   let pairs: string[]
   const named = { prepare: jest.fn(), issue: jest.fn() }
+  const models = jest.fn(async (_: unknown, account: string) =>
+    account === 'bedrock' ? ['us.anthropic.claude-sonnet-5', 'openai.gpt-6'] : ['gpt-6', 'azure-gpt'],
+  )
   const instance = (url: string | undefined = 'https://api.example.com/api/agent-model/v1') =>
     new AgentStartsService(
       db,
@@ -80,8 +84,7 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
         getOrThrow: () => url,
       } as unknown as TypedConfigService,
       {
-        models: async (_: unknown, account: string) =>
-          account === 'bedrock' ? ['us.anthropic.claude-sonnet-5', 'openai.gpt-6'] : ['gpt-6', 'azure-gpt'],
+        models,
         credential: async (_: unknown, account: string) => ({
           api: 'https://api.openai.com/v1',
           token: 'the-real-credential',
@@ -379,14 +382,92 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
     await expect(service.open(ana, agent)).rejects.toMatchObject({ status: 503 })
     expect(calls).toHaveLength(0)
     types = [type]
-    const { id } = await service.open(ana, agent, task)
+    const options = { task: task.task, repository: task.repository }
+    const { id } = await service.open(ana, agent, options)
     expect(await ended(id)).toMatchObject({ task: task.task, agent_id: 'terminal', phase: 'done' })
     expect(scriptOf(calls[calls.length - 1])).toContain('git clone')
     expect(calls[3].body.toString()).toContain(task.task)
     expect(issueKey).not.toHaveBeenCalled()
     await db.query('INSERT INTO organization_user VALUES ($1,$2)', [org, 'ben'])
-    await expect(service.open(ana, agent, task)).rejects.toMatchObject({ status: 409 })
+    await expect(service.open(ana, agent, options)).rejects.toMatchObject({ status: 409 })
     expect(made).toBe(1)
+  })
+
+  describe('a terminal with a personal dashboard connection', () => {
+    const selection = { account: 'chatgpt', model: 'gpt-6' } as const
+    beforeEach(async () => {
+      types = ['codex-cli', 'claude']
+      await db.query(
+        `INSERT INTO agent_account (org_id, user_id, provider, credential, status)
+         VALUES ($1, 'ana', 'chatgpt', 'sealed', 'connected')`,
+        [org],
+      )
+      const relay = new AgentModelService(
+        db,
+        {} as Redis,
+        {} as AgentAccountsService,
+        {} as BoxService,
+        {} as AgentKeysService,
+      )
+      issueKey.mockImplementation(relay.issueKey.bind(relay))
+    })
+
+    it('uses one private Box grant and lists the terminal once, including after disconnect', async () => {
+      const { id } = await service.open(ana, 'codex', { ...selection, repository: task.repository })
+      expect(await ended(id)).toMatchObject({ phase: 'done', agent_id: 'terminal' })
+      expect(issueKey).toHaveBeenCalledWith(ana, 'box-1', 'chatgpt')
+      expect(calls.some((c) => c.path.includes('/agents'))).toBe(false)
+      expect(await db.query('SELECT box_id FROM agent_terminal')).toEqual([{ box_id: 'box-1' }])
+      const files: Record<string, string> = {}
+      const extract = tar.extract()
+      Readable.from(calls.find((c) => c.method === 'PUT')?.body).pipe(extract)
+      for await (const entry of extract) files[entry.header.name] = await text(entry)
+      expect(files['.boxlite-agent/model-key']).toMatch(/^blm_/)
+      expect(files['.boxlite-agent/task']).toBeUndefined()
+      expect(JSON.stringify(files)).not.toContain('the-real-credential')
+      const list = async (user: string) => (await new AgentIndex(db).list(org, user)).items
+      expect(await list('ana')).toMatchObject([
+        { box_id: 'box-1', account: 'chatgpt', agent_id: 'terminal', key_revoked: false, repository: task.repository },
+      ])
+      expect(await list('ben')).toMatchObject([{ account: null }])
+      await db.query('DELETE FROM agent_account')
+      expect(await list('ana')).toMatchObject([{ account: 'chatgpt', key_revoked: true }])
+    })
+
+    it('refuses an incompatible, stale or disabled choice before creating a Box', async () => {
+      await expect(service.open(ana, 'claude', selection)).rejects.toMatchObject({ status: 400 })
+      await expect(service.open(ana, 'codex', { ...selection, model: 'gone' })).rejects.toMatchObject({ status: 409 })
+      await expect(instance('').open(ana, 'codex', selection)).rejects.toMatchObject({ status: 503 })
+      models.mockRejectedValueOnce(new AccountNotConnected())
+      await expect(service.open(ana, 'codex', selection)).rejects.toThrow(AccountNotConnected)
+      types = []
+      await expect(service.open(ana, 'codex', selection)).rejects.toMatchObject({ status: 503 })
+      expect(calls).toEqual([])
+    })
+
+    it('checks membership again before issuing a grant', async () => {
+      const { paused, go } = pauseAt((c) => c.path === '/boxes')
+      const { id } = await service.open(ana, 'codex', selection)
+      await paused
+      await db.query('INSERT INTO organization_user VALUES ($1,$2)', [org, 'ben'])
+      go()
+      expect((await ended(id)).error).toContain('only member')
+      expect(issueKey).not.toHaveBeenCalled()
+      expect(await boxes()).toBe(0)
+    })
+
+    it('discards the Box when the person disconnects before key issuance', async () => {
+      const { paused, go } = pauseAt((c) => c.path.endsWith('/exec'))
+      const { id } = await service.open(ana, 'codex', selection)
+      await paused
+      await db.query('DELETE FROM agent_account')
+      go()
+      expect((await ended(id)).error).toContain('Connect it again')
+      expect(issueKey).toHaveBeenCalledTimes(1)
+      expect(await db.query('SELECT 1 FROM agent_model_key')).toEqual([])
+      expect(calls.some((c) => c.method === 'PUT')).toBe(false)
+      expect(await boxes()).toBe(0)
+    })
   })
 
   it('opens the mounted Codex CLI in a personal terminal without a relay key or managed chat', async () => {

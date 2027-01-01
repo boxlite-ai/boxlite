@@ -12,7 +12,7 @@ export const PROGRAMS: Record<AgentKind, string> = {
   codex: '/opt/boxlite/agents/codex/bin/codex',
 }
 
-const KEY_FILE = '.boxlite-agent/model-key'
+export const KEY_FILE = '.boxlite-agent/model-key'
 
 // OpenCode 2.2.2 can dispatch several shell calls from one reply in parallel. Reserve the
 // first before it runs. Throwing here gives each duplicate its own failed tool result.
@@ -59,6 +59,27 @@ const PACKAGES: Record<Format, string> = {
  */
 export const BOX_ENV = { OPENCODE_DISABLE_PROJECT_CONFIG: '1' }
 
+// The Box is the boundary, so Codex may use the network.
+export function codexConfig(url: string, model?: string) {
+  const selected = model === undefined ? '' : `model = ${JSON.stringify(model)}\n`
+  return `${selected}model_provider = "boxlite"
+check_for_update_on_startup = false
+
+[sandbox_workspace_write]
+network_access = true
+
+[model_providers.boxlite]
+name = "BoxLite"
+base_url = ${JSON.stringify(url)}
+wire_api = "responses"
+supports_websockets = false
+
+[model_providers.boxlite.auth]
+command = "cat"
+args = ["/home/boxlite/${KEY_FILE}"]
+`
+}
+
 /** The files, relative to the home folder, that point an agent at the relay. Only `KEY_FILE` holds a secret. */
 export function settingsFiles(
   agent: AgentKind,
@@ -72,28 +93,11 @@ export function settingsFiles(
     cwd,
   }: { key: string; url: string; account: string; fields?: Fields; models: string[]; api: string; cwd: string },
 ): Record<string, string> {
-  const text = JSON.stringify
   if (agent === 'codex')
     return {
       [KEY_FILE]: key,
       '.codex/AGENTS.md': CODEX_GUIDE,
-      // The Box is the boundary, so Codex may use the network.
-      '.codex/config.toml': `model_provider = "boxlite"
-check_for_update_on_startup = false
-
-[sandbox_workspace_write]
-network_access = true
-
-[model_providers.boxlite]
-name = "BoxLite"
-base_url = ${text(url)}
-wire_api = "responses"
-supports_websockets = false
-
-[model_providers.boxlite.auth]
-command = "cat"
-args = ["/home/boxlite/${KEY_FILE}"]
-`,
+      '.codex/config.toml': codexConfig(url),
     }
   const local = account === 'openai' && api !== OPENAI_API
   const entry = (model: string) => {
@@ -115,7 +119,7 @@ args = ["/home/boxlite/${KEY_FILE}"]
   return {
     [KEY_FILE]: key,
     ...(account === 'anthropic-compatible' && { '.config/opencode/plugins/boxlite-messages.js': MESSAGES_PLUGIN }),
-    '.config/opencode/opencode.jsonc': text({
+    '.config/opencode/opencode.jsonc': JSON.stringify({
       // `BOX_ENV` also hides the repository's guide, which is only text, so it is listed here.
       instructions: [`${cwd}/AGENTS.md`],
       permissions: [
