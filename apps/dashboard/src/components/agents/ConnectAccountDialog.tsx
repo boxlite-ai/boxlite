@@ -61,7 +61,7 @@ function DeviceCode({ id, connected }: { id: string; connected: () => void }) {
   if (device.isError || (refused && !device.isFetching))
     return (
       <div role="alert" className="grid justify-items-start gap-3 text-body">
-        <p className="text-destructive-foreground">{refused ?? problem(device.error)}</p>
+        <p className="text-destructive-foreground">{device.isError ? problem(device.error) : refused}</p>
         <Button size="sm" variant="outline" onClick={() => device.refetch()}>
           Try again
         </Button>

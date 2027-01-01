@@ -1805,8 +1805,9 @@ it('says why a one-time code did not work, and then shows a new one', async () =
       HttpResponse.json({ items: [{ provider: 'chatgpt', models: {}, ...account }] }),
     ),
     http.post(url('/agent-accounts/chatgpt/connect'), () => {
+      if (++codes === 2) return HttpResponse.json({}, { status: 409 })
       account = { status: 'none' }
-      return HttpResponse.json({ url: 'https://provider.test/device', code: `CODE-${++codes}` })
+      return HttpResponse.json({ url: 'https://provider.test/device', code: `CODE-${codes}` })
     }),
   )
   await open(RoutePath.AGENT_ACCOUNTS)
@@ -1818,10 +1819,13 @@ it('says why a one-time code did not work, and then shows a new one', async () =
   await until(() => expect(page()).toContain('This code ran out.'), 3000)
   expect(page()).not.toContain('CODE-1')
   await click('Try again')
-  await sees('CODE-2')
+  await sees('Request failed with status code 409')
+  expect(page()).not.toContain('This code ran out.')
+  await click('Try again')
+  await sees('CODE-3')
   account = { status: 'connected' }
   await until(() => expect(page()).toContain('Connected.'), 3000)
-})
+}, 15_000)
 
 it('finishes a ChatGPT sign-in once, in the organization it began in', async () => {
   const finished: unknown[] = []

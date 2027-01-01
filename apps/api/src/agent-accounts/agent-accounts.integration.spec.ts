@@ -413,6 +413,7 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
       const renewals = openai.requests.filter(({ form }) => form.get('refresh_token'))
       expect(renewals).toHaveLength(1)
       expect(renewals[0].path).toBe('/oauth/token')
+      expect(JSON.parse(renewals[0].body)).toMatchObject({ grant_type: 'refresh_token' })
       expect(renewals[0].form.get('client_id')).toBe('app_EMoamEEZ73f0CkXaXp7hrann')
     })
 
