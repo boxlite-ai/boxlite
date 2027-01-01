@@ -17,6 +17,7 @@ export const useRemovePaymentMethodMutation = () => {
   const queryClient = useQueryClient()
 
   return useMutation<void, unknown, RemovePaymentMethodVariables>({
+    mutationKey: queryKeys.billing.write('cards'),
     mutationFn: ({ organizationId, paymentMethodId }) =>
       billingApi.removePaymentMethod(organizationId, paymentMethodId),
     onSuccess: async (_data, { organizationId }) => {

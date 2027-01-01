@@ -6,6 +6,7 @@
 
 import { BoxliteError } from '@/api/errors'
 import axios, { AxiosInstance } from 'axios'
+import { z } from 'zod'
 import {
   AutomaticTopUp,
   Invoice,
@@ -44,6 +45,35 @@ function settlementDefaults(invoice: LegacyInvoice): Invoice {
     paymentStatus: invoice.paymentStatus ?? 'succeeded',
     totalPaidCents: invoice.totalPaidCents ?? Math.max(0, invoice.totalAmountCents - invoice.quotaCoveredCents),
   }
+}
+
+// URL parsing alone repairs missing slashes, so require an explicit HTTPS authority.
+const checkoutUrl = z
+  .string()
+  .regex(/^https:\/\/[^/?#\\\s][^\\\s]*$/i)
+  .pipe(z.url())
+
+function readCheckoutUrl(value: unknown, message = 'Invalid payment redirect.'): string {
+  const result = checkoutUrl.safeParse(value)
+  if (!result.success) throw new BoxliteError(message)
+  return result.data
+}
+
+// Mark a zero-length body before Axios decodes a JSON string such as "".
+// Only an absent body confirms a plan change without a checkout link.
+const planResponse = {
+  transformResponse: [
+    (body: unknown) => (body === '' ? undefined : body),
+    ...[axios.defaults.transformResponse ?? []].flat(),
+  ],
+}
+
+function planChangeUrl(data: unknown): string | undefined {
+  if (data === undefined) return undefined
+  return readCheckoutUrl(
+    data !== null && typeof data === 'object' && 'url' in data ? data.url : undefined,
+    'Invalid plan change response',
+  )
 }
 
 export class BillingApiClient {
@@ -106,7 +136,7 @@ export class BillingApiClient {
 
   public async getOrganizationCheckoutUrl(organizationId: string): Promise<string> {
     const response = await this.axiosInstance.get(`/organization/${organizationId}/checkout-url`)
-    return response.data
+    return readCheckoutUrl(response.data)
   }
 
   public async redeemCoupon(organizationId: string, couponCode: string): Promise<string> {
@@ -159,23 +189,27 @@ export class BillingApiClient {
     })
   }
 
-  /**
-   * A first subscribe has no Stripe Subscription to update in place, so the
-   * server sends back a Checkout URL to visit instead of applying the change
-   * here; an in-place change on an existing subscription applies immediately
-   * and returns nothing. Callers must check for a URL before assuming done.
-   */
+  /** Either direction can require card verification or issuer authentication. */
   public async upgradePlan(organizationId: string, planId: string): Promise<string | undefined> {
-    const response = await this.axiosInstance.post(`/organization/${organizationId}/plan/upgrade`, { planId })
-    return response.data?.url
+    const response = await this.axiosInstance.post(
+      `/organization/${organizationId}/plan/upgrade`,
+      { planId },
+      planResponse,
+    )
+    return planChangeUrl(response.data)
   }
 
-  public async downgradePlan(organizationId: string, planId: string | null, timeout?: number): Promise<void> {
-    await this.axiosInstance.post(
+  public async downgradePlan(
+    organizationId: string,
+    planId: string | null,
+    timeout?: number,
+  ): Promise<string | undefined> {
+    const response = await this.axiosInstance.post(
       `/organization/${organizationId}/plan/downgrade`,
       { planId },
-      timeout ? { timeout } : undefined,
+      { ...planResponse, timeout },
     )
+    return planChangeUrl(response.data)
   }
 
   public async withdrawPendingPlan(organizationId: string): Promise<void> {
@@ -309,7 +343,7 @@ export class BillingApiClient {
     const response = await this.axiosInstance.post(`/organization/${organizationId}/wallet/top-up`, {
       amountCents,
     } as WalletTopUpRequest)
-    return response.data
+    return { url: readCheckoutUrl(response.data?.url) }
   }
 
   private async listPaymentMethodsPage(organizationId: string, page: number): Promise<PaginatedPaymentMethods> {

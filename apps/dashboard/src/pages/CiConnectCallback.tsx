@@ -1,4 +1,5 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { usePageTitle } from '@/hooks/usePageTitle'
 import { useCallback, useEffect, useState, type MouseEvent } from 'react'
 import { Link, Navigate } from 'react-router-dom'
 import { useApi } from '@/hooks/useApi'
@@ -14,6 +15,7 @@ import { RoutePath } from '@/enums/RoutePath'
 import { toast } from 'sonner'
 
 export default function CiConnectCallback() {
+  usePageTitle('Connect GitHub')
   const api = useApi()
   const { user } = useAuth()
   const userId = user?.profile.sub
@@ -79,7 +81,7 @@ export default function CiConnectCallback() {
     return <Navigate replace to={RoutePath.CI_CONNECTS + '?connect=' + encodeURIComponent(result.id)} />
   }
   return (
-    <main className="mx-auto flex min-h-svh w-full max-w-[560px] flex-col justify-center px-6 py-12 font-sans">
+    <main className="mx-auto flex min-h-dvh w-full max-w-[560px] flex-col justify-center px-6 py-12 font-sans">
       <div className="space-y-5">
         {(result?.status !== 'connected' || storageFailed) && (
           <Link
@@ -131,7 +133,12 @@ export default function CiConnectCallback() {
               )}
               <CiOrganizationRecovery />
               {result?.installation_url && (
-                <a className="underline" href={result.installation_url} rel="noreferrer" target="_blank">
+                <a
+                  className="inline-flex min-h-8 items-center underline"
+                  href={result.installation_url}
+                  rel="noreferrer"
+                  target="_blank"
+                >
                   Install GitHub App
                 </a>
               )}

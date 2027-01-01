@@ -28,11 +28,12 @@ import { formatLifecycleSeconds, validateLifecyclePolicy, validateMounts, type B
 import { useUsagePricesQuery } from '@/hooks/queries/useUsagePricesQuery'
 import { useImagesQuery } from '@/hooks/queries/useImagesQuery'
 import { useVolumesQuery } from '@/hooks/queries/useVolumesQuery'
+import { useLatestRequest } from '@/hooks/useLatestRequest'
+import { BoxliteError } from '@/api/errors'
 import { VolumeState } from '@boxlite-ai/api-client'
 import { cn } from '@/lib/utils'
-import type { Box } from '@boxlite-ai/api-client'
 import { Check, ChevronDown, X } from '@/components/ui/icon'
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { generatePath, useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
 
@@ -69,10 +70,7 @@ export function resolvePerBoxLimits(org: OrgPerBoxLimits | null | undefined) {
   }
 }
 
-// Stepper: − / editable value / + . Enforces the ceiling at both edges — the
-// input is pinned at max the moment the typed value would overshoot (so the box
-// never visually holds an over-limit value), and blur/Enter normalizes an empty
-// or shortened entry (parseInt("") → NaN → min).
+// Preserve invalid input for correction. Only valid sizes can be capped at the organization limit.
 function Stepper({
   id,
   resource,
@@ -106,61 +104,32 @@ function Stepper({
     const v = Math.max(min, n)
     return max != null ? Math.min(max, v) : v
   }
-  // Handle a keystroke or paste: clamp the raw text to max so the input can
-  // never display an out-of-range value (defeats the earlier bug where blur
-  // wouldn't re-sync `text` when the clamped result equalled the previous
-  // parent value, leaving a stale typed number in the box).
   const handleTyped = (raw: string) => {
-    if (fractional) {
-      const n = Number(raw)
-      const valid =
-        (wholeMiB ? /^\d+(?:\.\d*)?$/ : /^\d+(?:\.\d{0,3})?$/).test(raw) &&
-        Number.isFinite(n) &&
-        n >= min &&
-        (!wholeMiB || Number.isInteger(n * 1024))
-      setInvalid(!valid)
-      onValidityChange?.(valid)
-      if (!valid) {
-        setText(raw)
-        return
-      }
-      if (max != null && n > max) onExceed?.()
-      const next = clamp(n)
-      setText(next === n ? raw : String(next))
-      onChange(next)
+    const n = Number(raw)
+    const validSize = !fractional
+      ? /^\d+$/.test(raw) && Number.isSafeInteger(n)
+      : wholeMiB
+        ? /^\d+(?:\.\d*)?$/.test(raw) && Number.isInteger(n * 1024)
+        : /^\d+(?:\.\d{0,3})?$/.test(raw)
+    const valid = validSize && Number.isFinite(n) && n >= min
+    setInvalid(!valid)
+    onValidityChange?.(valid)
+    if (!valid) {
+      setText(raw)
       return
     }
-    const digits = raw.replace(/[^0-9]/g, '')
-    if (digits === '') {
-      setText('')
-      return
-    }
-    const n = parseInt(digits, 10)
-    if (max != null && n > max) {
-      onExceed?.()
-      setText(String(max))
-      return
-    }
-    setText(digits)
-  }
-  // On blur / Enter, normalize the text and forward the value to the parent.
-  // Text sync is unconditional so `text` stays consistent even when the parent
-  // value doesn't change (e.g., already at max).
-  const commit = (raw: string) => {
-    if (fractional) {
-      handleTyped(raw)
-      return
-    }
-    const n = parseInt(raw, 10)
-    const next = Number.isFinite(n) ? clamp(n) : min
+    if (max != null && n > max) onExceed?.()
+    const next = clamp(n)
+    setText(next === n ? raw : String(next))
     onChange(next)
-    setText(String(next))
   }
-  const error = invalid
-    ? wholeMiB
-      ? 'Enter memory in whole MiB increments, at least 0.125 GiB.'
-      : 'Enter at least 0.125 CPU with up to three decimal places.'
-    : undefined
+  const error = !invalid
+    ? undefined
+    : !fractional
+      ? 'Enter a whole number of GiB, at least 1.'
+      : wholeMiB
+        ? 'Enter memory in whole MiB increments, at least 0.125 GiB.'
+        : 'Enter at least 0.125 CPU with up to three decimal places.'
   const btn =
     'flex size-11 items-center justify-center border text-em text-muted-foreground transition-colors enabled:hover:bg-control-hover enabled:hover:text-foreground focus-visible:outline-offset-[-2px] disabled:cursor-not-allowed disabled:opacity-40 sm:size-9'
   return (
@@ -185,7 +154,7 @@ function Stepper({
         title={error}
         aria-describedby={error ? `${id}-error` : undefined}
         onChange={(e) => handleTyped(e.target.value)}
-        onBlur={(e) => commit(e.target.value)}
+        onBlur={(e) => handleTyped(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === 'Enter') (e.target as HTMLInputElement).blur()
         }}
@@ -303,10 +272,7 @@ const STOP_OPTIONS = [
   { seconds: 14400, label: '4 hours' },
 ] as const
 
-// No "immediately" (0) option: with a stop threshold set, `validateLifecyclePolicy`
-// requires auto_delete strictly greater than auto_stop, so a 0 delay would
-// equal the stop threshold and be rejected — a delay has to be positive to
-// mean anything. `0` here means "never delete" instead (see `autoDelete` below).
+// The API uses zero to disable automatic deletion.
 const DELETE_DELAY_OPTIONS = [
   { seconds: 0, label: 'Never' },
   { seconds: 3600, label: '1 hour' },
@@ -461,21 +427,52 @@ function SelectField({
   )
 }
 
+function InventoryNotice({
+  resource,
+  query,
+}: {
+  resource: 'images' | 'volumes'
+  query: ReturnType<typeof useImagesQuery> | ReturnType<typeof useVolumesQuery>
+}) {
+  if (query.error) {
+    const denied = query.error instanceof BoxliteError && query.error.statusCode === 403
+    return (
+      <>
+        <DropdownMenuItem disabled>
+          {denied ? `No permission to list ${resource}` : `Could not load ${resource}`}
+        </DropdownMenuItem>
+        <DropdownMenuItem
+          disabled={query.isFetching}
+          onSelect={(event) => {
+            event.preventDefault()
+            void query.refetch()
+          }}
+        >
+          Retry {resource}
+        </DropdownMenuItem>
+      </>
+    )
+  }
+  if (query.data?.length) return null
+  return <DropdownMenuItem disabled>{query.data ? `No ${resource} yet` : `Loading ${resource}…`}</DropdownMenuItem>
+}
+
 // One volume attached at one path. Only `ready` volumes can be picked: the API
 // rejects anything else ("not in a ready state"), and a volume is briefly
 // `creating` after it is made, so an unfiltered picker would offer a choice
 // that fails on submit.
 function MountRow({
   mount,
-  volumes,
+  inventory,
   onChange,
   onRemove,
 }: {
   mount: BoxVolumeMount
-  volumes: { id: string; name: string; state: string }[]
+  inventory: ReturnType<typeof useVolumesQuery>
   onChange: (next: BoxVolumeMount) => void
   onRemove: () => void
 }) {
+  const volumes = inventory.data ?? []
   const selected = volumes.find((v) => v.name === mount.volumeId || v.id === mount.volumeId)
   return (
     <fieldset className="min-w-0">
@@ -492,7 +489,7 @@ function MountRow({
             <ChevronDown className="size-3 shrink-0 text-muted-foreground" />
           </DropdownMenuTrigger>
           <DropdownMenuContent align="start" className="font-mono text-meta">
-            {volumes.length === 0 && <DropdownMenuItem disabled>No volumes yet</DropdownMenuItem>}
+            <InventoryNotice resource="volumes" query={inventory} />
             {volumes.map((v) => {
               const ready = v.state === VolumeState.READY
               return (
@@ -556,7 +553,7 @@ export const CreateBoxDialog = ({
   open?: boolean
   onOpenChange?: (open: boolean) => void
   onCloseAutoFocus?: () => void
-  onCreated?: (box: Box) => void
+  onCreated?: () => void
   /**
    * Volume id to pre-mount at /data. The API takes a name too and resolves
    * either to the canonical id, but a name is only unique within one
@@ -576,6 +573,12 @@ export const CreateBoxDialog = ({
   const setOpen = onOpenChange ?? setInternalOpen
 
   const { selectedOrganization } = useSelectedOrganization()
+  const [submitting, setSubmitting] = useState(false)
+  const beginCreation = useLatestRequest()
+  useLayoutEffect(() => {
+    beginCreation()
+    setSubmitting(false)
+  }, [beginCreation, open, selectedOrganization?.id])
   const {
     data: confirmedLimits,
     isError: limitsError,
@@ -587,8 +590,9 @@ export const CreateBoxDialog = ({
   const createBoxMutation = useCreateBoxMutation()
   const secrets = useBoxSecrets(open, prefillSecret)
   const secretPicker = <BoxSecrets key={JSON.stringify([secrets.org, secrets.write])} selection={secrets} />
-  const { data: availableVolumes = [] } = useVolumesQuery()
-  const { data: catalogImages = [] } = useImagesQuery()
+  const volumes = useVolumesQuery()
+  const images = useImagesQuery()
+  const { data: catalogImages = [] } = images
 
   // Only confirmed effective limits constrain input; the server validates unknown limits on creation.
   const resolvedLimits = resolvePerBoxLimits(confirmedLimits)
@@ -634,6 +638,8 @@ export const CreateBoxDialog = ({
   const [cpu, setCpu] = useState(initialCpu)
   const [cpuValid, setCpuValid] = useState(true)
   const [memoryValid, setMemoryValid] = useState(true)
+  const [diskValid, setDiskValid] = useState(true)
+  const resourcesValid = cpuValid && memoryValid && diskValid
   const customResourcesId = useId()
   const customDraft = useRef<BoxSpec | null>(null)
   useEffect(() => {
@@ -663,7 +669,6 @@ export const CreateBoxDialog = ({
     if (open && sizePreset === 'custom') focusCustomResources()
   }, [open, sizePreset])
 
-  const [submitting, setSubmitting] = useState(false)
   const [capped, setCapped] = useState({ cpu: false, memory: false, disk: false })
 
   // Clear a field's "hit the cap" hint once its value is back under the max.
@@ -693,7 +698,7 @@ export const CreateBoxDialog = ({
     setSizePreset('small')
     setCpuValid(true)
     setMemoryValid(true)
-    setSubmitting(false)
+    setDiskValid(true)
     setCapped({ cpu: false, memory: false, disk: false })
   }, [open, initialCpu, initialMemory, initialDisk, prefillVolume, prefillImage])
 
@@ -737,13 +742,8 @@ export const CreateBoxDialog = ({
 
   const nameValid = !name || NAME_REGEX.test(name)
 
-  // The two values the API takes, derived from the policy the user edits. The
-  // delete is a delay *after* the stop, so it is always strictly later than the
-  // stop threshold and `validateLifecyclePolicy` can never fail on their
-  // relationship — it stays only as a backstop.
-  const autoStopIntervalSeconds = stopSeconds
-  const autoDelete = deleteDelaySeconds > 0 ? stopSeconds + deleteDelaySeconds : 0
-  const lifecycleError = validateLifecyclePolicy({ autoStopIntervalSeconds, autoDelete })
+  const lifecycle = { autoStopIntervalSeconds: stopSeconds, autoDelete: deleteDelaySeconds }
+  const lifecycleError = validateLifecyclePolicy(lifecycle)
   const mountError = validateMounts(mounts)
 
   // Unlike Lifecycle's direct selects, a Size preset can collide with an org ceiling
@@ -756,7 +756,7 @@ export const CreateBoxDialog = ({
       if (id === 'custom') focusCustomResources()
       return
     }
-    if (sizePreset === 'custom' && cpuValid && memoryValid) customDraft.current = { cpu, memory, disk }
+    if (sizePreset === 'custom' && resourcesValid) customDraft.current = { cpu, memory, disk }
     if (id === 'custom' && customDraft.current) {
       const restored = effectiveSpec(customDraft.current)
       setCpu(restored.cpu)
@@ -771,6 +771,7 @@ export const CreateBoxDialog = ({
     setSizePreset(id)
     setCpuValid(true)
     setMemoryValid(true)
+    setDiskValid(true)
     const spec = SIZE_PRESETS.find((p) => p.id === id)
     if (!spec || spec.cpu == null || spec.memory == null || spec.disk == null) return // `custom` only reveals the controls
     const nextCpu = limits.cpu != null && spec.cpu > limits.cpu ? limits.cpu : spec.cpu
@@ -783,7 +784,7 @@ export const CreateBoxDialog = ({
   }
 
   const handleCreate = async () => {
-    if (!cpuValid || !memoryValid) return
+    if (!resourcesValid || submitting) return
     if (!selectedOrganization?.id) {
       toast.error('Select an organization to create a box.')
       return
@@ -800,6 +801,7 @@ export const CreateBoxDialog = ({
       toast.error(mountError)
       return
     }
+    const isCurrent = beginCreation()
     setSubmitting(true)
     try {
       const box = await createBoxMutation.mutateAsync({
@@ -810,14 +812,14 @@ export const CreateBoxDialog = ({
         image: imageRef.trim() || undefined,
         network: { mode: 'enabled' },
         resources: { cpu, memory, disk },
-        autoStopIntervalSeconds,
-        autoDelete,
+        ...lifecycle,
         autoResume,
         volumes: mounts.length ? mounts : undefined,
         secretNames: secrets.items.map((item) => item.name),
       })
-      onCreated?.(box)
       toast.success('Box created')
+      if (!isCurrent()) return
+      onCreated?.()
       setOpen(false)
       const boxId = getBoxRouteId(box)
       if (boxId) {
@@ -826,7 +828,7 @@ export const CreateBoxDialog = ({
     } catch (error) {
       handleApiError(error, 'Failed to create box')
     } finally {
-      setSubmitting(false)
+      if (isCurrent()) setSubmitting(false)
     }
   }
 
@@ -834,19 +836,13 @@ export const CreateBoxDialog = ({
     <Dialog open={open} onOpenChange={setOpen}>
       {children && <DialogTrigger asChild>{children}</DialogTrigger>}
 
-      <DialogContent
-        className={cn(
-          'sm:max-w-[760px] [@media(max-height:480px)]:max-h-[calc(100svh-1rem)] [@media(max-height:480px)]:overflow-y-auto',
-          className,
-        )}
-        onCloseAutoFocus={onCloseAutoFocus}
-      >
+      <DialogContent className={cn('sm:max-w-[760px]', className)} onCloseAutoFocus={onCloseAutoFocus}>
         <DialogHeader className="px-4 py-4 sm:px-6">
           <DialogTitle data-replay-label="New Box">New Box</DialogTitle>
           <DialogDescription className="sr-only">Create a Box for your agent.</DialogDescription>
         </DialogHeader>
 
-        <FormDialogBody className="space-y-4 px-4 py-4 sm:px-6 [@media(max-height:480px)]:flex-none [@media(max-height:480px)]:overflow-visible">
+        <FormDialogBody className="space-y-4 px-4 py-4 sm:px-6">
           <div className="grid gap-4 sm:grid-cols-[2fr_3fr]">
             <div className="flex min-w-0 flex-col gap-1.5">
               <label htmlFor={nameId} className="text-body font-medium">
@@ -905,22 +901,19 @@ export const CreateBoxDialog = ({
                     style={{ width: imageMenuWidth || undefined }}
                     className="max-h-[min(260px,var(--radix-dropdown-menu-content-available-height))] min-w-0 max-w-[calc(100vw-32px)] overflow-x-hidden overflow-y-auto font-mono text-meta"
                   >
-                    {imageSuggestions.length === 0 ? (
-                      <DropdownMenuItem disabled>No images yet</DropdownMenuItem>
-                    ) : (
-                      imageSuggestions.map((suggestion) => (
-                        <DropdownMenuItem
-                          key={suggestion.ref}
-                          className={cn(
-                            'min-w-0 cursor-pointer whitespace-normal [overflow-wrap:anywhere]',
-                            suggestion.ref === imageRef && 'text-brand',
-                          )}
-                          onClick={() => setImageRef(suggestion.ref)}
-                        >
-                          {suggestion.ref}
-                        </DropdownMenuItem>
-                      ))
-                    )}
+                    <InventoryNotice resource="images" query={images} />
+                    {imageSuggestions.map((suggestion) => (
+                      <DropdownMenuItem
+                        key={suggestion.ref}
+                        className={cn(
+                          'min-w-0 cursor-pointer whitespace-normal [overflow-wrap:anywhere]',
+                          suggestion.ref === imageRef && 'text-brand',
+                        )}
+                        onClick={() => setImageRef(suggestion.ref)}
+                      >
+                        {suggestion.ref}
+                      </DropdownMenuItem>
+                    ))}
                   </DropdownMenuContent>
                 </DropdownMenu>
               </div>
@@ -1072,7 +1065,8 @@ export const CreateBoxDialog = ({
                 />
                 <ResourceField
                   label="Disk"
-                  estimate={resourceEstimate('disk')}
+                  estimate={diskValid ? resourceEstimate('disk') : '—'}
+                  onValidityChange={setDiskValid}
                   unit="GiB"
                   value={disk}
                   onChange={changeResource('disk', setDisk)}
@@ -1104,7 +1098,7 @@ export const CreateBoxDialog = ({
                   <MountRow
                     key={index}
                     mount={mount}
-                    volumes={availableVolumes}
+                    inventory={volumes}
                     onChange={(next) => setMounts((prev) => prev.map((m, i) => (i === index ? next : m)))}
                     onRemove={() => setMounts((prev) => prev.filter((_, i) => i !== index))}
                   />
@@ -1153,8 +1147,6 @@ export const CreateBoxDialog = ({
                 box.
               </PanelNote>
 
-              {/* Expressed relative to the stop it follows, not as its own
-                  absolute threshold — see the `autoDelete` derivation above. */}
               <SelectField
                 label="Delete after stopping"
                 value={deleteDelaySeconds}
@@ -1178,7 +1170,7 @@ export const CreateBoxDialog = ({
         </FormDialogBody>
         <DialogFooter className="flex-wrap items-center gap-2 bg-muted/30 px-4 py-3 sm:gap-3 sm:px-6">
           <div className="mr-auto flex basis-full flex-wrap items-center gap-x-4 gap-y-2 text-left sm:basis-auto">
-            {cpuValid && memoryValid && config.billingApiUrl && selectedQuote ? (
+            {resourcesValid && config.billingApiUrl && selectedQuote ? (
               <BoxPriceSummary
                 quote={selectedQuote}
                 spec={{ cpu, memory, disk }}
@@ -1188,7 +1180,7 @@ export const CreateBoxDialog = ({
               <div>
                 <div className="text-meta text-muted-foreground">Estimated total</div>
                 <div className="font-mono text-em">
-                  {!cpuValid || !memoryValid
+                  {!resourcesValid
                     ? '—'
                     : !config.billingApiUrl
                       ? '$0.00'
@@ -1220,8 +1212,7 @@ export const CreateBoxDialog = ({
             onClick={handleCreate}
             disabled={
               submitting ||
-              !cpuValid ||
-              !memoryValid ||
+              !resourcesValid ||
               !selectedOrganization?.id ||
               !nameValid ||
               Boolean(lifecycleError) ||

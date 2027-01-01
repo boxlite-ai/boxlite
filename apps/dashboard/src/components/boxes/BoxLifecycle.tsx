@@ -34,12 +34,7 @@ function IntervalValue({ value, deletion = false }: { value: unknown; deletion?:
     )
   }
   if (value === 0) return <>Disabled</>
-  return (
-    <>
-      <span>After {duration(value)} idle</span>
-      {deletion && <p className="mt-1 text-meta text-muted-foreground">Only applies while the Box is stopped.</p>}
-    </>
-  )
+  return <span>{deletion ? `${duration(value)} after stopping` : `After ${duration(value)} idle`}</span>
 }
 
 /** Server policy only: creation defaults and form validation do not describe existing Boxes. */

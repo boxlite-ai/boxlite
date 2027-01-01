@@ -12,7 +12,7 @@ root.render(<LoadingFallback />)
 if (import.meta.env.VITE_ENABLE_MOCKING !== 'true' && !isSignInHistoryReturn()) {
   void queryClient.prefetchQuery(configQuery)
 }
-void import('./main').then(({ mountConsole }) => {
+export const ready = import('./main').then(({ mountConsole }) => {
   // A query that throws to the error boundary won't retry a cached failure on mount.
   if (queryClient.getQueryState(configQuery.queryKey)?.status === 'error') {
     queryClient.removeQueries({ queryKey: configQuery.queryKey, exact: true })

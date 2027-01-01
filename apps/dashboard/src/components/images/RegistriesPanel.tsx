@@ -293,11 +293,10 @@ export function RegistriesPanel() {
       await deleteRegistry.mutateAsync({ id: credential.id, organizationId: selectedOrganization?.id })
       toast.success(`Removed the credential for ${credential.registryHost}/${credential.repositoryPrefix}`)
     } catch (error) {
-      // A 409 lists, by id, the boxes that still pull through it.
       if (error instanceof BoxliteError && /cannot be removed/.test(error.message)) {
         const names = conflictBoxIds(error.message).map((id) => byId.get(id)?.name ?? id)
         toast.error('Still in use', {
-          description: `Destroy ${names.join(', ')} first; they pull through this credential.`,
+          description: names.length ? `Boxes using this credential: ${names.join(', ')}` : error.message,
         })
         return
       }
@@ -562,8 +561,8 @@ export function RegistriesPanel() {
             <AlertDialogDescription asChild>
               <div className="space-y-2 font-sans text-meta">
                 <p>
-                  New boxes will no longer be able to pull private images it covers. It is refused while any box still
-                  pulls through it.
+                  New Boxes will lose access to these private images. Removal is blocked while a Box or checkpoint uses
+                  this credential.
                 </p>
                 <p>
                   The secret is destroyed here; revoke the token at the registry too if it should stop working

@@ -36,6 +36,9 @@ func (transport guestCookieTransport) RoundTrip(request *http.Request) (*http.Re
 	if err != nil {
 		return nil, err
 	}
+	response.Header.Del("X-BoxLite-Error-Code")
+	response.Header.Del("X-BoxLite-Starting")
+	response.Header.Del("X-BoxLite-Proxy-Token")
 	values := response.Header.Values("Set-Cookie")
 	response.Header.Del("Set-Cookie")
 	for _, value := range values {

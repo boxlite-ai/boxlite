@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 import { billingAdmission } from '../box/services/billing-admission'
+import { BoxService } from '../box/services/box.service'
+import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
+import { BoxState } from '../box/enums/box-state.enum'
+import { Context } from '../common/context/context'
 import { BillingAdmissionGuard } from '../box/guards/billing-admission.guard'
 import { BoxVolumeAttachmentGuard } from '../box/guards/box-volume-attachment.guard'
 import { createHash, randomUUID } from 'node:crypto'
@@ -18,6 +22,7 @@ import {
   Controller,
   HttpCode,
   INestApplication,
+  Logger,
   Param,
   Post,
   Put,
@@ -103,6 +108,33 @@ class ProbeController {
   }
 }
 
+// The real stop path over an in-memory Box: stop() alone decides whether a
+// refusal precedes every write, which is what lets the same key retry.
+const org = randomUUID()
+let stopBox: { id: string; organizationId: string; state: string; desiredState: string; pending: boolean }
+let stopEvents = 0
+let failStopWrite = false
+@Controller('v1/boxes/:boxId/stop')
+class BoxStopController {
+  private readonly boxes: BoxService = Object.assign(Object.create(BoxService.prototype), {
+    findOneByIdOrName: async () => stopBox,
+    findOne: async () => stopBox,
+    boxRepository: {
+      updateWhere: async () => {
+        if (failStopWrite) throw new Error('database went away after the write')
+        return stopBox
+      },
+    },
+    eventEmitter: { emit: () => void stopEvents++ },
+    logger: new Logger('BoxService'),
+  })
+
+  @Post()
+  stop() {
+    return this.boxes.stop(stopBox.id, org, Context.user(), undefined, 'id')
+  }
+}
+
 @Controller('v1/boxes')
 class BoxCreateController {
   @Put(':boxId/network/outbound')
@@ -119,7 +151,6 @@ class BoxCreateController {
 
 const integration = process.env.REDIS_HOST ? describe : describe.skip
 integration('Replay HTTP contract with shared Redis', () => {
-  const org = randomUUID()
   const apps: INestApplication[] = []
   const bases: string[] = []
   let redis: Redis
@@ -138,7 +169,7 @@ integration('Replay HTTP contract with shared Redis', () => {
     await redis.ping()
     for (let i = 0; i < 2; i++) {
       const module = await Test.createTestingModule({
-        controllers: [ProbeController, BoxCreateController],
+        controllers: [ProbeController, BoxCreateController, BoxStopController],
         providers: [
           AuditInterceptor,
           BoxRequestReplayService,
@@ -232,6 +263,53 @@ integration('Replay HTTP contract with shared Redis', () => {
     } finally {
       billingAdmission.replace([])
     }
+  })
+
+  it('retries a stop with the same key once the Box moved on, and replays without another job', async () => {
+    const key = randomUUID()
+    const before = stopEvents
+    // Creating: refused before any write or event, so the key stays retryable.
+    stopBox = {
+      id: 'box-1',
+      organizationId: org,
+      state: BoxState.CREATING,
+      desiredState: BoxDesiredState.STARTED,
+      pending: true,
+    }
+    const creating = await send(key, 'boxes/box-1/stop')
+    expect(creating.status).toBe(409)
+
+    stopBox = { ...stopBox, state: BoxState.STARTED, pending: false }
+    const stopped = await send(key, 'boxes/box-1/stop', {}, 1)
+    expect(stopped.status).toBe(201)
+    await completed(key)
+    expect(stopEvents).toBe(before + 1)
+
+    // The stored answer replays verbatim; a fresh key on the stopped Box is
+    // answered as the same request without a second job.
+    expect((await send(key, 'boxes/box-1/stop')).text).toBe(stopped.text)
+    stopBox = { ...stopBox, state: BoxState.STOPPED, desiredState: BoxDesiredState.STOPPED }
+    expect((await send(randomUUID(), 'boxes/box-1/stop')).status).toBe(201)
+    expect(stopEvents).toBe(before + 1)
+
+    // A stop whose outcome is unknown (an in-flight stop, or a failed write)
+    // is never retried under the same key: the fence holds.
+    const unknownKey = randomUUID()
+    stopBox = { ...stopBox, state: BoxState.STARTED, desiredState: BoxDesiredState.STOPPED, pending: true }
+    const inFlight = await send(unknownKey, 'boxes/box-1/stop')
+    expect(inFlight.status).toBe(409)
+    const failedKey = randomUUID()
+    stopBox = { ...stopBox, state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED, pending: false }
+    failStopWrite = true
+    try {
+      expect((await send(failedKey, 'boxes/box-1/stop')).status).toBe(500)
+      const fenced = await send(failedKey, 'boxes/box-1/stop', {}, 1)
+      expect(fenced.status).toBe(503)
+      expect(JSON.parse(fenced.text)).toMatchObject({ code: 'idempotency_outcome_unknown' })
+    } finally {
+      failStopWrite = false
+    }
+    expect(stopEvents).toBe(before + 1)
   })
 
   it('replays canonical input across aliases and rejects changed input without another effect', async () => {

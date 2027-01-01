@@ -898,6 +898,8 @@ message UploadChunk {
   // so receivers land by it and peers no longer send this.
   reserved 6;
   reserved "source_is_dir";
+  // A failed producer must not commit a complete-looking archive prefix.
+  bool aborted = 7;
 }
 
 message UploadResponse {

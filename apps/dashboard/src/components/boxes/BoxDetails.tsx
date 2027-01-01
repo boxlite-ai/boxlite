@@ -52,7 +52,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useAuth } from 'react-oidc-context'
 import { Link, useLocation, useNavigate, useNavigationType, useParams, useSearchParams } from 'react-router-dom'
 import { usePageTitle } from '@/hooks/usePageTitle'
-import { copyToClipboard } from '@/lib/copy-text'
+import { useCopyToClipboard } from '@/hooks/useCopyToClipboard'
 import { toast } from 'sonner'
 import { BoxOverview } from './BoxOverview'
 import { BoxTerminalSession } from './BoxTerminalSession'
@@ -102,7 +102,7 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
   const [startFailed, setStartFailed] = useState(false)
   const [startInProgress, setStartInProgress] = useState(false)
   const [onboardingProgress, setOnboardingProgress] = useState<OnboardingProgress>(() => readOnboardingProgress(userId))
-  const [copiedName, setCopiedName] = useState(false)
+  const [copiedName, copy] = useCopyToClipboard({ timeout: 1300 })
   const [refreshSignal, setRefreshSignal] = useState(0)
   const [sshStatusContainer, setSshStatusContainer] = useState<HTMLDivElement | null>(null)
   const refreshRef = useRef<HTMLSpanElement>(null)
@@ -228,16 +228,6 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
     }
   }
 
-  const copyName = async () => {
-    if (!box) return
-    if (!(await copyToClipboard(getBoxDisplayName(box)))) {
-      toast.error('Could not copy to clipboard')
-      return
-    }
-    setCopiedName(true)
-    setTimeout(() => setCopiedName(false), 1300)
-  }
-
   return (
     <div
       className={cn(
@@ -246,10 +236,10 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
           box &&
           'motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-right-2 duration-150',
         page === 'terminal' && box && isStoppable(box)
-          ? 'h-[var(--app-content-height,calc(100svh_-_60px))] min-h-[640px]'
+          ? 'h-[var(--app-content-height,calc(100dvh_-_60px))] min-h-[640px]'
           : page === 'audit'
-            ? 'h-[var(--app-content-height,calc(100svh_-_60px))]'
-            : 'min-h-[var(--app-content-height,calc(100svh_-_60px))]',
+            ? 'h-[var(--app-content-height,calc(100dvh_-_60px))]'
+            : 'min-h-[var(--app-content-height,calc(100dvh_-_60px))]',
       )}
     >
       <Link
@@ -304,12 +294,16 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
                 </h1>
                 <button
                   type="button"
-                  onClick={copyName}
+                  onClick={() => void copy(getBoxDisplayName(box))}
                   title="Copy name"
                   aria-label="Copy name"
                   className="inline-flex size-6 shrink-0 items-center justify-center text-muted-foreground hover:text-foreground"
                 >
-                  {copiedName ? <Check className="size-[15px] text-success" /> : <Copy className="size-[15px]" />}
+                  {copiedName === getBoxDisplayName(box) ? (
+                    <Check className="size-[15px] text-success" />
+                  ) : (
+                    <Copy className="size-[15px]" />
+                  )}
                 </button>
               </div>
               <span className="shrink-0">
@@ -425,10 +419,10 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
       <AlertDialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Delete Box</AlertDialogTitle>
-            <AlertDialogDescription>
-              Are you sure you want to delete this box? This action cannot be undone.
-            </AlertDialogDescription>
+            <AlertDialogTitle className="[overflow-wrap:anywhere]">
+              Delete Box {box && getBoxDisplayName(box)}?
+            </AlertDialogTitle>
+            <AlertDialogDescription>This action cannot be undone.</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel disabled={deleteMutation.isPending}>Cancel</AlertDialogCancel>

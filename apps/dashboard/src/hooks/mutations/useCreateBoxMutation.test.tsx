@@ -12,6 +12,7 @@ import * as cloudBox from '@/lib/cloudBox'
 import type { DashboardConfig } from '@/types/DashboardConfig'
 import { AxiosError, AxiosHeaders } from 'axios'
 import { getBoxesQueryKey } from '../useBoxes'
+import { useBoxQuery } from '../queries/useBoxQuery'
 import { useCreateBoxMutation } from './useCreateBoxMutation'
 
 const context = vi.hoisted(() => ({
@@ -80,7 +81,7 @@ describe('useCreateBoxMutation startup timeout recovery', () => {
     box = { id: 'box-1', state: 'creating' }
     context.organization = { id: 'org-1' }
     context.api = new ApiClient({ apiUrl } as DashboardConfig, 'test-token')
-    client = new QueryClient({ defaultOptions: { mutations: { retry: false } } })
+    client = new QueryClient({ defaultOptions: { mutations: { retry: false }, queries: { retryDelay: 0 } } })
     client.setQueryData(getBoxesQueryKey('org-1'), [])
     client.setQueryData(getBoxesQueryKey('org-2'), [])
     root = createRoot(document.createElement('div'))
@@ -104,11 +105,28 @@ describe('useCreateBoxMutation startup timeout recovery', () => {
         </QueryClientProvider>,
       ),
     )
-    let created
+    let created!: { id: string }
     await act(async () => {
       created = await mutation.mutateAsync({ image: 'docker.io/unclecode/crawl4ai:latest' })
     })
     return created
+  }
+
+  async function openDetails(id: string) {
+    let details!: ReturnType<typeof useBoxQuery>
+    function Details() {
+      details = useBoxQuery(id)
+      return null
+    }
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <Details />
+        </QueryClientProvider>,
+      )
+    })
+    await vi.waitFor(() => expect(details.isPending).toBe(false))
+    return details
   }
 
   it.each(['creating', 'started', 'error'])(
@@ -117,7 +135,8 @@ describe('useCreateBoxMutation startup timeout recovery', () => {
       box.state = state
       if (state === 'error') box.errorReason = 'Image startup failed'
 
-      await expect(submit()).resolves.toEqual(box)
+      const created = await submit()
+      expect((await openDetails(created.id)).data).toEqual(box)
 
       expect(requests.map(({ method, url }) => [method, url])).toEqual([
         ['POST', '/api/v1/org-1/boxes'],
@@ -134,7 +153,8 @@ describe('useCreateBoxMutation startup timeout recovery', () => {
     postStatus = 201
     postBody = { box_id: 'box-1', status: 'running' }
     box.state = 'started'
-    await expect(submit()).resolves.toEqual(box)
+    const created = await submit()
+    expect((await openDetails(created.id)).data).toEqual(box)
     expect(requests.map(({ method }) => method)).toEqual(['POST', 'GET'])
   })
 
@@ -144,23 +164,44 @@ describe('useCreateBoxMutation startup timeout recovery', () => {
     expect(requests.map(({ method }) => method)).toEqual(['POST'])
   })
 
+  it('does not navigate with a missing ID from a malformed create response', async () => {
+    postStatus = 201
+    postBody = { status: 'running' }
+    await expect(submit()).rejects.toThrow('Missing Box ID')
+    expect(requests.map(({ method }) => method)).toEqual(['POST'])
+  })
+
   it.each([400, 403, 409, 429, 502, 504])('preserves HTTP %s failures even if an ID is present', async (status) => {
     postStatus = status
     await expect(submit()).rejects.toMatchObject({ statusCode: status })
     expect(requests.map(({ method }) => method)).toEqual(['POST'])
   })
 
-  it('exposes a failed follow-up read without repeating creation', async () => {
-    getStatus = 404
-    await expect(submit()).rejects.toThrow('Box unavailable')
-    expect(requests.map(({ method }) => method)).toEqual(['POST', 'GET'])
-    expect(client.getQueryState(getBoxesQueryKey('org-1'))?.isInvalidated).toBe(false)
+  it.each([201, 408])('keeps the Box ID after HTTP %i and retries only the failed read', async (status) => {
+    postStatus = status
+    if (status === 201) postBody = { box_id: 'box-1', status: 'running' }
+    getStatus = 503
+    const creation = submit()
+    await expect(creation).resolves.toMatchObject({ id: 'box-1' })
+    expect(requests.map(({ method }) => method)).toEqual(['POST'])
+    expect(client.getQueryState(getBoxesQueryKey('org-1'))?.isInvalidated).toBe(true)
+    const details = await openDetails((await creation).id)
+    expect(details.error?.message).toBe('Box unavailable')
+    getStatus = 200
+    await act(async () => {
+      expect((await details.refetch()).data).toEqual(box)
+    })
+    expect(requests.filter(({ method }) => method === 'POST')).toHaveLength(1)
+    expect(requests.slice(1).every((request) => request.method === 'GET' && request.url === '/api/box/box-1')).toBe(
+      true,
+    )
   })
 
   it('recovers a raw Axios 408 through the returned Box ID', async () => {
     const create = vi.spyOn(cloudBox, 'createBoxViaBoxApi').mockRejectedValueOnce(axiosFailure(408, 'box-1'))
 
-    await expect(submit()).resolves.toEqual(box)
+    const created = await submit()
+    expect((await openDetails(created.id)).data).toEqual(box)
 
     expect(create).toHaveBeenCalledOnce()
     expect(requests.map(({ method, url }) => [method, url])).toEqual([['GET', '/api/box/box-1']])

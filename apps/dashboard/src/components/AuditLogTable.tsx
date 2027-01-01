@@ -98,7 +98,7 @@ export function AuditLogTable({
   })
 
   return (
-    <div className={cn('flex flex-1 flex-col', showTarget ? 'min-h-0' : 'min-h-64 [container-type:inline-size]')}>
+    <div className={cn('flex min-h-64 flex-1 flex-col', !showTarget && '[container-type:inline-size]')}>
       <div
         ref={frameRef}
         className={cn(

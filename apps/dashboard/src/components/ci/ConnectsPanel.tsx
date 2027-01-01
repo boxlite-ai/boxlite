@@ -44,8 +44,9 @@ export function ConnectsPanel() {
   const { selectedOrganization, authenticatedUserOrganizationMember } = useSelectedOrganization()
   const organization = selectedOrganization!.id
   const owner = authenticatedUserOrganizationMember?.role === OrganizationUserRoleEnum.OWNER
+  const settingsKey = ['ci-settings', organization]
   const settings = useQuery({
-    queryKey: ['ci-settings', organization],
+    queryKey: settingsKey,
     queryFn: () => api.getCiSettings(organization),
     enabled: owner,
     retry: false,
@@ -65,6 +66,10 @@ export function ConnectsPanel() {
   const [filter, setFilter] = useState('')
   const [connectionRevision, setConnectionRevision] = useState(0)
   const submitting = useRef(false)
+  if (settings.isError && (editing || pendingDelete)) {
+    setEditing(null)
+    setPendingDelete(null)
+  }
   const hasInventory = settings.data !== undefined
   if (!owner || !hasInventory || !settings.data?.available) {
     return (
@@ -101,15 +106,26 @@ export function ConnectsPanel() {
   const value = settings.data!
   const needle = filter.trim().toLowerCase()
   const connections = value.connections.filter((connection) => connection.github_account.toLowerCase().includes(needle))
+  const saveConnections = async (change: (rows: CiSettings['connections']) => CiSettings['connections']) => {
+    await cache.cancelQueries({ queryKey: settingsKey })
+    cache.setQueryData<CiSettings>(settingsKey, (current) =>
+      current ? { ...current, connections: change(current.connections) } : current,
+    )
+    await cache.invalidateQueries({ queryKey: settingsKey })
+  }
   const update = async () => {
-    if (submitting.current || !editing) return
+    if (submitting.current || settings.isError || !editing) return
     const binding = editing.binding_id
     submitting.current = true
     setBusy(true)
     setMessage('')
     try {
       await api.updateCiConnection(organization, binding, editAllowPrivate)
-      await cache.invalidateQueries({ queryKey: ['ci-settings', organization] })
+      await saveConnections((rows) =>
+        rows.map((row) =>
+          row.binding_id === binding ? { ...row, allow_private_repositories: editAllowPrivate } : row,
+        ),
+      )
       setEditing(null)
       setMessage('Connection updated.')
     } catch {
@@ -120,7 +136,7 @@ export function ConnectsPanel() {
     }
   }
   const remove = async () => {
-    if (submitting.current || !pendingDelete) return
+    if (submitting.current || settings.isError || !pendingDelete) return
     const binding = pendingDelete.binding_id
     submitting.current = true
     setBusy(true)
@@ -128,7 +144,7 @@ export function ConnectsPanel() {
     try {
       await api.deleteCiConnection(organization, binding)
       setConnectionRevision((revision) => revision + 1)
-      await cache.invalidateQueries({ queryKey: ['ci-settings', organization] })
+      await saveConnections((rows) => rows.filter((row) => row.binding_id !== binding))
       setPendingDelete(null)
       setMessage('Connection deleted.')
     } catch {
@@ -239,7 +255,7 @@ export function ConnectsPanel() {
                           variant="quiet"
                           size="sm"
                           type="button"
-                          disabled={busy}
+                          disabled={busy || settings.isError}
                           aria-label={`Update connection to ${connection.github_account}`}
                           title={`Update connection to ${connection.github_account}`}
                           onClick={() => {
@@ -253,7 +269,7 @@ export function ConnectsPanel() {
                         <AsciiButton
                           variant="quiet-danger"
                           size="icon"
-                          disabled={busy}
+                          disabled={busy || settings.isError}
                           onClick={() => {
                             setMessage('')
                             setPendingDelete(connection)

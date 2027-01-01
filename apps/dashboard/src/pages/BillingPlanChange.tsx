@@ -7,22 +7,29 @@ import { AsciiButton, Panel, PanelNote, SectionTitle } from '@/components/ascii'
 import { PlanChangeNote, PlanComparison, planChangeSummary } from '@/components/billing/planChange'
 import { ArrowLeft, RefreshCcw } from '@/components/ui/icon'
 import { Button } from '@/components/ui/button'
-import { ResourceLoadingState } from '@/components/ResourceLayout'
+import { ResourceErrorState, ResourceLoadingState } from '@/components/ResourceLayout'
 import { Spinner } from '@/components/ui/spinner'
 import { RoutePath } from '@/enums/RoutePath'
 import { useDowngradePlanMutation } from '@/hooks/mutations/useDowngradePlanMutation'
 import { useUpgradePlanMutation } from '@/hooks/mutations/useUpgradePlanMutation'
-import { useOwnerPlanQuery, useOwnerTrialEligibilityQuery, useOwnerWalletQuery } from '@/hooks/queries/billingQueries'
+import {
+  useBillingWritePending,
+  useOwnerPlanQuery,
+  useOwnerTrialEligibilityQuery,
+  useOwnerWalletQuery,
+} from '@/hooks/queries/billingQueries'
 import { usePlansQuery } from '@/hooks/queries/usePlansQuery'
 import { useConfig } from '@/hooks/useConfig'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
+import { useLatestRequest } from '@/hooks/useLatestRequest'
 import { handleApiError } from '@/lib/error-handling'
-import { clearPendingPlanUpgrade, rememberPlanUpgrade } from '@/lib/pending-plan-upgrade'
+import { clearPendingPlanUpgrade } from '@/lib/pending-plan-upgrade'
+import { readPaymentWarning, submitPlanPayment } from '@/lib/plan-payment'
 import { trialDuration } from '@/lib/trial-offer'
 import { formatAmount } from '@/lib/utils'
 import { OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
 import { format } from 'date-fns'
-import { useEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useState } from 'react'
 import { Navigate, useNavigate, useParams } from 'react-router-dom'
 import { toast } from 'sonner'
 import { usePageTitle } from '@/hooks/usePageTitle'
@@ -37,13 +44,20 @@ function BillingPlanChange() {
   const { planId = '' } = useParams<{ planId: string }>()
   const navigate = useNavigate()
   const config = useConfig()
-  const { selectedOrganization, organizationMembers, authenticatedUserOrganizationMember } = useSelectedOrganization()
+  const {
+    selectedOrganization,
+    organizationMembersStatus,
+    refreshOrganizationMembers,
+    authenticatedUserOrganizationMember,
+  } = useSelectedOrganization()
 
   const planQuery = useOwnerPlanQuery()
   const walletQuery = useOwnerWalletQuery()
   const plansQuery = usePlansQuery()
+  const eligibility = useOwnerTrialEligibilityQuery()
   const upgradePlan = useUpgradePlanMutation()
   const downgradePlan = useDowngradePlanMutation()
+  const planWritePending = useBillingWritePending('plan', selectedOrganization?.id ?? '')
   const [submission, setSubmission] = useState<'idle' | 'confirming' | 'redirecting'>('idle')
   useEffect(() => {
     // Back from Stripe abandons this checkout, including when the browser
@@ -59,24 +73,35 @@ function BillingPlanChange() {
     return () => window.removeEventListener('pageshow', resetConfirmation)
   }, [])
 
-  // Members load in the background from an empty list
-  // (SelectedOrganizationProvider.tsx:97-113), so a missing member means
-  // "not resolved yet" just as often as "not an owner". Redirecting on it
-  // would bounce a real owner off their own deep link on every refresh.
-  const membersResolved = organizationMembers.length > 0
+  const userId = authenticatedUserOrganizationMember?.userId
   const isOwner = authenticatedUserOrganizationMember?.role === OrganizationUserRoleEnum.OWNER
+  const startCheckout = useLatestRequest()
+  useLayoutEffect(() => {
+    startCheckout()
+    setSubmission('idle')
+  }, [startCheckout, selectedOrganization?.id, userId, planId, organizationMembersStatus, isOwner])
 
   if (!config.billingApiUrl) {
     return <Navigate to={RoutePath.BILLING} replace />
   }
-  if (!selectedOrganization || !membersResolved) {
+  if (organizationMembersStatus === 'error') {
+    return (
+      <PlanChangeShell>
+        <ResourceErrorState
+          title="Couldn’t verify your organization role"
+          onRetry={() => void refreshOrganizationMembers().catch(() => undefined)}
+        />
+      </PlanChangeShell>
+    )
+  }
+  if (!selectedOrganization || organizationMembersStatus !== 'ready') {
     return (
       <PlanChangeShell>
         <ResourceLoadingState title="Loading plan details…" />
       </PlanChangeShell>
     )
   }
-  if (!isOwner) {
+  if (!isOwner || !userId) {
     return (
       <PlanChangeShell>
         <Notice title="Plan changes are owner-only">
@@ -84,6 +109,10 @@ function BillingPlanChange() {
         </Notice>
       </PlanChangeShell>
     )
+  }
+  const organizationId = selectedOrganization.id
+  if (submission === 'idle' && readPaymentWarning({ userId, organizationId })) {
+    return <Navigate to={RoutePath.BILLING} replace />
   }
 
   const isError = planQuery.isError || plansQuery.isError || walletQuery.isError
@@ -113,7 +142,13 @@ function BillingPlanChange() {
   // A confirmation that briefly states the wrong price is worse than one that
   // states nothing, so nothing renders until both the catalog and the live plan
   // have actually landed — no zero-value fallbacks.
-  if (!plansQuery.isSuccess || !planQuery.isSuccess) {
+  if (
+    !plansQuery.isSuccess ||
+    !planQuery.isSuccess ||
+    planQuery.isPlaceholderData ||
+    !walletQuery.isSuccess ||
+    walletQuery.isPlaceholderData
+  ) {
     return (
       <PlanChangeShell>
         <ResourceLoadingState title="Loading plan details…" />
@@ -132,45 +167,96 @@ function BillingPlanChange() {
   if (summary.blocked?.redirect) {
     return <Navigate to={RoutePath.BILLING} replace />
   }
+  if (summary.blocked?.kind === 'converting') {
+    return (
+      <PlanChangeShell>
+        <Notice title="Plan change unavailable">{summary.blocked.text}</Notice>
+      </PlanChangeShell>
+    )
+  }
+  const firstPurchase = summary.direction === 'subscribe' && !!summary.target?.priceMonthlyCents
+  if (firstPurchase && eligibility.isError) {
+    return (
+      <PlanChangeShell>
+        <ResourceErrorState title="Could not check trial eligibility" onRetry={() => void eligibility.refetch()} />
+      </PlanChangeShell>
+    )
+  }
+  if (firstPurchase && (eligibility.isFetching || !eligibility.isSuccess)) {
+    return (
+      <PlanChangeShell>
+        <ResourceLoadingState title="Checking trial eligibility…" />
+      </PlanChangeShell>
+    )
+  }
 
-  const pending = submission !== 'idle' || upgradePlan.isPending || downgradePlan.isPending
-  // Only a downgrade defers, and a downgrade always has a live cycle to defer
-  // into — but read it defensively rather than asserting the branch.
+  const pending = submission !== 'idle' || planWritePending
+  const deferred = summary.action === 'downgrade' && !summary.trialSwitch
   const rollDay = planQuery.data ? format(planQuery.data.cycleTo, 'MMM d, yyyy') : 'the next billing cycle'
 
   const handleConfirm = async () => {
+    if (pending) return
+    const isCurrent = startCheckout()
     setSubmission('confirming')
-    const organizationId = selectedOrganization.id
     try {
-      if (summary.action === 'upgrade') {
-        const { data: wallet } = await walletQuery.refetch({ throwOnError: true })
-        const checkoutUrl = await upgradePlan.mutateAsync({ organizationId, planId })
-        if (checkoutUrl) {
-          if (wallet?.creditCardConnected === false && authenticatedUserOrganizationMember?.userId) {
-            const saved = rememberPlanUpgrade({
-              userId: authenticatedUserOrganizationMember.userId,
-              organizationId,
-              planId,
-            })
-            if (!saved) toast.info('After verifying your card, return to Plans to finish subscribing.')
-          }
-          setSubmission('redirecting')
-          window.location.href = checkoutUrl
-          return
-        }
-        toast.success('Plan upgraded successfully')
-      } else {
-        await downgradePlan.mutateAsync({ organizationId: selectedOrganization.id, planId })
-        // Name the plan and the day: "at the next billing cycle" left the user
-        // to go looking for when that is.
-        toast.success(`${summary.target?.name ?? 'Your new plan'} starts ${rollDay}`)
+      const [fresh, wallet] = await Promise.all([
+        planQuery.refetch({ throwOnError: true }),
+        walletQuery.refetch({ throwOnError: true }),
+      ])
+      if (!isCurrent()) return
+      const plan = planQuery.data
+      if (
+        plan?.planId !== fresh.data?.planId ||
+        plan?.status !== fresh.data?.status ||
+        plan?.pendingPlanId !== fresh.data?.pendingPlanId ||
+        plan?.cancelAtPeriodEnd !== fresh.data?.cancelAtPeriodEnd ||
+        plan?.cycleTo.getTime() !== fresh.data?.cycleTo.getTime() ||
+        plan?.trial?.conversionState !== fresh.data?.trial?.conversionState ||
+        plan?.trial?.endsAt.getTime() !== fresh.data?.trial?.endsAt.getTime() ||
+        walletQuery.data.creditCardConnected !== wallet.data?.creditCardConnected
+      ) {
+        setSubmission('idle')
+        toast.info('Your billing details changed. Review them before confirming.')
+        return
       }
+      const source =
+        plan && plan.status !== 'canceled'
+          ? {
+              planId: plan.planId,
+              pendingPlanId: plan.pendingPlanId,
+              cancelAtPeriodEnd: plan.cancelAtPeriodEnd,
+              cycleEnd: plan.cycleTo.getTime(),
+              trialEnd: summary.trialSwitch ? plan.trial?.endsAt.getTime() : undefined,
+              action: summary.action,
+            }
+          : undefined
+      const mutation = summary.action === 'upgrade' ? upgradePlan : downgradePlan
+      const submit = () => mutation.mutateAsync({ organizationId, planId })
+      const checkoutUrl = deferred
+        ? await submit()
+        : await submitPlanPayment(
+            { userId, organizationId, planId, source },
+            wallet.data?.creditCardConnected === false,
+            submit,
+            isCurrent,
+          )
+      if (!isCurrent()) return
+      if (checkoutUrl) {
+        setSubmission('redirecting')
+        window.location.href = checkoutUrl
+        return
+      }
+      toast.success(
+        deferred ? `${summary.target?.name ?? 'Your new plan'} starts ${rollDay}` : 'Plan changed successfully',
+      )
       // `replace` so Back does not return to a confirmation for a plan the
       // organization now holds.
       navigate(RoutePath.BILLING, { replace: true })
     } catch (error) {
+      if (!isCurrent()) return
       setSubmission('idle')
-      handleApiError(error, `Failed to ${summary.action} organization plan`)
+      if (!readPaymentWarning({ userId, organizationId }))
+        handleApiError(error, `Failed to ${summary.action} organization plan`)
     }
   }
 
@@ -181,18 +267,23 @@ function BillingPlanChange() {
           <SectionTitle title={summary.target?.name ?? planId} />
           <Panel className="px-[22px] py-2">
             {summary.comparisons.map((comparison) => (
-              <ComparisonRow key={comparison.label} comparison={comparison} />
+              <ComparisonRow
+                key={comparison.label}
+                comparison={comparison}
+                showCurrent={summary.direction !== 'subscribe'}
+              />
             ))}
           </Panel>
           {summary.direction === 'subscribe' && summary.target?.priceMonthlyCents ? (
             <SubscriptionTerms
               plan={{ name: summary.target.name, priceMonthlyCents: summary.target.priceMonthlyCents }}
               effect={summary.effect}
+              duration={trialDuration(eligibility.data?.find((offer) => offer.name === summary.target?.name))}
             />
           ) : (
             <PanelNote>{summary.effect}</PanelNote>
           )}
-          {summary.action === 'upgrade' && walletQuery.data?.creditCardConnected === false && (
+          {!deferred && walletQuery.data?.creditCardConnected === false && (
             <PanelNote>
               After you verify your card, we’ll continue your subscription to {summary.target?.name ?? planId}{' '}
               automatically.
@@ -240,15 +331,12 @@ function BillingPlanChange() {
 function SubscriptionTerms({
   plan,
   effect,
+  duration,
 }: {
   plan: { name: string; priceMonthlyCents: number }
   effect: React.ReactNode
+  duration?: string
 }) {
-  const eligibility = useOwnerTrialEligibilityQuery()
-  const duration =
-    eligibility.isSuccess && !eligibility.isFetching
-      ? trialDuration(eligibility.data.find((offer) => offer.name === plan.name))
-      : undefined
   if (!duration) return <PanelNote>{effect}</PanelNote>
   const amount = formatAmount(plan.priceMonthlyCents)
   return (
@@ -287,13 +375,15 @@ function PlanChangeShell({ title = 'Change plan', children }: { title?: string; 
   )
 }
 
-function ComparisonRow({ comparison }: { comparison: PlanComparison }) {
+function ComparisonRow({ comparison, showCurrent }: { comparison: PlanComparison; showCurrent: boolean }) {
   return (
     <div className="flex items-baseline justify-between gap-3 border-b border-border/40 py-3 font-sans text-meta last:border-b-0">
       <span className="uppercase tracking-[0.5px] text-muted-foreground">{comparison.label}</span>
       <span className="flex items-baseline gap-2 font-mono tabular-nums">
-        <span className="text-muted-foreground line-through decoration-muted-foreground/40">{comparison.from}</span>
-        <span className="text-muted-foreground">→</span>
+        {showCurrent && (
+          <span className="text-muted-foreground line-through decoration-muted-foreground/40">{comparison.from}</span>
+        )}
+        {showCurrent && <span className="text-muted-foreground">→</span>}
         <span className="font-semibold text-foreground">{comparison.to}</span>
       </span>
     </div>

@@ -5,7 +5,7 @@ import { PatchDiff } from '@pierre/diffs/react'
 import { createCodePlugin } from '@streamdown/code'
 import { Streamdown } from 'streamdown'
 import { Button } from '@/components/ui/button'
-import { Check, ChevronRight, Circle, Code2, Loader2, ShieldCheck, SquareTerminal, X } from '@/components/ui/icon'
+import { Check, ChevronRight, Circle, Code2, Loader2, ShieldCheck, Terminal, X } from '@/components/ui/icon'
 import { useTheme } from '@/contexts/ThemeContext'
 import { cn } from '@/lib/utils'
 import type { Block, QuestionField, RunState } from './messages'
@@ -162,11 +162,16 @@ const RUN_STATE: Record<Exclude<RunState, 'done'>, { label: string; tone: string
 }
 
 function Run({ title, detail, state }: Omit<Extract<Block, { type: 'run' }>, 'type'>) {
+  const frame = 'min-w-0 rounded-control border border-border bg-card text-meta'
+  const row = 'flex items-center gap-2 px-3 py-2.5'
   const heading = (
     <>
-      <SquareTerminal aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+      <Terminal aria-hidden className="size-4 shrink-0 text-primary" />
       <span
-        className={cn('min-w-0 flex-1 font-mono', detail && 'line-clamp-2 group-open:line-clamp-none')}
+        className={cn(
+          'min-w-0 flex-1 font-mono [overflow-wrap:anywhere]',
+          detail ? 'truncate group-open:whitespace-pre-wrap' : 'whitespace-pre-wrap',
+        )}
         title={title}
       >
         {title}
@@ -174,21 +179,17 @@ function Run({ title, detail, state }: Omit<Extract<Block, { type: 'run' }>, 'ty
       {state !== 'done' && <span className={cn('shrink-0', RUN_STATE[state].tone)}>{RUN_STATE[state].label}</span>}
     </>
   )
-  if (!detail)
-    return <p className="flex items-center gap-2 rounded-control bg-muted px-3 py-2.5 text-meta">{heading}</p>
+  if (!detail) return <p className={cn(frame, row)}>{heading}</p>
   return (
-    <details
-      open={state === 'failed'}
-      className="group min-w-0 overflow-hidden rounded-control border border-border text-meta"
-    >
-      <summary className="flex cursor-pointer items-center gap-2 bg-card px-3 py-2.5 hover:bg-control-hover focus-visible:-outline-offset-4">
+    <details open={state === 'failed'} className={cn(frame, 'group overflow-hidden')}>
+      <summary className={cn(row, 'cursor-pointer hover:bg-control-hover focus-visible:-outline-offset-4')}>
         {heading}
         <Fold />
       </summary>
       <pre
         tabIndex={0}
         aria-label={'Output of ' + title}
-        className="max-h-60 overflow-auto whitespace-pre-wrap break-words border-t border-border p-3 font-mono text-muted-foreground focus-visible:-outline-offset-4"
+        className="max-h-60 overflow-auto whitespace-pre-wrap border-t border-border bg-background p-3 font-mono text-foreground [overflow-wrap:anywhere] focus-visible:-outline-offset-4"
       >
         {detail}
       </pre>

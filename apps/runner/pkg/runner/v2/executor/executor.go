@@ -259,8 +259,19 @@ func (e *Executor) execute(ctx context.Context, job *apiclient.Job, directEntry 
 			return
 		}
 	} else {
+		// A stop can outlast the API's stale budget; the heartbeat renews it
+		// while the job runs and leaves the deadline the result reports under.
+		// Every other job type keeps its fixed budget.
+		result = &jobResult{status: apiclient.JOBSTATUS_COMPLETED}
+		var heartbeat *jobHeartbeat
+		if heartbeated(job) {
+			heartbeat = e.startHeartbeat(ctx, job)
+		}
 		metadata, err := e.executeJob(ctx, job)
-		result = &jobResult{status: apiclient.JOBSTATUS_COMPLETED, resultMetadata: metadata}
+		if heartbeat != nil {
+			result.reportBy = heartbeat.stop()
+		}
+		result.resultMetadata = metadata
 		if err != nil {
 			msg := err.Error()
 			result.status, result.errorMessage = apiclient.JOBSTATUS_FAILED, &msg

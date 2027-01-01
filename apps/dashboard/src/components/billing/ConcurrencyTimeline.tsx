@@ -66,7 +66,7 @@ export function ConcurrencyTimeline() {
               <EmptyMedia variant="icon" className="bg-destructive-background text-destructive">
                 <AlertCircle />
               </EmptyMedia>
-              <EmptyTitle className="text-destructive">Failed to load concurrency</EmptyTitle>
+              <EmptyTitle className="text-destructive-foreground">Failed to load concurrency</EmptyTitle>
               <EmptyDescription>Usage periods could not be read for this timeline.</EmptyDescription>
             </EmptyHeader>
             <EmptyContent>

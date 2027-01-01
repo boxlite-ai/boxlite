@@ -39,4 +39,25 @@ const RadioGroupItem = React.forwardRef<
 })
 RadioGroupItem.displayName = RadioGroupPrimitive.Item.displayName
 
-export { RadioGroup, RadioGroupItem }
+/** Keep focus and selection together even when keyup precedes Radix's deferred focus. */
+function moveCard(event: React.KeyboardEvent<HTMLButtonElement>) {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+  if (!['ArrowDown', 'ArrowRight', 'ArrowUp', 'ArrowLeft'].includes(event.key)) return
+  const step = event.key === 'ArrowDown' || event.key === 'ArrowRight' ? 1 : -1
+  const group = event.currentTarget.closest('[role="radiogroup"]')
+  if (!group) return
+  const cards = Array.from(group.querySelectorAll<HTMLButtonElement>('button[role="radio"]:enabled'))
+  const next = cards[(cards.indexOf(event.currentTarget) + step + cards.length) % cards.length]
+  if (!next) return
+  event.preventDefault()
+  // Radix also clicks on focus while its document listener sees a held arrow.
+  event.stopPropagation()
+  next.focus()
+  next.click()
+}
+
+function RadioGroupCard(props: React.ComponentProps<typeof RadioGroupPrimitive.Item>) {
+  return <RadioGroupPrimitive.Item onKeyDownCapture={moveCard} {...props} />
+}
+
+export { RadioGroup, RadioGroupCard, RadioGroupItem }

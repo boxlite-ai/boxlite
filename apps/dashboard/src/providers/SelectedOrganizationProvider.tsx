@@ -201,8 +201,9 @@ export function SelectedOrganizationProvider(props: Props) {
   // Background permission refreshes do not supersede a user's choice.
   const startSwitch = useLatestRequest()
   const handleSelectOrganization = useCallback(
-    async (organizationId: string): Promise<boolean> => {
-      const isCurrent = startSwitch()
+    async (organizationId: string, isActive?: () => boolean): Promise<boolean> => {
+      const latest = startSwitch()
+      const isCurrent = () => latest() && (isActive?.() ?? true)
       let organizationMembers: OrganizationUser[]
       try {
         const [members] = await Promise.all([getOrganizationMembers(organizationId, isCurrent), refreshOrganizations()])

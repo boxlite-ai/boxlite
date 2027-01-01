@@ -21,8 +21,7 @@ export const useSetAutomaticTopUpMutation = () => {
   return useMutation({
     mutationFn: ({ organizationId, automaticTopUp }: SetAutomaticTopUpVariables) =>
       billingApi.setAutomaticTopUp(organizationId, automaticTopUp),
-    onSuccess: (_data, { organizationId }) => {
-      queryClient.invalidateQueries({ queryKey: queryKeys.organization.wallet(organizationId) })
-    },
+    onSuccess: (_data, { organizationId }) =>
+      queryClient.invalidateQueries({ queryKey: queryKeys.organization.wallet(organizationId) }),
   })
 }

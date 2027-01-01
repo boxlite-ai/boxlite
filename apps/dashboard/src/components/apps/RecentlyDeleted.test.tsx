@@ -7,6 +7,7 @@ import { queryKeys } from '@/hooks/queries/queryKeys'
 import type { DeletedApp } from '@/lib/apps/types'
 import { OrganizationRolePermissionsEnum } from '@boxlite-ai/api-client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { screen } from '@testing-library/dom'
 import userEvent from '@testing-library/user-event'
 import axios, { type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { act, type ReactNode } from 'react'
@@ -122,6 +123,41 @@ describe('Recently deleted Apps permanent deletion', () => {
     cache.clear()
     axios.defaults.adapter = adapter
     document.body.innerHTML = ''
+  })
+
+  it('offers a read-only retry when the first retained list request fails', async () => {
+    respond = async () => {
+      throw new Error('offline')
+    }
+    render()
+    await settled()
+    expect(screen.queryByRole('alert')?.textContent ?? '').toMatch(/could not load recently deleted apps/i)
+    respond = async (request) => response(request, deleted)
+    await act(async () => screen.getByRole('button', { name: 'Retry' }).click())
+    await settled()
+    expect(action('Restore starter')?.disabled).toBe(false)
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(writes()).toHaveLength(0)
+  })
+
+  it('keeps the last retained list and blocks actions until a refresh succeeds', async () => {
+    render()
+    await settled()
+    expect(action('Delete starter')?.disabled).toBe(false)
+    respond = async () => {
+      throw new Error('offline')
+    }
+    await act(async () => cache.invalidateQueries({ queryKey: deletedKey('org-a') }))
+    await settled()
+    expect(action('Delete starter')?.disabled).toBe(true)
+    expect(action('Restore starter')?.disabled).toBe(true)
+    expect(screen.getByRole('alert').textContent).toMatch(/could not refresh recently deleted apps/i)
+    respond = async (request) => response(request, [])
+    await act(async () => screen.getByRole('button', { name: 'Retry' }).click())
+    await settled()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(action('Restore starter')).toBeNull()
+    expect(writes()).toHaveLength(0)
   })
 
   it('places Delete after Restore and requires the exact App name before sending a permanent delete', async () => {

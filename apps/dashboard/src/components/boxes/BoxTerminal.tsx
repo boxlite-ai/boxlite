@@ -6,7 +6,7 @@
 import { isInsufficientBalance } from '@/api/errors'
 import { StatusIndicator } from '@/components/ResourceLayout'
 import { Button } from '@/components/ui/button'
-import { ArrowDownToLine, Eraser, Maximize2, Minimize2, RefreshCw } from '@/components/ui/icon'
+import { ArrowDownToLine, Eraser, Keyboard, Maximize2, Minimize2, RefreshCw } from '@/components/ui/icon'
 import { Kbd } from '@/components/ui/kbd'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { useApi } from '@/hooks/useApi'
@@ -30,6 +30,73 @@ const STATUS_LINE: Record<Exclude<Status, 'insufficient-balance'>, string> = {
   'timed-out': 'Connection timed out',
 }
 const FONT_SIZES = [12, 13, 14, 16]
+
+function hasCoarsePointer() {
+  return window.matchMedia?.('(pointer: coarse)').matches
+}
+
+// Some on-screen keyboards send edits without key events. Keep them on xterm's normal input path.
+function bindTerminalEdits(terminal: Terminal) {
+  const field = terminal.textarea
+  if (!field) return
+  const controller = new AbortController()
+  const { signal } = controller
+  let handledByXterm = false
+  const reset = () => {
+    handledByXterm = false
+  }
+  field.addEventListener(
+    'keydown',
+    (event) => {
+      // xterm cancels handled keys and compares the textarea asynchronously for IME key code 229.
+      handledByXterm = event.defaultPrevented || event.keyCode === 229
+    },
+    { capture: true, signal },
+  )
+  field.addEventListener('keyup', reset, { signal })
+  field.addEventListener('blur', reset, { signal })
+
+  const edit = (event: Event) => {
+    if (!(event instanceof InputEvent) || event.isComposing || event.defaultPrevented) return
+    if (terminal.options.disableStdin || handledByXterm) return
+    if (event.type === 'beforeinput' && !event.cancelable) return
+    const { inputType } = event
+    if (inputType !== 'deleteContentBackward' && inputType !== 'insertLineBreak' && inputType !== 'insertParagraph')
+      return
+    // Canceling beforeinput suppresses the matching input. Otherwise input is the fallback.
+    event.preventDefault()
+    terminal.input(inputType === 'deleteContentBackward' ? '\x7f' : '\r')
+  }
+  field.addEventListener('beforeinput', edit, { signal })
+  field.addEventListener('input', edit, { signal })
+  return () => controller.abort()
+}
+
+// xterm resolves colors when assigned, so a change to the root theme class needs a fresh palette.
+function followTerminalTheme(terminal: Terminal) {
+  const root = document.documentElement
+  const update = () => {
+    const styles = getComputedStyle(root)
+    const color = (token: string) => `hsl(${styles.getPropertyValue(token)})`
+    terminal.options.theme = {
+      background: color('--background'),
+      foreground: color('--foreground'),
+      cursor: color('--primary'),
+      cursorAccent: color('--background'),
+      selectionBackground: color('--primary'),
+      red: color('--destructive-foreground'),
+      green: color('--success-foreground'),
+      yellow: color('--warning-foreground'),
+      blue: color('--info-foreground'),
+      cyan: color('--primary'),
+      brightBlack: color('--muted-foreground'),
+    }
+  }
+  update()
+  const observer = new MutationObserver(update)
+  observer.observe(root, { attributes: true, attributeFilter: ['class'] })
+  return observer
+}
 
 function statusColor(status: Status) {
   switch (status) {
@@ -124,6 +191,8 @@ export function BoxTerminal({
   const organizationId = selectedOrganization?.id
   const regionRef = useRef<HTMLDivElement>(null)
   const [maximized, setMaximized] = useState(false)
+  const [keyboardOpen, setKeyboardOpen] = useState(false)
+  const expanded = maximized || keyboardOpen
   const viewportButtonRef = useRef<HTMLButtonElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
   const terminalRef = useRef<Terminal | null>(null)
@@ -154,12 +223,26 @@ export function BoxTerminal({
       fontSize: fontSizeRef.current,
       fontFamily: 'ui-monospace, monospace',
       lineHeight: 1.2,
-      theme: { background: '#000000', foreground: '#f0f6fa', cursor: '#98e3fc', selectionBackground: '#1d4860' },
+      minimumContrastRatio: 4.5,
     })
+    const themeObserver = followTerminalTheme(terminal)
     terminalRef.current = terminal
     const fit = new FitAddon()
     terminal.loadAddon(fit)
     terminal.open(container)
+    const unbindEdits = bindTerminalEdits(terminal)
+    // iOS can shrink and pan the visual viewport without resizing the layout viewport.
+    const viewport = window.visualViewport
+    setKeyboardOpen(false)
+    const syncKeyboard = () => {
+      const focused = !terminal.options.disableStdin && document.activeElement === terminal.textarea
+      // During pinch zoom the viewport height cannot tell us whether the keyboard changed.
+      if (!focused || !viewport) setKeyboardOpen(false)
+      else if (viewport.scale === 1) setKeyboardOpen(viewport.height < window.innerHeight - 1)
+    }
+    viewport?.addEventListener('resize', syncKeyboard)
+    terminal.textarea?.addEventListener('focus', syncKeyboard)
+    terminal.textarea?.addEventListener('blur', syncKeyboard)
     if (command) {
       copyForProgram(terminal)
       openLinks(terminal)
@@ -220,6 +303,7 @@ export function BoxTerminal({
       stopped = true
       clearTimeout(connectionTimer)
       terminal.options.disableStdin = true
+      setKeyboardOpen(false)
       setStatus(next)
       socket?.close()
       releaseShell()
@@ -243,10 +327,14 @@ export function BoxTerminal({
           if (stopped) return
           opened = true
           clearTimeout(connectionTimer)
+          // A tap during setup can leave the read-only field focused. The next tap needs a new focus event.
+          const touch = hasCoarsePointer()
+          if (touch && document.activeElement === terminal.textarea) terminal.blur()
           terminal.options.disableStdin = false
           setStatus('open')
           scheduleFit()
-          terminal.focus()
+          // A phone keyboard needs a user gesture. Leave the input ready for the first tap.
+          if (!touch) terminal.focus()
         }
         socket.onmessage = (event) => {
           if (stopped) return
@@ -290,6 +378,11 @@ export function BoxTerminal({
       releaseShell()
       if (resizeFrame !== undefined) cancelAnimationFrame(resizeFrame)
       resizeObserver.disconnect()
+      unbindEdits?.()
+      viewport?.removeEventListener('resize', syncKeyboard)
+      terminal.textarea?.removeEventListener('focus', syncKeyboard)
+      terminal.textarea?.removeEventListener('blur', syncKeyboard)
+      themeObserver.disconnect()
       onResize.dispose()
       onData.dispose()
       terminal.dispose()
@@ -301,7 +394,7 @@ export function BoxTerminal({
   // Keep xterm in place: only its viewport changes. Covered app controls must not receive focus.
   useEffect(() => {
     refitRef.current?.()
-    if (!maximized || !regionRef.current) return
+    if (!expanded || !regionRef.current) return
     const background = new Map<HTMLElement, boolean>()
     let branch: HTMLElement | null = regionRef.current
     while (branch?.parentElement && branch !== document.body) {
@@ -326,7 +419,7 @@ export function BoxTerminal({
       document.body.style.overflow = previousOverflow
       document.documentElement.style.scrollbarGutter = previousGutter
     }
-  }, [maximized])
+  }, [expanded])
 
   return (
     <div
@@ -340,15 +433,15 @@ export function BoxTerminal({
         event.stopPropagation()
         viewportButtonRef.current?.focus()
       }}
-      data-maximized={maximized || undefined}
+      data-maximized={expanded || undefined}
       className={cn(
-        'flex min-h-0 min-w-0 flex-col overflow-hidden bg-card tracking-normal',
+        'flex min-h-0 min-w-0 flex-col overflow-clip bg-background tracking-normal',
         className,
-        maximized ? 'fixed inset-0 z-[55]' : 'rounded-surface border border-border',
+        expanded && 'fixed inset-0 z-[55]',
       )}
     >
-      <div className="flex max-h-[70%] shrink-0 flex-wrap items-center gap-x-2 gap-y-1 overflow-y-auto border-b border-border px-2 py-1.5 font-sans text-meta text-foreground sm:pl-3">
-        {maximized && (
+      <div className="order-last flex max-h-[70%] shrink-0 flex-wrap items-center gap-x-2 gap-y-1 overflow-y-auto px-2 pb-2 pt-1 font-sans text-meta text-foreground [container-type:inline-size] sm:px-4 sm:pb-3 [@media(max-height:480px)]:py-1">
+        {maximized && !keyboardOpen && (
           <span className="max-w-[40vw] truncate font-mono font-semibold" title={boxName ?? boxId}>
             {boxName ?? boxId}
           </span>
@@ -357,7 +450,10 @@ export function BoxTerminal({
           <StatusIndicator
             role="status"
             color={statusColor(status)}
-            className="min-w-0 [&>span]:whitespace-normal [overflow-wrap:anywhere]"
+            className={cn(
+              'min-w-0 text-muted-foreground [&>span]:whitespace-normal [overflow-wrap:anywhere]',
+              status === 'open' && '[@container(max-width:350px)]:[&>span:last-child]:sr-only',
+            )}
             normalizeLabel={false}
             label={status === 'insufficient-balance' ? balanceMessage : STATUS_LINE[status]}
           />
@@ -374,7 +470,7 @@ export function BoxTerminal({
             </Button>
           )}
         </div>
-        {maximized && (
+        {maximized && !keyboardOpen && (
           <span className="inline-flex items-center gap-1.5 text-muted-foreground">
             Toolbar
             <Kbd className="normal-case tracking-normal">Ctrl+Shift+F6</Kbd>
@@ -383,8 +479,27 @@ export function BoxTerminal({
         <div
           role="group"
           aria-label="Terminal controls"
-          className="ml-auto flex items-center gap-1 [@media(pointer:coarse)]:gap-0 [@media(pointer:coarse)]:[&>button]:min-h-11 [@media(pointer:coarse)]:[&>button]:min-w-11"
+          onMouseDown={(event) => {
+            // Keep the keyboard from moving the controls between pointer down and click.
+            if (keyboardOpen) event.preventDefault()
+          }}
+          className="ml-auto flex items-center gap-1 rounded-control border border-border bg-card p-0.5 [@media(pointer:coarse)]:gap-0 [@media(pointer:coarse)]:[&>button]:min-h-11 [@media(pointer:coarse)]:[&>button]:min-w-11"
         >
+          {status === 'open' && (
+            <Button
+              variant="quiet"
+              size="icon-sm"
+              className="hidden text-primary [@media(pointer:coarse)]:inline-flex"
+              aria-label={keyboardOpen ? 'Hide keyboard' : 'Show keyboard'}
+              onClick={() => {
+                const terminal = terminalRef.current
+                terminal?.blur()
+                if (!keyboardOpen) terminal?.focus()
+              }}
+            >
+              <Keyboard className="size-4" />
+            </Button>
+          )}
           <Select
             defaultValue="13"
             onValueChange={(value) => {
@@ -401,7 +516,7 @@ export function BoxTerminal({
               aria-label="Terminal text size"
               title="Terminal text size"
               size="xs"
-              className="w-[4.5rem] gap-1 px-2 text-meta tabular-nums max-[359px]:w-11 max-[359px]:gap-0 max-[359px]:px-1 max-[359px]:[&_.unit]:hidden"
+              className="w-[4.5rem] gap-1 border-transparent px-2 text-meta tabular-nums shadow-none hover:bg-control-hover max-[359px]:w-11 max-[359px]:gap-0 max-[359px]:px-1 max-[359px]:[&_.unit]:hidden"
             >
               <SelectValue />
             </SelectTrigger>
@@ -451,23 +566,31 @@ export function BoxTerminal({
             size="icon-sm"
             ref={viewportButtonRef}
             aria-keyshortcuts="Control+Shift+F6"
-            aria-label={maximized ? 'Restore terminal' : 'Maximize terminal'}
-            title={`${maximized ? 'Restore terminal' : 'Maximize terminal'} (Ctrl+Shift+F6 to focus)`}
-            aria-pressed={maximized}
-            onClick={() => {
-              setMaximized((value) => !value)
-              terminalRef.current?.focus()
+            aria-label={expanded ? 'Restore terminal' : 'Maximize terminal'}
+            title={`${expanded ? 'Restore terminal' : 'Maximize terminal'} (Ctrl+Shift+F6 to focus)`}
+            aria-pressed={expanded}
+            onClick={(event) => {
+              setMaximized(!expanded)
+              // Tapping Restore must not reopen the keyboard. Enter and Space have detail 0.
+              const touchRestore = expanded && event.detail > 0 && hasCoarsePointer()
+              if (keyboardOpen || touchRestore) terminalRef.current?.blur()
+              else terminalRef.current?.focus()
             }}
           >
-            {maximized ? <Minimize2 className="size-4" /> : <Maximize2 className="size-4" />}
+            {expanded ? <Minimize2 className="size-4" /> : <Maximize2 className="size-4" />}
           </Button>
         </div>
       </div>
-      <div className="relative min-h-0 flex-1 bg-black">
+      <div className="relative min-h-0 flex-1">
         {/* FitAddon measures the host's full box, so keep the gutters outside it. */}
         <div
           ref={containerRef}
-          className="absolute inset-2 sm:inset-3 [@media(pointer:coarse)]:[&_.xterm-helper-textarea]:[font-size:1rem]"
+          className={cn(
+            'absolute inset-2 [@media(pointer:coarse)]:[&_.xterm-helper-textarea]:[font-size:1rem]',
+            'sm:inset-x-4 sm:top-4 [@media(max-height:480px)]:inset-y-1',
+            // xterm halves the opacity of dim text. Keep program-selected colors intact.
+            '[&_.xterm-rows_span.xterm-dim:not([class*=xterm-fg-],[class*=xterm-bg-],[style*=background-color])]:text-muted-foreground',
+          )}
         />
       </div>
     </div>

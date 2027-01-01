@@ -6,17 +6,16 @@
 
 import { AuditLogTable } from '@/components/AuditLogTable'
 import { PageContent, PageHeader, PageLayout, PageTitle } from '@/components/PageLayout'
-import { ResourceEmptyState, ResourceErrorState } from '@/components/ResourceLayout'
+import { ResourceEmptyState, ResourceErrorNotice } from '@/components/ResourceLayout'
 import { Button } from '@/components/ui/button'
 import { DateRangePicker, QuickRangesConfig } from '@/components/ui/date-range-picker'
-import { RefreshCw, TextSearch } from '@/components/ui/icon'
+import { AlertCircle, RefreshCw, TextSearch } from '@/components/ui/icon'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { DEFAULT_PAGE_SIZE } from '@/constants/Pagination'
 import { useAuditLogsQuery, type AuditLogsQueryParams } from '@/hooks/queries/useAuditLogsQuery'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
-import { handleApiError } from '@/lib/error-handling'
 import { OrganizationRolePermissionsEnum, PaginatedAuditLogs } from '@boxlite-ai/api-client'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { DateRange } from 'react-day-picker'
@@ -275,16 +274,10 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
   )
 
   useEffect(() => {
-    if (error) {
-      handleApiError(error, 'Failed to fetch audit logs', { toastId: 'audit-logs-fetch' })
-    }
-  }, [error])
-
-  useEffect(() => {
-    if (!isLoading && data.items.length === 0 && pagination.pageIndex > 0) {
+    if (!error && !isLoading && !isPlaceholderData && data.items.length === 0 && pagination.pageIndex > 0) {
       goPreviousPage()
     }
-  }, [isLoading, data.items.length, pagination.pageIndex, goPreviousPage])
+  }, [error, isLoading, isPlaceholderData, data.items.length, pagination.pageIndex, goPreviousPage])
 
   const handleDateRangeChange = useCallback(
     (range: DateRange) => {
@@ -339,6 +332,7 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
             value={dateRange}
             onChange={handleDateRangeChange}
             quickRangesEnabled
+            allowAllTime
             quickRanges={AUDIT_LOG_QUICK_RANGES}
             timeSelection
             disabled={isLoading}
@@ -400,14 +394,26 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
         )}
       </div>
 
-      {emptyBox ? (
+      {error && data.items.length > 0 && (
+        <ResourceErrorNotice
+          title="Could not refresh audit events"
+          onRetry={() => void refetch()}
+          retrying={isRefetching}
+        />
+      )}
+      {emptyBox || (error && !data.items.length) ? (
         <div className="rounded-surface border bg-card">
           {error ? (
-            <ResourceErrorState
-              title="Could not load audit events"
-              onRetry={() => void refetch()}
-              retrying={isRefetching}
-            />
+            <ResourceEmptyState role="alert" title="Could not load audit events" icon={<AlertCircle />}>
+              {pagination.pageIndex > 0 && (
+                <Button variant="outline" size="sm" onClick={goPreviousPage}>
+                  Previous
+                </Button>
+              )}
+              <Button variant="outline" size="sm" disabled={isRefetching} onClick={() => void refetch()}>
+                {isRefetching ? 'Retrying…' : 'Retry'}
+              </Button>
+            </ResourceEmptyState>
           ) : (
             <ResourceEmptyState
               title={filtered ? 'No matching events' : 'No events for this Box'}
@@ -443,7 +449,7 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
 const AuditLogs: React.FC = () => {
   usePageTitle('Audit')
   return (
-    <PageLayout className="h-[var(--app-content-height,calc(100svh_-_64px))]">
+    <PageLayout className="h-[var(--app-content-height,calc(100dvh_-_64px))]">
       <PageHeader>
         <PageTitle>Audit</PageTitle>
       </PageHeader>

@@ -89,14 +89,20 @@ describe('toBoxApiCreateRequest', () => {
 })
 
 describe('validateLifecyclePolicy', () => {
-  it('accepts disabled policies and a delete deadline after the stop deadline', () => {
+  it('accepts disabled policies and independent idle and deletion intervals', () => {
     expect(validateLifecyclePolicy({ autoStopIntervalSeconds: 0, autoDelete: 0 })).toBeNull()
     expect(validateLifecyclePolicy({ autoStopIntervalSeconds: 900, autoDelete: 3600 })).toBeNull()
   })
 
-  it('rejects invalid sentinels and delete deadlines that do not follow stop', () => {
+  it.each([900, 3600])(
+    'permits a post-stop delay of 900 seconds with %i seconds of idle time',
+    (autoStopIntervalSeconds) => {
+      expect(validateLifecyclePolicy({ autoStopIntervalSeconds, autoDelete: 900 })).toBeNull()
+    },
+  )
+
+  it('rejects invalid sentinels', () => {
     expect(validateLifecyclePolicy({ autoStopIntervalSeconds: -1, autoDelete: 0 })).toMatch(/Auto-stop/)
     expect(validateLifecyclePolicy({ autoStopIntervalSeconds: 900, autoDelete: -1 })).toMatch(/Auto-delete/)
-    expect(validateLifecyclePolicy({ autoStopIntervalSeconds: 900, autoDelete: 900 })).toMatch(/greater than/)
   })
 })

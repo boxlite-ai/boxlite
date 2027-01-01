@@ -19,7 +19,7 @@ export const useCreateBoxMutation = () => {
   const { selectedOrganization } = useSelectedOrganization()
   const queryClient = useQueryClient()
 
-  return useMutation<Box, unknown, CreateBoxParams>({
+  return useMutation<Pick<Box, 'id'>, unknown, CreateBoxParams>({
     mutationFn: async (params) => {
       if (!selectedOrganization?.id) throw new Error('Missing organization')
       let boxId: string
@@ -37,13 +37,14 @@ export const useCreateBoxMutation = () => {
         if (typeof pendingBoxId !== 'string' || pendingBoxId.length === 0) throw error
         boxId = pendingBoxId
       }
-      // The Box API response is dialect-shaped (box_id/status); re-read through
-      // the cloud api-client so callers keep the full organization-scoped Box.
-      return (await api.boxApi.getBox(boxId, selectedOrganization.id)).data
+      // Box Details owns the scoped read and its retries. A failed read must
+      // never leave the user on a form that can replay a successful creation.
+      if (typeof boxId !== 'string' || !/^[A-Za-z0-9_-]+$/.test(boxId)) throw new Error('Missing Box ID')
+      return { id: boxId }
     },
-    onSuccess: async () => {
+    onSuccess: () => {
       if (selectedOrganization?.id) {
-        await queryClient.invalidateQueries({ queryKey: getBoxesQueryKey(selectedOrganization.id) })
+        void queryClient.invalidateQueries({ queryKey: getBoxesQueryKey(selectedOrganization.id) })
       }
     },
   })

@@ -30,6 +30,16 @@ html {
   scrollbar-gutter: stable;
 }
 
+/* Sonner fades stacked controls with opacity, which leaves them in the Tab order. */
+[data-sonner-toast][data-expanded='false'][data-front='false'],
+[data-sonner-toast][data-visible='false'] {
+  visibility: hidden;
+}
+
+[data-sonner-toast][data-removed='true'] {
+  display: none;
+}
+
 @supports (scrollbar-gutter: stable) {
   /* Radix scroll locks must not compensate for the already reserved gutter. */
   html body[data-scroll-locked] {
@@ -45,7 +55,7 @@ html {
 
 body {
   margin: 0;
-  min-height: 100vh;
+  min-height: 100dvh;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -529,8 +539,10 @@ body {
 @layer components {
   .workspace {
     --app-header-height: 64px;
-    --app-content-height: calc(100svh - var(--app-header-height) - var(--app-banner-height, 0px));
-    @apply flex min-h-0 min-w-0 flex-1 flex-col;
+    --app-workspace-height: calc(100dvh - var(--app-banner-height, 0px));
+    --app-content-height: calc(var(--app-workspace-height) - var(--app-header-height));
+    @apply flex min-w-0 flex-1 flex-col;
+    min-height: var(--app-workspace-height);
   }
   .workspace,
   .workspace-sheet {
@@ -639,7 +651,7 @@ body {
       /* Reserve the profile row while its button moves to the top bar, preserving the links' scroll position. */
       grid-template-rows: 68px minmax(0, 1fr) 64px;
       width: var(--nav-width);
-      height: calc(100svh - var(--app-banner-height, 0px));
+      height: var(--app-workspace-height);
       margin-right: calc(var(--nav-width) * (var(--sidebar-progress) - 1));
     }
     .workspace-content {

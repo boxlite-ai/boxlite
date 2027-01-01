@@ -22,6 +22,7 @@ const state = vi.hoisted(() => ({
   image: undefined as unknown,
   isLoading: false,
   error: null as Error | null,
+  references: {} as { isPending?: boolean; isError?: boolean; truncated?: boolean },
   byImage: new Map<string, unknown[]>(),
   deniedPermissions: [] as string[],
   codeRef: null as string | null,
@@ -33,13 +34,25 @@ const mocks = vi.hoisted(() => ({
   unpin: vi.fn(),
   toastError: vi.fn(),
   toastSuccess: vi.fn(),
+  retryImage: vi.fn(),
+  retryBoxes: vi.fn(),
 }))
 
 vi.mock('@/hooks/queries/useImagesQuery', () => ({
-  useImageQuery: () => ({ data: state.image, isLoading: state.isLoading, error: state.error }),
+  useImageQuery: () => ({
+    data: state.image,
+    isLoading: state.isLoading,
+    error: state.error,
+    refetch: mocks.retryImage,
+  }),
 }))
 vi.mock('@/hooks/queries/useBoxesByImageQuery', () => ({
-  useBoxesByImageQuery: () => ({ byImage: state.byImage, truncated: false }),
+  useBoxesByImageQuery: () => ({
+    byImage: state.byImage,
+    byId: { size: 200 },
+    ...state.references,
+    refetch: mocks.retryBoxes,
+  }),
 }))
 vi.mock('@/hooks/mutations/useImageAliasMutations', () => ({
   usePinImageTagMutation: () => ({ mutateAsync: mocks.pin, isPending: false }),
@@ -142,6 +155,7 @@ beforeEach(() => {
   state.image = ORG_IMAGE
   state.isLoading = false
   state.error = null
+  state.references = {}
   state.byImage = new Map()
   state.deniedPermissions = []
   state.codeRef = null
@@ -220,7 +234,8 @@ describe('an organization image', () => {
 
   // Every box not destroyed blocks removal, stopped ones included, so they
   // are listed where the reader can open them.
-  it('lists the boxes that still reference it', async () => {
+  it.each([false, true])('lists referencing Boxes and labels the count (truncated: %s)', async (truncated) => {
+    state.references = { truncated }
     state.byImage = new Map([
       [
         'quay.io/acme/app',
@@ -232,16 +247,44 @@ describe('an organization image', () => {
     ])
     await renderPage()
 
+    const heading = [...document.querySelectorAll('h2')].find((h) => h.textContent === 'Boxes referencing this image')
+    expect(heading?.nextElementSibling?.textContent).toBe(truncated ? '2+' : '2')
     const links = [...document.querySelectorAll('a')].map((a) => [a.textContent, a.getAttribute('href')])
     expect(links).toContainEqual(['agile-otter', '/dashboard/boxes/b1'])
     expect(links).toContainEqual(['quiet-heron', '/dashboard/boxes/b2'])
     expect(text()).not.toContain('all must be destroyed before removal')
   })
 
-  it('says it can be removed when no box references it', async () => {
+  it('does not infer removal eligibility from a complete empty Box list', async () => {
     await renderPage()
 
-    expect(text()).toContain('No box references it, so it can be removed.')
+    expect(text()).toContain('No Boxes reference this image')
+    expect(text()).not.toContain('can be removed')
+  })
+
+  it.each([
+    [{ isPending: true }, 'Checking Box references'],
+    [{ truncated: true }, 'Only the first 200 Boxes'],
+    [{ isError: true }, 'Could not load Box references'],
+  ] as const)('distinguishes incomplete Box lookups %j from an empty result', async (references, message) => {
+    state.references = references
+    await renderPage()
+    expect(text()).toContain(message)
+    expect(text()).not.toContain('can be removed')
+    expect(text()).not.toContain('No Boxes reference')
+    if (state.references.isError) {
+      await act(async () => button('Retry')?.click())
+      expect(mocks.retryBoxes).toHaveBeenCalledOnce()
+      expect(mocks.retryImage).not.toHaveBeenCalled()
+    }
+  })
+
+  it('labels cached Box references when the refresh fails', async () => {
+    state.byImage.set(ORG_IMAGE.name, [{ id: 'b1', name: 'agile-otter', state: 'started', createdAt: '2026-01-01' }])
+    state.references = { isError: true }
+    await renderPage()
+    expect(text()).toContain('agile-otter')
+    expect(text()).toContain('Could not refresh Box references')
   })
 })
 
@@ -366,15 +409,28 @@ describe('reading the image', () => {
     expect(button('Images')).toBeDefined()
   })
 
-  it('reports a failed read with the API’s reason and renders no record', async () => {
+  it('retains the cached image and retries only the failed image refresh', async () => {
+    state.error = new BoxliteError('refresh failed')
+    await renderPage()
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain(
+      'Could not refresh image. Showing previously loaded data.',
+    )
+    expect(text()).toContain(ORG_IMAGE.name)
+    expect(text()).toContain('2 pinned')
+    await act(async () => button('Retry')?.click())
+    expect(mocks.retryImage).toHaveBeenCalledOnce()
+    expect(mocks.retryBoxes).not.toHaveBeenCalled()
+  })
+
+  it('offers retry for a failed image read without rendering the record', async () => {
     state.image = undefined
     state.error = new BoxliteError('image not found')
     await renderPage()
 
-    expect(mocks.toastError).toHaveBeenCalledWith(
-      'Failed to fetch image',
-      expect.objectContaining({ description: 'image not found' }),
-    )
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain('Could not load image')
+    await act(async () => button('Retry')?.click())
+    expect(mocks.retryImage).toHaveBeenCalledOnce()
+    expect(mocks.retryBoxes).not.toHaveBeenCalled()
     expect(text()).not.toContain('Tags')
     expect(button('Pin a tag')).toBeUndefined()
   })

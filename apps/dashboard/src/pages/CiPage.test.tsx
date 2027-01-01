@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { fireEvent, screen } from '@testing-library/dom'
 import { act } from 'react'
 import { createRoot, Root } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -94,7 +95,7 @@ describe('CI page', () => {
     cache.clear()
     document.body.innerHTML = ''
   })
-  async function render(path = '/dashboard/ci') {
+  async function mount(path = '/dashboard/ci') {
     if (!root) {
       const node = document.createElement('div')
       document.body.append(node)
@@ -113,8 +114,37 @@ describe('CI page', () => {
         </QueryClientProvider>,
       ),
     )
+  }
+  async function render(path = '/dashboard/ci') {
+    await mount(path)
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 20))
+    })
+  }
+  async function openInventory(path: string, action: string) {
+    await mount(path)
+    await act(async () => {
+      await screen.findByRole('button', { name: action })
+    })
+  }
+  async function expectRunnerPanel(message: string) {
+    await act(async () => {
+      await vi.waitFor(() => expect(screen.getByRole('tabpanel').textContent).toContain(message))
+    })
+  }
+  async function openEmptyRunners(message: string) {
+    mocks.api.getCiRunners.mockResolvedValue({ items: [], total: 0, page: 1, totalPages: 0, capacity })
+    await mount()
+    await expectRunnerPanel(message)
+  }
+  async function expectRefreshFailure(message: string) {
+    await act(async () => {
+      await vi.waitFor(() => expect(screen.getByRole('alert').textContent).toContain(message))
+    })
+  }
+  async function advanceClock(ms: number) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms)
     })
   }
   it.each(['/dashboard/ci', '/dashboard/ci/connects'])('opens setup directly from the header on %s', async (path) => {
@@ -129,18 +159,11 @@ describe('CI page', () => {
   it.each(['disconnected', 'loading', 'failed', 'member', 'unavailable'])(
     'does not assume connections are ready: %s',
     async (state) => {
-      mocks.api.getCiRunners.mockResolvedValue({ items: [], total: 0, page: 1, totalPages: 0, capacity })
       if (state === 'disconnected') mocks.api.getCiSettings.mockResolvedValue({ available: true, connections: [] })
       if (state === 'loading') mocks.api.getCiSettings.mockImplementation(() => new Promise(() => {}))
       if (state === 'failed') mocks.api.getCiSettings.mockRejectedValue(new Error('offline'))
       if (state === 'member') mocks.selection.authenticatedUserOrganizationMember.role = 'member'
       if (state === 'unavailable') mocks.api.getCiSettings.mockResolvedValue({ available: false, connections: [] })
-      await render()
-      const body = document.querySelector('[role="tabpanel"][data-state="active"]')!
-      expect(body.querySelectorAll('h2, h3')).toHaveLength(state === 'disconnected' ? 2 : 1)
-      expect(body.textContent).not.toContain('removed after completion')
-      expect(body.textContent).not.toContain('Set up a job')
-      expect(body.textContent).not.toContain('Trigger the workflow in GitHub Actions')
       const messages = {
         disconnected: 'Connect GitHub to get started',
         loading: 'Checking GitHub connections',
@@ -148,30 +171,31 @@ describe('CI page', () => {
         member: 'Ask an account owner to confirm access',
         unavailable: 'Hosted CI is unavailable',
       }
-      expect(body.textContent).toContain(messages[state as keyof typeof messages])
+      await openEmptyRunners(messages[state as keyof typeof messages])
+      const body = screen.getByRole('tabpanel')
+      expect(body.querySelectorAll('h2, h3')).toHaveLength(state === 'disconnected' ? 2 : 1)
+      expect(body.textContent).not.toContain('removed after completion')
+      expect(body.textContent).not.toContain('Set up a job')
+      expect(body.textContent).not.toContain('Trigger the workflow in GitHub Actions')
       if (state === 'member') expect(mocks.api.getCiSettings).not.toHaveBeenCalled()
       if (state === 'disconnected') expect(body.querySelector('a')?.getAttribute('href')).toBe('/dashboard/ci/connects')
     },
   )
   it('retries unknown connection state and shows setup only after confirmation', async () => {
-    mocks.api.getCiRunners.mockResolvedValue({ items: [], total: 0, page: 1, totalPages: 0, capacity })
     mocks.api.getCiSettings.mockRejectedValueOnce(new Error('offline'))
-    await render()
-    const retry = [...document.querySelectorAll('button')].find((b) => b.textContent === 'Retry connections')!
-    expect(retry).toBeDefined()
+    await openEmptyRunners('Retry connections')
+    const retry = screen.getByRole('button', { name: 'Retry connections' })
+    expect(screen.queryByText('Configure a workflow')).toBeNull()
     await act(async () => retry.click())
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 30))
-    })
+    await expectRunnerPanel('Configure a workflow')
+    expect(mocks.api.getCiSettings).toHaveBeenCalledTimes(2)
     expect(document.querySelector('details')?.open).toBe(true)
     expect(document.querySelector('ins')?.textContent).toContain('runs-on: boxlite')
   })
   it('does not treat a failed refresh of an empty connection cache as disconnected', async () => {
-    mocks.api.getCiRunners.mockResolvedValue({ items: [], total: 0, page: 1, totalPages: 0, capacity })
     cache.setQueryData(['ci-settings', 'account-a'], { available: true, connections: [] })
     mocks.api.getCiSettings.mockRejectedValue(new Error('offline'))
-    await render()
-    expect(document.body.textContent).toContain('Connection status could not be confirmed')
+    await openEmptyRunners('Connection status could not be confirmed')
     expect(document.body.textContent).not.toContain('Connect GitHub to get started')
   })
   it('shows absent runner resources as unknown and exposes its failure to keyboard users', async () => {
@@ -224,11 +248,9 @@ describe('CI page', () => {
     expect(document.querySelector('h1')?.textContent).toBe('CI')
   })
   it('omits table headings for a confirmed empty runner inventory', async () => {
-    mocks.api.getCiRunners.mockResolvedValue({ items: [], total: 0, page: 1, totalPages: 0, capacity })
-    await render()
+    await openEmptyRunners('Configure a workflow')
     expect(document.body.textContent).toContain('No active runners')
     expect(document.querySelector('[role="tabpanel"][data-state="active"]')?.querySelectorAll('h2, h3')).toHaveLength(1)
-    expect(document.body.textContent).toContain('Configure a workflow')
     expect(
       [...document.querySelectorAll('button')].filter((button) => button.textContent === 'Copy runs-on'),
     ).toHaveLength(1)
@@ -250,6 +272,71 @@ describe('CI page', () => {
     await act(async () => retry!.click())
     expect(mocks.api[method].mock.calls.length).toBeGreaterThan(calls)
   })
+  it.each(['update', 'delete'])('retains a confirmed connection %s when refresh fails', async (operation) => {
+    await openInventory('/dashboard/ci/connects', 'Update connection to alice')
+    mocks.api.getCiSettings.mockRejectedValueOnce(new Error('offline'))
+    const click = async (label: string) => act(async () => screen.getByRole('button', { name: label }).click())
+    if (operation === 'delete') {
+      await click('Delete connection to alice')
+      await click('Delete connection')
+    } else {
+      await click('Update connection to alice')
+      await act(async () => screen.getByRole('checkbox').click())
+      await click('Update connection')
+    }
+    await expectRefreshFailure('Could not refresh connections')
+    if (operation === 'delete') expect(document.querySelector('[aria-label="Delete connection to alice"]')).toBeNull()
+    else expect(document.querySelector('tbody')?.textContent).toContain('Allowed')
+  })
+
+  it.each(['Update', 'Delete'])('blocks stale %s actions until a successful read', async (action) => {
+    await openInventory('/dashboard/ci/connects', 'Update connection to alice')
+    const update = screen.getByRole<HTMLButtonElement>('button', { name: 'Update connection to alice' })
+    const remove = screen.getByRole<HTMLButtonElement>('button', { name: 'Delete connection to alice' })
+    await act(async () => (action === 'Update' ? update : remove).click())
+    const confirm = screen.getByRole('button', { name: action + ' connection' })
+    mocks.api.getCiSettings.mockRejectedValueOnce(new Error('offline'))
+    await act(async () => {
+      await cache.invalidateQueries({ queryKey: ['ci-settings'] })
+      await vi.waitFor(() => expect(document.body.textContent).toContain('Could not refresh connections'))
+    })
+    expect(confirm.isConnected).toBe(false)
+    await expectRefreshFailure('Could not refresh connections')
+    expect(update.disabled).toBe(true)
+    expect(remove.disabled).toBe(true)
+    await act(async () => {
+      await cache.invalidateQueries({ queryKey: ['ci-settings'] })
+      await vi.waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
+    })
+    expect(update.disabled).toBe(false)
+    expect(remove.disabled).toBe(false)
+    expect(mocks.api.updateCiConnection).not.toHaveBeenCalled()
+    expect(mocks.api.deleteCiConnection).not.toHaveBeenCalled()
+  })
+
+  it('retains a confirmed pause when the runner refresh fails', async () => {
+    await openInventory('/dashboard/ci', 'Edit limit')
+    mocks.api.setCiCapacity.mockResolvedValue({
+      ...capacity,
+      connections: [],
+      max_concurrent_jobs: 0,
+      effective_limit: 0,
+    })
+    mocks.api.getCiRunners.mockRejectedValueOnce(new Error('offline'))
+    await act(async () => screen.getByRole('button', { name: 'Edit limit' }).click())
+    const input = document.querySelector<HTMLInputElement>('#ci-maximum')
+    if (!input?.form) throw new Error('Missing capacity form')
+    const form = input.form
+    await act(async () => {
+      fireEvent.change(input, { target: { value: '0' } })
+    })
+    await act(async () => form.requestSubmit())
+    await expectRefreshFailure('Unable to refresh runners')
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(mocks.api.setCiCapacity).toHaveBeenCalledExactlyOnceWith('account-a', 0)
+    expect(document.body.textContent).toContain('CI slots 2 / 0 · Paused')
+  })
+
   it('retains connections when only the refresh fails', async () => {
     await render('/dashboard/ci/connects')
     mocks.api.getCiSettings.mockRejectedValue(new Error('Unavailable'))
@@ -263,16 +350,12 @@ describe('CI page', () => {
     expect(document.querySelector('tbody')?.textContent).toContain('alice')
   })
   it('retains a successful empty runner inventory after a refresh fails', async () => {
-    mocks.api.getCiRunners.mockResolvedValue({ items: [], total: 0, page: 1, totalPages: 0, capacity })
-    await render()
+    await openEmptyRunners('Configure a workflow')
     mocks.api.getCiRunners.mockRejectedValue(new Error('Unavailable'))
     await act(async () => {
       await cache.invalidateQueries({ queryKey: ['ci-runners'] })
     })
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 20))
-    })
-    expect(document.querySelector('[role="alert"]')?.textContent).toContain('Unable to refresh runners')
+    await expectRefreshFailure('Unable to refresh runners')
     expect(document.body.textContent).toContain('No active runners')
   })
   it('omits table headings when no GitHub accounts are connected', async () => {
@@ -410,17 +493,18 @@ describe('CI page', () => {
     expect(mocks.api.getCiSettings).not.toHaveBeenCalled()
   })
   it('automatically retries a failed inventory request without a refresh control', async () => {
+    vi.useFakeTimers()
     mocks.api.getCiRunners
       .mockRejectedValueOnce(Error('unavailable'))
       .mockResolvedValue({ items: [], total: 0, page: 1, totalPages: 0, capacity })
-    await render()
+    await mount()
+    await advanceClock(4999)
+    expect(mocks.api.getCiRunners).toHaveBeenCalledTimes(1)
     expect(document.querySelector('[role="alert"]')?.textContent).toContain('Runners could not be loaded')
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 5100))
-    })
-    expect(document.body.textContent).toContain('No active runners')
+    await advanceClock(1)
     expect(mocks.api.getCiRunners).toHaveBeenCalledTimes(2)
-  }, 10000)
+    await expectRunnerPanel('No active runners')
+  })
   it('coalesces runner events in a fixed window and drops queued work when leaving Runners', async () => {
     await render()
     vi.useFakeTimers()
@@ -693,17 +777,18 @@ describe('CI page', () => {
     expect(input.disabled).toBe(false)
   })
   it('refreshes journal-only releases even when no Boxes or socket events exist', async () => {
+    vi.useFakeTimers()
     mocks.api.getCiRunners
       .mockResolvedValueOnce({ items: [], total: 0, page: 1, totalPages: 0, capacity: { ...capacity, used: 1 } })
       .mockResolvedValue({ items: [], total: 0, page: 1, totalPages: 0, capacity: { ...capacity, used: 0 } })
-    await render()
+    await mount()
+    await advanceClock(9999)
+    expect(mocks.api.getCiRunners).toHaveBeenCalledTimes(1)
     expect(document.body.textContent).toContain('CI slots 1 / 5')
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 10100))
-    })
-    expect(document.body.textContent).toContain('CI slots 0 / 5')
+    await advanceClock(1)
     expect(mocks.api.getCiRunners).toHaveBeenCalledTimes(2)
-  }, 15000)
+    await expectRunnerPanel('CI slots 0 / 5')
+  })
   it('submits capacity once and keeps a pending save scoped to its original organization', async () => {
     cache.setQueryDefaults(['ci-settings'], { gcTime: Infinity })
     let finish!: (result: unknown) => void

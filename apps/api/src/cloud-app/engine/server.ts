@@ -42,7 +42,7 @@ import { envStatus } from './views'
 export function buildCtx(config: Config, deps: Deps, timing: Timing = DEFAULT_TIMING): Ctx {
   const ctx = { config, bus: new EventBus(), timing, ...deps } as Ctx
   ctx.accessLog = new AccessLog(ctx)
-  ctx.resources = new Resources(ctx)
+  ctx.resources = new Resources(ctx, ctx.wakeState)
   ctx.orchestrator = new Orchestrator(ctx)
   ctx.scheduler = new Scheduler(ctx)
   return ctx
