@@ -97,11 +97,20 @@ unsafe fn schedule(
                     cpus: Option<f64>,
                     #[serde(skip_serializing_if = "Option::is_none")]
                     memory_mib: Option<u32>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    requested_memory_mib: Option<u32>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    plugged_hotplug_memory_mib: Option<u32>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    pending_memory_mib: Option<u32>,
                 }
                 json(CBoxResources {
                     disk_size_gb: res.disk_size_gb,
                     cpus: res.cpus.map(|c| c.cores()),
                     memory_mib: res.memory_mib,
+                    requested_memory_mib: res.requested_memory_mib,
+                    plugged_hotplug_memory_mib: res.plugged_hotplug_memory_mib,
+                    pending_memory_mib: res.pending_memory_mib,
                 })
             }),
         };

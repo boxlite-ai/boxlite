@@ -343,10 +343,12 @@ func TestResizeBlacklistSurvivesRestart(t *testing.T) {
 		return s
 	}
 	first := start()
-	first.auditResize(context.Background(), resizeAuditEvent{
-		boxID: "box-1", requestIDs: []uint64{1, 2, 3}, operation: "expand",
-		beforeMemoryMiB: 1024, operationSucceeded: true,
-	})
+	for id := uint64(1); id <= 3; id++ {
+		first.auditResize(context.Background(), resizeAuditEvent{
+			boxID: "box-1", requestIDs: []uint64{id}, operation: "expand",
+			beforeMemoryMiB: 1024, operationSucceeded: true,
+		})
+	}
 	first.guard.recordAudit("box-2", 2)
 	first.guard.recordAudit("box-3", 3)
 

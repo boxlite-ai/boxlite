@@ -192,9 +192,29 @@ func (c *Client) memorySnapshot(ctx context.Context, boxID string) (memorySnapsh
 		metrics.MemoryBytes <= 0 || metrics.MemoryBytes > metrics.MemoryTotalBytes {
 		return memorySnapshot{}, fmt.Errorf("Box %s has no valid guest memory sample", boxID)
 	}
-	snapshot := memorySnapshot{box: bx, hostMiB: info.MemoryMiB, guest: *info, metrics: metrics}
+	// BoxInfo reports the last persisted completed allocation. Query the live
+	// native resize state as well so a completion-save failure cannot make a
+	// later request choose a target below memory already accepted by the VMM.
+	hostMiB := info.MemoryMiB
+	if resources, resizeErr := bx.Resize(ctx, boxlite.ResizeOptions{}); resizeErr == nil {
+		hostMiB = effectiveHostMemoryMiB(hostMiB, resources)
+	}
+	snapshot := memorySnapshot{box: bx, hostMiB: hostMiB, guest: *info, metrics: metrics}
 	snapshot.guest.MemoryMiB = int((metrics.MemoryTotalBytes + mib - 1) / mib)
 	return snapshot, nil
+}
+
+func effectiveHostMemoryMiB(completedMiB int, resources boxlite.BoxResources) int {
+	for _, value := range []*uint32{
+		resources.MemoryMiB,
+		resources.RequestedMemoryMiB,
+		resources.PendingMemoryMiB,
+	} {
+		if value != nil && int(*value) > completedMiB {
+			completedMiB = int(*value)
+		}
+	}
+	return completedMiB
 }
 
 // MemoryGrowthResult carries the live guest baseline for post-resize audit.

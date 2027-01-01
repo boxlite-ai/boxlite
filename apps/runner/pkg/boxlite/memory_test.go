@@ -74,6 +74,23 @@ func TestGrowthAllocationUsesLiveGuestSizeAndHostGrid(t *testing.T) {
 	}
 }
 
+func TestEffectiveHostMemoryKeepsLiveResizeTargetAfterSaveRetry(t *testing.T) {
+	completed := uint32(12288)
+	requested := uint32(19456)
+	plugged := uint32(19456)
+	got := effectiveHostMemoryMiB(int(completed), sdk.BoxResources{
+		MemoryMiB:               &completed,
+		RequestedMemoryMiB:      &requested,
+		PluggedHotplugMemoryMiB: &plugged,
+	})
+	if got != int(requested) {
+		t.Fatalf("effective host memory = %d MiB, want %d MiB", got, requested)
+	}
+	if target := growthAllocationMiB(got, 19300, 19456); target < got {
+		t.Fatalf("growth target %d MiB is below live allocation %d MiB", target, got)
+	}
+}
+
 func TestMemoryResizePeerRejectsReplacementOrRestart(t *testing.T) {
 	info := sdk.BoxInfo{ID: "native-id", Name: "box-1", Running: true, PID: 42, StartedAt: time.Now()}
 	ctx := WithMemoryResizePeer(t.Context(), info)
