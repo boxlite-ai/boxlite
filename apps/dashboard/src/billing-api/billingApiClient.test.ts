@@ -148,6 +148,27 @@ describe('plan trial eligibility', () => {
   })
 })
 
+describe('checkout redirects', () => {
+  it.each(['upgradePlan', 'downgradePlan'] as const)('rejects relative checkout paths from %s', async (action) => {
+    await expect(serve({ url: '/checkout' })[action]('org-1', 'pro')).rejects.toThrow('Invalid plan change response')
+  })
+
+  it.each(['not a URL', 'http://checkout.example.test/pay', 'https:/checkout', 'https://[invalid'])(
+    'rejects an invalid downgrade redirect %s',
+    async (url) => {
+      await expect(serve({ url }).downgradePlan('org-1', 'go')).rejects.toThrow('Invalid plan change response')
+    },
+  )
+
+  it('rejects a relative card setup link', async () => {
+    await expect(serve('/checkout').getOrganizationCheckoutUrl('org-1')).rejects.toThrow('Invalid payment redirect')
+  })
+
+  it('rejects an invalid wallet checkout link', async () => {
+    await expect(serve({ url: 'https://' }).topUpWallet('org-1', 1000)).rejects.toThrow('Invalid payment redirect')
+  })
+})
+
 describe('upgradePlan', () => {
   it.each(['upgradePlan', 'downgradePlan'] as const)('plan write recovery rejects HTML from %s', async (action) => {
     const api = serve('<html>Service unavailable</html>')

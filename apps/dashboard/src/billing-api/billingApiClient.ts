@@ -6,6 +6,7 @@
 
 import { BoxliteError } from '@/api/errors'
 import axios, { AxiosInstance } from 'axios'
+import { z } from 'zod'
 import {
   AutomaticTopUp,
   Invoice,
@@ -46,12 +47,26 @@ function settlementDefaults(invoice: LegacyInvoice): Invoice {
   }
 }
 
+// URL parsing alone repairs missing slashes, so require an explicit HTTPS authority.
+const checkoutUrl = z
+  .string()
+  .regex(/^https:\/\/[^/?#\\\s][^\\\s]*$/i)
+  .pipe(z.url())
+
+function readCheckoutUrl(value: unknown, message = 'Invalid payment redirect.'): string {
+  const result = checkoutUrl.safeParse(value)
+  if (!result.success) throw new BoxliteError(message)
+  return result.data
+}
+
 // Commerce sends an empty body for an applied change or a URL for a checkout.
 // An unexpected document cannot establish whether the payment went through.
 function planChangeUrl(data: unknown): string | undefined {
   if (data == null || data === '') return undefined
-  if (typeof data === 'object' && 'url' in data && typeof data.url === 'string' && data.url.trim()) return data.url
-  throw new BoxliteError('Invalid plan change response')
+  return readCheckoutUrl(
+    typeof data === 'object' && 'url' in data ? data.url : undefined,
+    'Invalid plan change response',
+  )
 }
 
 export class BillingApiClient {
@@ -114,7 +129,7 @@ export class BillingApiClient {
 
   public async getOrganizationCheckoutUrl(organizationId: string): Promise<string> {
     const response = await this.axiosInstance.get(`/organization/${organizationId}/checkout-url`)
-    return response.data
+    return readCheckoutUrl(response.data)
   }
 
   public async redeemCoupon(organizationId: string, couponCode: string): Promise<string> {
@@ -317,7 +332,7 @@ export class BillingApiClient {
     const response = await this.axiosInstance.post(`/organization/${organizationId}/wallet/top-up`, {
       amountCents,
     } as WalletTopUpRequest)
-    return response.data
+    return { url: readCheckoutUrl(response.data?.url) }
   }
 
   private async listPaymentMethodsPage(organizationId: string, page: number): Promise<PaginatedPaymentMethods> {

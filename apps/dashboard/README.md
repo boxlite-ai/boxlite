@@ -957,6 +957,11 @@ A paid downgrade still takes effect at the cycle boundary.
 Billing can resume a confirmed selection once after card setup.
 Another owner adding a card can satisfy the organization-wide card check.
 
+Plan changes, card setup and wallet top-ups accept only absolute HTTPS checkout
+links. A plan change can also succeed with an empty response when the change
+applies directly. If a payment link is invalid, check Billing history before
+trying again.
+
 | When | Billing action | Purchase |
 | --- | --- | --- |
 | Card setup opens | Save the selection in this tab for 30 minutes. | Wait for return. |
