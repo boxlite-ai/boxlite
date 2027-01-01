@@ -28,20 +28,16 @@ const (
 	maxResizeBusyRetries   = 7
 	resizeHelloTimeout     = 5 * time.Second
 	resizeWriteTimeout     = 3 * time.Second
-	minExpansionAuditUsage = 0.40
-	maxShrinkAuditUsage    = 0.60
 )
 
 const resizeDatabaseBusyMessage = "SQLite connection is busy; retry the same target"
 
 var errDuplicateResizeRequest = errors.New("resize request_id is not strictly increasing")
-var errResizeBlacklisted = errors.New("automatic memory resize is disabled for this Box")
 var errResizeQueueFull = errors.New("automatic memory resize queue is full")
 
 type MemoryGrowthServerConfig struct {
-	BlacklistDir string
-	Logger       *slog.Logger
-	Boxlite      MemoryGrowthRuntime
+	Logger  *slog.Logger
+	Boxlite MemoryGrowthRuntime
 }
 
 type MemoryGrowthRuntime interface {
@@ -54,13 +50,10 @@ type MemoryGrowthRuntime interface {
 type MemoryGrowthServer struct {
 	log        *slog.Logger
 	boxlite    MemoryGrowthRuntime
-	auditMu    sync.Mutex
-	audits     map[string][]resizeAuditEvent
 	listener   net.Listener
 	cancel     context.CancelFunc
 	sessionsMu sync.Mutex
 	sessions   map[string]*guestSession
-	guard      *resizeGuard
 	workers    sync.WaitGroup
 	nextSlotID atomic.Uint64
 }
@@ -112,20 +105,6 @@ type resizeJob struct {
 	requestIDs []uint64
 }
 
-type resizeAuditEvent struct {
-	ctx                context.Context
-	boxID              string
-	slotID             uint64
-	requestIDs         []uint64
-	operation          string
-	deltaMiB           int
-	targetMemoryMiB    int
-	beforeMemoryMiB    int
-	resultMemoryMiB    int
-	errorCode          string
-	operationSucceeded bool
-}
-
 func NewMemoryGrowthServer(config MemoryGrowthServerConfig) *MemoryGrowthServer {
 	logger := config.Logger
 	if logger == nil {
@@ -134,14 +113,12 @@ func NewMemoryGrowthServer(config MemoryGrowthServerConfig) *MemoryGrowthServer 
 	return &MemoryGrowthServer{
 		log:      logger.With("component", "memory_growth_server"),
 		boxlite:  config.Boxlite,
-		audits:   make(map[string][]resizeAuditEvent),
 		sessions: make(map[string]*guestSession),
-		guard:    newResizeGuard(config.BlacklistDir, logger),
 	}
 }
 
 // Start binds the Unix endpoint behind guest VSOCK port 2697. Each Box
-// drains its own resize queue, independently of other Boxes and audits.
+// drains its own resize queue, independently of other Boxes.
 func (s *MemoryGrowthServer) Start(parent context.Context) error {
 	listener, err := listenMemoryGrowthEndpoint()
 	if errors.Is(err, errVsockUnavailable) {
@@ -150,10 +127,6 @@ func (s *MemoryGrowthServer) Start(parent context.Context) error {
 	}
 	if err != nil {
 		return fmt.Errorf("listen for guest memory growth VSOCK bridge on port %d: %w", MemoryGrowthVsockPort, err)
-	}
-	if err := s.guard.restore(); err != nil {
-		_ = listener.Close()
-		return fmt.Errorf("load automatic memory resize blacklist: %w", err)
 	}
 	s.listener = listener
 	ctx, cancel := context.WithCancel(parent)
@@ -237,10 +210,6 @@ func (s *MemoryGrowthServer) serveGuest(ctx context.Context, conn net.Conn, boxI
 	if err := conn.SetReadDeadline(time.Time{}); err != nil {
 		return
 	}
-	if s.guard.Blocked(boxID) {
-		_ = writeGuestResponse(conn, nil, guestResponse{Type: "hello_ack", ErrorCode: "BLACKLISTED", Error: errResizeBlacklisted.Error()})
-		return
-	}
 	session := &guestSession{boxID: boxID, slotID: s.nextSlotID.Add(1), conn: conn}
 	s.sessionsMu.Lock()
 	if _, exists := s.sessions[boxID]; exists {
@@ -295,10 +264,6 @@ func (s *MemoryGrowthServer) serveGuest(ctx context.Context, conn net.Conn, boxI
 		}
 		if request.TargetMemoryMiB > maxMemorySpecMiB {
 			_ = writeGuestResponse(conn, session, guestResponse{Type: "result", RequestID: request.RequestID, ErrorCode: "INVALID_TARGET", Error: "target_memory_mib exceeds the supported Box memory range"})
-			return
-		}
-		if s.guard.Blocked(session.boxID) {
-			_ = writeGuestResponse(conn, session, blacklistedResizeResult(request.RequestID))
 			return
 		}
 		s.log.DebugContext(ctx, "Guest memory resize request received", "boxId", session.boxID, "slotId", session.slotID, "requestId", request.RequestID, "type", request.Type, "deltaMiB", request.DeltaMiB, "targetMemoryMiB", request.TargetMemoryMiB)
@@ -509,10 +474,6 @@ func (session *guestSession) takeResizeBatch() (resizeBatch, bool) {
 	return batch, true
 }
 
-func blacklistedResizeResult(requestID uint64) guestResponse {
-	return guestResponse{Type: "result", RequestID: requestID, ErrorCode: "BLACKLISTED", Error: errResizeBlacklisted.Error()}
-}
-
 func (s *MemoryGrowthServer) processResize(job resizeJob) guestResponse {
 	job.session.resizeMu.Lock()
 	defer job.session.resizeMu.Unlock()
@@ -528,9 +489,6 @@ func (s *MemoryGrowthServer) processResizeLocked(job resizeJob) guestResponse {
 	job.request.Type = operation
 	if err := job.ctx.Err(); err != nil {
 		return guestResponse{Type: "result", RequestID: job.request.RequestID, ErrorCode: "CANCELED", Error: err.Error()}
-	}
-	if s.guard.Blocked(boxID) {
-		return blacklistedResizeResult(job.request.RequestID)
 	}
 	beforeMemoryMiB := int(job.session.memoryMiB)
 	if beforeMemoryMiB == 0 && job.request.BaseMemoryMiB > 0 {
@@ -563,22 +521,17 @@ func (s *MemoryGrowthServer) processResizeLocked(job resizeJob) guestResponse {
 	}
 	if operation == "shrink" {
 		info, err := s.shrinkMemoryWithRetry(job.ctx, boxID, job.request.TargetMemoryMiB)
-		if errors.Is(err, errResizeBlacklisted) {
-			return blacklistedResizeResult(job.request.RequestID)
-		}
 		if err != nil {
 			code := "RESIZE_FAILED"
 			if errors.Is(err, blclient.ErrMemoryUsageTooHighForShrink) {
 				code = "USAGE_TOO_HIGH"
 			}
-			s.enqueueResizeAudit(job, beforeMemoryMiB, info.MemoryMiB, code, false)
 			return guestResponse{Type: "result", RequestID: job.request.RequestID, ErrorCode: code, Error: err.Error()}
 		}
 		if info.MemoryMiB > 0 && uint64(info.MemoryMiB) <= uint64(^uint32(0)) {
 			job.session.memoryMiB = uint32(info.MemoryMiB)
 		}
 		s.log.DebugContext(job.ctx, "Guest memory shrink completed", "boxId", boxID, "requestId", job.request.RequestID, "baseMemoryMiB", job.request.BaseMemoryMiB, "targetMemoryMiB", job.request.TargetMemoryMiB, "memoryMiB", info.MemoryMiB)
-		s.enqueueResizeAudit(job, beforeMemoryMiB, info.MemoryMiB, "", true)
 		return guestResponse{Type: "result", RequestID: job.request.RequestID, OK: true, MemoryMiB: info.MemoryMiB}
 	}
 	// Translate legacy deltas once, before any retries. Never suppress an
@@ -592,9 +545,6 @@ func (s *MemoryGrowthServer) processResizeLocked(job resizeJob) guestResponse {
 	}
 	started := time.Now()
 	info, err := s.growMemoryWithRetry(job.ctx, boxID, job.request.TargetMemoryMiB)
-	if errors.Is(err, errResizeBlacklisted) {
-		return blacklistedResizeResult(job.request.RequestID)
-	}
 	beforeMemoryMiB = info.BeforeMiB
 	s.log.DebugContext(job.ctx, "Runner BoxLite memory growth call completed",
 		"boxId", boxID, "slotId", job.session.slotID, "requestIds", job.requestIDs,
@@ -605,56 +555,17 @@ func (s *MemoryGrowthServer) processResizeLocked(job resizeJob) guestResponse {
 		if errors.Is(err, blclient.ErrMemoryCapacityReached) {
 			code = "CAPACITY_REACHED"
 		}
-		s.enqueueResizeAudit(job, beforeMemoryMiB, info.MemoryMiB, code, false)
 		return guestResponse{Type: "result", RequestID: job.request.RequestID, ErrorCode: code, Error: err.Error()}
 	}
 	if info.MemoryMiB > 0 && uint64(info.MemoryMiB) <= uint64(^uint32(0)) {
 		job.session.memoryMiB = uint32(info.MemoryMiB)
 	}
 	s.log.DebugContext(job.ctx, "Guest memory growth completed", "boxId", boxID, "requestId", job.request.RequestID, "baseMemoryMiB", job.request.BaseMemoryMiB, "memoryMiB", info.MemoryMiB)
-	// A replay that was already satisfied must not count as another growth.
-	if info.MemoryMiB > beforeMemoryMiB {
-		s.enqueueResizeAudit(job, beforeMemoryMiB, info.MemoryMiB, "", true)
-	}
-
 	return guestResponse{
 		Type:      "result",
 		RequestID: job.request.RequestID,
 		OK:        true,
 		MemoryMiB: info.MemoryMiB,
-	}
-}
-
-func (s *MemoryGrowthServer) enqueueResizeAudit(job resizeJob, beforeMemoryMiB, resultMemoryMiB int, errorCode string, succeeded bool) {
-	requestIDs := job.requestIDs
-	if len(requestIDs) == 0 {
-		requestIDs = []uint64{job.request.RequestID}
-	}
-	event := resizeAuditEvent{
-		ctx:                job.ctx,
-		boxID:              job.session.boxID,
-		slotID:             job.session.slotID,
-		requestIDs:         append([]uint64(nil), requestIDs...),
-		operation:          job.request.Type,
-		deltaMiB:           job.request.DeltaMiB,
-		targetMemoryMiB:    job.request.TargetMemoryMiB,
-		beforeMemoryMiB:    beforeMemoryMiB,
-		resultMemoryMiB:    resultMemoryMiB,
-		errorCode:          errorCode,
-		operationSucceeded: succeeded,
-	}
-	// One goroutine per active Box preserves audit order across reconnects.
-	// An existing key means an audit is in flight even if its queue is empty.
-	s.auditMu.Lock()
-	pending, running := s.audits[event.boxID]
-	if running {
-		s.audits[event.boxID] = append(pending, event)
-	} else {
-		s.audits[event.boxID] = nil
-	}
-	s.auditMu.Unlock()
-	if !running {
-		s.workers.Go(func() { s.drainAudits(event) })
 	}
 }
 
@@ -670,9 +581,6 @@ func (s *MemoryGrowthServer) shrinkMemoryWithRetry(ctx context.Context, boxID st
 	for busyRetries := 0; ; {
 		if ctx.Err() != nil {
 			return info, ctx.Err()
-		}
-		if s.guard.Blocked(boxID) {
-			return info, errResizeBlacklisted
 		}
 		info, err = s.boxlite.ShrinkMemoryTo(ctx, boxID, targetMiB)
 		if err == nil || errors.Is(err, blclient.ErrMemoryUsageTooHighForShrink) {
@@ -709,9 +617,6 @@ func (s *MemoryGrowthServer) growMemoryWithRetry(ctx context.Context, boxID stri
 	var err error
 	backoff := 25 * time.Millisecond
 	for attempt := 0; attempt <= maxResizeBusyRetries; attempt++ {
-		if s.guard.Blocked(boxID) {
-			return info, errResizeBlacklisted
-		}
 		info, err = s.boxlite.GrowMemoryTo(ctx, boxID, targetMiB, info.RetryHostMiB)
 		if errors.Is(err, blclient.ErrMemoryCeilingAdjusted) {
 			continue
@@ -749,73 +654,4 @@ func encodeGuestResponse(conn net.Conn, response guestResponse) error {
 		_ = conn.Close()
 	}
 	return err
-}
-
-func (s *MemoryGrowthServer) drainAudits(event resizeAuditEvent) {
-	boxID := event.boxID
-	for {
-		s.auditResize(event.ctx, event)
-		s.auditMu.Lock()
-		pending := s.audits[boxID]
-		if len(pending) == 0 || event.ctx.Err() != nil {
-			delete(s.audits, boxID)
-			s.auditMu.Unlock()
-			return
-		}
-		event = pending[0]
-		pending[0] = resizeAuditEvent{}
-		s.audits[boxID] = pending[1:]
-		s.auditMu.Unlock()
-	}
-}
-
-func (s *MemoryGrowthServer) auditResize(ctx context.Context, event resizeAuditEvent) {
-	info, metrics, err := s.boxlite.RunningBoxMetrics(ctx, event.boxID)
-	if err != nil || info == nil || metrics == nil || info.MemoryMiB <= 0 {
-		if err != nil {
-			s.log.WarnContext(ctx, "Could not audit completed Guest memory resize", "boxId", event.boxID, "slotId", event.slotID, "requestIds", event.requestIDs, "error", err)
-		}
-		return
-	}
-	denominatorMiB := info.MemoryMiB
-	if event.operation == "expand" && event.beforeMemoryMiB > 0 {
-		// Use the pre-operation capacity. Using the new total after growth would
-		// make a healthy expansion look like low utilization by construction.
-		denominatorMiB = event.beforeMemoryMiB
-	}
-	if event.operation == "shrink" && event.operationSucceeded && event.resultMemoryMiB > 0 {
-		if info.MemoryMiB != event.resultMemoryMiB {
-			// A later resize changed capacity. This sample cannot test the shrink result.
-			return
-		}
-		denominatorMiB = event.resultMemoryMiB
-	}
-	usage := float64(metrics.MemoryBytes) / float64(denominatorMiB*1024*1024)
-	mismatch := false
-	switch event.operation {
-	case "expand":
-		mismatch = event.operationSucceeded && usage < minExpansionAuditUsage
-	case "shrink":
-		mismatch = (event.operationSucceeded || event.errorCode == "USAGE_TOO_HIGH") && usage > maxShrinkAuditUsage
-	}
-	// One metrics sample represents one audit observation, even when the
-	// resize batch merged several guest request IDs.
-	mismatches := 0
-	if mismatch {
-		mismatches = 1
-	}
-	if s.guard.recordAudit(event.boxID, mismatches) {
-		s.log.WarnContext(ctx, "Automatic memory resize Box blacklisted",
-			"event", "automatic_resize_blacklisted",
-			"boxId", event.boxID,
-			"slotId", event.slotID,
-			"requestIds", event.requestIDs,
-			"operation", event.operation,
-			"usagePercent", usage*100,
-			"reason", "repeated_unexpected_memory_resize_behavior",
-			"permanent", true,
-		)
-		return
-	}
-	s.log.DebugContext(ctx, "Audited completed Guest memory resize", "boxId", event.boxID, "slotId", event.slotID, "requestIds", event.requestIDs, "operation", event.operation, "beforeMemoryMiB", event.beforeMemoryMiB, "resultMemoryMiB", event.resultMemoryMiB, "usagePercent", usage*100, "mismatch", mismatch, "errorCode", event.errorCode)
 }

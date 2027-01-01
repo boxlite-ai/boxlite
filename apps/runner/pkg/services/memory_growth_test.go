@@ -5,13 +5,10 @@ package services
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"log/slog"
 	"net"
-	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -32,7 +29,6 @@ type memoryGrowthRuntimeStub struct {
 	totalMiB     int
 	retryHostMiB int
 	onAttempt    func()
-	onMetrics    func(string)
 }
 
 func (s *memoryGrowthRuntimeStub) ListInfo(context.Context) ([]sdkboxlite.BoxInfo, error) {
@@ -70,9 +66,6 @@ func (s *memoryGrowthRuntimeStub) GrowMemoryTo(_ context.Context, boxID string, 
 }
 
 func (s *memoryGrowthRuntimeStub) RunningBoxMetrics(_ context.Context, id string) (*sdkboxlite.BoxInfo, *sdkboxlite.BoxMetrics, error) {
-	if s.onMetrics != nil {
-		s.onMetrics(id)
-	}
 	used := s.used
 	if used == 0 {
 		used = 512 * 1024 * 1024
@@ -85,8 +78,7 @@ func (s *memoryGrowthRuntimeStub) RunningBoxMetrics(_ context.Context, id string
 }
 
 func TestMemoryGrowthRequestHasNoSingleResizeCap(t *testing.T) {
-	var audited string
-	runtime := &memoryGrowthRuntimeStub{info: sdkboxlite.BoxInfo{CPUs: 2, MemoryMiB: 3072}, onMetrics: func(id string) { audited = id }}
+	runtime := &memoryGrowthRuntimeStub{info: sdkboxlite.BoxInfo{CPUs: 2, MemoryMiB: 3072}}
 	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
 	job := resizeJob{
 		ctx:     context.Background(),
@@ -96,10 +88,6 @@ func TestMemoryGrowthRequestHasNoSingleResizeCap(t *testing.T) {
 	response := server.processResize(job)
 	if !response.OK || runtime.target != 5*1024 {
 		t.Fatalf("response = %#v, applied target = %d MiB", response, runtime.target)
-	}
-	server.workers.Wait()
-	if audited != "box-1" {
-		t.Fatalf("audited Box = %q", audited)
 	}
 }
 
@@ -210,21 +198,6 @@ func TestGuestResizeResponseHasWriteDeadline(t *testing.T) {
 	}
 }
 
-func TestBlacklistedBoxCannotShrink(t *testing.T) {
-	runtime := &memoryGrowthRuntimeStub{info: sdkboxlite.BoxInfo{MemoryMiB: 4096}}
-	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
-	server.guard.recordAudit("box-1", 3)
-	session := &guestSession{boxID: "box-1", memoryMiB: 32768}
-	response := server.processResize(resizeJob{
-		ctx:     context.Background(),
-		session: session,
-		request: guestMessage{Type: "shrink", RequestID: 3, TargetMemoryMiB: 4096, BaseMemoryMiB: 32768},
-	})
-	if response.ErrorCode != "BLACKLISTED" || runtime.calls != 0 || session.memoryMiB != 32768 {
-		t.Fatalf("response = %#v, target = %d, session memory = %d", response, runtime.target, session.memoryMiB)
-	}
-}
-
 func TestMemoryShrinkStopsWhenUsageIsAboveFortyPercent(t *testing.T) {
 	runtime := &memoryGrowthRuntimeStub{
 		err: errors.Join(blclient.ErrMemoryUsageTooHighForShrink, errors.New("usage guard")),
@@ -288,197 +261,6 @@ func TestMemoryGrowthRetriesSQLiteBusy(t *testing.T) {
 		request: guestMessage{RequestID: 1, DeltaMiB: 1280},
 	})
 	if !response.OK || runtime.calls != 3 {
-		t.Fatalf("response = %#v, resize calls = %d", response, runtime.calls)
-	}
-}
-
-func TestBlacklistNeedsThreeConsecutiveMismatchesAndDoesNotExpire(t *testing.T) {
-	guard := NewMemoryGrowthServer(MemoryGrowthServerConfig{}).guard
-	if guard.recordAudit("box-1", 2) || guard.recordAudit("box-1", 0) || guard.recordAudit("box-1", 2) {
-		t.Fatal("a normal audit must reset the consecutive mismatch count")
-	}
-	if !guard.recordAudit("box-1", 1) {
-		t.Fatal("third consecutive mismatch did not blacklist Box")
-	}
-	guard.recordAudit("box-1", 0)
-	if !guard.Blocked("box-1") || guard.Blocked("box-2") {
-		t.Fatal("a later audit revoked the block or affected another Box")
-	}
-}
-
-func TestResizeBlacklistWritesStructuredLog(t *testing.T) {
-	var logs bytes.Buffer
-	runtime := &memoryGrowthRuntimeStub{used: 700 * 1024 * 1024, totalMiB: 1000}
-	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{
-		Boxlite: runtime,
-		Logger:  slog.New(slog.NewJSONHandler(&logs, nil)),
-	})
-	event := resizeAuditEvent{
-		boxID:              "box-1",
-		slotID:             7,
-		requestIDs:         []uint64{11},
-		operation:          "shrink",
-		resultMemoryMiB:    1000,
-		operationSucceeded: true,
-	}
-	for range 3 {
-		server.auditResize(context.Background(), event)
-	}
-	line := logs.String()
-	if !strings.Contains(line, `"event":"automatic_resize_blacklisted"`) ||
-		!strings.Contains(line, `"boxId":"box-1"`) ||
-		!strings.Contains(line, `"permanent":true`) {
-		t.Fatalf("blacklist log missing structured fields: %s", line)
-	}
-}
-
-func TestResizeBlacklistSurvivesRestart(t *testing.T) {
-	runtime := &memoryGrowthRuntimeStub{used: 100 * 1024 * 1024, info: sdkboxlite.BoxInfo{MemoryMiB: 2048}}
-	cfg := MemoryGrowthServerConfig{Boxlite: runtime, BlacklistDir: t.TempDir()}
-	start := func() *MemoryGrowthServer {
-		s := NewMemoryGrowthServer(cfg)
-		if err := s.guard.restore(); err != nil {
-			t.Fatal(err)
-		}
-		return s
-	}
-	first := start()
-	for id := uint64(1); id <= 3; id++ {
-		first.auditResize(context.Background(), resizeAuditEvent{
-			boxID: "box-1", requestIDs: []uint64{id}, operation: "expand",
-			beforeMemoryMiB: 1024, operationSucceeded: true,
-		})
-	}
-	first.guard.recordAudit("box-2", 2)
-	first.guard.recordAudit("box-3", 3)
-
-	restarted := start()
-	host, guest := net.Pipe()
-	defer guest.Close()
-	go restarted.serveGuest(context.Background(), host, "box-1")
-	if err := json.NewEncoder(guest).Encode(guestMessage{Type: "hello"}); err != nil {
-		t.Fatal(err)
-	}
-	if ack := readGuestMessage(t, guest); ack.ErrorCode != "BLACKLISTED" {
-		t.Fatalf("blocked Box reconnected: %#v", ack)
-	}
-	for _, id := range []string{"box-1", "box-3"} {
-		for _, op := range []string{"expand", "shrink"} {
-			got := restarted.processResize(resizeJob{
-				ctx: context.Background(), session: &guestSession{boxID: id},
-				request: guestMessage{Type: op, RequestID: 4, TargetMemoryMiB: 2048},
-			})
-			if got.ErrorCode != "BLACKLISTED" || runtime.calls != 0 {
-				t.Fatalf("%s %s = %#v, calls = %d", id, op, got, runtime.calls)
-			}
-		}
-	}
-	if restarted.guard.recordAudit("box-2", 1) || restarted.guard.Blocked("box-2") {
-		t.Fatal("partial audit runs must not become permanent")
-	}
-}
-
-func TestResizeBlacklistRejectsEstablishedSession(t *testing.T) {
-	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{
-		Boxlite: &memoryGrowthRuntimeStub{},
-	})
-	host, guest := net.Pipe()
-	defer guest.Close()
-	go server.serveGuest(context.Background(), host, "box-1")
-	encoder := json.NewEncoder(guest)
-	if err := encoder.Encode(guestMessage{Type: "hello"}); err != nil {
-		t.Fatal(err)
-	}
-	if ack := readGuestMessage(t, guest); !ack.OK {
-		t.Fatalf("valid session was rejected: %#v", ack)
-	}
-	server.guard.recordAudit("box-1", 3)
-	if err := encoder.Encode(guestMessage{Type: "expand", RequestID: 1, BaseMemoryMiB: 1024, TargetMemoryMiB: 2048}); err != nil {
-		t.Fatal(err)
-	}
-	if got := readGuestMessage(t, guest); got.ErrorCode != "BLACKLISTED" {
-		t.Fatalf("blocked request = %#v", got)
-	}
-}
-
-func TestResizeBlacklistStopsQueuedWork(t *testing.T) {
-	runtime := &memoryGrowthRuntimeStub{}
-	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
-	host, guest := net.Pipe()
-	defer host.Close()
-	defer guest.Close()
-	session := &guestSession{boxID: "box-1", conn: host}
-	ctx := context.Background()
-	session.resizeMu.Lock()
-	for _, req := range []guestMessage{
-		{Type: "expand", RequestID: 1, TargetMemoryMiB: 3072, BaseMemoryMiB: 2048},
-		{Type: "shrink", RequestID: 2, TargetMemoryMiB: 1024, BaseMemoryMiB: 2048},
-	} {
-		done := make(chan error, 1)
-		go func() { done <- server.acceptResize(ctx, session, req) }()
-		ack := readGuestMessage(t, guest)
-		if err := <-done; err != nil || ack.Type != "accepted" || !ack.OK {
-			t.Fatalf("queue %s: %#v, err = %v", req.Type, ack, err)
-		}
-	}
-	server.guard.recordAudit(session.boxID, 3)
-	session.resizeMu.Unlock()
-	for id := uint64(1); id <= 2; id++ {
-		got := readGuestMessage(t, guest)
-		if got.RequestID != id || got.ErrorCode != "BLACKLISTED" {
-			t.Fatalf("queued request %d = %#v", id, got)
-		}
-	}
-	server.workers.Wait()
-	if runtime.calls != 0 || len(server.audits) != 0 {
-		t.Fatalf("blocked work reached runtime or audit: calls = %d, audits = %d", runtime.calls, len(server.audits))
-	}
-}
-
-func TestResizeBlacklistStopsSQLiteBusyRetries(t *testing.T) {
-	for _, op := range []string{"expand", "shrink"} {
-		t.Run(op, func(t *testing.T) {
-			runtime := &memoryGrowthRuntimeStub{failures: []error{errors.New(resizeDatabaseBusyMessage)}}
-			server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
-			runtime.onAttempt = func() { server.guard.recordAudit("box-1", 3) }
-			got := server.processResize(resizeJob{
-				ctx: context.Background(), session: &guestSession{boxID: "box-1"},
-				request: guestMessage{Type: op, RequestID: 1, TargetMemoryMiB: 1024},
-			})
-			if got.ErrorCode != "BLACKLISTED" || runtime.calls != 1 || len(server.audits) != 0 {
-				t.Fatalf("result = %#v, calls = %d, audits = %d", got, runtime.calls, len(server.audits))
-			}
-		})
-	}
-}
-
-func TestPostResizeAuditBlacklistsThreeUnexpectedGrowths(t *testing.T) {
-	runtime := &memoryGrowthRuntimeStub{used: 100 * 1024 * 1024}
-	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
-	for i := 0; i < 3; i++ {
-		server.auditResize(context.Background(), resizeAuditEvent{
-			boxID:              "box-1",
-			requestIDs:         []uint64{uint64(i + 1)},
-			operation:          "expand",
-			beforeMemoryMiB:    4096,
-			operationSucceeded: true,
-		})
-	}
-	if !server.guard.Blocked("box-1") {
-		t.Fatal("three post-operation low-use growth audits did not blacklist the Box")
-	}
-}
-
-func TestBlacklistedBoxDoesNotResize(t *testing.T) {
-	runtime := &memoryGrowthRuntimeStub{info: sdkboxlite.BoxInfo{MemoryMiB: 2048}}
-	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
-	server.guard.recordAudit("box-1", 3)
-	response := server.processResize(resizeJob{
-		ctx:     context.Background(),
-		session: &guestSession{boxID: "box-1"},
-		request: guestMessage{RequestID: 1, DeltaMiB: 128},
-	})
-	if response.ErrorCode != "BLACKLISTED" || runtime.calls != 0 {
 		t.Fatalf("response = %#v, resize calls = %d", response, runtime.calls)
 	}
 }
@@ -685,120 +467,6 @@ func TestResizeFailureReturnsCapacityErrorCode(t *testing.T) {
 	})
 	if response.ErrorCode != "CAPACITY_REACHED" {
 		t.Fatalf("response = %#v", response)
-	}
-}
-
-func TestMemoryGrowthAfterHostShrinkUsesLiveBaselineAndSkipsReplayAudit(t *testing.T) {
-	runtime := &memoryGrowthRuntimeStub{before: 1024, info: sdkboxlite.BoxInfo{MemoryMiB: 2048}}
-	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
-	auditCalls := 0
-	runtime.onMetrics = func(string) { auditCalls++ }
-	server.guard.recordAudit("box-1", 2)
-	job := resizeJob{
-		ctx:     context.Background(),
-		session: &guestSession{boxID: "box-1", memoryMiB: 4096},
-		request: guestMessage{Type: "expand", RequestID: 1, BaseMemoryMiB: 1024, TargetMemoryMiB: 2048},
-	}
-	if response := server.processResize(job); !response.OK || runtime.target != 2048 || response.MemoryMiB != 2048 {
-		t.Fatalf("growth after host shrink = %#v, target = %d", response, runtime.target)
-	}
-	server.workers.Wait()
-	if auditCalls != 1 || server.guard.Blocked("box-1") {
-		t.Fatal("growth audit did not use the live pre-resize allocation")
-	}
-	runtime.before = 2048
-	job.request.RequestID++
-	response := server.processResize(job)
-	server.workers.Wait()
-	if !response.OK || auditCalls != 1 {
-		t.Fatalf("replay = %#v, audit count = %d", response, auditCalls)
-	}
-}
-
-func TestMemoryShrinkAuditThreshold(t *testing.T) {
-	const mib = 1024 * 1024
-	for _, tc := range []struct {
-		name      string
-		errorCode string
-		used      int64
-		blocked   bool
-	}{
-		{"success below", "", 550 * mib, false},
-		{"success at 60 percent", "", 600 * mib, false},
-		{"success above", "", 600*mib + 1, true},
-		{"usage rejection below", "USAGE_TOO_HIGH", 550 * mib, false},
-		{"usage rejection at 60 percent", "USAGE_TOO_HIGH", 600 * mib, false},
-		{"usage rejection above", "USAGE_TOO_HIGH", 600*mib + 1, true},
-		{"other failure", "RESIZE_FAILED", 700 * mib, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			runtime := &memoryGrowthRuntimeStub{used: tc.used, totalMiB: 1000}
-			server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
-			for id := uint64(1); id <= 3; id++ {
-				server.auditResize(context.Background(), resizeAuditEvent{
-					boxID: "box-1", operation: "shrink", requestIDs: []uint64{id},
-					resultMemoryMiB: 1000, operationSucceeded: tc.errorCode == "", errorCode: tc.errorCode,
-				})
-			}
-			if got := server.guard.Blocked("box-1"); got != tc.blocked {
-				t.Fatalf("blocked = %t, want %t", got, tc.blocked)
-			}
-		})
-	}
-}
-
-func TestMemoryShrinkAuditUsesEffectiveSize(t *testing.T) {
-	runtime := &memoryGrowthRuntimeStub{used: 700 * 1024 * 1024}
-	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
-	server.auditResize(context.Background(), resizeAuditEvent{
-		boxID: "box-1", operation: "shrink", requestIDs: []uint64{1, 2, 3},
-		targetMemoryMiB: 1024, resultMemoryMiB: 2048, operationSucceeded: true,
-	})
-	if server.guard.Blocked("box-1") {
-		t.Fatal("a safe shrink raised by the usage guard must not count as a mismatch")
-	}
-}
-
-func TestMemoryShrinkAuditSkipPreservesMismatchCount(t *testing.T) {
-	runtime := &memoryGrowthRuntimeStub{used: 700 * 1024 * 1024, totalMiB: 1000}
-	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
-	event := resizeAuditEvent{
-		boxID: "box-1", operation: "shrink", resultMemoryMiB: 1000,
-		operationSucceeded: true,
-	}
-	for range 2 {
-		server.auditResize(context.Background(), event)
-	}
-	if server.guard.Blocked("box-1") {
-		t.Fatal("two mismatches must not blacklist the Box")
-	}
-
-	// A later resize changed the sampled capacity. This audit must be skipped
-	// without adding a mismatch or resetting the two prior observations.
-	runtime.used = 1900 * 1024 * 1024
-	runtime.totalMiB = 2000
-	server.auditResize(context.Background(), event)
-	if server.guard.Blocked("box-1") {
-		t.Fatal("an audit skipped after a capacity change must not add a mismatch")
-	}
-
-	runtime.used = 700 * 1024 * 1024
-	runtime.totalMiB = 1000
-	server.auditResize(context.Background(), event)
-	if !server.guard.Blocked("box-1") {
-		t.Fatal("the next mismatch after a skipped audit must complete the threshold")
-	}
-}
-
-func TestMemoryShrinkAuditSkipsAfterCapacityChanges(t *testing.T) {
-	runtime := &memoryGrowthRuntimeStub{used: 3900 * 1024 * 1024, totalMiB: 4096}
-	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
-	server.auditResize(context.Background(), resizeAuditEvent{
-		boxID: "box-1", operation: "shrink", requestIDs: []uint64{1, 2, 3},
-		resultMemoryMiB: 2048, operationSucceeded: true,
-	})
-	if server.guard.Blocked("box-1") {
-		t.Fatal("a shrink audit sampled after a later resize must be ignored")
 	}
 }
 

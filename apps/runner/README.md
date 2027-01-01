@@ -251,31 +251,8 @@ It skips targets already covered by an equal or smaller pending request.
 A lower target can still enter the queue. When the runtime reports a shrink
 incomplete after 60 seconds, Runner checks the Guest's capacity. If capacity
 has decreased since the attempt, Runner can retry the same request up to
-twice, rechecking the blacklist and usage limits on each attempt. A stalled
+twice, rechecking the live usage limits on each attempt. A stalled
 resize returns an error.
-
-After a resize, Runner schedules an audit without waiting for its result.
-Each active Box has a separate audit goroutine. Audits run in order for
-that Box across reconnects and can run concurrently for different Boxes.
-The goroutine exits when it drains the pending audits.
-
-Runner audits completed automatic resizes using fresh Guest metrics. Growth
-counts as unexpected below 40% of the pre-growth capacity. A successful shrink
-counts above 60% of the resulting capacity. A shrink rejected with
-`USAGE_TOO_HIGH` counts above 60% of current capacity. Exactly 60% passes
-both shrink audits. The 40% limit for starting a shrink still applies.
-
-Three consecutive unexpected audit observations disable automatic resizing
-for that Box ID permanently. A merged batch contributes at most one mismatch
-to the same metrics sample.
-Runner returns `BLACKLISTED` on reconnect, on new requests and before
-executing queued operations or retries. An operation already in progress
-can finish. Manual resizes remain available.
-
-Runner stores one marker per blocked Box in `memory-resize-blacklist/` under
-its BoxLite home. The filename is the hex SHA-256 digest of the Box ID.
-Runner reloads these markers before accepting connections. A different
-Runner with separate storage has its own blacklist.
 
 ## Managed OpenCode
 
