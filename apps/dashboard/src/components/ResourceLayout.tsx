@@ -68,29 +68,35 @@ export function ResourceLoadingState({ title }: { title: string }) {
   return <LoadingStatus title={title} />
 }
 
-type ResourceErrorProps = { title: string; onRetry: () => void; retrying?: boolean; retryLabel?: string }
+type ResourceErrorProps = {
+  title: string
+  onRetry: () => void
+  retrying?: boolean
+  waiting?: boolean
+  retryLabel?: string
+}
 
 /** A blocking failure offers recovery without exposing raw transport errors. */
-export function ResourceErrorState({ title, onRetry, retrying }: ResourceErrorProps) {
+export function ResourceErrorState({ title, onRetry, retrying, waiting }: ResourceErrorProps) {
   return (
     <ResourceEmptyState role="alert" title={title} icon={<AlertCircle />}>
-      <Button variant="outline" size="sm" disabled={retrying} onClick={onRetry}>
-        {retrying ? 'Retrying…' : 'Retry'}
+      <Button variant="outline" size="sm" disabled={retrying || waiting} onClick={onRetry}>
+        {waiting ? 'Retry later' : retrying ? 'Retrying…' : 'Retry'}
       </Button>
     </ResourceEmptyState>
   )
 }
 
 /** Refresh and secondary-request failures leave successful content in place. */
-export function ResourceErrorNotice({ title, onRetry, retrying, retryLabel = 'Retry' }: ResourceErrorProps) {
+export function ResourceErrorNotice({ title, onRetry, retrying, waiting, retryLabel = 'Retry' }: ResourceErrorProps) {
   return (
     <div
       role="alert"
       className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 py-2 text-meta text-muted-foreground"
     >
       <span>{title}</span>
-      <Button variant="ghost" size="sm" disabled={retrying} onClick={onRetry}>
-        {retrying ? 'Retrying…' : retryLabel}
+      <Button variant="ghost" size="sm" disabled={retrying || waiting} onClick={onRetry}>
+        {waiting ? 'Retry later' : retrying ? 'Retrying…' : retryLabel}
       </Button>
     </div>
   )

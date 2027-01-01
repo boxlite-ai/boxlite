@@ -15,7 +15,7 @@ test('the production dashboard excludes the mock service worker', async () => {
   assert.ok(!files.includes('mockServiceWorker.js'), 'Production build contains mockServiceWorker.js')
 })
 
-test('the production error page returns to the Console and starts sign-in', async (t) => {
+async function signInPreview(t) {
   const server = await preview({
     configFile: false,
     build: { outDir: bundle },
@@ -44,7 +44,11 @@ test('the production error page returns to the Console and starts sign-in', asyn
     if (url.origin === issuer && url.pathname === '/authorize') return route.fulfill({ body: 'Sign in' })
     return route.abort()
   })
+  return { page, origin }
+}
 
+test('the production error page returns to the Console and starts sign-in', async (t) => {
+  const { page, origin } = await signInPreview(t)
   await page.goto(origin + '/auth-error.html')
   await page.getByRole('heading', { name: 'Sign-in didn’t finish' }).waitFor()
   const back = page.getByRole('link', { name: 'Return to BoxLite' })
@@ -54,6 +58,45 @@ test('the production error page returns to the Console and starts sign-in', asyn
   const { searchParams } = new URL(page.url())
   assert.equal(searchParams.get('client_id'), clientId)
   assert.equal(searchParams.get('redirect_uri'), origin)
+})
+
+test('keeps keyboard focus after a failed configuration retry and recovers on Enter', async (t) => {
+  const { page, origin } = await signInPreview(t)
+  const retry = page.getByRole('button', { name: 'Try again', disabled: false })
+  const delayed = Promise.withResolvers()
+  let reads = 0
+  let hold = false
+  let recovered = false
+  await page.route('**/config', async (route) => {
+    reads++
+    if (recovered) return route.fallback()
+    if (hold) await delayed.promise
+    return route.fulfill({ status: 503 })
+  })
+  await page.goto(origin)
+  await retry.waitFor()
+  // Startup may prefetch configuration before the application mounts.
+  const startupReads = reads
+  const button = await retry.elementHandle()
+  await retry.focus()
+  hold = true
+  try {
+    await Promise.all([page.waitForRequest('**/config'), page.keyboard.press('Enter')])
+    await page.waitForFunction(
+      (el) => !el.isConnected || el.disabled || el.getAttribute('aria-disabled') === 'true',
+      button,
+    )
+    await page.keyboard.press('Enter')
+  } finally {
+    delayed.resolve()
+  }
+  await retry.waitFor()
+  assert.equal(reads, startupReads + 1, 'Repeated Enter must not start another pending read')
+  assert.ok(await retry.evaluate((el) => el === document.activeElement), 'Keep focus on Try again after failure')
+  recovered = true
+  await page.keyboard.press('Enter')
+  await page.waitForURL((url) => url.origin === issuer && url.pathname === '/authorize')
+  assert.equal(reads, startupReads + 2)
 })
 
 test('recovers when a startup script fails before the dashboard mounts', async (t) => {

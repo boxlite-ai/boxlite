@@ -9,11 +9,12 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { ChevronDown } from '@/components/ui/icon'
 import { useAppMutation } from '@/hooks/mutations/useAppMutations'
 import { useAppEnvironments, useAppSecrets } from '@/hooks/queries/useAppsQuery'
+import { useLatestRequest } from '@/hooks/useLatestRequest'
 import type { AppDetail } from '@/lib/apps/types'
 import { useAppsScope } from '@/lib/apps/client'
 import { handleApiError } from '@/lib/error-handling'
 import { cn } from '@/lib/utils'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
 import { useConfirm } from '../confirm'
@@ -80,6 +81,23 @@ function parseDotenv(text: string): { values: Record<string, string>; invalid: n
   return { values, invalid }
 }
 
+// Editing invalidates the close action, but the submitted deployment still owns the lock.
+function useDraftSave(submit: () => Promise<boolean>, close: () => void) {
+  const markDraft = useLatestRequest()
+  const saving = useRef(false)
+  const save = async () => {
+    if (saving.current) return
+    saving.current = true
+    const unchanged = markDraft()
+    try {
+      if ((await submit()) && unchanged()) close()
+    } finally {
+      saving.current = false
+    }
+  }
+  return { markDraft, save }
+}
+
 function InlineEditor({
   initialName,
   initialValue,
@@ -92,29 +110,36 @@ function InlineEditor({
   initialName?: string
   initialValue?: string
   lockName?: boolean
-  /** Names already in use (a new variable only): adding one again would silently replace it. */
-  taken?: string[]
+  /** An Add draft may update only its own last confirmed plain value. */
+  taken?: Row[]
   busy: boolean
-  onSave: (name: string, value: string) => void
+  onSave: (name: string, value: string) => Promise<boolean>
   onCancel: () => void
 }) {
   const [name, setName] = useState(initialName ?? '')
   const [value, setValue] = useState(initialValue ?? '')
+  const [confirmed, setConfirmed] = useState<{ name: string; value: string }>()
+  const { markDraft, save } = useDraftSave(async () => {
+    const saved = await onSave(name, value)
+    if (saved && !lockName) setConfirmed({ name, value })
+    return saved
+  }, onCancel)
+  const current = taken?.find((row) => row.name === name)
   const nameError =
     name && !NAME_RE.test(name)
       ? 'Use upper-case letters, digits and _ (like LOG_LEVEL)'
       : name && PLATFORM_RE.test(name)
         ? 'BOXLITE_ names, PORT and DATABASE_URL are reserved for the platform'
-        : name && taken?.includes(name)
+        : current && (current.secret || confirmed?.name !== name || confirmed.value !== current.raw)
           ? `${name} already exists: edit it in the list`
           : null
   const blocked = !name || !!nameError || busy || (lockName && value === initialValue)
   const keys = (e: React.KeyboardEvent) => {
-    if (e.key === 'Enter' && !blocked) onSave(name, value)
+    if (e.key === 'Enter' && !blocked) void save()
     if (e.key === 'Escape') onCancel()
   }
   return (
-    <div className={`record-row grid ${ENV_GRID} items-center bg-card/60 px-4 py-2`}>
+    <div className={`record-row grid ${ENV_GRID} items-center bg-card/60 px-4 py-2`} onChangeCapture={markDraft}>
       <span className="flex flex-col gap-1">
         <input
           autoFocus={!lockName && !initialName}
@@ -139,13 +164,7 @@ function InlineEditor({
       />
       <span className="record-actions col-span-2 flex justify-end gap-1">
         <ToolButton onClick={onCancel}>Cancel</ToolButton>
-        <ToolButton
-          primary
-          loading={busy}
-          disabled={blocked}
-          onClick={() => onSave(name, value)}
-          title="Saves and deploys"
-        >
+        <ToolButton primary loading={busy} disabled={blocked} onClick={save} title="Saves and deploys">
           Save and deploy
         </ToolButton>
       </span>
@@ -165,7 +184,7 @@ function ImportDialog({
   existing: Record<string, string>
   secrets: string[]
   busy: boolean
-  onImport: (values: Record<string, string>) => void
+  onImport: (values: Record<string, string>) => Promise<boolean>
   onClose: () => void
 }) {
   const [text, setText] = useState('')
@@ -184,6 +203,7 @@ function ImportDialog({
     before: existing[name],
   }))
   const changes = Object.fromEntries(plan.filter((p) => p.effect !== 'unchanged').map((p) => [p.name, p.value]))
+  const { markDraft, save } = useDraftSave(() => onImport(changes), onClose)
   const count = (effect: string) => plan.filter((p) => p.effect === effect).length
   const adds = count('add')
   const updates = count('update') + count('replaces a secret')
@@ -197,6 +217,7 @@ function ImportDialog({
         <textarea
           autoFocus
           value={text}
+          onChangeCapture={markDraft}
           onChange={(e) => setText(e.target.value)}
           placeholder={'DATABASE_POOL=10\nFEATURE_FLAGS="beta,search"\n# comments are ignored'}
           rows={6}
@@ -247,7 +268,7 @@ function ImportDialog({
         )}
         <DialogFooter className="gap-1">
           <FlatButton onClick={onClose}>Cancel</FlatButton>
-          <FlatButton variant="primary" disabled={!label} loading={busy} onClick={() => onImport(changes)}>
+          <FlatButton variant="primary" disabled={!label} loading={busy} onClick={save}>
             {label ? `${label.charAt(0).toUpperCase() + label.slice(1)} and deploy` : 'Nothing to change'}
           </FlatButton>
         </DialogFooter>
@@ -269,7 +290,7 @@ function SecretDialog({
 }: {
   appId: string
   busy: boolean
-  onSave: (input: SecretInput) => void
+  onSave: (input: SecretInput) => Promise<boolean>
   onClose: () => void
 }) {
   const { data: stored = [], isLoading, isError, refetch } = useAppSecrets(appId)
@@ -278,11 +299,20 @@ function SecretDialog({
   const [value, setValue] = useState('')
   const [from, setFrom] = useState('')
   const chosen = from || stored[0]?.name || ''
+  const markValue = useLatestRequest()
+  const { markDraft, save } = useDraftSave(async () => {
+    const unchanged = markValue()
+    const saved = await onSave(
+      mode === 'new' ? { type: 'addSecret', name, value } : { type: 'referenceSecret', name, from: chosen },
+    )
+    if (saved && mode === 'new' && unchanged()) setValue('')
+    return saved
+  }, onClose)
   const nameOk = NAME_RE.test(name) && !PLATFORM_RE.test(name)
   const blocked = !nameOk || (mode === 'new' ? !value : !stored.some((secret) => secret.name === chosen))
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className={cn(DIALOG_FRAME, 'max-w-[540px] font-sans text-body')}>
+      <DialogContent className={cn(DIALOG_FRAME, 'max-w-[540px] font-sans text-body')} onChangeCapture={markDraft}>
         <DialogHeader>
           <DialogTitle className="font-display text-section font-semibold">Add a secret</DialogTitle>
         </DialogHeader>
@@ -307,7 +337,10 @@ function SecretDialog({
               key={m}
               type="button"
               aria-pressed={mode === m}
-              onClick={() => setMode(m)}
+              onClick={() => {
+                if (mode !== m) markDraft()
+                setMode(m)
+              }}
               className={cn(
                 '-ml-px border border-border px-3 py-1.5 text-meta transition-colors first:ml-0',
                 mode === m
@@ -325,6 +358,7 @@ function SecretDialog({
             <input
               type="password"
               value={value}
+              onChangeCapture={markValue}
               onChange={(e) => setValue(e.target.value)}
               placeholder="Paste the key"
               autoComplete="off"
@@ -373,16 +407,7 @@ function SecretDialog({
         </span>
         <DialogFooter className="gap-1">
           <FlatButton onClick={onClose}>Cancel</FlatButton>
-          <FlatButton
-            variant="primary"
-            disabled={blocked}
-            loading={busy}
-            onClick={() =>
-              onSave(
-                mode === 'new' ? { type: 'addSecret', name, value } : { type: 'referenceSecret', name, from: chosen },
-              )
-            }
-          >
+          <FlatButton variant="primary" disabled={blocked} loading={busy} onClick={save}>
             Save and deploy
           </FlatButton>
         </DialogFooter>
@@ -440,18 +465,13 @@ export function VariablesTab({ app }: { app: AppDetail }) {
   const removed = Object.keys(live ?? {}).filter((name) => app.activeRelease && !(name in (variables ?? {})))
   const rows = [...secrets, ...plain]
 
-  const save = async (name: string, value: string) => {
+  const save = (name: string, value: string) => {
     const existed = name in (variables ?? {})
-    const ok = await run(
+    return run(
       { type: 'setVariable', name, value },
       (next) => `${name} ${existed ? 'changed' : 'added'}${deployingNote(next)}`,
       { key: `set:${name}` },
     )
-    if (ok) {
-      setAdding(false)
-      setPrefill(undefined)
-      setEditing(null)
-    }
   }
 
   const remove = async (row: Row) => {
@@ -515,9 +535,9 @@ export function VariablesTab({ app }: { app: AppDetail }) {
           {adding && (
             <InlineEditor
               initialName={prefill}
-              taken={rows.map((r) => r.name)}
-              busy={pending?.startsWith('set:') ?? false}
-              onSave={(name, value) => void save(name, value)}
+              taken={rows}
+              busy={pending.some((key) => key.startsWith('set:'))}
+              onSave={save}
               onCancel={() => {
                 setAdding(false)
                 setPrefill(undefined)
@@ -536,8 +556,8 @@ export function VariablesTab({ app }: { app: AppDetail }) {
                   initialName={row.name}
                   initialValue={row.raw}
                   lockName
-                  busy={pending === `set:${row.name}`}
-                  onSave={(name, value) => void save(name, value)}
+                  busy={pending.includes(`set:${row.name}`)}
+                  onSave={save}
                   onCancel={() => setEditing(null)}
                 />
               ) : (
@@ -545,7 +565,7 @@ export function VariablesTab({ app }: { app: AppDetail }) {
                   key={row.name}
                   grid={ENV_GRID}
                   onClick={!canWrite || row.secret ? undefined : () => setEditing(row.name)}
-                  className={cn('record-row', pending === `remove:${row.name}` && 'opacity-40')}
+                  className={cn('record-row', pending.includes(`remove:${row.name}`) && 'opacity-40')}
                 >
                   <span className="flex min-w-0 items-center gap-2">
                     <span className="truncate font-semibold text-foreground">{row.name}</span>
@@ -631,35 +651,32 @@ export function VariablesTab({ app }: { app: AppDetail }) {
           environment={app.environment}
           existing={variables ?? {}}
           secrets={app.secrets.map((secret) => secret.name)}
-          busy={pending === 'importVariables'}
+          busy={pending.includes('importVariables')}
           onClose={closeDialog}
-          onImport={async (values) => {
+          onImport={(values) => {
             const n = Object.keys(values).length
-            if (
-              await run(
-                { type: 'importVariables', values },
-                (next) => `Imported ${n} ${n === 1 ? 'variable' : 'variables'}${deployingNote(next)}`,
-              )
+            return run(
+              { type: 'importVariables', values },
+              (next) => `Imported ${n} ${n === 1 ? 'variable' : 'variables'}${deployingNote(next)}`,
             )
-              closeDialog()
           }}
         />
       )}
       {dialog?.kind === 'secret' && (
         <SecretDialog
           appId={app.id}
-          busy={pending === 'referenceSecret' || pending === 'addSecret'}
+          busy={pending.includes('secret')}
           onClose={closeDialog}
-          onSave={async (input) => {
-            if (
-              await run(input, (next) =>
+          onSave={(input) =>
+            run(
+              input,
+              (next) =>
                 input.type === 'addSecret'
                   ? `${input.name} saved${deployingNote(next)}`
                   : `${input.name} references ${input.from}${deployingNote(next)}`,
-              )
+              { key: 'secret' },
             )
-              closeDialog()
-          }}
+          }
         />
       )}
       {confirmElement}

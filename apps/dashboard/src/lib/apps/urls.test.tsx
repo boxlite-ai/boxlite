@@ -13,7 +13,7 @@ import userEvent from '@testing-library/user-event'
 import axios, { type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { act, type ComponentProps, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { Link, MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AppDetail, AppEndUser, DeploymentDetail, EnvironmentSummary } from './types'
 
@@ -486,6 +486,29 @@ describe('cloud App URL availability', () => {
     expect(list.getAllByText('—')).toHaveLength(2)
     expect(list.queryByRole('button', { name: 'Sign out' })).toBeNull()
     expect(list.getByRole('button', { name: 'Unblock' })).toBeTruthy()
+  })
+
+  it('isolates a variable draft when navigating to a cached environment', async () => {
+    app.variables = { LOG_LEVEL: 'info' }
+    cache.setQueryData(queryKeys.apps.detail('org-a', app.id, 'staging'), { ...app, environment: 'staging' })
+    render(
+      '/dashboard/apps/demo?tab=variables',
+      <>
+        <Link to="?tab=variables&env=staging">Visit staging</Link>
+        <Routes>
+          <Route path="/dashboard/apps/:appId" element={<AppDetailsPage />} />
+        </Routes>
+      </>,
+    )
+    await settled()
+    act(() => screen.getByRole('button', { name: 'Edit' }).click())
+    act(() => {
+      fireEvent.change(screen.getByLabelText('Variable value'), { target: { value: 'private-draft' } })
+    })
+    await act(async () => screen.getByText('Visit staging').click())
+    await settled()
+    expect(screen.queryByLabelText('Variable value')).toBeNull()
+    expect(screen.getByText('info')).toBeTruthy()
   })
 
   it('keeps variable actions separate from editing and discards canceled changes', async () => {

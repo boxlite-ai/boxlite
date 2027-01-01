@@ -81,7 +81,7 @@ vi.mock('@/hooks/queries/useUsagePricesQuery', () => ({
 vi.mock('@/hooks/mutations/useCreateBoxMutation', () => ({
   useCreateBoxMutation: () => ({ mutateAsync: mutationMocks.createBox }),
 }))
-vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
+vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn(), dismiss: vi.fn() } }))
 vi.mock('react-router-dom', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react-router-dom')>()
   return { ...actual, useNavigate: () => mutationMocks.navigate }
@@ -619,6 +619,40 @@ describe('CreateBoxDialog per-org resource cap', () => {
     expect(mutationMocks.navigate).toHaveBeenCalledExactlyOnceWith('/dashboard/boxes/created-box')
   })
 
+  it.each(['name', 'restored name', 'wake', 'idle timer', 'unfinished duration'])(
+    'keeps a newer Box draft after a pending creation succeeds (%s)',
+    async (edit) => {
+      const request = Promise.withResolvers<{ id: string }>()
+      mutationMocks.createBox.mockReturnValueOnce(request.promise)
+      const onOpenChange = vi.fn()
+      const onCreated = vi.fn()
+      root = createRoot(document.body.appendChild(document.createElement('div')))
+      await act(async () => root?.render(withQueries(<CreateBoxDialog open {...{ onOpenChange, onCreated }} />)))
+      const name = screen.getByRole<HTMLInputElement>('textbox', { name: 'Name' })
+      await act(async () => typeInto(name, 'first'))
+      await submit()
+      if (edit === 'wake') {
+        await act(async () => screen.getByRole('switch', { name: 'Wake on access' }).click())
+      } else if (edit === 'idle timer' || edit === 'unfinished duration') {
+        await openDropdown('Stop when idle')
+        await selectMenuItem(edit === 'idle timer' ? '15 min' : 'Custom…')
+        if (edit === 'unfinished duration')
+          await act(async () => typeInto(screen.getByLabelText('Stop when idle'), '45'))
+      } else {
+        await act(async () => typeInto(name, 'second'))
+        if (edit === 'restored name') await act(async () => typeInto(name, 'first'))
+      }
+      expect(button('Creating…').disabled).toBe(true)
+      await act(async () => request.resolve({ id: 'first-box' }))
+      expect(mutationMocks.createBox).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: 'first' }))
+      expect(onCreated).toHaveBeenCalledOnce()
+      expect(onOpenChange).not.toHaveBeenCalled()
+      expect(mutationMocks.navigate).not.toHaveBeenCalled()
+      expect(nameInput()?.value).toBe(edit === 'name' ? 'second' : 'first')
+      expect(button('Create Box').disabled).toBe(false)
+    },
+  )
+
   it('keeps a reopened Box draft when the first creation finishes', async () => {
     const request = Promise.withResolvers<{ id: string }>()
     mutationMocks.createBox.mockReturnValueOnce(request.promise)
@@ -784,6 +818,22 @@ describe('CreateBoxDialog per-org resource cap', () => {
     await act(async () => button('Cargo').click())
     await submit()
     expect(toBoxApiCreateRequest(mutationMocks.createBox.mock.calls[0][0]).disk_size_gb).toBe(50)
+  })
+
+  it('still opens the created Box if a limit refresh changes its preset during submission', async () => {
+    vi.useFakeTimers()
+    const request = Promise.withResolvers<{ id: string }>()
+    mutationMocks.createBox.mockReturnValueOnce(request.promise)
+    await rerenderOpen()
+    await act(async () => button('Crate').click())
+    const refresh = deferRefresh()
+    await submit()
+    await act(async () => vi.advanceTimersByTimeAsync(10_000))
+    await act(async () => refresh.resolve(makeOrg({ maxDiskPerBox: 100 })))
+    await flush()
+    expect(document.body.textContent).toMatch(/2 vCPU.*4 GiB.*20 GiB/)
+    await act(async () => request.resolve({ id: 'first' }))
+    expect(mutationMocks.navigate).toHaveBeenCalledExactlyOnceWith('/dashboard/boxes/first')
   })
 
   it('restores the selected preset when background refresh raises the limits', async () => {

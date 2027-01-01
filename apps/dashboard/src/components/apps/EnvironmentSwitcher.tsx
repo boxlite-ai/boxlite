@@ -23,7 +23,7 @@ import { appStatusOf, nameProblem } from '@/lib/apps/format'
 import type { EnvironmentSummary } from '@/lib/apps/types'
 import { handleApiError } from '@/lib/error-handling'
 import { cn } from '@/lib/utils'
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { FlatButton, DIALOG_FRAME } from './spec'
 
@@ -170,6 +170,7 @@ function NewEnvironmentDialog({
 }) {
   const mutation = useAppMutation()
   const beginCreation = useLatestRequest()
+  const submitting = useRef(false)
   const [name, setName] = useState('')
   const [from, setFrom] = useState<string>(current)
   const [withData, setWithData] = useState(false)
@@ -178,7 +179,8 @@ function NewEnvironmentDialog({
   const blocked = !name || !!error || mutation.isPending || !envs.some((env) => env.name === from)
 
   const create = async () => {
-    if (blocked) return
+    if (blocked || submitting.current) return
+    submitting.current = true
     const isCurrent = beginCreation()
     try {
       await mutation.mutateAsync({ kind: 'createEnvironment', appId, name, from, withData })
@@ -186,6 +188,8 @@ function NewEnvironmentDialog({
       if (isCurrent()) onCreated(name)
     } catch (err) {
       handleApiError(err, 'Failed to create the environment')
+    } finally {
+      submitting.current = false
     }
   }
 
@@ -206,6 +210,7 @@ function NewEnvironmentDialog({
           <Input
             autoFocus
             value={name}
+            onChangeCapture={beginCreation}
             onChange={(e) => setName(e.target.value.toLowerCase())}
             onKeyDown={(e) => e.key === 'Enter' && void create()}
             placeholder="staging"
@@ -222,6 +227,7 @@ function NewEnvironmentDialog({
           onValueChange={(choice) => {
             const source = sources.find((option) => `${option.id}:${option.withData}` === choice)
             if (!source) return
+            beginCreation()
             setFrom(source.id)
             setWithData(source.withData)
           }}

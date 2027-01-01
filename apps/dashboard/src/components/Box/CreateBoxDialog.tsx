@@ -660,6 +660,12 @@ export const CreateBoxDialog = ({
   const [autoResume, setAutoResumeEnabled] = useState(true)
   const [mounts, setMounts] = useState<BoxVolumeMount[]>([])
   const [sizePreset, setSizePreset] = useState<SizePresetId>('small')
+  // Only user edits invalidate the redirect. A quota refresh may adjust the preset in the background.
+  const markDraft = useLatestRequest()
+  useLayoutEffect(() => {
+    markDraft()
+  }, [markDraft, imageRef, sizePreset, mounts, secrets.items, stopSeconds, deleteDelaySeconds, autoResume])
+
   const customResourcesRef = useRef<HTMLDivElement>(null)
   const focusCustomResources = () => {
     customResourcesRef.current?.querySelector('input')?.focus({ preventScroll: true })
@@ -673,6 +679,7 @@ export const CreateBoxDialog = ({
 
   // Clear a field's "hit the cap" hint once its value is back under the max.
   const changeResource = (key: 'cpu' | 'memory' | 'disk', set: (v: number) => void) => (v: number) => {
+    if (v !== { cpu, memory, disk }[key]) markDraft()
     set(v)
     const limit = limits[key]
     if (limit != null && v < limit) setCapped((c) => (c[key] ? { ...c, [key]: false } : c))
@@ -802,6 +809,7 @@ export const CreateBoxDialog = ({
       return
     }
     const isCurrent = beginCreation()
+    const isUnedited = markDraft()
     setSubmitting(true)
     try {
       const box = await createBoxMutation.mutateAsync({
@@ -820,6 +828,7 @@ export const CreateBoxDialog = ({
       toast.success('Box created')
       if (!isCurrent()) return
       onCreated?.()
+      if (!isUnedited()) return
       setOpen(false)
       const boxId = getBoxRouteId(box)
       if (boxId) {
@@ -836,7 +845,11 @@ export const CreateBoxDialog = ({
     <Dialog open={open} onOpenChange={setOpen}>
       {children && <DialogTrigger asChild>{children}</DialogTrigger>}
 
-      <DialogContent className={cn('sm:max-w-[760px]', className)} onCloseAutoFocus={onCloseAutoFocus}>
+      <DialogContent
+        className={cn('sm:max-w-[760px]', className)}
+        onCloseAutoFocus={onCloseAutoFocus}
+        onChangeCapture={markDraft}
+      >
         <DialogHeader className="px-4 py-4 sm:px-6">
           <DialogTitle data-replay-label="New Box">New Box</DialogTitle>
           <DialogDescription className="sr-only">Create a Box for your agent.</DialogDescription>
