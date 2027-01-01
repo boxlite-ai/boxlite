@@ -67,35 +67,34 @@ async function checkPhoneInput(page, terminal, input) {
 async function checkLandscapeSwipe(page, panel, terminal) {
   const workspace = await page.locator('.box-workspace').boundingBox()
   const selected = page.locator('.boxes-table tr.is-selected')
-  const row = await selected.boundingBox()
   const client = await page.context().newCDPSession(page)
-  async function swipe(from, distance) {
+  const height = page.viewportSize().height
+  async function swipe(from, endY) {
     const bounds = await from.boundingBox()
-    await client.send('Input.synthesizeScrollGesture', {
-      x: bounds.x + bounds.width / 2,
-      y: bounds.y + bounds.height / 2,
-      yDistance: distance,
-      gestureSourceType: 'touch',
-      preventFling: true,
-    })
+    const x = bounds.x + bounds.width / 2
+    const startY = bounds.y + bounds.height / 2
+    // Headless Chromium on Linux can synthesize a tap for a scroll gesture. Send the drag explicitly.
+    const steps = 20
+    for (let i = 0; i <= steps; i++) {
+      const y = startY + ((endY - startY) * i) / steps
+      await client.send('Input.dispatchTouchEvent', { type: i ? 'touchMove' : 'touchStart', touchPoints: [{ x, y }] })
+    }
+    // Stop at the edge without flinging past the inspector.
+    await client.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] })
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
   }
   try {
-    // Leave half a row above the selection to allow for touch slop and different font metrics.
-    await swipe(panel.locator('.box-id'), workspace.y - row.y + row.height / 2)
+    await swipe(panel.locator('.box-id'), height - 1)
     const selection = await selected.boundingBox()
     const navigation = await panel.getByRole('button', { name: 'Close details' }).boundingBox()
     assert.ok(selection.y >= workspace.y, 'Swiping down from the inspector must reveal the selected Box')
     assert.ok(
-      navigation.y >= workspace.y && navigation.y + navigation.height <= page.viewportSize().height,
+      navigation.y >= workspace.y && navigation.y + navigation.height <= height,
       'Swiping down must reveal the inspector navigation',
     )
-    await swipe(panel.locator('.box-panel-bar'), -workspace.height)
+    await swipe(panel.locator('.box-panel-summary'), 0)
     const shell = await terminal.boundingBox()
-    assert.ok(
-      shell.y + shell.height <= page.viewportSize().height + 1,
-      'Swiping up must bring the terminal back into view',
-    )
+    assert.ok(shell.y + shell.height <= height + 1, 'Swiping up must bring the terminal back into view')
   } finally {
     await client.detach()
   }
