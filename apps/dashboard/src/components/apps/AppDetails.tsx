@@ -12,6 +12,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
+import { BackLink } from '@/components/BackLink'
 import { Spinner } from '@/components/ui/spinner'
 import {
   ArrowUpRight,
@@ -38,7 +39,7 @@ import { useOpenApp } from '@/lib/apps/open'
 import type { AppDetail, AppRelease, AppTab, AppVisibility } from '@/lib/apps/types'
 import { handleApiError } from '@/lib/error-handling'
 import { useState, type ReactNode } from 'react'
-import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
 import { OrganizationScope } from './OrganizationScope'
 import { DeployProgress } from './DeployProgress'
@@ -257,29 +258,21 @@ function AppDetails() {
 
   return (
     <div className="resource-page min-w-0 flex-1 gap-4">
-      <div className="flex items-center gap-[9px] font-sans text-meta text-muted-foreground">
-        <button type="button" onClick={() => navigate(RoutePath.APPS)} className="hover:text-foreground">
-          Applet
-        </button>
-        <span className="text-border">/</span>
-        <span className="truncate text-foreground">{app?.name ?? appId}</span>
-      </div>
+      <BackLink to={RoutePath.APPS}>Applet</BackLink>
 
       {isNotFound ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-3 text-center font-sans text-muted-foreground">
           <Container className="size-8" strokeWidth={1.3} />
           <div className="text-foreground">{env === 'main' ? 'App not found' : `No environment named ${env}`}</div>
-          <button
-            type="button"
-            onClick={() => navigate(RoutePath.APPS)}
-            className="mt-2 border border-border px-4 py-2 text-body hover:bg-card"
-          >
+          <div className="max-w-full break-all text-meta">{appId}</div>
+          <Link to={RoutePath.APPS} className="mt-2 border border-border px-4 py-2 text-body hover:bg-card">
             Back to Applet
-          </button>
+          </Link>
         </div>
       ) : isError && !app ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-3 text-center font-sans">
           <div className="text-body font-semibold text-foreground">The app could not be loaded</div>
+          <div className="max-w-full break-all text-meta text-muted-foreground">{appId}</div>
           <div className="max-w-lg text-meta text-muted-foreground">{errorText(error)}</div>
           <button
             type="button"

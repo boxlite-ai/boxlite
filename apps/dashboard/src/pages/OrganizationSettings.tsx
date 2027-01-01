@@ -387,7 +387,7 @@ const OrganizationGeneral: React.FC = () => {
 }
 
 const OrganizationSettings: React.FC = () => {
-  usePageTitle('Organization')
+  usePageTitle('Organization settings')
   const { selectedOrganization } = useSelectedOrganization()
   const [searchParams, setSearchParams] = useSearchParams()
   const selectedTab = searchParams.get('tab')
@@ -400,7 +400,7 @@ const OrganizationSettings: React.FC = () => {
   return (
     <main className="page-container pb-6 pt-4 md:pt-[23px]">
       <header className="resource-page-header">
-        <h1 className="resource-title">Organization</h1>
+        <h1 className="resource-title">Organization settings</h1>
         <p className="flex min-w-0 items-center gap-2 text-body text-muted-foreground">
           <Building2 aria-hidden="true" className="size-4 shrink-0" />
           <span className="min-w-0 [overflow-wrap:anywhere]">

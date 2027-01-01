@@ -630,7 +630,7 @@ For self-hosted deployments,
 [configure Svix on the API](../api/src/webhook/README.md#configuration)
 and reload the Dashboard.
 
-Open **Management → Webhooks** directly below **API Keys** in the sidebar or drawer.
+Open **Developers → Webhooks** directly below **API Keys** in the sidebar or drawer.
 Enter or replace the public HTTPS callback URL and select **Save**.
 This single address receives the organization’s Box and Volume events.
 
@@ -803,13 +803,18 @@ does not prove live guest-shell connectivity.
 
 ## Audit
 
-**Audit** sits under Management and lists the organization's events newest first.
+**Audit** sits under Organization and lists the organization's events newest first.
 Each Box's **Audit** tab lists the same events for that Box only, without the Target column.
+
 Both read `GET /audit/organizations/{organizationId}` with `userVisible=true`; the Box tab
 adds `targetType=box&targetId={boxId}` with the Box's resolved ID, so a route that names the
-Box still finds its events. One list, `CONSOLE_AUDIT_EVENTS` in `apps/shared/audit-events.ts`,
+Box still finds its events.
+
+One list, `CONSOLE_AUDIT_EVENTS` in `apps/shared/audit-events.ts`,
 names the shown events and their labels: the API filters by it and the console labels rows
-from it, so adding an event is one edit. It covers Box create, start, stop and delete; API
+from it, so adding an event is one edit.
+
+It covers Box create, start, stop and delete; API
 key, Volume and invitation create and delete; member removal and role change. Exec, file
 transfer, SSH, tunnels and platform administration stay in the store but are not shown.
 Box delete and stop record the Box's ID even when the caller names the Box.
@@ -1253,8 +1258,9 @@ See [Resource request feedback](#resource-request-feedback) and [Contextual docu
 
 ## Images and private registries
 
-Resources lists Images and Private registries separately. The catalog opens at `/dashboard/images`.
-Pull errors can link directly to the credentials page at `/dashboard/images/registries`.
+**Images** opens one page with two tabs, **Images** and **Private registries**, at every width.
+The catalog opens at `/dashboard/images`. Pull errors link directly to the second tab at `/dashboard/images/registries`,
+and the sidebar marks Images as current on both.
 
 The alias `/dashboard/registries` redirects there. The static `registries` segment is routed before `:idOrRef`,
 as the API orders its routes, or it would read as an image named "registries".
@@ -1478,7 +1484,7 @@ can be removed but not given another role. The member whose personal
 organization this is has no remove action, because the API refuses that
 removal.
 
-**Management → Organization** opens two tabs. **General** shows the name and ID in Organization details.
+**Organization → Settings** opens two tabs. **General** shows the name and ID in Organization details.
 Eligible owners can also see [Referrals](#referral-links).
 
 **Members** lists members and outgoing invitations with Member, Invited, and Expired statuses.
@@ -1661,7 +1667,7 @@ Run `make test:apps:dashboard` for page/client tests and
 
 ## Sidebar billing summary
 
-Open **Management → Billing** in the sidebar or the narrow-screen drawer.
+Open **Organization → Billing** in the sidebar or the narrow-screen drawer.
 Owners see the remaining amount on that same row. Focus or hover over the row to inspect the funding source.
 
 - Owners see plan allowance while funded. A null allowance displays Unlimited.
@@ -1837,9 +1843,12 @@ Opening the drawer preserves your desktop preference.
 | Destination | Contents |
 | --- | --- |
 | Boxes | Inventory and Quickstart for an empty organization |
-| Resources | Checkpoints, Images, Private registries, Volumes, Domains and Secrets |
+| Resources | Checkpoints, Images with its Private registries tab, Volumes, Domains and Secrets |
 | Applications | CI and Applet |
-| Management | API Keys, Webhooks for owners when enabled, Billing, Organization when selected, and Audit with read permission |
+| Developers | API Keys, and Webhooks for owners when enabled |
+| Organization | Billing, Settings when an organization is selected, and Audit with read permission |
+
+Groups follow the task: product resources first, then tools for building integrations, then organization administration.
 
 Use Tab and Shift+Tab to move between links. Escape closes the drawer and returns focus to **Show sidebar**.
 The current destination has a leading mark and a tinted background, including on nested pages.
@@ -1848,6 +1857,9 @@ the scroll area cannot clip it.
 
 The sidebar and drawer share 18px icons, body labels and meta headings. Desktop links have a
 36px minimum height with a mouse. Drawer links, the drawer close button and touch rows use 44px targets.
+
+Box, Image and App pages start with a link back to their list, so Command-click or Ctrl-click opens the list in a new tab.
+If an app cannot be loaded, the page shows the ID from the address.
 
 Use **Boxes** to return to the list. When the sidebar is closed, the BoxLite logo opens the list.
 
@@ -1888,7 +1900,7 @@ Empty lists hide headers and paging unless a filter or later page explains the a
 Boxes and TanStack tables share ResourcePagination, with totals and fetching controlled by the caller.
 A later empty page retains Previous, while a single page hides the arrows.
 
-Open Images and Private registries from **Resources**. Quota metadata uses 12px type.
+Open Images from **Resources**. Quota metadata uses 12px type.
 Template columns use a 240px minimum, and short Quickstart code blocks expand naturally.
 
 ## Measured visual rules
@@ -2485,9 +2497,9 @@ The Wallet tab retains loaded invoices and credit activity while refreshing. A f
 
 An unsuccessful refresh does not mean the wallet has no records. Both histories keep their existing query keys and payment operations; Retry repeats only the read request.
 
-### Management section hierarchy
+### Organization section hierarchy
 
-Billing and Organization section headings share the resource heading layout: a quiet uppercase label, optional count, divider and optional action. Existing SectionTitle callers delegate to the shared heading so dense management panels use one hierarchy.
+Billing and Settings section headings share the resource heading layout: a quiet uppercase label, optional count, divider and optional action. Existing SectionTitle callers delegate to the shared heading so dense management panels use one hierarchy.
 
 Interface labels use the sans-serif role. Currency, quota and plan-comparison values use monospace with tabular figures for scanning; this does not change amounts or billing behavior.
 
@@ -2519,7 +2531,7 @@ The active organization appears below the BoxLite name. Multiple memberships
 open a compact switcher showing names and complete IDs; search appears above five
 memberships.
 
-The profile menu contains account actions. Open **Management → API Keys** for the selected organization’s credentials.
+The profile menu contains account actions. Open **Developers → API Keys** for the selected organization’s credentials.
 
 Selection is stored in tab-local sessionStorage with the authenticated user ID.
 Reload and token renewal restore a valid confirmation; explicit logout clears it.
@@ -2552,7 +2564,7 @@ before the session selection rollout. Storage failure keeps a retry action on th
 
 ### Referral links
 
-Owners of ambassador organizations can open **Organization → General → Referrals**
+Owners of ambassador organizations can open **Organization → Settings → General → Referrals**
 to choose a sharing channel and copy the full URL.
 The total counts organizations referred across all channels.
 If the total fails to load, you can retry it and

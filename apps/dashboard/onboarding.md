@@ -12,7 +12,7 @@ For example, `ada.l+dev@example.com` gets **Ada.l+dev's Project**.
 Accounts without an email start with **Personal Project**.
 
 Existing organizations keep their names.
-Owners can rename their organization in **Organization → General** and invite members.
+Owners can rename their organization in **Organization → Settings → General** and invite members.
 Renaming an organization leaves the default membership unchanged.
 
 ## Welcome dialog

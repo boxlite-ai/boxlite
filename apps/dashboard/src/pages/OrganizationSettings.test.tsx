@@ -579,6 +579,8 @@ describe('Organization settings', () => {
 
   it('opens General with metadata and loads members only after choosing Members', async () => {
     await renderPage()
+    expect(document.querySelector('h1')?.textContent).toBe('Organization settings')
+    expect(document.title).toBe('Organization settings · BoxLite')
     expect(document.querySelector<HTMLInputElement>('#organization-name')?.value).toBe('Acme')
     expect([...document.querySelectorAll('input')].some((input) => input.value === 'org-1')).toBe(true)
     expect(mocks.api.organizationsApi.listOrganizationInvitations).not.toHaveBeenCalled()

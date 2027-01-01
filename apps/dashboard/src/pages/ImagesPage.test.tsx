@@ -65,6 +65,11 @@ describe('the images page', () => {
     expect(document.body.textContent).toContain('REGISTRIES-PANEL')
   })
 
+  it.each(['images', 'registries'] as const)('keeps the Images heading above the %s tab', async (view) => {
+    await renderPage(view)
+    expect(document.querySelector('h1')?.textContent).toBe('Images')
+  })
+
   // Each tab is a route, so a box's pull error can link straight to the
   // second one; the query it carries names the registry to connect.
   it('moves between tabs by route, keeping the query', async () => {
