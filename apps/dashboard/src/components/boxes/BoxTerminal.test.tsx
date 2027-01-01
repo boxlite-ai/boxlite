@@ -24,6 +24,9 @@ const mocks = vi.hoisted(() => ({
   clear: vi.fn(),
   dispose: vi.fn(),
   bottom: vi.fn(),
+  scrollLines: vi.fn(),
+  scrollToLine: vi.fn(),
+  modes: { mouseTrackingMode: 'none' },
   options: { fontSize: 13, disableStdin: false, fontFamily: '' },
   input: undefined as ((data: string) => void) | undefined,
   resized: undefined as (() => void) | undefined,
@@ -54,11 +57,15 @@ vi.mock('@xterm/xterm', () => ({
     }
     cols = 80
     rows = 24
+    modes = mocks.modes
+    scrollLines = mocks.scrollLines
+    scrollToLine = mocks.scrollToLine
     textarea = document.createElement('textarea')
     loadAddon() {}
     open(container: HTMLElement) {
       const screen = document.createElement('div')
       screen.dataset.testid = 'terminal-screen'
+      screen.className = 'xterm-screen'
       screen.appendChild(this.textarea)
       container.appendChild(screen)
     }
@@ -145,6 +152,8 @@ describe('BoxTerminal', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
+    mocks.buffer = undefined
+    mocks.modes.mouseTrackingMode = 'none'
     vi.stubGlobal('WebSocket', Object.assign(FakeSocket, { OPEN: 1 }))
     Object.defineProperty(document, 'fonts', { configurable: true, value: { ready: Promise.resolve() } })
     frames = new Map()
@@ -684,6 +693,82 @@ describe('BoxTerminal', () => {
     expect(mocks.api.killTerminalExec).not.toHaveBeenCalled()
     expect(mocks.clear).not.toHaveBeenCalled()
     expect(mocks.dispose).not.toHaveBeenCalled()
+  })
+
+  describe('touch scrollback', () => {
+    let screen: HTMLElement
+    function touch(type: string, y: number, x = 10, fingers = 1) {
+      const touches = Array.from({ length: fingers }, () => ({ clientX: x, clientY: y }))
+      const event = Object.assign(new Event(type, { bubbles: true, cancelable: true }), { touches })
+      screen.dispatchEvent(event)
+      return event.defaultPrevented
+    }
+
+    beforeEach(async () => {
+      mocks.scrollLines.mockReset()
+      mocks.buffer = { type: 'normal', baseY: 40, viewportY: 20 } as IBuffer
+      render()
+      await settle()
+      open()
+      screen = within(container).getByTestId('terminal-screen')
+      Object.defineProperty(screen, 'clientHeight', { configurable: true, value: 18 * 24 })
+    })
+
+    it('accumulates small moves in both directions and releases interrupted drags', () => {
+      const buffer = { type: 'normal', baseY: 40, viewportY: 20 }
+      mocks.buffer = buffer as IBuffer
+      mocks.scrollLines.mockImplementation((rows: number) => {
+        buffer.viewportY += rows
+      })
+      expect(touch('touchstart', 100)).toBe(false)
+      expect(touch('touchmove', 110)).toBe(true)
+      expect(mocks.scrollLines).not.toHaveBeenCalled()
+      touch('touchmove', 120)
+      touch('touchmove', 137)
+      touch('touchmove', 100)
+      expect(mocks.scrollLines.mock.calls).toEqual([[-1], [-1], [2]])
+      expect(mocks.scrollToLine).not.toHaveBeenCalled()
+
+      expect(touch('touchstart', 110, 10, 2)).toBe(false)
+      expect(touch('touchmove', 150)).toBe(false)
+      touch('touchstart', 100)
+      touch('touchcancel', 100, 10, 0)
+      expect(touch('touchmove', 150)).toBe(false)
+      expect(mocks.scrollLines).toHaveBeenCalledTimes(3)
+    })
+
+    it('leaves other gestures to the browser and mouse-aware programs alone', () => {
+      const viewport = Object.assign(new EventTarget(), { scale: 1 })
+      vi.stubGlobal('visualViewport', viewport)
+      touch('touchstart', 100)
+      expect(touch('touchmove', 110, 80)).toBe(false)
+      expect(touch('touchmove', 160)).toBe(false)
+      touch('touchstart', 100)
+      viewport.scale = 1.5
+      expect(touch('touchmove', 160)).toBe(false)
+      viewport.scale = 1
+      mocks.modes.mouseTrackingMode = 'drag'
+      touch('touchstart', 100)
+      expect(touch('touchmove', 160)).toBe(false)
+      mocks.modes.mouseTrackingMode = 'none'
+      for (const [viewportY, y] of [
+        [0, 150],
+        [40, 50],
+      ] as const) {
+        mocks.buffer = { type: 'normal', baseY: 40, viewportY } as IBuffer
+        touch('touchstart', 100)
+        expect(touch('touchmove', y)).toBe(false)
+      }
+      expect(mocks.scrollLines).not.toHaveBeenCalled()
+      // A stale viewport offset after a resize can move xterm to the wrong row.
+      touch('touchstart', 100)
+      expect(touch('touchmove', 150)).toBe(true)
+      expect(mocks.scrollLines).toHaveBeenCalledWith(-2)
+      expect(mocks.scrollToLine).toHaveBeenCalledWith(38)
+      Object.defineProperty(screen, 'clientHeight', { value: 0 })
+      touch('touchstart', 100)
+      expect(touch('touchmove', 150)).toBe(false)
+    })
   })
 
   it('releases an early touch focus so the first connected tap can open the keyboard', async () => {

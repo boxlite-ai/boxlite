@@ -35,6 +35,62 @@ function hasCoarsePointer() {
   return window.matchMedia?.('(pointer: coarse)').matches
 }
 
+// xterm 6.0 uses a virtual viewport without touch scrolling (xtermjs/xterm.js#5489).
+function bindTouchScrollback(container: HTMLElement, terminal: Terminal) {
+  const screen = container.querySelector<HTMLElement>('.xterm-screen')
+  if (!screen) return
+  const controller = new AbortController()
+  const { signal } = controller
+  let drag: { x: number; y: number; rowHeight: number; claimed: boolean } | undefined
+  const reset = () => {
+    drag = undefined
+  }
+  const canScroll = (event: TouchEvent) =>
+    event.touches.length === 1 &&
+    (window.visualViewport?.scale ?? 1) === 1 &&
+    terminal.buffer.active.type === 'normal' &&
+    terminal.buffer.active.baseY > 0 &&
+    terminal.modes.mouseTrackingMode === 'none'
+
+  const start = (event: TouchEvent) => {
+    if (!canScroll(event)) return reset()
+    const { clientX, clientY } = event.touches[0]
+    const rowHeight = screen.clientHeight / terminal.rows
+    if (rowHeight <= 0) return reset()
+    drag = { x: clientX, y: clientY, rowHeight, claimed: false }
+  }
+  const move = (event: TouchEvent) => {
+    if (!drag) return
+    if (!canScroll(event) || !event.cancelable || event.defaultPrevented) return reset()
+    const { clientX, clientY } = event.touches[0]
+    const delta = drag.y - clientY
+    if (!drag.claimed) {
+      // Let the page take sideways drags and gestures starting against a history boundary.
+      if (Math.abs(delta) <= Math.abs(clientX - drag.x)) return reset()
+      const { viewportY, baseY } = terminal.buffer.active
+      if (delta < 0 ? viewportY === 0 : viewportY === baseY) return reset()
+      drag.claimed = true
+    }
+    // Cancel the first move before the page starts panning, even for part of a row.
+    event.preventDefault()
+    const rows = Math.trunc(delta / drag.rowHeight)
+    if (rows) {
+      // After a zoom or resize xterm 6 can still scroll from the old pixel offset.
+      // Anchor the move to the first visible row and correct any jump synchronously.
+      const buffer = terminal.buffer.active
+      const target = Math.max(0, Math.min(buffer.baseY, buffer.viewportY + rows))
+      terminal.scrollLines(rows)
+      if (buffer.viewportY !== target) terminal.scrollToLine(target)
+      drag.y -= rows * drag.rowHeight
+    }
+  }
+  screen.addEventListener('touchstart', start, { passive: true, signal })
+  screen.addEventListener('touchmove', move, { passive: false, signal })
+  screen.addEventListener('touchend', reset, { signal })
+  screen.addEventListener('touchcancel', reset, { signal })
+  return () => controller.abort()
+}
+
 // Some on-screen keyboards send edits without key events. Keep them on xterm's normal input path.
 function bindTerminalEdits(terminal: Terminal) {
   const field = terminal.textarea
@@ -231,6 +287,7 @@ export function BoxTerminal({
     terminal.loadAddon(fit)
     terminal.open(container)
     const unbindEdits = bindTerminalEdits(terminal)
+    const unbindScrollback = bindTouchScrollback(container, terminal)
     // iOS can shrink and pan the visual viewport without resizing the layout viewport.
     const viewport = window.visualViewport
     setKeyboardOpen(false)
@@ -379,6 +436,7 @@ export function BoxTerminal({
       if (resizeFrame !== undefined) cancelAnimationFrame(resizeFrame)
       resizeObserver.disconnect()
       unbindEdits?.()
+      unbindScrollback?.()
       viewport?.removeEventListener('resize', syncKeyboard)
       terminal.textarea?.removeEventListener('focus', syncKeyboard)
       terminal.textarea?.removeEventListener('blur', syncKeyboard)
