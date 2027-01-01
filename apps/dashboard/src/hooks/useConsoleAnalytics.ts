@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from 'react'
+import { createContext, useLayoutEffect, useRef } from 'react'
 import { matchPath, useLocation } from 'react-router-dom'
 import {
   consoleActions,
@@ -7,13 +7,15 @@ import {
   validOnboardingInteraction,
   type ConsoleInteraction,
 } from '../../../shared/console-analytics'
+import { quickstartUseCasesGroup } from '@/lib/quickstart/use-cases'
 import { billingTab } from '@/lib/billing-tab'
 import { RoutePath } from '@/enums/RoutePath'
 import { useConfig } from './useConfig'
 import { useApi } from './useApi'
 
+export const ConsoleUsageEnabled = createContext(false)
 const explicitInteractions = new EventTarget()
-type ExplicitInteraction = { action: string; selection?: string; control: 'tab' }
+type ExplicitInteraction = { action: string; selection?: string; control?: 'tab' }
 const routes = [
   ...consolePages.filter((route) => !route.includes(':')),
   ...consolePages.filter((route) => route.includes(':')),
@@ -24,12 +26,16 @@ function recordExplicitInteraction(detail: ExplicitInteraction) {
   explicitInteractions.dispatchEvent(new CustomEvent('interaction', { detail }))
 }
 
+export function recordQuickstartUseCasesVisible() {
+  recordExplicitInteraction({ action: 'quickstart_use_cases_visible' })
+}
+
 export function recordConsoleTabSelection(action: string, selection?: string) {
   recordExplicitInteraction({ action, selection, control: 'tab' })
 }
 
 /** Record only transitions and interactions that occur during an active grant. */
-export function useConsoleAnalytics(organizationId: string, enabledFrom: string | null | undefined) {
+export function useConsoleAnalytics(organizationId: string, enabledFrom: string | null | undefined, subject?: string) {
   const api = useApi()
   const { billingApiUrl } = useConfig()
   const { pathname, search, key } = useLocation()
@@ -43,10 +49,10 @@ export function useConsoleAnalytics(organizationId: string, enabledFrom: string 
     return () => {
       queue.length = 0
     }
-  }, [organizationId, enabledFrom])
+  }, [subject, organizationId, enabledFrom])
 
   useLayoutEffect(() => {
-    const viewKey = JSON.stringify([organizationId, key, pathname])
+    const viewKey = JSON.stringify([subject, organizationId, key, pathname])
     if (lastView.current?.key !== viewKey) lastView.current = { key: viewKey, at: new Date(), sent: false }
     const view = lastView.current
     if (enabledFrom === null) view.sent = true
@@ -78,6 +84,10 @@ export function useConsoleAnalytics(organizationId: string, enabledFrom: string 
     if (!view.sent && view.at.getTime() >= Date.parse(enabledFrom)) {
       view.sent = true
       send('$pageview', view.at)
+      const group = page === RoutePath.QUICKSTART && quickstartUseCasesGroup(subject)
+      if (group) {
+        send('console_onboarding_step', view.at, { action: 'quickstart_use_cases_entered', selection: group })
+      }
     }
     const sendOnboarding = (action: string | undefined, control?: string, selection?: string) => {
       if (!validOnboardingInteraction({ page, action, control, selection })) return false
@@ -111,7 +121,7 @@ export function useConsoleAnalytics(organizationId: string, enabledFrom: string 
     const record = (event: Event) => {
       const { detail } = event as CustomEvent<ExplicitInteraction>
       const { action, control, selection } = detail
-      if (!sendOnboarding(action, control, selection) && consoleActions.includes(action)) {
+      if (!sendOnboarding(action, control, selection) && control && consoleActions.includes(action)) {
         send('console_control_click', new Date(), { control, action })
       }
     }
@@ -121,5 +131,5 @@ export function useConsoleAnalytics(organizationId: string, enabledFrom: string 
       explicitInteractions.removeEventListener('interaction', record)
       document.removeEventListener('click', click, true)
     }
-  }, [api, enabledFrom, billingApiUrl, key, organizationId, pathname, search])
+  }, [api, enabledFrom, billingApiUrl, key, organizationId, pathname, search, subject])
 }

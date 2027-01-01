@@ -56,7 +56,7 @@ With a card already on file, the plan applies at once. Closing hides the prompt 
 next page load; every refresh asks again until the wallet reports a card.
 
 Completion and closing only hide the dialog; they never change the entry page. The dialog
-sends no analytics events, because the shared onboarding contract accepts use-case events
+sends no analytics events, because the shared onboarding contract accepts its choice events
 only from the retired Welcome page.
 
 Plans, card setup and promo codes stay in Billing. The plan confirmation states the trial
@@ -77,6 +77,42 @@ The PostgreSQL + pgvector template generates `POSTGRES_PASSWORD` in the Box envi
 Credentials are added only in the browser and never persisted in the handoff.
 Switching user or organization clears displayed credentials and isolates late key-creation responses.
 A successful copy does not establish deployment.
+
+## Quickstart use case experiment
+
+The experiment is off by default. Deploy the shared event allowlist to the API first.
+Confirm [Use cases](https://docs.boxlite.ai/use-cases) contains the intended Cloud examples
+and freeze the destination during the run. Build the dashboard with
+`VITE_QUICKSTART_USE_CASES=true` to start and rebuild without it to stop.
+
+The first hex digit of UUIDv5 (URL namespace, `quickstart-use-cases:v1:<OIDC subject>`)
+assigns 0–7 to control and 8–f to link. The same account keeps its group across browsers
+and organizations. Only the link group sees **Explore use cases ↗** below the selected
+deployment method. It opens a new tab and leaves the current method and inputs intact.
+
+With usage analytics enabled, read these `console_onboarding_step` actions on Quickstart.
+
+| Action | Meaning |
+| --- | --- |
+| `quickstart_use_cases_entered` | Route entry at the pageview time with `selection` set to `control` or `link`. |
+| `quickstart_use_cases_visible` | At least 1% of the link intersected the viewport in a visible tab. |
+| `quickstart_use_cases_clicked` | The user activated the anchor. |
+
+### Measuring first Box creation
+
+Assignment covers signed-in visitors. Apply eligibility during analysis because Console
+only knows the current organization's inventory. An empty organization cannot establish
+that an account has never created a Box.
+
+1. Keep each account's earliest entry, including those that never saw or clicked the link.
+   Use registration and server history to select new external accounts with no prior success.
+   Report consent coverage and unknown histories separately.
+2. Match `box.create` requests to successes by organization and correlation ID. Attribute
+   the result to the requesting account, including SDK requests and warm pool claims.
+   Exclude automated requests and other members' activity.
+3. Once 24 hours have elapsed, divide accounts with a request and success in that window
+   by all eligible accounts in each group. Count each account once. Compare request rates
+   separately from success rates. Use visibility and clicks only to diagnose the link group.
 
 ## Deployment
 

@@ -1,5 +1,6 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 
+import { QuickstartUseCasesLink } from './QuickstartUseCasesLink'
 import { ConsoleTemplatePicker } from './ConsoleTemplatePicker'
 import { Code2, Container, Terminal } from '@/components/ui/icon'
 import { useState } from 'react'
@@ -86,6 +87,7 @@ export function FirstBoxQuickstart() {
           }}
         />
       </div>
+      <QuickstartUseCasesLink />
     </main>
   )
 }

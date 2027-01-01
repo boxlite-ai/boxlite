@@ -146,6 +146,7 @@ beforeEach(() => {
 })
 afterEach(async () => {
   await act(async () => root.unmount())
+  vi.unstubAllEnvs()
   client.clear()
   host.remove()
   localStorage.clear()
@@ -594,7 +595,33 @@ it.each(['member', 'creator', 'missing decision'])('keeps signup attribution off
   expect(claims()).toHaveLength(0)
 })
 
+it('waits for usage consent before sending Quickstart assignment at the original entry time', async () => {
+  vi.stubEnv('VITE_QUICKSTART_USE_CASES', 'true')
+  const grant = Promise.withResolvers<{ data: { usage: boolean } }>()
+  http.get.mockReturnValueOnce(grant.promise)
+  await mount('/dashboard/quickstart')
+  expect(http.post).not.toHaveBeenCalled()
+  await act(async () => {
+    grant.resolve({ data: { usage: true } })
+    await pause()
+  })
+  const events = http.post.mock.calls.map(([, body]) => body)
+  expect(events).toEqual([
+    expect.objectContaining({ event: '$pageview' }),
+    expect.objectContaining({ action: 'quickstart_use_cases_entered', occurredAt: events[0].occurredAt }),
+  ])
+  expect(JSON.stringify(events)).not.toContain('person')
+})
+
+it('skips Quickstart assignment when the organization has disabled analytics', async () => {
+  vi.stubEnv('VITE_QUICKSTART_USE_CASES', 'true')
+  creatorOff = true
+  await mount('/dashboard/quickstart')
+  expect(http.post).not.toHaveBeenCalled()
+})
+
 it('sends one onboarding event per tagged Quickstart interaction', async () => {
+  vi.stubEnv('VITE_QUICKSTART_USE_CASES', 'false')
   await mount('/dashboard/quickstart')
   expect(http.post.mock.calls.map(([, event]) => event.event)).toEqual(['$pageview'])
   http.post.mockClear()
