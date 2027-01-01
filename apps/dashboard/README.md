@@ -2004,12 +2004,24 @@ successful additions/updates/deletions; it does not poll the connection list.
 
 **How to run a job** follows the stable CI page description as an underlined button that opens
 the guide sheet; it wraps below the description on narrow screens. Each Runners empty state
-uses a single title, concise explanation and at most one primary action. The empty inventory exposes the minimal workflow diff inline; the guide retains the complete test workflow and troubleshooting. Successful browser
-connection offers the same guide for the current BoxLite organization. The success
-entry survives removal of the authorization route parameter and clears when a new
-attempt starts, the organization changes, or a connection is successfully deleted.
-Failed deletion preserves the existing completion guidance. The callback guide uses the confirmed
-connection result without requiring dashboard organization context.
+uses a single title, concise explanation and at most one primary action.
+
+When the unfiltered runner list is empty, BoxLite checks GitHub connections for account owners.
+If that check fails, choose **Retry connections**. Other members see a prompt to
+ask an owner to confirm access.
+
+Once the check succeeds and Hosted CI is available, the page shows a workflow
+example and prompts owners to connect GitHub if needed. The guide includes the
+complete test workflow and troubleshooting.
+
+A successful browser connection offers the same guide for the current BoxLite
+organization. The success entry survives removal of the authorization route
+parameter and clears when a new attempt starts, the organization changes, or a
+connection is successfully deleted. Failed deletion preserves the existing
+completion guidance.
+
+The callback guide uses the confirmed connection result without requiring
+dashboard organization context.
 
 The guide shows a compact organization context and an example workflow diff:
 replace `runs-on: ubuntu-latest` with `runs-on: boxlite` on the intended job.
