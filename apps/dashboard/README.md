@@ -16,7 +16,8 @@ Blocked storage limits theme changes to the current page.
 Dialogs return focus to the opener when available.
 Press Alt+T to expand notifications, then Tab to reach earlier actions.
 
-Repeated failures to load members share one notification per organization. A successful refresh clears it.
+Repeated failures to load members share one notification per organization. A successful lookup clears it.
+If the next lookup fails while the old notification is closing, the new error stays visible.
 
 | While a request is pending | What happens next |
 | --- | --- |
@@ -25,6 +26,7 @@ Repeated failures to load members share one notification per organization. A suc
 | Save again after connecting a registry | The host and prefix stay editable. **Save changes** updates the login just created. A different host or prefix uses **Connect**. |
 | Start typing a new secret while New Box runs | The secret draft stays open when the Box is created. The submitted Box only uses secrets selected at submission. |
 | Change filters or leave and return to a rate-limited list | Audit, Apps and CI Runners each honor their own server wait for the current organization. |
+| Press **Refresh** on a Box while Audit is rate limited | Repeated clicks queue one refresh for that audit view. It runs after the wait when the view is open. |
 
 Switching environments clears the Variables editor. Switching organizations clears the registry form.
 Reopening Variables shows which deployments are still saving, even if another save finished first.

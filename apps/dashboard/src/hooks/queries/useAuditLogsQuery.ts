@@ -4,7 +4,7 @@
  */
 
 import { PaginatedAuditLogs } from '@boxlite-ai/api-client'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useApi } from '../useApi'
 import { useRetryAfter } from '../useRetryAfter'
 import { useSelectedOrganization } from '../useSelectedOrganization'
@@ -53,6 +53,7 @@ export function useAuditLogsQuery(
   },
 ) {
   const { auditApi } = useApi()
+  const client = useQueryClient()
   const { selectedOrganization } = useSelectedOrganization()
   const organizationId = selectedOrganization?.id ?? ''
   const queryKey = queryKeys.audit.logs(organizationId, params)
@@ -81,5 +82,11 @@ export function useAuditLogsQuery(
     placeholderData: (previousData, previousQuery) =>
       isSameAuditLogScope(queryKey, previousQuery?.queryKey) ? previousData : undefined,
   })
-  return { ...query, waiting }
+  const refresh = async () => {
+    const view = { queryKey, exact: true }
+    // A late success would clear the invalidation before this view can refresh.
+    if (waiting) await client.cancelQueries(view)
+    await client.invalidateQueries(view)
+  }
+  return { ...query, waiting, refresh }
 }
