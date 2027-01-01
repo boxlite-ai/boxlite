@@ -96,8 +96,8 @@ export class PlanNotShared extends AccountUnavailable {
 }
 
 type ChatGpt = Client & { subject: string; idToken: string; chatgptAccount?: string; access?: string; refresh?: string }
-/** A one-time code that waits for the person, or why the last one failed. */
-type CodeAttempt = (DeviceCode & { nextPoll: number }) | { failed: string }
+/** A one-time code that waits for the person or is being finished, or why the last one failed. */
+type CodeAttempt = (DeviceCode & { nextPoll: number }) | { claimed: true } | { failed: string }
 type Row = {
   id: string
   credential: string
@@ -286,16 +286,16 @@ export class AgentAccountsService {
   async finishCode(who: Person): Promise<boolean> {
     if (!this.usesCodes()) return false
     let device: DeviceCode | undefined
-    let claimed = false
+    let claim: string | undefined
     try {
       if (await this.shared(who)) return false
       device = await this.takePoll(who)
       const approved = device && (await this.openai.deviceApproval(device))
       // Another instance may have seen the same approval, or the person may have asked for a new code meanwhile.
       if (!device || !approved) return false
-      claimed = await this.claimCode(who, device)
-      if (!claimed) return false
-      await this.connectPlan(who, CODEX_CLIENT, () => this.openai.exchangeDevice(approved))
+      claim = await this.claimCode(who, device)
+      if (!claim) return false
+      await this.connectPlan(who, CODEX_CLIENT, () => this.openai.exchangeDevice(approved), claim)
       return true
     } catch (error) {
       if (!(error instanceof HttpException || error instanceof CredentialRefused))
@@ -303,7 +303,8 @@ export class AgentAccountsService {
       const message = error instanceof HttpException ? error.message : 'This sign-in did not work. Get a new code.'
       try {
         // Without the claim this code is no longer the person's, so its end is not news to them.
-        if (device && (claimed || (await this.claimCode(who, device)))) await this.failCode(who, message)
+        claim ??= device && (await this.claimCode(who, device))
+        if (claim) await this.failCode(who, claim, message)
       } catch (unsaved) {
         this.logger.error(`Could not keep why a one-time code failed: ${unsaved}`)
       }
@@ -320,7 +321,7 @@ export class AgentAccountsService {
         [this.codeKey(who)],
       )
       const attempt = row && this.openCode(who, row.attempt)
-      if (!attempt || 'failed' in attempt || attempt.nextPoll > Date.now()) return undefined
+      if (!attempt || !('deviceId' in attempt) || attempt.nextPoll > Date.now()) return undefined
       const nextPoll = Date.now() + attempt.intervalSeconds * 1000
       await tx.query('UPDATE agent_account_attempt SET attempt = $2 WHERE state_hash = $1', [
         this.codeKey(who),
@@ -330,26 +331,29 @@ export class AgentAccountsService {
     })
   }
 
-  /** Deletes the attempt if it is still about this code. Only one caller gets `true`. */
-  private claimCode(who: Person, { deviceId }: DeviceCode): Promise<boolean> {
+  /**
+   * Marks the attempt as being finished, if it is still about this code. Only one caller gets the mark. A removal or
+   * a newer code takes the mark away, and then the sign-in is not saved.
+   */
+  private claimCode(who: Person, { deviceId }: DeviceCode): Promise<string | undefined> {
     return this.db.transaction(async (tx) => {
       const [row] = await tx.query('SELECT attempt FROM agent_account_attempt WHERE state_hash = $1 FOR UPDATE', [
         this.codeKey(who),
       ])
       const attempt = row && this.openCode(who, row.attempt)
-      if (!attempt || 'failed' in attempt || attempt.deviceId !== deviceId) return false
-      await tx.query('DELETE FROM agent_account_attempt WHERE state_hash = $1', [this.codeKey(who)])
-      return true
+      if (!attempt || !('deviceId' in attempt) || attempt.deviceId !== deviceId) return undefined
+      const claim = this.sealCode(who, { claimed: true })
+      await tx.query('UPDATE agent_account_attempt SET attempt = $2 WHERE state_hash = $1', [this.codeKey(who), claim])
+      return claim
     })
   }
 
-  /** Keeps the reason for the page, unless the person has a newer code. */
-  private async failCode(who: Person, failed: string): Promise<void> {
+  /** Keeps the reason for the page, unless the person has removed the account or has a newer code. */
+  private async failCode(who: Person, claim: string, failed: string): Promise<void> {
     await this.db.query(
-      `INSERT INTO agent_account_attempt (state_hash, org_id, user_id, attempt, expires_at)
-       SELECT $1, "organizationId", "userId", $4, now() + interval '15 minutes'
-       FROM organization_user WHERE "organizationId" = $2 AND "userId" = $3 ON CONFLICT DO NOTHING`,
-      [this.codeKey(who), who.organizationId, who.userId, this.sealCode(who, { failed })],
+      `UPDATE agent_account_attempt SET attempt = $3, expires_at = now() + interval '15 minutes'
+       WHERE state_hash = $1 AND attempt = $2`,
+      [this.codeKey(who), claim, this.sealCode(who, { failed })],
     )
   }
 
@@ -389,6 +393,7 @@ export class AgentAccountsService {
     who: Person,
     client: Client,
     exchange: () => Promise<Tokens & Identity & { chatgptAccount?: string }>,
+    claim?: string,
   ): Promise<void> {
     let session: string | undefined
     try {
@@ -399,7 +404,7 @@ export class AgentAccountsService {
       if (current && current.subject !== subject)
         throw new ConflictException('This is a different ChatGPT account. Remove the current one first.')
       const credential = { ...client, subject, idToken, ...(chatgptAccount && { chatgptAccount }), access, refresh }
-      await this.save(who, 'chatgpt', credential, expiresIn, sessionDays(client))
+      await this.save(who, 'chatgpt', credential, expiresIn, sessionDays(client), claim)
     } catch (error) {
       if (error instanceof CredentialRefused) {
         session = error.issued
@@ -418,10 +423,16 @@ export class AgentAccountsService {
 
   /** Deletes the account. Answers whether the provider confirmed that it ended the session too. */
   async remove(who: Person, provider: Provider): Promise<boolean> {
-    const [rows] = await this.db.query(
-      'DELETE FROM agent_account WHERE org_id = $1 AND user_id = $2 AND provider = $3 RETURNING *',
-      [who.organizationId, who.userId, provider],
-    )
+    const [rows] = await this.db.transaction(async (tx) => {
+      // First, so that a one-time code being finished now is either saved already or not saved at all.
+      if (provider === 'chatgpt')
+        await tx.query('DELETE FROM agent_account_attempt WHERE state_hash = $1', [this.codeKey(who)])
+      return tx.query('DELETE FROM agent_account WHERE org_id = $1 AND user_id = $2 AND provider = $3 RETURNING *', [
+        who.organizationId,
+        who.userId,
+        provider,
+      ])
+    })
     return rows.length ? this.endSession(who, provider, rows[0]) : true
   }
 
@@ -610,10 +621,23 @@ export class AgentAccountsService {
     credential: ChatGpt | KeyCredential,
     expiresIn: number | null,
     days: number | null,
+    claim?: string,
   ) {
     this.listed.delete(this.binding(who, provider))
     const id = randomUUID()
     await this.db.transaction(async (tx) => {
+      if (claim) {
+        // The same lock order as when a member is removed: membership, attempt, account.
+        await tx.query('SELECT 1 FROM organization_user WHERE "organizationId" = $1 AND "userId" = $2 FOR KEY SHARE', [
+          who.organizationId,
+          who.userId,
+        ])
+        const [, held] = await tx.query('DELETE FROM agent_account_attempt WHERE state_hash = $1 AND attempt = $2', [
+          this.codeKey(who),
+          claim,
+        ])
+        if (!held) throw new ConflictException('This sign-in was replaced or removed. Get a new code.')
+      }
       const [saved] = await tx.query(
         `INSERT INTO agent_account (id, org_id, user_id, provider, credential, status, renew_at, expires_at)
        SELECT $7, "organizationId", "userId", $3, $4, 'connected', now() + $5 * interval '1 second',

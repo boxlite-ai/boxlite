@@ -401,6 +401,7 @@ GET /agent-accounts ----> ask if approved --------> tokens, sealed in the API
 - **Finishing:** the Dashboard's `GET /agent-accounts` completes the sign-in and writes the audit record. Requests with an API key never do.
 - **Polling:** all API instances together ask OpenAI once per interval. A code works for 15 minutes, and a new one replaces it.
 - **Failures:** the list carries `sign_in_error` until the person gets a new code.
+- **Removal:** removing the account also cancels a pending code. If a sign-in is being finished at that moment, the API does not save it and ends its session.
 - **Agents:** only Codex can use these accounts. The relay sends its requests to `chatgpt.com/backend-api/codex` and sets `ChatGPT-Account-ID` itself.
 - **Renewal:** only a `401` or an ended session expires the account. Another refusal, such as Cloudflare's `403`, leaves it connected.
 - **Codex updates:** change `CODEX_VERSION` in [`openai.client.ts`](src/agent-accounts/openai.client.ts) together with the [Runner's pinned program](../infra/mdeploy/runner-codex/codex.json). A test compares them.
