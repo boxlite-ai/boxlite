@@ -97,6 +97,16 @@ Recheck the release digest, workflow commit and prepared configuration against t
 
 ### Publish API
 
+To prepare a new API tag, align the [release versions](#check-release-versions-before-merge) in a PR.
+Use a title such as `chore(release): prepare 0.19.4 for API-only deployment`.
+The [release classifier](../../../.github/actions/is-release-pr/action.yml) starts full publication when the title begins with `chore(release): bump version to` followed by a space.
+
+After merge, verify the intended changes and create the unused stable tag at that merge commit on main.
+
+Before dispatch, check that the installed production Runner has a **published** stable GitHub release with its manifest and Linux clients.
+Production can receive a Runner while its release is still a draft.
+In that case, [Runner verification](../scripts/release-candidate.mjs) blocks dev acceptance until publication completes.
+
 In **mbuild-release**, select `main`, choose `command=publish-api`, and enter an existing stable tag whose commit is on main and matches its Cargo workspace version.
 Leave `source-ref` blank and `build-only` unchecked.
 The automatic version PR workflow still selects `publish` and requests both production components.
