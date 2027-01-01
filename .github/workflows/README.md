@@ -28,11 +28,9 @@ Jobs switched from BoxLite use `ubuntu-latest` except for the infrastructure che
 Those use `ubuntu-24.04` because its GNU `mktemp` accepts the non-UTF-8 paths in the firmware cache tests.
 Before upgrading that image, run `make test:unit:scripts` on the candidate image.
 
-The hosted dashboard quality step sets `CHROME_DEVEL_SANDBOX` to `/opt/google/chrome/chrome-sandbox`.
-This lets Lighthouse use the [system sandbox helper](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md) with Playwright's browser.
-On Linux, [chrome-launcher](https://github.com/GoogleChrome/chrome-launcher/blob/v1.2.3/src/chrome-launcher.ts#L213-L215) adds `--disable-setuid-sandbox` to its shared defaults.
-The step passes those shared defaults and `--disable-dev-shm-usage` directly to Lighthouse so the helper stays enabled.
-Keep these overrides under `LHCI_SETTINGS` to preserve the desktop preset and audit categories.
+On GitHub-hosted Ubuntu, Dashboard Tests sets `LHCI_CHROME_PATH=/usr/bin/google-chrome` for Lighthouse.
+Chrome Stable can use the [Ubuntu AppArmor profile](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md) for sandboxing without a separate setuid helper.
+Browser journeys use Playwright's Chromium on both runners. Lighthouse also uses that browser on BoxLite workers.
 
 Only the string `true` (case-insensitive) enables the switch for new runs of workflows that read this variable.
 Set it to `false` or delete it to restore the defaults below.
