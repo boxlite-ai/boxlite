@@ -90,6 +90,7 @@ import {
   HomeIcon as LucideHomeIcon,
   Info as LucideInfo,
   InfoIcon as LucideInfoIcon,
+  Keyboard as LucideKeyboard,
   KeyRound as LucideKeyRound,
   LockKeyhole as LucideLockKeyhole,
   LayoutDashboard as LucideLayoutDashboard,
@@ -251,6 +252,7 @@ export const Home = thinIcon(LucideHome)
 export const HomeIcon = thinIcon(LucideHomeIcon)
 export const Info = thinIcon(LucideInfo)
 export const InfoIcon = thinIcon(LucideInfoIcon)
+export const Keyboard = thinIcon(LucideKeyboard)
 export const KeyRound = thinIcon(LucideKeyRound)
 export const LockKeyhole = thinIcon(LucideLockKeyhole)
 export const LifeBuoyIcon = thinIcon(LucideLifeBuoyIcon)

@@ -128,10 +128,21 @@ Poll for `pending`, `success` or `failed` and inspect
 Test IDs expire after five minutes and become invalid when the configuration changes.
 
 BoxLite queries Svix by message ID and checks the endpoint and destination.
-An empty result means the test is pending. If the lookup returns HTTP 503,
-retry the same GET with the original test ID. Sending another POST creates
-a new delivery. Operators can use the test ID to find the upstream status or
-error type in API logs without exposing callback URLs or response bodies.
+An empty result means the test is pending. A new message can take a few
+seconds to appear in Svix, so an upstream "not found" also counts as pending
+during the first 15 seconds after the test was sent. Polling does not extend
+this window. An upstream "not found" after it ends returns HTTP 404 and the
+client should stop polling.
+
+| Response | Meaning | Client action |
+| --- | --- | --- |
+| `200` with `pending` | No final result yet, or Svix cannot see the new message yet. | Keep polling the same test ID. |
+| `200` with `success` or `failed` | Final delivery result. | Stop polling. |
+| `404` | Unknown or expired test ID, a callback revision other than the tested one, or Svix still has no record 15 seconds after the send. | Stop polling. Send a new test if needed. |
+| `503` | Svix rejected the lookup with another error, timed out or is unreachable. | Retry the same GET with the original test ID. Sending another POST creates a new delivery. |
+
+Operators can use the test ID to find the upstream status code and lookup
+duration in API logs. Logs never include callback URLs, keys or response bodies.
 
 ### Get App Portal Access
 

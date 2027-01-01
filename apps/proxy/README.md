@@ -91,6 +91,14 @@ The AppGateway checks the hostname binding and applies App access and end-user l
 forwarding to its private Box tunnel. Raw CONNECT on an App hostname is refused; it cannot
 bypass the AppGateway's HTTP access policy.
 
+The API's own request then arrives on the Box tunnel's hostname, which would replace the
+visitor's host on that second hop. The API therefore sends `X-BoxLite-Public-Host:
+<expiry>.<hmac>.<host>`, an HMAC over the host signed with `PROXY_API_KEY`. Only a valid proof
+(at most 60 s old) makes the proxy set `Host`, `X-Forwarded-Host` and `X-Forwarded-Port` to that
+host; an application that checks its origin (WebSocket `Origin`, CSRF) sees the public name. The
+header is removed from every incoming request before routing, so a direct client cannot choose a
+host of its own and always reaches the guest with the tunnel's name.
+
 Domain ownership and bindings survive tunnel revocation. Binding a name does not
 publish its port, and unbinding does not revoke it. Domain lookup itself carries no
 access verdict; the preview controller combines lookup and authorization in this

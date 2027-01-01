@@ -85,8 +85,8 @@ export function BoxInspector({
   useLayoutEffect(() => {
     if (scroll.current) scroll.current.scrollTop = 0
   }, [box.id])
-  return (
-    <aside ref={scroll} className={terminalOpen ? 'box-inspector' : 'box-selection'} aria-label="Box details">
+  const selection = (
+    <div className="box-selection">
       <div className="box-panel-bar">
         <button
           type="button"
@@ -185,12 +185,19 @@ export function BoxInspector({
             </button>
           )}
         </div>
-        {terminalOpen && (
-          <Suspense fallback={<p role="status">Connecting to terminal…</p>}>
-            <Terminal key={box.id} boxId={box.id} boxName={name} className="box-inline-terminal" />
-          </Suspense>
-        )}
       </div>
+    </div>
+  )
+  return (
+    <aside ref={scroll} className="box-inspector" aria-label="Box details">
+      {selection}
+      {terminalOpen && (
+        <div className="box-inline-terminal">
+          <Suspense fallback={<p role="status">Connecting to terminal…</p>}>
+            <Terminal key={box.id} boxId={box.id} boxName={name} className="h-full" />
+          </Suspense>
+        </div>
+      )}
     </aside>
   )
 }

@@ -687,7 +687,7 @@ withPostgres('hosted App deployment worker', () => {
     await h.ctx.resources.sleep(persisted.active_box_id!)
     await h.ctx.resources.ensureRunning(h.env.id, () => undefined)
     expect(h.boxlite.startBox).toHaveBeenCalledWith(persisted.active_box_id)
-    expect(h.ctx.resources.recentlyWoken(persisted.active_box_id!)).toBe(true)
+    expect(await h.ctx.resources.recentlyWoken(persisted.active_box_id!)).toBe(true)
     h.supervisor.health.mockRejectedValue(new Error('supervisor unreachable'))
     const failed = await h.run({ kind: 'deploy', manifest, snapshot_id: snapshot, base_version: 1 })
     expect(failed).toMatchObject({

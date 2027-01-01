@@ -1,6 +1,7 @@
+import { createHmac } from 'node:crypto'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { json } from 'node:stream/consumers'
+import { json, text } from 'node:stream/consumers'
 import { billingAdmission } from '../../../box/services/billing-admission'
 import type { AddressInfo } from 'node:net'
 import WebSocket, { WebSocketServer } from 'ws'
@@ -8,6 +9,9 @@ import { forward, type ForwardRequest } from './forward'
 import { handleUpgrade } from './upgrade'
 import type { Ctx } from '../ctx'
 import type { AppRow, EnvRow } from '../db'
+
+const proof = createHmac('sha256', 'gateway').update('port_closed').digest('hex')
+const stoppedResponse = () => new Response(null, { status: 409, headers: { 'x-boxlite-error-code': 'stopped' } })
 
 function site() {
   const app = { id: 'app-one', name: 'one', org_id: 'org-one' } as AppRow
@@ -24,7 +28,6 @@ function site() {
   const resources = {
     boxStatus: jest.fn().mockResolvedValue('running'),
     wake: jest.fn(),
-    wakeFailure: jest.fn(),
     recentlyWoken: jest.fn(),
     appUrl: () => env.public_url,
     currentSpec: async () => ({}),
@@ -44,6 +47,7 @@ describe('App origin gateway', () => {
   afterEach(() => {
     billingAdmission.replace([])
     jest.restoreAllMocks()
+    jest.useRealTimers()
   })
   it('returns the billing error before checking or waking a deployed Box and resumes after recharge', async () => {
     const { request, resources } = site()
@@ -109,7 +113,7 @@ describe('App origin gateway', () => {
     const { request, resources } = site()
     jest.spyOn(globalThis, 'fetch').mockImplementationOnce(async () => {
       billingAdmission.replace(['org-one'])
-      return new Response('BOX_STOPPED', { status: 503 })
+      return stoppedResponse()
     })
     const response = await request()
     expect(response.status).toBe(403)
@@ -128,9 +132,12 @@ describe('App origin gateway', () => {
     resources.boxStatus.mockResolvedValue('missing')
     await check(503, 'unavailable')
     resources.boxStatus.mockResolvedValue('stopped')
+    resources.wake.mockResolvedValue('started')
+    resources.recentlyWoken.mockResolvedValue(true)
+    jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('tunnel not up yet'))
     await check(503, 'starting')
     expect(resources.wake).toHaveBeenCalledWith('box')
-    resources.wakeFailure.mockReturnValue('failed to resume')
+    resources.wake.mockResolvedValue('failed')
     await check(503, 'unavailable')
     env.live_deployment = null
     await check(503, 'not_deployed')
@@ -143,7 +150,7 @@ describe('App origin gateway', () => {
     expect(stopped.status).toBe(403)
     expect(await stopped.json()).toMatchObject({ error: { code: 'insufficient_balance' } })
     resources.boxStatus.mockResolvedValue('running')
-    jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('BOX_STOPPED', { status: 503 }))
+    jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(stoppedResponse())
     const reported = await request()
     expect(reported.status).toBe(403)
     expect(await reported.json()).toMatchObject({ error: { code: 'insufficient_balance' } })
@@ -151,12 +158,15 @@ describe('App origin gateway', () => {
   })
   it('wakes a Box reported stopped by the tunnel despite a cached running state', async () => {
     const { request, resources } = site()
+    resources.wake.mockResolvedValue('started')
+    resources.recentlyWoken.mockResolvedValue(true)
     jest
       .spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(
         Response.json({ code: 'stopped' }, { status: 409, headers: { 'X-BoxLite-Error-Code': 'stopped' } }),
       )
-    expect(await (await request()).json()).toMatchObject({ error: { code: 'starting' } })
+      .mockRejectedValueOnce(new Error('tunnel not up yet'))
+    expect(await (await request({ readyMs: 0 })).json()).toMatchObject({ error: { code: 'starting' } })
     expect(resources.wake).toHaveBeenCalledWith('box')
   })
 
@@ -173,10 +183,9 @@ describe('App origin gateway', () => {
     const stream = new TransformStream<Uint8Array, Uint8Array>()
     const writer = stream.writable.getWriter()
     jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(stream.readable, { status: 503 }))
-    const pending = request()
-    await writer.write(new TextEncoder().encode('BOX_STOPPED'))
-    const response = await pending
+    const response = await request()
     const bytes = response.arrayBuffer()
+    await writer.write(new TextEncoder().encode('BOX_STOPPED'))
     await writer.write(new Uint8Array([0x80]))
     await writer.close()
     expect(new Uint8Array(await bytes)).toEqual(new Uint8Array([...new TextEncoder().encode('BOX_STOPPED'), 0x80]))
@@ -194,23 +203,49 @@ describe('App origin gateway', () => {
     jest
       .spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(
-        Response.json({ error: 'service_unavailable' }, { status: 503, headers: { 'Retry-After': '3' } }),
+        new Response(null, { status: 503, headers: { 'x-boxlite-port-closed': proof, 'Retry-After': '3' } }),
       )
-    expect(await (await request()).json()).toMatchObject({ error: { code: 'starting' } })
+    expect(await (await request({ readyMs: 0 })).json()).toMatchObject({ error: { code: 'starting' } })
     expect(resources.wake).not.toHaveBeenCalled()
   })
 
-  it.each(['box_starting', 'BOX_STARTING'])('shows startup without waking again on proxy %s', async (code) => {
+  it.each([{ code: 'BOX_STOPPED' }, { code: 'box_starting' }, { error: 'service_unavailable' }])(
+    'preserves app 503 %j despite a retry hint',
+    async (body) => {
+      const { request, resources } = site()
+      const upstream = jest
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(
+          Response.json(body, { status: 503, headers: { 'retry-after': '3', 'x-boxlite-port-closed': 'forged' } }),
+        )
+      const response = await request()
+      expect(await response.json()).toEqual(body)
+      expect(response.headers.has('x-boxlite-port-closed')).toBe(false)
+      expect(resources.wake).not.toHaveBeenCalled()
+      expect(upstream).toHaveBeenCalledTimes(1)
+    },
+  )
+  it('recognizes a tunnel readiness marker on HEAD without a response body', async () => {
     const { request, resources } = site()
-    jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ code }, { status: 503 }))
-    expect(await (await request()).json()).toMatchObject({ error: { code: 'starting' } })
+    jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(null, { status: 503, headers: { 'x-boxlite-error-code': 'box_starting' } }))
+    expect((await request({ method: 'HEAD', readyMs: 0 })).headers.get('x-boxlite-starting')).toBe('1')
     expect(resources.wake).not.toHaveBeenCalled()
+  })
+  it('keeps a pending join from reaching the application', async () => {
+    const { request, resources } = site()
+    resources.boxStatus.mockResolvedValue('stopped')
+    resources.wake.mockResolvedValue('starting')
+    const upstream = jest.spyOn(globalThis, 'fetch')
+    expect((await request()).headers.get('x-boxlite-starting')).toBe('1')
+    expect(upstream).not.toHaveBeenCalled()
   })
   it('distinguishes wake-up responses, an App-provided 503, a gateway failure and a timeout', async () => {
     const { request, resources } = site()
     const upstream = jest.spyOn(globalThis, 'fetch')
-    upstream.mockResolvedValueOnce(new Response('BOX_STOPPED', { status: 503 }))
-    expect(await (await request()).json()).toMatchObject({ error: { code: 'starting' } })
+    upstream.mockResolvedValueOnce(stoppedResponse())
+    expect(await (await request({ readyMs: 0 })).json()).toMatchObject({ error: { code: 'starting' } })
     expect(resources.wake).toHaveBeenCalled()
     upstream.mockResolvedValueOnce(new Response('maintenance', { status: 503 }))
     expect(await (await request()).text()).toBe('maintenance')
@@ -222,6 +257,124 @@ describe('App origin gateway', () => {
     )
     expect((await request({ timeoutMs: 5 })).status).toBe(504)
   })
+  it.each([502, 504])('preserves an application %i immediately after wake', async (status) => {
+    const { request, resources } = site()
+    resources.boxStatus.mockResolvedValue('stopped')
+    resources.wake.mockResolvedValue('started')
+    const upstream = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('maintenance', { status }))
+    const response = await request()
+    expect([response.status, await response.text()]).toEqual([status, 'maintenance'])
+    expect(upstream).toHaveBeenCalledTimes(1)
+  })
+  it('forwards to the app once its port opens after a wake instead of a startup page', async () => {
+    jest.useFakeTimers()
+    const { request, resources } = site()
+    resources.boxStatus.mockResolvedValue('stopped')
+    resources.wake.mockResolvedValue('started')
+    resources.recentlyWoken.mockResolvedValue(true)
+    const upstream = jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(null, { status: 502, headers: { 'x-boxlite-error-code': 'guest_unreachable' } }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, { status: 503, headers: { 'x-boxlite-port-closed': proof, 'Retry-After': '3' } }),
+      )
+      .mockResolvedValueOnce(new Response('<h1>app</h1>', { status: 200 }))
+    const pending = request()
+    await jest.advanceTimersByTimeAsync(1_000)
+    const response = await pending
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe('<h1>app</h1>')
+    expect(upstream).toHaveBeenCalledTimes(3)
+  })
+
+  it('keeps the startup page with its retry hint when the port does not open within the window', async () => {
+    jest.useFakeTimers()
+    const { request, resources } = site()
+    resources.boxStatus.mockResolvedValue('stopped')
+    resources.wake.mockResolvedValue('started')
+    resources.recentlyWoken.mockResolvedValue(true)
+    jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(null, { status: 502, headers: { 'x-boxlite-error-code': 'guest_unreachable' } }))
+    const pending = request({ readyMs: 1_000 })
+    await jest.advanceTimersByTimeAsync(1_500)
+    const response = await pending
+    expect(response.status).toBe(503)
+    expect(response.headers.get('retry-after')).toBe('3')
+    expect(response.headers.get('x-boxlite-starting')).toBe('1')
+    expect(await response.json()).toMatchObject({ error: { code: 'starting' } })
+  })
+
+  it('tells a failed wake at once and does not retry a request with a body', async () => {
+    jest.useFakeTimers()
+    const { request, resources } = site()
+    resources.boxStatus.mockResolvedValue('stopped')
+    resources.wake.mockResolvedValue('failed')
+    const unavailable = await request()
+    expect(unavailable.status).toBe(503)
+    expect(unavailable.headers.get('retry-after')).toBe('60')
+    expect(await unavailable.json()).toMatchObject({ error: { code: 'unavailable' } })
+    resources.wake.mockResolvedValue('started')
+    const upstream = jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(null, { status: 502, headers: { 'x-boxlite-error-code': 'guest_unreachable' } }))
+    resources.recentlyWoken.mockResolvedValue(true)
+    const posted = request({ method: 'POST', body: new Response('form').body })
+    await jest.advanceTimersByTimeAsync(100)
+    expect((await posted).status).toBe(503)
+    expect(upstream).not.toHaveBeenCalled()
+  })
+
+  it.each(['POST', 'DELETE'])('does not replay a bodyless %s on a startup marker', async (method) => {
+    const { request } = site()
+    const upstream = jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(null, { status: 503, headers: { 'x-boxlite-error-code': 'box_starting' } }))
+    expect((await request({ method })).headers.get('retry-after')).toBe('3')
+    expect(upstream).toHaveBeenCalledTimes(1)
+  })
+
+  it('bounds repeated stopped responses and wakes only once', async () => {
+    jest.useFakeTimers()
+    const { request, resources } = site()
+    const upstream = jest
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(
+        async () => new Response(null, { status: 409, headers: { 'x-boxlite-error-code': 'stopped' } }),
+      )
+    const result = request({ readyMs: 500 })
+    await jest.advanceTimersByTimeAsync(1000)
+    expect((await result).headers.get('retry-after')).toBe('3')
+    expect(resources.wake).toHaveBeenCalledTimes(1)
+    expect(upstream.mock.calls.length).toBeLessThanOrEqual(3)
+  })
+
+  it('strips platform markers an application sets and vouches for the public host to the proxy', async () => {
+    const { request, ctx } = site()
+    Object.assign(ctx, { config: { proxyApiKey: 'proxy-key' } })
+    const upstream = jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(
+        new Response('ok', { status: 200, headers: { 'x-boxlite-starting': '1', 'X-BoxLite-Error-Code': 'stopped' } }),
+      )
+    const response = await request({ headers: new Headers({ 'x-boxlite-public-host': 'forged' }) })
+    expect(response.status).toBe(200)
+    expect(response.headers.get('x-boxlite-starting')).toBeNull()
+    expect(response.headers.get('x-boxlite-error-code')).toBeNull()
+    const sent = new Headers(upstream.mock.calls[0][1]?.headers)
+    const proof = sent.get('x-boxlite-public-host') ?? ''
+    expect(proof).toMatch(/^\d+\.[0-9a-f]{64}\./)
+    const [expiry, rest] = [proof.slice(0, proof.indexOf('.')), proof.slice(proof.indexOf('.') + 1)]
+    const [mac, host] = [rest.slice(0, rest.indexOf('.')), rest.slice(rest.indexOf('.') + 1)]
+    expect(host).toBe('one.example.test')
+    expect(sent.get('x-boxlite-gateway')).toBe('gateway')
+    expect(
+      createHmac('sha256', 'proxy-key').update(`boxlite-public-host-v1\n${expiry}\none.example.test`).digest('hex'),
+    ).toBe(mac)
+  })
+
   it('relays an upgraded connection and wakes a sleeping Box on reconnect', async () => {
     const { ctx, env, resources } = site()
     const upstream = createServer(),
@@ -263,7 +416,78 @@ describe('App origin gateway', () => {
       echo.close()
       await Promise.all([upstream, gateway].map((s) => new Promise<void>((resolve) => s.close(() => resolve()))))
     }
-  })
+  }, 15_000)
+
+  it('gives a WebSocket the retry hints an HTTP request gets, and keeps real upstream statuses', async () => {
+    const { ctx, env, resources } = site()
+    const gateway = createServer()
+    const upstream = createServer()
+    gateway.on('upgrade', (req, socket, head) => void handleUpgrade(ctx, req, socket, head, env.id))
+    upstream.listen(0, '127.0.0.1')
+    gateway.listen(0, '127.0.0.1')
+    await Promise.all([once(upstream, 'listening'), once(gateway, 'listening')])
+    env.box_url = 'http://127.0.0.1:' + (upstream.address() as AddressInfo).port
+    const url = 'ws://127.0.0.1:' + (gateway.address() as AddressInfo).port + '/socket'
+    const answer = async () => {
+      const client = new WebSocket(url)
+      client.on('error', () => undefined)
+      const [, response] = await once(client, 'unexpected-response')
+      const raw = await text(response)
+      client.terminate()
+      return [response.statusCode, response.headers, raw ? JSON.parse(raw) : undefined] as const
+    }
+    const reply = (statusLine: string, headers: string, body = '') =>
+      upstream.once('upgrade', (_req, socket) =>
+        socket.end(`HTTP/1.1 ${statusLine}\r\n${headers}Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`),
+      )
+    try {
+      resources.boxStatus.mockResolvedValue('stopped')
+      resources.wake.mockResolvedValue('started')
+      let [status, headers, body] = await answer()
+      expect([status, headers['retry-after'], headers['x-boxlite-starting']]).toEqual([503, '3', '1'])
+      expect(body).toMatchObject({ error: { code: 'starting' } })
+      resources.wake.mockResolvedValue('failed')
+      ;[status, headers, body] = await answer()
+      expect([status, headers['retry-after'], headers['x-boxlite-starting']]).toEqual([503, '60', undefined])
+      expect(body).toMatchObject({ error: { code: 'unavailable' } })
+      resources.boxStatus.mockResolvedValue('running')
+      resources.recentlyWoken.mockResolvedValue(false)
+      resources.recentlyWoken.mockRejectedValueOnce(new Error('wake lookup failed'))
+      upstream.once('upgrade', (_req, socket) => socket.destroy())
+      expect((await answer())[0]).toBe(502)
+      reply('502 Bad Gateway', '')
+      ;[status, headers] = await answer()
+      expect([status, headers['retry-after']]).toEqual([502, undefined])
+      reply('503 Service Unavailable', 'Retry-After: 30\r\nContent-Type: application/json\r\n', '{"maintenance":true}')
+      ;[status, headers] = await answer()
+      expect([status, headers['retry-after'], headers['x-boxlite-starting']]).toEqual([503, undefined, undefined])
+      // The gateway's own startup marker and a 502 right after a wake both ask for a retry in 3 s.
+      const marker = JSON.stringify({ error: 'service_unavailable' })
+      resources.wake.mockClear()
+      reply('503 Service Unavailable', 'Retry-After: 3\r\n', '{"code":"BOX_STOPPED"}')
+      ;[status, headers] = await answer()
+      expect([status, headers['x-boxlite-starting']]).toEqual([503, undefined])
+      expect(resources.wake).not.toHaveBeenCalled()
+      reply('503 Service Unavailable', `Retry-After: 3\r\nX-BoxLite-Port-Closed: ${proof}\r\n`, marker)
+      ;[status, headers, body] = await answer()
+      expect([status, headers['retry-after'], headers['x-boxlite-starting']]).toEqual([503, '3', '1'])
+      expect(body).toMatchObject({ error: { code: 'starting' } })
+      resources.recentlyWoken.mockResolvedValue(true)
+      reply('502 Bad Gateway', '')
+      ;[status, headers] = await answer()
+      expect([status, headers['retry-after']]).toEqual([502, undefined])
+      reply('502 Bad Gateway', 'X-BoxLite-Error-Code: guest_unreachable\r\n')
+      ;[status, headers, body] = await answer()
+      expect([status, headers['retry-after'], body]).toMatchObject([503, '3', { error: { code: 'starting' } }])
+      reply('403 Forbidden', 'Content-Type: text/plain\r\n', 'no')
+      ;[status] = await answer()
+      expect(status).toBe(403)
+    } finally {
+      await Promise.all(
+        [upstream, gateway].map((server) => new Promise<void>((resolve) => server.close(() => resolve()))),
+      )
+    }
+  }, 15_000)
 
   it('returns the billing error if admission changes during a WebSocket upgrade', async () => {
     const { ctx, env, resources } = site()

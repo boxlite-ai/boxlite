@@ -47,6 +47,7 @@ describe('hosted App platform contexts', () => {
       domains as never,
       orgs as never,
       { acquireLease } as never,
+      {} as never,
     )
     return { service, settings, options, query, domains, orgs, resources, acquireLease, lease }
   }

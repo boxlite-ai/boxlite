@@ -68,12 +68,22 @@ export function BoxBrowser({ listFallback, onSelectionChange, ...props }: Browse
   }, [selectedId, box, confirmed, isPageLocked, onSelectionChange])
   useEffect(() => {
     if (!box?.id) return
-    const trigger = root.current?.querySelector<HTMLElement>('[aria-current="true"]')
+    function revealSelection() {
+      const current = root.current?.querySelector<HTMLElement>('[aria-current="true"]')
+      const row = current?.closest('tr') ?? current
+      row?.scrollIntoView?.({ block: 'nearest' })
+      // On short screens the prompt takes priority, including after rotation.
+      if (terminalOpen) root.current?.querySelector('.box-inline-terminal')?.scrollIntoView?.({ block: 'nearest' })
+      return current
+    }
+    const trigger = revealSelection()
     if (trigger?.offsetWidth) {
-      trigger.scrollIntoView({ block: 'nearest' })
       if (document.activeElement?.matches('.box-name')) trigger.focus({ preventScroll: true })
     } else if (window.innerWidth < 665) root.current?.querySelector<HTMLElement>('h2')?.focus({ preventScroll: true })
-  }, [box?.id, view])
+    if (!terminalOpen) return
+    window.addEventListener('resize', revealSelection)
+    return () => window.removeEventListener('resize', revealSelection)
+  }, [box?.id, view, terminalOpen])
   useEffect(() => {
     if (!box) return
     function onKey(event: KeyboardEvent) {
@@ -99,7 +109,7 @@ export function BoxBrowser({ listFallback, onSelectionChange, ...props }: Browse
     return () => document.removeEventListener('keydown', onKey)
   })
   return (
-    <div ref={root} className={terminalOpen ? 'box-split' : 'box-split flex-col'}>
+    <div ref={root} className="box-split">
       {listFallback || (
         <BoxTable
           {...props}
