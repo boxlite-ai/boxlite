@@ -38,6 +38,15 @@ These tests require:
 - **boxlite-guest** binary (built during maturin develop)
 - **libkrun** and **libkrunfw** installed on the system
 
+### Live-network TCP filter prerequisites
+
+`test_tcp_filter.py` resolves and connects to public IPv4 targets at runtime.
+When no reachable blocked host exists outside the allowed host's `/24`, the
+live-network tests skip with the missing prerequisite instead of failing during
+setup. Disabled-network cases do not request those targets and still run.
+Target selection is covered without external DNS by
+`test_tcp_filter_targets.py`.
+
 Run the integration suite with `make test:integration:python FILTER=<pattern>`. It starts the
 [local test registry](../../../src/boxlite/tests/README.md#test_registries--the-local-registry),
 so boxes resolve images without the internet. Under a plain `pytest` run, images come from public
