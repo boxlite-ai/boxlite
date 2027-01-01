@@ -470,6 +470,22 @@ describe('removing a credential', () => {
       expect.objectContaining({ description: expect.stringContaining('agile-otter') }),
     )
   })
+
+  it('keeps a checkpoint conflict distinct from a Box conflict', async () => {
+    mocks.remove.mockRejectedValue(
+      new BoxliteError('Registry credential credential-1 cannot be removed while checkpoint(s) use it: cp-1', {
+        statusCode: 409,
+      }),
+    )
+    await renderPanel()
+    act(() =>
+      (document.querySelector('button[title="Remove the credential for ghcr.io"]') as HTMLButtonElement).click(),
+    )
+    await act(async () => button('Remove')?.click())
+    const [, options] = mocks.toastError.mock.calls[0]
+    expect(options.description).toMatch(/checkpoint.*cp-1/i)
+    expect(options.description).not.toContain('Destroy')
+  })
 })
 
 it('retries an initial registry failure without displaying transport details or an empty inventory', async () => {

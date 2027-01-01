@@ -144,17 +144,59 @@ describe('ApiClient cloud Apps', () => {
 })
 
 describe('ApiClient domains', () => {
+  const domain = {
+    id: 'config/id',
+    hostname: 'app.example.com',
+    phase: 'ready',
+    progress: 'ready',
+    ready: true,
+    confirmed: true,
+    submissionStatus: 'accepted',
+    retryAfter: 10,
+    dnsChecks: [],
+    dnsRecords: [],
+    errorCode: null,
+    challengeExpiresAt: null,
+  }
+  const list = { enabled: true, subscription: 'active', used: 1, remaining: 9, limit: 10, domains: [domain] }
+  it.each(['<html>offline</html>', {}, { ...list, domains: [null] }])(
+    'rejects a malformed custom domain list %j',
+    async (body) => {
+      const api = await makeClient(vi.fn(), 200, body)
+      await expect(api.listCustomDomains('org')).rejects.toThrow()
+    },
+  )
+
+  it.each(['createCustomDomain', 'verifyCustomDomain', 'prepareCustomDomain', 'advanceCustomDomain'] as const)(
+    'rejects an invalid custom domain response from %s',
+    async (operation) => {
+      const api = await makeClient(vi.fn(), 200, { ...domain, dnsRecords: null })
+      await expect(api[operation]('org', 'config')).rejects.toThrow('Could not confirm')
+    },
+  )
+
+  it('rejects an unconfirmed custom domain deletion', async () => {
+    const api = await makeClient(vi.fn(), 200, '<html>offline</html>')
+    await expect(api.deleteCustomDomain('org', 'id')).rejects.toThrow('not confirmed')
+  })
+
   it('uses separate setup routes and unchanged portable binding fields', async () => {
     const requests: any[] = []
-    const api = await makeClient(vi.fn(), 200, {}, requests)
-    await api.listCustomDomains('org/one')
+    const api = await makeClient(
+      vi.fn(),
+      200,
+      ({ method }: { method: string }) => (method === 'get' ? list : domain),
+      requests,
+    )
+    await expect(api.listCustomDomains('org/one')).resolves.toEqual(list)
     await api.createCustomDomain('org/one', 'app.example.com')
     await api.verifyCustomDomain('org/one', 'config/id')
     await api.prepareCustomDomain('org/one', 'config/id')
     await api.advanceCustomDomain('org/one', 'config/id')
     await api.bindDomain('org/one', 'app.example.com', 'web', 3000)
     await api.unbindDomain('org/one', 'app.example.com')
-    await api.deleteCustomDomain('org/one', 'config/id')
+    const deletion = await makeClient(vi.fn(), 204, undefined, requests)
+    await deletion.deleteCustomDomain('org/one', 'config/id')
     expect(requests.map(({ method, url, data }) => ({ method, url, data }))).toEqual([
       { method: 'get', url: '/organizations/org%2Fone/custom-domains', data: undefined },
       {

@@ -150,6 +150,45 @@ describe('comparisons', () => {
 })
 
 describe('effect', () => {
+  it.each([
+    ['starter', 'downgrade', '$19.00'],
+    ['max', 'upgrade', '$499.00'],
+  ])('explains the immediate purchase when switching a free trial to %s', (id, action, amount) => {
+    const summary = summarize(id, {
+      ...LIVE_PRO,
+      cancelAtPeriodEnd: true,
+      trial: {
+        startedAt: LIVE_PRO.cycleFrom,
+        endsAt: LIVE_PRO.cycleTo,
+        currency: 'USD',
+        conversionAmountCents: 14_900,
+        conversionState: 'not_attempted',
+      },
+    })
+    expect(summary.action).toBe(action)
+    expect(summary.effect).toContain(amount)
+    expect(summary.effect).toMatch(/full month/i)
+    expect(summary.effect).toMatch(/unused trial quota/i)
+    expect(summary.effect).toMatch(/invoice/i)
+    expect(summary.effect).not.toMatch(/nothing is charged|less the unused/i)
+    expect(summary.quotaNote).toBeNull()
+    expect(summary.caveats.map(({ text }) => text).join(' ')).not.toMatch(/moves to|keep.*subscribed/i)
+  })
+
+  it.each(['pending', 'failed'] as const)('prevents switching during %s trial conversion', (conversionState) => {
+    const summary = summarize('starter', {
+      ...LIVE_PRO,
+      trial: {
+        startedAt: LIVE_PRO.cycleFrom,
+        endsAt: LIVE_PRO.cycleTo,
+        currency: 'USD',
+        conversionAmountCents: 14_900,
+        conversionState,
+      },
+    })
+    expect(summary.blocked).toMatchObject({ redirect: false })
+  })
+
   it('warns a first subscribe that confirming leaves the dashboard', () => {
     const summary = summarize('pro', null)
 
@@ -157,13 +196,13 @@ describe('effect', () => {
     expect(summary.effect).toContain('leave the dashboard')
   })
 
-  it('states that an upgrade restarts the cycle rather than charging a price difference', () => {
+  it('warns of immediate paid upgrade costs without guaranteeing a credit or renewal date', () => {
     const summary = summarize('max', LIVE_PRO)
 
     expect(summary.effect).toContain('immediately')
-    expect(summary.effect).toContain('restarts your billing cycle today')
-    expect(summary.effect).toContain('a full period of Max less the unused part of your current cycle')
-    expect(summary.effect).toContain('next renewal is one month from today')
+    expect(summary.effect).toContain('Max')
+    expect(summary.effect).not.toContain('less the unused part')
+    expect(summary.effect).not.toContain('one month from today')
     expect(summary.effect).not.toContain('prorated')
     // Read off the fixture so moving it cannot make this pass vacuously. The
     // old cycle end is the renewal date the upgrade no longer keeps, so the

@@ -186,8 +186,8 @@ function SshControls({
           <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3">
             <button
               type="button"
-              title="Refresh SSH status"
-              disabled={loading || !!pending}
+              title={running || box.state === BoxState.STOPPED ? 'Refresh SSH status' : 'SSH requires a running Box'}
+              disabled={(!running && box.state !== BoxState.STOPPED) || loading || !!pending}
               onClick={() => setStatusRefresh((value) => value + 1)}
               className="justify-self-start whitespace-nowrap text-muted-foreground hover:text-foreground"
             >

@@ -21,6 +21,7 @@ export function useAggregatedUsage(params: AnalyticsUsageParams) {
 
   return useQuery<ModelsAggregatedUsage>({
     queryKey: queryKeys.analytics.aggregatedUsage(selectedOrganization?.id ?? '', params),
+    placeholderData: undefined,
     queryFn: async () => {
       if (!selectedOrganization || !api.analyticsUsageApi) {
         throw new Error('Missing required parameters')
@@ -43,6 +44,7 @@ export function useBoxesUsage(params: AnalyticsUsageParams) {
 
   return useQuery<ModelsBoxUsage[]>({
     queryKey: queryKeys.analytics.boxesUsage(selectedOrganization?.id ?? '', params),
+    placeholderData: undefined,
     queryFn: async () => {
       if (!selectedOrganization || !api.analyticsUsageApi) {
         throw new Error('Missing required parameters')

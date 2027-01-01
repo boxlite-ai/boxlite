@@ -128,7 +128,7 @@ export function UsageCostCard() {
               <EmptyMedia variant="icon" className="bg-destructive-background text-destructive">
                 <AlertCircle />
               </EmptyMedia>
-              <EmptyTitle className="text-destructive">Failed to load usage</EmptyTitle>
+              <EmptyTitle className="text-destructive-foreground">Failed to load usage</EmptyTitle>
               <EmptyDescription>Usage could not be read for this range.</EmptyDescription>
             </EmptyHeader>
             <EmptyContent>

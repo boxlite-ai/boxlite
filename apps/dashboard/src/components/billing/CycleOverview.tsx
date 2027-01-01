@@ -10,6 +10,7 @@ import { ArrowRightIcon, Layers } from '@/components/ui/icon'
 import { Spinner } from '@/components/ui/spinner'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { useKeepPlanMutation } from '@/hooks/mutations/useKeepPlanMutation'
+import { useBillingWritePending } from '@/hooks/queries/billingQueries'
 import { useUsagePricesQuery } from '@/hooks/queries/useUsagePricesQuery'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { formatPriceCents } from '@/lib/box-price'
@@ -235,6 +236,7 @@ function KeepPlanButton({
   planId: string
 }) {
   const keepPlan = useKeepPlanMutation()
+  const planWritePending = useBillingWritePending('plan', organizationId)
 
   const handleKeep = async () => {
     try {
@@ -253,7 +255,7 @@ function KeepPlanButton({
     <AsciiButton
       size="sm"
       className="h-auto min-h-7 max-w-full whitespace-normal"
-      disabled={keepPlan.isPending}
+      disabled={keepPlan.isPending || planWritePending}
       onClick={handleKeep}
     >
       {keepPlan.isPending && <Spinner className="size-3.5" />}

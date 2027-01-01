@@ -3,7 +3,7 @@ import { QuotaTicks } from '@/components/QuotaTicks'
 import { useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
-import type { CiCapacity } from '@/api/ci-types'
+import type { CiCapacity, CiRunners } from '@/api/ci-types'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -45,8 +45,15 @@ export function CapacitySummary({ capacity }: { capacity: CiCapacity }) {
     setError('')
     try {
       const settings = await api.setCiCapacity(organization, parsed)
-      cache.setQueryData(['ci-settings', organization], settings)
-      await cache.invalidateQueries({ queryKey: ['ci-runners', organization] })
+      const runners = { queryKey: ['ci-runners', organization] }
+      const settingsKey = ['ci-settings', organization]
+      await Promise.all([cache.cancelQueries(runners), cache.cancelQueries({ queryKey: settingsKey })])
+      cache.setQueryData(settingsKey, settings)
+      const { effective_limit, max_concurrent_jobs, commerce_limit } = settings
+      cache.setQueriesData<CiRunners>(runners, (page) =>
+        page ? { ...page, capacity: { ...page.capacity, effective_limit, max_concurrent_jobs, commerce_limit } } : page,
+      )
+      await cache.invalidateQueries(runners)
       setOpen(false)
     } catch {
       setError('Unable to save CI capacity. Try again.')

@@ -5,7 +5,7 @@
 
 import { OrganizationPlan, OrganizationWallet, Plan } from '@/billing-api'
 import { formatAmount, formatWholeDollars } from '@/lib/utils'
-import { isLegacyStarter } from './planBenefits'
+import { isLegacyStarter, PLAN_PRESENTATION, planTierIndex } from './planBenefits'
 import { format } from 'date-fns'
 
 /**
@@ -30,7 +30,7 @@ export interface PlanChangeNote {
 export type PlanChangeBlock =
   | { kind: 'not-in-catalog'; redirect: true }
   | { kind: 'same-plan'; redirect: true }
-  | { kind: 'already-queued'; redirect: false; text: string }
+  | { kind: 'already-queued' | 'converting'; redirect: false; text: string }
 
 /**
  * Everything the confirmation states, as plain values — pure in
@@ -43,6 +43,7 @@ export interface PlanChangeSummary {
   direction: PlanChangeDirection
   /** Which mutation Confirm runs. Not derivable from `direction`. */
   action: 'upgrade' | 'downgrade'
+  trialSwitch: boolean
   title: string
   confirmLabel: string
   /** Price, included quota and concurrency, already formatted for display. */
@@ -126,7 +127,11 @@ export function planChangeSummary({
   plan: OrganizationPlan | null
   wallet?: OrganizationWallet
 }): PlanChangeSummary {
-  const target = catalog.find((entry) => entry.id === planId && entry.selfServe && !isLegacyStarter(entry)) ?? null
+  const entry = catalog.find(
+    (candidate) => candidate.id === planId && candidate.selfServe && !isLegacyStarter(candidate),
+  )
+  const target =
+    entry && planTierIndex(entry.name) === 0 ? { ...entry, name: PLAN_PRESENTATION[0].name } : (entry ?? null)
   // The catalog row for the live plan. Missing means a negotiated deal that
   // never appears in the public catalog (Plan.ts), not a loading gap.
   const current = plan ? catalog.find((entry) => entry.id === plan.planId) : undefined
@@ -136,8 +141,7 @@ export function planChangeSummary({
   const ended = plan?.status === 'canceled'
 
   const direction = directionFor({ target, plan, current, ended })
-  // Only a plain downgrade on a live cycle defers; everything else takes the
-  // upgrade endpoint, which applies in place or hands back a Checkout URL.
+  const trialSwitch = !ended && plan?.trial?.conversionState === 'not_attempted'
   const action = direction === 'downgrade' ? 'downgrade' : 'upgrade'
   const noPlanLabel = 'No subscription'
 
@@ -145,6 +149,7 @@ export function planChangeSummary({
     target,
     direction,
     action,
+    trialSwitch,
     title: { upgrade: 'Upgrade plan', downgrade: 'Downgrade plan', subscribe: 'Subscribe', unknown: 'Change plan' }[
       direction
     ],
@@ -167,15 +172,18 @@ export function planChangeSummary({
         to: concurrency(target ?? undefined, '—'),
       },
     ],
-    effect: effectFor({ direction, targetName: target?.name ?? planId, ended, rollDay }),
+    effect:
+      trialSwitch && target?.priceMonthlyCents != null
+        ? `Opening the invoice ends your trial and forfeits unused trial quota. You pay ${formatAmount(target.priceMonthlyCents)} now for a full month of ${target.name}. Your new plan starts on payment and renews monthly.`
+        : effectFor({ direction, targetName: target?.name ?? planId, ended, rollDay }),
     quotaNote:
-      direction === 'downgrade' && plan?.quotaRemainingCents != null && rollDay
+      !trialSwitch && direction === 'downgrade' && plan?.quotaRemainingCents != null && rollDay
         ? `You keep ${formatAmount(plan.quotaRemainingCents)} of unused quota until ${rollDay}.`
         : null,
     walletNote: wallet
       ? `Usage beyond the included quota draws on the wallet, which holds ${formatAmount(wallet.balanceCents)}.`
       : null,
-    caveats: caveatsFor({ planId, direction, plan, current, catalog, rollDay }),
+    caveats: trialSwitch ? [] : caveatsFor({ planId, direction, plan, current, catalog, rollDay }),
     blocked: blockFor({ planId, target, plan, ended, rollDay }),
   }
 }
@@ -223,24 +231,13 @@ function effectFor({
   if (direction === 'subscribe') {
     return ended
       ? `Your subscription has ended, so this starts a new one on ${targetName}. You may be sent to Stripe to confirm payment.`
-      : `Starts as soon as payment is confirmed. Continuing opens a secure Stripe checkout to enter your card — you will leave the dashboard.`
+      : `Starts as soon as payment is confirmed. You may leave the dashboard to confirm payment with Stripe.`
   }
   if (direction === 'unknown') {
     return `Switches you to ${targetName}. Because your current plan is negotiated, the terms and any charge are settled by billing rather than shown here.`
   }
   if (direction === 'upgrade') {
-    // An in-place upgrade restarts the billing cycle at the upgrade instant:
-    // the charge is a whole period of the new plan less the unused share of the
-    // old one, and the renewal moves with it.
-    //
-    // NOT YET TRUE OF THE DEPLOYED SERVICE. That contract arrives with
-    // boxlite-commerce's `feat/upgrade-opens-fresh-cycle`
-    // (docs/boxlite-client-contract.md there; write-upgrade.ts anchors the
-    // successor at the upgrade instant, cycle.ts prices the credit as
-    // unusedPeriodCents). Until it merges, Commerce still charges the price
-    // difference and keeps the billing day — and this is the sentence read
-    // immediately before money moves, so it must not ship ahead of it.
-    return `Applies immediately and restarts your billing cycle today: you are charged a full period of ${targetName} less the unused part of your current cycle. ${targetName}'s full quota is available right away, and the next renewal is one month from today.`
+    return `Upgrading to ${targetName} takes effect immediately on payment. Check Billing for the final charge, any credit and your renewal date.`
   }
   return rollDay
     ? `Applies on ${rollDay}, when the current cycle rolls. Nothing is charged today.`
@@ -274,19 +271,12 @@ function caveatsFor({
   }
   const queued = queuedChange(plan)
   if (plan && queued?.kind === 'cancel') {
-    // A downgrade clears the scheduled end and takes over at the boundary; an
-    // upgrade keeps it, re-derived as the end of the period just bought
-    // (boxlite-commerce subscription.repository.ts, queueDowngrade and
-    // replaceActivePlan — same unmerged change as `effectFor`'s upgrade
-    // branch). That end arrives as the plan block's next `cycleTo`, which does
-    // not exist until the change applies, so this states an offset from today
-    // rather than a date.
     const ends = `Your subscription is set to end${rollDay ? ` on ${rollDay}` : ''}.`
     caveats.push({
       tone: 'warn',
       text:
         direction === 'upgrade'
-          ? `${ends} This change starts a new billing period today and the cancellation moves to the end of it, one month from today. Use "Keep ${plan.planName}" on the billing page if you want to stay subscribed.`
+          ? `${ends} This change starts a new billing period today and the cancellation moves to the end of it. Use "Keep ${plan.planName}" on the billing page if you want to stay subscribed.`
           : `${ends} Confirming replaces that with this change.`,
     })
     // When the queued plan IS the one being viewed, `blocked` already says there
@@ -322,6 +312,9 @@ function blockFor({
   // is a real change — only a live plan makes this a no-op.
   if (plan && !ended && plan.planId === planId) {
     return { kind: 'same-plan', redirect: true }
+  }
+  if (!ended && plan?.trial && !['succeeded', 'not_attempted'].includes(plan.trial.conversionState)) {
+    return { kind: 'converting', redirect: false, text: 'Check the trial payment in Billing before changing plans.' }
   }
   // Only a downgrade that is genuinely still coming leaves nothing to confirm.
   const queued = queuedChange(plan)

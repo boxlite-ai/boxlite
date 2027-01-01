@@ -19,6 +19,8 @@ export const queryKeys = {
       env
         ? ([...queryKeys.apps.organization(organizationId), 'detail', appId, env] as const)
         : ([...queryKeys.apps.organization(organizationId), 'detail', appId] as const),
+    databaseWrite: (organizationId: string, env: string, action: 'sql' | 'restore') =>
+      [...queryKeys.apps.organization(organizationId), 'database', env, action] as const,
     environments: (organizationId: string, appId: string) =>
       [...queryKeys.apps.detail(organizationId, appId), '@environments'] as const,
   },
@@ -71,6 +73,7 @@ export const queryKeys = {
   },
   billing: {
     all: ['billing'] as const,
+    write: (operation: 'plan' | 'cards') => [...queryKeys.billing.all, 'write', operation] as const,
     plans: () => [...queryKeys.billing.all, 'plans'] as const,
     usagePrices: () => [...queryKeys.billing.all, 'usage-prices'] as const,
     emails: (organizationId: string) => [...queryKeys.billing.all, organizationId, 'emails'] as const,

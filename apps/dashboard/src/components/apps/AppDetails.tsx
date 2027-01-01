@@ -384,6 +384,7 @@ function AppDetails() {
             </TabsContent>
             <TabsContent value="database" className="min-w-0">
               <DatabaseTab
+                key={JSON.stringify([organizationId, app.id, app.environment])}
                 app={app}
                 section={section}
                 onSection={(next) => goTo('database', next)}

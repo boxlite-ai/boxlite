@@ -17,6 +17,7 @@ import {
 import { Button } from '@/components/ui/button'
 
 interface CancelOrganizationInvitationDialogProps {
+  email: string
   open: boolean
   onOpenChange: (open: boolean) => void
   onCancelInvitation: () => Promise<boolean>
@@ -25,6 +26,7 @@ interface CancelOrganizationInvitationDialogProps {
 }
 
 export const CancelOrganizationInvitationDialog: React.FC<CancelOrganizationInvitationDialogProps> = ({
+  email,
   open,
   onOpenChange,
   onCancelInvitation,
@@ -44,9 +46,8 @@ export const CancelOrganizationInvitationDialog: React.FC<CancelOrganizationInvi
         <DialogHeader>
           <DialogTitle>{expired ? 'Remove Invitation' : 'Cancel Invitation'}</DialogTitle>
           <DialogDescription>
-            {expired
-              ? 'Remove this expired invitation from the organization member list?'
-              : 'Are you sure you want to cancel this invitation to join the organization?'}
+            {expired ? 'Remove the expired invitation for ' : 'Cancel the invitation for '}
+            <strong className="[overflow-wrap:anywhere]">{email}</strong>?
           </DialogDescription>
         </DialogHeader>
         <DialogFooter>

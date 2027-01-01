@@ -29,6 +29,7 @@ export const useKeepPlanMutation = () => {
   const queryClient = useQueryClient()
 
   return useMutation({
+    mutationKey: queryKeys.billing.write('plan'),
     mutationFn: async ({ organizationId, planId, kind }: KeepPlanParams): Promise<string | undefined> => {
       if (kind === 'downgrade') {
         await billingApi.withdrawPendingPlan(organizationId)

@@ -14,7 +14,10 @@ import { TechnicalText } from '@/components/TechnicalText'
 import { Input } from '@/components/ui/input'
 import { copyToClipboard } from '@/lib/copy-text'
 import { toast } from 'sonner'
-import type { CustomDomain, CustomDomainList, HeldDomain } from '@/api/domain-types'
+import { UnconfirmedDomainUpdate, type CustomDomain, type CustomDomainList, type HeldDomain } from '@/api/domain-types'
+
+// Keep the guard across dialog and tab changes. A successful list read replaces it.
+type DomainSnapshot = CustomDomainList & { needsCheck?: boolean }
 
 const ERRORS: Record<string, string> = {
   ownership_txt_mismatch: 'The TXT record does not match this configuration. Copy the current value below.',
@@ -99,14 +102,15 @@ export default function CustomDomains({
   const [deleting, setDeleting] = useState<string | null>(null)
   const [preparing, setPreparing] = useState<{ id: string; organizationId: string } | null>(null)
   const pendingMutations = useIsMutating({ mutationKey: key })
-  const canRefreshStatus = (data: CustomDomainList | undefined) =>
+  const canRefreshStatus = (data: DomainSnapshot | undefined) =>
     pendingMutations === 0 &&
     !!data?.enabled &&
+    !data.needsCheck &&
     data.domains.some(
       (item) =>
         !item.ready && item.phase !== 'superseded' && (!detailsOpen || (item.id === selected && item.confirmed)),
     )
-  const query = useQuery({
+  const query = useQuery<DomainSnapshot>({
     queryKey: key,
     queryFn: () => api.listCustomDomains(organizationId),
     enabled: canManage,
@@ -139,10 +143,19 @@ export default function CustomDomains({
     setSelected(result.id)
     setPreparing(needsDnsPreparation(result) ? { id: result.id, organizationId } : null)
   }
+  const onWriteError = async (error: Error) => {
+    setPreparing(null)
+    if (error instanceof UnconfirmedDomainUpdate) {
+      // Returning to this tab can start a list read before the write settles.
+      await client.cancelQueries({ queryKey: key })
+      client.setQueryData<DomainSnapshot>(key, (current) => current && { ...current, needsCheck: true })
+    }
+  }
   const create = useMutation({
     mutationKey: key,
     onMutate: () => client.cancelQueries({ queryKey: key }),
     mutationFn: () => api.createCustomDomain(organizationId, hostname),
+    onError: onWriteError,
     onSuccess: (result) => {
       receivePreparation(result)
       void client.invalidateQueries({ queryKey: key })
@@ -171,13 +184,18 @@ export default function CustomDomains({
         return
       }
       if (operation.type === 'delete') {
+        client.setQueryData<CustomDomainList>(key, (current) =>
+          current ? { ...current, domains: current.domains.filter((row) => row.id !== operation.id) } : current,
+        )
+        setDetailsOpen(false)
         setSelected(null)
         setDeleting(null)
       }
       await refresh()
     },
-    onError: () => setPreparing(null),
+    onError: onWriteError,
     onSettled: (_result, error, operation, interruptedRefresh) => {
+      if (error instanceof UnconfirmedDomainUpdate) return
       // Setup can interrupt the post-create quota read. Successful deletion already refreshes both lists.
       if (interruptedRefresh && (operation.type !== 'delete' || error)) {
         void client.invalidateQueries({ queryKey: key })
@@ -185,8 +203,25 @@ export default function CustomDomains({
     },
   })
   const data = query.data
+  const needsCheck = data?.needsCheck
+  const checkStatus = async () => {
+    const result = await query.refetch()
+    if (!result.isSuccess) return
+    const submittedHostname = hostname.trim().toLowerCase().replace(/\.$/, '')
+    const current = result.data.domains.find((item) =>
+      selected ? item.id === selected : item.phase !== 'superseded' && item.hostname === submittedHostname,
+    )
+    create.reset()
+    action.reset()
+    setDeleting(null)
+    setSelected(current?.id ?? null)
+    if (selected && !current) setDetailsOpen(false)
+    void client.invalidateQueries({ queryKey: queryKeys.domains.list(organizationId) })
+  }
+  // Background polling retries silently. A failed read after a write leaves the quota unconfirmed.
+  const refreshFailed = query.isRefetchError && client.getQueryState(key)?.isInvalidated
   const atCapacity = data?.subscription === 'active' && data.remaining === 0
-  const canSetup = canManage && data?.enabled && data.subscription !== 'required'
+  const canSetup = canManage && data?.enabled && data.subscription !== 'required' && !needsCheck
   // The first list refresh can lag behind the new draft shown in the DNS dialog.
   const domain =
     data?.domains.find((value) => value.id === selected) ?? (create.data?.id === selected ? create.data : undefined)
@@ -259,6 +294,14 @@ export default function CustomDomains({
     else toast.error('Could not copy DNS record. Select the value and copy it manually.')
   }
   if (!canManage) return null
+  const recovery = needsCheck && (
+    <div role="alert" className="flex flex-wrap items-center gap-3 text-destructive-foreground">
+      {query.isRefetchError ? 'Could not check domain status.' : 'Could not confirm the domain update.'}
+      <AsciiButton variant="primary" disabled={query.isFetching} onClick={() => void checkStatus()}>
+        Check status
+      </AsciiButton>
+    </div>
+  )
   return (
     <section className="min-h-0 pb-6 text-body" aria-label="Custom domains">
       <div className="resource-toolbar">
@@ -270,7 +313,7 @@ export default function CustomDomains({
         <div className="flex-1" />
         <AsciiButton
           data-console-action="new_custom_domain"
-          disabled={atCapacity}
+          disabled={atCapacity || needsCheck}
           variant="primary"
           className="h-11 sm:h-9"
           onClick={() => {
@@ -285,15 +328,18 @@ export default function CustomDomains({
           <Plus className="size-3.5" /> Add custom domain
         </AsciiButton>
       </div>
+      {!detailsOpen && !confirmingDelete && recovery}
       {query.isPending && (
         <p role="status" className="py-10 text-muted-foreground">
           Loading custom domains…
         </p>
       )}
-      {query.isError && !data && (
-        <div role="alert" className="flex items-center gap-3 py-6 text-destructive">
-          Unable to load custom domains.
-          <AsciiButton onClick={() => void query.refetch()}>Retry</AsciiButton>
+      {query.isError && (!data || refreshFailed) && (
+        <div role="alert" className="flex items-center gap-3 py-6 text-destructive-foreground">
+          {data ? 'Unable to refresh custom domains. Showing the last known quota.' : 'Unable to load custom domains.'}
+          <AsciiButton disabled={query.isFetching} onClick={() => void query.refetch()}>
+            Retry
+          </AsciiButton>
         </div>
       )}
       {data && !data.enabled && (
@@ -319,7 +365,7 @@ export default function CustomDomains({
                   target={target}
                   replaced={item.phase === 'superseded'}
                   onDelete={
-                    canDelete(target)
+                    !needsCheck && canDelete(target)
                       ? () => {
                           action.reset()
                           setSelected(item.id)
@@ -331,6 +377,7 @@ export default function CustomDomains({
                   <button
                     type="button"
                     aria-label={`Manage ${item.hostname}`}
+                    disabled={needsCheck}
                     className="flex w-full min-w-0 items-center gap-3 text-left hover:text-brand focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand"
                     onClick={() => {
                       setSelected(item.id)
@@ -398,12 +445,12 @@ export default function CustomDomains({
                   aria-label="Custom hostname"
                   className="font-mono"
                   value={formHostname}
-                  disabled={busy || !!domain}
+                  disabled={busy || !!domain || needsCheck}
                   maxLength={221}
                   placeholder="app.example.com"
                   onChange={(event) => setHostname(event.target.value)}
                 />
-                {!canSubmitHostname && (
+                {!canSubmitHostname && !needsCheck && (
                   <p role="status" className="text-warning">
                     {atCapacity
                       ? 'Custom domain limit reached.'
@@ -412,7 +459,7 @@ export default function CustomDomains({
                         : 'Custom domains require a Team or higher plan and an enabled deployment.'}
                   </p>
                 )}
-                {!domain && create.isError && (
+                {!domain && create.isError && !needsCheck && (
                   <p role="alert" className="text-destructive">
                     {create.error.message}
                   </p>
@@ -554,7 +601,7 @@ export default function CustomDomains({
                 {deleteTitle} {deleteWarning}
               </p>
             )}
-            {action.isError && (
+            {action.isError && !needsCheck && (
               <p role="alert" className="text-destructive">
                 {action.variables?.type === 'retry'
                   ? 'Could not retry HTTPS setup. Please try again or contact support@boxlite.ai.'
@@ -563,7 +610,9 @@ export default function CustomDomains({
             )}
           </FormDialogBody>
           <FormDialogFooter className="flex-wrap">
-            {confirmingDelete ? (
+            {needsCheck ? (
+              recovery
+            ) : confirmingDelete ? (
               <>
                 <AsciiButton disabled={busy} onClick={() => setDeleting(null)}>
                   Keep domain

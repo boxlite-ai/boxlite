@@ -26,6 +26,7 @@ export function useOrganizationWalletTransactionsQuery({
 
   return useQuery<PaginatedWalletTransactions>({
     queryKey: queryKeys.billing.transactions(organizationId, page, perPage),
+    placeholderData: undefined,
     queryFn: () => billingApi.listWalletTransactions(organizationId, page, perPage),
     enabled: Boolean(enabled && config.billingApiUrl && organizationId),
   })

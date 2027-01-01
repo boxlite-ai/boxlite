@@ -52,6 +52,7 @@ export function useOrganizationInvoicesQuery({
   return useQuery<PaginatedInvoices>({
     // Two filters are two different listings, so the filter belongs in the key.
     queryKey: queryKeys.billing.invoices(organizationId, invoiceTypeKey(type), page, perPage),
+    placeholderData: undefined,
     queryFn: () => billingApi.listInvoices(organizationId, page, perPage, type),
     enabled: Boolean(enabled && config.billingApiUrl && organizationId),
   })
