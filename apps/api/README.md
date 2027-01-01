@@ -2611,6 +2611,16 @@ A timeout can hide a delivery that PostHog accepted, so a second event can repea
 
 Nothing deletes the PostHog person when an account is deleted. Whoever handles the deletion must also find the user ID under **People** in PostHog and delete the person with their events and recordings.
 
+### Organization names
+
+The first approved `org.active` event per organization every 24 hours also sends `$groupidentify`. PostHog then shows names instead of bare IDs.
+
+The group properties are `name`, `created_at`, `is_default_for_creator` and `environment`. They are read from PostgreSQL at that moment, so renames arrive too.
+
+Redis key `analytics:organization-facts:<organization id>` marks the window. If the database read or the delivery fails, the API deletes the key and later activity tries again. If Redis cannot claim the key, no name is sent.
+
+`org.active` needs a member request, so an organization with only tunnel traffic can stay unnamed. `POST /api/organizations` also identifies the new organization right after creating it.
+
 ### Console onboarding analytics
 
 Filter `console_onboarding_step` by `action` for Quickstart interactions. Use `selection` to break
