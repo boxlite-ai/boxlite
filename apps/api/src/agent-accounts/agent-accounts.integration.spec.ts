@@ -365,6 +365,38 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
       expect(await chatgpt()).toEqual({ provider: 'chatgpt', status: 'none', models: {} })
     })
 
+    it('does not connect again with a code approved before the account was removed', async () => {
+      await connect()
+      enter((await service.startCode(ana)).code)
+      expect(await service.remove(ana, 'chatgpt')).toBe(true)
+      later()
+      expect(await service.finishCode(ana)).toBe(false)
+      expect(await chatgpt()).toEqual({ provider: 'chatgpt', status: 'none', models: {} })
+      expect(openai.live.size).toBe(0)
+    })
+
+    it('ends the new session when the account is removed while a code is exchanged', async () => {
+      await connect()
+      enter((await service.startCode(ana)).code)
+      later()
+      openai.beforeExchange = async () => void (await service.remove(ana, 'chatgpt'))
+      expect(await service.finishCode(ana)).toBe(false)
+      expect(exchanges()).toBe(2)
+      expect(await chatgpt()).toEqual({ provider: 'chatgpt', status: 'none', models: {} })
+      expect(openai.live.size).toBe(0)
+    })
+
+    it('ends the new session when the person gets a newer code while the last one is exchanged', async () => {
+      enter((await service.startCode(ana)).code)
+      later()
+      openai.beforeExchange = async () => void (await service.startCode(ana))
+      expect(await service.finishCode(ana)).toBe(false)
+      expect(openai.live.size).toBe(0)
+      expect(await chatgpt()).toEqual({ provider: 'chatgpt', status: 'none', models: {} })
+      openai.beforeExchange = undefined
+      await connect()
+    })
+
     it('says why a code did not work, and then takes a new one', async () => {
       await service.startCode(ana)
       await db.query('UPDATE agent_account_attempt SET expires_at = now()')
