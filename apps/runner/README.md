@@ -218,7 +218,7 @@ only confirms queueing. Late replies cannot restart the cancelled timer.
 - Above 60% anonymous usage, the Guest starts growth if its recheck exceeds
   50%. It checks every 20 ms until usage drops below 50%. The high event
   rearms when anonymous usage drops below 50%.
-- Below 35% anonymous usage, a recheck below 40% starts one-second samples.
+- Below 35% anonymous usage, a recheck below 35% starts one-second samples.
   Ten consecutive samples below 35% start shrink checks every 5 ms. Ten
   consecutive samples above 35% cancel monitoring. Usage above 40% stops
   shrinking. The low event rearms at 35% anonymous usage. Below 35%, a

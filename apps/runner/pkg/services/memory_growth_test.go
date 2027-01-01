@@ -757,6 +757,37 @@ func TestMemoryShrinkAuditUsesEffectiveSize(t *testing.T) {
 	}
 }
 
+func TestMemoryShrinkAuditSkipPreservesMismatchCount(t *testing.T) {
+	runtime := &memoryGrowthRuntimeStub{used: 700 * 1024 * 1024, totalMiB: 1000}
+	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
+	event := resizeAuditEvent{
+		boxID: "box-1", operation: "shrink", resultMemoryMiB: 1000,
+		operationSucceeded: true,
+	}
+	for range 2 {
+		server.auditResize(context.Background(), event)
+	}
+	if server.guard.Blocked("box-1") {
+		t.Fatal("two mismatches must not blacklist the Box")
+	}
+
+	// A later resize changed the sampled capacity. This audit must be skipped
+	// without adding a mismatch or resetting the two prior observations.
+	runtime.used = 1900 * 1024 * 1024
+	runtime.totalMiB = 2000
+	server.auditResize(context.Background(), event)
+	if server.guard.Blocked("box-1") {
+		t.Fatal("an audit skipped after a capacity change must not add a mismatch")
+	}
+
+	runtime.used = 700 * 1024 * 1024
+	runtime.totalMiB = 1000
+	server.auditResize(context.Background(), event)
+	if !server.guard.Blocked("box-1") {
+		t.Fatal("the next mismatch after a skipped audit must complete the threshold")
+	}
+}
+
 func TestMemoryShrinkAuditSkipsAfterCapacityChanges(t *testing.T) {
 	runtime := &memoryGrowthRuntimeStub{used: 3900 * 1024 * 1024, totalMiB: 4096}
 	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
