@@ -47,8 +47,9 @@ export class BoxModels {
     if (!account) return undefined
     const provider: Provider = account.provider
     const models = await this.accounts.models(account, provider)
-    const { fields } = await this.accounts.credential(account, provider)
-    return agentModels(provider, models, fields, this.config.get('agentAccounts.pairs'))[program(agentId)] ?? []
+    const { fields, chatgptAccount } = await this.accounts.credential(account, provider)
+    const offered = agentModels(provider, models, fields, this.config.get('agentAccounts.pairs'), !!chatgptAccount)
+    return offered[program(agentId)] ?? []
   }
 
   private async named(boxId: string, agentId: string): Promise<string | undefined> {

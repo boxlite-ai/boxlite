@@ -1797,6 +1797,32 @@ it('connects an API key, and keeps it out of everything but that one request', a
   expect(kept).not.toContain('sk-secret')
 })
 
+it('says why a one-time code did not work, and then shows a new one', async () => {
+  let codes = 0
+  let account: object = { status: 'none', sign_in_error: 'This is about an earlier code.' }
+  server.use(
+    http.get(url('/agent-accounts'), () =>
+      HttpResponse.json({ items: [{ provider: 'chatgpt', models: {}, ...account }] }),
+    ),
+    http.post(url('/agent-accounts/chatgpt/connect'), () => {
+      account = { status: 'none' }
+      return HttpResponse.json({ url: 'https://provider.test/device', code: `CODE-${++codes}` })
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Connect ChatGPT subscription')
+  await sees('CODE-1')
+  await sees('Never enter a code that someone sent you.')
+  expect(page()).not.toContain('an earlier code')
+  account = { status: 'none', sign_in_error: 'This code ran out. Get a new one.' }
+  await until(() => expect(page()).toContain('This code ran out.'), 3000)
+  expect(page()).not.toContain('CODE-1')
+  await click('Try again')
+  await sees('CODE-2')
+  account = { status: 'connected' }
+  await until(() => expect(page()).toContain('Connected.'), 3000)
+})
+
 it('finishes a ChatGPT sign-in once, in the organization it began in', async () => {
   const finished: unknown[] = []
   server.use(

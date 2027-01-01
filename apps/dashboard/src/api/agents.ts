@@ -104,6 +104,8 @@ export type AgentAccount = {
   status: 'connected' | 'expired' | 'none' | 'in_box' | 'unavailable'
   /** Why a connected account cannot be used here. Without it, `unavailable` means not offered yet. */
   message?: string
+  /** Why the last one-time code did not connect this account. */
+  sign_in_error?: string
   connected_at?: string
   expires_at?: string
   /** What each agent can run with this account. Agents name the same model differently. */

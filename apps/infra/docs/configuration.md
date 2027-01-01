@@ -250,6 +250,7 @@ npm run mstage env set -- AGENTS_CONSOLE_ENABLED=true --stage dev
 - **Order:** set the reference only after deploying a release that lists the key in `env.selectGroup.secret`.
 - **Replacing the key:** follow the steps under [agent accounts](../../api/README.md#agent-accounts), because losing the old key disconnects every account. For each step, store the listed value as a new secret version, update the pinned address, then redeploy.
 - **ChatGPT plans:** `OPENAI_SIGN_IN_CLIENT_ID` is the client ID OpenAI approved. Register `https://<api host>/api/agent-accounts/chatgpt/callback` with it. Without the setting, people can connect API keys only.
+- **ChatGPT plans with a one-time code:** `OPENAI_DEVICE_SIGN_IN=true` needs no client ID. Read [the conditions and the rollout](../../api/README.md#chatgpt-with-a-one-time-code) first.
 - **More accounts:** `AGENT_ACCOUNT_TYPES=openrouter,grok` offers those types too. The [list and the checks before each](../../api/README.md#keys-for-other-providers) are with the API.
 - Set `AGENT_ACCOUNT_PAIRS` only for [verified agent combinations](../../api/README.md#agent-rollout), such as `claude:bedrock` with `bedrock` in `AGENT_ACCOUNT_TYPES`. Omit it to keep new pairs disabled.
 

@@ -48,23 +48,26 @@ function DeviceCode({ id, connected }: { id: string; connected: () => void }) {
     refetchOnWindowFocus: false,
   })
   const accounts = useAgentAccounts(device.isSuccess ? 1500 : undefined)
-  const done = accounts.data?.items.find((account) => !account.id && account.provider === id)?.status === 'connected'
+  const account = accounts.data?.items.find((account) => !account.id && account.provider === id)
+  const done = account?.status === 'connected'
+  // A list from before this code is about an earlier one.
+  const refused = accounts.dataUpdatedAt > device.dataUpdatedAt ? account?.sign_in_error : undefined
   const finish = useRef(connected)
   finish.current = connected
   useEffect(() => {
     if (device.isSuccess && done) finish.current()
   }, [device.isSuccess, done])
 
-  if (device.isError)
+  if (device.isError || (refused && !device.isFetching))
     return (
       <div role="alert" className="grid justify-items-start gap-3 text-body">
-        <p className="text-destructive-foreground">{problem(device.error)}</p>
+        <p className="text-destructive-foreground">{refused ?? problem(device.error)}</p>
         <Button size="sm" variant="outline" onClick={() => device.refetch()}>
           Try again
         </Button>
       </div>
     )
-  if (!device.data)
+  if (!device.data || device.isFetching)
     return (
       <p role="status" className="text-body text-muted-foreground">
         Preparing sign-in…
@@ -97,7 +100,13 @@ function DeviceCode({ id, connected }: { id: string; connected: () => void }) {
               </Button>
             </span>
           </li>
-          <li>Open {short}, enter the code and approve. The code works for 15 minutes.</li>
+          <li>
+            Open {short}, enter the code and approve. The code works for 15 minutes.
+            <span className="mt-1 block text-meta text-muted-foreground">
+              Never enter a code that someone sent you. If {short} refuses this one, allow device codes under Settings →
+              Security there.
+            </span>
+          </li>
         </ol>
       ) : (
         <p className="text-body">Open {short} and approve.</p>

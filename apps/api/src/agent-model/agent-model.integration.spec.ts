@@ -1134,6 +1134,56 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
         expect(await status('chatgpt')).toBe(state)
       })
 
+      describe('from a one-time code', () => {
+        let codes: boolean
+
+        beforeEach(async () => {
+          codes = true
+          const plan = { clientId: 'c', kind: 'codex', subject: 's', idToken: 'i', access: 'old', refresh: 'r1' }
+          const sealed = new SealingKeys(keys, 'KEYS').seal(
+            JSON.stringify({ ...plan, chatgptAccount: 'acct-ana' }),
+            JSON.stringify([org, 'ana', 'chatgpt', 'codex']),
+          )
+          await db.query(`UPDATE agent_account SET credential = $1 WHERE provider = 'chatgpt'`, [sealed])
+          jest.spyOn(accounts as unknown as { codexApi: () => string }, 'codexApi').mockReturnValue(providerUrl)
+          jest.spyOn(accounts, 'usesCodes').mockImplementation(() => codes)
+        })
+
+        it('names the ChatGPT account itself, whatever the Box sends', async () => {
+          const forged = { 'ChatGPT-Account-ID': 'acct-eve', 'x-codex-window-id': 'w' }
+          expect((await ask({ headers: forged })).status).toBe(200)
+          expect(received[0]).toMatchObject({
+            url: '/v1/responses',
+            headers: { authorization: 'Bearer old', 'chatgpt-account-id': 'acct-ana', 'x-codex-window-id': 'w' },
+          })
+          await ask({ method: 'GET', body: undefined }, bases[0], '/models')
+          expect(received[1]).toMatchObject({
+            url: '/v1/models?client_version=0.177.4',
+            headers: { 'chatgpt-account-id': 'acct-ana' },
+          })
+        })
+
+        it('passes a 403 on and keeps the account', async () => {
+          reply = (res) => res.writeHead(403, { 'content-type': 'text/html' }).end('Just a moment...')
+          expect((await ask()).status).toBe(403)
+          expect(refresh).not.toHaveBeenCalled()
+          expect(await status('chatgpt')).toBe('connected')
+        })
+
+        it('stops at the next request once codes are off, or the account is removed', async () => {
+          codes = false
+          const off = await ask()
+          expect(off.status).toBe(403)
+          expect(await off.text()).toContain('turned off')
+          codes = true
+          expect((await ask()).status).toBe(200)
+          received = []
+          await accounts.remove(ana, 'chatgpt')
+          expect((await ask()).status).toBe(401)
+          expect(received).toEqual([])
+        })
+      })
+
       it('stops when a second member joins, before the provider hears of it', async () => {
         expect((await ask()).status).toBe(200)
         received = []

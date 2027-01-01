@@ -2908,6 +2908,18 @@ To scroll a large results table, press Tab to focus it, then use the arrow keys.
 Where a personal sign-in is available inside the Box, the task is optional. Choose **Open** and sign in
 in the terminal. After a stop, the Box keeps your files but you need to sign in there again.
 
+### Connect a ChatGPT plan with a code
+
+When your organization has one member and [the operator allows it](../api/README.md#chatgpt-with-a-one-time-code), connect your plan once and use it in Codex chats in every Box:
+
+1. In **Agent accounts**, choose **Connect** next to **ChatGPT subscription** and copy the code.
+2. Choose **Open ChatGPT**, enter the code and approve. The dialog then shows **Connected.**
+
+- Never enter a code that someone sent you. It would connect your plan to their account.
+- If ChatGPT refuses the code, allow device codes in ChatGPT under **Settings → Security**. In a ChatGPT workspace, its owner may have to allow them.
+- A code works for 15 minutes. If it runs out, choose **Try again**.
+- **Remove** stops every agent that uses the plan at its next request.
+
 ### Use ChatGPT in the Codex CLI
 
 When your organization has one member and the operator enables the CLI, choose **Codex** → **ChatGPT in Codex CLI** → **Open**.
@@ -2973,8 +2985,8 @@ The page reads the hosted agent routes above and these. [Agent accounts](../api/
 
 | Route under `/v1/{organizationId}` | Use |
 | --- | --- |
-| `GET /agent-accounts` | Personal and shared accounts, available models by program, `fallback_ids_by_model` for each named key and permission to manage shared keys |
-| `POST /agent-accounts/{provider}/connect` | Saves the `key` it is given, or answers with a sign-in address |
+| `GET /agent-accounts` | Personal and shared accounts, the end of a one-time code sign-in or its `sign_in_error`, available models by program, `fallback_ids_by_model` for each named key and permission to manage shared keys |
+| `POST /agent-accounts/{provider}/connect` | Saves the `key` it is given, or answers with a sign-in address and, for a one-time code, the `code` |
 | `POST /agent-accounts/chatgpt/complete` | Finishes the sign-in when ChatGPT sends the person back to **Agent accounts** |
 | `POST /agent-accounts/{provider}/test`, `DELETE /agent-accounts/{provider}` | **Test** and **Remove** |
 | `POST /agent-keys`, `POST /agent-keys/{id}/test`, `DELETE /agent-keys/{id}` | Add, replace, test and remove a named key |

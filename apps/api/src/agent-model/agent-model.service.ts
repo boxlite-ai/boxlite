@@ -19,13 +19,14 @@ import { pipeline } from 'node:stream/promises'
 import { DataSource } from 'typeorm'
 import {
   AccountNotConnected,
+  AccountUnavailable,
   AgentAccountsService,
   type Credential,
   type Person,
-  PlanNotShared,
   type Provider,
 } from '../agent-accounts/agent-accounts.service'
 import { fill, type Format, FORMATS, keyProvider } from '../agent-accounts/key-providers'
+import { openAiRequest } from '../agent-accounts/openai.client'
 import { AgentKeysService, type NamedGrant } from '../agent-accounts/agent-keys.service'
 import { namedRequest } from './named-request'
 import { type ProviderRequest, sendToProvider } from '../agent-accounts/provider-request'
@@ -312,7 +313,7 @@ export class AgentModelService {
     } catch (error) {
       if (error instanceof AccountNotConnected) throw new UnauthorizedException(error.message)
       // Agents repeat a request after a 409.
-      if (error instanceof PlanNotShared) throw new ForbiddenException(error.message)
+      if (error instanceof AccountUnavailable) throw new ForbiddenException(error.message)
       throw error
     }
   }
@@ -328,7 +329,7 @@ function route(provider: Provider, path: RelayPath): Route {
   const unknown = () => new NotFoundException('This account does not serve this request.')
   if (!keyed) {
     if (path !== '/responses' && path !== '/models') throw unknown()
-    return ({ api, token }) => ({ url: api + path, headers: { authorization: `Bearer ${token}` }, guarded: false })
+    return ({ api, token, chatgptAccount }) => ({ ...openAiRequest(api, path, token, chatgptAccount), guarded: false })
   }
   const format = (Object.keys(FORMATS) as Format[]).find((format) => FORMATS[format] === path)
   const base = format && keyed.api[format]

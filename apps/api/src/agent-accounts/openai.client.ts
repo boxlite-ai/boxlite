@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0
 
 import { ConflictException, Injectable, ServiceUnavailableException } from '@nestjs/common'
-import { createRemoteJWKSet, jwtVerify } from 'jose'
+import { createRemoteJWKSet, decodeJwt, jwtVerify } from 'jose'
 import { createHash } from 'node:crypto'
 
 /** OpenAI refused the credential, or its replacement was lost. Asking again with it cannot help. */
@@ -17,11 +17,22 @@ export class CredentialRefused extends Error {
 }
 
 export type Tokens = { access: string; refresh: string; idToken?: string; expiresIn: number }
+export type Identity = { idToken: string; subject: string }
 export type SignInAttempt = { clientId: string; redirectUri: string; verifier: string; nonce: string }
+/** Who renews and ends a session. `codex` is a one-time code sign-in; without it, OpenAI's browser flow. */
+export type Client = { clientId: string; kind?: 'codex' }
+export type DeviceCode = { deviceId: string; code: string; intervalSeconds: number }
 
 export const OPENAI_API = 'https://api.openai.com/v1'
+/** Where the tokens of a one-time code sign-in work. */
+export const CODEX_API = 'https://chatgpt.com/backend-api/codex'
+/** Codex's own public client, the only one that OpenAI gives one-time codes. */
+export const CODEX_CLIENT: Client = { clientId: 'app_EMoamEEZ73f0CkXaXp7hrann', kind: 'codex' }
+/** The Codex in our Boxes, because the list of models depends on it. */
+export const CODEX_VERSION = '0.177.4'
 /** What a new installation sends before OpenAI has issued it a client ID. */
 export const FIRST_CLIENT_ID = 'dynamic_agent_client'
+const OAUTH = { browser: '/api/accounts/oauth', codex: '/oauth' }
 const PLAN_USE = 'chatgpt.tokens.use.direct'
 const SCOPE = `openid profile email offline_access resource.invoke ${PLAN_USE}`
 
@@ -33,9 +44,20 @@ const CHAT_MODEL = /^(gpt-[5-9]|o[3-9]|codex)/
 const OTHER_USE =
   /audio|realtime|transcribe|tts|image|search|embedding|moderation|instruct|chat-latest|-\d{4}-\d{2}-\d{2}$/
 
+// What Codex treats as the end of a session. Any other refusal, such as Cloudflare's 403, may pass.
+const SESSION_ENDED = ['invalid_grant', 'refresh_token_expired', 'refresh_token_reused', 'refresh_token_invalidated']
+
+/** One request to OpenAI. `chatgptAccount` is there for an account from a one-time code. */
+export const openAiRequest = (api: string, path: string, token: string, chatgptAccount?: string) => ({
+  url: api + path + (chatgptAccount && path === '/models' ? `?client_version=${CODEX_VERSION}` : ''),
+  headers: { authorization: `Bearer ${token}`, ...(chatgptAccount && { 'chatgpt-account-id': chatgptAccount }) },
+})
+
 /**
  * "Sign in with ChatGPT" and the two API routes agents need.
  * https://developers.openai.com/siwc/token-sharing-open-source/sign-in
+ * One-time codes follow Codex's own client instead:
+ * https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/login/src/device_code_auth.rs
  */
 @Injectable()
 export class OpenAiClient {
@@ -62,36 +84,87 @@ export class OpenAiClient {
   }
 
   /** Trades the code for tokens, and proves whose they are. */
-  async exchange(attempt: SignInAttempt, code: string): Promise<Tokens & { idToken: string; subject: string }> {
-    const tokens = await this.token({
+  async exchange(attempt: SignInAttempt, code: string): Promise<Tokens & Identity> {
+    const tokens = await this.token(attempt, {
       grant_type: 'authorization_code',
-      client_id: attempt.clientId,
       code,
       code_verifier: attempt.verifier,
       redirect_uri: attempt.redirectUri,
     })
+    const { payload, ...identity } = await this.identify(attempt.clientId, tokens)
+    if (payload.nonce !== attempt.nonce) throw new CredentialRefused('ID token from another sign-in', tokens.refresh)
+    return { ...tokens, ...identity }
+  }
+
+  /** A code that the person enters at {@link devicePage}. */
+  async deviceCode(): Promise<DeviceCode> {
+    const response = await this.device('usercode', { client_id: CODEX_CLIENT.clientId }).catch(() => undefined)
+    const body = response?.ok ? await response.json().catch(() => null) : null
+    const { device_auth_id: deviceId, user_code, usercode, interval } = body ?? {}
+    const code = user_code ?? usercode
+    if (typeof deviceId !== 'string' || typeof code !== 'string')
+      throw new ServiceUnavailableException('ChatGPT did not give a sign-in code. Try again.')
+    return { deviceId, code, intervalSeconds: Math.max(Number(interval) || 5, 1) }
+  }
+
+  get devicePage(): string {
+    return this.auth + '/codex/device'
+  }
+
+  /** What to exchange once the person has approved the code, and nothing before that. */
+  async deviceApproval({ deviceId, code }: DeviceCode): Promise<{ code: string; verifier: string } | undefined> {
+    const response = await this.device('token', { device_auth_id: deviceId, user_code: code }).catch(() => undefined)
+    // OpenAI answers 403 or 404 until then. Without a clear answer the next poll asks again.
+    if (!response || [403, 404, 429].includes(response.status) || response.status >= 500) return undefined
+    const body = response.ok ? await response.json().catch(() => null) : null
+    if (typeof body?.authorization_code !== 'string' || typeof body.code_verifier !== 'string')
+      throw new CredentialRefused(`code endpoint answered ${response.status}`)
+    return { code: body.authorization_code, verifier: body.code_verifier }
+  }
+
+  /** Like {@link exchange}, for an approved one-time code. This flow has no nonce. */
+  async exchangeDevice(approved: {
+    code: string
+    verifier: string
+  }): Promise<Tokens & Identity & { chatgptAccount: string }> {
+    const tokens = await this.token(CODEX_CLIENT, {
+      grant_type: 'authorization_code',
+      code: approved.code,
+      code_verifier: approved.verifier,
+      redirect_uri: this.auth + '/deviceauth/callback',
+    })
+    const { payload, ...identity } = await this.identify(CODEX_CLIENT.clientId, tokens)
+    const claims = payload['https://api.openai.com/auth'] as { chatgpt_account_id?: unknown } | undefined
+    const chatgptAccount = claims?.chatgpt_account_id
+    // It becomes a header.
+    if (typeof chatgptAccount !== 'string' || !/^[\w-]+$/.test(chatgptAccount))
+      throw new CredentialRefused('no ChatGPT account', tokens.refresh)
+    return { ...tokens, ...identity, chatgptAccount }
+  }
+
+  /** Proves that OpenAI made the ID token for this client. */
+  private async identify(clientId: string, tokens: Tokens) {
     if (!tokens.idToken) throw new CredentialRefused('no ID token', tokens.refresh)
     this.keys ??= createRemoteJWKSet(new URL(this.auth + '/.well-known/jwks.json'))
     const { payload } = await jwtVerify(tokens.idToken, this.keys, {
       issuer: this.auth,
-      audience: attempt.clientId,
+      audience: clientId,
       algorithms: ['RS256'],
       requiredClaims: ['sub', 'exp'],
     }).catch(() => {
       throw new CredentialRefused('ID token not valid', tokens.refresh)
     })
-    if (payload.nonce !== attempt.nonce) throw new CredentialRefused('ID token from another sign-in', tokens.refresh)
-    return { ...tokens, idToken: tokens.idToken, subject: payload.sub as string }
+    return { payload, idToken: tokens.idToken, subject: payload.sub as string }
   }
 
-  refresh(clientId: string, refreshToken: string): Promise<Tokens> {
-    return this.token({ grant_type: 'refresh_token', client_id: clientId, refresh_token: refreshToken })
+  refresh(client: Client, refreshToken: string): Promise<Tokens> {
+    return this.token(client, { grant_type: 'refresh_token', refresh_token: refreshToken })
   }
 
   /** Whether OpenAI confirmed that the session has ended. */
-  async revoke(clientId: string, refreshToken: string): Promise<boolean> {
+  async revoke({ clientId, kind }: Client, refreshToken: string): Promise<boolean> {
     try {
-      const { ok } = await this.post('/api/accounts/oauth/revoke', {
+      const { ok } = await this.post(OAUTH[kind ?? 'browser'] + '/revoke', {
         token: refreshToken,
         token_type_hint: 'refresh_token',
         client_id: clientId,
@@ -102,9 +175,10 @@ export class OpenAiClient {
     }
   }
 
-  async models(api: string, credential: string): Promise<string[]> {
-    const response = await fetch(api + '/models', {
-      headers: { authorization: `Bearer ${credential}` },
+  async models(api: string, credential: string, chatgptAccount?: string): Promise<string[]> {
+    const { url, headers } = openAiRequest(api, '/models', credential, chatgptAccount)
+    const response = await fetch(url, {
+      headers,
       redirect: 'error',
       signal: AbortSignal.timeout(15_000),
     }).catch(() => {
@@ -140,33 +214,66 @@ export class OpenAiClient {
     })
   }
 
-  private async token(form: Record<string, string>): Promise<Tokens> {
+  private device(step: 'usercode' | 'token', body: Record<string, string>): Promise<Response> {
+    return fetch(`${this.auth}/api/accounts/deviceauth/${step}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      redirect: 'error',
+      signal: AbortSignal.timeout(10_000),
+    })
+  }
+
+  private async token({ clientId, kind }: Client, grant: Record<string, string>): Promise<Tokens> {
+    const form = { ...grant, client_id: clientId, ...(!kind && { resource: OPENAI_API }) }
     const unreachable = () => new ServiceUnavailableException('Could not reach OpenAI. Try again.')
     let response: Response
     let body: Record<string, unknown> | null
     try {
-      response = await this.post('/api/accounts/oauth/token', { ...form, resource: OPENAI_API })
+      response = await this.post(OAUTH[kind ?? 'browser'] + '/token', form)
       body = await response.json().catch(() => null)
     } catch (error) {
       if (NOT_SENT.includes((error as { cause?: { code?: string } }).cause?.code ?? '')) throw unreachable()
+      // Like Codex, asks again with the same token. If it was used up, OpenAI says so then.
+      if (kind) throw unreachable()
       // OpenAI may have used up the token without us seeing the new one.
       throw new CredentialRefused('no answer')
     }
     // A code or a refresh token works once, so only these answers leave it usable.
     if (response.status === 429 || response.status >= 500 || body?.error === 'invalid_client') throw unreachable()
-    const { access_token, refresh_token, id_token, expires_in, scope } = body ?? {}
+    if (kind && !response.ok && response.status !== 401 && !SESSION_ENDED.includes(errorCode(body))) throw unreachable()
+    const { access_token, id_token, expires_in, scope } = body ?? {}
+    // Codex keeps the refresh token when a renewal brings no new one.
+    const refresh_token = body?.refresh_token ?? (kind && response.ok ? grant.refresh_token : undefined)
     if (!response.ok || typeof access_token !== 'string' || typeof refresh_token !== 'string')
       throw new CredentialRefused(
         `token endpoint answered ${response.status}`,
         typeof refresh_token === 'string' ? refresh_token : undefined,
       )
-    if (typeof scope === 'string' && !scope.split(' ').includes(PLAN_USE))
+    if (!kind && typeof scope === 'string' && !scope.split(' ').includes(PLAN_USE))
       throw new CredentialRefused('ChatGPT plan use was not allowed', refresh_token)
     return {
       access: access_token,
       refresh: refresh_token,
       ...(typeof id_token === 'string' && { idToken: id_token }),
-      expiresIn: Number(expires_in) || 3600,
+      expiresIn: (kind && secondsLeft(access_token)) || Number(expires_in) || 3600,
     }
+  }
+}
+
+/** OpenAI writes an error as `{error: "code"}`, `{error: {code}}` or `{code}`. */
+function errorCode(body: Record<string, unknown> | null): string {
+  const error = body?.error ?? body
+  const code = typeof error === 'object' ? (error as { code?: unknown } | null)?.code : error
+  return String(code).toLowerCase()
+}
+
+/** Only to know when to renew, so the signature does not matter. */
+function secondsLeft(accessToken: string): number | undefined {
+  try {
+    const { exp } = decodeJwt(accessToken)
+    return exp && Math.max(exp - Math.floor(Date.now() / 1000), 1)
+  } catch {
+    return undefined
   }
 }
