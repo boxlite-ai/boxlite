@@ -698,6 +698,25 @@ it.each([
   expect(keys[2]).not.toBe(keys[1])
 })
 
+it('stays on Agent accounts when an earlier start completes', async () => {
+  const start = Promise.withResolvers<void>()
+  server.use(
+    http.post(url('/agent-starts'), async () => {
+      await start.promise
+      return HttpResponse.json({ id: 'earlier-start' })
+    }),
+  )
+  await open(RoutePath.AGENTS)
+  await type('Task', 'Fix the tests')
+  await click('Start')
+  await until(() => expect(document.querySelector('textarea')?.readOnly).toBe(true))
+  await click('Agent accounts')
+  expect(where()).toBe(RoutePath.AGENT_ACCOUNTS)
+  start.resolve()
+  await until(() => expect(client.isMutating()).toBe(0))
+  expect(where()).toBe(RoutePath.AGENT_ACCOUNTS)
+})
+
 it('keeps the task when the server cannot start agents yet', async () => {
   const start = Promise.withResolvers<void>()
   server.use(

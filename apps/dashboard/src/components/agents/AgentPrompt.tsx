@@ -219,8 +219,6 @@ export function AgentPrompt() {
         ? api.open({ ...options, agent: 'codex', account: 'chatgpt', model: choices.model }, key)
         : api.open({ ...options, agent: choices.agent }, key)
     },
-    onSuccess: ({ id }, draft) =>
-      navigate(generatePath(RoutePath.AGENT_START, { startId: id }), { state: { draft } satisfies StartDraft }),
     onError: (error) => {
       if (!isUnanswered(error)) unanswered.current = undefined
       // The model may have been withdrawn since the list was read.
@@ -236,17 +234,24 @@ export function AgentPrompt() {
     account.status === 'unavailable' ||
     unlisted ||
     start.isPending
+  // A per-call callback belongs to this mounted prompt. Starting can finish on another page.
   const begin = () =>
-    start.mutate({
-      terminal,
-      task: task.trim(),
-      agent,
-      account: account.provider,
-      model,
-      repository: repository || undefined,
-      credential_id: account.id,
-      fallback_ids: fallback.length ? fallback : undefined,
-    })
+    start.mutate(
+      {
+        terminal,
+        task: task.trim(),
+        agent,
+        account: account.provider,
+        model,
+        repository: repository || undefined,
+        credential_id: account.id,
+        fallback_ids: fallback.length ? fallback : undefined,
+      },
+      {
+        onSuccess: ({ id }, draft) =>
+          navigate(generatePath(RoutePath.AGENT_START, { startId: id }), { state: { draft } satisfies StartDraft }),
+      },
+    )
   function submit() {
     if (blocked) return
     if (ready || inBox) begin()
