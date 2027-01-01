@@ -309,6 +309,32 @@ describe('Organization settings', () => {
     expect([...actions].map((button) => button.textContent)).toEqual(['Test', '', 'Save'])
   })
 
+  it.each([
+    [10_000, undefined],
+    [13_000, 13],
+  ] as const)('blocks a second webhook test for %i ms after a 429', async (delay, retryAfterSeconds) => {
+    webhook.getWebhookCallback.mockResolvedValue({ data: initial })
+    webhook.testWebhookCallback
+      .mockRejectedValueOnce(new BoxliteError('Limited', { statusCode: 429, retryAfterSeconds }))
+      .mockResolvedValueOnce({ data: { testId: 'retry', status: 'success', httpStatus: 204 } })
+    await openCallbacks()
+    await sendTest()
+    expect(testSpinner()).toBeNull()
+    expect(callbackButton('Show').disabled).toBe(false)
+    expect(callbackButton('Remove callback').disabled).toBe(false)
+    await advanceDelivery(delay - 1)
+    await clickCallback('Test')
+    expect(webhook.testWebhookCallback).toHaveBeenCalledOnce()
+    expect(callbackButton('Test').disabled).toBe(true)
+    expect(webhook.getWebhookCallbackTest).not.toHaveBeenCalled()
+    await advanceDelivery(1)
+    expect(callbackButton('Test').disabled).toBe(false)
+    expect(webhook.testWebhookCallback).toHaveBeenCalledOnce()
+    await clickCallback('Test')
+    expect(webhook.testWebhookCallback).toHaveBeenCalledTimes(2)
+    expect(document.body.textContent).toContain('Test delivered · HTTP 204')
+  })
+
   it('keeps the spinner beside Test from submission through pending checks and prevents duplicate sends', async () => {
     const sending = Promise.withResolvers<unknown>()
     webhook.getWebhookCallback.mockResolvedValue({ data: initial })

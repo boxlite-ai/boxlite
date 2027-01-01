@@ -10,10 +10,31 @@ empty `VITE_BASE_API_URL` uses the current origin's `/api` prefix.
 ## Loading and retrying the dashboard
 
 Use **Reload page** for script failures or **Try again** for missing or invalid sign-in settings.
+If another attempt fails, keyboard focus stays on **Try again** unless you moved it.
 Blocked storage limits theme changes to the current page.
 
 Dialogs return focus to the opener when available.
 Press Alt+T to expand notifications, then Tab to reach earlier actions.
+
+Repeated failures to load members share one notification per organization. A successful refresh clears it.
+
+| While a request is pending | What happens next |
+| --- | --- |
+| Edit Variables, New Environment, a registry credential or New Box | A successful save confirms the submitted values and leaves newer edits open. Submit those edits separately. |
+| Change a registry username while saving | Success clears the submitted password. A replacement password typed during the save stays in the form. |
+| Save again after connecting a registry | The host and prefix stay editable. **Save changes** updates the login just created. A different host or prefix uses **Connect**. |
+| Start typing a new secret while New Box runs | The secret draft stays open when the Box is created. The submitted Box only uses secrets selected at submission. |
+| Change filters or leave and return to a rate-limited list | Audit, Apps and CI Runners each honor their own server wait for the current organization. |
+
+Switching environments clears the Variables editor. Switching organizations clears the registry form.
+Reopening Variables shows which deployments are still saving, even if another save finished first.
+
+An edited plain variable can replace its own confirmed value. If the list shows a competing change, use **Edit** on that row.
+
+The default query policy skips automatic retries for HTTP 4xx errors. Regular polling is separate.
+When a 429 supplies a positive delay in seconds, the affected list also pauses polling, refreshes and manual retries until that deadline.
+
+**Webhooks → Test** uses the supplied delay or ten seconds after a 429. Send another test explicitly when the button becomes available.
 
 Leaving Quickstart or closing New Box stops the redirect while creation continues.
 Check Boxes before creating another Box.

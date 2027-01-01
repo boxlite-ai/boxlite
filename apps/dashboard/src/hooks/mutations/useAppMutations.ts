@@ -14,7 +14,13 @@ import type {
   CreatedApp,
   QueryResult,
 } from '@/lib/apps/types'
-import { type MutationFilters, useIsMutating, useMutation, useQueryClient } from '@tanstack/react-query'
+import {
+  type MutationFilters,
+  type MutationKey,
+  useIsMutating,
+  useMutation,
+  useQueryClient,
+} from '@tanstack/react-query'
 import { queryKeys } from '../queries/queryKeys'
 import { useAppEnv } from '../queries/useAppsQuery'
 
@@ -27,17 +33,18 @@ type AppAction =
   | { kind: 'createEnvironment'; appId: string; name: string; from: string | null; withData: boolean }
   | { kind: 'deleteEnvironment'; appId: string; name: string }
   | { kind: 'copyVariables'; appId: string; from: string }
-  | { kind: 'action'; appId: string; action: AppActionInput }
+  | { kind: 'action'; appId: string; action: AppActionInput; key: string }
 
 // Everything below Overview is scoped to the environment in ?env=; the app
 // itself (create, delete, its environments, its key) is not. Every change goes
 // to the control plane; the ones that change configuration start a deployment.
-export function useAppMutation() {
+export function useAppMutation(mutationKey?: MutationKey) {
   const { client: appsClient, organizationId, canWrite, canDelete } = useAppsScope()
   const queryClient = useQueryClient()
   const env = useAppEnv()
 
   return useMutation({
+    mutationKey,
     onMutate: (action) => {
       const allowed = action.kind === 'delete' ? canDelete : canWrite
       if (!allowed) throw new Error('You do not have permission to change this App')

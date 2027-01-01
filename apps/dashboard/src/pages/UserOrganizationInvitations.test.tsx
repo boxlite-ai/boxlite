@@ -43,7 +43,7 @@ const mocks = vi.hoisted(() => {
 vi.mock('@/hooks/useApi', () => ({ useApi: () => mocks.api }))
 vi.mock('react-oidc-context', () => ({ useAuth: () => mocks.auth }))
 vi.mock('posthog-js/react', () => ({ usePostHog: () => null }))
-vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
+vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn(), dismiss: vi.fn() } }))
 // The page chrome reads the banner context, which this test does not mount.
 vi.mock('@/components/PageLayout', () => ({
   PageLayout: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,

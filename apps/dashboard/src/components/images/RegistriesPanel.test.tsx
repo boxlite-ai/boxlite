@@ -5,6 +5,7 @@
  */
 
 import { BoxliteError } from '@/api/errors'
+import type { RegistryCredential } from '@boxlite-ai/api-client'
 import React, { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
@@ -21,6 +22,7 @@ function typeInto(el: HTMLInputElement, value: string) {
 const PASSWORD = 'ghp_not-a-real-token'
 
 const state = vi.hoisted(() => ({
+  organization: 'org-1',
   credentials: [] as unknown[],
   listError: null as unknown,
   byId: new Map<string, unknown>(),
@@ -61,13 +63,13 @@ vi.mock('@/hooks/mutations/useRegistryMutations', () => ({
 }))
 vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({
-    selectedOrganization: { id: 'org-1' },
+    selectedOrganization: { id: state.organization },
     organizationMembers: [{ userId: 'user-1', name: 'Chen Ming', email: 'chen@example.com' }],
     authenticatedUserHasPermission: (permission: string) => permission !== 'write:registries' || state.canWrite,
   }),
 }))
 
-const CREDENTIAL = {
+const CREDENTIAL: RegistryCredential = {
   id: 'credential-1',
   kind: 'basic',
   registryHost: 'ghcr.io',
@@ -90,6 +92,7 @@ async function renderPanel(entry = '/dashboard/images/registries') {
 }
 
 beforeEach(() => {
+  state.organization = 'org-1'
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
   Element.prototype.scrollIntoView = vi.fn()
   state.credentials = [CREDENTIAL]
@@ -206,6 +209,120 @@ describe('the credential list', () => {
     expect(host.textContent).toContain('not enabled in this environment')
     expect(button('Connect a registry')).toBeUndefined()
     expect(mocks.handleApiError).not.toHaveBeenCalled()
+  })
+})
+
+describe('edits while a registry request is in flight', () => {
+  it.each([
+    ['prefix', 'other/', 'acme', 'acme-sibling/'],
+    ['host', 'next.example.com', 'ghcr.io', 'ghcr.io.example.com'],
+  ])('allows typing past a matching %s in a retained Connect form', async (name, next, match, target) => {
+    state.credentials = []
+    const saved = Promise.withResolvers<RegistryCredential>()
+    mocks.create.mockReturnValueOnce(saved.promise)
+    await renderPanel()
+    open()
+    await fillAndSubmit({ prefix: 'acme/' })
+    const input = () => field(`registry-${name}`)
+    act(() => typeInto(input(), next))
+    await act(async () => saved.resolve(CREDENTIAL))
+    expect(input()?.value).toBe(next)
+    act(() => typeInto(input(), match))
+    expect(input().disabled).toBe(false)
+    act(() => typeInto(input(), target))
+    await fillAndSubmit({ password: 'replacement' })
+    expect(mocks.update).not.toHaveBeenCalled()
+    expect(mocks.create).toHaveBeenCalledTimes(2)
+    expect(mocks.create).toHaveBeenLastCalledWith({
+      organizationId: 'org-1',
+      credential: {
+        registryHost: name === 'host' ? target : 'ghcr.io',
+        repositoryPrefix: name === 'prefix' ? target : 'acme/',
+        username: 'acme-bot',
+        password: 'replacement',
+      },
+    })
+  })
+
+  it('isolates a registry draft when the organization changes', async () => {
+    await renderPanel()
+    open()
+    act(() => typeInto(field('registry-password'), PASSWORD))
+    state.organization = 'org-2'
+    await act(async () =>
+      root?.render(
+        <MemoryRouter>
+          <RegistriesPanel />
+        </MemoryRouter>,
+      ),
+    )
+    expect(document.getElementById('registry-password')).toBeNull()
+    open()
+    expect(field('registry-password').value).toBe('')
+  })
+
+  it.each([
+    ['create', 'host', 'next.example.com'],
+    ['create', 'prefix', 'other/'],
+    ['create', 'username', 'next-bot'],
+    ['create', 'password', 'replacement'],
+    ['update', 'username', 'next-bot'],
+    ['update', 'password', 'replacement'],
+  ] as const)('retains a %s draft after changing only the %s', async (operation, changed, next) => {
+    const saved = Promise.withResolvers<RegistryCredential>()
+    const creating = operation === 'create'
+    const confirmed = {
+      ...CREDENTIAL,
+      username: 'first-bot',
+      ...(creating ? { id: 'created', repositoryPrefix: '' } : {}),
+    }
+    mocks[operation].mockReturnValueOnce(saved.promise)
+    await renderPanel()
+    if (creating) open()
+    else act(() => button('Update')?.click())
+    await fillAndSubmit({ username: 'first-bot' })
+    act(() => typeInto(field(`registry-${changed}`), next))
+    expect(button(creating ? 'Connect' : 'Save changes')?.disabled).toBe(true)
+    await act(async () => field('registry-password').form?.requestSubmit())
+    state.credentials = creating ? [CREDENTIAL, confirmed] : [confirmed]
+    await act(async () => saved.resolve(confirmed))
+
+    const login = { username: 'first-bot', password: PASSWORD }
+    expect(mocks[operation]).toHaveBeenCalledExactlyOnceWith({
+      organizationId: 'org-1',
+      ...(creating
+        ? { credential: { ...login, registryHost: 'ghcr.io', repositoryPrefix: '' } }
+        : { id: CREDENTIAL.id, credential: login }),
+    })
+    expect(mocks.toastSuccess).toHaveBeenCalledExactlyOnceWith(
+      creating ? 'Connected' : 'Credential updated',
+      expect.anything(),
+    )
+    expect(creating ? mocks.reset : mocks.resetUpdate).toHaveBeenCalled()
+    expect(document.getElementById(`registry-${changed}`)).not.toBeNull()
+    expect(field(`registry-${changed}`).value).toBe(next)
+    expect(field('registry-password').value).toBe(changed === 'password' ? next : '')
+    if (changed !== 'password') act(() => typeInto(field('registry-password'), 'replacement'))
+    expect(creating ? mocks.update : mocks.create).not.toHaveBeenCalled()
+    mocks.create.mockClear()
+    mocks.update.mockClear()
+    const newScope = changed === 'host' || changed === 'prefix'
+    const submit = button('Save changes') ?? button('Connect')
+    expect(submit?.textContent).toBe(newScope ? 'Connect' : 'Save changes')
+    expect(submit?.disabled).toBe(false)
+    await act(async () => submit?.click())
+    const credential = { username: changed === 'username' ? next : 'first-bot', password: 'replacement' }
+    expect(newScope ? mocks.update : mocks.create).not.toHaveBeenCalled()
+    if (newScope) {
+      const registryHost = changed === 'host' ? next : 'ghcr.io'
+      const repositoryPrefix = changed === 'prefix' ? next : ''
+      expect(mocks.create).toHaveBeenCalledExactlyOnceWith({
+        organizationId: 'org-1',
+        credential: { ...credential, registryHost, repositoryPrefix },
+      })
+    } else {
+      expect(mocks.update).toHaveBeenCalledExactlyOnceWith({ id: confirmed.id, organizationId: 'org-1', credential })
+    }
   })
 })
 

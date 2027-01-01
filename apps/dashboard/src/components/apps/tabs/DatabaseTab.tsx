@@ -605,7 +605,7 @@ function Backups({ app, db, refresh }: { app: AppDetail; db: AppDatabaseDetail; 
       actions={
         <ToolButton
           requiresWrite
-          loading={pending === 'createBackup'}
+          loading={pending.includes('createBackup')}
           onClick={() => void run({ type: 'createBackup' }, `Backed up ${app.environment}'s database`)}
         >
           Back up now

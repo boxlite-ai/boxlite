@@ -53,22 +53,38 @@ export function ConfigProvider(props: Props) {
 function LoadConfig(props: Props) {
   const {
     data: config,
-    isError,
-    isFetching,
+    errorUpdateCount,
+    fetchStatus,
     refetch,
   } = useQuery({
     ...configQuery,
     placeholderData: undefined,
   })
-  if (!config && isError) {
+  // A retry resets the query to pending. Keep its focused button mounted until settings arrive.
+  if (!config && errorUpdateCount > 0) {
+    const retrying = fetchStatus !== 'idle'
     return (
       <AccountEntryLayout
         size="compact"
         title="Dashboard couldn’t load"
-        descriptionRole="alert"
-        description="Sign-in settings are unavailable. Check your connection and try again."
+        descriptionRole={retrying ? 'status' : 'alert'}
+        description={
+          fetchStatus === 'paused'
+            ? 'Waiting for a network connection.'
+            : retrying
+              ? 'Loading sign-in settings…'
+              : 'Sign-in settings are unavailable. Check your connection and try again.'
+        }
       >
-        <AsciiButton variant="primary" disabled={isFetching} onClick={() => void refetch()}>
+        <AsciiButton
+          variant="primary"
+          aria-disabled={retrying}
+          aria-busy={retrying}
+          className="aria-disabled:cursor-wait"
+          onClick={() => {
+            if (!retrying) void refetch()
+          }}
+        >
           Try again
         </AsciiButton>
       </AccountEntryLayout>

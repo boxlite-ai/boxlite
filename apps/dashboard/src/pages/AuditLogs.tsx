@@ -217,15 +217,17 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
     isRefetching,
     isPlaceholderData,
     error,
+    waiting,
     refetch,
   } = useAuditLogsQuery(queryParams)
+  const failed = !!error || waiting
 
   const refreshedSignal = useRef(refreshSignal)
   useEffect(() => {
     if (refreshedSignal.current === refreshSignal) return
     refreshedSignal.current = refreshSignal
-    void refetch()
-  }, [refreshSignal, refetch])
+    if (!waiting) void refetch()
+  }, [refreshSignal, refetch, waiting])
 
   const handlePaginationChange = useCallback(
     ({ pageIndex, pageSize }: { pageIndex: number; pageSize: number }) => {
@@ -274,10 +276,10 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
   )
 
   useEffect(() => {
-    if (!error && !isLoading && !isPlaceholderData && data.items.length === 0 && pagination.pageIndex > 0) {
+    if (!failed && !isLoading && !isPlaceholderData && data.items.length === 0 && pagination.pageIndex > 0) {
       goPreviousPage()
     }
-  }, [error, isLoading, isPlaceholderData, data.items.length, pagination.pageIndex, goPreviousPage])
+  }, [failed, isLoading, isPlaceholderData, data.items.length, pagination.pageIndex, goPreviousPage])
 
   const handleDateRangeChange = useCallback(
     (range: DateRange) => {
@@ -386,7 +388,7 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
             onClick={() => void refetch()}
             title="Refresh"
             aria-label="Refresh"
-            disabled={isLoading || isRefetching}
+            disabled={isLoading || isRefetching || waiting}
             aria-busy={isRefetching}
           >
             <RefreshCw className={isRefetching ? 'size-4 animate-spin' : 'size-4'} />
@@ -394,24 +396,25 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
         )}
       </div>
 
-      {error && data.items.length > 0 && (
+      {failed && data.items.length > 0 && (
         <ResourceErrorNotice
           title="Could not refresh audit events"
           onRetry={() => void refetch()}
           retrying={isRefetching}
+          waiting={waiting}
         />
       )}
-      {emptyBox || (error && !data.items.length) ? (
+      {emptyBox || (failed && !data.items.length) ? (
         <div className="rounded-surface border bg-card">
-          {error ? (
+          {failed ? (
             <ResourceEmptyState role="alert" title="Could not load audit events" icon={<AlertCircle />}>
               {pagination.pageIndex > 0 && (
                 <Button variant="outline" size="sm" onClick={goPreviousPage}>
                   Previous
                 </Button>
               )}
-              <Button variant="outline" size="sm" disabled={isRefetching} onClick={() => void refetch()}>
-                {isRefetching ? 'Retrying…' : 'Retry'}
+              <Button variant="outline" size="sm" disabled={isRefetching || waiting} onClick={() => void refetch()}>
+                {waiting ? 'Retry later' : isRefetching ? 'Retrying…' : 'Retry'}
               </Button>
             </ResourceEmptyState>
           ) : (
