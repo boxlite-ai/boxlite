@@ -7,6 +7,7 @@
 import { act, type ReactNode } from 'react'
 import { screen } from '@testing-library/dom'
 import { focusManager, keepPreviousData, QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { BoxliteError } from '@/api/errors'
 import { queryKeys } from '@/hooks/queries/queryKeys'
 import { SelectedOrganizationProvider } from '@/providers/SelectedOrganizationProvider'
 import { createRoot, type Root } from 'react-dom/client'
@@ -23,8 +24,8 @@ const state = vi.hoisted(() => ({
   // The catalog behind the image suggestions. Empty by default: the dialog has
   // to work before an organization has pulled anything, which is the state
   // every new organization is in.
-  catalogImages: [] as { name: string; curated: boolean; aliases: string[] }[],
-  lookupFailed: false,
+  catalogImages: [] as { name: string; curated: boolean; aliases: string[] }[] | undefined,
+  lookupError: null as Error | null,
   retryImages: vi.fn(),
   retryVolumes: vi.fn(),
 }))
@@ -63,13 +64,13 @@ vi.mock('@/hooks/useSelectedOrganization', () => ({
 }))
 vi.mock('@/hooks/queries/useVolumesQuery', () => ({
   useVolumesQuery: () =>
-    state.lookupFailed
-      ? { error: new Error('offline'), refetch: state.retryVolumes }
+    state.lookupError
+      ? { error: state.lookupError, refetch: state.retryVolumes }
       : { data: [{ id: 'vol-1', name: 'subtitle-models', state: 'ready' }] },
 }))
 vi.mock('@/hooks/queries/useImagesQuery', () => ({
   useImagesQuery: () =>
-    state.lookupFailed ? { error: new Error('offline'), refetch: state.retryImages } : { data: state.catalogImages },
+    state.lookupError ? { error: state.lookupError, refetch: state.retryImages } : { data: state.catalogImages },
 }))
 vi.mock('@/hooks/useConfig', () => ({ useConfig: () => state.config }))
 vi.mock('@/hooks/queries/usePlansQuery', () => ({ usePlansQuery: () => ({}) }))
@@ -148,7 +149,9 @@ describe('CreateBoxDialog per-org resource cap', () => {
     state.config = { billingApiUrl: 'http://billing.test' }
     state.pricesQuery = { data: LIVE_PRICES, isLoading: false }
     state.catalogImages = []
-    state.lookupFailed = false
+    state.lookupError = null
+    state.retryImages.mockClear()
+    state.retryVolumes.mockClear()
     mutationMocks.navigate.mockReset()
     mutationMocks.refreshOrganizations.mockReset().mockResolvedValue(undefined)
     organizationsApi.getOrganization.mockReset().mockImplementation(async () => ({ data: state.org }))
@@ -599,6 +602,23 @@ describe('CreateBoxDialog per-org resource cap', () => {
     expect(toBoxApiCreateRequest(mutationMocks.createBox.mock.calls[0][0]).disk_size_gb).toBe(9)
   })
 
+  it('releases Create Box when the selected organization changes during creation', async () => {
+    const previous = Promise.withResolvers<{ id: string }>()
+    mutationMocks.createBox.mockReturnValueOnce(previous.promise)
+    await rerenderOpen()
+    await submit()
+    expect(button('Creating…').disabled).toBe(true)
+
+    state.org = makeOrg({ id: 'org-other' })
+    await rerenderOpen()
+    await act(async () => previous.resolve({ id: 'previous-box' }))
+    expect(screen.queryByRole('button', { name: 'Creating…' })).toBeNull()
+    expect(mutationMocks.navigate).not.toHaveBeenCalled()
+    await submit()
+    expect(mutationMocks.createBox).toHaveBeenCalledTimes(2)
+    expect(mutationMocks.navigate).toHaveBeenCalledExactlyOnceWith('/dashboard/boxes/created-box')
+  })
+
   it('keeps a reopened Box draft when the first creation finishes', async () => {
     const request = Promise.withResolvers<{ id: string }>()
     mutationMocks.createBox.mockReturnValueOnce(request.promise)
@@ -616,14 +636,21 @@ describe('CreateBoxDialog per-org resource cap', () => {
     expect(nameInput()?.value).toBe('new-draft')
   })
 
-  it.each(['images', 'volumes'])('offers retry instead of empty %s after a failed lookup', async (resource) => {
-    state.lookupFailed = true
+  it.each([
+    ['images', new Error('offline'), 'Could not load images'],
+    ['volumes', new Error('offline'), 'Could not load volumes'],
+    ['images', new BoxliteError('forbidden', { statusCode: 403 }), 'No permission to list images'],
+    ['volumes', new BoxliteError('forbidden', { statusCode: 403 }), 'No permission to list volumes'],
+  ] as const)('offers retry for %s after %s', async (resource, error, message) => {
+    state.lookupError = error
     await rerenderOpen()
     if (resource === 'volumes') await act(async () => button('+ Mount a volume').click())
     await openDropdown(resource === 'images' ? 'Browse images' : 'Select a volume')
+    expect(screen.getByRole('menuitem', { name: message }).getAttribute('aria-disabled')).toBe('true')
     expect(document.body.textContent).not.toContain(`No ${resource} yet`)
     await selectMenuItem(`Retry ${resource}`)
     expect(resource === 'images' ? state.retryImages : state.retryVolumes).toHaveBeenCalledOnce()
+    expect(resource === 'images' ? state.retryVolumes : state.retryImages).not.toHaveBeenCalled()
   })
 
   describe('subscribed Cloud resource limits', () => {
@@ -891,6 +918,14 @@ describe('CreateBoxDialog per-org resource cap', () => {
     function menuItems() {
       return [...document.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent)
     }
+
+    it('shows a loading notice while the image catalog is pending', async () => {
+      state.catalogImages = undefined
+      await rerenderOpen()
+      await openDropdown('Browse images')
+      expect(menuItems()).toEqual(['Loading images…'])
+      expect(screen.getByRole('menuitem', { name: 'Loading images…' }).getAttribute('aria-disabled')).toBe('true')
+    })
 
     // The whole reason the field is free text: the catalog only ever contains
     // images something already booted from, so the first box on a new image

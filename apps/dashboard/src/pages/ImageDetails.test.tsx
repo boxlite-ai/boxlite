@@ -234,7 +234,8 @@ describe('an organization image', () => {
 
   // Every box not destroyed blocks removal, stopped ones included, so they
   // are listed where the reader can open them.
-  it('lists the boxes that still reference it', async () => {
+  it.each([false, true])('lists referencing Boxes and labels the count (truncated: %s)', async (truncated) => {
+    state.references = { truncated }
     state.byImage = new Map([
       [
         'quay.io/acme/app',
@@ -246,6 +247,8 @@ describe('an organization image', () => {
     ])
     await renderPage()
 
+    const heading = [...document.querySelectorAll('h2')].find((h) => h.textContent === 'Boxes referencing this image')
+    expect(heading?.nextElementSibling?.textContent).toBe(truncated ? '2+' : '2')
     const links = [...document.querySelectorAll('a')].map((a) => [a.textContent, a.getAttribute('href')])
     expect(links).toContainEqual(['agile-otter', '/dashboard/boxes/b1'])
     expect(links).toContainEqual(['quiet-heron', '/dashboard/boxes/b2'])
@@ -404,6 +407,19 @@ describe('reading the image', () => {
 
     expect(document.querySelector('[role="status"]')?.textContent).toBe('Loading image…')
     expect(button('Images')).toBeDefined()
+  })
+
+  it('retains the cached image and retries only the failed image refresh', async () => {
+    state.error = new BoxliteError('refresh failed')
+    await renderPage()
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain(
+      'Could not refresh image. Showing previously loaded data.',
+    )
+    expect(text()).toContain(ORG_IMAGE.name)
+    expect(text()).toContain('2 pinned')
+    await act(async () => button('Retry')?.click())
+    expect(mocks.retryImage).toHaveBeenCalledOnce()
+    expect(mocks.retryBoxes).not.toHaveBeenCalled()
   })
 
   it('offers retry for a failed image read without rendering the record', async () => {

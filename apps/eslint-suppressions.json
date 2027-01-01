@@ -1126,9 +1126,6 @@
     }
   },
   "dashboard/src/components/apps/tabs/DatabaseTab.tsx": {
-    "react-hooks/exhaustive-deps": {
-      "count": 1
-    },
     "react/jsx-no-useless-fragment": {
       "count": 1
     }

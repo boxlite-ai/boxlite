@@ -573,9 +573,11 @@ export const CreateBoxDialog = ({
   const setOpen = onOpenChange ?? setInternalOpen
 
   const { selectedOrganization } = useSelectedOrganization()
+  const [submitting, setSubmitting] = useState(false)
   const beginCreation = useLatestRequest()
   useLayoutEffect(() => {
     beginCreation()
+    setSubmitting(false)
   }, [beginCreation, open, selectedOrganization?.id])
   const {
     data: confirmedLimits,
@@ -667,7 +669,6 @@ export const CreateBoxDialog = ({
     if (open && sizePreset === 'custom') focusCustomResources()
   }, [open, sizePreset])
 
-  const [submitting, setSubmitting] = useState(false)
   const [capped, setCapped] = useState({ cpu: false, memory: false, disk: false })
 
   // Clear a field's "hit the cap" hint once its value is back under the max.
@@ -698,7 +699,6 @@ export const CreateBoxDialog = ({
     setCpuValid(true)
     setMemoryValid(true)
     setDiskValid(true)
-    setSubmitting(false)
     setCapped({ cpu: false, memory: false, disk: false })
   }, [open, initialCpu, initialMemory, initialDisk, prefillVolume, prefillImage])
 

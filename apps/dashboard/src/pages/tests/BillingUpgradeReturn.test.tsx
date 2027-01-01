@@ -351,9 +351,9 @@ function trialPlan() {
   }
 }
 
-async function changeTrial(url: string) {
+async function changeTrial(url: string, plan = trialPlan()) {
   api.listPlans.mockResolvedValue([pro, team])
-  api.getOrganizationPlan.mockResolvedValue(trialPlan())
+  api.getOrganizationPlan.mockResolvedValue(plan)
   api.downgradePlan.mockResolvedValueOnce(url)
   await visit(`${RoutePath.BILLING_PLAN}/pro`)
   await eventually(() => expect(button('Confirm downgrade')?.disabled).toBe(false))
@@ -377,6 +377,32 @@ it('waits for eligibility before making the first purchase available', async () 
   expect(button('Subscribe')?.disabled).not.toBe(false)
   await act(async () => response.resolve([]))
   await eventually(() => expect(button('Subscribe')?.disabled).toBe(false))
+})
+
+it('billing recovery retries eligibility before allowing a first purchase', async () => {
+  api.getPlanTrialEligibility.mockRejectedValueOnce(new Error('Offline'))
+  await visit(`${RoutePath.BILLING_PLAN}/pro`)
+  await eventually(() => expect(host.textContent).toContain('Could not check trial eligibility'))
+  expect(button('Subscribe')).toBeUndefined()
+  await act(async () => clickButton('Retry'))
+  await eventually(() => expect(button('Subscribe')?.disabled).toBe(false))
+  expect(api.upgradePlan).not.toHaveBeenCalled()
+})
+
+it('billing recovery waits for membership before showing purchase controls', async () => {
+  viewer.status = 'loading'
+  await visit(`${RoutePath.BILLING_PLAN}/pro`)
+  expect(host.textContent).toContain('Loading plan details')
+  expect(button('Subscribe')).toBeUndefined()
+})
+
+it('billing recovery blocks a downgrade while a trial payment is pending', async () => {
+  const plan = trialPlan()
+  api.listPlans.mockResolvedValue([pro, team])
+  api.getOrganizationPlan.mockResolvedValue({ ...plan, trial: { ...plan.trial, conversionState: 'pending' } })
+  await visit(`${RoutePath.BILLING_PLAN}/pro`)
+  await eventually(() => expect(host.textContent).toContain('Check the trial payment in Billing'))
+  expect(button('Confirm downgrade')).toBeUndefined()
 })
 
 it('offers role retry instead of leaving a plan change loading forever', async () => {
@@ -419,13 +445,40 @@ it('resumes a verified trial downgrade once and follows issuer authentication wi
 })
 
 it('rejects a setup return when the source trial has converted', async () => {
-  await changeTrial(setupUrl)
+  const plan = trialPlan()
+  await changeTrial(setupUrl, plan)
   connectCard()
-  api.getOrganizationPlan.mockResolvedValue({ ...trialPlan(), trial: undefined })
+  api.getOrganizationPlan.mockResolvedValue({ ...plan, trial: undefined })
   await returnToBilling()
   expect(api.downgradePlan).toHaveBeenCalledOnce()
   expect(api.upgradePlan).not.toHaveBeenCalled()
 })
+
+it('billing recovery skips a first subscription when another plan starts during setup', async () => {
+  await confirmPlan()
+  connectCard()
+  api.getOrganizationPlan.mockResolvedValue(trialPlan())
+  await returnToBilling()
+  expect(api.upgradePlan).toHaveBeenCalledOnce()
+})
+
+it.each([true, false])(
+  'billing recovery checks whether a trial started during a paid upgrade (%s)',
+  async (started) => {
+    const plan = { ...trialPlan(), planId: pro.id, planName: pro.name }
+    api.listPlans.mockResolvedValue([pro, team])
+    api.getOrganizationPlan.mockResolvedValue({ ...plan, trial: undefined })
+    await visit(`${RoutePath.BILLING_PLAN}/team`)
+    await eventually(() => expect(button('Confirm upgrade')?.disabled).toBe(false))
+    await act(async () => clickButton('Confirm upgrade'))
+    await eventually(() => expect(location.href).toBe(setupUrl))
+    connectCard()
+    if (started) api.getOrganizationPlan.mockResolvedValue(plan)
+    await returnToBilling()
+    expect(api.upgradePlan).toHaveBeenCalledTimes(started ? 1 : 2)
+    expect(api.upgradePlan).toHaveBeenLastCalledWith('org-1', 'team')
+  },
+)
 
 it('keeps an issuer challenge unconfirmed until the matching paid plan is active', async () => {
   connectCard()
@@ -489,6 +542,59 @@ it('persists uncertainty when the resumed write loses its response', async () =>
   expect(api.upgradePlan).toHaveBeenCalledTimes(2)
 })
 
+it('billing recovery confirms an immediate payment and returns to Billing', async () => {
+  connectCard()
+  api.upgradePlan.mockReset().mockResolvedValue(undefined)
+  await visit(`${RoutePath.BILLING_PLAN}/pro`)
+  await eventually(() => expect(button('Subscribe')?.disabled).toBe(false))
+  await act(async () => clickButton('Subscribe'))
+  await eventually(() => expect(host.querySelector('h1')?.textContent).toBe('Billing'))
+  expect(api.upgradePlan).toHaveBeenCalledExactlyOnceWith('org-1', 'pro')
+  expect(toast.success).toHaveBeenCalledWith('Plan changed successfully')
+})
+
+it('billing recovery reports the effective date of a scheduled downgrade', async () => {
+  api.listPlans.mockResolvedValue([team, pro])
+  api.getOrganizationPlan.mockResolvedValue({ ...trialPlan(), cycleTo: new Date(2030, 5, 1), trial: undefined })
+  api.downgradePlan.mockResolvedValue(undefined)
+  await visit(`${RoutePath.BILLING_PLAN}/pro`)
+  await eventually(() => expect(button('Confirm downgrade')?.disabled).toBe(false))
+  await act(async () => clickButton('Confirm downgrade'))
+  await eventually(() => expect(host.querySelector('h1')?.textContent).toBe('Billing'))
+  expect(api.downgradePlan).toHaveBeenCalledExactlyOnceWith('org-1', 'pro')
+  expect(toast.success).toHaveBeenCalledWith('Pro starts Jun 1, 2030')
+})
+
+it('billing recovery cancels confirmation when the owner leaves during the final plan check', async () => {
+  const check = Promise.withResolvers<null>()
+  await visit(`${RoutePath.BILLING_PLAN}/pro`)
+  await eventually(() => expect(button('Subscribe')?.disabled).toBe(false))
+  api.getOrganizationPlan.mockClear().mockReturnValueOnce(check.promise)
+  await act(async () => clickButton('Subscribe'))
+  expect(api.getOrganizationPlan).toHaveBeenCalledOnce()
+  await act(async () => getByRole(host, 'button', { name: 'Back to Billing' }).click())
+  await act(async () => check.resolve(null))
+  await eventually(() => expect(client.isFetching()).toBe(0))
+  expect(host.querySelector('h1')?.textContent).toBe('Billing')
+  expect(api.upgradePlan).not.toHaveBeenCalled()
+})
+
+it('billing recovery ignores a late checkout redirect after Back to Billing', async () => {
+  const checkout = Promise.withResolvers<string>()
+  api.upgradePlan.mockReset().mockReturnValue(checkout.promise)
+  await visit(`${RoutePath.BILLING_PLAN}/pro`)
+  await eventually(() => expect(button('Subscribe')?.disabled).toBe(false))
+  await act(async () => clickButton('Subscribe'))
+  await eventually(() => expect(api.upgradePlan).toHaveBeenCalledOnce())
+  await act(async () => getByRole(host, 'button', { name: 'Back to Billing' }).click())
+  await act(async () => checkout.resolve(setupUrl))
+  await eventually(() => expect(client.isMutating()).toBe(0))
+  expect(location.origin).toBe('https://console.example.test')
+  connectCard()
+  await returnToBilling()
+  expect(api.upgradePlan).toHaveBeenCalledOnce()
+})
+
 it('plan write recovery keeps a pending deferred downgrade locked across route remounts', async () => {
   const path = `${RoutePath.BILLING_PLAN}/pro`
   api.listPlans.mockResolvedValue([team, pro])
@@ -505,8 +611,11 @@ it('plan write recovery keeps a pending deferred downgrade locked across route r
   expect(button('Confirm downgrade')?.disabled).toBe(true)
 })
 
-it('billing recovery waits for the outstanding purchase before accepting history review', async () => {
+it('billing recovery waits for an invoice read started after the outstanding purchase settles', async () => {
   connectCard()
+  const initial = Promise.withResolvers<{ items: never[] }>()
+  const current = Promise.withResolvers<{ items: never[] }>()
+  api.listInvoices.mockReturnValueOnce(initial.promise).mockReturnValue(current.promise)
   let reject!: (error: Error) => void
   api.upgradePlan.mockReset().mockReturnValue(new Promise((_, fail) => (reject = fail)))
   await visit(`${RoutePath.BILLING_PLAN}/pro`)
@@ -517,8 +626,14 @@ it('billing recovery waits for the outstanding purchase before accepting history
   await eventually(() => expect(host.textContent).toContain('Payment'))
   await act(async () => clickButton('Review billing history'))
   await eventually(() => expect(host.textContent).toContain('Add funds'))
+  expect(api.listInvoices).toHaveBeenCalledOnce()
   expect(button('I reviewed billing history')?.disabled).not.toBe(false)
   await act(async () => reject(new BoxliteError('Connection interrupted')))
+  await eventually(() => expect(button('I reviewed billing history')?.disabled).toBe(true))
+  await act(async () => initial.resolve({ items: [] }))
+  await eventually(() => expect(api.listInvoices.mock.calls.length).toBeGreaterThan(1))
+  expect(button('I reviewed billing history')?.disabled).toBe(true)
+  await act(async () => current.resolve({ items: [] }))
   await eventually(() => expect(button('I reviewed billing history')?.disabled).toBe(false))
 })
 

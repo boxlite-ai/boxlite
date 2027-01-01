@@ -143,9 +143,11 @@ export default function CustomDomains({
     setSelected(result.id)
     setPreparing(needsDnsPreparation(result) ? { id: result.id, organizationId } : null)
   }
-  const onWriteError = (error: Error) => {
+  const onWriteError = async (error: Error) => {
     setPreparing(null)
     if (error instanceof UnconfirmedDomainUpdate) {
+      // Returning to this tab can start a list read before the write settles.
+      await client.cancelQueries({ queryKey: key })
       client.setQueryData<DomainSnapshot>(key, (current) => current && { ...current, needsCheck: true })
     }
   }
@@ -205,8 +207,9 @@ export default function CustomDomains({
   const checkStatus = async () => {
     const result = await query.refetch()
     if (!result.isSuccess) return
+    const submittedHostname = hostname.trim().toLowerCase().replace(/\.$/, '')
     const current = result.data.domains.find((item) =>
-      selected ? item.id === selected : item.phase !== 'superseded' && item.hostname === hostname.trim().toLowerCase(),
+      selected ? item.id === selected : item.phase !== 'superseded' && item.hostname === submittedHostname,
     )
     create.reset()
     action.reset()

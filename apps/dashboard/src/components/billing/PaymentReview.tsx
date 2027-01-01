@@ -7,22 +7,36 @@ import {
   useOwnerPlanQuery,
   useOwnerWalletQuery,
 } from '@/hooks/queries/billingQueries'
+import { queryKeys } from '@/hooks/queries/queryKeys'
 import { clearPaymentWarning, readPaymentWarning, type PaymentWarning } from '@/lib/plan-payment'
+import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
 
-function HistoryAcknowledgement({ onReview }: { onReview: () => void }) {
+function HistoryAcknowledgement({ organizationId, onReview }: { organizationId: string; onReview: () => void }) {
+  const client = useQueryClient()
   const invoices = useOwnerInvoicesQuery(1, DEFAULT_PAGE_SIZE)
   const { refetch } = invoices
+  const [checked, setChecked] = useState(false)
   useEffect(() => {
-    void refetch()
-  }, [refetch])
+    let active = true
+    async function refreshHistory() {
+      // With no cached invoices, refetch alone can join a read started before the payment settled.
+      const queryKey = queryKeys.billing.invoices(organizationId, 'all', 1, DEFAULT_PAGE_SIZE)
+      await client.cancelQueries({ queryKey, exact: true })
+      if (!active) return
+      await refetch()
+      if (active) setChecked(true)
+    }
+    void refreshHistory()
+    return () => {
+      active = false
+    }
+  }, [client, organizationId, refetch])
   return (
     <Button
       size="sm"
       variant="outline"
-      disabled={
-        !invoices.isFetchedAfterMount || !invoices.isSuccess || invoices.isPlaceholderData || invoices.isFetching
-      }
+      disabled={!checked || !invoices.isSuccess || invoices.isPlaceholderData || invoices.isFetching}
       onClick={onReview}
     >
       I reviewed billing history
@@ -79,7 +93,10 @@ export function PaymentReview({
             : 'Check the payment status in Billing history before changing plans.'}
       </div>
       {showHistory && !pending && wallet.isSuccess && !wallet.isPlaceholderData ? (
-        <HistoryAcknowledgement onReview={() => setCleared(clearPaymentWarning(warning))} />
+        <HistoryAcknowledgement
+          organizationId={organizationId}
+          onReview={() => setCleared(clearPaymentWarning(warning))}
+        />
       ) : (
         <Button size="sm" variant="outline" disabled={showHistory} onClick={onHistory}>
           Review billing history

@@ -4,6 +4,7 @@
 import { fireEvent, within, screen } from '@testing-library/dom'
 import { AgentHandoffPanel } from '@/components/apps/AgentHandoffPanel'
 import { OrganizationScope } from '@/components/apps/OrganizationScope'
+import { VolumeFilesSheet } from '@/components/apps/VolumeFiles'
 import { DatabaseTab } from '@/components/apps/tabs/DatabaseTab'
 import { DomainsTab } from '@/components/apps/tabs/DomainsTab'
 import type { AppDetail } from './types'
@@ -276,12 +277,52 @@ describe('cloud App organization isolation', () => {
     expect(requests).toHaveLength(0)
   })
 
-  it('does not repeat a pending domain binding on Enter', async () => {
-    const pending = Promise.withResolvers<void>()
+  it('scopes a pending folder deletion to its full path after navigating to the volume root', async () => {
+    const removal = Promise.withResolvers<void>()
     respond = async (request) => {
-      await pending.promise
-      return response(request, { host: 'held.example.test' })
+      if (request.method === 'delete') {
+        await removal.promise
+        return response(request, { volume: 'data', path: '/reports/archive', removed: 'directory' })
+      }
+      const folders = request.params.path === '/' ? ['reports', 'archive'] : ['archive']
+      return response(request, { entries: folders.map((name) => ({ name, type: 'dir' })) })
     }
+    const volume = {
+      name: 'data',
+      mountPath: '/data',
+      mode: 'rw',
+      volumeName: 'shop-data',
+      volumeId: null,
+      sizeBytes: null,
+      state: null,
+    }
+    render(
+      <VolumeFilesSheet app={{ id: 'shop', environment: 'staging' } as AppDetail} volume={volume} onClose={vi.fn()} />,
+      '/dashboard/apps/shop?env=staging',
+    )
+    await settled()
+    const button = (name: string) => screen.getByRole<HTMLButtonElement>('button', { name })
+    await act(async () => button('Open reports').click())
+    await settled()
+    await act(async () => button('Delete archive').click())
+    expect(screen.getByText(/data:\/reports\/archive/)).toBeTruthy()
+    await act(async () => button('Delete').click())
+    await settled()
+    expect(button('Delete archive').disabled).toBe(true)
+    await act(async () => button('data').click())
+    await settled()
+    expect(button('Delete archive').disabled).toBe(false)
+    await act(async () => removal.resolve())
+    await settled()
+    expect(requests.filter(({ method }) => method === 'delete')).toMatchObject([
+      {
+        url: '/v1/org-a/apps/shop/volumes/data/files',
+        params: { env: 'staging', path: '/reports/archive', recursive: 1 },
+      },
+    ])
+  })
+
+  async function openDomainBinding() {
     render(
       <DomainsTab
         app={
@@ -295,7 +336,40 @@ describe('cloud App organization isolation', () => {
       />,
     )
     await act(async () => within(host).getByRole('button', { name: 'Bind domain' }).click())
-    const input = within(screen.getByRole('dialog')).getByRole('textbox')
+    return within(screen.getByRole('dialog')).getByRole<HTMLInputElement>('textbox')
+  }
+
+  it('retains the hostname and accepts a retry after a failed domain binding', async () => {
+    respond = async () => {
+      throw new Error('offline')
+    }
+    const input = await openDomainBinding()
+    act(() => {
+      fireEvent.change(input, { target: { value: 'held.example.test' } })
+    })
+    await act(async () => {
+      fireEvent.keyDown(input, { key: 'Enter' })
+    })
+    await settled()
+    expect(requests).toHaveLength(1)
+    expect(screen.getByRole<HTMLInputElement>('textbox').value).toBe('held.example.test')
+    respond = async (request) => response(request, { host: 'held.example.test' })
+    await act(async () => {
+      fireEvent.keyDown(input, { key: 'Enter' })
+    })
+    await settled()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(requests).toHaveLength(2)
+    expect(JSON.parse(requests[1].data)).toEqual({ host: 'held.example.test' })
+  })
+
+  it('does not repeat a pending domain binding on Enter', async () => {
+    const pending = Promise.withResolvers<void>()
+    respond = async (request) => {
+      await pending.promise
+      return response(request, { host: 'held.example.test' })
+    }
+    const input = await openDomainBinding()
     act(() => {
       fireEvent.change(input, { target: { value: 'held.example.test' } })
     })

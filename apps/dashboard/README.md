@@ -822,7 +822,10 @@ quick ranges above the calendar and events appear as cards.
 
 **No matching events** describes an empty filtered result without fetching the full
 history. With no filters, an empty first page shows **No events for this Box**.
-If the initial request fails, use **Retry**.
+
+If a request fails, **Retry** reads the same page with the same filters.
+On later pages, **Previous** returns to the preceding page even if the current page failed to load.
+A failed refresh keeps the events you already loaded.
 
 Press Escape in event details to return to **View details**. The pager follows the
 last row of a short Box history. Long lists scroll inside the page, and a new page
@@ -972,7 +975,7 @@ or the payment link is invalid, check Billing history before trying again.
 | Card is present | Verify the source plan and expiry again. Consume the selection and save a payment warning before sending. | Submit once if all checks pass. |
 | Bank requests authentication or the response is lost | Show **Payment unconfirmed** and refresh the plan and wallet on return. | Block new purchases across plans. |
 | Request still running | **Payment in progress** appears when the owner returns to Billing in the same tab. | Wait for the request to finish. |
-| Outcome remains unclear | Open **Wallet → Billing history** and wait for fresh invoices before acknowledging the attempt. | Acknowledgment sends no payment. |
+| Outcome remains unclear | Open **Wallet → Billing history**. Wait for a successful invoice lookup started after the payment request finished. | Acknowledgment sends no payment. |
 
 A scheduled plan change or cancellation can alter the terms shown during confirmation.
 If those terms change before submission or during card setup, review the current plan again.
@@ -1538,6 +1541,9 @@ A confirmed deletion removes that hostname even if the next refresh fails.
 If the service returns an invalid response to a change, use **Check status**
 to read the domain list before trying another change. If that read fails,
 check again to refresh the list without repeating the change.
+
+Only a fresh lookup after the response can confirm the change.
+The lookup accepts a trailing dot on the hostname.
 
 **Domains** is a primary navigation page alongside Images and Volumes. It lists
 the selected organization's full hostnames and Box/port, App, or unbound targets.
@@ -2218,8 +2224,11 @@ Applet menus and confirmations wrap long names and public URLs. On short screens
 and the actions, keeping **Cancel** in reach. To enable **Delete environment**, type the exact name shown in the heading.
 
 The SQL console wraps long identifiers in errors and preserves line breaks in the query editor.
-**Query in SQL console** uses the current search text and runs once.
+When a schema change is rejected locally, earlier rows keep the label of the query that produced them.
 Moving between database sections preserves edits without rerunning the statement.
+
+**Query in SQL console** uses the current search text and runs once.
+If another query is running, the new query waits. Editing the text cancels that automatic run.
 
 **Run**, its keyboard shortcut and **Explain** wait for the current query to finish.
 Within this dashboard tab, each App environment allows one restore at a time.

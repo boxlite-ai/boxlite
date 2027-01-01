@@ -221,6 +221,24 @@ describe('review regressions: UserOrganizationInvitations', () => {
     expect(organizationsApi.acceptOrganizationInvitation).toHaveBeenCalledOnce()
   })
 
+  it.each(['success', 'failure'])('ignores an invitation %s after leaving the join page', async (outcome) => {
+    const pending = Promise.withResolvers<{ data: typeof mocks.invitation }>()
+    organizationsApi.acceptOrganizationInvitation.mockReturnValueOnce(pending.promise)
+    await renderInvitations('/dashboard/user/invitations?id=inv-1')
+    expect(organizationsApi.acceptOrganizationInvitation).toHaveBeenCalledExactlyOnceWith('inv-1')
+    await act(async () => {
+      root?.unmount()
+      root = null
+    })
+    await act(async () => {
+      if (outcome === 'success') pending.resolve({ data: mocks.invitation })
+      else pending.reject(new Error('offline'))
+    })
+    expect(toast.success).not.toHaveBeenCalled()
+    expect(toast.error).not.toHaveBeenCalled()
+    expect(localStorage.getItem(LocalStorageKey.SelectedOrganizationId)).toBe('org-1')
+  })
+
   it('switches the console to the organization the user just joined', async () => {
     await renderInvitations('/dashboard/user/invitations?id=inv-1')
 

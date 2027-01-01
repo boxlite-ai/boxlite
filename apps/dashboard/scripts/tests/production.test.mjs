@@ -63,7 +63,7 @@ test('recovers when a startup script fails before the dashboard mounts', async (
     preview: { host: '127.0.0.1', port: 0 },
   })
   t.after(() => server.close())
-  const browser = await chromium.launch()
+  const browser = await chromium.launch({ executablePath: chromium.executablePath() })
   t.after(() => browser.close())
   const { origin } = new URL(server.resolvedUrls.local[0])
   for (const chunk of ['bootstrap', 'entry', 'main']) {

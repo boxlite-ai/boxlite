@@ -6,10 +6,10 @@
 
 import { AuditLogTable } from '@/components/AuditLogTable'
 import { PageContent, PageHeader, PageLayout, PageTitle } from '@/components/PageLayout'
-import { ResourceEmptyState, ResourceErrorNotice, ResourceErrorState } from '@/components/ResourceLayout'
+import { ResourceEmptyState, ResourceErrorNotice } from '@/components/ResourceLayout'
 import { Button } from '@/components/ui/button'
 import { DateRangePicker, QuickRangesConfig } from '@/components/ui/date-range-picker'
-import { RefreshCw, TextSearch } from '@/components/ui/icon'
+import { AlertCircle, RefreshCw, TextSearch } from '@/components/ui/icon'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { DEFAULT_PAGE_SIZE } from '@/constants/Pagination'
@@ -404,11 +404,16 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
       {emptyBox || (error && !data.items.length) ? (
         <div className="rounded-surface border bg-card">
           {error ? (
-            <ResourceErrorState
-              title="Could not load audit events"
-              onRetry={() => void refetch()}
-              retrying={isRefetching}
-            />
+            <ResourceEmptyState role="alert" title="Could not load audit events" icon={<AlertCircle />}>
+              {pagination.pageIndex > 0 && (
+                <Button variant="outline" size="sm" onClick={goPreviousPage}>
+                  Previous
+                </Button>
+              )}
+              <Button variant="outline" size="sm" disabled={isRefetching} onClick={() => void refetch()}>
+                {isRefetching ? 'Retrying…' : 'Retry'}
+              </Button>
+            </ResourceEmptyState>
           ) : (
             <ResourceEmptyState
               title={filtered ? 'No matching events' : 'No events for this Box'}

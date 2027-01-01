@@ -143,11 +143,15 @@ it('welcomes an owner once, and a click outside closes it without saving a use c
   expect(dialog()).toBeNull()
 })
 
-it('saves the chosen use case through the onboarding API when the owner gets started', async () => {
+it.each([
+  ['Coding agent', 'coding-agent'],
+  ['Just exploring', 'exploring'],
+])('saves the chosen use case %s through the onboarding API when the owner gets started', async (label, useCase) => {
   await mount()
-  await click('Coding agent')
+  await click(label)
+  expect(screen.getByRole('radio', { name: label, checked: true })).toBeTruthy()
   await click('Get started')
-  expect(state.save).toHaveBeenCalledExactlyOnceWith('org', { useCase: 'coding-agent', note: '' })
+  expect(state.save).toHaveBeenCalledExactlyOnceWith('org', { useCase, note: '' })
   expect(dialog()).toBeNull()
 })
 
@@ -382,6 +386,40 @@ it('billing recovery abandons a trial dismissed during the wallet check', async 
   expect(dialog()).toBeNull()
   await act(async () => finish())
   expect(state.upgrade).not.toHaveBeenCalled()
+})
+
+it.each(['success', 'failure'])('ignores late checkout %s after dismissing the trial', async (outcome) => {
+  billingWithoutCard()
+  state.offers = [{ name: 'Starter', eligible: true, durationSeconds: 259_200 }]
+  const checkout = Promise.withResolvers<string>()
+  state.upgrade.mockReturnValueOnce(checkout.promise)
+  await mount()
+  await click('Start free trial')
+  expect(state.upgrade).toHaveBeenCalledExactlyOnceWith({ organizationId: 'org', planId: 'starter' })
+  await clickOutside()
+  expect(dialog()).toBeNull()
+  await act(async () => {
+    if (outcome === 'success') checkout.resolve('https://checkout.stripe.com/c/pay/cs_test_setup')
+    else checkout.reject(new Error('offline'))
+  })
+  expect(state.location.href).toBe('https://console.example.test/dashboard/quickstart')
+  expect(state.remember).not.toHaveBeenCalled()
+  expect(state.navigate).not.toHaveBeenCalled()
+  expect(state.toast).not.toHaveBeenCalled()
+})
+
+it('routes an uncertain trial payment to Billing and suppresses another offer after reload', async () => {
+  billingWithoutCard()
+  state.offers = [{ name: 'Starter', eligible: true, durationSeconds: 259_200 }]
+  state.upgrade.mockRejectedValueOnce(new Error('offline'))
+  await mount()
+  await click('Start free trial')
+  expect(state.navigate).toHaveBeenCalledExactlyOnceWith('/dashboard/billing')
+  expect(state.remember).not.toHaveBeenCalled()
+  expect(dialog()).toBeNull()
+  await remount()
+  expect(dialog()).toBeNull()
+  expect(state.upgrade).toHaveBeenCalledOnce()
 })
 
 it('billing recovery dismisses a failed Welcome save without repeating it', async () => {

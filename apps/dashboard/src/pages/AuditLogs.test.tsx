@@ -496,17 +496,50 @@ describe('AuditLogsView', () => {
     )
   })
 
+  const boxEvent = {
+    id: 'evt-kbd-1',
+    actorId: 'user-1',
+    actorEmail: 'alice@example.com',
+    action: 'create',
+    targetType: 'box',
+    targetId: 'box-7',
+    statusCode: 201,
+    createdAt: '2026-12-02T00:00:00.000Z',
+  }
+
+  it('returns to the previous audit page after the next page and its retry fail', async () => {
+    state.getOrganizationAuditLogs
+      .mockResolvedValueOnce({ data: { items: [boxEvent], total: 26, page: 1, totalPages: 2, nextToken: 'more' } })
+      .mockRejectedValue(new Error('offline'))
+    await render()
+    await act(async () => vi.waitFor(() => expect(host.textContent).toContain('Page 1 of 2')))
+    await act(async () => requireElement(host.querySelector<HTMLButtonElement>('button[title="Next"]'), 'Next').click())
+    await act(async () => vi.waitFor(() => expect(host.textContent).toContain('Could not load audit events')))
+    await act(async () => clickOption('Retry'))
+    await act(async () => vi.waitFor(() => expect(state.getOrganizationAuditLogs).toHaveBeenCalledTimes(3)))
+    expect(state.getOrganizationAuditLogs.mock.calls[2]).toEqual(state.getOrganizationAuditLogs.mock.calls[1])
+    await act(async () => clickOption('Previous'))
+    await act(async () => vi.waitFor(() => expect(host.textContent).toContain('Page 1 of 2')))
+    expect(host.textContent).toContain('box-7')
+    expect(state.getOrganizationAuditLogs).toHaveBeenCalledTimes(3)
+  })
+
+  it('keeps audit events visible until a failed refresh is retried', async () => {
+    state.getOrganizationAuditLogs
+      .mockResolvedValueOnce({ data: { items: [boxEvent], total: 1, page: 1, totalPages: 1 } })
+      .mockRejectedValueOnce(new Error('offline'))
+    await render()
+    await act(async () => vi.waitFor(() => expect(host.textContent).toContain('box-7')))
+    await act(async () => clickOption('Refresh'))
+    await act(async () => vi.waitFor(() => expect(host.textContent).toContain('Could not refresh audit events')))
+    expect(host.textContent).toContain('box-7')
+    await act(async () => clickOption('Retry'))
+    await act(async () => vi.waitFor(() => expect(host.textContent).not.toContain('Could not refresh audit events')))
+    expect(state.getOrganizationAuditLogs).toHaveBeenCalledTimes(3)
+    expect(host.textContent).not.toContain('box-7')
+  })
+
   it('opens event details from a focusable View details button on each row', async () => {
-    const boxEvent = {
-      id: 'evt-kbd-1',
-      actorId: 'user-1',
-      actorEmail: 'alice@example.com',
-      action: 'create',
-      targetType: 'box',
-      targetId: 'box-7',
-      statusCode: 201,
-      createdAt: '2026-12-02T00:00:00.000Z',
-    }
     state.getOrganizationAuditLogs
       .mockReset()
       .mockResolvedValueOnce({ data: { items: [boxEvent], total: 1, page: 1, totalPages: 1 } })

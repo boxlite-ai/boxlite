@@ -704,6 +704,7 @@ describe('WalletSection top-up checkout', () => {
     ['1', '1000000.01', false],
     ['1.12', '11.12', true],
     ['0', '0', true],
+    ['', '', true],
   ] as const)('validates auto-reload from %s to %s in cents', async (from, to, enabled) => {
     mocks.wallet.creditCardConnected = true
     mocks.wallet.automaticTopUp = { thresholdAmount: 20, targetAmount: 100 }
@@ -1081,6 +1082,25 @@ describe('WalletSection top-up checkout', () => {
     expect(input.value).toBe('459')
   })
 
+  it('preserves a newer auto-reload target when the previous save finishes', async () => {
+    const save = Promise.withResolvers<void>()
+    mocks.wallet.creditCardConnected = true
+    mocks.wallet.automaticTopUp = { thresholdAmount: 20, targetAmount: 100 }
+    mocks.setAutomaticTopUp.mockReturnValueOnce(save.promise)
+    await renderTopUpRow()
+    await act(async () => getByRole(document.body, 'button', { name: /^Auto-reload/ }).click())
+    const target = getByLabelText<HTMLInputElement>(document.body, 'Reload to')
+    await act(async () => typeInto(target, '150'))
+    await act(async () => getByRole(document.body, 'button', { name: 'Save' }).click())
+    expect(mocks.setAutomaticTopUp).toHaveBeenLastCalledWith({
+      organizationId: mocks.organizationId,
+      automaticTopUp: { thresholdAmount: 20, targetAmount: 150 },
+    })
+    await act(async () => typeInto(target, '200'))
+    await act(async () => save.resolve())
+    expect(target.value).toBe('200')
+  })
+
   it('billing recovery clears a rejected coupon message on correction', async () => {
     mocks.redeemCoupon.mockRejectedValue(new Error('Invalid code'))
     const { host } = await renderCouponLink()
@@ -1093,17 +1113,21 @@ describe('WalletSection top-up checkout', () => {
     expect(host.textContent).not.toContain('Invalid code')
   })
 
-  it('billing recovery preserves a newer coupon draft on late redemption', async () => {
-    let finish!: () => void
-    mocks.redeemCoupon.mockReturnValue(new Promise((resolve) => (finish = () => resolve('Redeemed'))))
+  it.each(['success', 'failure'])('preserves a newer coupon draft on a late redemption %s', async (outcome) => {
+    const redemption = Promise.withResolvers<string>()
+    mocks.redeemCoupon.mockReturnValueOnce(redemption.promise)
     const { host } = await renderCouponLink()
     await act(async () => getByRole(host, 'button', { name: 'Have a coupon code?' }).click())
     const field = getByRole<HTMLInputElement>(host, 'textbox', { name: 'Coupon code' })
     await act(async () => typeInto(field, 'OLD'))
     await act(async () => getByRole(host, 'button', { name: 'Redeem' }).click())
     await act(async () => typeInto(field, 'NEW'))
-    await act(async () => finish())
+    await act(async () => {
+      if (outcome === 'success') redemption.resolve('Redeemed')
+      else redemption.reject(new Error('Expired code'))
+    })
     expect(getByRole<HTMLInputElement>(host, 'textbox', { name: 'Coupon code' }).value).toBe('NEW')
+    expect(host.textContent).not.toContain('Expired code')
   })
 
   it('redeems independently entered Wallet coupon codes through Commerce', async () => {

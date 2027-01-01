@@ -275,10 +275,8 @@ function Sql({
   const { query } = draft
   const setQuery = (text: string) => onEdit({ query: text, runOnOpen: false })
   const [history, setHistory] = useState<string[]>(() => loadHistory(app.id, app.environment))
-  const [failure, setError] = useState<string | null>(null)
-  // The text that produced the results below; once the editor differs, they are marked as earlier.
-  const [ran, setRan] = useState<string | null>(null)
-  const error = ran === query ? failure : null
+  const [failure, setFailure] = useState<{ query: string; message: string } | null>(null)
+  const error = failure?.query === query ? failure.message : null
   const ref = useRef<HTMLTextAreaElement>(null)
   const kinds = statementKinds(query)
   const writes = kinds.filter(isWriteKind)
@@ -295,27 +293,26 @@ function Sql({
 
   const execute = async (opts: { explain?: boolean; write?: boolean }) => {
     if (activity.inFlight()) return
-    setError(null)
+    setFailure(null)
     try {
       await sql.mutateAsync({ appId: app.id, query, ...opts })
-      setRan(query)
       if (!opts.explain) remember(query)
     } catch (err) {
       const position = Number(errorBody(err)?.position)
       const where = Number.isInteger(position) && position > 0 ? lineAndColumn(query, position) : null
-      setError(`${errorText(err)}${where ? ` (line ${where.line}, column ${where.column})` : ''}`)
-      setRan(query)
+      setFailure({ query, message: `${errorText(err)}${where ? ` (line ${where.line}, column ${where.column})` : ''}` })
     }
   }
 
   const run = async () => {
     if (activity.inFlight() || !query.trim() || (isWrite && !canWrite)) return
+    if (draft.runOnOpen) setQuery(query)
     // The control plane refuses schema changes on main; say so, with the migration to write, before sending.
     if (ddl.length > 0 && app.environment === 'main') {
-      setRan(query)
-      setError(
-        `${ddl.join(', ')} changes the schema, which main only takes through a migration. Ask your agent to add it as migrations/${migration} and deploy, or try it on another environment first.`,
-      )
+      setFailure({
+        query,
+        message: `${ddl.join(', ')} changes the schema, which main only takes through a migration. Ask your agent to add it as migrations/${migration} and deploy, or try it on another environment first.`,
+      })
       return
     }
     if (isWrite) {
@@ -339,14 +336,16 @@ function Sql({
 
   useEffect(() => {
     ref.current?.focus()
-    // Consume a table handoff once. A return from another tab only restores the draft.
-    if (draft.runOnOpen) {
-      setQuery(query)
-      void run()
-    }
   }, [])
 
+  useEffect(() => {
+    // Wait for the prior request. Editing the draft cancels the table handoff.
+    if (draft.runOnOpen && !activity.pending) void run()
+  })
+
   const data = sql.data
+  // A local validation failure can leave the previous result in the mutation.
+  const ran = sql.variables?.query
   return (
     <Screen
       title="SQL console"

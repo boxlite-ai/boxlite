@@ -30,7 +30,7 @@ const mocks = vi.hoisted(() => {
         listOrganizationInvitations,
       },
     },
-    organizations: { refreshOrganizations: async () => undefined },
+    organizations: { refreshOrganizations: vi.fn(async () => undefined) },
     selectedOrganization: {
       selectedOrganization: { id: 'org-1' },
       organizationMembersStatus: 'ready',
@@ -67,6 +67,9 @@ describe('OrganizationMembers', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
+    mocks.selectedOrganization.selectedOrganization = { id: 'org-1' }
+    mocks.selectedOrganization.organizationMembersStatus = 'ready'
+    mocks.selectedOrganization.organizationMembers[0].isDefaultForUser = true
     mocks.selectedOrganization.organizationMembers.splice(1)
     mocks.createOrganizationInvitation.mockResolvedValue({ data: {} })
     mocks.cancelOrganizationInvitation.mockResolvedValue(undefined)
@@ -112,6 +115,14 @@ describe('OrganizationMembers', () => {
     await act(async () => getByRole(document.body, 'menuitem', { name: 'Resend' }).click())
   }
 
+  async function confirmRemoval(email: string) {
+    const trigger = getByRole(document.body, 'button', { name: `Open menu for ${email}` })
+    await act(async () => trigger.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 })))
+    await act(async () => getByRole(document.body, 'menuitem', { name: 'Remove' }).click())
+    const dialog = getByRole(document.body, 'dialog')
+    await act(async () => getByRole(dialog, 'button', { name: 'Remove' }).click())
+  }
+
   it('names the expired invitation before removal', async () => {
     await renderPage()
     await openInvitationMenu()
@@ -128,11 +139,7 @@ describe('OrganizationMembers', () => {
     })
     mocks.api.organizationsApi.deleteOrganizationMember.mockRejectedValueOnce(new Error('denied'))
     await renderPage()
-    const trigger = getByRole(document.body, 'button', { name: 'Open menu for other@example.com' })
-    await act(async () => trigger.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 })))
-    await act(async () => getByRole(document.body, 'menuitem', { name: 'Remove' }).click())
-    const dialog = getByRole(document.body, 'dialog')
-    await act(async () => getByRole(dialog, 'button', { name: 'Remove' }).click())
+    await confirmRemoval('other@example.com')
     expect(mocks.success).not.toHaveBeenCalled()
     expect(getByRole(document.body, 'dialog').textContent).toContain('other@example.com')
   })
@@ -145,15 +152,15 @@ describe('OrganizationMembers', () => {
       isDefaultForUser: false,
     })
     await renderPage()
-    mocks.selectedOrganization.refreshOrganizationMembers.mockRejectedValueOnce(new Error('unavailable'))
-    const trigger = getByRole(document.body, 'button', { name: 'Open menu for other@example.com' })
-    await act(async () => trigger.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 })))
-    await act(async () => getByRole(document.body, 'menuitem', { name: 'Remove' }).click())
-    const dialog = getByRole(document.body, 'dialog')
-    await act(async () => getByRole(dialog, 'button', { name: 'Remove' }).click())
+    mocks.selectedOrganization.refreshOrganizationMembers.mockImplementationOnce(async () => {
+      mocks.selectedOrganization.organizationMembersStatus = 'error'
+      throw new Error('unavailable')
+    })
+    await confirmRemoval('other@example.com')
     expect(mocks.success).toHaveBeenCalledWith('Member removed successfully')
     expect(mocks.handleApiError).not.toHaveBeenCalled()
     expect(document.querySelector('[role="dialog"]')).toBeNull()
+    expect(document.body.textContent).toContain('Could not load members')
     await act(async () => getByRole(document.body, 'button', { name: 'Retry' }).click())
     expect(mocks.api.organizationsApi.deleteOrganizationMember).toHaveBeenCalledOnce()
     expect(mocks.selectedOrganization.refreshOrganizationMembers).toHaveBeenCalledTimes(3)
@@ -164,6 +171,69 @@ describe('OrganizationMembers', () => {
     await renderPage()
     expect(document.body.textContent).toContain('Could not load invitations')
     await act(async () => getByRole(document.body, 'button', { name: 'Retry' }).click())
+    expect(document.body.textContent).toContain('expired@example.com')
+  })
+
+  it.each(['success', 'failure'])(
+    'ignores a late invitation list %s after switching organizations',
+    async (outcome) => {
+      const first = Promise.withResolvers<{ data: unknown[] }>()
+      mocks.listOrganizationInvitations.mockReturnValueOnce(first.promise)
+      await renderPage()
+      mocks.selectedOrganization.selectedOrganization = { id: 'org-2' }
+      await act(async () => root?.render(<OrganizationMembers />))
+      expect(mocks.listOrganizationInvitations).toHaveBeenLastCalledWith('org-2')
+      expect(document.body.textContent).toContain('expired@example.com')
+      await act(async () => {
+        if (outcome === 'success') first.resolve({ data: [] })
+        else first.reject(new Error('offline'))
+      })
+      expect(document.body.textContent).toContain('expired@example.com')
+      expect(document.body.textContent).not.toContain('Could not load invitations')
+    },
+  )
+
+  it('retries the organization list after leaving without removing the member again', async () => {
+    mocks.selectedOrganization.organizationMembers[0].isDefaultForUser = false
+    mocks.organizations.refreshOrganizations.mockRejectedValueOnce(new Error('unavailable'))
+    await renderPage()
+    await confirmRemoval('owner@example.com')
+    expect(document.body.textContent).toContain('Could not refresh organizations')
+    await act(async () => getByRole(document.body, 'button', { name: 'Retry' }).click())
+    expect(mocks.api.organizationsApi.deleteOrganizationMember).toHaveBeenCalledExactlyOnceWith('org-1', 'user-1')
+    expect(mocks.organizations.refreshOrganizations).toHaveBeenCalledTimes(2)
+    expect(mocks.selectedOrganization.refreshOrganizationMembers).toHaveBeenCalledOnce()
+    expect(document.body.textContent).not.toContain('Could not refresh organizations')
+  })
+
+  it('keeps current members visible when an older page request fails', async () => {
+    const older = Promise.withResolvers<never>()
+    mocks.selectedOrganization.organizationMembersStatus = 'loading'
+    mocks.selectedOrganization.refreshOrganizationMembers.mockReturnValueOnce(older.promise)
+    await renderPage()
+    mocks.selectedOrganization.organizationMembersStatus = 'ready'
+    mocks.selectedOrganization.organizationMembers.push({
+      userId: 'user-2',
+      role: 'owner',
+      email: 'current@example.com',
+      isDefaultForUser: false,
+    })
+    await act(async () => root?.render(<OrganizationMembers />))
+    await act(async () => older.reject(new Error('superseded')))
+    expect(document.body.textContent).not.toContain('Could not load members')
+    expect(getByRole(document.body, 'row', { name: /current@example.com/ })).toBeTruthy()
+    expect(getByRole(document.body, 'button', { name: 'Invite member' })).toBeTruthy()
+  })
+
+  it('retries a provider membership failure before showing owner controls', async () => {
+    mocks.selectedOrganization.organizationMembersStatus = 'error'
+    await renderPage()
+    expect(document.body.textContent).toContain('Could not load members')
+    expect(mocks.listOrganizationInvitations).not.toHaveBeenCalled()
+    await act(async () => getByRole(document.body, 'button', { name: 'Retry' }).click())
+    expect(mocks.selectedOrganization.refreshOrganizationMembers).toHaveBeenCalledTimes(2)
+    mocks.selectedOrganization.organizationMembersStatus = 'ready'
+    await act(async () => root?.render(<OrganizationMembers />))
     expect(document.body.textContent).toContain('expired@example.com')
   })
 

@@ -37,10 +37,10 @@ const OrganizationMembers: React.FC = () => {
     organizationMembersStatus === 'ready' &&
     authenticatedUserOrganizationMember?.role === OrganizationUserRoleEnum.OWNER
   const startInvitations = useLatestRequest()
-  const [failedRead, setFailedRead] = useState<'organizations' | 'members' | null>(null)
+  const [organizationsFailed, setOrganizationsFailed] = useState(false)
+  const [refreshingOrganizations, setRefreshingOrganizations] = useState(false)
   const [invitationsFailed, setInvitationsFailed] = useState(false)
 
-  const [loadingMembers, setLoadingMembers] = useState(true)
   const [invitations, setInvitations] = useState<OrganizationInvitation[]>([])
   const [loadingInvitations, setLoadingInvitations] = useState(true)
 
@@ -75,25 +75,27 @@ const OrganizationMembers: React.FC = () => {
     [organizationsApi, selectedOrganization, authenticatedUserIsOwner, startInvitations],
   )
 
-  const refreshList = useCallback(
-    async (list: 'organizations' | 'members') => {
-      setLoadingMembers(true)
-      try {
-        if (list === 'organizations') await refreshOrganizations()
-        else await refreshOrganizationMembers()
-        setFailedRead(null)
-      } catch {
-        setFailedRead(list)
-      } finally {
-        setLoadingMembers(false)
-      }
-    },
-    [refreshOrganizations, refreshOrganizationMembers],
+  // The provider reports the current read. A superseded request can still reject its own promise.
+  const refreshMembers = useCallback(
+    () => refreshOrganizationMembers().catch(() => undefined),
+    [refreshOrganizationMembers],
   )
 
+  const refreshAfterLeaving = async () => {
+    setRefreshingOrganizations(true)
+    try {
+      await refreshOrganizations()
+      setOrganizationsFailed(false)
+    } catch {
+      setOrganizationsFailed(true)
+    } finally {
+      setRefreshingOrganizations(false)
+    }
+  }
+
   useEffect(() => {
-    void refreshList('members')
-  }, [refreshList])
+    void refreshMembers()
+  }, [refreshMembers])
 
   useEffect(() => {
     void fetchInvitations()
@@ -107,7 +109,8 @@ const OrganizationMembers: React.FC = () => {
     try {
       await organizationsApi.deleteOrganizationMember(selectedOrganization.id, userId)
       toast.success('Member removed successfully')
-      await refreshList(userId === user?.profile.sub ? 'organizations' : 'members')
+      if (userId === user?.profile.sub) await refreshAfterLeaving()
+      else await refreshMembers()
       return true
     } catch (error) {
       handleApiError(error, 'Failed to remove member')
@@ -181,12 +184,12 @@ const OrganizationMembers: React.FC = () => {
     }
   }
 
-  if (failedRead || organizationMembersStatus === 'error') {
+  if (organizationsFailed || organizationMembersStatus === 'error') {
     return (
       <ResourceErrorState
-        title={failedRead === 'organizations' ? 'Could not refresh organizations' : 'Could not load members'}
-        onRetry={() => void refreshList(failedRead ?? 'members')}
-        retrying={loadingMembers}
+        title={organizationsFailed ? 'Could not refresh organizations' : 'Could not load members'}
+        onRetry={() => void (organizationsFailed ? refreshAfterLeaving() : refreshMembers())}
+        retrying={refreshingOrganizations}
       />
     )
   }
@@ -213,7 +216,11 @@ const OrganizationMembers: React.FC = () => {
       <OrganizationMemberTable
         data={organizationMembers}
         invitations={invitations}
-        loadingData={loadingMembers || (authenticatedUserIsOwner && loadingInvitations)}
+        loadingData={
+          organizationMembersStatus === 'loading' ||
+          refreshingOrganizations ||
+          (authenticatedUserIsOwner && loadingInvitations)
+        }
         onRemoveMember={handleRemoveMember}
         loadingMemberAction={loadingMemberAction}
         ownerMode={authenticatedUserIsOwner}
