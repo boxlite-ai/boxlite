@@ -179,8 +179,7 @@ class FileTransferTests(unittest.TestCase):
             self.assertTrue(host.process.stdin.closed)
             self.assertTrue(host.process.stdout.closed)
         finally:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(host.process.pid, signal.SIGKILL)
+            host.close()
 
     def test_host_timeout_cleans_up_child(self):
         with patch.object(transfer_hosts, 'TIMEOUT', 0), self.assertRaises(transfer_hosts.TransferError):
