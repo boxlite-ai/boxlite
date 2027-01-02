@@ -121,11 +121,11 @@ pub fn memory_shrink_target_mib(
     align_growth_target_mib(min_memory_mib, needed_mib, increment_mib).unwrap_or(u64::MAX)
 }
 
-/// Parses the two Linux `/proc/meminfo` fields that define reclaim-resistant
-/// guest pressure. Unknown and malformed lines do not discard usable fields.
+/// Parses `AnonPages` and `MemTotal` from Linux `/proc/meminfo`.
+/// Unknown and malformed lines do not discard usable fields.
 pub fn parse_proc_meminfo(input: &str) -> Option<MemoryObservation> {
     let mut total_kib = None;
-    let mut available_kib = None;
+    let mut anon_kib = None;
     for line in input.lines() {
         let mut fields = line.split_whitespace();
         let (Some(name), Some(value)) = (fields.next(), fields.next()) else {
@@ -133,14 +133,14 @@ pub fn parse_proc_meminfo(input: &str) -> Option<MemoryObservation> {
         };
         match name {
             "MemTotal:" => total_kib = value.parse::<u64>().ok(),
-            "MemAvailable:" => available_kib = value.parse::<u64>().ok(),
+            "AnonPages:" => anon_kib = value.parse::<u64>().ok(),
             _ => {}
         }
     }
     let total_bytes = total_kib?.checked_mul(1024)?;
-    let available_bytes = available_kib?.checked_mul(1024)?;
+    let anon_bytes = anon_kib?.checked_mul(1024)?;
     Some(MemoryObservation {
-        working_set_bytes: total_bytes.saturating_sub(available_bytes),
+        working_set_bytes: anon_bytes,
         total_bytes,
     })
 }
@@ -254,14 +254,15 @@ mod tests {
     }
 
     #[test]
-    fn meminfo_uses_available_memory_as_the_reclaimable_credit() {
+    fn meminfo_uses_anon_pages_for_memory_pressure() {
         let sample = parse_proc_meminfo(
-            "MemTotal:        4194304 kB\nMemFree:          100000 kB\nMemAvailable:    786432 kB\n",
+            "MemTotal:        4194304 kB\nMemAvailable:    786432 kB\nAnonPages:      3407872 kB\n",
         )
         .unwrap();
         assert_eq!(sample.total_bytes, 4 * 1024 * MIB);
         assert_eq!(sample.working_set_bytes, 3_328 * MIB);
-        assert!(parse_proc_meminfo("MemTotal: nope kB\nMemAvailable: 1 kB\n").is_none());
+        assert!(parse_proc_meminfo("MemTotal: nope kB\nAnonPages: 1 kB\n").is_none());
+        assert!(parse_proc_meminfo("MemTotal: 1 kB\nMemAvailable: 1 kB\n").is_none());
     }
 
     #[test]

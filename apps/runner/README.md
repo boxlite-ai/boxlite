@@ -214,10 +214,10 @@ requests, including requests merged into a batch. A full queue returns
 
 The native [Guest kernel](../../src/vmm/boot/README.md#anonymous-memory-watermarks)
 publishes anonymous memory and managed RAM through `kmem/boxlite_anon_rss`.
-eBPF compares `AnonPages / MemTotal` with the watermarks. The Guest waits on
-the ring buffer and uses `(MemTotal - MemAvailable) / MemTotal` for rechecks
-and resize targets. File mappings, shared memory and kernel allocations can
-affect the recheck without crossing an anonymous memory watermark.
+eBPF compares anonymous mapped pages with managed RAM at the watermarks. The
+Guest waits on the ring buffer and uses `AnonPages / MemTotal` for rechecks and
+resize targets. File mappings, shared memory and kernel allocations can affect
+other memory metrics without crossing an anonymous memory watermark.
 
 Each watermark crossing cancels the previous timer before the Guest reads
 `/proc/meminfo`. Growth, low-usage observation and shrinking share one timer.

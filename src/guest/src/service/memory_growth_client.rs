@@ -314,7 +314,7 @@ async fn observe_guest() -> std::io::Result<MemoryObservation> {
     parse_proc_meminfo(&content).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "/proc/meminfo has no usable MemTotal and MemAvailable",
+            "/proc/meminfo has no usable MemTotal and AnonPages",
         )
     })
 }

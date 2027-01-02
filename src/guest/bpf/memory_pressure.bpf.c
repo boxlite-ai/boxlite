@@ -85,7 +85,7 @@ int memory_anon_rss(struct anon_rss_args *args)
         if (scaled > total * 60 && !state->high_sent)
             notify(&state->high_sent, 0ULL, 1ULL, EVENT_HIGH, args);
     } else {
-        // Guest MemAvailable may still fail the first recheck. Report further
+        // Guest AnonPages may still fail the first recheck. Report further
         // drops of one percentage point without waking on every vmstat fold.
         // Level is in basis points plus one, reserving zero for a fresh crossing.
         unsigned long long level = 1ULL + scaled * 100 / total;
