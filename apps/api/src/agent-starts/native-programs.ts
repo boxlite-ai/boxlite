@@ -153,17 +153,20 @@ exec "$@"
       '  mv "$dir/started" "$dir/task"',
       'fi',
     )
+  const resume = agent === 'muse' ? '  exec "$@" resume --last' : '  exec "$@" --continue'
   lines.push(
     'if [ -f "$dir/task" ]; then',
     '  mv "$dir/task" "$dir/started"',
     firstTurn(agent, key),
     'fi',
     'if [ -f "$dir/started" ]; then',
-    agent === 'muse' ? '  exec "$@" resume --last' : '  exec "$@" --continue',
+    resume,
     'fi',
-    'exec "$@"',
-    '',
   )
+  if (SAVED[agent]) {
+    lines.push(`if ls ${SAVED[agent]} >/dev/null 2>&1; then`, resume, 'fi')
+  }
+  lines.push('exec "$@"', '')
   return lines.join('\n')
 }
 
