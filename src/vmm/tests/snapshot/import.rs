@@ -1295,9 +1295,9 @@ fn v6_round_trips_ssp_with_full_partial_grant_nested_state_and_hotplug() {
         assert_eq!(header.version, image::VERSION_V6);
         let restored = header.read_machine(&mut reader).unwrap();
         assert_eq!(restored.granted, granted);
-        assert_eq!(restored.hotplug.is_some(), with_hotplug);
+        assert_eq!(restored.hotplug, source.hotplug);
         assert_eq!(restored.vcpus.len(), usize::from(count));
-        for (idx, record) in restored.vcpus.iter().enumerate() {
+        for (idx, (record, source_record)) in restored.vcpus.iter().zip(&source.vcpus).enumerate() {
             assert_eq!(record.state.regs.rax, idx as u64 + 10);
             if with_ssp {
                 assert_eq!(
@@ -1307,7 +1307,7 @@ fn v6_round_trips_ssp_with_full_partial_grant_nested_state_and_hotplug() {
             } else {
                 assert_eq!(record.state.ssp, None);
             }
-            assert_eq!(record.state.nested_state.is_some(), nested.is_some());
+            assert_eq!(record.state.nested_state, source_record.state.nested_state);
         }
     }
 
