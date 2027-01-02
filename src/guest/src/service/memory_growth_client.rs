@@ -259,6 +259,22 @@ impl ResizeDemand {
         requests.superseded_through = requests.last_id;
     }
 
+    fn observe_low_usage_tick(
+        &mut self,
+        sample: MemoryObservation,
+    ) -> Option<MemoryShrinkDecision> {
+        let decision = match &mut self.timer {
+            ResizeTimer::MonitoringLow(_, tracker) => Some(tracker.observe(sample)),
+            _ => None,
+        }?;
+        match decision {
+            MemoryShrinkDecision::StartShrink => self.timer = ResizeTimer::monitor_shrink(),
+            MemoryShrinkDecision::CancelMonitoring => self.timer = ResizeTimer::Idle,
+            MemoryShrinkDecision::Continue => {}
+        }
+        Some(decision)
+    }
+
     // A direction change waits for all opposite results and a fresh sample.
     fn rearm(
         &mut self,
@@ -561,25 +577,21 @@ async fn run_session(demand: &mut ResizeDemand) -> Result<(), String> {
             );
         }
 
-        if let (Wake::LowUsageTick, ResizeTimer::MonitoringLow(_, tracker)) =
-            (&wake, &mut demand.timer)
-        {
-            match tracker.observe(sample) {
-                MemoryShrinkDecision::StartShrink => {
-                    demand.timer = ResizeTimer::monitor_shrink();
+        if matches!(wake, Wake::LowUsageTick) {
+            match demand.observe_low_usage_tick(sample) {
+                Some(MemoryShrinkDecision::StartShrink) => {
                     info!(
                         usage_percent,
                         "guest memory usage stayed below 35 percent for ten one-second samples"
                     );
                 }
-                MemoryShrinkDecision::CancelMonitoring => {
-                    demand.timer = ResizeTimer::Idle;
+                Some(MemoryShrinkDecision::CancelMonitoring) => {
                     info!(
                         usage_percent,
                         "guest low memory usage monitoring stopped after ten one-second samples above 35 percent"
                     );
                 }
-                MemoryShrinkDecision::Continue => {}
+                Some(MemoryShrinkDecision::Continue) | None => {}
             }
         }
 
@@ -920,6 +932,51 @@ mod tests {
             ResizeTimer::monitor_shrink(),
             ResizeTimer::Shrinking(timer) if timer.period() == SHRINK_SAMPLE_INTERVAL
         ));
+    }
+
+    #[test]
+    fn ten_low_samples_transition_to_shrink_timer() {
+        let mut demand = ResizeDemand {
+            timer: ResizeTimer::monitor_low(),
+            ..Default::default()
+        };
+
+        for _ in 0..9 {
+            assert_eq!(
+                demand.observe_low_usage_tick(usage(34)),
+                Some(MemoryShrinkDecision::Continue)
+            );
+            assert!(matches!(demand.timer, ResizeTimer::MonitoringLow(..)));
+        }
+        assert_eq!(
+            demand.observe_low_usage_tick(usage(34)),
+            Some(MemoryShrinkDecision::StartShrink)
+        );
+        assert!(matches!(
+            demand.timer,
+            ResizeTimer::Shrinking(timer) if timer.period() == SHRINK_SAMPLE_INTERVAL
+        ));
+    }
+
+    #[test]
+    fn ten_high_samples_cancel_low_monitoring() {
+        let mut demand = ResizeDemand {
+            timer: ResizeTimer::monitor_low(),
+            ..Default::default()
+        };
+
+        for _ in 0..9 {
+            assert_eq!(
+                demand.observe_low_usage_tick(usage(36)),
+                Some(MemoryShrinkDecision::Continue)
+            );
+            assert!(matches!(demand.timer, ResizeTimer::MonitoringLow(..)));
+        }
+        assert_eq!(
+            demand.observe_low_usage_tick(usage(36)),
+            Some(MemoryShrinkDecision::CancelMonitoring)
+        );
+        assert!(matches!(demand.timer, ResizeTimer::Idle));
     }
 
     #[test]
