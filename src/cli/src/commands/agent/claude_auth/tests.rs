@@ -118,16 +118,19 @@ fn rejects_extra_lines_overflow_and_token_arguments_without_echoing_them() {
 async fn accepts_only_the_manual_claude_link() {
     let id = Uuid::new_v4();
     let link = format!("https://claude.ai/oauth/authorize?{}", "a".repeat(44));
-    for url in [
-        link.clone(),
-        link.replace("claude.ai", "claude.ai.invalid"),
-        link[..link.len() - 1].to_owned(),
+    for (url, accepted) in [
+        (link.clone(), true),
+        (format!("{link}_"), true),
+        (link.replace("claude.ai", "claude.ai.invalid"), false),
+        (link[..link.len() - 1].to_owned(), false),
+        (format!("{link}&"), false),
+        (format!("{link}aa"), false),
     ] {
         let line = format!("{}\n", json!({"id":id.to_string(),"url":url}));
         let response = axum::http::Response::new(line);
         let result = read_attempt(&mut response.into()).await;
-        if url == link {
-            assert_eq!(result.unwrap(), (id, link.clone()));
+        if accepted {
+            assert_eq!(result.unwrap(), (id, url));
         } else {
             assert!(result.is_err());
         }

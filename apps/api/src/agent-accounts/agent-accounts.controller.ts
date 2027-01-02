@@ -173,9 +173,18 @@ export class AgentAccountsController {
     const input = planCompletion(body)
     if ('token' in input) return this.keys.saveClaude(who, input, input.token)
     await this.keys.authorizeClaude(who, input)
-    return this.claude.complete(who, planBinding(input), input.attempt_id, input.code, (token) =>
-      this.keys.saveClaude(who, input, token, true),
+    return this.claude.complete(who, planBinding(input), input.attempt_id, input.code, (session) =>
+      this.keys.saveClaude(who, input, session),
     )
+  }
+
+  @Post('claude-plan/usage')
+  @HttpCode(204)
+  refreshClaudeUsage(@AuthContext() who: OrganizationAuthContext, @Body() body: unknown) {
+    requireSignedIn(who)
+    const parsed = z.strictObject({ id: z.uuid() }).safeParse(body)
+    if (!parsed.success) throw new BadRequestException('Choose a Claude subscription.')
+    return this.keys.refreshUsage(who, parsed.data.id)
   }
 
   @Delete('claude-plan/:id')

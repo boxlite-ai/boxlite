@@ -237,11 +237,14 @@ export function usageText(usage?: KeyUsage, at?: string) {
   if (!usage) return ''
   const { remaining, limit, reset_at } = usage
   const left = remaining !== undefined && (limit === undefined ? `${remaining} left` : `${remaining} of ${limit} left`)
-  const when = at && Number.isFinite(Date.parse(at)) ? ' ' + localTime(new Date(at)) : ''
+  const minutes = at ? Math.floor((Date.now() - Date.parse(at)) / 60_000) : NaN
+  const age = minutes >= 1 ? ` · ${minutes} min ago` : ''
+  const when = at && Number.isFinite(minutes) ? ' ' + localTime(new Date(at)) + age : ''
   return [
     left,
     reset_at && 'Resets ' + new Date(reset_at).toLocaleString(),
     (usage.five_hour || usage.seven_day) && 'Last reported' + when,
+    (usage.five_hour || usage.seven_day) && minutes >= 10 && 'Out of date',
     windowText('5 hours', usage.five_hour),
     windowText('7 days', usage.seven_day),
   ]

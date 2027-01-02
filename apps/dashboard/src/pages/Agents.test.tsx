@@ -2620,6 +2620,224 @@ const plan = {
 }
 const claudePath = '/agent-accounts/claude-plan'
 
+const codexPlan = { provider: 'chatgpt', status: 'connected', models: { codex: ['gpt-a', 'gpt-b'] } }
+
+it.each([false, true])(
+  'discloses a Claude handoff to personal ChatGPT and respects opt-out=%s on retry',
+  async (off) => {
+    const sent: { key: string | null; body: { fallback_agent?: unknown } }[] = []
+    server.use(
+      http.get(url('/agent-accounts'), () =>
+        HttpResponse.json({
+          items: [plan, sent.length ? { ...codexPlan, models: { codex: ['gpt-b', 'gpt-a'] } } : codexPlan],
+          shared: false,
+        }),
+      ),
+      http.post(url('/agent-starts'), async ({ request }) => {
+        sent.push({
+          key: request.headers.get('Idempotency-Key'),
+          body: (await request.json()) as { fallback_agent?: unknown },
+        })
+        return new HttpResponse(null, { status: 504 })
+      }),
+    )
+    await open(RoutePath.AGENTS)
+    await pick('Agent: OpenCode', 'Claude Code')
+    await sees('Codex · ChatGPT · Personal')
+    expect(button('Fallback model: gpt-a')).toBeTruthy()
+    if (off) await pick('Fallback agent: Codex · ChatGPT · Personal', 'Off')
+    await type('Task', 'Review')
+    await click('Start')
+    await sees('No answer from the server.')
+    await until(() => expect(client.isFetching({ queryKey: ['agent-accounts'] })).toBe(0))
+    await click('Start')
+    await until(() => expect(sent).toHaveLength(2))
+    expect(sent[0].body.fallback_agent).toEqual(
+      off ? undefined : { agent: 'codex', account: 'chatgpt', model: 'gpt-a' },
+    )
+    expect(sent[0].key).toBeTruthy()
+    expect(sent[1]).toEqual(sent[0])
+  },
+)
+
+it('requires an explicit paid Claude handoff and sends the full selected OpenCode model', async () => {
+  const sent = interceptStarts()
+  const key = { ...namedKey, models: { opencode: ['bedrock/small', 'bedrock/large'] } }
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items: [plan, codexPlan, key], shared: true })))
+  await open(RoutePath.AGENTS)
+  await pick('Agent: OpenCode', 'Claude Code')
+  await pick('Fallback agent: Off', 'OpenCode · Platform · Organization · Bedrock')
+  await pick('Fallback model: small', 'large')
+  await type('Task', 'Review')
+  await click('Start')
+  await until(() =>
+    expect(sent).toEqual([
+      [
+        '/v1/org-1/agent-starts',
+        expect.objectContaining({
+          fallback_agent: { agent: 'opencode', account: 'bedrock', credential_id: key.id, model: 'bedrock/large' },
+        }),
+        true,
+      ],
+    ]),
+  )
+})
+
+it.each(['shared', 'personal only', 'disabled'])(
+  'withholds an ineligible Claude handoff under %s policy',
+  async (policy) => {
+    const sent = interceptStarts()
+    server.use(
+      http.get(url('/agent-accounts'), () =>
+        HttpResponse.json({
+          items: [plan, codexPlan, ...(policy === 'shared' ? [] : [namedKey])],
+          shared: policy !== 'disabled',
+          claude_personal_only: policy === 'personal only',
+          claude_automatic_fallback: policy !== 'disabled',
+        }),
+      ),
+    )
+    await open(RoutePath.AGENTS)
+    await pick('Agent: OpenCode', 'Claude Code')
+    expect(page()).not.toContain('After Claude')
+    await type('Task', 'Review')
+    await click('Start')
+    await until(() => expect(sent).toHaveLength(1))
+    expect(sent[0]).toEqual([
+      '/v1/org-1/agent-starts',
+      expect.not.objectContaining({ fallback_agent: expect.anything() }),
+      true,
+    ])
+  },
+)
+
+it('blocks a missing Claude handoff model instead of choosing a new paid target', async () => {
+  let models = ['one']
+  server.use(
+    http.get(url('/agent-accounts'), () =>
+      HttpResponse.json({
+        items: [plan, { provider: 'openai', status: 'connected', models: { codex: models } }],
+        shared: false,
+      }),
+    ),
+  )
+  await open(RoutePath.AGENTS)
+  await pick('Agent: OpenCode', 'Claude Code')
+  await type('Task', 'Review')
+  await pick('Fallback agent: Off', 'Codex · OpenAI key · Personal')
+  await sees('API charges may apply')
+  models = ['two']
+  await act(() => client.refetchQueries({ queryKey: ['agent-accounts'] }))
+  await sees('An account is unavailable.')
+  expect(button('Start')).toHaveProperty('disabled', true)
+  await pick('Fallback agent: Unavailable', 'Off')
+  expect(button('Start')).toHaveProperty('disabled', false)
+})
+
+it('refreshes only a managed Claude subscription, preserving age, stale readings and renewal status', async () => {
+  const requests: unknown[] = []
+  const shared = { ...plan, id: 'team', label: 'Team', scope: 'organization', auto_renew: true }
+  server.use(
+    http.get(url('/agent-accounts'), () =>
+      HttpResponse.json({
+        items: [
+          shared,
+          { ...plan, id: 'setup', label: 'Imported' },
+          {
+            ...plan,
+            auto_renew: true,
+            expires_at: '2030-01-01T00:00:00Z',
+            usage_at: new Date(Date.now() - (requests.length ? 0 : 15 * 60_000)).toISOString(),
+            usage: { five_hour: { utilization: requests.length ? 0.8 : 0.4 } },
+          },
+        ],
+      }),
+    ),
+    http.post(url(claudePath + '/usage'), async ({ request }) => {
+      requests.push(await request.json())
+      return new HttpResponse(null, { status: 204 })
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await sees('40% used')
+  expect(page()).toContain('15 min ago')
+  expect(page()).toContain('Out of date')
+  expect(page()).toContain('Usage unknown')
+  expect(page()).toContain('Renews automatically')
+  expect(page()).not.toContain('Sign in again by')
+  expect(button('Refresh usage for Team · Organization · Claude')).toBeUndefined()
+  expect(button('Refresh usage for Imported · Personal · Claude')).toBeUndefined()
+  expect(page()).toContain('Renew manually')
+  await click('Refresh usage for Research · Personal · Claude')
+  await sees('80% used')
+  expect(requests).toEqual([{ id: plan.id }])
+  expect(page()).not.toContain('Out of date')
+})
+
+it('preserves the last Claude reading after a failed refresh and offers renewal on rejected sign-in', async () => {
+  let expired = false
+  server.use(
+    http.get(url('/agent-accounts'), () =>
+      HttpResponse.json({
+        items: [
+          {
+            ...plan,
+            auto_renew: true,
+            status: expired ? 'expired' : 'connected',
+            usage: { seven_day: { utilization: 0.2 } },
+          },
+        ],
+      }),
+    ),
+    http.post(url(claudePath + '/usage'), () => new HttpResponse(null, { status: expired ? 409 : 503 })),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  const refresh = 'Refresh usage for Research · Personal · Claude'
+  await click(refresh)
+  await sees('Could not refresh usage. Try again later.')
+  expect(page()).toContain('20% used')
+  expired = true
+  await click(refresh)
+  await sees('Renew the subscription to check usage.')
+  expect(button(refresh)).toBeUndefined()
+  await click('Renew Research · Personal · Claude')
+  await sees('Browser sign-in renews automatically.')
+  await click('Use a setup token')
+  await sees('Renew setup tokens manually.')
+})
+
+it.each([
+  ['opencode', 'OpenCode', 'bedrock/large'],
+  ['codex', 'Codex', 'gpt-a'],
+])(
+  'shows the Claude handoff payer in the same conversation and queues follow-ups for %s',
+  async (target, name, model) => {
+    const agent = { ...TERMINAL_ENTRY, agent_id: 'claude_1', account: 'claude-plan' }
+    localStorage.setItem(LocalStorageKey.AgentFollowUps, 'steer')
+    server.use(
+      ...serveSaved(() => ({ turns: [{ id: 't', status: 'running', items: [said('t', 'Read this')] }] })),
+      http.get(url('/agents'), () => HttpResponse.json({ items: [agent] })),
+      http.get(url('/agent-keys/boxes/box-claude'), () =>
+        HttpResponse.json({
+          status: 'active',
+          label: 'Platform',
+          scope: 'organization',
+          switched: true,
+          fallback_agent: target,
+          model,
+        }),
+      ),
+    )
+    await open('/dashboard/agents/box-claude/claude_1')
+    await sees(`Switched to ${name} · ${model}`)
+    expect(page()).toContain('Platform · Organization')
+    expect(page()).toContain('Read this')
+    expect(button('Queue')).toBeTruthy()
+    expect(button('Send now')).toBeUndefined()
+    expect(button('Stop')).toBeTruthy()
+  },
+)
+
 it('prefers a connected personal Claude subscription to the organization default key', async () => {
   const items = [namedKey, newPlan, plan]
   server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items })))

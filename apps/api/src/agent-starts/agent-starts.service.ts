@@ -17,6 +17,7 @@ import { DataSource } from 'typeorm'
 import { AccountNotConnected, AgentAccountsService, type Provider } from '../agent-accounts/agent-accounts.service'
 import { AgentKeysService, type StartAccount } from '../agent-accounts/agent-keys.service'
 import { AgentModelService } from '../agent-model/agent-model.service'
+import type { AgentFallback } from '../agent-model/claude-fallback'
 import { BoxService } from '../box/services/box.service'
 import { Context } from '../common/context/context'
 import { PlatformReason } from '../common/context/platform-reason.enum'
@@ -37,6 +38,7 @@ export type StartInput = {
   repository?: string
   credential_id?: string
   fallback_ids?: string[]
+  fallback_agent?: AgentFallback
 }
 /** A Claude subscription can only be charged through a selected, revocable named grant. */
 function direct(account: StartAccount): Provider {
@@ -103,6 +105,11 @@ export class AgentStartsService {
   private async checkStart(who: OrganizationAuthContext, input: StartInput) {
     if (!this.config.get('agentAccounts.modelUrl'))
       throw new ServiceUnavailableException('Agents are not set up on this server yet.')
+    if (input.fallback_agent) {
+      if (input.agent !== 'claude' || input.account !== 'claude-plan' || !input.credential_id)
+        throw new ConflictException('Choose a Claude subscription before adding a fallback agent.')
+      await this.models.fallback.prepare(who, input.fallback_agent)
+    }
     if (input.credential_id) {
       await this.keys.prepare(who, { ...input, credential_id: input.credential_id })
     } else {
@@ -276,6 +283,7 @@ export class AgentStartsService {
     await save({ phase: 'install' })
     const { agent: program, account, repository, task } = input
     if (managed(program)) await checkProgram(exec, program)
+    if (input.fallback_agent) await checkProgram(exec, input.fallback_agent.agent)
     const named = input.credential_id && { ...input, credential_id: input.credential_id }
     const { api, fields } = named
       ? await this.keys.prepare(who, named)
@@ -306,6 +314,13 @@ export class AgentStartsService {
           },
           installer(job, program),
         )
+    const fallback = input.fallback_agent
+    if (fallback) {
+      const target = await this.models.fallback.arm(who, boxId, fallback)
+      const { agent, model, account } = fallback
+      const config = settingsFiles(agent, { ...target, url, account, models: [modelId(fallback)], cwd, fallback: true })
+      Object.assign(files, config, { '.boxlite-agent/fallback.json': JSON.stringify({ agent, model }) })
+    }
     await this.workspaceFiles(job, files, repository)
 
     await save({ phase: 'agent' })
@@ -371,7 +386,7 @@ export class AgentStartsService {
 }
 
 /** The provider's own name for the model. OpenCode puts the provider first. */
-const modelId = ({ agent, account, model }: StartInput) =>
+const modelId = ({ agent, account, model }: StartInput | AgentFallback) =>
   agent === 'opencode' ? model.slice(openCodeProvider(account).length + 1) : model
 
 function checkProgram(exec: Job['exec'], agent: AgentKind) {

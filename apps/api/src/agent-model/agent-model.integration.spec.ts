@@ -18,6 +18,7 @@ import { AddAgentKeys1798502400000 } from '../migrations/pre-deploy/179850240000
 import { ClaudePlans1798862400000 } from '../migrations/pre-deploy/1798862400000-claude-plans-migration'
 import { OpenAiClient } from '../agent-accounts/openai.client'
 import * as sending from '../agent-accounts/provider-request'
+import * as claude from '../agent-accounts/claude-oauth'
 import { BoxEvents } from '../box/constants/box-events.constants'
 import type { Box } from '../box/entities/box.entity'
 import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
@@ -108,7 +109,7 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
     } as unknown as TypedConfigService
     keys = new AgentKeysService(db, config, new OpenAiClient())
     redis = new Redis({ host: process.env.REDIS_HOST, port: Number(process.env.REDIS_PORT || 6379) })
-    const accounts = { credential, test: check } as unknown as AgentAccountsService
+    const accounts = { credential, test: check, forAgent: credential } as unknown as AgentAccountsService
     // Two API instances that share the database and Redis.
     for (let i = 0; i < 2; i++) {
       service = new AgentModelService(
@@ -170,6 +171,196 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
       ...init,
       headers: { 'content-type': 'application/json', authorization: `Bearer ${key}`, ...init.headers },
     })
+
+  describe('Claude subscription continuity', () => {
+    const model = 'claude-sonnet-4-6'
+    const actor = ana as OrganizationAuthContext
+    const session = {
+      key: 'initial-access',
+      refresh: randomUUID(),
+      scopes: ['user:profile', 'user:inference'],
+      expiresAt: Date.now() + 3600000,
+    }
+    const message = () => ask({ body: JSON.stringify({ model, messages: [] }) }, bases[0], '/messages')
+    const switchTo = (base = bases[0]) => ask({ body: undefined }, base, '/fallback')
+    const models = () => fetch(bases[1] + '/models', { headers: { authorization: 'Bearer ' + key } })
+    const limit = (res: ServerResponse) =>
+      res
+        .writeHead(429, {
+          'content-type': 'application/json',
+          'anthropic-ratelimit-unified-status': 'rejected',
+          'anthropic-ratelimit-unified-representative-claim': 'five_hour',
+        })
+        .end('{"type":"error","error":{"type":"rate_limit_error"}}')
+    beforeEach(async () => {
+      const send = sending.sendToProvider
+      jest
+        .spyOn(sending, 'sendToProvider')
+        .mockImplementation((request) => send({ ...request, url: providerUrl + new URL(request.url).pathname }))
+      reply = (res) =>
+        res
+          .writeHead(200, { 'content-type': 'application/json' })
+          .end(JSON.stringify({ data: [{ id: model }, { id: 'm' }] }))
+      const { id } = await keys.saveClaude(actor, { scope: 'personal', label: 'Personal' }, session)
+      key = await keys.issue(ana, box, { credential_id: id, account: 'claude-plan', agent: 'claude', model })
+    })
+    afterEach(() => {
+      jest.mocked(sending.sendToProvider).mockRestore()
+      jest.spyOn(claude, 'renewClaude').mockRestore()
+    })
+
+    it('replays the same rejected request once with a rotated token and never switches on authentication failure', async () => {
+      const renew = jest
+        .spyOn(claude, 'renewClaude')
+        .mockResolvedValue({ ...session, key: 'new-access', refresh: randomUUID() })
+      const start = received.length
+      reply = (res, count) => res.writeHead(count === start + 1 ? 401 : 200).end('{}')
+      expect((await message()).status).toBe(200)
+      expect(received.slice(start).map((r) => r.headers.authorization)).toEqual([
+        'Bearer initial-access',
+        'Bearer new-access',
+      ])
+      expect(received[start].body.equals(received[start + 1].body)).toBe(true)
+      expect(renew).toHaveBeenCalledTimes(1)
+      reply = (res) => res.writeHead(401).end('{}')
+      expect((await message()).status).toBe(401)
+      expect(received.length).toBe(start + 4)
+      expect((await switchTo()).status).toBe(401)
+    })
+
+    it.each(['codex', 'opencode'] as const)(
+      'gates %s by confirmed exhaustion, model, membership, policy and revocation',
+      async (agent) => {
+        const { id } = await keys.create(actor, {
+          provider: 'openai',
+          scope: 'personal',
+          label: 'Fallback',
+          key: 'fixture-fallback',
+        })
+        const fallback = {
+          agent,
+          account: 'openai' as const,
+          model: agent === 'opencode' ? 'openai/m' : 'm',
+          credential_id: id,
+        }
+        const target = await service.fallback.arm(ana, box, fallback)
+        const dispatch = (selected = 'm') =>
+          ask(
+            {
+              headers: { authorization: 'Bearer ' + target.key },
+              body: JSON.stringify({ model: selected, input: 'task' }),
+            },
+            bases[1],
+          )
+        expect((await dispatch()).status).toBe(401)
+        expect((await switchTo()).status).toBe(401)
+        reply = (res) =>
+          res
+            .writeHead(429, { 'content-type': 'application/json' })
+            .end('{"type":"error","error":{"type":"rate_limit_error"}}')
+        expect((await message()).status).toBe(429)
+        expect((await switchTo()).status).toBe(401)
+        reply = limit
+        expect((await message()).status).toBe(429)
+        expect((await models()).headers.get('x-boxlite-fallback')).toBe(agent)
+        await keys.setClaudePolicy(actor, { automatic_fallback: false })
+        expect((await switchTo()).status).toBe(401)
+        await keys.setClaudePolicy(actor, { automatic_fallback: true })
+        const results = await Promise.all(bases.map(switchTo))
+        for (const result of results) {
+          expect(result.status).toBe(200)
+          expect(await result.json()).toEqual({ agent, model: fallback.model })
+        }
+        expect((await message()).status).toBe(401)
+        expect((await dispatch('another-model')).status).toBe(403)
+        reply = (res) => res.writeHead(200).end('{}')
+        expect((await dispatch()).status).toBe(200)
+        expect(received.at(-1)?.headers.authorization).toBe('Bearer fixture-fallback')
+        expect(await keys.get(actor, box)).toMatchObject({
+          label: 'Fallback',
+          fallback_agent: agent,
+          model: fallback.model,
+          switched: true,
+        })
+        expect(await keys.get({ ...actor, userId: 'ben' }, box)).toMatchObject({ label: 'Workspace owner' })
+        await db.query('UPDATE organization_user SET role=\'member\' WHERE "organizationId"=$1', [org])
+        expect((await dispatch()).status).toBe(401)
+        await db.query('UPDATE organization_user SET role=\'owner\' WHERE "organizationId"=$1', [org])
+        await keys.remove(actor, id)
+        expect((await dispatch()).status).toBe(401)
+      },
+    )
+
+    it('keeps a waiting Box alive after a fresh poll clears its hold', async () => {
+      const usage = jest.spyOn(claude, 'claudeUsage').mockResolvedValue({ five_hour: { utilization: 0.2 } })
+      try {
+        reply = (res) =>
+          res
+            .writeHead(429, {
+              'content-type': 'application/json',
+              'anthropic-ratelimit-unified-status': 'rejected',
+              'anthropic-ratelimit-unified-representative-claim': 'five_hour',
+              'anthropic-ratelimit-unified-reset': String(Math.floor(Date.now() / 1000) + 90),
+            })
+            .end('{"type":"error","error":{"type":"rate_limit_error"}}')
+        expect((await message()).status).toBe(429)
+        expect((await models()).headers.has('x-boxlite-quota-reset')).toBe(true)
+        await keys.pollUsage()
+        active.mockClear()
+        const response = await models()
+        expect(response.headers.get('x-boxlite-quota-cleared')).toBe('1')
+        expect(response.headers.has('x-boxlite-quota-reset')).toBe(false)
+        expect(active).toHaveBeenCalledWith(box, expect.any(Date))
+        for (const user of [actor, { ...actor, userId: 'ben' }])
+          expect(await keys.get(user, box)).toMatchObject({ status: 'active' })
+        expect((await switchTo()).status).toBe(401)
+      } finally {
+        usage.mockRestore()
+      }
+    })
+
+    it('does not commit a switch when the target changes during authorization', async () => {
+      await service.fallback.arm(ana, box, { agent: 'codex', account: 'openai', model: 'm' })
+      reply = limit
+      await message()
+      credential.mockImplementationOnce(async () => {
+        await db.query('UPDATE agent_account SET connected_at=clock_timestamp() WHERE org_id=$1', [org])
+        return { api: providerUrl, token: REAL }
+      })
+      expect((await switchTo()).status).toBe(409)
+      expect((await models()).status).toBe(200)
+      expect(await keys.get(actor, box)).toMatchObject({ label: 'Personal', status: 'quota' })
+    })
+
+    it('never retries a rejected target request under a replacement login', async () => {
+      const target = await service.fallback.arm(ana, box, { agent: 'codex', account: 'openai', model: 'm' })
+      reply = limit
+      await message()
+      expect((await switchTo()).status).toBe(200)
+      const before = received.length
+      check.mockImplementationOnce(async () => {
+        await db.query('UPDATE agent_account SET connected_at=clock_timestamp() WHERE org_id=$1', [org])
+        credential.mockResolvedValue({ api: providerUrl, token: 'different-login' })
+      })
+      reply = (res) => res.writeHead(401).end('{}')
+      expect((await ask({ headers: { authorization: 'Bearer ' + target.key } })).status).toBe(401)
+      expect(received.slice(before).map((r) => r.headers.authorization)).toEqual(['Bearer ' + REAL])
+    })
+
+    it('stops a direct Codex fallback when the organization becomes shared', async () => {
+      await db.query("UPDATE agent_account SET provider='chatgpt' WHERE org_id=$1", [org])
+      const target = await service.fallback.arm(ana, box, { agent: 'codex', account: 'chatgpt', model: 'm' })
+      reply = limit
+      await message()
+      expect((await switchTo()).status).toBe(200)
+      reply = (res) => res.writeHead(200).end('{}')
+      const dispatch = () => ask({ headers: { authorization: 'Bearer ' + target.key } })
+      expect((await dispatch()).status).toBe(200)
+      await db.query(`INSERT INTO organization_user VALUES ($1,'second')`, [org])
+      expect((await dispatch()).status).toBe(401)
+      expect(await keys.get(actor, box)).toMatchObject({ label: 'ChatGPT', status: 'revoked' })
+    })
+  })
 
   it('uses only the selected Claude model and plan at the Messages endpoint across replicas', async () => {
     const send = sending.sendToProvider

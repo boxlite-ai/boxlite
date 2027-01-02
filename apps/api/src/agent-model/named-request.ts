@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { Worker } from 'node:worker_threads'
 import type { AgentKeysService, NamedGrant } from '../agent-accounts/agent-keys.service'
+import type { Provider } from '../agent-accounts/agent-accounts.service'
 import { CLAUDE_PLAN } from '../agent-accounts/claude-plan'
 import { FORMATS, keyProvider, wireFormat } from '../agent-accounts/key-providers'
 import type { RelayPath } from './agent-model.service'
@@ -167,8 +168,8 @@ function inTurn(chunks: Buffer[], model: string, gone: AbortSignal): Promise<Che
   return checked
 }
 
-async function checkedRequest(
-  grant: NamedGrant,
+export async function checkedRequest(
+  grant: Pick<NamedGrant, 'agent' | 'model' | 'credential'> & { provider: NamedGrant['provider'] | Provider },
   path: RelayPath,
   headers: IncomingHttpHeaders,
   chunks: Buffer[],
@@ -211,7 +212,19 @@ export async function namedRequest(
     if (grant.limitedUntil) return waiting(grant)
     if (tried.has(grant.id)) throw new HttpException('The paying account changed. Retry this message.', 409)
     tried.add(grant.id)
-    const answer = await send(grant, body)
+    let answer = await send(grant, body)
+    if (answer.statusCode === 401 && grant.autoRenew) {
+      // Only a rejected request, before forwarding a byte. A concurrent exchange may already
+      // have produced the replacement. Never carry a retry to a different connection.
+      answer.destroy()
+      gone.throwIfAborted()
+      const refreshed = await keys.renewGrant(grant, grant.credential.token)
+      if (!refreshed) throw new UnauthorizedException('Reconnect this Claude subscription in Agent accounts.')
+      if (refreshed.limitedUntil) return waiting(refreshed)
+      gone.throwIfAborted()
+      grant = refreshed
+      answer = await send(grant, body)
+    }
     const status = answer.statusCode ?? 502
     const reported = grant.provider === CLAUDE_PLAN ? planUsage(answer.headers) : usage(answer.headers)
     if (
@@ -252,7 +265,8 @@ export async function namedRequest(
       if (answer.headers['content-encoding']) return { answer }
       return { answer, observer: observeOpenAiStream(report) }
     }
-    if (status === 401 || (status >= 200 && status < 300)) await report(status === 401 ? 'expired' : 'active')
+    if ((status === 401 && !payer.autoRenew) || (status >= 200 && status < 300))
+      await report(status === 401 ? 'expired' : 'active')
     return { answer }
   }
 }

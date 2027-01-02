@@ -60,7 +60,7 @@ const PACKAGES: Record<Format, string> = {
 export const BOX_ENV = { OPENCODE_DISABLE_PROJECT_CONFIG: '1' }
 
 // The Box is the boundary, so Codex may use the network.
-export function codexConfig(url: string, model?: string) {
+export function codexConfig(url: string, model?: string, keyFile = KEY_FILE) {
   const selected = model === undefined ? '' : `model = ${JSON.stringify(model)}\n`
   return `${selected}model_provider = "boxlite"
 check_for_update_on_startup = false
@@ -76,7 +76,7 @@ supports_websockets = false
 
 [model_providers.boxlite.auth]
 command = "cat"
-args = ["/home/boxlite/${KEY_FILE}"]
+args = ["/home/boxlite/${keyFile}"]
 `
 }
 
@@ -91,13 +91,24 @@ export function settingsFiles(
     models,
     api,
     cwd,
-  }: { key: string; url: string; account: string; fields?: Fields; models: string[]; api: string; cwd: string },
+    fallback = false,
+  }: {
+    key: string
+    url: string
+    account: string
+    fields?: Fields
+    models: string[]
+    api: string
+    cwd: string
+    fallback?: boolean
+  },
 ): Record<string, string> {
+  const keyFile = fallback ? '.boxlite-agent/fallback-key' : KEY_FILE
   if (agent === 'codex')
     return {
-      [KEY_FILE]: key,
+      [keyFile]: key,
       '.codex/AGENTS.md': CODEX_GUIDE,
-      '.codex/config.toml': codexConfig(url),
+      '.codex/config.toml': codexConfig(url, undefined, keyFile),
     }
   const local = account === 'openai' && api !== OPENAI_API
   const entry = (model: string) => {
@@ -111,22 +122,27 @@ export function settingsFiles(
     }
   }
   const provider = {
-    settings: { baseURL: url, apiKey: `{file:/home/boxlite/${KEY_FILE}}` },
+    settings: { baseURL: url, apiKey: `{file:/home/boxlite/${keyFile}}` },
     // Listing a model lets the agent switch to it, even to one OpenCode has not heard of, such as one from today.
     // It already knows how to call the models of OpenAI itself.
     ...((local || keyProvider(account)) && { models: Object.fromEntries(models.map((id) => [id, entry(id)])) }),
   }
   return {
-    [KEY_FILE]: key,
+    [keyFile]: key,
     ...(account === 'anthropic-compatible' && { '.config/opencode/plugins/boxlite-messages.js': MESSAGES_PLUGIN }),
     '.config/opencode/opencode.jsonc': JSON.stringify({
       // `BOX_ENV` also hides the repository's guide, which is only text, so it is listed here.
       instructions: [`${cwd}/AGENTS.md`],
-      permissions: [
-        { action: '*', resource: '*', effect: 'allow' },
-        { action: 'shell', resource: 'git push *', effect: 'ask' },
-        { action: 'shell', resource: 'rm *', effect: 'ask' },
-      ],
+      permissions: fallback
+        ? [
+            { action: '*', resource: '*', effect: 'ask' },
+            { action: 'read', resource: '*.env*', effect: 'deny' },
+          ]
+        : [
+            { action: '*', resource: '*', effect: 'allow' },
+            { action: 'shell', resource: 'git push *', effect: 'ask' },
+            { action: 'shell', resource: 'rm *', effect: 'ask' },
+          ],
       providers: { [openCodeProvider(account)]: provider },
     }),
   }

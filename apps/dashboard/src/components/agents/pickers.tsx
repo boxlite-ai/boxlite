@@ -69,6 +69,7 @@ export function Option({
 }
 type ModelChoice = {
   agent: string
+  label?: string
   /** Empty when the agent does not say which one it uses. */
   model: string
   models: string[]
@@ -83,10 +84,10 @@ export const modelName = (model: string, agent: string) =>
   agent === 'opencode' ? model.slice(model.indexOf('/') + 1) : model
 
 export function ModelPicker(choice: ModelChoice) {
-  const { agent, model, models, pick, ...button } = choice
+  const { agent, model, models, pick, label = 'Model', ...button } = choice
   if (models.length > SEARCHABLE) return <ModelSearch {...choice} />
   return (
-    <Picker {...button} label="Model" value={modelName(model, agent) || 'Default'}>
+    <Picker {...button} label={label} value={modelName(model, agent) || 'Default'}>
       {models.map((item) => (
         <Option key={item} on={item === model} onSelect={() => pick(item)}>
           {modelName(item, agent)}
@@ -96,7 +97,7 @@ export function ModelPicker(choice: ModelChoice) {
   )
 }
 /** For a provider with hundreds of models. */
-function ModelSearch({ agent, model, models, onOpen, pick, ...button }: ModelChoice) {
+function ModelSearch({ agent, model, models, onOpen, pick, label = 'Model', ...button }: ModelChoice) {
   const [open, setOpen] = useState(false)
   return (
     <Popover
@@ -107,7 +108,7 @@ function ModelSearch({ agent, model, models, onOpen, pick, ...button }: ModelCho
       }}
     >
       <PopoverTrigger asChild>
-        <PickerButton {...button} label="Model" value={modelName(model, agent) || 'Default'} />
+        <PickerButton {...button} label={label} value={modelName(model, agent) || 'Default'} />
       </PopoverTrigger>
       <PopoverContent align="start" collisionPadding={8} className="w-96 max-w-[calc(100vw-2rem)] p-0">
         <Command defaultValue={model} className="max-h-[calc(var(--radix-popover-content-available-height)-2px)]">

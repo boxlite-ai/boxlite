@@ -44,7 +44,14 @@ function describe(account: AgentAccount, use: string, used?: number) {
   if (account.status === 'in_box') return `You sign in inside each ${use} agent`
   const agents = used ? `Used by ${used} agent${used > 1 ? 's' : ''}` : used === 0 && 'No agents yet'
   const since = account.status === 'connected' && account.connected_at && 'Connected ' + day(account.connected_at)
-  const until = account.status === 'connected' && account.expires_at && 'Sign in again by ' + day(account.expires_at)
+  const plan = account.provider === 'claude-plan' && account.status === 'connected'
+  const until =
+    account.status === 'connected' &&
+    (plan && account.auto_renew
+      ? 'Renews automatically'
+      : account.expires_at
+        ? 'Sign in again by ' + day(account.expires_at)
+        : plan && 'Renew manually')
   const details =
     account.id && account.provider !== 'claude-plan' && (account.allowed_models?.join(', ') || 'All models')
   const scope =
@@ -56,7 +63,7 @@ function describe(account: AgentAccount, use: string, used?: number) {
     account.is_default && 'Default',
     details,
     planLimit(account),
-    usageText(account.usage, account.usage_at),
+    usageText(account.usage, account.usage_at) || (plan && 'Usage unknown'),
     agents,
   ]
     .filter(Boolean)
@@ -90,6 +97,13 @@ function AccountRow({
     mutationFn: () => (account.id ? api.testKey(account.id) : api.test(account.provider)),
     onSettled: () => (account.id ? cache.invalidateQueries({ queryKey: agentKeys.accounts(org) }) : undefined),
   })
+  const refresh = useMutation({
+    mutationFn: api.refreshClaudeUsage,
+    onSettled: async () => {
+      void cache.invalidateQueries({ queryKey: ['agent-session-key'] })
+      await cache.invalidateQueries({ queryKey: ['agent-accounts'] })
+    },
+  })
   const remove = useMutation({
     mutationFn: async () => {
       if (!account.id) return api.disconnect(account.provider)
@@ -104,12 +118,13 @@ function AccountRow({
   /** What a test or a removal said is about the sign-in this one replaces. */
   const signIn = () => {
     test.reset()
+    refresh.reset()
     remove.reset()
     connect()
   }
   const usable = account.status === 'connected' || account.status === 'expired'
   const saved = usable || (account.status === 'unavailable' && !!(account.id || account.connected_at))
-  const failure = test.error ?? remove.error
+  const failure = test.error ?? remove.error ?? refresh.error
   return (
     <li
       {...order?.events}
@@ -137,7 +152,16 @@ function AccountRow({
         )}
         {failure && (
           <p role="alert" className="mt-1 text-meta text-destructive-foreground">
-            {problem(failure)}
+            {refresh.error && !remove.error && !test.error
+              ? account.status === 'expired'
+                ? 'Renew the subscription to check usage.'
+                : 'Could not refresh usage. Try again later.'
+              : problem(failure)}
+          </p>
+        )}
+        {refresh.isSuccess && account.status === 'connected' && (
+          <p role="status" className="text-meta text-muted-foreground">
+            Checked for updates. Usage checks are at least two minutes apart.
           </p>
         )}
         {account.status === 'none' && remove.data?.revoked === false && (
@@ -154,6 +178,17 @@ function AccountRow({
             className="col-start-2 flex min-w-0 flex-wrap items-center gap-2 sm:col-start-3"
           >
             {order?.buttons}
+            {plan && account.auto_renew && account.id && account.status === 'connected' && (
+              <Button
+                size="sm"
+                variant="outline"
+                aria-label={'Refresh usage for ' + name}
+                disabled={refresh.isPending}
+                onClick={() => account.id && refresh.mutate(account.id)}
+              >
+                {refresh.isPending ? 'Refreshing…' : 'Refresh usage'}
+              </Button>
+            )}
             {test.isSuccess && (
               <span role="status" className="inline-flex items-center gap-1 text-meta text-success-foreground">
                 <Check aria-hidden className="size-4" />
@@ -339,15 +374,15 @@ function ClaudePolicy({ personalOnly, automatic }: { personalOnly: boolean; auto
           disabled={policy.isPending}
           onChange={(event) => policy.mutate({ automatic_fallback: event.target.checked })}
         />
-        Automatically try other Claude subscriptions when a plan reaches its limit
+        Automatically try other Claude subscriptions or a selected agent when a plan reaches its limit
       </label>
       <AlertDialog open={confirming} onOpenChange={setConfirming}>
         <AlertDialogContent className="sm:max-w-md" {...focus}>
           <AlertDialogHeader>
             <AlertDialogTitle>Require personal Claude subscriptions?</AlertDialogTitle>
             <AlertDialogDescription>
-              Agents with an organization plan, even as a fallback, lose access. Members must start new agents with
-              their own plans.
+              Claude chats with an organization plan or key, even as a fallback, lose access. Members must start new
+              chats with their own plans.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -415,7 +450,7 @@ export default function AgentAccounts() {
   usePageTitle('Agent accounts')
   const { org } = useAgentsApi()
   const title = useRef<HTMLHeadingElement>(null)
-  const accounts = useAgentAccounts()
+  const accounts = useAgentAccounts(5 * 60_000)
   const { agents } = useAgentList()
   const [connecting, setConnecting] = useState<string | null>(null)
   const [editing, setEditing] = useState<AgentAccount | 'new'>()

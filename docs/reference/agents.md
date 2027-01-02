@@ -286,14 +286,22 @@ SDK → Box exec → supervisor → Claude Code → relay
 | `agents.create("claude", options)` | Uses the selected model and an absolute working directory, defaulting to `/workspace`. |
 | `agent.send` | Runs one turn at a time. Up to 16 follow-ups can wait. Reject mode refuses a busy session. |
 | `agent.requests`, `agent.respond` | Match each question or tool approval by request ID. Only an explicit permission response can approve the requested call once. |
-| `turn.steer` | Sends a priority message to the running CLI. Only one steering message is accepted per turn. |
-| `turn.interrupt` | Stops the active Claude process. A denied tool call can leave the turn running. |
+| `turn.steer` | Sends a priority message to Claude. Only one steering message is accepted per turn. After a handoff, queue the next message instead. |
+| `turn.interrupt` | Stops the active agent process. A denied tool call can leave the turn running. |
 | `agent.events`, `turn.events` | Live only. Text deltas carry `itemId` and `delta` under `claude.text.delta`. Read state and items after a disconnect or buffer overrun. |
 
-With automatic fallback enabled, Claude Code can wait up to seven days for a
+If the launcher [selected another agent](../../apps/api/README.md#continue-on-another-agent), exhausting every
+eligible Claude subscription can transfer a turn to Codex or OpenCode. The Box and `claude_` ID stay the same.
+The new agent gets the outstanding task and redacted conversation context in a new native session.
+The Box keeps a private sanitized transcript of up to 32 MiB and inlines up to 32 KiB of recent context.
+Tool arguments, results and pending approvals stay out of the handoff. The history marks the switch.
+Subsequent turns use the selected fallback model. A failed sign-in does not switch agents.
+
+With automatic fallback enabled and no handoff, Claude Code can wait up to seven days for a
 confirmed subscription reset. The turn stays active and emits `claude.quota.wait`
 with `resetAt` in Unix seconds. Each retry pulse checks the Box grant and keeps
-the Box awake while the relay confirms the wait. Revoking the grant stops it.
+the Box awake while the relay confirms the wait. If usage clears early, new requests can proceed.
+The CLI retries an already waiting request at its original deadline. Revoking the grant stops the wait.
 
 ```text
 Write approved → Write completes → next model request refused

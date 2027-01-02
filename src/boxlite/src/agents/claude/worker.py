@@ -50,17 +50,23 @@ def settings():
     return key, base, model
 
 
-def quota_reset(base, key):
+def relay(base, key, activate=False):
     # The relay checks membership and the Box grant without calling Anthropic.
     # Never forward the Box key across redirects.
     url = urlsplit(base)
     require(url.hostname and not (url.username or url.password or url.query or url.fragment), "grant")
     connect = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
     with contextlib.closing(connect(url.hostname, url.port, timeout=4)) as conn:
-        conn.request("GET", url.path.rstrip("/") + "/v1/models", headers={"Authorization": "Bearer " + key})
+        method, path = ("POST", "/v1/fallback") if activate else ("GET", "/v1/models")
+        conn.request(method, url.path.rstrip("/") + path, headers={"Authorization": "Bearer " + key})
         reply = conn.getresponse()
+        if activate and reply.status in (401, 403, 409):
+            return None
         require(reply.status == 200, "grant")
-        return reply.getheader("x-boxlite-quota-reset", "")
+        if activate:
+            return json.loads(reply.read(4097))
+        return (reply.getheader("x-boxlite-quota-reset", ""), reply.getheader("x-boxlite-fallback"),
+                reply.getheader("x-boxlite-quota-cleared") == "1")
 
 
 def page(q):
@@ -79,6 +85,7 @@ class History:
         self.sql = self.db.execute
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS sessions(id TEXT UNIQUE, cwd TEXT, model TEXT);
+            CREATE TABLE IF NOT EXISTS handoffs(agent TEXT PRIMARY KEY, target TEXT, model TEXT, native TEXT);
             CREATE TABLE IF NOT EXISTS turns(id TEXT UNIQUE, agent TEXT, prompt TEXT, status TEXT, answer TEXT, error TEXT);
             CREATE TABLE IF NOT EXISTS items(id TEXT, agent TEXT, turn TEXT, item BLOB, UNIQUE(agent,id));
             CREATE INDEX IF NOT EXISTS agent_items ON items(agent);
@@ -112,7 +119,7 @@ class History:
                 token = str(before)
                 break
             item = json.loads(raw)
-            if item["status"] == "in_progress" and status != "running":
+            if item["status"] in ("pending", "in_progress") and status != "running":
                 item["status"] = "failed"
             if tid not in turns and not self.sql("SELECT 1 FROM items WHERE turn=? AND rowid>=?", (tid, boundary)).fetchone():
                 turns[tid] = dict(id=tid, status=status, text=None, error=error)
@@ -127,6 +134,8 @@ class Run:
         self.service, self.sql = service, service.history.sql
         self.sid, self.cwd, self.model = sid, cwd, model
         self.active = self.process = self.steering = None
+        row = self.sql("SELECT target,model,native FROM handoffs WHERE agent=?", (sid,)).fetchone()
+        self.target = Target(self, *row) if row else None
         self.pending = {}
         self.denied = set()
         self.background = set()
@@ -178,7 +187,7 @@ class Run:
                         message=dict(role="user", content=text)))
 
     def send(self, q):
-        require(q["model"] in (None, self.model) and settings()[2] == self.model, "grant")
+        require(q["model"] in (None, self.model) and (self.target or settings()[2] == self.model), "grant")
         require(q["text"].strip() and len(encode(q["text"])) <= 100 * 1024)
         if self.active:
             count, size = self.sql("SELECT count(*),coalesce(sum(length(cast(prompt AS blob))),0) FROM turns WHERE agent=? AND status='queued'", (self.sid,)).fetchone()
@@ -197,6 +206,7 @@ class Run:
             return
         self.active, prompt = row
         self.cancelled = False
+        self.partial = False
         self.sql("UPDATE turns SET status='running' WHERE id=?", (self.active,))
         self.emit("turn.started")
         self.item(self.active, "user_message", prompt)
@@ -206,10 +216,13 @@ class Run:
         self.cancelled = True
         self.wait_until = 0
         if self.process:
-            for rid in list(self.pending):
-                self.respond(rid, dict(type="permission", approved=False))
-            with contextlib.suppress(ProcessLookupError):
-                self.process.terminate()
+            with contextlib.suppress(ConnectionError, Refused, ProcessLookupError):
+                for rid in list(self.pending):
+                    self.respond(rid, dict(type="permission", approved=False))
+                if self.target:
+                    self.target.cancel()
+                else:
+                    self.process.terminate()
         task = self.task
         if not (await asyncio.wait([task], timeout=5))[0] and self.process:
             with contextlib.suppress(ProcessLookupError):
@@ -225,9 +238,18 @@ class Run:
         # model request, which reauthorizes the grant at dispatch.
         if self.wait_until and delay <= 5000:
             return
+        previous = self.wait_until
         self.wait_until = time.monotonic() + delay / 1000
-        header = await asyncio.wait_for(asyncio.to_thread(quota_reset, base, key), 5)
+        header, target, cleared = await asyncio.wait_for(asyncio.to_thread(relay, base, key), 5)
         if self.wait_until > time.monotonic():
+            # Polling can clear the hold before the CLI's own retry. Preserve only
+            # a confirmed deadline. Waking the CLI by resending risks a second edit.
+            if cleared and not header and not target:
+                require(previous > time.monotonic() and self.wait_until <= previous + 2, "grant")
+                self.wait_until = previous
+                return
+            if target and self.can_transfer():
+                return plan(target)
             require(header.isascii() and header.isdigit() and len(header) <= 10, "grant")
             reset = int(header)
             remaining = reset - time.time()
@@ -252,6 +274,10 @@ class Run:
     def respond(self, rid, reply):
         require(rid in self.pending, "missing")
         request, req = self.pending[rid]
+        if self.target:
+            self.target.respond(req, reply)
+            del self.pending[rid]
+            return self.turn(self.active)
         result = dict(behavior="deny", message="The user declined this tool call")
         if request["kind"]["type"] == "question" and reply["type"] == "answer":
             questions = req["input"]["questions"]
@@ -296,6 +322,7 @@ class Run:
             self.item("task:" + task, "tool_call", tool=tool, status=status if ended else "in_progress")
         elif kind == "stream_event" and not packet.get("parent_tool_use_id"):
             event = packet["event"]
+            self.partial = event.get("type") != "message_stop"
             delta = event.get("delta", {})
             if delta.get("type") == "text_delta":
                 mid = packet["api_message_id"] + ":" + str(event["index"])
@@ -303,6 +330,7 @@ class Run:
                 for pos in range(0, len(text), 2048):
                     self.emit("text.delta", itemId=mid, delta=text[pos:pos+2048])
         elif kind == "assistant" and not packet.get("isApiErrorMessage"):
+            self.partial = False
             msg = packet["message"]
             for i, block in enumerate(msg["content"]):
                 if block["type"] == "text" and not packet.get("parent_tool_use_id"):
@@ -329,79 +357,155 @@ class Run:
                     error = "The user declined this tool call" if mid in self.denied else None
                     self.item(mid, "tool_call", tool=tool, status="failed" if error or block.get("is_error") else "completed", error=error)
 
+    def can_transfer(self):
+        if (self.cancelled or self.partial or self.background or self.pending or self.denied
+                or (self.steering and self.steering["status"] != "applied")):
+            return False
+        # Even after approval there may be a tool whose outcome has not arrived.
+        rows = self.sql("SELECT item FROM items WHERE agent=? AND turn=?", (self.sid, self.active))
+        return all(json.loads(row[0])["status"] == "completed" for row in rows)
+
+    async def launch(self, command, env):
+        require(not self.cancelled, "busy")
+        self.process = await asyncio.create_subprocess_exec(
+            *command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            limit=4 * 1024 * 1024, env=env, cwd=self.cwd, start_new_session=True)
+        require(not self.cancelled, "busy")
+
+    async def stop(self):
+        if not self.process:
+            return
+        with contextlib.suppress(BrokenPipeError, ConnectionError, Refused):
+            for rid in list(self.pending):
+                self.respond(rid, dict(type="permission", approved=False))
+            self.process.stdin.close()
+        try:
+            await asyncio.wait_for(self.process.communicate(), 3)
+        except asyncio.TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(self.process.pid, signal.SIGKILL)
+            await self.process.wait()
+        self.process = None
+
+    async def transfer(self, config, text):
+        require(self.can_transfer(), "busy")
+        # EOF alone leaves Claude's retry watchdog alive until its next pulse.
+        with contextlib.suppress(ProcessLookupError):
+            self.process.terminate()
+        await self.stop()
+        require(self.can_transfer(), "busy")
+        self.wait_until = 0
+        self.target = Target(self, config["agent"], config["model"], None)
+        return await self.continue_target(text)
+
+    async def continue_target(self, text):
+        target = self.target
+        if not target.native:
+            config = plan(target.agent)
+            require(config["model"] == target.model, "grant")
+            prompt = await asyncio.to_thread(handoff_text, self.sid, self.active, text)
+            key, base, _ = settings()
+            require(not self.cancelled, "busy")
+            fresh = self.sql("INSERT OR IGNORE INTO handoffs VALUES(?,?,?,NULL)",
+                             (self.sid, target.agent, target.model)).rowcount
+            # The relay binds this operation to the original grant. A lost reply
+            # may be retried, including after a restart, before sending anything.
+            for attempt in range(2):
+                require(not self.cancelled, "busy")
+                try:
+                    result = await asyncio.wait_for(asyncio.to_thread(relay, base, key, True), 5)
+                    # A rejected first attempt leaves Claude available for new input.
+                    # Preserve the marker on any uncertainty about activation.
+                    if result is None and fresh and not attempt:
+                        self.sql("DELETE FROM handoffs WHERE agent=?", (self.sid,))
+                    require(result == config, "grant")
+                    break
+                except (http.client.HTTPException, OSError, asyncio.TimeoutError):
+                    if attempt:
+                        raise
+            self.model = target.model
+            self.sql("UPDATE sessions SET model=? WHERE id=?", (self.model, self.sid))
+            self.item("handoff:" + self.sid, "agent_message", f"Claude reached its limit. Continuing with {NAMES[target.agent]}.")
+            self.emit("handoff", **config)
+        else:
+            prompt = text
+        return await target.start(prompt)
+
+    async def claude(self, text):
+        key, base, model = settings()
+        require(model == self.model, "grant")
+        config = ROOT / "claude"
+        native = self.sid[7:]
+        resume = any((config / "projects").glob("*/" + native + ".jsonl"))
+        # A missing transcript after a successful turn must never silently
+        # start a new conversation under the old identifier.
+        require(resume or not self.sql("SELECT 1 FROM turns WHERE agent=? AND status='completed'", (self.sid,)).fetchone())
+        # Only Claude can retry the unaccepted Messages call without
+        # replaying the user's prompt or tools that already ran.
+        env = dict(HOME=str(ROOT.parent), PATH="/usr/local/bin:/usr/bin:/bin", CLAUDE_CONFIG_DIR=str(config),
+                   ANTHROPIC_AUTH_TOKEN=key, ANTHROPIC_BASE_URL=base,
+                   CLAUDE_CODE_RETRY_WATCHDOG="1", CLAUDE_CODE_MAX_RETRIES="0",
+                   CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS=str(MAX_WAIT_MS),
+                   CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS=str(MAX_WAIT_MS),
+                   DISABLE_AUTOUPDATER="1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1")
+        await self.launch([CLI, "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json",
+            "--include-partial-messages", "--replay-user-messages", "--permission-prompt-tool", "stdio",
+            "--permission-mode", "default", "--setting-sources", "user", "--strict-mcp-config",
+            "--model", model, "--resume" if resume else "--session-id", native], env)
+        if self.cancelled:
+            return
+        self.message(self.active, text)
+        # Steering may abort the current stream before the CLI echoes the
+        # steering UUID. Its following result belongs to the same Box turn.
+        settling = False
+        while line := await asyncio.wait_for(self.process.stdout.readline(), 30 if settling else None):
+            packet = json.loads(line)
+            if packet["type"] == "system" and packet.get("subtype") == "api_retry":
+                target = await self.check_retry(packet, base, key)
+                if target:
+                    return await self.transfer(target, text)
+                continue
+            self.wait_until = 0
+            if packet["type"] == "result":
+                if self.background and packet.get("subtype") == "success":
+                    continue
+                if self.steering and self.steering["status"] == "accepted" and not settling:
+                    settling = True
+                    continue
+                if packet.get("subtype") == "success" and not packet.get("is_error"):
+                    return packet.get("result", "")[:64000]
+                if (packet.get("api_error_status") in (None, 429) and packet.get("is_error")
+                        and (ROOT / "fallback.json").exists() and self.can_transfer()):
+                    _, target, _ = await asyncio.wait_for(asyncio.to_thread(relay, base, key), 5)
+                    if target:
+                        return await self.transfer(plan(target), text)
+                break
+            self.consume(packet)
+            if self.steering and self.steering["status"] == "applied":
+                settling = False
+        raise Refused("unavailable")
+
     async def run(self, text):
         status, answer = "failed", None
         try:
-            key, base, model = settings()
-            require(model == self.model, "grant")
-            config = ROOT / "claude"
-            native = self.sid[7:]
-            resume = any((config / "projects").glob("*/" + native + ".jsonl"))
-            # A missing transcript after a successful turn must never silently
-            # start a new conversation under the old identifier.
-            require(resume or not self.sql("SELECT 1 FROM turns WHERE agent=? AND status='completed'", (self.sid,)).fetchone())
-            # Only Claude can retry the unaccepted Messages call without
-            # replaying the user's prompt or tools that already ran.
-            env = dict(HOME=str(ROOT.parent), PATH="/usr/local/bin:/usr/bin:/bin", CLAUDE_CONFIG_DIR=str(config),
-                       ANTHROPIC_AUTH_TOKEN=key, ANTHROPIC_BASE_URL=base,
-                       CLAUDE_CODE_RETRY_WATCHDOG="1", CLAUDE_CODE_MAX_RETRIES="0",
-                       CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS=str(MAX_WAIT_MS),
-                       CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS=str(MAX_WAIT_MS),
-                       DISABLE_AUTOUPDATER="1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1")
-            self.process = await asyncio.create_subprocess_exec(
-                CLI, "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json",
-                "--include-partial-messages", "--replay-user-messages", "--permission-prompt-tool", "stdio",
-                "--permission-mode", "default", "--setting-sources", "user", "--strict-mcp-config",
-                "--model", model, "--resume" if resume else "--session-id", native,
-                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-                limit=4 * 1024 * 1024, env=env, cwd=self.cwd, start_new_session=True)
-            if self.cancelled:
-                return
-            self.message(self.active, text)
-            # Steering may abort the current stream before the CLI echoes the
-            # steering UUID. Its following result belongs to the same Box turn.
-            settling = False
-            while line := await asyncio.wait_for(self.process.stdout.readline(), 30 if settling else None):
-                packet = json.loads(line)
-                if packet["type"] == "system" and packet.get("subtype") == "api_retry":
-                    await self.check_retry(packet, base, key)
-                    continue
-                self.wait_until = 0
-                if packet["type"] == "result":
-                    if self.background and packet.get("subtype") == "success":
-                        continue
-                    if self.steering and self.steering["status"] == "accepted" and not settling:
-                        settling = True
-                        continue
-                    if packet.get("subtype") == "success" and not packet.get("is_error"):
-                        status, answer = "completed", packet.get("result", "")[:64000]
-                    break
-                self.consume(packet)
-                if self.steering and self.steering["status"] == "applied":
-                    settling = False
-        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, Refused, asyncio.TimeoutError):
+            answer = await (self.continue_target(text) if self.target else self.claude(text))
+            status = "completed"
+        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError, Refused, asyncio.TimeoutError):
             # A bad or truncated stream has unknown effects. Never echo its
             # contents to the SDK or resubmit it to the model.
-            status = "failed"
             if self.process:
                 with contextlib.suppress(ProcessLookupError):
                     self.process.terminate()
         finally:
             self.wait_until = 0
-            if self.process:
-                with contextlib.suppress(BrokenPipeError, ConnectionError, Refused):
-                    for rid in list(self.pending):
-                        self.respond(rid, dict(type="permission", approved=False))
-                    self.process.stdin.close()
-                try:
-                    await asyncio.wait_for(self.process.communicate(), 3)
-                except asyncio.TimeoutError:
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(self.process.pid, signal.SIGKILL)
-                    await self.process.wait()
+            await self.stop()
+            if self.target:
+                row = self.sql("SELECT target,model,native FROM handoffs WHERE agent=?", (self.sid,)).fetchone()
+                self.target = Target(self, *row) if row else None
             if self.cancelled:
                 status, answer = "cancelled", None
-            error = "Claude Code could not complete this turn." if status == "failed" else None
+            name = NAMES[self.target.agent] if self.target else "Claude Code"
+            error = f"{name} could not complete this turn." if status == "failed" else None
             self.sql("UPDATE turns SET status=?,answer=?,error=? WHERE id=?", (status, answer, error, self.active))
             self.emit("turn.ended")
             self.active = self.process = self.steering = None
@@ -490,7 +594,7 @@ class Supervisor:
             return run.respond(q["request"], q["response"])
         require(q["turn"] == run.active and run.active, "busy")
         if op == "steer":
-            require(not run.pending and not run.steering and not run.cancelled, "busy")
+            require(not run.target and not run.pending and not run.steering and not run.cancelled, "busy")
             require(q["text"].strip())
             receipt = dict(id=uid(), turn_id=run.active, status="accepted")
             run.message(receipt["id"], q["text"], "now")

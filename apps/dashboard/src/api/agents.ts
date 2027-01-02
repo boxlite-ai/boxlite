@@ -101,6 +101,8 @@ export type SessionKey = {
   label: string
   scope: KeyScope
   switched: boolean
+  fallback_agent?: FallbackAgent['agent']
+  model?: string
   status: 'active' | 'quota' | 'expired' | 'revoked'
   next?: { label: string; scope: KeyScope; revision: string }
   reset_at?: string
@@ -129,6 +131,7 @@ export type AgentAccount = {
   sign_in_error?: string
   connected_at?: string
   expires_at?: string
+  auto_renew?: boolean
   /** What each agent can run with this account. Agents name the same model differently. */
   models: Record<string, string[]>
 }
@@ -143,6 +146,12 @@ export type AgentStart = {
 }
 /** What the provider's sign-in page sends back through the browser. */
 export type SignInAnswer = { code: string; state: string; client_id?: string }
+export type FallbackAgent = {
+  agent: 'codex' | 'opencode'
+  account: string
+  credential_id?: string
+  model: string
+}
 export type StartInput = {
   task: string
   agent: string
@@ -151,6 +160,7 @@ export type StartInput = {
   repository?: string
   credential_id?: string
   fallback_ids?: string[]
+  fallback_agent?: FallbackAgent
 }
 export type TerminalInput = { task?: string; repository?: string } & (
   | { agent: string; account?: never; model?: never }
@@ -273,6 +283,7 @@ export function agentsApi(http: AxiosInstance, org: string) {
         claude_automatic_fallback?: boolean
       }>(base + '/agent-accounts', signal),
     claudePolicy: (policy: ClaudePolicy) => post<void>(claude + '/policy', policy),
+    refreshClaudeUsage: (id: string) => post<void>(claude + '/usage', { id }),
     orderClaude: (ids: string[]) => post<void>(claude + '/order', { ids }),
     removeClaude: async (id: string) => (await http.delete<void>(claude + '/' + segment(id))).data,
     completeClaude: (connection: ClaudeConnection, proof: ClaudeProof) =>

@@ -147,8 +147,9 @@ async fn read_attempt(stream: &mut Response) -> Result<(Uuid, String)> {
             let challenge = url
                 .strip_prefix("https://claude.ai/oauth/authorize?")
                 .ok_or_else(invalid)?;
+            // Hosted APIs can request a setup token (44) or a renewable sign-in (45).
             ensure!(
-                challenge.len() == 44
+                matches!(challenge.len(), 44 | 45)
                     && challenge
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),

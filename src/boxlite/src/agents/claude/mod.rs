@@ -15,7 +15,7 @@ mod tests;
 
 pub(super) const IMPLEMENTATION: &str = "claude";
 const ADAPTER: &str = "Claude Code 2.1.352";
-const WORKER: &str = include_str!("worker.py");
+const WORKER: &str = concat!(include_str!("fallback.py"), "\n", include_str!("worker.py"));
 
 pub(super) fn is_agent_id(id: &str) -> bool {
     id.strip_prefix("claude_")

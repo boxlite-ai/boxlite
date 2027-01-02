@@ -18,8 +18,13 @@ assert sys.argv[-2] == ("--resume" if saved.exists() else "--session-id")
 saved.touch()
 def send(**frame):
     print(json.dumps(frame), flush=True)
-if msg["message"]["content"] in ("wait", "revoked", "reset"):
+if msg["message"]["content"] in ("wait", "revoked", "reset", "cleared", "extended"):
     send(type="system", subtype="api_retry", error_status=429, retry_delay_ms=60000)
+    if msg["message"]["content"] in ("cleared", "extended"):
+        delay = 30000 if msg["message"]["content"] == "cleared" else 120000
+        send(type="system", subtype="api_retry", error_status=429, retry_delay_ms=delay)
+        send(type="result", subtype="success", result="recovered")
+        sys.exit(0)
     if msg["message"]["content"] == "reset":
         send(type="system", subtype="api_retry", error_status=429, retry_delay_ms=1)
         send(type="result", subtype="success", result="resumed")
@@ -133,7 +138,7 @@ async def exercise():
     assert items[1]["id"] == receipt["id"]
     assert items[1]["text"] == "use the new instructions"
     reset = int(time.time()) + 60
-    replies = [reset, None, reset, "revoked", reset, reset]
+    replies = [reset, None, reset, "revoked", reset, reset, reset, "cleared", "cleared", reset, "cleared"]
     expected = len(replies)
     requests = []
 
@@ -147,6 +152,8 @@ async def exercise():
             writer.write(b"HTTP/1.0 401 Unauthorized\r\n" if reply == "revoked" else b"HTTP/1.0 200 OK\r\n")
             if type(reply) is int:
                 writer.write(f"x-boxlite-quota-reset: {reply}\r\n".encode())
+            elif reply == "cleared":
+                writer.write(b"x-boxlite-quota-cleared: 1\r\n")
             writer.write(b"\r\n")
             await writer.drain()
         finally:
@@ -179,6 +186,9 @@ async def exercise():
             assert (await done(turn["id"]))["status"] == "cancelled"
         assert (await permission())["active_turn_id"] == new["id"]
         await call("interrupt", turn=new["id"])
+        for text, status in (("cleared", "completed"), ("wait", "failed"), ("extended", "failed")):
+            turn = await call("send", model=None, text=text, reject=False)
+            assert (await done(turn["id"]))["status"] == status, text
     assert replies == []
     assert requests == [(b"GET /v1/models HTTP/1.1\r\n", ["Bearer synthetic"])] * expected
     service.history.db.close()

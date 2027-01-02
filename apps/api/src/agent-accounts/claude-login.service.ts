@@ -11,6 +11,7 @@ import { SealingKeys } from '../common/utils/sealed'
 import { TypedConfigService } from '../config/typed-config.service'
 import type { Person } from './agent-accounts.service'
 import { ClaudeLoginProcess } from './claude-login-process'
+import type { ClaudeSession } from './claude-oauth'
 
 const TTL = 5 * 60_000
 const CODE = /^[\w.-]{8,1024}(?:#[\w.-]{1,256})?$/
@@ -36,7 +37,7 @@ function mailbox(who: Person, binding: string, id: string) {
     .digest('hex')
   const key = `claude-login:${who.userId}`
   const prefix = `${hash}:`
-  return { key, prefix, waiting: prefix + 'waiting', code: prefix + 'code:', result: prefix + 'result:' }
+  return { key, prefix, waiting: prefix + 'waiting', code: prefix + 'code:', result: prefix + 'session:' }
 }
 
 /** The stream keeps the process owner active even on request-billed instances. */
@@ -93,9 +94,9 @@ export class ClaudeLogin {
             submitted = true
             deadline = Math.min(end, Date.now() + 25_000)
           }
-          const token = process.token
-          if (token) {
-            const result = box.result + keys.seal(token, box.result)
+          const session = await process.session()
+          if (session) {
+            const result = box.result + keys.seal(JSON.stringify(session), box.result)
             if (!(await this.redis.eval(SWAP, 1, box.key, current, result))) break
           }
         } else if (current === box.waiting && !process.url) break
@@ -125,7 +126,7 @@ export class ClaudeLogin {
     binding: string,
     id: string,
     code: string,
-    save: (token: string) => Promise<T>,
+    save: (session: ClaudeSession) => Promise<T>,
   ): Promise<T> {
     if (!CODE.test(code) || code.startsWith('sk-ant-')) throw new BadRequestException('Enter the code shown by Claude.')
     const box = mailbox(who, binding, id)
@@ -140,7 +141,7 @@ export class ClaudeLogin {
         if (current?.startsWith(box.result)) {
           if (!(await this.redis.eval(SWAP, 1, box.key, current, ''))) break
           claimed = true
-          return save(keys.unseal(current.slice(box.result.length), box.result))
+          return save(JSON.parse(keys.unseal(current.slice(box.result.length), box.result)))
         }
         if (current !== submission) break
         await delay(100)

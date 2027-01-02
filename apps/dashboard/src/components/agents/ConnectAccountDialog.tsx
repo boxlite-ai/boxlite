@@ -231,7 +231,8 @@ export function ClaudePlanDialog({
         </DialogTitle>
         <DialogDescription>
           {shared ? 'Organization members can start agents with this plan.' : 'Only you can select this plan.'} Anyone
-          with access to an agent’s Box can spend on its plan.
+          with access to an agent’s Box can spend on its plan.{' '}
+          {token ? 'Renew setup tokens manually.' : 'Browser sign-in renews automatically.'}
         </DialogDescription>
         <form
           className="grid gap-4 text-body"

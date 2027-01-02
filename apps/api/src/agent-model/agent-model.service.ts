@@ -29,7 +29,8 @@ import { fill, type Format, FORMATS, keyProvider } from '../agent-accounts/key-p
 import { openAiRequest } from '../agent-accounts/openai.client'
 import { CLAUDE_PLAN, claudePlan } from '../agent-accounts/claude-plan'
 import { AgentKeysService, type NamedGrant } from '../agent-accounts/agent-keys.service'
-import { namedRequest } from './named-request'
+import { checkedRequest, namedRequest } from './named-request'
+import { ClaudeFallback, type Destination } from './claude-fallback'
 import { type ProviderRequest, sendToProvider } from '../agent-accounts/provider-request'
 import { BoxEvents } from '../box/constants/box-events.constants'
 import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
@@ -107,6 +108,7 @@ export class BodyMemory {
  */
 @Injectable()
 export class AgentModelService {
+  readonly fallback: ClaudeFallback
   private readonly logger = new Logger(AgentModelService.name)
   private readonly memory = new BodyMemory()
   /** The API's server sets no limit of its own, because file uploads may take long. */
@@ -118,7 +120,15 @@ export class AgentModelService {
     private readonly accounts: AgentAccountsService,
     private readonly boxes: BoxService,
     private readonly keys: AgentKeysService,
-  ) {}
+  ) {
+    this.fallback = new ClaudeFallback(db, accounts, keys)
+  }
+
+  async switchAgent(req: Request) {
+    const key = boxKey(req.headers)
+    if (!/^bkn_[\w-]{43}$/.test(key)) throw new UnauthorizedException('Use the Claude Box key.')
+    return this.fallback.activate(hash(key))
+  }
 
   /** Makes the Box's key to a person's account, and replaces an earlier one. Removing the account deletes it. */
   async issueKey(who: Person, boxId: string, provider: Provider): Promise<string> {
@@ -166,12 +176,25 @@ export class AgentModelService {
     if (!caller)
       throw new UnauthorizedException('This key does not work, or its Box, person or organization is not active.')
     if ('hash' in caller && path === '/models') {
-      if (caller.provider === CLAUDE_PLAN && caller.automaticFallback && caller.limitedWindow && caller.limitedUntil) {
-        res.setHeader('x-boxlite-quota-reset', String(Math.floor(caller.limitedUntil.getTime() / 1000)))
+      if (caller.provider === CLAUDE_PLAN && caller.automaticFallback) {
+        if (caller.limitedUntil) {
+          const target = await this.fallback.destination(caller.hash, true)
+          if (target) res.setHeader('x-boxlite-fallback', target.agent)
+          if (caller.limitedWindow)
+            res.setHeader('x-boxlite-quota-reset', String(Math.floor(caller.limitedUntil.getTime() / 1000)))
+        } else {
+          // Claude owns an admitted request's retry timer. An early reset can release other
+          // Boxes immediately while this one waits for its scheduled retry.
+          res.setHeader('x-boxlite-quota-cleared', '1')
+        }
         res.setHeader('Cache-Control', 'no-store')
         await this.boxes.updateLastActivityAt(caller.boxId, new Date())
       }
       res.json({ object: 'list', data: [{ id: caller.model, object: 'model' }] })
+      return
+    }
+    if ('targetHash' in caller && path === '/models') {
+      res.json({ object: 'list', data: [{ id: targetModel(caller), object: 'model' }] })
       return
     }
     const send = route(caller.provider, path)
@@ -193,6 +216,30 @@ export class AgentModelService {
     let size = 0
     try {
       const { answer, observer } = await this.withBody(caller, req, res, async (body) => {
+        if ('targetHash' in caller) {
+          const credential = await this.fallback.prepare(caller, caller)
+          const checked = await checkedRequest(
+            { ...caller, credential, model: targetModel(caller) },
+            path,
+            req.headers,
+            body,
+            gone.signal,
+          )
+          const current = await this.fallback.destination(caller.targetHash)
+          if (!current || current.provider !== caller.provider)
+            throw new UnauthorizedException('This fallback is no longer available.')
+          if (!current.credential_id) return { answer: await this.ask(current, req, send, checked, gone.signal) }
+          const { headers, ...target } = send(credential, checked)
+          return {
+            answer: await sendToProvider({
+              ...target,
+              method: req.method,
+              headers: { ...headers, ...pick(req.headers, REQUEST_HEADERS) },
+              body: checked,
+              signal: gone.signal,
+            }),
+          }
+        }
         if ('hash' in caller)
           return namedRequest(this.keys, caller, path, req.headers, body, gone.signal, (grant, checked) => {
             gone.signal.throwIfAborted()
@@ -237,7 +284,8 @@ export class AgentModelService {
     )
   }
 
-  private async caller(key: string): Promise<Caller | NamedGrant | undefined> {
+  private async caller(key: string): Promise<Caller | NamedGrant | Destination | undefined> {
+    if (/^bkf_[\w-]{43}$/.test(key)) return this.fallback.destination(hash(key))
     if (/^bkn_[\w-]{43}$/.test(key)) return this.keys.resolve(hash(key))
     if (!/^blm_[\w-]{43}$/.test(key)) return undefined
     const [row] = await this.db.query(
@@ -261,7 +309,7 @@ export class AgentModelService {
 
   /** Holds the whole body only while `use` runs, because the request may have to be sent twice. */
   private async withBody<T>(
-    caller: Caller | NamedGrant,
+    caller: Caller | NamedGrant | Destination,
     req: Request,
     res: Response,
     use: (body: Buffer[]) => Promise<T>,
@@ -271,7 +319,7 @@ export class AgentModelService {
     const hold = (size: number) => {
       // A named request also needs a canonical copy for model enforcement. Reserve
       // both before admitting the upload, including when it arrives without a length.
-      const bytes = 'hash' in caller ? 2 * size : size
+      const bytes = 'hash' in caller || 'targetHash' in caller ? 2 * size : size
       if (!this.memory.take(organizationId, bytes)) {
         res.setHeader('retry-after', '1')
         throw new HttpException('Too many large model requests at once. Try again.', 503)
@@ -297,8 +345,11 @@ export class AgentModelService {
    * and a Box must not be able to cost the person the account. So the accounts service asks the provider
    * itself, and only that answer renews or expires the account. After a renewal the request is sent once more.
    */
-  private async ask(caller: Caller, req: Request, to: Route, body: Buffer[], signal: AbortSignal) {
-    const send = (used: Credential) => {
+  private async ask(caller: Caller | Destination, req: Request, to: Route, body: Buffer[], signal: AbortSignal) {
+    const send = async (used: Credential) => {
+      if ('targetHash' in caller && !(await this.fallback.destination(caller.targetHash)))
+        throw new UnauthorizedException('The fallback connection changed.')
+      signal.throwIfAborted()
       const { headers, ...target } = to(used, body)
       // The agent may name a newer version of its format. The allowlist has no header that carries a key.
       const all = { ...headers, ...pick(req.headers, REQUEST_HEADERS) }
@@ -326,6 +377,9 @@ export class AgentModelService {
     }
   }
 }
+
+const targetModel = ({ agent, model }: Destination) =>
+  agent === 'opencode' ? model.slice(model.indexOf('/') + 1) : model
 
 /** Agents send their key the way the provider they think they talk to expects it. */
 const boxKey = ({ authorization, 'x-api-key': plain }: IncomingMessage['headers']): string =>

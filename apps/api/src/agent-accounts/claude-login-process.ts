@@ -6,12 +6,11 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
+import { claudeEnv, claudeSession } from './claude-oauth'
 
-// The CLI's manual URL contains a mode byte and its PKCE challenge. The separate browser
-// URL uses a callback on the CLI's localhost, which the person signing in cannot reach.
-const LINK = /(?:^|\s)(https:\/\/claude\.ai\/oauth\/authorize\?[\w-]{44})(?=\s)/
-const TOKEN = /(?:^|\s)(sk-ant-oat01-[\w-]{32,512})(?=\s|$)/
-const COMMAND = 'stty cols 2048 rows 40 && exec /usr/bin/timeout -k 2s 300 /usr/local/bin/claude setup-token'
+// Only the CLI's manual link works when the browser cannot reach the CLI's localhost.
+const LINK = /(?:^|\s)(https:\/\/claude\.ai\/oauth\/authorize\?[\w-]{45})(?=\s)/
+const COMMAND = 'stty cols 2048 rows 40 && exec /usr/bin/timeout -k 2s 300 /usr/local/bin/claude auth login --claudeai'
 
 /** An isolated terminal. Never forward the transcript, stderr or environment of this process. */
 export class ClaudeLoginProcess {
@@ -26,14 +25,7 @@ export class ClaudeLoginProcess {
     try {
       const child = spawn('/usr/bin/script', ['-qef', '-E', 'never', '-c', COMMAND, '/dev/null'], {
         cwd: home,
-        env: {
-          HOME: home,
-          TMPDIR: home,
-          PATH: '/usr/bin:/bin',
-          LANG: 'C.UTF-8',
-          TERM: 'xterm-256color',
-          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
-        },
+        env: claudeEnv(home),
       })
       return new ClaudeLoginProcess(child, home)
     } catch {
@@ -80,12 +72,10 @@ export class ClaudeLoginProcess {
     this.child.stdin.write(code + '\r')
   }
 
-  get token(): string | undefined {
+  async session() {
     if (!this.submitted || this.failed) throw new Error('Claude sign-in failed')
     if (!this.exited) return
-    const token = TOKEN.exec(stripVTControlCharacters(this.output))?.[1]
-    if (!token) throw new Error('Claude sign-in failed')
-    return token
+    return claudeSession(this.home)
   }
 
   async stop() {

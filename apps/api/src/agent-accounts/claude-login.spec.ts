@@ -3,7 +3,7 @@
 
 import { spawn, type ChildProcess } from 'node:child_process'
 import { EventEmitter, once } from 'node:events'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -20,7 +20,10 @@ const target = { scope: 'personal', label: 'Work', id: 'cafeface-cafe-41fe-86ff-
 const binding = planBinding(planInput(target))
 const code = randomBytes(24).toString('base64url') + '#' + randomBytes(32).toString('base64url')
 const token = 'sk-ant-oat01-' + randomBytes(64).toString('base64url')
-const provider = 'https://claude.ai/oauth/authorize?' + randomBytes(33).toString('base64url')
+const refresh = 'sk-ant-ort01-' + randomBytes(64).toString('base64url')
+const scopes = ['user:profile', 'user:inference', 'user:sessions:claude_code']
+const expiresAt = Date.now() + 3600_000
+const provider = 'https://claude.ai/oauth/authorize?' + randomBytes(33).toString('base64url') + '_'
 const config = { get: jest.fn().mockReturnValue(randomBytes(32).toString('base64')) }
 
 class Terminal extends EventEmitter {
@@ -105,12 +108,18 @@ describe('Claude login across two API instances', () => {
     return JSON.parse(stream.records) as { id: string; url: string; expires_at: string }
   }
 
-  it('relays a code and a token exactly once, keeping both out of the stream and Redis plaintext', async () => {
+  it('relays the isolated browser session exactly once without sending it in the stream or Redis plaintext', async () => {
     const { id, url, expires_at } = await start()
+    const call = jest.mocked(spawn).mock.calls.at(-1)
+    if (!call) throw new Error('Claude login did not start')
+    const [, args, options] = call
+    expect(args).toContainEqual(expect.stringContaining('claude auth login --claudeai'))
+    const home = String(options?.cwd)
+    expect(options?.env?.HOME).toBe(home)
     expect(url).toBe(provider)
     expect(Date.parse(expires_at)).toBeGreaterThan(Date.now())
     expect(stream.records).not.toContain('Private output')
-    const save = jest.fn(async (value) => value === token)
+    const save = jest.fn(async () => true)
     const input = once(child.stdin, 'data')
     const result = receiver.complete(who, binding, id, code, save)
     await expect(receiver.complete(who, binding, id, code, save)).rejects.toThrow('ended')
@@ -118,15 +127,37 @@ describe('Claude login across two API instances', () => {
     const mailbox = await redis.get((await redis.keys('*'))[0])
     expect(mailbox).not.toContain(code)
     const operations = jest.spyOn(redis, 'eval')
-    child.stdout.write('Success!\r\n' + token + '\r\n')
+    await mkdir(join(home, '.claude'))
+    await writeFile(
+      join(home, '.claude', '.credentials.json'),
+      JSON.stringify({ claudeAiOauth: { accessToken: token, refreshToken: refresh, scopes, expiresAt } }),
+    )
+    child.stdout.write('Login successful\r\n')
     child.emit('close', 0)
     await expect(result).resolves.toBe(true)
     await held
-    expect(JSON.stringify(operations.mock.calls)).not.toContain(token)
-    expect(stream.records).not.toContain(token)
+    for (const secret of [token, refresh, code]) {
+      expect(JSON.stringify(operations.mock.calls)).not.toContain(secret)
+      expect(stream.records).not.toContain(secret)
+    }
     expect(save).toHaveBeenCalledTimes(1)
+    expect(save).toHaveBeenCalledWith({ key: token, refresh, scopes, expiresAt })
+    await expect(stat(home)).rejects.toMatchObject({ code: 'ENOENT' })
     await expect(receiver.complete(who, binding, id, code, save)).rejects.toThrow('ended')
     operations.mockRestore()
+  })
+
+  it('rejects a successful CLI exit with a printed token but no saved session', async () => {
+    const { id } = await start()
+    const save = jest.fn()
+    const input = once(child.stdin, 'data')
+    const result = receiver.complete(who, binding, id, code, save)
+    await input
+    child.stdout.write(token + '\r\n')
+    child.emit('close', 0)
+    await expect(result).rejects.toThrow('ended')
+    await held
+    expect(save).not.toHaveBeenCalled()
   })
 
   it('binds submissions and cancellation to the person, organization, requested account and attempt', async () => {

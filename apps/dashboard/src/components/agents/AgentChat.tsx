@@ -63,11 +63,13 @@ function useFollowUp() {
 
 function QueuedMessages({
   queue,
+  queueOnly,
   waiting,
   actions,
   takeBack,
 }: {
   queue: QueuedMessage[]
+  queueOnly: boolean
   waiting?: boolean
   actions: ChatActions
   takeBack: (item: QueuedMessage, edit: boolean) => Promise<void>
@@ -94,7 +96,7 @@ function QueuedMessages({
             <span className="min-w-0 flex-1 truncate py-1" title={item.text}>
               {item.text}
             </span>
-            {(waiting || !item.steering) && (
+            {(waiting || (!queueOnly && !item.steering)) && (
               <Button
                 size="sm"
                 variant="quiet"
@@ -141,6 +143,7 @@ function Composer({
   reachable,
   stopping,
   queues,
+  queueOnly,
   queue,
   files,
   setFiles,
@@ -155,6 +158,7 @@ function Composer({
   reachable?: boolean
   stopping?: boolean
   queues: boolean
+  queueOnly: boolean
   queue: QueuedMessage[]
   files: File[]
   setFiles: (files: File[]) => void
@@ -171,11 +175,11 @@ function Composer({
   const ownField = useRef<HTMLTextAreaElement>(null)
   const field = inputRef ?? ownField
   const picker = useRef<HTMLInputElement>(null)
-  const byEnter: FollowUp = queues ? followUp : 'steer'
+  const byEnter: FollowUp = queueOnly ? 'queue' : queues ? followUp : 'steer'
   const steers = working && byEnter === 'steer'
 
   const submit = (how = byEnter) => {
-    const steer = working && how === 'steer'
+    const steer = working && !queueOnly && how === 'steer'
     if (blocked || (steer && !reachable)) return
     // A failed upload returns its files beside those attached meanwhile.
     if (files.length > MAX_FILES) return setRefused(true)
@@ -204,7 +208,9 @@ function Composer({
 
   return (
     <>
-      {queue.length > 0 && <QueuedMessages queue={queue} waiting={waiting} actions={actions} takeBack={takeBack} />}
+      {queue.length > 0 && (
+        <QueuedMessages queue={queue} queueOnly={queueOnly} waiting={waiting} actions={actions} takeBack={takeBack} />
+      )}
       <ComposerPrimitive.Root
         onSubmit={(event: FormEvent) => {
           event.preventDefault()
@@ -309,14 +315,14 @@ function Composer({
             <Button
               type="submit"
               size="sm"
-              className={working && queues ? 'rounded-r-none' : undefined}
+              className={working && queues && !queueOnly ? 'rounded-r-none' : undefined}
               disabled={blocked || (steers && !reachable)}
               title={steers ? SEND_NOW : undefined}
             >
               {working ? FOLLOW_UPS[byEnter].label : 'Send'}
               {!working && <ArrowUp aria-hidden />}
             </Button>
-            {working && queues && (
+            {working && queues && !queueOnly && (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <Button
@@ -354,6 +360,7 @@ function Composer({
 export function AgentChat({
   messages,
   queues = true,
+  queueOnly = false,
   queue,
   working,
   waiting,
@@ -371,6 +378,8 @@ export function AgentChat({
   messages: ThreadMessageLike[]
   /** Whether a message can wait for the current turn to end. */
   queues?: boolean
+  /** After a Claude handoff, follow-ups wait for the active turn to finish. */
+  queueOnly?: boolean
   queue: QueuedMessage[]
   working: boolean
   /** Whether the queued messages wait for the person, because the agent was stopped. */
@@ -472,7 +481,20 @@ export function AgentChat({
             {!readOnly && (
               <Composer
                 inputRef={inputRef}
-                {...{ queues, working, waiting, reachable, stopping, queue, files, setFiles, attach, putBack, actions }}
+                {...{
+                  queues,
+                  queueOnly,
+                  working,
+                  waiting,
+                  reachable,
+                  stopping,
+                  queue,
+                  files,
+                  setFiles,
+                  attach,
+                  putBack,
+                  actions,
+                }}
                 settings={settings}
               />
             )}

@@ -196,3 +196,20 @@ async fn claude_box_proof() {
     sandbox.stop().await.unwrap();
     runtime.remove(&id, true).await.unwrap();
 }
+
+#[test]
+fn quota_handoff_keeps_the_turn_and_resumes_the_native_session() {
+    let program = format!(
+        "__name__ = 'worker'\n{WORKER}\n{}",
+        include_str!("tests/fallback.py")
+    );
+    let output = std::process::Command::new("python3")
+        .args(["-I", "-c", &program])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

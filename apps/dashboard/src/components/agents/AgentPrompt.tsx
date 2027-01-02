@@ -2,7 +2,7 @@
 import { useRef, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { generatePath, Link, useLocation, useNavigate } from 'react-router-dom'
-import { isUnanswered, type AgentAccount, type StartInput } from '@/api/agents'
+import { isUnanswered, type AgentAccount, type FallbackAgent, type StartInput } from '@/api/agents'
 import { Button } from '@/components/ui/button'
 import { DropdownMenuItem, DropdownMenuSeparator } from '@/components/ui/dropdown-menu'
 import { ArrowUp, Github, KeyRound } from '@/components/ui/icon'
@@ -128,11 +128,13 @@ function FallbackKeys({
   options,
   ids,
   change,
+  turnOff,
   disabled,
 }: {
   options: AgentAccount[]
   ids: string[]
   change: (next: string[]) => void
+  turnOff: () => void
   disabled: boolean
 }) {
   if (!options.length && !ids.length) return null
@@ -143,7 +145,8 @@ function FallbackKeys({
   return (
     <details className="mt-2 border-t border-border pt-2 text-meta">
       <summary className="cursor-pointer rounded-control px-1.5 py-1 focus-visible:outline-ring [overflow-wrap:anywhere]">
-        Fallback · {ids.length ? ids.map(name).join(' → ') : 'Off'}
+        {options[0]?.provider === 'claude-plan' ? 'Fallback plans' : 'Fallback'} ·{' '}
+        {ids.length ? ids.map(name).join(' → ') : 'Off'}
       </summary>
       <fieldset disabled={disabled} className="grid gap-1 px-1.5">
         <legend className="py-1 text-muted-foreground">
@@ -167,13 +170,33 @@ function FallbackKeys({
           )
         })}
         {!!ids.length && (
-          <Button className="justify-self-start" type="button" variant="outline" size="sm" onClick={() => change([])}>
+          <Button className="justify-self-start" type="button" variant="outline" size="sm" onClick={turnOff}>
             Turn off fallback
           </Button>
         )}
       </fieldset>
     </details>
   )
+}
+
+function fallbackAgents(items: AgentAccount[], shared?: boolean, personalOnly?: boolean) {
+  return items.flatMap((item) => {
+    if (item.status !== 'connected' || (personalOnly && item.scope === 'organization')) return []
+    const provider = accountProvider(item)
+    if (item.provider === 'chatgpt' ? shared !== false : !provider.key) return []
+    return (['codex', 'opencode'] as const).flatMap((agent) => {
+      const models = item.models[agent]
+      if (!models?.length) return []
+      const name = item.id ? `${payer(item)} · ${provider.short}` : `${provider.short} · Personal`
+      return [
+        {
+          label: harness(agent).name + ' · ' + name,
+          models,
+          input: { agent, account: item.provider, credential_id: item.id, model: models[0] },
+        },
+      ]
+    })
+  })
 }
 
 /** A start that failed comes back here with what the person asked for. */
@@ -190,6 +213,10 @@ export function AgentPrompt() {
   const [picked, setPicked] = useState(draft?.credential_id ?? draft?.account ?? '')
   // An explicit empty selection stays off, including when returning from a failed start.
   const [pickedFallback, setFallback] = useState<string[] | undefined>(draft ? (draft.fallback_ids ?? []) : undefined)
+  // Undefined permits the single-member ChatGPT default. Null explicitly declines it.
+  const [pickedAgent, setPickedAgent] = useState<FallbackAgent | null | undefined>(
+    draft ? (draft.fallback_agent ?? null) : undefined,
+  )
   const [chosenModel, setModel] = useState(draft ? modelName(draft.model, draft.agent) : '')
   const [repository, setRepository] = useState(draft?.repository ?? '')
   const [linked, setLinked] = useState(draft?.terminal === true && draft.account === 'chatgpt')
@@ -218,6 +245,25 @@ export function AgentPrompt() {
   const terminal = inBox || linked
   const missingTerminal = linked && !canLink && !needsSignIn
   const fallbackOff = claudePlan && !automaticFallback
+  const allowHandoff = claudePlan && ready && automaticFallback
+  const targets =
+    allowHandoff && accounts ? fallbackAgents(accounts.items, accounts.shared, accounts.claude_personal_only) : []
+  const handoff =
+    pickedAgent === undefined
+      ? targets.find(({ input }) => input.agent === 'codex' && input.account === 'chatgpt' && !input.credential_id)
+          ?.input
+      : allowHandoff
+        ? pickedAgent
+        : undefined
+  const target =
+    handoff &&
+    targets.find(
+      ({ input, models }) =>
+        input.agent === handoff.agent &&
+        input.account === handoff.account &&
+        input.credential_id === handoff.credential_id &&
+        models.includes(handoff.model),
+    )
   const alternatives =
     !fallbackOff && account?.id && account.provider !== 'opencode-go'
       ? choices.filter(
@@ -260,6 +306,7 @@ export function AgentPrompt() {
         // Pin even an empty list so an unchanged retry keeps the original idempotency key.
         setPicked(submitted.credential_id ?? submitted.account)
         setFallback(submitted.fallback_ids ?? [])
+        setPickedAgent(submitted.fallback_agent ?? null)
         setModel(submitted.model)
       }
       // The model may have been withdrawn since the list was read.
@@ -270,7 +317,8 @@ export function AgentPrompt() {
   const missingModel = ((linked && canLink && !unlisted) || (retry && ready)) && chosenModel !== model
   const stale =
     (!!picked && !selected) ||
-    (retry && fallbackOff && !!pickedFallback?.length) ||
+    (retry && fallbackOff && (!!pickedFallback?.length || !!pickedAgent)) ||
+    (!!handoff && !target) ||
     fallback.some((id) => !alternatives.some((item) => item.id === id))
   const blocked =
     !(terminal || needsSignIn || task.trim()) ||
@@ -293,6 +341,7 @@ export function AgentPrompt() {
         repository: repository || undefined,
         credential_id: account.id,
         fallback_ids: fallback.length ? fallback : undefined,
+        fallback_agent: handoff ?? undefined,
       },
       {
         onSuccess: ({ id }, draft) =>
@@ -322,6 +371,11 @@ export function AgentPrompt() {
   const pickModel = (item: string) => {
     setPicked(accountId(account))
     setModel(modelName(item, agent))
+  }
+  const chooseTarget = (selection: FallbackAgent | null) => {
+    if (retry) start.reset()
+    setPicked(accountId(account))
+    setPickedAgent(selection)
   }
   return (
     <>
@@ -478,6 +532,10 @@ export function AgentPrompt() {
         <FallbackKeys
           options={alternatives}
           ids={fallback}
+          turnOff={() => {
+            chooseTarget(null)
+            setFallback([])
+          }}
           change={(ids) => {
             if (retry) start.reset()
             setPicked(accountId(account))
@@ -485,10 +543,50 @@ export function AgentPrompt() {
           }}
           disabled={disabled}
         />
-        {claudePlan && ready && (
+        {(targets.length > 0 || !!handoff) && (
+          <div className="flex flex-wrap items-center gap-2 px-1.5 pt-2 text-meta">
+            <span>After Claude plans reach their limits</span>
+            <Picker
+              label="Fallback agent"
+              value={target?.label ?? (handoff ? 'Unavailable' : 'Off')}
+              disabled={disabled}
+            >
+              <Option on={!handoff} onSelect={() => chooseTarget(null)}>
+                Off
+              </Option>
+              {targets.map((option) => (
+                <Option
+                  key={option.input.agent + '/' + (option.input.credential_id ?? option.input.account)}
+                  on={target === option}
+                  onSelect={() => chooseTarget(option.input)}
+                >
+                  {option.label}
+                </Option>
+              ))}
+            </Picker>
+            {target && handoff && (
+              <>
+                <ModelPicker
+                  label="Fallback model"
+                  agent={handoff.agent}
+                  model={handoff.model}
+                  models={target.models}
+                  disabled={disabled}
+                  pick={(model) => chooseTarget({ ...handoff, model })}
+                />
+                <p className="basis-full text-muted-foreground [overflow-wrap:anywhere]">
+                  {handoff.account === 'chatgpt'
+                    ? `${harness(handoff.agent).name} will use your ChatGPT plan for the rest of this chat.`
+                    : `After the switch, this chat uses ${target.label}. API charges may apply.`}
+                </p>
+              </>
+            )}
+          </div>
+        )}
+        {claudePlan && ready && (!handoff || fallback.length > 0) && (
           <p className="px-1.5 pt-2 text-meta text-muted-foreground">
             {fallback.length > 0 && 'Claude can spend on the selected fallback plans. '}
-            The Box stays running if Claude waits for a reset. Choose Stop to cancel.
+            {!handoff && 'The Box stays running if Claude waits for a reset. Choose Stop to cancel.'}
           </p>
         )}
         {(stale || missingTerminal || missingModel) && (

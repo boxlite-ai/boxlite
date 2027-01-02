@@ -1219,7 +1219,8 @@ configured. A forwarding failure leaves the preceding configuration unchanged.
 [connects a Claude subscription](../../../src/cli/README.md#connect-a-claude-subscription) to the signed-in hosted account.
 Use `--org` as an owner to share it. To replace a connection, supply `--id` with its original label and scope.
 By default, replacement revokes existing Boxes' access. Add `--keep-chats` to let those Boxes and their members spend the replacement subscription's quota.
-Pass setup tokens through standard input only.
+Browser sign-in supports automatic token refresh and periodic usage checks until the login ends.
+Pass setup tokens through standard input only. Replace them manually when they expire.
 
 The other agent commands address a Box, an agent and, where needed, a turn. Each run
 reconnects to the agent by ID, so separate processes share one agent. They work on a

@@ -20,6 +20,7 @@ describe('agent account routes', () => {
   const target = { scope: 'personal', label: 'Work' }
   const login = { stream: jest.fn(), complete: jest.fn() }
   const plans = {
+    refreshUsage: jest.fn(),
     setClaudePolicy: jest.fn(),
     orderClaude: jest.fn(),
     authorizeClaude: jest.fn(),
@@ -106,7 +107,8 @@ describe('agent account routes', () => {
     expect(await call('POST', path, { ...target, token: 'sk-ant-api03-invalid' })).toMatchObject({ status: 400 })
     expect(plans.saveClaude).not.toHaveBeenCalled()
     expect(await call('POST', path, { ...target, token })).toMatchObject({ status: 200, body: { id: 'connection' } })
-    login.complete.mockImplementationOnce((_who, _binding, _attempt, _code, save) => save(token))
+    const session = { key: token, refresh: 'rotation', scopes: ['user:profile'], expiresAt: Date.now() + 3_600_000 }
+    login.complete.mockImplementationOnce((_who, _binding, _attempt, _code, save) => save(session))
     expect(await call('POST', path, callback)).toMatchObject({ status: 200, body: { id: 'connection' } })
     expect(login.complete).toHaveBeenCalledWith(
       who,
@@ -141,15 +143,27 @@ describe('agent account routes', () => {
     expect((await call('POST', connect, renewal)).status).toBe(200)
     const binding = login.stream.mock.calls[0][1]
     expect(binding).toBe(`["personal","Work","${id}",true]`)
-    login.complete.mockImplementationOnce((_who, _binding, _attempt, _code, save) => save(token))
+    const session = { key: token, refresh: 'rotation', scopes: ['user:profile'], expiresAt: Date.now() + 3_600_000 }
+    login.complete.mockImplementationOnce((_who, _binding, _attempt, _code, save) => save(session))
     expect((await call('POST', complete, { ...renewal, ...callback })).status).toBe(200)
     expect(login.complete).toHaveBeenCalledWith(who, binding, 'attempt', 'code', expect.any(Function))
-    expect(plans.saveClaude).toHaveBeenCalledWith(who, expect.objectContaining(renewal), token, true)
+    expect(plans.saveClaude).toHaveBeenCalledWith(who, expect.objectContaining(renewal), session)
     for (const keep_chats of [true, false]) {
       const imported = { ...target, id, keep_chats, token }
       expect((await call('POST', complete, imported)).status).toBe(200)
       expect(plans.saveClaude).toHaveBeenLastCalledWith(who, imported, token)
     }
+  })
+
+  it('only refreshes usage for a signed-in caller and a single subscription ID', async () => {
+    const path = '/claude-plan/usage'
+    const id = 'cafeface-cafe-41fe-86ff-111111111111'
+    expect((await call('POST', path, { id, token: 'unexpected' })).status).toBe(400)
+    expect((await call('POST', path, { id })).status).toBe(204)
+    apiKey = { permissions: ['write:boxes'] }
+    expect((await call('POST', path, { id })).status).toBe(403)
+    expect(plans.refreshUsage).toHaveBeenCalledTimes(1)
+    expect(plans.refreshUsage).toHaveBeenCalledWith(who, id)
   })
 
   it('validates one policy or complete plan order at a time', async () => {

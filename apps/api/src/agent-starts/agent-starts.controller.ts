@@ -13,20 +13,23 @@ import {
   UseGuards,
 } from '@nestjs/common'
 import { ApiExcludeController } from '@nestjs/swagger'
+import { Type } from 'class-transformer'
 import {
   ArrayMaxSize,
   ArrayUnique,
   IsArray,
   IsIn,
+  IsObject,
   IsOptional,
   IsString,
   IsUUID,
   Matches,
   MaxLength,
   ValidateIf,
+  ValidateNested,
 } from 'class-validator'
 import { type StartAccount } from '../agent-accounts/agent-keys.service'
-import { PROVIDERS } from '../agent-accounts/agent-accounts.service'
+import { PROVIDERS, type Provider } from '../agent-accounts/agent-accounts.service'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { requireConsole } from '../boxlite-rest/agent-console'
 import { AuthContext } from '../common/decorators/auth-context.decorator'
@@ -46,6 +49,20 @@ class RepositoryInput {
   // Neither part may be `.` or `..`, because the second one names a folder.
   @Matches(/^(?!\.{1,2}\/)[\w.-]{1,100}\/(?!\.{1,2}$)[\w.-]{1,100}$/, { message: 'Use owner/name for the repository.' })
   repository?: string
+}
+
+class FallbackInput {
+  @IsIn(AGENTS)
+  agent: AgentKind
+  @IsIn(PROVIDERS)
+  account: Provider
+  @IsString()
+  @Matches(/^[^\s\p{Cc}]+$/u)
+  @MaxLength(200)
+  model: string
+  @IsOptional()
+  @IsUUID()
+  credential_id?: string
 }
 
 export class StartAgentInput extends RepositoryInput {
@@ -69,6 +86,11 @@ export class StartAgentInput extends RepositoryInput {
   @ArrayUnique()
   @IsUUID('all', { each: true })
   fallback_ids?: string[]
+  @IsOptional()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => FallbackInput)
+  fallback_agent?: FallbackInput
 }
 
 export class OpenTerminalInput extends RepositoryInput {

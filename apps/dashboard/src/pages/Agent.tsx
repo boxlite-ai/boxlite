@@ -227,7 +227,12 @@ function KeyNotice({ info, plan, children }: { info: SessionKey; plan?: boolean;
   return (
     <div role="status" className="flex-none rounded-control bg-muted px-3 py-2 text-meta [overflow-wrap:anywhere]">
       {info.switched ? 'Switched to ' : 'Using '}
-      {payer(info)}. {info.status === 'active' && usageText(info.usage, info.usage_at)}
+      {info.fallback_agent && (
+        <>
+          {harness(info.fallback_agent).name} · {info.model} ·{' '}
+        </>
+      )}
+      {payer(info)}. {info.status === 'active' && (usageText(info.usage, info.usage_at) || (plan && 'Usage unknown.'))}
       {info.status === 'quota' && plan && (time ? `Limit reached. Resets ${time}.` : 'Quota reached.')}
       {info.status === 'quota' &&
         !plan &&
@@ -237,7 +242,15 @@ function KeyNotice({ info, plan, children }: { info: SessionKey; plan?: boolean;
         info.usage &&
         ' ' + usageText({ ...info.usage, reset_at: undefined }, info.usage_at)}
       {info.status === 'expired' &&
-        (plan ? (
+        (info.fallback_agent ? (
+          <>
+            Reconnect this account in{' '}
+            <Link className="underline focus-visible:outline-ring" to={RoutePath.AGENT_ACCOUNTS}>
+              Agent accounts
+            </Link>
+            .
+          </>
+        ) : plan ? (
           <>
             Sign-in expired. The owner can renew this plan in{' '}
             <Link className="underline focus-visible:outline-ring" to={RoutePath.AGENT_ACCOUNTS}>
@@ -350,6 +363,7 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
   )
   const accounts = useAgentAccounts()
   const session = useSessionKey(agent)
+  const handoff = session.data?.fallback_agent
   const models = useAgentModels(agent)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const [attempt, setAttempt] = useState<{ revision: string; pending: boolean; error?: unknown }>()
@@ -464,7 +478,7 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
           return api.send(boxId, agentId, text, options)
         })
       // The agent keeps its model until it is idle, so a message that waits does not change it.
-      return busy ? work() : models.apply(work)
+      return busy || handoff ? work() : models.apply(work)
     },
     steer: async (text, files) => {
       if (!running) throw new Error('No turn is running')
@@ -566,7 +580,7 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
     <Frame
       title={agent.title || 'Untitled agent'}
       status={working ? 'working' : status}
-      about={[harness(agent.provider).name, accountName, agent.repository]}
+      about={[harness(handoff ?? agent.provider).name, accountName, agent.repository]}
       right={
         <Views
           agent={agent}
@@ -611,6 +625,7 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
             }
             messages={shown}
             queues={queues}
+            queueOnly={!!handoff}
             queue={queue}
             working={active || working}
             waiting={parked && !sending}
@@ -620,6 +635,7 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
             actions={actions}
             readOnly={ended && !active}
             settings={
+              !handoff &&
               models.data && (
                 <ModelSettings
                   agent={agent.provider}
@@ -694,8 +710,8 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
                     )}
                   </p>
                 ) : session.data ? (
-                  <KeyNotice info={session.data} plan={plan}>
-                    {plan && active && session.data.status === 'quota' && (
+                  <KeyNotice info={session.data} plan={plan && !handoff}>
+                    {plan && !handoff && active && session.data.status === 'quota' && (
                       <p>The Box stays running while Claude waits for the reset. Choose Stop to cancel.</p>
                     )}
                     {canSwitch && (

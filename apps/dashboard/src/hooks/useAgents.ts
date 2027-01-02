@@ -293,6 +293,8 @@ export function useConversation(boxId: string, agentId: string, awake: boolean, 
           opensBeforeReply.current = false
           setLive(text)
           await readAgentEvents(events, (event) => {
+            if (event.agent_id === agentId && event.kind === 'claude.handoff')
+              void cache.invalidateQueries({ queryKey: ['agent-session-key', org, boxId] })
             const next = followText(text, event, agentId)
             // Text still being written is not in the history yet, so it is no reason to read it.
             if (next === text || !next.texts.length) refresh()
@@ -311,7 +313,7 @@ export function useConversation(boxId: string, agentId: string, awake: boolean, 
       // The agent can save its last items a moment after it says it is done.
       setTimeout(() => void cache.invalidateQueries({ queryKey: key }), 1500)
     }
-  }, [api, boxId, agentId, listening, cache, key])
+  }, [api, org, boxId, agentId, listening, cache, key])
   const refresh = () => cache.invalidateQueries({ queryKey: key })
   return { history, earlier, state, now, latest, live: texts, expectReply, expectNoReply, refresh }
 }

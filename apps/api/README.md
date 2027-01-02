@@ -756,7 +756,14 @@ Sign-in holds an NDJSON stream open while the CLI waits for the code.
 Closing that stream cancels the attempt. Another replica can complete the same attempt through Redis.
 Only the same user in the same organization can complete the attempt, once.
 The label, scope, replacement ID and `keep_chats` choice must match on `/connect` and `/complete`.
-A fresh login lasts up to one year. Imports have no known expiry.
+Browser sign-in runs the pinned `claude auth login --claudeai` in a private, temporary home.
+Its access token, single-use refresh token, scopes and expiry stay encrypted at the API.
+Connections with `auto_renew` refresh within five minutes of access-token expiry or on a rejected model request.
+Replicas lock that connection during the exchange. A concurrent request reuses the saved result.
+A 401 before output permits one replay against the same connection. A refused refresh grant requires sign-in.
+An explicit HTTP 429 or 5xx during renewal gets one retry within 15 seconds.
+Persistent errors and ambiguous CLI failures preserve the connection and stop that request.
+Imported setup tokens have no refresh grant or known expiry. Renew them by signing in again.
 
 Removing a connection ends access for every Box that selected it, including as a fallback.
 Replacing it does the same unless the owner supplies its `id` and `keep_chats: true`.
@@ -769,16 +776,38 @@ to `/order`. An owner can post either `personal_only` or `automatic_fallback` to
 Requiring personal plans revokes every grant that includes a shared plan in that organization.
 Turning off automatic fallback stops switching and automatic waits for existing grants too.
 
-Each grant permits one model and up to four additional plans. The relay retries only a complete
+Each Claude grant permits one model and up to four additional plans. The relay switches plans only on a complete
 HTTP 429 rate-limit error that identifies a rejected five-hour or seven-day subscription window.
 It skips exhausted plans across Boxes until reset, or for an hour if the reset is unknown.
 Usage percentages and generic throttles alone never change the payer.
-When every eligible plan is limited, Claude Code can wait for the earliest known reset for up to seven days.
+When every eligible plan is limited and no agent takes over, Claude Code can wait for the earliest known reset for up to seven days.
 The Box keeps running and can incur charges. Stop the turn or send another message to cancel the wait.
 
-Agent accounts and chat show usage reported with model requests in the past hour.
+For a browser connection the scheduler claims a usage read every five minutes across replicas.
+The owner can also post `{"id":"<connection UUID>"}` to `/v1/{org}/agent-accounts/claude-plan/usage`.
+Within two minutes of a reading or attempt, the API returns 204 without requesting another reading.
+Refresh the account list after a 204. Imported tokens report usage only through model requests.
+Agent accounts and chat keep the last successful reading for an hour after a failed check.
 `usage_at` dates the reading. Each reported window has a utilization fraction and an optional reset time.
-An absent reading means usage is unknown.
+An absent reading means usage is unknown. A new reading showing room in the exhausted window clears its hold.
+
+#### Continue on another agent
+
+Add an optional `fallback_agent` to the Claude start request. For example, with an available ChatGPT model
+in a one-member organization, use `{"agent":"codex","account":"chatgpt","model":"gpt-6"}`.
+Use the exact model returned in the target's `models` list. OpenCode models include their provider prefix.
+For a named API key include its `credential_id` inside `fallback_agent`.
+
+```text
+All selected Claude plans exhausted → Claude stops → POST /agent-model/v1/fallback
+  → relay authorizes the second key → Codex or OpenCode continues in the same Box
+```
+
+The second key cannot spend before activation. The target, account and model are fixed at launch.
+The relay checks membership, organization policy, Box state and the selected account on each request.
+Removing either account revokes the grant. Turning off automatic fallback disables the second key.
+The [same chat](../../docs/reference/agents.md#claude-code-in-a-provisioned-box) keeps its history and shows the new payer.
+Login errors, generic throttles and uncertain tool outcomes do not authorize handoff.
 
 To stop new charges across the deployment, remove `claude-plan` from every replica. To revert the migration, disconnect all plans first.
 

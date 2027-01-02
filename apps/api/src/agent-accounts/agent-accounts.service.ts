@@ -539,6 +539,21 @@ export class AgentAccountsService {
     return models
   }
 
+  async forAgent(who: Person, provider: Provider, agent: string, model: string) {
+    const models = await this.models(who, provider)
+    const credential = await this.credential(who, provider)
+    const offered = agentModels(
+      provider,
+      models,
+      credential.fields,
+      this.config.get('agentAccounts.pairs'),
+      !!credential.chatgptAccount,
+    )
+    if (!offered[agent]?.includes(model))
+      throw new ConflictException('This model is no longer offered. Pick another one.')
+    return credential
+  }
+
   /** For a token that the provider refuses even though it is new. Renewing it again would change nothing. */
   async giveUp(who: Person, provider: Provider, token: string): Promise<void> {
     const row = await this.find(this.db, who, provider)

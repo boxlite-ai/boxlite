@@ -54,11 +54,12 @@ export class BoxModels {
 
   private async named(boxId: string, agentId: string): Promise<string | undefined> {
     const [grant] = await this.db.query(
-      `SELECT g.model, k.provider FROM agent_key_grant g JOIN agent_key k ON k.id = g.key_ids[g.position+1]
+      `SELECT g.model, k.provider, g.switched_at, g.fallback_model FROM agent_key_grant g JOIN agent_key k ON k.id = g.key_ids[g.position+1]
        WHERE g.box_id = $1`,
       [boxId],
     )
     if (!grant) return undefined
+    if (grant.switched_at) return grant.fallback_model
     return program(agentId) !== 'opencode' ? grant.model : `${openCodeProvider(grant.provider)}/${grant.model}`
   }
 }
