@@ -3215,12 +3215,13 @@ it.each([authorize, 'https://claude.ai.example/oauth/authorize?state=test'])(
 )
 
 it.each([
-  { waiting: true, retry: false },
-  { waiting: true, retry: true },
-  { waiting: false, retry: false },
+  { waiting: true, failures: 0 },
+  { waiting: true, failures: 1 },
+  { waiting: true, failures: 2 },
+  { waiting: false, failures: 0 },
 ])(
-  'checks a dropped Claude sign-in stream before discarding the code field, waiting=$waiting retry=$retry',
-  async ({ waiting, retry }) => {
+  'checks a dropped Claude sign-in stream before discarding the code field, waiting=$waiting failures=$failures',
+  async ({ waiting, failures }) => {
     const login = loginStream()
     const checks: unknown[] = []
     const complete = vi.fn()
@@ -3229,7 +3230,8 @@ it.each([
       http.post(url(claudePath + '/connect'), () => login.response),
       http.post(url(claudePath + '/attempt'), async ({ request }) => {
         checks.push(await request.json())
-        if (retry && checks.length === 1) return new HttpResponse(null, { status: 503 })
+        if (checks.length <= failures)
+          return checks.length === 1 ? new HttpResponse(null, { status: 503 }) : HttpResponse.error()
         return HttpResponse.json({ waiting })
       }),
       http.post(url(claudePath + '/complete'), async ({ request }) => {
@@ -3248,7 +3250,7 @@ it.each([
     if (waiting) {
       expect(button('Open Claude')?.getAttribute('href')).toBe(authorize)
       const check = { ...target, action: 'check' }
-      await until(() => expect(checks).toEqual(retry ? [check, check] : [check]))
+      await until(() => expect(checks).toEqual(Array(failures + 1).fill(check)))
       await click('Connect')
       await until(() => expect(complete).toHaveBeenCalledWith({ ...target, code: 'private-code' }))
     } else {

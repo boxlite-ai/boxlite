@@ -218,23 +218,23 @@ export function agentsApi(http: AxiosInstance, org: string) {
   // An intermediary may drop the response while the API still holds the original sign-in.
   const watchClaude = async (connection: ClaudeConnection, attempt: ClaudeAttempt, signal: AbortSignal) => {
     const expires = Date.parse(attempt.expires_at)
-    let retrying = false
+    let backoff = 0
     while (!signal.aborted && Date.now() < expires) {
       try {
         const { data } = await http.post<{ waiting: boolean }>(
           claude + '/attempt',
           { ...connection, attempt_id: attempt.id, action: 'check' },
-          { signal, timeout: 10_000 },
+          { signal, timeout: Math.max(1, Math.min(expires - Date.now(), 10_000)) },
         )
         if (data.waiting !== true) return
-        retrying = false
+        backoff = 0
       } catch (error) {
-        if (retrying || !(isUnanswered(error) || (error instanceof BoxliteError && error.statusCode === 503)))
-          throw error
-        retrying = true
+        // Retry only status reads within the original deadline, never the one-use code.
+        if (!isUnanswered(error) && !(error instanceof BoxliteError && error.statusCode === 503)) throw error
+        backoff = Math.min(10_000, backoff ? backoff * 2 : 500)
       }
       if (signal.aborted) return
-      const delay = Math.min(expires - Date.now(), retrying ? 1000 : 10_000)
+      const delay = Math.min(expires - Date.now(), backoff || 10_000)
       await new Promise<void>((resolve) => {
         const done = () => {
           clearTimeout(timer)

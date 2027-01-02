@@ -3002,8 +3002,8 @@ When the operator enables Claude subscriptions for chat, connect once without op
    **Share with the organization** to let members start agents with the plan.
 3. Choose **Continue in browser**, then **Open Claude**. Approve in the new tab and paste the
    authorization code into the original dialog within five minutes. If the network drops,
-   the dialog checks whether Claude is still waiting. You can use the same code while
-   the field stays open. Closing the dialog cancels the pending sign-in.
+   the dialog checks whether Claude is still waiting. It retries status checks until the
+   original deadline. Only **Connect** submits a code. Closing the dialog cancels the pending sign-in.
    If you already have a Claude Code setup token, choose **Use a setup token** and paste it instead.
 4. Choose **Connect**. In **Agents**, select **Claude Code**, the saved account and a model.
    Check who pays, enter the task and choose **Start**.
