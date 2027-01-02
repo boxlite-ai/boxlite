@@ -563,6 +563,10 @@ and remain available through `make test:apps:infra` and the local pre-push check
 Infrastructure tests that run Linux-only runner scripts, such as the E2E disk cleanup, skip on
 other hosts with a stated reason. Hosted CI runs them on Linux.
 
+Other workflow scripts that these tests run must work on bash 3.2, which macOS ships, or the pre-push check fails there.
+For example, change case with `tr '[:lower:]' '[:upper:]'`, because `${NAME^^}` needs bash 4.
+New tests should run such scripts with `/bin/bash`, so a newer bash on `PATH` cannot hide the problem.
+
 ## Release dependency preflight
 
 `Release dependency audit` runs on PRs targeting `main` whose title starts with
