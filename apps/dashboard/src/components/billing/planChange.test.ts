@@ -147,6 +147,27 @@ describe('comparisons', () => {
 
     expect(summarize('pro', managed).comparisons.map((row) => row.from)).toEqual(['Custom', 'Custom', 'Custom'])
   })
+
+  it('distinguishes an unpriced catalog plan from its unlimited allowances', () => {
+    const enterprise = { ...LIVE_PRO, planId: 'enterprise', planName: 'Enterprise' }
+    expect(summarize('pro', enterprise).comparisons).toEqual([
+      { label: 'Price', from: 'Custom', to: '$149/mo' },
+      { label: 'Included quota', from: 'Unlimited', to: '$250' },
+      { label: 'Total Boxes (including stopped)', from: 'Unlimited', to: '100' },
+    ])
+  })
+
+  it.each([
+    { current: 0, target: null, from: '0', to: 'Unlimited' },
+    { current: -1, target: 1.5, from: '—', to: '—' },
+  ])('compares Box allowances from $current to $target', ({ current, target, from, to }) => {
+    const catalog = [
+      { ...catalogEntry('pro'), concurrencyLimit: current },
+      { ...catalogEntry('max'), concurrencyLimit: target },
+    ]
+    const summary = planChangeSummary({ planId: 'max', plan: LIVE_PRO, catalog })
+    expect(summary.comparisons).toContainEqual({ label: 'Total Boxes (including stopped)', from, to })
+  })
 })
 
 describe('effect', () => {

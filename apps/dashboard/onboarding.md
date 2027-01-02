@@ -51,10 +51,19 @@ own claim and card verification flow.
 
 | Owner action | Result |
 | --- | --- |
+| Choose **Back** before submitting | Welcome keeps your selected use case without redeeming the code. |
 | Submit a code | Welcome pauses checkout. Both Welcome and Wallet prevent another manual redemption for this organization until the request and refresh finish. |
-| Receive an error | Correct the code or retry it. |
+| Edit a rejected code | The error clears. Choose **Redeem** to submit the correction. |
 | Redeem successfully | Welcome closes and the wallet refreshes. |
 | Submit, then dismiss or switch organizations | The request may finish for the original organization. A late reply cannot open checkout or show a success message in the new context. |
+
+For example, an owner submits a code for A and switches to B before the response arrives.
+
+```text
+Submit for A → Switch to B → Redemption succeeds for A
+                              ├─ A’s cached wallet needs a refresh
+                              └─ B keeps its balance and shows no confirmation
+```
 
 **Adding a card.** The offer returns on each page load while the wallet
 meets those conditions. Step 1 notes Stripe's temporary $0.50 verification hold.
