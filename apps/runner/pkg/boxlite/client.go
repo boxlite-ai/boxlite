@@ -360,7 +360,7 @@ func shrinkAllocationMiB(hostMiB, pendingHostMiB int) int {
 
 func (c *Client) resizeMemory(ctx context.Context, boxID string, before memorySnapshot, targetMiB int) (boxlite.BoxInfo, error) {
 	target := uint32(targetMiB)
-	if _, err := before.box.Resize(ctx, boxlite.ResizeOptions{MemoryMiB: &target}); err != nil {
+	if _, err := before.box.ResizeRunning(ctx, boxlite.ResizeOptions{MemoryMiB: &target}); err != nil {
 		return before.guest, fmt.Errorf("resize Box %s memory to %d MiB: %w", boxID, targetMiB, err)
 	}
 	after, err := c.memorySnapshot(ctx, boxID)

@@ -1011,6 +1011,16 @@ async fn resize_rejects_other_engines_and_supports_stopped_offline_resize() {
     // Stop a fresh Native box cleanly and perform offline multi-dim resize.
     let fixture = self::fixture(GuestGate::new(), VmmKind::Native).await;
     fixture.inner.stop().await.unwrap();
+    assert!(matches!(
+        fixture
+            .inner
+            .resize_running(crate::ResizeOptions {
+                memory_mib: Some(2048),
+                ..Default::default()
+            })
+            .await,
+        Err(BoxliteError::Stopped(_))
+    ));
     let small = crate::ResizeOptions {
         memory_mib: Some(127),
         ..Default::default()

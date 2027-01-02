@@ -80,7 +80,24 @@ impl super::box_impl::BoxImpl {
     pub(crate) async fn resize(&self, options: ResizeOptions) -> BoxliteResult<BoxResources> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
-            self.resize_native(options).await
+            self.resize_native(options, false).await
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            options.validate()?;
+            Err(BoxliteError::Unsupported(
+                "online resize requires the native Linux VMM".into(),
+            ))
+        }
+    }
+
+    pub(crate) async fn resize_running(
+        &self,
+        options: ResizeOptions,
+    ) -> BoxliteResult<BoxResources> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            self.resize_native(options, true).await
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         {
@@ -92,7 +109,11 @@ impl super::box_impl::BoxImpl {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    async fn resize_native(&self, options: ResizeOptions) -> BoxliteResult<BoxResources> {
+    async fn resize_native(
+        &self,
+        options: ResizeOptions,
+        require_running: bool,
+    ) -> BoxliteResult<BoxResources> {
         use crate::runtime::types::BoxStatus;
         let cpu = options.validate()?;
         let caps = VmHandle::engine_capabilities(self.config.engine_kind);
@@ -124,6 +145,13 @@ impl super::box_impl::BoxImpl {
             .store()
             .try_load_state(self.id().as_str())?;
         self.refresh_cached_state(&state)?;
+
+        if require_running && state.status != BoxStatus::Running {
+            return Err(BoxliteError::Stopped(format!(
+                "Cannot resize box {} unless it is running",
+                self.id()
+            )));
+        }
 
         match state.status {
             BoxStatus::Running => {

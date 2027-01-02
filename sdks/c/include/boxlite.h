@@ -1905,6 +1905,14 @@ enum BoxliteErrorCode boxlite_box_resize(CBoxHandle *handle,
                                          void *user_data,
                                          CBoxliteError *out_error);
 
+// Resize a Box only when its native state is still Running. This is the
+// Runner-only admission path for guest memory resize requests.
+enum BoxliteErrorCode boxlite_box_resize_running(CBoxHandle *handle,
+                                                 const char *options_json,
+                                                 CBoxResizeCb cb,
+                                                 void *user_data,
+                                                 CBoxliteError *out_error);
+
 // Deliver a local managed volume, selected by id or name, to a Box. The
 // callback receives JSON with source (empty), target, read_only, state,
 // managed_volume (the volume id), and sub_path (when the mount delivers one

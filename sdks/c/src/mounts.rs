@@ -28,7 +28,10 @@ enum MountOp {
     List,
     Export,
     Get(String),
-    Resize(boxlite::ResizeOptions),
+    Resize {
+        options: boxlite::ResizeOptions,
+        require_running: bool,
+    },
 }
 
 fn json(value: impl Serialize) -> Result<CString, BoxliteError> {
@@ -89,30 +92,40 @@ unsafe fn schedule(
             MountOp::List => mount.list().await.and_then(json),
             MountOp::Export => mount.runner_export_mounts().await.and_then(json),
             MountOp::Get(target) => mount.get(target).await.and_then(json),
-            MountOp::Resize(options) => handle_box.resize(options).await.and_then(|res| {
-                #[derive(serde::Serialize)]
-                struct CBoxResources {
-                    disk_size_gb: u64,
-                    #[serde(skip_serializing_if = "Option::is_none")]
-                    cpus: Option<f64>,
-                    #[serde(skip_serializing_if = "Option::is_none")]
-                    memory_mib: Option<u32>,
-                    #[serde(skip_serializing_if = "Option::is_none")]
-                    requested_memory_mib: Option<u32>,
-                    #[serde(skip_serializing_if = "Option::is_none")]
-                    plugged_hotplug_memory_mib: Option<u32>,
-                    #[serde(skip_serializing_if = "Option::is_none")]
-                    pending_memory_mib: Option<u32>,
-                }
-                json(CBoxResources {
-                    disk_size_gb: res.disk_size_gb,
-                    cpus: res.cpus.map(|c| c.cores()),
-                    memory_mib: res.memory_mib,
-                    requested_memory_mib: res.requested_memory_mib,
-                    plugged_hotplug_memory_mib: res.plugged_hotplug_memory_mib,
-                    pending_memory_mib: res.pending_memory_mib,
+            MountOp::Resize {
+                options,
+                require_running,
+            } => {
+                let resize = if require_running {
+                    handle_box.resize_running(options).await
+                } else {
+                    handle_box.resize(options).await
+                };
+                resize.and_then(|res| {
+                    #[derive(serde::Serialize)]
+                    struct CBoxResources {
+                        disk_size_gb: u64,
+                        #[serde(skip_serializing_if = "Option::is_none")]
+                        cpus: Option<f64>,
+                        #[serde(skip_serializing_if = "Option::is_none")]
+                        memory_mib: Option<u32>,
+                        #[serde(skip_serializing_if = "Option::is_none")]
+                        requested_memory_mib: Option<u32>,
+                        #[serde(skip_serializing_if = "Option::is_none")]
+                        plugged_hotplug_memory_mib: Option<u32>,
+                        #[serde(skip_serializing_if = "Option::is_none")]
+                        pending_memory_mib: Option<u32>,
+                    }
+                    json(CBoxResources {
+                        disk_size_gb: res.disk_size_gb,
+                        cpus: res.cpus.map(|c| c.cores()),
+                        memory_mib: res.memory_mib,
+                        requested_memory_mib: res.requested_memory_mib,
+                        plugged_hotplug_memory_mib: res.plugged_hotplug_memory_mib,
+                        pending_memory_mib: res.pending_memory_mib,
+                    })
                 })
-            }),
+            }
         };
         push_event(
             &queue,
@@ -199,11 +212,47 @@ pub unsafe extern "C" fn boxlite_box_resize(
     out_error: *mut CBoxliteError,
 ) -> BoxliteErrorCode {
     let op = if options_json.is_null() {
-        Ok(MountOp::Resize(boxlite::ResizeOptions::default()))
+        Ok(MountOp::Resize {
+            options: boxlite::ResizeOptions::default(),
+            require_running: false,
+        })
     } else {
         unsafe { crate::util::c_str_to_string(options_json) }.and_then(|raw| {
             serde_json::from_str::<boxlite::ResizeOptions>(&raw)
-                .map(MountOp::Resize)
+                .map(|options| MountOp::Resize {
+                    options,
+                    require_running: false,
+                })
+                .map_err(|err| {
+                    BoxliteError::InvalidArgument(format!("invalid resize options JSON: {err}"))
+                })
+        })
+    };
+    unsafe { schedule(handle, op, cb, user_data, out_error) }
+}
+
+/// Resize a Box only when its native state is still Running. This is the
+/// Runner-only admission path for guest memory resize requests.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_box_resize_running(
+    handle: *mut CBoxHandle,
+    options_json: *const c_char,
+    cb: CBoxResizeCb,
+    user_data: *mut c_void,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    let op = if options_json.is_null() {
+        Ok(MountOp::Resize {
+            options: boxlite::ResizeOptions::default(),
+            require_running: true,
+        })
+    } else {
+        unsafe { crate::util::c_str_to_string(options_json) }.and_then(|raw| {
+            serde_json::from_str::<boxlite::ResizeOptions>(&raw)
+                .map(|options| MountOp::Resize {
+                    options,
+                    require_running: true,
+                })
                 .map_err(|err| {
                     BoxliteError::InvalidArgument(format!("invalid resize options JSON: {err}"))
                 })

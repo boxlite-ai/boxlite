@@ -677,8 +677,7 @@ async fn run_session(demand: &mut ResizeDemand) -> Result<(), String> {
                     // The queued target is absolute, so keep the lowest target
                     // accumulated during the prior request. Runner independently
                     // raises it if its fresh usage sample requires more memory.
-                    let target_mib =
-                        accumulate_shrink_target(demand.shrink_target.take(), target_mib);
+                    let target_mib = accumulate_shrink_target(demand.shrink_target, target_mib);
                     if !demand.needs_shrink(target_mib, current_mib) {
                         demand.timer = ResizeTimer::Idle;
                         demand.shrink_target = None;
@@ -686,27 +685,34 @@ async fn run_session(demand: &mut ResizeDemand) -> Result<(), String> {
                             current_mib,
                             target_mib, "guest memory reached the calculated shrink target"
                         );
-                    } else if !requests.shrink_covered(target_mib) && demand.retry.ready() {
-                        let id = requests.next_id();
-                        let message = GuestRequest::Shrink {
-                            request_id: id,
-                            target_memory_mib: target_mib,
-                            base_memory_mib: current_mib,
-                        };
-                        if let Err(error) = send_request(&mut writer, &message).await {
+                    } else if !requests.shrink_covered(target_mib) {
+                        if demand.retry.ready() {
+                            demand.shrink_target = None;
+                            let id = requests.next_id();
+                            let message = GuestRequest::Shrink {
+                                request_id: id,
+                                target_memory_mib: target_mib,
+                                base_memory_mib: current_mib,
+                            };
+                            if let Err(error) = send_request(&mut writer, &message).await {
+                                demand.shrink_target = Some(target_mib);
+                                return Err(format!("send memory shrink request {id}: {error}"));
+                            }
+                            requests.waiting_for_shrink_ack = Some(id);
+                            requests.shrink_targets.insert(id, target_mib);
+                            requests.shrink_bases.insert(id, current_mib);
+                            debug!(
+                                request_id = id,
+                                current_mib,
+                                target_memory_mib = target_mib,
+                                final_target_mib = target_mib,
+                                "sent coalesced guest memory shrink request"
+                            );
+                        } else {
+                            // A backoff tick must not discard the accumulated
+                            // absolute target before it has been sent.
                             demand.shrink_target = Some(target_mib);
-                            return Err(format!("send memory shrink request {id}: {error}"));
                         }
-                        requests.waiting_for_shrink_ack = Some(id);
-                        requests.shrink_targets.insert(id, target_mib);
-                        requests.shrink_bases.insert(id, current_mib);
-                        debug!(
-                            request_id = id,
-                            current_mib,
-                            target_memory_mib = target_mib,
-                            final_target_mib = target_mib,
-                            "sent coalesced guest memory shrink request"
-                        );
                     }
                 }
             }

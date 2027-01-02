@@ -44,3 +44,18 @@ func (b *Box) Resize(ctx context.Context, options ResizeOptions) (BoxResources, 
 		return C.boxlite_box_resize(box, cOpts, C.cbResize(), data, cerr)
 	})
 }
+
+// ResizeRunning applies an absolute resource target only while the native Box
+// is running. It is used by Runner guest-resize requests. Explicit SDK callers
+// that need stopped-box offline resize should use Resize.
+func (b *Box) ResizeRunning(ctx context.Context, options ResizeOptions) (BoxResources, error) {
+	payload, err := json.Marshal(options)
+	if err != nil {
+		return BoxResources{}, fmt.Errorf("marshal resize options: %w", err)
+	}
+	return callMounts[BoxResources](ctx, b, func(box *C.CBoxHandle, data unsafe.Pointer, cerr *C.CBoxliteError) C.enum_BoxliteErrorCode {
+		cOpts := toCString(string(payload))
+		defer C.free(unsafe.Pointer(cOpts))
+		return C.boxlite_box_resize_running(box, cOpts, C.cbResize(), data, cerr)
+	})
+}
