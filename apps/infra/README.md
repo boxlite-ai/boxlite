@@ -51,6 +51,8 @@ unloaded production modules at zero coverage. Setup reinstalls dependencies if t
 missing, including older installs that already have `node_modules`. CI uploads this report under the `infra` flag;
 infrastructure changes cannot use the empty-upload path. The wheel smoke fixture copies Python
 sources while omitting native extensions, so unrelated missing modules cannot mask a broken wheel.
+The Runner policy test reports child status, signal, error code and elapsed time before checking
+the missing-baseline message, and allows a longer startup budget when `CI` is set.
 `test:apps:infra-config` installs SST's platform and typechecks the full configuration.
 Runtime synthesis tests load SST builders through dynamic module paths so tooling-only typechecking
 does not require generated SST globals.

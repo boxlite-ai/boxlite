@@ -21,6 +21,8 @@ const RUNNER_TYPE = 'aws:ec2/instance:Instance'
 const SAFE_OPTIONS = { protect: true, ignoreChanges: ['ami', 'userDataBase64'] }
 const SENSITIVE_PROPERTY_VALUE = 'sentinel-sensitive-user-data'
 const RUNNER_POLICY_ENTRY = resolve(process.cwd(), 'policies/runner/index.ts')
+const POLICY_STARTUP_BUDGET_MS = process.env.CI ? 30_000 : 10_000
+const MISSING_BASELINE = /BOXLITE_RUNNER_STATE_BASELINE is required/
 const SAFE_RUNNER_PROPERTIES = {
   associatePublicIpAddress: true,
   cpuOptions: { nestedVirtualization: 'enabled' },
@@ -73,21 +75,82 @@ function collectViolations(validate: any) {
   return violations
 }
 
+function runPolicyEntry(environment: NodeJS.ProcessEnv, timeout = POLICY_STARTUP_BUDGET_MS) {
+  const startedAt = Date.now()
+  const result = spawnSync(process.execPath, ['--import', 'tsx', RUNNER_POLICY_ENTRY], {
+    encoding: 'utf8',
+    env: environment,
+    maxBuffer: 1024 * 1024,
+    timeout,
+  })
+  return { result, elapsedMs: Date.now() - startedAt }
+}
+
+function assertMissingBaselineFailure(result: any, elapsedMs: number) {
+  const diagnostics = JSON.stringify({
+    elapsedMs,
+    status: result.status,
+    signal: result.signal,
+    error: result.error ? { code: result.error.code, message: result.error.message } : null,
+    stderr: result.stderr,
+  })
+  assert.equal(result.error, undefined, `Runner policy startup failed before exiting: ${diagnostics}`)
+  assert.equal(result.signal, null, `Runner policy startup was terminated: ${diagnostics}`)
+  assert.notEqual(result.status, 0, `Runner policy startup exited cleanly: ${diagnostics}`)
+  assert.match(result.stderr, MISSING_BASELINE, diagnostics)
+}
+
 test('requires the serialized Runner state baseline before loading the policy pack', () => {
   const environment = { ...process.env }
   delete environment.DEFAULT_RUNNER_NAME
   delete environment.BOXLITE_RUNNER_STATE_BASELINE
   delete environment.RUNNERS
 
-  const result = spawnSync(process.execPath, ['--import', 'tsx', RUNNER_POLICY_ENTRY], {
+  const { result, elapsedMs } = runPolicyEntry(environment)
+
+  assertMissingBaselineFailure(result, elapsedMs)
+})
+
+test('reports a Runner policy startup timeout separately from a missing baseline', () => {
+  const result = spawnSync(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
     encoding: 'utf8',
-    env: environment,
+    env: process.env,
     maxBuffer: 1024 * 1024,
-    timeout: 5_000,
+    timeout: 50,
   })
 
-  assert.notEqual(result.status, 0)
-  assert.match(result.stderr, /BOXLITE_RUNNER_STATE_BASELINE is required/)
+  assert.throws(
+    () => assertMissingBaselineFailure(result, 50),
+    (error: any) => {
+      assert.match(error.message, /failed before exiting/)
+      assert.match(error.message, /ETIMEDOUT/)
+      assert.match(error.message, /SIGTERM/)
+      return true
+    },
+  )
+})
+
+test('reports a Runner policy signal termination separately from a missing baseline', () => {
+  const result = { status: null, signal: 'SIGKILL', error: undefined, stderr: '' }
+
+  assert.throws(
+    () => assertMissingBaselineFailure(result, 25),
+    /Runner policy startup was terminated: .*"signal":"SIGKILL"/,
+  )
+})
+
+test('reports a Runner policy spawn failure separately from a missing baseline', () => {
+  const result = {
+    status: null,
+    signal: null,
+    error: { code: 'ENOENT', message: 'missing executable' },
+    stderr: '',
+  }
+
+  assert.throws(
+    () => assertMissingBaselineFailure(result, 25),
+    /Runner policy startup failed before exiting: .*"code":"ENOENT"/,
+  )
 })
 
 test('requires a Runner state baseline when creating policy definitions', () => {
