@@ -7,13 +7,16 @@ runtime so they don't depend on stale hard-coded IPs.
 
 from __future__ import annotations
 
-import ipaddress
-import socket
-from dataclasses import dataclass
-
 import pytest
 
 import boxlite
+from tests.tcp_filter_targets import (
+    ALLOWED_HOST,
+    DEFAULT_TCP_PORT,
+    LiveTargets,
+    LiveTargetsUnavailable,
+    resolve_live_targets,
+)
 
 if not hasattr(boxlite, "NetworkSpec"):
     pytest.skip(
@@ -23,11 +26,6 @@ if not hasattr(boxlite, "NetworkSpec"):
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
-ALLOWED_HOST = "example.com"
-SECONDARY_ALLOWED_HOST = "example.org"
-BLOCKED_HOST = "github.com"
-BLOCKED_IP_CANDIDATES = ("example.org", "github.com")
-DEFAULT_TCP_PORT = 80
 _UNSET = object()
 
 
@@ -44,114 +42,20 @@ def disabled_network():
     return boxlite.NetworkSpec(outbound=boxlite.OutboundNetworkSpec(mode="disabled"))
 
 
-@dataclass(frozen=True)
-class LiveTargets:
-    allowed_host: str
-    second_allowed_host: str
-    blocked_host: str
-    allowed_ip: str
-    blocked_ip: str
-    allowed_cidr: str
-
-
-def _iter_ipv4_addresses(hostname: str) -> list[str]:
-    seen: set[str] = set()
-    addresses: list[str] = []
-    for family, socktype, proto, _canonname, sockaddr in socket.getaddrinfo(
-        hostname,
-        DEFAULT_TCP_PORT,
-        family=socket.AF_INET,
-        type=socket.SOCK_STREAM,
-    ):
-        del family, socktype, proto
-        ip = sockaddr[0]
-        if ip not in seen:
-            seen.add(ip)
-            addresses.append(ip)
-    return addresses
-
-
-def _pick_reachable_ipv4(
-    hostname: str,
-    *,
-    excluded_network: ipaddress.IPv4Network | None = None,
-) -> str:
-    candidates = _iter_ipv4_addresses(hostname)
-    if not candidates:
-        raise RuntimeError(f"No IPv4 addresses resolved for {hostname}")
-
-    errors: list[str] = []
-    for ip in candidates:
-        if excluded_network and ipaddress.ip_address(ip) in excluded_network:
-            continue
-        try:
-            with socket.create_connection((ip, DEFAULT_TCP_PORT), timeout=5):
-                return ip
-        except OSError as exc:
-            errors.append(f"{ip}: {exc}")
-
-    if excluded_network:
-        raise RuntimeError(
-            f"No reachable IPv4 addresses for {hostname} outside {excluded_network}. "
-            f"Tried: {', '.join(errors) or 'no eligible addresses'}"
-        )
-
-    raise RuntimeError(
-        f"No reachable IPv4 addresses for {hostname}. Tried: {', '.join(errors)}"
-    )
-
-
 @pytest.fixture(scope="module")
 def live_targets() -> LiveTargets:
-    allowed_ip = _pick_reachable_ipv4(ALLOWED_HOST)
-    allowed_network = ipaddress.ip_network(f"{allowed_ip}/24", strict=False)
-
-    # Fail early if our second allowed hostname is not resolvable.
-    if not _iter_ipv4_addresses(SECONDARY_ALLOWED_HOST):
-        raise RuntimeError(f"No IPv4 addresses resolved for {SECONDARY_ALLOWED_HOST}")
-
-    # Connect, don't just resolve. Every negative test reads a failed
-    # connection to BLOCKED_HOST as the allowlist refusing it, and an outage or
-    # a closed port there fails exactly the same way — without this preflight
-    # those tests stay green while filtering is broken.
-    _pick_reachable_ipv4(BLOCKED_HOST)
-
-    blocked_ip = None
-    for candidate in BLOCKED_IP_CANDIDATES:
-        try:
-            candidate_ip = _pick_reachable_ipv4(
-                candidate,
-                excluded_network=allowed_network,
-            )
-        except RuntimeError:
-            continue
-        blocked_ip = candidate_ip
-        break
-
-    if blocked_ip is None:
-        raise RuntimeError(
-            f"Failed to find a reachable blocked host outside {allowed_network} "
-            f"from candidates {BLOCKED_IP_CANDIDATES!r}"
-        )
-
-    return LiveTargets(
-        allowed_host=ALLOWED_HOST,
-        second_allowed_host=SECONDARY_ALLOWED_HOST,
-        blocked_host=BLOCKED_HOST,
-        allowed_ip=allowed_ip,
-        blocked_ip=blocked_ip,
-        allowed_cidr=str(allowed_network),
-    )
+    try:
+        return resolve_live_targets()
+    except (LiveTargetsUnavailable, OSError) as exc:
+        pytest.skip(f"Live network prerequisite unavailable: {exc}")
 
 
 class TCPFilterTestBase:
     shared_runtime: boxlite.Boxlite
-    live_targets: LiveTargets
 
     @pytest.fixture(autouse=True)
-    def _inject_fixtures(self, shared_runtime, live_targets):
+    def _inject_fixtures(self, shared_runtime):
         self.shared_runtime = shared_runtime
-        self.live_targets = live_targets
 
     def make_box(self, *, network=_UNSET):
         kwargs = {
@@ -171,12 +75,20 @@ class TCPFilterTestBase:
         )
 
 
+class LiveNetworkTestBase(TCPFilterTestBase):
+    live_targets: LiveTargets
+
+    @pytest.fixture(autouse=True)
+    def _inject_live_targets(self, live_targets):
+        self.live_targets = live_targets
+
+
 # ---------------------------------------------------------------------------
 # 1. Default (full access) — no filtering active
 # ---------------------------------------------------------------------------
 
 
-class TestDefaultFullAccess(TCPFilterTestBase):
+class TestDefaultFullAccess(LiveNetworkTestBase):
     """When no allow_net is set, all traffic should pass freely."""
 
     async def test_http_to_any_host(self):
@@ -207,7 +119,7 @@ class TestDefaultFullAccess(TCPFilterTestBase):
 # ---------------------------------------------------------------------------
 
 
-class TestHostnameAllowlist(TCPFilterTestBase):
+class TestHostnameAllowlist(LiveNetworkTestBase):
     """allow_net with hostnames is enforced on SNI/Host when the gateway dials.
 
     DNS is not filtered: every name resolves, allowed or not. The control is
@@ -319,7 +231,7 @@ class TestHostnameAllowlist(TCPFilterTestBase):
 # ---------------------------------------------------------------------------
 
 
-class TestWildcardAllowlist(TCPFilterTestBase):
+class TestWildcardAllowlist(LiveNetworkTestBase):
     """Wildcard patterns should match subdomains via SNI/Host."""
 
     async def test_wildcard_allows_subdomain_connection(self):
@@ -378,7 +290,7 @@ class TestWildcardAllowlist(TCPFilterTestBase):
 # ---------------------------------------------------------------------------
 
 
-class TestIPCIDRAllowlist(TCPFilterTestBase):
+class TestIPCIDRAllowlist(LiveNetworkTestBase):
     """IP and CIDR rules allow direct connections."""
 
     async def test_exact_ip_allowed(self):
@@ -417,7 +329,7 @@ class TestIPCIDRAllowlist(TCPFilterTestBase):
 # ---------------------------------------------------------------------------
 
 
-class TestMixedRules(TCPFilterTestBase):
+class TestMixedRules(LiveNetworkTestBase):
     """Combination of hostname and IP/CIDR rules."""
 
     async def test_hostname_and_cidr_both_work(self):
@@ -461,9 +373,7 @@ class TestDisabledNetwork(TCPFilterTestBase):
     async def test_dns_fails_without_network(self):
         """DNS should fail when network is disabled."""
         async with self.make_box(network=disabled_network()) as box:
-            result = await box.exec(
-                "nslookup", self.live_targets.allowed_host, timeout=10
-            )
+            result = await box.exec("nslookup", ALLOWED_HOST, timeout=10)
             assert result.exit_code != 0
 
 
@@ -472,7 +382,7 @@ class TestDisabledNetwork(TCPFilterTestBase):
 # ---------------------------------------------------------------------------
 
 
-class TestEdgeCases(TCPFilterTestBase):
+class TestEdgeCases(LiveNetworkTestBase):
     """Edge cases and boundary conditions."""
 
     async def test_empty_allowlist_allows_all(self):
