@@ -183,11 +183,16 @@ async fn receipt_reservation_returns_to_same_connection_after_panic() {
     let peer = Arc::new(Peer::default());
     let r = open(settings, &peer).await;
     let s = r.session();
+    // Force scheduling through the waiter that owns the injected fault.
+    let held = r.0.scheduler.owner("a").claim().unwrap();
     r.0.scheduler
         .panic_before_admission
         .store(true, Ordering::SeqCst);
     submit(&r, &s, vec![create("a")]).await;
+    wait_for(|| !r.0.scheduler.idle()).await;
+    drop(held);
     wait_for(|| r.0.workers.is_empty()).await;
+    assert!(!r.0.scheduler.panic_before_admission.load(Ordering::SeqCst));
     assert_eq!(
         status(&r, &create("a")).await,
         OperationProgressState::NotFound

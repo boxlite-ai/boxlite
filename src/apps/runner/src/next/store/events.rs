@@ -4,14 +4,36 @@ use capacity::Prefix;
 impl Tx<'_> {
     pub fn event(&mut self, i: &OperationSubmission, r: Resources, occupy: bool) -> Result<u64> {
         let s = &mut self.stats;
-        let sign = if occupy { 1_i64 } else { -1 };
         let kind = if occupy { "OCCUPY" } else { "RELEASE" };
         let at = now();
-        let (allocated,seq,process)=self.conn.query_row(
-            "UPDATE host_meta SET event_seq=event_seq+1,allocated_cpu_milli=allocated_cpu_milli+?1*?2,
-             allocated_mem_mib=allocated_mem_mib+?1*?3,allocated_disk_bytes=allocated_disk_bytes+?1*?4
-             RETURNING allocated_cpu_milli,allocated_mem_mib,allocated_disk_bytes,event_seq,runner_process_id",
-            params![sign,r.cpu_milli,r.mem_mib,r.disk_bytes],|row|Ok((resources(row,0)?,row.get::<_,u64>(3)?,row.get::<_,String>(4)?)))?;
+        // Keep every intermediate balance representable, even if a later
+        // event in the same transaction would cancel an invalid delta.
+        let change = |old: u64, amount: u64| {
+            let next = if occupy {
+                old.checked_add(amount)
+            } else {
+                old.checked_sub(amount)
+            };
+            next.filter(|v| *v <= i64::MAX as u64)
+                .ok_or(rusqlite::Error::InvalidQuery)
+        };
+        let allocated = Resources {
+            cpu_milli: change(s.allocated.cpu_milli, r.cpu_milli)?,
+            mem_mib: change(s.allocated.mem_mib, r.mem_mib)?,
+            disk_bytes: change(s.allocated.disk_bytes, r.disk_bytes)?,
+        };
+        let seq = s
+            .event_seq
+            .checked_add(1)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let process = match &self.event_process {
+            Some(id) => id,
+            None => self.event_process.insert(
+                self.conn
+                    .prepare_cached("SELECT runner_process_id FROM host_meta WHERE id=1")?
+                    .query_row([], |row| row.get(0))?,
+            ),
+        };
         // Logical payload bytes: fixed-width numeric fields plus the stored text.
         let bytes = (7 * 8
             + process.len()
@@ -20,9 +42,9 @@ impl Tx<'_> {
             + i.operation_id.len()
             + i.hold_id.len()
             + i.box_id.len()) as u64;
-        self.conn.execute(
-            "INSERT INTO capacity_event VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            params![
+        self.conn
+            .prepare_cached("INSERT INTO capacity_event VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")?
+            .execute(params![
                 seq,
                 process,
                 kind,
@@ -36,8 +58,7 @@ impl Tx<'_> {
                 r.disk_bytes,
                 bytes,
                 at
-            ],
-        )?;
+            ])?;
         s.event_seq = seq;
         s.allocated = allocated;
         s.event_bytes += bytes;
@@ -46,9 +67,42 @@ impl Tx<'_> {
         }
         Ok(seq)
     }
+    /// The single journal writer orders every event. Persist the resulting
+    /// host balance once, in the transaction that inserted the sequence.
+    pub(super) fn persist_totals(&self, prior: &Stats) -> Result<()> {
+        let s = &*self.stats;
+        if s.event_seq == prior.event_seq {
+            return Ok(());
+        }
+        let mut update = self.conn.prepare_cached(
+            "UPDATE host_meta SET event_seq=?, allocated_cpu_milli=?,
+                allocated_mem_mib=?, allocated_disk_bytes=?
+             WHERE id=1 AND event_seq=? AND allocated_cpu_milli=?
+                AND allocated_mem_mib=? AND allocated_disk_bytes=?",
+        )?;
+        let changed = update.execute(params![
+            s.event_seq,
+            s.allocated.cpu_milli,
+            s.allocated.mem_mib,
+            s.allocated.disk_bytes,
+            prior.event_seq,
+            prior.allocated.cpu_milli,
+            prior.allocated.mem_mib,
+            prior.allocated.disk_bytes,
+        ])?;
+        if changed != 1 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        Ok(())
+    }
+
     pub(super) fn refresh_events(&mut self) -> Result<()> {
         (self.stats.event_bytes,self.stats.oldest_event)=self.conn.query_row("SELECT coalesce(sum(event_bytes),0),coalesce(min(created_at_ms),0) FROM capacity_event",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
         Ok(())
+    }
+    pub(crate) fn ack_prefix(&mut self, end: CapacityPosition) -> Result<Option<u64>> {
+        let before = self.stats.acked_seq;
+        Ok(self.position(0, Some(end))?.then_some(before))
     }
     // The journal writer orders epoch changes with prefix deletion. Submit
     // carries only a position and cannot authorize a change of ledger.
@@ -75,22 +129,30 @@ impl Tx<'_> {
             return Ok(false);
         }
         self.conn
-            .execute("UPDATE host_meta SET acked_seq=?", [pos.acked_seq])?;
-        let mut stmt = self
-            .conn
-            .prepare("DELETE FROM capacity_event WHERE seq<=? RETURNING event_bytes")?;
-        let mut rows = stmt.query([pos.acked_seq])?;
+            .prepare_cached("UPDATE host_meta SET acked_seq=?")?
+            .execute([pos.acked_seq])?;
+        let mut stmt = self.conn.prepare_cached(
+            "DELETE FROM capacity_event WHERE seq>? AND seq<=? RETURNING event_bytes",
+        )?;
+        let mut rows = stmt.query([s.acked_seq, pos.acked_seq])?;
+        let mut removed = 0;
         while let Some(row) = rows.next()? {
-            s.event_bytes -= row.get::<_, u64>(0)?;
+            removed += 1;
+            s.event_bytes = s
+                .event_bytes
+                .checked_sub(row.get::<_, u64>(0)?)
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+        }
+        // seq is the primary key. A short delete proves a hole in this prefix.
+        // Abort the transaction, including the host cursor update.
+        if removed != pos.acked_seq - s.acked_seq {
+            return Err(rusqlite::Error::InvalidQuery);
         }
         s.acked_seq = pos.acked_seq;
         s.oldest_event = self
             .conn
-            .query_row(
-                "SELECT created_at_ms FROM capacity_event ORDER BY seq LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
+            .prepare_cached("SELECT created_at_ms FROM capacity_event ORDER BY seq LIMIT 1")?
+            .query_row([], |r| r.get(0))
             .optional()?
             .unwrap_or(0);
         Ok(true)

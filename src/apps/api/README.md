@@ -988,7 +988,7 @@ sequenceDiagram
         A->>V: Convert this creation's grant from held to used
         A-->>S: 201 if still current and connected
         A->>V: Check contiguous ACK and this operation's capacity proof
-        A->>R: ConfirmResult asynchronously
+        A->>R: ConfirmResult or ConfirmResults asynchronously
     end
 ```
 
@@ -996,8 +996,14 @@ sequenceDiagram
   claiming up to 32 items per call with at most 64 jobs per replica. It
   drains work continuously, sleeps 20 ms per poll after a full empty sweep
   and backs off on store errors. A successful deferred check persists
-  Confirming and sends ConfirmResult in the same job. A peer can retry
+  Confirming and queues result confirmation in the same job. A peer can retry
   the saved revision after the 1.5 s lease if the worker fails.
+- The [confirmation queue](src/runner/confirmations.rs) drains pending
+  requests for one Runner session without a timer. A single request uses
+  `ConfirmResult`. Larger groups use `ConfirmResults` with at most 128 items
+  and a 32 KiB payload, subject to the frame limit. Actual batches depend on
+  concurrent callers. Only an explicit unknown-method reply enables the
+  single-item fallback. An ambiguous reply leaves the durable intent pending.
 - For Create, the [scheduler](src/scheduler.rs) ranks up to three candidates using
   samples from the last 60 seconds. Disk pressure affects ranking. Host
   CPU and memory must each exceed the request, while available commitments

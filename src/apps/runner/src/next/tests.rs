@@ -8,8 +8,11 @@ use tempfile::TempDir;
 use tokio::time::timeout;
 
 mod api;
+mod confirm_batch;
 mod contract;
 mod delivery_limits;
+mod journal_batch;
+mod journal_load;
 mod prewarm;
 mod recovery;
 mod tracing_export;
@@ -18,6 +21,7 @@ const REGISTERED_LEDGER: u64 = 8;
 
 #[derive(Default)]
 struct Peer {
+    guest: Option<journal_load::Guest>,
     next_id: Mutex<Option<String>>,
     instances: Mutex<HashMap<String, Arc<Vm>>>,
     reports: Mutex<Vec<ReportCapacityEventsRequest>>,
@@ -198,6 +202,9 @@ impl Instance for Arc<Vm> {
             let p = self.peer.upgrade().unwrap();
             self.epoch.store(epoch, Ordering::SeqCst);
             p.starts.fetch_add(1, Ordering::SeqCst);
+            if let Some(guest) = &p.guest {
+                guest.simulate().await;
+            }
             if p.block.load(Ordering::SeqCst) {
                 p.release.notified().await;
             }

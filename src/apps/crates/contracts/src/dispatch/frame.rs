@@ -16,6 +16,7 @@ impl RequestName for RunnerRequest {
             Some(PollRunner(_)) => "PollRunner",
             Some(QueryOperationProgress(_)) => "QueryOperationProgress",
             Some(ConfirmResult(_)) => "ConfirmResult",
+            Some(ConfirmResults(_)) => "ConfirmResults",
             Some(CloseAttempt(_)) => "CloseAttempt",
             Some(ListInstances(_)) => "ListInstances",
             Some(ListUnconfirmedResults(_)) => "ListUnconfirmedResults",

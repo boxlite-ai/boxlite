@@ -38,8 +38,21 @@ guarantee that every record reached the storage backend.
 The API checks user permissions. `runner.op_permission` measures the Runner's
 decision to accept a request, including duplicate and capacity checks.
 `runner.operation` covers an accepted operation through result persistence.
-`runner.journal.lookup` includes the wait for the shared SQLite batch. `runner.journal.accept`
-and `runner.journal.complete` include queue time through transaction completion.
+`runner.journal.lookup` measures the shared history query on the SQLite writer.
+For uncontended Create batches the writer also records `runner.journal.accept`
+inside the same transaction. A request that had to wait for a Box claim
+submits a second job. Its accept span covers that job through caller resumption.
+`runner.journal.complete` covers result persistence through caller resumption.
+
+Read the first job's timing attributes on `runner.op_permission`. Separate
+accept and completion jobs record their own attributes on the child spans.
+`enqueue_us` measures obtaining a queue slot, `queue_us` time to execution,
+`execute_us` the job on the writer and `wait_commit_us` the remaining work
+before commit. `commit_us` measures the SQLite commit call. `publish_us`
+and `resume_us` separate reply delivery from Tokio rescheduling. Check
+`slots_used`, `batch_jobs` and `batch_items` for queue and transaction size.
+Several requests can report the same job or commit. Count shared time once.
+
 `runner.wait_boot_slot` measures contention for a startup slot. On Create,
 `inventory.get_or_create` looks up a Box by name and, for a new Box, allocates
 locks and persists its `Configured` state. VM launch happens later.
@@ -239,8 +252,11 @@ and a configured build environment, run from the repository root:
 make guest PROFILE=debug
 make runtime:debug
 export BOXLITE_RUNTIME_DIR="$PWD/target/debug/runtime"
-make cp-test CRATE=cp-runner CP_TEST_ARGS='--lib local_vm_sync_exec -- --ignored --nocapture'
+RUST_MIN_STACK=33554432 make cp-test CRATE=cp-runner CP_TEST_ARGS='--lib local_vm_sync_exec -- --ignored --nocapture'
 ```
+
+The extra stack is for this debug test process. A manually staged runtime
+also needs the host `mke2fs` and `debugfs` tools alongside the guest tools.
 
 For the [cross-service example](../tests/examples/vm_exec.rs), start Docker
 Compose and supply a private IPv4 address on the host. Replace `en0` with
@@ -294,6 +310,20 @@ The same reservation covers immediate rollback. Destroy also reserves a
 cleanup intent. A failed Create or Start that still needs cleanup records
 that intent with its result. A worker claims the intent as `IN_PROGRESS`
 before attempting a retry, including during startup recovery.
+
+The scheduler tries to claim every Box in a batch of distinct Creates
+without waiting. If it succeeds, the writer checks history and accepts new
+operations together. Otherwise it releases partial claims and rechecks
+history after acquiring each Box individually. The writer drains queued work
+until reaching 128 items or finding the queue empty. It preserves whole
+submissions and publishes receipts and resource totals only after commit.
+The local load test uses real SQLite and a simulated Guest. Run it alone:
+
+```sh
+JOURNAL_ROUNDS=3 make cp-test CRATE=cp-runner CP_TEST_ARGS="--lib next::tests::journal_load::dispatch_load -- --ignored --nocapture --test-threads=1"
+JOURNAL_CONFIRM_ROUNDS=4 make cp-test CRATE=cp-runner CP_TEST_ARGS="--lib next::tests::journal_load::dispatch_load -- --ignored --nocapture --test-threads=1"
+JOURNAL_EXTRA_ROUNDS=10 make cp-test CRATE=cp-runner CP_TEST_ARGS="--lib next::tests::journal_load::dispatch_load -- --ignored --nocapture --test-threads=1"
+```
 
 Native Runner requires a version 3 journal. A fresh volume starts at
 `boot_seq = 1`. Opening an existing journal increments the counter durably
@@ -538,6 +568,11 @@ make cp-run CRATE=cp-runner CP_RUN_ARGS='--bin cp-runner -- /path/to/runner.json
   in the current ledger. For example, after a switch to ledger 8, an
   acknowledgement for ledger 7 cannot delete events. Replayed events retain
   the producer UUID and carry the sending ledger's epoch.
+
+The native binary shares Tokio workers between admission and execution.
+With `TOKIO_WORKER_THREADS=32` the two stages share 32 workers and SQLite
+keeps its own writer. Only the local load test creates separate worker pools
+for comparison. The thread budget is independent of the limits below.
 
 The following optional top-level JSON fields configure lifecycle concurrency
 and timeouts. Omitted fields use these defaults:

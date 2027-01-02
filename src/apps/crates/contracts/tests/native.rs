@@ -8,6 +8,55 @@ use prost::Message;
 use std::collections::BTreeMap;
 
 #[test]
+fn result_batch_has_a_new_wire_method_and_old_readers_skip_it() {
+    use cp_contracts::dispatch::{
+        ConfirmOutcome, ConfirmResultRequest, ConfirmResultsRequest, ConfirmResultsResponse,
+        RunnerRequest, RunnerResponse, runner_request::Msg as Request,
+        runner_response::Msg as Reply,
+    };
+
+    #[derive(Message)]
+    struct LegacyRequest {
+        #[prost(message, optional, tag = "3")]
+        confirm: Option<ConfirmResultRequest>,
+    }
+
+    let single = [26, 13, 10, 1, b'o', 18, 1, b'i', 24, 1, 32, 2, 42, 1, b'p'];
+    let item = LegacyRequest::decode(single.as_slice())
+        .unwrap()
+        .confirm
+        .unwrap();
+    let old = RunnerRequest {
+        msg: Some(Request::ConfirmResult(item.clone())),
+    };
+    assert_eq!(old.encode_to_vec(), single);
+
+    let batch = RunnerRequest {
+        msg: Some(Request::ConfirmResults(ConfirmResultsRequest {
+            items: vec![item],
+        })),
+    };
+    let bytes = batch.encode_to_vec();
+    assert_eq!(bytes, [vec![74, 15, 10], single[1..].to_vec()].concat());
+    assert!(
+        LegacyRequest::decode(bytes.as_slice())
+            .unwrap()
+            .confirm
+            .is_none()
+    );
+    let response = RunnerResponse {
+        msg: Some(Reply::ConfirmResults(ConfirmResultsResponse {
+            runner_process_id: "p".into(),
+            outcomes: vec![
+                ConfirmOutcome::Confirmed as i32,
+                ConfirmOutcome::NotFound as i32,
+            ],
+        })),
+    };
+    assert_eq!(response.encode_to_vec(), [74, 7, 10, 1, b'p', 18, 2, 1, 2]);
+}
+
+#[test]
 fn native_wire_numbers_are_independent_of_prototype_registration() {
     let r = RegisterRunnerRequest::decode(
         &[

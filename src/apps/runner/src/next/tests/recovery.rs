@@ -344,10 +344,15 @@ async fn panic_outside_journal_boundaries_does_not_start_another_vm() {
     let peer = Arc::new(Peer::default());
     let r = open(cfg(&dir), &peer).await;
     let scheduler = &r.0.scheduler;
+    // Exercise the waiting path before acceptance, then the uncontended
+    // Create path after commit. Both must release the same Box claim.
+    let guard = scheduler.owner("before").claim().unwrap();
     scheduler
         .panic_before_admission
         .store(true, Ordering::SeqCst);
     submit(&r, &r.session(), vec![create("before")]).await;
+    wait_for(|| !scheduler.idle()).await;
+    drop(guard);
     wait_for(|| !scheduler.panic_before_admission.load(Ordering::SeqCst) && scheduler.idle()).await;
     assert_eq!(
         status(&r, &create("before")).await,

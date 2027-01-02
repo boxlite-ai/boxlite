@@ -1,13 +1,16 @@
-use super::session::{Delivery, RunnerSession, Submission};
+use super::{
+    confirmations,
+    session::{Delivery, RunnerSession, Submission},
+};
 use crate::{
     ResultOf, UNAVAILABLE, UNKNOWN,
     store::{operation::Operation, runner::Host},
 };
 use cp_contracts::dispatch::{
-    CloseAttemptRequest, CloseOutcome, ConfirmOutcome, ConfirmResultRequest, InstanceEntry,
-    ListInstancesRequest, ListUnconfirmedResultsRequest, OperationSubmission,
-    QueryOperationProgressRequest, QueryOperationProgressResponse, RunnerRequest, SubmitRequest,
-    runner_request::Msg as Request, runner_response::Msg as Reply,
+    CloseAttemptRequest, CloseOutcome, ConfirmResultRequest, InstanceEntry, ListInstancesRequest,
+    ListUnconfirmedResultsRequest, OperationSubmission, QueryOperationProgressRequest,
+    QueryOperationProgressResponse, RunnerRequest, SubmitRequest, runner_request::Msg as Request,
+    runner_response::Msg as Reply,
 };
 use cp_rpc::DispatchClient;
 use std::{
@@ -21,6 +24,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 struct Handle {
     client: Weak<DispatchClient<RunnerRequest>>,
     submit: mpsc::Sender<Submission>,
+    confirm: mpsc::Sender<confirmations::Job>,
 }
 
 type Connect = (Host, oneshot::Sender<ResultOf<Handle>>);
@@ -91,18 +95,22 @@ impl RunnerClient {
                     continue;
                 };
                 let (submit, rx) = mpsc::channel(cfg.pending_items);
+                let (confirm, requests) = mpsc::channel(cfg.pending_items);
                 let client = Arc::new(client);
                 let actor = RunnerSession::new(host, client.clone(), &journals);
                 let handle = Handle {
                     client: Arc::downgrade(&client),
                     submit,
+                    confirm,
                 };
                 let token = stop.clone();
                 let config = cfg.clone();
                 workers.spawn(async move {
+                    let confirmations = confirmations::run(client, requests, config.clone());
                     tokio::select! {
                         _ = token.cancelled() => {},
-                        _ = actor.run(rx,config) => {},
+                        _ = actor.run(rx, config) => {},
+                        _ = confirmations => {},
                     }
                 });
                 connections.insert(key, handle.clone());
@@ -272,16 +280,14 @@ impl RunnerClient {
     }
 
     pub async fn confirm(&self, host: &Host, op: &Operation) -> ResultOf<()> {
-        let req = Request::ConfirmResult(ConfirmResultRequest {
+        let req = ConfirmResultRequest {
             runner_process_id: host.process.clone(),
             org_id: op.org.clone(),
             operation_id: op.id.clone(),
             attempt_no: op.attempt,
             result_version: op.result_version,
-        });
-        match self.call(host, req).await? {
-            Reply::ConfirmResult(c) if c.outcome() == ConfirmOutcome::Confirmed => Ok(()),
-            _ => Err(UNKNOWN),
-        }
+        };
+        let handle = self.session(host).await?;
+        confirmations::confirm(&handle.confirm, &handle.client, req).await
     }
 }

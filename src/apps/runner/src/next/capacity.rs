@@ -1,4 +1,5 @@
 use super::*;
+mod ack;
 mod retry;
 use retry::{Outcome, Schedule};
 use tokio::time::Instant;
@@ -41,6 +42,7 @@ impl Settings {
 
 #[derive(Default)]
 pub(super) struct Capacity {
+    acks: ack::Pending,
     cooldown: tokio::sync::Mutex<Option<Instant>>,
     report: Notify,
     completed: AtomicBool,
@@ -74,15 +76,23 @@ impl State {
         if control.is_none() && pos.is_none() && epoch <= stats.ledger_epoch {
             return Ok(false);
         }
-        let advanced = self
-            .db
-            .run(false, move |tx| {
-                if let Some(c) = control {
-                    tx.control(c)?;
-                }
-                tx.position(epoch, pos)
-            })
-            .await?;
+        let advanced = if let (None, Some(position)) = (control, pos)
+            && position.ledger_epoch == stats.ledger_epoch
+            && (epoch == 0 || epoch == stats.ledger_epoch)
+        {
+            self.capacity.acks.apply(&self.db, position).await?
+        } else {
+            // An ACK cannot carry another caller's control or authorize a new ledger.
+            self.capacity.acks.fence();
+            self.db
+                .run_kind(store::KindOfJob::Capacity, move |tx| {
+                    if let Some(c) = control {
+                        tx.control(c)?;
+                    }
+                    tx.position(epoch, pos)
+                })
+                .await?
+        };
         if control.is_some() {
             self.changed.notify_waiters();
             self.beat.notify_one();

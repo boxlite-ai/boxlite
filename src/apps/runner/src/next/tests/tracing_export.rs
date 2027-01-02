@@ -163,6 +163,29 @@ async fn native_batch_and_restart_keep_independent_trace_parents() {
         let parent = format!("{n:016x}");
         if n != 3 {
             assert_eq!(find("runner.op_permission")["parentSpanId"], parent);
+            let attributes = find("runner.op_permission")["attributes"]
+                .as_array()
+                .unwrap();
+            for key in [
+                "enqueue_us",
+                "queue_us",
+                "execute_us",
+                "wait_commit_us",
+                "commit_us",
+                "publish_us",
+                "resume_us",
+                "batch_jobs",
+                "batch_items",
+                "slots_used",
+            ] {
+                assert!(
+                    attributes.iter().any(|attr| attr["key"] == key
+                        && attr["value"]["intValue"]
+                            .as_str()
+                            .is_some_and(|s| s.parse::<u64>().is_ok())),
+                    "missing journal timing {key}"
+                );
+            }
             assert_eq!(
                 find("runner.journal.lookup")["parentSpanId"],
                 find("runner.op_permission")["spanId"]

@@ -67,6 +67,13 @@ encoded bytes from the journal. Use `decode_result()` for a typed view.
 The wire field remains a length-delimited `ExecutionResult` at tag 2,
 including when the progress is nested in a duplicate receipt.
 
+Native dispatch retains `ConfirmResult` at tag 3 and adds `ConfirmResults`
+at tag 9. A batch contains 1–128 items for the same Runner process and
+at most 32 KiB of encoded request payload. Each outcome corresponds to the
+input at the same index, including duplicates. Check the echoed process
+and outcome count before accepting any result. Result confirmation allows
+payload cleanup only. Capacity advances through a separate contiguous ACK.
+
 ## Compatibility
 
 Run `make cp-compat`. The [v1 fixtures](tests/fixtures/v1) pin field

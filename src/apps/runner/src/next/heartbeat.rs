@@ -498,6 +498,15 @@ impl State {
     }
     pub fn accepting(&self) -> bool {
         let s = self.db.stats();
+        self.runtime_ready_for_admission()
+            && !s.control.draining
+            && !s.control.retiring
+            && !s.full(&self.cfg)
+    }
+
+    // Inside the writer, admission checks control and backlog against the
+    // transaction's current state. The watch snapshot is one commit behind.
+    pub(super) fn runtime_ready_for_admission(&self) -> bool {
         let deadline = self.measurements.valid_until.load(Ordering::Acquire);
         self.ready.load(Ordering::Acquire)
             && deadline > PENDING
@@ -505,9 +514,6 @@ impl State {
             && self.healthy.load(Ordering::Acquire)
             && self.db.writable()
             && !self.draining.load(Ordering::Acquire)
-            && !s.control.draining
-            && !s.control.retiring
-            && !s.full(&self.cfg)
     }
     fn fields(
         &self,

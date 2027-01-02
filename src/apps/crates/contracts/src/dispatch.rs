@@ -296,6 +296,26 @@ pub struct ConfirmResultResponse {
     pub outcome: i32,
 }
 
+pub const MAX_CONFIRM_ITEMS: usize = 128;
+pub const MAX_CONFIRM_BYTES: usize = 32 * 1024;
+
+/// Every item must target the same live Runner process. These receipts
+/// authorize result cleanup only, never advancement of the capacity ledger.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct ConfirmResultsRequest {
+    #[prost(message, repeated, tag = "1")]
+    pub items: Vec<ConfirmResultRequest>,
+}
+
+/// Exactly one outcome per input, in request order, including duplicates.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct ConfirmResultsResponse {
+    #[prost(string, tag = "1")]
+    pub runner_process_id: String,
+    #[prost(enumeration = "ConfirmOutcome", repeated, tag = "2")]
+    pub outcomes: Vec<i32>,
+}
+
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct QueryOperationProgressRequest {
     #[prost(string, tag = "1")]
@@ -632,7 +652,7 @@ pub struct PollRunnerResponse {
 
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct RunnerRequest {
-    #[prost(oneof = "runner_request::Msg", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
+    #[prost(oneof = "runner_request::Msg", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9")]
     pub msg: Option<runner_request::Msg>,
 }
 
@@ -655,12 +675,14 @@ pub mod runner_request {
         ListUnconfirmedResults(super::ListUnconfirmedResultsRequest),
         #[prost(message, tag = "8")]
         Exec(Box<super::ExecRequest>),
+        #[prost(message, tag = "9")]
+        ConfirmResults(super::ConfirmResultsRequest),
     }
 }
 
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct RunnerResponse {
-    #[prost(oneof = "runner_response::Msg", tags = "1, 2, 3, 4, 5, 6, 7, 8, 15")]
+    #[prost(oneof = "runner_response::Msg", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 15")]
     pub msg: Option<runner_response::Msg>,
 }
 
@@ -685,6 +707,8 @@ pub mod runner_response {
         ListUnconfirmedResults(super::EncodedResultPage),
         #[prost(message, tag = "8")]
         Exec(Box<super::ExecResponse>),
+        #[prost(message, tag = "9")]
+        ConfirmResults(super::ConfirmResultsResponse),
         #[prost(string, tag = "15")]
         Error(String),
     }

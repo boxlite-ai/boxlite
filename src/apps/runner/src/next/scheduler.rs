@@ -6,6 +6,9 @@ use tokio::time::Instant;
 use tracing::Instrument;
 
 pub(super) struct Scheduler {
+    // Optional admission/execution pair for the local load comparison only.
+    #[cfg(test)]
+    pub(super) test_pools: std::sync::OnceLock<(tokio::runtime::Handle, tokio::runtime::Handle)>,
     pub starts: Semaphore,
     pub processing: Semaphore,
     waiting: Semaphore,
@@ -23,16 +26,16 @@ pub(super) struct Owner {
     released: Notify,
     pub reconciled: Notify,
 }
-pub(super) struct Claim<'a>(&'a Owner);
+pub(super) struct Claim(Arc<Owner>);
 impl Owner {
-    pub fn claim(&self) -> Option<Claim<'_>> {
+    pub fn claim(self: &Arc<Self>) -> Option<Claim> {
         self.held
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .ok()
-            .map(|_| Claim(self))
+            .map(|_| Claim(self.clone()))
     }
 }
-impl Drop for Claim<'_> {
+impl Drop for Claim {
     fn drop(&mut self) {
         self.0.held.store(false, Ordering::Release);
         self.0.released.notify_waiters();
@@ -42,6 +45,8 @@ impl Drop for Claim<'_> {
 impl Scheduler {
     pub fn new(c: &Settings) -> Self {
         Self {
+            #[cfg(test)]
+            test_pools: Default::default(),
             starts: Semaphore::new(c.starts),
             processing: Semaphore::new(c.processing),
             waiting: Semaphore::new(c.starts + c.processing),
@@ -53,6 +58,27 @@ impl Scheduler {
             panic_after_commit: AtomicBool::new(false),
         }
     }
+    // Never wait for a busy Box while holding other Box claims. Mixed,
+    // repeated or contended submissions use the per-operation scheduler.
+    fn claim_creates(&self, items: &[OperationSubmission]) -> Option<Vec<Claim>> {
+        let mut keys = std::collections::HashSet::with_capacity(items.len());
+        for i in items {
+            if i.kind() != Kind::Create || !keys.insert(key(i)) {
+                return None;
+            }
+        }
+        {
+            let pending = self.pending.lock().unwrap();
+            if keys.iter().any(|k| pending.contains_key(k)) {
+                return None;
+            }
+        }
+        items
+            .iter()
+            .map(|i| self.owner(&i.box_id).claim())
+            .collect()
+    }
+
     pub fn idle(&self) -> bool {
         self.pending.lock().unwrap().is_empty()
     }
@@ -88,15 +114,30 @@ impl State {
             .iter()
             .map(|item| trace::operation(item, "runner.op_permission"))
             .collect();
-        let lookups: Vec<_> = admissions.iter().filter(|span| !span.is_disabled()).map(|span| {
-            tracing::info_span!(target: "cp.operation", parent: span, "runner.journal.lookup")
-        }).collect();
-        let lookup = self.db.lookup_batch(items.clone())?;
+        let claims = self.scheduler.claim_creates(&items);
+        let claimed = claims.is_some();
+        let job = if claimed {
+            store::KindOfJob::Create(items.len())
+        } else {
+            store::KindOfJob::Lookup(items.len())
+        };
         let s = self.clone();
-        self.workers.spawn(async move {
-            let rows = lookup.await;
-            drop(lookups);
-            let Ok(rows) = rows else {
+        let batch = items.clone();
+        let parents = admissions.clone();
+        let requested = std::time::Instant::now();
+        // The queued write owns the claims until commit or rollback, even
+        // if its async receiver is cancelled while SQLite is still working.
+        let pending = self.db.try_batch(job, move |tx| {
+            let rows = tx.submit(batch, &s, claimed, parents)?;
+            Ok((rows, claims))
+        })?;
+        let s = self.clone();
+        let coordinate = async move {
+            let rows = pending.await.map(|(rows, timing)| {
+                timing.record(requested, &admissions, &s.db);
+                rows
+            });
+            let Ok((rows, claims)) = rows else {
                 for (i, admission) in items.into_iter().zip(admissions) {
                     admission.record("outcome", "Rejected");
                     slots.send(i.reject(Reject::NotAdmitting), i.kind());
@@ -105,36 +146,58 @@ impl State {
             };
             let mut tasks = JoinSet::new();
             let mut operations = HashMap::new();
-            for ((i, reply), admission) in rows.into_iter().zip(admissions) {
-                if let Some(r) = reply {
-                    admission.record("outcome", tracing::field::debug(r.outcome()));
-                    slots.send(r, i.kind());
-                    continue;
-                }
+            let mut claims = claims.unwrap_or_default().into_iter();
+            for ((i, decision), admission) in items.into_iter().zip(rows).zip(admissions) {
+                let guard = claims.next();
                 let k = key(&i);
-                let hash = store::fingerprint(&i);
-                let mut pending = s.scheduler.pending.lock().unwrap();
-                if let Some(prev) = pending.get(&k) {
-                    let reply = if *prev == hash {
-                        i.receipt(AdmissionOutcome::Duplicate)
-                    } else {
-                        i.reject(Reject::InputConflict)
-                    };
-                    drop(pending);
-                    admission.record("outcome", tracing::field::debug(reply.outcome()));
-                    slots.send(reply, i.kind());
-                    continue;
-                }
-                pending.insert(k.clone(), hash);
                 let state = s.clone();
-                let receipt = slots.take_one();
-                let identity = (k, i.box_id.clone(), i.attempt_no);
-                let task = tasks.spawn(async move {
-                    tokio::select! {
-                        _=state.abort.cancelled()=>{},
-                        _=state.schedule(i,receipt,admission)=>{}
+                let mut receipt = slots.take_one();
+                let identity = (
+                    k.clone(),
+                    i.box_id.clone(),
+                    i.attempt_no,
+                    matches!(decision, Decision::Wait),
+                );
+                let task = match decision {
+                    Decision::Reply(r) => {
+                        admission.record("outcome", tracing::field::debug(r.outcome()));
+                        receipt.send(r, i.kind());
+                        continue;
                     }
-                });
+                    Decision::Accepted(work, reply) => {
+                        let guard = guard.expect("accept requires exclusive Box claim");
+                        tasks.spawn(async move {
+                            tokio::select! {
+                                _=state.abort.cancelled()=>{},
+                                _=state.execute_claimed(work,reply,receipt,admission,guard)=>{}
+                            }
+                        })
+                    }
+                    Decision::Wait => {
+                        drop(guard);
+                        let hash = store::fingerprint(&i);
+                        let mut pending = s.scheduler.pending.lock().unwrap();
+                        if let Some(prev) = pending.get(&k) {
+                            let reply = if *prev == hash {
+                                i.receipt(AdmissionOutcome::Duplicate)
+                            } else {
+                                i.reject(Reject::InputConflict)
+                            };
+                            drop(pending);
+                            admission.record("outcome", tracing::field::debug(reply.outcome()));
+                            receipt.send(reply, i.kind());
+                            continue;
+                        }
+                        pending.insert(k, hash);
+                        drop(pending);
+                        tasks.spawn(async move {
+                            tokio::select! {
+                                _=state.abort.cancelled()=>{},
+                                _=state.schedule(i,receipt,admission)=>{}
+                            }
+                        })
+                    }
+                };
                 operations.insert(task.id(), identity);
             }
             while let Some(result) = tasks.join_next_with_id().await {
@@ -142,7 +205,7 @@ impl State {
                     Ok((id, ())) => (id, false),
                     Err(e) => (e.id(), e.is_panic()),
                 };
-                let Some((k, box_id, attempt)) = operations.remove(&id) else {
+                let Some((k, box_id, attempt, was_pending)) = operations.remove(&id) else {
                     if failed {
                         tracing::error!(
                             "executor recovery panicked; leaving operation for reconciliation"
@@ -150,7 +213,9 @@ impl State {
                     }
                     continue;
                 };
-                s.scheduler.pending.lock().unwrap().remove(&k);
+                if was_pending {
+                    s.scheduler.pending.lock().unwrap().remove(&k);
+                }
                 s.check_retired();
                 if failed && !s.abort.is_cancelled() {
                     tracing::error!(%box_id, operation_id=%k.1, attempt, "executor panicked");
@@ -165,7 +230,13 @@ impl State {
                     });
                 }
             }
-        });
+        };
+        #[cfg(test)]
+        if let Some((admission, _)) = self.scheduler.test_pools.get() {
+            self.workers.spawn_on(coordinate, admission);
+            return Ok(());
+        }
+        self.workers.spawn(coordinate);
         Ok(())
     }
 
@@ -199,6 +270,63 @@ impl State {
         drop(guard);
         owner.reconciled.notify_waiters();
         self.check_retired();
+    }
+
+    async fn execute_claimed(
+        self: &Arc<Self>,
+        work: Work,
+        receipt: AdmissionReceipt,
+        mut receipts: ReceiptSlots,
+        admission: tracing::Span,
+        guard: Claim,
+    ) {
+        let i = &work.item;
+        let kind = i.kind();
+        admission.record("outcome", "Accepted");
+        // SQLite sequence numbers fit OTLP's signed integer type.
+        admission.record("event_seq", receipt.event_seq as i64);
+        drop(admission);
+
+        if kind == Kind::Destroy || kind == Kind::Stop && !i.auto_stop {
+            self.activity.block(&i.box_id, work.epoch);
+        }
+        receipts.send(receipt, kind);
+        self.trigger();
+        let dest = std::mem::take(&mut receipts.inbox);
+        #[cfg(test)]
+        if let Some((_, execution)) = self.scheduler.test_pools.get() {
+            // The execution task owns the claim until it actually stops.
+            // Tracking it separately also makes drain wait for cancellation.
+            let state = self.clone();
+            let task = self.workers.spawn_on(
+                async move {
+                    state.finish_claimed(work, dest, guard).await;
+                },
+                execution,
+            );
+            if let Err(error) = tokio_util::task::AbortOnDropHandle::new(task).await
+                && error.is_panic()
+            {
+                std::panic::resume_unwind(error.into_panic());
+            }
+            return;
+        }
+        self.finish_claimed(work, dest, guard).await;
+    }
+
+    async fn finish_claimed(self: &Arc<Self>, work: Work, dest: Weak<Inbox>, guard: Claim) {
+        self.perform(work, false, dest).await;
+        #[cfg(test)]
+        assert!(
+            !self
+                .scheduler
+                .panic_after_commit
+                .swap(false, Ordering::SeqCst),
+            "injected panic after commit"
+        );
+        let owner = guard.0.clone();
+        drop(guard);
+        owner.reconciled.notify_waiters();
     }
 
     async fn schedule(
@@ -247,11 +375,11 @@ impl State {
                 let s = self.clone();
                 let decision = self
                     .db
-                    .run(false, move |tx| {
+                    .run_kind(store::KindOfJob::Accept, move |tx| {
                         if s.stop.is_cancelled() {
                             return Ok(Decision::Reply(item.reject(Reject::NotAdmitting)));
                         }
-                        tx.accept(item, &s.cfg, s.physical(), s.accepting(), |name| {
+                        tx.accept(item, &s.cfg, s.physical(), s.runtime_ready_for_admission(), |name| {
                             s.runtime.mint_id(name)
                         })
                     })
@@ -264,29 +392,10 @@ impl State {
                         return receipts.send(reply, kind);
                     }
                     Ok(Decision::Accepted(work, receipt)) => {
-                        admission.record("outcome", "Accepted");
-                        // SQLite sequence numbers fit OTLP's signed integer type.
-                        admission.record("event_seq", receipt.event_seq as i64);
-                        drop(admission);
                         drop(slot);
                         self.scheduler.pending.lock().unwrap().remove(&key(&i));
-                        if kind == Kind::Destroy || kind == Kind::Stop && !i.auto_stop {
-                            self.activity.block(&i.box_id, work.epoch);
-                        }
-                        receipts.send(receipt, kind);
-                        self.trigger();
-                        self.perform(work, false, std::mem::take(&mut receipts.inbox))
+                        self.execute_claimed(work, receipt, receipts, admission, guard)
                             .await;
-                        #[cfg(test)]
-                        assert!(
-                            !self
-                                .scheduler
-                                .panic_after_commit
-                                .swap(false, Ordering::SeqCst),
-                            "injected panic after commit"
-                        );
-                        drop(guard);
-                        owner.reconciled.notify_waiters();
                         return;
                     }
                     Ok(Decision::Wait) => {

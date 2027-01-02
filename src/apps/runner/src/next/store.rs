@@ -3,7 +3,10 @@
 mod admission;
 mod completion;
 mod events;
+#[cfg(test)]
+mod journal_tests;
 mod queries;
+mod timing;
 use super::*;
 pub(super) use admission::fingerprint;
 pub(super) use completion::Finish;
@@ -11,6 +14,9 @@ use prost::Message;
 use protocol::{AdmissionRejectReason as Reject, OperationKind as Kind};
 pub(super) use queries::Observed;
 use rusqlite::{Connection, OptionalExtension, Result, params};
+use std::time::Instant;
+pub(super) use timing::KindOfJob;
+use timing::{Batch, Timing};
 use tokio::sync::{mpsc, oneshot, watch};
 
 pub(super) const INITIAL_OWNER_VERSION: u64 = 1;
@@ -83,6 +89,7 @@ pub(super) enum Decision {
 pub(super) struct Tx<'a> {
     conn: &'a Connection,
     stats: &'a mut Stats,
+    event_process: Option<String>,
 }
 trait Exists {
     fn exists(&self, sql: &str, args: impl rusqlite::Params) -> Result<bool>;
@@ -93,21 +100,24 @@ impl Exists for Connection {
     }
 }
 
-type Reply = Box<dyn FnOnce() + Send>;
+type Reply = Box<dyn FnOnce(Timing) + Send>;
 type Task = Box<dyn FnOnce(&mut Tx<'_>) -> Result<Reply> + Send>;
 struct Job {
-    complete: bool,
+    kind: KindOfJob,
+    queued: Instant,
+    slots_used: usize,
     task: Task,
 }
 
 pub(super) struct Store {
+    #[cfg(test)]
+    timings: timing::Samples,
     queue: mpsc::Sender<Job>,
     state: watch::Receiver<Stats>,
     failed: Arc<AtomicBool>,
     progress: Arc<AtomicU64>,
     pub health: Arc<Notify>,
 }
-type LookupBatch = Vec<(OperationSubmission, Option<AdmissionReceipt>)>;
 
 impl Store {
     pub async fn closed(&self) {
@@ -124,29 +134,39 @@ impl Store {
         self.queue.capacity() == 0
             && now().saturating_sub(self.progress.load(Ordering::Acquire)) >= 5000
     }
-    pub fn lookup_batch(
+    /// Submit never waits for a full writer queue. The receiver is resolved
+    /// only after the whole transaction and its resource ledger have committed.
+    pub fn try_batch<T: Send + 'static>(
         &self,
-        items: Vec<OperationSubmission>,
-    ) -> io::Result<oneshot::Receiver<LookupBatch>> {
-        let (tx, rx) = oneshot::channel();
-        self.queue
-            .try_send(Job {
-                complete: false,
-                task: Box::new(move |db| {
-                    let rows = items
-                        .into_iter()
-                        .map(|i| {
-                            let reply = db.lookup(&i)?;
-                            Ok((i, reply))
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    Ok(Box::new(move || {
-                        let _ = tx.send(rows);
-                    }))
-                }),
-            })
+        kind: KindOfJob,
+        work: impl FnOnce(&mut Tx<'_>) -> Result<T> + Send + 'static,
+    ) -> io::Result<oneshot::Receiver<(T, Timing)>> {
+        let slot = self
+            .queue
+            .try_reserve()
             .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
-        Ok(rx)
+        Ok(self.enqueue(slot, kind, work))
+    }
+
+    fn enqueue<T: Send + 'static>(
+        &self,
+        slot: mpsc::Permit<'_, Job>,
+        kind: KindOfJob,
+        work: impl FnOnce(&mut Tx<'_>) -> Result<T> + Send + 'static,
+    ) -> oneshot::Receiver<(T, Timing)> {
+        let (tx, rx) = oneshot::channel();
+        slot.send(Job {
+            kind,
+            slots_used: self.queue.max_capacity() - self.queue.capacity(),
+            queued: Instant::now(),
+            task: Box::new(move |db| {
+                let value = work(db)?;
+                Ok(Box::new(move |timing| {
+                    let _ = tx.send((value, timing));
+                }))
+            }),
+        });
+        rx
     }
 
     pub async fn open(cfg: &Settings, fresh: bool) -> io::Result<Self> {
@@ -175,14 +195,19 @@ impl Store {
             let mut jobs = Vec::with_capacity(BATCH_SIZE);
             while let Some(job) = rx.blocking_recv() {
                 last.store(now(), Ordering::Release);
+                // An RPC may already contain a batch. Stop draining after
+                // 128 logical items without splitting one submission or
+                // delaying an idle writer to fill a transaction.
+                let mut items = job.kind.items();
                 jobs.push(job);
-                while jobs.len() < BATCH_SIZE {
+                while jobs.len() < BATCH_SIZE && items < BATCH_SIZE {
                     let Ok(job) = rx.try_recv() else { break };
+                    items += job.kind.items();
                     jobs.push(job);
                 }
                 // Prioritize completions without changing the relative order
                 // of closes and admissions already in the queue.
-                jobs.sort_by_key(|j| !j.complete);
+                jobs.sort_by_key(|j| j.kind != KindOfJob::Complete);
                 let mut next = stats;
                 match commit(&mut conn, &mut next, &mut jobs) {
                     Ok(replies) => {
@@ -194,9 +219,7 @@ impl Store {
                         }
                         stats = next;
                         send.send_replace(stats);
-                        for reply in replies {
-                            reply();
-                        }
+                        replies.publish();
                     }
                     Err(e) => {
                         if !fault.swap(true, Ordering::AcqRel) {
@@ -212,6 +235,8 @@ impl Store {
             .spawn(writer)?;
         ready.await.map_err(io::Error::other)??;
         Ok(Self {
+            #[cfg(test)]
+            timings: Default::default(),
             queue,
             state,
             failed,
@@ -225,30 +250,113 @@ impl Store {
         complete: bool,
         work: impl FnOnce(&mut Tx<'_>) -> Result<T> + Send + 'static,
     ) -> io::Result<T> {
-        let (tx, rx) = oneshot::channel();
-        let task: Task = Box::new(move |db| {
-            let value = work(db)?;
-            Ok(Box::new(move || {
-                let _ = tx.send(value);
-            }))
-        });
-        self.queue
-            .send(Job { complete, task })
+        self.run_kind(
+            if complete {
+                KindOfJob::Complete
+            } else {
+                KindOfJob::Other
+            },
+            work,
+        )
+        .await
+    }
+
+    pub async fn run_kind<T: Send + 'static>(
+        &self,
+        kind: KindOfJob,
+        work: impl FnOnce(&mut Tx<'_>) -> Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let requested = Instant::now();
+        let slot = self
+            .queue
+            .reserve()
             .await
             .map_err(|_| invalid("writer stopped"))?;
-        rx.await.map_err(|_| invalid("journal transaction failed"))
+        let rx = self.enqueue(slot, kind, work);
+        let (value, timing) = rx
+            .await
+            .map_err(|_| invalid("journal transaction failed"))?;
+        let span = if matches!(kind, KindOfJob::Accept | KindOfJob::Complete) {
+            tracing::Span::current()
+        } else {
+            tracing::Span::none()
+        };
+        timing.record(requested, std::slice::from_ref(&span), self);
+        Ok(value)
     }
 }
 
-fn commit(conn: &mut Connection, stats: &mut Stats, jobs: &mut Vec<Job>) -> Result<Vec<Reply>> {
+struct Executed {
+    reply: Reply,
+    kind: KindOfJob,
+    slots_used: usize,
+    queued: Instant,
+    started: Instant,
+    finished: Instant,
+}
+
+struct Committed {
+    batch: Batch,
+    replies: Vec<Executed>,
+}
+impl Committed {
+    fn publish(self) {
+        for Executed {
+            reply,
+            kind,
+            slots_used,
+            queued,
+            started,
+            finished,
+        } in self.replies
+        {
+            reply(Timing {
+                kind,
+                slots_used,
+                queued,
+                started,
+                finished,
+                batch: self.batch,
+                sent: Instant::now(),
+            });
+        }
+    }
+}
+
+fn commit(conn: &mut Connection, stats: &mut Stats, jobs: &mut Vec<Job>) -> Result<Committed> {
     let txn = conn.transaction()?;
-    let mut tx = Tx { conn: &txn, stats };
+    let previous = *stats;
+    let mut tx = Tx {
+        conn: &txn,
+        stats,
+        event_process: None,
+    };
+    let items = jobs.iter().map(|j| j.kind.items()).sum();
     let replies = jobs
         .drain(..)
-        .map(|j| (j.task)(&mut tx))
+        .map(|j| {
+            let started = Instant::now();
+            let reply = (j.task)(&mut tx)?;
+            Ok(Executed {
+                reply,
+                kind: j.kind,
+                slots_used: j.slots_used,
+                queued: j.queued,
+                started,
+                finished: Instant::now(),
+            })
+        })
         .collect::<Result<Vec<_>>>()?;
+    tx.persist_totals(&previous)?;
+    let committing = Instant::now();
     txn.commit()?;
-    Ok(replies)
+    let batch = Batch {
+        jobs: replies.len(),
+        items,
+        committing,
+        committed: Instant::now(),
+    };
+    Ok(Committed { batch, replies })
 }
 
 fn resources(r: &rusqlite::Row<'_>, i: usize) -> Result<Resources> {
@@ -273,6 +381,7 @@ fn open(
         flags |= OpenFlags::SQLITE_OPEN_CREATE;
     }
     let mut db = Connection::open_with_flags(path, flags)?;
+    db.set_prepared_statement_cache_capacity(64);
     let count: i64 = db.query_row(
         "SELECT count(*) FROM sqlite_schema WHERE type='table'",
         [],
@@ -346,6 +455,7 @@ fn open(
     let mut tx = Tx {
         conn: &db,
         stats: &mut s,
+        event_process: None,
     };
     tx.refresh_events()?;
     s.boot_seq = db.query_row(
@@ -369,11 +479,13 @@ mod tests {
         let (resume, gate) = std::sync::mpsc::channel();
         db.queue
             .try_send(Job {
-                complete: false,
+                kind: KindOfJob::Other,
+                queued: Instant::now(),
+                slots_used: 0,
                 task: Box::new(move |_| {
                     entered.send(()).unwrap();
                     gate.recv().unwrap();
-                    Ok(Box::new(|| {}))
+                    Ok(Box::new(|_| {}))
                 }),
             })
             .unwrap();
@@ -383,7 +495,9 @@ mod tests {
             let (tx, rx) = oneshot::channel();
             db.queue
                 .try_send(Job {
-                    complete: false,
+                    kind: KindOfJob::Other,
+                    queued: Instant::now(),
+                    slots_used: 0,
                     task: Box::new(move |db| {
                         if n == 128 {
                             db.conn
@@ -396,7 +510,7 @@ mod tests {
                             control_version: n,
                             ..Default::default()
                         })?;
-                        Ok(Box::new(move || {
+                        Ok(Box::new(move |_| {
                             let _ = tx.send(n);
                         }))
                     }),
@@ -405,7 +519,8 @@ mod tests {
             replies.push(rx);
         }
         assert!(
-            db.lookup_batch(vec![crate::next::tests::create("x")])
+            db.try_batch(KindOfJob::Lookup(1), |tx| tx
+                .lookup(&crate::next::tests::create("x")))
                 .is_err()
         );
         resume.send(()).unwrap();

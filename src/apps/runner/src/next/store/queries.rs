@@ -21,6 +21,7 @@ impl Tx<'_> {
             "UPDATE host_meta SET region_id=?,runner_process_id=?,last_attached_seq=acked_seq",
             params![region, process],
         )?;
+        self.event_process = Some(process.to_owned());
         self.stats.attached = self.stats.acked_seq;
         Ok(())
     }
@@ -97,21 +98,36 @@ impl Tx<'_> {
         } else {Ok(CloseOutcome::AlreadyClosed)}
     }
 
-    pub fn confirm(&mut self, c: &ConfirmResultRequest) -> Result<ConfirmOutcome> {
+    pub fn confirm_many(&mut self, items: &[ConfirmResultRequest]) -> Result<Vec<ConfirmOutcome>> {
+        let before = self.stats.pending_results;
+        let outcomes = items
+            .iter()
+            .map(|item| self.confirm_one(item))
+            .collect::<Result<Vec<_>>>()?;
+        if before != self.stats.pending_results {
+            self.stats.oldest_result = if self.stats.pending_results == 0 {
+                0
+            } else {
+                self.conn.prepare_cached("SELECT coalesce(min(result_at_ms),0) FROM operation WHERE result_bytes IS NOT NULL")?.query_row([],|r|r.get(0))?
+            };
+        }
+        Ok(outcomes)
+    }
+
+    fn confirm_one(&mut self, c: &ConfirmResultRequest) -> Result<ConfirmOutcome> {
         let row = self
             .conn
-            .query_row(
+            .prepare_cached(
                 "SELECT accepted_attempt_no,result_version,length(result_bytes) FROM operation
             WHERE org_id=? AND operation_id=? AND outcome IS NOT NULL",
-                params![c.org_id, c.operation_id],
-                |r| {
-                    Ok((
-                        r.get::<_, u32>(0)?,
-                        r.get::<_, u64>(1)?,
-                        r.get::<_, Option<u64>>(2)?,
-                    ))
-                },
-            )
+            )?
+            .query_row(params![c.org_id, c.operation_id], |r| {
+                Ok((
+                    r.get::<_, u32>(0)?,
+                    r.get::<_, u64>(1)?,
+                    r.get::<_, Option<u64>>(2)?,
+                ))
+            })
             .optional()?;
         let Some((a, v, len)) = row else {
             return Ok(ConfirmOutcome::NotFound);
@@ -120,11 +136,10 @@ impl Tx<'_> {
             return Ok(ConfirmOutcome::VersionMismatch);
         }
         if let Some(bytes) = len {
-            self.conn.execute("UPDATE operation SET result_bytes=NULL,input_bytes=NULL,result_confirmed_ms=? WHERE org_id=? AND operation_id=?",
+            self.conn.prepare_cached("UPDATE operation SET result_bytes=NULL,input_bytes=NULL,result_confirmed_ms=? WHERE org_id=? AND operation_id=?")?.execute(
                 params![now(),c.org_id,c.operation_id])?;
             self.stats.result_bytes -= bytes;
             self.stats.pending_results -= 1;
-            self.stats.oldest_result=self.conn.query_row("SELECT coalesce(min(result_at_ms),0) FROM operation WHERE result_bytes IS NOT NULL",[],|r|r.get(0))?;
         }
         Ok(ConfirmOutcome::Confirmed)
     }

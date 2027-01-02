@@ -1,5 +1,6 @@
 use super::*;
 use delivery::Inbox;
+use prost::Message;
 use protocol::{
     operation_submission::Payload, runner_request::Msg as Request, runner_response::Msg as Reply,
 };
@@ -199,6 +200,32 @@ impl Session {
         }
         Ok(())
     }
+    async fn confirm(&self, items: Vec<ConfirmResultRequest>) -> io::Result<Vec<ConfirmOutcome>> {
+        let s = &self.runner.0;
+        for item in &items {
+            self.check(&item.runner_process_id)?;
+        }
+        let (items, outcomes) =
+            s.db.run_kind(store::KindOfJob::Confirm(items.len()), move |tx| {
+                let outcomes = tx.confirm_many(&items)?;
+                Ok((items, outcomes))
+            })
+            .await?;
+        // Only remove routes after the whole SQLite transaction committed.
+        for (item, outcome) in items.into_iter().zip(&outcomes) {
+            if *outcome == ConfirmOutcome::Confirmed {
+                let key = (item.org_id, item.operation_id);
+                let route = s.routes.lock().unwrap().remove(&key);
+                if let Some(q) = route.and_then(|w| w.upgrade()) {
+                    q.remove(&key);
+                }
+            }
+        }
+        if outcomes.contains(&ConfirmOutcome::Confirmed) {
+            s.check_retired();
+        }
+        Ok(outcomes)
+    }
     async fn handle(&self, msg: Option<Request>) -> io::Result<Reply> {
         let s = &self.runner.0;
         let size = s.cfg.rpc.frame_bytes;
@@ -256,23 +283,27 @@ impl Session {
                 ))
             }
             Request::ConfirmResult(r) => {
-                self.check(&r.runner_process_id)?;
-                let k = (r.org_id.clone(), r.operation_id.clone());
-                let outcome = s.db.run(false, move |tx| tx.confirm(&r)).await?;
-                if outcome == ConfirmOutcome::Confirmed {
-                    if let Some(q) = s
-                        .routes
-                        .lock()
-                        .unwrap()
-                        .remove(&k)
-                        .and_then(|w| w.upgrade())
-                    {
-                        q.remove(&k);
-                    }
-                    s.check_retired();
-                }
+                let outcome = self.confirm(vec![r]).await?[0];
                 Ok(Reply::ConfirmResult(ConfirmResultResponse {
                     outcome: outcome as i32,
+                }))
+            }
+            Request::ConfirmResults(r) => {
+                if !(1..=MAX_CONFIRM_ITEMS).contains(&r.items.len())
+                    || r.encoded_len() > MAX_CONFIRM_BYTES
+                    || r.items.iter().any(|i| {
+                        !identifier(&i.org_id)
+                            || !identifier(&i.operation_id)
+                            || i.attempt_no == 0
+                            || i.result_version == 0
+                    })
+                {
+                    return Err(invalid("invalid result confirmation batch"));
+                }
+                let outcomes = self.confirm(r.items).await?;
+                Ok(Reply::ConfirmResults(ConfirmResultsResponse {
+                    runner_process_id: process.into(),
+                    outcomes: outcomes.into_iter().map(|o| o as i32).collect(),
                 }))
             }
             Request::CloseAttempt(r) => {

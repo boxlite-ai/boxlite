@@ -13,9 +13,9 @@ pub(crate) enum Finish {
 impl Tx<'_> {
     pub fn intent(&self, w: &Work, reason: &str, r: Resources) -> Result<()> {
         let i = &w.item;
-        self.conn.execute("INSERT INTO cleanup_intent(org_id,operation_id,attempt_no,box_id,instance_id,runner_process_id,
+        self.conn.prepare_cached("INSERT INTO cleanup_intent(org_id,operation_id,attempt_no,box_id,instance_id,runner_process_id,
             reason,state,residual_cpu_milli,residual_mem_mib,residual_disk_bytes,created_at_ms)
-            SELECT ?,?,?,?,?,runner_process_id,?,'PENDING',?,?,?,? FROM host_meta",
+            SELECT ?,?,?,?,?,runner_process_id,?,'PENDING',?,?,?,? FROM host_meta")?.execute(
             params![i.org_id,i.operation_id,i.attempt_no,i.box_id,w.id,reason,r.cpu_milli,r.mem_mib,r.disk_bytes,now()])?;
         Ok(())
     }
@@ -28,19 +28,19 @@ impl Tx<'_> {
     }
 
     fn exit(&self, w: &Work, reason: &str) -> Result<()> {
-        self.conn.execute(
-            "UPDATE run SET exit_reason=?,exited_at_ms=?,image_digest=coalesce(image_digest,'')
+        self.conn
+            .prepare_cached(
+                "UPDATE run SET exit_reason=?,exited_at_ms=?,image_digest=coalesce(image_digest,'')
             WHERE instance_id=? AND run_epoch=? AND exited_at_ms IS NULL",
-            params![reason, now(), w.id, w.epoch],
-        )?;
+            )?
+            .execute(params![reason, now(), w.id, w.epoch])?;
         Ok(())
     }
 
     fn stopped(&mut self, w: &Work, state: &str) -> Result<Option<u64>> {
         self.exit(w, state)?;
-        self.conn.execute(
-            "UPDATE instance SET state=?,allocated_cpu_milli=0,allocated_mem_mib=0,updated_at_ms=?
-            WHERE instance_id=? AND run_epoch=?",
+        self.conn.prepare_cached("UPDATE instance SET state=?,allocated_cpu_milli=0,allocated_mem_mib=0,updated_at_ms=?
+            WHERE instance_id=? AND run_epoch=?")?.execute(
             params![state, now(), w.id, w.epoch],
         )?;
         self.release(
@@ -53,10 +53,11 @@ impl Tx<'_> {
     }
 
     fn set_state(&mut self, w: &Work, state: &str) -> Result<()> {
-        self.conn.execute(
-            "UPDATE instance SET state=?,updated_at_ms=? WHERE instance_id=? AND run_epoch=?",
-            params![state, now(), w.id, w.epoch],
-        )?;
+        self.conn
+            .prepare_cached(
+                "UPDATE instance SET state=?,updated_at_ms=? WHERE instance_id=? AND run_epoch=?",
+            )?
+            .execute(params![state, now(), w.id, w.epoch])?;
         if state == "STARTED" {
             self.stats.started += 1;
         }
@@ -64,26 +65,23 @@ impl Tx<'_> {
     }
 
     fn done(&self, w: &Work, seq: Option<u64>) -> Result<()> {
-        self.conn.execute(
-            "UPDATE cleanup_intent SET state='DONE',done_at_ms=?,release_seq=?,last_fail_status=NULL
-             WHERE instance_id=? AND state!='DONE'",
+        self.conn.prepare_cached("UPDATE cleanup_intent SET state='DONE',done_at_ms=?,release_seq=?,last_fail_status=NULL
+             WHERE instance_id=? AND state!='DONE'")?.execute(
             params![now(), seq, w.id],
         )?;
         Ok(())
     }
     fn remove(&mut self, w: &Work, partial: bool) -> Result<Option<u64>> {
         self.exit(w, "STOPPED")?;
-        self.conn.execute(
-            "DELETE FROM instance WHERE instance_id=? AND run_epoch=?",
-            params![w.id, w.epoch],
-        )?;
+        self.conn
+            .prepare_cached("DELETE FROM instance WHERE instance_id=? AND run_epoch=?")?
+            .execute(params![w.id, w.epoch])?;
         let mut amount = w.resources;
         if partial {
             // The oldest outstanding intent owns the remaining disk, even if
             // several independent destroy operations tried to remove it.
-            self.conn.execute(
-                "UPDATE cleanup_intent SET residual_cpu_milli=0,residual_mem_mib=0,residual_disk_bytes=?,state='PENDING',
-                 last_fail_status='REMOVE_FAILED' WHERE rowid=(SELECT min(rowid) FROM cleanup_intent WHERE instance_id=? AND state!='DONE')",
+            self.conn.prepare_cached("UPDATE cleanup_intent SET residual_cpu_milli=0,residual_mem_mib=0,residual_disk_bytes=?,state='PENDING',
+                 last_fail_status='REMOVE_FAILED' WHERE rowid=(SELECT min(rowid) FROM cleanup_intent WHERE instance_id=? AND state!='DONE')")?.execute(
                 params![amount.disk_bytes,w.id])?;
             amount.disk_bytes = 0;
         }
@@ -98,15 +96,15 @@ impl Tx<'_> {
         let i = &w.item;
         let r = w.resources;
         if i.kind() == Kind::Create {
-            self.conn.execute("INSERT INTO instance(box_id,org_id,instance_id,owner_version,box_version,run_epoch,state,
+            self.conn.prepare_cached("INSERT INTO instance(box_id,org_id,instance_id,owner_version,box_version,run_epoch,state,
                 spec_cpu_milli,spec_mem_mib,allocated_cpu_milli,allocated_mem_mib,allocated_disk_bytes,auto_stop_idle_ms,updated_at_ms)
-                VALUES(?1,?2,?3,?4,?5,?6,'STARTED',?7,?8,?7,?8,?9,?10,?11)",
+                VALUES(?1,?2,?3,?4,?5,?6,'STARTED',?7,?8,?7,?8,?9,?10,?11)")?.execute(
                 params![i.box_id,i.org_id,w.id,INITIAL_OWNER_VERSION,i.box_op_seq,w.epoch,r.cpu_milli,r.mem_mib,r.disk_bytes,w.idle_ms,now()])?;
             self.stats.started += 1;
         } else {
             self.set_state(w, "STARTED")?;
         }
-        self.conn.execute("INSERT OR IGNORE INTO run(instance_id,run_epoch,box_id,started_at_ms,image_digest) VALUES(?,?,?,?,?)",
+        self.conn.prepare_cached("INSERT OR IGNORE INTO run(instance_id,run_epoch,box_id,started_at_ms,image_digest) VALUES(?,?,?,?,?)")?.execute(
             params![w.id,w.epoch,i.box_id,now(),(!digest.is_empty()).then_some(digest)])?;
         Ok(())
     }
@@ -213,9 +211,8 @@ impl Tx<'_> {
             ExecutionOutcome::Failed
         } as i32;
         let bytes = result.encode_to_vec();
-        self.conn.execute(
-            "UPDATE operation SET outcome=?,error_code=?,result_id=?,result_version=?,result_bytes=?,result_at_ms=?,instance_id=?,release_seq=?,
-             last_fail_status=nullif(?2,'') WHERE org_id=? AND operation_id=? AND outcome IS NULL AND accepted_attempt_no=?",
+        self.conn.prepare_cached("UPDATE operation SET outcome=?,error_code=?,result_id=?,result_version=?,result_bytes=?,result_at_ms=?,instance_id=?,release_seq=?,
+             last_fail_status=nullif(?2,'') WHERE org_id=? AND operation_id=? AND outcome IS NULL AND accepted_attempt_no=?")?.execute(
             params![if success{"SUCCEEDED"}else{"FAILED"},result.error_code,result.result_id,result.result_version,bytes,
                 result.occurred_at_ms,w.id,seq,i.org_id,i.operation_id,i.attempt_no])?;
         self.stats.inflight -= 1;
@@ -237,12 +234,11 @@ impl Tx<'_> {
     // IN_PROGRESS from a previous process is eligible for recovery.
     pub fn claim_cleanup(&mut self, o: Observed) -> Result<Option<Observed>> {
         let w = &o.work;
-        let changed = self.conn.execute(
-            "UPDATE cleanup_intent SET state='IN_PROGRESS'
+        let changed = self.conn.prepare_cached("UPDATE cleanup_intent SET state='IN_PROGRESS'
              WHERE org_id=?1 AND operation_id=?2 AND state!='DONE'
              AND NOT EXISTS(SELECT 1 FROM operation WHERE box_id=?3 AND accepted_attempt_no IS NOT NULL AND outcome IS NULL)
              AND coalesce((SELECT state FROM instance WHERE instance_id=?4 AND run_epoch=?5),'RESIDUAL')=?6
-             AND (?6!='RESIDUAL' OR (residual_cpu_milli,residual_mem_mib,residual_disk_bytes)=(?7,?8,?9))",
+             AND (?6!='RESIDUAL' OR (residual_cpu_milli,residual_mem_mib,residual_disk_bytes)=(?7,?8,?9))")?.execute(
             params![w.item.org_id, w.item.operation_id, w.item.box_id, w.id, w.epoch, w.before,
                 w.resources.cpu_milli, w.resources.mem_mib, w.resources.disk_bytes],
         )?;
@@ -277,11 +273,12 @@ impl Tx<'_> {
                 }
                 Finish::Uncertain(code) | Finish::Failed(code) => {
                     let (org, op) = (&w.item.org_id, &w.item.operation_id);
-                    self.conn.execute(
-                        "UPDATE cleanup_intent SET state='PENDING',last_fail_status=?
+                    self.conn
+                        .prepare_cached(
+                            "UPDATE cleanup_intent SET state='PENDING',last_fail_status=?
                              WHERE org_id=? AND operation_id=? AND state='IN_PROGRESS'",
-                        params![code, org, op],
-                    )?;
+                        )?
+                        .execute(params![code, org, op])?;
                     return Ok(false);
                 }
                 Finish::Running(_) => return Err(rusqlite::Error::InvalidQuery),

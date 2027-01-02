@@ -17,10 +17,20 @@ pub(crate) fn fingerprint(i: &OperationSubmission) -> String {
 
 impl Tx<'_> {
     pub fn lookup(&self, i: &OperationSubmission) -> Result<Option<AdmissionReceipt>> {
-        let Some((closed,attempt,hash))=self.conn.query_row(
-            "SELECT closed_through_attempt,accepted_attempt_no,input_fingerprint FROM operation WHERE org_id=? AND operation_id=?",
+        let Some((closed,attempt,hash))=self.conn.prepare_cached(
+            "SELECT closed_through_attempt,accepted_attempt_no,input_fingerprint FROM operation WHERE org_id=? AND operation_id=?")?.query_row(
             params![i.org_id,i.operation_id],|r|Ok((r.get::<_,u32>(0)?,r.get::<_,Option<u32>>(1)?,r.get::<_,Option<String>>(2)?))
         ).optional()? else {return Ok(None)};
+        self.replay(i, closed, attempt, hash)
+    }
+
+    fn replay(
+        &self,
+        i: &OperationSubmission,
+        closed: u32,
+        attempt: Option<u32>,
+        hash: Option<String>,
+    ) -> Result<Option<AdmissionReceipt>> {
         if i.attempt_no <= closed {
             return Ok(Some(i.reject(Reject::Closed)));
         }
@@ -36,6 +46,75 @@ impl Tx<'_> {
         Ok(Some(reply))
     }
 
+    // One indexed join for up to 32 operation keys. Reuse the SQL text
+    // across batches, parameterize all external input, preserve request order.
+    fn history(&self, items: &[OperationSubmission]) -> Result<Vec<Option<AdmissionReceipt>>> {
+        if items.len() == 1 {
+            return Ok(vec![self.lookup(&items[0])?]);
+        }
+        let mut replies = vec![None; items.len()];
+        const LIMIT: usize = 32;
+        static SQL: [std::sync::OnceLock<String>; LIMIT] =
+            [const { std::sync::OnceLock::new() }; LIMIT];
+        for (chunk, output) in items.chunks(LIMIT).zip(replies.chunks_mut(LIMIT)) {
+            let sql = SQL[chunk.len() - 1].get_or_init(|| {
+                let keys = (0..chunk.len())
+                    .map(|i| format!("({i},?,?)"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(
+                    "WITH wanted(idx,org,op) AS (VALUES {keys})
+                    SELECT w.idx,o.closed_through_attempt,o.accepted_attempt_no,o.input_fingerprint
+                    FROM wanted w CROSS JOIN operation o
+                    WHERE o.org_id=w.org AND o.operation_id=w.op"
+                )
+            });
+            let mut query = self.conn.prepare_cached(sql)?;
+            let params = chunk.iter().flat_map(|i| [&i.org_id, &i.operation_id]);
+            let mut rows = query.query(rusqlite::params_from_iter(params))?;
+            while let Some(row) = rows.next()? {
+                let idx: usize = row.get(0)?;
+                output[idx] = self.replay(&chunk[idx], row.get(1)?, row.get(2)?, row.get(3)?)?;
+            }
+        }
+        Ok(replies)
+    }
+
+    /// Only distinct Creates holding every Box claim may use a history
+    /// miss directly. All other misses must be rechecked after acquiring it.
+    pub fn submit(
+        &mut self,
+        items: Vec<OperationSubmission>,
+        state: &State,
+        claimed: bool,
+        parents: Vec<tracing::Span>,
+    ) -> Result<Vec<Decision>> {
+        let lookups: Vec<_> = parents.iter()
+            .filter(|span| !span.is_disabled())
+            .map(|span| {
+                tracing::info_span!(target: "cp.operation", parent: span, "runner.journal.lookup")
+            })
+            .collect();
+        let history = self.history(&items)?;
+        drop(lookups);
+        items.into_iter().zip(history).zip(parents)
+            .map(|((item, prior), parent)| {
+                if let Some(reply) = prior {
+                    return Ok(Decision::Reply(reply));
+                }
+                if !claimed {
+                    return Ok(Decision::Wait);
+                }
+                let _accept = tracing::info_span!(target: "cp.operation", parent: &parent, "runner.journal.accept").entered();
+                if state.stop.is_cancelled() {
+                    return Ok(Decision::Reply(item.reject(Reject::NotAdmitting)));
+                }
+                self.accept_new(item, &state.cfg, state.physical(), state.runtime_ready_for_admission(), |name| {
+                    state.runtime.mint_id(name)
+                })
+            }).collect()
+    }
+
     pub fn accept(
         &mut self,
         i: OperationSubmission,
@@ -47,6 +126,16 @@ impl Tx<'_> {
         if let Some(reply) = self.lookup(&i)? {
             return Ok(Decision::Reply(reply));
         }
+        self.accept_new(i, cfg, physical, ready, mint)
+    }
+    fn accept_new(
+        &mut self,
+        i: OperationSubmission,
+        cfg: &Settings,
+        physical: Resources,
+        ready: bool,
+        mint: impl FnOnce(&str) -> String,
+    ) -> Result<Decision> {
         let reject = |why| Ok(Decision::Reply(i.reject(why)));
         let kind = i.kind();
         let launch = matches!(kind, Kind::Create | Kind::Start);
@@ -178,7 +267,7 @@ impl Tx<'_> {
         } else {
             i.owner_version
         };
-        self.conn.execute("INSERT INTO operation(org_id,operation_id,kind,box_id,box_version,owner_version,input_fingerprint,input_bytes,
+        self.conn.prepare_cached("INSERT INTO operation(org_id,operation_id,kind,box_id,box_version,owner_version,input_fingerprint,input_bytes,
             dispatch_token,hold_id,reserved_cpu_milli,reserved_mem_mib,reserved_disk_bytes,accepted_attempt_no,accepted_seq,accepted_at_ms,
             run_epoch,instance_id,prior_state,closed_through_attempt,closed_at_ms)
             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,
@@ -189,7 +278,7 @@ impl Tx<'_> {
             dispatch_token=excluded.dispatch_token,hold_id=excluded.hold_id,reserved_cpu_milli=excluded.reserved_cpu_milli,
             reserved_mem_mib=excluded.reserved_mem_mib,reserved_disk_bytes=excluded.reserved_disk_bytes,
             accepted_attempt_no=excluded.accepted_attempt_no,accepted_seq=excluded.accepted_seq,accepted_at_ms=excluded.accepted_at_ms,
-            run_epoch=excluded.run_epoch,instance_id=excluded.instance_id,prior_state=excluded.prior_state",
+            run_epoch=excluded.run_epoch,instance_id=excluded.instance_id,prior_state=excluded.prior_state")?.execute(
             params![i.org_id,i.operation_id,name,i.box_id,i.box_op_seq,owner,fingerprint(&i),i.encode_to_vec(),
                 i.dispatch_token,i.hold_id,amount.cpu_milli,amount.mem_mib,amount.disk_bytes,i.attempt_no,seq,now(),epoch,id,before])?;
         self.stats.inflight += 1;
@@ -202,9 +291,9 @@ impl Tx<'_> {
                 Kind::Stop => "STOPPING",
                 _ => "CLEANING",
             };
-            self.conn.execute("UPDATE instance SET state=?1,box_version=?2,run_epoch=?3,updated_at_ms=?4,
+            self.conn.prepare_cached("UPDATE instance SET state=?1,box_version=?2,run_epoch=?3,updated_at_ms=?4,
                 allocated_cpu_milli=CASE WHEN ?1='STARTING' THEN spec_cpu_milli ELSE allocated_cpu_milli END,
-                allocated_mem_mib=CASE WHEN ?1='STARTING' THEN spec_mem_mib ELSE allocated_mem_mib END WHERE box_id=?5",
+                allocated_mem_mib=CASE WHEN ?1='STARTING' THEN spec_mem_mib ELSE allocated_mem_mib END WHERE box_id=?5")?.execute(
                 params![state,i.box_op_seq,epoch,now(),i.box_id])?;
         }
         let work = Work {
@@ -217,16 +306,15 @@ impl Tx<'_> {
         };
         if kind == Kind::Destroy {
             self.intent(&work, "DESTROY", Resources::default())?;
-            self.conn.execute(
-                "INSERT OR IGNORE INTO box_tombstone VALUES(?,?,?,?,?)",
-                params![
+            self.conn
+                .prepare_cached("INSERT OR IGNORE INTO box_tombstone VALUES(?,?,?,?,?)")?
+                .execute(params![
                     work.item.box_id,
                     work.item.org_id,
                     work.id,
                     work.item.operation_id,
                     now()
-                ],
-            )?;
+                ])?;
         }
         Ok(Decision::Accepted(work, receipt))
     }
