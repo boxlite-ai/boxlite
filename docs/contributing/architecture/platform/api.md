@@ -1096,6 +1096,11 @@ and allowed models under `/v1/{prefix}/agent-keys`.
 Both sets of routes require `write:boxes`.
 They are left out of the OpenAPI document and answer 404 unless `AGENTS_CONSOLE_ENABLED=true`.
 
+For [Claude subscriptions](../../../../apps/api/README.md#managed-claude-subscriptions), a signed-in user posts to
+`/v1/{prefix}/agent-accounts/claude-plan/connect` to start browser sign-in. Organization plans require an owner.
+If the stream breaks, the Dashboard can post to `/attempt` under the same prefix to check or cancel the pending sign-in.
+Any API replica can accept the code at `/complete` once for the same person, organization, attempt and account settings.
+
 Only the signed-in launcher with `write:boxes` can inspect or change the payer for the whole Box.
 These Dashboard routes reject API keys.
 

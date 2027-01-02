@@ -13,12 +13,14 @@ import type { TypedConfigService } from '../config/typed-config.service'
 import { AgentConsole1798000000000 } from '../migrations/pre-deploy/1798000000000-agent-console-migration'
 import { AddAgentAccountsAndStarts1798210800000 } from '../migrations/pre-deploy/1798210800000-add-agent-accounts-and-starts-migration'
 import { AddAgentKeys1798502400000 } from '../migrations/pre-deploy/1798502400000-add-agent-keys-migration'
+import { ClaudePlans1798862400000 } from '../migrations/pre-deploy/1798862400000-claude-plans-migration'
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
 import { AgentModelService } from '../agent-model/agent-model.service'
 import { BoxModels } from '../agent-model/box-models.service'
 import { AgentAccountsService } from './agent-accounts.service'
 import { AgentKeysController } from './agent-keys.controller'
 import { AgentKeysService } from './agent-keys.service'
+import * as claude from './claude-oauth'
 import * as provider from './key-provider.client'
 import { CredentialRefused, OpenAiClient } from './openai.client'
 
@@ -52,6 +54,7 @@ describeIfDatabase('named agent keys', () => {
   const config = { get: (name: string) => values[name] } as unknown as TypedConfigService
   const migration = new AddAgentKeys1798502400000()
   const add = async (label: string) => (await service.create(ana, input(label))).id
+  const savedKeys = async () => (await service.list(ana)).items.filter((item) => 'id' in item)
   const issue = async (id: string, ...others: string[]) => hash(await service.issue(ana, 'box', plan(id, ...others)))
   const activeGrant = async (key: string) => {
     const grant = await service.resolve(key)
@@ -84,6 +87,8 @@ describeIfDatabase('named agent keys', () => {
     jest.spyOn(api, 'models').mockResolvedValue(['gpt-6', 'gpt-5'])
     await new AgentAccountsService(db, config, api).connectKey(ana, 'openai', 'personal-before-migration')
     await migration.up(runner)
+    await db.query(`CREATE TABLE "user"(id varchar PRIMARY KEY); INSERT INTO "user" VALUES ('ana'), ('ben')`)
+    await new ClaudePlans1798862400000().up(runner)
     await runner.release()
     service = new AgentKeysService(db, config, api)
   })
@@ -131,6 +136,279 @@ describeIfDatabase('named agent keys', () => {
       await app.close()
     }
   }
+
+  describe('managed Claude plans', () => {
+    const personal = { scope: 'personal', label: 'My Claude' } as const
+    const team = { ...personal, scope: 'organization' } as const
+    const model = 'claude-sonnet-4-6'
+    const use = (credential_id: string) => ({ credential_id, model, account: 'claude-plan' as const, agent: 'claude' })
+    const token = 'sk-ant-oat01-fixture'
+    const session = {
+      key: token,
+      refresh: randomBytes(32).toString('hex'),
+      scopes: ['user:profile', 'user:inference'],
+      expiresAt: Date.now() + 3_600_000,
+      refreshExpiresAt: Date.now() + 86_400_000,
+    }
+    const types = values['agentAccounts.types']
+    beforeEach(async () => {
+      values['agentAccounts.types'] = ['claude-plan']
+      jest.spyOn(provider, 'keyModels').mockResolvedValue([model])
+      await db.query('DELETE FROM agent_claude_policy')
+    })
+    afterEach(() => {
+      values['agentAccounts.types'] = types
+      jest.mocked(provider.keyModels).mockRestore()
+      jest.spyOn(claude, 'renewClaude').mockRestore()
+      jest.spyOn(claude, 'claudeUsage').mockRestore()
+    })
+
+    it('requires disconnection before rollback and accepts renewable grants after reapplying', async () => {
+      const plans = new ClaudePlans1798862400000()
+      const { id } = await service.saveClaude(ana, personal, session)
+      const runner = db.createQueryRunner()
+      try {
+        await expect(plans.down(runner)).rejects.toThrow('Disconnect Claude subscriptions')
+        await service.remove(ana, id, true)
+        await plans.down(runner)
+        await plans.up(runner)
+      } finally {
+        await runner.release()
+      }
+      const renewed = await service.saveClaude(ana, personal, session)
+      const grant = hash(await service.issue(ana, 'box', use(renewed.id)))
+      expect(await service.resolve(grant)).toMatchObject({ credential: { token } })
+    })
+
+    it('uses one sealed personal connection across organizations, then revokes both Boxes', async () => {
+      const other = { ...ana, organizationId: randomUUID() }
+      await db.query('INSERT INTO organization(id) VALUES ($1)', [other.organizationId])
+      await db.query(`INSERT INTO organization_user VALUES ($1,'ana','owner')`, [other.organizationId])
+      await db.query(`INSERT INTO box(id,"organizationId") VALUES ('other',$1)`, [other.organizationId])
+      const { id } = await service.saveClaude(ana, personal, session)
+      const listing = await service.list(other)
+      expect(listing.items).toMatchObject([
+        { id, scope: 'personal', models: { claude: [model] }, expires_at: expect.any(String), auto_renew: true },
+        { provider: 'claude-plan', status: 'none' },
+      ])
+      expect(JSON.stringify(listing)).not.toContain(token)
+      expect((await db.query('SELECT credential FROM agent_key'))[0].credential).not.toContain(token)
+      expect((await service.list(ben)).items).toHaveLength(1)
+      await expect(service.prepare(ben, use(id))).rejects.toMatchObject({ status: 409 })
+      await expect(service.prepare(ana, { ...use(id), agent: 'codex' })).rejects.toMatchObject({ status: 409 })
+      const a = hash(await service.issue(ana, 'box', use(id)))
+      const b = hash(await service.issue(other, 'other', use(id)))
+      expect(await service.resolve(a)).toMatchObject({ organizationId: org, credential: { token } })
+      expect(await service.resolve(b)).toMatchObject({ organizationId: other.organizationId, credential: { token } })
+      expect(await service.get(ben, 'box')).toEqual({
+        label: 'Workspace owner',
+        scope: 'personal',
+        switched: false,
+        status: 'active',
+      })
+      await expect(service.remove(ben, id, true)).rejects.toMatchObject({ status: 404 })
+      await service.remove(other, id, true)
+      expect(await service.resolve(a)).toBeUndefined()
+      expect(await service.resolve(b)).toBeUndefined()
+      expect(await db.query('SELECT 1 FROM agent_key_grant')).toHaveLength(0)
+    })
+
+    it('requires a signed-in owner to share, blocks policy violations and never silently reactivates a grant', async () => {
+      await expect(service.saveClaude(ben, team, token)).rejects.toMatchObject({ status: 403 })
+      await expect(
+        service.saveClaude({ ...ana, apiKey: {} } as OrganizationAuthContext, team, token),
+      ).rejects.toMatchObject({ status: 403 })
+      expect(provider.keyModels).not.toHaveBeenCalled()
+      const { id } = await service.saveClaude(ana, team, token)
+      const account = (await service.list(ben)).items[0]
+      expect(account).toMatchObject({ scope: 'organization', models: { claude: [model] } })
+      expect(account).not.toHaveProperty('expires_at')
+      const grant = hash(await service.issue(ben, 'box', use(id)))
+      expect(await service.resolve(grant)).toMatchObject({ userId: 'ben' })
+      await expect(service.setClaudePolicy(ben, { personal_only: true })).rejects.toMatchObject({ status: 403 })
+      await service.setClaudePolicy(ana, { personal_only: true })
+      expect(await service.resolve(grant)).toBeUndefined()
+      expect((await service.list(ana)).items[0].models).toEqual({})
+      await expect(service.prepare(ben, use(id))).rejects.toMatchObject({ status: 409 })
+      await service.setClaudePolicy(ana, { personal_only: false })
+      expect(await service.resolve(grant)).toBeUndefined()
+    })
+
+    it('orders only complete, owned scopes and applies the fallback policy to running chats', async () => {
+      const x = await service.saveClaude(ana, { ...personal, label: 'A' }, token)
+      const y = await service.saveClaude(ana, { ...personal, label: 'B' }, token + '-b')
+      const z = await service.saveClaude(ana, team, token + '-team')
+      await expect(service.orderClaude(ana, [x.id])).rejects.toMatchObject({ status: 409 })
+      await expect(service.orderClaude(ana, [x.id, x.id])).rejects.toMatchObject({ status: 409 })
+      await expect(service.orderClaude(ana, [z.id, y.id])).rejects.toMatchObject({ status: 409 })
+      await expect(service.orderClaude(ben, [z.id])).rejects.toMatchObject({ status: 403 })
+      await expect(service.orderClaude(ben, [x.id])).rejects.toMatchObject({ status: 404 })
+      await service.orderClaude(ana, [y.id, x.id])
+      expect((await service.list(ana)).items.slice(0, 3)).toMatchObject([{ id: y.id }, { id: x.id }, { id: z.id }])
+      const launch = { ...use(y.id), fallback_ids: [x.id] }
+      const key = hash(await service.issue(ana, 'box', launch))
+      await expect(service.setClaudePolicy(ben, { automatic_fallback: false })).rejects.toMatchObject({ status: 403 })
+      await service.setClaudePolicy(ana, { automatic_fallback: false })
+      expect(await service.list(ana)).toMatchObject({ claude_automatic_fallback: false, claude_personal_only: false })
+      await expect(service.prepare(ana, launch)).rejects.toMatchObject({ status: 409 })
+      expect(await activeGrant(key)).toMatchObject({ id: y.id, automaticFallback: false })
+      await service.setClaudePolicy(ana, { personal_only: true })
+      expect(await service.list(ana)).toMatchObject({ claude_automatic_fallback: false, claude_personal_only: true })
+    })
+
+    it('retains account limits across Boxes and honors a disabled fallback on an existing grant', async () => {
+      const first = await service.saveClaude(ana, personal, token)
+      const second = await service.saveClaude(ana, team, token + '-team')
+      const launch = { ...use(first.id), fallback_ids: [second.id] }
+      const a = hash(await service.issue(ana, 'box', launch))
+      await db.query(`INSERT INTO box(id,"organizationId") VALUES ('second',$1)`, [org])
+      const b = hash(await service.issue(ana, 'second', launch))
+      const late = await activeGrant(b)
+      const reset_at = new Date(Date.now() + 60000).toISOString()
+      await service.report(
+        await activeGrant(a),
+        'quota',
+        { reset_at, five_hour: { utilization: 1, reset_at } },
+        'five_hour',
+      )
+      await service.report(late, 'active', { five_hour: { utilization: 0 } })
+      expect(await service.get(ana, 'second')).toMatchObject({
+        limited_until: reset_at,
+        usage_at: expect.any(String),
+        usage: { five_hour: { utilization: 1 } },
+      })
+      await service.setClaudePolicy(ana, { automatic_fallback: false })
+      expect(await service.recoverClaude(await activeGrant(b))).toMatchObject({
+        id: first.id,
+        automaticFallback: false,
+      })
+      await service.setClaudePolicy(ana, { automatic_fallback: true })
+      expect(await service.recoverClaude(await activeGrant(a))).toMatchObject({ id: second.id })
+      await db.query("UPDATE agent_key SET usage_at=now()-interval '61 minutes' WHERE id=$1", [first.id])
+      expect(await service.get(ana, 'second')).not.toHaveProperty('usage')
+      expect(await service.get(ana, 'second')).toMatchObject({ limited_until: reset_at })
+    })
+
+    it('keeps existing chats only with explicit authorization and discards stale reports', async () => {
+      const { id } = await service.saveClaude(ana, personal, token)
+      const key = hash(await service.issue(ana, 'box', use(id)))
+      const original = await activeGrant(key)
+      const renewal = { ...personal, id, keep_chats: true }
+      await expect(service.saveClaude(ben, renewal, token)).rejects.toMatchObject({ status: 404 })
+      await service.saveClaude(ana, renewal, token + '-renewed')
+      await service.report(original, 'expired')
+      expect(await service.resolve(key)).toMatchObject({ credential: { token: token + '-renewed' } })
+      expect(await service.get(ana, 'box')).toMatchObject({ status: 'active' })
+      await service.saveClaude(ana, { ...personal, id }, token)
+      expect(await service.resolve(key)).toBeUndefined()
+    })
+
+    it('denies expired, disabled and replaced credentials and keeps explicit renewal in scope', async () => {
+      const { id } = await service.saveClaude(ana, personal, token)
+      const key = hash(await service.issue(ana, 'box', use(id)))
+      await db.query('UPDATE agent_key SET expires_at=now() WHERE id=$1', [id])
+      expect(await service.resolve(key)).toBeUndefined()
+      await expect(service.prepare(ana, use(id))).rejects.toMatchObject({ status: 409 })
+      await expect(service.saveClaude(ana, { ...team, id }, token)).rejects.toMatchObject({ status: 404 })
+      await service.saveClaude(ana, { ...personal, id }, session)
+      expect(await service.resolve(key)).toBeUndefined()
+      values['agentAccounts.types'] = []
+      await expect(service.prepare(ana, use(id))).rejects.toMatchObject({ status: 409 })
+    })
+
+    it('rotates an expiring connection once across replicas without replacing its grants or resetting its usage', async () => {
+      const second = new AgentKeysService(db, config, api)
+      const { id } = await service.saveClaude(ana, personal, { ...session, expiresAt: Date.now() - 1 })
+      const key = hash(await service.issue(ana, 'box', use(id)))
+      const rotated = { ...session, key: token + '-new', refresh: randomBytes(32).toString('hex') }
+      const renew = jest.spyOn(claude, 'renewClaude').mockResolvedValue(rotated)
+      const [a, b] = await Promise.all([service.resolve(key), second.resolve(key)])
+      expect(renew).toHaveBeenCalledTimes(1)
+      expect(a).toMatchObject({ credential: { token: rotated.key }, generation: 0 })
+      expect(b).toEqual(a)
+      if (!a || !b) throw new Error('Both replicas must authorize this grant')
+      const reading = { five_hour: { utilization: 0.08 } }
+      await service.report(a, 'active', reading)
+      const newer = { ...rotated, key: token + '-latest' }
+      renew.mockResolvedValue(newer)
+      await Promise.all([service.renewGrant(a, rotated.key), second.renewGrant(b, rotated.key)])
+      expect(renew).toHaveBeenCalledTimes(2)
+      expect(renew).toHaveBeenLastCalledWith(rotated)
+      expect(await service.resolve(key)).toMatchObject({
+        credential: { token: newer.key },
+        generation: 0,
+        connection: a.connection,
+      })
+      expect(await service.get(ana, 'box')).toMatchObject({ usage: reading })
+      expect(JSON.stringify(await service.list(ana))).not.toContain(rotated.refresh)
+      expect((await db.query('SELECT credential FROM agent_key WHERE id=$1', [id]))[0].credential).not.toContain(
+        rotated.refresh,
+      )
+    })
+
+    it('keeps a transient refresh failure retryable and rejects an invalid refresh grant across Boxes', async () => {
+      const { id } = await service.saveClaude(ana, team, { ...session, expiresAt: 1 })
+      const key = hash(await service.issue(ana, 'box', use(id)))
+      const renew = jest
+        .spyOn(claude, 'renewClaude')
+        .mockRejectedValueOnce(new Error('throttle'))
+        .mockRejectedValue(new CredentialRefused('invalid_grant'))
+      await expect(service.resolve(key)).rejects.toMatchObject({ status: 503 })
+      expect(await service.resolve(key)).toBeUndefined()
+      expect(await service.resolve(key)).toBeUndefined()
+      expect(renew).toHaveBeenCalledTimes(2)
+      expect(await service.get(ana, 'box')).toMatchObject({ status: 'expired' })
+    })
+
+    it('claims one five-minute read across replicas and rate-limits owner refresh, retaining a failed reading for one hour', async () => {
+      const { id } = await service.saveClaude(ana, team, session)
+      const second = new AgentKeysService(db, config, api)
+      const reading = { five_hour: { utilization: 0.01 }, seven_day: { utilization: 0.99 } }
+      const usage = jest.spyOn(claude, 'claudeUsage').mockResolvedValue(reading)
+      await Promise.all([service.pollUsage(), second.pollUsage()])
+      await expect(service.refreshUsage(ben, id)).rejects.toMatchObject({ status: 403 })
+      await service.refreshUsage(ana, id)
+      expect(usage).toHaveBeenCalledTimes(1)
+      expect(usage).toHaveBeenCalledWith(session.key)
+      const age = (minutes: number) =>
+        db.query(
+          'UPDATE agent_key SET usage_checked_at=now()-make_interval(mins=>$1),usage_at=now()-make_interval(mins=>$1) WHERE id=$2',
+          [minutes, id],
+        )
+      await age(3)
+      await service.pollUsage()
+      expect(usage).toHaveBeenCalledTimes(1)
+      await Promise.all([service.refreshUsage(ana, id), second.refreshUsage(ana, id)])
+      expect(usage).toHaveBeenCalledTimes(2)
+      await age(5)
+      usage.mockRejectedValue(new Error('rate limit'))
+      await service.pollUsage()
+      expect(usage).toHaveBeenCalledTimes(3)
+      expect((await savedKeys())[0]).toMatchObject({ usage: reading, usage_at: expect.any(String) })
+      await age(61)
+      expect((await savedKeys())[0]).not.toHaveProperty('usage')
+    })
+
+    it('uses a fresh profile to release only the matching hold and ignores a poll overtaken by exhaustion', async () => {
+      const { id } = await service.saveClaude(ana, personal, session)
+      const key = hash(await service.issue(ana, 'box', use(id)))
+      const grant = await activeGrant(key)
+      const reading = { five_hour: { utilization: 0.4 } }
+      const usage = jest
+        .spyOn(claude, 'claudeUsage')
+        .mockImplementationOnce(async () => {
+          await service.report(grant, 'quota', { reset_at: new Date(Date.now() + 200_000).toISOString() }, 'five_hour')
+          return reading
+        })
+        .mockResolvedValue(reading)
+      await service.pollUsage()
+      expect((await activeGrant(key)).limitedUntil).toBeDefined()
+      await db.query("UPDATE agent_key SET usage_checked_at=now()-interval '5 minutes' WHERE id=$1", [id])
+      await service.pollUsage()
+      expect(usage).toHaveBeenCalledTimes(2)
+      expect((await activeGrant(key)).limitedUntil).toBeUndefined()
+    })
+  })
 
   it('accepts a named key over HTTP, rejects invalid changes, and never returns the secret', async () => {
     await withKeyApi(async (url, as) => {
@@ -325,7 +603,7 @@ describeIfDatabase('named agent keys', () => {
         service.create(ana, { ...input('first'), id: first, is_default: true, key: 'replacement' }),
       )
       expect((await activeGrant(key)).credential.token).toBe('replacement')
-      expect((await service.list(ana)).items.find((item) => item.is_default)?.id).toBe(first)
+      expect((await savedKeys()).find((item) => item.is_default)?.id).toBe(first)
     } finally {
       await db.query('DROP FUNCTION pause_default() CASCADE')
     }
@@ -427,10 +705,7 @@ describeIfDatabase('named agent keys', () => {
     const { id } = await service.create(ana, { ...input('one'), is_default: true })
     await service.create(ana, { ...input('two'), is_default: true })
     await service.create(ana, { ...shared, is_default: true })
-    expect((await service.list(ana)).items.filter((item) => item.is_default).map((item) => item.label)).toEqual([
-      'two',
-      'team',
-    ])
+    expect((await savedKeys()).filter((item) => item.is_default).map((item) => item.label)).toEqual(['two', 'team'])
     const key = await issue(id)
     const grant = await activeGrant(key)
     await service.report(grant, 'quota')
@@ -491,7 +766,7 @@ describeIfDatabase('named agent keys', () => {
     expect((await service.resolve(key))?.userId).toBe('ana')
     const { items } = await service.list(ana)
     expect(items).toMatchObject([{ id, scope: 'personal' }])
-    expect(items[0].fallback_ids_by_model).toEqual({})
+    expect(items[0]).toHaveProperty('fallback_ids_by_model', {})
     expect((await service.list(ben)).items).toEqual([])
   })
 
@@ -543,7 +818,8 @@ describeIfDatabase('named agent keys', () => {
     await db.query('UPDATE agent_key SET expired=true WHERE id=$1', [expired.id])
     await add('another provider')
     const list = await service.list(ana)
-    const alternatives = (keyId: string) => list.items.find((key) => key.id === keyId)?.fallback_ids_by_model
+    const saved = list.items.filter((item) => 'id' in item)
+    const alternatives = (keyId: string) => saved.find((key) => key.id === keyId)?.fallback_ids_by_model
     expect(alternatives(id)).toEqual({ 'opencode/openai-compatible/gpt-6': [peer.id] })
     expect(alternatives(peer.id)).toEqual({ 'opencode/openai-compatible/gpt-6': [id] })
     expect(alternatives(expired.id)).toEqual({})
@@ -569,7 +845,7 @@ describeIfDatabase('named agent keys', () => {
     const first = await foundry('first', { deployments: 'same,mixed' })
     const opposite = await foundry('second', { deployments: 'same', claude: 'mixed' })
     const matching = await foundry('third', { deployments: 'mixed,same' })
-    const list = await service.list(ana)
+    const saved = await savedKeys()
     const picked = {
       ...plan(first.id, opposite.id),
       agent: 'opencode',
@@ -583,7 +859,7 @@ describeIfDatabase('named agent keys', () => {
     await expect(service.prepare(ana, { ...picked, model: 'foundry/same' })).resolves.toMatchObject({
       token: 'test-first',
     })
-    const alternatives = (id: string) => list.items.find((key) => key.id === id)?.fallback_ids_by_model
+    const alternatives = (id: string) => saved.find((key) => key.id === id)?.fallback_ids_by_model
     expect(alternatives(first.id)?.['opencode/foundry/same']).toEqual([opposite.id, matching.id])
     expect(alternatives(first.id)?.['opencode/foundry/mixed']).toEqual([matching.id])
     expect(alternatives(opposite.id)?.['opencode/foundry/same']).toEqual([first.id, matching.id])

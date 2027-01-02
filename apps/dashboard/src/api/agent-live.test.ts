@@ -42,3 +42,21 @@ it('keeps the reply when a subagent starts', () => {
 it('leaves out the text of a subagent', () => {
   expect(texts('ses_1', openCode('delta', { sessionID: 'ses_child', delta: 'Hidden' }))).toEqual([])
 })
+
+it('streams Claude subscription text only for the current agent and resets at a new turn', () => {
+  const agent_id = 'claude_1'
+  const start = { kind: 'claude.turn.started', agent_id }
+  const part = (delta: string) => ({ kind: 'claude.text.delta', agent_id, data: { itemId: 'a', delta } })
+  expect(
+    texts(
+      agent_id,
+      part('Old'),
+      start,
+      part('Hel'),
+      { ...start, agent_id: 'other' },
+      { ...part('Hidden'), agent_id: 'other' },
+      { kind: 'claude.item', agent_id },
+      part('lo'),
+    ),
+  ).toEqual(['Hello'])
+})

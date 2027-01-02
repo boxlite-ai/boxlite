@@ -15,6 +15,7 @@ import {
   agentsApi,
   agentStatus,
   isBusy,
+  isClaudeChat,
   readAgentEvents,
   type AgentAccount,
   type AgentEntry,
@@ -101,7 +102,7 @@ export function useSessionKey(agent: ListedAgent) {
   return useQuery({
     queryKey: ['agent-session-key', org, agent.box_id],
     queryFn: ({ signal }) => api.sessionKey(agent.box_id, signal),
-    enabled: !!org && !!agent.account && !agent.key_revoked,
+    enabled: !!org && (!!agent.account || isClaudeChat(agent)) && !agent.key_revoked,
     refetchInterval: ({ state }) => (state.data === null || state.data?.status === 'revoked' ? false : 5000),
   })
 }
@@ -142,22 +143,42 @@ export function useAgentModels({ box_id, agent_id, box_state }: ListedAgent) {
 
 export function useAgentAccounts(poll?: number) {
   const { api, org } = useAgentsApi()
-  return useQuery({
+  const accounts = useQuery({
     queryKey: agentKeys.accounts(org),
     queryFn: ({ signal }) => api.accounts(signal),
     // A stale shared subscription can be removed, but never tested, replaced or selected.
     select: (data) => ({
       ...data,
-      items: data.items.map(
-        (account): AgentAccount =>
-          account.provider === 'opencode-go' && account.scope === 'organization'
-            ? { ...account, status: 'unavailable', models: {}, message: 'OpenCode Go keys are personal.' }
-            : account,
-      ),
+      items: data.items.map((account): AgentAccount => {
+        if (account.scope !== 'organization') return account
+        if (account.provider === 'opencode-go')
+          return { ...account, status: 'unavailable', models: {}, message: 'OpenCode Go keys are personal.' }
+        if (account.provider === 'claude-plan' && data.claude_personal_only)
+          return {
+            ...account,
+            status: 'unavailable',
+            models: {},
+            message: 'This organization requires personal plans.',
+          }
+        return account
+      }),
     }),
     enabled: !!org,
     refetchInterval: poll,
   })
+  // Restore a plan's priority at its reset even if the picker stays open.
+  const now = Date.now()
+  const next = accounts.data?.items.reduce((first, item) => {
+    const reset = item.limited_until && Date.parse(item.limited_until)
+    return reset && reset > now ? Math.min(first, reset) : first
+  }, Infinity)
+  const [, updateClock] = useState(0)
+  useEffect(() => {
+    if (!next || !Number.isFinite(next)) return
+    const timer = setTimeout(() => updateClock((tick) => tick + 1), next - Date.now())
+    return () => clearTimeout(timer)
+  }, [next])
+  return accounts
 }
 
 /**
@@ -272,6 +293,8 @@ export function useConversation(boxId: string, agentId: string, awake: boolean, 
           opensBeforeReply.current = false
           setLive(text)
           await readAgentEvents(events, (event) => {
+            if (event.agent_id === agentId && event.kind === 'claude.handoff')
+              void cache.invalidateQueries({ queryKey: ['agent-session-key', org, boxId] })
             const next = followText(text, event, agentId)
             // Text still being written is not in the history yet, so it is no reason to read it.
             if (next === text || !next.texts.length) refresh()
@@ -290,7 +313,7 @@ export function useConversation(boxId: string, agentId: string, awake: boolean, 
       // The agent can save its last items a moment after it says it is done.
       setTimeout(() => void cache.invalidateQueries({ queryKey: key }), 1500)
     }
-  }, [api, boxId, agentId, listening, cache, key])
+  }, [api, org, boxId, agentId, listening, cache, key])
   const refresh = () => cache.invalidateQueries({ queryKey: key })
   return { history, earlier, state, now, latest, live: texts, expectReply, expectNoReply, refresh }
 }

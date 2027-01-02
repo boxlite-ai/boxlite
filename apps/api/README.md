@@ -471,7 +471,7 @@ allow two more combinations. The picker and launch service both use [the model m
 | Program | Existing routes | Additional pairs to verify, written as `agent:provider` |
 | --- | --- | --- |
 | Codex | ChatGPT, OpenAI | `codex:foundry` for OpenAI deployments, `codex:openai-compatible` with Responses, `codex:ollama` |
-| Claude Code | Personal sign-in with type `claude` | `claude:anthropic`, `claude:anthropic-compatible`, `claude:bedrock`, `claude:foundry`, `claude:ollama`. Messages models only |
+| Claude Code | [Connected subscription](#managed-claude-subscriptions) with `claude-plan` or independent terminal login with `claude` | `claude:anthropic`, `claude:anthropic-compatible`, `claude:bedrock`, `claude:foundry`, `claude:ollama`. Messages models only |
 | OpenCode | Enabled key providers, ChatGPT | `opencode:openai-compatible` with Responses, `opencode:ollama` for custom servers or models |
 | Pi | None | `pi:opencode-go`, `pi:aster`, `pi:openrouter`, `pi:openai-compatible` with Responses, `pi:ollama` |
 | Muse Code | None | `muse:muse` for an API key, or type `muse-plan` for sign-in |
@@ -508,7 +508,7 @@ For each named key, look up `<agent>/<model>` in `fallback_ids_by_model` using t
 such as `opencode/foundry/my-deployment`. The list shows key IDs and keeps endpoint addresses private.
 
 - Each key must authorize the same agent, provider, model, format and endpoint.
-- A missing entry means no fallback. Sign-ins and OpenCode Go subscriptions cannot participate.
+- A missing entry means no fallback. ChatGPT, in-terminal sign-ins and OpenCode Go subscriptions cannot participate.
 
 The relay checks the Box, membership, permissions, model and grant after receiving the request and
 again before each retry. Revoking access stops subsequent authorizations. A request already dispatched
@@ -713,8 +713,8 @@ The agent page can switch the model between turns. [`BoxModels`](src/agent-model
 | `AGENT_MODEL_URL`              | The relay's address as a Box reaches it, ending in `/api/agent-model/v1`         |
 
 Keyed starts need `AGENT_MODEL_URL`. The Box image supplies OpenCode and Codex.
-The API installs pinned native programs, clones the selected public repository and opens a persistent
-terminal with `agent_id` set to `terminal`.
+For terminal launches, the API installs the pinned program, clones the selected public repository and opens a persistent
+terminal with `agent_id` set to `terminal`. Managed Claude subscriptions use a `claude_` conversation ID.
 
 Reopening attaches to the same session without repeating the initial task.
 If you leave the setup screens of Claude Code, Muse Code or GitHub Copilot before it receives the task, reopening gives it the task again.
@@ -722,6 +722,101 @@ Claude Code and Muse Code can ask for onboarding or workspace trust when the int
 
 With a key, Claude Code starts the first task in Manual mode. A successful start means the terminal opened.
 Open it to approve edits and check the result of the task.
+
+### Managed Claude subscriptions
+
+With `claude-plan` in `AGENT_ACCOUNT_TYPES`, the Dashboard can connect a personal or shared subscription and start Claude Code in chat.
+The independent `claude` setting only controls [in-terminal sign-in](#agents-with-their-own-sign-in).
+
+Enable this flow only under [Anthropic approval for the integration](https://code.claude.com/docs/en/agent-sdk/overview#get-started).
+Use the same account encryption keys on all API replicas. Apply the [subscription migration](../../docs/contributing/architecture/platform/schema.md#agent_key-and-agent_key_grant) and deploy compatible Runners first.
+
+1. In **Agent accounts**, connect a Claude subscription. Pick a name and scope. An organization owner can share a connection or require personal subscriptions.
+2. Approve in the browser and return the code to the dialog. Alternatively, import a token from `claude setup-token`.
+3. Choose **Claude Code**, a connection and a model. A teammate who uses this workspace spends the same subscription. The Box receives only a revocable grant.
+
+```text
+Dashboard → POST /v1/{org}/agent-starts → Claude Code in the Box
+                                            ↓
+                           model relay checks the grant → Anthropic
+```
+
+For example, use the connection ID and a model returned by `GET /v1/{org}/agent-accounts`.
+
+```json
+{
+  "agent": "claude",
+  "account": "claude-plan",
+  "credential_id": "b24ff017-3554-418c-8c35-487fdc38cadb",
+  "model": "claude-sonnet-4-6",
+  "task": "Explain the build"
+}
+```
+
+Sign-in holds an NDJSON stream open while the CLI waits up to five minutes for the code.
+The API cancels sign-in when it sees a disconnect. A proxy can keep the request open after the browser loses the stream.
+In that case, the Dashboard posts the same connection details and `attempt_id` to `/claude-plan/attempt`
+with `action: "check"` to see whether the CLI is still waiting. Closing the dialog sends `action: "cancel"`.
+Neither action extends the deadline or affects a submitted code. Another replica can complete the same attempt through Redis.
+Only the same user in the same organization can complete the attempt, once.
+The label, scope, replacement ID and `keep_chats` choice must match on `/connect` and `/complete`.
+Browser sign-in runs the pinned `claude auth login --claudeai` in a private, temporary home.
+Its access token, single-use refresh token, scopes and expiry stay encrypted at the API.
+Connections with `auto_renew` refresh within five minutes of access-token expiry or on a rejected model request.
+Replicas lock that connection during the exchange. A concurrent request reuses the saved result.
+A 401 before output permits one replay against the same connection. A refused refresh grant requires sign-in.
+An explicit HTTP 429 or 5xx during renewal gets one retry within 15 seconds.
+Persistent errors and ambiguous CLI failures preserve the connection and stop that request.
+Imported setup tokens have no refresh grant or known expiry. Renew them by signing in again.
+
+Removing a connection ends access for every Box that selected it, including as a fallback.
+Replacing it does the same unless the owner supplies its `id` and `keep_chats: true`.
+This lets existing Boxes and teammates spend the new subscription across the original scope.
+The token does not identify its subscriber to BoxLite. Check the account before granting access.
+Files and transcripts stay in the Box in either case.
+
+Under `/v1/{org}/agent-accounts/claude-plan`, post the complete ordered `ids` for one scope
+to `/order`. An owner can post either `personal_only` or `automatic_fallback` to `/policy`.
+Requiring personal plans revokes every grant that includes a shared plan in that organization.
+Turning off automatic fallback stops switching and automatic waits for existing grants too.
+
+Each Claude grant permits one model and up to four additional plans. The relay switches plans only on a complete
+HTTP 429 rate-limit error that identifies a rejected five-hour or seven-day subscription window.
+It skips exhausted plans across Boxes until reset, or for an hour if the reset is unknown.
+Usage percentages and generic throttles alone never change the payer.
+When every eligible plan is limited and no agent takes over, Claude Code can wait for the earliest known reset for up to seven days.
+The Box keeps running and can incur charges. Stop the turn or send another message to cancel the wait.
+
+For a browser connection the scheduler claims a usage read every five minutes across replicas.
+The owner can also post `{"id":"<connection UUID>"}` to `/v1/{org}/agent-accounts/claude-plan/usage`.
+Within two minutes of a reading or attempt, the API returns 204 without requesting another reading.
+Refresh the account list after a 204. Imported tokens report usage only through model requests.
+Agent accounts and chat keep the last successful reading for an hour after a failed check.
+`usage_at` dates the reading. Each reported window has a utilization fraction and an optional reset time.
+An absent reading means usage is unknown. A new reading showing room in the exhausted window clears its hold.
+
+#### Continue on another agent
+
+Add an optional `fallback_agent` to the Claude start request. For example, with an available ChatGPT model
+in a one-member organization, use `{"agent":"codex","account":"chatgpt","model":"gpt-6"}`.
+Use the exact model returned in the target's `models` list. OpenCode models include their provider prefix.
+For a named API key include its `credential_id` inside `fallback_agent`.
+
+```text
+All selected Claude plans exhausted → Claude stops → POST /agent-model/v1/fallback
+  → relay authorizes the second key → Codex or OpenCode continues in the same Box
+```
+
+The second key cannot spend before activation. The target, account and model are fixed at launch.
+The relay checks membership, organization policy, Box state and the selected account on each request.
+Removing either account revokes the grant. Turning off automatic fallback disables the second key.
+The [same chat](../../docs/reference/agents.md#claude-code-in-a-provisioned-box) keeps its history and shows the new payer.
+Login errors, generic throttles and uncertain tool outcomes do not authorize handoff.
+
+To stop new charges across the deployment, remove `claude-plan` from every replica. To revert the migration, disconnect all plans first.
+
+Before rollout, check a real model list, a tool approval and denial, a teammate's follow-up and an idle restart.
+Verify disconnect on another API replica. The subscription token must stay out of the Box, browser responses, audit records and request logs.
 
 ### Agents with their own sign-in
 

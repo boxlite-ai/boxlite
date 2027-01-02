@@ -1,5 +1,6 @@
 // Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
 import type { AxiosInstance } from 'axios'
+import { z } from 'zod'
 import { readLatestTurn, type ReadPage } from './agent-history'
 import type { AgentEvent } from './agent-live'
 import { BoxliteError } from './errors'
@@ -19,6 +20,7 @@ export type AgentEntry = {
   /** The agent can never use an account again, even one that is connected again. */
   key_revoked?: boolean
 }
+export const isClaudeChat = (entry: AgentEntry) => entry.provider === 'claude' && entry.agent_id.startsWith('claude_')
 export type AgentRequest = {
   id: string
   turn_id?: string
@@ -68,7 +70,23 @@ export type AgentModels = { models: AgentModel[]; current: SendOptions }
 export type AgentItemPage = { items: AgentItem[]; turns: AgentTurn[]; next_page_token: string | null }
 
 export type KeyScope = 'personal' | 'organization'
-export type KeyUsage = { remaining?: number; limit?: number; reset_at?: string }
+type ClaudeConnection = { id?: string; scope: KeyScope; label: string; keep_chats?: boolean }
+type ClaudePolicy = { personal_only: boolean } | { automatic_fallback: boolean }
+type ClaudeProof = { attempt_id: string; code: string } | { token: string }
+const claudeAttempt = z.object({
+  id: z.uuid(),
+  url: z.string().regex(/^https:\/\/claude\.ai\/oauth\/authorize\?[^\s#]+$/),
+  expires_at: z.string().refine((value) => Date.parse(value) > Date.now()),
+})
+export type ClaudeAttempt = z.infer<typeof claudeAttempt>
+export type UsageWindow = { utilization: number; reset_at?: string }
+export type KeyUsage = {
+  remaining?: number
+  limit?: number
+  reset_at?: string
+  five_hour?: UsageWindow
+  seven_day?: UsageWindow
+}
 export type NamedKey = {
   id?: string
   provider: string
@@ -83,14 +101,17 @@ export type SessionKey = {
   label: string
   scope: KeyScope
   switched: boolean
+  fallback_agent?: FallbackAgent['agent']
+  model?: string
   status: 'active' | 'quota' | 'expired' | 'revoked'
   next?: { label: string; scope: KeyScope; revision: string }
   reset_at?: string
   usage?: KeyUsage
+  usage_at?: string
 }
 export type AgentAccount = {
   provider: string
-  /** Only named keys have an ID. A provider alone identifies a personal connection. */
+  /** Named keys and Claude plans have an ID. Other accounts use the provider alone. */
   id?: string
   label?: string
   scope?: KeyScope
@@ -99,6 +120,8 @@ export type AgentAccount = {
   is_default?: boolean
   allowed_models?: string[]
   usage?: KeyUsage
+  usage_at?: string
+  limited_until?: string
   name?: string
   /** `in_box`: the person signs in inside each agent, so there is nothing to connect. */
   status: 'connected' | 'expired' | 'none' | 'in_box' | 'unavailable'
@@ -108,6 +131,7 @@ export type AgentAccount = {
   sign_in_error?: string
   connected_at?: string
   expires_at?: string
+  auto_renew?: boolean
   /** What each agent can run with this account. Agents name the same model differently. */
   models: Record<string, string[]>
 }
@@ -122,6 +146,12 @@ export type AgentStart = {
 }
 /** What the provider's sign-in page sends back through the browser. */
 export type SignInAnswer = { code: string; state: string; client_id?: string }
+export type FallbackAgent = {
+  agent: 'codex' | 'opencode'
+  account: string
+  credential_id?: string
+  model: string
+}
 export type StartInput = {
   task: string
   agent: string
@@ -130,6 +160,7 @@ export type StartInput = {
   repository?: string
   credential_id?: string
   fallback_ids?: string[]
+  fallback_agent?: FallbackAgent
 }
 export type TerminalInput = { task?: string; repository?: string } & (
   | { agent: string; account?: never; model?: never }
@@ -176,12 +207,45 @@ const segment = encodeURIComponent
 
 export function agentsApi(http: AxiosInstance, org: string) {
   const base = '/v1/' + segment(org)
+  const claude = base + '/agent-accounts/claude-plan'
   const box = (id: string) => `${base}/boxes/${segment(id)}`
   const agent = (boxId: string, id: string) => `${box(boxId)}/agents/${segment(id)}`
   const get = async <T>(url: string, signal?: AbortSignal, params?: object) =>
     (await http.get<T>(url, { signal, params })).data
   const post = async <T>(url: string, body?: object, headers?: Record<string, string>) =>
     (await http.post<T>(url, body, { headers })).data
+
+  // An intermediary may drop the response while the API still holds the original sign-in.
+  const watchClaude = async (connection: ClaudeConnection, attempt: ClaudeAttempt, signal: AbortSignal) => {
+    const expires = Date.parse(attempt.expires_at)
+    let backoff = 0
+    while (!signal.aborted && Date.now() < expires) {
+      try {
+        const { data } = await http.post<{ waiting: boolean }>(
+          claude + '/attempt',
+          { ...connection, attempt_id: attempt.id, action: 'check' },
+          { signal, timeout: Math.max(1, Math.min(expires - Date.now(), 10_000)) },
+        )
+        if (data.waiting !== true) return
+        backoff = 0
+      } catch (error) {
+        // Retry only status reads within the original deadline, never the one-use code.
+        if (!isUnanswered(error) && !(error instanceof BoxliteError && error.statusCode === 503)) throw error
+        backoff = Math.min(10_000, backoff ? backoff * 2 : 500)
+      }
+      if (signal.aborted) return
+      const delay = Math.min(expires - Date.now(), backoff || 10_000)
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          clearTimeout(timer)
+          signal.removeEventListener('abort', done)
+          resolve()
+        }
+        const timer = setTimeout(done, delay)
+        signal.addEventListener('abort', done, { once: true })
+      })
+    }
+  }
 
   const state = async (boxId: string, id: string, signal?: AbortSignal): Promise<AgentState> => {
     const read = () => get<AgentState>(agent(boxId, id) + '/state', signal)
@@ -243,7 +307,55 @@ export function agentsApi(http: AxiosInstance, org: string) {
       post(`${agent(boxId, id)}/requests/${segment(request)}/respond`, { response }),
 
     accounts: (signal?: AbortSignal) =>
-      get<{ items: AgentAccount[]; can_manage?: boolean; shared?: boolean }>(base + '/agent-accounts', signal),
+      get<{
+        items: AgentAccount[]
+        can_manage?: boolean
+        shared?: boolean
+        claude_personal_only?: boolean
+        claude_automatic_fallback?: boolean
+      }>(base + '/agent-accounts', signal),
+    claudePolicy: (policy: ClaudePolicy) => post<void>(claude + '/policy', policy),
+    refreshClaudeUsage: (id: string) => post<void>(claude + '/usage', { id }),
+    orderClaude: (ids: string[]) => post<void>(claude + '/order', { ids }),
+    removeClaude: async (id: string) => (await http.delete<void>(claude + '/' + segment(id))).data,
+    completeClaude: (connection: ClaudeConnection, proof: ClaudeProof) =>
+      post<{ id: string }>(claude + '/complete', { ...connection, ...proof }),
+    cancelClaude: (connection: ClaudeConnection, attempt_id: string) =>
+      post(claude + '/attempt', { ...connection, attempt_id, action: 'cancel' }),
+    // The replica that owns the sign-in stays alive while this response is open.
+    connectClaude: async (
+      connection: ClaudeConnection,
+      signal: AbortSignal,
+      ready: (attempt: ClaudeAttempt) => void,
+    ) => {
+      const { data } = await http.post<ReadableStream<Uint8Array>>(claude + '/connect', connection, {
+        adapter: 'fetch',
+        responseType: 'stream',
+        signal,
+        headers: { Accept: 'application/x-ndjson' },
+      })
+      const reader = data.pipeThrough(new TextDecoderStream()).getReader()
+      let first = ''
+      let attempt: ClaudeAttempt | undefined
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) return
+          if (attempt) continue
+          first += value
+          if (first.length > 16_384) throw Error('Sign-in response too large')
+          if (first.includes('\n')) {
+            attempt = claudeAttempt.parse(JSON.parse(first.split('\n')[0]))
+            ready(attempt)
+          }
+        }
+      } catch (error) {
+        if (!attempt || signal.aborted) throw error
+        await watchClaude(connection, attempt, signal)
+      } finally {
+        await reader.cancel().catch(() => undefined)
+      }
+    },
     addKey: (input: NamedKey) => post(base + '/agent-keys', input),
     testKey: (id: string) => post(`${base}/agent-keys/${segment(id)}/test`),
     removeKey: async (id: string) =>

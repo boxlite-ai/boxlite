@@ -91,6 +91,35 @@ describe('agent start routes', () => {
       body: JSON.stringify({ agent: 'codex', ...choice }),
     })
 
+  it('accepts one structured target and rejects invalid agent, model and account combinations', async () => {
+    permissions = ['write:boxes']
+    const use = (fallback_agent: unknown) =>
+      fetch(base, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          task: 'Explain',
+          agent: 'claude',
+          account: 'claude-plan',
+          model: 'claude-sonnet-4-6',
+          credential_id: id,
+          fallback_agent,
+        }),
+      })
+    const codex = { agent: 'codex', account: 'chatgpt', model: 'gpt-6' }
+    for (const invalid of [
+      [],
+      [codex],
+      { ...codex, model: 'a\nb' },
+      { ...codex, agent: 'claude' },
+      { ...codex, account: 'claude-plan' },
+      { ...codex, credential_id: 'wrong' },
+    ])
+      expect((await use(invalid)).status).toBe(400)
+    expect((await use(codex)).status).toBe(202)
+    expect(starts.start).toHaveBeenCalledTimes(1)
+  })
+
   it('only forwards an explicit model and plan together from an authorized dashboard', async () => {
     const choice = { account: 'chatgpt', model: 'gpt-6' }
     permissions = ['write:boxes']

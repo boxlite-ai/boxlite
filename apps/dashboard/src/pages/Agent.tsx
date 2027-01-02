@@ -5,6 +5,7 @@ import { generatePath, Link, useLocation, useNavigate, useParams } from 'react-r
 import { readNewest, type History } from '@/api/agent-history'
 import {
   agentStatus,
+  isClaudeChat,
   isUnanswered,
   type AgentStatus,
   type AgentTurn,
@@ -220,24 +221,52 @@ function Views({
 /** Shows the program, and starts it when it does not run. The program runs on when nobody looks. */
 const OPEN_PROGRAM = 'exec sh /home/boxlite/.boxlite-agent/open'
 
-function KeyNotice({ info, children }: { info: SessionKey; children?: ReactNode }) {
+function KeyNotice({ info, plan, children }: { info: SessionKey; plan?: boolean; children?: ReactNode }) {
   const reset = info.reset_at ?? info.usage?.reset_at
   const time = reset && new Date(reset).toLocaleString()
   return (
     <div role="status" className="flex-none rounded-control bg-muted px-3 py-2 text-meta [overflow-wrap:anywhere]">
       {info.switched ? 'Switched to ' : 'Using '}
-      {payer(info)}. {info.status === 'active' && usageText(info.usage)}
-      {info.status === 'quota' &&
-        (time ? `Quota reached. Continue here after ${time}.` : 'Quota reached. Continue here when the quota resets.')}
-      {info.status === 'expired' && (
+      {info.fallback_agent && (
         <>
-          Key rejected. {info.scope === 'organization' && 'The organization owner can '}
-          <Link className="underline focus-visible:outline-ring" to={RoutePath.AGENT_ACCOUNTS}>
-            {info.scope === 'organization' ? 'replace the key' : 'Replace the key'}
-          </Link>{' '}
-          to continue.
+          {harness(info.fallback_agent).name} · {info.model} ·{' '}
         </>
       )}
+      {payer(info)}. {info.status === 'active' && (usageText(info.usage, info.usage_at) || (plan && 'Usage unknown.'))}
+      {info.status === 'quota' && plan && (time ? `Limit reached. Resets ${time}.` : 'Quota reached.')}
+      {info.status === 'quota' &&
+        !plan &&
+        (time ? `Quota reached. Continue here after ${time}.` : 'Quota reached. Continue here when the quota resets.')}
+      {plan &&
+        info.status === 'quota' &&
+        info.usage &&
+        ' ' + usageText({ ...info.usage, reset_at: undefined }, info.usage_at)}
+      {info.status === 'expired' &&
+        (info.fallback_agent ? (
+          <>
+            Reconnect this account in{' '}
+            <Link className="underline focus-visible:outline-ring" to={RoutePath.AGENT_ACCOUNTS}>
+              Agent accounts
+            </Link>
+            .
+          </>
+        ) : plan ? (
+          <>
+            Sign-in expired. The owner can renew this plan in{' '}
+            <Link className="underline focus-visible:outline-ring" to={RoutePath.AGENT_ACCOUNTS}>
+              Agent accounts
+            </Link>
+            .
+          </>
+        ) : (
+          <>
+            Key rejected. {info.scope === 'organization' && 'The organization owner can '}
+            <Link className="underline focus-visible:outline-ring" to={RoutePath.AGENT_ACCOUNTS}>
+              {info.scope === 'organization' ? 'replace the key' : 'Replace the key'}
+            </Link>{' '}
+            to continue.
+          </>
+        ))}
       {info.status === 'revoked' && 'Key revoked. Start a new agent.'}
       {children}
     </div>
@@ -334,6 +363,7 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
   )
   const accounts = useAgentAccounts()
   const session = useSessionKey(agent)
+  const handoff = session.data?.fallback_agent
   const models = useAgentModels(agent)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const [attempt, setAttempt] = useState<{ revision: string; pending: boolean; error?: unknown }>()
@@ -448,7 +478,7 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
           return api.send(boxId, agentId, text, options)
         })
       // The agent keeps its model until it is idle, so a message that waits does not change it.
-      return busy ? work() : models.apply(work)
+      return busy || handoff ? work() : models.apply(work)
     },
     steer: async (text, files) => {
       if (!running) throw new Error('No turn is running')
@@ -491,8 +521,12 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
     },
   }
 
+  const plan = isClaudeChat(agent)
+  const missingPayer = plan && (!session.data || session.isError)
   const account =
-    session.data === null ? accounts.data?.items.find((item) => !item.id && item.provider === agent.account) : undefined
+    !plan && session.data === null
+      ? accounts.data?.items.find((item) => !item.id && item.provider === agent.account)
+      : undefined
   const { short, key } = provider(agent.account ?? '', account?.name)
   const accountName = session.data ? payer(session.data) : agent.account ? short : null
   // The agent itself may only say that it could not finish.
@@ -546,7 +580,7 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
     <Frame
       title={agent.title || 'Untitled agent'}
       status={working ? 'working' : status}
-      about={[harness(agent.provider).name, accountName, agent.repository]}
+      about={[harness(handoff ?? agent.provider).name, accountName, agent.repository]}
       right={
         <Views
           agent={agent}
@@ -582,9 +616,16 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
         >
           <AgentChat
             inputRef={inputRef}
-            sendDisabled={status === 'unavailable' || attempt?.pending || awaitingPayer}
+            sendDisabled={
+              status === 'unavailable' ||
+              attempt?.pending ||
+              awaitingPayer ||
+              missingPayer ||
+              (plan && session.data?.status === 'expired')
+            }
             messages={shown}
             queues={queues}
+            queueOnly={!!handoff}
             queue={queue}
             working={active || working}
             waiting={parked && !sending}
@@ -594,6 +635,7 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
             actions={actions}
             readOnly={ended && !active}
             settings={
+              !handoff &&
               models.data && (
                 <ModelSettings
                   agent={agent.provider}
@@ -654,8 +696,24 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
                       <Link to={RoutePath.AGENTS}>New agent</Link>
                     </Button>
                   </section>
+                ) : missingPayer ? (
+                  <p role="status" className="mb-2 text-meta">
+                    {session.isFetching ? (
+                      'Checking who pays…'
+                    ) : (
+                      <>
+                        Could not confirm who pays.{' '}
+                        <Button variant="outline" size="sm" onClick={() => void session.refetch()}>
+                          Try again
+                        </Button>
+                      </>
+                    )}
+                  </p>
                 ) : session.data ? (
-                  <KeyNotice info={session.data}>
+                  <KeyNotice info={session.data} plan={plan && !handoff}>
+                    {plan && !handoff && active && session.data.status === 'quota' && (
+                      <p>The Box stays running while Claude waits for the reset. Choose Stop to cancel.</p>
+                    )}
                     {canSwitch && (
                       <div className="mt-2 flex flex-wrap items-center gap-2">
                         <p className="min-w-0 flex-1 basis-56">

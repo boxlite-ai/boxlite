@@ -267,6 +267,7 @@ export function agentModels(
   pairs: string[] = [],
   codexOnly = false,
 ): Record<string, string[]> {
+  if (account === 'claude-plan') return { claude: models }
   const opencode = models.map((model) => `${openCodeProvider(account)}/${model}`)
   if (!isKeyProvider(account)) return { codex: models, ...(!codexOnly && { opencode }) }
   const result: Record<string, string[]> = {}

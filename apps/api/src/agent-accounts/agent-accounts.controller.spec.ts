@@ -13,9 +13,19 @@ import { TypedConfigService } from '../config/typed-config.service'
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
 import { AgentAccountCallbackController, AgentAccountsController } from './agent-accounts.controller'
 import { AgentAccountsService } from './agent-accounts.service'
+import { ClaudeLogin } from './claude-login.service'
 import { AgentKeysService } from './agent-keys.service'
 
 describe('agent account routes', () => {
+  const target = { scope: 'personal', label: 'Work' }
+  const login = { stream: jest.fn(), complete: jest.fn(), attempt: jest.fn() }
+  const plans = {
+    refreshUsage: jest.fn(),
+    setClaudePolicy: jest.fn(),
+    orderClaude: jest.fn(),
+    authorizeClaude: jest.fn(),
+    saveClaude: jest.fn().mockResolvedValue({ id: 'connection' }),
+  }
   const before = process.env.AGENTS_CONSOLE_ENABLED
   const who = expect.objectContaining({ organizationId: 'org', userId: 'ana' })
   const accounts = {
@@ -45,10 +55,11 @@ describe('agent account routes', () => {
     const module = await Test.createTestingModule({
       controllers: [AgentAccountsController, AgentAccountCallbackController],
       providers: [
+        { provide: ClaudeLogin, useValue: login },
         { provide: AgentAccountsService, useValue: accounts },
         {
           provide: AgentKeysService,
-          useValue: { list: async () => ({ items: [{ label: 'Research' }], can_manage: false }) },
+          useValue: { ...plans, list: async () => ({ items: [{ label: 'Research' }], can_manage: false }) },
         },
         { provide: AuditService, useValue: audit },
         { provide: APP_INTERCEPTOR, useClass: AuditInterceptor },
@@ -87,6 +98,124 @@ describe('agent account routes', () => {
     const text = await response.text()
     return { status: response.status, body: text ? JSON.parse(text) : undefined }
   }
+
+  it('accepts only one credential type, bound to the intended Claude account', async () => {
+    const path = '/claude-plan/complete'
+    const token = 'sk-ant-oat01-test'
+    const callback = { ...target, attempt_id: 'attempt', code: 'code' }
+    expect(await call('POST', path, { ...callback, token })).toMatchObject({ status: 400 })
+    expect(await call('POST', path, { ...target, token: 'sk-ant-api03-invalid' })).toMatchObject({ status: 400 })
+    expect(plans.saveClaude).not.toHaveBeenCalled()
+    expect(await call('POST', path, { ...target, token })).toMatchObject({ status: 200, body: { id: 'connection' } })
+    const session = { key: token, refresh: 'rotation', scopes: ['user:profile'], expiresAt: Date.now() + 3_600_000 }
+    login.complete.mockImplementationOnce((_who, _binding, _attempt, _code, save) => save(session))
+    expect(await call('POST', path, callback)).toMatchObject({ status: 200, body: { id: 'connection' } })
+    expect(login.complete).toHaveBeenCalledWith(
+      who,
+      '["personal","Work",null,false]',
+      'attempt',
+      'code',
+      expect.any(Function),
+    )
+    expect(JSON.stringify(audit.createLog.mock.calls)).not.toContain(token)
+  })
+
+  it('requires a specific connection before authorizing existing chats to use a replacement', async () => {
+    const connect = '/claude-plan/connect'
+    const complete = '/claude-plan/complete'
+    const token = 'sk-ant-oat01-test'
+    const callback = { attempt_id: 'attempt', code: 'code' }
+    const id = 'cafeface-cafe-41fe-86ff-111111111111'
+    for (const invalid of [
+      { ...target, keep_chats: true },
+      { ...target, id, keep_chats: 'false' },
+    ]) {
+      expect((await call('POST', connect, invalid)).status).toBe(400)
+      expect((await call('POST', complete, { ...invalid, token })).status).toBe(400)
+      expect((await call('POST', complete, { ...invalid, ...callback })).status).toBe(400)
+    }
+    expect(plans.authorizeClaude).not.toHaveBeenCalled()
+    expect(plans.saveClaude).not.toHaveBeenCalled()
+    expect(login.complete).not.toHaveBeenCalled()
+
+    const renewal = { ...target, id, keep_chats: true }
+    login.stream.mockImplementationOnce((_who, _binding, res) => res.end())
+    expect((await call('POST', connect, renewal)).status).toBe(200)
+    const binding = login.stream.mock.calls[0][1]
+    expect(binding).toBe(`["personal","Work","${id}",true]`)
+    const session = { key: token, refresh: 'rotation', scopes: ['user:profile'], expiresAt: Date.now() + 3_600_000 }
+    login.complete.mockImplementationOnce((_who, _binding, _attempt, _code, save) => save(session))
+    expect((await call('POST', complete, { ...renewal, ...callback })).status).toBe(200)
+    expect(login.complete).toHaveBeenCalledWith(who, binding, 'attempt', 'code', expect.any(Function))
+    expect(plans.saveClaude).toHaveBeenCalledWith(who, expect.objectContaining(renewal), session)
+    for (const keep_chats of [true, false]) {
+      const imported = { ...target, id, keep_chats, token }
+      expect((await call('POST', complete, imported)).status).toBe(200)
+      expect(plans.saveClaude).toHaveBeenLastCalledWith(who, imported, token)
+    }
+  })
+
+  it('accepts only signed-in checks and cancellations bound to the original Claude sign-in', async () => {
+    const path = '/claude-plan/attempt'
+    const attempt_id = 'cafeface-cafe-41fe-86ff-111111111111'
+    const check = { ...target, attempt_id, action: 'check' }
+    for (const invalid of [{ action: 'extend' }, { code: 'private' }, { attempt_id: '' }, { keep_chats: true }]) {
+      expect((await call('POST', path, { ...check, ...invalid })).status).toBe(400)
+    }
+    expect(login.attempt).not.toHaveBeenCalled()
+    for (const action of ['check', 'cancel']) {
+      login.attempt.mockResolvedValueOnce({ waiting: action === 'check' })
+      expect(await call('POST', path, { ...check, action })).toEqual({
+        status: 200,
+        body: { waiting: action === 'check' },
+      })
+      expect(login.attempt).toHaveBeenLastCalledWith(who, '["personal","Work",null,false]', attempt_id, action)
+    }
+    apiKey = { permissions: ['write:boxes'] }
+    expect((await call('POST', path, check)).status).toBe(403)
+    expect((await call('POST', path, { ...check, action: 'cancel' })).status).toBe(403)
+    expect(login.attempt).toHaveBeenCalledTimes(2)
+  })
+
+  it('only refreshes usage for a signed-in caller and a single subscription ID', async () => {
+    const path = '/claude-plan/usage'
+    const id = 'cafeface-cafe-41fe-86ff-111111111111'
+    expect((await call('POST', path, { id, token: 'unexpected' })).status).toBe(400)
+    expect((await call('POST', path, { id })).status).toBe(204)
+    apiKey = { permissions: ['write:boxes'] }
+    expect((await call('POST', path, { id })).status).toBe(403)
+    expect(plans.refreshUsage).toHaveBeenCalledTimes(1)
+    expect(plans.refreshUsage).toHaveBeenCalledWith(who, id)
+  })
+
+  it('validates one policy or complete plan order at a time', async () => {
+    const path = '/claude-plan/'
+    const ids = ['cafeface-cafe-41fe-86ff-111111111111']
+    for (const invalid of [{}, { automatic_fallback: 1 }, { automatic_fallback: true, personal_only: true }]) {
+      expect((await call('POST', path + 'policy', invalid)).status).toBe(400)
+    }
+    for (const invalid of [[], ['abc'], Array(101).fill(ids[0])]) {
+      expect((await call('POST', path + 'order', { ids: invalid })).status).toBe(400)
+    }
+    expect(plans.orderClaude).not.toHaveBeenCalled()
+    expect(plans.setClaudePolicy).not.toHaveBeenCalled()
+    expect((await call('POST', path + 'order', { ids })).status).toBe(204)
+    expect(plans.orderClaude).toHaveBeenCalledWith(who, ids)
+    expect((await call('POST', path + 'policy', { automatic_fallback: false })).status).toBe(204)
+    expect(plans.setClaudePolicy).toHaveBeenCalledWith(who, { automatic_fallback: false })
+  })
+
+  it('allows only interactive sign-ins to connect, replace, remove or share Claude plans', async () => {
+    apiKey = { permissions: ['write:boxes'] }
+    const path = '/claude-plan/'
+    expect((await call('POST', path + 'connect', target)).status).toBe(403)
+    expect((await call('POST', path + 'complete', { ...target, token: 'sk-ant-oat01-fixture' })).status).toBe(403)
+    expect((await call('POST', path + 'policy', { personal_only: false })).status).toBe(403)
+    expect((await call('POST', path + 'order', { ids: [] })).status).toBe(403)
+    expect((await call('DELETE', path + 'cafeface-cafe-41fe-86ff-111111111111')).status).toBe(403)
+    expect(plans.saveClaude).not.toHaveBeenCalled()
+    expect(login.stream).not.toHaveBeenCalled()
+  })
 
   it('acts for the signed-in person', async () => {
     expect(await call('GET', '')).toEqual({

@@ -1,7 +1,7 @@
 // Copyright 2026 BoxLite AI
 // SPDX-License-Identifier: AGPL-3.0
 
-import { Controller, Get, HttpException, Logger, Post, Req, Res } from '@nestjs/common'
+import { Controller, Get, HttpCode, HttpException, Logger, Post, Req, Res } from '@nestjs/common'
 import { ApiExcludeController } from '@nestjs/swagger'
 import type { Request, Response } from 'express'
 import { requireConsole } from '../boxlite-rest/agent-console'
@@ -14,6 +14,13 @@ export class AgentModelController {
   private readonly logger = new Logger(AgentModelController.name)
 
   constructor(private readonly models: AgentModelService) {}
+
+  @Post('fallback')
+  @HttpCode(200)
+  switchAgent(@Req() req: Request) {
+    requireConsole()
+    return this.models.switchAgent(req)
+  }
 
   @Post('responses')
   responses(@Req() req: Request, @Res() res: Response) {

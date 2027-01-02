@@ -1,7 +1,7 @@
 // Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
 import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import type { AgentAccount } from '@/api/agents'
+import type { AgentAccount, ClaudeAttempt, KeyScope } from '@/api/agents'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Check, Copy, KeyRound } from '@/components/ui/icon'
@@ -136,6 +136,236 @@ const selectClass =
   'h-9 w-full min-w-0 rounded-control border border-border bg-background px-2 text-body focus-visible:outline-ring'
 const dialogClass = 'max-h-[calc(100dvh-2rem)] scroll-py-4 overflow-y-auto [overflow-wrap:anywhere] sm:max-w-md'
 const titleClass = 'flex items-center gap-2 pr-7'
+
+export function ClaudePlanDialog({
+  account: existing,
+  plans,
+  canManage,
+  close,
+  connected,
+}: Named & { plans: AgentAccount[]; close: () => void; connected?: (id: string) => void }) {
+  const { api } = useAgentsApi()
+  const cache = useQueryClient()
+  const { focus } = useAccountDialogFocus()
+  const [account, setAccount] = useState(existing)
+  const [keepChats, setKeepChats] = useState(false)
+  const [label, setLabel] = useState(account?.label ?? '')
+  const [scope, setScope] = useState<KeyScope>(account?.scope ?? 'personal')
+  const shared = scope === 'organization'
+  const [token, setToken] = useState(false)
+  const [preparing, setPreparing] = useState(false)
+  const [attempt, setAttempt] = useState<ClaudeAttempt>()
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const proof = useRef<HTMLInputElement>(null)
+  const stream = useRef<AbortController>(null)
+  const submitted = useRef(false)
+  useEffect(() => () => stream.current?.abort(), [])
+  const connection = {
+    id: account?.id,
+    label: label.trim(),
+    scope,
+    ...(account?.id && keepChats && { keep_chats: true }),
+  }
+  const locked = preparing || !!attempt || saving
+  const duplicate =
+    !account &&
+    !locked &&
+    plans.find(
+      (plan) => plan.id && plan.provider === 'claude-plan' && plan.scope === scope && plan.label === connection.label,
+    )
+
+  const begin = async () => {
+    setPreparing(true)
+    submitted.current = false
+    const controller = new AbortController()
+    stream.current = controller
+    try {
+      await api.connectClaude(connection, controller.signal, (ready) => {
+        if (controller.signal.aborted) return
+        controller.signal.addEventListener(
+          'abort',
+          () => {
+            if (!submitted.current) void api.cancelClaude(connection, ready.id).catch(() => undefined)
+          },
+          { once: true },
+        )
+        setPreparing(false)
+        setAttempt(ready)
+      })
+      if (controller.signal.aborted || submitted.current) return
+      setError('Sign-in closed. Start again to get a new code.')
+    } catch {
+      if (controller.signal.aborted || submitted.current) return
+      controller.abort()
+      setError('Could not open Claude. Try again or use a setup token.')
+    }
+    stream.current = null
+    setAttempt(undefined)
+    setPreparing(false)
+  }
+
+  const submit = async () => {
+    setError('')
+    if (!token && !attempt) return begin()
+    const value = proof.current?.value.trim()
+    if (!value || !proof.current) return
+    proof.current.value = ''
+    // Completion owns the result even if the server closes the stream before replying.
+    submitted.current = true
+    setSaving(true)
+    try {
+      const { id } = await api.completeClaude(
+        connection,
+        attempt ? { attempt_id: attempt.id, code: value } : { token: value },
+      )
+      await cache.invalidateQueries({ queryKey: ['agent-accounts'] })
+      void cache.invalidateQueries({ queryKey: ['agent-session-key'] })
+      connected?.(id)
+      close()
+    } catch {
+      submitted.current = false
+      setAttempt(undefined)
+      setError(token ? 'Check the setup token and try again.' : 'Could not connect. Start again with a new code.')
+    } finally {
+      stream.current?.abort()
+      setSaving(false)
+    }
+  }
+  return (
+    <Dialog open onOpenChange={(open) => !open && !saving && close()}>
+      <DialogContent className={dialogClass} {...focus}>
+        <DialogTitle className={titleClass}>
+          {account ? 'Renew ' + account.label : 'Connect Claude subscription'}
+        </DialogTitle>
+        <DialogDescription>
+          {shared ? 'Organization members can start agents with this plan.' : 'Only you can select this plan.'} Anyone
+          with access to an agent’s Box can spend on its plan.{' '}
+          {token ? 'Renew setup tokens manually.' : 'Browser sign-in renews automatically.'}
+        </DialogDescription>
+        <form
+          className="grid gap-4 text-body"
+          onSubmit={(event) => {
+            event.preventDefault()
+            if (!duplicate && !saving && !preparing && connection.label && (!shared || canManage)) void submit()
+          }}
+        >
+          <label className="grid gap-1.5">
+            Account name
+            <Input
+              required
+              maxLength={80}
+              disabled={locked}
+              readOnly={!!account}
+              value={label}
+              onChange={(event) => setLabel(event.target.value)}
+            />
+          </label>
+          {canManage && !account && (
+            <label className="flex min-h-7 items-center gap-2">
+              <input
+                type="checkbox"
+                disabled={locked}
+                checked={shared}
+                onChange={(event) => setScope(event.target.checked ? 'organization' : 'personal')}
+              />
+              Share with the organization
+            </label>
+          )}
+          {duplicate && (
+            <div className="grid justify-items-start gap-2">
+              <p role="status">This name is already in use. Choose another name or renew the existing plan.</p>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => {
+                  setAccount(duplicate)
+                  setLabel(connection.label)
+                  setToken(false)
+                  setError('')
+                }}
+              >
+                Renew {duplicate.label}
+              </Button>
+            </div>
+          )}
+          {account && (
+            <div>
+              <label className="flex min-h-7 items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={keepChats}
+                  disabled={locked}
+                  onChange={(event) => setKeepChats(event.target.checked)}
+                />
+                Keep existing chats on this subscription
+              </label>
+              <p className="text-meta text-muted-foreground">
+                If you keep chats, anyone with access to their Boxes can spend on the replacement plan. Otherwise, start
+                new chats after renewal.
+              </p>
+            </div>
+          )}
+          {attempt && (
+            <div className="grid justify-items-start gap-2">
+              <Button asChild variant="outline">
+                <a href={attempt.url} target="_blank" rel="noreferrer">
+                  Open Claude
+                </a>
+              </Button>
+              <p className="text-meta text-muted-foreground">Approve in the new tab, then paste the code here.</p>
+            </div>
+          )}
+          {!duplicate && (attempt || token) && (
+            <label className="grid gap-1.5">
+              {token ? 'Setup token' : 'Authorization code'}
+              <Input
+                ref={proof}
+                type="password"
+                required
+                maxLength={4096}
+                disabled={saving}
+                autoComplete="off"
+                spellCheck={false}
+              />
+            </label>
+          )}
+          {error && (
+            <p role="alert" className="text-destructive-foreground">
+              {error}
+            </p>
+          )}
+          {!duplicate && (
+            <div className="flex flex-wrap gap-2">
+              <Button type="submit" disabled={preparing || saving || !connection.label || (shared && !canManage)}>
+                {saving
+                  ? 'Connecting…'
+                  : preparing
+                    ? 'Preparing…'
+                    : attempt || token
+                      ? 'Connect'
+                      : 'Continue in browser'}
+              </Button>
+              {!attempt && (
+                <Button
+                  type="button"
+                  variant="quiet"
+                  disabled={locked}
+                  onClick={() => {
+                    setToken(!token)
+                    setError('')
+                  }}
+                >
+                  {token ? 'Use browser sign-in' : 'Use a setup token'}
+                </Button>
+              )}
+            </div>
+          )}
+        </form>
+      </DialogContent>
+    </Dialog>
+  )
+}
 
 /** Changing provider mounts a fresh form, so a key cannot be sent to a different provider by accident. */
 export function NamedKeyDialog({

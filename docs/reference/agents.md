@@ -87,14 +87,15 @@ Dashboard started, its key decides what the list holds:
 
 | The Box runs on | Listed | Another model |
 |---|---|---|
-| A personal account | The models of the account that the agent can run | Refused by the agent or the provider |
+| A Claude Code subscription | The model selected for this Box | Start another workspace to use a different model |
+| Another personal account | The models of the account that the agent can run | Refused by the agent or the provider |
 | A [named key](../../apps/api/README.md#named-keys-and-recovery) | The one model of the key | HTTP 409 before the Runner receives it |
 | Neither | What the agent reports | Refused by the agent |
 
 ### Conversation reads
 
 Three reads let a client show a conversation it did not start, or show it again
-after a reload. Each one asks the agent inside the Box; BoxLite stores nothing
+after a reload. Each one asks the agent inside the Box. Its conversation stays in that Box
 ([design #3856](https://github.com/boxlite-ai/boxlite/issues/3856)).
 
 | Read | Hosted route | Returns |
@@ -254,6 +255,70 @@ failure through `on_open` with a null handle.
 
 Unsupported calls do not return an agent or turn. C getters clear output pointers
 on failure.
+
+### Claude Code in a provisioned Box
+
+Start a Claude Code chat from the Dashboard with a connected subscription.
+The API installs Claude Code 2.1.352 and provides a Box-scoped relay grant.
+The subscription credential stays at the relay.
+Signing in through the interactive terminal opens a separate conversation.
+
+Use the ID from the chat, including its `claude_` prefix, to continue it from an SDK.
+
+```python
+page = await box.agents.list("claude")
+agent = await box.agents.get(page["agents"][0]["id"])
+state = await agent.get_state()
+history = await agent.items()
+```
+
+The Box needs Python 3 with SQLite, the `boxlite` user and the provisioned CLI.
+The supervisor accepts connections on a private Unix socket in the Box.
+
+```text
+SDK → Box exec → supervisor → Claude Code → relay
+                       ↓           ↓
+                turn index    native transcript
+```
+
+| Operation | Claude Code behavior |
+|---|---|
+| `agents.create("claude", options)` | Uses the selected model and an absolute working directory, defaulting to `/workspace`. |
+| `agent.send` | Runs one turn at a time. Up to 16 follow-ups can wait. Reject mode refuses a busy session. |
+| `agent.requests`, `agent.respond` | Match each question or tool approval by request ID. Only an explicit permission response can approve the requested call once. |
+| `turn.steer` | Sends a priority message to Claude. Only one steering message is accepted per turn. After a handoff, queue the next message instead. |
+| `turn.interrupt` | Stops the active agent process. A denied tool call can leave the turn running. |
+| `agent.events`, `turn.events` | Live only. Text deltas carry `itemId` and `delta` under `claude.text.delta`. Read state and items after a disconnect or buffer overrun. |
+
+If the launcher [selected another agent](../../apps/api/README.md#continue-on-another-agent), exhausting every
+eligible Claude subscription can transfer a turn to Codex or OpenCode. The Box and `claude_` ID stay the same.
+The new agent gets the outstanding task and redacted conversation context in a new native session.
+The Box keeps a private sanitized transcript of up to 32 MiB and inlines up to 32 KiB of recent context.
+Tool arguments, results and pending approvals stay out of the handoff. The history marks the switch.
+Subsequent turns use the selected fallback model. A failed sign-in does not switch agents.
+
+With automatic fallback enabled and no handoff, Claude Code can wait up to seven days for a
+confirmed subscription reset. The turn stays active and emits `claude.quota.wait`
+with `resetAt` in Unix seconds. Each retry pulse checks the Box grant and keeps
+the Box awake while the relay confirms the wait. If usage clears early, new requests can proceed.
+The CLI retries an already waiting request at its original deadline. Revoking the grant stops the wait.
+
+```text
+Write approved → Write completes → next model request refused
+                                   ↓
+                         wait for reset → retry that request
+```
+
+The completed Write and its approval stay in the same turn. Interrupt the turn
+to stop waiting. Sending a new queued message during the wait cancels the
+waiting turn and continues with the queue. Reject mode leaves the wait intact.
+
+Leaving the page keeps work running. After a supervisor restart, interrupted
+and queued turns read as cancelled. Check files before sending more work.
+The next prompt resumes the saved native session by UUID.
+Opening history never submits a prompt.
+Retry keys, custom tool configuration, reasoning changes, synchronous state
+and `agent.close` are unsupported.
 
 ### Codex on a provisioned Runner
 

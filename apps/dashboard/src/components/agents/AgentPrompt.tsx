@@ -2,7 +2,7 @@
 import { useRef, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { generatePath, Link, useLocation, useNavigate } from 'react-router-dom'
-import { isUnanswered, type AgentAccount, type StartInput } from '@/api/agents'
+import { isUnanswered, type AgentAccount, type FallbackAgent, type StartInput } from '@/api/agents'
 import { Button } from '@/components/ui/button'
 import { DropdownMenuItem, DropdownMenuSeparator } from '@/components/ui/dropdown-menu'
 import { ArrowUp, Github, KeyRound } from '@/components/ui/icon'
@@ -10,8 +10,8 @@ import { Input } from '@/components/ui/input'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { RoutePath } from '@/enums/RoutePath'
 import { useAgentAccounts, useAgentsApi } from '@/hooks/useAgents'
-import { ConnectAccountDialog } from './ConnectAccountDialog'
-import { accountId, harness, HARNESSES, payer, problem, provider } from './catalog'
+import { ClaudePlanDialog, ConnectAccountDialog } from './ConnectAccountDialog'
+import { accountId, accountProvider, harness, HARNESSES, payer, planLimit, problem } from './catalog'
 import { modelName, ModelPicker, Option, Picker, PickerButton } from './pickers'
 
 const NO_REPOSITORY = 'No repository'
@@ -89,17 +89,35 @@ const accountNote: Record<AgentAccount['status'], string> = {
   in_box: '',
   unavailable: 'Not available yet',
 }
-function choicesFor(agent: string, accounts: AgentAccount[]) {
+function choicesFor(agent: string, accounts: AgentAccount[], canManage: boolean, automaticFallback: boolean) {
   const known = accounts.filter((account) => {
+    if (account.provider === 'claude-plan')
+      return (
+        agent === 'claude' &&
+        (account.status === 'none' ||
+          (account.status === 'expired' && (account.scope === 'personal' || canManage)) ||
+          (account.status === 'connected' && !!account.models.claude?.length))
+      )
     if (account.status === 'connected')
       return !!account.models[agent] || (agent === 'opencode' && !Object.keys(account.models).length)
     return !account.id && harness(agent).accounts.includes(account.provider)
   })
   const offered = known.filter((account) => account.status !== 'unavailable' || account.message)
+  const withPlans = known.some((account) => account.provider === 'claude-plan')
+  const skipLimited =
+    automaticFallback &&
+    known.some((account) => account.provider === 'claude-plan' && account.status === 'connected' && !planLimit(account))
   const rank = (account: AgentAccount) => {
+    if (withPlans && account.status === 'connected') {
+      if (skipLimited && planLimit(account)) return 5
+      const personal = account.scope !== 'organization'
+      const priority = account.provider === 'claude-plan' ? 2 : Number(!!account.is_default)
+      return 6 + (personal ? 3 : 0) + priority
+    }
     if (account.status === 'connected')
-      return 4 + Number(account.scope !== 'organization') + 2 * Number(!!account.is_default)
+      return 5 + Number(account.scope !== 'organization') + 2 * Number(!!account.is_default)
     if (account.status === 'unavailable') return 0
+    if (account.provider === 'claude-plan') return account.status === 'expired' ? 4 : 3
     if (agent === 'codex' && account.provider === 'chatgpt') return 3
     return account.status === 'in_box' ? 2 : 1
   }
@@ -110,24 +128,30 @@ function FallbackKeys({
   options,
   ids,
   change,
+  turnOff,
   disabled,
 }: {
   options: AgentAccount[]
   ids: string[]
   change: (next: string[]) => void
+  turnOff: () => void
   disabled: boolean
 }) {
   if (!options.length && !ids.length) return null
+  const name = (id: string) => {
+    const item = options.find((candidate) => candidate.id === id)
+    return item?.provider === 'claude-plan' ? payer(item) : (item?.label ?? 'Unavailable')
+  }
   return (
     <details className="mt-2 border-t border-border pt-2 text-meta">
       <summary className="cursor-pointer rounded-control px-1.5 py-1 focus-visible:outline-ring [overflow-wrap:anywhere]">
-        Fallback ·{' '}
-        {ids.length
-          ? ids.map((id) => options.find((item) => item.id === id)?.label ?? 'Unavailable').join(' → ')
-          : 'Off'}
+        {options[0]?.provider === 'claude-plan' ? 'Fallback plans' : 'Fallback'} ·{' '}
+        {ids.length ? ids.map(name).join(' → ') : 'Off'}
       </summary>
       <fieldset disabled={disabled} className="grid gap-1 px-1.5">
-        <legend className="py-1 text-muted-foreground">On quota, try up to four keys in the order you select.</legend>
+        <legend className="py-1 text-muted-foreground">
+          On quota, try up to four accounts in the order you select.
+        </legend>
         {options.map((item) => {
           const id = accountId(item)
           const position = ids.indexOf(id)
@@ -141,11 +165,12 @@ function FallbackKeys({
               />
               {position !== -1 && `${position + 1}. `}
               {payer(item)}
+              {planLimit(item) && ' · ' + planLimit(item)}
             </label>
           )
         })}
         {!!ids.length && (
-          <Button className="justify-self-start" type="button" variant="outline" size="sm" onClick={() => change([])}>
+          <Button className="justify-self-start" type="button" variant="outline" size="sm" onClick={turnOff}>
             Turn off fallback
           </Button>
         )}
@@ -154,26 +179,53 @@ function FallbackKeys({
   )
 }
 
+function fallbackAgents(items: AgentAccount[], shared?: boolean, personalOnly?: boolean) {
+  return items.flatMap((item) => {
+    if (item.status !== 'connected' || (personalOnly && item.scope === 'organization')) return []
+    const provider = accountProvider(item)
+    if (item.provider === 'chatgpt' ? shared !== false : !provider.key) return []
+    return (['codex', 'opencode'] as const).flatMap((agent) => {
+      const models = item.models[agent]
+      if (!models?.length) return []
+      const name = item.id ? `${payer(item)} · ${provider.short}` : `${provider.short} · Personal`
+      return [
+        {
+          label: harness(agent).name + ' · ' + name,
+          models,
+          input: { agent, account: item.provider, credential_id: item.id, model: models[0] },
+        },
+      ]
+    })
+  })
+}
+
 /** A start that failed comes back here with what the person asked for. */
 type Draft = StartInput & { terminal: boolean }
 export type StartDraft = { draft?: Draft }
 
 export function AgentPrompt() {
   const { draft } = (useLocation().state ?? {}) as StartDraft
-  const { api } = useAgentsApi()
+  const { api, org } = useAgentsApi()
   const navigate = useNavigate()
   const { data: accounts, isError, error, isFetching, refetch } = useAgentAccounts()
   const [task, setTask] = useState(draft?.task ?? '')
   const [agent, setAgent] = useState(draft?.agent ?? 'opencode')
   const [picked, setPicked] = useState(draft?.credential_id ?? draft?.account ?? '')
-  const [fallback, setFallback] = useState<string[]>(draft?.fallback_ids ?? [])
+  // An explicit empty selection stays off, including when returning from a failed start.
+  const [pickedFallback, setFallback] = useState<string[] | undefined>(draft ? (draft.fallback_ids ?? []) : undefined)
+  // Undefined permits the single-member ChatGPT default. Null explicitly declines it.
+  const [pickedAgent, setPickedAgent] = useState<FallbackAgent | null | undefined>(
+    draft ? (draft.fallback_agent ?? null) : undefined,
+  )
   const [chosenModel, setModel] = useState(draft ? modelName(draft.model, draft.agent) : '')
   const [repository, setRepository] = useState(draft?.repository ?? '')
   const [linked, setLinked] = useState(draft?.terminal === true && draft.account === 'chatgpt')
-  const [connecting, setConnecting] = useState<string | null>(null)
+  const [connecting, setConnecting] = useState<AgentAccount | null>(null)
 
   const { Mark: AgentMark, name } = harness(agent)
-  const choices = choicesFor(agent, accounts?.items ?? [])
+  const automaticFallback = accounts?.claude_automatic_fallback !== false
+  const available = (name: string) => choicesFor(name, accounts?.items ?? [], !!accounts?.can_manage, automaticFallback)
+  const choices = available(agent)
   const selected = choices.find((choice) => accountId(choice) === picked)
   const account = selected ?? choices[0]
   const inBox = account?.status === 'in_box'
@@ -183,7 +235,8 @@ export function AgentPrompt() {
   const ready = account?.status === 'connected'
   const unlisted = ready && !models.length
   const codexPlan = agent === 'codex' && account?.provider === 'chatgpt' && !account.id
-  const needsSignIn = codexPlan && (account.status === 'none' || account.status === 'expired')
+  const claudePlan = account?.provider === 'claude-plan'
+  const needsSignIn = (codexPlan || claudePlan) && (account.status === 'none' || account.status === 'expired')
   const canLink =
     codexPlan &&
     ready &&
@@ -191,9 +244,28 @@ export function AgentPrompt() {
     choices.some((choice) => choice.provider === 'codex-cli' && choice.status === 'in_box')
   const terminal = inBox || linked
   const missingTerminal = linked && !canLink && !needsSignIn
-  const missingModel = linked && canLink && !unlisted && chosenModel !== model
+  const fallbackOff = claudePlan && !automaticFallback
+  const allowHandoff = claudePlan && ready && automaticFallback
+  const targets =
+    allowHandoff && accounts ? fallbackAgents(accounts.items, accounts.shared, accounts.claude_personal_only) : []
+  const handoff =
+    pickedAgent === undefined
+      ? targets.find(({ input }) => input.agent === 'codex' && input.account === 'chatgpt' && !input.credential_id)
+          ?.input
+      : allowHandoff
+        ? pickedAgent
+        : undefined
+  const target =
+    handoff &&
+    targets.find(
+      ({ input, models }) =>
+        input.agent === handoff.agent &&
+        input.account === handoff.account &&
+        input.credential_id === handoff.credential_id &&
+        models.includes(handoff.model),
+    )
   const alternatives =
-    account?.id && account.provider !== 'opencode-go'
+    !fallbackOff && account?.id && account.provider !== 'opencode-go'
       ? choices.filter(
           (item) =>
             item.id &&
@@ -203,7 +275,15 @@ export function AgentPrompt() {
             item.models[agent]?.includes(model),
         )
       : []
-  const stale = (!!picked && !selected) || fallback.some((id) => !alternatives.some((item) => item.id === id))
+  const fallback = fallbackOff
+    ? []
+    : (pickedFallback ??
+      (claudePlan
+        ? alternatives
+            .filter((item) => !planLimit(item))
+            .slice(0, 4)
+            .map(accountId)
+        : []))
 
   /** The start whose answer got lost. Asking for the same again repeats its key, so there is still one agent. */
   const unanswered = useRef<{ input: string; key: string }>(undefined)
@@ -219,12 +299,27 @@ export function AgentPrompt() {
         ? api.open({ ...options, agent: 'codex', account: 'chatgpt', model: choices.model }, key)
         : api.open({ ...options, agent: choices.agent }, key)
     },
-    onError: (error) => {
+    onError: (error, submitted) => {
       if (!isUnanswered(error)) unanswered.current = undefined
+      else if (submitted.account === 'claude-plan') {
+        // A quota update can change both the default payer and the automatic fallback order.
+        // Pin even an empty list so an unchanged retry keeps the original idempotency key.
+        setPicked(submitted.credential_id ?? submitted.account)
+        setFallback(submitted.fallback_ids ?? [])
+        setPickedAgent(submitted.fallback_agent ?? null)
+        setModel(submitted.model)
+      }
       // The model may have been withdrawn since the list was read.
       void refetch()
     },
   })
+  const retry = start.isError && isUnanswered(start.error) && start.variables.account === 'claude-plan'
+  const missingModel = ((linked && canLink && !unlisted) || (retry && ready)) && chosenModel !== model
+  const stale =
+    (!!picked && !selected) ||
+    (retry && fallbackOff && (!!pickedFallback?.length || !!pickedAgent)) ||
+    (!!handoff && !target) ||
+    fallback.some((id) => !alternatives.some((item) => item.id === id))
   const blocked =
     !(terminal || needsSignIn || task.trim()) ||
     !account ||
@@ -246,6 +341,7 @@ export function AgentPrompt() {
         repository: repository || undefined,
         credential_id: account.id,
         fallback_ids: fallback.length ? fallback : undefined,
+        fallback_agent: handoff ?? undefined,
       },
       {
         onSuccess: ({ id }, draft) =>
@@ -257,24 +353,29 @@ export function AgentPrompt() {
     if (ready || inBox) begin()
     else {
       setPicked(accountId(account))
-      setConnecting(account.provider)
+      setConnecting(account)
     }
   }
   /** A choice made while a start is on its way could send a second one. */
   const disabled = start.isPending
   const startAfterSignIn = ready && !blocked && !codexPlan
   const prefix = account?.status === 'expired' ? 'Sign in to ' : account?.status === 'none' ? 'Connect ' : ''
-  const action = needsSignIn ? prefix + 'ChatGPT' : terminal ? 'Open' : 'Start'
+  const action = needsSignIn ? prefix + (claudePlan ? 'Claude' : 'ChatGPT') : terminal ? 'Open' : 'Start'
   /** A new choice clears what went wrong with the last one. */
   const choose = (pick: () => void) => () => {
     start.reset()
-    setFallback([])
+    setFallback(claudePlan && pickedFallback?.length === 0 ? [] : undefined)
     pick()
   }
-  const shown = account && provider(account.provider, account.name)
+  const shown = account && accountProvider(account, accounts?.items)
   const pickModel = (item: string) => {
     setPicked(accountId(account))
     setModel(modelName(item, agent))
+  }
+  const chooseTarget = (selection: FallbackAgent | null) => {
+    if (retry) start.reset()
+    setPicked(accountId(account))
+    setPickedAgent(selection)
   }
   return (
     <>
@@ -301,7 +402,10 @@ export function AgentPrompt() {
           value={task}
           placeholder={terminal ? 'Task (optional)' : 'What should your agent work on?'}
           className="block max-h-80 min-h-20 w-full resize-none bg-transparent px-1.5 py-1 text-em leading-relaxed [field-sizing:content] placeholder:text-muted-foreground focus:outline-none"
-          onChange={(event) => setTask(event.target.value)}
+          onChange={(event) => {
+            if (retry) start.reset()
+            setTask(event.target.value)
+          }}
           onKeyDown={(event) => {
             if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return
             event.preventDefault()
@@ -315,13 +419,9 @@ export function AgentPrompt() {
                 key={id}
                 on={id === agent}
                 Icon={item.Mark}
-                disabled={
-                  !choicesFor(id, accounts?.items ?? []).some(
-                    (entry) => entry.status !== 'unavailable' || entry.message,
-                  )
-                }
+                disabled={!available(id).some((entry) => entry.status !== 'unavailable' || entry.message)}
                 onSelect={choose(() => {
-                  const options = choicesFor(id, accounts?.items ?? [])
+                  const options = available(id)
                   setPicked(options.some((entry) => accountId(entry) === picked) ? picked : '')
                   if (id !== agent) setLinked(false)
                   setAgent(id)
@@ -347,14 +447,14 @@ export function AgentPrompt() {
               Icon={shown.Mark}
             >
               {choices.map((choice) => {
-                const item = provider(choice.provider, choice.name)
+                const item = accountProvider(choice, accounts?.items)
                 return (
                   <Option
                     key={accountId(choice)}
                     on={choice === account}
                     Icon={item.Mark}
                     disabled={choice.status === 'unavailable'}
-                    note={choice.message ? 'Not available here' : accountNote[choice.status]}
+                    note={choice.message ? 'Not available here' : (planLimit(choice) ?? accountNote[choice.status])}
                     onSelect={choose(() => {
                       if (choice !== selected) setLinked(false)
                       setPicked(accountId(choice))
@@ -383,7 +483,14 @@ export function AgentPrompt() {
               pick={(item) => choose(() => pickModel(item))()}
             />
           )}
-          <RepositoryPicker disabled={disabled} value={repository} pick={setRepository} />
+          <RepositoryPicker
+            disabled={disabled}
+            value={repository}
+            pick={(value) => {
+              if (retry) start.reset()
+              setRepository(value)
+            }}
+          />
           {(canLink || linked) && (
             <label className="flex min-h-9 cursor-pointer items-center gap-2 text-body">
               <input
@@ -412,20 +519,76 @@ export function AgentPrompt() {
         {account && shown && (ready || inBox) && !account.name && (
           <p className="px-1.5 pt-2 text-meta text-muted-foreground [overflow-wrap:anywhere]">
             Model usage · {payer(account)} · {shown.short}
+            {planLimit(account) && <span className="block text-warning-foreground">{planLimit(account)}</span>}
             {accounts?.shared && !inBox && (
-              <span className="block">Members with Box access can spend on this key.</span>
+              <span className="block">
+                {claudePlan
+                  ? 'Anyone with access to this Box can spend on this plan.'
+                  : 'Members with Box access can spend on this key.'}
+              </span>
             )}
           </p>
         )}
         <FallbackKeys
           options={alternatives}
           ids={fallback}
+          turnOff={() => {
+            chooseTarget(null)
+            setFallback([])
+          }}
           change={(ids) => {
+            if (retry) start.reset()
             setPicked(accountId(account))
             setFallback(ids)
           }}
           disabled={disabled}
         />
+        {(targets.length > 0 || !!handoff) && (
+          <div className="flex flex-wrap items-center gap-2 px-1.5 pt-2 text-meta">
+            <span>After Claude plans reach their limits</span>
+            <Picker
+              label="Fallback agent"
+              value={target?.label ?? (handoff ? 'Unavailable' : 'Off')}
+              disabled={disabled}
+            >
+              <Option on={!handoff} onSelect={() => chooseTarget(null)}>
+                Off
+              </Option>
+              {targets.map((option) => (
+                <Option
+                  key={option.input.agent + '/' + (option.input.credential_id ?? option.input.account)}
+                  on={target === option}
+                  onSelect={() => chooseTarget(option.input)}
+                >
+                  {option.label}
+                </Option>
+              ))}
+            </Picker>
+            {target && handoff && (
+              <>
+                <ModelPicker
+                  label="Fallback model"
+                  agent={handoff.agent}
+                  model={handoff.model}
+                  models={target.models}
+                  disabled={disabled}
+                  pick={(model) => chooseTarget({ ...handoff, model })}
+                />
+                <p className="basis-full text-muted-foreground [overflow-wrap:anywhere]">
+                  {handoff.account === 'chatgpt'
+                    ? `${harness(handoff.agent).name} will use your ChatGPT plan for the rest of this chat.`
+                    : `After the switch, this chat uses ${target.label}. API charges may apply.`}
+                </p>
+              </>
+            )}
+          </div>
+        )}
+        {claudePlan && ready && (!handoff || fallback.length > 0) && (
+          <p className="px-1.5 pt-2 text-meta text-muted-foreground">
+            {fallback.length > 0 && 'Claude can spend on the selected fallback plans. '}
+            {!handoff && 'The Box stays running if Claude waits for a reset. Choose Stop to cancel.'}
+          </p>
+        )}
         {(stale || missingTerminal || missingModel) && (
           <p role="alert" className="p-1.5 text-meta text-warning-foreground">
             {stale
@@ -438,7 +601,11 @@ export function AgentPrompt() {
       </form>
       {start.isError && (
         <p role="alert" className="mt-2 text-body text-destructive-foreground">
-          {isUnanswered(start.error) ? `No answer from the server. Press ${action} again.` : problem(start.error)}
+          {retry && (stale || missingModel || !ready)
+            ? 'The original request may still be running. Check Agents before starting another.'
+            : isUnanswered(start.error)
+              ? `No answer from the server. Press ${action} again.`
+              : problem(start.error)}
         </p>
       )}
       {(isError || unlisted) && (
@@ -449,13 +616,24 @@ export function AgentPrompt() {
           </Button>
         </p>
       )}
-      <ConnectAccountDialog
-        account={connecting}
-        close={() => setConnecting(null)}
-        // An account whose models could not be read cannot start an agent yet; the page then says so.
-        connected={() => startAfterSignIn && begin()}
-        next={startAfterSignIn ? 'Connected. Starting your agent…' : undefined}
-      />
+      {connecting?.provider === 'claude-plan' ? (
+        <ClaudePlanDialog
+          key={org}
+          plans={accounts?.items ?? []}
+          account={connecting.id ? connecting : undefined}
+          canManage={!!accounts?.can_manage && !accounts.claude_personal_only}
+          connected={setPicked}
+          close={() => setConnecting(null)}
+        />
+      ) : (
+        <ConnectAccountDialog
+          account={connecting?.provider ?? null}
+          close={() => setConnecting(null)}
+          // An account whose models could not be read cannot start an agent yet; the page then says so.
+          connected={() => startAfterSignIn && begin()}
+          next={startAfterSignIn ? 'Connected. Starting your agent…' : undefined}
+        />
+      )}
     </>
   )
 }

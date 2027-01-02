@@ -18,13 +18,16 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use boxlite::agents::records;
+mod claude_auth;
 #[cfg(test)]
 mod tests;
 
-#[derive(Args, Debug)]
-pub struct AgentArgs {
-    #[command(subcommand)]
-    pub command: AgentCommand,
+#[derive(Subcommand, Debug)]
+pub enum AgentArgs {
+    /// Connect a Claude subscription in a browser or pipe a setup token on stdin.
+    ClaudeAuth(claude_auth::ClaudeAuth),
+    #[command(flatten)]
+    Box(AgentCommand),
 }
 
 #[derive(Subcommand, Debug)]
@@ -253,11 +256,14 @@ fn parse_json(input: &str) -> serde_json::Result<Value> {
 
 /// Run one agent command and print its JSON record on stdout.
 ///
-/// Each run reconnects by ID (`Agents::get`, `Agent::get_turn`), which is how
-/// separate CLI processes share one agent.
+/// Box operations reconnect by ID. Account operations require a hosted login.
 pub async fn execute(args: AgentArgs, global: &GlobalFlags) -> Result<()> {
+    let command = match args {
+        AgentArgs::ClaudeAuth(auth) => return auth.connect(global).await,
+        AgentArgs::Box(command) => command,
+    };
     let runtime = global.create_runtime()?;
-    match args.command {
+    match command {
         AgentCommand::Create {
             target,
             agent,

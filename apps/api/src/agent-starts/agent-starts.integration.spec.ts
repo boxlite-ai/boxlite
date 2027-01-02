@@ -70,6 +70,10 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
     return { status: 200, json: {} }
   }
   const issueKey = jest.fn()
+  const fallback = {
+    prepare: jest.fn(),
+    arm: jest.fn().mockResolvedValue({ key: 'bkf_test', api: 'https://api.openai.com/v1' }),
+  }
   let types: string[]
   let pairs: string[]
   /** There for a ChatGPT account from a one-time code. */
@@ -94,7 +98,7 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
           chatgptAccount,
         }),
       } as unknown as AgentAccountsService,
-      { issueKey } as unknown as AgentModelService,
+      { issueKey, fallback } as unknown as AgentModelService,
       { destroy } as unknown as BoxService,
       { request } as unknown as McpDispatcher,
       new AgentTerminalsService(db, {} as BoxService),
@@ -383,6 +387,60 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
       repository: task.repository,
     })
   })
+
+  it('starts a managed Claude chat with only its relay grant in a shared Box', async () => {
+    await db.query('INSERT INTO organization_user VALUES ($1, $2)', [org, 'ben'])
+    const input: StartInput = { ...task, agent: 'claude', account: 'claude-plan', model: 'claude-sonnet-4-6' }
+    await expect(service.start(ana, input)).rejects.toMatchObject({ status: 409 })
+    expect(calls).toHaveLength(0)
+    on = async (call) => (call.path.endsWith('/agents') ? { status: 201, json: { id: 'claude_1' } } : undefined)
+    const { id } = await service.start(ana, { ...input, credential_id: randomUUID() })
+    expect(await ended(id)).toMatchObject({ phase: 'done', agent_id: 'claude_1' })
+    const files: Record<string, string> = {}
+    const extract = tar.extract()
+    Readable.from(calls.find((c) => c.method === 'PUT')?.body).pipe(extract)
+    for await (const entry of extract) files[entry.header.name] = await text(entry)
+    expect(files).toEqual({
+      '.boxlite-agent': '',
+      '.boxlite-agent/model-key': 'bkn_box-key',
+      '.boxlite-agent/model': input.model,
+      '.boxlite-agent/base': 'https://api.example.com/api/agent-model',
+    })
+    expect(calls.filter((c) => c.path.endsWith('/turns')).map((c) => c.body)).toEqual([{ text: task.task }])
+    expect(await db.query('SELECT 1 FROM agent_terminal')).toEqual([])
+  })
+
+  it.each(['codex', 'opencode'] as const)(
+    'prepares the %s fallback in the same workspace with a separate dormant key',
+    async (agent) => {
+      const input: StartInput = {
+        ...task,
+        agent: 'claude',
+        account: 'claude-plan',
+        model: 'claude-sonnet-4-6',
+        credential_id: randomUUID(),
+        fallback_agent: { agent, model: agent === 'codex' ? 'gpt-6' : 'openai/gpt-6', account: 'openai' },
+      }
+      await expect(service.start(ana, { ...input, agent: 'codex' })).rejects.toMatchObject({ status: 409 })
+      expect(calls).toHaveLength(0)
+      on = async (call) => (call.path.endsWith('/agents') ? { status: 201, json: { id: 'claude_fork' } } : undefined)
+      const start = await service.start(ana, input)
+      expect(await ended(start.id)).toMatchObject({ phase: 'done', agent_id: 'claude_fork' })
+      const files: Record<string, string> = {}
+      const extract = tar.extract()
+      Readable.from(calls.find((c) => c.method === 'PUT')?.body).pipe(extract)
+      for await (const entry of extract) files[entry.header.name] = await text(entry)
+      expect(files['.boxlite-agent/model-key']).toBe('bkn_box-key')
+      expect(files['.boxlite-agent/fallback-key']).toBe('bkf_test')
+      expect(JSON.parse(files['.boxlite-agent/fallback.json'])).toEqual({ agent, model: input.fallback_agent?.model })
+      const config = files[agent === 'codex' ? '.codex/config.toml' : '.config/opencode/opencode.jsonc']
+      expect(config).toContain('/home/boxlite/.boxlite-agent/fallback-key')
+      expect(config).not.toContain('bkf_test')
+      expect(JSON.stringify(files)).not.toContain('provider-secret')
+      expect(calls.filter((c) => c.path.endsWith('/turns'))).toHaveLength(1)
+      expect(made).toBe(1)
+    },
+  )
 
   it('uses only the selected named keys and rejects an unauthorized selection before allocation', async () => {
     const input = { ...task, credential_id: randomUUID(), fallback_ids: [randomUUID()] }
