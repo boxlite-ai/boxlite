@@ -111,6 +111,26 @@ pub(crate) fn reap_box(_box_id: &crate::runtime::id::BoxID) -> bool {
     false
 }
 
+/// Asynchronously reap any OS processes still belonging to a box's sandbox.
+/// Linux cgroup cleanup runs on Tokio's blocking pool so bounded `EBUSY`
+/// retries do not block an async runtime worker.
+#[cfg(target_os = "linux")]
+pub(crate) async fn reap_box_async(
+    box_id: &crate::runtime::id::BoxID,
+    timeout: std::time::Duration,
+) -> bool {
+    cgroup::kill_cgroup_async(box_id, timeout).await
+}
+
+/// See the Linux variant. No host-side sandbox process tree to reap here.
+#[cfg(not(target_os = "linux"))]
+pub(crate) async fn reap_box_async(
+    _box_id: &crate::runtime::id::BoxID,
+    _timeout: std::time::Duration,
+) -> bool {
+    false
+}
+
 /// Reap any OS processes still belonging to a box's sandbox, propagating
 /// unexpected `cgroup.kill` write failures.
 ///
@@ -159,8 +179,8 @@ pub(crate) async fn reap_box_and_verify_empty(
     box_id: &crate::runtime::id::BoxID,
     timeout: std::time::Duration,
 ) -> BoxliteResult<()> {
-    reap_box(box_id);
     let deadline = tokio::time::Instant::now() + timeout;
+    reap_box_async(box_id, timeout).await;
     loop {
         match cgroup::verify_box_cgroup_empty(box_id) {
             Ok(()) => return Ok(()),
@@ -188,7 +208,7 @@ pub(crate) async fn reap_box_and_verify_empty(
     ))
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 async fn reap_box_and_verify_empty_dispatch<F, Fut, R>(
     cgroup_v2_available: bool,
     box_id: &crate::runtime::id::BoxID,
@@ -220,15 +240,16 @@ pub(crate) async fn reap_box_and_verify_empty_if_available(
     box_id: &crate::runtime::id::BoxID,
     timeout: std::time::Duration,
 ) -> BoxliteResult<()> {
-    reap_box_and_verify_empty_dispatch(
-        cgroup::is_cgroup_v2_available(),
-        box_id,
-        || reap_box_and_verify_empty(box_id, timeout),
-        || {
-            reap_box(box_id);
-        },
-    )
-    .await
+    if cgroup::is_cgroup_v2_available() {
+        reap_box_and_verify_empty(box_id, timeout).await
+    } else {
+        tracing::warn!(
+            box_id = %box_id,
+            "cgroup v2 is unavailable; falling back to best-effort reap during stop"
+        );
+        reap_box_async(box_id, timeout).await;
+        Ok(())
+    }
 }
 
 /// See the Linux variant. No Linux cgroup v2 exists here, so fall back to best-effort reap.
@@ -237,7 +258,7 @@ pub(crate) async fn reap_box_and_verify_empty_if_available(
     box_id: &crate::runtime::id::BoxID,
     _timeout: std::time::Duration,
 ) -> BoxliteResult<()> {
-    reap_box(box_id);
+    reap_box_async(box_id, _timeout).await;
     Ok(())
 }
 

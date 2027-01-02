@@ -2308,6 +2308,11 @@ impl RuntimeImpl {
                 }
             }
 
+            // A box can be stopped during recovery without retaining a PID in
+            // the persisted state. Reap by box ID before deleting its home so
+            // a detached sandbox cgroup does not survive that removal path.
+            crate::jailer::reap_box(id);
+
             // 1. Remove all base disk refs for this box (returns affected base IDs for GC)
             let affected_base_ids = self
                 .base_disk_mgr
@@ -2563,6 +2568,11 @@ impl RuntimeImpl {
                 )));
             }
         }
+
+        // Recovery can settle an exited detached box as Stopped with no PID.
+        // Always make the cgroup cleanup attempt before deleting the database
+        // record, regardless of the recovered status.
+        crate::jailer::reap_box(id);
 
         // Check if other boxes depend on this box's disks (COW backing references).
         if !force {
@@ -2939,6 +2949,10 @@ impl RuntimeImpl {
         for box_id in &boxes_to_remove {
             // Find the config to get box_home path
             if let Some((config, _)) = persisted.iter().find(|(c, _)| &c.id == box_id) {
+                // A detached box may have exited while the runtime was down,
+                // leaving a cgroup even though recovery has no PID to reap.
+                crate::jailer::reap_box(box_id);
+
                 // Clean up box directory + binding symlink if they exist
                 config.sockets().remove();
                 if config.box_home.exists()

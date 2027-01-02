@@ -135,6 +135,13 @@ impl BoxImpl {
                 {
                     return Ok(None);
                 }
+                // Reap the jailed process tree while the box is still active.
+                // `finish_stop` clears the persisted PID before auto-delete
+                // removes the box, so waiting until the removal path would
+                // skip the cgroup cleanup and leave its directory behind.
+                if current.status.is_active() {
+                    crate::jailer::reap_box_async(self.id(), Duration::from_secs(5)).await;
+                }
                 let commit = self.finish_stop(StopReason::Exited { health_checked })?;
                 if current.status.is_active() {
                     self.runtime.watchers.reap_committed_exit(self.id(), run);

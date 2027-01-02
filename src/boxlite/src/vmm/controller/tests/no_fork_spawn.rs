@@ -1050,7 +1050,8 @@ fn cgroup_restart_after_reap_box_succeeds() {
     );
     assert_eq!(fs::read_to_string(&stdin_out).unwrap(), "{\"run\":1}");
 
-    // Stop path: reap_box writes cgroup.kill=1 and leaves cgroup_dir on disk.
+    // Stop path: reap_box writes cgroup.kill=1 and removes the empty cgroup
+    // directory once the process tree has drained.
     use std::os::unix::fs::MetadataExt;
     let ino1 = fs::metadata(&cgroup_dir).unwrap().ino();
     assert!(
@@ -1073,8 +1074,10 @@ fn cgroup_restart_after_reap_box_succeeds() {
         .child
         .wait()
         .expect("first child must be reaped after reap_box");
-    // Intentionally do NOT call fs::remove_dir(&cgroup_dir), matching production stop().
-
+    assert!(
+        !cgroup_dir.exists(),
+        "reap_box must remove the empty cgroup directory after the first reap"
+    );
     let _ = fs::remove_file(&stdin_out);
     let _ = fs::remove_file(&cgroup_out);
 
@@ -1113,7 +1116,10 @@ fn cgroup_restart_after_reap_box_succeeds() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let _ = spawned2.child.wait();
-    let _ = fs::remove_dir(&cgroup_dir);
+    assert!(
+        !cgroup_dir.exists(),
+        "reap_box must remove the empty cgroup directory after the second reap"
+    );
 }
 
 #[test]

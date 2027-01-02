@@ -144,6 +144,39 @@ pub fn cgroup_path(box_id: &str) -> PathBuf {
     get_cgroup_base().join(BOXLITE_CGROUP).join(box_id)
 }
 
+// Serialize cgroup replacement and reap. A stopped async operation can be
+// cancelled after its blocking worker is spawned, so a later start must not
+// recreate the same Box path between the worker's identity check and kill.
+static CGROUP_LIFECYCLE: LazyLock<parking_lot::Mutex<()>> =
+    LazyLock::new(|| parking_lot::Mutex::new(()));
+
+#[cfg(unix)]
+type CgroupIdentity = (u64, u64);
+
+#[cfg(not(unix))]
+type CgroupIdentity = ();
+
+/// Return the identity of a cgroup directory so a delayed reap cannot act on
+/// a replacement that reused the same Box ID.
+fn cgroup_identity(path: &Path) -> io::Result<CgroupIdentity> {
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("cgroup path {} is not a directory", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(())
+    }
+}
+
 /// Returns `true` for errors that mean the box has no cgroup, its cgroup is
 /// already gone, or `cgroup.kill` is unsupported on this kernel/mount. Any
 /// other error is a real write failure that callers can fail closed on.
@@ -197,8 +230,71 @@ fn try_kill_cgroup_file(kill_file: &Path) -> io::Result<bool> {
 /// the jailer's [`super::try_reap_box`] facade. Layers above the jailer (box,
 /// runtime) reap by box semantics and never name cgroups.
 pub(super) fn try_kill_cgroup(box_id: &BoxID) -> io::Result<bool> {
-    let kill_file = cgroup_path(box_id.as_str()).join("cgroup.kill");
-    try_kill_cgroup_file(&kill_file)
+    let _lifecycle = CGROUP_LIFECYCLE.lock();
+    try_kill_cgroup_with_timeout(box_id, CGROUP_REAP_MAX_WAIT)
+}
+
+fn try_kill_cgroup_with_timeout(
+    box_id: &BoxID,
+    reap_timeout: std::time::Duration,
+) -> io::Result<bool> {
+    let cgroup_dir = cgroup_path(box_id.as_str());
+    try_kill_cgroup_path_with_timeout(&cgroup_dir, reap_timeout)
+}
+
+fn try_kill_cgroup_path_with_timeout(
+    cgroup_dir: &Path,
+    reap_timeout: std::time::Duration,
+) -> io::Result<bool> {
+    let kill_file = cgroup_dir.join("cgroup.kill");
+    reap_cgroup_with_timeout(
+        cgroup_dir,
+        || try_kill_cgroup_file(&kill_file),
+        reap_timeout,
+    )
+}
+
+#[cfg(test)]
+fn reap_cgroup_with(
+    cgroup_dir: &Path,
+    kill: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<bool> {
+    reap_cgroup_with_timeout(cgroup_dir, kill, CGROUP_REAP_MAX_WAIT)
+}
+
+fn reap_cgroup_with_timeout(
+    cgroup_dir: &Path,
+    kill: impl FnOnce() -> io::Result<bool>,
+    reap_timeout: std::time::Duration,
+) -> io::Result<bool> {
+    let killed = kill()?;
+
+    // `cgroup.kill` terminates the processes but does not remove the cgroup
+    // directory.  Leaving the empty per-box directory behind leaks one
+    // directory into the user's systemd hierarchy for every removed box.
+    // Retry EBUSY briefly because the kernel may still be draining the killed
+    // tasks; an inability to remove the directory is best-effort cleanup and
+    // must not turn a successful process reap into a failed box stop.
+    let remove_wait = if killed {
+        reap_timeout
+    } else {
+        CGROUP_REMOVE_MAX_WAIT.min(reap_timeout)
+    };
+    match remove_dir_retrying_busy_with(
+        cgroup_dir,
+        remove_wait,
+        |path| fs::remove_dir(path),
+        std::thread::sleep,
+    ) {
+        Ok(()) => {}
+        Err(error) => tracing::warn!(
+            path = %cgroup_dir.display(),
+            %error,
+            "Could not remove empty box cgroup directory after reaping"
+        ),
+    }
+
+    Ok(killed)
 }
 
 /// Best-effort wrapper around [`try_kill_cgroup`].
@@ -207,6 +303,61 @@ pub(super) fn try_kill_cgroup(box_id: &BoxID) -> io::Result<bool> {
 /// absent, `cgroup.kill` is unsupported, or writing failed.
 pub(super) fn kill_cgroup(box_id: &BoxID) -> bool {
     try_kill_cgroup(box_id).unwrap_or(false)
+}
+
+/// Asynchronously reap a box cgroup without blocking a Tokio worker.
+///
+/// The cgroup v2 file operations and bounded `EBUSY` retry are synchronous
+/// because they are also used by synchronous teardown paths. Keep that
+/// lifecycle-owned cleanup intact, but run it on Tokio's blocking pool for
+/// async stop callers.
+pub(super) async fn kill_cgroup_async(box_id: &BoxID, timeout: std::time::Duration) -> bool {
+    let cgroup_dir = cgroup_path(box_id.as_str());
+    let expected = match cgroup_identity(&cgroup_dir) {
+        Ok(identity) => identity,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
+        Err(error) => {
+            tracing::warn!(
+                path = %cgroup_dir.display(),
+                %error,
+                "Cannot identify cgroup before async reap"
+            );
+            return false;
+        }
+    };
+    match tokio::task::spawn_blocking(move || match cgroup_identity(&cgroup_dir) {
+        Ok(identity) if identity == expected => {
+            let _lifecycle = CGROUP_LIFECYCLE.lock();
+            if cgroup_identity(&cgroup_dir).ok() != Some(expected) {
+                return false;
+            }
+            try_kill_cgroup_path_with_timeout(&cgroup_dir, timeout).unwrap_or(false)
+        }
+        Ok(_) => {
+            tracing::warn!(
+                path = %cgroup_dir.display(),
+                "Skipping stale async cgroup reap for a replacement directory"
+            );
+            false
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => {
+            tracing::warn!(
+                path = %cgroup_dir.display(),
+                %error,
+                "Cannot identify cgroup before async reap"
+            );
+            false
+        }
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            tracing::warn!(%error, "Async cgroup reap worker failed");
+            false
+        }
+    }
 }
 
 /// Verify a per-box cgroup directory has no live processes in `cgroup.procs`.
@@ -307,6 +458,7 @@ pub(crate) fn setup_cgroup_for_sandbox(
     box_id: &str,
     config: &CgroupConfig,
 ) -> Result<PathBuf, CgroupSetupError> {
+    let _lifecycle = CGROUP_LIFECYCLE.lock();
     let (boxlite_cgroup, box_cgroup) = prepare_cgroup_setup(box_id)?;
     let mut generation = Some(ensure_delegation_for_setup(
         &DELEGATION,
@@ -325,12 +477,16 @@ pub(crate) async fn setup_cgroup_for_sandbox_async(
     config: &CgroupConfig,
 ) -> Result<PathBuf, CgroupSetupError> {
     let (boxlite_cgroup, box_cgroup) = prepare_cgroup_setup(box_id)?;
-    let mut generation = Some(ensure_delegation_for_setup(
-        &DELEGATION,
-        &boxlite_cgroup,
-        &box_cgroup,
-    )?);
+    let mut generation = {
+        let _lifecycle = CGROUP_LIFECYCLE.lock();
+        Some(ensure_delegation_for_setup(
+            &DELEGATION,
+            &boxlite_cgroup,
+            &box_cgroup,
+        )?)
+    };
     recreate_box_cgroup_async(&DELEGATION, &boxlite_cgroup, &box_cgroup, &mut generation).await?;
+    let _lifecycle = CGROUP_LIFECYCLE.lock();
     finish_cgroup_setup(box_id, &boxlite_cgroup, &box_cgroup, generation, config)
 }
 
@@ -636,19 +792,36 @@ async fn recreate_box_cgroup_async(
     let mut replacing = false;
     let mut refreshed = false;
     loop {
-        let err = match try_create_box_cgroup(box_cgroup, |p| fs::create_dir(p), Path::is_dir) {
-            CreateStep::Done => return Ok(()),
-            CreateStep::NeedRemove => {
-                replacing = true;
+        let err = {
+            // The lifecycle guard protects each filesystem mutation. It must be
+            // dropped before the async EBUSY backoff so a cancelled setup never
+            // leaves a non-Send parking_lot guard in its future.
+            let _lifecycle = CGROUP_LIFECYCLE.lock();
+            match try_create_box_cgroup(box_cgroup, |p| fs::create_dir(p), Path::is_dir) {
+                CreateStep::Done => return Ok(()),
+                CreateStep::NeedRemove => {
+                    replacing = true;
+                    None
+                }
+                CreateStep::Error(e) => Some(e),
+            }
+        };
+
+        let err = match err {
+            Some(err) => err,
+            None => {
                 if let Err(e) = remove_dir_retrying_busy_async(box_cgroup).await {
                     return Err(dir_setup_error(box_cgroup, replacing, e));
                 }
+                // Reacquire the guard for the create attempt. The next loop
+                // iteration also rechecks the directory, so a delayed reap or
+                // concurrent setup cannot act on a replacement unnoticed.
+                let _lifecycle = CGROUP_LIFECYCLE.lock();
                 match fs::create_dir(box_cgroup) {
                     Ok(()) => return Ok(()),
                     Err(e) => e,
                 }
             }
-            CreateStep::Error(e) => e,
         };
         match classify_create_failure(
             cache,
@@ -666,6 +839,7 @@ async fn recreate_box_cgroup_async(
 }
 
 const CGROUP_REMOVE_MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+const CGROUP_REAP_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 struct BusyBackoff {
     start: std::time::Instant,
@@ -724,7 +898,11 @@ fn remove_dir_retrying_busy_with(
 async fn remove_dir_retrying_busy_async(path: &Path) -> io::Result<()> {
     let mut backoff = BusyBackoff::new(CGROUP_REMOVE_MAX_WAIT);
     loop {
-        match fs::remove_dir(path) {
+        let result = {
+            let _lifecycle = CGROUP_LIFECYCLE.lock();
+            fs::remove_dir(path)
+        };
+        match result {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => tokio::time::sleep(backoff.next_wait(e)?).await,
@@ -1045,6 +1223,15 @@ pub fn build_cgroup_procs_path(box_id: &str) -> Option<std::ffi::CString> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn async_cgroup_setup_future_is_send() {
+        fn assert_send<T: Send>(_: T) {}
+
+        let config = CgroupConfig::default();
+        assert_send(setup_cgroup_for_sandbox_async("box-1", &config));
+    }
+
     #[test]
     fn fractional_cpus_quota_respects_precision_and_legacy_budget() {
         let mut limits = ResourceLimits::default();
@@ -1144,6 +1331,32 @@ mod tests {
         let err =
             try_kill_cgroup_file(&dir_path).expect_err("writing to a directory (EISDIR) must fail");
         assert_eq!(err.raw_os_error(), Some(libc::EISDIR));
+    }
+
+    #[tokio::test]
+    async fn kill_cgroup_async_absent_is_noop() {
+        let box_id = BoxID::parse("nonexistentasyncbox000000000000").expect("valid id");
+        assert!(!kill_cgroup_async(&box_id, CGROUP_REAP_MAX_WAIT).await);
+    }
+
+    #[test]
+    fn reap_cgroup_removes_directory_after_successful_kill() {
+        let parent = tempfile::tempdir().unwrap();
+        let cgroup_dir = parent.path().join("box-1");
+        fs::create_dir(&cgroup_dir).unwrap();
+
+        assert!(reap_cgroup_with(&cgroup_dir, || Ok(true)).unwrap());
+        assert!(!cgroup_dir.exists());
+    }
+
+    #[test]
+    fn reap_cgroup_removes_stale_directory_when_kill_is_unavailable() {
+        let parent = tempfile::tempdir().unwrap();
+        let cgroup_dir = parent.path().join("box-2");
+        fs::create_dir(&cgroup_dir).unwrap();
+
+        assert!(!reap_cgroup_with(&cgroup_dir, || Ok(false)).unwrap());
+        assert!(!cgroup_dir.exists());
     }
 
     #[test]
