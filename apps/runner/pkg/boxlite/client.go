@@ -268,10 +268,10 @@ func (c *Client) GrowMemoryTo(ctx context.Context, boxID string, targetMiB, retr
 			// so a completion-save failure does not leave native work outstanding.
 			after, resizeErr := c.resizeMemory(ctx, boxID, before, before.hostMiB)
 			result.MemoryMiB = after.MemoryMiB
-			if resizeErr != nil {
-				result.RetryHostMiB = before.hostMiB
+			if err := reconcileGrowthResult(&result, targetMiB, before.hostMiB, resizeErr); err != nil {
+				return result, err
 			}
-			return result, resizeErr
+			return result, nil
 		}
 	} else if target < before.hostMiB {
 		// Another resize has already exceeded our pending target.
@@ -328,12 +328,34 @@ func (c *Client) ShrinkMemoryTo(ctx context.Context, boxID string, targetMiB int
 		return before.guest, ErrMemoryUsageTooHighForShrink
 	}
 	targetMiB = max(targetMiB, memoryShrinkTargetForUsageMiB(before.metrics.MemoryBytes))
+	// Include a pending native growth target before calculating shrink blocks.
+	// The pending target remains separate from the growth-delta baseline, but
+	// shrink must first reconcile it before deciding that no block is removable.
+	allocationMiB := shrinkAllocationMiB(before.hostMiB, before.pendingHostMiB)
 	// The current allocation is boot RAM plus a whole number of blocks.
-	blocks := (before.hostMiB - targetMiB) / memoryAlignmentMiB
+	blocks := (allocationMiB - targetMiB) / memoryAlignmentMiB
 	if blocks <= 0 {
 		return before.guest, nil
 	}
-	return c.resizeMemory(ctx, boxID, before, before.hostMiB-blocks*memoryAlignmentMiB)
+	return c.resizeMemory(ctx, boxID, before, allocationMiB-blocks*memoryAlignmentMiB)
+}
+
+func reconcileGrowthResult(result *MemoryGrowthResult, targetMiB, hostMiB int, resizeErr error) error {
+	if resizeErr != nil {
+		result.RetryHostMiB = hostMiB
+		return resizeErr
+	}
+	// Native reconciliation can succeed without reaching a larger Guest
+	// target when no aligned host capacity remains. Do not turn that no-op into
+	// a successful resize result.
+	if result.MemoryMiB < targetMiB {
+		return ErrMemoryCapacityReached
+	}
+	return nil
+}
+
+func shrinkAllocationMiB(hostMiB, pendingHostMiB int) int {
+	return max(hostMiB, pendingHostMiB)
 }
 
 func (c *Client) resizeMemory(ctx context.Context, boxID string, before memorySnapshot, targetMiB int) (boxlite.BoxInfo, error) {

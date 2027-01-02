@@ -190,10 +190,26 @@ impl ResizeRequests {
                     } else if base_mib > 0 && response.memory_mib >= base_mib {
                         // A successful result can still make no progress when
                         // the target is below the next removable hotplug block.
-                        // Stop this shrink target instead of sending it again
-                        // on every 5 ms tick.
-                        demand.shrink_target = None;
-                        demand.timer = ResizeTimer::Idle;
+                        // Stop this target instead of sending it again on every
+                        // 5 ms tick, unless a deeper target is already in
+                        // flight or accumulated for the next request.
+                        let deeper_outstanding = self
+                            .shrink_targets
+                            .values()
+                            .any(|pending_target| *pending_target < target_mib);
+                        let deeper_accumulated = demand
+                            .shrink_target
+                            .is_some_and(|pending_target| pending_target < target_mib);
+                        if !deeper_outstanding && !deeper_accumulated {
+                            demand.shrink_target = None;
+                            demand.timer = ResizeTimer::Idle;
+                        } else {
+                            debug!(
+                                request_id = id,
+                                target_mib,
+                                "preserving deeper outstanding shrink target after no-progress result"
+                            );
+                        }
                         demand.retry = ResizeRetry::default();
                         warn!(
                             request_id = id,
@@ -1301,6 +1317,36 @@ mod tests {
         assert!(matches!(demand.timer, ResizeTimer::Idle));
         assert_eq!(demand.shrink_target, None);
         assert!(requests.shrink_bases.is_empty());
+    }
+
+    #[tokio::test]
+    async fn successful_shrink_without_progress_preserves_deeper_outstanding_target() {
+        let mut demand = ResizeDemand {
+            min_memory_mib: 2048,
+            timer: ResizeTimer::Shrinking(resize_interval(SHRINK_SAMPLE_INTERVAL)),
+            ..Default::default()
+        };
+        let mut requests = ResizeRequests::default();
+        let first = requests.next_id();
+        requests.shrink_targets.insert(first, 2560);
+        requests.shrink_bases.insert(first, 3008);
+        requests.waiting_for_shrink_ack = Some(first);
+        let second = requests.next_id();
+        requests.shrink_targets.insert(second, 2048);
+
+        let mut result = response("result", first, true);
+        result.memory_mib = 3008;
+        requests.handle_response(&mut demand, &result);
+
+        assert!(matches!(demand.timer, ResizeTimer::Shrinking(_)));
+        assert_eq!(demand.shrink_target, None);
+        assert!(requests.shrink_targets.contains_key(&second));
+
+        let failed = response_with_code("result", second, false, "RESIZE_FAILED");
+        requests.handle_response(&mut demand, &failed);
+        assert_eq!(demand.shrink_target, Some(2048));
+        assert!(!demand.retry.ready());
+        assert_eq!(demand.retry.delay, Duration::from_millis(250));
     }
 
     #[tokio::test]

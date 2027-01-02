@@ -118,6 +118,36 @@ func TestPendingHostMemoryIsNotAddedTwiceToGrowthTarget(t *testing.T) {
 	}
 }
 
+func TestReconcileGrowthResultReportsUnmetTargetAsCapacity(t *testing.T) {
+	result := MemoryGrowthResult{MemoryMiB: 32661}
+	if err := reconcileGrowthResult(&result, 32768, 32768, nil); !errors.Is(err, ErrMemoryCapacityReached) {
+		t.Fatalf("unmet guest target error = %v, want %v", err, ErrMemoryCapacityReached)
+	}
+
+	result = MemoryGrowthResult{MemoryMiB: 32768}
+	if err := reconcileGrowthResult(&result, 32768, 32768, nil); err != nil {
+		t.Fatalf("met guest target returned error: %v", err)
+	}
+
+	nativeErr := errors.New("native resize failed")
+	result = MemoryGrowthResult{MemoryMiB: 32661}
+	if err := reconcileGrowthResult(&result, 32768, 32768, nativeErr); !errors.Is(err, nativeErr) {
+		t.Fatalf("native resize error = %v, want %v", err, nativeErr)
+	}
+	if result.RetryHostMiB != 32768 {
+		t.Fatalf("retry host target = %d MiB, want 32768 MiB", result.RetryHostMiB)
+	}
+}
+
+func TestShrinkAllocationIncludesPendingHostMemory(t *testing.T) {
+	if got := shrinkAllocationMiB(4096, 6272); got != 6272 {
+		t.Fatalf("shrink allocation = %d MiB, want pending allocation 6272 MiB", got)
+	}
+	if got := shrinkAllocationMiB(6272, 4096); got != 6272 {
+		t.Fatalf("shrink allocation = %d MiB, want live allocation 6272 MiB", got)
+	}
+}
+
 func TestMemoryResizePeerRejectsReplacementOrRestart(t *testing.T) {
 	info := sdk.BoxInfo{ID: "native-id", Name: "box-1", Running: true, PID: 42, StartedAt: time.Now()}
 	ctx := WithMemoryResizePeer(t.Context(), info)
