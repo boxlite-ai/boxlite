@@ -2532,6 +2532,7 @@ Use `cloud.api.operation` for finished Cloud API requests. Select `properties['a
 | Domains                        | Claim, bind, unbind; create, verify, prepare, advance or delete a custom domain                                                                                             |
 | CI                             | Start/cancel a connection flow, select/complete an installation, update/remove a connection, change CI settings                                                             |
 | Onboarding and billing actions | Rename an organization, save onboarding, create/copy a quickstart handoff, submit a coupon claim or cancellation feedback. Only the operation and HTTP result are captured. |
+| Organizations                  | Create or leave an organization; change its default region or experimental settings; manage invitations, members and roles                                                  |
 | Organization infrastructure    | Create/delete one's own API key, open the webhook portal                                                                                                                    |
 
 For `volume.create`, group by `volume.storage_backend` to distinguish standard object storage (`standard`) from GCP Filestore (`performance`). The field reflects the requested class, including the default `standard` when omitted. Filter on `http.status_class=2xx` for successful requests. An unrecognized or null class leaves the field absent. Historical events without the field have an unknown class.
@@ -2540,28 +2541,21 @@ Both v1 route spellings and the equivalent Console routes use the same action wh
 
 `client.family` tells unmarked REST clients apart. The API maps the user agent to `boxlite`, `python`, `node`, `go`, `curl`, `browser`, `other` or `none` and never adds the raw value to these events.
 
-The HTTP response must finish after the guards verify the actor's organization membership. The request admission time anchors the consent check for the member and the org creator. A full queue, disabled analytics or early disconnect drops the measurement. The listener does no network or database work that the handler must await.
+The HTTP response must finish after the guards verify the actor's organization membership, [with two exceptions](#one-event-per-request). The request admission time anchors the consent check for the member and the org creator. A full queue, disabled analytics or early disconnect drops the measurement. The listener does no network or database work that the handler must await.
 
 Status polling, terminal resize frames, credential introspection and local-only SDK calls produce no operation rows. File and execution requests contribute at most one row per finished HTTP response, regardless of stream size. Use `cloud.feature.use` for committed checkpoint outcomes, an actual SSH session or tunnel traffic; the HTTP rows measure different stages and should not be summed with click or feature events.
 
 #### One event per request
 
-Box, API key, volume and image requests reach PostHog as `cloud.api.operation`, whether they succeed or fail. Requests from platform staff accounts are not counted. Before adding an event for a new route, check that no existing one answers the question.
-
-Earlier events also carry the names below. Count only one column, or each request counts twice. To cover days before `cloud.api.operation` existed, combine both names and count distinct organizations.
-
-| Name in earlier events | `api.operation` |
-| --- | --- |
-| `api_box_created`, `api_box_creation_failed` | `box.create`, or `checkpoint.restore` for a Box created from a checkpoint |
-| `api_box_started`, `api_box_stopped`, `api_box_deleted` and their failures | `box.start`, `box.stop`, `box.delete` |
-| `api_box_inbound_mode_updated` and its failure | `network.inbound.update` |
-| `api_api_key_created` and its failure | `api_key.create` |
-| `api_volume_created`, `api_volume_deleted` and their failures | `volume.create`, `volume.delete` |
-| `api_image_deleted` and its failure | `image.delete` |
+Each measured request reaches PostHog once, as `cloud.api.operation`, whether it succeeds or fails. Requests from platform staff accounts are not counted. Before adding an event for a new route, check that no existing one answers the question.
 
 For a Box ID, SDK version or requested size, use [`cloud.box.create`](#cloud-readiness-metrics). PostHog receives no Box name, requested username or image name from these requests.
 
-Creating or deleting an organization and changing its members, roles or invitations have no `api.operation`. Use their `api_organization_*` and `api_invitation_*` events.
+Organization requests add no organization name, invited email address, role or permission. The organization's name goes only on its [profile](#organization-names). Any event can also carry the acting person's [account facts](#account-facts).
+
+Creating an organization and accepting an invitation happen before membership exists. Both take the organization from the successful answer, and their failures name only the person.
+
+Deleting an organization is not measured: the analytics choice of its creator can no longer be looked up.
 
 ### Querying Activity in PostHog
 
@@ -2628,7 +2622,7 @@ The example documents the contract; it has not been executed against a live Post
 | Client/auth          | `properties['client.source']`, `properties['sdk.version']`, `properties['auth.method']`  |
 
 Always filter `properties.activity_schema = '1'` and the exact configured producer environment, including
-nested queries. Organization and invitation `api_*` events are not Activity rows.
+nested queries. `cloud.api.operation` events are not Activity rows.
 Organization-scoped events also carry the existing `organization` group. Unknown people use namespaced
 anonymous/platform distinct IDs with person profiles disabled; do not treat those IDs as people.
 `user.login` has no organization: associate it only with users observed in the requested organization
