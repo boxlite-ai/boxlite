@@ -1113,11 +1113,12 @@ Box, never a user's token or API key.
 
 [Agent starts](../../../../apps/api/README.md#agent-starts) add `POST /v1/{prefix}/agent-starts` and
 `GET /v1/{prefix}/agent-starts/{id}` for the Dashboard. They require `write:boxes`, and only the
-person who started one can read it.
+person who started one can read it. Codex and OpenCode use the selected account, model and task to start a managed chat.
+Each Box gets its own relay key.
 
 `POST /v1/{prefix}/agent-starts/terminal` opens a [private terminal](../../../../apps/api/README.md#agents-with-their-own-sign-in).
-The person signs in inside the terminal or selects [their connected ChatGPT plan](../../../../apps/api/README.md#codex-cli) for Codex.
-Each linked Box has a separate relay key.
+The person signs in through the program. Send `agent` (`claude`, `gemini`, `muse` or `copilot`) and optionally `repository` and `task`.
+The API rejects other agents and extra fields with `400` before creating a Box.
 
 Two more routes serve the Dashboard's queue: `POST …/agents/{agent_id}/turns/{turn_id}/promote` sends a waiting
 message to the running turn, and `POST …/turns/{turn_id}/remove` [takes it back](../../../../apps/runner/README.md#agent-turns-and-event-streams).

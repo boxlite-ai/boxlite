@@ -2967,12 +2967,13 @@ Commands without details wrap in place.
 Expand a file change to read the full path.
 To scroll a large results table, press Tab to focus it, then use the arrow keys.
 
-Where a personal sign-in is available inside the Box, the task is optional. Choose **Open** and sign in
-in the terminal. After a stop, the Box keeps your files but you need to sign in there again.
+Claude Code, Gemini, Muse Code and GitHub Copilot can offer personal sign-in inside the Box.
+For these sign-ins, the task is optional. Choose **Open** and sign in through the terminal.
+After a stop, the Box keeps your files but you need to sign in there again.
 
 ### Connect a ChatGPT plan with a code
 
-When your organization has one member and [the operator allows it](../api/README.md#chatgpt-with-a-one-time-code), connect your plan once and use it for Codex in every Box. A plan connected this way does not work in OpenCode.
+In a single-member organization, you can connect your plan for Codex if [the operator enables one-time codes](../api/README.md#chatgpt-with-a-one-time-code).
 
 1. In **Agent accounts**, choose **Connect** next to **ChatGPT subscription** and copy the code.
 2. Choose **Open ChatGPT**, enter the code and approve. The dialog then shows **Connected.**
@@ -2980,25 +2981,17 @@ When your organization has one member and [the operator allows it](../api/README
 - Never enter a code that someone sent you. It would connect your plan to their account.
 - If ChatGPT refuses the code, allow device codes in ChatGPT under **Settings → Security**. In a ChatGPT workspace, its owner may have to allow them.
 - A code works for 15 minutes. If it runs out, choose **Try again**.
-- **Remove** stops every agent that uses the plan at its next request.
 
 ### Use ChatGPT across agent Boxes
 
 In a single-member organization with ChatGPT enabled, open **Agent accounts** and connect **ChatGPT subscription** once.
-Choose **ChatGPT** for each new Codex or OpenCode agent that should use your plan.
-Removing the connection cuts off model access for all linked agents and keeps their Boxes and files.
+Browser sign-in supports Codex and OpenCode. A [one-time code](#connect-a-chatgpt-plan-with-a-code) connects the plan for Codex only.
 
-When the CLI is enabled, choose **Codex** and **ChatGPT**, check **Open in terminal**, then choose **Open**.
-The task is optional.
+In **Agents**, choose **Codex** and **ChatGPT**. You can also connect here with an empty draft.
+Choose a model, enter a task such as “Explain the build” and select **Start**.
+Codex opens in **Chat**. The **Terminal** tab opens a separate shell in the same Box.
 
-Closing the tab leaves the terminal running.
-Stopping the Box clears the CLI conversation history and keeps your files and the link to your plan.
-
-For an independent login, choose **ChatGPT in Codex CLI (separate sign-in)** and **Open**.
-Choose **Sign in with Device Code** in the terminal and finish on the OpenAI page.
-This login lasts until the Box stops.
-
-Check [device code permissions](https://learn.chatgpt.com/docs/auth#login-on-headless-devices) if the option is unavailable.
+Choosing **Remove** in **Agent accounts** cuts off model access for every agent using the plan. Their Boxes and files stay.
 
 ### Choose who pays
 
@@ -3063,7 +3056,7 @@ The page reads the hosted agent routes above and these. [Agent accounts](../api/
 | `POST /agent-keys`, `POST /agent-keys/{id}/test`, `DELETE /agent-keys/{id}` | Add, replace, test and remove a named key |
 | `GET /agent-keys/boxes/{boxId}` | Active named key, recovery status and any next fallback for the person who started the agent |
 | `POST /agent-keys/boxes/{boxId}/switch` | Switch to the fallback shown for this `revision`. A stale choice returns 409 |
-| `POST /agent-starts/terminal` | Open a private terminal. Send `account` and `model` together to use the connected ChatGPT plan with Codex. Omit both for in-terminal sign-in |
+| `POST /agent-starts/terminal` | Open a [private terminal](../api/README.md#agents-with-their-own-sign-in) for sign-in. Send `agent` and optionally `repository` and `task` |
 | `POST /agent-starts`, `GET /agent-starts/{id}` | Start an agent, then follow its phase until `done` or `error` |
 
 The Dashboard never receives an account's token. The person signs in on the provider's own page, or enters a key

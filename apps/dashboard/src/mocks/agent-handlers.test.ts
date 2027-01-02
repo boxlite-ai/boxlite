@@ -105,6 +105,10 @@ it('offers models once an account is connected', async () => {
   expect((await models())?.opencode).toHaveLength(1)
 })
 
+it('refuses to open a private terminal for Codex', async () => {
+  await expect(api.open({ agent: 'codex' }, 'key-2')).rejects.toMatchObject({ response: { status: 400 } })
+})
+
 it('opens an agent that has its own screen', async () => {
   const { id } = await api.open({ agent: 'claude' }, 'key-1')
   let start = await api.starting(id)

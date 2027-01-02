@@ -131,10 +131,7 @@ export type StartInput = {
   credential_id?: string
   fallback_ids?: string[]
 }
-export type TerminalInput = { task?: string; repository?: string } & (
-  | { agent: string; account?: never; model?: never }
-  | { agent: 'codex'; account: 'chatgpt'; model: string }
-)
+export type TerminalInput = { agent: string; task?: string; repository?: string }
 
 export type AgentStatus = 'needs_input' | 'working' | 'idle' | 'failed' | 'unavailable'
 /** What an agent does now, and the newest turn when that is needed to tell. */

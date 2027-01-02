@@ -23,7 +23,6 @@ import {
   IsUUID,
   Matches,
   MaxLength,
-  ValidateIf,
 } from 'class-validator'
 import { type Provider, PROVIDERS } from '../agent-accounts/agent-accounts.service'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
@@ -31,6 +30,7 @@ import { requireConsole } from '../boxlite-rest/agent-console'
 import { AuthContext } from '../common/decorators/auth-context.decorator'
 import { AuthenticatedRateLimitGuard } from '../common/guards/authenticated-rate-limit.guard'
 import type { OrganizationAuthContext } from '../common/interfaces/auth-context.interface'
+import { ReplayValidationPipe } from '../common/replay-validation.pipe'
 import { RequiredOrganizationResourcePermissions } from '../organization/decorators/required-organization-resource-permissions.decorator'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
@@ -78,14 +78,6 @@ export class OpenTerminalInput extends RepositoryInput {
   @MaxLength(20_000)
   @Matches(/\S/)
   task?: string
-  @ValidateIf((input: OpenTerminalInput) => input.account !== undefined || input.model !== undefined)
-  @IsIn(['chatgpt'])
-  account?: 'chatgpt'
-  @ValidateIf((input: OpenTerminalInput) => input.account !== undefined || input.model !== undefined)
-  @IsString()
-  @Matches(/\S/)
-  @MaxLength(200)
-  model?: string
 }
 
 @ApiExcludeController()
@@ -108,11 +100,12 @@ export class AgentStartsController {
   @HttpCode(202)
   open(
     @AuthContext() who: OrganizationAuthContext,
-    @Body() { agent, task, repository, account, model }: OpenTerminalInput,
+    @Body(new ReplayValidationPipe({ whitelist: true, forbidNonWhitelisted: true }))
+    { agent, task, repository }: OpenTerminalInput,
   ) {
     requireConsole()
     if (who.apiKey) throw new ForbiddenException('Sign in to the Dashboard to open an agent.')
-    return this.starts.open(who, agent, { task, repository, account, model })
+    return this.starts.open(who, agent, { task, repository })
   }
 
   @Get(':id')

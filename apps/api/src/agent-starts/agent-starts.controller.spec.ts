@@ -88,26 +88,26 @@ describe('agent start routes', () => {
     fetch(`${base}/terminal`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ agent: 'codex', ...choice }),
+      body: JSON.stringify(choice),
     })
 
-  it('only forwards an explicit model and plan together from an authorized dashboard', async () => {
-    const choice = { account: 'chatgpt', model: 'gpt-6' }
+  it.each([
+    { agent: 'codex' },
+    { agent: 'codex', account: 'chatgpt', model: 'gpt-6' },
+    { agent: 'claude', account: 'chatgpt', model: 'gpt-6' },
+    { agent: 'claude', model: 'gpt-6' },
+  ])('rejects unsupported terminal requests before allocation: %j', async (input) => {
     permissions = ['write:boxes']
-    for (const invalid of [
-      { account: 'chatgpt' },
-      { model: 'gpt-6' },
-      { ...choice, account: 'openai' },
-      { ...choice, account: null },
-      { ...choice, model: '' },
-    ])
-      expect((await terminal(invalid)).status).toBe(400)
+    expect((await terminal(input)).status).toBe(400)
+    expect(starts.open).not.toHaveBeenCalled()
+  })
+
+  it('opens a personal terminal only for an authorized dashboard user', async () => {
+    const options = { task: 'Explain the build', repository: 'octocat/hello' }
+    const choice = { agent: 'claude', ...options }
+    permissions = ['write:boxes']
     expect((await terminal(choice)).status).toBe(202)
-    expect(starts.open).toHaveBeenCalledWith(
-      expect.objectContaining({ userId: 'ana' }),
-      'codex',
-      expect.objectContaining(choice),
-    )
+    expect(starts.open).toHaveBeenCalledWith(expect.objectContaining({ userId: 'ana' }), 'claude', options)
     permissions = []
     expect((await terminal(choice)).status).toBe(403)
     permissions = ['write:boxes']

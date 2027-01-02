@@ -60,9 +60,8 @@ const PACKAGES: Record<Format, string> = {
 export const BOX_ENV = { OPENCODE_DISABLE_PROJECT_CONFIG: '1' }
 
 // The Box is the boundary, so Codex may use the network.
-export function codexConfig(url: string, model?: string) {
-  const selected = model === undefined ? '' : `model = ${JSON.stringify(model)}\n`
-  return `${selected}model_provider = "boxlite"
+function codexConfig(url: string) {
+  return `model_provider = "boxlite"
 check_for_update_on_startup = false
 
 [sandbox_workspace_write]
