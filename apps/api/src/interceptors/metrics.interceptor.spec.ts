@@ -36,7 +36,9 @@ import { AccountFactsService } from '../analytics/services/account-facts.service
 import { AnalyticsService } from '../analytics/services/analytics.service'
 import { AuthGuard } from '@nestjs/passport'
 import { of, lastValueFrom } from 'rxjs'
+import { OnboardingController } from '../organization/controllers/onboarding.controller'
 import { OrganizationController } from '../organization/controllers/organization.controller'
+import { OnboardingService } from '../organization/services/onboarding.service'
 import { OrganizationService } from '../organization/services/organization.service'
 import { OrganizationUserService } from '../organization/services/organization-user.service'
 import { OrganizationInvitationService } from '../organization/services/organization-invitation.service'
@@ -64,14 +66,18 @@ const CONFIG: Record<string, string> = {
 describe('MetricsInterceptor', () => {
   let app: INestApplication
   let catalog: { delete: jest.Mock; deleteAlias: jest.Mock }
+  let saveOnboarding: jest.Mock
 
   beforeEach(async () => {
     mockCapture.mockReset()
     catalog = { delete: jest.fn().mockResolvedValue(undefined), deleteAlias: jest.fn().mockResolvedValue(undefined) }
 
+    saveOnboarding = jest.fn(async (_org, submittedBy, input) => ({ ...input, submittedBy, submittedAt: 'now' }))
+
     const moduleRef = await Test.createTestingModule({
       controllers: [
         ImageController,
+        OnboardingController,
         OrganizationController,
         BoxliteImageController,
         VolumeController,
@@ -83,6 +89,7 @@ describe('MetricsInterceptor', () => {
         { provide: AccountFactsService, useValue: noAccountFacts },
         { provide: TypedConfigService, useValue: { get: (key: string) => CONFIG[key] } },
         { provide: ImageCatalogService, useValue: catalog },
+        { provide: OnboardingService, useValue: { saveOnboarding } },
         { provide: VolumeService, useValue: { create: async () => volume, waitForReady: async () => volume } },
         {
           provide: OrganizationService,
@@ -290,6 +297,37 @@ describe('MetricsInterceptor', () => {
       }),
     )
     expect(mockCapture).toHaveBeenCalledWith(expect.objectContaining({ event: 'api_organization_created' }))
+  })
+
+  describe('saving the onboarding answer', () => {
+    const save = async () =>
+      fetch(`${await app.getUrl()}/api/organizations/${ORGANIZATION.id}/onboarding`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ useCase: 'coding-agent', note: 'private-note' }),
+      })
+
+    it('puts the saved use case on the organization, without the note', async () => {
+      const dispatch = jest.spyOn(grantedAnalyticsConsent, 'dispatch')
+      expect((await save()).status).toBe(200)
+      expect(mockCapture).toHaveBeenCalledTimes(1)
+      const [event] = mockCapture.mock.calls[0]
+      expect(event).toMatchObject({
+        event: '$groupidentify',
+        properties: { $group_type: 'organization', $group_key: ORGANIZATION.id },
+      })
+      expect(event.properties.$group_set).toEqual({ use_case: 'coding-agent', environment: 'test' })
+      expect(JSON.stringify(event)).not.toContain('private-note')
+      // The creator is checked through the organization, and the member who saved by ID.
+      expect(dispatch.mock.calls[0][0]).toEqual({ users: ['user-1'], organizations: [ORGANIZATION.id] })
+      dispatch.mockRestore()
+    })
+
+    it('sends nothing when the save fails', async () => {
+      saveOnboarding.mockRejectedValueOnce(new ConflictException())
+      expect((await save()).status).toBe(409)
+      expect(mockCapture).not.toHaveBeenCalled()
+    })
   })
 
   it.each(['posthog.apiKey', 'posthog.host'])('preserves responses without %s', async (missing) => {

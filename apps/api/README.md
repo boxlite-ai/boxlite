@@ -2621,7 +2621,9 @@ Nothing deletes the PostHog person when an account is deleted. Whoever handles t
 
 The first approved `org.active` event per organization every 24 hours also sends `$groupidentify`. PostHog then shows names instead of bare IDs.
 
-The group properties are `name`, `created_at`, `is_default_for_creator` and `environment`. They are read from PostgreSQL at that moment, so renames arrive too.
+The group properties are `name`, `created_at`, `is_default_for_creator`, `use_case` and `environment`. They are read from PostgreSQL at that moment, so renames arrive too.
+
+`use_case` is the organization's saved [onboarding answer](#console-onboarding-analytics). It is left out when there is none.
 
 Redis key `analytics:organization-facts:<organization id>` marks the window. If the database read or the delivery fails, the API deletes the key and later activity tries again. If Redis cannot claim the key, no name is sent.
 
@@ -2633,7 +2635,13 @@ Filter `console_onboarding_step` by `action` for Quickstart interactions. Use `s
 down the deployment mode, SDK tab or template. The Quickstart template picker records
 `quickstart_template_create_click` when the user clicks Create Box.
 
-The Console's welcome dialog records no analytics. Welcome actions such as `org_name_submit_click`,
+The Console's welcome dialog records no clicks. Saving its answer with `PUT /api/organizations/<id>/onboarding` sets `use_case` on the organization group. Break down a chart by that property to compare groups.
+
+- The value is one of the [fixed use cases](../shared/onboarding-use-cases.ts). The free-text note never leaves PostgreSQL.
+- Nothing is sent when the saving member or the creator has turned usage analytics off.
+- If someone changes an answer during the daily refresh, PostHog can show the old one until the next refresh.
+
+Welcome actions such as `org_name_submit_click`,
 `use_case_selected` and `starter_sub_click` appear only in earlier events, which the shared contract
 still accepts and queries still return.
 

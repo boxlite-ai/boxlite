@@ -11,6 +11,7 @@ import { tap } from 'rxjs/operators'
 import { AnalyticsService } from '../analytics/services/analytics.service'
 import { Request } from 'express'
 import { CreateOrganizationDto } from '../organization/dto/create-organization.dto'
+import { OnboardingDto } from '../organization/dto/onboarding.dto'
 import { OrganizationDto } from '../organization/dto/organization.dto'
 import { UpdateOrganizationMemberAccessDto } from '../organization/dto/update-organization-member-access.dto'
 import { CreateOrganizationRoleDto } from '../organization/dto/create-organization-role.dto'
@@ -185,6 +186,9 @@ export class MetricsInterceptor implements NestInterceptor {
           case '/api/v1/:prefix/boxes/:boxId/network/inbound':
             this.captureUpdateInboundMode(props, request.params.boxId, request.body?.mode)
             break
+          case '/api/organizations/:organizationId/onboarding':
+            if (!error) this.identifyUseCase(props, request.params.organizationId, response)
+            break
           case '/api/organizations/:organizationId/roles/:roleId':
             this.captureUpdateOrganizationRole(
               props,
@@ -295,6 +299,18 @@ export class MetricsInterceptor implements NestInterceptor {
       organization_name: request.name,
       organization_default_region_id: request.defaultRegionId,
     })
+  }
+
+  /** The free-text note in the same answer stays in PostgreSQL. */
+  private identifyUseCase(props: CommonCaptureProps, organizationId: string, { useCase }: OnboardingDto) {
+    this.analytics.groupIdentify(
+      {
+        groupType: 'organization',
+        groupKey: organizationId,
+        properties: { use_case: useCase, environment: this.configService.get('posthog.environment') },
+      },
+      [props.distinctId],
+    )
   }
 
   private captureLeaveOrganization(props: CommonCaptureProps, organizationId: string) {
