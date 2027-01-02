@@ -196,9 +196,11 @@ func (c *Client) memorySnapshot(ctx context.Context, boxID string) (memorySnapsh
 	// native resize state as well so a completion-save failure cannot make a
 	// later request choose a target below memory already accepted by the VMM.
 	hostMiB := info.MemoryMiB
-	if resources, resizeErr := bx.Resize(ctx, boxlite.ResizeOptions{}); resizeErr == nil {
-		hostMiB = effectiveHostMemoryMiB(hostMiB, resources)
+	resources, err := bx.Resize(ctx, boxlite.ResizeOptions{})
+	if err != nil {
+		return memorySnapshot{}, fmt.Errorf("read Box %s live resize state: %w", boxID, err)
 	}
+	hostMiB = effectiveHostMemoryMiB(hostMiB, resources)
 	snapshot := memorySnapshot{box: bx, hostMiB: hostMiB, guest: *info, metrics: metrics}
 	snapshot.guest.MemoryMiB = int((metrics.MemoryTotalBytes + mib - 1) / mib)
 	return snapshot, nil
