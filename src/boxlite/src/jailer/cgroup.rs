@@ -144,6 +144,33 @@ pub fn cgroup_path(box_id: &str) -> PathBuf {
     get_cgroup_base().join(BOXLITE_CGROUP).join(box_id)
 }
 
+#[cfg(unix)]
+type CgroupIdentity = (u64, u64);
+
+#[cfg(not(unix))]
+type CgroupIdentity = ();
+
+/// Return the identity of a cgroup directory so a delayed reap cannot act on
+/// a replacement that reused the same Box ID.
+fn cgroup_identity(path: &Path) -> io::Result<CgroupIdentity> {
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("cgroup path {} is not a directory", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(())
+    }
+}
+
 /// Returns `true` for errors that mean the box has no cgroup, its cgroup is
 /// already gone, or `cgroup.kill` is unsupported on this kernel/mount. Any
 /// other error is a real write failure that callers can fail closed on.
@@ -205,9 +232,16 @@ fn try_kill_cgroup_with_timeout(
     reap_timeout: std::time::Duration,
 ) -> io::Result<bool> {
     let cgroup_dir = cgroup_path(box_id.as_str());
+    try_kill_cgroup_path_with_timeout(&cgroup_dir, reap_timeout)
+}
+
+fn try_kill_cgroup_path_with_timeout(
+    cgroup_dir: &Path,
+    reap_timeout: std::time::Duration,
+) -> io::Result<bool> {
     let kill_file = cgroup_dir.join("cgroup.kill");
     reap_cgroup_with_timeout(
-        &cgroup_dir,
+        cgroup_dir,
         || try_kill_cgroup_file(&kill_file),
         reap_timeout,
     )
@@ -271,9 +305,39 @@ pub(super) fn kill_cgroup(box_id: &BoxID) -> bool {
 /// lifecycle-owned cleanup intact, but run it on Tokio's blocking pool for
 /// async stop callers.
 pub(super) async fn kill_cgroup_async(box_id: &BoxID, timeout: std::time::Duration) -> bool {
-    let box_id = box_id.clone();
-    match tokio::task::spawn_blocking(move || {
-        try_kill_cgroup_with_timeout(&box_id, timeout).unwrap_or(false)
+    let cgroup_dir = cgroup_path(box_id.as_str());
+    let expected = match cgroup_identity(&cgroup_dir) {
+        Ok(identity) => identity,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
+        Err(error) => {
+            tracing::warn!(
+                path = %cgroup_dir.display(),
+                %error,
+                "Cannot identify cgroup before async reap"
+            );
+            return false;
+        }
+    };
+    match tokio::task::spawn_blocking(move || match cgroup_identity(&cgroup_dir) {
+        Ok(identity) if identity == expected => {
+            try_kill_cgroup_path_with_timeout(&cgroup_dir, timeout).unwrap_or(false)
+        }
+        Ok(_) => {
+            tracing::warn!(
+                path = %cgroup_dir.display(),
+                "Skipping stale async cgroup reap for a replacement directory"
+            );
+            false
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => {
+            tracing::warn!(
+                path = %cgroup_dir.display(),
+                %error,
+                "Cannot identify cgroup before async reap"
+            );
+            false
+        }
     })
     .await
     {
@@ -794,17 +858,6 @@ fn remove_dir_retrying_busy_with(
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => sleep(backoff.next_wait(e)?),
-        }
-    }
-}
-
-async fn remove_dir_retrying_busy_async(path: &Path) -> io::Result<()> {
-    let mut backoff = BusyBackoff::new(CGROUP_REMOVE_MAX_WAIT);
-    loop {
-        match fs::remove_dir(path) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => tokio::time::sleep(backoff.next_wait(e)?).await,
         }
     }
 }
