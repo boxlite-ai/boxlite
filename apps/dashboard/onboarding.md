@@ -33,6 +33,7 @@ Manage [analytics preferences](README.md#product-analytics-preferences) from **P
 Closing records completion under `boxlite:welcome:<user>:<organization>` in local
 storage, so the welcome does not return in that browser.
 Closing with a use case selected starts a save. If that request fails after dismissal, the welcome returns on the next load.
+If the owner changes the use case after an earlier save, dismissal saves the changed answer once; an unchanged answer is not saved twice.
 
 If a save fails while the dialog is open, retry or choose **skip**.
 Escape also skips after a visible failure without repeating the save.

@@ -634,6 +634,38 @@ it('billing recovery dismisses a failed Welcome save without repeating it', asyn
   expect(dialog()).toBeNull()
 })
 
+it('saves a changed use case on dismissal after a failed trial checkout', async () => {
+  billingWithoutCard()
+  state.offers = [{ name: 'Starter', eligible: true, durationSeconds: 259_200 }]
+  state.refetch.mockRejectedValueOnce(new Error('offline'))
+  await mount()
+  await click('Coding agent')
+  await click('Start free trial')
+  expect(state.save).toHaveBeenCalledExactlyOnceWith('org', { useCase: 'coding-agent', note: '' })
+  expect(state.upgrade).not.toHaveBeenCalled()
+  await click('Run tests or CI')
+  await clickOutside()
+  expect(state.save).toHaveBeenCalledTimes(2)
+  expect(state.save).toHaveBeenLastCalledWith('org', { useCase: 'code-execution', note: '' })
+  expect(dialog()).toBeNull()
+  expect(JSON.parse(localStorage.getItem('boxlite:welcome:user:org') ?? '{}').completedAt).toBeGreaterThan(0)
+})
+
+it('does not save an unchanged use case twice after a failed trial checkout', async () => {
+  billingWithoutCard()
+  state.offers = [{ name: 'Starter', eligible: true, durationSeconds: 259_200 }]
+  state.refetch.mockRejectedValueOnce(new Error('offline'))
+  await mount()
+  await click('Coding agent')
+  await click('Start free trial')
+  expect(state.save).toHaveBeenCalledExactlyOnceWith('org', { useCase: 'coding-agent', note: '' })
+  expect(state.upgrade).not.toHaveBeenCalled()
+  await clickOutside()
+  expect(state.save).toHaveBeenCalledOnce()
+  expect(dialog()).toBeNull()
+  expect(JSON.parse(localStorage.getItem('boxlite:welcome:user:org') ?? '{}').completedAt).toBeGreaterThan(0)
+})
+
 it.each(['Add payment method', 'Start free trial'])(
   'records a dismissed Welcome save without continuing to %s',
   async (action) => {
