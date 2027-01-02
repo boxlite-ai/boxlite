@@ -875,6 +875,17 @@ fn remove_dir_retrying_busy_with(
     }
 }
 
+async fn remove_dir_retrying_busy_async(path: &Path) -> io::Result<()> {
+    let mut backoff = BusyBackoff::new(CGROUP_REMOVE_MAX_WAIT);
+    loop {
+        match fs::remove_dir(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => tokio::time::sleep(backoff.next_wait(e)?).await,
+        }
+    }
+}
+
 fn create_error(path: &Path, e: io::Error) -> JailerError {
     JailerError::Cgroup(format!(
         "Failed to create cgroup at {}: {e}",
