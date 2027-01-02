@@ -152,6 +152,121 @@ async fn stdin_and_tunnel_write_errors_propagate_without_waiting_for_remote_eof(
     .await;
 }
 
+struct FlushBuffered {
+    pending: Vec<u8>,
+    flushed: Arc<Mutex<Vec<u8>>>,
+    fail_flush: bool,
+}
+
+impl Default for FlushBuffered {
+    fn default() -> Self {
+        Self {
+            pending: Vec::new(),
+            flushed: Arc::new(Mutex::new(Vec::new())),
+            fail_flush: false,
+        }
+    }
+}
+
+impl FlushBuffered {
+    fn failing() -> Self {
+        Self {
+            fail_flush: true,
+            ..Self::default()
+        }
+    }
+}
+
+impl AsyncWrite for FlushBuffered {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.get_mut().pending.extend_from_slice(buf);
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.fail_flush {
+            return Poll::Ready(Err(io::Error::other("injected flush failure")));
+        }
+        this.flushed.lock().unwrap().append(&mut this.pending);
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn tunnel_upload_flushes_writes_before_the_peer_replies() {
+    let payload = b"SSH request";
+    let writer = FlushBuffered::default();
+    let flushed = Arc::clone(&writer.flushed);
+    let (reader, _peer) = tokio::io::duplex(64);
+    tokio::select! {
+        result = relay(
+            reader,
+            writer,
+            || Cursor::new(*payload),
+            io::sink,
+        ) => panic!("relay finished while the peer was still open: {result:?}"),
+        () = async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if *flushed.lock().unwrap() == payload {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    panic!(
+                        "upload was not flushed; peer saw {:?}",
+                        flushed.lock().unwrap()
+                    );
+                }
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+}
+
+#[tokio::test]
+async fn write_flushes_buffered_tunnel_bytes() {
+    let mut writer = FlushBuffered::default();
+    let flushed = Arc::clone(&writer.flushed);
+    write_tunnel_bytes(&mut writer, b"hello").await.unwrap();
+    assert_eq!(*flushed.lock().unwrap(), b"hello");
+}
+
+#[tokio::test]
+async fn write_reports_flush_errors_as_write_errors() {
+    let error = write_tunnel_bytes(&mut FlushBuffered::failing(), b"hello")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("write SSH tunnel"), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("injected flush failure"),
+        "{error:#}"
+    );
+}
+
+#[tokio::test]
+async fn tunnel_flush_errors_propagate_as_write_errors() {
+    let (reader, _held_open) = tokio::io::duplex(64);
+    assert_error(
+        relay(
+            reader,
+            FlushBuffered::failing(),
+            || Cursor::new(b"request"),
+            io::sink,
+        ),
+        "write SSH tunnel",
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn tunnel_read_and_stdout_write_errors_propagate() {
     assert_error(
