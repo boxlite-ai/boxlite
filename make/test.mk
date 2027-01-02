@@ -960,7 +960,7 @@ test\:auto-resize\:guest:
 	@BOXLITE_AUTO_RESIZE=1 cargo test -p boxlite-guest --features auto-resize --bin boxlite-guest -- service::memory_growth_client::tests $(CARGOTEST_FILTER)
 	@BOXLITE_AUTO_RESIZE=1 cargo test -p boxlite-guest --features auto-resize --bin boxlite-guest -- service::memory_pressure::enabled::tests $(CARGOTEST_FILTER)
 
-test\:auto-resize\:runner: dev\:go
+test\:auto-resize\:runner:
 	@cd apps/runner && BOXLITE_AUTO_RESIZE=1 $(GO_DEV_ENV) GOFLAGS=-tags=$(GO_DEV_TAGS),boxlite_runner go test -count=1 ./cmd/runner/config ./pkg/services
 
 PHONY_TARGETS += test\:integration\:runner test\:integration\:runner\:agents
