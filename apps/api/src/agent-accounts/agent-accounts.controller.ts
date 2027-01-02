@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0
 
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -11,6 +12,7 @@ import {
   Logger,
   NotFoundException,
   Param,
+  ParseUUIDPipe,
   Post,
   Query,
   Req,
@@ -20,6 +22,7 @@ import {
 import { ApiExcludeController } from '@nestjs/swagger'
 import { IsObject, IsOptional, IsString, Matches, MaxLength } from 'class-validator'
 import type { Request, Response } from 'express'
+import { z } from 'zod'
 import { RoutePath } from '../../../shared/console-routes'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { requireConsole } from '../boxlite-rest/agent-console'
@@ -37,6 +40,8 @@ import { OrganizationResourcePermission } from '../organization/enums/organizati
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
 import { AgentAccountsService, isProvider, type KeyAccount, type Provider } from './agent-accounts.service'
 import { AgentKeysService } from './agent-keys.service'
+import { ClaudeLogin } from './claude-login.service'
+import { planBinding, planCompletion, planInput } from './claude-plan'
 
 // Codes, states and keys are printable ASCII without spaces.
 const TOKEN = /^[\x21-\x7e]+$/
@@ -97,6 +102,7 @@ export class AgentAccountsController {
     private readonly accounts: AgentAccountsService,
     private readonly keys: AgentKeysService,
     private readonly audit: AuditService,
+    private readonly claude: ClaudeLogin,
   ) {}
 
   /** The page asks again while the person enters a one-time code, so this is also where that sign-in ends. */
@@ -108,7 +114,7 @@ export class AgentAccountsController {
     const items = await this.accounts.list(who, shared)
     if (who.apiKey) return { items }
     const named = await this.keys.list(who)
-    return { items: [...items, ...named.items], can_manage: named.can_manage, shared }
+    return { ...named, items: [...items, ...named.items], shared }
   }
 
   /** Like the record of {@link complete}. Most listings connect nothing, so they leave none. */
@@ -143,6 +149,60 @@ export class AgentAccountsController {
   complete(@AuthContext() who: OrganizationAuthContext, @Body() { code, state, client_id }: CompleteSignInInput) {
     requireSignedIn(who)
     return this.accounts.completeSignIn(who, { code, state, clientId: client_id })
+  }
+
+  @Post('claude-plan/connect')
+  @HttpCode(200)
+  async connectClaude(@AuthContext() who: OrganizationAuthContext, @Body() body: unknown, @Res() res: Response) {
+    requireSignedIn(who)
+    const target = planInput(body)
+    await this.keys.authorizeClaude(who, target)
+    res.setHeader('Cache-Control', 'no-store')
+    return this.claude.stream(who, planBinding(target), res)
+  }
+
+  @Post('claude-plan/complete')
+  @HttpCode(200)
+  @Audit({
+    action: AuditAction.CREATE,
+    targetType: AuditTarget.AGENT_ACCOUNT,
+    targetIdFromResult: (result) => result.id,
+  })
+  async completeClaude(@AuthContext() who: OrganizationAuthContext, @Body() body: unknown) {
+    requireSignedIn(who)
+    const input = planCompletion(body)
+    if ('token' in input) return this.keys.saveClaude(who, input, input.token)
+    await this.keys.authorizeClaude(who, input)
+    return this.claude.complete(who, planBinding(input), input.attempt_id, input.code, (token) =>
+      this.keys.saveClaude(who, input, token, true),
+    )
+  }
+
+  @Delete('claude-plan/:id')
+  @HttpCode(204)
+  @Audit({
+    action: AuditAction.DELETE,
+    targetType: AuditTarget.AGENT_ACCOUNT,
+    targetIdFromRequest: (req) => req.params.id,
+  })
+  removeClaude(@AuthContext() who: OrganizationAuthContext, @Param('id', ParseUUIDPipe) id: string) {
+    requireSignedIn(who)
+    return this.keys.remove(who, id, true)
+  }
+
+  @Post('claude-plan/policy')
+  @HttpCode(204)
+  @Audit({
+    action: AuditAction.UPDATE,
+    targetType: AuditTarget.AGENT_ACCOUNT,
+    targetIdFromRequest: () => 'claude-plan',
+  })
+  setClaudePolicy(@AuthContext() who: OrganizationAuthContext, @Body() body: unknown) {
+    requireSignedIn(who)
+    const parsed = z.strictObject({ personal_only: z.boolean() }).safeParse(body)
+    if (!parsed.success)
+      throw new BadRequestException('Choose whether members must use their own Claude subscriptions.')
+    return this.keys.setClaudePolicy(who, parsed.data.personal_only)
   }
 
   @Post(':provider/connect')

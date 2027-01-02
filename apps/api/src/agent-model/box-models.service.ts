@@ -59,16 +59,17 @@ export class BoxModels {
       [boxId],
     )
     if (!grant) return undefined
-    return program(agentId) === 'codex' ? grant.model : `${openCodeProvider(grant.provider)}/${grant.model}`
+    return program(agentId) !== 'opencode' ? grant.model : `${openCodeProvider(grant.provider)}/${grant.model}`
   }
 }
 
-const program = (agentId: string) => (agentId.startsWith('codex_') ? 'codex' : 'opencode')
+export const program = (agentId: string) =>
+  agentId.startsWith('claude_') ? 'claude' : agentId.startsWith('codex_') ? 'codex' : 'opencode'
 
 /** What an agent reports, cut down to what its account offers. */
 export function narrow(agentId: string, reported: AgentModel[], offered: string[]): AgentModel[] {
   const known = new Map(reported.map((model) => [model.id, model]))
-  // Codex runs a model it does not list. OpenCode needs it in its settings, so an agent started earlier may lack it.
-  const unlisted = (id: string) => (program(agentId) === 'codex' ? [{ id, name: id, reasoning_levels: [] }] : [])
+  // Claude and Codex can run a model they do not list. OpenCode needs it in its settings, so an agent started earlier may lack it.
+  const unlisted = (id: string) => (program(agentId) !== 'opencode' ? [{ id, name: id, reasoning_levels: [] }] : [])
   return offered.flatMap((id) => known.get(id) ?? unlisted(id))
 }

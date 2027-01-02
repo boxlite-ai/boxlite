@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { Worker } from 'node:worker_threads'
 import type { AgentKeysService, NamedGrant } from '../agent-accounts/agent-keys.service'
+import { CLAUDE_PLAN } from '../agent-accounts/claude-plan'
 import { FORMATS, keyProvider, wireFormat } from '../agent-accounts/key-providers'
 import type { RelayPath } from './agent-model.service'
 import { checkModel, type Checked } from './model-request.worker'
@@ -27,6 +28,23 @@ function resetTime(value: string) {
   if (!value || !parts) return NaN
   const [, days = '0', hours = '0', minutes = '0', seconds = '0', ms = '0'] = parts
   return Date.now() + (+days * 86400 + +hours * 3600 + +minutes * 60 + +seconds) * 1000 + +ms
+}
+
+// Subscription windows use fractions and Unix seconds. A missing window is unknown.
+function planUsage(headers: IncomingHttpHeaders) {
+  const read = (window: '5h' | '7d') => {
+    const prefix = 'anthropic-ratelimit-unified-' + window
+    const value = headers[prefix + '-utilization']
+    if (typeof value !== 'string' || !/^(?:0(?:\.\d{1,12})?|1(?:\.0{1,12})?)$/.test(value)) return
+    const reset = number(headers[prefix + '-reset'])
+    return {
+      utilization: Number(value),
+      ...(reset && reset < 1e10 && { reset_at: new Date(reset * 1000).toISOString() }),
+    }
+  }
+  const five_hour = read('5h')
+  const seven_day = read('7d')
+  if (five_hour || seven_day) return { five_hour, seven_day }
 }
 
 /** Show request counts only when the provider reports them. A throttle is not a plan balance. */
@@ -143,7 +161,7 @@ export async function namedRequest(
   for (;;) {
     const answer = await send(grant, body)
     const status = answer.statusCode ?? 502
-    const reported = usage(answer.headers)
+    const reported = grant.provider === CLAUDE_PLAN ? planUsage(answer.headers) : usage(answer.headers)
     if (
       (status === 429 || status === 402) &&
       /^application\/json(?:\s*;|$)/i.test(answer.headers['content-type'] ?? '') &&

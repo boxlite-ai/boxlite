@@ -1,4 +1,5 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { program } from '../agent-model/box-models.service'
 import {
   BadRequestException,
   BadGatewayException,
@@ -42,7 +43,7 @@ export class AgentIndex {
         write = this.db.query(
           `INSERT INTO console_agent(org_id,box_id,agent_id,provider,created_by)
           VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`,
-          [organizationId, boxId, id, id.startsWith('codex_') ? 'codex' : 'opencode', userId],
+          [organizationId, boxId, id, program(id), userId],
         )
       } else if (route.endsWith('/turns') && id && res.statusCode === 201) {
         write = this.db.query(

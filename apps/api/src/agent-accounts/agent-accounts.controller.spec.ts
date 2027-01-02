@@ -13,9 +13,13 @@ import { TypedConfigService } from '../config/typed-config.service'
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
 import { AgentAccountCallbackController, AgentAccountsController } from './agent-accounts.controller'
 import { AgentAccountsService } from './agent-accounts.service'
+import { ClaudeLogin } from './claude-login.service'
 import { AgentKeysService } from './agent-keys.service'
 
 describe('agent account routes', () => {
+  const target = { scope: 'personal', label: 'Work' }
+  const login = { stream: jest.fn(), complete: jest.fn() }
+  const plans = { authorizeClaude: jest.fn(), saveClaude: jest.fn().mockResolvedValue({ id: 'connection' }) }
   const before = process.env.AGENTS_CONSOLE_ENABLED
   const who = expect.objectContaining({ organizationId: 'org', userId: 'ana' })
   const accounts = {
@@ -45,10 +49,11 @@ describe('agent account routes', () => {
     const module = await Test.createTestingModule({
       controllers: [AgentAccountsController, AgentAccountCallbackController],
       providers: [
+        { provide: ClaudeLogin, useValue: login },
         { provide: AgentAccountsService, useValue: accounts },
         {
           provide: AgentKeysService,
-          useValue: { list: async () => ({ items: [{ label: 'Research' }], can_manage: false }) },
+          useValue: { ...plans, list: async () => ({ items: [{ label: 'Research' }], can_manage: false }) },
         },
         { provide: AuditService, useValue: audit },
         { provide: APP_INTERCEPTOR, useClass: AuditInterceptor },
@@ -87,6 +92,37 @@ describe('agent account routes', () => {
     const text = await response.text()
     return { status: response.status, body: text ? JSON.parse(text) : undefined }
   }
+
+  it('accepts only one credential type, bound to the intended Claude account', async () => {
+    const path = '/claude-plan/complete'
+    const token = 'sk-ant-oat01-test'
+    const callback = { ...target, attempt_id: 'attempt', code: 'code' }
+    expect(await call('POST', path, { ...callback, token })).toMatchObject({ status: 400 })
+    expect(await call('POST', path, { ...target, token: 'sk-ant-api03-invalid' })).toMatchObject({ status: 400 })
+    expect(plans.saveClaude).not.toHaveBeenCalled()
+    expect(await call('POST', path, { ...target, token })).toMatchObject({ status: 200, body: { id: 'connection' } })
+    login.complete.mockImplementationOnce((_who, _binding, _attempt, _code, save) => save(token))
+    expect(await call('POST', path, callback)).toMatchObject({ status: 200, body: { id: 'connection' } })
+    expect(login.complete).toHaveBeenCalledWith(
+      who,
+      '["personal","Work",null]',
+      'attempt',
+      'code',
+      expect.any(Function),
+    )
+    expect(JSON.stringify(audit.createLog.mock.calls)).not.toContain(token)
+  })
+
+  it('allows only interactive sign-ins to connect, replace, remove or share Claude plans', async () => {
+    apiKey = { permissions: ['write:boxes'] }
+    const path = '/claude-plan/'
+    expect((await call('POST', path + 'connect', target)).status).toBe(403)
+    expect((await call('POST', path + 'complete', { ...target, token: 'sk-ant-oat01-fixture' })).status).toBe(403)
+    expect((await call('POST', path + 'policy', { personal_only: false })).status).toBe(403)
+    expect((await call('DELETE', path + 'cafeface-cafe-41fe-86ff-111111111111')).status).toBe(403)
+    expect(plans.saveClaude).not.toHaveBeenCalled()
+    expect(login.stream).not.toHaveBeenCalled()
+  })
 
   it('acts for the signed-in person', async () => {
     expect(await call('GET', '')).toEqual({

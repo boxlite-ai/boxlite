@@ -374,6 +374,28 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
     })
   })
 
+  it('starts a managed Claude chat with only its relay grant in a shared Box', async () => {
+    await db.query('INSERT INTO organization_user VALUES ($1, $2)', [org, 'ben'])
+    const input: StartInput = { ...task, agent: 'claude', account: 'claude-plan', model: 'claude-sonnet-4-6' }
+    await expect(service.start(ana, input)).rejects.toMatchObject({ status: 409 })
+    expect(calls).toHaveLength(0)
+    on = (call) => (call.path.endsWith('/agents') ? { status: 201, json: { id: 'claude_1' } } : undefined)
+    const { id } = await service.start(ana, { ...input, credential_id: randomUUID() })
+    expect(await ended(id)).toMatchObject({ phase: 'done', agent_id: 'claude_1' })
+    const files: Record<string, string> = {}
+    const extract = tar.extract()
+    Readable.from(calls.find((c) => c.method === 'PUT')?.body).pipe(extract)
+    for await (const entry of extract) files[entry.header.name] = await text(entry)
+    expect(files).toEqual({
+      '.boxlite-agent': '',
+      '.boxlite-agent/model-key': 'bkn_box-key',
+      '.boxlite-agent/model': input.model,
+      '.boxlite-agent/base': 'https://api.example.com/api/agent-model',
+    })
+    expect(calls.filter((c) => c.path.endsWith('/turns')).map((c) => c.body)).toEqual([{ text: task.task }])
+    expect(await db.query('SELECT 1 FROM agent_terminal')).toEqual([])
+  })
+
   it('uses only the selected named keys and rejects an unauthorized selection before allocation', async () => {
     const input = { ...task, credential_id: randomUUID(), fallback_ids: [randomUUID()] }
     named.prepare.mockRejectedValueOnce(new Error('Revoked'))

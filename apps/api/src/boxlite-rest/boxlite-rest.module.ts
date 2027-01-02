@@ -49,6 +49,7 @@ import { SpeculativeCreateAdmissionService } from './speculative-create-admissio
 import { AgentConsoleController, AgentIndex } from './agent-console'
 import { AgentAccountCallbackController, AgentAccountsController } from '../agent-accounts/agent-accounts.controller'
 import { AgentKeysController } from '../agent-accounts/agent-keys.controller'
+import { ClaudeLogin } from '../agent-accounts/claude-login.service'
 import { AgentKeysService } from '../agent-accounts/agent-keys.service'
 import { AgentModelController } from '../agent-model/agent-model.controller'
 import { AgentModelService } from '../agent-model/agent-model.service'
@@ -97,6 +98,7 @@ import { OpenAiClient } from '../agent-accounts/openai.client'
     AgentIndex,
     AgentAccountsService,
     AgentKeysService,
+    ClaudeLogin,
     OpenAiClient,
     AgentModelService,
     BoxModels,

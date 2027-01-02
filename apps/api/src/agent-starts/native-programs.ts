@@ -10,6 +10,7 @@ export type NativeAgent = (typeof NATIVE_AGENTS)[number]
 
 type Launch = {
   agent: NativeAgent | TerminalAgent
+  chat?: boolean
   cwd: string
   task?: string
   model?: string
@@ -184,6 +185,11 @@ export async function prepareNative(input: Launch, install: Install): Promise<Re
   if (!/^\/workspace(?:\/(?!\.{1,2}$)[\w.-]{1,100})?$/.test(cwd) || task?.includes('\0'))
     throw new Error('Invalid workspace or task.')
   const files = settings(input)
+  if (input.chat) {
+    if (agent !== 'claude' || input.provider !== 'claude-plan' || !key) throw new Error('Invalid Claude chat setup.')
+    await install(INSTALL_PROGRAM, programArgs(agent))
+    return files
+  }
   const program = await prepareProgram(agent, install)
   const home = agent === 'pi' || (key && agent !== 'codex') ? '' : `${PERSONAL_HOME}\n${HISTORY[agent]}`
   return {

@@ -197,17 +197,40 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
         )
       expect((await call('other')).status).toBe(403)
       expect((await ask()).status).toBe(404)
-      reply = (res) => res.writeHead(200, { 'content-type': 'text/event-stream' }).end('data: {}\\n\\n')
-      expect(await (await call(model)).text()).toBe('data: {}\\n\\n')
+      reply = (res) =>
+        res
+          .writeHead(200, {
+            'content-type': 'text/event-stream',
+            'anthropic-ratelimit-unified-5h-utilization': '0.11',
+            'anthropic-ratelimit-unified-5h-reset': '1798868400',
+            'anthropic-ratelimit-unified-7d-utilization': '0.23',
+            'anthropic-ratelimit-unified-7d-reset': '1799312400',
+          })
+          .end('data: {}\n\n')
+      expect(await (await call(model)).text()).toBe('data: {}\n\n')
+      expect((await keys.get(actor, box))?.usage).toEqual({
+        five_hour: { utilization: 0.11, reset_at: new Date(1798868400000).toISOString() },
+        seven_day: { utilization: 0.23, reset_at: new Date(1799312400000).toISOString() },
+      })
       expect(destinations).toEqual(['https://api.anthropic.com/v1/models', 'https://api.anthropic.com/v1/messages'])
       expect(received[1].headers).toMatchObject({
         authorization: 'Bearer ' + token,
         'anthropic-beta': 'claude-code-20250219',
       })
       expect(received[1].headers).not.toHaveProperty('x-api-key')
+      reply = (res) =>
+        res
+          .writeHead(200, {
+            'anthropic-ratelimit-unified-5h-utilization': '1.2',
+            'anthropic-ratelimit-unified-7d-utilization': '0',
+            'anthropic-ratelimit-unified-7d-reset': 'yesterday',
+          })
+          .end('{}')
+      expect((await call(model)).status).toBe(200)
+      expect((await keys.get(actor, box))?.usage).toEqual({ seven_day: { utilization: 0 } })
       await keys.remove(actor, id, true)
       expect((await call(model)).status).toBe(401)
-      expect(received).toHaveLength(2)
+      expect(received).toHaveLength(3)
     } finally {
       probe.mockRestore()
     }

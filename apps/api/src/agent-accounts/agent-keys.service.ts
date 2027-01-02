@@ -39,7 +39,14 @@ import { CredentialRefused, OPENAI_API, OpenAiClient } from './openai.client'
 type NamedAccount = KeyAccount | typeof CLAUDE_PLAN
 export type StartAccount = Provider | typeof CLAUDE_PLAN
 type Scope = 'organization' | 'personal'
-type Usage = { limit?: number; remaining?: number; reset_at?: string }
+type PlanWindow = { utilization: number; reset_at?: string }
+type Usage = {
+  limit?: number
+  remaining?: number
+  reset_at?: string
+  five_hour?: PlanWindow
+  seven_day?: PlanWindow
+}
 type Status = 'active' | 'quota' | 'expired'
 type KeyInput = {
   id?: string

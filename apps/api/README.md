@@ -471,7 +471,7 @@ allow two more combinations. The picker and launch service both use [the model m
 | Program | Existing routes | Additional pairs to verify, written as `agent:provider` |
 | --- | --- | --- |
 | Codex | ChatGPT, OpenAI | `codex:foundry` for OpenAI deployments, `codex:openai-compatible` with Responses, `codex:ollama` |
-| Claude Code | Personal sign-in with type `claude` | `claude:anthropic`, `claude:anthropic-compatible`, `claude:bedrock`, `claude:foundry`, `claude:ollama`. Messages models only |
+| Claude Code | [Connected subscription](#managed-claude-subscriptions) with `claude-plan` or independent terminal login with `claude` | `claude:anthropic`, `claude:anthropic-compatible`, `claude:bedrock`, `claude:foundry`, `claude:ollama`. Messages models only |
 | OpenCode | Enabled key providers, ChatGPT | `opencode:openai-compatible` with Responses, `opencode:ollama` for custom servers or models |
 | Pi | None | `pi:opencode-go`, `pi:aster`, `pi:openrouter`, `pi:openai-compatible` with Responses, `pi:ollama` |
 | Muse Code | None | `muse:muse` for an API key, or type `muse-plan` for sign-in |
@@ -507,7 +507,7 @@ For each named key, look up `<agent>/<model>` in `fallback_ids_by_model` using t
 such as `opencode/foundry/my-deployment`. The list shows key IDs and keeps endpoint addresses private.
 
 - Each key must authorize the same agent, provider, model, format and endpoint.
-- A missing entry means no fallback. Sign-ins and OpenCode Go subscriptions cannot participate.
+- A missing entry means no fallback. ChatGPT, in-terminal sign-ins and OpenCode Go subscriptions cannot participate.
 
 The relay checks the Box, membership, permissions, model and grant after receiving the request and
 again before each retry. Revoking access stops subsequent authorizations. A request already dispatched
@@ -712,8 +712,8 @@ The agent page can switch the model between turns. [`BoxModels`](src/agent-model
 | `AGENT_MODEL_URL`              | The relay's address as a Box reaches it, ending in `/api/agent-model/v1`         |
 
 Keyed starts need `AGENT_MODEL_URL`. The Box image supplies OpenCode and Codex.
-The API installs pinned native programs, clones the selected public repository and opens a persistent
-terminal with `agent_id` set to `terminal`.
+For terminal launches, the API installs the pinned program, clones the selected public repository and opens a persistent
+terminal with `agent_id` set to `terminal`. Managed Claude subscriptions use a `claude_` conversation ID.
 
 Reopening attaches to the same session without repeating the initial task.
 If you leave the setup screens of Claude Code or Muse Code before it receives the task, reopening gives it the task again.
@@ -721,6 +721,52 @@ Claude Code and Muse Code can ask for onboarding or workspace trust when the int
 
 With a key, Claude Code starts the first task in Manual mode. A successful start means the terminal opened.
 Open it to approve edits and check the result of the task.
+
+### Managed Claude subscriptions
+
+With `claude-plan` in `AGENT_ACCOUNT_TYPES`, the Dashboard can connect a personal or shared subscription and start Claude Code in chat.
+The independent `claude` setting only controls [in-terminal sign-in](#agents-with-their-own-sign-in).
+
+Enable this flow only under [Anthropic approval for the integration](https://code.claude.com/docs/en/agent-sdk/overview#get-started).
+Use the same account encryption keys on all API replicas. Apply the [subscription migration](../../docs/contributing/architecture/platform/schema.md#agent_key-and-agent_key_grant) and deploy compatible Runners first.
+
+1. In **Agent accounts**, connect a Claude subscription. Pick a name and scope. An organization owner can share a connection or require personal subscriptions.
+2. Approve in the browser and return the code to the dialog. Alternatively, import a token from `claude setup-token`.
+3. Choose **Claude Code**, a connection and a model. A teammate who uses this workspace spends the same subscription. The Box receives only a revocable grant.
+
+```text
+Dashboard → POST /v1/{org}/agent-starts → Claude Code in the Box
+                                            ↓
+                           model relay checks the grant → Anthropic
+```
+
+For example, use the connection ID and a model returned by `GET /v1/{org}/agent-accounts`.
+
+```json
+{
+  "agent": "claude",
+  "account": "claude-plan",
+  "credential_id": "b24ff017-3554-418c-8c35-487fdc38cadb",
+  "model": "claude-sonnet-4-6",
+  "task": "Explain the build"
+}
+```
+
+Sign-in holds an NDJSON stream open while the CLI waits for the code.
+Closing that stream cancels the attempt. Another replica can complete the same attempt through Redis.
+Only a matching user, organization, label, scope and replacement ID can submit it once.
+A fresh login lasts up to one year. Imports have no known expiry.
+
+Agent accounts and chat show the five-hour and seven-day usage windows from the last request.
+Each reported window has a utilization fraction and, when available, a reset time.
+Unreported windows stay hidden. A full window or a generic throttle alone never switches the payer.
+
+Each grant permits one model. Replacing or removing a connection ends access for all Boxes that selected it, including fallback choices.
+Files and transcripts remain. Start a new chat to use the replacement.
+To stop new charges across the deployment, remove `claude-plan` from every replica. To revert the migration, disconnect all plans first.
+
+Before rollout, check a real model list, a tool approval and denial, a teammate's follow-up and an idle restart.
+Verify disconnect on another API replica. The subscription token must stay out of the Box, browser responses, audit records and request logs.
 
 ### Agents with their own sign-in
 
