@@ -587,6 +587,39 @@ func TestMemoryResizeRequestsAreAcceptedAndQueuedPerBox(t *testing.T) {
 
 }
 
+func TestMemoryResizeMergesAdjacentAbsoluteExpansionTargets(t *testing.T) {
+	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: &memoryGrowthRuntimeStub{}})
+	session := &guestSession{boxID: "box-1", conn: discardResizeConn{}}
+	session.resizeMu.Lock()
+	requests := []guestMessage{
+		{Type: "expand", RequestID: 1, BaseMemoryMiB: 4096, TargetMemoryMiB: 6144},
+		{Type: "expand", RequestID: 2, BaseMemoryMiB: 4096, TargetMemoryMiB: 8192},
+		{Type: "expand", RequestID: 3, BaseMemoryMiB: 4096, TargetMemoryMiB: 7168},
+	}
+	for _, request := range requests {
+		if err := server.acceptResize(context.Background(), session, request); err != nil {
+			t.Fatalf("accept request %d: %v", request.RequestID, err)
+		}
+	}
+	session.resizeQueueMu.Lock()
+	if len(session.resizeQueue) != 1 {
+		got := len(session.resizeQueue)
+		session.resizeQueueMu.Unlock()
+		session.resizeMu.Unlock()
+		server.workers.Wait()
+		t.Fatalf("queued batches = %d, want one merged expansion", got)
+	}
+	batch := session.resizeQueue[0]
+	session.resizeQueueMu.Unlock()
+	if batch.operation != "expand" || batch.targetMemoryMiB != 8192 || len(batch.requests) != 3 {
+		session.resizeMu.Unlock()
+		server.workers.Wait()
+		t.Fatalf("merged expansion batch = %#v", batch)
+	}
+	session.resizeMu.Unlock()
+	server.workers.Wait()
+}
+
 func TestMemoryResizeQueueRejectsRequestsAfterPerSessionCap(t *testing.T) {
 	runtime := &memoryGrowthRuntimeStub{}
 	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
@@ -681,6 +714,21 @@ func TestResizeFailureReturnsCapacityErrorCode(t *testing.T) {
 	})
 	if response.ErrorCode != "CAPACITY_REACHED" {
 		t.Fatalf("response = %#v", response)
+	}
+}
+
+func TestMemoryResizeCancellationSkipsVMM(t *testing.T) {
+	runtime := &memoryGrowthRuntimeStub{info: sdkboxlite.BoxInfo{MemoryMiB: 4096}}
+	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	response := server.processResize(resizeJob{
+		ctx:     ctx,
+		session: &guestSession{boxID: "box-1", memoryMiB: 4096},
+		request: guestMessage{Type: "expand", RequestID: 1, BaseMemoryMiB: 4096, TargetMemoryMiB: 8192},
+	})
+	if response.ErrorCode != "CANCELED" || runtime.calls != 0 {
+		t.Fatalf("cancelled resize response = %#v, VMM calls = %d", response, runtime.calls)
 	}
 }
 

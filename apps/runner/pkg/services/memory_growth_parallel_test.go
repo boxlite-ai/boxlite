@@ -204,3 +204,53 @@ func TestMemoryGrowthProcessesManyBoxesInParallel(t *testing.T) {
 		t.Fatalf("random workload did not include both operations, expand=%d shrink=%d", expandCount, shrinkCount)
 	}
 }
+
+func TestMemoryGrowthSerializesRequestsWithinOneBox(t *testing.T) {
+	runtime := newParallelResizeRuntime(2)
+	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
+	session := &guestSession{boxID: "box-1", conn: discardResizeConn{}}
+	ctx := context.Background()
+	for _, request := range []guestMessage{
+		{Type: "expand", RequestID: 1, DeltaMiB: 1280},
+		{Type: "expand", RequestID: 2, DeltaMiB: 1280},
+	} {
+		if err := server.acceptResize(ctx, session, request); err != nil {
+			t.Fatalf("queue request %d: %v", request.RequestID, err)
+		}
+	}
+
+	select {
+	case started := <-runtime.startCh:
+		if started.boxID != "box-1" {
+			t.Fatalf("first resize started for %q", started.boxID)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("first resize did not start")
+	}
+	runtime.mu.Lock()
+	if runtime.maxActive != 1 {
+		runtime.mu.Unlock()
+		t.Fatalf("same-Box active resizes = %d, want 1", runtime.maxActive)
+	}
+	runtime.mu.Unlock()
+	select {
+	case started := <-runtime.startCh:
+		t.Fatalf("second resize started before the first completed: %#v", started)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(runtime.releaseCh)
+	for completed := 0; completed < 2; completed++ {
+		select {
+		case <-runtime.doneCh:
+		case <-time.After(time.Second):
+			t.Fatalf("resize %d did not complete", completed+1)
+		}
+	}
+	server.workers.Wait()
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	if runtime.maxActive != 1 || runtime.completed != 2 {
+		t.Fatalf("same-Box execution maxActive=%d completed=%d", runtime.maxActive, runtime.completed)
+	}
+}
