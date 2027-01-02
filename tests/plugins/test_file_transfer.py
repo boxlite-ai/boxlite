@@ -168,11 +168,18 @@ class FileTransferTests(unittest.TestCase):
                     except socket.timeout:
                         self.fail('A descendant retained its socket after the host exited and cleanup completed')
             finally:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(host.process.pid, signal.SIGKILL)
-                host.process.wait(timeout=5)
-                host.process.stdin.close()
-                host.process.stdout.close()
+                host.close()
+
+    def test_host_close_treats_eperm_as_exited_group(self):
+        host = transfer_hosts.HostProcess([sys.executable, '-c', 'pass'], self.root)
+        try:
+            host.process.wait(timeout=5)
+            with patch.object(transfer_hosts.os, 'killpg', side_effect=PermissionError):
+                host.close()
+            self.assertTrue(host.process.stdin.closed)
+            self.assertTrue(host.process.stdout.closed)
+        finally:
+            host.close()
 
     def test_host_timeout_cleans_up_child(self):
         with patch.object(transfer_hosts, 'TIMEOUT', 0), self.assertRaises(transfer_hosts.TransferError):
