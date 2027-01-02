@@ -80,6 +80,33 @@ describeIfRedis('Billing admission publication (real Redis)', () => {
     }
   })
 
+  it('reports each organization once when its balance runs out and once when it recovers', async () => {
+    const lease = await locks.acquireLease(COLLECTION_LOCK, 30)
+    if (!lease) throw new Error('The collection lock is already held')
+    const publish = (negative: string[], recovered: string[]) => {
+      const observedAt = new Date().toISOString()
+      const batch = {
+        id: randomUUID(),
+        startedAt: Date.now(),
+        observedAt,
+        negative: negative.map((id) => [id, observedAt]),
+      }
+      return snapshots.publish(lease, batch as StopBatch, recovered, Date.now() + 30_000)
+    }
+    try {
+      // Organizations already out of balance at the first snapshot did not just run out.
+      expect(await publish(['A'], [])).toEqual({ exhausted: [], restored: [] })
+      expect(await publish(['A', 'B'], [])).toEqual({ exhausted: ['B'], restored: [] })
+      expect(await publish(['A', 'B'], [])).toEqual({ exhausted: [], restored: [] })
+      // An organization whose balance cannot be read is in neither list.
+      expect(await publish(['A'], [])).toEqual({ exhausted: [], restored: [] })
+      expect(await publish(['C'], ['A', 'B', 'D'])).toEqual({ exhausted: ['C'], restored: ['A', 'B'] })
+      expect(await publish([], ['A', 'B', 'C'])).toEqual({ exhausted: [], restored: ['C'] })
+    } finally {
+      await lease.release()
+    }
+  })
+
   it('rejects incomplete snapshots and invalid organization lists read from Redis', async () => {
     await redis.hset(COLLECTION_STATE, 'version', 'v1')
     await expect(snapshots.admission()).rejects.toThrow('Incomplete billing admission snapshot')

@@ -2522,11 +2522,18 @@ Grouped inputs and textareas inherit their InputGroup surface and focus ring; th
 
 ### Content tabs and template filters
 
-Image views and SDK example languages use the shared underline
-tabs and semantic icons. Template categories remain compact selected choices,
-with category icons and wrapping at constrained widths. Selecting a language
-still changes only the displayed example; selecting an Image view preserves its
-existing route behavior. The SDK example's Quickstart link uses the shared link color.
+SDK example languages use the shared underline tabs and semantic icons. Template
+categories remain compact selected choices, with category icons and wrapping at
+constrained widths.
+
+Selecting a language changes only the displayed example. The SDK example's Quickstart link uses the shared link color.
+
+Box pages, Image views and CI views look the same but are links, because each opens its own route.
+They use `TabsNav` and `TabsNavLink`, so people can open one in a new browser tab or copy its address.
+Use `Tabs` only when switching content inside one route.
+
+Tab moves between these links, and the open one has `aria-current="page"`. Product analytics records a click on them
+as control `a` with its destination, not as `tab`.
 
 ### Billing history refresh feedback
 

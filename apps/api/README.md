@@ -476,6 +476,7 @@ allow two more combinations. The picker and launch service both use [the model m
 | Pi | None | `pi:opencode-go`, `pi:aster`, `pi:openrouter`, `pi:openai-compatible` with Responses, `pi:ollama` |
 | Muse Code | None | `muse:muse` for an API key, or type `muse-plan` for sign-in |
 | Gemini through Antigravity | None | Type `google` for sign-in. Verify personal and Google Cloud accounts separately |
+| GitHub Copilot | None | Type `copilot` for sign-in |
 
 For each pair, install the program in a fresh Box, choose a real model and have it edit a file.
 Reopen the session, ask a follow-up about the edit, and verify the payer in the provider's usage history.
@@ -716,7 +717,7 @@ The API installs pinned native programs, clones the selected public repository a
 terminal with `agent_id` set to `terminal`.
 
 Reopening attaches to the same session without repeating the initial task.
-If you leave the setup screens of Claude Code or Muse Code before it receives the task, reopening gives it the task again.
+If you leave the setup screens of Claude Code, Muse Code or GitHub Copilot before it receives the task, reopening gives it the task again.
 Claude Code and Muse Code can ask for onboarding or workspace trust when the interactive session opens.
 
 With a key, Claude Code starts the first task in Manual mode. A successful start means the terminal opened.
@@ -725,7 +726,7 @@ Open it to approve edits and check the result of the task.
 ### Agents with their own sign-in
 
 `POST /v1/{org}/agent-starts/terminal` takes `{"agent":"claude","repository":"octocat/Hello-World","task":"Explain the build"}`.
-The repository and task are optional. You can also sign in through `gemini`, `muse` or `codex`.
+The repository and task are optional. You can also sign in through `gemini`, `muse`, `copilot` or `codex`.
 
 ```text
 Ana opens Claude Code -> Box + tmux + Claude Code -> Ana signs in inside the terminal
@@ -736,12 +737,12 @@ the Box stops         -> Claude Code and its sign-in are gone, the files stay
 With in-terminal sign-in, the provider's program handles authentication. The following rules protect personal terminals, including [terminals linked to a dashboard account](#codex-cli).
 
 - **Memory only:** the program's settings folder is in `/dev/shm`, so no disk, disk checkpoint or Runner move holds the sign-in. Full checkpoints answer `400`, because they hold memory.
-- **Conversations:** Claude Code's conversations stay on the Box's disk, without the sign-in, because `/dev/shm` is too small for them. Whoever opens a disk checkpoint of the Box can read them.
+- **Conversations:** Claude Code, Muse Code and GitHub Copilot keep them on the Box's disk, without the sign-in. `/dev/shm` is too small for them. Whoever opens a disk checkpoint of the Box can read them.
 - **One member:** an [`agent_terminal`](../../docs/contributing/architecture/platform/schema.md#agent_terminal) row marks the Box. It starts, wakes and recovers only while its organization has one member, and otherwise answers `409`.
 - **Joining:** accepting an invitation first stops every running marked Box and answers `409` until they have stopped. The invitation stays open. A Box that is being recovered meanwhile is stopped again.
 - **Waking:** `auto_resume` is off, so only the person wakes the Box.
 - **Idle stop:** the Box stops 8 hours after its last terminal closes. An open terminal counts as activity.
-- Before reverting personal Box protection, remove `claude`, `google`, `muse-plan` and `codex-cli` from `AGENT_ACCOUNT_TYPES` on every replica. Have owners save their work and delete each Box listed by `SELECT box_id FROM agent_terminal`. The migration refuses rollback until they are deleted.
+- Before reverting personal Box protection, remove `claude`, `google`, `muse-plan`, `copilot` and `codex-cli` from `AGENT_ACCOUNT_TYPES` on every replica. Have owners save their work and delete each Box listed by `SELECT box_id FROM agent_terminal`. The migration refuses rollback until they are deleted.
 
 The [terminal installer](src/agent-starts/terminal-programs.ts) pins the version, address and checksum of each program it downloads. The Box refuses a mismatch.
 To update Claude Code, verify the extracted executable against the checksums in the release manifest.
@@ -753,6 +754,21 @@ Before adding `claude` to `AGENT_ACCOUNT_TYPES`:
 
 Before enabling Google or Muse sign-in, verify where the pinned version stores credentials.
 Stop and wake the Box. Check that files survive and that the program asks for a fresh sign-in.
+
+#### GitHub Copilot
+
+The `copilot` type opens the official [Copilot CLI](https://github.com/github/copilot-cli).
+The terminal runs `copilot login --device-code` first, because the program drops a task that comes before a sign-in.
+
+- **Memory:** the sign-in and settings. A stop clears them, so the next start asks for a new code.
+- **Disk:** the program, which unpacks about 380 MB into `/home/boxlite/.cache/copilot`, and the conversations.
+
+To update it, take both checksums from the release's `SHA256SUMS.txt`.
+Before adding `copilot` to `AGENT_ACCOUNT_TYPES`:
+
+1. Confirm that your use fits the [CLI license](https://github.com/github/copilot-cli/blob/main/LICENSE.md) and GitHub's terms.
+2. Sign in with a real plan, then search the Box's disk for the sign-in, and expect nothing.
+3. Stop and wake the Box. Expect a new sign-in, and then the last conversation.
 
 #### Codex CLI
 
@@ -2219,6 +2235,7 @@ Activity does not require the optional logging ClickHouse instance.
 | `user.registration`                                 | `UserService.create`, through `recordOutcomes`                                                                                                                                                                     | requested, success, exception                               |
 | `user.login`                                        | `LoginEventRecorder`                                                                                                                                                                                               | success                                                     |
 | `org.active`                                        | `OrganizationActivityInterceptor`, best effort on a person's first request in an organization each UTC hour; a process exit or lost Redis acknowledgment after claiming the key can suppress the rest of that hour | success                                                     |
+| `org.balance_exhausted`, `org.balance_restored`     | `BoxBillingStateService`, when the blocked-organization list changes                                                                                                                                               | success                                                     |
 | `box.create`, `box.start`, `box.stop`, `box.delete` | `BoxService`, the auto-stop and auto-delete crons                                                                                                                                                                  | requested                                                   |
 | `box.create`, `box.start`, `box.stop`, `box.delete` | `JobStateHandler`, when the runner job finishes                                                                                                                                                                    | success, exception                                          |
 | `box.exec`, `box.file_upload`                       | `BoxliteProxyController`, for `POST …/exec` and `PUT …/files`                                                                                                                                                      | requested, then success or exception by the response status |
@@ -2226,6 +2243,13 @@ Activity does not require the optional logging ClickHouse instance.
 | `api_key.create`                                    | `ApiKeyService`, including platform bootstrap                                                                                                                                                                      | requested, success, exception                               |
 | `volume.create`, `volume.delete`                    | `VolumeService`, shared by REST and Dashboard                                                                                                                                                                      | requested, success, exception                               |
 | `box.open`                                          | Authenticated preview proxy through the last-activity endpoint                                                                                                                                                     | success (sampled anonymous presence)                        |
+
+`org.balance_exhausted` and `org.balance_restored` use the organization ID as `correlation.id` and carry no amount.
+
+- A balance of zero counts as restored, so the event does not prove a payment.
+- An organization whose balance cannot be read keeps its last state.
+- A crash or Redis timeout right after the list is saved can lose an event.
+- The first list ever saved records nothing. An organization already on it gets only the restored event.
 
 Volume success means the command entered the lifecycle queue, not that backing storage is ready or deleted.
 Force-deleting a missing or already-deleting volume is a no-op and emits no event. Mutation failures carry fixed
@@ -2520,6 +2544,25 @@ The HTTP response must finish after the guards verify the actor's organization m
 
 Status polling, terminal resize frames, credential introspection and local-only SDK calls produce no operation rows. File and execution requests contribute at most one row per finished HTTP response, regardless of stream size. Use `cloud.feature.use` for committed checkpoint outcomes, an actual SSH session or tunnel traffic; the HTTP rows measure different stages and should not be summed with click or feature events.
 
+#### One event per request
+
+Box, API key, volume and image requests reach PostHog as `cloud.api.operation`, whether they succeed or fail. Requests from platform staff accounts are not counted. Before adding an event for a new route, check that no existing one answers the question.
+
+Earlier events also carry the names below. Count only one column, or each request counts twice. To cover days before `cloud.api.operation` existed, combine both names and count distinct organizations.
+
+| Name in earlier events | `api.operation` |
+| --- | --- |
+| `api_box_created`, `api_box_creation_failed` | `box.create`, or `checkpoint.restore` for a Box created from a checkpoint |
+| `api_box_started`, `api_box_stopped`, `api_box_deleted` and their failures | `box.start`, `box.stop`, `box.delete` |
+| `api_box_inbound_mode_updated` and its failure | `network.inbound.update` |
+| `api_api_key_created` and its failure | `api_key.create` |
+| `api_volume_created`, `api_volume_deleted` and their failures | `volume.create`, `volume.delete` |
+| `api_image_deleted` and its failure | `image.delete` |
+
+For a Box ID, SDK version or requested size, use [`cloud.box.create`](#cloud-readiness-metrics). PostHog receives no Box name, requested username or image name from these requests.
+
+Creating or deleting an organization and changing its members, roles or invitations have no `api.operation`. Use their `api_organization_*` and `api_invitation_*` events.
+
 ### Querying Activity in PostHog
 
 The producer uses the existing `POSTHOG_API_KEY`, `POSTHOG_HOST` and `POSTHOG_ENVIRONMENT` settings.
@@ -2585,14 +2628,14 @@ The example documents the contract; it has not been executed against a live Post
 | Client/auth          | `properties['client.source']`, `properties['sdk.version']`, `properties['auth.method']`  |
 
 Always filter `properties.activity_schema = '1'` and the exact configured producer environment, including
-nested queries. Legacy `api_*` events remain available for existing analytics but are not Activity rows.
+nested queries. Organization and invitation `api_*` events are not Activity rows.
 Organization-scoped events also carry the existing `organization` group. Unknown people use namespaced
 anonymous/platform distinct IDs with person profiles disabled; do not treat those IDs as people.
 `user.login` has no organization: associate it only with users observed in the requested organization
 and time window. Registration has an organization only on success.
 
 For steps, select the fields above, group equal steps per minute, and request the UI limit plus one
-to report truncation. Include requested/exception outcomes plus successes for `org.active`, `box.open`,
+to report truncation. Include requested/exception outcomes plus successes for `org.active`, `org.balance_exhausted`, `org.balance_restored`, `box.open`,
 `user.login` and `user.registration`; ordinary success records confirm requests already listed.
 Only requested outcomes contribute to operation totals. Preview presence remains anonymous and sampled.
 
@@ -2621,7 +2664,9 @@ Nothing deletes the PostHog person when an account is deleted. Whoever handles t
 
 The first approved `org.active` event per organization every 24 hours also sends `$groupidentify`. PostHog then shows names instead of bare IDs.
 
-The group properties are `name`, `created_at`, `is_default_for_creator` and `environment`. They are read from PostgreSQL at that moment, so renames arrive too.
+The group properties are `name`, `created_at`, `is_default_for_creator`, `use_case` and `environment`. They are read from PostgreSQL at that moment, so renames arrive too.
+
+`use_case` is the organization's saved [onboarding answer](#console-onboarding-analytics). It is left out when there is none.
 
 Redis key `analytics:organization-facts:<organization id>` marks the window. If the database read or the delivery fails, the API deletes the key and later activity tries again. If Redis cannot claim the key, no name is sent.
 
@@ -2633,9 +2678,17 @@ Filter `console_onboarding_step` by `action` for Quickstart interactions. Use `s
 down the deployment mode, SDK tab or template. The Quickstart template picker records
 `quickstart_template_create_click` when the user clicks Create Box.
 
-The Console's welcome dialog records no analytics. Welcome actions such as `org_name_submit_click`,
+The Console's welcome dialog records no clicks. Saving its answer with `PUT /api/organizations/<id>/onboarding` sets `use_case` on the organization group. Break down a chart by that property to compare groups.
+
+- The value is one of the [fixed use cases](../shared/onboarding-use-cases.ts). The free-text note never leaves PostgreSQL.
+- Nothing is sent when the saving member or the creator has turned usage analytics off.
+- If someone changes an answer during the daily refresh, PostHog can show the old one until the next refresh.
+
+Welcome actions such as `org_name_submit_click`,
 `use_case_selected` and `starter_sub_click` appear only in earlier events, which the shared contract
 still accepts and queries still return.
+
+`console_control_click` covers a click on a control with a listed [action](../shared/console-analytics.ts), or on a link to another Console page. Other clicks send nothing. To measure a new control, give it a `data-console-action` and add the action to that list.
 
 **Usage analytics** controls Console clicks and pageviews grouped by organization ID in the `organization` group.
 After a successful preference write the Console reads the effective decision for the current organization again.
@@ -2672,7 +2725,12 @@ The relay checks membership and drops ineligible batches with HTTP 204 so postho
 | Endpoint | Data | Required decision |
 | --- | --- | --- |
 | `POST s/` | Masked snapshots | Neither the member nor creator has disabled recording |
-| `POST e/` | Redacted browser errors | Neither has disabled reports and the Console declares the redacted format |
+| `POST e/`, `POST i/v0/e/` | Redacted browser errors | Neither has disabled reports and the Console declares the redacted format |
+
+posthog-js starts with `e/` and moves to `analytics.endpoint` from PostHog's remote config, which is `/i/v0/e/` today.
+Both paths run the same checks and forward to PostHog's `/e/`. An address missing from this list returns 404, and the SDK drops those reports.
+
+After a release, trigger an error in the Console. PostHog should show a `$exception` event whose `$current_url` is a Console page.
 
 Each batch needs a fresh database check, a known creator and usage enabled for both people.
 `GET /api/analytics/organizations/<id>/consent` returns the member's own `recording`, `reports` and `signup` choices.
@@ -2732,14 +2790,14 @@ Align `LEGAL_PRIVACY_VERSION` and `LEGAL_PRIVACY_URL` with the published policy 
 1. **Migration** — Pause both preference write routes and error forwarding. Apply the [grant restriction](src/migrations/pre-deploy/1797868800000-restrict-legacy-grants-migration.ts) after the recording migration, including on databases that already have the recording columns. Neither migration starts collection.
 2. **First activation** — The first API instance with the new defaults can accept eligible snapshots, errors and signup claims. Resume writes and error forwarding only on instances enforcing both the grant restriction and the error format.
 3. **Mixed versions** — Route scoped reads, both preference routes, both relay paths and signup requests only to upgraded instances. Complete the API rollout before deploying the Console.
-4. **Staging** — Verify a sampled synthetic replay on `s/` and redacted errors on `e/`. Check that old tabs receive 204 for error batches without reaching the collector. The authenticated relay does not handle a project override to `i/v0/e/`.
+4. **Staging** — Verify a sampled synthetic replay on `s/`. Verify redacted errors on the path the remote config selects, `e/` or `i/v0/e/`. Check that old tabs receive 204 for error batches without reaching the collector.
 5. **Incompatible rollback** — Revert the Console first. Suspend consent reads and writes, replay and error forwarding, signup intake and dispatch before restoring an incompatible API. Keep them paused until every instance enforces all choices.
 
 During rollback, keep [both flag routes](#first-party-posthog-proxy) compatible with open Console tabs.
 
 #### Relay traffic
 
-The authenticated `e/` route requires `X-BoxLite-Error-Format: redacted-v1`. Missing or unknown formats get HTTP 204, including other events sharing that route in older tabs.
+The authenticated `e/` and `i/v0/e/` routes require `X-BoxLite-Error-Format: redacted-v1`. Missing or unknown formats get HTTP 204, including other events sharing those routes in older tabs.
 The marker identifies Consoles that redact errors before sending them.
 
 The relay streams the body without inspecting its fields and strips the marker before forwarding. A client that falsely declares the format can still send arbitrary fields.

@@ -50,9 +50,9 @@ export type KeyAccount = 'openai' | KeyProviderId
 export type Provider = 'chatgpt' | KeyAccount
 export const PROVIDERS: Provider[] = ['chatgpt', 'openai', ...(Object.keys(KEY_PROVIDERS) as KeyProviderId[])]
 /** Listed so the page can say that they come later. */
-const PLANNED = ['copilot', 'grok-build']
+const PLANNED = ['grok-build']
 /** Plans that a person signs in to inside each agent. BoxLite never sees the sign-in. */
-const IN_THE_BOX = ['claude', 'google', 'muse-plan']
+const IN_THE_BOX = ['claude', 'google', 'muse-plan', 'copilot']
 export const isProvider = (value: string): value is Provider => PROVIDERS.includes(value as Provider)
 
 /**

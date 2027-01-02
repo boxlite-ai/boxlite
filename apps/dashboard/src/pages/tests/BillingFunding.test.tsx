@@ -157,6 +157,15 @@ describe('Billing funding', () => {
     expect(document.querySelector('colgroup col:nth-child(2)')?.className).toBe('')
   })
 
+  it('distinguishes uncapped resources from missing organization limits', async () => {
+    viewer.role = 'member'
+    api.listPlans.mockResolvedValue([{ id: 'free', name: 'Free', selfServe: true, priceMonthlyCents: 0 }])
+    api.getOrganization.mockResolvedValue({ data: { maxCpuPerBox: 0, maxMemoryPerBox: -1 } })
+    await render(<PlansSection />)
+    await waitForText('No CPU cap · No memory cap · disk unknown')
+    expect(document.body.textContent).toContain('1C · 2G · 10G')
+  })
+
   it('keeps effective Box limits scoped to the organization through refresh failure and switching', async () => {
     viewer.role = 'member'
     api.listPlans.mockResolvedValue([{ id: 'free', name: 'Free', selfServe: true, priceMonthlyCents: 0 }])

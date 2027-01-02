@@ -20,6 +20,13 @@ const lists = [
   ['apps/demo-shop?tab=variables', '.resource-list-row'],
 ]
 
+const pageTabs = {
+  images: ['Image views', ['Images', 'Private registries']],
+  'images/registries': ['Image views', ['Images', 'Private registries']],
+  ci: ['CI views', ['Runners', 'GitHub connections']],
+  'ci/connects': ['CI views', ['Runners', 'GitHub connections']],
+}
+
 export async function checkConsoleLayout(browser, fleetUrl) {
   await checkMobileViewport(browser, fleetUrl)
   const page = await browser.newPage({ viewport: { width: 320, height: 740 }, reducedMotion: 'reduce' })
@@ -66,6 +73,19 @@ export async function checkConsoleLayout(browser, fleetUrl) {
           })
         })
         if (clipped) failures.push(`${route} clips the record or an action at ${width}px`)
+      }
+      if (pageTabs[route]) {
+        const [label, names] = pageTabs[route]
+        const tabs = page.getByRole('navigation', { name: label })
+        for (const width of [320, 1280]) {
+          await page.setViewportSize({ width, height: 740 })
+          for (const name of names) {
+            if (!(await tabs.getByRole('link', { name, exact: true }).isVisible()))
+              failures.push(`${route} hides the ${name} tab link at ${width}px`)
+          }
+          if (await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth))
+            failures.push(`${route} overflows at ${width}px`)
+        }
       }
       await page.setViewportSize({ width: 320, height: 740 })
       if (route === 'images/img-python') {
