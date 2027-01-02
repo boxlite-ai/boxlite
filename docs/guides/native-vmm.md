@@ -398,16 +398,22 @@ without calling `vm.stop()`. Pre-launch failures—such as defense-in-depth
 rejection in `build_post_restore_mounts`, `SharedGuestLayout::prepare`,
 COW child disk creation, or socket setup before the shim starts—clean up
 temporary restore artifacts and fall back to cold boot without calling
-`vm.stop()`. Post-launch failures—a `start_restore` error after the `before_write` callback
-has run, a `wait_for_guest_ready` exit or timeout (10 s), or a
-`Container.PostRestore` failure or timeout (15 s)—call `vm.stop()` first (and
-wait up to 2 s for jailed cgroup drain); only after `vm.stop()` and cgroup
-verification succeed does BoxLite remove the temporary template-backed
-`disk.qcow2` and stale exit/PID files. For `Container.PostRestore` failures
-with at least one writable host volume attached, BoxLite returns
-`RestoreFailure::PostRestoreFailed` and does not fall back to cold boot
-(fail-closed to avoid re-executing irreversible host writes); otherwise it falls
-back to cold boot using the base image disk.
+`vm.stop()`. Post-launch failures fall into two paths: `StartError::Stopped` (where the
+launcher already reaped the child before delivering config or after a failed
+launch) waits up to 2 s for jailed cgroup drain when a child was spawned, and
+if the DB fence write itself failed it removes the unreferenced temporary
+`disk.qcow2` and falls back to cold boot without entering `Failed`; once the DB
+fence is persisted, `StartError::Stopped`, a `wait_for_guest_ready` exit or
+timeout (10 s), or a `Container.PostRestore` failure or timeout (15 s)—with
+`vm.stop()` called first for the latter two—wait up to 2 s for jailed cgroup
+drain, release the `Paused` restore fence to `Failed` in the database first,
+disarm rollback re-fencing, and then remove stale exit/PID files while
+preserving the initialized `disk.qcow2` and image provenance. For
+`Container.PostRestore` failures with at least one writable host volume
+attached, BoxLite returns `RestoreFailure::PostRestoreFailed` and does not fall
+back to cold boot (fail-closed to avoid re-executing irreversible host writes);
+otherwise it falls back to cold boot using the base image disk, atomically
+replacing `disk.qcow2` with a clean base-backed COW disk.
 
 If `vm.stop()` fails after a readiness failure, BoxLite leaves the persistent
 disk intact and returns an error without attempting a cold-boot fallback

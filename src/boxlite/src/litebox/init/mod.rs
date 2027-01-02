@@ -563,17 +563,13 @@ impl BoxBuilder {
     fn resolve_init_flags(state: &BoxState, disk_exists: bool) -> (bool, bool, bool) {
         let status = state.status;
         let checkpoint_restore = status != BoxStatus::Running && state.pending_memory_restore;
-        let uncommitted_app_restore =
-            status != BoxStatus::Running && state.pending_app_restore && state.started_at.is_none();
-        let reuse_rootfs = (status == BoxStatus::Stopped && !uncommitted_app_restore)
+        let reuse_rootfs = status == BoxStatus::Stopped
             || (status == BoxStatus::Configured
                 && !checkpoint_restore
-                && !uncommitted_app_restore
                 && disk_exists
                 && state.rootfs_initialized == Some(true))
             || (status == BoxStatus::Failed
                 && !checkpoint_restore
-                && !uncommitted_app_restore
                 && disk_exists
                 && (state.rootfs_initialized.unwrap_or(true)
                     || state.started_at.is_some()
@@ -609,11 +605,6 @@ impl BoxBuilder {
         {
             return Err(BoxliteError::InvalidState(
                 "unresolved checkpoint restore".into(),
-            ));
-        }
-        if status != BoxStatus::Running && state.pending_app_restore {
-            return Err(BoxliteError::InvalidState(
-                "unresolved app snapshot restore; stop box first".into(),
             ));
         }
         let pid_reader = crate::util::PidFileReader::at(config.box_home.join("shim.pid"));

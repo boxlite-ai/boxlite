@@ -1415,27 +1415,218 @@ async fn shutdown_timeout_keeps_box_and_runtime_locks_until_paused_stop_worker_f
 }
 
 #[test]
-fn pending_app_restore_serde_defaults_false_and_roundtrips() {
-    let default_state = BoxState::new();
-    let json = serde_json::to_value(&default_state).unwrap();
-    assert!(json.get("pending_app_restore").is_none());
+fn legacy_pending_app_restore_json_field_is_ignored_and_stripped() {
+    for legacy_flag in [false, true] {
+        let mut json = serde_json::to_value(BoxState::new()).unwrap();
+        assert!(json.get("pending_app_restore").is_none());
+        json["pending_app_restore"] = serde_json::json!(legacy_flag);
 
-    let legacy_decoded: BoxState = serde_json::from_value(json).unwrap();
-    assert!(!legacy_decoded.pending_app_restore);
-
-    let mut pending = BoxState::new();
-    pending.pending_app_restore = true;
-    let encoded = serde_json::to_value(&pending).unwrap();
-    assert_eq!(
-        encoded.get("pending_app_restore"),
-        Some(&serde_json::json!(true))
-    );
-    let roundtrip: BoxState = serde_json::from_value(encoded).unwrap();
-    assert!(roundtrip.pending_app_restore);
+        let decoded: BoxState = serde_json::from_value(json)
+            .expect("legacy BoxState JSON with pending_app_restore must deserialize");
+        let reencoded = serde_json::to_value(&decoded).unwrap();
+        assert!(reencoded.get("pending_app_restore").is_none());
+    }
 }
 
 #[test]
-fn recovery_stops_uncommitted_app_restore_shim_and_clears_launch_metadata() {
+fn legacy_pending_app_restore_row_is_normalized_to_paused_before_recovery() {
+    for with_live_shim in [true, false] {
+        let (runtime, _temp) = create_test_runtime();
+        let config = test_box_config_in_layout(false, &runtime);
+        let layout = runtime
+            .layout
+            .box_layout(config.id.as_str(), false)
+            .unwrap();
+        let mut state = BoxState::new();
+        state.status = BoxStatus::Configured;
+        state.pid = None;
+        state.rootfs_initialized = Some(true);
+        let lock_id = runtime.lock_manager.allocate().unwrap();
+        runtime
+            .disk_lock_manager
+            .allocate_and_retrieve(lock_id)
+            .unwrap();
+        state.set_lock_id(lock_id);
+        runtime.box_manager.add_box(&config, &state).unwrap();
+
+        // Inject legacy `"pending_app_restore": true` directly into SQLite JSON.
+        runtime
+            .box_manager
+            .store()
+            .db()
+            .conn()
+            .execute(
+                "UPDATE box_state SET json = json_set(json, '$.pending_app_restore', json('true')) WHERE id = ?1",
+                rusqlite::params![config.id.as_str()],
+            )
+            .unwrap();
+
+        std::fs::create_dir_all(layout.disk_path().parent().unwrap()).unwrap();
+        std::fs::write(layout.disk_path(), b"legacy-app-restore-cow").unwrap();
+        let shim_guard = if with_live_shim {
+            let (shim_pid, shim_child) = spawn_dummy_process();
+            write_pid_file_with_fingerprint(&layout.pid_file_path(), shim_pid);
+            Some((shim_pid, ChildGuard(shim_child)))
+        } else {
+            None
+        };
+
+        runtime
+            .box_manager
+            .normalize_legacy_pending_app_restore()
+            .expect("normalize legacy rows");
+        let normalized = runtime.box_manager.update_box(&config.id).unwrap();
+        assert_eq!(normalized.status, BoxStatus::Paused);
+        let raw_json: String = runtime
+            .box_manager
+            .store()
+            .db()
+            .conn()
+            .query_row(
+                "SELECT json FROM box_state WHERE id = ?1",
+                rusqlite::params![config.id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+        assert!(parsed.get("pending_app_restore").is_none());
+
+        let recovered = runtime
+            .recover_single_box_with_cgroup_hooks(
+                config.clone(),
+                normalized,
+                |_| Ok(()),
+                |_| Ok(()),
+            )
+            .expect("recovery settles normalized paused box");
+        assert!(
+            recovered.is_none(),
+            "legacy pending_app_restore shim must never be adopted as Running"
+        );
+        if let Some((shim_pid, _child)) = shim_guard {
+            assert!(!crate::util::is_process_alive(shim_pid));
+        }
+
+        let loaded = runtime.box_manager.update_box(&config.id).unwrap();
+        assert_eq!(loaded.status, BoxStatus::Stopped);
+        assert_eq!(loaded.pid, None);
+        assert!(layout.disk_path().exists());
+        assert!(!layout.pid_file_path().exists());
+    }
+}
+
+#[test]
+fn legacy_pending_app_restore_without_disk_settles_failed_for_fresh_rebuild() {
+    let (runtime, _temp) = create_test_runtime();
+    let config = test_box_config_in_layout(false, &runtime);
+    let mut state = BoxState::new();
+    state.status = BoxStatus::Configured;
+    state.pid = None;
+    state.started_at = None;
+    state.rootfs_initialized = Some(true);
+    let lock_id = runtime.lock_manager.allocate().unwrap();
+    runtime
+        .disk_lock_manager
+        .allocate_and_retrieve(lock_id)
+        .unwrap();
+    state.set_lock_id(lock_id);
+    runtime.box_manager.add_box(&config, &state).unwrap();
+
+    runtime
+        .box_manager
+        .store()
+        .db()
+        .conn()
+        .execute(
+            "UPDATE box_state SET json = json_set(json, '$.pending_app_restore', json('true')) WHERE id = ?1",
+            rusqlite::params![config.id.as_str()],
+        )
+        .unwrap();
+    assert!(!config.box_home.exists());
+
+    // Run full recover_boxes() (including Phase 1 orphan pruning) to verify a
+    // never-started durable legacy box without box_home is preserved and
+    // settled as Failed with rootfs_initialized = Some(false).
+    let recovered = runtime
+        .recover_boxes()
+        .expect("recover_boxes preserves and settles legacy missing-disk box");
+    assert!(recovered.is_empty());
+
+    let loaded = runtime.box_manager.update_box(&config.id).unwrap();
+    assert_eq!(loaded.status, BoxStatus::Failed);
+    assert_eq!(loaded.pid, None);
+    assert_eq!(loaded.rootfs_initialized, Some(false));
+
+    let (_status, next_ctx) =
+        crate::litebox::init::BoxBuilder::new(Arc::clone(&runtime), config, loaded, None)
+            .expect("builder")
+            .prepare_context_for_test()
+            .expect("prepare_context");
+    assert!(!next_ctx.reuse_rootfs);
+}
+
+#[test]
+fn recovery_preserves_started_at_for_exited_paused_box() {
+    let (runtime, _temp) = create_test_runtime();
+    let config = test_box_config_in_layout(false, &runtime);
+    let layout = runtime
+        .layout
+        .box_layout(config.id.as_str(), false)
+        .unwrap();
+    let started_at = chrono::Utc::now();
+    let mut state = BoxState::new();
+    state.status = BoxStatus::Paused;
+    state.pid = None;
+    state.started_at = Some(started_at);
+    state.rootfs_initialized = Some(true);
+    let lock_id = runtime.lock_manager.allocate().unwrap();
+    runtime
+        .disk_lock_manager
+        .allocate_and_retrieve(lock_id)
+        .unwrap();
+    state.set_lock_id(lock_id);
+    runtime.box_manager.add_box(&config, &state).unwrap();
+    std::fs::create_dir_all(layout.disk_path().parent().unwrap()).unwrap();
+    std::fs::write(layout.disk_path(), b"committed-disk").unwrap();
+
+    let recovered = runtime
+        .recover_single_box_with_cgroup_hooks(config.clone(), state, |_| Ok(()), |_| Ok(()))
+        .expect("recovery succeeds");
+    assert!(recovered.is_none());
+
+    let loaded = runtime.box_manager.update_box(&config.id).unwrap();
+    assert_eq!(loaded.status, BoxStatus::Stopped);
+    assert_eq!(loaded.pid, None);
+    assert_eq!(loaded.started_at, Some(started_at));
+}
+
+#[test]
+fn shutdown_sync_settles_paused_box_without_disk_as_failed() {
+    let (runtime, _temp) = create_test_runtime();
+    let config = test_box_config_in_layout(false, &runtime);
+    let mut state = BoxState::new();
+    state.status = BoxStatus::Paused;
+    state.pid = None;
+    state.started_at = None;
+    state.rootfs_initialized = Some(true);
+    let lock_id = runtime.lock_manager.allocate().unwrap();
+    runtime
+        .disk_lock_manager
+        .allocate_and_retrieve(lock_id)
+        .unwrap();
+    state.set_lock_id(lock_id);
+    runtime.box_manager.add_box(&config, &state).unwrap();
+
+    runtime.shutdown_sync_inner(false);
+
+    let loaded = runtime.box_manager.update_box(&config.id).unwrap();
+    assert_eq!(loaded.status, BoxStatus::Failed);
+    assert_eq!(loaded.pid, None);
+    assert_eq!(loaded.rootfs_initialized, Some(false));
+}
+
+#[test]
+fn recovery_stops_fenced_app_restore_shim_and_preserves_disk() {
     let (runtime, _temp) = create_test_runtime();
     let (shim_pid, shim_child) = spawn_dummy_process();
     let _shim_child = ChildGuard(shim_child);
@@ -1463,132 +1654,56 @@ fn recovery_stops_uncommitted_app_restore_shim_and_clears_launch_metadata() {
     };
     runtime
         .box_manager
-        .record_app_restore_launch(&config.id, &restored_cid, Some(&resolved_image))
+        .record_app_restore_launch(&config.id, shim_pid, &restored_cid, Some(&resolved_image))
         .unwrap();
     let launched = runtime.box_manager.update_box(&config.id).unwrap();
-    assert!(launched.pending_app_restore);
-    assert_eq!(launched.status, BoxStatus::Configured);
+    assert_eq!(launched.status, BoxStatus::Paused);
+    assert_eq!(launched.pid, Some(shim_pid));
     assert_eq!(launched.started_at, None);
     std::fs::create_dir_all(layout.disk_path().parent().unwrap()).unwrap();
-    std::fs::write(layout.disk_path(), b"uncommitted-template-cow").unwrap();
+    std::fs::write(layout.disk_path(), b"app-restore-template-cow").unwrap();
     write_pid_file_with_fingerprint(&layout.pid_file_path(), shim_pid);
 
     let recovered = runtime
         .recover_single_box_with_cgroup_hooks(config.clone(), launched, |_| Ok(()), |_| Ok(()))
-        .expect("recovery should stop uncommitted app restore shim");
+        .expect("recovery should stop fenced app restore shim");
     assert!(
         recovered.is_none(),
-        "uncommitted app restore shim must not be adopted as Running"
+        "fenced app restore shim must not be adopted as Running"
     );
     assert!(!crate::util::is_process_alive(shim_pid));
 
     let loaded = runtime.box_manager.update_box(&config.id).unwrap();
-    assert_eq!(loaded.status, BoxStatus::Failed);
-    assert!(loaded.error_reason.is_some());
+    assert_eq!(loaded.status, BoxStatus::Stopped);
     assert_eq!(loaded.pid, None);
     assert_eq!(loaded.started_at, None);
-    assert!(!loaded.pending_app_restore);
-    assert_eq!(loaded.container_id, None);
-    assert_eq!(loaded.rootfs_initialized, Some(false));
-    assert_eq!(loaded.resolved_image, None);
+    assert_eq!(loaded.rootfs_initialized, Some(true));
+    assert_eq!(loaded.resolved_image.as_ref(), Some(&resolved_image));
     assert!(!layout.pid_file_path().exists());
-    assert!(!layout.disk_path().exists());
+    assert!(layout.disk_path().exists());
 
     let (_status, next_ctx) =
         crate::litebox::init::BoxBuilder::new(Arc::clone(&runtime), config, loaded, None)
             .expect("builder")
             .prepare_context_for_test()
             .expect("prepare_context");
-    assert!(!next_ctx.reuse_rootfs);
+    assert!(next_ctx.reuse_rootfs);
+    assert_eq!(next_ctx.built_from.as_ref(), Some(&resolved_image));
 }
 
 #[test]
-fn recovery_clears_uncommitted_app_restore_without_pid_and_with_exited_pid() {
-    for with_exited_pid in [false, true] {
-        let (runtime, _temp) = create_test_runtime();
-        let config = test_box_config_in_layout(false, &runtime);
-        let layout = runtime
-            .layout
-            .box_layout(config.id.as_str(), false)
-            .unwrap();
-        let mut state = BoxState::new();
-        state.status = BoxStatus::Configured;
-        let lock_id = runtime.lock_manager.allocate().unwrap();
-        runtime
-            .disk_lock_manager
-            .allocate_and_retrieve(lock_id)
-            .unwrap();
-        state.set_lock_id(lock_id);
-        runtime.box_manager.add_box(&config, &state).unwrap();
-
-        let restored_cid = crate::ContainerID::new();
-        let resolved_image = crate::images::ResolvedImage {
-            manifest_digest:
-                "sha256:3333333333333333333333333333333333333333333333333333333333333333"
-                    .to_string(),
-            total_layer_size: 4096,
-        };
-        runtime
-            .box_manager
-            .record_app_restore_launch(&config.id, &restored_cid, Some(&resolved_image))
-            .unwrap();
-        let launched = runtime.box_manager.update_box(&config.id).unwrap();
-        std::fs::create_dir_all(layout.disk_path().parent().unwrap()).unwrap();
-        std::fs::write(layout.disk_path(), b"uncommitted-template-cow").unwrap();
-
-        if with_exited_pid {
-            let (dead_pid, mut child) = spawn_dummy_process();
-            write_pid_file_with_fingerprint(&layout.pid_file_path(), dead_pid);
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-
-        let recovered = runtime
-            .recover_single_box_with_cgroup_hooks(config.clone(), launched, |_| Ok(()), |_| Ok(()))
-            .expect("recovery succeeds");
-        assert!(recovered.is_none());
-
-        let loaded = runtime.box_manager.update_box(&config.id).unwrap();
-        assert_eq!(
-            loaded.status,
-            BoxStatus::Failed,
-            "with_exited_pid={with_exited_pid}"
-        );
-        assert!(!loaded.pending_app_restore);
-        assert_eq!(loaded.container_id, None);
-        assert_eq!(loaded.rootfs_initialized, Some(false));
-        assert_eq!(loaded.resolved_image, None);
-        assert!(!layout.disk_path().exists());
-        assert!(!layout.pid_file_path().exists());
-
-        let (_status, next_ctx) =
-            crate::litebox::init::BoxBuilder::new(Arc::clone(&runtime), config, loaded, None)
-                .expect("builder")
-                .prepare_context_for_test()
-                .expect("prepare_context");
-        assert!(!next_ctx.reuse_rootfs);
-    }
-}
-
-#[test]
-fn recovery_preserves_post_save_app_restore_disk_and_clears_flag() {
+fn recovery_refuses_unverified_fenced_app_restore_pid_without_mutating_state() {
     let (runtime, _temp) = create_test_runtime();
+    let (shim_pid, shim_child) = spawn_dummy_process();
+    let _shim_child = ChildGuard(shim_child);
+
     let config = test_box_config_in_layout(false, &runtime);
     let layout = runtime
         .layout
         .box_layout(config.id.as_str(), false)
         .unwrap();
-    let resolved_image = crate::images::ResolvedImage {
-        manifest_digest: "sha256:4444444444444444444444444444444444444444444444444444444444444444"
-            .to_string(),
-        total_layer_size: 4096,
-    };
     let mut state = BoxState::new();
-    state.status = BoxStatus::Stopped;
-    state.started_at = Some(chrono::Utc::now());
-    state.rootfs_initialized = Some(true);
-    state.resolved_image = Some(resolved_image.clone());
-    state.pending_app_restore = true;
+    state.status = BoxStatus::Configured;
     let lock_id = runtime.lock_manager.allocate().unwrap();
     runtime
         .disk_lock_manager
@@ -1596,24 +1711,159 @@ fn recovery_preserves_post_save_app_restore_disk_and_clears_flag() {
         .unwrap();
     state.set_lock_id(lock_id);
     runtime.box_manager.add_box(&config, &state).unwrap();
+
+    let restored_cid = crate::ContainerID::new();
+    let resolved_image = crate::images::ResolvedImage {
+        manifest_digest: "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+            .to_string(),
+        total_layer_size: 4096,
+    };
+    runtime
+        .box_manager
+        .record_app_restore_launch(&config.id, shim_pid, &restored_cid, Some(&resolved_image))
+        .unwrap();
+    let launched = runtime.box_manager.update_box(&config.id).unwrap();
     std::fs::create_dir_all(layout.disk_path().parent().unwrap()).unwrap();
-    std::fs::write(layout.disk_path(), b"committed-disk").unwrap();
+    std::fs::write(layout.disk_path(), b"app-restore-template-cow").unwrap();
+    // Corrupt shim.pid while recorded DB pid is still alive -> UnverifiedLive.
+    std::fs::write(layout.pid_file_path(), b"corrupt-pid").unwrap();
 
     let recovered = runtime
-        .recover_single_box_with_cgroup_hooks(config.clone(), state, |_| Ok(()), |_| Ok(()))
+        .recover_single_box_with_cgroup_hooks(config.clone(), launched, |_| Ok(()), |_| Ok(()))
+        .expect("recovery skips unverified box without error");
+    assert!(recovered.is_none());
+
+    let loaded = runtime.box_manager.update_box(&config.id).unwrap();
+    assert_eq!(loaded.status, BoxStatus::Paused);
+    assert_eq!(loaded.pid, Some(shim_pid));
+    assert_eq!(loaded.container_id.as_ref(), Some(&restored_cid));
+    assert_eq!(loaded.rootfs_initialized, Some(true));
+    assert_eq!(loaded.resolved_image.as_ref(), Some(&resolved_image));
+    assert!(layout.disk_path().exists());
+    assert!(layout.pid_file_path().exists());
+}
+
+#[test]
+fn recovery_settles_exited_fenced_app_restore_to_stopped_and_reuses_disk() {
+    let (runtime, _temp) = create_test_runtime();
+    let (dead_pid, mut child) = spawn_dummy_process();
+    let config = test_box_config_in_layout(false, &runtime);
+    let layout = runtime
+        .layout
+        .box_layout(config.id.as_str(), false)
+        .unwrap();
+    let mut state = BoxState::new();
+    state.status = BoxStatus::Configured;
+    let lock_id = runtime.lock_manager.allocate().unwrap();
+    runtime
+        .disk_lock_manager
+        .allocate_and_retrieve(lock_id)
+        .unwrap();
+    state.set_lock_id(lock_id);
+    runtime.box_manager.add_box(&config, &state).unwrap();
+
+    let restored_cid = crate::ContainerID::new();
+    let resolved_image = crate::images::ResolvedImage {
+        manifest_digest: "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+            .to_string(),
+        total_layer_size: 4096,
+    };
+    runtime
+        .box_manager
+        .record_app_restore_launch(&config.id, dead_pid, &restored_cid, Some(&resolved_image))
+        .unwrap();
+    let launched = runtime.box_manager.update_box(&config.id).unwrap();
+    std::fs::create_dir_all(layout.disk_path().parent().unwrap()).unwrap();
+    std::fs::write(layout.disk_path(), b"app-restore-template-cow").unwrap();
+    write_pid_file_with_fingerprint(&layout.pid_file_path(), dead_pid);
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let recovered = runtime
+        .recover_single_box_with_cgroup_hooks(config.clone(), launched, |_| Ok(()), |_| Ok(()))
         .expect("recovery succeeds");
     assert!(recovered.is_none());
 
     let loaded = runtime.box_manager.update_box(&config.id).unwrap();
     assert_eq!(loaded.status, BoxStatus::Stopped);
-    assert!(!loaded.pending_app_restore);
+    assert_eq!(loaded.pid, None);
     assert_eq!(loaded.rootfs_initialized, Some(true));
     assert_eq!(loaded.resolved_image.as_ref(), Some(&resolved_image));
     assert!(layout.disk_path().exists());
+    assert!(!layout.pid_file_path().exists());
+
+    let (_status, next_ctx) =
+        crate::litebox::init::BoxBuilder::new(Arc::clone(&runtime), config, loaded, None)
+            .expect("builder")
+            .prepare_context_for_test()
+            .expect("prepare_context");
+    assert!(next_ctx.reuse_rootfs);
+    assert_eq!(next_ctx.built_from.as_ref(), Some(&resolved_image));
 }
 
 #[test]
-fn recovery_fences_unstopped_app_restore_shim_as_paused_and_preserves_flag() {
+fn recovery_reaps_nonempty_jailed_cgroup_for_exited_fenced_app_restore() {
+    let (runtime, _temp) = create_test_runtime();
+    let (dead_pid, mut child) = spawn_dummy_process();
+    let mut config = test_box_config_in_layout(false, &runtime);
+    config.options.advanced.security.jailer_enabled = true;
+    let layout = runtime
+        .layout
+        .box_layout(config.id.as_str(), false)
+        .unwrap();
+    let mut state = BoxState::new();
+    state.status = BoxStatus::Configured;
+    let lock_id = runtime.lock_manager.allocate().unwrap();
+    runtime
+        .disk_lock_manager
+        .allocate_and_retrieve(lock_id)
+        .unwrap();
+    state.set_lock_id(lock_id);
+    runtime.box_manager.add_box(&config, &state).unwrap();
+
+    let restored_cid = crate::ContainerID::new();
+    let resolved_image = crate::images::ResolvedImage {
+        manifest_digest: "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+            .to_string(),
+        total_layer_size: 4096,
+    };
+    runtime
+        .box_manager
+        .record_app_restore_launch(&config.id, dead_pid, &restored_cid, Some(&resolved_image))
+        .unwrap();
+    let launched = runtime.box_manager.update_box(&config.id).unwrap();
+    std::fs::create_dir_all(layout.disk_path().parent().unwrap()).unwrap();
+    std::fs::write(layout.disk_path(), b"app-restore-template-cow").unwrap();
+    write_pid_file_with_fingerprint(&layout.pid_file_path(), dead_pid);
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let reap_called = std::cell::Cell::new(false);
+    let recovered = runtime
+        .recover_single_box_with_cgroup_hooks(
+            config.clone(),
+            launched,
+            |_| Err(BoxliteError::InvalidState("cgroup non-empty".into())),
+            |_| {
+                reap_called.set(true);
+                Ok(())
+            },
+        )
+        .expect("recovery reaps non-empty cgroup");
+    assert!(recovered.is_none());
+    assert!(reap_called.get());
+
+    let loaded = runtime.box_manager.update_box(&config.id).unwrap();
+    assert_eq!(loaded.status, BoxStatus::Stopped);
+    assert_eq!(loaded.pid, None);
+    assert_eq!(loaded.rootfs_initialized, Some(true));
+    assert_eq!(loaded.resolved_image.as_ref(), Some(&resolved_image));
+    assert!(layout.disk_path().exists());
+    assert!(!layout.pid_file_path().exists());
+}
+
+#[test]
+fn recovery_fences_unstopped_app_restore_shim_as_paused() {
     let (runtime, _temp) = create_test_runtime();
     let (shim_pid, shim_child) = spawn_dummy_process();
     let _shim_child = ChildGuard(shim_child);
@@ -1642,7 +1892,7 @@ fn recovery_fences_unstopped_app_restore_shim_as_paused_and_preserves_flag() {
     };
     runtime
         .box_manager
-        .record_app_restore_launch(&config.id, &restored_cid, Some(&resolved_image))
+        .record_app_restore_launch(&config.id, shim_pid, &restored_cid, Some(&resolved_image))
         .unwrap();
     let launched = runtime.box_manager.update_box(&config.id).unwrap();
     write_pid_file_with_fingerprint(&layout.pid_file_path(), shim_pid);
@@ -1661,7 +1911,6 @@ fn recovery_fences_unstopped_app_restore_shim_as_paused_and_preserves_flag() {
     assert_eq!(loaded.status, BoxStatus::Paused);
     assert_eq!(loaded.pid, Some(shim_pid));
     assert_eq!(loaded.started_at, None);
-    assert!(loaded.pending_app_restore);
     assert_eq!(loaded.container_id.as_ref(), Some(&restored_cid));
     assert_eq!(loaded.rootfs_initialized, Some(true));
     assert_eq!(loaded.resolved_image.as_ref(), Some(&resolved_image));

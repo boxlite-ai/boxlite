@@ -503,12 +503,14 @@ impl BoxStore {
         Ok(())
     }
 
-    /// Atomically record app-snapshot restore launch metadata (`container_id`,
-    /// `rootfs_initialized = true`, and `resolved_image` when present) before
+    /// Atomically fence an app-snapshot restore launch by setting
+    /// `status = 'paused'`, `pid = Some(pid)`, `container_id`,
+    /// `rootfs_initialized = true`, and `resolved_image` (when present) before
     /// launching the detached restore shim.
     pub fn record_app_restore_launch(
         &self,
         box_id: &str,
+        pid: u32,
         container_id: &crate::runtime::types::ContainerID,
         resolved_image: Option<&crate::images::ResolvedImage>,
     ) -> BoxliteResult<()> {
@@ -518,13 +520,13 @@ impl BoxStore {
                     BoxliteError::Database(format!("Failed to serialize resolved_image: {e}"))
                 })?;
                 db_err!(self.db.conn().execute(
-                    "UPDATE box_state SET json = json_set(json, '$.container_id', ?1, '$.rootfs_initialized', json('true'), '$.resolved_image', json(?2), '$.pending_app_restore', json('true')) WHERE id = ?3",
-                    params![container_id.as_str(), image_json, box_id],
+                    "UPDATE box_state SET status = 'paused', pid = ?1, json = json_set(json, '$.status', 'paused', '$.pid', ?1, '$.container_id', ?2, '$.rootfs_initialized', json('true'), '$.resolved_image', json(?3)) WHERE id = ?4",
+                    params![pid, container_id.as_str(), image_json, box_id],
                 ))?
             }
             None => db_err!(self.db.conn().execute(
-                "UPDATE box_state SET json = json_set(json, '$.container_id', ?1, '$.rootfs_initialized', json('true'), '$.pending_app_restore', json('true')) WHERE id = ?2",
-                params![container_id.as_str(), box_id],
+                "UPDATE box_state SET status = 'paused', pid = ?1, json = json_set(json, '$.status', 'paused', '$.pid', ?1, '$.container_id', ?2, '$.rootfs_initialized', json('true')) WHERE id = ?3",
+                params![pid, container_id.as_str(), box_id],
             ))?,
         };
         if changed == 0 {
@@ -533,17 +535,45 @@ impl BoxStore {
         Ok(())
     }
 
-    /// Atomically reset app-snapshot restore launch metadata (`container_id`,
-    /// `rootfs_initialized`, and `resolved_image`) after confirmed stop and
-    /// disk removal ahead of cold-boot fallback.
-    pub fn clear_app_restore_launch(&self, box_id: &str) -> BoxliteResult<()> {
+    /// Atomically release a confirmed-stopped app-snapshot restore fence:
+    /// transition `status` to `'failed'` with `pid = NULL` while preserving
+    /// `container_id`, `rootfs_initialized`, and `resolved_image`.
+    pub fn clear_app_restore_fence(&self, box_id: &str) -> BoxliteResult<()> {
         let changed = db_err!(self.db.conn().execute(
-            "UPDATE box_state SET json = json_set(json, '$.container_id', json('null'), '$.rootfs_initialized', json('false'), '$.resolved_image', json('null'), '$.pending_app_restore', json('false')) WHERE id = ?1",
+            "UPDATE box_state SET status = 'failed', pid = NULL, json = json_set(json, '$.status', 'failed', '$.pid', json('null')) WHERE id = ?1",
             params![box_id],
         ))?;
         if changed == 0 {
             return Err(BoxliteError::NotFound(box_id.to_string()));
         }
+        Ok(())
+    }
+
+    /// Normalize legacy rows carrying `$.pending_app_restore` in
+    /// `box_state.json`. Non-running rows with `pending_app_restore = true`
+    /// are fenced as `paused` before the key is stripped; all other rows only
+    /// have the key removed.
+    pub fn normalize_legacy_pending_app_restore(&self) -> BoxliteResult<()> {
+        let conn = self.db.conn();
+        let tx = conn.unchecked_transaction().map_err(|e| {
+            BoxliteError::Database(format!("Failed to start legacy restore migration tx: {e}"))
+        })?;
+        db_err!(tx.execute(
+            "UPDATE box_state \
+             SET status = 'paused', \
+                 json = json_remove(json_set(json, '$.status', 'paused'), '$.pending_app_restore') \
+             WHERE status != 'running' AND json_extract(json, '$.pending_app_restore') = 1",
+            [],
+        ))?;
+        db_err!(tx.execute(
+            "UPDATE box_state \
+             SET json = json_remove(json, '$.pending_app_restore') \
+             WHERE json_type(json, '$.pending_app_restore') IS NOT NULL",
+            [],
+        ))?;
+        tx.commit().map_err(|e| {
+            BoxliteError::Database(format!("Failed to commit legacy restore migration tx: {e}"))
+        })?;
         Ok(())
     }
 
