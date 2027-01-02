@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -291,6 +292,46 @@ func TestGuestVSOCKSessionIsDeduplicatedByBoxID(t *testing.T) {
 	}
 	_ = firstGuest.Close()
 	_ = secondGuest.Close()
+}
+
+func TestGuestResizeRejectsOversizedHelloFrame(t *testing.T) {
+	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: &memoryGrowthRuntimeStub{}})
+	host, guest := net.Pipe()
+	defer host.Close()
+	defer guest.Close()
+	go server.serveGuest(context.Background(), host, "box-1")
+
+	frame := `{"type":"hello","padding":"` + strings.Repeat("x", maxGuestMessageBytes) + `"}` + "\n"
+	if _, err := guest.Write([]byte(frame)); err != nil {
+		t.Fatal(err)
+	}
+	response := readGuestMessage(t, guest)
+	if response.Type != "hello_ack" || response.ErrorCode != "INVALID_HELLO" {
+		t.Fatalf("oversized hello response = %#v", response)
+	}
+}
+
+func TestGuestResizeRejectsOversizedRequestFrame(t *testing.T) {
+	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: &memoryGrowthRuntimeStub{}})
+	host, guest := net.Pipe()
+	defer host.Close()
+	defer guest.Close()
+	go server.serveGuest(context.Background(), host, "box-1")
+	if err := json.NewEncoder(guest).Encode(guestMessage{Type: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	if response := readGuestMessage(t, guest); !response.OK {
+		t.Fatalf("hello response = %#v", response)
+	}
+
+	frame := `{"type":"expand","request_id":1,"base_memory_mib":1024,"target_memory_mib":2048,"padding":"` + strings.Repeat("x", maxGuestMessageBytes) + `"}` + "\n"
+	if _, err := guest.Write([]byte(frame)); err != nil {
+		t.Fatal(err)
+	}
+	response := readGuestMessage(t, guest)
+	if response.Type != "result" || response.ErrorCode != "INVALID_REQUEST" {
+		t.Fatalf("oversized request response = %#v", response)
+	}
 }
 
 func TestGuestResizeUsesHostRoute(t *testing.T) {

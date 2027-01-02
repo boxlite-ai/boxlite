@@ -208,6 +208,7 @@ func effectiveHostMemoryMiB(completedMiB int, resources boxlite.BoxResources) in
 	for _, value := range []*uint32{
 		resources.MemoryMiB,
 		resources.RequestedMemoryMiB,
+		resources.PluggedHotplugMemoryMiB,
 		resources.PendingMemoryMiB,
 	} {
 		if value != nil && int(*value) > completedMiB {

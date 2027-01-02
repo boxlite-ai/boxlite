@@ -4,6 +4,8 @@
 package services
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,6 +28,7 @@ const (
 	maxMemorySpecMiB       = blclient.MaxMemorySpecMiB
 	maxResizeQueueRequests = 1024
 	maxResizeBusyRetries   = 7
+	maxGuestMessageBytes   = 16 * 1024
 	resizeHelloTimeout     = 5 * time.Second
 	resizeWriteTimeout     = 3 * time.Second
 )
@@ -34,6 +37,7 @@ const resizeDatabaseBusyMessage = "SQLite connection is busy; retry the same tar
 
 var errDuplicateResizeRequest = errors.New("resize request_id is not strictly increasing")
 var errResizeQueueFull = errors.New("automatic memory resize queue is full")
+var errGuestMessageTooLarge = errors.New("guest message exceeds the per-frame size limit")
 
 type MemoryGrowthServerConfig struct {
 	Logger  *slog.Logger
@@ -197,12 +201,12 @@ func recoverableAcceptError(err error) bool {
 
 func (s *MemoryGrowthServer) serveGuest(ctx context.Context, conn net.Conn, boxID string) {
 	defer conn.Close()
-	decoder := json.NewDecoder(conn)
+	reader := bufio.NewReaderSize(conn, maxGuestMessageBytes+1)
 	if err := conn.SetReadDeadline(time.Now().Add(resizeHelloTimeout)); err != nil {
 		return
 	}
 	var hello guestMessage
-	if err := decoder.Decode(&hello); err != nil || hello.Type != "hello" {
+	if err := decodeGuestFrame(reader, &hello); err != nil || hello.Type != "hello" {
 		_ = writeGuestResponse(conn, nil, guestResponse{Type: "hello_ack", ErrorCode: "INVALID_HELLO", Error: "first message must be hello"})
 		return
 	}
@@ -237,7 +241,7 @@ func (s *MemoryGrowthServer) serveGuest(ctx context.Context, conn net.Conn, boxI
 
 	for {
 		var request guestMessage
-		if err := decoder.Decode(&request); err != nil {
+		if err := decodeGuestFrame(reader, &request); err != nil {
 			if errors.Is(err, io.EOF) || ctx.Err() != nil {
 				break
 			}
@@ -279,6 +283,31 @@ func (s *MemoryGrowthServer) serveGuest(ctx context.Context, conn net.Conn, boxI
 			return
 		}
 	}
+}
+
+// decodeGuestFrame reads one newline-delimited JSON frame without allowing a
+// peer to make the Runner decoder allocate an unbounded message. The reader's
+// buffer is one byte larger than the limit so a frame that exceeds the limit
+// is rejected with bufio.ErrBufferFull before it can grow.
+func decodeGuestFrame(reader *bufio.Reader, dst any) error {
+	frame, err := reader.ReadSlice('\n')
+	if errors.Is(err, bufio.ErrBufferFull) || len(frame) > maxGuestMessageBytes {
+		return errGuestMessageTooLarge
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	frame = bytes.TrimSpace(frame)
+	if len(frame) == 0 {
+		if errors.Is(err, io.EOF) {
+			return io.EOF
+		}
+		return errors.New("empty guest message")
+	}
+	if decodeErr := json.Unmarshal(frame, dst); decodeErr != nil {
+		return decodeErr
+	}
+	return nil
 }
 
 // Keep the Box slot until every accepted resize has finished, even on EOF.
