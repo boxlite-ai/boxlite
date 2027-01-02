@@ -219,6 +219,12 @@ fi
     expect(run()).toEqual([...login, '--continue'])
   })
 
+  it('continues a Copilot conversation that began without a task', async () => {
+    save(await prepareNative({ agent: 'copilot', cwd: '/workspace' }, jest.fn()))
+    expect(run()).toEqual(['login', '--device-code', ''])
+    expect(run()).toEqual(['--continue'])
+  })
+
   it('keeps only the Copilot program and conversations on the disk', async () => {
     const open = (await prepareNative({ agent: 'copilot', cwd: '/workspace' }, jest.fn()))[`${base}/open`]
     const shm = join(home, 'shm')

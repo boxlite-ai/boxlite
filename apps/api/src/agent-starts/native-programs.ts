@@ -169,6 +169,10 @@ exec "$@"
       '  mkdir -p "${signed_in%/*}"',
       '  : > "$signed_in"',
       'fi',
+      // Also without a first task, which leaves no other trace of an earlier start.
+      `if ls ${SAVED.copilot} >/dev/null 2>&1; then`,
+      '  exec "$@" --continue',
+      'fi',
     )
   // Leaving the setup screens ends these before they save a conversation to resume.
   if (agent === 'claude' || agent === 'muse' || agent === 'copilot')
