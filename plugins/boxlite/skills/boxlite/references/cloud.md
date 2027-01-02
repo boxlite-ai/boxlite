@@ -5,7 +5,16 @@ The selected credential determines the granted permissions. Lifecycle and execut
 
 ## Create and execute
 
-Discover lifecycle, execution, and file tools and read their live schemas before calling them.
+Discover the tools on this connection and read their live schemas before calling them.
+The hosted inventory has 14 logical names. Use the host's advertised spelling.
+
+| Task | Tools |
+| --- | --- |
+| Boxes | `createBox`, `listBoxes`, `getBox`, `startBox`, `stopBox`, `removeBox` |
+| Execution | `startExecution`, `getExecution` |
+| Files | `uploadFiles`, `downloadFiles` |
+| Public ports | `updateInboundNetwork`, `prepareTunnel`, `getTunnelUrl`, `revokeTunnel` |
+
 For example, pass this body to `createBox`:
 
 ```json
@@ -102,9 +111,64 @@ Verify build success before replacing the app; retain the previous release and e
 Start with explicit argv, record the execution ID, and verify guest health and a real feature.
 Updates reuse the same Box and data; restore the previous known app when safe after a failed replacement, and still report failure.
 
-Neither cloud connection provides a tool for creating a public tunnel.
-For an existing public URL, verify authorization, reachability and a feature externally before reporting success.
-Keep database/admin/debug ports private and explain running-resource costs and idle-stop behavior.
+## Public ports
+
+Both existing OAuth grants and API keys with effective `write:boxes` can enable inbound access, publish and withdraw public ports.
+Access can outlive the grant. Keep database, admin and debug ports private.
+
+Use the selected organization and exact `box_id` from `getBox` throughout.
+Resolve a name only at selection. Stop on ID mismatch, missing tools or a guest port outside integer range 1–65535.
+
+### Inspect
+
+For an existing URL use only `getTunnelUrl` with `box_id` and `port`.
+Members can inspect without publishing, waking the Box or extending activity.
+A 404 can mean absent, revoked, private or inbound-disabled access.
+
+Report the returned `uri` separately from service health.
+Opening the URL can wake the Box and incur costs. Check reachability and a feature only when authorized.
+
+### Publish
+
+An unambiguous request to make a specific Box port public establishes publication intent.
+Setup, deployment and URL lookup alone grant no such permission.
+Read `getBox` and require `running` or confirmed auto-resume eligibility.
+
+Before enabling inbound, warn that this can restore other public ports and bound domains.
+Clarify missing permission for that exposure. Stop on refusal or uncertainty.
+
+Follow the first applicable row. Check transport, `isError` and the returned fields before proceeding.
+
+| Event | Next tool | Action or report |
+| --- | --- | --- |
+| Unknown or ineligible state | Stop | Explain the missing prerequisite. |
+| Unknown inbound mode | Stop | Verify the Box network settings. |
+| Permission missing | Stop | Clarify the requested exposure. |
+| Inbound enabled | `prepareTunnel` | Skip the inbound write. |
+| Inbound disabled | `updateInboundNetwork` | Send `body.mode="enabled"` once. |
+| Enable confirmed | `prepareTunnel` | Record that inbound is enabled. |
+| Enable denied | Stop | Report denial without publishing. |
+| Enable uncertain | Stop | Inbound may be enabled. |
+| Publish refused after enable | Stop | Inbound is enabled but publication failed. |
+| Publish uncertain after enable | Stop | Inbound is enabled and the port may be public. |
+| Publish uncertain | Stop | The port may be public. |
+| Withdrawal uncertain | Stop | Withdrawal remains unresolved even after a 404. |
+
+For port 3000, send `prepareTunnel` once with `{"box_id":"RETURNED_ID","port":3000,"body":{"isPublic":true}}`.
+Require `isPublic=true` and a returned `uri`. Report refusal separately from any confirmed inbound change.
+
+Never convert a private tunnel on conflict or roll back inbound automatically.
+A lost response or server error can follow a committed write. Never repeat an uncertain PUT, POST or DELETE automatically.
+
+### Withdraw
+
+For an authorized withdrawal, call `revokeTunnel` with `box_id` and `port` even when stopped or inbound-disabled.
+Only public declarations are affected. Use a fresh UUID `Idempotency-Key` for each new enable or withdrawal intent and none for preparation.
+
+A fresh HTTP 204 confirms withdrawal at that instant. A replayed 204 reports history and may follow republication.
+Disabled inbound can hide a declaration that will return when re-enabled.
+
+Existing connections remain open. A racing proxy lookup can cache stale access for three seconds from its fill.
 
 ## Diagnose and clean up
 

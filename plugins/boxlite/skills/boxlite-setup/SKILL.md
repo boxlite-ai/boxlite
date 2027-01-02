@@ -53,6 +53,9 @@ Confirm the intended organization and a successful `listBoxes` response before w
 
 Stop on missing credentials or denial. Keep secrets out of chat, logs, and project files.
 
+Existing OAuth and API key writers with effective `write:boxes` can expose cloud ports.
+Never enable inbound or publish as a setup check. Follow [public ports](../boxlite/references/cloud.md#public-ports) for an explicit request.
+
 ## Local
 
 Skip OAuth sign-in and leave **BoxLite API key** blank. Follow [local setup](../boxlite/references/local.md) and verify the runtime on the actual execution host.

@@ -4,6 +4,22 @@
  */
 
 import { randomUUID, createHash } from 'node:crypto'
+import { createServer, Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { parse } from 'yaml'
+import { exportJWK, generateKeyPair, KeyLike, SignJWT } from 'jose'
+import { DiscoveryModule } from '@nestjs/core'
+import { MCP_STRATEGY } from '@rekog/mcp-nest'
+import { ApiKeyStrategy } from '../auth/api-key.strategy'
+import { JwtStrategy } from '../auth/jwt.strategy'
+import { BoxDto } from '../box/dto/box.dto'
+import { McpAuthMetadata, MCP_ROOT_ROUTES } from '../mcp/mcp-auth-metadata'
+import { McpController, mcpStrategy } from '../mcp/mcp.controller'
+import { useApiBodyParsers } from '../mcp/mcp-body'
+import { McpDispatcher } from '../mcp/mcp-dispatcher'
+import { McpTools } from '../mcp/mcp-tools'
 import { setTimeout as delay } from 'node:timers/promises'
 import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
 import { ExecutionContext, INestApplication } from '@nestjs/common'
@@ -58,8 +74,35 @@ withStores('Public tunnel management over HTTP, Postgres and Redis', () => {
   let base: string
   let target: Box
   let member = true
+  let writer = true
+  const issuer = 'https://issuer.example.test/'
+  const audience = 'https://api.example.test/mcp'
+  let jwks: Server
+  let signingKey: KeyLike
+  let existingGrant: string
+  function grant(scope = 'write:boxes', age = 0) {
+    const now = Math.floor(Date.now() / 1000)
+    return new SignJWT({ sub: caller.userId, iss: issuer, aud: audience, scope, iat: now - age, exp: now + 600 })
+      .setProtectedHeader({ alg: 'RS256', kid: 'test' })
+      .sign(signingKey)
+  }
 
   beforeAll(async () => {
+    const pair = await generateKeyPair('RS256')
+    signingKey = pair.privateKey
+    existingGrant = await grant('write:boxes', 3600)
+    const jwk = { ...(await exportJWK(pair.publicKey)), kid: 'test', alg: 'RS256', use: 'sig' }
+    jwks = createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ keys: [jwk] }))
+    })
+    await new Promise<void>((resolve) => jwks.listen(0, '127.0.0.1', resolve))
+    const jwt = new JwtStrategy(
+      { issuer, audience: 'dashboard', jwksUri: `http://127.0.0.1:${(jwks.address() as AddressInfo).port}/jwks` },
+      { findOne: async () => ({ id: caller.userId, email: caller.email, role: 'admin' }) } as never,
+      { get: jest.fn(), getOrThrow: jest.fn() } as never,
+      { recordFirstUse: async () => undefined } as never,
+    )
     db = await new DataSource({
       type: 'postgres',
       host: process.env.DB_HOST,
@@ -91,6 +134,7 @@ withStores('Public tunnel management over HTTP, Postgres and Redis', () => {
         { invalidateAndWait: async () => undefined } as never,
       ),
       updateLastActivityAt: jest.fn().mockResolvedValue(undefined),
+      toBoxDtoWithExitCode: async (box: Box) => BoxDto.fromBox(box),
       configService: { getOrThrow: (key: string) => (key === 'proxy.domain' ? 'fallback.test' : 'https') },
       regionService: {
         findOne: async (region: string) => (region === 'eu' ? { proxyUrl: 'https://proxy.eu.test' } : null),
@@ -98,8 +142,25 @@ withStores('Public tunnel management over HTTP, Postgres and Redis', () => {
     })
     tunnels = new TunnelService(db.getRepository(Tunnel), redis)
     const module = await Test.createTestingModule({
-      controllers: [BoxliteBoxController, BoxliteProxyController],
+      imports: [DiscoveryModule],
+      controllers: [BoxliteBoxController, BoxliteProxyController, McpController],
       providers: [
+        McpTools,
+        McpDispatcher,
+        McpDelegation,
+        { provide: MCP_STRATEGY, useValue: mcpStrategy },
+        { provide: McpAuthMetadata, useValue: { audience } },
+        { provide: JwtStrategy, useValue: jwt },
+        {
+          provide: ApiKeyStrategy,
+          useValue: {
+            validate: async (key: string) => ({
+              ...caller,
+              role: key.startsWith('admin') ? 'admin' : 'user',
+              apiKey: { organizationId, permissions: key.endsWith('writer') ? ['write:boxes'] : [] },
+            }),
+          },
+        },
         RequestReplayInterceptor,
         BoxRequestReplayService,
         { provide: getRedisConnectionToken(), useValue: redis },
@@ -108,7 +169,10 @@ withStores('Public tunnel management over HTTP, Postgres and Redis', () => {
         { provide: OrganizationService, useValue: { findOne: async () => ({ id: organizationId }) } },
         {
           provide: OrganizationUserService,
-          useValue: { findOneCached: async () => (member ? { role: 'member' } : null) },
+          useValue: {
+            findOneCached: async () => (member ? { role: 'member' } : null),
+            findDefault: async () => ({ organizationId, permissions: new Set(writer ? ['write:boxes'] : []) }),
+          },
         },
       ],
     })
@@ -125,14 +189,22 @@ withStores('Public tunnel management over HTTP, Postgres and Redis', () => {
         },
       })
       .compile()
-    app = module.createNestApplication()
-    app.setGlobalPrefix('api')
+    app = module.createNestApplication({ bodyParser: false })
+    app.setGlobalPrefix('api', { exclude: MCP_ROOT_ROUTES })
+    useApiBodyParsers(app)
     app.useGlobalInterceptors(app.get(RequestReplayInterceptor))
+    await app.init()
+    const spec = (name: string) => parse(readFileSync(resolve(__dirname, '../../../../openapi', name), 'utf8'))
+    app
+      .get(McpTools)
+      .register({ box: spec('box.openapi.yaml'), admin: spec('admin.openapi.yaml'), dashboard: {}, served: () => true })
+    await app.connectMicroservice({ strategy: mcpStrategy }).listen()
     await app.listen(0, '127.0.0.1')
     base = await app.getUrl()
   })
 
   afterAll(async () => {
+    jwks?.close()
     await app?.close()
     if (redis) {
       const keys = await redis.keys(`replay:${organizationId}:*`)
@@ -158,6 +230,7 @@ withStores('Public tunnel management over HTTP, Postgres and Redis', () => {
   }
   beforeEach(async () => {
     member = true
+    writer = true
     jest.clearAllMocks()
     target = await createBox()
   })
@@ -191,6 +264,196 @@ withStores('Public tunnel management over HTTP, Postgres and Redis', () => {
   const change = (data: Partial<Box>) => db.getRepository(Box).update(target.id, data)
   const current = () => db.getRepository(Box).findOneByOrFail({ id: target.id })
   const row = () => db.getRepository(Tunnel).findOneByOrFail({ boxId: target.id, port: 3000 })
+
+  async function rpc(name: string, args: object, credential = existingGrant) {
+    const response = await fetch(base + '/mcp', {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer ' + credential,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        'mcp-protocol-version': '2025-06-18',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name, arguments: { box_id: target.id, ...args } },
+      }),
+    })
+    const message = await response.json()
+    return {
+      status: response.status,
+      challenge: response.headers.get('www-authenticate'),
+      result: message.result,
+      error: message.error,
+    }
+  }
+  const writes = [
+    ['updateInboundNetwork', { body: { mode: 'enabled' } }],
+    ['prepareTunnel', { port: 3000, body: { isPublic: true } }],
+    ['revokeTunnel', { port: 3000 }],
+  ] as const
+
+  it.each(['existing grant', 'new grant', 'key-writer', 'admin-writer', 'admin-reader'])(
+    'runs the four tools with %s',
+    async (kind) => {
+      // A system administrator keeps the same REST exemption as on getBox.
+      if (kind === 'admin-reader') member = false
+      const credential = kind === 'existing grant' ? existingGrant : kind === 'new grant' ? await grant() : kind
+      await change({ inboundEnabled: false })
+      const call = async (name: string, args: object) => (await rpc(name, args, credential)).result
+      expect(await call('getBox', {})).toMatchObject({
+        structuredContent: { box_id: target.id, status: 'running', network: { inbound: { mode: 'disabled' } } },
+      })
+      expect(await call(...writes[0])).toMatchObject({ structuredContent: { mode: 'enabled' } })
+      const prepared = await call(...writes[1])
+      expect(prepared).toMatchObject({
+        structuredContent: { uri: expect.stringContaining('proxy.eu.test'), isPublic: true },
+      })
+      expect((await call('getTunnelUrl', { port: 3000 })).structuredContent).toEqual({
+        uri: prepared.structuredContent.uri,
+      })
+      const key = randomUUID()
+      const revoke = () => call('revokeTunnel', { port: 3000, 'Idempotency-Key': key })
+      const ack = { content: [{ type: 'text', text: 'HTTP 204' }] }
+      expect(await revoke()).toMatchObject(ack)
+      expect(await call('getTunnelUrl', { port: 3000 })).toMatchObject({ isError: true })
+      await call(...writes[1])
+      expect(await revoke()).toMatchObject(ack)
+      expect((await row()).revokedAt).toBeNull()
+    },
+  )
+  it('checks the OAuth scope before dispatch and permits members to look up URLs', async () => {
+    await tunnels.prepare(target.id, 3000)
+    const reader = await grant('delete:boxes')
+    const dispatch = jest.spyOn(app.get(McpDispatcher), 'call')
+    for (const [name, args] of writes) {
+      const denied = await rpc(name, args, reader)
+      expect(denied.status).toBe(403)
+      expect(denied.challenge).toContain('write:boxes')
+    }
+    expect(dispatch).not.toHaveBeenCalled()
+    expect((await rpc('getTunnelUrl', { port: 3000 }, reader)).result.structuredContent.uri).toContain('proxy.eu.test')
+  })
+  it.each(['oauth', 'key-reader'])('enforces effective permissions on %s and denies nonmembers', async (kind) => {
+    const credential = kind === 'oauth' ? existingGrant : kind
+    writer = false
+    await tunnels.prepare(target.id, 3000)
+    const lookup = jest.spyOn(boxes, 'findNetworkBoxById')
+    for (const [name, args] of writes) {
+      expect((await rpc(name, args, credential)).result).toMatchObject({
+        isError: true,
+        structuredContent: { code: 'permission_denied' },
+      })
+    }
+    member = false
+    expect((await rpc('getTunnelUrl', { port: 3000 }, credential)).result).toMatchObject({
+      isError: true,
+      structuredContent: { code: 'permission_denied' },
+    })
+    expect(lookup).not.toHaveBeenCalled()
+    expect((await row()).revokedAt).toBeNull()
+  })
+  it('rejects unsafe tool inputs before REST dispatch', async () => {
+    const dispatch = jest.spyOn(app.get(McpDispatcher), 'call')
+    for (const [name, args] of [
+      ['updateInboundNetwork', {}],
+      ['updateInboundNetwork', { body: { mode: 'disabled' } }],
+      ['prepareTunnel', { port: 3000 }],
+      ['prepareTunnel', { port: 3000, body: {} }],
+      ['prepareTunnel', { port: 3000, body: { isPublic: false } }],
+      ['prepareTunnel', { port: 0, body: { isPublic: true } }],
+      ['revokeTunnel', { port: 65536 }],
+      ['getTunnelUrl', { port: 1.5 }],
+    ] as const) {
+      const failure = await rpc(name, args)
+      expect(failure.result?.isError || !!failure.error).toBe(true)
+    }
+    expect(dispatch).not.toHaveBeenCalled()
+  })
+
+  // A deterministic local host follows the packaged skill's decision table.
+  // Inject missing observations at the host boundary, after real tool calls.
+  const guide = readFileSync(
+    resolve(__dirname, '../../../../plugins/boxlite/skills/boxlite/references/cloud.md'),
+    'utf8',
+  )
+  const steps = new Map(
+    [...guide.matchAll(/^\| ([^|]+) \| (Stop|`\w+`) \| ([^|]+) \|$/gm)].map(([, event, action, report]) => [
+      event,
+      { action: action.replaceAll('`', ''), report },
+    ]),
+  )
+  function next(event: string) {
+    const step = steps.get(event)
+    if (!step) throw new Error('Missing publication instruction for ' + event)
+    return step
+  }
+  it.each([
+    ['enabled', ['prepareTunnel'], /proxy.eu.test/],
+    ['disabled', ['updateInboundNetwork', 'prepareTunnel'], /proxy.eu.test/],
+    ['unknown mode', [], /network settings/],
+    ['unknown state', [], /prerequisite/],
+    ['stopped', [], /prerequisite/],
+    ['permission missing', [], /exposure/],
+    ['denied', ['updateInboundNetwork'], /denial/],
+    ['lost enable', ['updateInboundNetwork'], /may be enabled/],
+    ['conflict', ['updateInboundNetwork', 'prepareTunnel'], /enabled but publication failed/],
+    ['lost publish', ['updateInboundNetwork', 'prepareTunnel'], /enabled and the port may be public/],
+    ['lost withdrawal', ['revokeTunnel'], /unresolved/],
+  ] as const)('follows the public port workflow with %s', async (scenario, expected, report) => {
+    if (scenario !== 'enabled') await change({ inboundEnabled: false })
+    if (scenario === 'stopped') await change({ state: BoxState.STOPPED })
+    if (scenario === 'denied') writer = false
+    if (scenario === 'conflict') await tunnels.prepare(target.id, 3000, false)
+    if (scenario === 'lost withdrawal') await tunnels.prepare(target.id, 3000)
+    const {
+      result: { structuredContent: box },
+    } = await rpc('getBox', {})
+    expect(box.box_id).toBe(target.id)
+    const mode = scenario === 'unknown mode' ? undefined : box.network.inbound.mode
+    const status = scenario === 'unknown state' ? undefined : box.status
+    const dispatch = jest.spyOn(app.get(McpDispatcher), 'call')
+    async function run() {
+      if (scenario === 'lost withdrawal') {
+        await rpc('revokeTunnel', { port: 3000, 'Idempotency-Key': randomUUID() })
+        return next('Withdrawal uncertain')
+      }
+      let step = next(
+        status !== 'running'
+          ? 'Unknown or ineligible state'
+          : !['enabled', 'disabled'].includes(mode)
+            ? 'Unknown inbound mode'
+            : scenario === 'permission missing'
+              ? 'Permission missing'
+              : 'Inbound ' + mode,
+      )
+      if (step.action === 'updateInboundNetwork') {
+        const { result } = await rpc(step.action, { body: { mode: 'enabled' }, 'Idempotency-Key': randomUUID() })
+        if (scenario === 'lost enable') return next('Enable uncertain')
+        if (result.isError) return next('Enable denied')
+        expect(result.structuredContent.mode).toBe('enabled')
+        step = next('Enable confirmed')
+      }
+      if (step.action !== 'prepareTunnel') return step
+      const { result } = await rpc(step.action, { port: 3000, body: { isPublic: true } })
+      if (scenario === 'lost publish') return next('Publish uncertain after enable')
+      if (result.isError) {
+        expect(result.structuredContent.statusCode).toBe(409)
+        return next('Publish refused after enable')
+      }
+      return { action: 'Stop', report: result.structuredContent.uri }
+    }
+    const outcome = await run()
+    expect(dispatch.mock.calls.map(([op]) => op.operationId)).toEqual(expected)
+    expect(outcome.action).toBe('Stop')
+    expect(outcome.report).toMatch(report)
+    if (scenario === 'lost publish')
+      expect(await tunnels.hasPublicDeclaration(target.id, organizationId, 3000)).toBe(true)
+    if (scenario === 'lost enable') expect((await current()).inboundEnabled).toBe(true)
+    if (scenario === 'lost withdrawal') expect((await send('GET')).status).toBe(404)
+  })
 
   it('reads only the regional URI, even when stopped, without touching activity', async () => {
     expect((await send('GET')).status).toBe(404)

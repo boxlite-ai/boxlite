@@ -1733,7 +1733,11 @@ paths:
         "400":
           $ref: "#/components/responses/BadRequestError"
         "403":
-          $ref: "#/components/responses/OperationForbidden"
+          description: The caller cannot access the organization
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "404":
           $ref: "#/components/responses/NotFoundError"
     post:

@@ -92,7 +92,7 @@ def preflight():
     try:
         body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {
             'protocolVersion': '2025-03-26', 'capabilities': {},
-            'clientInfo': {'name': 'boxlite-oauth-preflight', 'version': '0.2.0'},
+            'clientInfo': {'name': 'boxlite-oauth-preflight', 'version': '0.3.0'},
         }}).encode()
         status, headers, _ = request_public(opener, MCP_URL, body)
         challenge = headers.get('WWW-Authenticate', '')

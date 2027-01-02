@@ -1,7 +1,7 @@
 {
   "name": "boxlite",
-  "version": "0.2.0",
-  "description": "Run BoxLite with Cloud OAuth, Cloud API key, or an independent local runtime.",
+  "version": "0.3.0",
+  "description": "Run local or cloud Boxes and transfer files. Existing OAuth and API key writers can publish cloud ports.",
   "author": {
     "name": "BoxLite",
     "url": "https://boxlite.ai"

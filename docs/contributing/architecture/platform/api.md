@@ -1790,11 +1790,13 @@ scope. Clients with narrower grants may need to request additional scopes.
 Check each client's step-up flow on the dev tenant. API-key callers skip both
 OAuth checks and use the key's own REST permissions.
 
-**Tools.** `tools/list` returns 10 tools, each with a display title and complete behavior hints:
+**Tools.** `tools/list` returns 14 tools, each with a display title and complete behavior hints.
 
 | Tools | What they do |
 | --- | --- |
 | `createBox`, `listBoxes`, `getBox`, `startBox`, `stopBox`, `removeBox` | The box operations of the same `operationId` |
+| `updateInboundNetwork`, `prepareTunnel` | Enable inbound access and publish a public guest port |
+| `getTunnelUrl`, `revokeTunnel` | Inspect a public URL without publishing or withdraw a public declaration |
 | `startExecution`, `getExecution` | Run a command; with `wait` (default) the result carries `stdout`, `stderr`, `exit_code` and `complete` |
 | `uploadFiles`, `downloadFiles` | Tar archives as base64 (`body_base64`), up to 8 MiB; `/mcp` accepts JSON bodies up to 12 MiB for this, read only after the caller is authenticated, so an unauthenticated call gets its `401` (or `403` if it carries an `Origin` header) before any of the body is buffered; every other route keeps the default limit |
 
@@ -1804,12 +1806,12 @@ calls and keep the read-only ones in a read-only mode:
 
 | Tool | Read-only | Destructive | Idempotent | Open world |
 | --- | --- | --- | --- | --- |
-| `listBoxes`, `getBox`, `getExecution` | yes | no | yes | no |
+| `listBoxes`, `getBox`, `getExecution`, `getTunnelUrl` | yes | no | yes | no |
 | `downloadFiles` | yes | no | yes | yes |
 | `createBox` | no | no | no | yes |
 | `startBox` | no | no | yes | yes |
-| `stopBox`, `removeBox`, `uploadFiles` | no | yes | yes | yes |
-| `startExecution` | no | yes | no | yes |
+| `stopBox`, `removeBox`, `uploadFiles`, `updateInboundNetwork`, `revokeTunnel` | no | yes | yes | yes |
+| `startExecution`, `prepareTunnel` | no | yes | no | yes |
 
 The schema ignores the destructive and idempotent hints on read-only tools. Idempotent
 describes the effect on the box, so a repeated `removeBox` counts even though it answers
@@ -1819,10 +1821,24 @@ Only entries in `DIRECT_TOOLS` are callable with either credential. The internal
 catalog supplies schemas for these tools and the attach ticket operation used by
 `startExecution`. Adding a REST route or granting a scope does not register a tool.
 
+**Public ports.** All four tools use uncached organization-scoped Box IDs and delegate the same caller as other Box tools.
+URL lookup can return 403 for denied access and skips the balance check.
+
+OAuth and ordinary API keys require membership for lookup and effective `write:boxes` for changes.
+System administrator API keys retain the REST exemption, including when the key lacks `write:boxes`.
+
+The tool schemas and REST handlers require explicit `mode: enabled` and `isPublic: true` for delegated enabling and publication respectively.
+Withdrawal targets only public declarations. Direct REST retains name lookup and private tunnels.
+
+Public access can outlive a grant. The [host workflow](../../../../plugins/boxlite/skills/boxlite/references/cloud.md#public-ports) guides consent and uncertain outcomes.
+The service checks authorization independently of host prompts.
+
 The catalog is built at startup from [`openapi/box.openapi.yaml`](../../../../openapi/box.openapi.yaml),
 [`openapi/admin.openapi.yaml`](../../../../openapi/admin.openapi.yaml) and the product Swagger
-document. Tool names and argument schemas are the operations' own; the v1 specs win
-an `operationId` both define. An operation is in the catalog only when this API
+document. Tools use operation names and narrow inputs where needed.
+The v1 specs take precedence for shared operation IDs.
+
+An operation is in the catalog only when this API
 registered a route for it, so spec operations only `boxlite serve` implements
 (snapshots, clone, export, import, `attachBox`) are left out. A product route must
 also sit behind `CombinedAuthGuard` with no runner or proxy guard: runner, proxy,

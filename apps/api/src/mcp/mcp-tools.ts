@@ -23,6 +23,7 @@ import {
   type McpRestResponse,
 } from './mcp-dispatcher'
 import { routeShape } from './mcp-routes'
+import { PUBLIC_TUNNEL_OPERATIONS } from './mcp-oauth-policy'
 
 type ToolResult = {
   content: { type: 'text'; text: string }[]
@@ -98,6 +99,30 @@ const DIRECT_TOOLS: Record<string, { title: string; description: string; annotat
     description: 'Download a path from a box as a base64-encoded tar archive.',
     annotations: { ...READ, openWorldHint: true },
   },
+  updateInboundNetwork: {
+    title: 'Enable Box inbound access',
+    description:
+      'Enable inbound only with permission on a running or auto-resumable Box. This can restore other public ports and bound domains. Skip if already enabled. Do not retry uncertain writes.',
+    annotations: { ...WRITE, destructiveHint: true, idempotentHint: true },
+  },
+  prepareTunnel: {
+    title: 'Publish a Box port',
+    description:
+      'Make a guest port public at its regional URL. Confirm public intent and enabled inbound first. Access can outlive the grant. An error may follow publication. Do not retry automatically.',
+    annotations: { ...WRITE, destructiveHint: true, idempotentHint: false },
+  },
+  getTunnelUrl: {
+    title: 'Look up a public Box URL',
+    description:
+      'Read the regional URL without publishing or waking the Box. A 404 can mean inbound is disabled. A URL does not confirm service health.',
+    annotations: { ...READ, openWorldHint: false },
+  },
+  revokeTunnel: {
+    title: 'Withdraw a public Box port',
+    description:
+      'Withdraw only public access for one guest port. Existing connections stay open. Use a fresh key per intent. A replay reports history. Do not retry an uncertain withdrawal automatically.',
+    annotations: { ...WRITE, destructiveHint: true, idempotentHint: true },
+  },
 }
 
 /** Only DIRECT_TOOLS are callable. The catalog also supplies schemas and internal attach operations. */
@@ -142,7 +167,7 @@ export class McpTools {
         title,
         description,
         annotations,
-        parameters: operationId === 'startExecution' ? withWait(op.inputSchema) : op.inputSchema,
+        parameters: toolParameters(op),
         handler: (args, _ctx, request: Request) => this.invoke(op, args, request),
       })
     }
@@ -251,6 +276,29 @@ export class McpTools {
     }
     return ids
   }
+}
+
+function toolParameters({ operationId, inputSchema: schema }: McpOperation): Record<string, unknown> {
+  if (operationId === 'startExecution') return withWait(schema)
+  if (!PUBLIC_TUNNEL_OPERATIONS.has(operationId)) return schema
+  const properties: Record<string, unknown> = {
+    ...(schema.properties as Record<string, unknown>),
+    box_id: { type: 'string', minLength: 1, description: 'Exact Box ID returned by getBox' },
+  }
+  const required = new Set(schema.required as string[])
+  if (operationId === 'updateInboundNetwork' || operationId === 'prepareTunnel') {
+    const enable = operationId === 'updateInboundNetwork'
+    required.add('body')
+    properties.body = {
+      type: 'object',
+      properties: enable
+        ? { mode: { type: 'string', const: 'enabled' } }
+        : { isPublic: { type: 'boolean', const: true } },
+      required: [enable ? 'mode' : 'isPublic'],
+      additionalProperties: false,
+    }
+  }
+  return { ...schema, properties, required: [...required] }
 }
 
 function withWait(schema: Record<string, unknown>): Record<string, unknown> {

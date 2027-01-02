@@ -60,7 +60,7 @@ class McpClient:
 
     def connect(self):
         result = self.request('initialize', {'protocolVersion': '2025-03-26', 'capabilities': {},
-                                             'clientInfo': {'name': 'boxlite-plugin-acceptance', 'version': '0.2.0'}})
+                                             'clientInfo': {'name': 'boxlite-plugin-acceptance', 'version': '0.3.0'}})
         self.headers['MCP-Protocol-Version'] = result['protocolVersion']
         self.request('notifications/initialized', notification=True)
         return self.request('tools/list')['tools']
@@ -93,7 +93,8 @@ def exercise(client, report):
     report['review_findings'] = [tool['name'] + ': missing title' for tool in tools
                                   if not (tool.get('title') or tool.get('annotations', {}).get('title'))]
     required = ['createBox', 'listBoxes', 'getBox', 'startBox', 'stopBox', 'removeBox',
-                'startExecution', 'getExecution', 'uploadFiles', 'downloadFiles']
+                'startExecution', 'getExecution', 'uploadFiles', 'downloadFiles',
+                'updateInboundNetwork', 'prepareTunnel', 'getTunnelUrl', 'revokeTunnel']
     if sorted(report['tools']) != sorted(required):
         raise RuntimeError('Unexpected MCP tools')
     name = 'plugin-check-' + uuid.uuid4().hex[:12]

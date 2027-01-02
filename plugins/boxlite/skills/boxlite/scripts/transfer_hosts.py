@@ -162,7 +162,7 @@ class CodexHost:
     def __enter__(self):
         try:
             self.channel = HostProcess(['codex', 'app-server', '--stdio'], self.cwd)
-            self.request('initialize', {'clientInfo': {'name': 'boxlite-file-transfer', 'version': '0.2.0'},
+            self.request('initialize', {'clientInfo': {'name': 'boxlite-file-transfer', 'version': '0.3.0'},
                                         'capabilities': {'experimentalApi': True}})
             self.channel.send({'method': 'initialized'})
             result = self.request('thread/start', {'cwd': self.cwd, 'ephemeral': True,

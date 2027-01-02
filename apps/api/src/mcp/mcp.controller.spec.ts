@@ -231,6 +231,10 @@ const BOX_TOOL_HINTS = {
   listBoxes: { ...read, openWorldHint: false },
   getBox: { ...read, openWorldHint: false },
   getExecution: { ...read, openWorldHint: false },
+  getTunnelUrl: { ...read, openWorldHint: false },
+  updateInboundNetwork: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+  prepareTunnel: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  revokeTunnel: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
   downloadFiles: { ...read, openWorldHint: true },
   createBox: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   startBox: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
@@ -327,6 +331,29 @@ describe('/mcp', () => {
       { 'mcp-protocol-version': '2025-06-18' },
     )
     expectBoxToolHints(list.json.result.tools)
+    const schemas = Object.fromEntries(
+      list.json.result.tools.map((tool: { name: string; inputSchema: object }) => [tool.name, tool.inputSchema]),
+    )
+    for (const [name, field, value] of [
+      ['updateInboundNetwork', 'mode', 'enabled'],
+      ['prepareTunnel', 'isPublic', true],
+    ] as const) {
+      const schema = schemas[name]
+      expect(schema.required).toContain('body')
+      expect(schema.properties.body).toMatchObject({
+        required: [field],
+        additionalProperties: false,
+        properties: { [field]: { const: value } },
+      })
+    }
+    for (const name of ['prepareTunnel', 'getTunnelUrl', 'revokeTunnel']) {
+      expect(schemas[name].properties.port).toMatchObject({ type: 'integer', minimum: 1, maximum: 65535 })
+      expect(schemas[name].required).toEqual(expect.arrayContaining(['box_id', 'port']))
+    }
+    expect(schemas.prepareTunnel.properties).not.toHaveProperty('Idempotency-Key')
+    for (const name of ['updateInboundNetwork', 'revokeTunnel']) {
+      expect(schemas[name].properties['Idempotency-Key']).toMatchObject({ format: 'uuid' })
+    }
   })
 
   it('serves a 2026-07-28 client without a handshake', async () => {
